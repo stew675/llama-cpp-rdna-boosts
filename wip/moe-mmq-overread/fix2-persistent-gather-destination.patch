@@ -1,0 +1,271 @@
+From 2ad76e7fbdeac7310f47e7122ed6eea8e23a39b5 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 2 Oct 2026 11:09:45 -0500
+Subject: [PATCH] wip: MoE gather persistent destination (fix 2 candidate)
+
+Give the host-resident-expert prefill gather a persistent, never-reused,
+once-memset destination instead of the graph allocator's reused input_cpy,
+and redirect the consuming op to it via the cache consumer seam.  Fixes the
+multi-ubatch/stale-NaN corruption without a per-ubatch guard; measured
+correct (~683/1527 single GPU, ~862 tensor ub2048), not the corrupt 2660.
+
+Env: MOE_EXPERT_CACHE_GATHER_PERSIST=1 (with GGML_SCHED_DEVGATHER=1).
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu        |  22 ++++-
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 124 ++++++++++++++++++++++---
+ 2 files changed, 130 insertions(+), 16 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 305a3bef3..8f2ce097c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2564,6 +2564,11 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+     return true;
+ }
+ 
++// Guard against the cache consumer's own re-dispatch recursing: the arena path signals its shallow
++// copy by nulling `buffer`, but the prefill gather's persistent destination keeps the real buffer (the
++// MMQ dispatch reads it), so it needs an explicit flag.
++static thread_local int g_mul_mat_id_redirect_depth = 0;
++
+ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+@@ -2578,7 +2583,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     // `moe_cache_update` hook, so this is the one place the routing device tensor is in hand.  Prefill
+     // only (the cache owns the decode band); no host readback, no sync - the histogram lands on the
+     // same compute stream and the first decode flush reads it after the inter-token synchronize.
+-    if (moe_cache_enabled() && ids->ne[1] > MOE_EXPERT_CACHE_MAX_TOK) {
++    if (g_mul_mat_id_redirect_depth == 0 && moe_cache_enabled() && ids->ne[1] > MOE_EXPERT_CACHE_MAX_TOK) {
+         moe_cache_tally_prefill(dst, src0, ids, ctx.device, ctx.stream());
+     }
+ 
+@@ -2588,7 +2593,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     // which the cache aliased; `moe_cache_get_table` maps it to the arena.  The shallow `src0`/
+     // `ids` copies are re-dispatched through this same function, whose cache check then misses
+     // (the copies are stack pointers), so the normal kernel selection runs on the compact table.
+-    if (moe_cache_enabled()) {
++    if (moe_cache_enabled() && g_mul_mat_id_redirect_depth == 0) {
+         void *    arena   = nullptr;
+         void *    remap   = nullptr;
+         int64_t   n_slots = 0;
+@@ -2615,10 +2620,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             GGML_UNUSED(eb);
+             ggml_tensor src0c = *src0;
+             src0c.data = arena;
+-            // The arena is a raw cudaMalloc, not a ggml buffer; drop `buffer` so the mmvq
++            // The compact arena is a raw cudaMalloc, not a ggml buffer; drop `buffer` so the mmvq
+             // compute-buffer padding clear (which would offset by `ggml_nbytes(src0)` = the FULL
+-            // expert count) is skipped and cannot memset past the compact arena.
+-            src0c.buffer = nullptr;
++            // expert count) is skipped and cannot memset past the compact arena.  The prefill gather's
++            // persistent destination (fix 2 candidate) is full-table-sized and takes the MMQ path,
++            // which reads `src0->buffer` via `ggml_backend_buffer_get_usage`, so keep the real buffer
++            // there (the padding clear is safe: the pool is the full table).
++            if (dst->ne[2] <= MOE_EXPERT_CACHE_MAX_TOK) {
++                src0c.buffer = nullptr;
++            }
+             ggml_tensor idsc = *ids;
+             if (remap != nullptr) {
+                 idsc.data   = remap;
+@@ -2631,7 +2641,9 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             ggml_tensor * saved_s2 = dst->src[2];
+             dst->src[0] = &src0c;
+             dst->src[2] = &idsc;
++            g_mul_mat_id_redirect_depth++;
+             ggml_cuda_mul_mat_id(ctx, dst);
++            g_mul_mat_id_redirect_depth--;
+             dst->src[0] = saved_s0;
+             dst->src[2] = saved_s2;
+             return;
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index e7758e035..d2af9bace 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -95,6 +95,12 @@ struct table_t {
+     // per-token host routing readback).
+     bool        identity    = false;
+ 
++    // Fix 2 candidate: the persistent pool slot the prefill gather wrote this table's routed experts
++    // into (full-table layout, original offsets).  `moe_cache_get_table` redirects a prefill op here.
++    // The slot is memset once at pool allocation, so any byte the gather did not write is finite and
++    // the MMQ tail over-read is safe with no per-ubatch guard.  nullptr = not using it.
++    void *      gather_dst  = nullptr;
++
+     // slot-remapped ids for the most recent routing (device), and its shape.
+     int32_t *   remap_dev   = nullptr;
+     int64_t     remap_cap   = 0;        // capacity in int32 elements
+@@ -203,6 +209,19 @@ bool                                g_cold_uva        = false;  // MOE_EXPERT_CA
+ bool                                g_devmap          = false;  // MOE_EXPERT_CACHE_DEVMAP (default ON): build the remap on the device
+ bool                                g_devpolicy       = false;  // MOE_EXPERT_CACHE_DEVPOLICY=1: LFRU admission on the device
+ bool                                g_kslot           = false;  // MOE_EXPERT_CACHE_KSLOT=1: resolve the slot map in the MoE ids consumer (B3)
++// Fix 2 candidate: a persistent, never-reused gather destination.  The prefill gather normally writes
++// into the graph allocator's `input_cpy`, whose one-time head zero does not survive a multi-ubatch
++// prefill (the allocator reuses the region), so the MMQ tail over-read can read stale NaN.  This mode
++// writes into a per-device pool of full-table buffers, memset ONCE at allocation, and has the consumer
++// (`moe_cache_get_table`) redirect the op there.  `MOE_EXPERT_CACHE_GATHER_PERSIST=1`.  Off by default.
++bool                                g_gather_persist  = false;
++int                                 g_gather_pool_slots = 8;
++struct gather_pool_t {
++    std::vector<void *> slot;
++    std::vector<size_t> size;
++    size_t              next = 0;
++};
++std::vector<gather_pool_t>          g_gather_pool;
+ // Device-remap transition arming.  Sizing happens mid-token inside the eager hook (the first decode-band
+ // role to reach `!g_sized`), so on that token some roles are filled by the eager hook and the rest would
+ // be taken over by devmap.  The two paths must not be mixed across the roles of a layer: the fused
+@@ -367,6 +386,13 @@ void parse_env() {
+     if (g_prefill_seed_n < 0) {
+         g_prefill_seed_n = 0;
+     }
++    // Fix 2 candidate: persistent gather destination (see the globals above).  The pool slots are
++    // allocated lazily on first use, so only the tables live within one split are ever materialised.
++    g_gather_persist    = env_int("MOE_EXPERT_CACHE_GATHER_PERSIST", 0) != 0;
++    g_gather_pool_slots = env_int("MOE_EXPERT_CACHE_GATHER_POOL",    8);
++    if (g_gather_pool_slots < 1) {
++        g_gather_pool_slots = 1;
++    }
+     if (g_period < 1) {
+         g_period = 1;
+     }
+@@ -1884,6 +1910,43 @@ static __global__ void moe_cache_gather_zero_heads_kernel(char * __restrict__ ds
+     }
+ }
+ 
++// Fix 2 candidate: hand out a persistent, once-memset destination of >= `bytes` on `device`,
++// round-robining through a small per-device pool.  Never freed: growth is rare (a role's geometry is
++// uniform, so most tables reuse the first slot) and freeing a slot an in-flight copy still reads would
++// be a use-after-free, so the old buffer is intentionally leaked.  The caller holds `device` current.
++static void * moe_cache_gather_pool_get(int device, size_t bytes, void * stream) {
++    if (device < 0 || bytes == 0) {
++        return nullptr;
++    }
++    if ((int) g_gather_pool.size() <= device) {
++        g_gather_pool.resize((size_t) device + 1);
++    }
++    gather_pool_t & p = g_gather_pool[(size_t) device];
++    if (p.slot.empty()) {
++        p.slot.assign((size_t) g_gather_pool_slots, nullptr);
++        p.size.assign((size_t) g_gather_pool_slots, 0);
++    }
++    const size_t idx = p.next++ % (size_t) g_gather_pool_slots;
++    if (p.size[idx] < bytes) {
++        void * np = nullptr;
++        // Allocate a margin past the table: the MMQ path clears `get_alloc_size - ggml_nbytes` padding
++        // bytes at `src0->data + ggml_nbytes` when the source rides a COMPUTE buffer (which the kept
++        // `input_cpy` buffer does), and that write must land inside the slot.  The slot's own bytes are
++        // memset once, so from here every byte is finite (zero, or a real expert the gather wrote).
++        const size_t alloc_bytes = bytes + (1u << 20);
++        if (cudaMalloc(&np, alloc_bytes) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return nullptr;
++        }
++        if (cudaMemsetAsync(np, 0, alloc_bytes, (cudaStream_t) stream) != cudaSuccess) {
++            (void) cudaGetLastError();
++        }
++        p.slot[idx] = np;
++        p.size[idx] = bytes;
++    }
++    return p.slot[idx];
++}
++
+ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
+                            const ggml_tensor * ids, void * stream, int device,
+                            size_t slice_off, int split_axis) {
+@@ -1918,11 +1981,19 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     // missing from that set - the arena then covers only the tables some other path happened to
+     // register (observed: the last layer alone), and the decode band falls below the uncached path.
+     // Registration is a cheap map insert and does not allocate (the deferred path leaves slots at 0).
++    int table_id = -1;
+     {
+         const int layer = name_layer(weight);
+         if (layer >= 0) {
+-            (void) moe_cache_table(weight, layer, name_role(weight).c_str(), n_experts, expert_bytes,
++            table_id = moe_cache_table(weight, layer, name_role(weight).c_str(), n_experts, expert_bytes,
+                                    host_bytes, slice_off, host_pitch, split_axis, weight->data, device);
++            if (table_id >= 0) {
++                // refresh the consumer alias exactly as the eager/devmap hooks do: the graph allocator
++                // reuses the `input_cpy` pointer across layers and ubatches, so a stale entry would
++                // redirect a prefill op to the wrong table's destination.
++                std::lock_guard<std::mutex> lock(g_mutex);
++                g_alias_to_id[weight_cpy] = table_id;
++            }
+         }
+     }
+     // Finite-head guard (MMQ over-read): the quantized `MUL_MAT_ID` load speculatively reads past the
+@@ -1943,23 +2014,41 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     const int threads = 256;
+     // 8 chunks/expert -> ~64 concurrent blocks for the usual 8 routed experts (see the kernel comment).
+     const int n_split = 8;
++    // Fix 2 candidate: write into the persistent once-memset pool slot instead of the allocator-owned
++    // `input_cpy` (whose head zero the allocator clobbers between ubatches).  The pool slot needs no
++    // per-ubatch guard, so the head-zero path is skipped entirely when it is used.
++    char * dst_base = (char *) weight_cpy->data;
++    bool   persist  = false;
++    if (g_gather_persist && table_id >= 0) {
++        void * slot = moe_cache_gather_pool_get(device, (size_t) n_experts * expert_bytes, stream);
++        if (slot != nullptr) {
++            {
++                std::lock_guard<std::mutex> lock(g_mutex);
++                g_tables[table_id].gather_dst = slot;
++            }
++            dst_base = (char *) slot;
++            persist  = true;
++        }
++    }
+     // The one-time head zero MUST run BEFORE the gather: the gather then overwrites every routed slot's
+     // head with real data, so only the non-routed slots keep the zero (which is all the finite-byte
+     // guard needs).  Launching it after the gather zeroes the routed experts' own first bytes and
+     // corrupts the tile (the byte-identity regression).
+-    bool first = false;
+-    {
+-        std::lock_guard<std::mutex> lock(g_mutex);
+-        first = g_heads_zeroed.insert(std::make_pair((const void *) weight_cpy->data, (long long) expert_bytes)).second;
+-    }
+-    if (head_pad > 0 && weight_cpy->data != nullptr) {
+-        if (first) {
+-            moe_cache_gather_zero_heads_kernel<<<n_experts, 64, 0, (cudaStream_t) stream>>>(
+-                (char *) weight_cpy->data, (int64_t) expert_bytes, n_experts, head_pad);
++    if (!persist) {
++        bool first = false;
++        {
++            std::lock_guard<std::mutex> lock(g_mutex);
++            first = g_heads_zeroed.insert(std::make_pair((const void *) weight_cpy->data, (long long) expert_bytes)).second;
++        }
++        if (head_pad > 0 && weight_cpy->data != nullptr) {
++            if (first) {
++                moe_cache_gather_zero_heads_kernel<<<n_experts, 64, 0, (cudaStream_t) stream>>>(
++                    (char *) weight_cpy->data, (int64_t) expert_bytes, n_experts, head_pad);
++            }
+         }
+     }
+     moe_cache_gather_kernel<<<n_experts * n_split, threads, 0, (cudaStream_t) stream>>>(
+-        (char *) weight_cpy->data, (const char *) weight->data,
++        dst_base, (const char *) weight->data,
+         (const int32_t *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_tok, n_experts, n_split,
+         (int64_t) expert_bytes, (int64_t) host_bytes, (int64_t) slice_off, (int64_t) host_pitch, split_axis);
+     if (cudaGetLastError() != cudaSuccess) {
+@@ -2338,6 +2427,19 @@ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy,
+         }
+         return true;
+     }
++    // Fix 2 candidate: the prefill gather wrote into the persistent pool; the op must read that instead
++    // of the allocator-owned `input_cpy`.  Full-table layout at the original expert offsets with the raw
++    // routing ids, i.e. an identity redirect (no remap buffer).
++    if (op != nullptr && op->ne[2] > MOE_EXPERT_CACHE_MAX_TOK && t.gather_dst != nullptr) {
++        g_get_ok++;
++        if (arena)        *arena        = t.gather_dst;
++        if (n_slots)      *n_slots      = t.n_experts;
++        if (expert_bytes) *expert_bytes = t.expert_bytes;
++        if (remap_dev)    *remap_dev    = nullptr;
++        if (n_used)       *n_used       = 0;
++        if (n_tok)        *n_tok        = 0;
++        return true;
++    }
+     if (t.arena == nullptr || t.slots <= 0 || t.remap_dev == nullptr || t.remap_n_used <= 0) {
+         return false;
+     }
+-- 
+2.55.0
+
