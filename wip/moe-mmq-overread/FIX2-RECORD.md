@@ -1,5 +1,9 @@
 # Fix 2 — persistent gather destination (2026-10-02, r34 base)
 
+> **See `HANDOVER-gather-vs-staging.md`** for the consolidated findings, the full matrix, the pending
+> selection options (width band / runtime probe / keep staging) and the open hardware tests.  This
+> file is the chronological record.
+
 Status: **candidate validated (correct + faster on the server's ub2048/tensor config)**.  Lives on
 delivery branch `wip/moe-gather-persistent` (patch
 `wip/moe-mmq-overread/fix2-persistent-gather-destination.patch`) and fork branch
