@@ -129,14 +129,44 @@ GGML_SCHED_DEVGATHER=1 MOE_EXPERT_CACHE_GATHER_PERSIST=1 LD_LIBRARY_PATH=/opt/ro
 llama-server … -ncmoe 48 -sm tensor -ub 2048 -ctk q8_0 -ctv q8_0 … (see the script)
 ```
 
+## Fix 2b — overlapped gather (implemented; measured +2–5 %, NOT enough)
+
+`MOE_EXPERT_CACHE_GATHER_OVERLAP=1`: issue the gather on the **copy stream**.  A per-layer "ready"
+event (recorded on the compute stream at the layer's first gather) orders the copy stream after that
+layer's routing producer; a rolling per-gather "done" event orders each consuming MMQ after its own
+gather.  The gate/up/down gathers of a layer share the ready event and chain on the copy stream, so
+`up` can overlap the gate MMQ and `down` the up MMQ.
+
+Correctness: same-seed greedy text is **bit-identical** (`sha=359ff4337837`) with overlap on and off
+(ordering-only change).  Performance, 2-GPU tensor:
+
+| model / cell | fix2 | **fix2b overlap** | staging | compute floor |
+|---|---:|---:|---:|---:|
+| qwen4exp ub2048 | 856 | **887** | 656 | 3137 |
+| qwen4exp ub8192 | 1799 | **1837** | 2074 | 3348 |
+| 35B-A3B Q8_0 ub8192 | 3125 | **3296** | 3906 | 6542 |
+
+**The overlap helps only 2–5 % and the gather still loses to staging at the wide end** (qwen4exp
+1837 vs 2074; Q8_0 3296 vs 3906).
+
+### Why it falls so far short — the routing dependency is fatal for overlap
+
+The split inventory (instrumented) is `ffn_moe_gate-L` (1-node split), `ffn_moe_up-L` (2 nodes),
+`ffn_moe_down-L` (~135–215 nodes, the bulk of the block), i.e. the gate/up/down **are** separate
+splits.  So the pipeline *can* overlap `up` with the gate MMQ and `down` with the up MMQ.  But the only
+compute available between the routing and the expert MMQ is those two **small** MMQs: the big compute
+(attention and the large `down` split) happens *before* the routing, and the routing for the next layer
+depends on it.  So no gather can ever overlap the big compute, and the gate gather is fully exposed.
+The compute floor (3137/3348/6542) is therefore **unreachable by any gather that waits for the
+routing** — only speculative prefetch (which at prefill widths is "the whole table" = staging) or fewer
+bytes (residency) would capture it.
+
 ## Open items before any promotion
 
-0. **Overlap the gather.**  The decisive follow-up (see the full picture above): issue the MoE gathers
-   on the copy/second stream and overlap them with the MMQs.  The layer is strictly sequential, so the
-   only available overlap is intra-layer (the routing is produced by the same layer's top-k): the
-   `gate`/`up` gathers feed the fused gate+up MMQ, so at minimum the `down` gather can overlap the
-   fused MMQ, and unfusing would expose more.  Even 1/3 hiding moves the gather above staging at every
-   measured cell.  This is now the highest-value item, not the width gate.
+0. **Conclusion — the gather is not dominant.**  Fix2 makes the gather correct; fix2b overlaps it
+   correctly; but it still loses to staging at ub8192 on both models.  The robust selection remains a
+   width-aware arm (gather for the ~2048–4096 middle band, staging above) or the existing runtime
+   probe (`GGML_SCHED_STAGE_AUTO`).  Staging stays the safe default.
 1. **Width gate.**  Gather wins at ub2048, staging at ub8192 under tensor.  Decide the arm per width
    (the existing `sched_stage_min_tokens` gate is the natural place, but it currently always gathers a
    `>= 224 MiB` table regardless of width).

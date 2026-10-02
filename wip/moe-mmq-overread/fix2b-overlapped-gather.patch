@@ -1,0 +1,138 @@
+From 6a209412aedc227b44f435585a3de25cc039b6b8 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 2 Oct 2026 13:08:43 -0500
+Subject: [PATCH] wip: overlapped MoE gather (fix 2b)
+
+Issue the gather on the copy stream: a per-layer ready event orders it
+after the routing producer, and a rolling per-gather done event orders the
+consuming MMQ.  Bit-identical to fix2 (sha 359ff4337837); +2-5% (it can
+only hide behind the small gate/up MMQs, not the big pre-routing compute).
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu        |  2 +-
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 53 +++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/moe-expert-cache.h  |  2 +-
+ 3 files changed, 53 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8f2ce097c..a726e3f77 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -8036,7 +8036,7 @@ static bool ggml_backend_cuda_moe_cache_promote(ggml_backend_t backend, const gg
+ // B2: device-side host-weight expert gather for an offloaded `MUL_MAT_ID` prefill (see the iface comment).
+ static bool ggml_backend_cuda_moe_cache_gather(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const ggml_tensor * ids, size_t slice_off, int split_axis) {
+     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+-    return moe_cache_gather_host(weight, weight_cpy, ids, ctx->stream(), ctx->device, slice_off, split_axis);
++    return moe_cache_gather_host(weight, weight_cpy, ids, ctx->stream(), ctx->copy_stream(), ctx->device, slice_off, split_axis);
+ }
+ 
+ static const ggml_backend_i ggml_backend_cuda_interface = {
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index a1de11ffe..ca408c174 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -216,7 +216,17 @@ bool                                g_kslot           = false;  // MOE_EXPERT_CA
+ // (`moe_cache_get_table`) redirect the op there.  `MOE_EXPERT_CACHE_GATHER_PERSIST=1`.  Off by default.
+ bool                                g_gather_persist  = false;
+ bool                                g_gather_noop     = false;  // measurement only: skip the gather kernel (compute floor)
++bool                                g_gather_overlap  = false;  // fix 2b: gather on the copy stream, overlap compute
+ int                                 g_gather_pool_slots = 8;
++// Overlapped gather (fix 2b) events.  A per-layer "ready" event (recorded on the compute stream at the
++// layer's first gather) orders the copy stream after the layer's routing producer; a rolling per-gather
++// "done" event orders each consuming MMQ after its own gather.  The gate/up/down gathers of one layer
++// share the ready event and chain on the copy stream, so up overlaps the gate MMQ and down the up MMQ.
++cudaEvent_t                         g_gather_ready_ev[GGML_CUDA_MAX_DEVICES]      = {};
++cudaEvent_t                         g_gather_done_ev[GGML_CUDA_MAX_DEVICES][64]  = {};
++int                                 g_gather_done_seq[GGML_CUDA_MAX_DEVICES]      = {};
++int                                 g_gather_last_layer[GGML_CUDA_MAX_DEVICES];
++bool                                g_gather_layer_init[GGML_CUDA_MAX_DEVICES]    = {};
+ struct gather_pool_t {
+     std::vector<void *> slot;
+     std::vector<size_t> size;
+@@ -391,6 +401,7 @@ void parse_env() {
+     // allocated lazily on first use, so only the tables live within one split are ever materialised.
+     g_gather_persist    = env_int("MOE_EXPERT_CACHE_GATHER_PERSIST", 0) != 0;
+     g_gather_noop       = env_int("MOE_EXPERT_CACHE_GATHER_NOOP",    0) != 0;
++    g_gather_overlap    = env_int("MOE_EXPERT_CACHE_GATHER_OVERLAP", 0) != 0;
+     g_gather_pool_slots = env_int("MOE_EXPERT_CACHE_GATHER_POOL",    8);
+     if (g_gather_pool_slots < 1) {
+         g_gather_pool_slots = 1;
+@@ -1949,8 +1960,19 @@ static void * moe_cache_gather_pool_get(int device, size_t bytes, void * stream)
+     return p.slot[idx];
+ }
+ 
++// Lazily create a disable-timing event.
++static cudaEvent_t moe_gather_event(cudaEvent_t & ev) {
++    if (ev == nullptr) {
++        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
++            (void) cudaGetLastError();
++            ev = nullptr;
++        }
++    }
++    return ev;
++}
++
+ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
+-                           const ggml_tensor * ids, void * stream, int device,
++                           const ggml_tensor * ids, void * stream, void * copy_stream, int device,
+                            size_t slice_off, int split_axis) {
+     if (weight == nullptr || weight_cpy == nullptr || ids == nullptr || ids->data == nullptr) {
+         return false;
+@@ -2054,7 +2076,30 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+             }
+         }
+     }
+-    moe_cache_gather_kernel<<<n_experts * n_split, threads, 0, (cudaStream_t) stream>>>(
++    // Fix 2b: overlap.  Issue the gather on the copy stream.  A per-layer ready event (recorded on the
++    // compute stream at the layer's first gather) orders the copy stream after that layer's routing
++    // producer; the gate/up/down gathers chain on the copy stream, so `up` overlaps the gate MMQ and
++    // `down` the up MMQ.  Each gather records a rolling done event that the compute stream waits on
++    // before the consuming MMQ.
++    cudaStream_t   launch_stream = (cudaStream_t) stream;
++    cudaEvent_t    done_ev       = nullptr;
++    if (persist && g_gather_overlap && copy_stream != nullptr && device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
++        const int layer = name_layer(weight);
++        if (!g_gather_layer_init[device] || g_gather_last_layer[device] != layer) {
++            cudaEvent_t rev = moe_gather_event(g_gather_ready_ev[device]);
++            if (rev != nullptr) {
++                (void) cudaEventRecord(rev, (cudaStream_t) stream);
++                (void) cudaStreamWaitEvent((cudaStream_t) copy_stream, rev, 0);
++            }
++            g_gather_last_layer[device] = layer;
++            g_gather_layer_init[device] = true;
++        }
++        done_ev = moe_gather_event(g_gather_done_ev[device][g_gather_done_seq[device] % 64]);
++        g_gather_done_seq[device]++;
++        launch_stream = (cudaStream_t) copy_stream;
++    }
++
++    moe_cache_gather_kernel<<<n_experts * n_split, threads, 0, launch_stream>>>(
+         dst_base, (const char *) weight->data,
+         (const int32_t *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_tok, n_experts, n_split,
+         (int64_t) expert_bytes, (int64_t) host_bytes, (int64_t) slice_off, (int64_t) host_pitch, split_axis);
+@@ -2062,6 +2107,10 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+         (void) cudaGetLastError();
+         return false;
+     }
++    if (done_ev != nullptr) {
++        (void) cudaEventRecord(done_ev, launch_stream);
++        (void) cudaStreamWaitEvent((cudaStream_t) stream, done_ev, 0);
++    }
+     return true;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index 1d6d49e77..28176a185 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -145,7 +145,7 @@ bool moe_cache_tally_prefill(const struct ggml_tensor * op, const struct ggml_te
+ // `slice_off`/`split_axis` are the per-device slice geometry (`0`/`-1` for an unsplit table).  `ids` is
+ // the routing tensor (device resident; `ne[0] x ne[1]`, strided).
+ bool moe_cache_gather_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
+-                           const struct ggml_tensor * ids, void * stream, int device,
++                           const struct ggml_tensor * ids, void * stream, void * copy_stream, int device,
+                            size_t slice_off, int split_axis);
+ 
+ // Kernel consumer seam.  Given the op (`op`) and the (redirected) expert table the op will read
+-- 
+2.55.0
+
