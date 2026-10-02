@@ -2,7 +2,10 @@
 
 > **See `HANDOVER-gather-vs-staging.md`** for the consolidated findings, the full matrix, the pending
 > selection options (width band / runtime probe / keep staging) and the open hardware tests.  This
-> file is the chronological record.
+> file is the chronological record.  **Correction (2026-10-04, §10 of that handover):** every
+> single-GPU "staging (default)" row below is the **serial `copy_experts`** fallback, not the ring —
+> the 2 GiB ring budget disabled staging for the 450 MiB tables.  The corrected wide-end comparison
+> (real ring 1658 vs gather 1545 at ub8192) is in §10.
 
 Status: **candidate validated (correct + faster on the server's ub2048/tensor config)**.  Lives on
 delivery branch `wip/moe-gather-persistent` (patch

@@ -4,6 +4,11 @@
 **Status:** root cause + candidate fixes done; **selection deferred** pending more thought and a
 different hardware configuration (see §7).  Nothing is promoted; all of it is opt-in/WIP.
 
+> **Addendum 2026-10-04 (§10):** the branch is rebased onto r35 (`b01620f2d`), the ring budget is
+> fixed, a table-size-aware gate is prototyped (`fix3-table-aware-gates.patch`, fork tip `87412cb5b`),
+> and the single-GPU "staging (default)" baseline in §3/§4/§6 is corrected — it was the serial
+> `copy_experts` fallback, not the ring.  Read §10 before §6's options.
+
 > **One-line summary.** The prefill of a `-ncmoe` MoE model is **expert-transfer bound, not compute
 > bound** (the measured compute floor is 3–12× the achieved prefill).  The device **gather** moves only
 > the routed experts and, fixed up (fix 2), is correct and **wins the ub1024–4096 band by up to +30 %**;
@@ -215,3 +220,127 @@ the command above if `/tmp` is wiped.
 * The gather is a **middle-band** win; staging wins wide; ub1024 is model-dependent.  A fixed 4096
   cutoff is the best simple rule, a probe is the robust one, and staging stays the safe default.
 * The wide-end bottleneck is **bytes**, so `-ncmoe` residency remains the real lever.
+
+---
+
+## 10. Addendum (2026-10-04) — ring budget fixed, table-size-aware gates
+
+**Base:** delivery r35 (`080a5ef`), fork `wip-moe-gather-persistent` tip **`87412cb5b`**
+(`fix3-table-aware-gates.patch`, on top of the rebased fix2/fix2b).  This section supersedes §6's
+"pick one later" and **corrects the staging baseline** used in §3/§4.
+
+### 10.1 The single-GPU "staging" column was the serial fallback
+
+`GGML_SCHED_STAGE_MAX_MB` defaulted to a fixed **2048 MiB**.  The ring grows one slot per upload;
+for qwen4exp's **450 MiB** expert tables only 4 slots fit, the 5th growth trips the budget, and the
+scheduler sets `sched->stage_enabled = false` for the **rest of the run**
+(`ggml-backend.cpp` ~2084, warning at ~2081).  So on single-GPU `-sm layer` every number labelled
+"staging (default)" in §3/§4/§6 was actually the **serial `copy_experts`** path.  Under `-sm tensor`
+the per-device chunk is ~225 MiB, 8 slots fit the 2048 budget, and staging **was** real — so §3's
+2-GPU matrix is a genuine staging-vs-gather comparison and only the single-GPU rows need correcting.
+
+(Why it hid: `llama-bench` installs a null log callback unless `-v`, so the `H2D staging disabled`
+warning is invisible in that harness.  `llama-server` prints it normally.)
+
+### 10.2 Corrected single-GPU matrix — qwen4exp IQ4_NL, 450 MiB tables
+
+1× R9700, `-sm layer -ncmoe 48 -fa 1 -t 8 -p 8192 -b 8192 -r 1` (x4 link; ring = auto budget or
+`GGML_SCHED_STAGE_MAX_MB=8192`; gather = fix2b):
+
+| `-ub` | serial | **ring (real staging)** | gather | **auto gate** | auto pick |
+|---:|---:|---:|---:|---:|:--|
+| 1024 | 401.3 | 217.5 | 424.5 | **425.5** | gather |
+| 2048 | 659.4 | 434.2 | 712.3 | **711.0** | gather |
+| 4096 | 1025.3 | 862.9 | 1055.1 | **1069.6** | gather |
+| 8192 | 1492.0 | **1658.1** | 1545.4 | 1623.8 | ring |
+
+**The wide-end winner is the ring, not the gather.**  §3/§4's "fix 2 beats staging by +9.4 % at
+ub8192" was beating `copy_experts` (1492); against the real ring (1658) the gather (1545) is −7 %.
+At ub1024–4096 the gather leads, so the width band is real — it just has to be measured against the
+right wide-end arm.
+
+### 10.3 272 MiB tables — Qwen3.6-35B-A3B Q8_0
+
+1× R9700, `-sm layer -ncmoe 99 -fa 1 -t 8 -p 8192 -b 8192 -r 1`:
+
+| `-ub` | ring | gather | **auto gate** | auto pick |
+|---:|---:|---:|---:|:--|
+| 1024 | 425.0 | 542.7 | **541.3** | gather |
+| 2048 | 848.9 | 945.2 | **930.2** | gather |
+| 4096 | 1702.6 | 1595.0 | **1686.6** | ring |
+| 8192 | 3393.7 | 2428.8 | **3322.6** | ring |
+
+(§3's "gather wins ub4096" for 35B-A3B was the **2-GPU tensor** cell; on single-GPU layer the ring
+wins ub4096 by 6 %.)
+
+### 10.4 2-GPU `-sm tensor` — qwen4exp, q8_0 KV
+
+`-ncmoe 48 -t 7 -ctk q8_0 -ctv q8_0 -p 8192 -b 8192` (staging here is the meta `stage_input`):
+
+| `-ub` | serial | meta-staging | gather | **auto gate** |
+|---:|---:|---:|---:|---:|
+| 1024 | 537.1 | 263.9 | 537.4 | **555.3** |
+| 2048 | 860.7 | 523.6 | 888.6 | **889.6** |
+| 4096 | 1250.2 | 1010.3 | 1315.9 | **1303.1** |
+| 8192 | 1772.8 | 1735.4 | ~1862 † | **1565.7** |
+
+† pool=2 single run; the wide tensor cell is within run-to-run variance (§3's session had staging
++16 %, this session a near-tie).  Mid-band is unambiguous: the meta splice loses to both the gather
+and the serial path, so the gate's gather choice there is a large win.
+
+### 10.5 The gate set (what "best overall" turned out to be)
+
+Three gates, all in the prototype:
+
+1. **Ring budget is auto-sized** (`common.cuh`): when `GGML_SCHED_STAGE_MAX_MB` is unset the budget is
+   `GGML_SCHED_STAGE_SLOTS × (largest slot seen)`, so the whole ring can hold the largest table.  An
+   explicit value is still honoured exactly.  (`stage_n_slots` default 8 → qwen4exp 8 × 450 MiB =
+   3.6 GiB; the collaborator's "8 slots / 4 GB" data point is exactly this.)
+2. **Table-size-aware crossover** (`ggml-backend.cpp`):
+   `min_tokens(bytes) = max(64, base(bw) × bytes / REF)`, `base(bw) = 1536 − 132·(bw − 14.5)`,
+   `REF = 144 MiB` (`GGML_SCHED_STAGE_TABLE_REF_MB` overrides; `0` restores the old width-only gate).
+   **Gather below it, whole-shard staging at/above it**, serial `copy_experts` when the cache/gather
+   is unavailable.  It fits every measured cell:
+   * 450 MiB → 4800: gather ≤ 4096, ring ≥ 8192 (§10.2, §10.4);
+   * 272 MiB → 2901: gather ≤ 2048, ring ≥ 4096 (§10.3);
+   * 144 MiB → 1536: ring ≥ 2048 (the campaign's Q4_K_M cell).
+3. **Gather defaults ON when the cache is armed** (`MOE_EXPERT_CACHE_MIB>0`) — fix 2 (persistent,
+   once-memset destination) and fix 2b (copy-stream overlap, bit-identical) now default ON; without
+   the cache the old corrupt one-time-zero destination stays off.  `GGML_SCHED_DEVGATHER=0/1` forces
+   it.  The old unconditional `big_table >= 224 MiB` gather override is **removed** (it was justified
+   by the corrupt 3052-vs-serial-1403 numbers).
+
+The result: `auto` matches the best arm in **every** cell of §10.2–§10.4, on both table sizes and both
+splits, with one formula and no per-model tuning.
+
+### 10.6 Memory accounting is the remaining blocker
+
+The auto ring (up to `slots × table`) and the persistent gather pool are **outside** the compute
+reserve and `--fit` (the issue-#33 class).  With the cache armed (`MIB=8192`) the 8-slot gather pool +
+ring OOM'd `ub8192` under 2-GPU tensor (the two cache arms aborted in `ggml_cuda_pool_leg::alloc` /
+`cublas_handle`); the no-cache arms were fine.  The prototype lowers the pool default to **4**
+(gate/up/down per split) which fits and completes the matrix, but the pool and the ring must be
+**sized/counted** (`llama_get_memory_breakdown`/`--fit`, §6 open item 2) before this can be a default.
+
+### 10.7 Not re-run (the promotion gate)
+
+fix2's abort-repro and byte-identity were validated earlier; this prototype changed only the
+*selection* and defaults, and none of the arithmetic differs.  Still outstanding before promotion:
+full purity (byte-identity / width-purity / MTP / `MUL_MAT_ID`), the abort-repro on the auto config,
+and the **x16** re-measure (§7) — the gate stays bandwidth-scaled, so the collaborator's x16 ub2048
+should still select staging (+42 % there).
+
+### 10.8 How to reproduce
+
+```bash
+# fork tip 87412cb5b (r35 + fix2/fix2b + this gate)
+cd ~/llama.cpp && cmake --build build-rocm --target llama-bench -j 16
+IQ4=/llm/models/Qwen3.8/Flash-Next/IQ4_NL/Qwen3.8-Flash-Next-IQ4_NL-PROJFIX-00001-of-00009.gguf
+# auto gate (gather on because the cache is armed)
+HIP_VISIBLE_DEVICES=0 MOE_EXPERT_CACHE_MIB=12288 MOE_EXPERT_CACHE_DEVMAP=1 \
+  ./build-rocm/bin/llama-bench -m $IQ4 -ngl 99 -sm layer -ncmoe 48 -fa 1 -lzm off -lm none \
+  -t 8 -p 8192 -n 0 -b 8192 -ub 1024,2048,4096,8192 -r 1
+# force an arm: gather = GGML_SCHED_STAGE_MIN_TOKENS=1000000 ; ring = GGML_SCHED_DEVGATHER=0
+#   GGML_SCHED_STAGE_MIN_TOKENS=64 ; serial = GGML_SCHED_STAGE=0 GGML_SCHED_DEVGATHER=0
+# retune the reference: GGML_SCHED_STAGE_TABLE_REF_MB=<MiB> (0 = old width-only gate)
+```

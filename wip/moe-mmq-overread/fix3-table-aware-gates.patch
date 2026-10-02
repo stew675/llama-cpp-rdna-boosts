@@ -1,0 +1,291 @@
+From 87412cb5b57b25ccf9e6c36df05cb8eafd9fc90c Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 2 Oct 2026 17:31:41 -0500
+Subject: [PATCH] wip: table-size-aware staging/gather gate + auto ring budget
+ + gather default-on
+
+- common.cuh: auto-size the H2D staging ring budget from the largest slot
+  (GGML_SCHED_STAGE_SLOTS x max upload) when GGML_SCHED_STAGE_MAX_MB is unset;
+  the fixed 2048 MiB default silently disabled staging for 450 MiB tables.
+- ggml-backend.cpp: scale the staging crossover by the host table size
+  (base(bw) * bytes/REF, REF=144 MiB = the calibration table), drop the
+  unbounded 'big_table' gather override (it was justified by corrupt/serial
+  numbers), and default the gather ON when the expert cache is armed.
+- moe-expert-cache.cu: fix 2 (persistent destination) and fix 2b (overlap)
+  default ON; pool default 4 (was 8; it is outside --fit and OOM'd ub8192
+  under 2-GPU tensor).
+---
+ ggml/src/ggml-backend.cpp              | 117 +++++++++++++++++--------
+ ggml/src/ggml-cuda/common.cuh          |  45 ++++++++--
+ ggml/src/ggml-cuda/moe-expert-cache.cu |  19 ++--
+ 3 files changed, 133 insertions(+), 48 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 1551ccf2c..c7409b0d6 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1941,6 +1941,53 @@ static int64_t sched_stage_batch_tokens(const struct ggml_backend_sched_split *
+     return 0;
+ }
+ 
++// Size of the largest host-weight input of this split (0 when there is none).  The staging/gather
++// crossover is a function of the table size, not just the link: the whole-table copy is bytes/bw, so a
++// bigger table crosses over at a wider batch.
++static size_t sched_stage_host_weight_bytes(const struct ggml_backend_sched_split * split) {
++    size_t max_bytes = 0;
++    for (int i = 0; i < split->n_inputs; i++) {
++        if (!sched_stage_is_host_weight(split->inputs[i])) {
++            continue;
++        }
++        const size_t bytes = ggml_nbytes(split->inputs[i]);
++        if (bytes > max_bytes) {
++            max_bytes = bytes;
++        }
++    }
++    return max_bytes;
++}
++
++// Reference host-table size the link-calibrated base threshold was fitted at (the campaign's
++// Qwen3.6-35B-A3B Q4_K_M tables, ~144 MiB).  `GGML_SCHED_STAGE_TABLE_REF_MB` overrides it (0 disables
++// the size scaling and reproduces the pre-2026-10-04 width-only gate).
++static constexpr size_t SCHED_STAGE_TABLE_REF_BYTES = (size_t) 144 * 1024 * 1024;
++
++static int64_t sched_stage_min_tokens_for_bytes(ggml_backend_sched_t sched, size_t bytes) {
++    const int64_t base = sched_stage_min_tokens(sched);
++    if (base <= 0) {
++        return base; // explicit "stage for every batch" (GGML_SCHED_STAGE_MIN_TOKENS=0)
++    }
++    const char * ref_env = GGML_ENV_STR("GGML_SCHED_STAGE_TABLE_REF_MB");
++    if (ref_env != nullptr && atoll(ref_env) == 0) {
++        return base; // scaling disabled
++    }
++    const size_t ref = ref_env != nullptr ? (size_t) atoll(ref_env) * 1024 * 1024
++                                          : SCHED_STAGE_TABLE_REF_BYTES;
++    if (ref == 0 || bytes == 0) {
++        return base;
++    }
++    const int64_t scaled = (int64_t) llround((double) base * (double) bytes / (double) ref);
++    return scaled > 64 ? scaled : 64; // never below the widest verify batch
++}
++
++// The staging/gather crossover for this split (its largest host table).  Below it the gather wins: the
++// whole-table ring copy cannot hide behind the short compute, and it forgoes the used-expert pruning.
++// At or above it staging wins.  See `HANDOVER-gather-vs-staging.md`.
++static int64_t sched_stage_min_tokens_for(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split) {
++    return sched_stage_min_tokens_for_bytes(sched, sched_stage_host_weight_bytes(split));
++}
++
+ // Issue this split's offloaded host-weight uploads into the staging ring on the copy stream, before
+ // the split's compute is enqueued.  The upload then overlaps the previous split's compute (the copy
+ // stream is independent).  The input loop below drains stage_consumed with a device-to-device copy
+@@ -1957,22 +2004,18 @@ static void sched_stage_restore(ggml_backend_sched_t sched) {
+     }
+ }
+ 
+-// wip/moe-expert-cache (B1): a routed expert table (a MUL_MAT_ID src0) is uploaded far more cheaply by
++// wip/moe-expert-cache (B1): a routed expert table (a MUL_MAT_ID src0) is uploaded more cheaply by
+ // the device-side expert gather -- it copies only the routed experts straight from the pinned host
+-// master into the split input, on the compute stream, with no ring and no whole-table upload -- than by
+-// whole-tensor H2D staging, which re-uploads all 512 experts on every ubatch (measured: 1814 vs 405
+-// t/s at `-p 8192 -ub 2048` on a single R9700).  When the backend can gather, defer these inputs to
+-// the input loop's gather branch instead of staging them.
++// master, avoiding the whole-table ring upload and, under `-sm tensor`, the CPU strided splice.  When
++// the backend can gather AND the batch is below the table-size-scaled staging crossover, defer these
++// inputs to the input loop's gather branch instead of staging them.
+ //
+-// A *large* expert table is a permanent gather win, not just a below-gate one: whole-shard staging
+-// moves the whole table every ubatch while the gather moves only the routed experts, and the parallel
+-// gather beats the serial staging copy even at the widest batches.  Measured single R9700, `-lzm off`
+-// (so the qwen4exp PLE mmap warm-up cannot confound it), `-p 8192 -n 0 -ub 8192`: qwen4exp 450 MiB
+-// table gather 3052 vs staging 1403; Q8_0 272 MiB 3595 vs 3552 (tie/win); Q4_K_M 144 MiB 4291 vs
+-// staging 5624 (staging +31 %, so it keeps the width gate).  The threshold sits between the Q4_K_M and
+-// Q8_0 table sizes.
+-static constexpr size_t SCHED_GATHER_TABLE_MIN_BYTES = (size_t) 224 * 1024 * 1024;
+-
++// History: this used to gather every table >= 224 MiB at *every* width, justified by "gather 3052 vs
++// staging 1403" for qwen4exp.  Both halves of that number were wrong: the 3052 gather was the
++// NaN-skipped-work corruption (correct gather ~683) and the 1403 "staging" was the serial
++// `copy_experts` fallback (the 2 GiB ring budget silently disabled staging for 450 MiB tables).  With
++// the ring fixed and the gather made correct (fix 2), the correct comparison at ub8192 single R9700 is
++// ring 1658 vs gather 1528 -- staging wins wide -- so the size-scaled gate now bounds the gather.
+ static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+                                    const struct ggml_tensor * input_cpy) {
+     if (!sched->devgather_enabled) {
+@@ -1982,13 +2025,15 @@ static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backe
+         return false;
+     }
+     // The gather serves the below-gate band, where `sched_stage_issue` skips whole-shard staging
+-    // entirely.  At or above the staging width gate, staging (the ring for `-sm layer`, the meta
+-    // `stage_input` for `-sm tensor`) is the faster path (Q4_K_M ub8192: staging 5283 vs gather 4035;
+-    // `-sm layer` ncmoe 40 4511 vs 2625), EXCEPT for a large expert table (see above).
+-    const bool below_gate = sched_stage_min_tokens(sched) > 0 &&
+-                            sched_stage_batch_tokens(split) < sched_stage_min_tokens(sched);
+-    const bool big_table  = ggml_nbytes(input_cpy) >= SCHED_GATHER_TABLE_MIN_BYTES;
+-    if (!below_gate && !big_table) {
++    // entirely.  At or above the (table-size-scaled) staging width gate, staging (the ring for
++    // `-sm layer`, the meta `stage_input` for `-sm tensor`) is the faster path.  The old unconditional
++    // `big_table` override was justified by the corrupt gather / serial-copy numbers (3052 vs 1403 was
++    // NaN-skipped work against a budget-disabled ring); a correct gather loses to the real ring at
++    // ub8192 (qwen4exp single R9700: ring 1658 vs gather 1528), so it is now width-bounded like any
++    // other table.
++    const int64_t min_tokens = sched_stage_min_tokens_for_bytes(sched, ggml_nbytes(input_cpy));
++    const bool below_gate = min_tokens <= 0 || sched_stage_batch_tokens(split) < min_tokens;
++    if (!below_gate) {
+         return false;
+     }
+     for (int ni = 0; ni < split->graph.n_nodes; ni++) {
+@@ -2012,7 +2057,8 @@ static void sched_stage_issue(ggml_backend_sched_t sched, struct ggml_backend_sc
+     if (!sched->stage_enabled || split->n_inputs == 0) {
+         return;
+     }
+-    if (sched_stage_min_tokens(sched) > 0 && sched_stage_batch_tokens(split) < sched_stage_min_tokens(sched)) {
++    if (sched_stage_min_tokens_for(sched, split) > 0 &&
++        sched_stage_batch_tokens(split) < sched_stage_min_tokens_for(sched, split)) {
+         return;
+     }
+     // A large expert table is always gathered (see `sched_input_gatherable`), so it must not be
+@@ -2651,20 +2697,21 @@ ggml_backend_sched_t ggml_backend_sched_new(
+         if (sched->stage_n_slots > GGML_SCHED_STAGE_SLOTS) {
+             sched->stage_n_slots = GGML_SCHED_STAGE_SLOTS;
+         }
+-        // wip/moe-expert-cache (B2): device-side expert gather for offloaded `MUL_MAT_ID` uploads whose
+-        // width did not qualify for the staging ring.  **Default OFF (2026-10-03):** the gather's one-time
+-        // expert-head zero does not survive a multi-ubatch prefill - the graph allocator re-uses the
+-        // graph's `input_cpy` region between ubatches, so the MMQ's tail over-read reads stale NaN and
+-        // the gather's prefill numbers were corrupt (qwen4exp measured 2650-3060 t/s, which is above the
+-        // PCIe limit for the bytes actually copied, so it was doing less work).  The staging / host-copy
+-        // path copies the guard pad on every pass (`copy_experts`: `expert_size_copy + min(expert_size,
+-        // 512)`) and is correct; measured on the same benchmark it is also not slower: pp8192 `-ub 2048`
+-        // 655 vs the gather's true 683, `-ub 8192` 1398 vs 1532.  So the gather's apparent 2-4x prefill
+-        // win over staging was an artifact of the corruption.  `GGML_SCHED_DEVGATHER=1` re-enables it
+-        // (A/B only - it is not reliable for a multi-ubatch prefill until its destination is made
+-        // persistent/never-reused).
++        // wip/moe-expert-cache (B2): device-side expert gather for offloaded `MUL_MAT_ID` uploads below
++        // the (table-size-scaled) staging crossover.  **Default (2026-10-04 prototype): ON when the
++        // expert cache is armed** (`MOE_EXPERT_CACHE_MIB>0`), because fix 2 (the persistent, once-memset
++        // destination) is what makes the gather correct across ubatches/aborts and it is gated on the
++        // cache being enabled.  `GGML_SCHED_DEVGATHER=1/0` forces it on/off for A/B.  Without the cache
++        // the old r30 one-time-zero destination is corrupt, so it stays off.  (The read of a CUDA-side
++        // env var here is deliberate: the cache is what arms the safe path, and this keeps the scheduler
++        // from needing a new backend iface just to expose that one bit.)
+         const char * devgather_env = GGML_ENV_STR("GGML_SCHED_DEVGATHER");
+-        sched->devgather_enabled = devgather_env != NULL && atoi(devgather_env) != 0;
++        if (devgather_env != NULL) {
++            sched->devgather_enabled = atoi(devgather_env) != 0;
++        } else {
++            const char * cache_mib = getenv("MOE_EXPERT_CACHE_MIB");
++            sched->devgather_enabled = cache_mib != NULL && atoll(cache_mib) > 0;
++        }
+         if (sched->stage_enabled) {
+             bool stage_capable = false;
+             for (int b = 0; b < sched->n_backends; b++) {
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 9c55cbfb3..d03fe723b 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1761,24 +1761,57 @@ struct ggml_backend_cuda_context {
+     size_t h2d_stage_size[H2D_STAGE_SLOTS] = {};
+     size_t h2d_stage_total                 = 0;
+ 
+-    // Total device budget for the staging ring, GGML_SCHED_STAGE_MAX_MB MiB (default 2048).  A growth
+-    // that would exceed it returns null and the scheduler stops staging (a partially staged ubatch is
+-    // worse than either), so the feature can never turn a load into an OOM (block-15 arena precedent).
+-    static size_t h2d_stage_budget() {
++    // Effective ring depth, GGML_SCHED_STAGE_SLOTS (default 8, clamped to H2D_STAGE_SLOTS).  The
++    // scheduler uses the same variable for its own round-robin; the backend needs it only to size
++    // the budget below.
++    static int h2d_stage_slots() {
++        static const int n = []() {
++            const char * e = getenv("GGML_SCHED_STAGE_SLOTS");
++            int v = e ? atoi(e) : 8;
++            if (v < 1) v = 1;
++            if (v > H2D_STAGE_SLOTS) v = H2D_STAGE_SLOTS;
++            return v;
++        }();
++        return n;
++    }
++
++    // Explicit budget from GGML_SCHED_STAGE_MAX_MB (MiB), or 0 when unset (auto-sized).
++    static size_t h2d_stage_budget_explicit() {
+         static const size_t budget = []() {
+             const char * e = getenv("GGML_SCHED_STAGE_MAX_MB");
+-            const long mb = e ? atol(e) : 2048;
++            const long mb = e ? atol(e) : 0;
+             return mb > 0 ? (size_t) mb * 1024 * 1024 : (size_t) 0;
+         }();
+         return budget;
+     }
+ 
++    // Total device budget for the staging ring.  GGML_SCHED_STAGE_MAX_MB (MiB) bounds it explicitly
++    // (A/B and VRAM control).  When it is unset the budget is **auto-sized so the full ring can hold
++    // the largest upload seen**: a fixed 2048 MiB default held only 4 x 450 MiB expert tables, so the
++    // 5th growth tripped the budget and the scheduler silently disabled staging for the rest of the
++    // run (qwen4exp single-GPU `-ncmoe`, caught 2026-10-04).  A growth past the budget returns null and
++    // the scheduler falls back; a failed cudaMalloc is still handled, so this cannot turn a load into
++    // an OOM that the explicit path would have avoided.
++    size_t h2d_stage_budget(size_t new_size) {
++        const size_t explicit_budget = h2d_stage_budget_explicit();
++        if (explicit_budget > 0) {
++            return explicit_budget;
++        }
++        size_t max_slot = new_size;
++        for (int s = 0; s < H2D_STAGE_SLOTS; ++s) {
++            if (h2d_stage_size[s] > max_slot) {
++                max_slot = h2d_stage_size[s];
++            }
++        }
++        return (size_t) h2d_stage_slots() * (max_slot + 512);
++    }
++
+     void * h2d_stage_buffer(int slot, size_t size) {
+         GGML_ASSERT(slot >= 0 && slot < H2D_STAGE_SLOTS);
+         if (size > h2d_stage_size[slot]) {
+             const size_t old_size = h2d_stage_size[slot];
+             const size_t new_size = size + 512;
+-            if (h2d_stage_total - old_size + new_size > h2d_stage_budget()) {
++            if (h2d_stage_total - old_size + new_size > h2d_stage_budget(new_size)) {
+                 return nullptr;
+             }
+             if (h2d_stage[slot] != nullptr) {
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index ca408c174..696c8afc9 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -213,11 +213,16 @@ bool                                g_kslot           = false;  // MOE_EXPERT_CA
+ // into the graph allocator's `input_cpy`, whose one-time head zero does not survive a multi-ubatch
+ // prefill (the allocator reuses the region), so the MMQ tail over-read can read stale NaN.  This mode
+ // writes into a per-device pool of full-table buffers, memset ONCE at allocation, and has the consumer
+-// (`moe_cache_get_table`) redirect the op there.  `MOE_EXPERT_CACHE_GATHER_PERSIST=1`.  Off by default.
+-bool                                g_gather_persist  = false;
++// (`moe_cache_get_table`) redirect the op there.  `MOE_EXPERT_CACHE_GATHER_PERSIST=0` opts out (A/B).
++// Default ON (2026-10-04): it is the correctness fix for the gather, and it is only reachable when the
++// cache is armed (`MOE_EXPERT_CACHE_MIB`).
++bool                                g_gather_persist  = true;
+ bool                                g_gather_noop     = false;  // measurement only: skip the gather kernel (compute floor)
+-bool                                g_gather_overlap  = false;  // fix 2b: gather on the copy stream, overlap compute
+-int                                 g_gather_pool_slots = 8;
++bool                                g_gather_overlap  = true;   // fix 2b: gather on the copy stream, overlap compute (ordering-only, bit-identical)
++// Persistent-destination pool depth.  Only the tables live within one split need a slot (gate/up/down = 3
++// for qwen4exp), and the pool is outside `--fit`, so the old default 8 x per-device table (1.8 GiB/device
++// for 2-GPU tensor on qwen4exp) pushed ub8192 over VRAM.  MOE_EXPERT_CACHE_GATHER_POOL overrides it.
++int                                 g_gather_pool_slots = 4;
+ // Overlapped gather (fix 2b) events.  A per-layer "ready" event (recorded on the compute stream at the
+ // layer's first gather) orders the copy stream after the layer's routing producer; a rolling per-gather
+ // "done" event orders each consuming MMQ after its own gather.  The gate/up/down gathers of one layer
+@@ -399,10 +404,10 @@ void parse_env() {
+     }
+     // Fix 2 candidate: persistent gather destination (see the globals above).  The pool slots are
+     // allocated lazily on first use, so only the tables live within one split are ever materialised.
+-    g_gather_persist    = env_int("MOE_EXPERT_CACHE_GATHER_PERSIST", 0) != 0;
++    g_gather_persist    = env_int("MOE_EXPERT_CACHE_GATHER_PERSIST", 1) != 0;
+     g_gather_noop       = env_int("MOE_EXPERT_CACHE_GATHER_NOOP",    0) != 0;
+-    g_gather_overlap    = env_int("MOE_EXPERT_CACHE_GATHER_OVERLAP", 0) != 0;
+-    g_gather_pool_slots = env_int("MOE_EXPERT_CACHE_GATHER_POOL",    8);
++    g_gather_overlap    = env_int("MOE_EXPERT_CACHE_GATHER_OVERLAP", 1) != 0;
++    g_gather_pool_slots = env_int("MOE_EXPERT_CACHE_GATHER_POOL",    4);
+     if (g_gather_pool_slots < 1) {
+         g_gather_pool_slots = 1;
+     }
+-- 
+2.55.0
+
