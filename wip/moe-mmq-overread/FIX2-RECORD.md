@@ -72,6 +72,43 @@ at `-ub 8192` under tensor staging still wins (the prefill is then close to PCIe
 staging's contiguous D2D path edges the gather).  Any promotion needs the width gate moved (gather
 below, staging above) or a runtime probe.
 
+### Full dominance picture (2-GPU `-sm tensor`, pp16384, `-r 1`, warm)
+
+`MOE_EXPERT_CACHE_GATHER_NOOP=1` (measurement-only: the op reads the zeroed pool, no gather kernel and
+no transfer) gives the **compute floor** — the ceiling of *any* gather/overlap scheme.
+
+qwen4exp IQ4_NL (`MIB=12288 -ncmoe 48 -ctk q8_0 -ctv q8_0`):
+
+| ub | staging | fix2 | **compute floor** | fix2 vs staging |
+|---:|---:|---:|---:|---:|
+| 1024 | 550.5 | 530.8 | 2753 | −3.6 % |
+| 2048 | 656.2 | **853.5** | 3137 | **+30 %** |
+| 4096 | 1276.4 | 1295.3 | 3269 | +1.5 % |
+| 8192 | **2073.4** | 1787.1 | **3348** | −16 % |
+
+Qwen3.6-35B-A3B Q8_0 (`MIB=8192 -ncmoe 99`):
+
+| ub | staging | fix2 | **compute floor** | fix2 vs staging |
+|---:|---:|---:|---:|---:|
+| 1024 | 606.1 | **775.9** | 6240 | **+28 %** |
+| 2048 | 1047.8 | **1318.4** | 6995 | **+26 %** |
+| 4096 | 2067.2 | **2173.2** | 7175 | +5 % |
+| 8192 | **3905.8** | 3115.9 | **6542** | −25 % |
+
+**The compute floor is 3–12× the achieved prefill.**  So the prefill is **expert-transfer bound, not
+compute bound** — staging is *not* near the floor.  The consequence reframes the whole question:
+
+* The gather is **not** dominant today: staging wins the wide end by 16 % (qwen4exp) / 25 %
+  (35B-A3B), because the gather kernel is serialized with compute while staging overlaps it on the
+  copy engine.
+* But the gather moves bytes at a **higher rate** than the `-sm tensor` staging path (the staging
+  splice is CPU-strided-memcpy bound; the gather is a GPU UVA read), so if the gather's transfer were
+  overlapped with compute it would approach a **much** higher ceiling than staging can reach.  At
+  ub8192 the gather's exposed transfer is ~2 s/ubatch on qwen4exp against a ~2.5 s/ubatch compute
+  floor, so hiding it would take the gather from 1787 to ~3300 t/s.
+* Hence the earlier "gather can at best tie staging at the wide end" is **wrong**: it can tie/beat
+  only if overlapped, and there is large headroom above staging to capture.
+
 ## Correctness
 
 * Abort-repro (`HANDOVER.md` §1): an aborted streaming request, then a `"Say hi."` probe — **4/4 rounds,
@@ -94,6 +131,12 @@ llama-server … -ncmoe 48 -sm tensor -ub 2048 -ctk q8_0 -ctv q8_0 … (see the 
 
 ## Open items before any promotion
 
+0. **Overlap the gather.**  The decisive follow-up (see the full picture above): issue the MoE gathers
+   on the copy/second stream and overlap them with the MMQs.  The layer is strictly sequential, so the
+   only available overlap is intra-layer (the routing is produced by the same layer's top-k): the
+   `gate`/`up` gathers feed the fused gate+up MMQ, so at minimum the `down` gather can overlap the
+   fused MMQ, and unfusing would expose more.  Even 1/3 hiding moves the gather above staging at every
+   measured cell.  This is now the highest-value item, not the width gate.
 1. **Width gate.**  Gather wins at ub2048, staging at ub8192 under tensor.  Decide the arm per width
    (the existing `sched_stage_min_tokens` gate is the natural place, but it currently always gathers a
    `>= 224 MiB` table regardless of width).
