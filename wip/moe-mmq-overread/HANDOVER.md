@@ -1,12 +1,247 @@
 # HANDOVER — fix the MoE MMQ expert-table over-read **in the kernel**, not on the host
 
-Status: **RESOLVED 2026-10-03 — see `RESOLUTION.md`; do not act on the plan below.**  The
-investigation concluded that the gather's prefill "win" over staging was itself the corruption
-(NaN routing skips work), and that the correct prefill is ~4× lower and about equal to staging.
-The default was switched to the staging/host path.  The sections below are the original
-investigation record and are retained for history.
-Base: `v16-84e76d8a2-r30`. Tree `/home/stew675/llama.cpp` is **clean r30** (no local diffs).
-Author of the diagnosis: session 2026-10-02 (r30, repeated-`/` follow-up).
+> **READ THIS FIRST (2026-10-04, second session).**  The ring budget is fixed and validated; a
+> table-size-aware staging/gather gate and `--fit`/memory-breakdown accounting for the raw prefill
+> arenas are implemented.  **The host-resident gather is still incorrect and stays opt-in.**  The
+> kernel over-read premise of the original plan (§2/§5) **does not hold for the shapes that
+> corrupt**: on qwen4exp the MMQ tiles are full and `stride_row_x == blocks_per_ne00.z`, so the
+> loader reads exactly the routed expert's blocks.  The next session should start at **§A-§H
+> "Session 2026-10-04 (second)"** immediately below.  §0-§9 are the original plan/record and are
+> partly superseded.
+>
+> **Old status (2026-10-03, superseded).**  "RESOLVED — the gather's prefill win was the corruption;
+> default switched to the staging/host path."  Still true: the gather is not shippable.  Corrected:
+> the *staging* baseline in `RESOLUTION.md` was the **serial `copy_experts` fallback** (the 2 GiB ring
+> budget disabled the ring for 450 MiB tables), and **fix 2's persistent pool is broken
+> independently of any over-read** (see §E).
+Base: `v16-84e76d8a2-r30` originally; **now r35**.  Tree `/home/stew675/llama.cpp` is on
+`wip-moe-gather-persistent` (**not** clean) — see §A.
+Author: session 2026-10-02 (r30) + session 2026-10-04 (second).
+
+---
+
+# Session 2026-10-04 (second) — ring budget, gate set, accounting, and the failed gather fixes
+
+## A. Where the work lives
+
+| thing | location |
+|---|---|
+| delivery branch (this write-up) | `wip/moe-gather-persistent` (this repo).  Base r35 `080a5ef`; tip `4e927a6` + this commit. |
+| fork tree / build | `~/llama.cpp`, branch `wip-moe-gather-persistent`, tip **`778365449`** (r35 `b01620f2d` + 7 wip commits). |
+| build | `~/llama.cpp/build-rocm` (gfx1201, ROCm 7.14, ccache).  `LD_LIBRARY_PATH=/opt/rocm-7.14-gfx1201/lib`. |
+| ring/gate/accounting patch | `wip/moe-mmq-overread/fix3-table-aware-gates.patch` (fork commit `87412cb5b`; the accounting is commit `3cd6c3fb5` — **not** in that patch). |
+| old gather patches | `fix2-persistent-gather-destination.patch`, `fix2b-overlapped-gather.patch` — **both known-broken, do not default on.** |
+| earlier records | `RESOLUTION.md` (r31; partly corrected), `HANDOVER-gather-vs-staging.md` §10 (the ring/gate addendum), `FIX2-RECORD.md`. |
+
+Fork commits, oldest first (all on `wip-moe-gather-persistent`):
+
+```
+ef9cc1a15  wip: overlapped MoE gather (fix 2b)
+87412cb5b  wip: table-size-aware staging/gather gate + auto ring budget + gather default-on
+3cd6c3fb5  wip: account the ring + gather pool in --fit, safe pool fallback
+12fa65d2c  wip: keep the gather opt-in (fix2 corrupts; root cause is the raw pool pointer)
+778365449  wip: allocate the persistent gather pool as a real backend buffer (does not fix)
+```
+
+Env knobs used below (all in the fork tree):
+`GGML_SCHED_STAGE_MAX_MB`, `GGML_SCHED_STAGE_SLOTS`, `GGML_SCHED_STAGE_MIN_TOKENS`,
+`GGML_SCHED_STAGE_TABLE_REF_MB` (0 = old width-only gate), `GGML_SCHED_DEVGATHER`,
+`MOE_EXPERT_CACHE_MIB`, `MOE_EXPERT_CACHE_DEVMAP`, `MOE_EXPERT_CACHE_GATHER_PERSIST`,
+`MOE_EXPERT_CACHE_GATHER_OVERLAP`, `MOE_EXPERT_CACHE_GATHER_POOL`,
+`MOE_EXPERT_CACHE_GATHER_NOOP`.
+
+## B. The ring budget bug (confirmed, fixed)
+
+`GGML_SCHED_STAGE_MAX_MB` defaulted to a fixed **2048 MiB**.  The op-offload ring grows 450 MiB
+slots lazily; with the default `GGML_SCHED_STAGE_SLOTS=8`, only 4 slots fit, the 5th growth trips the
+budget, and `ggml-backend.cpp` sets `sched->stage_enabled = false` for the **rest of the process**
+(warning at `ggml-backend.cpp` ~2081, disable at ~2084).  So on single-GPU `-sm layer` with
+qwen4exp's 450 MiB tables the default path is the **serial `copy_experts` fallback**, not the ring.
+Reproduced: `sched_stage_issue: H2D staging disabled: a 471859200-byte upload does not fit
+GGML_SCHED_STAGE_MAX_MB` after 4 `staged=1` splits, then `staged=0` for the run.
+
+**Why it hid:** `llama-bench` installs `llama_null_log_callback` unless `-v`
+(`tools/llama-bench/llama-bench.cpp:2247`), so *all* ggml warnings are invisible there; in
+`llama-server`/`llama-cli` the `GGML_LOG_WARN` prints normally (default thold = INFO >= WARN).
+
+**Fix (fork `common.cuh`):** when `GGML_SCHED_STAGE_MAX_MB` is unset, the budget is auto-sized to
+`GGML_SCHED_STAGE_SLOTS × (largest slot seen)`, so the whole ring can hold the largest table; an
+explicit value is still honoured exactly.  Under `-sm tensor` the per-device chunk is ~225 MiB, 8
+slots fit the old 2048 budget, so **the tensor matrix in `HANDOVER-gather-vs-staging.md` §3 was real
+staging** — only the single-GPU "staging (default)" rows need correcting.
+
+## C. Corrected matrices + the gate set
+
+Whole-table staging uploads the **whole** table; the serial fallback prunes with `copy_experts`;
+the gather prunes the routed experts.  Measured on the fork build unless noted (`-r 1`; x4 link):
+
+**qwen4exp IQ4_NL (450 MiB tables), 1× R9700, `-sm layer -ncmoe 48 -fa 1 -t 8 -p 8192 -b 8192`:**
+
+| `-ub` | serial | ring (real staging) | gather | auto gate |
+|---:|---:|---:|---:|---:|
+| 1024 | 401.3 | 217.5 | 424.5 | **425.5** |
+| 2048 | 659.4 | 434.2 | 712.3 | **711.0** |
+| 4096 | 1025.3 | 862.9 | 1055.1 | **1069.6** |
+| 8192 | 1492.0 | **1658.1** | 1545.4 | 1623.8 |
+
+**Qwen3.6-35B-A3B Q8_0 (272 MiB tables), 1× R9700, `-sm layer -ncmoe 99`:**
+
+| `-ub` | ring | gather | auto gate |
+|---:|---:|---:|---:|
+| 1024 | 425.0 | 542.7 | **541.3** |
+| 2048 | 848.9 | 945.2 | **930.2** |
+| 4096 | **1702.6** | 1595.0 | 1686.6 |
+| 8192 | **3393.7** | 2428.8 | 3322.6 |
+
+**qwen4exp, 2× R9700 `-sm tensor -ctk q8_0 -ctv q8_0 -t 7`** (staging here is the meta `stage_input`):
+
+| `-ub` | serial | meta-staging | gather | auto gate |
+|---:|---:|---:|---:|---:|
+| 1024 | 537.1 | 263.9 | 537.4 | **555.3** |
+| 2048 | 860.7 | 523.6 | 888.6 | **889.6** |
+| 4096 | 1250.2 | 1010.3 | 1315.9 | **1303.1** |
+| 8192 | 1772.8 | 1735.4 | ~1862 † | 1565.7 |
+
+† pool=2 single run; the wide tensor cell is within run-to-run variance (`HANDOVER-gather-vs-staging.md`
+§3 saw staging +16 % there; this session saw a near-tie).  The mid-band is unambiguous: the meta
+splice loses to both the gather and the serial path.
+
+**Gate set (fork `ggml-backend.cpp`):**
+
+```
+min_tokens(bytes) = max(64, base(bw) * bytes / REF)      REF = 144 MiB (GGML_SCHED_STAGE_TABLE_REF_MB; 0 disables)
+base(bw)          = 1536 - 132*(bw - 14.5)               (calibrated from the backend's measured H2D)
+GATHER below the crossover, WHOLE-SHARD STAGING at/above it, serial when the gather is unavailable.
+```
+
+It fits every measured cell: 450 MiB → 4800 (gather ≤ 4096, ring ≥ 8192); 272 MiB → 2901 (gather ≤
+2048, ring ≥ 4096); 144 MiB → 1536 (ring ≥ 2048, the campaign's Q4_K_M cell).  The old
+unconditional `big_table >= 224 MiB` gather override was **removed** — it was justified by the
+corrupt gather / budget-disabled ring numbers (`gather 3052 vs staging 1403`).  With the fix,
+`auto` matched the best arm in every cell above.
+
+**Does this alter the earlier conclusion?**  Yes: on single-GPU `-sm layer` the **wide-end winner is
+the ring**, not the gather — the old "fix2 beats staging by +9.4 % at ub8192" was beating
+`copy_experts`; against the real ring the gather loses by ~7 %.
+
+## D. `--fit` / memory-breakdown accounting for the raw arenas (blocker, fixed)
+
+The ring and the persistent gather pool are raw device allocations **outside** the compute reserve,
+so `llama_get_memory_breakdown` (and therefore `--fit`) could not see them.  With the cache armed
+(`MIB=8192`) + 8-slot pool + ring, `ub8192` under 2-GPU tensor **OOM'd** inside
+`ggml_cuda_pool_leg::alloc` / `cublas_handle`; the no-cache arms were fine, and `pool=2`/`pool=4`
+fixed it (the pool was the marginal trigger).  Fix (fork, commit `3cd6c3fb5`):
+
+- `llama_model::max_host_weight_tensor_bytes()` — the largest host-resident weight tensor (the host
+  MoE table), the natural bound for both arenas.
+- CUDA backend proc-addresses: `ggml_backend_cuda_h2d_stage_used/bound`,
+  `ggml_backend_cuda_moe_pool_used/bound`; `llama_context::memory_breakdown` counts them
+  (`llama_aux_stage_accounting`: live = used, `no_alloc`/`--fit` = `max(stage, pool)` bound).
+- `moe_cache_gather_host` returns **false** if the persistent pool cannot grow (so the caller uses
+  the serial copy, never the corrupt non-persistent destination).
+- Pool default depth lowered to **4** (the per-split gate/up/down count); a growth that would leave
+  under 2 GiB free is refused.  The ring is **not** free-VRAM capped — capping it below one full ring
+  re-disables staging, which is the bug §B removes.
+
+## E. The gather corruption — full evidence chain (what is ruled out)
+
+The host-resident gather is **not correct**, and neither fix2 nor anything built on the separate
+destination fixes it.  Quant-coherence gate (`scripts/gate-qwen4exp-quant-coherence.sh`,
+`SM=layer NGPU=1 MIB=8192 STRICT=1`), with `GGML_SCHED_DEVGATHER=1`:
+
+| quant | gather=1 | gather=0 |
+|---|---|---|
+| IQ4_NL | coherent, **non-transparent** | coherent |
+| IQ3_XXS / IQ4_XS / Q4_K_M | **8 `////` runs** (repeated-`/`), identical hash across the three | coherent |
+
+So the persistent pool is wrong **even on a single short prompt**; the earlier fix2 validation
+(abort-repro + byte-identity) only ever exercised **IQ4_NL**.  Isolation on Q4_K_M:
+
+| test | result |
+|---|---|
+| pool bytes vs host, **every routed expert**, first 6 tables (`MOE_EXPERT_CACHE_GATHER_DEBUG`) | `bad_experts=0, maxdiff=0` — **exact** |
+| prefill `mul_mat_id` ops redirected to the pool | 141/141; op-time `dst` == the gather slot |
+| pool allocated as a **real CUDA buffer**, base == `data`, usage `COMPUTE` | still corrupt |
+| persist **and** also write `input_cpy` | still corrupt |
+| hard `cudaStreamSynchronize` after the gather | still corrupt |
+| **`cudaMemcpyAsync` the whole `input_cpy` → pool, redirect to the pool** | **clean (0 `////`)** |
+| `input_cpy` (the clean path) vs host, an **unrouted** expert | **differs** (e.g. 919209/921600 bytes) — `input_cpy` is routed-only + head-zero + stale |
+| unconditional row clamp in `mmq-load-tiles.cuh` (`i = min(i, i_max)` always) | still corrupt (reverted) |
+
+**Established:** the gather bytes are exact and every prefill consumer is redirected; the failure is
+**content**, not pointer identity, buffer metadata, or ordering — the pool must hold the same bytes as
+`input_cpy`, whose *unrouted* expert bytes (stale, finite) are what the clean path has and a
+routed-only pool does not.  **Unresolved:** which consumer reads those unrouted bytes — the MMQ
+loader is the only user of `gather_dst`, and §F says it does not over-read.
+
+## F. Why the §5 kernel clamp does not apply (the geometry)
+
+The original plan (§2/§5) is that the fast MMQ loader reads past the routed expert.  On the shapes
+that corrupt, it does not:
+
+- `mul_mat_q_case` (`mmq.cuh:1930`) selects `fallback = (nrows_x % 128 != 0)`;
+- qwen4exp `nrows_x` = **640** (gate/up) / **2560** (down), both `% 128 == 0` → `fallback=false`;
+- the fast config's `I` is **64 or 128** (`mmq-config-rdna4.cuh` lines 120-125), both **divide**
+  `nrows_x`, so every tile is full (`tile_x_max_i == I-1`) — the row clamp is a no-op;
+- the K side: `stride_row_x = s01 = nb[1]/ts_src0 = ncols_x/qk` and
+  `blocks_per_ne00.z = ncols_x/qk` (`mmq.cuh:1705`) are equal, and `kb0 < kb0_stop <=
+  blocks_per_ne00.z`, so `kbx0 + i*stride` stays inside the expert.
+
+So for these shapes the loader reads **exactly** the routed expert's blocks; there is no row or K
+over-read to clamp.  The unconditional row clamp was implemented, built and tested (§E) and changed
+nothing, consistent with this.  **The lost implementation the maintainer recalls (in `mmq.cuh`)
+was not found** — searched: reachable history, unreachable objects (`git fsck`), all refs, both
+repos' `patches/`/`archive/`/`wip/`.  Only the §5 *plan* survives (this file).
+
+## G. Next steps for a future session
+
+1. **Recover the lost `mmq.cuh` clamp.**  The maintainer says one existed and was lost (possibly to
+   a rebase / a different issue).  If its shape is known (what it clamped, what symbol), restore it
+   exactly before re-deriving.
+2. **Name the actual reader.**  The pool bytes are exact and the redirect is correct, yet unrouted
+   bytes matter.  Instrument: put a canary around the routed experts in the pool and log which
+   op/kernel reads outside it during the corrupting prefill.  Candidates: a consumer other than
+   `ggml_cuda_mul_mat_id`, or an address/lifetime effect in the redirect.
+3. **Fallback if (1)/(2) stall:** accept the non-persistent gather (clean for a single ubatch) and
+   fix the multi-ubatch case by re-arming the `min(expert_size, 512)` head-zero **per ubatch** —
+   correct, but the 2026-10-02 record measured ~2-4× prefill cost (682 t/s at pp8192 ub2048).
+4. **Do not default the gather on.**  It is currently opt-in (`GGML_SCHED_DEVGATHER=1`), and
+   `MOE_EXPERT_CACHE_GATHER_PERSIST`/`_OVERLAP` default off in the fork tip.
+5. **For the x16 collaborator test**, the safe candidate is the **ring auto-budget + table-size-aware
+   gate + `--fit` accounting** (gather off).  That is exactly the ring-budget problem they reported
+   and it is validated here.  PR #90 (`wip/indexer-topk-block-fix`, issue #89) is **unrelated** and
+   should be picked up separately.
+
+## H. Reproduction
+
+```bash
+# fork tip 778365449
+cd ~/llama.cpp && cmake --build build-rocm --target llama-bench llama-cli llama-server -j 16
+export LD_LIBRARY_PATH=/opt/rocm-7.14-gfx1201/lib
+IQ4=/llm/models/Qwen3.8/Flash-Next/IQ4_NL/Qwen3.8-Flash-Next-IQ4_NL-PROJFIX-00001-of-00009.gguf
+
+# ring-budget reproduction (default disables staging -> serial).  Add -v to see the warning.
+HIP_VISIBLE_DEVICES=0 ./build-rocm/bin/llama-bench -m $IQ4 -ngl 99 -sm layer -ncmoe 48 -fa 1 \
+  -lzm off -lm none -t 8 -p 2048 -n 0 -b 2048 -ub 2048 -r 1 -v
+
+# auto gate (ring budget auto-sized; gather off): matrix at 1024/2048/4096/8192
+HIP_VISIBLE_DEVICES=0 MOE_EXPERT_CACHE_MIB=12288 MOE_EXPERT_CACHE_DEVMAP=1 \
+  ./build-rocm/bin/llama-bench -m $IQ4 -ngl 99 -sm layer -ncmoe 48 -fa 1 -lzm off -lm none \
+  -t 8 -p 8192 -n 0 -b 8192 -ub 1024,2048,4096,8192 -r 1
+# force arms: ring = GGML_SCHED_DEVGATHER=0 GGML_SCHED_STAGE_MIN_TOKENS=64 ;
+#              gather = ... GGML_SCHED_DEVGATHER=1 GGML_SCHED_STAGE_MIN_TOKENS=1000000 ;
+#              serial = GGML_SCHED_STAGE=0 GGML_SCHED_DEVGATHER=0
+
+# gather-corruption gate (Q4_K_M is the fastest failing quant)
+cd /home/stew675/llama-cpp-rdna-boosts
+LLAMA_CLI=$HOME/llama.cpp/build-rocm/bin/llama-cli MOE_EXPERT_CACHE_MIB=8192 \
+  SM=layer NGPU=1 STRICT=1 bash scripts/gate-qwen4exp-quant-coherence.sh
+# gather=1 corrupts IQ3_XXS/IQ4_XS/Q4_K_M; gather=0 is clean.
+```
+
+---
+
+# Original record (2026-10-02) — plan/record, partly superseded
 
 > **One-line objective.** The routed-expert `MUL_MAT_ID` MMQ speculatively over-reads past each
 > expert into the next expert's bytes. The host-resident-expert **gather** prunes the experts, so

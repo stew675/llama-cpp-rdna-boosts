@@ -1,5 +1,15 @@
 # RESOLUTION — two MMQ `MUL_MAT_ID` tail over-read holes in the host-resident path (r31, 2026-10-03)
 
+> **Correction + continuation (2026-10-04, second session) — read `HANDOVER.md` "Session
+> 2026-10-04 (second)" before acting on this file.**  (1) The r31 "staging/host path" baseline below
+> was the **serial `copy_experts` fallback**, not the staging ring: the default
+> `GGML_SCHED_STAGE_MAX_MB=2048` fits only 4 × 450 MiB slots, so the 5th growth disabled staging for
+> the whole run.  With the ring budget fixed, the single-GPU wide-end winner is the **ring** (1658 vs
+> the gather's 1545 at ub8192 on qwen4exp).  (2) The gather is **still incorrect**: fix 2's persistent
+> pool corrupts IQ3_XXS/IQ4_XS/Q4_K_M on a single short prompt (IQ4_NL is clean), and the kernel
+> over-read premise of §5 does not hold for those shapes.  The gather stays opt-in.  The ring budget,
+> table-size-aware gate and `--fit` accounting are fixed and validated in the fork tip `778365449`.
+
 Status: **resolved and landed as `v16-84e76d8a2-r31`.**  This closes the investigation `HANDOVER.md`
 opened.  It found **two independent** holes, not one, and the fix is two small guards.
 
