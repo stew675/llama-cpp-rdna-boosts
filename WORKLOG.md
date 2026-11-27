@@ -96,6 +96,18 @@ the first drop (demand-gated at 1.0 pp, r292) and is sticky, so later drops repo
 it means re-evaluating the settle at every drop -- the r292 trade (an eagerly taken band cost -44 % prefill for 0.44 pp
 on a 2-device split) -- which is a policy decision for the maintainer, not taken here.
 
+**And the policy question that closed it out**: is the band the settle declines worth harvesting on a 1-device
+shape at `-ub 8192`?  Measured on that `runme`, same seed, 1000 generated tokens after a 70k prefill: **default
+(gate 1.0 pp) 72.2 t/s vs `MOE_EXPERT_CACHE_STEADY_MIN_GAIN_PP=0` 57.5 t/s (-20 %)**.  Taking the band eagerly is
+slower, because a prefill boundary move stands the band's tables down WHOLE and every transition re-seeds them --
+the mechanism the r292 record measured on a 2-device split, now measured on one GPU.  The settle's gate is NOT
+device-count specific (its r292 table is a marginal-prior-mass test: the splits fail at 0.44/0.14 pp, the 1-device
+field shapes pass and win); on this shape it fires once (14 707 -> 16 112 MiB, 41 layers settled UP) and that is
+the right arm.  `experiments/0019` lets the decision RE-OPEN when the capacity genuinely grows (>= 512 MiB, growth
+only, same gate) -- inert here (`arena_total` is steady at 18 624 MiB across drops), kept as a correctness property.
+Also corrected: the 0018 carve release is hygiene, not the source of the missing ~3.5 GiB -- `arena_total` already
+counted the region; the tables land under the cap because of the settle's slot target.
+
 Text identical on four shapes (`43d0b1f4629e` 1 GPU / `e6fb96a8cda2` 2-dev tensor / `a5d2fad1af0f` 3-dev /
 `c3f4da781f01` 122B).  Final 3-cycle medians, 89k prompt: **default 2491.1 vs gather 2118.7 (+17.6 %)**, spreads
 0.6 % / 0.1 %.

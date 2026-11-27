@@ -312,6 +312,32 @@ existing counts.  So the 3456 MiB returns to the slab but sits idle.  Harvesting
 every drop, which is exactly the r292 trade (an eagerly taken band cost −44 % prefill for 0.44 pp on a 2-device split)
 — a policy decision for the maintainer, not a gate outcome, and deliberately not taken here.
 
+## 7.4 Is the missing band worth harvesting? Measured: no, on this shape
+
+The settle's demand gate is not device-count specific (the r292 record's table is a *marginal-prior-mass* test:
+the 2-device splits fail it at 0.44 / 0.14 pp, the 1-device field shapes pass it and win).  On the field GSQ shape
+it fires **once**: `14 707 -> 16 112 MiB`, 41 layers settled UP.  What it does not do is re-grow later — the
+decision was latched for the run — so `experiments/0019` lets it RE-OPEN when the capacity has grown ≥ 512 MiB
+(growth only, same gate).  On this shape that is **inert**: `arena_total` is `arena_top − boundary` and is steady
+across drops (18 624 MiB), so the tables sit at the first drop's target rather than at the cap.
+
+So the deciding question was whether the ~3.5 GiB gap is worth taking anyway.  Same `runme`, same seed, 1000
+generated tokens after a 70k prefill:
+
+| arm | decode |
+|---|---|
+| default (gate at 1.0 pp) | **72.2 t/s** |
+| `MOE_EXPERT_CACHE_STEADY_MIN_GAIN_PP=0` (take the band whenever there is any) | **57.5 t/s** (−20 %) |
+
+**Taking it eagerly is 20 % slower**, because the band is filled by the lowest-VA tables and a prefill boundary
+move stands those tables down **whole**, so every transition re-seeds them — the same mechanism the r292 record
+measured on a 2-device split.  The default therefore stays, and `experiments/0019` is a correctness property (a
+genuinely larger arena later must be usable), not a new policy.
+
+Also corrected: the §7.3 carve release is right hygiene (the region must not be handed out as arena space while
+the transport may use it) but it does **not** withhold the band — `arena_total` already counted it, and the tables
+land under the cap for the slot-target reason above, not because of the carve.
+
 ## 8. Vocabulary (the handover's §6.6), as implemented
 
 | concept | now | retired |
@@ -358,8 +384,9 @@ renamed: no consumer sees them, and a mechanical rename across four files is chu
 * `runs/abba-final-89k/`, `runs/abba-final-5k/` — the two 3-cycle arms quoted in §5.1 and §7.
 * `experiments/0016-ring-depth-and-stage-only-where-pingpong-runs.patch` — §7.1's two fixes.
 * `experiments/0017-transport-region-cursor-reset.patch` — §7.2's fix.
-* `experiments/0018-release-the-transport-carve.patch` — §7.3's carve release (prototype tip `b77d6bc95`); the field
-  run logs are `/tmp/ux*.log` and `/tmp/arena*.log` on the box that reported it.
+* `experiments/0018-release-the-transport-carve.patch` — §7.3's carve release.
+* `experiments/0019-settle-reopen-on-capacity-gain.patch` — §7.4's settle re-open (prototype tip `bdcec0e26`); the
+  field run logs are `/tmp/ux*.log`, `/tmp/arena*.log` and `/tmp/dec-*.log` on the box that reported it.
 * `runs/abba-cov-{auto,30,45}/summary.tsv` — the sweep (3 rotated cycles per arm).
 * `runs/abba-final-sel/summary.tsv` — the 1-GPU selector-vs-gather 3-cycle arm.
 * `runs/v2-*`, `runs/sel-*`, `runs/ts2-*`, `runs/ts3-*`, `runs/audit-*` — the individual runs behind §1-§7 (not

@@ -1,0 +1,88 @@
+From bdcec0e26b0fd029b5d089f716f9db63cc2ab48f Mon Sep 17 00:00:00 2001
+From: stew675 <stew675@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 05:22:41 -0600
+Subject: [PATCH] wip: let the arena settle RE-OPEN when the capacity has grown
+ (growth only, same gate)
+
+The decision was latched for the run, so a band that became free AFTER it could never be harvested: the
+transport carve returned at every drop, a second sequence going idle, or a later prefill needing a smaller
+wide view than the one that latched it.  Re-open when the capacity has grown >= 512 MiB (or 5 %) since the
+decision, re-apply the same 1.0 pp marginal-mass gate, and keep the settle grow-only, so it can neither
+ratchet a count down nor oscillate.
+
+Measured on the field GSQ runme (1 card, -ub 8192, MTP): inert there -- `arena_total` is
+`arena_top - boundary` and is already steady across drops (18 624 MiB), so no re-open fires; the tables sit
+at the first drop's target (14 707 -> 16 112 MiB, 41 layers settled UP).
+
+AND the important negative, which decides the policy question: taking that band eagerly is WORSE on this
+shape.  Same runme, 1000 generated tokens after a 70k prefill:
+  default (gate 1.0 pp)                  decode 72.2 t/s
+  MOE_EXPERT_CACHE_STEADY_MIN_GAIN_PP=0  decode 57.5 t/s   (-20 %)
+so the missing ~3.5 GiB is not free here either -- re-seeding whole tables at every transition costs more
+than the residency buys, the same mechanism the r292 record measured on a 2-device split.  The default
+stays as it is; this change is a correctness property (a genuinely larger arena later must be usable), not
+a new policy.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 38 +++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 43df95d42..234173149 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -8560,8 +8560,43 @@ static size_t g_settle_probe_avail = 0;
+ // tokens against +7.9 % at -ub 16384, where the same growth is 4.4 GiB.  Judge the marginal coverage, not
+ // full residency.
+ static bool settle_decide_locked() {
++    // The capacity this decision would be judged against: the smallest arena the slab currently offers,
++    // across the devices that sized.  Recomputed every call so a LATER drop that offers MORE room can
++    // re-open the decision (see the `decided_at` block below).
++    size_t cap_now = 0;
++    {
++        bool any = false;
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++            if (g_size_avail[d] == 0) {
++                continue;
++            }
++            const size_t cap = ggml_cuda_slab_arena_total(d);
++            const size_t a   = cap > g_size_hold[d] ? cap - g_size_hold[d] : 0;
++            if (!any || a < cap_now) {
++                cap_now = a;
++                any = true;
++            }
++        }
++    }
++    // wip/flash-next-prefill (session 4, the field report): the decision used to be latched for the run
++    // (`g_steady_decided`), so a band that became free AFTER it could never be harvested -- the 3456 MiB the
++    // transport carve now returns at every prefill -> decode transition, a second sequence going idle, or a
++    // later prefill that needs a smaller wide view than the one that latched it.  Measured on the field GSQ
++    // shape: the first drop settles 14 707 -> 16 112 MiB and every later drop re-arms at that count
++    // ("0 layer(s) settled UP") even when it offers 3.4 GiB more room.  Re-open the decision when the
++    // capacity has GROWN by at least 512 MiB (or 5 %) since it was taken; the gate below is unchanged, and
++    // the settle only ever grows, so this can neither ratchet a count down nor oscillate.
++    static size_t decided_at = 0;
+     if (g_steady_decided) {
+-        return g_steady_allow;
++        const size_t grew = cap_now > decided_at ? cap_now - decided_at : 0;
++        if (grew < (size_t) 512 << 20 && (decided_at == 0 || grew < decided_at / 20)) {
++            return g_steady_allow;
++        }
++        GGML_LOG_INFO("%s: arena settle: RE-OPENING the decision -- the arena offers %.1f MiB more than the "
++                      "drop that decided it (%.1f -> %.1f MiB); the gate is re-applied, growth only\n",
++                      __func__, (double) grew / 1048576.0, (double) decided_at / 1048576.0,
++                      (double) cap_now / 1048576.0);
++        g_steady_decided = false;
+     }
+     g_steady_allow = false;
+     double ratio = 1e9;
+@@ -8595,6 +8630,7 @@ static bool settle_decide_locked() {
+         return false;
+     }
+     g_steady_decided = true;
++    decided_at = cap_now;
+     std::vector<uint64_t> mass;
+     uint64_t total   = 0;
+     int64_t  k_sized = 0, k_target = 0;
+-- 
+2.56.1
+
