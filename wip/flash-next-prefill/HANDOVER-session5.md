@@ -37,13 +37,30 @@ process), the carve never being released, and the deferred decode/verify compute
    always-resident decode/verify COMPUTE band) is corrected upward by the context after the fit probe, but the
    transport region sits directly above it, so a raise can only be applied when nothing holds a region block —
    and on a server a prefill precedes every drop, so the raise is deferred indefinitely (measured: floor stuck at
-   1536, layers cut to 2-4 slots, arena 16 112 → 11 330 MiB).  Fix: introduce `size_t transport_base` =
-   `narrow_floor + N × GGML_COMPUTE_BUFFER_CHUNK_MIB` (default **N = 2**, i.e. 512 MiB) at the first carve and
-   keep it FIXED; the region lives at `transport_base`, the band grows into the headroom without moving anything.
-   Touches: `arena_alloc_transient` (`base + narrow_floor + ring_used`), `wide_place`
-   (`narrow_floor + ring_region`), and `set_narrow_floor` (absorb into the headroom when it fits).  Then the
-   deferred-raise path from `experiments/0020` becomes a fallback instead of the mechanism.  **The quantum is the
-   compute chunk, not a magic 256/512** — a raise is always a whole number of chunks.
+   1536, layers cut to 2-4 slots, arena 16 112 → 11 330 MiB).
+
+   **Intent (the maintainer's words, and the reason for the change):** this is a CUSHION, not a guarantee — "a
+   happy case before we have to start being more serious, whereas today it's more serious all the time".  A very
+   long prompt can still want to grow past the cushion and reach the bottom of the region again; that case keeps
+   the deferred path (`experiments/0020`) as the CORRECTNESS fallback.  So implement both, and instrument the
+   handover between them.
+
+   Concretely: `size_t transport_base = narrow_floor + N × GGML_COMPUTE_BUFFER_CHUNK_MIB` at the first carve,
+   **FIXED for the run** (default **N = 2**); the region lives at `transport_base`, and a raise that keeps
+   `narrow_floor <= transport_base` is applied immediately with no VA move.  Touches `arena_alloc_transient`
+   (`base + narrow_floor + ring_used`), `wide_place` (`narrow_floor + ring_region`) and `set_narrow_floor`.
+   **The quantum is the compute chunk, not a magic 256/512** — a raise is always a whole number of chunks, and
+   the field shape needed exactly two of them (1536 → 1792 → 2048), which is where N = 2 comes from: the smallest
+   cushion that covers the observed case.
+
+   **Instrumentation owed with it** (so the next session can tell whether the cushion is right instead of
+   guessing): a distinct message when a raise EXCEEDS the headroom (`raise to X MiB exceeds the transport_base
+   headroom by Y MiB -> deferred`), a per-run counter of that event, and both in the exit census.  If the field
+   sees it, N is too small for that shape — that is the number to tune, not the presence of the fallback.
+
+   Note the cost model: the cushion is paid ONCE, at the first carve, and the arena is sized after the carve with
+   the raised floor known — so if the band does grow into it, the MiB were not wasted; if it never grows, they are
+   N chunks of residency (~1.2 pp on a 40 GB host set at N=2).
 2. **The 2048 MiB raise is still not applied** on the field `runme` (the two-slot MTP verify width).  It is the
    same one-way door; `transport_base` closes it.  Verify on the field runme with the three-request sequence.
 3. **Promotion gates (not run this session, all owed).**  Per `AGENTS.md` → "Pick the gate for what you changed",
