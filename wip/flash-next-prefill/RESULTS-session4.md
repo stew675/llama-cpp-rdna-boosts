@@ -348,6 +348,34 @@ Also corrected: the §7.3 carve release is right hygiene (the region must not be
 the transport may use it) but it does **not** withhold the band — `arena_total` already counted it, and the tables
 land under the cap for the slot-target reason above, not because of the carve.
 
+## 7.5 The field "the arena never recovers" log: a deferred COMPUTE-band raise
+
+The maintainer's `~/no-recover.md` (server log, GSQ `runme`: 1 card, `--parallel 2`, `-b/-ub 8192`, MTP draft,
+`-lme mirror`) shows the arena at **16 111.8 MiB** after a small prompt, **11 329.6** after a 70k prompt, and only
+**13 268.6** on the next request — with whole layers cut to a handful of slots
+(`layer 20 re-armed uniformly at 2 slots (the sizing pass had 212)`, `11 → 4`, `12/13 → 3-4`).  Two lines explain it:
+
+```
+ggml_cuda_slab_set_narrow_floor: device 0: narrow floor raise to 1792.0 MiB ignored (ring in use:
+  2304.0 MiB of 3456.0 MiB, floor 1536.0 MiB); the band is learned from the next idle-ring narrow view instead
+h2d_stage_buffer: ... the H2D staging ring is slab-only here and a 450 MiB slot does not fit the reserved hole ...
+```
+
+`narrow_floor` is **not** the buffer size: it is the size of the always-resident **decode/verify COMPUTE band** at
+the bottom of the slab.  The transport region sits immediately above it, so correcting that band moves the region's
+base (+256 MiB here) and may only happen while nothing holds a region block — "ring in use" was only ever the
+*reason* it could not be applied at that instant.  The promised "next idle-ring narrow view" never came, because a
+prefill precedes every drop and the ring is held across the whole prefill.  So the floor stayed at the sizing
+estimate (1536 instead of 1792/2048), every drop returned less band than the decode view needs, and the re-arm had
+to shrink whole layers.  (The second line is §7.2's consumed bump cursor.)
+
+Fixes: `experiments/0017` (return the cursor), `0018` (release the carve at the transition), `0020` (KEEP the raise
+and apply it in the idle window `0018` created), `0021` (say which band it is — asked by the maintainer: "with fixed
+triple buffers there's nothing to raise", which was exactly the vocabulary failure).  Measured on that runme, same
+three-request sequence: **arena after each drop 16 111.8 → 15 977.7 → 15 977.7 MiB** (was 16 111.8 → 11 329.6 →
+13 268.6), the tiny-slot re-arms are gone, prefill 243 / 2184 / 136 t/s.  Still open: the 2048 MiB raise (the
+two-slot MTP verify width) is recorded but not applied in that run — same class of one-way door, next thing to close.
+
 ## 8. Vocabulary (the handover's §6.6), as implemented
 
 | concept | now | retired |
@@ -395,8 +423,10 @@ renamed: no consumer sees them, and a mechanical rename across four files is chu
 * `experiments/0016-ring-depth-and-stage-only-where-pingpong-runs.patch` — §7.1's two fixes.
 * `experiments/0017-transport-region-cursor-reset.patch` — §7.2's fix.
 * `experiments/0018-release-the-transport-carve.patch` — §7.3's carve release.
-* `experiments/0019-settle-reopen-on-capacity-gain.patch` — §7.4's settle re-open (prototype tip `bdcec0e26`); the
-  field run logs are `/tmp/ux*.log`, `/tmp/arena*.log` and `/tmp/dec-*.log` on the box that reported it.
+* `experiments/0019-settle-reopen-on-capacity-gain.patch` — §7.4's settle re-open.
+* `experiments/0020-deferred-narrow-floor-raise.patch`, `experiments/0021-name-the-narrow-floor-clearly.patch` —
+  §7.5 (prototype tip `7af09a636`); the field run logs are `/tmp/ux*.log`, `/tmp/arena*.log`, `/tmp/dec-*.log`,
+  `/tmp/nr*.log` and `~/no-recover.md` on the box that reported it.
 * `runs/abba-cov-{auto,30,45}/summary.tsv` — the sweep (3 rotated cycles per arm).
 * `runs/abba-final-sel/summary.tsv` — the 1-GPU selector-vs-gather 3-cycle arm.
 * `runs/v2-*`, `runs/sel-*`, `runs/ts2-*`, `runs/ts3-*`, `runs/audit-*` — the individual runs behind §1-§7 (not
