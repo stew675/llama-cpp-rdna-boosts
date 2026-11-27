@@ -16,6 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261126.004 (r366, `wip/`) -- flash-next-prefill session 4: the reporting audit, the `-sm tensor` repair, and a measured transport selector that makes the ping-pong the default at prefill width
+
+**Nothing in the delivery changed** -- no block, no `release.json`, no fork push.  The prototype is `~/llama.cpp`
+`wip/prefill-slot-pingpong` tip `b209da8cd`, one commit, exported as
+`wip/flash-next-prefill/experiments/0014-reporting-audit-and-transport-selector.patch` (against `86ff5f9ce`); the
+record is [`wip/flash-next-prefill/RESULTS-session4.md`](wip/flash-next-prefill/RESULTS-session4.md).
+
+**The audit (the handover's ask).**  Every arena number the delivery prints is now named by KIND: `SLAB_STATS`'s
+`arena=` was the arena REGION (`mapped - boundary`) while the MoE census' `arena=` was RESIDENT expert bytes
+(`sum(slots x expert_bytes)`) -- 23 488 vs 21 183 MiB on the same wide arm, which is why they looked like one
+figure moving the wrong way.  Now `arena_region=` + `arena_resident=` (per device, lock-free) and
+`resident= ... total` (process-wide) in the census; `ring=` -> `transport=` + `transport_used=`;
+`prefill cache staging: arena=` (BYTES COPIED) -> `prefill fills: arena_copies=` + `host_copies=`.  All of it is
+defined in one comment at the log site and tabulated by when it is sampled.  The transport region is now sized
+from the ping-pong's real unit (`llama_model::max_host_expert_layer_bytes`, a new model helper) instead of the
+deleted ring's knee: **6618 -> 3412 MiB**; the freed band shows up as +3.2 GiB of arena region during the
+prefill and 25 GiB of fills served from VRAM instead of the link (`H2D` 70.3 -> 64.4 %), with identical text and
+rate.  `--fit` was measured too and cannot disagree with the carve because it does not model it (the h2d term is
+0 when the slab is enabled); `GGML_CUDA_SLAB_RING_MIB`/`_RING_FALLBACK` are renamed to `_TRANSPORT_MIB`/
+`_TRANSPORT_FALLBACK` with the old spellings kept as deprecated aliases.
+
+**`-sm tensor` on 2 and 3 cards did not run at all at `86ff5f9ce`**, at either transport, and both causes were
+delivery-level defects, not campaign code: (1) `ggml_cuda_pool_vmm::alloc` `CU_CHECK`-ed a refused `cuMemCreate`,
+so a workspace-pool growth that the driver declined was `HipVMM Failure: out of memory` + **exit 134** -- the
+wide-band redirect every other transient relies on existed only on the LEGACY pool, and `new_pool_for_device`
+returns the VMM pool on gfx1201; it now takes the scratch from the slab's wide band (bookkept, generation-checked)
+and only aborts when there is no band either, naming the sizes.  (2) `sched_pp_issue` called a NULL
+`stage_buffer` on the META backend (`SIGSEGV`): a split IS the whole graph there and the slot API does not exist,
+so the ping-pong now declines at construction and the split keeps its own per-device ring.  Fixed rates: **3419
+t/s (gather) / 3029 (split's staged arm) on cards 0+2, 3201 / 3144 at three devices**, text identical.
+
+**The selector.**  A 3-cycle coverage sweep on one card (35B-A3B Q8_0 at 30/45/56 % coverage + Flash-Next at 51 %)
+showed coverage alone is NOT the predicate (Flash-Next stages at 51 % while the 35B gathers at 56 %); the
+discriminator is the host bytes the device gather would pull per token -- the tie is 8.8 GB / 8192 tokens at
+28.7 GB/s = **1.07 MB/token = ~38 us/token**, which is where a compute-stream host read stops hiding behind the
+split while copy-engine fills still do.  `sched_stage_exposure_decides()` (default ON,
+`GGML_SCHED_STAGE_EXPOSE_US=38`, `GGML_SCHED_STAGE_SELECT=0` restores the old rule) stages above it and gathers
+below, reading the cache's coverage through a new `moe_cache_residency` iface hook.  Measured with 3 rotated
+cycles: **1 GPU 2108.4 -> 2444.8 t/s (+16 %)**, 122B-A10B 1 GPU 960.6 -> 1035.5 (+7.8 %), 2-dev tensor/layer and
+3-dev tensor unchanged (the selector keeps their gather, which is their best arm).  The slab's **zero-carve rule
+is re-keyed** from `GGML_SCHED_DEVGATHER` to that same measurement (`covered < host`), because a zero-carve slab
+refuses every fill: the arm read **338 t/s** against 2045 with the selector staging into it, and carving when the
+selector picks the gather cost 3419 -> 3060 on the split.
+
+Text identical on four shapes (`43d0b1f4629e` 1 GPU / `e6fb96a8cda2` 2-dev tensor / `a5d2fad1af0f` 3-dev /
+`c3f4da781f01` 122B).  **Still owed before anything ships**: the prefill-logit KLD point, the MTP four-axis, the
+x16 re-check of the 38 us threshold, and one shape where the ping-pong reads ~23 % behind the deleted ring
+(122B staged 1035 vs 1346 in session 3 at the same gather baseline).  Promotion is a **block decision** and is
+NOT taken here: the candidates are the selector + re-keyed carve into block 09 and the VMM pool fail-soft into
+block 10.
+
 ## 261126.003 (r366, release cut) -- tagged, main and the fork pushed, the release assets published; the container images are building off-host
 
 **The cut.**  `v18-919794500-r366` (annotated tag, pushed) = fork re-cut tip

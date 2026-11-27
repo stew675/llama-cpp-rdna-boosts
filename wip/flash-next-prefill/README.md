@@ -1,10 +1,17 @@
 # Flash-Next prefill — why do other engines reach 2900-3500 t/s where we reach 2100-2600?
 
-**Status: OPEN — a scoping note + a measured baseline, nothing implemented, nothing in `patches/`.**
-The question is not "can we win a few percent"; it is *what about our prefill architecture caps us ~35 % below
-engines that stream the same 40 GiB expert set over a slower link than ours*. Read §1-§3 before touching code;
-§4 is the hypothesis register and §5 the tools to attack it. §8 lists what is already excluded so you do not
-re-measure it.
+**Status: OPEN — a measured rewrite in the prototype, nothing in `patches/`; the promotion ask is in
+[`RESULTS-session4.md`](RESULTS-session4.md) §9.**  Read [`HANDOVER-session4.md`](HANDOVER-session4.md) first if you
+are picking this up, then [`RESULTS-session4.md`](RESULTS-session4.md) (session 4: the reporting audit, the
+tensor-split repair, and the transport selector that makes the **ping-pong the default at prefill width**:
+1 GPU 2108 → 2445 t/s, +16 %).  The narrative below (§1-§8) is the *scoping* record of session 1 and is kept for
+the competitor teardown and the hypothesis register; sessions 2-4 superseded its conclusions (see
+[`RESULTS-session2.md`](RESULTS-session2.md) and [`RESULTS-session3.md`](RESULTS-session3.md)).
+
+The question the campaign started from is not "can we win a few percent"; it is *what about our prefill
+architecture caps us ~35 % below engines that stream the same 40 GiB expert set over a slower link than ours*.
+Read §1-§3 before touching code; §4 is the hypothesis register and §5 the tools to attack it. §8 lists what is
+already excluded so you do not re-measure it.
 
 ## 0. The question, the box, and the rules
 

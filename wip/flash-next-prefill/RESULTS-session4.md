@@ -1,0 +1,242 @@
+# RESULTS — session 4: the reporting audit, the tensor-split repair, and a measured transport selector
+
+**Read this after `HANDOVER-session4.md` (§6 was the ask) and `RESULTS-session3.md` (the measurements of
+record).**  Prototype: `~/llama.cpp` branch `wip/prefill-slot-pingpong`, tip **`b209da8cd`**, one commit
+(`experiments/0014-reporting-audit-and-transport-selector.patch`, cut against `86ff5f9ce`).  The delivery is
+**untouched**: no block, no `release.json` change, no fork push.
+
+Three things happened: the audit the maintainer asked for (§1-§3), a repair of `-sm tensor` for 2 and 3 cards
+(§4, two real defects), and a transport **selector** that makes the ping-pong the default wherever it is the
+right transport, from a measured crossover (§5-§7).
+
+## 0. Summary of what changed, in one table
+
+| item | before | after |
+|---|---|---|
+| `SLAB_STATS` `arena=` | one name for two different quantities | `arena_region=` (extent) + `arena_resident=` (resident bytes); `ring=` → `transport=` + `transport_used=` |
+| MoE census `arena=` | RESIDENT bytes, same name as the region above | `resident= … total` |
+| fill census `arena=` | **bytes copied** out of the arena | `prefill fills: arena_copies= … host_copies= … (H2D % of filled)` |
+| transport region (the carve) | 6618 MiB, from the **deleted ring's** knee formula | **3412 MiB**, from `N × (largest host-weight split set)` |
+| zero-carve rule | keyed on `GGML_SCHED_DEVGATHER` ("a gathered pool table never stages") | keyed on **the measurement the selector uses** (carve only when the cache cannot keep the set) |
+| `-sm tensor`, 2 cards, host experts | **aborted**, both transports | runs: gather **3419**, the split's staged arm 3029 |
+| `-sm tensor`, `GGML_SCHED_DEVGATHER=0` | **SIGSEGV** in `sched_pp_issue` | declared inapplicable; the split uses its own per-device ring |
+| 1 GPU prefill transport | gather (2108) | **ping-pong (2445), +16 %**, text identical |
+| env names | `GGML_CUDA_SLAB_RING_MIB` / `_RING_FALLBACK` | `…_TRANSPORT_MIB` / `…_TRANSPORT_FALLBACK`, old names kept as deprecated aliases |
+
+## 1. The audit: what every printed number means, and when it is sampled
+
+The confusion the handover described was real and it was a **naming** defect, not an arithmetic one.  The
+number the census called `arena=` was RESIDENT expert bytes (`sum(slots × expert_bytes)`); the number
+`SLAB_STATS` called `arena=` was the arena's REGION (`mapped − boundary`).  On the same run — 89k Flash-Next,
+`-ncmoe 47`, wide arm — those are **23 488 MiB and 21 183 MiB**, which is why they looked like one figure moving
+the wrong way.  Every field now carries which of the four kinds it is:
+
+| kind | meaning | fields |
+|---|---|---|
+| **carve** | bytes reserved in the slab's layout, decided before use | `narrow=`, `transport=`, `work=` (the movable boundary), `SLAB_INIT … transport_req=` |
+| **extent** | a region's size, whether or not it is used | `mapped=`, `arena_region=` (`mapped − work`) |
+| **usage** | bytes actually held by something | `transport_used=`, `arena_resident=`, `pool=`, `pool_wide=`, `resident= … total` (the census) |
+| **copied** | bytes that MOVED (a rate × time quantity, not a size) | `arena_copies=`, `host_copies=`, `BULK … calls … MiB`, `host DMAs` |
+
+Where each is sampled, in the order one run prints them:
+
+| # | line | when | notes |
+|---|---|---|---|
+| 1 | `transport region: N MiB = k buffer(s) × (largest host-weight split set …)` | context reserve, before the slab | the **request**; the carve is this rounded up to the slab chunk |
+| 2 | `SLAB_INIT … transport_req=` | slab creation | `mapped` = free − reserve; the arena's ceiling |
+| 3 | `MoE expert cache (auto): arena N MiB of M MiB host experts (P % residency)` | deferred arena sizing, before the first ubatch | `N/M` is the **coverage** the transport selector reads |
+| 4 | `SLAB_STATS wide-arm` | the prefill band arms (every wide pass) | `transport_used=0` here: the buffers are created by the first staged split, after the arm |
+| 5 | `SLAB_STATS wide-drop` | the prefill → decode transition | `transport_used` is the prefill's; `arena_region` has already grown by the freed band |
+| 6 | `SLAB_STATS context-exit` | teardown, before the transients are released | the decode-side layout |
+| 7 | `MoE expert cache: h= … resident= … total` | teardown (`atexit` / `moe_cache_forget_all`) | process-wide on a split (the sum over devices) |
+| 8 | `prefill fills: ok= … arena_copies= … host_copies= …` | teardown | the transport's actual work for the whole run |
+| 9 | `arena settle: … GPU arena_resident N MiB now` | every prefill → decode drop (INFO) | the mid-run residency sample |
+| 10 | `common_memory_breakdown_print` | llama.cpp exit (and inside `--fit`) | `model/context/compute`; the transport region is inside the slab, so it appears in none of the three |
+
+`arena_resident` in `SLAB_STATS` is per device (`moe_cache_resident_bytes(device)`, a lock-free mirror — the
+slab cannot take the cache's mutex, the cache takes the slab's), while the census' `resident … total` is the
+process-wide sum, which is the only reason those two differ on a `-sm tensor` split.
+
+## 2. `--fit`: what it can and cannot see (the handover's §6.2 task 1)
+
+Run with `--fit on` on the shapes it accepts.  **It never models the transport region**, by construction:
+`ggml_backend_cuda_h2d_stage_bound` returns 0 when the slab is enabled ("the ring lives inside it"), so `--fit`'s
+`compute` column carries no staging term at all and the region is carved out of the slab's `mapped`, i.e. out of
+what the slab took from `free − reserve`.  It therefore cannot disagree with the runtime carve — it simply does
+not see it.  What it does print, and how to read it:
+
+* `unaccounted` reads a large NEGATIVE number in the fit probe (e.g. `−9053 MiB`).  That is not a leak: the probe
+  is a `no_alloc` pass, so `free` is the whole card while `self` is an estimate of what *would* be used.
+* The margin it reserves for the tier is `max(base, headroom) + arena floor` — measured **7714 MiB** on the
+  Flash-Next shape (headroom 1536 + the 18 % auto floor of 40 012 MiB).
+* `slab_ring_region` / `slab_ring_slots` are **not** part of the fit's arithmetic (the handover's §6.1 last row
+  assumed they were).  They are the context's ring auto-size inputs, consumed before the slab exists.
+* On `-sm tensor` with `-ngl all`, `--fit` refuses cleanly: *"n_gpu_layers already set by user to -2, abort"* —
+  a documented refusal, not a defect (`MANIFESTS.md`'s `--fit` note).  Fit numbers for a tensor split therefore
+  need an explicit `-ngl`.
+
+The 6144 MiB fallback and the "8 × 832 MiB" coincidence in the handover are both red herrings: the 6618 MiB
+request came from the **context's** throughput knee (`1800/n + ub/(1.7 n²)` MiB = 1800 + 4818 at n=1, ub=8192),
+rounded up to the 512 MiB chunk = 6656.  That formula was derived for the deleted 8-slot ring.
+
+## 3. The region is now sized from what the ping-pong holds
+
+`llama_model::max_host_expert_layer_bytes()` is new: the largest per-layer SUM of host-resident expert tables
+(per device on a split), i.e. the unit the ping-pong buffer holds.  The context sizes the region as
+`n_bufs × (that + 512 B)`, floored by `n_bufs × (largest table + 512 B)` and capped by VRAM/4.
+
+| | carve | ping-pong's actual need | wide view (`work` at the drop) | arena region at the drop |
+|---|---|---|---|---|
+| before | 6656 MiB | 3 × 1137.5 = 3412.5 MiB | 12 096 MiB | 12 032 MiB |
+| after | 3456 MiB | 3412.5 MiB | 8 896 MiB | 15 232 MiB |
+
+Same text (`43d0b1f4629e`), same rate (2508.2 vs 2510.8, inside the spread), and the freed band is *visible*:
+`arena_copies` 127 399 → 152 646 MiB with `host_copies` 301 051 → 275 804 MiB — the same total fill volume
+(428 450 MiB) with **25 GiB more served from VRAM instead of the link**, and `H2D` 70.3 % → 64.4 %.
+
+What it does NOT do is grow the *resident* set: `resident` at teardown is identical (21 182.8 MiB) before and
+after.  That answers the handover's §5.3 honestly — the arena is sized ONCE (`alloc_all_locked`) from
+`mapped − boundary` at birth, and the movable boundary's later swings do not re-size it.  The freed band helps
+the prefill (region + fills), not the decode sizing.
+
+## 4. `-sm tensor` on 2 and 3 cards: two defects, both real, both fixed
+
+The campaign's session-3 numbers for a tensor split came from an earlier tip.  At `86ff5f9ce` the shape could
+not run at all, **at either transport**:
+
+**(a) The VMM workspace pool aborted when the driver refused a growth.**  `ggml_cuda_pool_vmm::alloc` called
+`cuMemCreate` and `CU_CHECK`-ed it, so a refused growth was `HipVMM Failure: out of memory` and **exit 134** —
+after a correct, complete generation in one case.  Every guard the delivery has for optional transients
+(`optional_alloc_within_free_pct`, the band redirect, `MANIFESTS.md`'s fail-soft rule) was on the *legacy* pool
+only: `new_pool_for_device` returns the VMM pool on gfx1201, and that pool had **no wide-band redirect**, so the
+design note "the workspace pool's large temporaries live in the slab" was simply untrue on this box.  Fixed:
+a refused `cuMemCreate` now takes the scratch from the slab's wide band (bookkept, returned to the band on
+`free`, generation-checked), and only aborts — with the sizes named — when there is no band either.
+
+First diagnosis, for the record (`GGML_CUDA_POOL_WIDE_DEBUG`-class output added at the failure site):
+
+```
+HipVMM Failure: out of memory
+  the workspace pool on device 0 cannot grow by 158.0 MiB (pool already 108.0 MiB of 32768.0 MiB VA, this request 225.0 MiB)
+  device 0 has 192.0 MiB free of 32624.0 MiB
+```
+
+**(b) The scheduler ping-pong called a NULL slot function on a Meta backend.**  Under `-sm tensor` the scheduler
+sees ONE backend (Meta), whose iface implements `stage_input` (per-device staging) and leaves
+`stage_buffer`/`stage_upload`/`stage_wait` NULL — so `sched_pp_issue` jumped through a null pointer (SIGSEGV at
+`0x0` from `sched_pp_issue`).  A split is the whole graph on the Meta backend, so the ping-pong's unit ("one
+split's host-weight set") is meaningless there.  Fixed: the ping-pong declines at construction when a
+staging-capable backend lacks the slot API, and says so; the split keeps its own per-device ring.
+
+With both fixed the split runs at **3419 t/s (gather) / 3029 (staged, `0,2`)** and **3201 / 3144** at three
+devices — the gather is still the split's transport, by 13 % at two cards and 2 % at three.
+
+## 5. The transport sweep: where staged stops paying
+
+Same-seed, 89k prompt, `-ub 8192`, one card on Gen5 **x8** (28.6-28.7 GB/s), heat prior pinned, **3 rotated
+cycles per arm** (`abba.sh`, spread ≤ 0.6 % on every cell):
+
+| shape | host set | coverage | exposed = (1−cov) × set | gather | staged | winner |
+|---|---|---|---|---|---|---|
+| 35B-A3B Q8_0 | 16.3 GB | 30 % | 11.2 GB/ub | 2807.7 | **2943.9** | staged +4.9 % |
+| 35B-A3B Q8_0 | 16.3 GB | **45 %** | 8.8 GB/ub | 2966.7 | 2961.7 | **TIE** |
+| 35B-A3B Q8_0 | 16.3 GB | 56 % | 7.0 GB/ub | **3072.5** | 2956.3 | gather +3.9 % |
+| Flash-Next GSQ | 40.0 GB | 51 % | 16.5 GB/ub | 2105 | **2509** | staged +19 % |
+| Flash-Next, 2 dev tensor | — | 100 % | ~0 | **3419** | 3029 | gather +13 % |
+| Flash-Next, 3 dev tensor | — | 100 % | ~0 | **3201** | 3144 | gather +2 % |
+| Flash-Next, 2 dev layer | — | 100 % | ~0 | **2539** | 2473 | gather +2.6 % |
+| 122B-A10B, 1 GPU | 585 GB | 17 % | 0.83×set | 963 | **1346** | staged +40 % (s3) |
+
+**Coverage alone is not the predicate** — Flash-Next stages at 51 % while the 35B gathers at 56 %.  The
+quantity that separates every cell is the **host bytes the device gather would pull over the link per token**:
+the tie sits at 8.8 GB / 8192 tok = **1.07 MB/token**, which at 28.7 GB/s is **≈38 µs/token**.  The mechanism is
+overlap: the staged fill is copy-engine DMAs issued ahead of the split, so its PCIe time hides behind compute,
+while the gather is a device kernel on the COMPUTE stream at input-loop time and cannot start until the previous
+split finishes.  Above ~38 µs/token the exposure no longer hides and staging wins; below it the gather's
+used-only, copy-free read wins, and at full residency the gather has nothing to fetch at all (`h=0.0000`: zero
+misses over the whole prefill).
+
+## 6. The selector (default-on) and the re-keyed carve rule
+
+`sched_stage_exposure_decides()` (`ggml-backend.cpp`):
+
+```
+stage at prefill width iff  (host_bytes − covered) / batch_tokens / link_gbps  ≥  GGML_SCHED_STAGE_EXPOSE_US (38)
+```
+
+with `covered`/`host` coming from the cache through a new `moe_cache_residency(device)` iface hook (the same
+figure the census prints as "arena N MiB of M MiB").  Unchanged: the gather keeps every width at or below the
+cache's decode/verify band (the band rule), and `GGML_SCHED_STAGE_SELECT=0` restores the pre-session behaviour
+(pool-backed tables gather at every width).
+
+The **carve** now reads the same measurement: the slab carves a transport region only when the cache cannot keep
+the whole host set (`covered < host`).  This matters both ways and both were measured:
+
+* zero-carve with the selector on → every fill is refused (`arena_alloc_transient` requires `ring_region > 0`) and
+  each split falls to the scheduler's **serial** upload: **338 t/s** against 2045, with `transport=0.0` at the wide
+  arm and `prefill fills: ok=2`.
+* carve with the selector picking the gather → the region is wasted and costs the r362 class of loss: **3419 →
+  3060 t/s** on the 2-card split.
+* `covered >= host` → no carve, and the log says why ("the expert cache already keeps the whole host set").
+
+## 7. The final matrix (final build, all arms)
+
+| layout | arm | prefill t/s | text |
+|---|---|---|---|
+| 1 GPU (x8), `-ncmoe 47` | **default (selector → ping-pong)**, 3 cycles | **2444.8** (2432.5/2499.1) | `43d0b1f4629e` |
+| 1 GPU | `GGML_SCHED_STAGE_SELECT=0` (gather), 3 cycles | 2108.4 (2095.5/2109.8) | `43d0b1f4629e` |
+| 2 dev `-sm tensor` (0,2) | default (selector → gather) | 3361.5 | `e6fb96a8cda2` |
+| 2 dev `-sm tensor` (0,2) | `GGML_SCHED_DEVGATHER=0` (the split's ring) | 3028.7 | `e6fb96a8cda2` |
+| 2 dev `-sm tensor` (0,1) | `GGML_SCHED_DEVGATHER=0` | 2798.8 | `e6fb96a8cda2` |
+| 3 dev `-sm tensor` | default | 3201.4 | `a5d2fad1af0f` |
+| 3 dev `-sm tensor` | `GGML_SCHED_DEVGATHER=0` | 3144.2 | `a5d2fad1af0f` |
+| 2 dev `-sm layer` (0,2) | default | 2474.6 | `43d0b1f4629e` |
+| 122B-A10B, 1 GPU | default (selector → ping-pong) | 1035.5 | `c3f4da781f01` |
+| 122B-A10B, 1 GPU | selector off (gather) | 960.6 | `c3f4da781f01` |
+
+`-sm tensor` (0,2) uses the two Gen5 cards; (0,1) includes the M.2 riser.
+
+## 8. Vocabulary (the handover's §6.6), as implemented
+
+| concept | now | retired |
+|---|---|---|
+| the operation: host → VRAM copy of a split's host weights | **fill** (`prefill fills:`, `host_copies`, `arena_copies`) | "staging" as a noun |
+| the N buffers (each = the largest split's host-weight set) | **transport buffers** | "stage buffers", "ring slots" |
+| the slab carve that reserves VRAM for them | **transport region** (`transport=`, `transport_used=`, `SLAB_INIT transport_req=`) | "stage region", "ring region", "ring hole" |
+| how the fill is shaped | the existing `MOE_HOST_POOL_STAGE_*` filter names | — |
+
+Env: `GGML_CUDA_SLAB_TRANSPORT_MIB` (was `_RING_MIB`) and `GGML_CUDA_SLAB_TRANSPORT_FALLBACK` (was
+`_RING_FALLBACK`), both old spellings still honoured as deprecated aliases.  `GGML_SCHED_STAGE_SLOTS` was already
+a deprecated alias for the ping-pong depth.  Internal C++ symbols (`h2d_stage_*`, `slab_ring_*`) were **not**
+renamed: no consumer sees them, and a mechanical rename across four files is churn, not vocabulary.
+
+## 9. Open, and the risks this leaves
+
+1. **The 38 µs threshold is calibrated at one link and one ubatch width** (28.7 GB/s, `-ub 8192`).  The formula
+   is a *time*, so a faster link should stage less at equal bytes — the x16 box should confirm it
+   (`radix`: session 3 measured staged winning there on Flash-Next, which is the same direction).  Unverified
+   this session; the box was in use.
+2. **A 95-99 %-coverage shape** will carve a region and then gather (the selector's exposure says the set is
+   nearly resident), paying the r362-class cost.  The carve trigger is `covered < host` (exactly complete ⇒ no
+   carve), so the window is narrow but real.
+3. **The 122B staged arm reads 1035 today against 1346 for the old ring** (session 3) at the same gather baseline
+   (960 vs 963) — the ping-pong is ~23 % behind the ring on that shape, unexplained (arena/heat state or the
+   ping-pong itself).  Worth one session: it is the campaign's headline shape.
+4. **No prefill-logit KLD this session** — the promotion gate.  Same-seed text is identical on four shapes
+   (1 GPU, 2-dev tensor, 3-dev tensor, 122B) and the decode arm is untouched by construction (the band rule),
+   but the KLD point and the MTP four-axis remain owed before any default ships.
+5. `MOE_HOST_POOL_STAGE_MERGE` (expert-count) and `..._MERGE_BYTES` (gap budget) are **deleted**; the fill FORM
+   is now derived from the calibrated link (`stage_bulk_form`: bulk ≥ 50 GB/s, hybrid below).  The D1 probes
+   (`GGML_CUDA_FUSE_MOE_WEIGHT`, `GGML_CUDA_REPEAT_VEC`) remain default-OFF with their record, not removed.
+6. Promotion is a **block decision** and is not made here: the candidates are the selector (+ the re-keyed carve
+   rule) into block 09, the ping-pong replacing the ring (already prototype-only), and the VMM pool's fail-soft
+   growth (a defect fix that belongs to block 10).
+
+## 10. Files this session
+
+* `experiments/0014-reporting-audit-and-transport-selector.patch` — the whole session as one patch against
+  `86ff5f9ce`, applied with `scripts/scratch-tree.sh arm <patch>`.
+* `runs/abba-cov-{auto,30,45}/summary.tsv` — the sweep (3 rotated cycles per arm).
+* `runs/abba-final-sel/summary.tsv` — the 1-GPU selector-vs-gather 3-cycle arm.
+* `runs/v2-*`, `runs/sel-*`, `runs/ts2-*`, `runs/ts3-*`, `runs/audit-*` — the individual runs behind §1-§7 (not
+  committed, regenerated by `arm.sh`).
