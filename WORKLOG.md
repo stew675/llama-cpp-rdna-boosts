@@ -61,11 +61,18 @@ refuses every fill: the arm read **338 t/s** against 2045 with the selector stag
 selector picks the gather cost 3419 -> 3060 on the split.
 
 Text identical on four shapes (`43d0b1f4629e` 1 GPU / `e6fb96a8cda2` 2-dev tensor / `a5d2fad1af0f` 3-dev /
-`c3f4da781f01` 122B).  **Still owed before anything ships**: the prefill-logit KLD point, the MTP four-axis, the
-x16 re-check of the 38 us threshold, and one shape where the ping-pong reads ~23 % behind the deleted ring
-(122B staged 1035 vs 1346 in session 3 at the same gather baseline).  Promotion is a **block decision** and is
-NOT taken here: the candidates are the selector + re-keyed carve into block 09 and the VMM pool fail-soft into
-block 10.
+`c3f4da781f01` 122B).  Final 3-cycle medians, 89k prompt: **default 2491.1 vs gather 2118.7 (+17.6 %)**, spreads
+0.6 % / 0.1 %.
+
+**One shape does not improve, and it is recorded rather than smoothed over**: a **single-ubatch prompt**
+(5218 tokens at `-b 8192 -ub 8192`, 3 cycles) reads gather 1597.1 / staging 1266.2 / staging-from-the-second-wide-
+ubatch 1488.6, text identical -- the first wide ubatch has no previous split to hide the fill behind and the
+carve has already cost the arena 3.4 GiB.  The selector now requires a previous wide graph (which halves the
+loss) and the remaining -7 % is the carve the gather arm does not need.  **Still owed before anything ships**:
+the prefill-logit KLD point, the MTP four-axis, the x16 re-check of the 38 us threshold, and one shape where the
+ping-pong reads ~23 % behind the deleted ring (122B staged 1035 vs 1346 in session 3 at the same gather
+baseline).  Promotion is a **block decision** and is NOT taken here: the candidates are the selector + re-keyed
+carve into block 09 and the VMM pool fail-soft into block 10.
 
 ## 261126.003 (r366, release cut) -- tagged, main and the fork pushed, the release assets published; the container images are building off-host
 

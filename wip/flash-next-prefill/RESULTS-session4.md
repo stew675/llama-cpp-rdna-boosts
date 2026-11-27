@@ -156,12 +156,32 @@ split finishes.  Above ~38 µs/token the exposure no longer hides and staging wi
 used-only, copy-free read wins, and at full residency the gather has nothing to fetch at all (`h=0.0000`: zero
 misses over the whole prefill).
 
+## 5.1 A second dimension: how many wide ubatches there are
+
+The same 51 %-coverage shape, same build, **5218-token prompt** (ONE ubatch at `-b 8192 -ub 8192`), 512-token
+generation, 3 rotated cycles:
+
+| arm | prefill t/s | decode t/s | text |
+|---|---|---|---|
+| gather (`GGML_SCHED_STAGE_SELECT=0`) | **1597.1** (±0.5 %) | 50.2 | `ae6016a1b986` |
+| selector, staging every wide ubatch (no guard) | 1266.2 | 48.3 | `ae6016a1b986` |
+| selector, guard on (gather the FIRST wide ubatch) | 1488.6 (±0.0 %) | 49.2 | `ae6016a1b986` |
+
+So the staged transport is a **net loss on a single-ubatch prompt** (−21 % prefill, −3.8 % decode) even though it
+wins at 89k with the same coverage: the first wide ubatch pays the whole fill with no previous split's compute to
+hide it behind, and the carve has already cost the arena 3.4 GiB.  The selector therefore requires a **previous**
+wide graph before it stages (`pp_wide_prev`), which halves the loss (1266 → 1489) but does not remove it: the
+remaining −7 % is the carve the gather arm does not need.  Deciding that from the model alone is not possible —
+the scheduler sees one ubatch per call and the prompt length is the caller's — so this is recorded as the
+selector's known trade (§9.2) rather than papered over.
+
 ## 6. The selector (default-on) and the re-keyed carve rule
 
 `sched_stage_exposure_decides()` (`ggml-backend.cpp`):
 
 ```
 stage at prefill width iff  (host_bytes − covered) / batch_tokens / link_gbps  ≥  GGML_SCHED_STAGE_EXPOSE_US (38)
+                 AND  a previous wide (prefill) graph has already run      [§5.1]
 ```
 
 with `covered`/`host` coming from the cache through a new `moe_cache_residency(device)` iface hook (the same
@@ -183,8 +203,10 @@ the whole host set (`covered < host`).  This matters both ways and both were mea
 
 | layout | arm | prefill t/s | text |
 |---|---|---|---|
-| 1 GPU (x8), `-ncmoe 47` | **default (selector → ping-pong)**, 3 cycles | **2444.8** (2432.5/2499.1) | `43d0b1f4629e` |
-| 1 GPU | `GGML_SCHED_STAGE_SELECT=0` (gather), 3 cycles | 2108.4 (2095.5/2109.8) | `43d0b1f4629e` |
+| 1 GPU (x8), `-ncmoe 47`, 89k prompt | **default (selector → ping-pong)**, 3 cycles | **2491.1** (2478.7/2492.6) | `43d0b1f4629e` |
+| 1 GPU, 89k prompt | `GGML_SCHED_STAGE_SELECT=0` (gather), 3 cycles | 2118.7 (2116.5/2119.4) | `43d0b1f4629e` |
+| 1 GPU, **5218-token prompt**, 512-token gen | default (guard: gather), 3 cycles | 1488.6 | `ae6016a1b986` |
+| 1 GPU, **5218-token prompt** | `GGML_SCHED_STAGE_SELECT=0` (gather), 3 cycles | **1597.1** | `ae6016a1b986` |
 | 2 dev `-sm tensor` (0,2) | default (selector → gather) | 3361.5 | `e6fb96a8cda2` |
 | 2 dev `-sm tensor` (0,2) | `GGML_SCHED_DEVGATHER=0` (the split's ring) | 3028.7 | `e6fb96a8cda2` |
 | 2 dev `-sm tensor` (0,1) | `GGML_SCHED_DEVGATHER=0` | 2798.8 | `e6fb96a8cda2` |
@@ -216,9 +238,10 @@ renamed: no consumer sees them, and a mechanical rename across four files is chu
    is a *time*, so a faster link should stage less at equal bytes — the x16 box should confirm it
    (`radix`: session 3 measured staged winning there on Flash-Next, which is the same direction).  Unverified
    this session; the box was in use.
-2. **A 95-99 %-coverage shape** will carve a region and then gather (the selector's exposure says the set is
-   nearly resident), paying the r362-class cost.  The carve trigger is `covered < host` (exactly complete ⇒ no
-   carve), so the window is narrow but real.
+2. **A single-ubatch prompt loses ~7 % on the 1-GPU shape** (§5.1): the guard keeps the gather for the first wide
+   ubatch, but the 3412 MiB carve has already been made and the gather arm does not need it.  Callers whose
+   prefills are one ubatch are better off with `GGML_SCHED_STAGE_SELECT=0`.  A 95-99 %-coverage shape is the
+   other side of the same coin: it will carve and then gather, paying the r362 class of loss.
 3. **The 122B staged arm reads 1035 today against 1346 for the old ring** (session 3) at the same gather baseline
    (960 vs 963) — the ping-pong is ~23 % behind the ring on that shape, unexplained (arena/heat state or the
    ping-pong itself).  Worth one session: it is the campaign's headline shape.
@@ -234,8 +257,11 @@ renamed: no consumer sees them, and a mechanical rename across four files is chu
 
 ## 10. Files this session
 
-* `experiments/0014-reporting-audit-and-transport-selector.patch` — the whole session as one patch against
-  `86ff5f9ce`, applied with `scripts/scratch-tree.sh arm <patch>`.
+* `experiments/0014-reporting-audit-and-transport-selector.patch` — the audit, the tensor-split repair and the
+  selector, as one patch against `86ff5f9ce` (applied with `scripts/scratch-tree.sh arm <patch>`).
+* `experiments/0015-selector-first-ubatch-guard.patch` — the guard from §5.1, on top of `0014` (two commits total,
+  prototype tip `5bc12ac67`).
+* `runs/abba-final-89k/`, `runs/abba-final-5k/` — the two 3-cycle arms quoted in §5.1 and §7.
 * `runs/abba-cov-{auto,30,45}/summary.tsv` — the sweep (3 rotated cycles per arm).
 * `runs/abba-final-sel/summary.tsv` — the 1-GPU selector-vs-gather 3-cycle arm.
 * `runs/v2-*`, `runs/sel-*`, `runs/ts2-*`, `runs/ts3-*`, `runs/audit-*` — the individual runs behind §1-§7 (not
