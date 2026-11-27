@@ -86,6 +86,16 @@ and a refused/serial pass).  **The campaign's own testing gap this exposes**: ev
 prefill per process, so any defect that only appears on "the second prefill" was invisible; a future arm on this
 transport must send two prompts with different content.
 
+**And a fourth**: the transport region's BUFFERS are released at every prefill -> decode transition but its CARVE was
+not (`s.ring_region` was only recomputed at a narrow-floor pin), so `slots x largest split set` -- **3456 MiB** on the
+field GSQ shape -- stayed withheld from the arena for the life of the run.  A narrow view placed with the wide pass
+disarmed and no slot live now releases the carve and the next wide view re-carves it (same deterministic value).
+Neutral on the 1-GPU 89k arm (2496.9 t/s, text `43d0b1f4629e`), zero staging refusals across a three-request server
+sequence.  **The freed band is still not claimed by the expert tables**: the per-layer slot count is settled once at
+the first drop (demand-gated at 1.0 pp, r292) and is sticky, so later drops report `0 layer(s) settled UP`.  Harvesting
+it means re-evaluating the settle at every drop -- the r292 trade (an eagerly taken band cost -44 % prefill for 0.44 pp
+on a 2-device split) -- which is a policy decision for the maintainer, not taken here.
+
 Text identical on four shapes (`43d0b1f4629e` 1 GPU / `e6fb96a8cda2` 2-dev tensor / `a5d2fad1af0f` 3-dev /
 `c3f4da781f01` 122B).  Final 3-cycle medians, 89k prompt: **default 2491.1 vs gather 2118.7 (+17.6 %)**, spreads
 0.6 % / 0.1 %.

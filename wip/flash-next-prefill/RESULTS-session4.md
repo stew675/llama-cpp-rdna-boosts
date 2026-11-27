@@ -281,6 +281,37 @@ defect class that only appears on "the second prefill" (the reuse of anything si
 invisible to the whole campaign, and it took a server with real requests to find it.  Any future arm on this
 transport must issue at least two prompts with different content.
 
+## 7.3 The transport carve is released at the transition (and what still does not use it)
+
+The region's *buffers* were always released at the prefill → decode transition; its **carve** was not — `s.ring_region`
+was only recomputed at a narrow-floor pin, so `slots × (largest split set)` stayed reserved for the life of the run
+(**3456 MiB** on the field GSQ shape, which is the 16 112 → ~12 700 MiB step the maintainer measured).  The comment at
+the disarm already claimed the region was handed back to the arena; it was not.
+
+Now: a NARROW view placed with the wide pass disarmed and no slot live **releases the carve** (the only window where
+the VA may move), and the next WIDE view **re-carves** it (the same deterministic value) just before its offset is
+computed.  Verified on the field `runme` (3 requests, `GGML_CUDA_SLAB_STATS=1 -lv 4`):
+
+```
+0.11.750  SLAB_STATS wide-drop   free=1282  mapped=20416 work=6592  transport=3456 used=0   region=13824 resident=11547.2
+0.11.755  ggml_cuda_slab_work_alloc: dev=0: transport region released at the prefill -> decode transition (3456.0 MiB ...)
+0.11.758  settle_decide_locked: arena settle: the first drop offers 15.62% ... (sizing 20056 -> target 23108 slots)
+0.12.440  moe_cache_rearm: re-armed 144 stood-down tables ... (arena now 16111.8 MiB)
+...
+0.44.200  SLAB_STATS wide-drop  transport=3456 used=2304  region=11712 resident=9132.3
+0.44.388  moe_cache_rearm: re-armed 87 tables ... (arena now 15977.7 MiB)     <- and 0 layers settled UP
+```
+
+Neutral where it must be: 1-GPU GSQ 89k **2496.9 t/s**, text `43d0b1f4629e`; zero staging refusals across the
+three-request sequence.
+
+**The freed band is still not claimed by the expert tables**, and that is the *settle* policy, not the carve: the
+per-layer slot count is settled **once**, at the first drop, demand-gated at ≥ 1.0 pp of marginal prior mass (r292),
+and it is **sticky** — every later drop reports `0 layer(s) settled UP` and re-arms the stood-down tables to their
+existing counts.  So the 3456 MiB returns to the slab but sits idle.  Harvesting it means re-evaluating the settle at
+every drop, which is exactly the r292 trade (an eagerly taken band cost −44 % prefill for 0.44 pp on a 2-device split)
+— a policy decision for the maintainer, not a gate outcome, and deliberately not taken here.
+
 ## 8. Vocabulary (the handover's §6.6), as implemented
 
 | concept | now | retired |
@@ -326,8 +357,9 @@ renamed: no consumer sees them, and a mechanical rename across four files is chu
   prototype tip `5bc12ac67`).
 * `runs/abba-final-89k/`, `runs/abba-final-5k/` — the two 3-cycle arms quoted in §5.1 and §7.
 * `experiments/0016-ring-depth-and-stage-only-where-pingpong-runs.patch` — §7.1's two fixes.
-* `experiments/0017-transport-region-cursor-reset.patch` — §7.2's fix (prototype tip `4606fc438`); the field run
-  logs are `/tmp/ux*.log` on the box that reported it.
+* `experiments/0017-transport-region-cursor-reset.patch` — §7.2's fix.
+* `experiments/0018-release-the-transport-carve.patch` — §7.3's carve release (prototype tip `b77d6bc95`); the field
+  run logs are `/tmp/ux*.log` and `/tmp/arena*.log` on the box that reported it.
 * `runs/abba-cov-{auto,30,45}/summary.tsv` — the sweep (3 rotated cycles per arm).
 * `runs/abba-final-sel/summary.tsv` — the 1-GPU selector-vs-gather 3-cycle arm.
 * `runs/v2-*`, `runs/sel-*`, `runs/ts2-*`, `runs/ts3-*`, `runs/audit-*` — the individual runs behind §1-§7 (not
