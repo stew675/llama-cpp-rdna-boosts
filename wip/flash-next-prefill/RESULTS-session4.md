@@ -247,6 +247,40 @@ is consulted).  1 GPU unchanged (2392.6, `43d0b1f4629e`) and the 2-card GSQ arm 
 own startup slowness in that report was **not** a code path: a leftover server held 67 GB RSS and both GPUs; the
 same flags load in 20 s once it was stopped (raw device: 3.2 GB/s O_DIRECT, 6.2 GB/s buffered).
 
+## 7.2 The transport region could only be used ONCE per process (field report, fixed)
+
+The warning below is not supposed to be reachable — the buffers are fixed-size, and the region is sized for
+exactly them — and it turned out to be a **second** defect of this session's sizing change:
+
+```
+h2d_stage_buffer: device 0: the H2D staging ring is slab-only here and a 450 MiB slot does not fit the reserved
+hole (even per-slot capacity 1152 MiB); staging is refused for this pass and the scheduler falls back.
+```
+
+The region is a **bump allocator** (`ring_used`), and `ggml_cuda_slab_arena_free` returns early for
+`off < s.boundary` ("already reassigned to the work pool") — which is exactly where a transport slot lives, inside
+the work band.  So a released slot's bytes were **never** given back: the first prefill of a process took all
+`slots × per-slot capacity` = 3456 MiB, and **every later prefill** was refused and fell back to the scheduler's
+serial upload.  Only a re-carve (`set_narrow_floor`, or a narrow band-learn) reset the cursor, and in a steady
+server run that may never happen again.
+
+Fix: `ggml_cuda_slab_transport_reset(device)` (sets `ring_used = 0`), called from the backend's stage-slot
+bookkeeping **only when `h2d_stage_total == 0`** — no slot live, so nothing can still be read; a wide prefill graph
+is never CUDA-graph captured and nothing stages at a decode width, so no captured graph holds a region pointer.
+The exhaustion `WARN` now names the cursor (`N of M MiB in use, this slot wants X MiB, slots=K`).
+
+Measured on the same field `runme` (2 cards, `-sm tensor`, pool tier, `-ub 2048`), one server, 26k-token prompts:
+
+| | before | after |
+|---|---|---|
+| request 1 (26 101 tok) | 1780 t/s | **2606 t/s** |
+| a later request, DIFFERENT 26k prompt | — (refused → serial) | **2897 t/s**, 0 refusals |
+
+**And the honest gap in the campaign's testing**: every arm in sessions 1-4 ran **one prefill per process**.  A
+defect class that only appears on "the second prefill" (the reuse of anything sized per carve) was therefore
+invisible to the whole campaign, and it took a server with real requests to find it.  Any future arm on this
+transport must issue at least two prompts with different content.
+
 ## 8. Vocabulary (the handover's §6.6), as implemented
 
 | concept | now | retired |
@@ -291,8 +325,9 @@ renamed: no consumer sees them, and a mechanical rename across four files is chu
 * `experiments/0015-selector-first-ubatch-guard.patch` — the guard from §5.1, on top of `0014` (two commits total,
   prototype tip `5bc12ac67`).
 * `runs/abba-final-89k/`, `runs/abba-final-5k/` — the two 3-cycle arms quoted in §5.1 and §7.
-* `experiments/0016-ring-depth-and-stage-only-where-pingpong-runs.patch` — §7.1's two fixes (prototype tip
-  `61246e1fb`); the run logs are `/tmp/ux*.log` on the box that reported it.
+* `experiments/0016-ring-depth-and-stage-only-where-pingpong-runs.patch` — §7.1's two fixes.
+* `experiments/0017-transport-region-cursor-reset.patch` — §7.2's fix (prototype tip `4606fc438`); the field run
+  logs are `/tmp/ux*.log` on the box that reported it.
 * `runs/abba-cov-{auto,30,45}/summary.tsv` — the sweep (3 rotated cycles per arm).
 * `runs/abba-final-sel/summary.tsv` — the 1-GPU selector-vs-gather 3-cycle arm.
 * `runs/v2-*`, `runs/sel-*`, `runs/ts2-*`, `runs/ts3-*`, `runs/audit-*` — the individual runs behind §1-§7 (not

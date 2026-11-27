@@ -74,6 +74,18 @@ real undefined symbol in the first cut of the depth fix).  The startup slowness 
 server instance holding 67 GB and both GPUs, not a code path (the same flags load in 20 s; raw device 3.2 GB/s
 O_DIRECT / 6.2 GB/s buffered).
 
+**A third field finding, and the most general one**: the transport region is a bump allocator
+(`ring_used`) and `ggml_cuda_slab_arena_free` cannot reclaim a block that lives INSIDE the work band (it returns
+early for `off < boundary`) -- which is exactly where a transport slot sits.  So the region handed out its
+`slots x per-slot capacity` **once per carve**: the first prefill of a process consumed all 3456 MiB and every
+LATER prefill was refused ("the H2D staging ring is slab-only here and a 450 MiB slot does not fit the reserved
+hole") and fell back to the scheduler's serial upload.  `ggml_cuda_slab_transport_reset()` now returns the cursor
+when no slot is live.  Measured on the reporting `runme` (2 cards, `-sm tensor`, pool tier, `-ub 2048`), server,
+26k prompts: request 1 **2606 t/s** and a later, different 26k prompt **2897 t/s**, zero refusals (before: 1780
+and a refused/serial pass).  **The campaign's own testing gap this exposes**: every arm in sessions 1-4 ran ONE
+prefill per process, so any defect that only appears on "the second prefill" was invisible; a future arm on this
+transport must send two prompts with different content.
+
 Text identical on four shapes (`43d0b1f4629e` 1 GPU / `e6fb96a8cda2` 2-dev tensor / `a5d2fad1af0f` 3-dev /
 `c3f4da781f01` 122B).  Final 3-cycle medians, 89k prompt: **default 2491.1 vs gather 2118.7 (+17.6 %)**, spreads
 0.6 % / 0.1 %.
