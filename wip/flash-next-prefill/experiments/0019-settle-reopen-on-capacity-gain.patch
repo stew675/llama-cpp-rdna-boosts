@@ -1,4 +1,4 @@
-From bdcec0e26b0fd029b5d089f716f9db63cc2ab48f Mon Sep 17 00:00:00 2001
+From e203410b9588b0fb94adeb8954dc025ca66a4961 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 05:22:41 -0600
 Subject: [PATCH] wip: let the arena settle RE-OPEN when the capacity has grown
@@ -8,20 +8,22 @@ The decision was latched for the run, so a band that became free AFTER it could 
 transport carve returned at every drop, a second sequence going idle, or a later prefill needing a smaller
 wide view than the one that latched it.  Re-open when the capacity has grown >= 512 MiB (or 5 %) since the
 decision, re-apply the same 1.0 pp marginal-mass gate, and keep the settle grow-only, so it can neither
-ratchet a count down nor oscillate.
+ratchet a count down nor oscillate.  On the field GSQ runme this is INERT (arena_total is steady across
+drops), kept as a correctness property.
 
-Measured on the field GSQ runme (1 card, -ub 8192, MTP): inert there -- `arena_total` is
-`arena_top - boundary` and is already steady across drops (18 624 MiB), so no re-open fires; the tables sit
-at the first drop's target (14 707 -> 16 112 MiB, 41 layers settled UP).
+Measurement note (and a retraction): an earlier, sloppy arm suggested taking the band eagerly was 20 %
+slower.  That was an artefact -- the two arms decoded DIFFERENT text (temperature 0.7, no seed) with
+draft-mtp enabled, so decode t/s moved with draft acceptance, and on this shape the gate is ENABLED anyway
+(gain 4.8 pp >= 1.0 pp) so both arms had the same arena.  Redone properly -- same seed, greedy, 2000
+generated tokens, two interleaved cycles after a 70k prefill:
 
-AND the important negative, which decides the policy question: taking that band eagerly is WORSE on this
-shape.  Same runme, 1000 generated tokens after a 70k prefill:
-  default (gate 1.0 pp)                  decode 72.2 t/s
-  MOE_EXPERT_CACHE_STEADY_MIN_GAIN_PP=0  decode 57.5 t/s   (-20 %)
-so the missing ~3.5 GiB is not free here either -- re-seeding whole tables at every transition costs more
-than the residency buys, the same mechanism the r292 record measured on a 2-device split.  The default
-stays as it is; this change is a correctness property (a genuinely larger arena later must be usable), not
-a new policy.
+  default (gate 1.0 pp)                  70.47 / 70.58 t/s
+  MOE_EXPERT_CACHE_STEADY_MIN_GAIN_PP=0  70.49 / 70.63 t/s
+  arena after the drop, both arms:       16102.6 MiB (identical)
+
+So the gate makes no difference on this shape, and nothing measured says the ~3.5 GiB between the tables'
+16.1 GiB and the 18.6 GiB cap is worth taking (or costs anything).  Use same-seed greedy and >= 2000 tokens
+for any decode-residency arm on a draft-mtp config; short sampled decodes are not evidence.
 ---
  ggml/src/ggml-cuda/moe-expert-cache.cu | 38 +++++++++++++++++++++++++-
  1 file changed, 37 insertions(+), 1 deletion(-)

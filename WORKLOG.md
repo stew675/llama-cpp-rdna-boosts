@@ -97,16 +97,18 @@ it means re-evaluating the settle at every drop -- the r292 trade (an eagerly ta
 on a 2-device split) -- which is a policy decision for the maintainer, not taken here.
 
 **And the policy question that closed it out**: is the band the settle declines worth harvesting on a 1-device
-shape at `-ub 8192`?  Measured on that `runme`, same seed, 1000 generated tokens after a 70k prefill: **default
-(gate 1.0 pp) 72.2 t/s vs `MOE_EXPERT_CACHE_STEADY_MIN_GAIN_PP=0` 57.5 t/s (-20 %)**.  Taking the band eagerly is
-slower, because a prefill boundary move stands the band's tables down WHOLE and every transition re-seeds them --
-the mechanism the r292 record measured on a 2-device split, now measured on one GPU.  The settle's gate is NOT
-device-count specific (its r292 table is a marginal-prior-mass test: the splits fail at 0.44/0.14 pp, the 1-device
-field shapes pass and win); on this shape it fires once (14 707 -> 16 112 MiB, 41 layers settled UP) and that is
-the right arm.  `experiments/0019` lets the decision RE-OPEN when the capacity genuinely grows (>= 512 MiB, growth
-only, same gate) -- inert here (`arena_total` is steady at 18 624 MiB across drops), kept as a correctness property.
-Also corrected: the 0018 carve release is hygiene, not the source of the missing ~3.5 GiB -- `arena_total` already
-counted the region; the tables land under the cap because of the settle's slot target.
+shape at `-ub 8192`?  The settle's gate is NOT device-count specific (its r292 table is a marginal-prior-mass test:
+the splits fail at 0.44/0.14 pp, the 1-device field shapes pass and win); on this shape it fires once
+(14 707 -> 16 112 MiB, 41 layers settled UP) and is ENABLED, so `MIN_GAIN_PP=0` cannot change anything -- measured
+with the proper arm (same seed, greedy, 2 000 tokens, 2 interleaved cycles after a 70k prefill): **70.47/70.58 vs
+70.49/70.63 t/s and arena 16 102.6 MiB in BOTH arms**.  An earlier arm claimed a 20 % difference; that was an
+artefact of sampled, unseeded text on a `draft-mtp` config (decode t/s tracks draft acceptance) and is retracted
+here and in RESULTS-session4.md §7.4, which now also carries the methodology rule: same seed, greedy, >= 2 000
+tokens, interleaved, and report the arena after the drop with the rate.  `experiments/0019` lets the decision
+RE-OPEN when the capacity genuinely grows (>= 512 MiB, growth only, same gate) -- inert here (`arena_total` is
+steady at 18 624 MiB across drops), kept as a correctness property.  Also corrected: the 0018 carve release is
+hygiene, not the source of the missing ~3.5 GiB -- `arena_total` already counted the region; the tables land under
+the cap because of the settle's slot target.
 
 Text identical on four shapes (`43d0b1f4629e` 1 GPU / `e6fb96a8cda2` 2-dev tensor / `a5d2fad1af0f` 3-dev /
 `c3f4da781f01` 122B).  Final 3-cycle medians, 89k prompt: **default 2491.1 vs gather 2118.7 (+17.6 %)**, spreads

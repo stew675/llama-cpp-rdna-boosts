@@ -321,18 +321,28 @@ decision was latched for the run — so `experiments/0019` lets it RE-OPEN when 
 (growth only, same gate).  On this shape that is **inert**: `arena_total` is `arena_top − boundary` and is steady
 across drops (18 624 MiB), so the tables sit at the first drop's target rather than at the cap.
 
-So the deciding question was whether the ~3.5 GiB gap is worth taking anyway.  Same `runme`, same seed, 1000
-generated tokens after a 70k prefill:
+So the deciding question was whether the ~3.5 GiB gap is worth taking anyway.  **A first attempt at it was not a
+measurement and is retracted**: it used `temperature 0.7` with no seed for 1000 tokens, so the two arms decoded
+*different* text, and with `draft-mtp` enabled decode t/s tracks draft acceptance — it "found" a 20 % difference.
+It was also vacuous: on this shape the gate is ENABLED anyway (gain 4.8 pp ≥ 1.0 pp), so both arms had the same
+arena.
 
-| arm | decode |
-|---|---|
-| default (gate at 1.0 pp) | **72.2 t/s** |
-| `MOE_EXPERT_CACHE_STEADY_MIN_GAIN_PP=0` (take the band whenever there is any) | **57.5 t/s** (−20 %) |
+Redone properly — same seed, greedy (identical text, identical acceptance), 2000 generated tokens, two interleaved
+cycles after a 70k prefill:
 
-**Taking it eagerly is 20 % slower**, because the band is filled by the lowest-VA tables and a prefill boundary
-move stands those tables down **whole**, so every transition re-seeds them — the same mechanism the r292 record
-measured on a 2-device split.  The default therefore stays, and `experiments/0019` is a correctness property (a
-genuinely larger arena later must be usable), not a new policy.
+| cycle | default (gate 1.0 pp) | `MOE_EXPERT_CACHE_STEADY_MIN_GAIN_PP=0` |
+|---|---|---|
+| 1 | 70.47 t/s | 70.49 t/s |
+| 2 | 70.58 t/s | 70.63 t/s |
+| arena after the drop | 16 102.6 MiB | **16 102.6 MiB** (identical) |
+
+So the gate makes **no difference** on this shape, and nothing measured says the 2.5 GiB between the tables'
+16.1 GiB and the 18.6 GiB cap is worth taking — or costs anything.  The default stays, and `experiments/0019` is a
+correctness property (a genuinely larger arena later must be usable), not a new policy.
+
+**Methodology, for the next arm on a `draft-mtp` config**: same seed, greedy, ≥ 2000 generated tokens, interleaved
+cycles, and report the arena after the drop alongside the rate.  A short *sampled* decode is not evidence — this
+one read a 20 % "difference" that was draft acceptance.
 
 Also corrected: the §7.3 carve release is right hygiene (the region must not be handed out as arena space while
 the transport may use it) but it does **not** withhold the band — `arena_total` already counted it, and the tables
