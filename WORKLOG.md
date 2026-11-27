@@ -110,6 +110,13 @@ steady at 18 624 MiB across drops), kept as a correctness property.  Also correc
 hygiene, not the source of the missing ~3.5 GiB -- `arena_total` already counted the region; the tables land under
 the cap because of the settle's slot target.
 
+**Session 4 closes with a cold-start handover** ([`wip/flash-next-prefill/HANDOVER-session5.md`](wip/flash-next-prefill/HANDOVER-session5.md),
+prototype tip `7af09a636`, `experiments/0014`-`0021`): state, the five field defects and their fixes, the promotion gate
+list that is still owed (the prefill-logit KLD is the one that can still say no; the VMM fix needs a
+`GGML_HIP_NO_VMM=ON` build too), the `ENVIRONMENT.md`/`DIAGNOSTIC.md` entries that ship with the selector, and the
+maintainer's agreed-but-not-implemented proposal to place the transport region `N x compute-chunk` (512 MiB) ABOVE the
+narrow band so that band can grow without moving it.
+
 Text identical on four shapes (`43d0b1f4629e` 1 GPU / `e6fb96a8cda2` 2-dev tensor / `a5d2fad1af0f` 3-dev /
 `c3f4da781f01` 122B).  Final 3-cycle medians, 89k prompt: **default 2491.1 vs gather 2118.7 (+17.6 %)**, spreads
 0.6 % / 0.1 %.

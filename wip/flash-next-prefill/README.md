@@ -1,7 +1,8 @@
 # Flash-Next prefill — why do other engines reach 2900-3500 t/s where we reach 2100-2600?
 
-**Status: OPEN — a measured rewrite in the prototype, nothing in `patches/`; the promotion ask is in
-[`RESULTS-session4.md`](RESULTS-session4.md) §9.**  Read [`HANDOVER-session4.md`](HANDOVER-session4.md) first if you
+**Status: OPEN — a measured rewrite in the prototype, nothing in `patches/`; pick it up from
+[`HANDOVER-session5.md`](HANDOVER-session5.md) (state, the `transport_base` headroom fix, and the promotion gate
+list).  The promotion ask is in [`RESULTS-session4.md`](RESULTS-session4.md) §9.**  Read [`HANDOVER-session4.md`](HANDOVER-session4.md) first if you
 are picking this up, then [`RESULTS-session4.md`](RESULTS-session4.md) (session 4: the reporting audit, the
 tensor-split repair, and the transport selector that makes the **ping-pong the default at prefill width**:
 1 GPU 2108 → 2445 t/s, +16 %).  The narrative below (§1-§8) is the *scoping* record of session 1 and is kept for
