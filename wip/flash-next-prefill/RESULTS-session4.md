@@ -218,6 +218,35 @@ the whole host set (`covered < host`).  This matters both ways and both were mea
 
 `-sm tensor` (0,2) uses the two Gen5 cards; (0,1) includes the M.2 riser.
 
+## 7.1 The field regression the user-experience run found (both defects mine, both fixed)
+
+A real `runme` (Flash-Next IQ4_NL, **2 cards, `-sm tensor`, `--n-cpu-moe 48` = the POOL tier, `-ub 2048`**) stalled
+~20 s per prompt with the GPUs idle.  Two defects, both introduced by §3/§6 of this session:
+
+**(a) The Meta ring's depth and the region's depth disagreed.**  `ggml_backend_meta.cpp` still defaulted
+`stage_n_slots` to **8** (the deleted scheduler ring's depth) while §3 sized the transport region for the
+ping-pong's **3** buffers.  `ggml_backend_meta_stage_input` reserves *every* device's slot before it uploads
+anything (a partial ring is never used), so slots 3-7 failing made it refuse the whole input → every split fell to
+the scheduler's **serial pageable upload** (CPU-side, GPUs idle).  One number now: the depth is
+`GGML_SCHED_PINGPONG_BUFS` (3), the same value the region is sized from.
+
+**(b) The selector staged where the ping-pong cannot run.**  A `-sm tensor` split is served by the Meta backend,
+whose staged path is its own per-device ring — a different transport that measures behind the gather in every arm.
+On the reported shape, 20k-token prompt:
+
+| transport | rate |
+|---|---|
+| gather (the r366 rule) | **2682.4 t/s** |
+| selector staging into Meta's ring, `-ub 8192` | 385.4 |
+| selector staging into Meta's ring, `-ub 2048` (their flags) | 370.5 |
+| **after (a)+(b): gather on a Meta split** | **1726.0 t/s** at `-ub 2048` |
+
+So the selector now keeps the gather unless the backend implements the slot API
+(`stage_buffer`/`stage_upload`/`stage_wait`); a pinned master is unaffected (mode 1 stages it before the selector
+is consulted).  1 GPU unchanged (2392.6, `43d0b1f4629e`) and the 2-card GSQ arm unchanged (3367.3).  The instance's
+own startup slowness in that report was **not** a code path: a leftover server held 67 GB RSS and both GPUs; the
+same flags load in 20 s once it was stopped (raw device: 3.2 GB/s O_DIRECT, 6.2 GB/s buffered).
+
 ## 8. Vocabulary (the handover's §6.6), as implemented
 
 | concept | now | retired |
@@ -262,6 +291,8 @@ renamed: no consumer sees them, and a mechanical rename across four files is chu
 * `experiments/0015-selector-first-ubatch-guard.patch` — the guard from §5.1, on top of `0014` (two commits total,
   prototype tip `5bc12ac67`).
 * `runs/abba-final-89k/`, `runs/abba-final-5k/` — the two 3-cycle arms quoted in §5.1 and §7.
+* `experiments/0016-ring-depth-and-stage-only-where-pingpong-runs.patch` — §7.1's two fixes (prototype tip
+  `61246e1fb`); the run logs are `/tmp/ux*.log` on the box that reported it.
 * `runs/abba-cov-{auto,30,45}/summary.tsv` — the sweep (3 rotated cycles per arm).
 * `runs/abba-final-sel/summary.tsv` — the 1-GPU selector-vs-gather 3-cycle arm.
 * `runs/v2-*`, `runs/sel-*`, `runs/ts2-*`, `runs/ts3-*`, `runs/audit-*` — the individual runs behind §1-§7 (not

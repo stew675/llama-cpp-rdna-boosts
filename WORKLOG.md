@@ -60,6 +60,20 @@ is re-keyed** from `GGML_SCHED_DEVGATHER` to that same measurement (`covered < h
 refuses every fill: the arm read **338 t/s** against 2045 with the selector staging into it, and carving when the
 selector picks the gather cost 3419 -> 3060 on the split.
 
+**Then a real user-experience run of the field `runme`** (Flash-Next IQ4_NL, 2 cards, `-sm tensor`, `--n-cpu-moe 48`
+pool tier, `-ub 2048`) found a **regression this session introduced**, two defects: (a) the Meta backend's
+per-device ring still defaulted to **8 slots** while the new region sizing held **3**, and because
+`ggml_backend_meta_stage_input` reserves every device's slot before uploading, slots 3-7 failing made it refuse the
+WHOLE input -- every split fell to the scheduler's serial pageable upload (CPU, GPUs idle); the depth is now the
+one number the region is sized from.  (b) the selector staged where the ping-pong **cannot** run: a `-sm tensor`
+split's staged path is Meta's own ring, which measures behind the gather in every arm -- on that shape a 20k
+prompt read **2682 t/s with the gather**, 370-385 with the selector staging, and **1726** after the fix at their
+`-ub 2048` (2682 at `-ub 8192`).  The selector now keeps the gather unless the backend has the slot API.  1 GPU
+unchanged (2392.6 / `43d0b1f4629e`), 2-card GSQ unchanged (3367.3), `check-shlib-symbols.sh` 16/16 (it caught a
+real undefined symbol in the first cut of the depth fix).  The startup slowness in that report was a leftover
+server instance holding 67 GB and both GPUs, not a code path (the same flags load in 20 s; raw device 3.2 GB/s
+O_DIRECT / 6.2 GB/s buffered).
+
 Text identical on four shapes (`43d0b1f4629e` 1 GPU / `e6fb96a8cda2` 2-dev tensor / `a5d2fad1af0f` 3-dev /
 `c3f4da781f01` 122B).  Final 3-cycle medians, 89k prompt: **default 2491.1 vs gather 2118.7 (+17.6 %)**, spreads
 0.6 % / 0.1 %.
