@@ -4454,3 +4454,30 @@ tree, gfx1201 / ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 6
 
 **Record.** `wip/state-stage-per-device/logs/step5-2026-11-28/` (`SUMMARY.md` + the gate arm logs);
 `steps/0005-reach-proof.patch`; `README.md` §5 item 5.
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.019) — this campaign fixes no abort: r364 already removed every 2-D D2H, so what is left to retire is a SHAPE and a COST (`wip/state-stage-per-device/`, correction before STEP 6)
+
+Checked in the tree rather than argued, because the campaign's own documents overstated it (README §0/§3.7/§5 step 6
+corrected in place on 2026-11-28):
+
+1. **There is no 2-D Device->Host copy left in the CUDA backend.**  All three remaining `cudaMemcpy2DAsync` calls are
+   `HostToDevice` (`ggml-cuda.cu`, the KV region's gathered upload and the two split-input splices); every D2H row-block
+   read goes through `ggml_cuda_rows_to_host`, which issues one tight 1-D copy, a DEVICE-to-device gather + chunked 1-D,
+   or one 1-D copy per row.  So r364's refusal cannot fire today and **no abort is live** -- r364 fixed it, by policy.
+2. **The state campaign therefore removes a COST and a SHAPE, not a defect**: the cost is r364's per-row price
+   (207 408 queued copies -> 144 tight, 312 -> 1.8 ms), and the shape is "a destination another device owns", which is
+   what made a 2-D D2H tempting enough for PR #375 to add an owner-2D arm.  For the destinations this campaign
+   allocates, that temptation is gone by construction; `rows_to_host`'s guard stays anyway (a pageable or foreign
+   destination can still arrive).
+3. **The output/layer-input destinations are a UNIFORMITY target with almost no cost attached**, which changes step 6's
+   justification: at `n_outputs == 1` the logits read is ONE 1-D copy per device per step (the `n_copies <= 1`
+   fallback), and **no `d2h:` line in any full server run comes from the output path** (the 144/440 lines in the step-4/5
+   logs are all state saves).  The multi-row population is layer-input extraction (opt-in) and batch embeddings.  So a
+   per-device set for the logits would ADD a host splice per token where today there is one copy -- step 6 must either
+   target the multi-row population only or measure the per-token cost before shipping.
+4. **A campaign document can overstate its own value, and the tree is the only check**: the "the r364 abort lives in the
+   output read" framing survived three steps of records because it was plausible, not because it was verified.  The
+   check takes one `grep` of the copy calls.
+
+**Record.** `wip/state-stage-per-device/HANDOVER-step6-7.md` (§4 states the measured scope), README §0/§3.7/§5 step 6
+corrected in place; the handover carries the state, the machinery, the traps and the open decisions for steps 6-7.

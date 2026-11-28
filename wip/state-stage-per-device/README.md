@@ -39,9 +39,13 @@ per-row class into one queued copy per (window, device).  On the measured save t
 ~99 % of the wall time** (308.9 of a 312.3 ms enqueue).  It does **not** change: a state above the cap (the batched
 path is not used and the synchronous path already takes the fast device-gather arm — 567 MiB in 85 ms), the windowed
 KV (`KV_WINDOW=4096` already reads 0.55x of its own synchronous arm), `-sm layer`, or one GPU.  And the two classes it
-retires are not the same size: the state stage is where the *cost* is, while the r364 abort itself came from the
-**output** buffer's read — so "the abort goes away for free" is contingent on §5 step 6, which is why that is a named
-step with its own arm and not a side effect.
+retires are not the same size, and **this campaign is not an abort fix** (corrected 2026-11-28, after checking the
+tree): r364 already removed every 2-D D2H from the CUDA backend — all three remaining `cudaMemcpy2DAsync` calls are
+`HostToDevice` — so the refusal cannot fire today and no abort is live.  What the campaign removes is (a) the **cost**
+r364's policy paid (one queued copy per row, 312 -> 1.8 ms) and (b) for the destinations **it** allocates, the *shape*
+that made a 2-D D2H tempting at all.  The output and layer-input destinations are still simple device 0's pinned
+allocation read from every device (§5 step 6); that is a *uniformity* target with almost no cost attached (their reads
+are one 1-D copy per device per step at `n_outputs == 1`), not a defect being fixed.
 
 Whether the framework really removes the class is a claim about the code that only the code can settle: step 5's
 census is the proof instrument (`tight > 0`, `per-row == 0` on these destinations, text byte-identical), and until it
@@ -175,7 +179,9 @@ argument)`, 5 rows, device 1, issue #124/#313).  Both get the same treatment fro
 the *same* change with a different consumer:
 
 * the **output** read ends in llama.cpp's contiguous logits/embeddings array, so its splice is per (row, device) —
-  tiny pieces, but it is the arm that aborts today, and it must not be left as the only 2-D D2H in the tree;
+  tiny pieces.  **Corrected 2026-11-28**: it does not "abort today" (r364 removed every 2-D D2H; the logits read is one
+  1-D copy per device per step at `n_outputs == 1`, and no `d2h:` line in any full server run comes from this path).
+  What step 6 buys is that this destination is no longer a foreign-owned allocation — uniformity, not a fix;
 * `buf_layer_inp` (the layer-input buffer, `llama-context.cpp:4258`) is one allocation per context and is read the
   same way.
 
@@ -288,9 +294,13 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    The r378 baseline this is judged against (step 0): 48 `arm=per-row` reads / 207 408 queued copies / 308.9 of the
    312.3 ms enqueue on Flash-Next; 440 `arm=per-row` on the gate shape; the same 207 408 copies over three streams →
    198 ms with 3 devices.
-6. **The output and layer-input buffers** (§3.7) on the same plan: the split `result_output` read (the r364 abort)
-   and `buf_layer_inp` become per-device tight reads, with `LLAMA_OUTPUT_PINNED=0` as the A/B and a multi-row
-   `-sm tensor` arm.  This is the step that makes the tree's *only* remaining 2-D D2H a pageable-caller fallback.
+6. **The output and layer-input buffers** (§3.7) on the same plan: the split `result_output` read and
+   `buf_layer_inp` become per-device tight reads, with `LLAMA_OUTPUT_PINNED=0` as the A/B and a multi-row
+   `-sm tensor` arm.  **Scope, measured before it starts (2026-11-28)**: this is a *uniformity* step, not a fix —
+   r364 already guarantees no 2-D D2H, the logits read is one 1-D copy per device per step, and the multi-row
+   population is `layer_inp` extraction (opt-in) plus batch embeddings.  So the constraint is **do not regress the
+   per-token path**: a per-device set for the logits costs one host splice per step, which at `n_outputs == 1` is
+   strictly *worse* than the single 1-D copy there is today, and must be measured (decode t/s) before it is shipped.
 7. **Flip the default, delete the switch**, and only then decide whether `ggml_cuda_rows_to_host`'s staged/gather
    arms still have a caller.
 

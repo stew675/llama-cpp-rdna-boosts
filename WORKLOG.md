@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.019 (r379-wip) -- `state-stage-per-device` pauses after STEP 5: a handover for steps 6-7, and a correction -- this campaign fixes no abort
+
+**Why the pause.**  Step 6 touches the per-token output read (a hot path) and was going to be taken at the tail of a
+long session; a fresh one with its own context is the better call, so the campaign's live state was written down as
+[`wip/state-stage-per-device/HANDOVER-step6-7.md`](wip/state-stage-per-device/HANDOVER-step6-7.md): the branch and
+commits, the scratch tree and binaries, what steps 0-5 did and measured, the machinery to reuse (the plan query, the
+reader helper, the two `flush_async_dev` bodies as the template), step 6's measured scope and constraint, step 7's list
+(flip, delete, one walker, the promotion ladder and the doc debts), the seven traps that already bit, the four decisions
+only the maintainer can take, the command ladder and the definition of done.
+
+**The correction it carries.**  I had been describing step 6 as the r364 abort fix.  Checked against the tree: there is
+**no 2-D Device->Host copy left in the CUDA backend** -- all three remaining `cudaMemcpy2DAsync` calls are `HostToDevice`
+-- so r364 already guarantees the refusal cannot fire and **no abort is live**.  The campaign removes a *cost* (r364's
+per-row price: 207 408 queued copies -> 144 tight) and, for the destinations it allocates, the *shape* that made a 2-D
+D2H tempting (the thing PR #375's owner-2D arm reached for).  A second measured fact sharpens step 6: at
+`n_outputs == 1` the logits read is already ONE 1-D copy per device per step and no `d2h:` line in any full server run
+comes from the output path -- so per-device output buffers would *add* a host splice per token, and step 6 must either
+target the multi-row population (layer-input extraction, batch embeddings) or measure the per-token cost first.
+README §0, §3.7 and §5 step 6 are corrected in place, and `INVARIANTS.md` records the correction (r379-wip of this
+date) including the general lesson: a campaign document can overstate its own value, and one `grep` of the copy calls
+is the check.
+
+**State at the pause.**  Six commits on `wip/state-stage-per-device` (`925c2950`, `7815b12a`, `c32cf73d`, `9d9aae2f`,
+`90a31481`, `01d4bfc5`); `main` untouched at `2d4fb02f`; nothing in `patches/`, the switch is default **off**, the
+series applies in order to `release.json`'s tree and reproduces the tree; `~/llama-scratch` holds the series plus a
+current build, with `bin-r378base` as the reference.  On the x8 pair the state save went **428.30 -> ~76 ms**, the
+restore turn **1 094 -> 673 ms**, `gate-state-pipe` **1.53x -> 0.38x** sync, with text byte-identical to the synchronous
+arm on every arm and every mode.
+
 ## 261128.018 (r379-wip) -- `state-stage-per-device` STEP 5: the reach is proved by counting classes, and the 3-device geometry question is closed
 
 **What.**  `wip/state-stage-per-device/steps/0005-reach-proof.patch` turns the census into the non-vacuity instrument
