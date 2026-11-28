@@ -35,6 +35,62 @@ strings build-rocm/bin/libllama.so.1.0.0 | grep -c "tight %zu + one-row"    # 1 
 If the tree is dirty with the series, the quickest reset is `git checkout -- . && git clean -fd tests/` then re-apply
 the six patches in order.  **Never** apply a `wip/` patch to `~/llama.cpp` or the fork; the delivery is untouched.
 
+## 1.5 FIRST ACTION: establish the baseline (no code, ~20 minutes)
+
+**Do this before designing or editing anything.**  Step 6 is a per-token path, so its acceptance is a *comparison*, and
+a comparison needs numbers taken from this exact tree on this exact box.  Record them in
+`logs/step6-2026-11-28/BASELINE.md` (create the dir) and cite that file from the step's SUMMARY.
+
+**(a) The per-token rate — the number no step-6 change may regress.**  `llama-bench` in the build dir supports
+`-sm tensor`, `-ncmoe`, `-p 0 -n N` (verified on this box):
+
+```sh
+cd ~/llama-scratch
+HIP_VISIBLE_DEVICES=0,2 ./build-rocm/bin/llama-bench \
+  -m /llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  -sm tensor -ngl 99 -p 0 -n 128 -r 3                       # the x8 pair
+HIP_VISIBLE_DEVICES=0,2 ./build-rocm/bin/llama-bench \
+  -m /llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+  -sm tensor -ngl 99 -ncmoe 10 -p 0 -n 128 -r 3             # the gate shape
+# and once with HIP_VISIBLE_DEVICES=0,1,2 for the 3-device figure
+```
+
+Take the median of 3 repetitions per config, and **re-take it after every step-6 change** on the same configs, same
+session, interleaved (this box drifts: `benchmarks/mtp-adaptive-methodology.md` and INVARIANTS r369 item 11 both record
+it).  A 1-2 % per-token move is the scale that matters — it will not show up in any state arm.
+
+**(b) The state arms still read what the handover says** (sanity: the tree is the step-5 tree):
+
+```sh
+cd ~/llama-cpp-rdna-boosts && export OUTDIR=wip/state-stage-per-device/logs/step6-2026-11-28
+bash wip/state-stage-per-device/probe/run-arm.sh base-check "$HOME/llama-scratch/build-rocm/bin" 15500 \
+     LLAMA_STATE_TIMING=1 LLAMA_STATE_STAGE_PER_DEVICE=1
+```
+
+Expect: shas `05b1745d26b4`/`e87d5320af4b`, KV flush `tight 48 + one-row 589 + strided 0`, **144 `arm=tight`**, 0
+`per-row`.  If those do not match, stop and reconcile before touching step 6.
+
+**(c) Is the multi-row population reachable at all?  This decides whether step 6 has a target.**  Two multi-row reads
+exist, and neither is exercised by the state gate:
+
+1. **layer-input extraction** — reached by a **DFlash/DFlash2/DSpark speculator** reading target layer inputs on the
+   host (`common/speculative.cpp` → `llama_get_embeddings_layer_inp` → `buf_layer_inp`); there is also a *device*
+   variant (`buf_layer_inp_dev`, selected by `llama_set_embeddings_layer_inp_dev`), so the host path is the one in scope.
+   **A DFlash2 draft GGUF is on this box**: `/llm/models/Qwen3.6/35B-A3B/Qwen3.6-35B-A3B-DFlash2-Q8_0.gguf`
+   (spec-type spellings: `draft-dflash`, `draft-dflash2`, `draft-dspark`, see `common/speculative.cpp`).  Run the 35B
+   with `-md ... -spec-type draft-dflash2` and `LLAMA_STATE_TIMING=1`, then count `d2h:` lines that are **not** from a
+   save/restore: those are the layer-input reads, and their `x <rows>` field is the arm's row count.
+2. **batch embeddings** (`n_outputs > 1`): `llama-bench -p 512 -n 0 -embd 1` (verified flag on this build), or a
+   server request with `"embeddings": true` over a multi-token batch.
+
+If **neither** can be driven on this box, step 6's population is empty and the honest outcome is §4's option (c): record
+the decision (the last foreign-owned destination is the once-per-step logits read at one row, which is legal and free)
+and spend the step on the census + the doc debt instead of adding a splice for nothing.
+
+**(d) What the baseline must therefore contain**, one screen: decode t/s per config (×3 reps, median), the state arm's
+shas + class counts, whether each multi-row path is reachable (and on which command), and — if reachable — the row
+count and `d2h:` arm the layer-input/embeddings read currently takes.  That last number is step 6's "before".
+
 ## 2. What is done, and the numbers that matter
 
 | step | what | result |
@@ -85,8 +141,9 @@ device, splice on the host, and let a `false` return fall through to the untouch
 **Do not regress the per-token path.**  A per-device set for the logits adds one host splice per step; at
 `n_outputs == 1` that is strictly worse than the single 1-D copy there is today (~0.6 MB at a 152k vocab).  So:
 
-1. **Measure first**: record the decode rate before touching anything (`llama-bench -p 0 -n 128` on the usual shape, or
-   the server's `predicted_per_second`), because a 1-2 % per-token regression would be invisible in the state arms.
+1. **Measure first — §1.5 is that measurement**, including whether the multi-row population is reachable at all.  Do
+   not start from a design until §1.5(d) is written down: without the "before" numbers there is no acceptance test for
+   a per-token path, and without a reachable multi-row arm there is nothing to convert.
 2. If the splice costs more than it saves for `n_outputs == 1` (**likely**), the honest outcomes are, in order of
    preference: (a) per-device destinations for the **multi-row** population only (layer-inp / batch embeddings) and leave
    the single-row logits read as it is, documenting why; (b) per-device everywhere with the splice, only if the measured
