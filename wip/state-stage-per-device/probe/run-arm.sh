@@ -10,7 +10,7 @@ PORT=18191
 OUT="${OUTDIR:-/tmp/state-probe}/out-$TAG"
 mkdir -p "$OUT"
 ROCM_LIBS="$(ls -d /opt/rocm-10.2.0-gfx120X/lib 2>/dev/null | head -1)"
-env -u LD_LIBRARY_PATH HIP_VISIBLE_DEVICES=0,2 "$@" \
+env -u LD_LIBRARY_PATH HIP_VISIBLE_DEVICES="${DEVS:-0,2}" "$@" \
   "$BIN/llama-server" -m "$MODEL" -sm tensor -ngl 99 -c 65536 -t 8 \
   --cache-ram 8192 --host 127.0.0.1 --port $PORT --no-webui -fa auto -lv 4 \
   > "$OUT/log.txt" 2>&1 &

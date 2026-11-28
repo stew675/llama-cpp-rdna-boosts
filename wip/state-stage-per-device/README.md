@@ -1,6 +1,9 @@
 # state-stage-per-device — give the host-read destination to the device that fills it (r369's guarantee, other direction)
 
-**Status: OPEN — a plan, NOT started; nothing in `patches/`, no block, no knob, no gate change.**  Opened
+**Status: OPEN — STEP 0 (the census) DONE 2026-11-28, opt-in only, nothing in `patches/`, no block, no knob, no
+default moved.**  The census is `steps/0000-census.patch` and its arms are
+[`logs/step0-2026-11-28/SUMMARY.md`](logs/step0-2026-11-28/SUMMARY.md); it corrected two attributions in §1/§3.3
+(see the corrections in place).  Next: §5 step 1, the Meta backend's plan query.  Opened
 2026-11-28 on the maintainer's instruction, when contributor **PR #375** was assessed and **held** (not rejected):
 its fix is measured and correct, but it patches the *copy* where the *destination* is the defect.  The submission
 and its assessment are kept here (`held-pr375/`, [`PR375-ASSESSMENT.md`](PR375-ASSESSMENT.md)); if this campaign
@@ -49,11 +52,23 @@ The interesting column is the *inside* of one save, because it names the mechani
 | the recurrent/GDN state (mirrored, **tight** destination) | 73 / 112.6 MiB | **0.4 ms** | 23.2 ms (4.7 GiB/s) |
 | the column-split KV (**strided** into device 0's stage) | 109 / 226.5 MiB | **313.2 ms** | 71.4 ms (3.1 GiB/s) |
 
-Same function, same stream, same run.  The tight read is one 1-D `cudaMemcpyAsync` per piece
-(`ggml-cuda.cu:3926`); the strided one falls to the per-row loop (`ggml-cuda.cu:3956`) — one queued 1-D copy per
-token row per (tensor, device) piece, of the order of 10^5 submissions for this size (4 290 rows against ~109
-pieces), i.e. ~0.7 µs of pure submission cost each.  **The enqueue cost, not the link, is the wall time**, and the
-stride exists only because each device's slice of a row must land at `nb[1]` inside device 0's buffer.
+Same function, same stream, same run.  The tight read is one 1-D `cudaMemcpyAsync` per piece; the strided one
+falls to the per-row loop (`ggml-cuda.cu:3956`) — one queued 1-D copy per token row per (tensor, device) piece, of
+the order of 10^5 submissions for this size (4 290 rows against ~109 pieces), i.e. ~0.7 µs of pure submission cost
+each.  **The enqueue cost, not the link, is the wall time**, and the stride exists only because each device's
+slice of a row must land at `nb[1]` inside device 0's buffer.
+
+**Corrected by step 0's census (2026-11-28, §5 step 0, `logs/step0-2026-11-28/SUMMARY.md`).**  Three numbers in
+the paragraph above are aggregate and two of them are attributed to the wrong function:
+
+* the mirrored recurrent state never enters the row-block path at all — the Meta backend's MIRRORED branch reads a
+  whole tensor through `get_tensor_async` (one queued 1-D copy per piece, `ggml_backend_cuda_get_tensor_async`),
+  **not** `ggml-cuda.cu:3926`'s tight branch; that branch is currently reached by **nothing** on these shapes;
+* the strided read is **48 reads = 24 windows × 2 devices** of `512 B × 4 321 rows` at a `512/1024` pitch per save,
+  i.e. **207 408 queued 1-D copies** (≈1.49 µs of wall each), and they span **308.9 of the 312.3 ms** enqueue;
+* the other **85 windows (125.2 MiB)** of the same flush are already one queued 1-D copy each (the inertness
+  control), and above the cap the synchronous path takes the **staged** (device-gather) arm — which is why a
+  567 MiB state reads in 85 ms.
 
 ## 2. Why the destination is the defect, not the copy
 
@@ -100,11 +115,17 @@ No 2-D D2H anywhere, so:
   was built for).
 
 **3.3 The splice.**  After the caller's existing synchronize, the per-device packed slices are interleaved into the
-caller's buffer by **host** work: one `llama_state_copy_piece` per (window, device) — the same list, the same
-`llama_state_copy_pieces` machinery and the same `LLAMA_STATE_COPY_THREADS` streaming copy that already performs
-this exact copy today (stage → caller), only sourced from N packed regions instead of one interleaved one.  Host
-copy count is unchanged; what changes is that the *stride* is now on the source side of a `memcpy` instead of inside
-a DMA descriptor.
+caller's buffer by **host** work: the same `llama_state_copy_pieces` machinery and the same `LLAMA_STATE_COPY_THREADS`
+streaming copy that already performs this copy today (stage → caller), only sourced from N packed regions instead of
+one interleaved one.
+
+**The host copy count is NOT unchanged** (corrected at step 0): today the stage is *already interleaved exactly like
+the caller's blob*, so the paste is **one contiguous memcpy per window** — that is the run the `copy+wait` field
+times.  With a packed per-device stage the same splice becomes **n_rows × n_devs pieces** per axis-0 window (8 580
+pieces of ≈27 KiB for the Flash-Next KV window), because the stride has moved to the source side of a memcpy.  It is
+still ≈30 ms of host bandwidth (the same bytes either way), and PR #375's device scatter pays exactly the same
+interleave — but the gate must therefore watch `copy+wait`, not only `enqueue`, and the census's `host-copy` field is
+where the change has to show up.
 
 **3.4 The plan (the only genuinely new surface).**  The frontend cannot compute the splice: the split geometry is
 the Meta backend's (`ggml-backend-meta.cpp:2858`'s axis-0 branch already computes exactly `nbytes` per device and
@@ -158,10 +179,20 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
 
 ## 5. The plan, in order (each step gated before the next)
 
-0. **Census first, no behaviour change.**  Add a `state stage:` line to `flush_async` (pieces, windows, MiB, how
-   many were tight, per-device shares) and to `ggml_cuda_rows_to_host` (which arm each read took).  Run the §1 arms
-   and the gate on r378.  This is the non-vacuity instrument for every later step; without it a "no change" arm is
-   indistinguishable from a spliced one.
+0. **Census first, no behaviour change — DONE (2026-11-28, r378).**  `steps/0000-census.patch`; the arms, the
+   numbers and what each line proves are in [`logs/step0-2026-11-28/SUMMARY.md`](logs/step0-2026-11-28/SUMMARY.md).
+   What was built differs from the plan in three places, and the differences are findings rather than taste:
+   * the frontier line is `state stage: dest <buft> on <dev>, <MiB> (requested), grow-only` (on (re)allocation), not
+     a per-flush one: every device's pinned type is named `ROCm_Host`, so the **device** is the load-bearing field,
+     and at step 2 the same line names N regions (which is how the new path proves it ran);
+   * the per-flush line carries `windows, MiB, groups, host-copy pieces, row-aligned a/n` — `host-copy` is the field
+     §3.3's cost must move (see the correction there), and `row-aligned` is the vacuity guard;
+   * the backend line is `d2h: dev <d> arm=<tight|staged|per-row> <size> B x <rows> rows, pitches a/b, span MiB,
+     sync=<0|1>`, and a MIRRORED window never appears in it (it reads through `get_tensor_async`).  A whole-tensor
+     census line was added to `get_tensor_async` and then **removed**: that function serves non-state reads too
+     (577-653 lines per flush interval), so it was noise rather than proof.  The flush's arithmetic is stated the
+     other way round: the `d2h` spans add up to its MiB **minus the windows that never enter the row-block path**,
+     and that remainder is the inertness population.
 1. **The plan query** (§3.4) on the Meta backend, with the default for other backends, plus a unit arm in
    `tests/test-llama-context` or a small harness: for each state tensor shape of a 2/3-device split, the plan's
    `sum_j dst_size == size` and its offsets are inside their region.  Nothing else proceeds until that holds.
@@ -171,8 +202,12 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    single-stage path on every arm (a splice bug is a torn state, i.e. a silent wrong answer, so the oracle is the
    existing synchronous arm, never "the text looks fine").
 4. **The restore mirror** (§3.5), same arm structure.
-5. **The census must prove the reach**: on the two-device shape the `tight=` count must be > 0 and the async
-   per-row loop must read 0 for these destinations.  A step whose census reads 0 is vacuous — the r221 rule.
+5. **The census must prove the reach**: on the two-device shape the `tight` count must be > 0 and the async
+   per-row loop must read 0 for these destinations.  A step whose census reads 0 is vacuous — the r221 rule.  The
+   r378 baseline this is judged against, measured at step 0: **Flash-Next** 48 reads/save (`24 windows × 2 devices`,
+   `512 B × 4 321 rows`, `pitches 512/1024`), 207 408 queued copies, 308.9 ms of the 312.3 ms enqueue; **the gate's
+   own shape** 440 reads (`arm=per-row` in every batched arm, `arm=staged` in the `sync` arm); **3 devices** the
+   same 207 408 copies over three streams → 198 ms.
 6. **The output and layer-input buffers** (§3.7) on the same plan: the split `result_output` read (the r364 abort)
    and `buf_layer_inp` become per-device tight reads, with `LLAMA_OUTPUT_PINNED=0` as the A/B and a multi-row
    `-sm tensor` arm.  This is the step that makes the tree's *only* remaining 2-D D2H a pageable-caller fallback.
@@ -183,9 +218,16 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
 
 Owning gate: **`scripts/gate-state-pipe.sh` (MANIFESTS gate 10)**, which is also the campaign's *performance* oracle
 for this class — it compares the batched save+load against the synchronous arm inside one run, which is how the
-r286 cliff was caught.  On r378 base it reads **pipe 64.7 ms vs sync 42.2 ms (1.53x)**; with PR #375's 0001 it reads
-**18.8 ms (0.45x)**, and with `KV_WINDOW=4096` **23.4 ms (0.54x)**.  A per-device stage must land at least as good
-as the 0001 reference, on both arms:
+r286 cliff was caught.  On r378 base it reads **pipe 64.7 ms vs sync 42.2 ms (1.53x)** (re-measured at step 0:
+1.52x / 1.57x, `KV_WINDOW=4096` **0.55x** — where r378 is already *faster* than its own synchronous arm); with PR
+#375's 0001 it reads **18.8 ms (0.45x)**, and with `KV_WINDOW=4096` **23.4 ms (0.54x)**.
+
+**The acceptance criterion, as decided by the maintainer on 2026-11-28: correctness first — performance is a
+side-effect if it happens.**  The 0001 parity figure stays the **target**, and the maintainer expects better (an
+earlier session's measurement suggested it); but a step is **not** failed for landing short of 0001 as long as the
+campaign's own claims hold: no 2-D D2H by construction, the census proves the reach (§5 step 5), and every arm's
+restored text is byte-identical to the synchronous arm cycle by cycle.  What is *not* acceptable is a performance
+win bought with a torn state, or a slower arm reported as a pass because its text matched.  The ladder:
 
 * `scripts/gate-state-pipe.sh` — all four arms, **with and without `KV_WINDOW`** (the windowed region's state copies
   are issue #313's, and the gate doc requires both);
@@ -244,15 +286,47 @@ bash probe/run-arm.sh base-short "$HOME/llama-scratch/build-rocm/bin-r378base" 1
 compare `wall` across processes.  The extracted arms of 2026-11-28 are in
 [`logs/arms-2026-11-28.txt`](logs/arms-2026-11-28.txt).
 
+**The campaign's own code lives in [`steps/`](steps/)**, one patch per completed step, each cut against
+`release.json`'s tree and applied with `scripts/scratch-tree.sh arm steps/NNNN-*.patch` (or `git apply` in a clean
+`~/llama-scratch`); the patch is a record, and the work is squashed at the end.  The census (step 0) is
+`steps/0000-census.patch`; the arms it produced are in `logs/step0-2026-11-28/` with their `SUMMARY.md`.
+
+Two run-recipe facts learned at step 0:
+
+* **`LLAMA_STATE_TIMING=1` must be exported for the GATE too**, not just the probe arms, or its logs carry no
+  census at all (`scripts/gate-state-pipe.sh` does not set it and cannot be told to per arm).  Exporting it is safe:
+  the gate's oracles are the API-reply hashes, not the log.
+* the probe scripts take **`DEVS=0,1,2`** for the 3-device arm (default `0,2`, the x8 pair); the greedy text is a
+  per-device-count reference, so a 3-device arm is for geometry, never for a hash comparison.
+* **`DIAGNOSTIC.md`'s `LLAMA_STATE_TIMING` row is deliberately NOT updated yet**: the census lines it would list are
+  campaign code in `wip/`, not in `patches/`, and a delivery doc must not describe behaviour the delivery does not
+  ship.  The row update (per-flush `state stage:`, the `dest ... on <device>` line, and the `d2h: arm=` line) is owed
+  at promotion, in the same change that folds the census into block 12/14.
+* the probe's `--- faults: N` line is a crude grep and reads **2 on a clean run** (it matches
+  `common_fit_params`' "clean refusal rather than an allocator abort" WARN).  `scripts/check-gpu-faults.sh` is the
+  authority.
+
 ## 9. Numbers of record (do not re-derive)
 
 2026-11-28, gfx1201, ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 65536`:
 
 * r378's column-split state read enqueues at **0.6-0.7 µs per row copy** (313 ms / 226.5 MiB in 109 pieces);
-  the *same* save's mirrored state read enqueues **0.4 ms for 112.6 MiB** because it is tight.
+  the *same* save's mirrored state read enqueues **0.4 ms for 112.6 MiB** because it is tight.  **Measured exactly
+  at step 0** (census, `logs/step0-2026-11-28/SUMMARY.md`) and the aggregate above superseded: the strided read is
+  **48 reads = 24 windows × 2 devices** of `512 B × 4 321 rows` at a `512/1024` pitch, i.e. **207 408 queued 1-D
+  copies** at ≈1.49 µs of wall each, and they span **308.9 of that flush's 312.3 ms enqueue**; the mirrored
+  (MIRRORED) windows never enter the row-block path at all (one `get_tensor_async` 1-D copy each), and the
+  `tight` arm of `ggml_cuda_rows_to_host` is reached by **nothing** on these shapes.  Above the cap the synchronous
+  path takes the **`staged`** (device-gather) arm — 567.4 MiB in 85 ms, `48 reads × 17 220 rows, sync=1` — so the
+  slow form is specifically the *async* per-row loop, i.e. the batched path's inability to synchronize.
 * `gate-state-pipe.sh` on r378: pipe **64.7 ms (1.53x sync)**; with `0001`: **18.8 ms (0.45x)**;
   with `0001` + `KV_WINDOW=4096`: **23.4 ms (0.54x)**.  Both PASS on the arm; r378 passes at 1.53x, i.e. the
-  gate's 3x bound does not see this class — the *ratio* is the number to keep, not the pass.
+  gate's 3x bound does not see this class — the *ratio* is the number to keep, not the pass.  **Step 0 re-measured
+  all three on the census build: 66.48 ms / 1.52x, 66.53 ms / 1.57x (`LLAMA_STATE_TIMING=1`), `KV_WINDOW=4096`
+  23.94 ms / 0.55x**, all PASS, text byte-identical on the four arms.  Note what that means for the acceptance
+  criterion: on the **windowed** shape r378 already reads 0.55x, so there is nothing owed to `0001` there.
+  The gate's own census is the campaign's cleanest target: in its `sync` arm all 440 row-block reads are
+  `arm=staged, sync=1`, in every batched arm all 440 are `arm=per-row, sync=0`.
 * 0002 is a **regression** on this box at 566 MiB (above) and does not fix anything below the cap that 0001 does
   not fix better.
 * The r369 pattern does **not** apply to this D2H path as-is: r369's slots are VRAM staging for a compute consumer,

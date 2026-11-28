@@ -1,0 +1,126 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f12f729b8..499dfbd00 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3906,6 +3906,34 @@ static char * ggml_cuda_kv_region_dev_stage(int device, size_t need, std::unique
+ //   * one 1-D copy per row otherwise: the ASYNC form, which must not synchronize (the caller batches many reads
+ //     behind one backend synchronize), and the small block the staging pair would only slow down.
+ // `GGML_CUDA_BOUNCE_MIN=0` keeps the per-row arm selectable, as it does for the pageable bounce.
++
++// The device->host read census (LLAMA_STATE_TIMING=1, the same diagnostic that splits the batched state copy's
++// timing, so ONE variable turns on every line of it).  It exists for wip/state-stage-per-device/: a per-device
++// destination should move every strided state read onto the `tight` arm and leave the per-row loop at zero rows,
++// and a pass reads its own lines back by their SPAN total against the flush that produced it (below), never by "a
++// tight line appeared" -- this serves the KV region, the 2-D getters and every other async whole-tensor read too.
++//
++// `arm` is which form the read took: `tight` = one 1-D copy of a block whose two pitches are its width, `per-row` =
++// one 1-D copy per row (the strided async form), `staged` = the device gather + chunked 1-D + host scatter.
++// `span` is the destination extent the read fills.
++//
++// A MIRRORED state window does NOT appear here at all: the meta backend's MIRRORED branch reads a whole tensor
++// through `get_tensor_async` (ggml-backend-meta.cpp, GGML_BACKEND_SPLIT_AXIS_MIRRORED), which never reaches
++// ggml_cuda_rows_to_host -- measured on r378, and it corrects a reading of that arm: the mirrored recurrent state's
++// "one 1-D copy per piece" is that function (ggml-cuda.cu, ggml_backend_cuda_get_tensor_async), not the tight
++// branch of the row-block path.  So a flush's census lines add up to its MiB MINUS its mirrored windows, and that
++// remainder is the mirrored population, which must not move.
++static void ggml_cuda_d2h_census(const char * arm, int device, size_t size, size_t n_copies,
++        size_t stride_tensor, size_t stride_data, bool sync) {
++    static const bool on = getenv("LLAMA_STATE_TIMING") != nullptr;
++    if (!on) {
++        return;
++    }
++    const size_t span = n_copies > 0 ? (n_copies - 1) * stride_data + size : 0;
++    GGML_LOG_INFO("d2h: dev %d arm=%s %zu B x %zu rows, pitches %zu/%zu, span %.2f MiB, sync=%d\n", device, arm, size,
++            n_copies, stride_tensor, stride_data, (double) span / 1048576.0, (int) sync);
++}
++
+ static void ggml_cuda_rows_to_host(int device, const char * src, void * data, size_t size, size_t n_copies,
+         size_t stride_tensor, size_t stride_data, cudaStream_t stream, bool sync) {
+     if (n_copies == 0 || size == 0) {
+@@ -3928,6 +3956,7 @@ static void ggml_cuda_rows_to_host(int device, const char * src, void * data, si
+         if (sync) {
+             check(cudaStreamSynchronize(stream));
+         }
++        ggml_cuda_d2h_census("tight", device, size, n_copies, stride_tensor, stride_data, sync);
+         return;
+     }
+     // `size <= ggml_cuda_pin_chunk_bytes`: a row bigger than the staging pair cannot be staged at all (the chunk
+@@ -3950,6 +3979,7 @@ static void ggml_cuda_rows_to_host(int device, const char * src, void * data, si
+                     memcpy((char *) data + (e0 + e) * stride_data, pin + e * size, size);
+                 }
+             }
++            ggml_cuda_d2h_census("staged", device, size, n_copies, stride_tensor, stride_data, sync);
+             return;
+         }
+     }
+@@ -3959,6 +3989,7 @@ static void ggml_cuda_rows_to_host(int device, const char * src, void * data, si
+     if (sync) {
+         check(cudaStreamSynchronize(stream));
+     }
++    ggml_cuda_d2h_census("per-row", device, size, n_copies, stride_tensor, stride_data, sync);
+ }
+ 
+ static void ggml_backend_cuda_kv_region_rows_to_host(ggml_backend_cuda_buffer_context * ctx, const char * src, void * data,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index b34f383b7..bfc8c8c3f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5155,6 +5155,22 @@ public:
+             llama_state_copy_pieces(pcs, grp[g], grp[g + 1], n_copy_threads);
+         }
+         if (st_timing) {
++            // census (LLAMA_STATE_TIMING): the population this flush hands the backends, and what the host then
++            // copies.  `row-aligned` is the precondition for ANY row-block read (a window that does not cover whole
++            // rows cannot be read row by row), so a flush that reads 0 here has nothing for that path to do and a
++            // "no change" arm on it proves nothing.  `host-copy` is one contiguous run per window TODAY because the
++            // stage is already interleaved exactly like the caller's blob; a per-device packed stage makes it
++            // n_rows x n_devs pieces (the stride moves to the source side of a memcpy), which is the one cost this
++            // census must keep visible rather than argue about.  The backend's `d2h:` lines between this flush and
++            // the previous one add up to this MiB MINUS the flush's mirrored windows (those read through
++            // `get_tensor_async`, which never enters the row-block path, and must not move), so the remainder is the
++            // mirrored population and an unexplained shortfall would be a read that escaped the census.
++            size_t n_aligned = 0;
++            for (const auto & w : winfos) {
++                n_aligned += llama_state_copy_window_ok(w.tensor, w.offset, w.size) ? 1 : 0;
++            }
++            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, %zu group(s), host-copy %zu piece(s), row-aligned "
++                           "%zu/%zu\n", winfos.size(), total / 1048576.0, n_grp, pcs.size(), n_aligned, winfos.size());
+             const int64_t t_end = ggml_time_us();
+             LLAMA_LOG_INFO("state get: %zu pieces, %.1f MiB in %zu group(s): enqueue %.2f ms, copy+wait %.2f ms "
+                            "(%.1f GiB/s), total %.2f ms\n", winfos.size(), total / 1048576.0, n_grp,
+@@ -5290,6 +5306,16 @@ public:
+             }
+         }
+         if (st_timing) {
++            // the restore side's census (see the save side's note): the population this flush packs, and what the
++            // host copies.  A window here is packed whole into the stage, so a per-device stage splits it exactly as
++            // the save side does, in the opposite direction.
++            size_t n_aligned = 0;
++            for (const auto & r : rinfos) {
++                n_aligned += llama_state_copy_window_ok(r.tensor, r.offset, r.size) ? 1 : 0;
++            }
++            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, %zu group(s), host-copy %zu piece(s), row-aligned "
++                           "%zu/%zu (restore)\n", rinfos.size(), total / 1048576.0, grp.size() - 1, pcs.size(),
++                           n_aligned, rinfos.size());
+             LLAMA_LOG_INFO("state set: %zu pieces, %.1f MiB in %zu group(s): pack+enqueue %.2f ms\n", rinfos.size(),
+                            total / 1048576.0, grp.size() - 1, (ggml_time_us() - t_pack) / 1e3);
+         }
+@@ -5817,6 +5843,18 @@ uint8_t * llama_context::state_stage(size_t size) {
+         if (buf_state_stage == nullptr) {
+             return nullptr;
+         }
++        // census (LLAMA_STATE_TIMING): WHICH allocation the batched state copy reads into.  Every device's pinned
++        // host buffer type is named the same (`ROCm_Host`), so the DEVICE is the load-bearing field: under `-sm
++        // tensor` this names simple device 0, i.e. one device's allocation read by all of them -- the destination
++        // shape r379-wip measured at 313 ms of enqueue, and what wip/state-stage-per-device/ replaces with one
++        // region per device (so this line is also how the new path proves it ran).
++        static const bool st_timing_stage = getenv("LLAMA_STATE_TIMING") != nullptr;
++        if (st_timing_stage) {
++            ggml_backend_dev_t sdev = ggml_backend_buft_get_device(buft);
++            LLAMA_LOG_INFO("state stage: dest %s on %s, %.1f MiB (%.1f MiB requested), grow-only\n",
++                    ggml_backend_buffer_name(buf_state_stage.get()), sdev != nullptr ? ggml_backend_dev_name(sdev) : "?",
++                    ggml_backend_buffer_get_size(buf_state_stage.get()) / 1048576.0, size / 1048576.0);
++        }
+     }
+     return (uint8_t *) ggml_backend_buffer_get_base(buf_state_stage.get());
+ }

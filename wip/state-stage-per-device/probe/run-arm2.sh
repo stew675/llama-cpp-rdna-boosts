@@ -7,7 +7,7 @@ MODEL=/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
 PORT=18192
 OUT="${OUTDIR:-/tmp/state-probe}/out-$TAG"
 mkdir -p "$OUT"
-env -u LD_LIBRARY_PATH HIP_VISIBLE_DEVICES=0,2 LLAMA_STATE_TIMING=1 \
+env -u LD_LIBRARY_PATH HIP_VISIBLE_DEVICES="${DEVS:-0,2}" LLAMA_STATE_TIMING=1 \
   "$BIN/llama-server" -m "$MODEL" -sm tensor -ngl 99 -ncmoe 10 -c 16384 -t 8 \
   --parallel 1 --cache-ram 8192 --host 127.0.0.1 --port $PORT --no-webui -fa auto -lv 4 \
   > "$OUT/log.txt" 2>&1 &

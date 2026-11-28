@@ -4267,3 +4267,51 @@ fallback's new meaning) and `DIAGNOSTIC.md` §28 (`MOE_EXPERT_CACHE_TABLES` is r
   5. **r369's destination guarantee is what removed the old ring's occasional refusals, and it is the part that
      transfers here**: its slots are VRAM staging for a compute consumer, so the *pipeline* does not transfer to a
      D2H whose consumer is the host (a ring there still needs a drain point at ring reuse and for the tail).
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.013) — the state-copy census: the ASYNC per-row loop is the whole of the wall time, `staged` is what the synchronous path already does, and the `tight` arm is reached by nothing (`wip/state-stage-per-device/` STEP 0)
+
+Measured with the campaign's own census (`wip/state-stage-per-device/steps/0000-census.patch`, lines `state stage:`
+and `d2h:`, gated by `LLAMA_STATE_TIMING=1`; arms in `wip/state-stage-per-device/logs/step0-2026-11-28/`), gfx1201 /
+ROCm 10.2, on `v18-919794500-r378` (`d4dd34a93`).  This entry corrects three readings of the r379-wip entries above,
+which were taken from aggregates and from the `LLAMA_STATE_TIMING` enqueue/copy split alone.
+
+1. **The enqueue is exactly the async per-row loop, and its population is now counted.**  One Flash-Next GSQ-RCO
+   IQ3_XXS save at 4 321 cells (`-sm tensor -c 65536 --cache-ram 8192`, x8 pair): the column-split flush is 109
+   windows / 226.5 MiB, and **48 of its reads are row-block reads — 24 axis-0 windows x 2 devices**, each
+   `512 B x 4 321 rows` at `pitches 512/1024` (a 512-B device row landing at a 1024-B destination pitch, which is
+   what makes it non-tight).  That is **207 408 queued 1-D copies**, they span **308.9 ms of the flush's 312.3 ms
+   enqueue** (save total 427.1-434.4 ms), and the cost is ≈1.5 µs per copy of aggregate wall (~3.0 µs per copy per
+   device stream).  The 109 pieces / "~0.7 µs each" reading above is superseded: pieces are *windows*, not copies.
+2. **A MIRRORED state window never enters the row-block path, and `ggml_cuda_rows_to_host`'s `tight` arm is reached
+   by NOTHING on these shapes.**  The Meta backend's MIRRORED branch reads a whole tensor through
+   `get_tensor_async` (one queued 1-D copy per piece, `ggml_backend_cuda_get_tensor_async`), so the mirrored
+   recurrent state's 0.4 ms enqueue for 112.6 MiB is *that* function, not `ggml-cuda.cu:3926`.  `get_tensor_2d_async`
+   also falls back to `get_tensor_async` when `n_copies <= 1` (`ggml-backend.cpp`), which is a second route into the
+   same non-logging class.  Consequence for any copy-shape change here: a `tight > 0` criterion is only meaningful
+   once the destination is packed, and the read forms must be attributed per arm (`tight` / `staged` / `per-row`),
+   never by timing.
+3. **Above `LLAMA_STATE_ASYNC_MAX_MIB` the synchronous path takes the `staged` arm** (device gather + chunked 1-D +
+   host scatter, `sync=1`): a 567.4 MiB state reads in **85 ms** as `48 x 512 B x 17 220 rows`.  So the slow form is
+   specifically the **ASYNC** one — a batched read may not synchronize (r364's own reasoning) — and not row-blocks
+   per se.  A per-device destination is what lets both forms become one tight copy.
+4. **On the owning gate's shape the arms are literally "gather on the device" vs "one copy per row".**
+   `scripts/gate-state-pipe.sh` on r378: the `sync` arm (`LLAMA_STATE_ASYNC=0`) issues **440 reads, all
+   `arm=staged, sync=1`**; every batched arm (`pipe`, `pipe1`, `copy0`, `read1`) issues **440, all `arm=per-row,
+   sync=0`**.  Ratio re-measured at step 0: **1.52x** (66.48 vs 43.63 ms) and **1.57x** with `LLAMA_STATE_TIMING=1`
+   exported, `KV_WINDOW=4096` **0.55x** (23.94 ms) — i.e. on the *windowed* shape r378 is already faster than its
+   own synchronous arm, so PR #375's `0001` owes nothing there.  The gate's own 165.3 MiB flush is **40 reads =
+   20 windows x 2 devices** x 5 246 rows (209 840 copies).
+5. **The wall time scales with the per-stream queue depth, not with the copy count.**  The same 207 408 copies on a
+   3-device `-sm tensor` split (0,1,2) enqueue in **198.13 ms** against 312.29 ms on two — but the read count is 48
+   in both and the *window* count falls from 24 to 16 (`24 x 2` -> `16 x 3`), while the destination pitch stays
+   `512/1024`, i.e. a 3-way split does not widen the row.  Which windows drop out of the 2-D class, and why the
+   pitch stays 2-way, are for the plan query (STEP 1) — they are not inferable from sizes.
+6. **A flush's census arithmetic is stated as a remainder.**  The `d2h` spans add up to the flush's MiB *minus* the
+   windows that never enter the row-block path: on the Flash-Next save, 101.3 MiB of 226.5 MiB is the 2-D class and
+   **125.2 MiB across 85 windows** is one queued 1-D copy each (the inertness population, which must not move).  A
+   whole-tensor census line inside `get_tensor_async` is NOT usable as evidence: that function serves non-state
+   reads too (measured 577-653 lines per flush interval), so it was added and removed again.
+
+**Record.** `wip/state-stage-per-device/logs/step0-2026-11-28/SUMMARY.md` (every arm, with the per-flush
+breakdown); `steps/0000-census.patch`; `README.md` §1/§3.3/§5/§8/§9 corrected in place; `DIAGNOSTIC.md`'s
+`LLAMA_STATE_TIMING` row is **owed at promotion**, not updated now (the lines are campaign code, not delivery).

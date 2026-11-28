@@ -53,4 +53,14 @@ unpinned arm lets `-sm tensor` enumerate the iGPU and abort at load with `invali
 
 An env var passed after `NCH` is a server environment variable (`GGML_CUDA_ROWS_ASYNC_GATHER=0`,
 `GGML_CUDA_ROWS_OWNER_2D=0`, `LLAMA_STATE_TIMING=1`, ...), which is how the kill-switch and A/B arms in §1 were
-taken.
+taken.  **`DEVS=0,1,2`** (or any HIP visible list) overrides the pinned x8 pair for the 3-device arm; the greedy text
+is a per-device-count reference, so a 3-device arm is for geometry, never for a hash comparison.
+
+The `--- faults: N` line each script prints is a **crude grep** (`GGML_ASSERT|abort|MEMORY_FAULT|page fault`) and
+reads **2 on a clean run on this box**: it matches `common_fit_params`' "always ends in a clean refusal rather than
+an allocator abort" warning.  `scripts/check-gpu-faults.sh --log <file>` is the authority.
+
+Campaign state is measured with `LLAMA_STATE_TIMING=1` on **both** the probe arms and the gate (the gate does not set
+it, so export it: `LLAMA_STATE_TIMING=1 KEEPOUT=... ./scripts/gate-state-pipe.sh`).  The census lines it turns on
+(`state stage:`, `d2h:`) and what each one proves are in [`../steps/0000-census.patch`](../steps/0000-census.patch)
+and [`../logs/step0-2026-11-28/SUMMARY.md`](../logs/step0-2026-11-28/SUMMARY.md).

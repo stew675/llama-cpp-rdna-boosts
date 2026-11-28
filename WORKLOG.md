@@ -16,6 +16,51 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.013 (r379-wip) -- `state-stage-per-device` STEP 0: the census is in, and it counts the copies instead of arguing about them (no behaviour change, nothing in `patches/`)
+
+**Why.**  [`wip/state-stage-per-device/`](wip/state-stage-per-device/README.md) attacks the 313 ms state-save
+enqueue at its *destination* — `state_stage()` and `output_host_buft()` allocate simple device 0's pinned type, so
+every device of a `-sm tensor` split reads into one device's allocation at that allocation's row pitch.  §5 step 0
+is the census that has to make every later step provable, so it went in first, alone, with no behaviour change
+(`wip/state-stage-per-device/steps/0000-census.patch`: one `state stage:` line per flush and per stage (re)allocation
+in `llama-context.cpp`, one `d2h: dev <d> arm=<tight|staged|per-row> ...` line per row-block read in
+`ggml-cuda.cu`, both under the existing `LLAMA_STATE_TIMING`).
+
+**What it measured** (r378, gfx1201, ROCm 10.2, x8 pair; every arm, shas and per-flush breakdown in
+[`logs/step0-2026-11-28/SUMMARY.md`](wip/state-stage-per-device/logs/step0-2026-11-28/SUMMARY.md)).  The §9 numbers
+**reproduce on both builds**: Flash-Next nch 15 500 saves **428.30 / 502.48 / 373.10 ms** (base) against
+**427.11 / 500.32 / 375.69** (census), shas identical; nch 60 000 above the cap **85.15 / 89.10 / 77.33** against
+**85.43 / 89.48 / 78.31**; the 35B-A3B gate shape's 165.3 MiB read enqueues at **317 / 305 / 305 ms**; the gate
+reads **1.52x** sync (66.48 vs 43.63 ms), **1.57x** with the census exported, `KV_WINDOW=4096` **0.55x** (23.94 ms),
+all PASS with byte-identical text on four arms and `check-gpu-faults.sh` clean.
+
+**Three of the campaign's own claims were wrong and are corrected in place** (`INVARIANTS.md` r379-wip, the entry of
+this date item 1-6):
+
+1. the strided read is **48 reads = 24 windows x 2 devices** of `512 B x 4 321 rows` at a `512/1024` pitch —
+   **207 408 queued copies**, ~1.5 µs of wall each, spanning **308.9 of the 312.3 ms** enqueue.  "226.5 MiB in 109
+   pieces, ~0.7 µs each" counted windows as copies;
+2. the mirrored recurrent state's fast read is **not** `ggml-cuda.cu:3926`'s tight branch — a MIRRORED window reads
+   through `get_tensor_async` and never enters the row-block path, and `tight` is currently reached by **nothing** on
+   these shapes.  That also means the campaign's step-5 criterion ("`tight > 0`") is only meaningful once the
+   destination is packed, and README §5/§9 now say so;
+3. above the cap the synchronous path takes the **`staged`** arm (device gather + chunked 1-D + scatter): 567.4 MiB
+   in 85 ms.  So the slow form is the **async** per-row loop — a batched read may not synchronize — not row-blocks
+   per se, and the gate's own shape shows the pair literally: `sync` = 440 reads `staged`, every batched arm = 440
+   reads `per-row`.
+
+**Also measured, carried into STEP 1 rather than guessed**: a 3-device split runs the same 207 408 copies over three
+streams in **198 ms** (the wall follows the per-stream queue depth), the 2-D *window* count falls 24 -> 16 while the
+read count stays 48, and the destination pitch stays 2-way (`512/1024`) on a 3-way split.  The census's arithmetic is
+a remainder: 101.3 MiB of the 226.5 MiB flush is the row-block class and 125.2 MiB across 85 windows is one queued
+1-D copy each — the inertness population.  A `get_tensor_async` census line was tried and **removed** (that function
+serves non-state reads: 577-653 lines per flush interval), and `DIAGNOSTIC.md`'s `LLAMA_STATE_TIMING` row is
+deliberately **not** updated yet — the lines are campaign code, so the doc owes them at promotion.
+
+**Next.**  STEP 1: the Meta backend's `get_tensor_split_plan` query, sized for a **per-device run list** (a
+multi-segment/multi-repeat window has one contiguous source run and several destination runs, which the one-piece
+form in README §3.4 would silently truncate).  No block, no default and no delivery file is touched by any of this.
+
 ## 261128.012 (r379-wip) -- PR #375 is HELD, not rejected: its fix is measured (4-6x) and it patches the copy where the DESTINATION is the defect, so the work moves to `wip/state-stage-per-device/`
 
 **Why.**  Contributor PR [#375](https://github.com/stew675/llama-cpp-rdna-boosts/pull/375) (`wip/rows-gather-r366`,
