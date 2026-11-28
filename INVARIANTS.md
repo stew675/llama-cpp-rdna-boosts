@@ -4403,3 +4403,29 @@ tree, gfx1201 / ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 6
 
 **Record.** `wip/state-stage-per-device/logs/step3-2026-11-28/` (`SUMMARY.md` + the per-arm gate logs);
 `steps/0003-tight-read-splice.patch`; `README.md` §5 item 3.
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.017) — a split plan is read-shaped, so a MIRRORED run needs an explicit WRITE fan-out, and the gate's shape cannot see it (`wip/state-stage-per-device/` STEP 4)
+
+1. **A `MIRRORED` (replicated) slice is read from ONE device and must be WRITTEN to ALL of them.**  The plan that
+   describes a state read names `device = 0` for a mirrored window, and a restore that honours it writes one copy
+   while every other device keeps the **previous** state, which the next compute reads: measured as a **torn restore**
+   on Flash-Next (`A again` read `2b51628e2fb1` where the reference is `05b1745d26b4`) while the *save* was exact.
+   `ggml_backend_split_piece` therefore carries a **`mirrored`** flag, and the write side fans out.  The symmetric
+   claim "the setter's list is the getter's with the roles swapped" is false for exactly this class.
+2. **`gate-state-pipe.sh` cannot see this class.**  Its 35B-A3B shape's state is all multi-segment windows (pieces per
+   window `4x30`/`8x30`), i.e. it has **no mirrored and no single-run windows**, so a restore bug that only touches
+   mirrored slices passes it 5/5.  The probe's same-seed sha arm on a hybrid model (Flash-Next) is what caught it: a
+   state-path change needs both, and the gate's PASS is not sufficient on its own.
+3. **Localising it was the read-back self-check, not reasoning**: after `sync_all`, re-read each written piece
+   (`get_tensor_2d`) and compare it with its region.  `0 of 637 pieces differ` said the write was right but
+   *incomplete* — which pointed at the fan-out rather than at the splice.  (`LLAMA_STATE_DEV_CHECK`, off by default,
+   temporary.)
+4. **Removing the fallback's allocation is what removes the footprint**: once BOTH directions take the per-device
+   path, `state_stage()` is never called on a switch-on run (measured: **zero** `state stage: dest …` lines), so the
+   set alone is pinned -- 240 MiB for the 226.5 MiB flush instead of 480 MiB while only the save side was converted.
+5. **The restore mirror is where the pair's remaining win was**: `gate-state-pipe` 0.45x (save only) -> **0.38x**
+   (both), `KV_WINDOW=4096` 0.47x -> 0.43x, Flash-Next "A again" 715.7 -> **673.5 ms**, 3-device "A again" 680.6 ->
+   **629.1 ms**, every arm's text byte-identical to its synchronous control.
+
+**Record.** `wip/state-stage-per-device/logs/step4-2026-11-28/` (`SUMMARY.md`, the gate arms, the bisect arms);
+`steps/0004-restore-mirror.patch`; `README.md` §5 item 4; `tests/test-backend-meta-plan.cpp` (the `mirrored` assert).

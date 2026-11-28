@@ -16,6 +16,43 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.017 (r379-wip) -- `state-stage-per-device` STEP 4: the restore mirror, a MIRRORED-write bug the gate could not see, and the single region leaves the pinned set
+
+**What.**  `wip/state-stage-per-device/steps/0004-restore-mirror.patch` mirrors the restore: the inverse splice (the
+caller's interleaved blob into each device's packed region) then one 1-D H2D per piece (2-D only for a multi-row piece
+whose device rows are strided).  With both directions converted, **`state_stage()` is never called on a switch-on
+run** -- a Flash-Next run logs **zero** `state stage: dest ...` lines -- so only the per-device set is pinned and the
+~2x footprint steps 2-3 carried is gone (240 MiB for the 226.5 MiB flush, not 480).
+
+**A real bug, caught by the sha oracle and fixed in the design.**  The first switch-on run **tore the restored text**:
+`A again` read `2b51628e2fb1` where the reference is `05b1745d26b4`.  Bisect: synchronous restore correct (the save was
+fine), `PIPE_GROUPS=1` and `COPY_THREADS=0` unchanged (not an overlap or a thread race), and a read-back self-check
+showed the device held **exactly** the region's bytes (0 of 637 pieces differ) -- so the write was right but
+*incomplete*.  Cause: **a `MIRRORED` window is read from one device and must be WRITTEN to all of them**; the plan is
+read-shaped and names `device = 0`, so a restore wrote one copy while every other device kept the previous state.
+Flash-Next's state has 13 such windows in the KV flush (a hybrid model's recurrent state is mirrored) and the gate's
+35B shape has **none** -- which is why `gate-state-pipe.sh` passed 5/5 while the model tore.  Fix: the plan carries a
+`mirrored` flag (walker's `MIRRORED` branch), the restore fans such a piece out to every device, step 1's "same list
+with the roles swapped" claim is corrected, and `tests/test-backend-meta-plan.cpp` now asserts the flag is set *exactly*
+for a MIRRORED window.  The finding is recorded in `INVARIANTS.md` as a general rule, including the fact that the
+gate's shape cannot see this class.
+
+**Numbers.**  `gate-state-pipe` **0.38x** sync (15.8 vs 42.1 ms; 0.45x at step 3) and `KV_WINDOW=4096` **0.43x**;
+Flash-Next "A again" **673.5 ms** (step 0: 1 094.0, step 3: 715.7) and "B again" **585.0 ms**; 3-device "A again"
+**629.1 ms** (step 0: 974.2).  Every arm's text byte-identical to its synchronous control.
+
+**Gates.**  `gate-state-pipe.sh` PASS on five arms with 5/5 restored cycles byte-identical, default **and**
+`KV_WINDOW=4096`; switch-off PASS at 1.60x (fallback untouched); 1-GPU arm PASS with zero `per-device` lines; 3-device
+text identical to its sync control; `tests/test-backend-meta-plan` 24/24; `check-gpu-faults.sh` clean.  Series
+0000..0004 re-applied to a pristine archive and reproduces the tree.
+
+**Carried.**  `LLAMA_STATE_DEV_CHECK` (the read-back self-check that localised the bug) is a temporary test hook, off
+by default; it is owed removal or a `DIAGNOSTIC.md` row at promotion.  And step 3's 3-device finding stands: the
+synchronous *save* is still faster there -- that is a policy question for a later decision, not this campaign.
+
+**Next.**  STEP 5: the census must prove the reach at the pair level and the arms must cover the 3-device geometry --
+i.e. the step that turns "the numbers moved" into a recorded, per-class proof before the output/layer-input step.
+
 ## 261128.016 (r379-wip) -- `state-stage-per-device` STEP 3: the per-row class is gone (312 -> 1.8 ms enqueue), the splice is free, and the text is byte-identical on every arm
 
 **What.**  `wip/state-stage-per-device/steps/0003-tight-read-splice.patch` adds `flush_async_dev()` to the save side:

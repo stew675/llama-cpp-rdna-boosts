@@ -1,0 +1,324 @@
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -265,6 +265,11 @@
+         size_t src_pitch;
+         size_t size;
+         size_t n_rows;
++        // The run is REPLICATED: every simple device holds this same slice (a MIRRORED tensor).  A READ needs one of
++        // them (`device` names it); a WRITE must go to all of them, or the copies diverge and the next compute reads a
++        // stale one -- measured as torn text on a hybrid model whose recurrent state is mirrored, where writing only
++        // `device` left the other device's copy from the previous state.
++        bool   mirrored;
+     };
+ 
+     // `pieces == NULL` asks only for the count (`*n_pieces` out); otherwise `*n_pieces` is the array's CAPACITY in
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1123,7 +1123,8 @@
+             return false;
+         }
+         pieces[0] = { /* .device = */ 0, /* .dst_off = */ 0, /* .dst_pitch = */ size,
+-                      /* .src_off = */ offset, /* .src_pitch = */ size, /* .size = */ size, /* .n_rows = */ 1 };
++                      /* .src_off = */ offset, /* .src_pitch = */ size, /* .size = */ size, /* .n_rows = */ 1,
++                      /* .mirrored = */ false };
+     }
+     *n_pieces = 1;
+     return true;
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2814,12 +2814,13 @@
+ 
+     const size_t cap = pieces != nullptr ? *n_pieces : 0;
+     size_t n = 0;
+-    auto emit = [&](size_t j, size_t dst_off, size_t dst_pitch, size_t src_off, size_t src_pitch, size_t nb, size_t rows) {
++    auto emit = [&](size_t j, size_t dst_off, size_t dst_pitch, size_t src_off, size_t src_pitch, size_t nb, size_t rows,
++            bool mirrored = false) {
+         if (pieces != nullptr) {
+             // a plan that does not fit is a caller bug, never a silently truncated copy list: the caller sizes the
+             // array with the counting call
+             GGML_ASSERT(n < cap && "split plan: the caller's piece array is too small");
+-            pieces[n] = { (int) j, dst_off, dst_pitch, src_off, src_pitch, nb, rows };
++            pieces[n] = { (int) j, dst_off, dst_pitch, src_off, src_pitch, nb, rows, mirrored };
+         }
+         ++n;
+     };
+@@ -2958,8 +2959,9 @@
+             GGML_ASSERT(offset_j == chunk_size_full);
+         } break;
+         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+-            // one device holds the value and one copy is enough (the same device the getter reads from)
+-            emit(0, 0, size, offset, size, size, 1);
++            // every device holds the same value: ONE read (device 0, as the getter does) but a write must reach all of
++            // them, hence the flag
++            emit(0, 0, size, offset, size, size, 1, /*mirrored = */ true);
+         } break;
+         case GGML_BACKEND_SPLIT_AXIS_PER_DEVICE: {
+             // There is no single window: every backend holds its own value.  The getter aborts with the same words.
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -219,6 +219,7 @@
+         size_t size;        // bytes per row
+         size_t n_rows;
+         size_t pack_off;    // where the run sits in that device's region
++        bool   mirrored;    // replicated on every device: a write must reach all of them (a read needs one)
+     };
+     // Resolve one flush: the plan's slices (in WINDOW order, so a copy group's slices are contiguous), the bytes each
+     // device must hold, and the (grow-only) regions sized for them.  False = decline -- not a split, an unusable plan,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5429,6 +5429,177 @@
+ public:
+     llama_io_read_host(const uint8_t * p, size_t len, llama_context * lctx = nullptr) : ptr(p), base_ptr(p), lctx(lctx), buf_size(len) {}
+ 
++    // wip/state-stage-per-device step 4 (LLAMA_STATE_STAGE_PER_DEVICE=1): the restore mirror of the save side's
++    // flush_async_dev.  The caller's blob is SPLICED into the per-device regions (one contiguous copy per piece per row
++    // -- the interleave the blob carries and the packed region does not), then each piece is written from the region of
++    // the device that owns it.  Same overall shape as the single-region path: pack a group, queue that group's writes,
++    // so the next group's pack overlaps the previous group's transfer; one backend sync at the end (the restore needs
++    // no events -- nothing is copied out of a region by the host afterwards).
++    //
++    // Where a piece's rows are contiguous inside its device's slice (`src_pitch == size`, the single-segment case) the
++    // write is ONE 1-D H2D of `n_rows * size` bytes; so is a one-row piece.  Only a multi-row piece whose device rows are
++    // strided takes the 2-D form, which is the class the split itself makes un-tightenable (INVARIANTS r379-wip).
++    // False = NOT TAKEN and nothing written, so the caller falls through to the single-region path unchanged.
++    bool flush_async_dev() {
++        if (lctx == nullptr || rinfos.empty() || !lctx->state_stage_dev_on()) {
++            return false;
++        }
++        size_t total = 0;
++        for (const auto & r : rinfos) {
++            total += r.size;
++        }
++        if (!llama_state_async_enabled(total)) {
++            return false;
++        }
++
++        std::vector<llama_context::state_stage_window> wins(rinfos.size());
++        std::vector<size_t> data_offsets(rinfos.size());
++        for (size_t i = 0; i < rinfos.size(); ++i) {
++            wins[i] = { rinfos[i].tensor, rinfos[i].offset, rinfos[i].size };
++            data_offsets[i] = rinfos[i].data_offset;
++        }
++        std::vector<llama_context::state_stage_slice> slices;
++        std::vector<size_t> needs;
++        if (!lctx->state_stage_dev_begin(wins, slices, needs) || slices.empty()) {
++            return false;
++        }
++        const size_t n_dev = needs.size();
++        std::vector<uint8_t *> reg(n_dev, nullptr);
++        for (size_t j = 0; j < n_dev; ++j) {
++            if (needs[j] == 0) {
++                continue;
++            }
++            if ((reg[j] = lctx->state_stage_dev(j, needs[j])) == nullptr) {
++                return false;
++            }
++        }
++
++        std::vector<ggml_backend_t>      readers(slices.size(), nullptr);
++        std::vector<ggml_tensor *>       simple_t(slices.size(), nullptr);
++        std::vector<ggml_backend_t>      all_readers;
++        for (size_t si = 0; si < slices.size(); ++si) {
++            const auto & sl = slices[si];
++            ggml_backend_t bk = lctx->state_backend(rinfos[sl.window].tensor);
++            const ggml_tensor * st = nullptr;
++            if (bk == nullptr || !ggml_backend_meta_split_reader(bk, rinfos[sl.window].tensor, sl.device, &readers[si], &st)) {
++                return false;
++            }
++            simple_t[si] = const_cast<ggml_tensor *>(st);
++            if (std::find(all_readers.begin(), all_readers.end(), readers[si]) == all_readers.end()) {
++                all_readers.push_back(readers[si]);
++            }
++        }
++
++        std::vector<size_t> sizes(rinfos.size());
++        for (size_t i = 0; i < rinfos.size(); ++i) {
++            sizes[i] = rinfos[i].size;
++        }
++        const std::vector<size_t> grp = llama_state_pipe_groups(sizes, total);
++        const size_t n_grp = grp.size() - 1;
++        std::vector<size_t> slice_grp(n_grp + 1, 0);
++        {
++            size_t sp = 0;
++            for (size_t g = 0; g < n_grp; ++g) {
++                slice_grp[g] = sp;
++                while (sp < slices.size() && slices[sp].window < grp[g + 1]) {
++                    sp++;
++                }
++            }
++            slice_grp[n_grp] = sp;
++        }
++
++        // the inverse splice: every piece's rows come out of the caller's interleaved blob into its device's region
++        std::vector<llama_state_copy_piece> pcs;
++        {
++            size_t n_rows_total = 0;
++            for (const auto & sl : slices) {
++                n_rows_total += sl.n_rows;
++            }
++            pcs.reserve(n_rows_total);
++        }
++        std::vector<size_t> pcs_grp(n_grp + 1, 0);
++        for (size_t g = 0; g < n_grp; ++g) {
++            pcs_grp[g] = pcs.size();
++            for (size_t si = slice_grp[g]; si < slice_grp[g + 1]; ++si) {
++                const auto & sl = slices[si];
++                uint8_t * dst = reg[sl.device] + sl.pack_off;
++                const uint8_t * src = base_ptr + data_offsets[sl.window] + sl.dst_off;
++                for (size_t k = 0; k < sl.n_rows; ++k) {
++                    pcs.push_back({ dst + k*sl.size, src + k*sl.dst_pitch, sl.size });
++                }
++            }
++        }
++        pcs_grp[n_grp] = pcs.size();
++
++        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
++        const int n_copy_threads = llama_state_copy_threads(total);
++        const int64_t t_pack = ggml_time_us();
++        for (size_t g = 0; g < n_grp; ++g) {
++            llama_state_copy_pieces(pcs, pcs_grp[g], pcs_grp[g + 1], n_copy_threads);
++            for (size_t si = slice_grp[g]; si < slice_grp[g + 1]; ++si) {
++                const auto & sl = slices[si];
++                uint8_t * src = reg[sl.device] + sl.pack_off;
++                const size_t n_dev_write = sl.mirrored ? n_dev : 1;   // a replicated run must reach every copy
++                for (size_t dj = 0; dj < n_dev_write; ++dj) {
++                    const size_t j = sl.mirrored ? dj : sl.device;
++                    ggml_backend_t       wbk = readers[si];
++                    ggml_tensor *        wt  = simple_t[si];
++                    if (sl.mirrored && j != sl.device) {
++                        ggml_backend_t wb = lctx->state_backend(rinfos[sl.window].tensor);
++                        const ggml_tensor * st = nullptr;
++                        if (!ggml_backend_meta_split_reader(wb, rinfos[sl.window].tensor, j, &wb, &st)) {
++                            continue;   // no such slice on this device: nothing to repair there
++                        }
++                        wbk = wb;
++                        wt  = const_cast<ggml_tensor *>(st);
++                    }
++                    if (sl.src_pitch == sl.size || sl.n_rows == 1) {
++                        // contiguous inside the device's own slice: one 1-D upload, no gather, no 2-D form
++                        ggml_backend_tensor_set_async(wbk, wt, src, sl.src_off, sl.n_rows * sl.size);
++                    } else {
++                        ggml_backend_tensor_set_2d_async(wbk, wt, src, sl.src_off, sl.size,
++                                sl.n_rows, sl.src_pitch, sl.size);
++                    }
++                }
++            }
++        }
++        if (st_timing) {
++            size_t n_aligned = 0;
++            size_t n_tight = 0;
++            for (const auto & r : rinfos) {
++                n_aligned += llama_state_copy_window_ok(r.tensor, r.offset, r.size) ? 1 : 0;
++            }
++            for (const auto & sl : slices) {
++                n_tight += (sl.src_pitch == sl.size || sl.n_rows == 1) ? 1 : 0;
++            }
++            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) (%zu 1-D) in %zu region(s), "
++                           "host-copy %zu piece(s), row-aligned %zu/%zu (restore)\n", rinfos.size(),
++                           total / 1048576.0, slices.size(), n_tight, n_dev, pcs.size(), n_aligned, rinfos.size());
++            LLAMA_LOG_INFO("state set: %zu pieces, %.1f MiB in %zu group(s): pack+enqueue %.2f ms\n", rinfos.size(),
++                           total / 1048576.0, n_grp, (ggml_time_us() - t_pack) / 1e3);
++        }
++        llama_state_sync_all(all_readers);   // the regions are reused by the next state copy on this context
++        // TEMPORARY self-check (campaign debug): did the device receive exactly what the region held?
++        static const bool dev_check = getenv("LLAMA_STATE_DEV_CHECK") != nullptr;
++        if (dev_check) {
++            size_t bad = 0;
++            for (size_t si = 0; si < slices.size(); ++si) {
++                const auto & sl = slices[si];
++                std::vector<uint8_t> back(sl.n_rows * sl.size);
++                ggml_backend_tensor_get_2d(simple_t[si], back.data(), sl.src_off, sl.size, sl.n_rows, sl.src_pitch, sl.size);
++                if (memcmp(back.data(), reg[sl.device] + sl.pack_off, back.size()) != 0) {
++                    if (bad++ == 0) {
++                        LLAMA_LOG_ERROR("dev-check: window %zu dev %zu size %zu rows %zu src_off %zu src_pitch %zu: "
++                                "the device does not hold the region's bytes\n", sl.window, sl.device, sl.size,
++                                sl.n_rows, sl.src_off, sl.src_pitch);
++                    }
++                }
++            }
++            LLAMA_LOG_ERROR("dev-check: %zu of %zu pieces differ\n", bad, slices.size());
++        }
++        return true;
++    }
++
+     // Batched restore (LLAMA_STATE_ASYNC_READ, default on; 0 = the per-tensor synchronous sets below).  Each
+     // synchronous set bounces through a pinned chunk and synchronizes its device, once per tensor and device (a
+     // hybrid model's checkpoint is ~75 tensors).  Instead pack the pieces into the context's pinned state stage,
+@@ -5445,23 +5616,18 @@
+         if (!llama_state_async_enabled(total)) {
+             return false;
+         }
++        if (flush_async_dev()) {
++            return true;
++        }
+         std::vector<ggml_backend_t> bks(rinfos.size());
+         for (size_t i = 0; i < rinfos.size(); ++i) {
+             if ((bks[i] = lctx->state_backend(rinfos[i].tensor)) == nullptr) {
+                 return false;
+             }
+         }
+-        // the per-device set is sized from the same plan (the run geometry does not depend on the direction); the
+-        // RESTORE still writes through the single region until step 4 mirrors it
+-        {
+-            std::vector<llama_context::state_stage_window> wins(rinfos.size());
+-            for (size_t i = 0; i < rinfos.size(); ++i) {
+-                wins[i] = { rinfos[i].tensor, rinfos[i].offset, rinfos[i].size };
+-            }
+-            std::vector<llama_context::state_stage_slice> slices;
+-            std::vector<size_t> needs;
+-            lctx->state_stage_dev_begin(wins, slices, needs);
+-        }
++        // step 4: with the switch on this path is not reached at all (flush_async_dev below serves the flush), so the
++        // single region is only ever allocated by a fallback -- which is what removes the ~2x pinned footprint that
++        // holding both sets cost while only the save side was converted.
+         uint8_t * stage = lctx->state_stage(total);
+         if (stage == nullptr) {
+             return false;
+@@ -6148,6 +6314,7 @@
+             sl.size      = p.size;
+             sl.n_rows    = p.n_rows;
+             sl.pack_off  = needs[sl.device];
++            sl.mirrored  = p.mirrored;
+             needs[sl.device] += p.n_rows * p.size;
+             slices.push_back(sl);
+             n_pieces++;
+diff --git a/tests/test-backend-meta-plan.cpp b/tests/test-backend-meta-plan.cpp
+--- a/tests/test-backend-meta-plan.cpp
++++ b/tests/test-backend-meta-plan.cpp
+@@ -170,7 +170,9 @@
+     std::vector<uint8_t> got(size, 0x55);
+     std::vector<uint8_t> cover(size, 0);
+     bool src_ok = true;
++    size_t n_mirrored = 0;
+     for (const auto & p : pcs) {
++        n_mirrored += p.mirrored ? 1 : 0;
+         if (p.device < 0 || p.device >= ndev || p.n_rows == 0 || p.size == 0) {
+             src_ok = false;
+             break;
+@@ -205,12 +207,17 @@
+     const bool tile_ok = covered == size;
+     const bool bytes_ok = memcmp(ref.data(), got.data(), size) == 0;
+ 
+-    r.ok = src_ok && tile_ok && bytes_ok;
++    // a replicated run is the ONLY kind whose write must fan out: the flag must be set exactly for a MIRRORED window
++    // (measured as torn text when a restore wrote only `device` and the other device kept the previous state)
++    const bool mirror_ok = (ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) == (n_mirrored == n);
++
++    r.ok = src_ok && tile_ok && bytes_ok && mirror_ok;
+     r.n_pieces = n;
+ 
+-    printf("  %-34s dev %d  pieces %2zu  rows %4zu  tight-now %2zu  tight-packed %2zu  %s%s%s\n",
+-            name, ndev, n, r.n_rows, r.n_tight_now, r.n_tight_packed,
+-            tile_ok ? "" : "TILING-FAIL ", bytes_ok ? "" : "BYTES-FAIL ", src_ok ? "" : "SRC-RANGE-FAIL ");
++    printf("  %-34s dev %d  pieces %2zu  rows %4zu  tight-now %2zu  tight-packed %2zu  mirrored %zu  %s%s%s%s\n",
++            name, ndev, n, r.n_rows, r.n_tight_now, r.n_tight_packed, n_mirrored,
++            tile_ok ? "" : "TILING-FAIL ", bytes_ok ? "" : "BYTES-FAIL ", src_ok ? "" : "SRC-RANGE-FAIL ",
++            mirror_ok ? "" : "MIRRORED-FLAG-FAIL ");
+ 
+     g_specs.erase(name);
+     ggml_free(ctx);

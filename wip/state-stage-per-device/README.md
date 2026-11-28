@@ -255,7 +255,21 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    **The one place it does not win**: on **3 devices** the synchronous save (59.8-62.4 ms, the `staged` arm) is faster
    than the converted batched save (83.4 ms), which pays the host interleave — so "3+ devices may prefer the staged
    arm" is the rule a later step would need, not "the per-device stage is always faster".
-4. **The restore mirror** (§3.5), same arm structure.
+4. **The restore mirror — DONE (2026-11-28).**  `steps/0004-restore-mirror.patch`;
+   `logs/step4-2026-11-28/SUMMARY.md`.  The inverse splice (blob → the device's packed region) then one 1-D H2D per
+   piece (2-D only for a multi-row piece whose device rows are strided), so **`state_stage()` is never called on a
+   switch-on run** and the single region is a fallback only — a Flash-Next run logs **zero** `dest …` lines, which is
+   what removes the ~2x pinned footprint steps 2-3 carried.  `gate-state-pipe` **0.38x** (was 0.45x), `KV_WINDOW`
+   **0.43x**, "A again" **673.5 ms** (step 0: 1 094), 3-device "A again" **629.1 ms**, all text byte-identical to its
+   synchronous control.
+   **§3.5's "same list with the roles swapped" was WRONG and is corrected here.**  A `MIRRORED` window is read from
+   ONE device but its write must reach **every** device: writing only the plan's `device` left every other copy
+   holding the previous state and **tore the restored text** (`A again` `2b51628e2fb1` vs `05b1745d26b4`) — on an arm
+   the gate cannot see, because its 35B shape has no mirrored windows.  The plan therefore carries a **`mirrored`**
+   flag (set by the walker's `MIRRORED` branch), the restore fans such a piece out to all devices, and
+   `tests/test-backend-meta-plan.cpp` now asserts the flag is set *exactly* for a MIRRORED window.  The bug was
+   localised by a temporary read-back self-check (`LLAMA_STATE_DEV_CHECK`, off by default; owed removal **or** a
+   `DIAGNOSTIC.md` row at promotion).
 5. **The census must prove the reach**: on the two-device shape the `tight` count must be > 0 and the async
    per-row loop must read 0 for these destinations.  A step whose census reads 0 is vacuous — the r221 rule.  The
    r378 baseline this is judged against, measured at step 0: **Flash-Next** 48 reads/save (`24 windows × 2 devices`,
