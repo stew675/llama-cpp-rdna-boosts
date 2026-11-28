@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.015 (r379-wip) -- `state-stage-per-device` STEP 2: the per-device regions exist and are sized from the plan, and nothing copies into them yet
+
+**What.**  `wip/state-stage-per-device/steps/0002-per-device-stage.patch` turns the batched state copy's destination
+into a **set** behind `LLAMA_STATE_STAGE_PER_DEVICE=1` (default off): one grow-only pinned region per simple device of
+the `-sm tensor` split, sized from the split plan (`needs[j] = sum of n_rows x size` over the pieces that device
+owns), with the single region untouched **and still the copy target** -- the step exists so the cost of holding the
+set is measured on its own before any byte moves (step 3 points the copies at it).
+
+**`sum needs` is the flush exactly** -- 56.5+56.1 = 112.6 MiB and 119.8+106.7 = 226.5 MiB on the real shapes -- which
+is the plan's tiling seen end to end, and what lets `LLAMA_STATE_ASYNC_MAX_MIB` stay a **TOTAL** cap: the 16 MiB
+per-region granule is the only overhead (240 MiB pinned for a 226.5 MiB state), never `n_dev x state`.  A plan that
+did not add up **declines** (one warning, single region, today's behaviour) instead of over-pinning.  Grow-only is
+per region: a later smaller flush keeps 56.5/128.0 and 56.1/112.0 MiB (each device's high-water mark).
+
+**The histogram closes the loop with step 0.**  The KV flush's 109 windows divide as `1x13, 2x24, 6x36, 10x36` by
+piece count: the **`2x24`** are the single-run-per-device windows, i.e. exactly the `48 reads = 24 windows x 2
+devices` / 207 408 queued copies / 308.9 ms enqueue class the census counted (those are step 3's target); the `1x13`
+are already whole-window copies; the `6x36`/`10x36` are multi-segment (3 and 5 runs per device) and issue one copy per
+piece already, and step 1 measured that no destination can make them tight.
+
+**Gates.**  `gate-state-pipe.sh` PASS with the switch **on** and **off** (five arms each, `5/5` restored cycles
+byte-identical to the sync arm, faults clean), restored text `b4ce96073d2d` x 5 in all ten runs and identical to
+steps 0/1, the gate's own census unchanged (`sync` 440 `arm=staged`, `pipe` 440 `arm=per-row`) with 45 `per-device`
+lines proving the set is real, and the **1-GPU inertness arm** (`NGPU=1 NCMOE=40`, switch on) passes with **zero**
+per-device lines.  Series `0000+0001+0002` verified to apply in order on a pristine archive of the tip.
+
+**Reported, not hidden:** while the switch is on, both the set (240 MiB) and the single region (240 MiB) are pinned,
+because the copies still need the latter.  That ~2x is inherent to splitting this step in two, and step 3 is what
+drops the single region from the pinned set.  If that is not wanted, steps 2 and 3 should be one change -- the
+maintainer's call, and the reason this is stated here rather than absorbed.
+
+**Next.**  STEP 3: the tight read + the host splice -- point each piece at its device's region (`dst_pitch = size`)
+and interleave the per-device slices into the caller's blob after the sync, still behind the switch, with the text
+oracle being the synchronous arm cycle by cycle.
+
 ## 261128.014 (r379-wip) -- `state-stage-per-device` STEP 1: the split plan is a list of COPIES, and a multi-segment window cannot be made tight at all
 
 **What.**  `wip/state-stage-per-device/steps/0001-split-plan.patch` adds

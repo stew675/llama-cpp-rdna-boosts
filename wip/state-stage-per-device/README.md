@@ -225,8 +225,20 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    the device's own row pitch spans its segments (`simple_tensor->nb[1] != size`), so those pieces stay per-row
    whatever the destination is.  Single-segment axis-0/axis-2 windows become tight (all pieces), axis-1 row splits
    already are, and MIRRORED stays one 1-D copy on device 0.  So step 5's criterion is per class, not "every read".
-2. **The per-device stage** (§3.1) as an *opt-in* (`LLAMA_STATE_STAGE_PER_DEVICE=1`) with the single-region path
-   untouched beside it, so the A/B exists from the first run.
+2. **The per-device stage — DONE (2026-11-28).**  `steps/0002-per-device-stage.patch`;
+   `logs/step2-2026-11-28/SUMMARY.md`.  One grow-only pinned region per simple device, sized from the plan
+   (`needs[j] = Σ n_rows × size` over the pieces that device owns), behind `LLAMA_STATE_STAGE_PER_DEVICE=1` (default
+   off), with the single region untouched **and still the copy target** — this step allocates and sizes the set so
+   that its cost is measured on its own, and step 3 points the copies at it.  `Σ needs` equals the flush exactly
+   (56.5+56.1 = 112.6 MiB; 119.8+106.7 = 226.5) so the cap stays a **total**; a plan that does not add up declines
+   (warning + single region) rather than over-pinning.  Gate PASS with the switch on *and* off, text
+   `b4ce96073d2d` × 5 in all ten runs (= steps 0/1), the gate's census unchanged (`440 staged` / `440 per-row`), and
+   on 1 GPU (`NGPU=1`) **zero** per-device lines — the path declines on a non-meta output device by construction.
+   The `pieces/window` histogram closes the loop with step 0: the KV flush's `2x24` windows are exactly the
+   `48 reads = 24 windows × 2 devices` per-row class, the `1x13` are already whole-window copies, and the `6x36` /
+   `10x36` are the multi-segment windows step 1 measured as un-tightenable (one row per piece, so one copy each).
+   **Cost of splitting the step**: while the switch is on, both the set (240 MiB) and the single region (240 MiB) are
+   pinned, because the copies still need the latter — step 3 drops it.
 3. **The tight read** (§3.2) + **the host splice** (§3.3), still opt-in; text must be byte-identical to the
    single-stage path on every arm (a splice bug is a torn state, i.e. a silent wrong answer, so the oracle is the
    existing synchronous arm, never "the text looks fine").

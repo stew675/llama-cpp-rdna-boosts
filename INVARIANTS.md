@@ -4345,3 +4345,30 @@ names, and the applied plan to reproduce the buffer's own read byte for byte.  F
 **Record.** `wip/state-stage-per-device/logs/step1-2026-11-28/` (`SUMMARY.md`, `plan-test.txt`, the gate's per-arm
 logs); `steps/0001-split-plan.patch`; `README.md` §5 items 0-1 and §8 updated (the steps are a DELTA series applied
 in order, not one cumulative patch).
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.015) — the state flush's windows divide into three copy classes, and step 0's 48 per-row reads are exactly the 24 single-run windows (`wip/state-stage-per-device/` STEP 2)
+
+Sizing the per-device stage from the split plan makes the flush's window population explicit for the first time
+(`state stage: per-device N region(s), P piece(s) [pieces/window ...]`, Flash-Next nch 15 500, x8 pair):
+
+1. **The KV flush (109 windows / 226.5 MiB) splits into `1x13, 2x24, 6x36, 10x36` windows by piece count.**  The
+   **`2x24`** are the single-run-per-device windows -- *exactly* the `48 reads = 24 windows x 2 devices` /
+   207 408 queued copies / 308.9 ms enqueue class the step-0 census found.  The `1x13` windows are already one
+   whole-window copy each, and the `6x36`/`10x36` are multi-segment (3 and 5 runs per device) whose pieces are one
+   row each, so they already issue one copy per piece.
+2. **`Σ needs == the flush size` holds on the real shapes** (56.5+56.1 = 112.6 MiB for the recurrent flush,
+   119.8+106.7 = 226.5 MiB for the KV flush), which is the plan's tiling property (step 1) seen end to end.  That is
+   what lets `LLAMA_STATE_ASYNC_MAX_MIB` stay a **TOTAL** cap over the region set: the per-region 16 MiB granule is
+   the only overhead (240 MiB pinned for a 226.5 MiB state), not `n_dev x state`.
+3. **A per-device region set is not free to hold beside the single region**: with the switch on and the copies still
+   targeting the single region (step 2's deliberate split), both sets are pinned at once -- ~2x.  Any step that adds
+   the set must be the same step that stops allocating the single region, or the intermediate state doubles the
+   pinned footprint.
+4. **Grow-only survives per region**: a later smaller flush keeps each region's larger allocation (56.5/128.0 and
+   56.1/112.0 MiB after a 226.5 MiB flush), so the set's sizing is a high-water mark per device, not per flush.
+5. **A non-split output device never enters the path**: on 1 GPU (`-sm tensor` with one device) the count is 1 and
+   both accessors decline, which the gate shows as **zero** `per-device` lines while it passes normally.  `-sm layer`
+   is the same by construction (`dev_output()` is not a meta device).
+
+**Record.** `wip/state-stage-per-device/logs/step2-2026-11-28/SUMMARY.md` (the census lines, the ten gate arms, the
+1-GPU inertness arm); `steps/0002-per-device-stage.patch`.

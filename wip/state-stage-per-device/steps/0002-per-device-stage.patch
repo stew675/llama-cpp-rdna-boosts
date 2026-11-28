@@ -1,0 +1,240 @@
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -190,6 +190,28 @@
+     // backend that owns a state tensor's buffer (nullptr if none).  Fold (r96, PR #189).
+     uint8_t *      state_stage(size_t size);
+     ggml_backend_t state_backend(const ggml_tensor * t);
++
++    // wip/state-stage-per-device (LLAMA_STATE_STAGE_PER_DEVICE=1, off by default): the batched state copy's
++    // destination as one PACKED pinned region per simple device of a `-sm tensor` split, instead of the single
++    // region above.  Every device otherwise reads into simple device 0's allocation at that allocation's row pitch,
++    // and that pitch is what makes each device's slice of a row a strided copy -- and a strided device->host copy the
++    // one thing that must never become a 2-D D2H on ROCm (INVARIANTS r364).  A non-split output device (`-sm layer`,
++    // one GPU) never takes this path: the count is 1 and both accessors decline.
++    //
++    // Step 2 of the campaign ALLOCATES the set (sized from the split plan) and leaves every copy where it is, so the
++    // cost of holding it is measured on its own; step 3 points the copies at it.  Nothing reads a region until then.
++    struct state_stage_window {                    // one window of a batched copy: the split plan's unit
++        ggml_tensor * tensor;
++        size_t        offset;                      // into the tensor
++        size_t        size;                        // bytes
++    };
++    size_t  state_stage_dev_count() const;         // simple devices of the split; 1 when the output is not a split
++    bool    state_stage_dev_on() const;            // the switch AND a real split
++    // size (and grow-only allocate) the region set for one flush, `needs[j]` = the bytes device j must hold.
++    // False = decline (not a split, an unusable plan, or a plan that does not add up): the caller keeps the single
++    // region and behaves exactly as it did before this existed.
++    bool    state_stage_dev_prepare(const std::vector<state_stage_window> & wins, std::vector<size_t> & needs);
++    uint8_t * state_stage_dev(size_t j, size_t size);   // grow-only region j, at least `size` bytes
+     // events for the pipelined batched state copies (llama_state_pipe_groups): one per group, created on first use
+     static constexpr size_t n_state_pipe_events = 8;
+     ggml_backend_event_t state_pipe_event(ggml_backend_t backend, size_t group);
+@@ -531,6 +553,8 @@
+     // pinned staging for the batched state reads of llama_io_write_host (see state_stage).  Fold (r96, PR #189):
+     // retained across saves and one buffer per context (state saves on one context must not run concurrently).
+     ggml_backend_buffer_ptr buf_state_stage;
++    // the per-device set above, grown independently and kept (one region per simple device of the split)
++    std::vector<ggml_backend_buffer_ptr> buf_state_stage_dev;
+     std::vector<std::pair<ggml_backend_t, std::array<ggml_backend_event_t, n_state_pipe_events>>> state_pipe_evs;
+ 
+     // training
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5094,6 +5094,18 @@
+                 return false;
+             }
+         }
++        // wip/state-stage-per-device step 2: size and (grow-)allocate the per-device packed set for THIS flush from
++        // the split plan.  Additive: the copies below still target the single region, so what this step measures is
++        // the cost of holding the set on its own.  Declining (a non-split, an unusable plan) leaves everything
++        // exactly as it is.
++        {
++            std::vector<llama_context::state_stage_window> wins(winfos.size());
++            for (size_t i = 0; i < winfos.size(); ++i) {
++                wins[i] = { winfos[i].tensor, winfos[i].offset, winfos[i].size };
++            }
++            std::vector<size_t> needs;
++            lctx->state_stage_dev_prepare(wins, needs);
++        }
+         uint8_t * stage = lctx->state_stage(total);
+         if (stage == nullptr) {
+             return false;
+@@ -5278,6 +5290,15 @@
+                 return false;
+             }
+         }
++        // the same per-device set, sized from the same plan (the run geometry does not depend on the direction)
++        {
++            std::vector<llama_context::state_stage_window> wins(rinfos.size());
++            for (size_t i = 0; i < rinfos.size(); ++i) {
++                wins[i] = { rinfos[i].tensor, rinfos[i].offset, rinfos[i].size };
++            }
++            std::vector<size_t> needs;
++            lctx->state_stage_dev_prepare(wins, needs);
++        }
+         uint8_t * stage = lctx->state_stage(total);
+         if (stage == nullptr) {
+             return false;
+@@ -5859,6 +5880,160 @@
+     return (uint8_t *) ggml_backend_buffer_get_base(buf_state_stage.get());
+ }
+ 
++// wip/state-stage-per-device: the destination of a batched state copy as one PACKED pinned region per simple device
++// of a `-sm tensor` split (see llama-context.h).  One sentence of why: a device's slice of a state row is strided
++// only because the destination is ONE device's allocation at that allocation's row pitch, and the split plan
++// (`ggml_backend_buffer_get_tensor_split_plan`) describes exactly which runs belong to which device, so sizing the
++// per-device regions is a sum over that plan and nothing here has to know the split geometry itself.
++//
++// Step 2 allocates and sizes the set from the plan and leaves every copy where it is; the census line reports each
++// region's need and its grown (16 MiB-rounded, grow-only) capacity, which is the one cost this step introduces.  The
++// cap is unchanged and stays a TOTAL: the per-device needs add up to the flush's own size by construction (a plan
++// tiles its window, tests/test-backend-meta-plan.cpp), so `llama_state_async_enabled(total)` still bounds the sum,
++// and a plan that did not add up is a decline rather than a silently over-pinned set.
++size_t llama_context::state_stage_dev_count() const {
++    const ggml_backend_dev_t dev = model.dev_output();
++    if (dev == nullptr || !ggml_backend_dev_is_meta(dev)) {
++        return 1;
++    }
++    return ggml_backend_meta_dev_n_devs(dev);
++}
++
++bool llama_context::state_stage_dev_on() const {
++    static const bool on = [] { const char * e = getenv("LLAMA_STATE_STAGE_PER_DEVICE"); return e != nullptr && atoi(e) != 0; }();
++    return on && state_stage_dev_count() > 1;
++}
++
++uint8_t * llama_context::state_stage_dev(size_t j, size_t size) {
++    const ggml_backend_dev_t dev = model.dev_output();
++    if (dev == nullptr || !ggml_backend_dev_is_meta(dev) || j >= ggml_backend_meta_dev_n_devs(dev)) {
++        return nullptr;
++    }
++    const size_t n_dev = state_stage_dev_count();
++    if (buf_state_stage_dev.size() < n_dev) {
++        buf_state_stage_dev.resize(n_dev);
++    }
++    ggml_backend_buffer_ptr & buf = buf_state_stage_dev[j];
++    if (buf == nullptr || ggml_backend_buffer_get_size(buf.get()) < size) {
++        // grow-only, as the single region is: a small save after a large one keeps the large allocation.  The
++        // 16 MiB granule is the single region's, so the set's overhead is at most n_dev x 16 MiB over the state.
++        buf.reset();
++        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_meta_dev_simple_dev(dev, j));
++        if (buft == nullptr) {
++            return nullptr;
++        }
++        const size_t gran = 16u << 20;
++        buf.reset(ggml_backend_buft_alloc_buffer(buft, (size + gran - 1) / gran * gran));
++        if (buf == nullptr) {
++            return nullptr;
++        }
++    }
++    return (uint8_t *) ggml_backend_buffer_get_base(buf.get());
++}
++
++bool llama_context::state_stage_dev_prepare(const std::vector<state_stage_window> & wins, std::vector<size_t> & needs) {
++    const size_t n_dev = state_stage_dev_count();
++    needs.assign(n_dev, 0);
++    if (!state_stage_dev_on()) {
++        return false;
++    }
++    // one warning per context rather than one per flush: a decline is a property of the shape, not of the save
++    static bool warned = false;
++    auto decline = [&](const char * why, const ggml_tensor * t) {
++        if (!warned) {
++            warned = true;
++            LLAMA_LOG_WARN("%s: the per-device state stage declined (%s%s%s); keeping the single region\n", __func__,
++                    why, t != nullptr ? " on " : "", t != nullptr ? t->name : "");
++        }
++        return false;
++    };
++
++    size_t total = 0;
++    size_t n_pieces = 0;
++    std::vector<ggml_backend_split_piece> pcs;
++    for (const auto & w : wins) {
++        total += w.size;
++        ggml_backend_buffer_t buf = w.tensor->view_src ? w.tensor->view_src->buffer : w.tensor->buffer;
++        if (buf == nullptr) {
++            return decline("no buffer", w.tensor);
++        }
++        size_t n = 0;
++        if (!ggml_backend_buffer_get_tensor_split_plan(buf, w.tensor, w.offset, w.size, nullptr, &n) || n == 0) {
++            return decline("no plan", w.tensor);
++        }
++        pcs.resize(n);
++        size_t cap = n;
++        if (!ggml_backend_buffer_get_tensor_split_plan(buf, w.tensor, w.offset, w.size, pcs.data(), &cap) || cap != n) {
++            return decline("the plan changed between calls", w.tensor);
++        }
++        for (const auto & p : pcs) {
++            if (p.device < 0 || (size_t) p.device >= n_dev || p.n_rows == 0 || p.size == 0) {
++                return decline("a piece this split cannot place", w.tensor);
++            }
++            needs[(size_t) p.device] += p.n_rows * p.size;
++            n_pieces++;
++        }
++    }
++
++    size_t sum = 0;
++    for (const size_t need : needs) {
++        sum += need;
++    }
++    if (sum != total) {
++        // the plan tiles its window (tests/test-backend-meta-plan.cpp); a mismatch means it did not, so the set cannot
++        // be the destination -- never size a region from a plan that does not add up
++        return decline("the plan does not add up to the flush", nullptr);
++    }
++
++    for (size_t j = 0; j < n_dev; j++) {
++        if (needs[j] == 0) {
++            continue;   // a device with no piece: nothing to hold for this flush (it keeps whatever it had)
++        }
++        if (state_stage_dev(j, needs[j]) == nullptr) {
++            return decline("a region could not be allocated", nullptr);
++        }
++    }
++
++    // census (LLAMA_STATE_TIMING): what the set must hold against what it is holding, whose allocations they are, and
++    // how the flush's windows divide into pieces -- a window with ONE piece on one device is already a whole-window
++    // copy (MIRRORED, or a single-chunk row-split), a multi-piece window is the one whose stride a per-device
++    // destination can or cannot remove (step 3), so the histogram is what makes the next step's arms readable.
++    static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
++    if (st_timing) {
++        const ggml_backend_dev_t dev = model.dev_output();
++        std::string line;
++        for (size_t j = 0; j < n_dev; j++) {
++            const ggml_backend_buffer_ptr & b = buf_state_stage_dev[j];
++            if (b == nullptr) {
++                continue;
++            }
++            const ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(dev, j);
++            char item[160];
++            snprintf(item, sizeof(item), "%s%.1f/%.1f MiB on %s", line.empty() ? "" : " + ",
++                    needs[j] / 1048576.0, ggml_backend_buffer_get_size(b.get()) / 1048576.0,
++                    sdev != nullptr ? ggml_backend_dev_name(sdev) : "?");
++            line += item;
++        }
++        std::map<size_t, size_t> per_window;   // pieces -> windows
++        for (const auto & w : wins) {
++            ggml_backend_buffer_t buf = w.tensor->view_src ? w.tensor->view_src->buffer : w.tensor->buffer;
++            size_t n = 0;
++            if (ggml_backend_buffer_get_tensor_split_plan(buf, w.tensor, w.offset, w.size, nullptr, &n)) {
++                per_window[n]++;
++            }
++        }
++        std::string hist;
++        for (const auto & e : per_window) {
++            char item[48];
++            snprintf(item, sizeof(item), "%s%zux%zu", hist.empty() ? "" : ",", e.first, e.second);
++            hist += item;
++        }
++        LLAMA_LOG_INFO("state stage: per-device %zu region(s), %zu piece(s) [pieces/window %s], need/pinned %s "
++                       "(state %.1f MiB)\n", n_dev, n_pieces, hist.c_str(), line.c_str(), total / 1048576.0);
++    }
++    return true;
++}
++
+ // Fold (r151, PR #233): the pipelined save's events, one per (backend, group), created on first use and kept
+ // for the context's lifetime (the backends it copies between do not change).  A device with no `event_new`
+ // (the CPU backend; any backend whose iface leaves events NULL) yields all-nullptr here, and the caller falls
