@@ -239,9 +239,22 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    `10x36` are the multi-segment windows step 1 measured as un-tightenable (one row per piece, so one copy each).
    **Cost of splitting the step**: while the switch is on, both the set (240 MiB) and the single region (240 MiB) are
    pinned, because the copies still need the latter — step 3 drops it.
-3. **The tight read** (§3.2) + **the host splice** (§3.3), still opt-in; text must be byte-identical to the
-   single-stage path on every arm (a splice bug is a torn state, i.e. a silent wrong answer, so the oracle is the
-   existing synchronous arm, never "the text looks fine").
+3. **The tight read (§3.2) + the host splice (§3.3) — DONE (2026-11-28).**
+   `steps/0003-tight-read-splice.patch`; `logs/step3-2026-11-28/SUMMARY.md`.  `flush_async_dev()` on the save side:
+   one row-block copy per plan piece **onto the device that owns its destination** (`dst_pitch = size`), then the
+   splice through the existing `llama_state_copy_pieces`/`COPY_THREADS` machinery.  The census reaches the campaign's
+   target in one step: **144 × `arm=tight` (`pitches 512/512`), 0 `per-row`, 0 `staged`** on every batched arm, the KV
+   flush's enqueue **312.29 → 1.77 ms**, its `copy+wait` **71.4 → 23.3 ms**, `prompt cache save took` **428.3 →
+   76.0 ms**, "A again" **1 094 → 716 ms**, and the restored text **byte-identical to the synchronous arm on every arm,
+   both gate modes** (`5/5` cycles × 5 arms × 2 modes).  `gate-state-pipe` reads **18.68 ms = 0.45x** sync and
+   `KV_WINDOW=4096` **0.47x** — the `0001` fallback's own reference (18.8 ms / 0.45x), reached **before** the restore
+   side is converted.
+   **The one risk this step measured away**: the splice is **207 997** host copies for that flush (one per piece per
+   row) and `copy+wait` *fell*, so the interleave costs nothing measurable — the old figure was dominated by waiting on
+   the per-row DMA pipeline.
+   **The one place it does not win**: on **3 devices** the synchronous save (59.8-62.4 ms, the `staged` arm) is faster
+   than the converted batched save (83.4 ms), which pays the host interleave — so "3+ devices may prefer the staged
+   arm" is the rule a later step would need, not "the per-device stage is always faster".
 4. **The restore mirror** (§3.5), same arm structure.
 5. **The census must prove the reach**: on the two-device shape the `tight` count must be > 0 and the async
    per-row loop must read 0 for these destinations.  A step whose census reads 0 is vacuous — the r221 rule.  The

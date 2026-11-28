@@ -1,0 +1,413 @@
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -272,6 +272,13 @@
+     GGML_API bool ggml_backend_buffer_get_tensor_split_plan(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,
+             size_t offset, size_t size, struct ggml_backend_split_piece * pieces, size_t * n_pieces);
+ 
++    // The READER of one device's slice of a split tensor: the simple backend and the simple tensor a piece's `device`
++    // names, so a caller can issue that piece itself (with its own destination) instead of going through the split
++    // buffer.  Returns false when the tensor is not in a meta buffer or the index is out of range -- the caller then
++    // keeps its own read.  `meta_backend` must be the backend that serves the tensor (ggml_backend_is_meta()).
++    GGML_API bool ggml_backend_meta_split_reader(ggml_backend_t meta_backend, const struct ggml_tensor * tensor, size_t index,
++            ggml_backend_t * simple_backend, const struct ggml_tensor ** simple_tensor);
++
+     GGML_API void ggml_backend_synchronize(ggml_backend_t backend);
+ 
+     GGML_API ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2974,6 +2974,21 @@
+     return true;
+ }
+ 
++bool ggml_backend_meta_split_reader(ggml_backend_t meta_backend, const ggml_tensor * tensor, size_t index,
++        ggml_backend_t * simple_backend, const ggml_tensor ** simple_tensor) {
++    if (meta_backend == nullptr || tensor == nullptr || !ggml_backend_is_meta(meta_backend) ||
++        !ggml_backend_buffer_is_meta(tensor->buffer) || index >= ggml_backend_meta_n_backends(meta_backend)) {
++        return false;
++    }
++    if (simple_backend != nullptr) {
++        *simple_backend = ggml_backend_meta_simple_backend(meta_backend, index);
++    }
++    if (simple_tensor != nullptr) {
++        *simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, index);
++    }
++    return true;
++}
++
+ static bool ggml_backend_meta_buffer_get_tensor_split_plan(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+         size_t offset, size_t size, ggml_backend_split_piece * pieces, size_t * n_pieces) {
+     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1475,6 +1475,7 @@
+     /* .set_tensor_n    = */ NULL,
+     /* .get_tensor_n    = */ NULL,
+     /* .cpy_tensor_n    = */ NULL,
++    /* .get_tensor_split_plan = */ NULL,
+ };
+ 
+ ggml_backend_buffer_t ggml_backend_multi_buffer_alloc_buffer(ggml_backend_buffer_t * buffers, size_t n_buffers) {
+@@ -4990,6 +4991,7 @@
+     /* .set_tensor_n    = */ NULL,
+     /* .get_tensor_n    = */ NULL,
+     /* .cpy_tensor_n    = */ NULL,
++    /* .get_tensor_split_plan = */ NULL,
+ };
+ 
+ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
+@@ -5007,6 +5009,7 @@
+     /* .set_tensor_n    = */ NULL,
+     /* .get_tensor_n    = */ NULL,
+     /* .cpy_tensor_n    = */ NULL,
++    /* .get_tensor_split_plan = */ NULL,
+ };
+ 
+ // CPU backend buffer type
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -994,6 +994,7 @@
+     /* .set_tensor_n    = */ NULL,
+     /* .get_tensor_n    = */ NULL,
+     /* .cpy_tensor_n    = */ NULL,
++    /* .get_tensor_split_plan = */ NULL,
+ };
+ 
+ static const char * ggml_backend_rpc_buffer_type_name(ggml_backend_buffer_type_t buft) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -207,10 +207,24 @@
+     };
+     size_t  state_stage_dev_count() const;         // simple devices of the split; 1 when the output is not a split
+     bool    state_stage_dev_on() const;            // the switch AND a real split
+-    // size (and grow-only allocate) the region set for one flush, `needs[j]` = the bytes device j must hold.
+-    // False = decline (not a split, an unusable plan, or a plan that does not add up): the caller keeps the single
+-    // region and behaves exactly as it did before this existed.
+-    bool    state_stage_dev_prepare(const std::vector<state_stage_window> & wins, std::vector<size_t> & needs);
++    // ONE row-block copy of one window, as the split plan names it, plus where it sits in its own device's region:
++    // the destination pitch is `size`, so the copy is tight whenever the source pitch is too (step 3).
++    struct state_stage_slice {
++        size_t window;      // index into the flush's windows
++        size_t device;      // simple device that reads it
++        size_t src_off;     // in that device's own slice of the tensor
++        size_t src_pitch;
++        size_t dst_off;     // in the caller's window
++        size_t dst_pitch;
++        size_t size;        // bytes per row
++        size_t n_rows;
++        size_t pack_off;    // where the run sits in that device's region
++    };
++    // Resolve one flush: the plan's slices (in WINDOW order, so a copy group's slices are contiguous), the bytes each
++    // device must hold, and the (grow-only) regions sized for them.  False = decline -- not a split, an unusable plan,
++    // or a plan that does not add up -- and the caller then keeps the single region, i.e. exactly the old behaviour.
++    bool    state_stage_dev_begin(const std::vector<state_stage_window> & wins,
++                                  std::vector<state_stage_slice> & slices, std::vector<size_t> & needs);
+     uint8_t * state_stage_dev(size_t j, size_t size);   // grow-only region j, at least `size` bytes
+     // events for the pipelined batched state copies (llama_state_pipe_groups): one per group, created on first use
+     static constexpr size_t n_state_pipe_events = 8;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5079,6 +5079,176 @@
+     llama_io_write_host(
+             uint8_t * p, size_t len, llama_context * lctx = nullptr) : ptr(p), base_ptr(p), buf_size(len), lctx(lctx) {}
+ 
++    // wip/state-stage-per-device step 3 (LLAMA_STATE_STAGE_PER_DEVICE=1): the SAME batched read, with every piece's
++    // destination in the packed region of the device that fills it.  One tight 1-D copy per piece per device instead of
++    // one copy per row, and the interleave moved out of the DMA descriptor and into the host splice below -- which is
++    // how the 2-D D2H (and the peer grant it needs, INVARIANTS r364) stops existing for these destructinations by
++    // construction rather than by a refusal path.
++    //
++    // The structure mirrors the single-region path line for line (same group plan, same one-event-per-(backend, group),
++    // same group -> copy-out order), one level down: a group's copies are its windows' pieces instead of its windows.
++    // False = NOT TAKEN and nothing copied, so the caller falls through to the single-region path unchanged.
++    bool flush_async_dev() {
++        if (lctx == nullptr || winfos.empty() || !lctx->state_stage_dev_on()) {
++            return false;
++        }
++        size_t total = 0;
++        for (const auto & w : winfos) {
++            total += w.size;
++        }
++        if (!llama_state_async_enabled(total)) {
++            return false;
++        }
++
++        std::vector<llama_context::state_stage_window> wins(winfos.size());
++        std::vector<size_t> data_offsets(winfos.size());
++        for (size_t i = 0; i < winfos.size(); ++i) {
++            wins[i] = { winfos[i].tensor, winfos[i].offset, winfos[i].size };
++            data_offsets[i] = winfos[i].data_offset;
++        }
++        std::vector<llama_context::state_stage_slice> slices;
++        std::vector<size_t> needs;
++        if (!lctx->state_stage_dev_begin(wins, slices, needs) || slices.empty()) {
++            return false;
++        }
++        const size_t n_dev = needs.size();
++        std::vector<uint8_t *> reg(n_dev, nullptr);
++        for (size_t j = 0; j < n_dev; ++j) {
++            if (needs[j] == 0) {
++                continue;
++            }
++            if ((reg[j] = lctx->state_stage_dev(j, needs[j])) == nullptr) {
++                return false;
++            }
++        }
++
++        // the reader of each piece: the simple backend and the simple tensor its `device` names.  Resolved once, and a
++        // tensor whose backend is not the split backend is not this path's business.
++        std::vector<ggml_backend_t>       readers(slices.size(), nullptr);
++        std::vector<const ggml_tensor *>  simple_t(slices.size(), nullptr);
++        std::vector<ggml_backend_t>       all_readers;
++        for (size_t si = 0; si < slices.size(); ++si) {
++            const auto & sl = slices[si];
++            // a split reader exists only for a split backend and a split buffer; the query says so itself, so a
++            // non-split shape declines here and the single-region path below serves it exactly as before
++            ggml_backend_t bk = lctx->state_backend(winfos[sl.window].tensor);
++            if (bk == nullptr ||
++                !ggml_backend_meta_split_reader(bk, winfos[sl.window].tensor, sl.device, &readers[si], &simple_t[si])) {
++                return false;
++            }
++            if (std::find(all_readers.begin(), all_readers.end(), readers[si]) == all_readers.end()) {
++                all_readers.push_back(readers[si]);
++            }
++        }
++
++        std::vector<size_t> sizes(winfos.size());
++        for (size_t i = 0; i < winfos.size(); ++i) {
++            sizes[i] = winfos[i].size;
++        }
++        const std::vector<size_t> grp = llama_state_pipe_groups(sizes, total);
++        const size_t n_grp = grp.size() - 1;
++        // a group's slices are contiguous (they are in window order)
++        std::vector<size_t> slice_grp(n_grp + 1, 0);
++        {
++            size_t sp = 0;
++            for (size_t g = 0; g < n_grp; ++g) {
++                slice_grp[g] = sp;
++                while (sp < slices.size() && slices[sp].window < grp[g + 1]) {
++                    sp++;
++                }
++            }
++            slice_grp[n_grp] = sp;
++        }
++        // one event per (device backend, group): the same rule as the single-region path, where the backend was the
++        // split backend for every window of the group
++        std::vector<std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>>> grp_ev(n_grp);
++        bool piped = n_grp > 1;
++        for (size_t g = 0; piped && g < n_grp; ++g) {
++            for (size_t si = slice_grp[g]; piped && si < slice_grp[g + 1]; ++si) {
++                bool seen = false;
++                for (const auto & be : grp_ev[g]) {
++                    seen = seen || be.first == readers[si];
++                }
++                if (!seen) {
++                    ggml_backend_event_t ev = lctx->state_pipe_event(readers[si], g);
++                    piped = ev != nullptr;
++                    grp_ev[g].emplace_back(readers[si], ev);
++                }
++            }
++        }
++        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
++        const int64_t t_enq = ggml_time_us();
++        for (size_t g = 0; g < n_grp; ++g) {
++            for (size_t si = slice_grp[g]; si < slice_grp[g + 1]; ++si) {
++                const auto & sl = slices[si];
++                // destination pitch == size: the tight 1-D copy whose source the device owns
++                ggml_backend_tensor_get_2d_async(readers[si], simple_t[si], reg[sl.device] + sl.pack_off,
++                        sl.src_off, sl.size, sl.n_rows, sl.src_pitch, sl.size);
++            }
++            if (piped) {
++                for (const auto & be : grp_ev[g]) {
++                    ggml_backend_event_record(be.second, be.first);
++                }
++            }
++        }
++        if (!piped) {
++            llama_state_sync_all(all_readers);
++        }
++
++        // the splice: one contiguous copy per (piece, row), because the caller's blob interleaves the devices
++        std::vector<llama_state_copy_piece> pcs;
++        {
++            size_t n_rows_total = 0;
++            for (const auto & sl : slices) {
++                n_rows_total += sl.n_rows;
++            }
++            pcs.reserve(n_rows_total);
++        }
++        std::vector<size_t> pcs_grp(n_grp + 1, 0);
++        for (size_t g = 0; g < n_grp; ++g) {
++            pcs_grp[g] = pcs.size();
++            for (size_t si = slice_grp[g]; si < slice_grp[g + 1]; ++si) {
++                const auto & sl = slices[si];
++                const uint8_t * src = reg[sl.device] + sl.pack_off;
++                uint8_t * dst = base_ptr + data_offsets[sl.window] + sl.dst_off;
++                for (size_t k = 0; k < sl.n_rows; ++k) {
++                    pcs.push_back({ dst + k*sl.dst_pitch, src + k*sl.size, sl.size });
++                }
++            }
++        }
++        pcs_grp[n_grp] = pcs.size();
++
++        const int n_copy_threads = llama_state_copy_threads(total);
++        const int64_t t_copy = ggml_time_us();
++        for (size_t g = 0; g < n_grp; ++g) {
++            if (piped) {
++                for (const auto & be : grp_ev[g]) {
++                    ggml_backend_event_synchronize(be.second);
++                }
++            }
++            llama_state_copy_pieces(pcs, pcs_grp[g], pcs_grp[g + 1], n_copy_threads);
++        }
++        if (st_timing) {
++            size_t n_aligned = 0;
++            size_t n_tight = 0;
++            for (const auto & w : winfos) {
++                n_aligned += llama_state_copy_window_ok(w.tensor, w.offset, w.size) ? 1 : 0;
++            }
++            for (const auto & sl : slices) {
++                n_tight += (sl.src_pitch == sl.size) ? 1 : 0;
++            }
++            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) (%zu tight) in %zu region(s), "
++                           "host-copy %zu piece(s), row-aligned %zu/%zu\n", winfos.size(), total / 1048576.0,
++                           slices.size(), n_tight, n_dev, pcs.size(), n_aligned, winfos.size());
++            const int64_t t_end = ggml_time_us();
++            LLAMA_LOG_INFO("state get: %zu pieces, %.1f MiB in %zu group(s): enqueue %.2f ms, copy+wait %.2f ms "
++                           "(%.1f GiB/s), total %.2f ms\n", winfos.size(), total / 1048576.0, n_grp,
++                           (t_copy - t_enq) / 1e3, (t_end - t_copy) / 1e3,
++                           total / 1073741824.0 / std::max(1e-6, (t_end - t_copy) / 1e6), (t_end - t_enq) / 1e3);
++        }
++        return true;
++    }
++
+     // the batched path (see llama_state_async_enabled); false = not taken, nothing was copied
+     bool flush_async() {
+         size_t total = 0;
+@@ -5088,24 +5258,15 @@
+         if (lctx == nullptr || !llama_state_async_enabled(total)) {
+             return false;
+         }
++        if (flush_async_dev()) {
++            return true;
++        }
+         std::vector<ggml_backend_t> bks(winfos.size());
+         for (size_t i = 0; i < winfos.size(); ++i) {
+             if ((bks[i] = lctx->state_backend(winfos[i].tensor)) == nullptr) {
+                 return false;
+             }
+         }
+-        // wip/state-stage-per-device step 2: size and (grow-)allocate the per-device packed set for THIS flush from
+-        // the split plan.  Additive: the copies below still target the single region, so what this step measures is
+-        // the cost of holding the set on its own.  Declining (a non-split, an unusable plan) leaves everything
+-        // exactly as it is.
+-        {
+-            std::vector<llama_context::state_stage_window> wins(winfos.size());
+-            for (size_t i = 0; i < winfos.size(); ++i) {
+-                wins[i] = { winfos[i].tensor, winfos[i].offset, winfos[i].size };
+-            }
+-            std::vector<size_t> needs;
+-            lctx->state_stage_dev_prepare(wins, needs);
+-        }
+         uint8_t * stage = lctx->state_stage(total);
+         if (stage == nullptr) {
+             return false;
+@@ -5290,14 +5451,16 @@
+                 return false;
+             }
+         }
+-        // the same per-device set, sized from the same plan (the run geometry does not depend on the direction)
++        // the per-device set is sized from the same plan (the run geometry does not depend on the direction); the
++        // RESTORE still writes through the single region until step 4 mirrors it
+         {
+             std::vector<llama_context::state_stage_window> wins(rinfos.size());
+             for (size_t i = 0; i < rinfos.size(); ++i) {
+                 wins[i] = { rinfos[i].tensor, rinfos[i].offset, rinfos[i].size };
+             }
++            std::vector<llama_context::state_stage_slice> slices;
+             std::vector<size_t> needs;
+-            lctx->state_stage_dev_prepare(wins, needs);
++            lctx->state_stage_dev_begin(wins, slices, needs);
+         }
+         uint8_t * stage = lctx->state_stage(total);
+         if (stage == nullptr) {
+@@ -5931,8 +6094,10 @@
+     return (uint8_t *) ggml_backend_buffer_get_base(buf.get());
+ }
+ 
+-bool llama_context::state_stage_dev_prepare(const std::vector<state_stage_window> & wins, std::vector<size_t> & needs) {
++bool llama_context::state_stage_dev_begin(const std::vector<state_stage_window> & wins,
++        std::vector<state_stage_slice> & slices, std::vector<size_t> & needs) {
+     const size_t n_dev = state_stage_dev_count();
++    slices.clear();
+     needs.assign(n_dev, 0);
+     if (!state_stage_dev_on()) {
+         return false;
+@@ -5951,7 +6116,8 @@
+     size_t total = 0;
+     size_t n_pieces = 0;
+     std::vector<ggml_backend_split_piece> pcs;
+-    for (const auto & w : wins) {
++    for (size_t i = 0; i < wins.size(); ++i) {
++        const auto & w = wins[i];
+         total += w.size;
+         ggml_backend_buffer_t buf = w.tensor->view_src ? w.tensor->view_src->buffer : w.tensor->buffer;
+         if (buf == nullptr) {
+@@ -5970,7 +6136,20 @@
+             if (p.device < 0 || (size_t) p.device >= n_dev || p.n_rows == 0 || p.size == 0) {
+                 return decline("a piece this split cannot place", w.tensor);
+             }
+-            needs[(size_t) p.device] += p.n_rows * p.size;
++            // the packed layout: device j's runs are concatenated in the order the plan emits them, so each copy's
++            // destination is contiguous at pitch == size (that is what makes it tight)
++            state_stage_slice sl;
++            sl.window    = i;
++            sl.device    = (size_t) p.device;
++            sl.src_off   = p.src_off;
++            sl.src_pitch = p.src_pitch;
++            sl.dst_off   = p.dst_off;
++            sl.dst_pitch = p.dst_pitch;
++            sl.size      = p.size;
++            sl.n_rows    = p.n_rows;
++            sl.pack_off  = needs[sl.device];
++            needs[sl.device] += p.n_rows * p.size;
++            slices.push_back(sl);
+             n_pieces++;
+         }
+     }
+@@ -5995,9 +6174,9 @@
+     }
+ 
+     // census (LLAMA_STATE_TIMING): what the set must hold against what it is holding, whose allocations they are, and
+-    // how the flush's windows divide into pieces -- a window with ONE piece on one device is already a whole-window
+-    // copy (MIRRORED, or a single-chunk row-split), a multi-piece window is the one whose stride a per-device
+-    // destination can or cannot remove (step 3), so the histogram is what makes the next step's arms readable.
++    // how the flush's windows divide into pieces.  A window with ONE piece on one device is already a whole-window
++    // copy (MIRRORED, or a single-chunk row split); a multi-piece window is the one whose stride a per-device
++    // destination can or cannot remove, so the histogram is what makes step 3's arms readable.
+     static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
+     if (st_timing) {
+         const ggml_backend_dev_t dev = model.dev_output();
+@@ -6015,12 +6194,12 @@
+             line += item;
+         }
+         std::map<size_t, size_t> per_window;   // pieces -> windows
+-        for (const auto & w : wins) {
+-            ggml_backend_buffer_t buf = w.tensor->view_src ? w.tensor->view_src->buffer : w.tensor->buffer;
++        for (size_t i = 0; i < wins.size(); ++i) {
+             size_t n = 0;
+-            if (ggml_backend_buffer_get_tensor_split_plan(buf, w.tensor, w.offset, w.size, nullptr, &n)) {
+-                per_window[n]++;
++            for (const auto & sl : slices) {
++                n += sl.window == i ? 1 : 0;
+             }
++            per_window[n]++;
+         }
+         std::string hist;
+         for (const auto & e : per_window) {

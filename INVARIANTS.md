@@ -4372,3 +4372,34 @@ Sizing the per-device stage from the split plan makes the flush's window populat
 
 **Record.** `wip/state-stage-per-device/logs/step2-2026-11-28/SUMMARY.md` (the census lines, the ten gate arms, the
 1-GPU inertness arm); `steps/0002-per-device-stage.patch`.
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.016) — a per-device destination turns the whole per-row class into ONE tight copy per piece, and the host interleave it moves there is free (`wip/state-stage-per-device/` STEP 3)
+
+Measured on the campaign's own code (`steps/0003-tight-read-splice.patch`, `LLAMA_STATE_STAGE_PER_DEVICE=1`), r378
+tree, gfx1201 / ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 65536 --cache-ram 8192`:
+
+1. **The class moves in one step, and the census is the proof.**  The KV flush's 48 `arm=per-row` reads at
+   `pitches 512/1024` (207 408 queued copies) become **144 `arm=tight` reads at `pitches 512/512`** with **zero**
+   `per-row` and **zero** `staged`: enqueue **312.29 -> 1.77 ms**, `copy+wait` **71.40 -> 23.27 ms (9.5 GiB/s)**,
+   `prompt cache save took` **428.30 -> 76.03 ms**, and the restored request's wall **1 094 -> 716 ms**.  Same-seed
+   text is byte-identical to the synchronous arm (`05b1745d26b4` / `e87d5320af4b`), and `gate-state-pipe.sh` passes
+   with **5/5 restored cycles byte-identical** on all five arms, both with and without `KV_WINDOW`.
+2. **The host splice does NOT eat the win, which was the campaign's one predicted risk.**  The interleave becomes
+   **207 997** contiguous host copies for a 226.5 MiB flush (one per piece per row, because the caller's blob
+   interleaves the devices) and the timed host side *falls* from 71.4 to 23.3 ms, because the old figure was dominated
+   by waiting on the per-row DMA pipeline, not by the memcpy.  A prediction that the piece count would cost "~30 ms"
+   was in the right order but pointed the wrong way round relative to the old pipeline.
+3. **`gate-state-pipe.sh` at 0.45x is the `0001` fallback's number, reached from the SAVE side alone** (pipe 18.68 vs
+   sync 41.56 ms; `KV_WINDOW=4096` 0.47x).  PR #375's `0001` measured 18.8 ms / 0.45x by patching the copy; the
+   destination rule reaches it with the restore side still unconverted (step 4).
+4. **The conversion LOSES on 3 devices.**  A 3-GPU `-sm tensor` split's synchronous save reads **59.8 / 62.4 / 55.6
+   ms** (its `staged` device-gather arm, no host splice) against the converted batched save's **83.4 ms** (enqueue
+   2.32, `copy+wait` 27.88 at 7.9 GiB/s, 144 `arm=tight`, text identical to the sync arm).  So "the per-device
+   destination is faster" is a **2-device** statement, and a multi-device rule would have to prefer the staged arm at
+   3+; the shipped gate config is 2 GPU, which is where the 2.2x pair win lives.
+5. **Multi-segment windows are served too, without becoming tight**: they take one 1-D copy per piece through the
+   `n_copies <= 1` fallback (`n_rows == 1`), so a `per-device ... (61 tight)` of 637 pieces is correct, not a
+   shortfall -- the 576 non-tight pieces issue no `d2h:` line at all.
+
+**Record.** `wip/state-stage-per-device/logs/step3-2026-11-28/` (`SUMMARY.md` + the per-arm gate logs);
+`steps/0003-tight-read-splice.patch`; `README.md` §5 item 3.

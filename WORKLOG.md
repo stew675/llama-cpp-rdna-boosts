@@ -16,6 +16,43 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.016 (r379-wip) -- `state-stage-per-device` STEP 3: the per-row class is gone (312 -> 1.8 ms enqueue), the splice is free, and the text is byte-identical on every arm
+
+**What.**  `wip/state-stage-per-device/steps/0003-tight-read-splice.patch` adds `flush_async_dev()` to the save side:
+it walks the flush through the split plan, issues **one row-block copy per piece onto the device that owns that
+piece's destination** (`dst_pitch = size`, so the copy is tight) and then splices the packed per-device slices into
+the caller's blob through the existing `llama_state_copy_pieces` / `LLAMA_STATE_COPY_THREADS` machinery.  The
+structure is the single-region path one level down (same group plan, same one-event-per-(backend, group), same
+group -> copy-out order), and the fallback is the old code byte for byte.  New public helper
+`ggml_backend_meta_split_reader()` names the (backend, tensor) pair that reads one device's slice.
+`LLAMA_STATE_STAGE_PER_DEVICE=1`, default off.
+
+**The census reaches the campaign's target in this one step.**  Flash-Next, nch 15 500, x8 pair: the KV flush's 48
+`arm=per-row` reads at `pitches 512/1024` (207 408 queued copies) become **144 `arm=tight` at `pitches 512/512`** with
+**zero** `per-row` and **zero** `staged`; enqueue **312.29 -> 1.77 ms**, `copy+wait` **71.40 -> 23.27 ms (9.5 GiB/s)**,
+`prompt cache save took` **428.30 -> 76.03 ms**, "A again" **1 094 -> 716 ms**.
+
+**The one predicted risk is measured away.**  The splice is **207 997** contiguous host copies for that flush (one per
+piece per row -- the caller's blob interleaves the devices), and the timed host side *falls*: the old 71.4 ms was
+dominated by waiting on the per-row DMA pipeline, not by the memcpy.  So the interleave MOVE is free, as designed, and
+that is a measurement rather than an argument.
+
+**Oracle.**  `gate-state-pipe.sh` PASS on five arms with **5/5 restored cycles byte-identical to `LLAMA_STATE_ASYNC=0`**,
+default **18.68 ms = 0.45x** sync and `KV_WINDOW=4096` **20.2 ms = 0.47x** -- i.e. PR #375's `0001` reference
+(18.8 ms / 0.45x) reached **from the save side alone**, before the restore is converted.  The switch-off gate reads
+1.60x (the unchanged baseline, steps 0-2 read 1.52-1.61x), so the fallback path is untouched.  `check-gpu-faults.sh`
+clean.
+
+**Recorded, not smoothed over: the conversion LOSES on 3 devices.**  A 3-GPU split's synchronous save reads 59.8 / 62.4
+/ 55.6 ms (its `staged` device-gather arm, no host splice) against the converted batched save's 83.4 ms (144
+`arm=tight`, text identical to the sync arm).  So "the per-device destination is faster" is a **2-device** statement;
+at 3+ a rule would have to prefer the staged arm.  The shipped gate shape is 2 GPU, where the batched pair is 2.2x the
+sync pair.
+
+**Next.**  STEP 4: mirror the restore side (one tight 1-D H2D per piece out of its device's region) and drop the
+single region from the pinned set when the switch is on -- that is also what removes the ~2x footprint step 2
+reported.
+
 ## 261128.015 (r379-wip) -- `state-stage-per-device` STEP 2: the per-device regions exist and are sized from the plan, and nothing copies into them yet
 
 **What.**  `wip/state-stage-per-device/steps/0002-per-device-stage.patch` turns the batched state copy's destination
