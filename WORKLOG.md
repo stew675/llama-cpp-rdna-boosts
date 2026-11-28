@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.014 (r379-wip) -- `state-stage-per-device` STEP 1: the split plan is a list of COPIES, and a multi-segment window cannot be made tight at all
+
+**What.**  `wip/state-stage-per-device/steps/0001-split-plan.patch` adds
+`ggml_backend_buffer_get_tensor_split_plan()` -- `struct ggml_backend_split_piece` per **row-block copy** (device,
+dst off/pitch, src off/pitch, size, rows) -- as an **appended** member of `ggml_backend_buffer_i` (NULL = "one
+whole-window copy", so nothing else had to learn about it), implements it for the Meta backend by mirroring every
+branch of its own getter, and defaults it in the accessor to one tight piece on device 0, i.e. exactly the read every
+caller already did.  **No consumer yet: this step is additive**, and the gate proves it (identical census, `sync` 440
+`arm=staged` / `pipe` 440 `arm=per-row`, restored text `b4ce96073d2d` x 5 and equal to step 0's arm; the 1.57x ->
+1.61x move is the gate's own ratio noise across runs).
+
+**The oracle is bytes, not arithmetic.**  `tests/test-backend-meta-plan.cpp` builds CPU-only meta devices (the
+subject is the geometry, so no GPU and no model), fills every **device's own slice** with a
+**device-dependent** pattern, and requires the plan to (1) tile the window exactly once -- a missing piece loses
+bytes and an overlapping one writes them twice, and both are a torn state -- (2) keep every source run inside the
+slice of the device it names, and (3) reproduce the buffer's own read of the same window byte for byte.
+**24/24 cases** over 2 and 3 devices x {column split whole/sub-window, column split with 2 segments and a 2-repeat
+segment, row split whole/half/segments, deep axis-2 split, `Q8_0` whole/sub-window, MIRRORED whole/sub-window}.
+
+**Two findings that change the plan's shape, both measured rather than argued** (`INVARIANTS.md` r379-wip of this
+date):
+
+1. **One piece per device is not enough** -- a multi-segment/multi-repeat window needs `n_segments x nr[s]` runs per
+   device, so README §3.4's `{dst_off, dst_size, src_off}`-per-device form would have silently truncated a
+   fused-QKV-style split.  The API is per COPY.
+2. **A multi-segment window cannot be made tight by ANY destination**: `init_tensor_impl` scales `nb`
+   proportionally, so the device's own row pitch spans its segments and `stride_tensor != size` for every piece
+   (measured: 0 of 6-9 pieces tight even with a packed destination).  Single-segment axis-0/axis-2 windows become
+   tight (all pieces) -- the KV shape, i.e. the 48 reads the census counted -- while axis-1 row splits are already
+   one contiguous copy per device and MIRRORED stays one 1-D copy on device 0.  So step 5's criterion is **per
+   class**, and a `per-row > 0` line on a multi-segment window is not a failure.
+
+**Next.**  STEP 2: `state_stage()` becomes N packed regions behind `LLAMA_STATE_STAGE_PER_DEVICE=1`, with the
+single-region path untouched beside it, so the A/B exists from the first run.
+
 ## 261128.013 (r379-wip) -- `state-stage-per-device` STEP 0: the census is in, and it counts the copies instead of arguing about them (no behaviour change, nothing in `patches/`)
 
 **Why.**  [`wip/state-stage-per-device/`](wip/state-stage-per-device/README.md) attacks the 313 ms state-save

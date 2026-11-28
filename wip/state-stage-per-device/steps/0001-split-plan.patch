@@ -1,0 +1,688 @@
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 5d25c2191..87d4418ea 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -245,6 +245,33 @@ extern "C" {
+     GGML_API void ggml_backend_tensor_get_n (const struct ggml_tensor * const * tensors,       void * data, const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors);
+     GGML_API void ggml_backend_tensor_memset(      struct ggml_tensor * tensor,     uint8_t value, size_t offset, size_t size);
+ 
++    // The SPLIT PLAN of a window: the row-block copies a split (meta) buffer has to issue to read `size` bytes of
++    // `tensor` from `offset` into the caller's destination, which is the geometry only the buffer knows.  ONE piece
++    // is ONE row-block copy of `size` bytes per row for `n_rows` rows: it reads `src_off` in the READING device's own
++    // slice of the tensor and writes `dst_off` in the caller's window, with the given row pitches.  `device` is the
++    // index of the simple device that issues the copy.  Offsets are absolute in the tensor for the source and
++    // window-relative for the destination (the convention every getter here uses).
++    //
++    // A buffer that does not split (or cannot describe its split) yields ONE piece covering the whole window, which
++    // is exactly the read every caller did before this existed -- so the plan never fails a caller, it only tells it
++    // how many copies there will be.  A caller that wants a tight copy list (a destination each device OWNS, rather
++    // than one device's allocation read by all of them) rewrites each piece's `dst_off`/`dst_pitch` into its own
++    // packed region and splices afterwards; the SOURCE side is untouched.
++    struct ggml_backend_split_piece {
++        int    device;
++        size_t dst_off;
++        size_t dst_pitch;
++        size_t src_off;
++        size_t src_pitch;
++        size_t size;
++        size_t n_rows;
++    };
++
++    // `pieces == NULL` asks only for the count (`*n_pieces` out); otherwise `*n_pieces` is the array's CAPACITY in
++    // and the number written out.  Returns false only if the pieces do not fit, so size it with the counting call.
++    GGML_API bool ggml_backend_buffer_get_tensor_split_plan(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,
++            size_t offset, size_t size, struct ggml_backend_split_piece * pieces, size_t * n_pieces);
++
+     GGML_API void ggml_backend_synchronize(ggml_backend_t backend);
+ 
+     GGML_API ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index aad7ed895..9559e7cde 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -105,6 +105,13 @@ extern "C" {
+         void         (*get_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors,       void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
+         // (optional) batched tensor copies: returns true if all copies were performed, false if unsupported and no copies were performed
+         bool         (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
++        // (optional) the split plan of a window (see ggml_backend_buffer_get_tensor_split_plan in ggml-backend.h):
++        // the row-block copies this buffer issues for (tensor, offset, size), one piece per copy.  A buffer that
++        // leaves it NULL is read as one whole-window copy, so this is append-only and every existing backend keeps
++        // its behaviour.  FIRST use: wip/state-stage-per-device, where the state path rewrites each piece's
++        // destination into a region the issuing device owns (so the copy is tight) and splices afterwards.
++        bool         (*get_tensor_split_plan)(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,
++                                              size_t offset, size_t size, struct ggml_backend_split_piece * pieces, size_t * n_pieces);
+     };
+ 
+     struct ggml_backend_buffer {
+@@ -147,6 +154,12 @@ extern "C" {
+ 
+     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
+     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
++    // One device's own slice of a meta tensor, as the backend builds it.  The pointer belongs to the meta buffer's
++    // per-(tensor, device) container and stays valid while the tensor's split state does; callers outside the meta
++    // backend must treat it as READ-ONLY (the meta backend itself writes through it).  It exists so a test can
++    // address a device's slice directly and compare a split plan against the bytes that are really there
++    // (tests/test-backend-meta-plan.cpp); the state path reads slices through the plan, not through this.
++    GGML_API struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index);
+ 
+     //
+     // Backend (stream)
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index ef5f40108..5011efc24 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1005,7 +1005,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_simple_buffer(ggml_backend
+     return buf_ctx->bufs[index].get();
+ }
+ 
+-static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index) {
++struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index) {
+     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
+     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
+     GGML_ASSERT(index < buf_ctx->bufs.size());
+@@ -2792,6 +2792,195 @@ static void ggml_backend_meta_get_2d_any(ggml_backend_t backend, size_t j, const
+     }
+ }
+ 
++// The split plan of a window: one piece per ROW-BLOCK copy this buffer issues, i.e. one piece per get_2d_any call
++// below.  It is exposed through ggml_backend_buffer_get_tensor_split_plan so a caller can give every copy a
++// destination the issuing device OWNS (a packed per-device region) instead of writing into one device's allocation at
++// that allocation's pitch -- the pitch is what forces a strided copy, and a strided copy is what must not be a 2-D
++// D2H on ROCm (wip/state-stage-per-device, INVARIANTS r364/r379-wip).
++//
++// It walks the same branches ggml_backend_meta_get_tensor_impl below walks, and deliberately as a SECOND walker at
++// this step: the step is additive (no caller's copy changes yet), so the getter keeps its own code until the state
++// path consumes the plan.  tests/test-backend-meta-plan.cpp is what holds the two together: it applies this plan by
++// hand against the REAL per-device slices (ggml_backend_meta_buffer_simple_tensor) and requires the bytes to equal
++// the buffer's own read of the same window, over a matrix of column/row/deep splits, multi-segment and multi-repeat
++// states, quantised types, sub-windows and a MIRRORED tensor.  A shape whose plan cannot be expressed (PER_DEVICE,
++// where the getter also aborts) is not a plan failure: it is a caller bug and aborts with the same message.
++static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offset, size_t size,
++        ggml_backend_split_piece * pieces, size_t * n_pieces) {
++    const ggml_backend_buffer_t buffer = tensor->buffer;
++    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
++    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
++    GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
++
++    const size_t cap = pieces != nullptr ? *n_pieces : 0;
++    size_t n = 0;
++    auto emit = [&](size_t j, size_t dst_off, size_t dst_pitch, size_t src_off, size_t src_pitch, size_t nb, size_t rows) {
++        if (pieces != nullptr) {
++            // a plan that does not fit is a caller bug, never a silently truncated copy list: the caller sizes the
++            // array with the counting call
++            GGML_ASSERT(n < cap && "split plan: the caller's piece array is too small");
++            pieces[n] = { (int) j, dst_off, dst_pitch, src_off, src_pitch, nb, rows };
++        }
++        ++n;
++    };
++
++    // rows are split across the devices and the window is contiguous in the caller's destination (a vocabulary-split
++    // LM head, the MTP draft head's row subset): the destination advances by the run's whole size
++    if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
++        const size_t row_stride = tensor->nb[1];
++        GGML_ASSERT(offset % row_stride == 0);
++        GGML_ASSERT(size   % row_stride == 0);
++
++        const int64_t row_start = (int64_t) (offset / row_stride);
++        const int64_t row_end   = row_start + (int64_t) (size / row_stride);
++        GGML_ASSERT(row_end <= tensor->ne[1]);
++
++        size_t  offset_data = 0;
++        int64_t row_base    = 0;
++        std::vector<size_t> simple_offsets(n_bufs, 0);
++        for (uint32_t s = 0; s < split_state.n_segments; s++) {
++            int64_t rows_per_rep = 0;
++            for (size_t j = 0; j < n_bufs; j++) {
++                rows_per_rep += split_state.ne[s*n_bufs + j];
++            }
++            GGML_ASSERT(rows_per_rep > 0);
++            for (uint32_t r = 0; r < split_state.nr[s]; r++) {
++                int64_t base = row_base + (int64_t) r * rows_per_rep;
++                for (size_t j = 0; j < n_bufs; j++) {
++                    const int64_t rows_j = split_state.ne[s*n_bufs + j];
++                    const size_t  chunk  = (size_t) rows_j * row_stride;
++                    const int64_t r0 = std::max(row_start, base);
++                    const int64_t r1 = std::min(row_end,   base + rows_j);
++                    if (r1 > r0) {
++                        const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
++                        const size_t nbytes = (size_t) (r1 - r0) * row_stride;
++                        // tight: the run is contiguous on both sides
++                        emit(j, offset_data, nbytes,
++                                simple_offsets[j] + (size_t) (r0 - base) * simple_tensor->nb[1], nbytes, nbytes, 1);
++                        offset_data += nbytes;
++                    }
++                    simple_offsets[j] += chunk;
++                    base += rows_j;
++                }
++            }
++            row_base += rows_per_rep * split_state.nr[s];
++        }
++        GGML_ASSERT(row_base == tensor->ne[1]);
++        GGML_ASSERT(offset_data == size);
++        *n_pieces = n;
++        return true;
++    }
++
++    // segments/repeats (a fused QKV, repeatedly split): each (segment, repeat, device) chunk is ONE strided run inside
++    // the window -- the destination pitch is the tensor's row stride, which is the interleave the campaign removes
++    if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
++        GGML_ASSERT(split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS);
++        GGML_ASSERT(split_state.nr[0] != 0);
++        GGML_ASSERT(tensor->ne[3] == 1);
++
++        size_t offset_data = 0;
++        std::vector<size_t> simple_offsets(n_bufs, 0);
++        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0) {
++            GGML_ASSERT(tensor->ne[2] == 1);
++
++            const size_t row_stride = tensor->nb[1];
++            GGML_ASSERT(offset % row_stride == 0);
++            GGML_ASSERT(size   % row_stride == 0);
++            const int64_t row_start = offset / row_stride;
++            const int64_t row_count = size   / row_stride;
++            GGML_ASSERT(row_start + row_count <= tensor->ne[1]);
++
++            const int64_t blck_size = ggml_blck_size(tensor->type);
++            for (size_t s = 0; s < split_state.n_segments; s++) {
++                for (size_t r = 0; r < split_state.nr[s]; r++) {
++                    for (size_t j = 0; j < n_bufs; j++) {
++                        const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
++                        GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
++                        const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
++                        emit(j, offset_data, tensor->nb[1], simple_offsets[j] + row_start * simple_tensor->nb[1],
++                                simple_tensor->nb[1], nbytes, row_count);
++                        offset_data       += nbytes;
++                        simple_offsets[j] += nbytes;
++                    }
++                }
++            }
++            GGML_ASSERT(offset_data*row_count == size);
++            *n_pieces = n;
++            return true;
++        }
++        GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
++
++        const size_t row_stride = tensor->nb[2];
++        GGML_ASSERT(offset % row_stride == 0);
++        GGML_ASSERT(size   % row_stride == 0);
++        const int64_t row_start = offset / row_stride;
++        const int64_t row_count = size   / row_stride;
++        GGML_ASSERT(row_start + row_count <= tensor->ne[2]);
++
++        for (size_t s = 0; s < split_state.n_segments; s++) {
++            for (size_t r = 0; r < split_state.nr[s]; r++) {
++                for (size_t j = 0; j < n_bufs; j++) {
++                    const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
++                    const size_t nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
++                    emit(j, offset_data, tensor->nb[2], simple_offsets[j] + row_start * simple_tensor->nb[2],
++                            simple_tensor->nb[2], nbytes, row_count);
++                    offset_data       += nbytes;
++                    simple_offsets[j] += nbytes;
++                }
++            }
++        }
++        GGML_ASSERT(offset_data*row_count == size);
++        *n_pieces = n;
++        return true;
++    }
++
++    switch (split_state.axis) {
++        case GGML_BACKEND_SPLIT_AXIS_0:
++        case GGML_BACKEND_SPLIT_AXIS_1:
++        case GGML_BACKEND_SPLIT_AXIS_2: {
++            // tensors are contiguous, so the split is spliced in whole "chunks" of `nb[axis + 1]` bytes per device
++            const size_t chunk_size_full = tensor->nb[split_state.axis + 1];
++            GGML_ASSERT(offset % chunk_size_full == 0);
++            GGML_ASSERT(size   % chunk_size_full == 0);
++            const int64_t i_start =  offset        /chunk_size_full;
++            const int64_t i_stop  = (offset + size)/chunk_size_full;
++            size_t offset_j = 0;
++            for (size_t j = 0; j < n_bufs; j++) {
++                const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
++                const size_t chunk_size_j = simple_tensor->nb[split_state.axis + 1];
++                if (chunk_size_j == 0) {
++                    continue;
++                }
++                const size_t simple_offset = i_start * chunk_size_j;
++                emit(j, offset_j, chunk_size_full, simple_offset, chunk_size_j, chunk_size_j, i_stop - i_start);
++                offset_j += chunk_size_j;
++            }
++            GGML_ASSERT(offset_j == chunk_size_full);
++        } break;
++        case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
++            // one device holds the value and one copy is enough (the same device the getter reads from)
++            emit(0, 0, size, offset, size, size, 1);
++        } break;
++        case GGML_BACKEND_SPLIT_AXIS_PER_DEVICE: {
++            // There is no single window: every backend holds its own value.  The getter aborts with the same words.
++            GGML_ABORT("%s: a per-device (relaxed-tensor) tensor cannot be read back as one tensor", __func__);
++        }
++        default: {
++            GGML_ABORT("fatal error");
++        }
++    }
++
++    *n_pieces = n;
++    return true;
++}
++
++static bool ggml_backend_meta_buffer_get_tensor_split_plan(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
++        size_t offset, size_t size, ggml_backend_split_piece * pieces, size_t * n_pieces) {
++    GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
++    GGML_UNUSED(buffer);
++    return ggml_backend_meta_split_plan(tensor, offset, size, pieces, n_pieces);
++}
++
+ // `backend` == nullptr: synchronous reads (the buffer interface).  Otherwise the same per-device reads are queued
+ // on the meta backend's simple backends (`get_tensor_async`), so a caller can batch many reads behind one sync.
+ // Fold (r96, PR #189): this shared implementation is what lets `get_tensor_async` read an arbitrary row range
+@@ -2992,6 +3181,7 @@ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
+     /* .set_tensor_n    = */ NULL,
+     /* .get_tensor_n    = */ NULL,
+     /* .cpy_tensor_n    = */ NULL,
++    /* .get_tensor_split_plan = */ ggml_backend_meta_buffer_get_tensor_split_plan,
+ };
+ 
+ bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf) {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 6c5f68602..190d61ae7 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1104,6 +1104,31 @@ void ggml_backend_tensor_memset(struct ggml_tensor * tensor, uint8_t value, size
+     buf->iface.memset_tensor(buf, tensor, value, offset, size);
+ }
+ 
++bool ggml_backend_buffer_get_tensor_split_plan(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,
++        size_t offset, size_t size, struct ggml_backend_split_piece * pieces, size_t * n_pieces) {
++    GGML_ASSERT(buffer != NULL);
++    GGML_ASSERT(tensor != NULL);
++    GGML_ASSERT(n_pieces != NULL);
++
++    if (buffer->iface.get_tensor_split_plan != NULL) {
++        return buffer->iface.get_tensor_split_plan(buffer, tensor, offset, size, pieces, n_pieces);
++    }
++
++    // no split (or a split this buffer does not describe): the whole window is ONE row block, read exactly as every
++    // caller read it before the plan existed.  A NULL iface member is why this is append-only: no backend had to
++    // learn about the plan, and a buffer that never sets it keeps the single-copy behaviour it always had.
++    if (pieces != NULL) {
++        if (*n_pieces < 1) {
++            *n_pieces = 1;
++            return false;
++        }
++        pieces[0] = { /* .device = */ 0, /* .dst_off = */ 0, /* .dst_pitch = */ size,
++                      /* .src_off = */ offset, /* .src_pitch = */ size, /* .size = */ size, /* .n_rows = */ 1 };
++    }
++    *n_pieces = 1;
++    return true;
++}
++
+ void ggml_backend_synchronize(ggml_backend_t backend) {
+     GGML_ASSERT(backend);
+     if (backend->iface.synchronize == NULL) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1caf4b407..e641f4a60 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -396,6 +396,7 @@ endif()
+ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+ 
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
++llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+ llama_build_and_test(test-backend-sched.cpp LINK ggml)
+ 
+diff --git a/tests/test-backend-meta-plan.cpp b/tests/test-backend-meta-plan.cpp
+new file mode 100644
+index 000000000..2cf4c6e80
+--- /dev/null
++++ b/tests/test-backend-meta-plan.cpp
+@@ -0,0 +1,348 @@
++// tests/test-backend-meta-plan.cpp
++//
++// The split plan of a meta (tensor-split) buffer: ggml_backend_buffer_get_tensor_split_plan() must describe EXACTLY
++// the row-block copies the buffer's own read of the same window issues, for every shape a split can take.
++//
++// WHY THIS EXISTS (wip/state-stage-per-device, STEP 1)
++//   A state copy's destination was always ONE device's pinned allocation, which every device of a `-sm tensor` split
++//   read into at that allocation's row pitch.  The pitch is what forces a strided copy, and a strided device-to-host
++//   copy is the thing that must never become a 2-D D2H on ROCm (INVARIANTS r364).  The fix is to give each device a
++//   destination it OWNS -- a packed region per device -- so every copy is tight.  The frontend cannot compute that
++//   packing: the geometry belongs to the Meta backend (which axis is split, how many segments and repeats, how each
++//   device's slice is packed).  Hence the plan query.
++//
++// WHAT IT CHECKS, and it is a byte oracle rather than an arithmetic one
++//   * the plan's pieces TILE the window: every byte of [offset, offset+size) is covered exactly once (a piece that
++//     misses bytes loses them silently, and a piece that overlaps one writes it twice -- both are a torn state);
++//   * every piece's source run lies inside the READING device's own slice (so a copy never reads another device's
++//     memory, which is the whole point of naming the device);
++//   * applying the plan BY HAND against the real per-device slices produces the bytes the buffer's own read
++//     produces.  The slices are filled with a DEVICE-DEPENDENT pattern, so a wrong device, offset or pitch differs;
++//   * and the plan's copy count is reported, with how many pieces are already tight (`src_pitch == size`) and how
++//     many would be tight under a packed destination (`dst_pitch == size`) -- that is what STEP 3 has to move.
++//
++//   It runs on CPU-only meta devices, so it needs no GPU and no model: the geometry is the subject, not the hardware.
++//
++// Build/run: llama_build_and_test(test-backend-meta-plan.cpp LINK ggml)
++
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "ggml.h"
++
++#include "../ggml/src/ggml-backend-impl.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <string>
++#include <vector>
++
++// the split state each case asks the meta device for, keyed by tensor name
++struct split_spec {
++    ggml_backend_meta_split_state ss;
++};
++
++static std::map<std::string, split_spec> g_specs;
++
++static ggml_backend_meta_split_state split_cb(const ggml_tensor * tensor, void * userdata) {
++    GGML_UNUSED(userdata);
++    auto it = g_specs.find(tensor->name);
++    if (it == g_specs.end()) {
++        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1 };
++    }
++    return it->second.ss;
++}
++
++static void spec_axis(ggml_backend_meta_split_state & ss, enum ggml_backend_meta_split_axis axis) {
++    ss = { axis, {0}, {1}, 1 };
++}
++
++// one device entry of one segment
++static void spec_set(ggml_backend_meta_split_state & ss, size_t n_bufs, size_t seg, size_t dev, int64_t ne) {
++    ss.ne[seg*n_bufs + dev] = ne;
++    if (ss.n_segments < seg + 1) {
++        ss.n_segments = (uint32_t) (seg + 1);
++    }
++}
++
++struct case_result {
++    std::string name;
++    bool ok = false;
++    size_t n_pieces = 0;
++    size_t n_tight_now = 0;     // src_pitch and dst_pitch both == size
++    size_t n_tight_packed = 0;  // src_pitch == size: one tight copy per piece if the destination is packed
++    size_t n_rows = 0;
++};
++
++static uint8_t pattern(size_t dev, size_t off) {
++    return (uint8_t) ((dev*97u + off*13u + 7u) & 0xffu);
++}
++
++// run one case: allocate `t`, ask for a window, and compare the plan against the buffer's own read
++static case_result run_case(const char * name, int ndev, int type, const std::vector<int64_t> & ne,
++        ggml_backend_meta_split_state ss, size_t offset, size_t size) {
++    case_result r;
++    r.name = name;
++
++    // a meta device over `ndev` CPU devices (the same device registered N times is enough: each simple buffer is a
++    // separate allocation, which is what the per-device pattern needs)
++    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    if (cpu == nullptr) {
++        printf("  %s: no CPU device\n", name);
++        return r;
++    }
++    std::vector<ggml_backend_dev_t> devs((size_t) ndev, cpu);
++    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(devs.data(), devs.size(), split_cb, nullptr);
++    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(meta_dev);
++
++    ggml_init_params params = {
++        /* .mem_size   = */ 16*1024*1024,
++        /* .mem_buffer = */ nullptr,
++        /* .no_alloc   = */ true,
++    };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        printf("  %s: ggml_init failed\n", name);
++        return r;
++    }
++
++    ggml_tensor * t = nullptr;
++    switch (ne.size()) {
++        case 1: t = ggml_new_tensor_1d(ctx, (ggml_type) type, ne[0]); break;
++        case 2: t = ggml_new_tensor_2d(ctx, (ggml_type) type, ne[0], ne[1]); break;
++        case 3: t = ggml_new_tensor_3d(ctx, (ggml_type) type, ne[0], ne[1], ne[2]); break;
++        default: GGML_ABORT("unsupported rank in this test");
++    }
++    ggml_set_name(t, name);
++    g_specs[name].ss = ss;
++
++    ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, t)));
++    if (!buf) {
++        printf("  %s: buffer allocation failed\n", name);
++        g_specs.erase(name);
++        ggml_free(ctx);
++        return r;
++    }
++    ggml_backend_tensor_alloc(buf.get(), t, ggml_backend_buffer_get_base(buf.get()));
++
++    // per-device slices carry a device-dependent pattern, so a wrong device/offset/pitch cannot compare equal
++    for (int j = 0; j < ndev; j++) {
++        ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(t, (size_t) j);
++        std::vector<uint8_t> pat(ggml_nbytes(st));
++        for (size_t k = 0; k < pat.size(); k++) {
++            pat[k] = pattern((size_t) j, k);
++        }
++        ggml_backend_tensor_set(st, pat.data(), 0, pat.size());
++    }
++
++    const bool fits_window = offset + size <= ggml_nbytes(t);
++    if (!fits_window) {
++        printf("  %s: BAD CASE (window %zu+%zu > %zu)\n", name, offset, size, ggml_nbytes(t));
++        g_specs.erase(name);
++        ggml_free(ctx);
++        return r;
++    }
++
++    // the buffer's own read of the same window: the reference the plan must reproduce
++    std::vector<uint8_t> ref(size, 0xAA);
++    ggml_backend_tensor_get(t, ref.data(), offset, size);
++
++    // the plan
++    size_t n = 0;
++    if (!ggml_backend_buffer_get_tensor_split_plan(buf.get(), t, offset, size, nullptr, &n) || n == 0) {
++        printf("  %s: no plan\n", name);
++        g_specs.erase(name);
++        ggml_free(ctx);
++        return r;
++    }
++    std::vector<ggml_backend_split_piece> pcs(n);
++    size_t cap = n;
++    if (!ggml_backend_buffer_get_tensor_split_plan(buf.get(), t, offset, size, pcs.data(), &cap) || cap != n) {
++        printf("  %s: plan count changed between calls (%zu -> %zu)\n", name, n, cap);
++        g_specs.erase(name);
++        ggml_free(ctx);
++        return r;
++    }
++
++    // apply the plan by hand, and check the source runs stay inside the reading device's own slice
++    std::vector<uint8_t> got(size, 0x55);
++    std::vector<uint8_t> cover(size, 0);
++    bool src_ok = true;
++    for (const auto & p : pcs) {
++        if (p.device < 0 || p.device >= ndev || p.n_rows == 0 || p.size == 0) {
++            src_ok = false;
++            break;
++        }
++        const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(t, (size_t) p.device);
++        const size_t extent_t = p.n_rows > 1 ? (p.n_rows - 1) * p.src_pitch + p.size : p.size;
++        const size_t extent_d = p.n_rows > 1 ? (p.n_rows - 1) * p.dst_pitch + p.size : p.size;
++        if (p.src_off + extent_t > ggml_nbytes(st) || p.dst_off + extent_d > size) {
++            src_ok = false;
++            break;
++        }
++        for (size_t k = 0; k < p.n_rows; k++) {
++            const uint8_t * src = (const uint8_t *) st->data + p.src_off + k*p.src_pitch;
++            uint8_t * dst = got.data() + p.dst_off + k*p.dst_pitch;
++            memcpy(dst, src, p.size);
++            for (size_t b = 0; b < p.size; b++) {
++                cover[p.dst_off + k*p.dst_pitch + b]++;
++            }
++        }
++        r.n_rows += p.n_rows;
++        r.n_tight_now += (p.src_pitch == p.size && p.dst_pitch == p.size) ? 1 : 0;
++        r.n_tight_packed += (p.src_pitch == p.size) ? 1 : 0;
++    }
++
++    // the window must be tiled exactly once
++    size_t covered = 0;
++    size_t over = 0;
++    for (size_t b = 0; b < size; b++) {
++        covered += cover[b] == 1 ? 1 : 0;
++        over    += cover[b] >  1 ? 1 : 0;
++    }
++    const bool tile_ok = covered == size;
++    const bool bytes_ok = memcmp(ref.data(), got.data(), size) == 0;
++
++    r.ok = src_ok && tile_ok && bytes_ok;
++    r.n_pieces = n;
++
++    printf("  %-34s dev %d  pieces %2zu  rows %4zu  tight-now %2zu  tight-packed %2zu  %s%s%s\n",
++            name, ndev, n, r.n_rows, r.n_tight_now, r.n_tight_packed,
++            tile_ok ? "" : "TILING-FAIL ", bytes_ok ? "" : "BYTES-FAIL ", src_ok ? "" : "SRC-RANGE-FAIL ");
++
++    g_specs.erase(name);
++    ggml_free(ctx);
++    return r;
++}
++
++int main() {
++    // NOTE: on a box where ggml-cpu is the only registered backend this is enough; the plan and the getter both run
++    // entirely on the CPU path (a buffer with no 2-D iface falls back to one 1-D copy per row).
++    ggml_backend_load_all();
++
++    std::vector<case_result> results;
++
++    for (int ndev : {2, 3}) {
++        // ---- column split (axis 0), one segment, single repeat: the shape a KV cache takes
++        {
++            const int64_t ne0 = 512*ndev;
++            ggml_backend_meta_split_state ss;
++            spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_0);
++            for (int j = 0; j < ndev; j++) {
++                spec_set(ss, ndev, 0, (size_t) j, ne0/ndev);
++            }
++            char name[64];
++            snprintf(name, sizeof(name), "axis0-rows-whole-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {ne0, 64}, ss, 0, (size_t) ne0*64*sizeof(float)));
++            snprintf(name, sizeof(name), "axis0-rows-subwindow-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {ne0, 64}, ss,
++                        8*(size_t) ne0*sizeof(float), 16*(size_t) ne0*sizeof(float)));
++        }
++
++        // ---- column split, several segments and repeats (a fused QKV split per segment, K/V repeating)
++        {
++            // ne[0] = (512 + 256*2) per device pair
++            const int64_t seg0 = 128*ndev;
++            const int64_t seg1 =  64*ndev;
++            const int64_t ne0  = (seg0 + seg1*2) * ndev;
++            ggml_backend_meta_split_state ss;
++            spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_0);
++            for (int j = 0; j < ndev; j++) {
++                spec_set(ss, ndev, 0, (size_t) j, seg0);
++                spec_set(ss, ndev, 1, (size_t) j, seg1);
++            }
++            ss.nr[0] = 1;
++            ss.nr[1] = 2;
++            char name[64];
++            snprintf(name, sizeof(name), "axis0-segments-whole-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {ne0, 32}, ss, 0, (size_t) ne0*32*sizeof(float)));
++            snprintf(name, sizeof(name), "axis0-segments-subwindow-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {ne0, 32}, ss,
++                        4*(size_t) ne0*sizeof(float), 8*(size_t) ne0*sizeof(float)));
++        }
++
++        // ---- row split (axis 1) of a 2-D tensor: a vocabulary-split head
++        {
++            const int64_t ne0 = 256, ne1 = 24*ndev;
++            ggml_backend_meta_split_state ss;
++            spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_1);
++            for (int j = 0; j < ndev; j++) {
++                spec_set(ss, ndev, 0, (size_t) j, ne1/ndev);
++            }
++            char name[64];
++            snprintf(name, sizeof(name), "axis1-whole-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {ne0, ne1}, ss, 0, (size_t) ne0*ne1*sizeof(float)));
++            snprintf(name, sizeof(name), "axis1-subwindow-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {ne0, ne1}, ss,
++                        0, (size_t) ne0*ne1*sizeof(float)/2));
++        }
++
++        // ---- row split with two segments and two repeats (the rows add up per segment x repeat)
++        {
++            const int64_t ne0 = 128;
++            ggml_backend_meta_split_state ss;
++            spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_1);
++            for (int j = 0; j < ndev; j++) {
++                spec_set(ss, ndev, 0, (size_t) j, 8);
++                spec_set(ss, ndev, 1, (size_t) j, 4);
++            }
++            ss.nr[0] = 1;
++            ss.nr[1] = 2;
++            const int64_t ne1 = (int64_t) (8 + 4*2) * ndev;
++            char name[64];
++            snprintf(name, sizeof(name), "axis1-segments-whole-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {ne0, ne1}, ss, 0, (size_t) ne0*ne1*sizeof(float)));
++        }
++
++        // ---- deep split (axis 2) of a 3-D tensor
++        {
++            const int64_t ne0 = 64, ne1 = 8, ne2 = 4*ndev;
++            ggml_backend_meta_split_state ss;
++            spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_2);
++            for (int j = 0; j < ndev; j++) {
++                spec_set(ss, ndev, 0, (size_t) j, ne2/ndev);
++            }
++            char name[64];
++            snprintf(name, sizeof(name), "axis2-whole-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {ne0, ne1, ne2}, ss, 0,
++                        (size_t) ne0*ne1*ne2*sizeof(float)));
++        }
++
++        // ---- a quantised column split: the axis-0 branch works in blocks, not floats
++        {
++            const int64_t ne0 = 512*ndev;   // a multiple of Q8_0's 32-value block per device
++            ggml_backend_meta_split_state ss;
++            spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_0);
++            for (int j = 0; j < ndev; j++) {
++                spec_set(ss, ndev, 0, (size_t) j, ne0/ndev);
++            }
++            char name[64];
++            snprintf(name, sizeof(name), "axis0-q8_0-whole-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_Q8_0, {ne0, 8}, ss, 0,
++                        ggml_row_size(GGML_TYPE_Q8_0, ne0) * 8));
++            snprintf(name, sizeof(name), "axis0-q8_0-subwindow-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_Q8_0, {ne0, 8}, ss,
++                        2*ggml_row_size(GGML_TYPE_Q8_0, ne0), 4*ggml_row_size(GGML_TYPE_Q8_0, ne0)));
++        }
++
++        // ---- MIRRORED: every device holds the value, the plan must name the one that reads (device 0)
++        {
++            ggml_backend_meta_split_state ss;
++            spec_axis(ss, GGML_BACKEND_SPLIT_AXIS_MIRRORED);
++            char name[64];
++            snprintf(name, sizeof(name), "mirrored-whole-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {512, 16}, ss, 0, 512*16*sizeof(float)));
++            snprintf(name, sizeof(name), "mirrored-subwindow-%dd", ndev);
++            results.push_back(run_case(name, ndev, GGML_TYPE_F32, {512, 16}, ss, 3*512*sizeof(float), 5*512*sizeof(float)));
++        }
++    }
++
++    size_t n_ok = 0;
++    for (const auto & r : results) {
++        n_ok += r.ok ? 1 : 0;
++    }
++    printf("\n%zu/%zu cases PASSED\n", n_ok, results.size());
++    return n_ok == results.size() ? 0 : 1;
++}

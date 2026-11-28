@@ -4315,3 +4315,33 @@ which were taken from aggregates and from the `LLAMA_STATE_TIMING` enqueue/copy 
 **Record.** `wip/state-stage-per-device/logs/step0-2026-11-28/SUMMARY.md` (every arm, with the per-flush
 breakdown); `steps/0000-census.patch`; `README.md` §1/§3.3/§5/§8/§9 corrected in place; `DIAGNOSTIC.md`'s
 `LLAMA_STATE_TIMING` row is **owed at promotion**, not updated now (the lines are campaign code, not delivery).
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.014) — a split plan is per COPY, not per device, and a multi-segment window cannot be made tight by moving its destination (`wip/state-stage-per-device/` STEP 1)
+
+The split plan (`ggml_backend_buffer_get_tensor_split_plan`, appended to `ggml_backend_buffer_i` with a NULL member
+meaning "one whole-window copy") is measured by `tests/test-backend-meta-plan.cpp` on CPU-only meta devices: 24/24
+cases over 2 and 3 devices x column/row/deep splits, segments+repeats, `Q8_0`, sub-windows and MIRRORED, each
+requiring the pieces to tile the window exactly once, every source run to stay inside the slice of the device it
+names, and the applied plan to reproduce the buffer's own read byte for byte.  Facts for any later destination work:
+
+1. **A piece is one row-block COPY, not one device.**  A multi-segment/multi-repeat window needs several runs per
+   device (`n_segments x nr[s]` of them), so a `{dst_off, dst_size, src_off}`-per-device plan silently truncates a
+   fused-QKV-style split.  The API therefore returns `(device, dst_off, dst_pitch, src_off, src_pitch, size, n_rows)`.
+2. **Packing the destination makes EVERY piece tight for a single-segment axis-0 (and axis-2) window** -- the KV
+   shape, i.e. exactly the 48 reads the census found (`512 B x 4 321 rows`, `pitches 512/1024`), and also for a
+   quantised (`Q8_0`) column split.
+3. **A multi-segment window cannot be made tight at all**, by any destination: `init_tensor_impl` scales `nb`
+   proportionally, so the device's own row pitch spans its segments and `stride_tensor != size` no matter what the
+   destination pitch is (measured: 0 of 6-9 pieces tight *with* a packed destination).  Those reads must keep the
+   per-row form, so "every state read becomes tight" is false as a general claim and a `per-row > 0` census line on
+   such a window is not a failure.
+4. **A row-split (axis-1) window is already one contiguous copy per device** (`stride_tensor == stride_data ==
+   size`), and MIRRORED is one whole-tensor copy on device 0 -- both are the inertness population the census
+   measured as 125.2 MiB of the 226.5 MiB flush, and neither needs anything from a per-device destination.
+5. The plan is **additive**: no caller's copy changes, which the gate shows as an identical census (`sync` 440
+   `arm=staged`, `pipe` 440 `arm=per-row`) and identical restored text (`b4ce96073d2d` x 5, equal to step 0's arm)
+   across the 1.57x -> 1.61x run-to-run ratio spread.
+
+**Record.** `wip/state-stage-per-device/logs/step1-2026-11-28/` (`SUMMARY.md`, `plan-test.txt`, the gate's per-arm
+logs); `steps/0001-split-plan.patch`; `README.md` §5 items 0-1 and §8 updated (the steps are a DELTA series applied
+in order, not one cumulative patch).

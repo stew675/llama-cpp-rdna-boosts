@@ -27,9 +27,26 @@ retires the 2-D D2H, the peer grant, the owner query, the per-row fallback and t
 * `../../patches/README.md` block 12 (the batched state path) and block 14 (the streamed KV, which owns
   `ggml_cuda_rows_to_host` and the region's copy helpers).
 
-**This is not an "optimisation" campaign.**  Nothing here is about throughput: r378's state-save *bytes* already
-move at 3.1-7.5 GiB/s.  It is about a copy **shape** that only exists because of where its destination lives, and
-about a class of hard abort (a refused peer grant, r364) that shape keeps alive.  A rate arm is not the oracle;
+**Goal: structural correctness, i.e. a copy shape in which the r364 refusal cannot occur — not throughput.**  The
+campaign's objective is to replace a pile of accumulated workarounds (a 2-D D2H that is legal only on the owner, a
+per-row fallback, an owner query, a device gather, a host callback, a per-stream staging pair) with **one rule that
+holds by construction: no copy is ever given a destination another device owns.**  That framework is the deliverable;
+a faster save is a consequence we do not trade anything for, and we do not sell it as the reason.
+
+**Scope, honestly stated** (what step 0's census actually supports — `logs/step0-2026-11-28/SUMMARY.md`).  The rule
+changes **one shape**: a below-`LLAMA_STATE_ASYNC_MAX_MIB` state on a `-sm tensor` split, where it converts the
+per-row class into one queued copy per (window, device).  On the measured save that class is **~101 of 226.5 MiB but
+~99 % of the wall time** (308.9 of a 312.3 ms enqueue).  It does **not** change: a state above the cap (the batched
+path is not used and the synchronous path already takes the fast device-gather arm — 567 MiB in 85 ms), the windowed
+KV (`KV_WINDOW=4096` already reads 0.55x of its own synchronous arm), `-sm layer`, or one GPU.  And the two classes it
+retires are not the same size: the state stage is where the *cost* is, while the r364 abort itself came from the
+**output** buffer's read — so "the abort goes away for free" is contingent on §5 step 6, which is why that is a named
+step with its own arm and not a side effect.
+
+Whether the framework really removes the class is a claim about the code that only the code can settle: step 5's
+census is the proof instrument (`tight > 0`, `per-row == 0` on these destinations, text byte-identical), and until it
+reads that, the benefit is a **hypothesis with a proven diagnosis behind it** — the diagnosis (per-row loop, 207 408
+queued copies, the destination pitch) is measured; the cure is measured at steps 2-3.  A rate arm is never the oracle;
 text identity and the gate that owns the state path are (§6).
 
 ## 1. The problem, as measured on r378 (2026-11-28)
@@ -193,9 +210,21 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
      (577-653 lines per flush interval), so it was noise rather than proof.  The flush's arithmetic is stated the
      other way round: the `d2h` spans add up to its MiB **minus the windows that never enter the row-block path**,
      and that remainder is the inertness population.
-1. **The plan query** (§3.4) on the Meta backend, with the default for other backends, plus a unit arm in
-   `tests/test-llama-context` or a small harness: for each state tensor shape of a 2/3-device split, the plan's
-   `sum_j dst_size == size` and its offsets are inside their region.  Nothing else proceeds until that holds.
+1. **The plan query — DONE (2026-11-28).**  `steps/0001-split-plan.patch`;
+   `logs/step1-2026-11-28/SUMMARY.md`.  `ggml_backend_buffer_get_tensor_split_plan()` (appended to
+   `ggml_backend_buffer_i`, NULL = "one whole-window copy", so it is append-only), one
+   `ggml_backend_split_piece` per **row-block copy** — not per device: a multi-segment window needs several runs per
+   device (§3.4 was sized one piece per device and would have truncated them).  The oracle is bytes, not arithmetic:
+   `tests/test-backend-meta-plan.cpp` builds CPU-only meta devices, fills each **device's slice** with a
+   device-dependent pattern, and requires the plan to (a) tile the window exactly once, (b) keep every source run
+   inside the slice of the device it names, and (c) reproduce the buffer's own read of the same window — 24/24 cases
+   over 2/3 devices × column/row/deep splits, segments+repeats, `Q8_0`, sub-windows and MIRRORED.  **Additive**: no
+   copy path changes, proved on the gate (identical census, `440 staged` / `440 per-row`, text `b4ce96073d2d` × 5,
+   identical to step 0's).
+   **The finding that shapes step 3**: a multi-segment window **cannot** be made tight by packing the destination —
+   the device's own row pitch spans its segments (`simple_tensor->nb[1] != size`), so those pieces stay per-row
+   whatever the destination is.  Single-segment axis-0/axis-2 windows become tight (all pieces), axis-1 row splits
+   already are, and MIRRORED stays one 1-D copy on device 0.  So step 5's criterion is per class, not "every read".
 2. **The per-device stage** (§3.1) as an *opt-in* (`LLAMA_STATE_STAGE_PER_DEVICE=1`) with the single-region path
    untouched beside it, so the A/B exists from the first run.
 3. **The tight read** (§3.2) + **the host splice** (§3.3), still opt-in; text must be byte-identical to the
@@ -286,10 +315,12 @@ bash probe/run-arm.sh base-short "$HOME/llama-scratch/build-rocm/bin-r378base" 1
 compare `wall` across processes.  The extracted arms of 2026-11-28 are in
 [`logs/arms-2026-11-28.txt`](logs/arms-2026-11-28.txt).
 
-**The campaign's own code lives in [`steps/`](steps/)**, one patch per completed step, each cut against
-`release.json`'s tree and applied with `scripts/scratch-tree.sh arm steps/NNNN-*.patch` (or `git apply` in a clean
-`~/llama-scratch`); the patch is a record, and the work is squashed at the end.  The census (step 0) is
-`steps/0000-census.patch`; the arms it produced are in `logs/step0-2026-11-28/` with their `SUMMARY.md`.
+**The campaign's own code lives in [`steps/`](steps/)**, one patch per completed step, each a **delta on the
+previous step**, applied **in order** to `release.json`'s tree (`git apply steps/0000-*.patch steps/0001-*.patch ...`,
+or `scripts/scratch-tree.sh arm` per step).  The series is a record and the work is squashed at the end.
+`0000-census.patch` = step 0, `0001-split-plan.patch` = step 1; each step's arms are in `logs/stepN-YYYY-MM-DD/`
+with their `SUMMARY.md`.  Verify the series still applies in order after any edit to it (`git apply --reverse` the
+last patch, revert the rest, re-apply — that is how step 1 was checked).
 
 Two run-recipe facts learned at step 0:
 
