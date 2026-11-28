@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.018 (r379-wip) -- `state-stage-per-device` STEP 5: the reach is proved by counting classes, and the 3-device geometry question is closed
+
+**What.**  `wip/state-stage-per-device/steps/0005-reach-proof.patch` turns the census into the non-vacuity instrument
+the campaign owed: on both directions it names the **three copy classes** -- `tight` (one queued copy), `one-row` (one
+queued copy via the `n_copies <= 1` fallback), `strided` (one copy per row, the class the split makes un-tightenable)
+-- reports `per-row copies expected N`, and warns `VACUOUS arm` when a switch-on flush has neither a tight nor a
+one-row piece.
+
+**The proof is arithmetic, not timing: the frontend's class counts equal the backend's arm counts.**  Flash-Next's KV
+flush is `tight 48 + one-row 589 + strided 0` and the run issues **144 = 48 x 3** `arm=tight` reads at
+`pitches 512/512`; the 35B gate shape is `tight 40 + one-row 360` and issues **440 = 40 x 11**; the 3-device run is
+`tight 48` -> 144.  `arm=per-row` is **0** in every one of those runs, and `strided` is **0** on every validated shape
+-- so the class that cannot be fixed never appears in the delivery's shapes, and a future shape that reaches it shows
+up as a number instead of a slow arm.
+
+**One guard was written, fired on its first run, and was wrong** -- recorded because a guard that fires on a correct
+build is worse than none: the region's pitch IS `size` by construction (the copy call passes it) while `sl.dst_pitch`
+is the CALLER's window pitch, which is expected to differ.  It was removed in the same step.
+
+**Step 0's open geometry question is closed.**  With 3 devices the window classes are the *same* (`1x13, 2x24, 9x36,
+15x36` against `1x13, 2x24, 6x36, 10x36`); only the multi-segment classes scale with the device count.  So those 24 KV
+windows are read by exactly **two** devices even under a 3-GPU `-sm tensor` split -- which is why the old destination
+pitch stayed 2-way and why `tight` is 48 on both geometries.  (Why the split leaves the third device empty for those
+tensors is a loader question, measured here and not inferred.)
+
+**Gates.**  `gate-state-pipe.sh`, switch on: PASS, five arms `5/5` restored cycles byte-identical to the synchronous
+arm, **0.37x** sync (15.5 vs 42.1 ms).  Flash-Next text `05b1745d26b4`/`e87d5320af4b` (x8 pair) and
+`1a0016a842ef`/`e87d5320af4b` (0,1,2), identical to the reference in every arm.  Zero VACUOUS/warning lines in any arm.
+Series 0000..0005 re-applied to a pristine archive, tree identical.
+
+**Next.**  STEP 6: the output and layer-input buffers on the same plan -- the split `result_output` read that actually
+aborted in r364 (5 rows, device 1) and `buf_layer_inp`, with `LLAMA_OUTPUT_PINNED=0` as the A/B and a multi-row
+`-sm tensor` arm.  That is the maintainer's open scope question (its own r364-abort fix, or part of this campaign).
+
 ## 261128.017 (r379-wip) -- `state-stage-per-device` STEP 4: the restore mirror, a MIRRORED-write bug the gate could not see, and the single region leaves the pinned set
 
 **What.**  `wip/state-stage-per-device/steps/0004-restore-mirror.patch` mirrors the restore: the inverse splice (the

@@ -1,0 +1,78 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5229,17 +5229,39 @@
+             llama_state_copy_pieces(pcs, pcs_grp[g], pcs_grp[g + 1], n_copy_threads);
+         }
+         if (st_timing) {
+-            size_t n_aligned = 0;
+-            size_t n_tight = 0;
++            // THE REACH, per class.  Every piece falls in exactly one of three classes and the census names the copy
++            // form each one must produce, so a future change cannot make the campaign's claim vacuous silently:
++            //   * `tight`   -- a multi-row piece whose device rows are contiguous (src_pitch == size): the backend's
++            //                  tight branch, ONE queued copy (what this campaign exists to produce);
++            //   * `one-row`  -- one row (or one chunk): the n_copies <= 1 fallback, also ONE queued copy;
++            //   * `strided`  -- a multi-row piece whose device rows are themselves strided: one copy per row.  The
++            //                  split makes these un-tightenable (INVARIANTS r379-wip), so the number is expected to be
++            //                  0 on every shape the delivery validates and is reported, never hidden.
++            size_t n_aligned = 0, n_tight = 0, n_one = 0, n_strided = 0;
+             for (const auto & w : winfos) {
+                 n_aligned += llama_state_copy_window_ok(w.tensor, w.offset, w.size) ? 1 : 0;
+             }
+             for (const auto & sl : slices) {
+-                n_tight += (sl.src_pitch == sl.size) ? 1 : 0;
++                // NOTE: the REGION's pitch is `size` by construction (the copy call below passes it), so the packing
++                // cannot be checked here -- `sl.dst_pitch` is the CALLER's window pitch, which is expected to differ.
++                // What can be wrong is the classification, and that is what the line reports.
++                if (sl.n_rows == 1) {
++                    n_one++;
++                } else if (sl.src_pitch == sl.size) {
++                    n_tight++;
++                } else {
++                    n_strided++;
++                }
++            }
++            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) in %zu region(s): "
++                           "tight %zu + one-row %zu + strided %zu; per-row copies expected %zu; host-copy %zu piece(s), "
++                           "row-aligned %zu/%zu\n", winfos.size(), total / 1048576.0, slices.size(), n_dev,
++                           n_tight, n_one, n_strided, n_strided, pcs.size(), n_aligned, winfos.size());
++            if (n_tight + n_one == 0) {
++                // a switch-on flush with nothing tight and nothing one-row has not tested the campaign's premise
++                LLAMA_LOG_WARN("%s: VACUOUS arm: none of this flush's %zu pieces is tight or one-row, so the "
++                        "per-device destination changed nothing here\n", __func__, slices.size());
+             }
+-            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) (%zu tight) in %zu region(s), "
+-                           "host-copy %zu piece(s), row-aligned %zu/%zu\n", winfos.size(), total / 1048576.0,
+-                           slices.size(), n_tight, n_dev, pcs.size(), n_aligned, winfos.size());
+             const int64_t t_end = ggml_time_us();
+             LLAMA_LOG_INFO("state get: %zu pieces, %.1f MiB in %zu group(s): enqueue %.2f ms, copy+wait %.2f ms "
+                            "(%.1f GiB/s), total %.2f ms\n", winfos.size(), total / 1048576.0, n_grp,
+@@ -5564,17 +5586,22 @@
+             }
+         }
+         if (st_timing) {
+-            size_t n_aligned = 0;
+-            size_t n_tight = 0;
++            size_t n_aligned = 0, n_1d = 0, n_2d = 0, n_mirror = 0;
+             for (const auto & r : rinfos) {
+                 n_aligned += llama_state_copy_window_ok(r.tensor, r.offset, r.size) ? 1 : 0;
+             }
+             for (const auto & sl : slices) {
+-                n_tight += (sl.src_pitch == sl.size || sl.n_rows == 1) ? 1 : 0;
++                n_mirror  += sl.mirrored ? 1 : 0;
++                if (sl.src_pitch == sl.size || sl.n_rows == 1) {
++                    n_1d++;
++                } else {
++                    n_2d++;
++                }
+             }
+-            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) (%zu 1-D) in %zu region(s), "
+-                           "host-copy %zu piece(s), row-aligned %zu/%zu (restore)\n", rinfos.size(),
+-                           total / 1048576.0, slices.size(), n_tight, n_dev, pcs.size(), n_aligned, rinfos.size());
++            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) in %zu region(s): "
++                           "1-D %zu + 2-D %zu, replicated %zu; host-copy %zu piece(s), row-aligned %zu/%zu "
++                           "(restore)\n", rinfos.size(), total / 1048576.0, slices.size(), n_dev, n_1d, n_2d,
++                           n_mirror, pcs.size(), n_aligned, rinfos.size());
+             LLAMA_LOG_INFO("state set: %zu pieces, %.1f MiB in %zu group(s): pack+enqueue %.2f ms\n", rinfos.size(),
+                            total / 1048576.0, n_grp, (ggml_time_us() - t_pack) / 1e3);
+         }

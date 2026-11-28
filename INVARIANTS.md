@@ -4429,3 +4429,28 @@ tree, gfx1201 / ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 6
 
 **Record.** `wip/state-stage-per-device/logs/step4-2026-11-28/` (`SUMMARY.md`, the gate arms, the bisect arms);
 `steps/0004-restore-mirror.patch`; `README.md` §5 item 4; `tests/test-backend-meta-plan.cpp` (the `mirrored` assert).
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.018) — a copy-class census is the non-vacuity instrument, and the classes match the backend's arms exactly (`wip/state-stage-per-device/` STEP 5)
+
+1. **The reach is provable by counting, not by timing.**  The frontend's per-class counts and the backend's
+   `d2h: arm=` counts are the *same numbers*: Flash-Next's KV flush is `tight 48 + one-row 589 + strided 0` and the run
+   issues **144 = 48 x 3** `arm=tight` reads at `pitches 512/512`; the 35B gate shape is `tight 40 + one-row 360` and
+   its run issues **440 = 40 x 11**; a 3-device run is `tight 48` -> 144.  `arm=per-row` is **0** in all of them.  A
+   440-vs-4xx mismatch would be the signal that a read escaped the path, so this arithmetic IS the step-5 criterion.
+2. **The class that cannot be fixed is empty on every validated shape**: `strided` (multi-row with the device's own
+   rows strided) is **0** for Flash-Next (2 and 3 devices) and for the 35B gate shape, so the un-tightenable class the
+   split can produce (INVARIANTS item above, step 1) never appears in the delivery's shapes.  A future shape that does
+   reach it is *reported* (`per-row copies expected N`), never hidden.
+3. **A guard must be checked before it is trusted.**  A "dst_pitch broken" guard was added, fired on its very first
+   run, and was wrong: the region's pitch is `size` by construction (the copy call passes it) while `sl.dst_pitch` is
+   the CALLER's window pitch, which is expected to differ.  A guard that fires on a correct build is worse than none --
+   it trains the reader to ignore the line.
+4. **A `1x13` window class and a `2x24` class on BOTH 2- and 3-GPU splits** say the KV tensors of these models are
+   split over **two** devices regardless of the device count, while the multi-segment classes scale with it
+   (`6x36` -> `9x36`, `10x36` -> `15x36` = 3 runs per device either way).  That is what kept the old destination pitch
+   2-way on a 3-way split (step 0's open question) and it means the campaign's `tight` count is 48 on both geometries.
+   The per-flush wall time still improves with 3 devices' extra streams (198 ms of enqueue at step 0), but the copy
+   *class* population is set by the split, not by the device count.
+
+**Record.** `wip/state-stage-per-device/logs/step5-2026-11-28/` (`SUMMARY.md` + the gate arm logs);
+`steps/0005-reach-proof.patch`; `README.md` §5 item 5.

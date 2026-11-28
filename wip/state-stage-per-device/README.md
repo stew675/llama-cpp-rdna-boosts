@@ -270,12 +270,24 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    `tests/test-backend-meta-plan.cpp` now asserts the flag is set *exactly* for a MIRRORED window.  The bug was
    localised by a temporary read-back self-check (`LLAMA_STATE_DEV_CHECK`, off by default; owed removal **or** a
    `DIAGNOSTIC.md` row at promotion).
-5. **The census must prove the reach**: on the two-device shape the `tight` count must be > 0 and the async
-   per-row loop must read 0 for these destinations.  A step whose census reads 0 is vacuous — the r221 rule.  The
-   r378 baseline this is judged against, measured at step 0: **Flash-Next** 48 reads/save (`24 windows × 2 devices`,
-   `512 B × 4 321 rows`, `pitches 512/1024`), 207 408 queued copies, 308.9 ms of the 312.3 ms enqueue; **the gate's
-   own shape** 440 reads (`arm=per-row` in every batched arm, `arm=staged` in the `sync` arm); **3 devices** the
-   same 207 408 copies over three streams → 198 ms.
+5. **The census proves the reach — DONE (2026-11-28).**  `steps/0005-reach-proof.patch`;
+   `logs/step5-2026-11-28/SUMMARY.md`.  The census now names the **three copy classes** on both directions — `tight`
+   (one queued copy), `one-row` (one queued copy via the `n_copies <= 1` fallback), `strided` (one copy per row, the
+   class the split makes un-tightenable) — and carries two guards: a **VACUOUS arm** warning when a switch-on flush has
+   no tight and no one-row piece, and `per-row copies expected N` so a regression is a number in the line.
+   **The proof is that the frontend's class counts and the backend's arm counts are the same numbers**: Flash-Next's
+   KV flush `tight 48` → **144 = 48 × 3** `arm=tight` reads over the run (`pitches 512/512`); the gate shape's
+   `tight 40` → **440 = 40 × 11**; 3 devices `tight 48` → 144.  `arm=per-row`: **0** on every run.  `strided`: **0** on
+   every validated shape, i.e. the unfixable class never appears.  A third guard ("dst_pitch broken") was written and
+   **removed** — the region's pitch is `size` by construction and `dst_pitch` is the caller's — and it fired on its
+   first run, which is how the mistake was caught.
+   **It also closed step 0's open geometry question**: on 3 devices the window classes are the *same*
+   (`1x13, 2x24, 9x36, 15x36` vs `1x13, 2x24, 6x36, 10x36`), only the multi-segment ones scale — so those 24 KV
+   windows are read by exactly **2 devices even under a 3-GPU split**, which is why the old destination pitch stayed
+   2-way and `tight` is 48 on both geometries.
+   The r378 baseline this is judged against (step 0): 48 `arm=per-row` reads / 207 408 queued copies / 308.9 of the
+   312.3 ms enqueue on Flash-Next; 440 `arm=per-row` on the gate shape; the same 207 408 copies over three streams →
+   198 ms with 3 devices.
 6. **The output and layer-input buffers** (§3.7) on the same plan: the split `result_output` read (the r364 abort)
    and `buf_layer_inp` become per-device tight reads, with `LLAMA_OUTPUT_PINNED=0` as the A/B and a multi-row
    `-sm tensor` arm.  This is the step that makes the tree's *only* remaining 2-D D2H a pageable-caller fallback.
