@@ -11,14 +11,14 @@ Campaign: `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261129/`.  Ladder checkou
 cd ~/llama.cpp && git status --short && git branch --show-current && git log --oneline -5
 ```
 
-Expect: clean, `rebase-r383`, tip **`160543524`** (`block 03`), four commits on `db1165480`.
+Expect: clean, `rebase-r383`, tip **`ee9dd0b93`** (`block 04`), five commits on `db1165480`.
 
 | item | value |
 |---|---|
-| rungs landed | **R00, R01, R02, R03** (blocks 00–03) |
-| next rung | **R04 — block 04 `a81c2620b`, re-port CONFIRMED 2026-11-29** (D1: re-express the BF16/quantized tile FA on upstream's typed loader, stay close to mainline).  The previous cherry-pick was aborted; start fresh |
+| rungs landed | **R00, R01, R02, R03, R04** (blocks 00–04) |
+| next rung | **R05 — block 05 `015b1fb31`** (quantized K/V tile + FA band + derived kq mask): re-express the quantized K/V on upstream's typed loader exactly as R04 did for BF16 (`RUNGS.md` §R04.5) |
 | shipping reference / older A/B | `~/llama.cpp/build-rocm/bin-r382`, `bin-r381` |
-| per-rung snapshots | `bin-r03` (R03).  Snapshot each rung as `bin-rNN` from R04 on |
+| per-rung snapshots | `bin-r03`, `bin-r04`.  Snapshot each rung as `bin-rNN` |
 | coherence reference | `100 chars sha=1c5d32ac537d` (`Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`) |
 | build | `cd ~/llama.cpp && ~/bin/build-llama-rocm` |
 | pre-R05 FA instance set | `EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3'` — the r382 cache names `iq4_nl-iq4_nl`, which only block 05 legalises |

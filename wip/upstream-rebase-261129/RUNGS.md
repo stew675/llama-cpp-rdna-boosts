@@ -24,7 +24,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R01 | 01 | `0196c6949` | 0 | — | **DONE 2026-11-29** — `7291568bd`, clean apply; 3-GPU `-sm tensor` text `1c5d32ac537d` == bin-r382; pipeline census: `3 GPUs, 1024 KB chunked kernel staging + 32 MB copy-engine staging per GPU` |
 | R02 | 02 | `c6fa98a0e` | 2 | | **DONE 2026-11-29** — `ab0f471aa`; unions (`rs_replay` + `n_rs_batch` in `llama-cparams.h`, both new tests in `tests/CMakeLists.txt`); text `1c5d32ac537d`; `test-speculative-adaptive` PASS |
 | R03 | 03 | `b12e00817` | 16 files / 23 regions | **D4 OPEN**, D5 | **DONE 2026-11-29** — `160543524`; text `1c5d32ac537d`; `GATED_DELTA_NET` op matrix PASS (one test-tolerance amendment, §R03.4); build green.  With MTP the target now reports `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`: upstream replay is the live rollback path and the delivery's snapshot path is a fallback — D4 |
-| R04 | 04 | `a81c2620b` | 3 | D1 | not started |
+| R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `ee9dd0b93`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
 | R05 | 05 | `015b1fb31` | 13 + rename/delete | D1 | not started |
 | R06 | 06 | `e36c79674` | 1 | D8 | not started |
 | R07 | 07 | `255178d60` | 3 | D8 | not started |
@@ -162,41 +162,78 @@ rung run), so the honest baseline for rung deltas is the previous rung.  From R0
 `bin/` as `bin-rNN`.
 
 
+
 ---
 
-# R04 — block 04, BF16 KV cache + native-BF16 flash attention  ·  **PAUSED 2026-11-29 (structural; D1)**
+# R04 — block 04, BF16 KV cache + native-BF16 flash attention  ·  **DONE 2026-11-29** — `ee9dd0b93`
 
-`git cherry-pick a81c2620b` conflicts: **3 files / 29 regions** — `fattn-tile.cuh` **26**, `fattn-tile.cu` 2,
-`ggml-cuda.cu` 1.  `fattn-mma-f16.cuh` (the gfx11 signed-zero leak fix) and `rope.cu` auto-merged.  The
-cherry-pick was **aborted**, so the ladder is clean at R03 (`160543524`); no partial work is carried.
+`git cherry-pick a81c2620b` conflicted in `fattn-tile.cuh` (26 regions), `fattn-tile.cu` (2) and
+`ggml-cuda.cu` (1).  **The delivery's pre-refactor tile kernel was not merged**: upstream `94a1e4b72`
+rewrote it around a shared, K/V-typed loader, so the rung is a **re-port** (`DECISIONS.md` D1) that took
+upstream's files wholesale and added BF16 as a type specialisation.
 
-## Why this is not a text merge
+## R04.1 What upstream built, and the two gaps a BF16 cache hits
 
-Upstream `94a1e4b72` (*refactor & deduplicate FA data loading*, 75 files) rewrote the tile kernel around a
-shared loader and K/V-type template parameters:
+Upstream's `94a1e4b72` parameterised the tile/mma instances by `type_K`/`type_V` and factored the loads into
+`flash_attn_load_tile_impl` — but implements **only F16** (`ggml_cuda_fattn_kv_dtype` has one arm), and its
+launcher hardcodes `launch_fattn(..., need_f16_K=true, need_f16_V=true, ...)` because the only instance is
+F16/F16.  A BF16 cache therefore had no instance *and* was converted to F16 behind the kernel's back.  Two
+other new upstream code paths also assume F32/F16:
 
-| upstream (master) | delivery (block 04/05) |
+| gap | fix |
 |---|---|
-| `flash_attn_load_tile_impl<..., T_src, T_dst>` in `fattn-common.cuh`, specialisations only `(half2, half2)` and `(half2, float)` (`fattn-common.cuh:705-936`) | its own `flash_attn_tile_load_tile` overloads: `half2` and a **BF16→F16 converting** load, plus (block 05) quantized K/V loaders |
-| `flash_attn_tile_iter_KQ<..., T_vec_dot, T_K>` / `flash_attn_tile_iter<..., T_vec_dot, T_KQ, T_acc, T_K, T_V>` | `type_KV` single-parameter kernel |
-| `ggml_cuda_fattn_kv_dtype<type>()` — **only the `F16` arm** (`fattn-common.cuh:941-947`) | `type_KV` switch over f16/bf16/quantized in the delivery's tile kernel |
-| tile/mma instances are `{type_K}-{type_V}` files, `TYPES_KV_TILE_MMA = ["GGML_TYPE_F16"]` only | hand-instantiated by `DECL_FATTN_TILE_CASE(DKQ, DV)` |
+| no `ggml_cuda_fattn_kv_dtype<BF16>` arm / no loader | added `nv_bfloat162`, plus `flash_attn_load_tile_impl` specialisations BF16->half2 (used) and BF16->float (compile-only), mirroring upstream's half2 loaders |
+| launcher converts BF16->F16 unconditionally | `need_f16_K/V` are now `type_K == GGML_TYPE_F16` / `type_V == GGML_TYPE_F16` |
+| `rms_norm_mul_rope` (upstream's new fused norm+mul+rope) aborts on a BF16 destination | added the `nv_bfloat16` destination arm |
+| `ggml_cuda.cu`'s rope SET_ROWS guard moved to `fusion.cu` | dropped the non-BF16-into-BF16 guard there (the delivery's F32/F16->BF16 rope arms make it valid) |
 
-So upstream **built the mechanism but instantiates only F16/F16**; the vec kernel keeps its full type matrix
-(bf16 vec predates the base, so upstream's bf16 FA is decode-only).  The delivery's native-BF16/quantized
-**prefill** tile path is still the delivery's and is not subsumed.  Resolution is a re-port, not a drop:
+Instances: `generate_cu_files.py` now has `TYPES_KV_TILE_PAIRS = [(F16,F16), (BF16,BF16)]` (the mma list stays
+F16), the 12 `fattn-tile-instance-bf16-bf16-*.cu` files are generated and committed, and the header gets the
+matching `extern DECL_FATTN_TILE_CASE` rows.  `ggml/CMakeLists.txt`'s default `GGML_CUDA_FA_QUANTS` already
+contains `bf16-bf16`, so this is default-on.
 
-1. Extend `ggml_cuda_fattn_kv_dtype` with the delivery's types (`BF16`; block 05's quantized K/V) and add the
-   matching `flash_attn_load_tile_impl` specialisations (the delivery's converting/native loaders move there).
-2. Make `stride_tile_K`/the `FAST_FP16_AVAILABLE` paths handle a 2-byte bf16 `T_vec_dot` the way they handle
-   `half2` (`fattn-tile.cuh:391` `std::is_same_v<T_vec_dot, half2>` needs an is-16-bit test).
-3. Re-express the delivery's `type_KV` kernel/instances as `type_K`/`type_V` combos; add the `bf16-bf16` tile
-   (and block 05's quantized) instance rows to `generate_cu_files.py`, then restore
-   `GGML_CUDA_FA_QUANTS` to `iq4_nl-iq4_nl` once block 05 legalises it.
-4. Keep upstream's `indexed_bias` and `use_kv_rows` parameters — the delivery's old kernel has neither, so
-   taking "ours" would delete two upstream features and every later block's FA path.
-5. The mma `signed-zero leak` fix (gfx11) auto-merged; verify it survives the tile re-port.
+## R04.2 The two bugs the first build exposed (both real)
 
-**This is the campaign's largest rung and needs a dedicated session.**  `DECISIONS.md` D1 carries the analysis;
-the maintainer's confirmation is requested before the re-port (it is a large change to the delivery's FA
-surface, though it deletes nothing).
+1. **`need_f16_K/V` hardcoded true** made the BF16 instance read an F16-converted buffer as BF16: huge sentinel
+   mismatches, then a GPU memory fault inside `convert_unary<bf16,half>`.  Fixed as above; the bf16 op matrix
+   is green.
+2. **`rms_norm_mul_rope` BF16 abort** — `rope.cu:1046: fatal error` at model load with `-ctk bf16 -ctv bf16`.
+   Fixed with the BF16 destination arm (the kernel is `ggml_cuda_cast<D>`-templated, so this is one launch
+   branch).
+
+## R04.3 The native `v_dot2_f32_bf16` path — measured, not carried
+
+The delivery's native BF16 tile (bf16 KQ + `v_perm_b32` + `v_dot2_f32_bf16` PV) is dropped in favour of the
+converting F16-math path.  **Measured, Qwen3.5-4B Q8_0, 1 GPU, `-r 3`:**
+
+| arm | pp2048 (t/s) | tg128 (t/s) |
+|---|---|---|
+| R04 F16 KV | 7567.1 ± 38.2 | 92.26 ± 0.32 |
+| R04 BF16 KV (converting) | 7564.8 ± 41.4 | 92.28 ± 0.19 |
+| r382 F16 KV | 8075.1 ± 12.3 | 104.41 ± 0.16 |
+| r382 BF16 KV (native) | 7974.2 ± 5.0 | 103.04 ± 0.27 |
+
+The converting path is **identical to F16 within noise**, and r382's native path was ~1 % *slower* than its
+own F16 at this shape.  The cross-build drop is the 247-commit upstream delta, not block 04 (R03's F16 was
+already 7628.8 / 93.16).  Block 04's actual feature — a BF16 KV cache and the fused rope into it — is kept;
+the native math is a documented follow-up, and `common.cuh`'s now-unused `ggml_cuda_mad(nv_bfloat162)` /
+`ggml_cuda_bf16_perm_*` helpers are a candidate for removal at the final cut (zero tombstones) once block 05's
+needs are known.
+
+## R04.4 Verification
+
+- build green; `fattn-tile-instance-bf16-bf16-*` compiled (25 TUs).
+- 4B coherence: **`100 chars sha=1c5d32ac537d`** at F16 and at BF16 KV, == `bin-r382`.
+- `test-backend-ops -o FLASH_ATTN_EXT -p 'type_K=bf16,type_V=bf16'` **PASS** (0 fails; r382 also PASS, so the
+  oracle is valid).
+- `test-backend-ops -o ROPE` **PASS**.
+- snapshot: `~/llama.cpp/build-rocm/bin-r04` (commit `ee9dd0b93`).
+
+## R04.5 Next: R05 (block 05, quantized K/V tile) is the same pattern
+
+`015b1fb31` adds native quantized K/V to the tile kernel.  Re-express it the same way: add the quantized arms to
+`ggml_cuda_fattn_kv_dtype` and `flash_attn_load_tile_impl` (the vec path's `dequantize_V_*` helpers show the
+dequant maths), add the `{q8_0,q4_0,...}` same-type tile pairs to `generate_cu_files.py`, restore
+`iq4_nl-iq4_nl` to the build's FA_QUANTS, and port block 05's non-FA parts (band predicates, `derived kq mask`,
+CPU/Vulkan consistency) against the new dispatch.  R05 is also where the gqa6 fold (block 05, r376) must be
+re-synced to the new tile kernel.

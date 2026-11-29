@@ -59,7 +59,7 @@ before the final cut either way.
 
 ---
 
-## D1 — upstream parameterises the tile/mma FA instances by K/V type  ·  **DECIDED 2026-11-29: re-port onto upstream's loader; stay close to mainline**
+## D1 — upstream parameterises the tile/mma FA instances by K/V type  ·  **DONE 2026-11-29 (R04): re-port on upstream's loader; the native bf16 math path measured and not carried**
 
 `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, 75 files) makes the tile and mma template
 instances K/V-typed (`fattn-tile-instance-<tk>-<tv>-dkq..-dv..`) and instantiates **only `f16-f16`**
@@ -84,11 +84,14 @@ instances and add the `bf16-bf16` (and quantized) rows to `generate_cu_files.py`
 `indexed_bias` and `use_kv_rows` parameters — the delivery's old kernel has neither, so taking "ours" would
 delete two upstream features.
 
-**DECISION (maintainer, 2026-11-29): confirm the re-port.**  The delivery keeps its native-BF16/quantized
-**prefill** FA, but it is re-expressed as upstream `type_K`/`type_V` instance rows and loader specialisations
-rather than a second FA implementation — the maintainer's explicit preference is to stay close to mainline here.
-The pre-rebase binaries (`bin-r382`) remain the A/B reference for the ported path.  `n_rs_batch`/the snapshot API
-is handled under D4 (keep the union; final A/B), not in this rung.
+**DECISION (maintainer, 2026-11-29): confirm the re-port.**  It landed at R04 (`ee9dd0b93`): the BF16 tile is
+now a `bf16-bf16` instance on upstream's `flash_attn_load_tile_impl` plus two loader specialisations, the
+launcher's hardcoded `need_f16` is type-derived, and upstream's new fused `rms_norm_mul_rope` got a BF16
+destination arm.  The delivery's native `v_dot2_f32_bf16` tile path was **not carried**: measured identical to
+F16 on this box (R04 BF16 7564.8/92.28 vs F16 7567.1/92.26 t/s), and r382's native BF16 was ~1 % slower than
+its own F16 (`RUNGS.md` §R04.3).  The block's BF16 feature is intact (text and the bf16 op matrix are green);
+the unused native helpers are a final-cut cleanup candidate.  Quantized K/V (block 05) follows the same
+pattern at R05.
 
 ## D2 — the fusion dispatcher moved out of `ggml-cuda.cu`  ·  **OPEN (at R08/R10)**
 
