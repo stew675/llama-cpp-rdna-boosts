@@ -47,11 +47,20 @@ is deprecated, and `llama-context.cpp` turns `rs_replay` on automatically for ev
    undo an upstream correctness/design change to preserve a mechanism upstream deliberately replaced, and the
    replay model uses **one** state plane (less memory) instead of K+1.
 
-**DECISION (maintainer, 2026-11-29): option 2 for now — keep the union exactly as R03 landed it.**  The snapshot
-path stays in the tree through the climb; at the **final rung**, run an A/B (replay vs the snapshot fallback on
-the delivery's own MTP/rollback shapes, plus the chunked-prefill arms) and let the measurement decide whether
-the snapshot is retired (**removed from code, zero tombstones**) or kept.  Record the A/B in `RUNGS.md`
-(§R18) and `WORKLOG.md` at that point.  Nothing in this entry asks to drop code now.
+**DECISION (maintainer, 2026-11-29, amended the same day): option 2 for now — keep the union exactly as R03
+landed it.**  The snapshot path stays in the tree through the climb.  At the **final rung**, run the A/B
+(replay vs the snapshot fallback on the delivery's own MTP/rollback shapes, plus the chunked-prefill arms) and
+apply this rule **verbatim**:
+
+- **snapshot wins** -> **keep the union** (both paths compiled) and **make the snapshot the default** — i.e. the
+  delivery's own `rs_replay` selection must prefer the snapshot path for the shapes the A/B covers (upstream's
+  auto-selection is what currently makes replay win by default), with replay still reachable.
+- **replay wins** -> **drop the snapshot path from the code entirely, zero tombstones** (no `#if 0`, no
+  "removed" comments, no stub hooks) — the `n_rs_batch` plumbing, the K-snapshot branch and the now-unused
+  cparams/ctor/op-param surface all go.
+
+Record the A/B and the verdict in `RUNGS.md` (§R18) and `WORKLOG.md`; if snapshot wins, the default flip is part
+of the same change (block 03's amendment), not a follow-up.  Nothing in this entry asks to drop code now.
 
 **Open question for option 1:** do `gate-spec-*`/`gate-kv-*` arms still non-vacuously reach a *rollback* (they
 must, via replay), and does `n_rs_batch`'s meaning move to upstream's `rs_max`?  A short gate sweep is owed
@@ -87,11 +96,29 @@ delete two upstream features.
 **DECISION (maintainer, 2026-11-29): confirm the re-port.**  It landed at R04 (`2e49a12ce`): the BF16 tile is
 now a `bf16-bf16` instance on upstream's `flash_attn_load_tile_impl` plus two loader specialisations, the
 launcher's hardcoded `need_f16` is type-derived, and upstream's new fused `rms_norm_mul_rope` got a BF16
-destination arm.  The delivery's native `v_dot2_f32_bf16` tile path was **not carried**: measured identical to
-F16 on this box (R04 BF16 7564.8/92.28 vs F16 7567.1/92.26 t/s), and r382's native BF16 was ~1 % slower than
-its own F16 (`RUNGS.md` §R04.3).  The block's BF16 feature is intact (text and the bf16 op matrix are green);
-the unused native helpers are a final-cut cleanup candidate.  Quantized K/V (block 05) follows the same
-pattern at R05.
+destination arm.  **BF16 KV support itself is kept** — the cache type, the tile instance, the bf16 rope fusion
+and the (upstream) natively-bf16 vec kernel all work; what was not carried is the delivery's **native
+`v_dot2_f32_bf16` math variant** of the tile kernel, which is a different implementation detail from "BF16
+support".
+
+## D1a — the native-BF16 math variant of the tile kernel  ·  **OPEN — maintainer to confirm**
+
+The delivery's block-04 tile kernel kept K/Q in BF16 and used `v_dot2_f32_bf16` for both phases (with
+`v_perm_b32` row pairing, `T_KQ = nv_bfloat16`, a bf16 KQ conversion for the PV phase).  R04 re-expresses BF16
+KV as `T_K/T_V = nv_bfloat162` + a `(bf16, half2)` converting loader, so the arithmetic runs in the existing
+**F16** path (bf16 loads, f16 multiply, f32 accumulate) — i.e. "BF16 K/V read natively, F16 math".
+
+Measured (Qwen3.5-4B Q8_0, 1 GPU, `-r 3`, pp2048/tg128): R04 BF16 **7564.8 / 92.28** vs R04 F16 **7567.1 /
+92.26** — identical within noise.  r382's native BF16 was **7974.2 / 103.04** against its own F16 **8075.1 /
+104.41**, i.e. ~1 % *slower*.  One shape only; the arithmetic path is not bit-identical to r382's native path
+(the coherence text and the bf16 op matrix match/pass, but no bit-identity is claimed).
+
+**Options.**  (1) accept the converting path (recommended: the measurement does not justify a second math path,
+and it keeps the delivery closest to mainline); (2) port the native path as a `T_vec_dot = nv_bfloat162`
+variant of upstream's `iter`/kernel (the delivery's PV code is the reference; a contained follow-up); (3) keep
+both behind a switch — rejected, two FA paths is what D1 exists to avoid.  **The maintainer answered "explain
+this first": no BF16 feature is being dropped, only the math variant is deferred.**  Quantized K/V (block 05)
+follows the same pattern at R05.
 
 ## D2 — the fusion dispatcher moved out of `ggml-cuda.cu`  ·  **OPEN (at R08/R10)**
 
