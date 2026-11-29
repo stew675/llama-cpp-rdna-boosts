@@ -382,6 +382,21 @@ in CI.  The model-level gates are manual:
    replayed logits and `cp_d_s` compares the restored KV blob byte for byte (`-sm tensor`, 2 GPU).  Run that
    binary for any change to those two classes or to `state_stage`/`llama_state_copy_staged` (r157).
 
+   **r379 (`state-stage-per-device`), the per-device arms.**  With the per-device state stage as the DEFAULT, this
+   gate is also the campaign's performance oracle for that class, and four more checks belong to it:
+   (f) the **kill-switch control** — `LLAMA_STATE_STAGE_PER_DEVICE=0` must reproduce the previous release's shape
+   (r379 measured **1.56x** and `1 760 arm=per-row` / `440 arm=staged`, against 0.36x and `144 arm=tight` /
+   `0 arm=per-row` with it on), because "the new path is fast" is not a claim until the old path is shown to be slow;
+   (g) the census must be **exported** (`LLAMA_STATE_TIMING=1`) or the logs carry no class counts at all — the gate
+   does not set it and cannot be told to per arm; (h) the frontend's per-flush class counts must be **tieable to the
+   backend's arms**: the Flash-Next KV flush reads `tight 48 + one-row 589 + strided 0` with `per-row copies
+   expected 0` and the backend logs **144 `arm=tight`** (48 x 3 flushes), the gate shape reads `tight 40` and 440 —
+   and a flush whose classes are all `strided` logs a **VACUOUS arm** warning, i.e. the arm tested nothing
+   (`DIAGNOSTIC.md` §4, `ENVIRONMENT.md` §4); and (i) the **plan oracle**, `tests/test-backend-meta-plan` (26 cases,
+   both directions), must pass — it is the only oracle for the split geometry itself, and this gate cannot see it.
+   The state path's three tests (`test-backend-meta-plan`, `test-llama-context`, `test-backend-tensor`) are on the
+   `check-offline-tests.sh` required list (gate 49) precisely because a ctest the delivery breaks is invisible to
+   every other gate here.
 11. **Speculative verify-batch alignment** — `scripts/gate-spec-align.sh`: drives a **two-slot** server
    (`--parallel 2 --kv-unified`) with two prompts of different acceptance, so the adaptive controller holds two
    different draft depths, and requires (a) the concurrent pair to recover at least 10 % with `LLAMA_SPEC_ALIGN`

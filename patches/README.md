@@ -2257,6 +2257,43 @@ stock-relative `llama-batched-bench -npl 1,4,8` arm.
 
 ## Block 09 — host-resident MoE: iface, scheduler, expert cache, staging rings
 
+> **r379 amendment (promotion of `archive/work/state-stage-per-device/`): the SPLIT PLAN — one description of a meta
+> buffer's geometry, and a NULL-defaulted iface member that lets a caller give every copy a destination it owns.**
+> A batched state copy used to read into ONE device's pinned allocation at that allocation's row pitch; the pitch is
+> what makes a device's slice of a row a strided copy.  The frontend cannot compute the packing that removes it (the
+> geometry is this block's), so this block exposes it and then consumes its own description:
+>
+> * `ggml_backend_split_piece` + `ggml_backend_buffer_get_tensor_split_plan()` are **appended** to the buffer iface
+>   (`NULL` = one whole-window piece, so no backend had to learn about it and every existing backend keeps its
+>   behaviour).  The struct is **direction-agnostic**: `dst_*` is the CALLER's contiguous blob, `src_*` the DEVICE's
+>   slice, plus `device`, `n_rows` and the `mirrored` flag.  **A piece's `dst_off` is relative to the window the CALL
+>   named, never to a caller's outer offset** — a consumer that composes several plans (a ragged write asks for a head
+>   row, whole rows and a tail row) must re-base each by `plan_offset - caller_offset` (`INVARIANTS.md` r379).
+> * `ggml_backend_meta_split_plan()` is the ONLY walk of `axis` / `n_segments` / `nr[]` / `ne[s*n_bufs+j]`: the read
+>   (`get_tensor_impl`) and the write (`set_tensor`) consume it through one helper, so the direction is stated once
+>   (`mirrored`: a read takes the named device, a write fans out to EVERY device — writing only `device` left the
+>   other copies stale, measured as torn text on a hybrid model whose recurrent state is mirrored).  ~341 lines of
+>   duplicated walk became ~120.  The ragged ends of a write are the plan's geometry too (one one-row plan per ragged
+>   row, clipped), and `ggml_backend_meta_split_reader()` exposes one device's slice + simple backend.
+> * **Kept and named as NOT geometry**: `SPLIT_AXIS_PARTIAL` (every device holds the same numbers and the caller's are
+>   their SUM, so a write divides by the contributor count — the plan distributes bytes, it does not scale them) and a
+>   fused tensor's tail zero-fill (a write *policy* that zeroes bytes the caller did not ask for, inside the first 512
+>   bytes of each device chunk, restricted to the shape that relies on it).
+> * **The oracle**, `tests/test-backend-meta-plan.cpp` (ctest): 26 CPU-only cases over 2 and 3 devices ×
+>   column/row/deep splits × segments+repeats × `Q8_0` × sub-windows × MIRRORED, each in **both** directions — the
+>   pieces must tile the window exactly once (full coverage AND no byte written twice), stay inside the reading
+>   device's slice, and reproduce the bytes the buffer's own `get` AND `set` produce, driven by a device-dependent
+>   pattern.  It is a byte oracle, not an arithmetic one, which is what makes the plan the reference.  It found that a
+>   windowed write to a row-split 2-D tensor was impossible (fixed), and — in review — a whole-row sub-window that used
+>   the plan's window-relative `dst_off` as an offset into the caller's blob, so a window starting mid-row wrote the
+>   wrong rows (fixed; no state window is mid-row, so nothing else could see it).
+> * The appended member is **explicit in all 19 `ggml_backend_buffer_i` initializers in the tree** (15 files) rather
+>   than left to C++ zero-init, so no backend gains a `-Wmissing-field-initializers` warning.
+>
+> Verified: `test-backend-meta-plan` 26/26; `gate-meta-seg-drain` PASS (90 drains, one text over 4 loads); the
+> prefill-logit gate KLD **0.000000** / same-top-p 100 %; `validate-set.sh` green.  Records: `WORKLOG.md` 261129.003,
+> `INVARIANTS.md` r379, the campaign's `README.md`/`HANDOVER…md` §11.
+
 > **Amendment 2026-11-28 (`common/common.h`): `uses_dft()` names EVERY model-drafting speculative type —
 > `draft-dflash2` and `draft-lilicorr` were missing.**  `uses_dft()`/`has_aux()` (this block, 2026-10-21) gate the
 > draft model's load, its context and the draft reserve; upstream **#32016** (`32bdc3a89`, 2026-11-14, re-based at
@@ -2264,7 +2301,7 @@ stock-relative `llama-batched-bench -npl 1,4,8` arm.
 > but not `uses_dft()`.  Consequence, measured: `--spec-type draft-dflash2 -md <head>` loaded **no drafter at all**
 > (only a WRN, "no enabled speculative type drafts with a model"), so such an arm silently measures `--spec-type none`;
 > `wip/prefill-decode-arms-v2` recorded exactly that on 2026-11-24 ("`none` == `draft-dflash2`") and the finding was made
-> in `wip/state-stage-per-device` (r378) while building a speculator arm.  The fix adds both types and a comment that
+> in `archive/work/state-stage-per-device` (r378) while building a speculator arm.  The fix adds both types and a comment that
 > the list and `need_n_rs_seq()` must move together (a new model-drafting type goes in both, one change).
 > **Verified at the tip**: `--spec-type draft-dflash2 -md <DFlash2 head>` now loads the drafter and reads
 > `draft acceptance = 0.95833 (23 accepted / 24 generated)` — identical to the `-md`-alone auto-detect arm, same greedy
@@ -4735,6 +4772,44 @@ cannot tell the two arms apart).  Record: `archive/work/qsa-topk-regular/`.
 
 ## Block 12 — campaign remainder
 
+> **r379 amendment (promotion of `archive/work/state-stage-per-device/`): the batched state copy's destination is ONE PACKED
+> PINNED REGION PER SIMPLE DEVICE, so every state read is a tight 1-D copy onto the device that owns it.**
+> `state_stage()` and both `flush_async()` paths used to read every device of a `-sm tensor` split into *simple device
+> 0's* pinned allocation at that allocation's row pitch.  That pitch is what forced a strided read — one queued 1-D
+> copy per token row, **207 408** of them on a 226.5 MiB Flash-Next state, 99 % of the save's enqueue — and a strided
+> device→host copy is the shape that must never become a 2-D copy on ROCm (`INVARIANTS.md` r364).  Measured on the x8
+> pair: save **428.7 → 79.9 ms** (enqueue 313.3 → 1.70 ms), restore turn **1 092.9 → 670.1 ms** (623.9 ms on 3
+> devices), `gate-state-pipe` **1.53x → 0.36x** and `KV_WINDOW=4096` 0.55x → **0.43x**, **144 tight** copies and
+> **0 per-row**, restored text byte-identical to the synchronous arm cycle by cycle on every arm.
+>
+> * `state_stage_dev_on()` needs a REAL split (a meta output device with >1 simple device), so `-sm layer`, `-nkvo`
+>   and one GPU take the single region exactly.  `state_stage_dev_begin()` resolves every slice's reader and each
+>   device's need **before anything is pinned** (a shape that declines — a CPU-buffer KV window under `-nkvo` — pays
+>   nothing), and requires `sum(needs) == the flush`, so `LLAMA_STATE_ASYNC_MAX_MIB` stays a **TOTAL** cap and the
+>   pinned footprint does not multiply by the device count.  A plan that does not add up declines.
+> * The save queues one tight 1-D copy per piece onto the device that owns its destination (destination pitch =
+>   piece size), one event per (simple backend, group) recorded after the group's copies; the restore is the mirror
+>   and **fans a `mirrored` piece out to every device**.  The interleave becomes ordinary host work in the existing
+>   `llama_state_copy_pieces` list (`LLAMA_STATE_COPY_THREADS`).
+> * `LLAMA_STATE_STAGE_PER_DEVICE=0` is the **kill switch** and restores the single region exactly (measured: 1.56x
+>   the synchronous arm, 1 760 per-row reads against this path's 0.37x and 144 tight).  **Both the switch and the
+>   single-region path are deleted one release after the flip** — `TODO` #395.
+> * The census (`LLAMA_STATE_TIMING=1`, `DIAGNOSTIC.md` §4) names the classes on both directions — `tight` /
+>   `one-row` / `strided`, `per-row copies expected N` (copies, not pieces), `restore`/`replicated`, a VACUOUS-arm
+>   warning — and its counts are the BACKEND's arms: the Flash-Next KV flush's `tight 48` reads 144 `arm=tight`
+>   (48 × 3 flushes), the gate shape's `tight 40` reads 440.
+>
+> **What it does NOT do, measured and recorded**: the output and layer-input destinations keep one pinned allocation
+> owned by device 0 (a per-device set there adds a host splice of the same bytes — 12 µs saved against 52 µs added per
+> 4-row verify step — and the pinned destination is itself 5.5 % faster than a pageable one); above
+> `LLAMA_STATE_ASYNC_MAX_MIB` the synchronous path already takes the fast `staged` arm; on **3 devices** the
+> synchronous save still beats the converted batched save (a policy question, recorded not fixed).  `-sm relaxed-tensor`
+> engages the per-device stage with the same class profile and a restore-consistent text.
+>
+> Verified: `gate-state-pipe` both modes + the kill switch, `gate-ckpt-reuse` (`SM=tensor NGPU=2`, non-vacuous),
+> `gate-spec-reuse-window`, `gate-spec-ckpt-device`, `gate-meta-seg-drain`, `gate-prefill-logits` (KLD 0.000000),
+> and the four text oracles.  Records: `WORKLOG.md` 261129.002-003, `INVARIANTS.md` r379.
+
 > **r375 amendment (GitHub issue #368, `@DanoPTT`): the stage-vs-gather transport is decided from a MEASUREMENT,
 > and three switches that lied are fixed.**  The selector's final form lives in this block, so the change to it
 > does too; the mechanism is documented at blocks 09/10 and the facts are `INVARIANTS.md` r375.
@@ -6057,6 +6132,15 @@ trim only pays when `N * n_devices < n_vocab`**; see "Device count" above), `--f
 purity band (above).  Detail and numbers: `../archive/work/spec-draft-mtp-vocab/README.md` §5.
 
 ## Block 14 — the streamed KV: the resident WINDOW (`--kv-window`), the attendance POOL (`--kv-attendance-pool`) and the MTP draft WINDOW (`--spec-draft-kv-window`, **default `0`**)
+
+> **r379 amendment (promotion of `archive/work/state-stage-per-device/`): the device→host row-block census names the TENSOR
+> and the CLASS, and nothing else moves.**  `ggml_cuda_rows_to_host` gained a `const char * name` parameter and a
+> `ggml_cuda_d2h_census()` call — a parameter plus a format, no copy path, no kernel and no numerics:
+> `d2h: dev N '<tensor>' arm=<tight|staged|per-row> …`.  It lives here because this block owns that function (it is
+> shared by the 2-D getters, the KV region and the async whole-tensor read), and the campaign that needed it is block
+> 12's.  The name matters because one entry point serves the state stage's windows, the output/logits read and the
+> layer-input extraction, and the verify-batch logits read and a batch-embeddings read are the same row shape.  Gated
+> by `LLAMA_STATE_TIMING=1`; unset prints nothing and changes nothing.
 
 > **r374 amendment (GitHub issue #382): the window plan and the pool mirror read the model's device plan only when
 > they are ENGAGED.**  `llama_model::dev_layer()` is populated by a real weight load, so a DEFAULT cache (no

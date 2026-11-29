@@ -1,4 +1,4 @@
-From 23cb5ca188ff9ed1d81f56e0452df5038c2722b0 Mon Sep 17 00:00:00 2001
+From 42b819556180510ad95392bc8850723461933424 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 8 Nov 2026 07:16:53 -0600
 Subject: [PATCH 10/18] rdna-boosts: block 10: slab, fusion dispatcher and
@@ -432,10 +432,10 @@ index 8e4390150..47c81979b 100644
  
  bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
-index 6a6e30d01..156c1e6cc 100644
+index d79160a09..dd2d40c5f 100644
 --- a/ggml/src/ggml-backend-impl.h
 +++ b/ggml/src/ggml-backend-impl.h
-@@ -279,7 +279,11 @@ extern "C" {
+@@ -292,7 +292,11 @@ extern "C" {
          // inside one host expert blob.  When the split backend is the Meta backend it does not
          // implement the policy itself; it computes these per device from the meta split state and
          // forwards to each simple backend's hook with that device's simple tensor as `weight_cpy`.
@@ -448,7 +448,7 @@ index 6a6e30d01..156c1e6cc 100644
  
          // wip/moe-expert-cache (session 7) identity fast path.  Return true iff this expert input is
          // cache-managed and the consumer can read the arena WITHOUT the host routing (an identity table:
-@@ -408,14 +412,14 @@ extern "C" {
+@@ -421,14 +425,14 @@ extern "C" {
          // set it is zero-initialized.
          size_t (*slab_headroom_bytes)(ggml_backend_dev_t dev);
  
@@ -469,7 +469,7 @@ index 6a6e30d01..156c1e6cc 100644
          void (*slab_narrow_floor)(ggml_backend_dev_t dev, size_t bytes);
  
          // (optional) wip/first-prefill-latency: reserve the wide (prefill) work region before the MoE
-@@ -444,26 +448,27 @@ extern "C" {
+@@ -457,26 +461,27 @@ extern "C" {
          // the fields above, so backends that do not set it are zero-initialized.
          void (*slab_compute_plain)(ggml_backend_dev_t dev, bool enable);
  
@@ -512,7 +512,7 @@ index 6a6e30d01..156c1e6cc 100644
          // (optional) TODO #59: the MoE expert cache's decode/verify band in tokens (the widest routed
          // `MUL_MAT_ID` batch the arena serves from VRAM), or 0 when the cache is disabled.  `common` clamps
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 0b24e0132..a919fd804 100644
+index d836ddbe7..51b84ec16 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -378,6 +378,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
@@ -695,7 +695,7 @@ index 0b24e0132..a919fd804 100644
          GGML_ASSERT(tensor->src[4] == nullptr || src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_0);
          return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
      };
-@@ -2627,6 +2761,17 @@ struct ggml_backend_meta_context {
+@@ -2733,6 +2867,17 @@ struct ggml_backend_meta_context {
      // elision down exactly as the single-backend path does
      bool                        opt_has_eval_callback = false;
  
@@ -713,7 +713,7 @@ index 0b24e0132..a919fd804 100644
      // op-offload H2D staging for the tensor split (issue #50 WIP).  The scheduler's own staging path
      // assumes one destination and an event on the split backend's device; under -sm tensor one logical
      // upload is spliced across N devices and the split's consumers read the per-device "simple"
-@@ -2752,8 +2897,31 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
+@@ -2858,8 +3003,31 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
      delete backend;
  }
  
@@ -745,7 +745,7 @@ index 0b24e0132..a919fd804 100644
      GGML_ASSERT(ggml_is_contiguous(tensor));
      if (size == 0) {
          // A zero-element tensor has no meaningful meta split state (UNKNOWN); nothing to upload.
-@@ -2769,8 +2937,145 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -2875,8 +3043,145 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
          // splitter would treat the remainder as a <=512-byte MMQ tail, so any other mid-row caller would
          // corrupt the tensor.  The reverted `size % row_stride <= 512` attempt tried to divert such a
          // range into a whole-tensor accumulator; a partial per-op upload never reached `total`, stranding
@@ -893,7 +893,7 @@ index 0b24e0132..a919fd804 100644
          ggml_backend_tensor_set(tensor, data, offset, size);
          return;
      }
-@@ -3013,7 +3318,10 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
+@@ -3119,7 +3424,10 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
          if (chunk_size_j == 0) {
              continue;
          }
@@ -905,7 +905,7 @@ index 0b24e0132..a919fd804 100644
          void * slot_ptr = simple_backend->iface.stage_buffer(simple_backend, slot, copy_bytes);
          if (slot_ptr == nullptr) {
              return false;
-@@ -3767,11 +4075,57 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -3873,11 +4181,57 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
  // filled).
  static int64_t ggml_backend_meta_moe_cache_band(ggml_backend_t backend);
  
@@ -964,7 +964,7 @@ index 0b24e0132..a919fd804 100644
      // Only a routed expert table (a `MUL_MAT_ID` weight with an expert axis) is cacheable, and only the
      // decode/verify band (the narrowest band of the simple backends, see ggml_backend_meta_moe_cache_band).
      if (weight == nullptr || weight_cpy == nullptr || weight->ne[2] < 2 || n_tok > ggml_backend_meta_moe_cache_band(backend)) {
-@@ -3781,13 +4135,33 @@ static bool ggml_backend_meta_moe_cache_update(ggml_backend_t backend, const str
+@@ -3887,13 +4241,33 @@ static bool ggml_backend_meta_moe_cache_update(ggml_backend_t backend, const str
          return false;
      }
      const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(weight_cpy, /*assume_sync =*/ false);
@@ -1002,7 +1002,7 @@ index 0b24e0132..a919fd804 100644
      size_t off = 0;
      bool all = true;
      for (size_t j = 0; j < n_backends; j++) {
-@@ -3797,7 +4171,8 @@ static bool ggml_backend_meta_moe_cache_update(ggml_backend_t backend, const str
+@@ -3903,7 +4277,8 @@ static bool ggml_backend_meta_moe_cache_update(ggml_backend_t backend, const str
              return false;
          }
          const bool took = simple_backend->iface.moe_cache_update(
@@ -1013,7 +1013,7 @@ index 0b24e0132..a919fd804 100644
          off += simple_tensor->nb[ss.axis + 1];
      }
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 85f547457..cf7a11bc0 100644
+index 0f06f5a8e..59a68b0b5 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -358,13 +358,61 @@ void ggml_backend_dev_moe_cache_set_host_source(ggml_backend_dev_t dev, const vo
@@ -1098,7 +1098,7 @@ index 85f547457..cf7a11bc0 100644
  void ggml_backend_dev_slab_narrow2_floor(ggml_backend_dev_t dev, size_t bytes) {
      // wip/moe-verify-fusions (narrow-2): pin the MTP draft's COMPUTE region.  Optional hook; a backend
      // without a slab (or that never set it) is a no-op.
-@@ -2577,15 +2633,49 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2604,15 +2660,49 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
              }
          }
  
@@ -1154,7 +1154,7 @@ index 85f547457..cf7a11bc0 100644
          }
          if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
              GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-@@ -3295,7 +3385,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3322,7 +3412,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                  const bool took = split_backend->iface.moe_cache_update(
                          split_backend, input, input_cpy, ids.data(),
                          ids_tensor->ne[0], ids_tensor->ne[1],

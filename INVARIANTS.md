@@ -3603,7 +3603,12 @@ loses everywhere measurable, so the delivery's default went back to the dense fo
   context's stream without it.  Text-neutral: `gate-state-pipe` 1.48-1.62x of the synchronous arm, `gate-meta-seg-drain`
   `e2dde701fc04` on both arms, the eight coherence arms unchanged.  Gate: `scripts/gate-state-pipe.sh` +
   `scripts/gate-meta-seg-drain.sh`; the pair's own copy of these streams is `ggml_cuda_host_stream()`, which is pair
-  machinery and lives in the beta artifact.
+  machinery and lives in the beta artifact.  **(r379) The reason is now structural for the destinations the batched
+  state copy allocates: `state_stage()` is one PACKED pinned region per simple device of the split, so every state
+  read's destination is owned by the device that fills it, the row pitches are its own, and the 2-D form is not
+  merely avoided but *incomprehensible* to the caller — a strided D2H cannot occur because no copy is ever given a
+  destination another device owns.  The output and layer-input destinations are the exception and stay as they are,
+  one device's allocation (measured: converting them is a loss; `archive/work/state-stage-per-device/README.md` §5 step 6).**
 
 **r365 — a unified cache's admission is a PRE-LAUNCH decision, and it belongs to the scheduler's oracle, not to a new defer site.**
 The delivery's default server is `-np -1` ⇒ 4 slots and `kv_unified = true` (`server.cpp`), and with a unified cache every
@@ -4254,7 +4259,7 @@ fallback's new meaning) and `DIAGNOSTIC.md` §28 (`MOE_EXPERT_CACHE_TABLES` is r
      375.8 ms** for a 226.5 MiB state on r378 -- the same class is present with the GATE's own model (35B-A3B
      UD-Q4_K_M, 2 GPU `-sm tensor`, `-ncmoe 10`, `-c 16384`: a 165.3 MiB read enqueues at 305-318 ms).
   2. **The tight form is one `cudaMemcpyAsync` per piece** (`ggml-cuda.cu:3926`) and needs no grant, which is the
-     whole reason `wip/state-stage-per-device/` exists.  A per-device destination makes EVERY state read tight, and
+     whole reason `archive/work/state-stage-per-device/` exists.  A per-device destination makes EVERY state read tight, and
      retires the 2-D D2H (and with it the r364 refusal class) *by construction* rather than by policy.
   3. **Above `LLAMA_STATE_ASYNC_MAX_MIB` the plain per-tensor path is already fast: 84.6 / 88.3 / 77.4 ms for a
      566 MiB state (~7.5 GiB/s)** -- it stages per chunk.  So a "large states are slow" reading of a 2 GB save is
@@ -4268,10 +4273,10 @@ fallback's new meaning) and `DIAGNOSTIC.md` §28 (`MOE_EXPERT_CACHE_TABLES` is r
      transfers here**: its slots are VRAM staging for a compute consumer, so the *pipeline* does not transfer to a
      D2H whose consumer is the host (a ring there still needs a drain point at ring reuse and for the tail).
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.013) — the state-copy census: the ASYNC per-row loop is the whole of the wall time, `staged` is what the synchronous path already does, and the `tight` arm is reached by nothing (`wip/state-stage-per-device/` STEP 0)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.013) — the state-copy census: the ASYNC per-row loop is the whole of the wall time, `staged` is what the synchronous path already does, and the `tight` arm is reached by nothing (`archive/work/state-stage-per-device/` STEP 0)
 
-Measured with the campaign's own census (`wip/state-stage-per-device/steps/0000-census.patch`, lines `state stage:`
-and `d2h:`, gated by `LLAMA_STATE_TIMING=1`; arms in `wip/state-stage-per-device/logs/step0-2026-11-28/`), gfx1201 /
+Measured with the campaign's own census (`archive/work/state-stage-per-device/steps/0000-census.patch`, lines `state stage:`
+and `d2h:`, gated by `LLAMA_STATE_TIMING=1`; arms in `archive/work/state-stage-per-device/logs/step0-2026-11-28/`), gfx1201 /
 ROCm 10.2, on `v18-919794500-r378` (`d4dd34a93`).  This entry corrects three readings of the r379-wip entries above,
 which were taken from aggregates and from the `LLAMA_STATE_TIMING` enqueue/copy split alone.
 
@@ -4312,11 +4317,11 @@ which were taken from aggregates and from the `LLAMA_STATE_TIMING` enqueue/copy 
    whole-tensor census line inside `get_tensor_async` is NOT usable as evidence: that function serves non-state
    reads too (measured 577-653 lines per flush interval), so it was added and removed again.
 
-**Record.** `wip/state-stage-per-device/logs/step0-2026-11-28/SUMMARY.md` (every arm, with the per-flush
+**Record.** `archive/work/state-stage-per-device/logs/step0-2026-11-28/SUMMARY.md` (every arm, with the per-flush
 breakdown); `steps/0000-census.patch`; `README.md` §1/§3.3/§5/§8/§9 corrected in place; `DIAGNOSTIC.md`'s
 `LLAMA_STATE_TIMING` row is **owed at promotion**, not updated now (the lines are campaign code, not delivery).
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.014) — a split plan is per COPY, not per device, and a multi-segment window cannot be made tight by moving its destination (`wip/state-stage-per-device/` STEP 1)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.014) — a split plan is per COPY, not per device, and a multi-segment window cannot be made tight by moving its destination (`archive/work/state-stage-per-device/` STEP 1)
 
 The split plan (`ggml_backend_buffer_get_tensor_split_plan`, appended to `ggml_backend_buffer_i` with a NULL member
 meaning "one whole-window copy") is measured by `tests/test-backend-meta-plan.cpp` on CPU-only meta devices: 24/24
@@ -4342,11 +4347,11 @@ names, and the applied plan to reproduce the buffer's own read byte for byte.  F
    `arm=staged`, `pipe` 440 `arm=per-row`) and identical restored text (`b4ce96073d2d` x 5, equal to step 0's arm)
    across the 1.57x -> 1.61x run-to-run ratio spread.
 
-**Record.** `wip/state-stage-per-device/logs/step1-2026-11-28/` (`SUMMARY.md`, `plan-test.txt`, the gate's per-arm
+**Record.** `archive/work/state-stage-per-device/logs/step1-2026-11-28/` (`SUMMARY.md`, `plan-test.txt`, the gate's per-arm
 logs); `steps/0001-split-plan.patch`; `README.md` §5 items 0-1 and §8 updated (the steps are a DELTA series applied
 in order, not one cumulative patch).
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.015) — the state flush's windows divide into three copy classes, and step 0's 48 per-row reads are exactly the 24 single-run windows (`wip/state-stage-per-device/` STEP 2)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.015) — the state flush's windows divide into three copy classes, and step 0's 48 per-row reads are exactly the 24 single-run windows (`archive/work/state-stage-per-device/` STEP 2)
 
 Sizing the per-device stage from the split plan makes the flush's window population explicit for the first time
 (`state stage: per-device N region(s), P piece(s) [pieces/window ...]`, Flash-Next nch 15 500, x8 pair):
@@ -4370,10 +4375,10 @@ Sizing the per-device stage from the split plan makes the flush's window populat
    both accessors decline, which the gate shows as **zero** `per-device` lines while it passes normally.  `-sm layer`
    is the same by construction (`dev_output()` is not a meta device).
 
-**Record.** `wip/state-stage-per-device/logs/step2-2026-11-28/SUMMARY.md` (the census lines, the ten gate arms, the
+**Record.** `archive/work/state-stage-per-device/logs/step2-2026-11-28/SUMMARY.md` (the census lines, the ten gate arms, the
 1-GPU inertness arm); `steps/0002-per-device-stage.patch`.
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.016) — a per-device destination turns the whole per-row class into ONE tight copy per piece, and the host interleave it moves there is free (`wip/state-stage-per-device/` STEP 3)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.016) — a per-device destination turns the whole per-row class into ONE tight copy per piece, and the host interleave it moves there is free (`archive/work/state-stage-per-device/` STEP 3)
 
 Measured on the campaign's own code (`steps/0003-tight-read-splice.patch`, `LLAMA_STATE_STAGE_PER_DEVICE=1`), r378
 tree, gfx1201 / ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 65536 --cache-ram 8192`:
@@ -4401,10 +4406,10 @@ tree, gfx1201 / ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 6
    `n_copies <= 1` fallback (`n_rows == 1`), so a `per-device ... (61 tight)` of 637 pieces is correct, not a
    shortfall -- the 576 non-tight pieces issue no `d2h:` line at all.
 
-**Record.** `wip/state-stage-per-device/logs/step3-2026-11-28/` (`SUMMARY.md` + the per-arm gate logs);
+**Record.** `archive/work/state-stage-per-device/logs/step3-2026-11-28/` (`SUMMARY.md` + the per-arm gate logs);
 `steps/0003-tight-read-splice.patch`; `README.md` §5 item 3.
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.017) — a split plan is read-shaped, so a MIRRORED run needs an explicit WRITE fan-out, and the gate's shape cannot see it (`wip/state-stage-per-device/` STEP 4)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.017) — a split plan is read-shaped, so a MIRRORED run needs an explicit WRITE fan-out, and the gate's shape cannot see it (`archive/work/state-stage-per-device/` STEP 4)
 
 1. **A `MIRRORED` (replicated) slice is read from ONE device and must be WRITTEN to ALL of them.**  The plan that
    describes a state read names `device = 0` for a mirrored window, and a restore that honours it writes one copy
@@ -4427,10 +4432,10 @@ tree, gfx1201 / ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 6
    (both), `KV_WINDOW=4096` 0.47x -> 0.43x, Flash-Next "A again" 715.7 -> **673.5 ms**, 3-device "A again" 680.6 ->
    **629.1 ms**, every arm's text byte-identical to its synchronous control.
 
-**Record.** `wip/state-stage-per-device/logs/step4-2026-11-28/` (`SUMMARY.md`, the gate arms, the bisect arms);
+**Record.** `archive/work/state-stage-per-device/logs/step4-2026-11-28/` (`SUMMARY.md`, the gate arms, the bisect arms);
 `steps/0004-restore-mirror.patch`; `README.md` §5 item 4; `tests/test-backend-meta-plan.cpp` (the `mirrored` assert).
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.018) — a copy-class census is the non-vacuity instrument, and the classes match the backend's arms exactly (`wip/state-stage-per-device/` STEP 5)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.018) — a copy-class census is the non-vacuity instrument, and the classes match the backend's arms exactly (`archive/work/state-stage-per-device/` STEP 5)
 
 1. **The reach is provable by counting, not by timing.**  The frontend's per-class counts and the backend's
    `d2h: arm=` counts are the *same numbers*: Flash-Next's KV flush is `tight 48 + one-row 589 + strided 0` and the run
@@ -4452,10 +4457,10 @@ tree, gfx1201 / ROCm 10.2, x8 pair, Flash-Next GSQ-RCO IQ3_XXS, `-sm tensor -c 6
    The per-flush wall time still improves with 3 devices' extra streams (198 ms of enqueue at step 0), but the copy
    *class* population is set by the split, not by the device count.
 
-**Record.** `wip/state-stage-per-device/logs/step5-2026-11-28/` (`SUMMARY.md` + the gate arm logs);
+**Record.** `archive/work/state-stage-per-device/logs/step5-2026-11-28/` (`SUMMARY.md` + the gate arm logs);
 `steps/0005-reach-proof.patch`; `README.md` §5 item 5.
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.019) — this campaign fixes no abort: r364 already removed every 2-D D2H, so what is left to retire is a SHAPE and a COST (`wip/state-stage-per-device/`, correction before STEP 6)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.019) — this campaign fixes no abort: r364 already removed every 2-D D2H, so what is left to retire is a SHAPE and a COST (`archive/work/state-stage-per-device/`, correction before STEP 6)
 
 Checked in the tree rather than argued, because the campaign's own documents overstated it (README §0/§3.7/§5 step 6
 corrected in place on 2026-11-28):
@@ -4479,10 +4484,10 @@ corrected in place on 2026-11-28):
    output read" framing survived three steps of records because it was plausible, not because it was verified.  The
    check takes one `grep` of the copy calls.
 
-**Record.** `wip/state-stage-per-device/HANDOVER-step6-7.md` (§4 states the measured scope), README §0/§3.7/§5 step 6
+**Record.** `archive/work/state-stage-per-device/HANDOVER-step6-7.md` (§4 states the measured scope), README §0/§3.7/§5 step 6
 corrected in place; the handover carries the state, the machinery, the traps and the open decisions for steps 6-7.
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.020) — the output read IS multi-row on every speculator step, and a per-device destination for it is a measured LOSS; a census line must name its tensor (`wip/state-stage-per-device/` STEP 6)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.020) — the output read IS multi-row on every speculator step, and a per-device destination for it is a measured LOSS; a census line must name its tensor (`archive/work/state-stage-per-device/` STEP 6)
 
 Measured on the step-5 tree with the census on (`LLAMA_STATE_TIMING=1`; in `llama-bench` it needs `-v`, because the
 `d2h:` line is a ggml `INFO`):
@@ -4524,11 +4529,11 @@ Measured on the step-5 tree with the census on (`LLAMA_STATE_TIMING=1`; in `llam
    `n_outputs == 1` it does not assert, it silently returns 4 tensor rows as one.  Not a step-6 fix, and the 35B shape
    is the embeddings arm.
 
-**Record.** `wip/state-stage-per-device/logs/step6-2026-11-28/` (`BASELINE.md`, `SUMMARY.md`, the arms under
+**Record.** `archive/work/state-stage-per-device/logs/step6-2026-11-28/` (`BASELINE.md`, `SUMMARY.md`, the arms under
 `reach-*` / `out-df2-*`); `steps/0006-census-names.patch`; README §3.7 amended and §5 item 6 marked DONE with the
 decision.
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.021) — the per-device state stage is DEFAULT ON, and neither `rows_to_host` arm may be deleted on the strength of a switch-on census (`wip/state-stage-per-device/` STEP 7.1)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.021) — the per-device state stage is DEFAULT ON, and neither `rows_to_host` arm may be deleted on the strength of a switch-on census (`archive/work/state-stage-per-device/` STEP 7.1)
 
 1. **The flip is verified on five shapes, not by the gate alone.**  Default (no variable): Flash-Next x8 pair — shas
    `05b1745d26b4`/`e87d5320af4b`, `tight 48 + one-row 589 + strided 0`, **144 `arm=tight`**, 0 `per-row`; 3 devices —
@@ -4553,11 +4558,11 @@ decision.
    `ENVIRONMENT.md` row for the opt-out, the block-12 note, `CONTRIBUTORS.md` if PR #375 ships) are owed *then*, in
    the same change that folds the code into `patches/`.
 
-**Record.** `wip/state-stage-per-device/logs/step7-2026-11-28/` (`SUMMARY.md`, `out-default-on`, `out-killswitch`,
+**Record.** `archive/work/state-stage-per-device/logs/step7-2026-11-28/` (`SUMMARY.md`, `out-default-on`, `out-killswitch`,
 `out-default-3dev`, `out-onedev`, `gate-default`, `gate-default-window`); `steps/0007-default-on.patch`; the series
 `0000`..`0007` applied in order to a pristine `git archive` of the release tip reproduces the campaign tree exactly.
 
-## r379-wip (2026-11-28, `WORKLOG.md` 261128.023) — one walker: the split geometry was described three times, and the oracle that shows it also found a write path that could not write a window (`wip/state-stage-per-device/` STEP 7.2)
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.023) — one walker: the split geometry was described three times, and the oracle that shows it also found a write path that could not write a window (`archive/work/state-stage-per-device/` STEP 7.2)
 
 1. **A geometry described N times diverges N-1 ways, and the divergence is silent.**  `ggml-backend-meta.cpp` walked the
    split geometry in the write (`buffer_set_tensor`), in the read (`get_tensor_impl`) and, since step 1, in
@@ -4583,5 +4588,34 @@ decision.
    dims 1..3 as one contiguous row range of an axis-0 split tensor, so bounding partial rows by `ne[1]` aborts the load
    (measured: the first step-8 run died in `load_all_data`).
 
-**Record.** `wip/state-stage-per-device/logs/step8-2026-11-28/SUMMARY.md` and the gate/arm dirs there;
+**Record.** `archive/work/state-stage-per-device/logs/step8-2026-11-28/SUMMARY.md` and the gate/arm dirs there;
 `steps/0008-one-walker.patch`; `tests/test-backend-meta-plan.cpp` (24/24, both directions); README §5 item 7.
+
+---
+
+### r379 261129.002 — a split plan's destination offsets are relative to the window it was ASKED about, never to the caller's offset
+
+`ggml_backend_buffer_get_tensor_split_plan(buffer, tensor, offset, size, …)` returns pieces whose `dst_off` is an
+offset into **the window `[offset, offset+size)` that the call named**.  A consumer that issues several plans for one
+caller window — which is exactly what a ragged write does (`ggml_backend_meta_buffer_set_tensor` splits its window into
+a head row, whole rows and a tail row) — must therefore re-base every piece by `plan_offset - caller_offset`.  Reading
+`data + p.dst_off` is correct only when the two offsets are equal.
+
+* **Why it is dangerous**: the state path only ever produces row-aligned windows (`pos == offset` every time, which the
+  census's `row-aligned a/n` confirms), so the wrong base is invisible on every shape a release gate or a campaign arm
+  can reach.  It was found by the one oracle case that writes a mid-row window of a fused tensor, on its first run
+  (`got 0xb0, want 0x5c` at device 0 byte 4096 — the first byte of the *next* row, i.e. the caller's first byte written
+  one row too low), and by nothing else in the project's history.
+* **The rule**: a plan is a description of ONE window.  Anything that composes plans (a head row + whole rows + a tail
+  row, a per-row clip, a splice) carries the base itself and says so where it computes the source address.
+* **The same class, already measured once**: step 4's MIRRORED tear was a consumer re-deriving a *direction* from a
+  read-shaped list.  This is the offset analogue — a consumer re-deriving an *origin* from a list that had one.  Both
+  were caught by the oracle and neither by a gate, which is why the oracle drives the implementations and not the
+  arithmetic.
+* **Coverage that did not exist before this**: the fused tail zero-fill (a write *policy* that zeroes the rest of the
+  first 512 bytes of every device chunk when a window ends mid-row) had no test at all — every existing case was
+  row-aligned and never reached it.  `axis0-segments-midrow-{2,3}d` (write-only: a mid-row *read* of a fused tensor has
+  never been supported, and the plan asserts it exactly as the getter it replaced did) now holds both.
+
+**Record.** `archive/work/state-stage-per-device/HANDOVER-REVIEW-AND-PROMOTION.md` §11; `WORKLOG.md` 261129.003;
+`tests/test-backend-meta-plan.cpp` (26/26).

@@ -1,4 +1,4 @@
-From e71d170633bae6d9dda87681d6f59f670d9e1f4e Mon Sep 17 00:00:00 2001
+From a0661eb8137b7a16edae963d23e6818c3015d525 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Thu, 22 Oct 2026 05:53:08 -0500
 Subject: [PATCH 13/18] rdna-boosts: block 13: MTP draft vocabulary subset
@@ -78,7 +78,7 @@ Exit verified on this tree (gfx1201, ROCm 10.1.0, VMM build):
  common/common.cpp               |   3 +-
  common/common.h                 |   3 +
  common/speculative.cpp          |   3 +-
- ggml/src/ggml-backend-meta.cpp  |  66 +++++++++
+ ggml/src/ggml-backend-meta.cpp  |  23 ++-
  include/llama.h                 |   1 +
  src/llama-context.cpp           |  18 +++
  src/llama-context.h             |   3 +
@@ -93,7 +93,7 @@ Exit verified on this tree (gfx1201, ROCm 10.1.0, VMM build):
  src/models/qwen4exp.cpp         |  17 ++-
  tests/CMakeLists.txt            |   1 +
  tests/test-mtp-draft-vocab.cpp  | 244 ++++++++++++++++++++++++++++++++
- 19 files changed, 589 insertions(+), 8 deletions(-)
+ 19 files changed, 545 insertions(+), 9 deletions(-)
  create mode 100644 tests/test-mtp-draft-vocab.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -158,7 +158,7 @@ index 9e710d829..19ac017b5 100644
          // LLAMA_MTP_DRAFT_OP_OFFLOAD=0: keep the draft context's host-resident ops (e.g. the MTP
          // layer's experts under -otd exps=CPU) on the host instead of offloading them to the device
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 32efdf03c..1f6e3cf25 100644
+index 9aa8f3b7e..f164473c9 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -393,6 +393,19 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
@@ -181,66 +181,30 @@ index 32efdf03c..1f6e3cf25 100644
  };
  
  bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
-@@ -2580,6 +2593,59 @@ static void ggml_backend_meta_get_tensor_impl(ggml_backend_t backend, ggml_backe
-     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
-     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+@@ -2580,6 +2593,11 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
  
-+    // A 2-D tensor whose ROWS are split across the devices (axis 1 of a `[n_embd, n_vocab]` tensor -- e.g. a
-+    // vocabulary-split LM head): the rows of each block are contiguous inside their device, so an arbitrary row
-+    // range is spliced block by block, walking the segments/repeats in the order the split state defines
-+    // (seg 0 dev 0 r0, seg 0 dev 1 r0, seg 0 dev 0 r1, ..., seg 1 dev 0 r0, ...).  The chunked path below can
-+    // only serve a whole-tensor read of this shape, because its chunk is `nb[axis + 1]`, which for a 2-D tensor
-+    // is the whole tensor (spec-draft-mtp-vocab: the MTP draft head's row subset is copied out of exactly this
-+    // shape).
-+    if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
-+        const size_t row_stride = tensor->nb[1];
-+        GGML_ASSERT(offset % row_stride == 0);
-+        GGML_ASSERT(size   % row_stride == 0);
-+
-+        const int64_t row_start = (int64_t) (offset / row_stride);
-+        const int64_t row_end   = row_start + (int64_t) (size / row_stride);
-+        GGML_ASSERT(row_end <= tensor->ne[1]);
-+
-+        size_t  offset_data = 0;
+     // rows are split across the devices and the window is contiguous in the caller's destination (a vocabulary-split
+     // LM head, the MTP draft head's row subset): the destination advances by the run's whole size
++    // A vocabulary-split LM head (and the MTP draft head's row subset, --spec-draft-mtp-vocab) is read this way:
++    // each device's rows of a block are contiguous inside its own slice, so an arbitrary row range is spliced
++    // block by block, walking the segments/repeats in the order the split state defines (seg 0 dev 0 r0,
++    // seg 0 dev 1 r0, seg 0 dev 0 r1, ...).  The chunked path can only serve a WHOLE-tensor read of this shape,
++    // because its chunk is `nb[axis + 1]`, which for a 2-D tensor is the whole tensor.
+     if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
+         const size_t row_stride = tensor->nb[1];
+         GGML_ASSERT(offset % row_stride == 0);
+@@ -2590,7 +2608,10 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+         GGML_ASSERT(row_end <= tensor->ne[1]);
+ 
+         size_t  offset_data = 0;
+-        int64_t row_base    = 0;
 +        int64_t row_base    = 0; // first global row of the current segment
 +        // Per-device byte offset, advanced exactly as the setter's `simple_offsets` are: a device's chunks
 +        // (seg, repeat) are packed contiguously in its own slice, so repeat r of a segment does NOT start at
 +        // `r * rows` of that slice.
-+        std::vector<size_t> simple_offsets(n_bufs, 0);
-+        for (uint32_t s = 0; s < split_state.n_segments; s++) {
-+            int64_t rows_per_rep = 0;
-+            for (size_t j = 0; j < n_bufs; j++) {
-+                rows_per_rep += split_state.ne[s*n_bufs + j];
-+            }
-+            GGML_ASSERT(rows_per_rep > 0);
-+            for (uint32_t r = 0; r < split_state.nr[s]; r++) {
-+                int64_t base = row_base + (int64_t) r * rows_per_rep;
-+                for (size_t j = 0; j < n_bufs; j++) {
-+                    const int64_t rows_j = split_state.ne[s*n_bufs + j];
-+                    const size_t  chunk  = (size_t) rows_j * row_stride;
-+                    const int64_t r0 = std::max(row_start, base);
-+                    const int64_t r1 = std::min(row_end,   base + rows_j);
-+                    if (r1 > r0) {
-+                        const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-+                        const size_t nbytes = (size_t) (r1 - r0) * row_stride;
-+                        ggml_backend_meta_get_2d_any(backend, j, simple_tensor, (char *) data + offset_data,
-+                            simple_offsets[j] + (size_t) (r0 - base) * simple_tensor->nb[1], nbytes, 1, nbytes, nbytes);
-+                        offset_data += nbytes;
-+                    }
-+                    simple_offsets[j] += chunk;
-+                    base += rows_j;
-+                }
-+            }
-+            row_base += rows_per_rep * split_state.nr[s];
-+        }
-+        GGML_ASSERT(row_base == tensor->ne[1]);
-+        GGML_ASSERT(offset_data == size);
-+        return;
-+    }
-+
-     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
-         GGML_ASSERT(split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS);
-         GGML_ASSERT(split_state.nr[0] != 0);
+         std::vector<size_t> simple_offsets(n_bufs, 0);
+         for (uint32_t s = 0; s < split_state.n_segments; s++) {
+             int64_t rows_per_rep = 0;
 diff --git a/include/llama.h b/include/llama.h
 index 3d083f6aa..76084218f 100644
 --- a/include/llama.h
@@ -254,7 +218,7 @@ index 3d083f6aa..76084218f 100644
          enum llama_context_type      ctx_type;          // set the context type (e.g. MTP)
          enum llama_rope_scaling_type rope_scaling_type; // RoPE scaling type, from `enum llama_rope_scaling_type`
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 69985454c..d7db3f94b 100644
+index 74089bde4..3f57d4eed 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1198,6 +1198,22 @@ llama_context::llama_context(
@@ -288,7 +252,7 @@ index 69985454c..d7db3f94b 100644
          /*.n_outputs   =*/ n_outputs,
          /*.cb          =*/ graph_get_cb(),
          /*.res         =*/ res,
-@@ -6522,6 +6539,7 @@ llama_context_params llama_context_default_params() {
+@@ -7104,6 +7121,7 @@ llama_context_params llama_context_default_params() {
          /*.n_outputs_max_per_seq       =*/ 1,
          /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
          /*.n_threads_batch             =*/ GGML_DEFAULT_N_THREADS,
@@ -297,10 +261,10 @@ index 69985454c..d7db3f94b 100644
          /*.rope_scaling_type           =*/ LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED,
          /*.pooling_type                =*/ LLAMA_POOLING_TYPE_UNSPECIFIED,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index b04918221..c615a35bd 100644
+index a29f90aec..4ae2adf0e 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -394,6 +394,9 @@ private:
+@@ -438,6 +438,9 @@ private:
  
      llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
  
@@ -713,7 +677,7 @@ index cdaf0f9f7..73ba7fa59 100644
      res->t_logits = cur;
  }
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 3fc197010..1caf4b407 100644
+index 41ea608d2..e641f4a60 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -182,6 +182,7 @@ set(LLAMA_CONTEXT_TEST_SRC
