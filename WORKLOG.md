@@ -58,9 +58,13 @@ taken on the field shape instead.  That omission is recorded here rather than di
 check (`scripts/build-containers.sh --verify-only`) is owed once it reports (issue #364's rule: a push's exit status
 is not proof).
 
-**The replies** are posted on #388 and #389 and both are closed, with the remaining open question named rather than
-buried: the *cause* of the per-start arena hit-rate flip is upstream of the transport and is not reproduced on any of
-our three links.
+**The replies** are posted and both issues are closed: #389 `#issuecomment-7250875549`, #388
+`#issuecomment-7250876017`, with the remaining open question named rather than buried -- the *cause* of the per-start
+arena hit-rate flip is upstream of the transport and is not reproduced on any of our three links, and the reporter is
+asked for one more visit pair (the fill calibration, `transport_req=`, `wide-drop` and S2) as the only evidence left
+that this box cannot produce.  The container tags read `MISSING` at cut time (the worker builds off-host within
+~10 min of the tag and then takes tens of minutes for both ROCm lines), so the resolution check is owed, not
+skipped.
 
 ## 261129.008 (r381) -- issues #388 / #389: a staged fill is priced by its OWN rate, a link that cannot keep up carves NOTHING, and the transport decision is readable
 
