@@ -1,3 +1,8 @@
+> **THIS CAMPAIGN IS PARKED (2026-11-29).**  Do not climb it further: read `PARKED.md` in this
+> directory.  Its successor is `wip/patch-restructure/` (restructure into foundations, against the unchanged
+> r382 base) followed by `wip/upstream-rebase-r383-restructured/` (the re-base afterwards).  This file stays
+> as the record of where R09 stopped and why.
+
 # HANDOVER — R09 onward, the r383 upstream re-base
 
 ## STANDING DIRECTIVE — how delivery code may be dropped (maintainer, 2026-11-29)

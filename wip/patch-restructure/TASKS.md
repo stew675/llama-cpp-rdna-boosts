@@ -1,0 +1,176 @@
+# TASKS — patch-set restructure
+
+Ordered. **A task is not started until the one before it is accepted.** Every task states its acceptance
+test; "it looks right" is not an acceptance test anywhere in this campaign.
+
+Recall the two standing constraints, repeated here because a restructure is exactly where they get violated:
+
+* **Delivery code is presumed load-bearing.** A patch exists because it is *up to 3× faster* than upstream's
+  version; the burden of proof is on removal, never on the code (`HANDOVER-R08.md` → STANDING DIRECTIVE,
+  reproduced in `HANDOVER-R09.md`, and `AGENTS.md` rule 13).
+* **This campaign changes no behaviour.** Only placement. The acceptance for every task is measured against
+  the pristine r382 reference (T1), and the campaign-wide criterion is bit-identity (`ACCEPTANCE.md`).
+
+---
+
+## T1 — Establish and freeze the pristine r382 reference  ·  **MANDATORY FIRST, BLOCKS EVERYTHING**
+
+Nothing in this campaign may proceed until the reference exists, is built, and its numbers are recorded. This
+is the oracle for every later task; if the oracle is wrong, the whole campaign is worthless.
+
+**Inputs:** `release.json` in this repo (the single source of truth), `scripts/apply-all.sh`,
+`scripts/validate-set.sh`, `scripts/make-patches.sh`.
+
+Known-good values from `release.json` today — verify them, do not assume them:
+
+| field | value |
+|---|---|
+| `base` | `919794500` |
+| `tip` | `a3ca9de0a` |
+| `tree` | `c1d8dbbb438697b961dd768d3b80a448f12c8fa5` |
+| `n_blocks` | 18 (official `0000`-`0017`) |
+| `n_temporary` | 1 (`0300`) |
+| `n_default` | 19 |
+| `n_optional` | 2 (`0100`, `0101`) |
+| `optional_tree` | `48c99ffec33c350f97a37c6ffe959ca080b427a1` |
+
+**Procedure**
+
+1. **A clean checkout at the exact base, in a path that is not `~/llama.cpp`** (that tree is the parked
+   ladder and must not be disturbed). Suggested: `~/llama-r382-ref`.
+   ```bash
+   git clone <llama.cpp mirror or the local upstream clone> ~/llama-r382-ref
+   cd ~/llama-r382-ref && git checkout 919794500
+   git rev-parse HEAD^{tree}          # must equal release.json.base_tree
+   ```
+2. **Apply the set with the sanctioned tool only** — never `git apply` the concatenated series
+   (`AGENTS.md`, "What NOT to do"):
+   ```bash
+   bash ~/llama-cpp-rdna-boosts/scripts/apply-all.sh .
+   ```
+   `apply-all.sh` prints `Applied tip: <sha>`. Record it. It **must** equal `release.json.tip`
+   (`a3ca9de0a`); the tree **must** equal `release.json.tree`. If either differs, stop — the committed
+   patches are not the release, and that is a finding for the maintainer before any restructuring.
+3. **Validate the artifact set**: `bash ~/llama-cpp-rdna-boosts/scripts/validate-set.sh` must be green
+   (sha256 per artifact, fresh-tarball strict apply, file-set reconciliation, credit check,
+   windows paths/portability, generated docs).
+4. **Build** with the canonical script (`~/bin/build-llama-rocm` → `build-rocm`, ROCm 10.2.0, gfx1201,
+   VMM on). Confirm the FA instance set in the CMake **cache** names
+   `…;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3` (a cache value does not follow
+   `ggml/CMakeLists.txt`).
+5. **Snapshot the binaries**: `build-rocm/bin-r382-ref`. This directory is the reference for every
+   behavioural comparison in the campaign — keep it for the campaign's whole life.
+6. **Record the reference numbers** in `ACCEPTANCE.md` (filling its table), at minimum:
+   * 4B `Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`, `-p "The capital of France is" -n 20 --seed 42 --temp 0
+     --no-display-prompt --single-turn` → expected `100 chars sha=1c5d32ac537d`;
+   * 35B-A3B `Qwen3.6-35B-A3B-Q8_0`, **2 GPUs** `-sm tensor`, 5246-token prose prompt, same flags →
+     expected `82 chars sha=923e256a18a4` (pin `HIP_VISIBLE_DEVICES=0,1`);
+   * prefill-logit KLD **recorded from this build** into
+     `~/.cache/rdna-boosts/gates/…` with `scripts/gate-prefill-logits.sh --record`;
+   * the width probe (`test-logits-width-probe`, 27B UD-Q4_K_M, `P=4096`, `ubatch=512`,
+     `GGML_CUDA_MMB=0`) — r382 is the build that **PASSES** `width_purity`; record the full output;
+   * `test-backend-ops -o MUL_MAT_ID` (expect `1097/1097`);
+   * `--version` (commit id) of every binary in the snapshot.
+7. **Freeze**: from this moment, no edit to `patches/`, `release.json`, `optional/` or `beta/` until T2 is
+   accepted. Announce the freeze in `WORKLOG.md`.
+
+**Acceptance for T1**
+
+* tree == `release.json.tree` and tip == `release.json.tip`, both verified on this machine;
+* `validate-set.sh` green;
+* `bin-r382-ref` exists and is complete;
+* every number in `ACCEPTANCE.md`'s table is filled from *this* build, not copied from a record;
+* the four reference texts and the KLD base are reproducible in a second run (re-run the text arms once to
+  prove determinism; `ROCBLAS_USE_HIPBLASLT=0` on any fresh-process comparison, `INVARIANTS.md` §44).
+
+**Trap:** `~/llama.cpp` is the parked ladder and `~/llama-scratch` is unrelated WIP. Neither is the reference.
+A reference taken from either is a false oracle.
+
+---
+
+## T2 — Layer map and approval  ·  needs T1
+
+Produce the complete **layer → content** map (`FOUNDATIONS.md` §3): every file and every delivery function
+in the r382 tree assigned to exactly one layer `F0..F7`, with the layer's *public seam surface* named (the
+headers it exposes to later layers).
+
+Acceptance: a reviewer can point at any delivery symbol and say which layer owns it; no symbol is
+unassigned; no layer's seam surface names a later layer's symbol by hand-inspection of the map.
+
+Then **ask the maintainer to approve the layer → block numbering** (`AGENTS.md` rule 14: block structure is
+the maintainer's decision). No re-cut happens before that approval.
+
+## T3 — Ship the seam scaffolding (no content moves yet)  ·  needs T2
+
+Create the delivery-owned seam headers and the extension points, still empty, so the moves in T4 are
+mechanical:
+
+* one delivery header per layer that later layers call into (mirroring `mmvq-rdna.cuh`'s contract:
+  *"returns 0 when the configuration is not ours"*);
+* the single dispatcher **extension** point in `fusion.cu` (see `SEAMS.md` §3 — upstream's `ggml_cuda_try_fuse`
+  keeps its body; the delivery gains exactly one call line);
+* the stable anchor list (`SEAMS.md` §4): for each upstream function the delivery touches, the anchor line,
+  the seam call's form, and the grep that proves it is still in place.
+
+Acceptance: the tree builds and is **bit-identical** to `bin-r382-ref` (nothing has moved), and
+`check-block-closure.py` reports zero violations for the scaffolding.
+
+## T4 — Move kernel families into their own TUs, one family at a time  ·  needs T3
+
+For each family in `FOUNDATIONS.md` `F3`: `git mv`/split the code into its own TU + header, leave the seam
+calls behind. **Verbatim moves.** Per family: build, text arms, and — where the family's code is hot — an
+op-level A/B (`test-backend-ops perf`) proving the new TU is not slower than the old placement. The
+r383 campaign's R05 lesson is exactly this class: a *placement* change cost up to 8× once.
+
+Acceptance per family: bit-identity (or a measured, maintainer-approved explanation), plus `NM`-level
+symbol-set equality for the family's TU (`ACCEPTANCE.md` §3).
+
+## T5 — Move the runtime features and the model/loader seams  ·  needs T4
+
+Same discipline for `F5`/`F6` (streamed KV, GTT store, server, speculator, CLI/args, model/graph/context).
+These are the areas with the worst contention (`common/arg.cpp` 11 blocks, `src/llama-context.cpp` 11,
+`src/llama-model.cpp` 10); the seam form for them is *one option registration line + one handler call*, and
+the handler lives in a delivery TU.
+
+Acceptance: bit-identity; `scripts/gen-docs` regenerated and the generated docs byte-identical to the
+reference's (`tools/{cli,completion,server}/README.md`); `check-offline-tests.sh` green.
+
+## T6 — Finish and wire the closure checker  ·  can start after T2
+
+`check-block-closure.py` must fail when **any** block references, from a later block:
+
+* a header the later block creates;
+* a function/variable the later block defines;
+* a **struct field** or `#define` the later block adds to a shared header (this is what actually bit us:
+  `pipe_n_ent`, `moe_cache_in_place`, `GGML_SCHED_STAGE_SLOTS`, `SPLIT_AXIS_PER_DEVICE`);
+* an **env var** or **CLI option** the later block introduces.
+
+Seed it with the violations this campaign measured (`INVENTORY.md` §3); it must report exactly those on the
+current `patches/` and zero on the restructured set. Wire it into `scripts/validate-set.sh` (and therefore
+CI) so the property cannot regress.
+
+Acceptance: red on the r382 set with the known list; green on the restructured set; a synthetic
+one-line violation of each of the four classes is caught.
+
+## T7 — Re-cut the patch set from the layers  ·  needs T4, T5, T6, and the maintainer's numbering
+
+`scripts/make-patches.sh` from a canonical fork rebuilt at `release.json.base`, one commit per approved
+block, in layer order. Then `scripts/make-release.sh` (never hand-edit hashes), `validate-set.sh`,
+`check-rung-file-sets.py` per rung **and** on the whole set, and a `FILE-SET-RETIREMENTS.tsv` row for every
+file that genuinely disappears (a move within the delivery is *not* a retirement).
+
+Acceptance: strict apply from `919794500` in order; closure checker zero; bit-identity per
+`ACCEPTANCE.md`; the reference `bin-r382-ref` still matches every arm.
+
+## T8 — Close the campaign
+
+* `AGENTS.md`: the layer rule, the seam rule, the closure check, and the block-numbering note.
+* `INVARIANTS.md`: the measured facts (block 09's non-closure, the `STAGE_SLOTS` undefined-by-all-patches
+  case, the 15-block `ggml-cuda.cu` contention) as *historical* entries with the restructure as the fix.
+* `patches/README.md`: per-block notes re-stated by layer.
+* `TODO` **#397** (the block-layer hoist) → closed, "done by construction"; `TODO` #104 unchanged.
+* `MANIFESTS.md`: the release gate list gains the closure check; `CONTAINERS.md`, `README.md` unaffected.
+* `WORKLOG.md` entry; move the campaign record to `archive/work/patch-restructure/` **only when the
+  follow-up re-base has consumed it**, not at T8 — the layer map is that campaign's input.
+* Start `wip/upstream-rebase-r383-restructured/` T1 (a fresh pristine reference at the *new* upstream point)
+  and hand the layer map to it.
