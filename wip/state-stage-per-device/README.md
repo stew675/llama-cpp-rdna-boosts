@@ -317,7 +317,8 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    population is `layer_inp` extraction (opt-in) plus batch embeddings.  So the constraint is **do not regress the
    per-token path**: a per-device set for the logits costs one host splice per step, which at `n_outputs == 1` is
    strictly *worse* than the single 1-D copy there is today, and must be measured (decode t/s) before it is shipped.
-   **DONE 2026-11-28 — and the answer is the handover's outcome (c): no copy-path change.**
+   **DONE 2026-11-28 — and the answer is the handover's outcome (c): no copy-path change (confirmed by the
+   maintainer the same day).**
    [`logs/step6-2026-11-28/SUMMARY.md`](logs/step6-2026-11-28/SUMMARY.md) + [`BASELINE.md`](logs/step6-2026-11-28/BASELINE.md).
    What was measured (and it corrects two things in this campaign's own text): the population **is** reachable —
    `result_output` at a **4-row verify batch is `arm=per-row` on every speculator step** (the shape issue #313's

@@ -46,7 +46,7 @@ And the numbers that decide it:
 So the per-row form costs **0.07 %** of a verify step (12 µs of ~16.4 ms) and the packing that would remove it adds
 **0.3 %** (52 µs) — a conversion is a small, measurable **loss**, and the foreign-owned pinned destination is itself
 the *cheapest* choice available (5.5 % better than the pageable alternative).  **Step 6 therefore takes outcome (c):
-no copy-path change, decision recorded**, and the structural rule stays what r364 made it — a *copy* rule ("never a
+no copy-path change, decision recorded (maintainer confirmed 2026-11-28)**, and the structural rule stays what r364 made it — a *copy* rule ("never a
 2-D D2H") enforced where the copy is issued, not a property of the allocations.
 
 ## What the step *does* ship: the census names the read
