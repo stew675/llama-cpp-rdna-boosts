@@ -16,6 +16,52 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.009 (r381, release cut) -- tagged, main and the fork pushed, the assets published, and the images queued on the worker
+
+**The tag.**  `v18-919794500-r381` on `main` at `7109b9da`, base `919794500`, tree **`27d16d79f`**, fork tip
+**`5f16ee8fe`**.  CI green on `main` and on the tag: `Validate delivery set` and `Release patch set` (the four assets).
+
+**The fold, and the one place it needed a port.**  The three files' hunks went to the block whose tree holds their
+preimage: `ggml-cuda-moe-cache-hooks.{cu,cuh}` (the probe) to **block 10**, and `ggml-cuda.cu` (the zero-carve
+verdict) + `ggml-backend.cpp` (the selector) to **block 12** -- `git blame` put the probe after a block-10 function,
+but `slab_stage_region_*` and the sampling block are block 12's text, so the first attribution (block 10 for
+`ggml-cuda.cu`) conflicted and was corrected to the block that actually wrote those lines.  Folded with
+`fixup!` + `rebase -i --autosquash` (no interactive editor), 19 commits preserved, and the tip diff against the
+previous tip is exactly the four files.
+
+**`optional/0100` needed a PORT, not a re-cut** (the same class as r369): the artifact splits
+`ggml_backend_sched_compute_splits` into a per-split function, and this release's selector edits sit in that function's
+`pipe_end`, so a straight cherry-pick conflicted in one hunk.  Resolved by taking the artifact's structure and
+re-applying the min-sample hysteresis to its `tr_graph_tok` form of the sampling block; `0101` re-applied as-is.
+Both re-cut against the new tree (`0100` -> `3f37d2654` alone, `0101` -> `a99e1d6f5`, cumulative `11db6b664`), and
+`release.json` was regenerated with `make-release.sh` (never hand-edited) -- **the optional trees must be passed as
+FULL 40-char hashes**; a 9-char prefix passes `make-release.sh` and then fails `validate-set.sh`'s comparison.
+
+**The set was regenerated, not patched in place.**  `make-patches.sh` re-exported all 19 default blocks plus both
+optional artifacts; every block after 10 moved its sha256 because the exported commit ids did (r369/r380 carry the
+same note).  `scripts/validate-set.sh` re-derived every tree (default `27d16d79f`, both optional trees, the
+cumulative one), credit **0 debt**, rung file-sets **0 unexplained / 3 new** (the three new env vars), system headers
+clean.  `scripts/fork-refresh.sh --push`: re-cut from scratch at `919794500`, applied tree == `release.json.tree`,
+19 commits, **tip `5f16ee8fe`** (identical on a second run), force-with-lease to the personal fork only, and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`5f16ee8fe7a60696d34094a65cec33245a744f78` = `.tip`.
+
+**Gates** (all on the r381 tree): `gate-stage-keepup.sh` PASS on GPU0 and GPU1; `validate-set.sh`; the `all` build of
+the whole set at the tip; `check-shlib-symbols.sh` (16 libraries); `check-gen-docs.sh`;
+`gate-prefill-logits.sh` **0.000000 / 100.000 %** with a clean GPU journal.  The default configuration's greedy text
+on the field shape is identical across five arms (r380 base, r380 `STAGE_SELECT=0`, r381 default, r381 declined, r381
+on GPU0).  **Not run this cut**: `gate-host-pool.sh` (13 arms, ~25 min) -- the fill path itself is untouched (the
+region's presence above the floor is unchanged on this box, which the gate's arm A asserts) and the text oracle was
+taken on the field shape instead.  That omission is recorded here rather than discovered later.
+
+**The images** are queued on the worker (`scripts/container-watch.sh` on `radiance`) by the tag push; the resolution
+check (`scripts/build-containers.sh --verify-only`) is owed once it reports (issue #364's rule: a push's exit status
+is not proof).
+
+**The replies** are posted on #388 and #389 and both are closed, with the remaining open question named rather than
+buried: the *cause* of the per-start arena hit-rate flip is upstream of the transport and is not reproduced on any of
+our three links.
+
 ## 261129.008 (r381) -- issues #388 / #389: a staged fill is priced by its OWN rate, a link that cannot keep up carves NOTHING, and the transport decision is readable
 
 **The two issues are one mechanism seen from both ends.**  #389 is @DanoPTT's 21 % short-decode loss on r369+ ("the
