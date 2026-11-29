@@ -28,7 +28,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **DONE 2026-11-29 (second session)** — `9ed4ac768` + rung repairs `329216db3`, `6d2965dff`, `5a44ce409`; 306 files / +6397/−837 (32 non-instance files); text `1c5d32ac537d` at f16, bf16, q8_0 and q5_1, `aa6691ba9089` at iq4_nl and q4_0 (== bin-r04 and bin-r382); 3-GPU `-sm tensor` q8_0 `1c5d32ac537d`; `FLASH_ATTN_EXT` **7700/7700**; prefill KLD **0.000000 / 100.000 %** vs an R04-recorded base; gate 50 **PASS** (fold census absent on gfx1201); pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 vs bin-r04 (noise).  Two port bugs found and fixed (quant base pointers, `kv_rows` in the mma) — see §R05.6 |
 | R06 | 06 | `e36c79674` | 1 file / 4 regions | D8 → decided, D16 | **DONE 2026-11-29 (with an open purity item)** — `3b9b04d35` + rung repair `f44aedc73`; build green; 4B `1c5d32ac537d`, 35B-A3B 2-GPU tensor `923e256a18a4` (== bin-r05), `MUL_MAT_ID` **1097/1097**, prefill KLD **0.000000 / 100.000 %** vs a bin-r05 base, MMB census live (`MMB_CFG` + 79 `MMB_DENSE`), MMB on/off +0.7..1.2 %.  **B2 is FIXED in-rung** (`9fab4961e`: upstream's AMD few-row MMQ WMMA gated off inside the band, `GGML_CUDA_MMQ_FEW_WMMA=1` keeps it as an A/B arm — it is worth up to 2.9x at n=8, so `TODO` #398 keeps the band-pure question alive); **B1 is the maintainer's call of 2026-11-29 — leave it and hoist in a follow-up campaign (`TODO` #397)**, so R06-R09 run UD-quant shapes with `GGML_CUDA_MMB=0` and the MMB dense/routed validation is owed at R10.  **Open item: the width probe still reads FAIL 0.176501 with the arm off** — a second, unattributed width dependence in the not-yet-applied band work; re-run it every rung.  See §R06 |
 | R07 | 07 | `255178d60` | 3 files / 8 regions | D8 (settled by R06's decision) | **DONE 2026-11-29** — `6f80f82f9`; 14 files / +1633/−137; no markers; build green.  Two real port fixes: the vb kernel reads F32 activations so the `T_y`-typed src1 (upstream's BF16-src1 support) needed a `std::is_same_v<T_y, float>` guard, and the two batched-reduce hits of `warp_reduce_sum` needed upstream's new `only_lane0_is_used` slot set to `false`.  Text `1c5d32ac537d` (4B) / `923e256a18a4` (35B-A3B, 2-GPU tensor); prefill KLD **0.000000 / 100.000 %**; `MUL_MAT_ID` **1097/1097**; decode A/B vs bin-r06: 30B-A3B Q4_K_M pp2048 **4014.9 -> 4071.8** (+1.4 %), tg128 116.83 -> 117.04 (+0.2 %), 4B Q8_0 pp2048 7584.7 -> 7564.6 / tg128 91.96 -> 91.43 (both inside noise).  **Width probe still FAIL (0.208482) — see §R07.4: not fixed by block 07, and now with a mechanism.** |
-| R08 | 08 | `388c0b282` | **21 regions / 8 files (measured with a trial pick)** | **D2, D9, D10, D17** | not started — playbook + per-hunk map in `HANDOVER-R08.md` §7 (12 delivery fusion symbols have no home; 32/45 `ggml-cuda.cu` hunks target `fusion.cu`) |
+| R08 | 08 | `388c0b282` | **21 regions / 8 files** (the trial pick's estimate held exactly) | **D2 decided+landed, D9, D10 (premise corrected), D17** | **DONE 2026-11-29** — `1b90ef968` + rung repair `7a4213350`; **D2 = ONE dispatcher in upstream's `fusion.cu`** (maintainer's directive), `ggml-cuda-try-fuse.cu` never created.  Build green; 4B `1c5d32ac537d`, 35B-A3B 2-GPU tensor `923e256a18a4` (== bin-r07); `MUL_MAT_ID` **1097/1097**; prefill KLD **0.000521 / 98.804 %** vs a bin-r07-recorded base (PASS, not bit-identical — block 08 changes prefill kernels).  **Width probe FAIL 0.3292 — the §7.7 hypothesis is REFUTED: block 08 is not the block that owns the band's uniformity.**  Five findings incl. a **false premise in D10** and a **numerics change block 08 carries** (§R08.4).  See §R08 |
 | R09 | 09 | `e66f6c5fd` | 11 | D7 | not started |
 | R10 | 10 | `a83d0b580` | 12 | D2 | not started |
 | R11 | 11 | `3d0e343ec` | 8 | D3 | not started |
@@ -761,6 +761,134 @@ them too; the quantized values are the ones `quantize_q8_1` would write, so W = 
 `0008-...patch` line 756).  If that holds, R08 (the fusion kernel set) is where the probe should turn green, and
 the rung that makes it green is the block that owns the band's uniformity.  **Run the probe at R08 before and
 after the rung.**  If it is still red at R18, the port lost the delivery's band work and rule 13 applies.
+
+## R08 — block 08, the fusion kernel set  ·  `388c0b282`
+
+### R08.1 The shape (the trial pick's map held exactly)
+
+21 conflict regions across 8 files, as `HANDOVER-R08.md` §7.1 predicted; two port rounds of build errors on
+top.  38 files, +5858/−461.
+
+| file | regions | resolution |
+|---|---|---|
+| `ggml-cuda.cu` | 4 (incl. the 2301-line dispatcher region) | **the D2 relocation**: the dispatcher + matchers are DELETED here and live in `fusion.cu`; region 3 union (block 08's `op_timing` bracket **+** upstream's `ggml_cuda_fusion_disabled()` guard); region 4 take upstream's factored `ggml_cuda_fusion_add_alloc_deps()` call (block 08's rules move INTO it, §R08.4 item 4) |
+| `quantize.cu` | 5 | **two-way API union**: upstream templated the kernel on `src_t` (BF16-src1: `void*` + `type_src1` + `quantize_load4`), block 08 added `n_chunks` + `glu`/`swiglu`.  Template `<typename src_t, ds_layout, scatter, bool glu = false>`, both param sets, block 08's chunk loop with upstream's typed loader inside it |
+| `quantize.cuh` | 1 | union: block 08's `n_chunks`/`ggml_cuda_quantize_mmq_q8_1_n_chunks()` + upstream's `x`/`type_src1` comment; **`quantize_cuda_t` dropped** (unused in all three versions — upstream deleted it as dead, block 08 kept it) |
+| `mmvq.cu` | 3 | **keep upstream's new RDNA1 nwarps table, drop the inline RDNA3_5 branch** (it is owned by `mmvq_rdna_nwarps()` in `mmvq-rdna.cuh`, which block 08 introduced and which already calls it), upstream's `i == 0 ? <warp_size,true> : <warp_size>` lane-0 form inside block 08's recursive-halving fast path, and block 08's **src1 Q8_1 cache** (over upstream's plain pool buffer) with `type_src1` added |
+| `mmq.cu` | 3 | `swiglu`/`swiglu_dense` params + upstream's widened `F32\|BF16` src1 assert (plus a new guarded assert, §R08.4 item 3) and `src1_d`/`q8_1_chunks` at every call site |
+| `norm.cu` / `norm.cuh` | 1 / 1 | **D17 = plain union** (`l2_clip` + `l2_norm_pair`/`rms_norm_q8_1`/`add_rms_norm_q8_1`) — different ops, no matcher collision |
+| `topk-moe.cu` | 3 | **D9 union**: upstream's matcher (+`norm_bias`/SCALE denominator) **plus** block 08's `sorted` field/`GGML_CUDA_TOPK_SORTED`; the reduce keeps block 08's k-lane selection **and** upstream's `+ config.norm_bias` |
+
+### R08.2 D2, decided and executed: ONE dispatcher, in upstream's `fusion.cu`
+
+The maintainer's directive (verbatim intent): *"1 dispatcher onto which future upstream updates can be
+mapped onto, which includes all of our delivery repo's expectations… not break existing functionality or
+correctness… no performance regressions."*  The evidence that made this a real decision and not a
+preference is in `DECISIONS.md` D2: **neither dispatcher is a superset.**  Both sides independently moved
+the same `static int ggml_cuda_try_fuse` out of `ggml-cuda.cu` (base: `ggml-cuda.cu:4469`, no `fusion.cu`),
+the 17 inherited `ggml_cuda_can_fuse` op-sequences are identical, and then they diverge — upstream has 0
+Q8_1 arms (block 08 has 25) and 5 Inkling-2 arms (block 08 has 0).
+
+**Executed:** the delivery's arms are re-expressed inside `fusion.cu` in upstream's idiom
+(`static int ggml_cuda_try_fuse_<name>` + one call line per arm), `ggml-cuda-try-fuse.cu`/`.cuh` are never
+created (`CMakeLists.txt:118` is `file(GLOB *.cu)` so nothing else is needed), and block 10 becomes "add
+these arms" at R10.  This is a relocation **within** blocks: block 08's arms stay block 08's, block 10 still
+delivers its arms and its `cache_blocks_fusion` pre-pass.  `fusion.cu` grew 2602 → 3093 lines.
+
+### R08.3 How the relocation was done (and why it was not a 26-hunk hand port)
+
+Block 08's own delta to `ggml-cuda.cu` is **652 added lines / 37 hunks** — not the 2652 lines that appear in
+the conflict regions (most of those are unchanged upstream code already present in `fusion.cu`).  Of the
+652, **508 belong in `fusion.cu`**: `should_fuse_rope_set_rows` 76, `ggml_cuda_try_fuse` 404,
+`should_fuse_mul_mat` 18, `should_fuse_mul_mat_vec_f` 5, `should_fuse_mul_mat_vec_q` 5.  The other ~144
+(`buffer_get_tensor` 74, graph capture 16, `graph_optimize` 26, the context dtor 6, `device_supports_op` 3)
+stay in `ggml-cuda.cu` and auto-merged.
+
+Because base, the delivery and upstream are three edited versions of **the same text**, the port was done
+with `git merge-file` on the two contiguous dispatcher regions (matchers; `try_fuse`) instead of by hand: it
+turned 26 hunks into **3 conflicts**, of which two resolved to "take upstream's" and one to a union.  That is
+the technique to reuse at R10 — it is much cheaper and more faithful than a manual port.  Note the two
+regions are **non-contiguous in `ggml-cuda.cu`** (`should_fuse_mul_mat` … `mul_mat`; `try_fuse` much later)
+but contiguous in `fusion.cu`.
+
+### R08.4 Findings (all reported to the maintainer before the commit, per `AGENTS.md` rule 12)
+
+1. **D10's premise was FALSE.**  `HANDOVER-R08.md` §7.4 and `DECISIONS.md` D10 both said the delivery's
+   `ggml_cuda_should_fuse_rms_norm_mul_rope` is "the pre-MROPE version (NORMAL/NEOX only)".  It is not: it
+   already accepts `GGML_ROPE_TYPE_MROPE`/`IMROPE` behind `GGML_CUDA_DISABLE_ROPE_MROPE_FUSE`, plus
+   `GGML_CUDA_DISABLE_RMS_NORM_MUL_ROPE`.  So D10 is a **line-level 3-way merge**, not "take upstream's
+   superset"; upstream's genuine additions are the `sections[]` validation and the ncols<=256 block tuning.
+2. **Block 08 carries a numerics change.**  `quantize.cu`'s kernel moves `sum` before `d_inv` **and**
+   changes the DS4/D2S6 `s` field from upstream's `d*sum(q)` to a plain `sum(x)`.  Preserved **verbatim**
+   (validated delivery code, rule 13), but it is an arithmetic claim the patch carries: the prefill KLD and
+   the text arms are its oracle (§R08.5).
+3. **A latent BF16 misread closed.**  Upstream now allows a BF16 `src1` into fused `mul_mat_q`; the
+   delivery's glu/swiglu quantizers read `const float *` only.  The assert is now
+   `GGML_ASSERT(!swiglu || src1->type == GGML_TYPE_F32)` — it fails loudly instead of computing garbage
+   (R07's `T_y` trap in predicate form).  **The fusion predicate must also refuse BF16 for those arms** —
+   owed, §R08.7.
+4. **`ggml_cuda_fusion_add_alloc_deps` is NOT a superset.**  Upstream's function has the shared-expert
+   rotate and the gate/up/GLU rule; block 08 contributes five more.  **Three moved in**
+   (`ple_conv_match_at_concat`, `gdn_conv_match_at_concat`, `norm_gated_match_at`) — these are the
+   delivery's own arms' aliasing protection, the exact silent-corruption class `gate-fusion-alias-copy.sh`
+   (issue #287) exists for, so dropping them was not an option.  **Two were judged superseded** (NVFP4
+   per-tensor and per-expert scale rules): they protect a fusion of *explicit `MUL` scale nodes*, the
+   representation upstream replaced with `ggml_get_src_scale` — and upstream's `try_fuse` returns 0 for any
+   `scaled_mm` before those arms can run.
+5. **A superseded mechanism was taken from upstream, not from the delivery.**  Block 08's gate/up/GLU arm
+   matched `{op, MUL, bias, op, MUL, bias, GLU}` with explicit scale nodes; upstream restructured it to
+   `{op, bias_op, op, bias_op, GLU}` + tensor scales.  Upstream's form was taken (the ladder's graph is
+   upstream's) and **block 08's whole surviving delta in that block is the
+   `ggml_cuda_rdna3_5_dense_glu_disabled()` guard** — which was re-applied to all four sites (the no-bias
+   `mul_mat_vec_q` site was missed by the merge and restored in `7a4213350`).
+
+Two mechanical notes for the next rung: `git merge-file` **silently dropped** three delivery helper
+*definitions* whose call sites survived (`ggml_cuda_should_fuse_mul_q8_1`, `ggml_cuda_find_mul_q8_1_matmul`,
+`ggml_cuda_topk_moe_fusion_disabled`) — a build catches an undefined function, but **always grep the
+relocated names back in** after a text-level merge.  And a dropped `src1_d` alias broke two files: it is just
+`(const float *) src1->data`, so prefer the tensor when the new API takes `const void *`.
+
+### R08.5 Verification
+
+| check | result |
+|---|---|
+| build (whole set, `all`) | **green** — 4 rounds of port errors fixed, no markers tree-wide |
+| 4B Q8_0 f16, 1 GPU, `-sm layer` | **`100 chars sha=1c5d32ac537d`** == reference |
+| 35B-A3B Q8_0, 2-GPU `-sm tensor`, 5246-token prose | **`82 chars sha=923e256a18a4`** == bin-r07 (measured on both) |
+| prefill-logit KLD (27B Q8_0, wikitext, ctx 512 x 40) | **0.000521 / 98.804 %** vs a **bin-r07-recorded** base — PASS (limit 0.005 / 98 %).  **Not** bit-identical, and correctly so: block 08 changes prefill kernels (quantize/norm/mmq) |
+| `test-backend-ops -o MUL_MAT_ID` | **1097/1097** |
+| `--version` of `bin-r08` | `commit 7a4213350` (rebuilt after the repair, per trap 2) |
+| GPU faults | `gate-prefill-logits.sh` reports the kernel journal and every run log clean |
+
+### R08.6 The width probe: the §7.7 hypothesis is REFUTED
+
+`test-logits-width-probe`, 27B UD-Q4_K_M, `P=4096`, `ubatch=512`, `GGML_CUDA_MMB=0`:
+
+| rung | `width_purity` | worst maxdiff |
+|---|---|---|
+| bin-r382 (delivery) | **PASS** | 0 |
+| R06 | FAIL | 0.176501 |
+| R07 | FAIL | 0.208482 |
+| **R08 (before the rung)** | FAIL | **0.208482** (identical to R07 — the ladder was in the expected state) |
+| **R08 (after the rung)** | **FAIL** | **0.3292** |
+
+The handover hypothesised that block 08's row-generic fused Q8_1 paths
+(`should_fuse_mul_mat_vec_q(..., verify_band=true)` + `should_fuse_mul_q8_1`, whose own comment claims the
+bit-identity) are what makes W = 1..8 uniform.  **They are present in the re-based tree and the probe still
+fails**, so the hypothesis does not hold — block 08 is **not** the block that owns the band.  The pattern is
+the same as R06/R07: only W = 1..4 differ from W = 8, W = 5..8 agree.  Carried to R09/R10 per §7.7; if it is
+still red at R18 it is a delivery-code loss in the port and rule 13 applies.  (Per §R07.4 the maxdiff is not
+a damage meter: each rung puts a different kernel mix in the band.)
+
+### R08.7 Owed / carried forward
+
+| item | why |
+|---|---|
+| the §7.6 gate ladder | **not yet run**: `gate-norm-rows-alias.sh`, `gate-gdn-epi.sh`, `gate-fusion-alias-copy.sh`, `gate-glu-inplace.sh`, `gate-lora-fusion.sh`.  Several exercise the *assembled* delivery (block 10's alloc-dep registration), so they are expected to wait for a later block — run them, record the reading, and name the block each waits on.  `gate-fusion-alias-copy.sh` matters most here: §R08.4 item 4 changed which alloc-dep rules exist |
+| the swiglu/glu BF16 predicate rule | the assert is in place (§R08.4 item 3); the *predicate* (`ggml_cuda_should_fuse_mul_mat_q` and the delivery's swiglu arm) must refuse a BF16 src1 so the assert is a net and not the mechanism |
+| **rule 13 read on the gate/GLU arm** | block 08's explicit-MUL-scale form was replaced by upstream's tensor-scale form (§R08.4 item 5).  Text and KLD are green, but rule 13 wants an **op-level** read on the shapes it serves (and block 08's form is the one the width-probe hypothesis implicated) |
+| width purity | FAIL 0.3292 → R09/R10 (§R08.6) |
+| the delivery arms block 10 still owns | `cache_blocks_fusion` (the pre-pass), the `gdn_norm_pending` state machine, the 41st-arm families (`hc_*`, `cpy_batch`, `ple_conv`, `gdn_conv/store`, `indexer_relu_sum`, `mul_mat_dual_output/q_pair/row_concat/id_weighted_down`, `fwht`/`fa_had`, `tq`) — all R10's delta, none created here |
 
 ## R07.5 Owed / carried forward
 

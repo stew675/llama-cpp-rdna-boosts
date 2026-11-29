@@ -137,12 +137,91 @@ bf16 KQ conversion + `v_perm_b32` row pairing + `v_dot2_f32_bf16` in the PV phas
 kernel), which is what D1 is for.  The `common.cuh` helpers become live again.  Quantized K/V (block 05)
 follows the same pattern at R05.
 
-## D2 — the fusion dispatcher moved out of `ggml-cuda.cu`  ·  **OPEN (at R08/R10)**
+## D2 — the fusion dispatcher moved out of `ggml-cuda.cu`  ·  **DECIDED 2026-11-29 (maintainer): ONE dispatcher, in upstream's `fusion.cu`**
 
 `b671865c7` (*move the fusion code out of ggml-cuda.cu*, +2460/−2434) puts upstream's fusions in
-`fusion.cu`/`fusion.cuh`.  The delivery's dispatcher and fusions live in `ggml-cuda.cu` (block 10:
-`ggml-cuda-try-fuse.cu`) and in block 08's kernels.  Structural; the resolution is to follow upstream's file
-layout (relocate, no feature change) unless the move gives the delivery's arms no home.
+`fusion.cu`/`fusion.cuh`.  The delivery's dispatcher and fusions live in `ggml-cuda.cu` (block 10 moves them
+to `ggml-cuda-try-fuse.cu`).  Structural; the resolution is to follow upstream's file layout (relocate, no
+feature change).
+
+**The evidence that decided it (measured at R08 prep, not estimated).**  Neither dispatcher is a superset of
+the other.  At the fork point `919794500` there is no `fusion.cu`; the dispatcher is `static int
+ggml_cuda_try_fuse` at `ggml-cuda.cu:4469` (~1012-line region), and **both sides independently moved that same
+function to a new file** — so this is a 3-way merge with a shared ancestor, not "adopt upstream's".
+
+| | upstream `fusion.cu` | delivery `ggml-cuda-try-fuse.cu` (final: blocks 10+11+12+17) |
+|---|---|---|
+| size | 2601 lines, 25 functions | **3754 lines, 41 distinct `*_try_fuse` arms** |
+| the inherited base: 17 `ggml_cuda_can_fuse` op-sequences | 17/17 | 17/17 (identical set; 0 unique either way) |
+| **Q8_1 activation band** (`should_fuse_mul_q8_1`, norm/add_rms/cont_gate/fwht_q8_1) — the width-probe mechanism | **0** | **25** |
+| Inkling-2 (short_conv, loop_ctrl, depth_mix, l2_clip, situ) | 5 arms, 608 matcher lines + `inkling2.cu` | **0** |
+| GDN gate/beta family + the `cuda_ctx->gdn_norm_pending` state machine | 0 | 8 arms + state |
+| L2-norm pair / shexp_down_gate / shexp_gate_sigmoid | 0 (its `l2_clip` is a different op) | 3 |
+| ple_conv, cpy_batch, indexer_relu_sum, fwht/fa_had, TQ | 0 | 5 |
+| hc family (block 11) | 0 | 4 |
+| mul_mat_dual_output / q_pair / row_concat / id_weighted_down | 0 | 4 |
+| a fusion **pre-pass** (`cache_blocks_fusion`) | 0 | 1 |
+| `should_fuse_mul_mat` (bias union), `mm_weight_scale_fusable`, `mul_mat_q_fusion_matches`, `tensors_overlap`, `can_bcast_to` | 5 | 0 |
+
+Only **8 names collide**: `can_fuse`, `check_fusion_memory_ranges`, `should_fuse_mul_mat_vec_f`,
+`should_fuse_rms_norm_mul_rope`, `should_fuse_rope_set_rows`, `topk_moe_fusion`, `topk_moe_group_fusion`,
+`try_fuse`.
+
+**Two pre-flight corrections this measurement produced** (HANDOVER-R08 §7.3/§7.4 and the earlier text of this
+entry were wrong):
+
+1. **D10's premise is false.**  The delivery's `ggml_cuda_should_fuse_rms_norm_mul_rope` is **not** "the
+   pre-MROPE version (NORMAL/NEOX only)" — it already accepts `MROPE`/`IMROPE` behind
+   `GGML_CUDA_DISABLE_ROPE_MROPE_FUSE` (and has `GGML_CUDA_DISABLE_RMS_NORM_MUL_ROPE`).  So D10 is not "take
+   upstream's superset"; it is a line-level 3-way merge whose real upstream-only items are the `sections[]`
+   validation and the ncols<=256 block tuning.
+2. **`ggml_cuda_should_fuse_mul_mat_vec_f`: the delivery's is NARROWER, not different** — upstream has since
+   added `F8_E4M3` src0, a `BF16` src1 and a `mul_mat_id_rule`.  Taking upstream's predicate without
+   confirming the delivery's `mmvf` kernel has those arms is exactly R07's `T_y` trap in predicate form.
+
+**DECISION (maintainer, 2026-11-29, verbatim intent):** *"I would like 1 dispatcher onto which future
+upstream updates can be mapped onto, which includes all of our delivery repo's expectations.  I want it to not
+break existing functionality or correctness, and I don't want it to introduce any performance regressions."*
+
+So: **`ggml_cuda_try_fuse` lives in `fusion.cu`, and the delivery's arms are re-expressed inside it using
+upstream's own idiom** — `static int ggml_cuda_try_fuse_<name>(...)` helpers, one `if (int n = ...) return n;`
+line per arm in the dispatcher, matchers built on the shared `ggml_cuda_can_fuse` +
+`ggml_cuda_check_fusion_memory_ranges`.  `ggml-cuda-try-fuse.cu`/`.cuh` are **never created** (block 10's
+`patches/README.md` row changes to "reconciled into `fusion.cu`").  This is a relocation within blocks, **not**
+a new block and not a renumbering: block 08's arms stay block 08's (authored in `fusion.cu` rather than
+`ggml-cuda.cu`), block 10 still delivers its arms and its pre-pass.
+
+Why this layout and not the delivery TU: *mappable* means the arms must sit in the file upstream edits and
+look like the arms upstream writes.  Then an upstream addition lands on upstream's code and ours lands on our
+named insert lines — a short greppable conflict list instead of a 2301-line region.  Keeping our own TU can
+never satisfy that: every upstream `fusion.cu` change would be a delete/modify conflict against our stub.
+
+Accepted costs, stated: (a) `fusion.cu` grows to ~6000 lines (no functional consequence, one more TU);
+(b) the delivery's **dispatch order** and the `gdn_norm_pending` state machine must survive verbatim, and the
+order is a **numerics decision** — the same-seed text (4B + 35B-A3B) and `gate-prefill-logits.sh` decide it,
+not review; (c) every arm is a **verbatim relocation, never a rewrite** (rule 13 / R05); where one of the 8
+names collides, the side chosen is the one the measurement prefers and it is recorded here.
+
+`ggml/src/ggml-cuda/CMakeLists.txt:118` is `file(GLOB GGML_SOURCES_CUDA "*.cu")`, so no CMake bookkeeping is
+involved either way, and upstream already defines `ggml_cuda_fusion_disabled()` (`ggml-cuda.cu:181`), so the
+master kill switch is upstream's.
+
+Sequencing: **R08** relocates block 08's arms into `fusion.cu` (this rung); **R10** relocates the remaining
+arms, `cache_blocks_fusion` and the state machine from block 10's own delta, minus the TU.
+
+## D2a — per-function verdicts for the 8 colliding names  ·  **filled in as the rungs land**
+
+| name | delivery | upstream | verdict |
+|---|---|---|---|
+| `ggml_cuda_check_fusion_memory_ranges` | upstream + **issue #287 `ggml_cuda_leaf_is_immutable`** + `fusion_alias_trace` | narrower: skips every `GGML_OP_NONE` src | **take the delivery's** (the leaf rule is a fix; `gate-fusion-alias-copy.sh` is its oracle) |
+| `ggml_cuda_should_fuse_mul_mat_vec_f` | narrower (no F8_E4M3 src0, no BF16 src1, no `mul_mat_id_rule`) | wider | **decide at R08 by kernel capability** — must confirm `mmvf` really has the BF16-src1/F8 arms before widening (rule 13) |
+| `ggml_cuda_should_fuse_rms_norm_mul_rope` | upstream's + 2 kill switches, **has MROPE/IMROPE** | upstream's + `sections[]` test + ncols<=256 tuning | **3-way merge**: upstream's validation + the delivery's 2 kill switches |
+| `ggml_cuda_topk_moe_fusion` / `_group_fusion` | delivery + `GGML_CUDA_TOPK_SORTED` | delivery's + norm-bias/SCALE | **take upstream's**, port the kill switch (D9) |
+| `ggml_cuda_should_fuse_rope_set_rows` | upstream's + BF16-pair comment + kill switch | upstream's | **take the delivery's** (block 04's BF16 requirement, D1a) |
+| `ggml_cuda_can_fuse` | 25-line forward decl + definition | 255-line definition | **diff the definitions at R08**; expected identical modulo the delivery's extra op-sequence arms |
+| `ggml_cuda_try_fuse` | 41 delivery arms + base | base + 6 upstream arms | **the merge itself** (D2) — LANDED at R08: upstream's spine + block 08's 391 net lines, via a `git merge-file` 3-way (`RUNGS.md` §R08.3) |
+| `ggml_cuda_rdna3_5_dense_glu_disabled` | the RDNA3_5 band-uniformity guard | absent | **the delivery's** — re-applied to all four gate/up/GLU dispatch sites (the no-bias `mul_mat_vec_q` site was restored in rung repair `7a4213350`) |
+| `ggml_cuda_fusion_add_alloc_deps` | upstream's 2 rule groups + **5 delivery rules** | 2 groups only | **union**: the 3 delivery-arm rules (`ple_conv`/`gdn_conv` concat, `norm_gated`) moved IN; the 2 NVFP4 explicit-scale rules judged superseded by upstream's `ggml_get_src_scale` + the `scaled_mm` early return |
 
 ## D3 — upstream's Flash-Attention **indexed bias**  ·  **OPEN (at R11)**
 
@@ -258,7 +337,7 @@ the fix), and the two hoisted symbols stay an R06 rung repair owned by block 10 
 `patches/` changes either way.
 
 
-## D9 — upstream fuses top-k MoE weight norm + sum bias  ·  **OPEN (at R08/R12)**
+## D9 — upstream fuses top-k MoE weight norm + sum bias  ·  **LANDED at R08: upstream's matcher + the delivery's kill switch**
 
 `51ab45e3c` (+43/−23, 3 files) overlaps the delivery's `topk-moe` fusions.  **Measured at R08 prep (body diff of
 `ggml_cuda_topk_moe_fusion`: block 08's version vs `fusion.cu`'s): upstream's is the delivery's function PLUS a
@@ -268,7 +347,16 @@ resolution (pending the R08 rung): take upstream's matcher wholesale, port the d
 `ggml_cuda_topk_moe_fusion_disabled` kill-switch and block 08's `topk-moe.cu` additions (+234 lines: the
 `GGML_CUDA_TOPK_SORTED` deterministic tie-break and the score/weight kernels) on top.**  `HANDOVER-R08.md` §7.3.
 
-## D10 — upstream fuses RMS_NORM + MUL + MROPE/IMROPE  ·  **OPEN (at R08)**
+## D10 — upstream fuses RMS_NORM + MUL + MROPE/IMROPE  ·  **LANDED at R08 as a 3-way merge (the entry's premise was wrong — see the correction below)**
+
+> **CORRECTION (R08, 2026-11-29 — the paragraph below was written from the pre-flight map and is WRONG on one
+> point).**  The delivery's `ggml_cuda_should_fuse_rms_norm_mul_rope` is **not** the pre-MROPE version: it
+> already accepts `GGML_ROPE_TYPE_MROPE`/`IMROPE` behind `GGML_CUDA_DISABLE_ROPE_MROPE_FUSE`, and carries
+> `GGML_CUDA_DISABLE_RMS_NORM_MUL_ROPE`.  So this is **not** "take upstream's superset" — it is a line-level
+> 3-way merge whose genuine upstream-only items are the `sections[]` validation and the ncols<=256 block
+> tuning.  The delivery's `GGML_CUDA_DISABLE_ROPE_SET_ROWS` arm is unaffected (a different fusion, and it
+> keeps block 04's BF16-pair requirement — D1a).  Do not "take upstream's" on the strength of the paragraph
+> below; run the diff.  Record: `RUNGS.md` §R08.4 item 1.
 
 `922cff91e` (+116/−66, 3 files) overlaps the delivery's narrow-row norm fusion / rope-fusion work.  **Measured at
 R08 prep: upstream's `ggml_cuda_should_fuse_rms_norm_mul_rope` is a SUPERSET of the delivery's** — it accepts
@@ -412,7 +500,7 @@ text and the decode-width KLD point before the artifact is called shippable.
 register allocation cannot move); the *tile count* also dropped from 108 to 96 TUs because the unreachable
 `f8_e4m3-f8_e4m3` tile instances were dropped (see `RUNGS.md` §R05.6 item 7).
 
-## D17 — upstream's Inkling-2 chain fusions landed on the delivery's norm/L2 territory  ·  **OPEN (at R08)**
+## D17 — upstream's Inkling-2 chain fusions landed on the delivery's norm/L2 territory  ·  **LANDED at R08: plain union, no collision**
 
 `0e4e925e8` (*CUDA: fuse the Inkling 2 short conv, depth mix, loop controller, L2 clip and situ chains*, #33060)
 adds `l2_clip_f32` + `ggml_cuda_op_l2_clip` to `norm.cu/.cuh`, a new `inkling2.cu` (396 lines), **608 lines of
