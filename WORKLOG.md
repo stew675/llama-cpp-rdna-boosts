@@ -62,9 +62,9 @@ is not proof).
 `#issuecomment-7250876017`, with the remaining open question named rather than buried -- the *cause* of the per-start
 arena hit-rate flip is upstream of the transport and is not reproduced on any of our three links, and the reporter is
 asked for one more visit pair (the fill calibration, `transport_req=`, `wide-drop` and S2) as the only evidence left
-that this box cannot produce.  The container tags read `MISSING` at cut time (the worker builds off-host within
-~10 min of the tag and then takes tens of minutes for both ROCm lines), so the resolution check is owed, not
-skipped.
+that this box cannot produce.  **The images are verified**: the worker built both ROCm lines off-host and
+`scripts/build-containers.sh --verify-only --rocm "7.14.1 10.2"` reads **all 23 tags resolve and every moving tag
+carries this release** (`469bfe22391b` on the 10.2 line), which is the check issue #364 exists for.
 
 ## 261129.008 (r381) -- issues #388 / #389: a staged fill is priced by its OWN rate, a link that cannot keep up carves NOTHING, and the transport decision is readable
 
