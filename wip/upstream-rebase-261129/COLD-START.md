@@ -1,8 +1,7 @@
 # COLD START — r383 upstream re-base (ACTIVE, R00–R05 landed, R06 next)
 
-> **R05 is DONE** — its full record (resolutions, the two port bugs, every verification number and the
-> findings for the final cut) is `RUNGS.md` §R05.6/§R05.7.  This card is the one-screen summary of the whole
-> campaign; `HANDOVER-R05.md` is the historical resume document for that rung.
+> **RESUMING?  READ [`HANDOVER-R06.md`](HANDOVER-R06.md) — it is self-contained and it supersedes both this card
+> and `HANDOVER-R05.md`.**  This card is the one-screen summary of the whole campaign.
 
 **Read this first, then `HANDOVER.md` (the detailed handover), `RUNGS.md` (the ladder) and `DECISIONS.md`
 (open decisions).**
