@@ -63,6 +63,22 @@ punctuation.  So the file already satisfies T5's stated form — *one registrati
 11-block contention is **inherent**: upstream's `arg.cpp` is the only place an option can be registered.  There is
 nothing to move here, and no seam header would help.
 
+## 3b. Hunk structure: new functions, or spliced into upstream's flow?
+
+The number that decides "self-contained" is how much of a block's body is *new code* rather than edits inside
+upstream functions:
+
+| block · file | hunks | added lines | largest hunk | hunks ≥25 added lines |
+|---|---:|---:|---:|---:|
+| 0014 · `llama-kv-cache.cpp` | 18 | 1346 | 429 | **11** |
+| 0014 · `llama-model-loader.cpp` | 7 | 865 | 811 | 2 |
+| 0015 · `llama-model-loader.cpp` | 8 | 803 | 679 | 3 |
+
+Read: the bodies are mostly **new functions / new members** (11 of 0014's 18 kv-cache hunks are ≥25 lines, and the
+loader blocks are one 811- and one 679-line addition), with a handful of small splices — and those small splices are
+the seam.  That is the *best* case for a move (self-contained bodies + few call sites), which supports taking 0014
+first among the big bodies.
+
 ## 4. What the measurement implies (for the sequencing decision)
 
 1. **The large bodies are the work, and they are the least-gated code in the delivery.** `llama-context.cpp`
