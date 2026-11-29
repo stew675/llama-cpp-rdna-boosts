@@ -149,6 +149,40 @@ re-decided before the ladder proceeds.  Options:
 
 Everything still uncommitted in `~/llama.cpp`; `git cherry-pick --abort` returns to the clean R08 tip.
 
+
+### §3b (a1) executed to its limit — what "combined rung" actually costs, measured
+
+The maintainer chose **(a1): declare R09 a combined rung**.  Carrying that out established the true size.
+
+**Proof that block 09 cannot compile alone, at the source level (not a merge artefact):** block 09's
+`moe-expert-cache.cu` in `git show e66f6c5fd:...` is **byte-identical** to the file in the ladder tree
+(7409 lines, `diff` empty) — and it *uses* `arena_bytes_delta` (8×), `g_res_host_mirror` (3×),
+`g_arena_dev_bytes_mirror` (3×), `ggml_cuda_moe_transport_decide` (2×) and `ggml_cuda_device_h2d_gbps`
+while defining **none** of them, in that file or anywhere in block 09's `ggml-cuda.cu`.  So the delivery's
+own block 09 does not build without later blocks.  This is D16 at its most concrete.
+
+**Where the missing pieces actually live** (the exact hoist list for a1):
+
+| piece | location | owner |
+|---|---|---|
+| the arena residency block: `g_arena_dev_bytes[]`, `g_arena_dev_bytes_mirror[]`, `g_res_host_mirror[]`, `arena_bytes_changed()`, `arena_bytes_delta()`, `residency_host_refresh_locked()` fwd decl | patch **0015**, ~lines 1900-1935 (coherent ~40-line unit) | block **15** |
+| `ggml_cuda_moe_transport_decide()` | block **12**; block 09 only carries the call site (`0009:~15471`) | block **12** |
+| `ggml_cuda_device_h2d_gbps()` | `ggml-cuda-moe-cache-hooks.cuh` — **the header does not exist in the ladder tree**, it is block **10**'s file | block **10** |
+| `ggml_cuda_cache_blocks_fusion()`, `moe_cache_redirect_fused()` | block 09's `ggml-cuda.cu` (deleted wholesale at R09) — `git show e66f6c5fd:...ggml-cuda.cu` lines ~7596 and ~8450 | block **09** (restore) |
+
+So (a1) is **four blocks, not one plus a slice**: 09 (restore its own deletions) + 10 (the hooks header) +
+12 (the transport selector) + 15 (the arena accounting).  Blocks 12 and 15 are themselves large
+(transport pipeline, expert store), so a1 is a multi-block merge campaign in its own right.
+
+**Do NOT stub the transport selector or the fill probe to get a green build**: stubbing
+`ggml_cuda_moe_transport_decide` / `ggml_cuda_device_h2d_gbps` changes which fill path runs and would
+silently trade exactly the throughput the standing directive protects.
+
+**Recommendation now (the maintainer's own observation agrees):** the rungs are too interconnected for
+block-order climbing — do **(a3)**: order the ladder by the delivery's dependency closure (this is `TODO`
+#397, and R09 is its proof), or run a1 as its own campaign.  Either way, **R08 is landed and green** and
+nothing here is lost.
+
 ### §4 Recovery of the working state
 
 `~/llama.cpp` has the R09 cherry-pick **in progress**; the branch tip is still `7a4213350` and nothing is
