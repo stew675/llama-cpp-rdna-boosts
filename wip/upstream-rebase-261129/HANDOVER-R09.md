@@ -116,6 +116,39 @@ Remaining build diagnostics after the whole-file merge: `pipe_k` ×3, `input` ×
 `moe_cache_residency` ×2, `data` ×1 — i.e. exactly the block-12/15 symbols above, plus scope damage inside the
 hand-spliced `copy_input` seam.
 
+
+### §3a MEASURED COST OF (a) — it is not one block's slice, it is three blocks
+
+The maintainer chose (a) (hoist block 12's transport slice into R09).  Working it through to a build shows
+the coupling is much deeper: block 09's **expert-cache engine** (`moe-expert-cache.cu`, 4000+ lines, new in
+block 09) is co-designed with block 12's transport and block 15's store.  The last build reached the C++ layer
+green (`ggml-backend.cpp`, `ggml-backend-meta.cpp`, `fusion.cu`, `mmvq.cu`, `common.cuh` all compile) and then
+stopped on seven symbols, **every one of which is owned by block 12 or block 15**, not block 09:
+
+| symbol | used by block 09 | defined by |
+|---|---|---|
+| `arena_bytes_delta` | `moe-expert-cache.cu` | block **12/15** |
+| `g_arena_dev_bytes_mirror` | `moe-expert-cache.cu` | block **12/15** |
+| `g_res_host_mirror` | `moe-expert-cache.cu` | block **12/15** |
+| `ggml_cuda_moe_transport_decide` | `moe-expert-cache.cu` | block **12** (transport selector) |
+| `ggml_cuda_device_h2d_gbps` | `moe-expert-cache.cu` | block **12** (fill probe) |
+| `ggml_cuda_cache_blocks_fusion` | `moe-expert-cache.cu` | block **10** (dispatcher pre-pass) |
+| `moe_cache_redirect_fused` | `moe-expert-cache.cu` | block **10** |
+
+So (a) is not "a rung repair": it is **landing the coupled transport/arena/store slice of blocks 10, 12 and 15
+inside block 09's rung**.  That is a block-structure change well beyond what a hoist is for, and it must be
+re-decided before the ladder proceeds.  Options:
+
+* **(a1)** Declare R09 a *combined rung* (block 09 + the coupled 10/12/15 slice) and continue — honest, but it
+  makes the ladder 12 rungs instead of 19 and moves three features' validation into R09.
+* **(a2)** Re-scope: land R09 with upstream's `copy_input` and the *interface* half of block 09 (iface slots,
+  Meta, headers, the callbacks), and move block 09's expert-cache engine to the rung where blocks 12/15 land.
+  This defers delivery code explicitly, with its owners named, rather than dropping it.
+* **(a3)** Order the ladder by the delivery's own dependency closure instead of by block number (that is the
+  `TODO` #397 hoist campaign, now clearly the right long-term fix).
+
+Everything still uncommitted in `~/llama.cpp`; `git cherry-pick --abort` returns to the clean R08 tip.
+
 ### §4 Recovery of the working state
 
 `~/llama.cpp` has the R09 cherry-pick **in progress**; the branch tip is still `7a4213350` and nothing is
