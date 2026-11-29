@@ -1,8 +1,11 @@
 # state-stage-per-device — give the host-read destination to the device that fills it (r369's guarantee, other direction)
 
-**Status: OPEN — STEPS 0-6 DONE and STEP 7.1 (the flip) DONE 2026-11-28; the per-device stage is the DEFAULT, the
-kill switch is `LLAMA_STATE_STAGE_PER_DEVICE=0`, and nothing is in `patches/` (no block; promotion is the
-maintainer's decision).**  Per step: [`logs/step0`](logs/step0-2026-11-28/SUMMARY.md) census,
+**Status: CAMPAIGN COMPLETE 2026-11-28 (steps 0-8), SQUASHED and awaiting CODE REVIEW + PROMOTION — read
+[`HANDOVER-REVIEW-AND-PROMOTION.md`](HANDOVER-REVIEW-AND-PROMOTION.md) first.**  The artifact for both is
+[`state-stage-per-device.patch`](state-stage-per-device.patch) (one patch, `git am` on the delivery tree `3a4a96b61`,
+tree `bed2d4af9`; `steps/` is the dated record, not the artifact).  The per-device stage is the **default**, the kill
+switch is `LLAMA_STATE_STAGE_PER_DEVICE=0`, and nothing is in `patches/` (no block; promotion is the maintainer's
+decision).  Per step: [`logs/step0`](logs/step0-2026-11-28/SUMMARY.md) census,
 [`step1`](logs/step1-2026-11-28/SUMMARY.md) plan query,
 [`step2`](logs/step2-2026-11-28/SUMMARY.md) per-device stage,
 [`step3`](logs/step3-2026-11-28/SUMMARY.md) tight read + splice,
@@ -10,8 +13,9 @@ maintainer's decision).**  Per step: [`logs/step0`](logs/step0-2026-11-28/SUMMAR
 [`step5`](logs/step5-2026-11-28/SUMMARY.md) the reach proof,
 [`step6`](logs/step6-2026-11-28/SUMMARY.md) the output/layer-input **decision** (measured: no code change beyond
 naming the read in the census) with its [`BASELINE.md`](logs/step6-2026-11-28/BASELINE.md), and
-[`step7`](logs/step7-2026-11-28/SUMMARY.md) the default flip.  Remaining: delete the switch + the single-region path
-one release after the flip, the one-walker refactor (§5 step 7.2), the doc debts, and the block decision.  Opened
+[`step7`](logs/step7-2026-11-28/SUMMARY.md) the default flip and [`step8`](logs/step8-2026-11-28/SUMMARY.md) the
+one-walker collapse.  Remaining (all in the handover): the code review, the block/promotion decision, the doc debts,
+and the switch's + the single-region path's deletion one release after the flip.  Opened
 2026-11-28 on the maintainer's instruction, when contributor **PR #375** was assessed and **held** (not rejected):
 its fix is measured and correct, but it patches the *copy* where the *destination* is the defect.  The submission
 and its assessment are kept here (`held-pr375/`, [`PR375-ASSESSMENT.md`](PR375-ASSESSMENT.md)); if this campaign
@@ -423,7 +427,9 @@ bash probe/run-arm.sh base-short "$HOME/llama-scratch/build-rocm/bin-r378base" 1
 compare `wall` across processes.  The extracted arms of 2026-11-28 are in
 [`logs/arms-2026-11-28.txt`](logs/arms-2026-11-28.txt).
 
-**The campaign's own code lives in [`steps/`](steps/)**, one patch per completed step, each a **delta on the
+**The campaign's own code is [`state-stage-per-device.patch`](state-stage-per-device.patch)** — the whole campaign as
+ONE patch, `git am`-ed onto the delivery tree (`3a4a96b61` -> tree `bed2d4af9`), which is what a reviewer reads and what
+a promotion cuts blocks from.  The **record** is [`steps/`](steps/)**, one patch per completed step, each a **delta on the
 previous step**, applied **in order** to `release.json`'s tree (`git apply steps/0000-*.patch steps/0001-*.patch ...`,
 or `scripts/scratch-tree.sh arm` per step).  The series is a record and the work is squashed at the end.
 `0000-census.patch` = step 0, `0001-split-plan.patch` = step 1; each step's arms are in `logs/stepN-YYYY-MM-DD/`
