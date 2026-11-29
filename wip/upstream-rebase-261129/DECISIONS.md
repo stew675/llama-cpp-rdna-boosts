@@ -171,11 +171,72 @@ measured.
 host weight shared by several nodes*) touch the surface blocks 09/15 own.  Rung-level unless upstream's
 handling makes a delivery path redundant.
 
-## D8 — HIP few-row MMQ with WMMA for RDNA3.5  ·  **OPEN (at R06/R07)**
+## D8 — HIP few-row MMQ with WMMA for RDNA3.5  ·  **OPEN at R07 — the R06 half is answered and it found a purity regression**
 
-`8d19519d4` (+514/−17) and `46f4da217` (zero blocks) touch `mmq-few.cu`/`quantize.cu`, the surface blocks
-06/07 own.  RDNA3.5-gated, so gfx1201 numerics are untouched; check for a duplicated kernel or a replaced
-dispatch before keeping both.
+`8d19519d4` (+514/−17) and `46f4da217` (zero blocks) touch `mmq-few.cu`/`quantize.cu`.  The entry was
+written as "RDNA3.5-gated, so gfx1201 numerics are untouched"; **that premise is false** and the measurement
+at R06 says so (below).
+
+**Part 1 — versus block 06's MMB: complementary, nothing is dropped.**  On RDNA the new arm is
+`ggml_cuda_mul_mat_q_few_wmma`, DENSE `MUL_MAT` only (`ggml_cuda_mmq_few_min_ncols()` returns 0 whenever
+`has_ids`, so `MUL_MAT_ID` never takes it on AMD) with a per-type column window
+(`mmq_few_wmma_ncols_range`: Q4_K/Q5_K 3..16, Q6_K 5..16, IQ4_NL 6..16 — tuned on gfx1201, gfx1100 and
+gfx1151).  Block 06's MMB is prefill-only (`T >= mmb_min_t()`, 512) and the routed MMB needs ids.  The two
+predicates are therefore **disjoint by shape**, not by backend: block 06's stale "`mmq-few.cu` is compiled out
+under HIP" comment was corrected in-rung, and no delivery kernel/loader/dispatcher is replaced (so rule 13's
+op-level A/B is not owed for this part).
+
+**Part 2 — versus the delivery's own decode/verify band: a real collision, measured.**
+`test-logits-width-probe` on 27B UD-Q4_K_M (Q4_K + IQ3_S), `P=4096`, `ubatch=512`, `GGML_CUDA_MMB=0`:
+
+| build | `width_purity` | worst maxdiff vs W8 |
+|---|---|---|
+| bin-r382 (delivery) | **PASS** (flat and boundary arms) | 0 |
+| R06 ladder (upstream base `db1165480`) | **FAIL** | **0.189196** (W=1..5 differ, W=6..8 share) |
+
+The mechanism is the min column count: at W=1..2 a quantized dense `MUL_MAT` keeps MMVQ, from W=3 (Q4_K/Q5_K)
+/ W=5 (Q6_K) / W=6 (IQ4_NL) it takes `mmq_few_wmma`.  That is a **width-dependent arm inside the
+decode/verify band**, i.e. `GREEDY-PURITY.md` invariant 1 ("one arm — chosen from the `n_tokens` band and
+`n_kv`, never from the exact width").  It arrived **with the base**, so R00-R05 carry it too and r383 would
+ship it; it is not an artefact of any delivery block.  At the delivery's base the predicate required
+`ampere_mma_available(cc)` (NVIDIA only), which is why r382 is pure.
+
+**Options (maintainer's call — this changes an upstream default on AMD, and a delivery invariant).**
+
+1. **Gate the AMD arm off inside the band** (recommended for correctness-first): give `mmq_few_use_wmma()` a
+   kill switch (default OFF on AMD, `...=1` to opt in) or raise the AMD min column count above the verify band
+   (`MMVF_MAX_BATCH_SIZE`/`MMVF_MAX_BATCH_SIZE_FLAT`), so W=1..8 take one family again.  Costs whatever the
+   arm was worth at 3..16 columns; needs the op-level `MUL_MAT` n=1..16 A/B that the switch then makes possible.
+2. **Adopt it as the band's single arm**: lower the AMD min to 1 so decode and verify both take
+   `mmq_few_wmma` (invariant 1 is satisfied by the *uniform* choice).  Must then be measured against MMVQ at
+   W=1 for every covered type, and the delivery's own `--wmma-verify` becomes redundant.
+3. **Amend invariant 1** to allow a per-type width ladder.  Not recommended (it is the rule the whole
+   purity campaign is built on, and the probe/r378 work exists to enforce it).
+
+**Part 3 — R07's own overlap.** The delivery's `mmvq-wmma.cu` (r290, contributor burnoutIA, PR #317;
+`--wmma-verify off|auto|N`, default **OFF**, width-split by design) is the *same mechanism* — int8
+`wmma_i32_16x16x16_iu8` on q8_1 activations, each weight dequantized once for all verified columns — for
+Q4_K/Q5_K/Q6_K/IQ4_XS/Q8_0 at N ≤ 8.  So at R07 the question is not "duplicate kernel?" but "does the
+delivery keep an opt-in path that upstream now runs by default inside the band?"  Whatever Part 2 decides
+should decide R07 too: if upstream's arm is gated off, keep the delivery's opt-in exactly as it is; if it is
+adopted as the band's arm, the delivery's opt-in is retired (a code deletion -> needs the maintainer's word).
+
+## D16 — the delivery's block layers are not dependency-closed  ·  **RECORDED at R06; one consequence needs a decision**
+
+Block 06's files use two symbols block 10 defines (`MMVF_MAX_BATCH_SIZE_FLAT` in `mmvf.cuh`, `bf16_src1_cache`
++ `ggml_cuda_bf16_src1_cache_on()` in `common.cuh`) — hoisted in R06's rung repair, owned by block 10 in the
+re-cut.  The consequence is bigger than a build: **block 06's `mmb.cu` is the pre-block-10 MMB activation
+cache, and it aborts on the VMM pool's LIFO free assert** on a default-on path (IQ3_S dense prefill, 27B
+UD-Q4_K_M, gfx1201; bin-r382 is clean, 29 `MMB_DENSE` launches), because block 10 replaces that cache with a
+per-context `mmb_ctx_state` whose evictions go through `pool_stack_kill()`.  The routed MMB arm aborts the
+same way.  So the delivery's block-06 *layer* is only valid together with block 10 — consistent with r332
+("a block is a layer, there is no per-block build requirement"), but it means the ladder cannot validate the
+MMB dense/routed prefill before R10.
+
+**Decision owed:** (a) leave it, documented, with `GGML_CUDA_MMB=0` as the workaround for R06-R09 and the
+validation owed at R10 (cheap, faithful to the delivery's layering, recommended), or (b) hoist block 10's
+MMB cache + `pool_stack` forward into R06 (repair owned by block 10 at the re-cut; larger, and it makes R10's
+cherry-pick harder).  Nothing in `patches/` changes either way.
 
 ## D9 — upstream fuses top-k MoE weight norm + sum bias  ·  **OPEN (at R08/R12)**
 

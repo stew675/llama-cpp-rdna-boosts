@@ -26,7 +26,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R03 | 03 | `b12e00817` | 16 files / 23 regions | **D4 OPEN**, D5 | **DONE 2026-11-29** — `160543524`; text `1c5d32ac537d`; `GATED_DELTA_NET` op matrix PASS (one test-tolerance amendment, §R03.4); build green.  With MTP the target now reports `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`: upstream replay is the live rollback path and the delivery's snapshot path is a fallback — D4 |
 | R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `511b7a360`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
 | R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **DONE 2026-11-29 (second session)** — `9ed4ac768` + rung repairs `329216db3`, `6d2965dff`, `5a44ce409`; 306 files / +6397/−837 (32 non-instance files); text `1c5d32ac537d` at f16, bf16, q8_0 and q5_1, `aa6691ba9089` at iq4_nl and q4_0 (== bin-r04 and bin-r382); 3-GPU `-sm tensor` q8_0 `1c5d32ac537d`; `FLASH_ATTN_EXT` **7700/7700**; prefill KLD **0.000000 / 100.000 %** vs an R04-recorded base; gate 50 **PASS** (fold census absent on gfx1201); pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 vs bin-r04 (noise).  Two port bugs found and fixed (quant base pointers, `kv_rows` in the mma) — see §R05.6 |
-| R06 | 06 | `e36c79674` | 1 | D8 | not started |
+| R06 | 06 | `e36c79674` | 1 file / 4 regions | D8 | **PORT LANDED, RUNG BLOCKED 2026-11-29** — `3b9b04d35` + rung repair `f44aedc73`; build green; 4B `1c5d32ac537d`, 35B-A3B 2-GPU tensor `923e256a18a4` (== bin-r05), `MUL_MAT_ID` **1097/1097**, prefill KLD **0.000000 / 100.000 %** vs a bin-r05 base, MMB census live (`MMB_CFG` + 79 `MMB_DENSE`), MMB on/off +0.7..1.2 %.  **Two blockers need the maintainer: B1 the IQ3_S MMB dense prefill aborts on a VMM-pool LIFO assert (the delivery's own block-06 mmb.cu predates block 10's cache + pool_stack), B2 upstream's AMD few-row MMQ WMMA breaks decode/verify width purity (probe FAIL 0.189196 vs bin-r382 PASS).**  See §R06 |
 | R07 | 07 | `255178d60` | 3 | D8 | not started |
 | R08 | 08 | `388c0b282` | 8 | D2, D9, D10 | not started |
 | R09 | 09 | `e66f6c5fd` | 11 | D7 | not started |
@@ -539,3 +539,110 @@ measurement, on the shapes that code serves, before the delivery's version goes.
 | the GQA-6 fold (instantiation vs the 1233-line copy, `fold_defer_rescale` dropped) | RDNA3_0-only; gate 50 on gfx1201 proves only the refusal.  Needs `ssh fingon` (gfx1100): the census firing, fold-vs-kill-switch text + decode-width KLD, and the `INVARIANTS.md` r376 VGPR claim |
 | ~~quantized mma instances run `nstages = 0`, `swz = false`~~ | **CLOSED BY POLICY (maintainer, 2026-11-29): NVIDIA-only work is out of scope — keep upstream's behaviour.**  Inert on AMD (no cp_async, swizzle is Turing-only), so this stays as is and is not owed |
 | `KV_indirection`'s residual six losses | `TODO` #396 (per-rows kernel instantiation), after the release |
+
+---
+
+# R06 — block 06, the MMB (quantized prefill GEMM) · **PORT LANDED, RUNG BLOCKED 2026-11-29** — `3b9b04d35` + rung repair `f44aedc73`
+
+```
+git cherry-pick e36c79674        # 11 files, +3216/-17 (mmb.cu is 2648 new lines)
+```
+
+## R06.1 The four conflict regions (1 file: `ggml-cuda.cu`)
+
+| region | what | resolution |
+|---|---|---|
+| includes | block 06 adds `mmb.cuh`, `mmf32.cuh` **and** `moe-weighted-reduction.cuh`; upstream moved every user of the last one into `fusion.cu` | keep `mmf32.cuh` only (the MWR include is dead here; `fusion.cu` already has it) |
+| `ggml_cuda_mul_mat` | the delivery's MMB dispatch + `ne11_mmvf` verify-band rule vs upstream's **new `ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, mul_mat_id)` signature** | union: MMB first, then upstream's new call with `ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE ? 1 : ne11` (the delivery's rule that a verify batch takes decode's kernel) |
+| the fusion dispatcher | ~1800 lines: `ggml_cuda_should_fuse_rope_set_rows` … `ggml_cuda_try_fuse` sat in `ggml-cuda.cu` at the delivery base and **upstream moved the whole family to `fusion.cu`** (D2); the rung's `try_fuse` hunk (the MMB GLU arm) dragged the pre-move text into the conflict | **drop the whole region** (all ten functions are defined in `fusion.cu` at R05 — verified one by one) and insert block 06's one real hunk — the MMB fused gate+up+GLU arm — into `fusion.cu`'s `ggml_cuda_try_fuse` at the `GGML_OP_MUL_MAT_ID` MoE site, before `ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)` |
+| `ggml_backend_cuda_graph_optimize` | block 06 adds `ggml_cuda_set_device(cuda_ctx->device)` for the arch-keyed MMB predicates; upstream restructured the alloc-dep hook into `ggml_cuda_fusion_add_alloc_deps()` | keep HEAD's structure, add block 06's `set_device` + comment |
+
+**Auto-merge defect (trap 3, found by reading, not by the build).** `ggml_cuda_mul_mat_id` is `static void`
+at the delivery base and `static bool` upstream (it reports a scale fold); block 06's MMB-mmid arm merged as
+`return;` in a `bool` function. Fixed to `return false;` (the MMB path folds no scale).
+
+## R06.2 Rung repair `f44aedc73` — the delivery's blocks are not dependency-closed
+
+Two symbols block 06's own files use are **defined by block 10**:
+
+| symbol | where block 06 uses it | where it is defined |
+|---|---|---|
+| `MMVF_MAX_BATCH_SIZE_FLAT` (`= MMVF_MAX_BATCH_SIZE * 4`) | `mmb.cu`'s `bf16_min_t`, `ggml_cuda_mmb_supported_mm` | block 10's `mmvf.cuh` |
+| `bf16_src1_cache` + `ggml_cuda_bf16_src1_cache_on()` | `mmb.cu`'s `mmb_bf16_activation()` producer lookup | block 10's `common.cuh` (writers: `bf16_src1_cache_put()`, pool-stack bookkeeping) |
+
+Both are hoisted **verbatim** in the rung repair (the cache as the member + the predicate only, no writers —
+they arrive with block 10). The repair commit belongs to **block 10** in the final re-cut, not to block 06.
+This is a property of the delivery's layering, not of the rung: the applied set always builds, a single
+block does not (r332 says that is fine; the ladder is the first thing that needs it).
+
+## R06.3 What is green (the rung's default configuration on gfx1201)
+
+| check | result |
+|---|---|
+| build | green, 9 m 35 s (`mmb.cu` is new and large) |
+| 4B Q8_0, 1 GPU, `-sm layer`, f16 KV | **`100 chars sha=1c5d32ac537d`** == the campaign reference |
+| 35B-A3B Q8_0, 2-GPU `-sm tensor`, 5246-token prose prompt, `-n 20` | **`82 chars sha=923e256a18a4`** == bin-r05 (both arms `-sm tensor`, so the per-device-count caveat holds) |
+| `test-backend-ops -o MUL_MAT_ID` (exercises the merged `mm_ids_helper`, `expert_bounds = nullptr`) | **1097/1097 PASS** |
+| `gate-prefill-logits.sh` (27B Q8_0, wikitext, ctx 512 × 40, f16) | base **recorded from bin-r05** (PPL 5.9301, build `5a44ce409`) → candidate `3b9b04d35`: **mean KLD 0.000000, same-top-p 100.000 %** — PASS |
+| MMB census, `GGML_CUDA_MMB_LOG=1`, 35B-A3B | `MMB_CFG` (the RDNA4 row: `dense_geom=1 min_t=512 routed=0 f32split=1 tiny_m=1/1 bf16w=1`) + **79 `MMB_DENSE`** — `ffn_gate_inp` `type=f32 M=256 K=2048` and `ffn_gate_inp_shexp M=1`.  The MMB path is live on gfx1201 (non-vacuous) |
+| `llama-bench` MMB on → off, 35B-A3B Q8_0 2-GPU tensor, `-r 3` | pp512 **5269.6/5214.2**, pp2048 **4760.6/4725.9**, pp8192 **4672.5/4616.6** t/s → +1.06 / +0.73 / +1.21 % (the F32 GEMM field; the routed arm is off on RDNA4) |
+
+Snapshot: `build-rocm/bin-r06` (after the repair commit, so the `--version` stamp names it — trap 2).
+
+## R06.4 BLOCKER B1 — the IQ3_S MMB dense prefill aborts (the delivery's own block-06 layer)
+
+```
+27B UD-Q4_K_M (IQ3_S ffn_down), 1 GPU -sm layer, 5246-token prompt:
+  bin-r382 : 29 x MMB_DENSE blk.*.ffn_down.weight type=iq3_s M=5120 K=17408 T=512, clean,
+             text 147 chars sha=d19c050fd2d6
+  R06      : 3 x MMB_DENSE, then
+             ggml-cuda.cu:812: GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used)) failed
+             (ggml_cuda_pool_vmm::free <- ggml_cuda_mmb_begin_graph <- graph_compute)
+```
+
+`GGML_CUDA_MMB=0` is clean; `MMB_F32SPLIT=0 MMB_TINY_M=0` still aborts, and the census shows the only MMB arm
+in play is the **IQ3_S dense tile** (RDNA4's one enabled dense type, `mmb_dense_type_ok`), whose activation
+conversion evicts from the MMB cache.  The eviction frees a pool block that is not on top of the VMM pool's
+stack — and **block 10 is the fix**: `a83d0b580` replaces the global cache with a per-context
+`mmb_ctx_state` (pinned slots, marks) and routes every eviction through `ctx.pool_stack_kill()`
+("a killed LIFO pool block cannot be freed under a newer one").  So R06 reproduces the delivery's block-06
+layer exactly; the layer is only valid in combination with block 10.  **Decision owed:** leave it (documented,
+workaround `GGML_CUDA_MMB=0` until R10) or hoist block 10's MMB cache + `pool_stack` forward into R06.
+
+Same class on the non-default routed arm: `GGML_CUDA_MMB_TYPES=q8_0 GGML_CUDA_MMB_ROUTED=1` on 35B-A3B
+aborts on the same assert at R06, where bin-r382 is clean and text-identical to the non-MMB path
+(`82 chars sha=923e256a18a4`, 2 x `MMB_GLU`).  **Routed-MMB validation is owed at R10.**
+
+## R06.5 BLOCKER B2 / D8 — upstream's AMD few-row MMQ WMMA breaks decode/verify width purity
+
+`test-logits-width-probe` (block 06's own probe: row 0 of a W-token batch must hash the same for W = 1..8),
+27B UD-Q4_K_M, `P=4096`, `ubatch=512`, `GGML_CUDA_MMB=0` (so only the MUL_MAT band is under test):
+
+| build | result |
+|---|---|
+| **bin-r382** (delivery) | `width_purity=PASS`, flat **and** boundary arms, `maxdiff_vs_W8 = 0` |
+| **R06** (this ladder) | `width_purity=**FAIL**`, worst `maxdiff 0.189196`; W=1..5 differ, W=6..8 share a hash |
+
+Mechanism (verified by inspection of both bases): `8d19519d4` (*HIP: few-row MMQ with WMMA for RDNA3.5*,
+`#32224`) makes `ggml_cuda_should_use_mmq_few()` live on RDNA3/RDNA4 — at the delivery's base it required
+`ampere_mma_available(cc)`, i.e. NVIDIA only — with a **per-type column window**
+(`mmq_few_wmma_ncols_range`: Q4_K/Q5_K **3**..16, Q6_K **5**..16, IQ4_NL **6**..16, dense MUL_MAT only —
+`has_ids` forces 0, so MUL_MAT_ID is untouched).  Inside the delivery's decode/verify band a W=1..2 decode
+therefore keeps MMVQ and a W=3..16 verify takes `mmq_few_wmma`: a **width-dependent arm inside the band**,
+which is `GREEDY-PURITY.md` invariant 1 verbatim.  It is **not** an R06 regression — the `mmq-few.cu` change
+arrived with the base, so every rung from R00 carries it, and it would ship in r383 unchanged.
+
+**D8 answer for R06 itself**: upstream's few-row MMQ and block 06's MMB are **complementary** (≥ 512 tokens
+vs ≤ 16 columns), no delivery kernel is dropped or re-expressed, and the block-06 comment that called the two
+predicates "disjoint by backend" was wrong on both halves (MMB is RDNA-only but prefill-only; few-row MMQ is
+now AMD too) — corrected in-rung.  The real collision is **R07**: the delivery's `mmvq-wmma.cu`
+(`--wmma-verify`, opt-in, width-split, default OFF *because* it is not band-pure) is the same mechanism as
+upstream's now-default-on few-row MMQ WMMA.  Three ways out, for the maintainer (see `DECISIONS.md` D8).
+
+## R06.6 Owed
+
+| item | why |
+|---|---|
+| routed-MMB (`MMB_ROUTED=1`) arm on an IQ-family MoE | aborts at R06 (B1); owed at R10, and default-off on RDNA4 |
+| the IQ3_S dense prefill on gfx1201 | aborts at R06 (B1) until block 10 lands; `GGML_CUDA_MMB=0` is the workaround |
+| the band A/B for upstream's few-row MMQ (op-level, `MUL_MAT` n=1..16) | needs the kill switch B2 asks for before it can be measured |

@@ -1,7 +1,8 @@
-# COLD START — r383 upstream re-base (ACTIVE, R00–R05 landed, R06 next)
+# COLD START — r383 upstream re-base (ACTIVE, R00–R06 landed, **R06 BLOCKED on two decisions**)
 
-> **RESUMING?  READ [`HANDOVER-R06.md`](HANDOVER-R06.md) — it is self-contained and it supersedes both this card
-> and `HANDOVER-R05.md`.**  This card is the one-screen summary of the whole campaign.
+> **RESUMING?  READ [`HANDOVER-R06.md`](HANDOVER-R06.md) §11 FIRST — R06 landed structurally and is blocked on
+> two maintainer decisions (B1: block 06's MMB cache aborts on the VMM pool LIFO assert; B2/D8: upstream's AMD
+> few-row MMQ WMMA breaks decode/verify width purity).**  This card is the one-screen summary of the whole campaign.
 
 **Read this first, then `HANDOVER.md` (the detailed handover), `RUNGS.md` (the ladder) and `DECISIONS.md`
 (open decisions).**
@@ -15,14 +16,14 @@ Campaign: `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261129/`.  Ladder checkou
 cd ~/llama.cpp && git status --short && git branch --show-current && git log --oneline -5
 ```
 
-Expect: clean, `rebase-r383`, tip **`5a44ce409`** (`block 05` + three rung repairs), nine commits on `db1165480`.
+Expect: clean, `rebase-r383`, tip **`f44aedc73`** (block 06 + the R06 rung repair), eleven commits on `db1165480`.
 
 | item | value |
 |---|---|
-| rungs landed | **R00, R01, R02, R03, R04, R05** (blocks 00–05) |
-| next rung | **R06 — block 06 `e36c79674`, the MMB** (1 expected conflict, **D8** open).  Start it exactly like the others: `git cherry-pick e36c79674` on `rebase-r383`, resolve, `~/bin/build-llama-rocm`, coherence, then the rung's own gate (`RUNGS.md` ledger + the `AGENTS.md` gate table: an MMB per-arch row change owes a `llama-bench` prefill depth curve in both arms of the field, `gate-prefill-logits.sh` on the MoE shape, and same-seed text) |
+| rungs landed | **R00-R05 DONE; R06 port landed, rung BLOCKED** (see `HANDOVER-R06.md` §11) |
+| next action | **answers to B1 (D16) and B2 (D8), then resume at `HANDOVER-R06.md` §11.4** — not `git cherry-pick 255178d60` yet |
 | shipping reference / older A/B | `~/llama.cpp/build-rocm/bin-r382`, `bin-r381` |
-| per-rung snapshots | `bin-r03` … `bin-r05`.  Snapshot each rung as `bin-rNN` |
+| per-rung snapshots | `bin-r03` … `bin-r06`.  Snapshot each rung as `bin-rNN` |
 | coherence reference | `100 chars sha=1c5d32ac537d` (`Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`) |
 | build | `cd ~/llama.cpp && ~/bin/build-llama-rocm` |
 | FA instance set (R05 onward) | `GGML_CUDA_FA_QUANTS` must name `iq4_nl-iq4_nl` (block 05 legalises it).  It is a `CACHE STRING`, so an older `build-rocm` keeps the old list — fix `build-rocm/CMakeCache.txt` once (trap 1 in `HANDOVER-R05.md` §5.4) |
