@@ -185,3 +185,46 @@ dispatch before keeping both.
 
 `922cff91e` (3 files) overlaps the delivery's narrow-row norm fusion / rope-fusion work.  Check coverage
 (which layouts, which backends) before deciding.
+
+---
+
+## D11 — the mma instance structure: one untyped TU per shape with a runtime pair dispatch  ·  **DECIDED in-rung (MERGE, 2026-11-29), flagged for the maintainer**
+
+Upstream's `94a1e4b72` made the **mma** template instances K/V-typed too (it instantiates F16 only).  The
+delivery's block 05 mma is a *single* untyped case function per (head, ncols1, ncols2) that dispatches on the
+runtime K/V type inside, because its native arms (Q8_0/BF16/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL) would otherwise
+multiply the ~158 mma translation units by the number of pairs — and the mma TUs are the dominant cost of the
+backend build (R04: 158 mma TUs at one pair).
+
+**Resolution taken (no delivery feature dropped):** the file-level structure stays the delivery's — one TU per
+(head, ncols1, ncols2) — and the *kernel* stays upstream's typed one: `ggml_cuda_flash_attn_ext_mma_f16_case`
+becomes a thin runtime dispatch over the K/V pair that calls a renamed `..._case_typed<..., type_K, type_V>`.
+`DECL_FATTN_MMA_F16_CASE` instantiates the dispatcher (7-9 kernel instantiations per TU, the delivery's own cost).
+
+**Why not upstream's form:** it compiles (one typed kernel per TU) is only cheaper if the pair count is 1;
+with 9 pairs the same code is emitted, but into 9× the TUs, i.e. 9× the compile jobs at the same total
+optimisation work.  **The maintainer may prefer upstream's form anyway** (it is closer to mainline and the
+dispatch switch disappears); say so and the rung re-does the mma instantiation as `TYPES_KV_MMA` pairs — expect
+the backend build to go from ~10 min to tens of minutes cold, once per ccache generation.
+
+## D12 — the derived kq mask and upstream's indexed bias both want `src[6..8]`  ·  **RECORDED in-rung (MERGE)**
+
+`GGML_MAX_SRC` is 10 and upstream's `FLASH_ATTN_EXT` already uses `src[0..5]` (Q,K,V,mask,sinks,kv_rows) plus
+`src[6]`/`src[7]` for the indexed bias (`2a335259c`).  The delivery's derived form needs three tensors
+(`cell_pos`, `tok_lo`, `tok_hi`) and block 05 had already moved it off `src[5]` when `kv_rows` took that slot.
+There is no free slot, so the two **share `src[6..8]`**, disambiguated by the op's indexed-bias flag: a biased
+op always carries the packed mask and never reads the derived slots; a derived op carries no mask and no bias.
+Consumers guard with `has_bias` (launcher) / `mask != nullptr` (CPU ops, choosers).  Alternative if the
+maintainer prefers separation: bump `GGML_MAX_SRC` to 11 (touches every op struct's layout — not proposed).
+
+## D13 — finding: the delivery's `q_global` tile prefill path narrows a BF16 cache to F16  ·  **RECORDED; port excludes BF16 from the path**
+
+`flash_attn_q_to_half2()` always converts Q to `half2`, and `flash_attn_tile_iter_KQ`'s `q_global` branch read
+`Qg_base` as `half2` unconditionally — while a BF16 cache's tile in the same kernel holds `nv_bfloat162`
+(`use_bf16`, D1a).  On the wide prefill kernels (`DKQ <= 256 && ncols >= 64`) with a BF16 cache that
+reinterprets BF16 tile bits as F16.  It is reachable only where `GGML_CUDA_FATTN_TILE_Q_GLOBAL` is 1, i.e.
+`GGML_USE_HIP && RDNA2` — and there is no RDNA2 device in the fleet, which is why it was never measured.
+The R05 port **excludes BF16 from `q_global`** (`&& !use_bf16`, the LDS path is taken for a BF16 cache; the
+BF16 wide kernel keeps BF16 arithmetic) and leaves the widening arm in place for whoever enables it later.
+This is a pre-existing delivery defect in block 05, not a re-base regression: report it in `WORKLOG.md` with
+the r370/r376 lineage when the block is re-cut.

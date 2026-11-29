@@ -1,4 +1,4 @@
-# COLD START — r383 upstream re-base (ACTIVE, R00–R03 landed)
+# COLD START — r383 upstream re-base (ACTIVE, R00–R04 landed, R05 IN PROGRESS)
 
 **Read this first, then `HANDOVER.md` (the detailed handover), `RUNGS.md` (the ladder) and `DECISIONS.md`
 (open decisions).**
@@ -17,7 +17,7 @@ Expect: clean, `rebase-r383`, tip **`511b7a360`** (`block 04`), five commits on 
 | item | value |
 |---|---|
 | rungs landed | **R00, R01, R02, R03, R04** (blocks 00–04) |
-| next rung | **R05 — block 05 `015b1fb31`** (quantized K/V tile + FA band + derived kq mask): re-express the quantized K/V on upstream's typed loader exactly as R04 did for BF16 (`RUNGS.md` §R04.5) |
+| next rung | **R05 — block 05 `015b1fb31`**, *in progress*: 8 of its 12 conflicted files are resolved and preserved at branch **`wip-r05-port`** (`8e8f68eca`, parent `511b7a360`); the ladder branch itself is clean at R04.  Resume procedure + the full resolution table: `RUNGS.md` §R05.  Outstanding: `fattn-mma-f16.cuh` (band + derived/kq_blocks + the untyped pair dispatch), `ggml_cuda_fattn_mma_kv_type()`, the gqa6-fold re-expression, then generate/build/verify |
 | shipping reference / older A/B | `~/llama.cpp/build-rocm/bin-r382`, `bin-r381` |
 | per-rung snapshots | `bin-r03`, `bin-r04`.  Snapshot each rung as `bin-rNN` |
 | coherence reference | `100 chars sha=1c5d32ac537d` (`Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`) |

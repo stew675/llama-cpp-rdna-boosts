@@ -24,7 +24,9 @@ the same shape as R04.  Target revision **r383**.  **Nothing in `patches/`, `rel
 cd ~/llama.cpp && git status --short && git branch --show-current && git log --oneline -6
 ```
 
-Expect: **clean**, branch **`rebase-r383`**, five commits on `db1165480`, tip **`511b7a360`**:
+Expect: **clean**, branch **`rebase-r383`**, five commits on `db1165480`, tip **`511b7a360`**.  A branch
+**`wip-r05-port`** also exists: it holds the R05 port's resolved files (R05 is in progress, see §5 and
+`RUNGS.md` §R05):
 
 | rung | block | commit | notes |
 |---|---|---|---|

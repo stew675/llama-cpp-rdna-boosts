@@ -25,7 +25,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R02 | 02 | `c6fa98a0e` | 2 | | **DONE 2026-11-29** — `ab0f471aa`; unions (`rs_replay` + `n_rs_batch` in `llama-cparams.h`, both new tests in `tests/CMakeLists.txt`); text `1c5d32ac537d`; `test-speculative-adaptive` PASS |
 | R03 | 03 | `b12e00817` | 16 files / 23 regions | **D4 OPEN**, D5 | **DONE 2026-11-29** — `160543524`; text `1c5d32ac537d`; `GATED_DELTA_NET` op matrix PASS (one test-tolerance amendment, §R03.4); build green.  With MTP the target now reports `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`: upstream replay is the live rollback path and the delivery's snapshot path is a fallback — D4 |
 | R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `511b7a360`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
-| R05 | 05 | `015b1fb31` | 13 + rename/delete | D1 | not started |
+| R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **IN PROGRESS 2026-11-29** — cherry-pick resolved in 8 of 12 files; the ported tree is preserved at `refs/wip/r05-port` / branch `wip-r05-port` (`8e8f68eca`) with the ladder back at `511b7a360`.  Outstanding: `fattn-mma-f16.cuh` (band + derived/kq_blocks), `fattn-tile-gqa6-fold.cuh` re-sync, `ggml_cuda_fattn_mma_kv_type()`, then generate/build/verify.  See §R05 |
 | R06 | 06 | `e36c79674` | 1 | D8 | not started |
 | R07 | 07 | `255178d60` | 3 | D8 | not started |
 | R08 | 08 | `388c0b282` | 8 | D2, D9, D10 | not started |
@@ -240,3 +240,102 @@ dequant maths), add the `{q8_0,q4_0,...}` same-type tile pairs to `generate_cu_f
 `iq4_nl-iq4_nl` to the build's FA_QUANTS, and port block 05's non-FA parts (band predicates, `derived kq mask`,
 CPU/Vulkan consistency) against the new dispatch.  R05 is also where the gqa6 fold (block 05, r376) must be
 re-synced to the new tile kernel.
+
+---
+
+# R05 — block 05, FA band + native quantized K/V + derived kq mask  ·  **IN PROGRESS (2026-11-29)**
+
+`git cherry-pick 015b1fb31` conflicted in **12 files / 73 regions** plus the usual
+`template-instances/` rename noise (all generated — resolved by fixing the generator and regenerating).
+The rung is a **re-port onto upstream's typed FA loader**, exactly like R04: upstream's kernel text is the
+base, the delivery's additions are re-expressed as type instances / loaders.  The delivery's pre-refactor
+loader text is **not** merged.
+
+**State.** 8 of the 12 files are resolved and staged; the whole ported tree is preserved in a WIP commit
+(`refs/wip/r05-port` = branch `wip-r05-port` = `8e8f68eca`, parent `511b7a360`) and the ladder branch is back
+at **`511b7a360` (R04)**, clean.  Resume with:
+
+```bash
+cd ~/llama.cpp && git status --short && git log --oneline -1        # expect clean, 511b7a360
+git cherry-pick 015b1fb31
+git checkout wip-r05-port -- \
+  ggml/src/ggml-cuda/fattn-common.cuh ggml/src/ggml-cuda/fattn-tile.cuh \
+  ggml/src/ggml-cuda/fattn-tile.cu   ggml/src/ggml-cuda/fattn-vec.cuh \
+  ggml/src/ggml-cuda/fattn.cu        ggml/src/ggml-cuda/template-instances/generate_cu_files.py \
+  ggml/cmake/common.cmake ggml/src/ggml-cuda/CMakeLists.txt ggml/src/ggml-hip/CMakeLists.txt \
+  ggml/include/ggml.h ggml/src/ggml-cpu/ops.cpp \
+  src/llama-graph.cpp src/llama-graph.h src/llama-cparams.h src/llama-context.cpp
+# then finish fattn-mma-f16.cuh (see §R05.4) and the gqa6 fold, regenerate, build, verify
+```
+
+## R05.1 The design the port settled on (this is the shape the rest of the rung assumes)
+
+| piece | decision |
+|---|---|
+| **K/V type** | a **compile-time template parameter** on every instance (upstream's model). The delivery's runtime `kv_native_K/V` kernel ABI is **gone** — `launch_fattn` no longer takes `kv_native_kernel`, and the kernels no longer take `kv_native_K/V`. `GGML_CUDA_FA_KV_NATIVE` therefore becomes a **dispatch** decision (pick the F16 instance, which stages) instead of a runtime kernel argument |
+| **tile** | one instance per **same-type pair**: `f16-f16`, `bf16-bf16`, `q4_0-q4_0`, `q4_1-q4_1`, `q5_0-q5_0`, `q5_1-q5_1`, `q8_0-q8_0`, `iq4_nl-iq4_nl`, `f8_e4m3-f8_e4m3` — 9 pairs × 12 heads = 108 TUs (the delivery's own per-type file count).  The chunked `template-instances/` globbing is kept (the delivery's CMake layout: `ggml_cuda_fattn_vec_instances` + `fattn-tile*.cu` / `fattn-mma*.cu` globs) rather than upstream's consolidated `ggml_cuda_fattn_instances` |
+| **quantized tile read** | `ggml_cuda_fattn_kv_dtype<type>()` gains Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL arms (the block types), `ggml_cuda_fattn_kv_is_quant<type>()`, `flash_attn_load_tile_impl<..., block_qNN, half2|float>` specialisations that **dequantize while staging** (via the file's own `dequantize_V_*` helpers, which is the reference maths the plan named), and `T_K_stride = char` for a quantized operand so the row stride is **bytes** (head 40/72/112 rows are not a whole number of blocks) plus `ggml_cuda_fattn_kv_advance<T>()` for the block-granular pointer advance |
+| **mma TUs** | **stay untyped at file level** (one TU per head/ncols1/ncols2, the delivery's structure): the case function becomes a thin **runtime dispatch over the K/V pair** that calls upstream's *typed* kernel (`..._case_typed<DKQ,DV,ncols1,ncols2,type_K,type_V,band_wide>`).  Instantiating one TU per pair instead would multiply the ~158 mma TUs by 9, and the mma TUs dominate the backend build.  **D11** |
+| **gqa6 fold** | re-expressed as a **dedicated instantiation** (`template<..., bool gqa6_fold>`, one generated TU) rather than a 1200-line kernel copy: HANDOVER §5 explicitly allows this, and a compile-time bool in its own TU cannot move the ordinary instances' register allocation (the reason the copy existed) |
+
+## R05.2 Resolved files (8) — what each resolution was
+
+| path | resolution |
+|---|---|
+| `ggml/cmake/common.cmake` | `ggml_cuda_fattn_vec_instances()` (the delivery's name) with `iq4_nl` in `FA_TYPES`; the tile/mma source selection moved back into the backend `CMakeLists.txt` globs (delivery layout) |
+| `ggml/src/ggml-cuda/CMakeLists.txt`, `ggml/src/ggml-hip/CMakeLists.txt` | glob `template-instances/fattn-tile*.cu` + `fattn-mma*.cu`, then `ggml_cuda_fattn_vec_instances(...)`; `-Wno-pass-failed` kept |
+| `template-instances/generate_cu_files.py` | rewritten: `TYPES_KV` gains IQ4_NL, `TYPES_KV_TILE_PAIRS` = the 9 same-type pairs, `TYPES_KV_MMA = [F16]` (the mma TU is untyped), plus the 4 band TUs, 2 band-wide TUs and the gqa6-fold TU.  Regenerated → 391 files (108 tile, 158 mma, 81 vec, 6 band, 1 fold, 23 mmq, 16 mmf) |
+| `ggml/include/ggml.h` | union: upstream's `has_indexed_bias`/`add_indexed_bias` **and** the delivery's `ggml_set_fa_tensor_parallel`/`ggml_flash_attn_ext_add_kq_derived` |
+| `ggml/src/ggml-cpu/ops.cpp` | union: upstream's indexed-bias add + derived `kq_derived_mask_value()` in both mask sites (the derived branch only when the packed row pointer is null) |
+| `src/llama-cparams.h` | union: the delivery's four `kq_mask_*`/`fused_lid` fields added |
+| `src/llama-graph.{h,cpp}` | `build_attn_inp_kq_mask` is the delivery's **graph-context member** (it must add the derived input) with upstream's `force_f16` added *after* `allow_derived` so every existing 4-arg call keeps its meaning; `build_attn_inp_attn_mask`/`build_attn_inp_kv_impl`/`build_attn_inp_k_impl` are members; the lid site passes `(allow_derived=false, force_f16=true)`; `LLM_FUSED_OP_FLASH_ATTN_DERIVED` + `LLM_FUSED_OP_LIGHTNING_INDEXER` kept |
+| `src/llama-context.cpp` | take the delivery's three additions verbatim (the HEAD side of each conflict is empty): the inert lightning-indexer probe descriptor, the `kq_mask_derived`/`kq_mask_packed_reserve`/`fused_lid` init block, and the post-FA-probe `auto_kq_mask_derived` resolve block |
+| `ggml/src/ggml-cuda/fattn-vec.cuh` | signature union (`Q_h2`, `kq_blocks`, the derived placeholders, `fattn_indexed_bias`); the vec kernel implements neither compact form |
+| `ggml/src/ggml-cuda/fattn-tile.cu` | upstream's `switch_head_size<type_K,type_V>` + the delivery's **runtime same-type dispatch** from `ggml_cuda_fattn_tile_type()` (bf16/q8_0/q4_0/q4_1/q5_0/q5_1/iq4_nl, F16 fallback) |
+| `ggml/src/ggml-cuda/fattn-common.cuh` | the typedef union (`float2 * Q` + `Q_h2` + `kq_blocks` + `cell_pos/tok_lo/tok_hi` + `fattn_indexed_bias`), the mask-skip/derived/band helpers, upstream's `launch_fattn` with the delivery's `kq_blocks` classification, `guard_tail`, `q_h2` and `force_split`, the iq4_nl vec arms, and the new quantized `_impl` loaders. **The runtime native-KV plumbing was deleted** (see R05.1) |
+| `ggml/src/ggml-cuda/fattn-tile.cuh` | rebuilt from upstream's file + `kq_derived_t` in `flash_attn_tile_iter`, the `kq_blocks` group skip in the main loop (both branches) + the RDNA2 checked tail, `Q_h2`/`q_global` (with the RDNA2-only `GGML_CUDA_FATTN_TILE_Q_GLOBAL` gate), `T_KS`/`T_VS` stride types and the `q_h2` launch argument. `DECL_FATTN_TILE_CASE` is upstream's |
+| `ggml/src/ggml-cuda/fattn.cu` | `get_ncols2`: the delivery's split-aware policy folded into the runtime rule (`tensor_parallel`, `GGML_CUDA_FA_RDNA4_GQA_STOCK`); `switch_ncols2`: the band branches (128-dim and 256-dim, incl. the band's own `band_wide` geometry) ahead of the generic rule; the chooser: the delivery's per-arch WMMA head caps + band condition; `get_alloc_size`: the tile pair from `ggml_cuda_fattn_tile_type`, the mma pair from `ggml_cuda_fattn_mma_kv_type` (TODO 71) |
+
+## R05.3 Findings raised by the port (report before shipping)
+
+1. **`src[6..8]` is contested.**  Upstream's FA **indexed bias** uses `src[6]` (table) and `src[7]`
+   (indices); the delivery's derived kq mask uses `src[6..8]` (`cell_pos`, `tok_lo`, `tok_hi`) — block 05 had
+   already moved it once, when upstream's kv_rows took `src[5]`.  `GGML_MAX_SRC` is 10, so there is no free
+   slot.  Resolution taken: the two forms **share** `src[6..8]`, disambiguated by the op's indexed-bias flag
+   (`ggml_flash_attn_ext_has_indexed_bias`, op param 5) — a biased op always carries the packed mask, so the
+   derived slots are never read on that path, and a derived op has no mask/bias.  Called out in the code at the
+   launcher and in `ops.cpp`.
+2. **The delivery's `q_global` tile path narrows BF16 to F16.**  `flash_attn_q_to_half2` always converts Q to
+   `half2`, and the delivery's `q_global` branch read it as `half2` **unconditionally**, while a BF16 cache's
+   tile holds `nv_bfloat162` in the same kernel (`use_bf16`) — i.e. the wide-kernel prefill path would
+   reinterpret BF16 tile bits as F16.  It is RDNA2-only in practice (`GGML_CUDA_FATTN_TILE_Q_GLOBAL` is 1 only
+   under `GGML_USE_HIP && RDNA2`, and there is no RDNA2 device in the fleet, which is why nobody saw it), and
+   the port therefore **excludes BF16 from `q_global`** (the BF16 wide kernel keeps the LDS path), with a
+   widening arm left in `iter_KQ` for whoever enables it later.  Related to D1a.
+3. **`ggi4_nl` is back in the tile set** (the delivery's `--kv iq4_nl` pair).  The build cache's
+   `GGML_CUDA_FA_QUANTS` must include `iq4_nl-iq4_nl` again; `ggml/CMakeLists.txt`'s default list already does
+   (block 05's line).
+
+## R05.4 What is outstanding
+
+1. **`fattn-mma-f16.cuh` (25 conflict regions)** — the last big file.  Port onto upstream's typed kernel:
+   * `band_wide` template parameter + `ggml_cuda_fattn_mma_get_config_rdna` rows + the band's `ncols1`/`P`
+     rules (r314/r315/r316/r322/r372), the per-arch `Q_in_reg`/`Q_in_lds` row and the RDNA3_0 head-256
+     LDS-Q variant;
+   * the band **fetch-ahead** kernel and its two `DECL_FATTN_MMA_F16_BAND_FETCH_AHEAD` TUs;
+   * `kq_derived_t` in `flash_attn_ext_f16_process_tile`/`iter` + the **band skip** (`fattn_kq_group_masked`)
+     for both the ordinary and the fetch-ahead paths;
+   * the untyped **pair dispatch** (R05.1) + `_case_typed` rename + `DECL_FATTN_MMA_F16_CASE` instantiating
+     the dispatcher;
+   * the RDNA2 `guard_tail` reasoning is already in `launch_fattn`.
+2. **`ggml_cuda_fattn_mma_kv_type(K, V)`** — add to `fattn-rdna.cuh` (mirrors `ggml_cuda_fattn_tile_type`,
+   returning F16 when the native policy is off or the operands disagree).  Already referenced by
+   `fattn.cu`'s `get_alloc_size`.
+3. **`fattn-tile-gqa6-fold.cuh`** — re-express as the dedicated `gqa6_fold` instantiation of the ported tile
+   kernel (R05.1) + the census + `force_split` argument, and `scripts/gate-gqa6-fold.sh` on RDNA3_0/RDNA4.
+4. Regenerate the instances, build, then verify: coherence at F16 / BF16 / `-ctk q8_0 -ctv q8_0` /
+   `-ctk iq4_nl`, `test-backend-ops -o FLASH_ATTN_EXT` (full matrix), `gate-prefill-logits.sh`,
+   `gate-gqa6-fold.sh`, an A/B against `bin-r04`, and snapshot `bin-r05`.
+
+**Estimated remaining work:** the mma file is the bulk (~600 of the block's ~4900 FA lines, but the densest),
+then the fold and the verification ladder.
