@@ -4715,8 +4715,9 @@ bandwidth, and that gap is not the link's width, its generation, or the chipset 
    C-states and an enabled IOMMU add to the same class.  A community measurement on an **R9700** reports
    `pcie_aspm.policy=performance` worth **+10.8 %** decode on a dense model (per-transaction latency on many small
    reads) and near 0 on a MoE, i.e. exactly the shape-dependence a per-copy cost produces.
-4. **This box is measured with all three of those host features OFF**, which is why its floor is 37 us:
-   `/proc/cmdline` carries `pcie_aspm=off iommu=off processor.max_cstate=2`.  **Any number this repo quotes is a
+4. **This box is measured with all three of those host features OFF**, which is why its floor is 37 us.  The
+   authority is `/etc/default/grub` (which the running `/proc/cmdline` confirms):
+   `GRUB_CMDLINE_LINUX="rhgb quiet iommu=off processor.max_cstate=2 pcie_aspm=off amdgpu.ppfeaturemask=0xffffffff"`.  **Any number this repo quotes is a
    number under that hygiene**, and a box that leaves ASPM at `powersave` (the module default, and what a distro
    ships) or runs with the IOMMU on can differ by tens of percent on a latency-bound arm with no code change.  State
    the hygiene beside the number, or the comparison is not one.
