@@ -24,7 +24,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R01 | 01 | `0196c6949` | 0 | — | **DONE 2026-11-29** — `7291568bd`, clean apply; 3-GPU `-sm tensor` text `1c5d32ac537d` == bin-r382; pipeline census: `3 GPUs, 1024 KB chunked kernel staging + 32 MB copy-engine staging per GPU` |
 | R02 | 02 | `c6fa98a0e` | 2 | | **DONE 2026-11-29** — `ab0f471aa`; unions (`rs_replay` + `n_rs_batch` in `llama-cparams.h`, both new tests in `tests/CMakeLists.txt`); text `1c5d32ac537d`; `test-speculative-adaptive` PASS |
 | R03 | 03 | `b12e00817` | 16 files / 23 regions | **D4 OPEN**, D5 | **DONE 2026-11-29** — `160543524`; text `1c5d32ac537d`; `GATED_DELTA_NET` op matrix PASS (one test-tolerance amendment, §R03.4); build green.  With MTP the target now reports `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`: upstream replay is the live rollback path and the delivery's snapshot path is a fallback — D4 |
-| R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `ee9dd0b93`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
+| R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `2e49a12ce`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
 | R05 | 05 | `015b1fb31` | 13 + rename/delete | D1 | not started |
 | R06 | 06 | `e36c79674` | 1 | D8 | not started |
 | R07 | 07 | `255178d60` | 3 | D8 | not started |
@@ -165,7 +165,7 @@ rung run), so the honest baseline for rung deltas is the previous rung.  From R0
 
 ---
 
-# R04 — block 04, BF16 KV cache + native-BF16 flash attention  ·  **DONE 2026-11-29** — `ee9dd0b93`
+# R04 — block 04, BF16 KV cache + native-BF16 flash attention  ·  **DONE 2026-11-29** — `2e49a12ce`
 
 `git cherry-pick a81c2620b` conflicted in `fattn-tile.cuh` (26 regions), `fattn-tile.cu` (2) and
 `ggml-cuda.cu` (1).  **The delivery's pre-refactor tile kernel was not merged**: upstream `94a1e4b72`
@@ -227,7 +227,7 @@ needs are known.
 - `test-backend-ops -o FLASH_ATTN_EXT -p 'type_K=bf16,type_V=bf16'` **PASS** (0 fails; r382 also PASS, so the
   oracle is valid).
 - `test-backend-ops -o ROPE` **PASS**.
-- snapshot: `~/llama.cpp/build-rocm/bin-r04` (commit `ee9dd0b93`).
+- snapshot: `~/llama.cpp/build-rocm/bin-r04` (commit `2e49a12ce`).
 
 ## R04.5 Next: R05 (block 05, quantized K/V tile) is the same pattern
 

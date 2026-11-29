@@ -11,7 +11,7 @@ Campaign: `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261129/`.  Ladder checkou
 cd ~/llama.cpp && git status --short && git branch --show-current && git log --oneline -5
 ```
 
-Expect: clean, `rebase-r383`, tip **`ee9dd0b93`** (`block 04`), five commits on `db1165480`.
+Expect: clean, `rebase-r383`, tip **`2e49a12ce`** (`block 04`), five commits on `db1165480`.
 
 | item | value |
 |---|---|

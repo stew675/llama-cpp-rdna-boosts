@@ -84,7 +84,7 @@ instances and add the `bf16-bf16` (and quantized) rows to `generate_cu_files.py`
 `indexed_bias` and `use_kv_rows` parameters — the delivery's old kernel has neither, so taking "ours" would
 delete two upstream features.
 
-**DECISION (maintainer, 2026-11-29): confirm the re-port.**  It landed at R04 (`ee9dd0b93`): the BF16 tile is
+**DECISION (maintainer, 2026-11-29): confirm the re-port.**  It landed at R04 (`2e49a12ce`): the BF16 tile is
 now a `bf16-bf16` instance on upstream's `flash_attn_load_tile_impl` plus two loader specialisations, the
 launcher's hardcoded `need_f16` is type-derived, and upstream's new fused `rms_norm_mul_rope` got a BF16
 destination arm.  The delivery's native `v_dot2_f32_bf16` tile path was **not carried**: measured identical to
