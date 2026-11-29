@@ -1,0 +1,44 @@
+From d4d6e536b02b93b50f28b763a2703ff8de0ac5f9 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Fri, 27 Nov 2026 09:40:36 -0800
+Subject: [PATCH] ggml-cuda: grid stall pad on RDNA4 only by default
+
+ggml_cuda_grid_stall_pad works around the gfx1201 dispatch stall at block counts that are multiples of 256. On gfx1100 that stall does not show and the extra block can cost a whole tail round: the gemma4 Q + V row-concat mmvq (6144 single-warp blocks, 64 per CU on the 96-CU 7900 XTX) ran 23.5 us unpadded and 32.0 us with the 6145th block. Unset now pads on RDNA4 only; GGML_CUDA_GRID_STALL_PAD=1 pads on every arch (the old default), =0 nowhere. Launch shapes only: bit-identical. gfx1100 tg128, old -> new: gemma-4-26B-A4B MXFP4_MOE 120.1 -> 122.8 (+2.2 %), Qwen3.8-27B NVFP4 42.18 -> 42.40, Llama-3.2-1B / Qwen3-30B-A3B / Qwen3.6-35B-A3B within noise; greedy hashes identical on all five.
+---
+ ggml/src/ggml-cuda/common.cuh | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index d7a4058f9b..4f03ebbbf3 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1741,11 +1741,13 @@ static inline size_t ggml_cuda_fattn_stage_max_bytes() {
+ static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & block,
+                                             const char * site = nullptr, const int64_t pad_blocks = 1) {
+ #if defined(GGML_USE_HIP)
+-    static const bool on = [] {
++    // unset: RDNA4 only (the stall was measured on gfx1201; on gfx1100 the extra block is a tail round: a 6144-block
++    // single-warp mmvq on the 96-CU 7900 XTX ran 23.5 -> 32.0 us); 1: every arch (the old default); 0: off
++    static const int mode = [] {
+         const char * e = getenv("GGML_CUDA_GRID_STALL_PAD");
+-        return e == nullptr || atoi(e) != 0;
++        return e == nullptr ? -1 : atoi(e);
+     }();
+-    if (!on) {
++    if (mode == 0) {
+         return false;
+     }
+     const int64_t nblk = (int64_t) grid.x * grid.y * grid.z;
+@@ -1753,6 +1755,9 @@ static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & bloc
+     if (nblk <= 0 || (nblk % 256 != 0 && (nblk * nthr) % 65536 != 0)) {
+         return false;
+     }
++    if (mode < 0 && !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
++        return false;
++    }
+     static const bool debug = [] {
+         const char * e = getenv("GGML_CUDA_GRID_STALL_PAD_DEBUG");
+         return e != nullptr && atoi(e) != 0;
+-- 
+2.53.0
+
