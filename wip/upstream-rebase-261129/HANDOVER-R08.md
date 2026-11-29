@@ -14,6 +14,14 @@ Sibling files in this directory are the *detail*: `RUNGS.md` (per-rung ledger an
 
 ---
 
+> **R08 IS LANDED (2026-11-29)** — see `RUNGS.md` §R08 and `DECISIONS.md` D2/D2a for what actually happened:
+> D2 was decided as **one dispatcher in upstream's `fusion.cu`** (maintainer's directive), the 26-hunk port
+> was done with `git merge-file` (3 conflicts), and **four of this file's pre-flight claims were corrected by
+> measurement** — D10's premise is false, block 08 carries a DS4/D2S6 `s` numerics change, the gate/GLU arm
+> is superseded by upstream's tensor-scale form, and the §7.7 width-probe hypothesis is **refuted**.  The next
+> rung is **R09** (`e66f6c5fd`).  Read `RUNGS.md` §R08 first; this file remains useful for the ladder table (§5)
+> and the traps (§10).
+
 ## 0. What this campaign is, in one paragraph
 
 The delivery (`~/llama-cpp-rdna-boosts/patches/`, 19 blocks, fork point `919794500`) is being **re-based onto
