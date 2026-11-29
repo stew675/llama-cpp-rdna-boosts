@@ -433,8 +433,11 @@ in its own TU with the launcher reduced to ~90 lines.
    nothing dispatched the fold at all.  Both are in `329216db3`: the copy is gone, the launcher is
    `flash_attn_tile<256,256,1,8,…,Q8_0,Q8_0,…,gqa6_fold=true>` + `launch_fattn<…, force_split=true>` with
    the unfolded ncols2=2 split pinned, and `launch_fattn_tile_switch_ncols2` dispatches it.  The copy's
-   `fold_defer_rescale` (an F16-accumulator rounding-order tweak) was **not** carried: the ported kernel
-   runs the ordinary rescale, and gate 50's decode-width KLD point reads the same numbers in both arms.
+   `fold_defer_rescale` (an F16-accumulator rounding-order tweak) was **not** carried, and *that is
+   unverified on this box*: gfx1201 has no RDNA3_0, so the fold never runs here — gate 50 on RDNA4 proves
+   only the arch refusal (census 0 in both arms, i.e. both arms are the *same* unfolded kernel, which the
+   gate itself says).  Everything the gate reports about "both arms" is therefore silent about the fold's
+   own arithmetic; that needs a gfx1100/gfx1151 box (§R05.7 item 4).
 5. **The r268 `has_mask` amendment was missing** from the ported tile ncols2 dispatch (`mask &&` instead of
    `ggml_cuda_flash_attn_ext_has_mask(KQV) && (mask == nullptr || mask->ne[2] == 1)`).  Restored: a derived
    op was taking the `ncols2 = 1` variants, which on the 320/576 rows is a `GGML_ABORT`.
@@ -459,8 +462,10 @@ in its own TU with the launcher reduced to ~90 lines.
 `aa6691ba9089` (both equal bin-r04's and bin-r382's own numbers for those arms); 3-GPU `-sm tensor` with
 q8_0 = `1c5d32ac537d`; `test-backend-ops -o FLASH_ATTN_EXT` **7700 OK / 0 FAIL, 2/2 backends**;
 `gate-prefill-logits.sh` against a base **recorded from bin-r04**: mean KLD **0.000000**, same-top-p
-**100.000 %**; `gate-gqa6-fold.sh` **PASS** (arms A/B identical text and FA matrix, arm C 0.000428 /
-99.804 % in both arms against an r382-recorded base, and **no fold census on gfx1201** — the RDNA4 refusal);
+**100.000 %**; `gate-gqa6-fold.sh` **PASS** — which on gfx1201 means exactly one thing: **the fold is refused** (no census
+in either arm, identical text and FA matrix, arm C 0.000428 / 99.804 % in both arms against an
+r382-recorded base, because both arms are the unfolded kernel here).  The fold's own numerics are **not**
+covered on this box; see §R05.7 item 4;
 pp2048 7455.2 ± 45.1 vs 7499.6 ± 51.4 and tg128 91.39 ± 0.08 vs 91.54 ± 0.41 (bin-r04).  Snapshot
 `build-rocm/bin-r05`.
 
@@ -477,3 +482,10 @@ pp2048 7455.2 ± 45.1 vs 7499.6 ± 51.4 and tg128 91.39 ± 0.08 vs 91.54 ± 0.41
    answer for the fold: the `gqa6_fold` instantiation is in its own TU with 256 threads, i.e. its VGPR
    allocation cannot move the ordinary instances.  That is the measurement #396 wanted; the *tile* count
    is unchanged (96 instances, −12 for f8_e4m3).
+4. **The GQA-6 fold's arithmetic has NOT been validated in this campaign.**  The fold is RDNA3_0-only and
+   this box has only a gfx1201, so gate 50 passes by proving the *refusal*; every "both arms" number it
+   prints compares the unfolded kernel to itself.  Two things therefore ride on an RDNA3_0 run (gfx1100 or
+   the Strix Halo gfx1151): the census firing on a real launch, and the fold-vs-kill-switch text/KLD point
+   now that the kernel is an instantiation with the ordinary rescale instead of the copy with
+   `fold_defer_rescale`.  Do this before the final cut, and while there also re-check `INVARIANTS.md` r376's
+   VGPR claim (the instantiation is in its own TU, which is the argument it does not move).

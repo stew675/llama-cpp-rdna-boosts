@@ -302,8 +302,10 @@ The fold is now `flash_attn_tile<DKQ 256, DV 256, ncols1 1, ncols2 8, …, Q8_0,
 gqa6_fold true>`, one TU, 256 threads, with the unfolded ncols2 = 2 split pinned through `launch_fattn`'s
 `forced_parallel_blocks`.  The 1233-line copy is gone.  The copy's `fold_defer_rescale` (round the PV product
 first, then one FMA, to match the *unfolded* F16 rounding order) was **not** carried: the ported kernel runs
-the ordinary rescale, and gate 50's decode-width KLD point reads identical numbers in both arms
-(0.000428 / 99.804 %), so the tweak was not load-bearing at that resolution.
+the ordinary rescale.  **That is unverified, not validated**: the fold only compiles into an RDNA3_0 launch,
+and this box is a lone gfx1201, so gate 50's identical "both arms" numbers are the *unfolded* kernel
+compared to itself (the gate's own RDNA4 branch says so).  An RDNA3_0 run must confirm the fold-vs-kill-switch
+text and the decode-width KLD point before the artifact is called shippable.
 
 `TODO` #396's VGPR question is therefore answered for the fold (its own TU ⇒ the ordinary instantiations'
 register allocation cannot move); the *tile count* also dropped from 108 to 96 TUs because the unreachable
