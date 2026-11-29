@@ -1,5 +1,9 @@
 # HANDOVER — r383 upstream re-base, after R04 (2026-11-29)
 
+> **SUPERSEDED FOR THE NEXT SESSION — read [`HANDOVER-R05.md`](HANDOVER-R05.md) instead.**  It is
+> self-contained (state, resume commands, the R05 design already landed, the mma conflict table, the build
+> traps and the verification ladder).  This file remains the detail for R00–R04.
+
 **Read this file, then `COLD-START.md` (short state), `RUNGS.md` (per-rung record + resolutions) and
 `DECISIONS.md` (the register).**  This file is the detailed handover; `COLD-START.md` is the one-screen
 resume card.  Campaign dir: `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261129/`.

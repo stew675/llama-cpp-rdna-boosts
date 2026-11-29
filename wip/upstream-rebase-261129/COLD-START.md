@@ -1,5 +1,8 @@
 # COLD START — r383 upstream re-base (ACTIVE, R00–R04 landed, R05 IN PROGRESS)
 
+> **If you are resuming R05, read [`HANDOVER-R05.md`](HANDOVER-R05.md)** — it is self-contained.  This card is
+> the one-screen summary of the whole campaign.
+
 **Read this first, then `HANDOVER.md` (the detailed handover), `RUNGS.md` (the ladder) and `DECISIONS.md`
 (open decisions).**
 
