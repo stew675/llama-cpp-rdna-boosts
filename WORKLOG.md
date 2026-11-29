@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.020 (r382) -- T4 opened: measuring the expert-cache step first corrected the inversion count from 5 to 12
+
+T4 starts with the expert-cache step (smallest blast radius, pays real debt, gates already exist).  Before
+editing, the call sites were measured properly, and that corrected the layer map: the F1→F3 surface is **73
+call sites in 3 files** — 61 in `ggml-cuda.cu` (the legal one-line-per-op seams, each arriving with its family's
+block), **6 in `ggml-cuda-moe-cache-hooks.cu`** (`source_pageable` ×3, `upload_pageable`, `serves_in_place`,
+`fattn_kv_pair_native_host`) and **6 in `ggml-cuda-slab.cu`** (`evict_slab_range` ×4, `residency`,
+`resident_bytes`).  So the debt is **12 call sites over 7 functions in 2 files**, not the 5 the map reported:
+`measure.py`'s FUNC regex never captured two of them (`moe_cache_residency`, `moe_cache_resident_bytes`), which
+is why the name-filtered scan under-counted.  Hardening that extraction is owed to T6, and the corrected scope
+is in `TASKS.md` T4.
+
+**The step is blocked on a real hazard, not a chore.**  The hook table cannot be installed with
+`fattn_kv_pair_native_host` null: that pointer answers `ggml_backend_cuda_fattn_stage_bound`, and a null entry
+makes it report a non-zero bound again — issue #367's flat reserve, eight layers of offload on a 12 GiB card.
+A table must be complete-or-absent, so either the FA family also installs that pointer at its init, or the hooks
+TU keeps that one call direct until the FA step.  A first attempt took the naive route; it was **reverted
+unbuilt** rather than shipped, and the development tree is back at the T3 commit (`7b1062a7d`).  Recording it
+because the same shape -- "a half-populated table looks installed" -- is the class of defect that a green gate
+ladder does not see.
+
+Nothing else changed: `patches/`, `release.json`, `optional/`, `beta/` untouched, and the dev tree is clean at
+its T3 state.
+
 ## 261129.019 (r382) -- T3: the seam scaffolding is declarations only, and it is bit-identical to the reference
 
 T3 is the layer map's first *code* step and its whole job is to be boring: put the seam scaffolding in place,

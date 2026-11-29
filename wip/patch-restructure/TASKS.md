@@ -144,6 +144,34 @@ Acceptance: the tree builds and is **bit-identical** to `bin-r382-ref` (nothing 
 
 ## T4 — Move kernel families into their own TUs, one family at a time  ·  needs T3
 
+> **Status 2026-11-29: OPENED — the expert-cache step is scoped and blocked on one design decision (below).**
+> Measuring its call sites before editing corrected the layer map's own count, and the correction is a
+> finding: the F1→F3 surface is **73 call sites in 3 files**, not 5 in 2 files.
+>
+> | file (F1) | F3 functions | sites | class |
+> |---|---:|---:|---|
+> | `ggml-cuda.cu` | 50 | 61 | **legal seams** — one line per op, each arriving with its family's block |
+> | `ggml-cuda-moe-cache-hooks.cu` | 4 | 6 | **inversions** (`source_pageable` ×3, `upload_pageable`, `serves_in_place`, `fattn_kv_pair_native_host`) |
+> | `ggml-cuda-slab.cu` | 3 | 6 | **inversions** (`evict_slab_range` ×4, `residency`, `resident_bytes`) |
+>
+> So the debt to pay is **12 call sites over 7 functions in 2 files** (the map said 5, because
+> `moe_cache_residency` / `moe_cache_resident_bytes` were never in the symbol index — `measure.py`'s FUNC
+> regex misses a declaration whose return type sits on the previous line; hardening that is owed to T6).
+>
+> **The blocker, and why it is a decision rather than a chore:** the hook table cannot be installed with
+> `fattn_kv_pair_native_host = nullptr`.  That pointer answers `ggml_backend_cuda_fattn_stage_bound`, and a null
+> entry there would make it report a non-zero bound again — issue #367's flat reserve, **eight layers of
+> offload on a 12 GiB card**.  A table is therefore complete-or-absent: either the FA family (F3) also installs
+> that one pointer when it initialises, or the hooks TU keeps that single call direct until the FA step lands.
+> *(A first attempt took the naive route and was reverted rather than built; the development tree is back at the
+> T3 commit `7b1062a7d`.)*
+>
+> **Step plan (1 session + gates):** extend the T3 table to 7 entries (done in the reverted attempt, 10 minutes
+> of work), have the engine install it (file-scope initialiser so it precedes any model load), add the FA
+> pointer from the FA family's init, rewrite the 10 call sites with a "not ours" branch, then
+> `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-prefill-logits.sh` and the text arms — all of which must be
+> identical to `bin-r382-ref`.
+
 For each family in `FOUNDATIONS.md` `F3`: `git mv`/split the code into its own TU + header, leave the seam
 calls behind. **Verbatim moves.** Per family: build, text arms, and — where the family's code is hot — an
 op-level A/B (`test-backend-ops perf`) proving the new TU is not slower than the old placement. The
