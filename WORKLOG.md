@@ -16,6 +16,36 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.023 (r379-wip) -- `state-stage-per-device` STEP 7.2: ONE walker -- the meta backend's read and write consume the split plan, and the oracle caught a latent write asymmetry
+
+**What.**  `steps/0008-one-walker.patch`: `ggml-backend-meta.cpp` walked the split geometry three times (the write,
+the read, and step 1's plan).  The write and the read now consume the plan through one helper
+(`ggml_backend_meta_plan_pieces`), so the geometry is interpreted once, the direction is stated once (`mirrored`), and
+the ragged ends of a write are the plan's own geometry (one one-row plan per ragged row, clipped).  ~341 lines of
+duplicated walk became ~120.  Kept and NAMED as not-geometry: `SPLIT_AXIS_PARTIAL` (every device holds the same
+numbers, the caller's are their sum, so a write divides by the contributor count -- the plan distributes bytes, it does
+not scale them) and the fused tail zero-fill (policy, writes bytes the caller did not ask for).
+
+**Why it matters, measured.**  Step 4's MIRRORED bug was a consumer re-deriving a direction from a read-shaped list.
+The oracle now holds the plan to BOTH implementations: `tests/test-backend-meta-plan.cpp` gained a write direction per
+case (write through the buffer, scatter the same blob through the plan, require every device slice to match byte for
+byte), **24/24** over 2 and 3 devices x column/row/deep splits x segments+repeats x `Q8_0` x sub-windows x MIRRORED.
+On its first run it aborted: **a windowed write to a row-split (axis-1) 2-D tensor was impossible** -- the setter's
+chunk unit there is `nb[2]`, the whole tensor, so any smaller window tripped its alignment asserts.  The getter has a
+special case for exactly that shape (the MTP draft head's row subset) and the setter never did; nothing in the delivery
+writes such a window today, so it was a latent asymmetry of precisely the class the collapse removes, and it now works.
+
+**Verified on the step-8 build.**  Flash-Next state arm x8 pair `05b1745d26b4`/`e87d5320af4b` (= every earlier step),
+`tight 48 + one-row 589`, 144 `arm=tight`, 0 per-row; 3 devices `1a0016a842ef`/`e87d5320af4b` (= step 5/7.1); 1 GPU
+Flash-Next with host experts pinned `a2731686e343`/`e87d5320af4b` (= step 7.1), no per-device line, no assert;
+35B + DFlash2 `draft acceptance = 0.95833` (= before).  `gate-state-pipe` **0.36x** sync and **0.43x** with
+`KV_WINDOW=4096`, 5/5 cycles byte-identical on every arm; `gate-meta-seg-drain` (90 drains, one text over 4 loads);
+`gate-ckpt-reuse`; `gate-spec-reuse-window` (6/6 turns); `gate-prefill-logits` **mean KLD 0.000000, same-top-p 100 %**;
+`check-gpu-faults` clean.  `tests/test-llama-context` and the delivery's own gates are owed at promotion.
+
+**Series.**  `0000`..`0008` applied in order to a pristine `git archive` of the amended delivery tip (`3a4a96b61`,
+tree `8e21d5625`) reproduces the campaign tree byte for byte.  Nothing in `patches/`, no block, no knob moved.
+
 ## 261128.022 (r378 amendment) -- block 09: `uses_dft()` now names `draft-dflash2` and `draft-lilicorr` -- the re-base forgot them, and an arm was measuring `none` in their name
 
 **The defect.**  `common_params_speculative::uses_dft()`/`has_aux()` (delivery code, block 09, 2026-10-21) gate the draft

@@ -339,8 +339,17 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    3 devices, and 1 GPU (the path declines, zero per-device lines).  Still owed: the switch's **deletion** and the
    single-region path's removal after one release; and (7.3) **neither** `rows_to_host` arm may be deleted, because
    the kill-switch census reaches `per-row` (144 / 1 760 reads) and the gate's synchronous arms reach `staged`
-   (440).  The one-walker refactor (7.2) is left as its own session: it rewrites the meta backend's two walkers,
-   which is where step 4's MIRRORED bug came from.
+   (440).  **The one-walker refactor (7.2) is DONE 2026-11-28** — `steps/0008-one-walker.patch`,
+   [`logs/step8-2026-11-28/SUMMARY.md`](logs/step8-2026-11-28/SUMMARY.md): `ggml_backend_meta_buffer_set_tensor` and
+   `ggml_backend_meta_get_tensor_impl` now consume `ggml_backend_meta_split_plan` through one helper, so the geometry
+   is interpreted once and the direction is stated once (`mirrored`); ~341 lines of duplicated walk became ~120.  The
+   oracle gained a WRITE direction per case and holds the plan to both implementations (24/24, 2 and 3 devices), and
+   it immediately caught a latent asymmetry the delivery still ships: **a windowed write to a row-split 2-D tensor
+   was impossible** (the setter's chunk unit there is the whole tensor) — the getter had the special case, the setter
+   never did, and nothing in the delivery writes such a window today.  `SPLIT_AXIS_PARTIAL` (a scaled broadcast, not a
+   geometry) and the fused tail zero-fill (policy that writes bytes the caller did not ask for) stay named and
+   separate.  Gates on the step-8 build: state-pipe 0.36x / 0.43x windowed, `gate-meta-seg-drain`,
+   `gate-ckpt-reuse`, `gate-spec-reuse-window`, prefill-logits KLD **0.000000**, every state arm's text unchanged.
 
 ## 6. The gate ladder (what promotion owes)
 

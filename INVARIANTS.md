@@ -4556,3 +4556,32 @@ decision.
 **Record.** `wip/state-stage-per-device/logs/step7-2026-11-28/` (`SUMMARY.md`, `out-default-on`, `out-killswitch`,
 `out-default-3dev`, `out-onedev`, `gate-default`, `gate-default-window`); `steps/0007-default-on.patch`; the series
 `0000`..`0007` applied in order to a pristine `git archive` of the release tip reproduces the campaign tree exactly.
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.023) — one walker: the split geometry was described three times, and the oracle that shows it also found a write path that could not write a window (`wip/state-stage-per-device/` STEP 7.2)
+
+1. **A geometry described N times diverges N-1 ways, and the divergence is silent.**  `ggml-backend-meta.cpp` walked the
+   split geometry in the write (`buffer_set_tensor`), in the read (`get_tensor_impl`) and, since step 1, in
+   `split_plan`.  Step 4's MIRRORED tear was one instance (a consumer re-derived the direction from a read-shaped list);
+   the plan's own comment had said the getter "keeps its own code until the state path consumes the plan", i.e. the
+   duplication was scheduled to be removed and was not.  Both now consume the plan through one helper
+   (`ggml_backend_meta_plan_pieces`): the geometry is interpreted once, the direction is stated once (`mirrored`), and a
+   ragged write is one one-row plan per ragged row instead of a fourth walk.  ~341 lines became ~120.
+2. **The oracle must drive the IMPLEMENTATIONS, not the arithmetic.**  `tests/test-backend-meta-plan.cpp` applied the
+   plan by hand; it now also WRITES each case's window through the buffer and scatters the same blob through the plan,
+   requiring every device slice to match byte for byte (and fanning a `mirrored` piece out to all devices).  That is
+   what makes the plan the reference rather than a parallel description.
+3. **It immediately found a write that could not happen**: a windowed write to a row-split (axis-1) 2-D tensor was
+   impossible — the setter's chunk unit on that axis is `nb[2]`, the WHOLE tensor, so any smaller window failed its
+   alignment asserts.  The getter carries a dedicated branch for that shape (the MTP draft head's row subset) and the
+   setter never did; nothing in the delivery writes such a window today, so it was latent.  Two asymmetries in one
+   direction pair is the normal state of duplicated code, not an unlucky exception.
+4. **What is NOT geometry, and must not be folded into the plan**: `SPLIT_AXIS_PARTIAL` (every device holds the same
+   numbers and the caller's are their SUM, so a write divides by the contributor count — the plan distributes bytes,
+   it does not scale them) and a fused tensor's tail zero-fill (a write *policy* that zeroes bytes the caller did not
+   ask for, inside the first 512 bytes of each device chunk).  Both stay in the write path, named.
+5. **A `ggml_nbytes(tensor) / row_stride` bound, not `ne[1]`**, is what a flat row index needs: a model load writes
+   dims 1..3 as one contiguous row range of an axis-0 split tensor, so bounding partial rows by `ne[1]` aborts the load
+   (measured: the first step-8 run died in `load_all_data`).
+
+**Record.** `wip/state-stage-per-device/logs/step8-2026-11-28/SUMMARY.md` and the gate/arm dirs there;
+`steps/0008-one-walker.patch`; `tests/test-backend-meta-plan.cpp` (24/24, both directions); README §5 item 7.

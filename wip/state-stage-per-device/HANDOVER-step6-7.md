@@ -15,8 +15,11 @@
 >   `bin-r378base`).
 > * **Step 7.1 is done**: `LLAMA_STATE_STAGE_PER_DEVICE` defaults **ON** and `=0` is the kill switch
 >   (`steps/0007-default-on.patch`, [`logs/step7-2026-11-28/SUMMARY.md`](logs/step7-2026-11-28/SUMMARY.md)).  Still
->   open from §5: the switch's + the single-region path's **deletion** (one release after the flip), the one-walker
->   refactor (7.2 — its own session), and the promotion/block decision (the maintainer's).  §5.3's answer: **neither**
+>   open from §5: the switch's + the single-region path's **deletion** (one release after the flip), and the
+>   promotion/block decision (the maintainer's).  **7.2 (the one-walker collapse) is DONE too**: the read and the write
+>   now consume `ggml_backend_meta_split_plan` through one helper (~341 lines -> ~120), the oracle drives both
+>   implementations in both directions (24/24) and it caught a latent write asymmetry (a windowed write to a row-split
+>   2-D tensor was impossible) -- `steps/0008-one-walker.patch`, `logs/step8-2026-11-28/SUMMARY.md`.  §5.3's answer: **neither**
 >   `rows_to_host` arm may be deleted (the kill-switch arm reaches `per-row` 144 times, the gate's synchronous arms
 >   reach `staged` 440).
 > * A 1-GPU inertness arm exists on Flash-Next itself: `-ncmoe 48 -lme mirror --lazy-mode off` fits the 70 GiB
