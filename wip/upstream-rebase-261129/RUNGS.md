@@ -25,7 +25,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R02 | 02 | `c6fa98a0e` | 2 | | **DONE 2026-11-29** — `ab0f471aa`; unions (`rs_replay` + `n_rs_batch` in `llama-cparams.h`, both new tests in `tests/CMakeLists.txt`); text `1c5d32ac537d`; `test-speculative-adaptive` PASS |
 | R03 | 03 | `b12e00817` | 16 files / 23 regions | **D4 OPEN**, D5 | **DONE 2026-11-29** — `160543524`; text `1c5d32ac537d`; `GATED_DELTA_NET` op matrix PASS (one test-tolerance amendment, §R03.4); build green.  With MTP the target now reports `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`: upstream replay is the live rollback path and the delivery's snapshot path is a fallback — D4 |
 | R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `511b7a360`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
-| R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **IN PROGRESS 2026-11-29** — cherry-pick resolved in 8 of 12 files; the ported tree is preserved at `refs/wip/r05-port` / branch `wip-r05-port` (`8e8f68eca`) with the ladder back at `511b7a360`.  Outstanding: `fattn-mma-f16.cuh` (band + derived/kq_blocks), `fattn-tile-gqa6-fold.cuh` re-sync, `ggml_cuda_fattn_mma_kv_type()`, then generate/build/verify.  See §R05 |
+| R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **DONE 2026-11-29 (second session)** — `9ed4ac768` + rung repair `329216db3`; 306 files / +6397/−837 (32 non-instance files); text `1c5d32ac537d` at f16, bf16, q8_0 and q5_1, `aa6691ba9089` at iq4_nl and q4_0 (== bin-r04 and bin-r382); 3-GPU `-sm tensor` q8_0 `1c5d32ac537d`; `FLASH_ATTN_EXT` **7700/7700**; prefill KLD **0.000000 / 100.000 %** vs an R04-recorded base; gate 50 **PASS** (fold census absent on gfx1201); pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 vs bin-r04 (noise).  Two port bugs found and fixed (quant base pointers, `kv_rows` in the mma) — see §R05.6 |
 | R06 | 06 | `e36c79674` | 1 | D8 | not started |
 | R07 | 07 | `255178d60` | 3 | D8 | not started |
 | R08 | 08 | `388c0b282` | 8 | D2, D9, D10 | not started |
@@ -243,7 +243,7 @@ re-synced to the new tile kernel.
 
 ---
 
-# R05 — block 05, FA band + native quantized K/V + derived kq mask  ·  **IN PROGRESS (2026-11-29)**
+# R05 — block 05, FA band + native quantized K/V + derived kq mask  ·  **DONE 2026-11-29** — `9ed4ac768` + `329216db3`
 
 `git cherry-pick 015b1fb31` conflicted in **12 files / 73 regions** plus the usual
 `template-instances/` rename noise (all generated — resolved by fixing the generator and regenerating).
@@ -386,3 +386,94 @@ Then, in order:
 **Estimated remaining work:** the union in conflicts 4/6/8 (band ring staging over the typed loader) is the
 only piece that needs invention rather than transcription; everything else is mechanical.  Roughly one
 focused session plus the build/verify cycle.
+
+## R05.6 What the second session actually had to invent or fix (read this before R06)
+
+The rung landed as **two** commits: `9ed4ac768` (block 05's own port) and `329216db3` (the rung repair).
+Both are squashed into block 05 at R18.  The last session's estimate ("conflicts 4/6/8 are the only piece
+that needs invention") was right about the *mma conflicts* and wrong about everything else: the ported
+WIP tree did not build, and two of the failures were correctness bugs in the port, not typos.
+
+**Landed as designed.**  `ggml_cuda_fattn_mma_kv_type()` in `fattn-rdna.cuh`; the 25 mma conflicts
+resolved by the §R05.4 table (the delivery's file as the base, upstream's two deltas ported on, the band
+ring staging unioned with the typed loader, the `fattn_kv_native_t` struct dropped — the typed K/V pointer
+*is* the operand); the D11 untyped-TU + runtime-pair dispatch (`..._case` → `..._case_typed`, the
+`DECL_*` macros untyped); the D12 slots; the fold re-expressed as `flash_attn_tile<..., gqa6_fold = true>`
+in its own TU with the launcher reduced to ~90 lines.
+
+**Findings, in the order they bit (all fixed in `329216db3`).**
+
+1. **A quantized K/V base pointer was off by 17x.**  `launch_fattn` hands the kernel its row strides in the
+   instance's *stride unit*: T elements for a 2-byte operand (`nb[1]/sizeof(half2)`), **BYTES** for a
+   quantized one (its `T_K_stride` is `char`, because a row is not a whole number of blocks for heads
+   40/72/112).  Both kernels added those strides to a **typed** pointer (`K_h2 = K + s13*seq + s12*z`), so
+   a q8_0 instance walked 34/2 = 17 rows too far per sequence/head step: the tile kernel **faulted**
+   (`FLASH_ATTN_EXT` q8_0 → `Memory access fault`, kernel `flash_attn_tile<128,128,2,1,…>`), and the mma
+   read the wrong head (q8_0 decode text differed from every other build).  Fix:
+   `ggml_cuda_fattn_kv_stride_unit<type, T>()` (%1 for a quantized operand, `sizeof(T)` otherwise), applied
+   to `K_h2`/`V_h2` in the tile kernel, the mma kernel (3 sites) and the mma's band block.
+   **The 2-byte arithmetic is unchanged**, which is why only quantized caches were affected.
+2. **A head-dim offset cannot be a pointer advance through a block row.**  `flash_attn_load_tile` advanced
+   `K_h2` by `k_KQ_0` elements; for a block type that is only valid when the offset is block-aligned, and
+   it is not in general (`nbatch_K` is 40 for head 80, 24 for some rows).  The offset is now a parameter
+   (`el_off`, default 0) that the *quantized* loader consumes and hands to the dequantiser
+   (`fattn_dequantize_el(row, tmp, el_off + el)`); a 2-byte operand keeps the pointer advance
+   (`KV + el_off/2`), so every existing call site reads as before.  After 1+2, native quantized K/V is
+   **text-identical to the staged F16 path and to bin-r04 / bin-r382**.
+3. **The `kv_rows` row-list form was silently ignored on AMD** (42 FAIL on the matrix, all `type_KV=f16`,
+   `n_cells`/`n_slices`).  Upstream gates the indirect row fetch to Turing with a `FIXME` ("causing
+   performance regressions on AMD/V100"), but this tree **dispatches** the rows form to the mma on AMD too
+   (block 05's own chooser block, byte-identical to the delivery), and the delivery's
+   `flash_attn_ext_f16_load_tile_rows` — which the port deleted — used to read the list.  `KV_indirection`
+   is now unconditionally true: one uniform `indices ? … : …` select per row, null on every dense form.
+   pp2048/tg128 measured within noise of bin-r04 afterwards.  **This is the port decision most worth a
+   second opinion** (see §R05.7 item 1).
+4. **The fold needed its launcher written, not just its kernel re-expressed.**  The WIP tree's
+   `fattn-tile-gqa6-fold.cuh` was still the 1233-line copy (referencing loaders that no longer exist), and
+   nothing dispatched the fold at all.  Both are in `329216db3`: the copy is gone, the launcher is
+   `flash_attn_tile<256,256,1,8,…,Q8_0,Q8_0,…,gqa6_fold=true>` + `launch_fattn<…, force_split=true>` with
+   the unfolded ncols2=2 split pinned, and `launch_fattn_tile_switch_ncols2` dispatches it.  The copy's
+   `fold_defer_rescale` (an F16-accumulator rounding-order tweak) was **not** carried: the ported kernel
+   runs the ordinary rescale, and gate 50's decode-width KLD point reads the same numbers in both arms.
+5. **The r268 `has_mask` amendment was missing** from the ported tile ncols2 dispatch (`mask &&` instead of
+   `ggml_cuda_flash_attn_ext_has_mask(KQV) && (mask == nullptr || mask->ne[2] == 1)`).  Restored: a derived
+   op was taking the `ncols2 = 1` variants, which on the 320/576 rows is a `GGML_ABORT`.
+6. **`ggml_cuda_fattn_kv_advance` / `_block_elems` never existed.**  The WIP tree referenced them from
+   `fattn-tile.cuh`; the HANDOVER claimed they were in `fattn-common.cuh`.  They were written, then
+   *removed* again once finding 2 replaced the advance with `el_off`.
+7. **The `f8_e4m3` tile instances are unreachable** — `ggml_cuda_fattn_tile_type()` maps an f8_e4m3 cache to
+   the F16 instance (the launcher stages it) and upstream's typed loader has no f8_e4m3 arm.  Dropped from
+   `TYPES_KV_TILE_PAIRS` (−12 TUs); the vec kernel keeps the type.  Also dropped: the dead
+   `fattn_kv_native_t` struct and `FATTN_KV_NATIVE_PER_OPERAND` the deleted loader family left behind.
+8. Port gaps in files the previous session "resolved": a missing closing brace for the `!q_global` Q-staging
+   branch in `fattn-tile.cuh` (the file did not compile at all), `build_rs_inp_impl`'s
+   `hparams`/`cparams` arguments in `llama-graph.cpp`, and `gqa_ratio_eff` (gone from upstream — the
+   chooser keeps upstream's `ncols2`, which is the same quantity on a power-of-two GQA ratio and the
+   delivery's own divisor rule on RDNA4 with GQA 6).
+9. **The delivery's `#32407` rotation is dropped**, as the delivery itself decided at r268 (`patches/README.md`
+   block-05 row, "D16: the delivery's FA iteration model wins over upstream's #32407 rotation").  The merge
+   took the delivery's iteration model, so `rotate` / `kb0_max` / `kbc_tile` are absent — that is intended,
+   not a lost hunk.  The multi-stage K preload uses `k_VKQ_0 + nbatch_fa` (no wraparound without rotation).
+
+**Verification (all of it green).**  Text at f16 / bf16 / q8_0 / q5_1 = `1c5d32ac537d`, iq4_nl / q4_0 =
+`aa6691ba9089` (both equal bin-r04's and bin-r382's own numbers for those arms); 3-GPU `-sm tensor` with
+q8_0 = `1c5d32ac537d`; `test-backend-ops -o FLASH_ATTN_EXT` **7700 OK / 0 FAIL, 2/2 backends**;
+`gate-prefill-logits.sh` against a base **recorded from bin-r04**: mean KLD **0.000000**, same-top-p
+**100.000 %**; `gate-gqa6-fold.sh` **PASS** (arms A/B identical text and FA matrix, arm C 0.000428 /
+99.804 % in both arms against an r382-recorded base, and **no fold census on gfx1201** — the RDNA4 refusal);
+pp2048 7455.2 ± 45.1 vs 7499.6 ± 51.4 and tg128 91.39 ± 0.08 vs 91.54 ± 0.41 (bin-r04).  Snapshot
+`build-rocm/bin-r05`.
+
+## R05.7 Open questions for the maintainer (NOT fixed, deliberately)
+
+1. **`KV_indirection = true` unconditionally** (finding 3).  Correctness-first, and measured free on this
+   box, but upstream disabled it on AMD for a reason.  The alternative is a `use_kv_rows` kernel template
+   parameter (double the mma instantiations) or refusing the rows form on AMD (which turns a
+   `LLAMA_KV_ROWS_DISABLE=0` user into a CPU fallback).  Decide before the final cut.
+2. **`ggml_cuda_fattn_native_type_from_kernel<type_KV>()`** (`fattn-rdna.cuh`) now has no users — its only
+   caller was the deleted fold copy.  Kept for the maintainer's call (it is the natural companion of the
+   `FATTN_KV_NATIVE_*` enum, which IS still live).
+3. **`TODO` #396** (typed vs untyped mma TUs, and whether the fold stays an instantiation) now has its
+   answer for the fold: the `gqa6_fold` instantiation is in its own TU with 256 threads, i.e. its VGPR
+   allocation cannot move the ordinary instances.  That is the measurement #396 wanted; the *tile* count
+   is unchanged (96 instances, −12 for f8_e4m3).

@@ -261,3 +261,50 @@ delivery's unconditional `half2` read is correct there.  **Non-issue; no block-0
 port keeps `&& !use_bf16` anyway as a *local invariant guard* (the global buffer is `half2`, the BF16 tile is
 `nv_bfloat162`) so that enabling the pair later on another arch cannot silently run F16 arithmetic on BF16 bit
 patterns — the comment in `fattn-tile.cuh` says exactly that, and cites this entry.
+
+---
+
+## D14 — the mma's `KV_indirection` on AMD: the delivery's row-list reader was deleted by the port  ·  **RESOLVED IN R05, flagged for the final cut**
+
+**Claim.**  `kv_rows` (upstream `#29510`, `src[5]` = a per-mask-column compacted cell list) is dispatched to
+the **mma** kernel by this delivery's own chooser block (`fattn.cu`, "only the MMA kernel reads K/V through
+kv_rows"), whose `mma_rows` gate accepts AMD WMMA.  The kernel reads that list only when the compile-time
+`KV_indirection` is true, and upstream sets it from `use_sparse` on everything but Turing, with a `FIXME`
+that the indirect row fetch costs a little on AMD/V100.  The delivery did not depend on that flag: it had
+its own `flash_attn_ext_f16_load_tile_rows` (instantiated with `use_indices = true`), which the R05 port
+deleted with the rest of the loader family.
+
+**Evidence.**  At R05 the whole `FLASH_ATTN_EXT` op matrix failed on exactly the rows form: 42 FAIL, all
+`type_KV=f16`, all `n_cells`/`n_slices` (`test_flash_attn_ext_kv_rows`), NMSE ≈ 1.5-1.8, i.e. wrong rows
+rather than rounding.  bin-r04 (no `kv_rows` chooser block, so the op took another path) passed.  Every case
+went green with `KV_indirection = true`.
+
+**Resolution taken (MERGE, correctness first):** `KV_indirection` is unconditionally `true` in
+`flash_attn_ext_f16_iter` / `_process_tile`.  On a dense form `indices` is null, so the cost is one uniform
+select per row; measured pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 against bin-r04, i.e. inside the noise.
+
+**Why this is flagged and not simply closed:** upstream's `FIXME` is a real measurement, and the delivery's
+`LLAMA_KV_ROWS_DISABLE=0` opt-in is itself a *measured loss* on RDNA at every shape (r359) — so this path
+exists to be correct, not to be fast.  The two alternatives both cost something:
+
+1. a `use_kv_rows` template parameter on the mma kernel (the delivery's model) — doubles the mma kernel
+   instantiations per TU (softcap × sparse × rows), which is the cost D11 exists to avoid;
+2. refuse the rows form on AMD in the chooser — then a user who sets `LLAMA_KV_ROWS_DISABLE=0` loses flash
+   attention entirely (CPU fallback) instead of getting a slightly slower kernel.
+
+Option "indirect unconditionally" is what shipped in R05.  Revisit if the final gate ladder shows a decode
+regression on a rows-enabled configuration, or if `TODO` #396 chooses typed mma instances (in which case the
+rows form can have its own instance for free).
+
+## D15 — the padded GQA-6 fold: instantiation, not copy  ·  **DONE (R05), answers half of `TODO` #396**
+
+The fold is now `flash_attn_tile<DKQ 256, DV 256, ncols1 1, ncols2 8, …, Q8_0, Q8_0, use_kv_rows false,
+gqa6_fold true>`, one TU, 256 threads, with the unfolded ncols2 = 2 split pinned through `launch_fattn`'s
+`forced_parallel_blocks`.  The 1233-line copy is gone.  The copy's `fold_defer_rescale` (round the PV product
+first, then one FMA, to match the *unfolded* F16 rounding order) was **not** carried: the ported kernel runs
+the ordinary rescale, and gate 50's decode-width KLD point reads identical numbers in both arms
+(0.000428 / 99.804 %), so the tweak was not load-bearing at that resolution.
+
+`TODO` #396's VGPR question is therefore answered for the fold (its own TU ⇒ the ordinary instantiations'
+register allocation cannot move); the *tile count* also dropped from 108 to 96 TUs because the unreachable
+`f8_e4m3-f8_e4m3` tile instances were dropped (see `RUNGS.md` §R05.6 item 7).
