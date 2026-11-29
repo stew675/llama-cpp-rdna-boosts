@@ -4690,3 +4690,36 @@ pinned probe at load):
 
 **Record.** `WORKLOG.md` 261129.008-009; `benchmarks/2026-11-29-stage-fill-keepup.md`;
 `scripts/gate-stage-keepup.sh`; `utilities/h2d-latency/`; GitHub issues #388, #389.
+
+### r381 — host link state is part of the measurement, and it is the one thing that explains a per-copy latency gap at equal bandwidth
+
+The staged-fill work found a 2.2x per-copy latency gap between this box and the reporter's at **equal** large-copy
+bandwidth, and that gap is not the link's width, its generation, or the chipset hop:
+
+| measurement | this box (GPU0 / GPU1) | the reporter's (PCIe 3.0 x16, Windows) |
+|---|---:|---:|
+| 512 MiB pinned H2D | 28.8 / 14.4 GB/s | 12.5-13.3 GB/s |
+| 4 B round trip | 37 / 39 us | **84 us** |
+| 2 MiB pinned copy | 108 / 181 us | **249-274 us** |
+| overhead over the transfer at 2 MiB | ~35 us | **~100-220 us** |
+
+1. **Width is excluded by the bandwidth**, and the generation is excluded by the same number: a real x4 link reads
+   14.4 GB/s here (GPU1), which is what the reporter also reads, so his link is at least as wide as an x4 slot.
+2. **The chipset hop is excluded by its magnitude.**  The only published per-hop figures for a GPU behind an AMD
+   chipset (B650/X670E PROM21, Windows) are **+0.57 to +0.92 us per access** (Chips and Cheese, GPU->host latency
+   over a host-coherent buffer).  That is two orders of magnitude below his 47 us excess per round trip.  A chipset
+   bridge is a real penalty and it is not this one.
+3. **What is left is link-power-state exit latency**, whose specification is the only mechanism in range: ASPM L1 is
+   2-100 us, L1.1/L1.2 add PLL re-lock and reach hundreds of us to milliseconds, and an AMD document on the same
+   mechanism notes L0s/L1 transitions produce *correctable* errors (replay) rather than failures.  Deep package
+   C-states and an enabled IOMMU add to the same class.  A community measurement on an **R9700** reports
+   `pcie_aspm.policy=performance` worth **+10.8 %** decode on a dense model (per-transaction latency on many small
+   reads) and near 0 on a MoE, i.e. exactly the shape-dependence a per-copy cost produces.
+4. **This box is measured with all three of those host features OFF**, which is why its floor is 37 us:
+   `/proc/cmdline` carries `pcie_aspm=off iommu=off processor.max_cstate=2`.  **Any number this repo quotes is a
+   number under that hygiene**, and a box that leaves ASPM at `powersave` (the module default, and what a distro
+   ships) or runs with the IOMMU on can differ by tens of percent on a latency-bound arm with no code change.  State
+   the hygiene beside the number, or the comparison is not one.
+
+**Record.** `WORKLOG.md` 261129.008; `benchmarks/2026-11-29-stage-fill-keepup.md`; `utilities/h2d-latency/`;
+GitHub issue #388.
