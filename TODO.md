@@ -119,7 +119,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 
 ## Handle numbering
 
-**New handles append after the highest issued so far, so the next free handle is `#400` (`#399` is the aged `gate-mwr-exact.sh` pre-r324 text anchor, below) (`#397` is the block-layer dependency / MMB-cache hoist follow-up, `#398` the few-row MMQ WMMA band-purity question) (`#395` is the old state path's deletion below, `#396` the deferred FA instantiation-structure campaign, `#394` is the qwen4exp
+**New handles append after the highest issued so far, so the next free handle is `#400` (`#399` was the aged `gate-mwr-exact.sh` pre-r324 text anchor: **issued and CLOSED the same day**, 2026-11-29 -- the maintainer ruled the anchor stale on the evidence in `WORKLOG.md` 261129.024, and the gate re-baselined and re-run green) (`#397` is the block-layer dependency / MMB-cache hoist follow-up, `#398` the few-row MMQ WMMA band-purity question) (`#395` is the old state path's deletion below, `#396` the deferred FA instantiation-structure campaign, `#394` is the qwen4exp
 embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two-arm server's r369 port, CLOSED at r371-beta (WORKLOG.md 261127.023), with one wake left: the 3-device `-sm tensor` shapes and the Meta `stage_input` ring were unreachable on the box the port was verified on; `#390` the `0100` host-expert pair livelock it refuses, `#392` the credit-trailer backfill, CLOSED at r370 (WORKLOG.md 261127.021), `#389` was the `0100` port and is CLOSED at r369 (WORKLOG.md 261127.019), `#388`/`#387`/`#386`/`#385` are the r369 plumbing rows, `#383` is the tool-text protection's role-scoped limitation, `#382` its parked redesign, `#381` was block 17's owed gfx1100 arm and is CLOSED at r372 (`WORKLOG.md` 261127.025, the `fingon` gfx1100 run: 12/12 arms, NMSE exactly 0), `#380` is block 17's unverified CUDA build, `#379` is the whole-graph reader-count cache the matchers still owe, `#378` the two-arm server's corruption under heavy load, `#377` the missing `gate-seqpar` prefill-logit base, `#376` the block-17 promotion-time fold, `#375` the cache-off page fault).  `#364`-`#372` and `#374` were issued for the block-17 follow-ups and **retracted (void) on 2026-11-23**; a number is never reused.**  `#NN` is a permanent handle: a `WORKLOG.md` entry that cites `TODO #74` still means the same
 subject after that item has closed and left this file.  The recent ones, so the sequence is auditable:
 
@@ -627,25 +627,3 @@ delivery side, a `supports_op`/placement rule that keeps that mask on the host.
 
 **Re-entry:** when upstream fixes it, or when a Gemma4 shape enters a release gate (no gate currently drives two concurrent
 requests on a Gemma4 model, which is why this survived).
-
-### #399 — `gate-mwr-exact.sh`'s pre-r324 text anchor has aged: the gate is RED on every build, including the r382 reference
-
-Found while paying T4's hosted pairs (patch-restructure, WORKLOG.md 261129.023).  The gate's arm
-`GGML_CUDA_MWR_EXACT=0 GGML_CUDA_MWR_FOLD_FIRST=0` (the "before" arm, `BEFORE_HASH`) must equal the pre-r324 build's text;
-it reads **`862 chars d6c6f8229956`** where the recorded anchor is **`bd111389f051`**.  Every other check the gate owns
-is green (census `fold=163 aside=163 decline=0`, `default == the unfused chain` `1000 chars 9a4e51a510e7`, `EXACT=0`
-moves the text, the dense model identical, the host-expert shape identical, GPU journal clean).
-
-**It is not a regression**: the pristine r382 reference build (`~/llama-r382-ref/build-rocm/bin-r382-ref`) reads the
-identical `d6c6f8229956` for that arm, measured directly (`~/.cache/rdna-boosts/t4/logs/ref-before.log`).  The anchor
-was recorded at r324 and the text has moved since — through a change that legitimately touched the unfused path, or
-through one of the many steps between.  The gate's own header says "re-record only on a deliberate re-baseline", which is
-why nobody has: re-recording it silently would delete the only evidence of what the two kill switches restore.
-
-**The decision is the maintainer's**, and it is one of three: re-baseline the anchor on r382 (and say so in the gate
-header), bisect which change moved the arm and re-anchor from *that* build's predecessor, or retire the arm and keep the
-`default == the unfused chain` check that carries the real claim.  Until then `gate-mwr-exact.sh` cannot be a release
-gate that gates anything: it fails for a reason unrelated to the change under test.
-
-**Re-entry:** any release cut, or the next change to the MWR fold's arithmetic (`ggml_cuda_mwr_exact`, the fold's
-`red_contract`, `moe_weighted_reduction_f32*`).

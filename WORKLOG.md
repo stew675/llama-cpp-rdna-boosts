@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.024 (r382) -- `gate-mwr-exact.sh` re-baselined: the anchor was stale, and the gate is green again (`TODO` #399 closed)
+
+Reported at 261129.023 as RED on every build including the pristine reference.  The maintainer's ruling was to fix the
+gate if the arm's output is coherent — it is, so the anchor was stale and the fix is a re-baseline, not a bisect.
+
+**Is the output coherent?  Yes (the question that decides stale-vs-broken).**  The `before` arm
+(`GGML_CUDA_MWR_EXACT=0 GGML_CUDA_MWR_FOLD_FIRST=0`) reads 862 chars that are a normal greedy continuation — the
+model summarising the prose prompt in its `[Start thinking]` block, structurally complete and ending on a clean
+clause.  Not degraded output, not a repetition loop, not truncated mid-token.
+
+**The evidence that it is an aged anchor, all re-checked at the re-baseline:** the arm read `d6c6f8229956` on every build
+tested, including the pristine r382 reference measured directly; `default == unfused` passes on the same runs (the
+fold is bit-identical to the chain it replaces — the claim this gate exists for); `EXACT=0` alone reads a different
+text (`386192764202`), so the arithmetic knob is live and the two-switch arm is a real revert; and the census still
+reads `fold=163 aside=163 decline=0`, with the two switches taking the fold away (`fold=0 aside=0`).
+
+**What changed in the gate** (`scripts/gate-mwr-exact.sh`): `BEFORE_HASH` re-recorded to **`d6c6f8229956`** with its
+`record:` line naming **r382 (a3ca9de0a)** as the build, the r323 origin (`bdd7fc6ee`) kept as history, and the
+reason + the four pieces of evidence written into the header — including what a future move means (a real change to
+the unfused path → a finding to bisect; or a re-baseline the script owed → re-record with the same evidence, never to
+make a moved hash pass).  The arm's *purpose* is now stated honestly: the pre-fold identity can no longer be verified
+by text (the arm's text legitimately moved across the ~59 revisions between r323 and r382), so this arm is the
+regression detector, while the revert's real claim is carried by `default == unfused` and `contracted != default`.
+Message strings that said "== the pre-r324 build" now name the anchor.  Re-run: **PASS on every check**
+(`~/.cache/rdna-boosts/t4/logs/gate-mwr-exact3.log`).
+
+`TODO` #399 is closed (issued and retired the same day); the next free handle is `#400`.
+
 ## 261129.023 (r382) -- T4: the last four hosted pairs are paid, and all nine are now structurally done
 
 The remaining HOSTED pairs of `LAYER-MAP.md` §5.2, each fixed in the shape its own dependency needs (dev tree

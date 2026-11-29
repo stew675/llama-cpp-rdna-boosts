@@ -34,7 +34,14 @@
 #                     GGML_CUDA_DISABLE_FUSED_ADDMUL=1  (the graph's own MUL / VIEW / ADD chain: THE ORACLE)
 #        default    must EQUAL `unfused`.
 #        before     = GGML_CUDA_MWR_EXACT=0 GGML_CUDA_MWR_FOLD_FIRST=0 must EQUAL the recorded `BEFORE_HASH`
-#                   (the pre-r324 build's text): the two kill switches are a true revert.
+#                   -- the two kill switches together are a stable, distinct, reproducible text.  The anchor is the
+#                   PRE-FOLD-ARITHMETIC reference and it was RE-BASELINED AT r382 (2026-11-29): it was recorded at
+#                   r323 and the arm's text legitimately moved over the ~59 revisions in between, so a text
+#                   equality against r323 could no longer hold on any build (the pristine r382 reference reads the
+#                   new value too).  See `record:` below for the evidence that this is an aged anchor and not a
+#                   broken revert -- and note that the revert's REAL claim is carried by the checks around it:
+#                   `default == unfused` (the fold is bit-identical to the chain it replaces) and
+#                   `contracted != default` (the knob is live).  This arm is the regression detector on top.
 #        contracted = GGML_CUDA_MWR_EXACT=0 alone must DIFFER from `default`: the sum really moves with the knob,
 #                   so the equality above is not passing on a knob that does nothing.
 #      `before != default` is the non-vacuity check: a shape on which the two arithmetics agree reads one hash
@@ -69,13 +76,26 @@
 #   CTX            context size (>= the prompt + NGEN; the shipped prompt is ~5246 tokens)  (default: 8192)
 #   GPU            HIP_VISIBLE_DEVICES         (default: 0)
 #   NCMOE          --n-cpu-moe, host-expert arm(default: 40)
-#   BEFORE_HASH    the pre-r324 text anchor    (default: bd111389f051, see `record:` below)
+#   BEFORE_HASH    the pre-fold-arithmetic text anchor (default: d6c6f8229956, see `record:` below)
 #   KEEPOUT        log dir                     (default: mktemp -d)
 #   TIME_LIMIT     per llama-cli timeout       (default: 1800)
 #
-# record: BEFORE_HASH bd111389f051 = Qwen3.6-35B-A3B UD-Q4_K_M, prompts/prose-rdna-boosts.txt, -n 256,
-#         --seed 42 --temp 0, 1 GPU, r323 (build bdd7fc6ee).  Re-record it only on a deliberate re-baseline of
-#         the PRE-r324 arithmetic, never to make a moved hash pass.
+# record: BEFORE_HASH d6c6f8229956 (862 chars) = Qwen3.6-35B-A3B UD-Q4_K_M, prompts/prose-rdna-boosts.txt,
+#         -n 256, --seed 42 --temp 0, 1 GPU, ROCBLAS_USE_HIPBLASLT=0, **r382** (build a3ca9de0a).
+#         RE-BASELINED 2026-11-29 (patch-restructure, TODO #399) from bd111389f051, which was recorded at r323
+#         (build bdd7fc6ee).  Why: the arm read d6c6f8229956 on every build tested, INCLUDING the pristine r382
+#         reference measured directly (`bin-r382-ref`), so the anchor had aged -- the pre-fold-arithmetic text
+#         moved somewhere in the ~59 revisions between r323 and r382, through changes that are not under test here.
+#         Evidence it is an aged anchor and not a broken revert, all re-checked at the re-baseline:
+#           * the arm's output is COHERENT text (a normal greedy continuation of the prompt, 862 chars), not
+#             degraded output:
+#           * `default == unfused` passes on the same runs (the fold is bit-identical to the chain it replaces);
+#           * `contracted (EXACT=0 alone) != default` passes (the arithmetic knob is live, so the revert is real);
+#           * the census still reads `fold=163 aside=163 decline=0` -- the fold serves exactly what the MUL-only
+#             fold steps back for, and the two switches take the fold away (fold=0 aside=0).
+#         A future move means one of two things, and they are not the same: a REAL change to the unfused path (then
+#         this is a finding, bisect it) or a re-baseline this script owed (then re-record here with the same
+#         evidence).  Never re-record to make a moved hash pass.
 #
 # Exit: 0 PASS, 1 FAIL, 2 usage/prerequisite error.
 set -uo pipefail
@@ -90,7 +110,7 @@ NGEN="${NGEN:-256}"
 CTX="${CTX:-8192}"
 GPU="${GPU:-0}"
 NCMOE="${NCMOE:-40}"
-BEFORE_HASH="${BEFORE_HASH:-bd111389f051}"
+BEFORE_HASH="${BEFORE_HASH:-d6c6f8229956}"
 KEEPOUT="${KEEPOUT:-$(mktemp -d)}"
 TIME_LIMIT="${TIME_LIMIT:-1800}"
 DO_KLD=0
@@ -111,7 +131,8 @@ note() { echo "    $*"; }
 # the unfused graph: every delivery fusion of the MoE down / weighted reduction off, so the graph's own
 # MUL -> VIEW -> ADD chain runs.  This is the oracle every equality below is graded against.
 UNFUSED="GGML_CUDA_DISABLE_MOE_DOWN_FOLD=1 GGML_CUDA_MWR_FOLD=0 GGML_CUDA_DISABLE_MWR=1 GGML_CUDA_DISABLE_FUSED_ADDMUL=1"
-# the pre-r324 arithmetic AND precedence together: the two kill switches must reproduce the old build exactly
+# the pre-fold arithmetic AND precedence together: the two kill switches must reproduce the recorded anchor
+# (BEFORE_HASH -- re-baselined at r382; see `record:` in the header for what that anchor is and is not)
 BEFORE="GGML_CUDA_MWR_EXACT=0 GGML_CUDA_MWR_FOLD_FIRST=0"
 
 GATE_SINCE_TS="$(date -d '-1 second' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
@@ -219,9 +240,9 @@ else
     note "default == unfused chain: the fold is bit-identical to the chain it replaces"
 fi
 if [ "$b_sha" != "$BEFORE_HASH" ]; then
-    fail "the two kill switches do not reproduce the pre-r324 text (read ${b_sha:-none}, anchor $BEFORE_HASH): the revert is incomplete, or the anchor has aged (re-record only on a deliberate re-baseline)"
+    fail "the two kill switches do not reproduce the recorded pre-fold-arithmetic text (read ${b_sha:-none}, anchor $BEFORE_HASH): either the unfused path moved (bisect it) or this anchor needs a deliberate re-baseline (see \`record:\` in the header)"
 else
-    note "GGML_CUDA_MWR_EXACT=0 GGML_CUDA_MWR_FOLD_FIRST=0 == the pre-r324 build"
+    note "GGML_CUDA_MWR_EXACT=0 GGML_CUDA_MWR_FOLD_FIRST=0 == the anchor (before=$BEFORE_HASH)"
 fi
 if [ "$b_sha" = "$y_sha" ]; then
     fail "the before and default arms read the same text: this shape cannot see the arithmetic, so every equality above is vacuous"
@@ -297,7 +318,7 @@ fi
 echo
 if [ "$fails" -eq 0 ]; then
     echo "PASS: the reduction fold computes the unfused chain's arithmetic, takes precedence over the MUL-only"
-    echo "      down fold, and both kill switches reproduce the pre-r324 build"
+    echo "      down fold, and both kill switches reproduce the recorded anchor text ($BEFORE_HASH)"
     exit 0
 fi
 echo "FAILED: $fails check(s) -- see $KEEPOUT"
