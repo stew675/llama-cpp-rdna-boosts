@@ -33,6 +33,7 @@ policy is to add the trailer at the next message re-cut that touches the block; 
 | [@overdoingism](https://github.com/overdoingism) | an FFN's GLU may take the memory of its gate (in-place fold) | block `0000` | PR #334, item 1 of 3 | **co-author** ✅ |
 | [@briansp2020](https://github.com/briansp2020) | the hybrid HIP all-reduce's original contribution | block `0001` | existing trailer | **co-author** ✅ |
 | [@briansp2020](https://github.com/briansp2020) | BF16 dense weights take MMB while hipBLASLt is off | block `0006` | PR #340 | **co-author** ✅ *as "brian"* |
+| [@briansp2020](https://github.com/briansp2020) | the NVFP4 dequant with the E2M1 table in registers (`mmb_fp4_lut4`) and the NVFP4 block prefetched in `load_regs`, with the exhaustive exactness argument and the three-arch measurement | block `0006` (r382) | PR #379 | **co-author** ✅ *as "brian"* |
 | [@briansp2020](https://github.com/briansp2020) | the qwen4exp hyper-connection chain's original contribution | block `0011` | existing trailer | **co-author** ✅ *as "brian"* |
 | [@briansp2020](https://github.com/briansp2020) | the opt-in `-of tp-ffn-even` even FFN split, and the `--optional-features` tag layer | block `0009` | PR #342 | **co-author** ✅ |
 | [@briansp2020](https://github.com/briansp2020) | sequence parallelism — the qwen4exp hyper-connection chain, token-split | block `0012` | PR #315 | **co-author** ✅ |

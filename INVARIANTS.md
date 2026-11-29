@@ -4724,3 +4724,25 @@ bandwidth, and that gap is not the link's width, its generation, or the chipset 
 
 **Record.** `WORKLOG.md` 261129.008; `benchmarks/2026-11-29-stage-fill-keepup.md`; `utilities/h2d-latency/`;
 GitHub issue #388.
+
+## r382 (2026-11-29, `WORKLOG.md` 261129.012) — an NVFP4 dequant product is EXACT in bf16, which is why the MMB pack's rounding is a no-op and the E2M1 table can live in registers (contributor PR #379)
+
+An `UE4M3 x E2M1` product has **at most 6 significant bits** -- 4 from the scale's `1.mmm` and 2 from the
+(doubled) E2M1 value's `1.m` (the table is `0 1 2 3 4 6 8 12` and its negatives, i.e. `0`, `1` and `1.5` times a
+power of two) -- and bf16 carries 8, with an exponent range fp32 shares.  So the fp32 product's mantissa ends in
+**>= 17 zero bits**, the low half of the bf16 conversion is exactly zero, and `mmb_pack2`'s
+`u += 0x7fff + ((u >> 16) & 1)` round-to-nearest is a no-op on it: dropping the adds (`mmb_pack2_exact`'s
+truncation via `v_perm_b32`) is the same bits.  Three consequences, each measured on gfx1201, gfx1100 and gfx1151:
+(1) `mmb_pack2_exact` equals `mmb_pack2` on every scale code x value pair (256 x 256, 0 bad); (2) the E2M1 LUT held
+in four registers (`mmb_fp4_lut4`: two `v_perm_b32` fill lo/hi and a third selects by the index's bit 3) equals
+`kvalues_fp4` on all 16^4 nibble combinations; (3) the two dequant forms -- pointer and prefetched-register -- agree
+on 1 M whole blocks.  **Do not carry this argument to another weight type**: it is a property of NVFP4's 4-bit
+scale x 2-bit value pair, not of the pack, and a type whose product needs more than 8 significand bits (a wider
+scale, or an E8M0 x E2M1 pair packed this way) must keep the rounding pack.  The prefetch is only a scheduling
+change: WTYPE 15 reads its 36-byte block in `load_regs` like WTYPE 0, which is **4-byte aligned** (a 36-byte stride
+cannot be 16-byte aligned) and is the same `uint4`-on-a-4-byte-base idiom WTYPE 0 has always used; it is UB in C++
+and harmless on AMDGPU, and a compiler change that assumes the type's alignment would be the way it breaks.  Effect:
+NVFP4 dense MMB prefill **+12 to +18 %** on the platforms that reach it (gfx1100/gfx1151 by default; RDNA4's mask
+excludes `nvfp4`, so gfx1201 is inert unless forced), bit-identical (KLD `-0.000000`, text unchanged, `tg128`
+unchanged since `mmb_min_t` keeps MMB out of decode), and the only VGPR movement is the RDNA4 256x128 dense tile
+(241 -> 247, no new spills).  Record: `patches/README.md` block 06, `DIAGNOSTIC.md` 10.3.

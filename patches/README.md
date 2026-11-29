@@ -1765,6 +1765,53 @@ a `k_idxs`/`s_copy`/`k_rot` tensor is always consumed by the node that needed it
 
 ## Block 06 — MMB and mmf32: the quantized and the F32 prefill GEMM
 
+> **r382 amendment (contributor PR #379, `@briansp2020`): the NVFP4 dequant reads its E2M1 table from registers,
+> and WTYPE 15 prefetches its block in `load_regs`.**  The NVFP4 path (`mmb_dq_row_nvfp4`) dequantized inside
+> `store_lds_a`, between the barriers around the LDS write: one `kvalues_fp4` table load per value, and
+> `mmb_pack2`'s round-to-nearest adds on a product that is already exact.  Two changes, both inside `mmb.cu`:
+> the E2M1 values come from a table held in four registers (`mmb_fp4_lut4`, `v_perm_b32` byte permutes, not one
+> table load per value) and the pack drops the rounding adds (`mmb_pack2_exact`); and WTYPE 15 fetches its 36-byte
+> block in `load_regs` like WTYPE 0 (two `uint4` loads and one `uint32`), so the load overlaps the previous K
+> step's WMMA instead of serializing behind the A single-buffer barrier, with the UE4M3 scale converted
+> branchlessly.  **`GGML_CUDA_MMB_FP4_PERM=0` restores the old code**, which is kept under template value **WTYPE
+> 19** (the same weight format, not a new one: its VGPR counts equal the pre-r382 kernel's exactly).
+>
+> **Bit-identical, and here is the argument, not only the hash.**  An UE4M3 scale has at most 4 significant bits
+> and a (doubled) E2M1 value at most 2, so `d * e2m1` has at most 6 and bf16 holds 8 — the low 16 bits of the fp32
+> product are zero, which makes `mmb_pack2`'s `+0x7fff+RNE` a no-op and `mmb_pack2_exact`'s truncation its exact
+> equal.  That was then checked rather than trusted: the E2M1 register table against `kvalues_fp4` over all 16^4
+> nibble combinations, `mmb_pack2_exact` against `mmb_pack2` over all 256 scale codes x 256 value pairs, the
+> branchless UE4M3 against `ggml_cuda_ue4m3_to_fp32`'s software branch **bit for bit** over all 256 codes
+> (including zero, the subnormals, `0x7F` -> 0, the ignored sign bit and the 0.5 factor), and a whole 36-byte
+> block register-form-vs-pointer-form over 1 M random-and-edge blocks — on **gfx1201, gfx1100 and gfx1151**, 0 bad
+> in every arm.  End to end: the prefill-logit gate on the two arms reads **mean KLD -0.000000 / same-top-p
+> 100.000 %**, and the same-seed greedy text is byte-identical (3 repeats per side, no spread) in the default and
+> the forced arm.
+>
+> **Where it is reachable, and what it pays.**  RDNA4's weight-type mask excludes `nvfp4`, so on gfx1201 the
+> default path is untouched (pp512 1139.8 -> 1135.6, pp2048 1127.3 -> 1123.0, i.e. noise, and the text is
+> unchanged); MMB forced (`MMB_TYPES=nvfp4 MMB_DENSE_TYPES=nvfp4`) makes the 27B NVFP4 FFN take the tile:
+>
+> | platform (1 GPU, `-fa 1 -ub 512 -ctk/-ctv q8_0`, r3) | default takes MMB? | pp512 | pp2048 |
+> |---|---|---:|---:|
+> | gfx1201 (R9700), **forced** | no | 1150.6 -> **1348.3 (+17.2 %)** | 1144.9 -> **1336.8 (+16.8 %)** |
+> | gfx1100 (7900 XTX) | **yes** | 1117.4 -> **1266.2 (+13.3 %)** | 1052.3 -> **1180.3 (+12.2 %)** |
+> | gfx1151 (Strix Halo) | **yes** | 474.0 -> **559.6 (+18.1 %)** | 477.1 -> **544.5 (+14.1 %)** |
+>
+> The kill-switch arm reproduces the old code's rate on gfx1201 (pp512 1145.6, pp2048 1135.0, inside the stock
+> arm's own spread), so the restructuring costs nothing when it is off.  **Decode never reaches MMB**
+> (`mmb_min_t` = 512), so this is prefill-only: tg128 is unchanged on both arch rows.  Registers: the only NVFP4
+> kernel whose allocation moves on gfx1201 is the RDNA4 256x128 dense tile (241 -> 247 VGPRs); every other tile
+> and both WTYPE 19 instantiations are unchanged, and **there are no new spills** (every NVFP4 kernel's
+> private-segment size is identical to its pre-r382 value).
+>
+> **The trap this patch class carries.**  Its `uint4` loads sit on a **4-byte**-aligned base (a 36-byte block
+> stride cannot be 16-byte aligned), which is the same idiom WTYPE 0 has always used here and is checked on all
+> three arch rows; do not "fix" it by copying through a struct, because that is what makes it a scalar load.  And
+> `mmb_pack2_exact` is only equal to `mmb_pack2` **because** an NVFP4 product is exact in bf16 — a future weight
+> type whose product is not (anything with a wider scale significand, or MXFP4's E8M0 x E2M1 if it were ever
+> packed this way) must keep the rounding pack (`INVARIANTS.md` r382).
+>
 > **r376 amendment (GitHub issue #385, `@noctrex`): the RDNA3_0 row stands the routed MoE (`MUL_MAT_ID`) prefill
 > down** — `c.routed = 0` in `mmb_arch_defaults`' RDNA3_0 branch, the same decision and the same reason the RDNA4
 > row already carried: the delivery's block-13 `mul_mat_q_routed_compact` is already a good fused expert kernel

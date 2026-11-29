@@ -16,6 +16,98 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.012 (r382) -- PR #379 folded into block 06: the NVFP4 MMB dequant takes its E2M1 table from registers and prefetches its block in `load_regs`, bit-identical, +12 to +18 % prefill on the platforms that reach it
+
+**What it is.** Contributor PR #379 (`@briansp2020`, `wip/mmb-nvfp4-r366/` on his branch) makes two small
+changes inside `ggml/src/ggml-cuda/mmb.cu`, both in block 06's NVFP4 path.  The dequant (`mmb_dq_row_nvfp4`) ran
+inside `store_lds_a`, between the barriers around the LDS write: one `kvalues_fp4` table load per E2M1 value, and
+`mmb_pack2`'s round-to-nearest adds on a product that is already exact.  (1) The E2M1 values now come from a table
+held in four **registers** (`mmb_fp4_lut4`, three `v_perm_b32` byte permutes per 4 nibbles) and the pack drops the
+rounding (`mmb_pack2_exact`).  (2) WTYPE 15 fetches its 36-byte block in `load_regs` like WTYPE 0 (two `uint4` and
+one `uint32`), so the load overlaps the previous K step's WMMA instead of serializing between the barriers, with
+the UE4M3 scale converted without branches.  `GGML_CUDA_MMB_FP4_PERM=0` restores the old code, which is kept
+under template value **WTYPE 19** -- the same weight format, not a new one, and its VGPR counts equal the pre-r382
+kernel's exactly.
+
+**The bit-identity is proved, not hashed.**  An UE4M3 scale has at most 4 significant bits and a (doubled) E2M1
+value at most 2, so `d * e2m1` has at most 6 and bf16 holds 8: the fp32 product's mantissa ends in >= 17 zero
+bits, which makes `mmb_pack2`'s `+0x7fff + RNE` a no-op and `mmb_pack2_exact`'s truncation its exact equal.  The
+PR's own exactness checks were re-run here as a standalone HIP harness
+(`archive/work/pr-379-nvfp4-dequant/microtest.cpp`), **on gfx1201,
+gfx1100 and gfx1151**, 0 bad in every arm: the register table against `kvalues_fp4` over all 16^4 nibble
+combinations; `mmb_pack2_exact` against `mmb_pack2` over all 256 scale codes x 256 value pairs; the branchless
+UE4M3 against `ggml_cuda_ue4m3_to_fp32`'s **software** branch (the one HIP/RDNA compiles -- the CDNA3 hardware
+path is not this one) bit for bit over all 256 codes, including zero, the subnormals, `0x7F` -> 0, `0xFF` -> 240,
+the ignored sign bit and the 0.5 factor; a whole 36-byte block register-form-vs-pointer-form over 1 M
+random-and-edge blocks; and the 4-byte-aligned `uint4` load the 36-byte stride forces (checked separately, since
+it is UB in C++ even though AMDGPU tolerates it -- the same idiom WTYPE 0 has always used).  End to end on
+gfx1201 the prefill-logit gate over the two arms reads **mean KLD -0.000000 / same-top-p 100.000 %**.
+
+**What it pays, on the three arch rows this box can reach** (27B NVFP4 (Q8_0 ftype: NVFP4 FFN, Q8_0 attention),
+1 GPU, `-fa 1 -ub 512 -ctk/-ctv q8_0`, `llama-bench -r 3`):
+
+| platform | NVFP4 takes MMB by default? | pp512 old -> new | pp2048 old -> new |
+|---|---|---:|---:|
+| gfx1201 (R9700), **forced** (`MMB_TYPES=nvfp4 MMB_DENSE_TYPES=nvfp4`) | no | 1150.63 -> **1348.30 (+17.2 %)** | 1144.85 -> **1336.76 (+16.8 %)** |
+| gfx1100 (`fingon`, 7900 XTX) | **yes** | 1117.40 -> **1266.15 (+13.3 %)** | 1052.29 -> **1180.27 (+12.2 %)** |
+| gfx1151 (`halo`, Strix Halo) | **yes** | 473.97 -> **559.58 (+18.1 %)** | 477.08 -> **544.49 (+14.1 %)** |
+
+**RDNA4's default path is untouched**, exactly as the PR says: its weight-type mask excludes `nvfp4`, so the 27B's
+FFN GEMMs keep MMQ (pp512 1139.84 -> 1135.57, pp2048 1127.30 -> 1122.99, i.e. noise, `MMB_DENSE` prints no
+`nvfp4` line without the forcing) -- which is why this release's canonical gates stay green, and why the win lands
+on gfx1100/gfx1151 by default.  The kill-switch arm reproduces the old code's rate (1145.56 / 1135.04, inside the
+stock arm's own spread).  **Decode never reaches MMB** (`mmb_min_t` = 512): `tg128` reads 11.30 +- 0.00 in both
+arms on gfx1151.  **Registers** (gfx1201, `--save-temps` metadata): the only NVFP4 kernel whose allocation moves is
+the RDNA4 256x128 dense tile, 241 -> 247 VGPRs; every other NVFP4 instantiation and both WTYPE 19 ones are
+unchanged, and every private-segment size is identical -- no new spills.
+
+**Text and KLD.**  Same-seed greedy text, extracted with `scripts/extract-generated.py`, 3 repeats per side and no
+spread anywhere: gfx1201 default arm `215 e24e39a90b07` in all six runs (stock and patched), gfx1201 MMB-forced
+arm `220 e303dd43f16b` in all nine (stock, patched and the `PERM=0` fallback), gfx1100 `220 e303dd43f16b` in all
+six, gfx1151 identical (raw logs differ only in the `build:` banner and the timing footer).  Canonical prefill-logit
+point (`Qwen3.8-27B-Q8_0`, device 0, base recorded from the r381 build): **0.000000 / 100.000 %**.
+
+**Docs/credit.**  `DIAGNOSTIC.md` 10.3 (the kill switch, its default, and why it is never a supported
+configuration), the block-06 note in `patches/README.md` (the exactness argument, the three-arch table, and the two
+traps: the 4-byte-aligned `uint4` load and that `mmb_pack2_exact` is only equal *because* an NVFP4 product is exact
+in bf16), `ENVIRONMENT.md` 10's name list, `CONTRIBUTORS.md` (co-author, `as "brian"` -- the trailer the block
+already carried from PR #340), and the block-06 commit message.  `INVARIANTS.md` r382.
+
+**The cut.**  Folded into **block 06** (its own block -- no new block, no renumbering), so blocks 07-0300 were
+replayed: the applied tree differs from r381 in `mmb.cu` only, and `git diff` against the PR applied at the r381
+tip is empty.  `patches/` regenerated (19 default + 2 optional, `rdna-boosts-all.patch`), the optional artifacts
+re-cut against the new tree (`0100` -> `6cc971a24`, `0101` -> `e3d568acf`, cumulative `48c99ffec`), `release.json`
+`v18-919794500-r382`, tip **`916dc4a70`**, tree **`c1d8dbbb4`**.
+
+**Gates.**  `validate-set.sh` green (strict 19/19 on a fresh tarball, both optional artifacts and the cumulative
+tree, file-set reconciliation "0 unexplained, 1 new" -- the new env var -- credit check 46 handles/42 rows/0 debt).
+Whole-set `all` build at the tip.  Coherence on three arches (above).  Prefill-logit: the canonical point and the
+two-arm NVFP4 MMB point.  MTP four-axis protocol (dense 27B, two devices, `-n 3000`) -- see the table below.
+`gate-optional-build.sh` PASS (gate 47).  `check-gen-docs.sh`, `check-shlib-symbols.sh` (16 libraries, every symbol
+resolved) and `check-gpu-faults.sh` clean.
+
+**One decision left open, recorded rather than taken:** with the patch the NVFP4 MMB arm beats the RDNA4 default's
+MMQ on this model (pp512 1348 vs 1140, +18 %) and the family-switch KLD point is *inside* the absolute limits
+(`0.000523 / 98.980 %`, and no worse than the same-kernel `-ub 256` control at `0.000545 / 98.873 %`), so adding
+`nvfp4` to RDNA4's weight-type mask is now a measured candidate.  It moves RDNA4's default *output* for every
+NVFP4 model, so it is the maintainer's call and **NOT part of this release**; the numbers above are all a decision
+needs (a mask entry is a per-type policy, `AGENTS.md` -- "the MMB per-arch row").  Code, harness and the
+full measurement set: `archive/work/pr-379-nvfp4-dequant/`.
+**MTP four-axis protocol** (dense 27B Q8_0, `HIP_VISIBLE_DEVICES=0,1` layer split because `-c 102400` does not fit
+one card, `-n 3000 --seed 42 --temp 0`, Protocol A with `--reasoning on` for R and `off` for P/C/K): the draft
+acceptance and the **clean-stream text** (`scripts/extract-generated.py`, run with no `-lv` at all) are identical
+across the two builds on every axis, and the P-axis purity check (plain vs `draft-mtp`) reads the same text:
+
+| axis | r381 acceptance | r382 acceptance | text (both builds) | gen t/s |
+|---|---|---|---|---|
+| P prose | 0.82211 (1465/1782) | 0.82211 (1465/1782) | `6428 f3109f0fcb4f` | 49.9 / 49.9 |
+| C code | 0.87616 (2172/2479) | 0.87616 (2172/2479) | `13121 166f7d8b97bc` | 52.5 / 53.4 |
+| K recall | 0.99200 (372/375) | 0.99200 (372/375) | `2174 a87c4318b649` | 58.9 / 58.9 |
+| R reasoning | 0.54142 (1856/3428) | 0.54142 (1856/3428) | `12604 b3d9251cc368` | 38.6 / 38.6 |
+
+The acceptance figures are the `-lv 4` arm's line (llama-cli's own speculative stats); the text is a second run per
+arm without `-lv`, because `-lv 4`'s INFO interleaves into the stream the extractor slices.
+
 ## 261129.011 (r381, verification) -- fingon (gfx1100, PCIe 4.0 x16) verified: the fill probe reads 25.0 GB/s, so r381 is INERT there, layout and text identical to the pre-r381 rule
 
 **The gap this closes.**  r381 was verified on gfx1201 (GPU0 and GPU1 of the primary box) and on nothing else.  The

@@ -472,6 +472,14 @@ is absent entirely (the variable unset) is not detected and pays the Tensile cos
 
 ---
 
+### 10.3 The NVFP4 dequant: the E2M1 table in registers and the block prefetch
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_FP4_PERM` | **on** | kill-switch | `0` restores the pre-r382 NVFP4 dequant: the E2M1 values from one `kvalues_fp4` table load per value inside `store_lds_a` (between the barriers around the LDS write), the bf16 pack with `mmb_pack2`'s round-to-nearest adds, and no `load_regs` prefetch — i.e. template value **WTYPE 19**, which is the old code and not a new weight format.  The default takes the table from four registers by `v_perm_b32` byte permutes (`mmb_fp4_lut4`), packs without the rounding (`mmb_pack2_exact`) and prefetches the 36-byte block like WTYPE 0.  It is **bit-identical** (a UE4M3 x E2M1 product has at most 6 significant bits and bf16 holds 8, so the rounding is a no-op), so this is a bisect/A/B arm and never a supported configuration.  Reachable only where NVFP4 takes MMB at all: **by default on gfx1100/gfx1151**, never on RDNA4 (its weight-type mask excludes `nvfp4` — `GGML_CUDA_MMB_TYPES=nvfp4 GGML_CUDA_MMB_DENSE_TYPES=nvfp4` is how that arm is forced).  Gate: `scripts/gate-prefill-logits.sh` over the two arms (reads -0.000000 / 100.000 %), plus same-seed text. |
+
+---
+
 *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.2.*
 
 ---
