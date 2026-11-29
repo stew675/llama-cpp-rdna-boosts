@@ -1,12 +1,14 @@
 # CAMPAIGN — patch-set restructure: foundations, not a web of patches
 
-**Status:** OPEN, not started. **Created 2026-11-29.** Supersedes nothing; it is the successor to
+**Status:** **IN PROGRESS — T1, T2 accepted; T3 executed; T4 is the next task.**  Read
+[`COLD-START.md`](COLD-START.md) first; it is the resume point.  **Created 2026-11-29.** Supersedes nothing; it is the successor to
 `wip/upstream-rebase-261129/` (now **PARKED**, kept as the reference that drives this campaign's decisions).
 
 Sibling files in this directory — read them in this order:
 
 | file | what it is |
 |---|---|
+| **`COLD-START.md`** | **the resume point — read this first: where the campaign stands, the rules this session established (R3), and T4's expert-cache step in execution detail** |
 | `README.md` | this charter: why, scope, the model, what "done" means, risks |
 | `TASKS.md` | the ordered task list; **task 1 is the pristine r382 reference point** and blocks everything |
 | `FOUNDATIONS.md` | the layer model: which existing content becomes which foundation, and the one rule that defines it |

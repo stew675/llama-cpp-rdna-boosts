@@ -1,5 +1,7 @@
 # TASKS — patch-set restructure
 
+**Resume point: [`COLD-START.md`](COLD-START.md)** — where the campaign stands, in one page.
+
 Ordered. **A task is not started until the one before it is accepted.** Every task states its acceptance
 test; "it looks right" is not an acceptance test anywhere in this campaign.
 
