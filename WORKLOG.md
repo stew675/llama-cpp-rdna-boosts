@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.019 (r382) -- T3: the seam scaffolding is declarations only, and it is bit-identical to the reference
+
+T3 is the layer map's first *code* step and its whole job is to be boring: put the seam scaffolding in place,
+change no behaviour, and prove it.  It ships in a new long-lived development tree, **`~/llama-restructure`**
+(branch `restructure`, commit `7b1062a7d`; freshly applied from `919794500` with `apply-all.sh`, tip
+`a3ca9de0a`, tree `c1d8dbbb…` — the same chain as the reference), so the campaign's own path stays warm for
+ccache and `~/llama.cpp` / `~/llama-scratch` are never touched.
+
+**The one missing seam is a hook table.**  The layer map's only real inversions (its §5.1, items I-1/I-2) are
+F1 code asking the F3 expert-cache engine five questions directly: `moe_cache_source_pageable`,
+`moe_cache_upload_pageable`, `moe_cache_serves_in_place`, `moe_cache_evict_slab_range` (from `ggml-cuda-slab.cu`)
+and `ggml_cuda_fattn_kv_pair_native_host` (which is why the F1 hook TU `#include`s `fattn-rdna.cuh`).  T3 adds
+`struct ggml_cuda_moe_cache_ops` + `ggml_cuda_moe_cache_ops_install()` / `…_ops()` to
+`ggml-cuda-moe-cache-hooks.cuh` with `mmvq-rdna.cuh`'s contract (the engine installs at init, a NULL entry means
+"not ours", the caller keeps its pre-install behaviour).  **Nothing installs it and no call site reads it** —
+the .cu holds a static pointer and two accessors — which is what makes the step behaviour-free by construction
+rather than by measurement.  T4's expert-cache step wires it and pays the inversion.
+
+**The anchor list stopped being prose.**  `INVENTORY-tools/seam-anchors.py` generates
+`SEAMS-ANCHORS.tsv` — **58 anchors**, one per dispatcher→family call line (48 into F3, 5 into F2, 5 into F4),
+each recorded as *upstream file · layer pair · callee · the enclosing function · the call line* — and
+`--check <tree>` re-verifies every one in about a second (**58/58 in place** here).  Anchoring on the enclosing
+function, not a line number, is the point: a re-base must see "the call moved inside its function" as in place
+and "the function is gone or ambiguous" as drift, and that is what it reports.  The single fusion extension
+point is likewise asserted by `grep -c`: one definition of `ggml_cuda_try_fuse`, one call site
+(`ggml-cuda.cu:9689`).
+
+**Verification against `bin-r382-ref` (T1's oracle), all bit-identical:** arm 1 4B/1 GPU `-sm layer`
+`100 chars sha=1c5d32ac537d`; arm 2 4B/3 GPUs `-sm tensor` the same; arm 3 35B-A3B/2 GPUs on the 5246-token
+prose prompt `82 chars sha=923e256a18a4`; prefill-logit KLD **`0.000000 / 100.000 %`** against the T1 base; the
+width probe `width_purity=PASS` with **all 18 `arm=` lines byte-identical** to the reference run.  The layer
+closure read is **unchanged at 80** (58 seams + 5 inversions + 9 hosted + 7 late-bound + 1 helper): the
+scaffolding adds no dependency, in either direction.  `build-rocm` builds green incrementally.
+
+`patches/`, `release.json`, `optional/` and `beta/` remain untouched: T3 changes code only in the development
+tree, and the re-cut that turns it into blocks is T7.  Next is T4, family by family, with the op-level A/B on
+the GDN arms and the inversion payment in the expert-cache step.
+
 ## 261129.018 (r382) -- T2: the layer map is measured, not argued -- 574 files and 1 590 delivery symbols, all assigned, and the block numbering is proposed for approval
 
 The patch-restructure campaign's T2 asks for something reviewable: *"a reviewer can point at any delivery

@@ -117,7 +117,7 @@ merge, and `GGML_SCHED_STAGE_SLOTS` defined zero times. Both are the same diseas
 |---|---|
 | T1 | ✅ **accepted 2026-11-29** — §1 filled from the pristine build; every arm re-ran identically (F1/F2 ruled: the pristine measurement and the source code are the truth) |
 | T2 | ✅ **accepted 2026-11-29** — 574 files / 1 590 symbols, 0 unassigned; the numbering was **approved** (rule 14) |
-| T3 | builds; bit-identical; closure checker 0; symbol set equal |
+| T3 | ✅ **executed 2026-11-29** — builds in `~/llama-restructure`; bit-identical to `bin-r382-ref` (arms 1/2/3, KLD `0.000000 / 100.000 %`, width probe PASS with 18/18 identical arm lines); the layer closure read is unchanged at 80 (the scaffolding adds no dependency); symbol set unchanged except the scaffolding.  (The block-level checker still reports its 49 — those are what T4-T7 remove, not a T3 criterion) |
 | T4 (per family) | bit-identical (or a maintainer-approved measured explanation); symbol set equal for that family; **op-level A/B** for the family's hot shapes |
 | T5 | bit-identical; generated docs byte-identical; `check-offline-tests.sh` green |
 | T6 | red on the r382 set with exactly §3 of `INVENTORY.md`; green on the restructured set; one synthetic violation of each class caught |

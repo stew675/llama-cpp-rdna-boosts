@@ -120,6 +120,15 @@ the maintainer's decision). No re-cut happens before that approval.
 
 ## T3 — Ship the seam scaffolding (no content moves yet)  ·  needs T2
 
+> **Status 2026-11-29: EXECUTED, awaiting acceptance.**  The scaffolding is one header (`struct
+> ggml_cuda_moe_cache_ops` + its install point in `ggml-cuda-moe-cache-hooks.cuh`, declarations only — the two
+> real inversions' contract), the anchor list is now a **generated, checked** artifact
+> (`INVENTORY-tools/SEAMS-ANCHORS.tsv`, 58 anchors, `seam-anchors.py --check` = 58/58 in place), and the single
+> fusion entry point is asserted single by `grep -c`.  Development tree: `~/llama-restructure` (branch
+> `restructure`, commit `7b1062a7d`).  **Bit-identity verified against `bin-r382-ref`**: arms 1/2/3, prefill KLD
+> `0.000000 / 100.000 %`, width probe `PASS` with all 18 arm lines byte-identical; the layer closure read is
+> unchanged at 80.
+
 Create the delivery-owned seam headers and the extension points, still empty, so the moves in T4 are
 mechanical:
 

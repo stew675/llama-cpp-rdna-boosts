@@ -78,10 +78,24 @@ this code once already (`ggml-cuda.cu` → `fusion.cu`) and will move it again.
 three placements of the same code. A single extension point is the only form that survives upstream moving
 the file.
 
-## 4. The anchor list (T3 produces the complete one)
+## 4. The anchor list — **generated and checked (T3, 2026-11-29)**
 
-Every seam line is recorded here at T3 as: upstream file, function, the anchor line it follows, the exact
-text of the seam call, and a `grep -c` that must return 1. Seeds from the r382 tree and the r383 findings:
+The complete list is **`INVENTORY-tools/SEAMS-ANCHORS.tsv`**, generated from the measurement by
+**`INVENTORY-tools/seam-anchors.py`** and re-verified on demand:
+
+```bash
+python3 INVENTORY-tools/seam-anchors.py --tree ~/llama-restructure          # (re)generate
+python3 INVENTORY-tools/seam-anchors.py --check ~/llama-restructure         # 58/58 in place, exit 0
+```
+
+**58 anchors**, one per dispatcher→family call line (48 into F3, 5 into F2, 5 into F4), recorded as *upstream
+file · layer pair · callee · the enclosing function (unique in the file) · the call line*.  Anchoring on the
+enclosing function rather than a line number is deliberate: a re-base should see "the call moved within its
+function" as in place and "the function is gone or ambiguous" as drift, and that is exactly what `--check`
+reports.  A re-base therefore starts by running `--check`: whatever it names is the anchor set to re-place.
+
+The seeds below were the pre-T3 sketch (kept as the record of what the list was expected to contain); the TSV
+is authoritative:
 
 | upstream function (file) | seam | why |
 |---|---|---|
@@ -95,6 +109,16 @@ text of the seam call, and a `grep -c` that must return 1. Seeds from the r382 t
 | `quantize_*_cuda` (`quantize.cu`) | widened signatures + `ggml_cuda_quantize_mmq_q8_1_n_chunks()` | F2 |
 | `common/arg.cpp` | one `add_opt()` line per delivery option, handler in a delivery TU | F7 owns the regeneration |
 | `llama_model_loader::load_tensors` / `select_weight_buft` | additive `scale_meta` param + one hook call | R09's signature trap |
+
+**Two seams the anchor list cannot express, and where they live instead:**
+
+* **the hook table** (`ggml_cuda_moe_cache_ops`, T3): not a call line in an upstream file but a *pointer table*
+  installed by the expert-cache engine.  It removes the only two real inversions the layer map found
+  (`LAYER-MAP.md` §5.1) and its contract is §1's: install at init, NULL = not ours, the caller keeps its
+  pre-install behaviour.  Declared in `ggml-cuda-moe-cache-hooks.cuh`; wired in T4's expert-cache step.
+* **the fusion extension point**: one definition of `ggml_cuda_try_fuse` (this tree: `ggml-cuda-try-fuse.cu`;
+  on the r383 base: upstream's `fusion.cu`), called from exactly one place (`ggml-cuda.cu:9689`).  Both facts
+  are asserted by `grep -c`, and that is the whole of the seam.
 
 ## 5. Guarding policy for every seam
 
