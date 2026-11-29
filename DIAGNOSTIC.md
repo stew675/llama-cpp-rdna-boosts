@@ -849,6 +849,72 @@ rounding-level.
 switch either (it is a config-table row, like the Strix Halo and head-512 rows).  [`ENVIRONMENT.md`](ENVIRONMENT.md)
 §33 has the pointer.*
 
+---
+
+## 34. Upstream's RDNA few-row MMQ WMMA arm, off inside the decode/verify band (block 07, r383)
+
+Upstream `8d19519d4` (`#32224`) ported the few-row MMQ kernel to RDNA3/RDNA4 with 16x16x16 int8 WMMA and made
+it **default-on** for a dense `MUL_MAT` from a per-type column window (`mmq_few_wmma_ncols_range`: Q4_K/Q5_K
+from 3 columns, Q6_K from 5, IQ4_NL from 6; up to 16).  Those widths are the delivery's **decode/verify
+band**, so upstream's arm is a *width-dependent kernel family inside the band*: a W=1 or W=2 decode keeps
+MMVQ and a W>=3 verify takes `mmq_few_wmma`.  `GREEDY-PURITY.md` invariant 1 forbids exactly that, and purity
+outranks throughput (invariant 5), so the arm is **off by default** in this delivery and the variable below is
+the only way to reach it.  NVIDIA keeps upstream's behaviour (`ampere_mma_available` path, out of scope per
+`AGENTS.md` *Scope policy*).
+
+What it measured (gfx1201, `test-logits-width-probe`, 27B UD-Q4_K_M, `P=4096`, `ubatch=512`,
+`GGML_CUDA_MMB=0` so only the `MUL_MAT` band is under test — row 0 of a W-token batch must hash the same for
+every W = 1..8):
+
+| build / arm | `width_purity` | worst `maxdiff_vs_W8` |
+|---|---|---|
+| shipped delivery (r382), arm absent | **PASS** (flat and boundary arms) | 0 |
+| r383 re-base, upstream's arm **on** | **FAIL** | **0.189196** (W=1..5 differ individually) |
+| r383 re-base, arm **off** (this default) | **FAIL** | **0.176501** (W=1, W=2, W=3-4, W=5-8) |
+
+The arm-off row is **not** a bug in the switch: gating the arm changes the grouping (three families collapse to
+four boundaries from a different cause) and reduces the divergence, so the switch is live, but the re-based tree
+is **not band-pure at R06 for a second, so far unattributed reason** — the delivery's own band-uniformity work
+(the mmvq config / MMQ `J` selection that makes W=1..8 one arm; block 07 and later) is not applied at that rung.
+`bin-r382` passing on the identical model is the evidence that the shipped *set* is pure; which rung restores it
+is the ladder's to find (re-run this probe at every rung, `RUNGS.md` §R06.6).
+
+**What the arm is worth, op-level** (`test-backend-ops perf -o MUL_MAT -p 'type_a=q4_K'`, gfx1201, arm off vs
+`GGML_CUDA_MMQ_FEW_WMMA=1`, µs/run — the W=1..2 rows are the control that the window starts at 3, n=17 the one
+that it ends at 16):
+
+| n | m 14336 k 4096 | m 4096 k 14336 | m 4096 k 4096 | speed-up at the widest |
+|---|---|---|---|---|
+| 1-2 | unchanged | unchanged | unchanged | 1.00x (not selected) |
+| 3 | 74.9 -> 54.7 | 72.0 -> 62.0 | 27.9 -> 22.5 | 1.22-1.40x |
+| 4 | 91.6 -> 54.9 | 89.9 -> 62.2 | 31.0 -> 22.6 | 1.37-1.67x |
+| 6 | 126.1 -> 55.5 | 124.9 -> 62.8 | - | 1.99-2.27x |
+| 8 | 164.4 -> 56.2 | 162.5 -> 63.4 | 49.9 -> 23.1 | **2.16-2.93x** |
+| 16 | 68.4 -> 58.6 | 84.0 -> 65.1 | - | 1.17-1.29x |
+| 17 | unchanged | unchanged | - | 1.00x (outside the window) |
+
+i.e. the arm is worth **~2-3x** on exactly the widths a `draft-mtp`/`dflash` verify batch uses (n = n_draft+1 =
+4..8), against this tree's MMVQ/MMQ band.  That is the reason it is kept behind a switch rather than deleted:
+the question `TODO` #398 asks is whether it can be taken as the band's **single** arm (selected from W=1, so
+decode and verify share it — invariant 1 satisfied by the uniform choice), which would make it a win instead of
+a purity violation.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMQ_FEW_WMMA` | **unset = off**; `=1` opts in | **A/B / bisect arm** (not an opt-in feature) | `=1` restores upstream's selection on RDNA3/RDNA4, i.e. few-row MMQ with WMMA from 3..16 src1 columns on a dense `MUL_MAT` of Q4_K/Q5_K/Q6_K/IQ4_NL.  With it on the decode/verify band is **not pure** (the table above), so it is for measuring the arm, never for a shipped configuration.  `MUL_MAT_ID` is unreachable either way (`ggml_cuda_mmq_few_min_ncols()` returns 0 whenever the op has ids) and the NVIDIA path is unaffected. |
+
+**What an arm has to read.**  `KV`-independent and text-blind: the divergence is a width-dependent reduction
+order, so same-seed greedy text can agree on both arms while the logits move.  The instrument is
+`test-logits-width-probe MODEL.gguf prompts/prose-rdna-boosts.txt 4096 512` with `GGML_CUDA_MMB=0` —
+`width_purity=PASS` is the contract, and the arm's own value is the `maxdiff` it prints.  Per-shape timing is
+`test-backend-ops perf -o MUL_MAT -p 'type_a=q4_K'` (the 3..16-column cases); a prefill-logit KLD point is
+**not** the right instrument here (the gate's ubatch never selects the arm, so it would read 0.000000 on both
+arms, i.e. vacuously).
+
+*The arm is kept, not deleted: it is upstream's measured kernel (tuned on a 9070 XT, a 7900 XTX and a Strix
+Halo) and whether it can be made band-pure — e.g. selected from W=1 so decode and verify share it — is an
+open measurement (`TODO` #398).  `ENVIRONMENT.md` §34 is the pointer.*
+
 ## Maintaining this file
 
 The same recipe as [`ENVIRONMENT.md`](ENVIRONMENT.md) → *Maintaining this file* derives the names; this file is

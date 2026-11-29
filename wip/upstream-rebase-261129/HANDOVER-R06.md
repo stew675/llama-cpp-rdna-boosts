@@ -1,13 +1,14 @@
 # HANDOVER — R06 onward, the r383 upstream re-base — self-contained resume document
 
-> ## ⛔ STATUS 2026-11-29 (second session): R06 is **BLOCKED ON TWO DECISIONS** — read §11 FIRST
+> ## ✅ STATUS 2026-11-29 (second session): R06 is **DONE**; both blockers were answered — read §11 first
 >
-> Block 06's port landed and builds (`3b9b04d35` + rung repair `f44aedc73`, tip of `rebase-r383`, snapshot
-> `bin-r06`); the default path on gfx1201 is verified green (§11.2).  **Do not start R07** until the
-> maintainer answers **B1** (block 06's MMB activation cache aborts on the VMM pool's LIFO assert — the
-> delivery's own block-06 layer predates block 10's fix) and **B2** (upstream's AMD few-row MMQ WMMA breaks
-> the decode/verify width-purity invariant, measured `FAIL 0.189196` where bin-r382 is `PASS`).  Both are new
-> and both change what R07 means.  §1/§10 below are the *pre-session* state and are superseded by §11.
+> Block 06's port landed, both decisions were taken, and the amendment is in: `3b9b04d35` (block 06) +
+> `f44aedc73` (rung repair) + `9fab4961e` (upstream's AMD few-row MMQ WMMA gated off inside the band), tip of
+> `rebase-r383`, snapshot `bin-r06`, default path verified green on gfx1201 (§11.2).  Next rung: **R07**.
+> Two items stay open and are recorded, not blocking: `TODO` **#397** (the block-layer / MMB-cache hoist, a
+> follow-up campaign — maintainer's decision) and the **residual width-purity probe** (FAIL 0.176501 at R06 with
+> the few-row arm off; unattributed — re-run the probe at *every* rung, §11.5).  §1/§10 below are the
+> *pre-session* state and are superseded by §11.
 
 **Read this file only.**  It is complete on its own.  Written 2026-11-29 at the end of the session that landed
 **R05** (block 05) and, in doing so, changed the campaign's working method — §2 is the part that must not be
@@ -226,8 +227,8 @@ The conflict counts are *pre-flight estimates* from the last session's probes (`
 | D5 | MERGE at R03 | recurrent states read in place |
 | D6 | RECORDED (R00) | `SPLIT_AXIS_UNKNOWN` is the default, `NONE` means "one device"; **re-examine against `0300` at R18** |
 | D7 | **OPEN (R09/R15)** | `moe-cache` cross-backend experts / host-weight copy |
-| **D8** | **R06 half ANSWERED; OPEN at R07 — measured purity regression** | versus block 06's MMB it is **complementary** (≥ 512 tokens vs ≤ 16 columns, dense only), nothing dropped; versus the delivery's decode/verify band it is a **width-dependent arm** (W=1..2 MMVQ, W=3..16 `mmq_few_wmma`) that fails the width probe (0.189196 vs bin-r382's 0).  Three options in `DECISIONS.md` D8 — **the maintainer decides** |
-| **D16** | **RECORDED at R06; a consequence needs a decision** | the delivery's block layers are not dependency-closed: block 06's files use block 10's `MMVF_MAX_BATCH_SIZE_FLAT` + `bf16_src1_cache` (hoisted), and block 06's `mmb.cu` is the **pre-block-10** activation cache, which aborts on IQ3_S dense prefill (the routed arm too).  Leave it (workaround `GGML_CUDA_MMB=0`, validate at R10) or hoist block 10's cache+`pool_stack` into R06 |
+| **D8** | **DECIDED 2026-11-29, LANDED R06** | versus block 06's MMB it is **complementary** (≥ 512 tokens vs ≤ 16 columns, dense only), nothing dropped; versus the delivery's decode/verify band it is a **width-dependent arm** (W=1..2 MMVQ, W=3..16 `mmq_few_wmma`) that fails the width probe (0.189196 vs bin-r382's 0).  Three options in `DECISIONS.md` D8 — **the maintainer decides** |
+| **D16** | **RECORDED R06; decision taken — leave it, hoist in a follow-up campaign (`TODO` #397)** | the delivery's block layers are not dependency-closed: block 06's files use block 10's `MMVF_MAX_BATCH_SIZE_FLAT` + `bf16_src1_cache` (hoisted), and block 06's `mmb.cu` is the **pre-block-10** activation cache, which aborts on IQ3_S dense prefill (the routed arm too).  Leave it (workaround `GGML_CUDA_MMB=0`, validate at R10) or hoist block 10's cache+`pool_stack` into R06 |
 | D9 | **OPEN (R08/R12)** | upstream fuses top-k MoE weight norm + sum bias |
 | D10 | **OPEN (R08)** | upstream fuses RMS_NORM + MUL + MROPE/IMROPE |
 | D11 | **DECIDED, LANDED R05** | keep the delivery's **untyped mma TU per shape with a runtime K/V-pair dispatch**; the model question is `TODO` #396, after r383 |
@@ -359,7 +360,7 @@ routing change is not bit-neutral) **before** changing anything.
 
 ---
 
-# 11. STATUS 2026-11-29 (second session) — R06 landed, blocked on two decisions
+# 11. STATUS 2026-11-29 (second session) — R06 landed and DONE; both blockers answered
 
 This section supersedes §1 and §10.  The ladder is at `rebase-r383`:
 
@@ -390,36 +391,49 @@ This section supersedes §1 and §10.  The ladder is at `rebase-r383`:
 (27B Q8_0, wikitext, ctx 512 × 40); MMB census live (`MMB_CFG` + 79 `MMB_DENSE`, F32 router/shexp);
 `llama-bench` MMB on→off on the MoE +1.06/+0.73/+1.21 % at pp512/2048/8192.
 
-## 11.3 The two asks (answers needed before R07)
+## 11.3 What the maintainer decided (both answered 2026-11-29)
 
-**B1 / D16 — block 06's MMB cache aborts on a default-on path.**  The IQ3_S MMB dense prefill on 27B
-UD-Q4_K_M (gfx1201, 5246-token prompt) hits
-`ggml-cuda.cu:812: GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used)) failed` inside
-`ggml_cuda_pool_vmm::free` from `ggml_cuda_mmb_begin_graph`; `GGML_CUDA_MMB=0` is clean and **bin-r382 runs the
-same arm clean** (29 `MMB_DENSE` launches, text `147 chars sha=d19c050fd2d6`).  The routed arm
-(`MMB_ROUTED=1`) aborts the same way.  Cause: block 06's `mmb.cu` *is* the pre-block-10 activation cache;
-block 10 (`a83d0b580`) replaces it with a per-context `mmb_ctx_state` and routes evictions through
-`pool_stack_kill()`.  Q: **leave it** (R06-R09 use `GGML_CUDA_MMB=0` for UD-quant models; the MMB dense/routed
-validation is owed at R10 — recommended, faithful to the delivery's layering) **or hoist** block 10's MMB
-cache + `pool_stack` into the R06 rung (repair owned by block 10 at the re-cut)?
+**B1 / D16 — leave it, and hoist in a follow-up campaign.**  `TODO` **#397** carries it (move block 10's
+`pool_stack` + the per-context `mmb_ctx_state` cache ahead of block 06, or split block 10 in two; then re-run the
+IQ3_S dense arm, the routed arm and the MMB surfaces).  For the ladder that means: R06-R09 use
+`GGML_CUDA_MMB=0` on a UD-quant model, the MMB dense/routed validation is owed at **R10**, and the two hoisted
+symbols remain an R06 rung repair owned by block 10 in the re-cut.
 
-**B2 / D8 — upstream's AMD few-row MMQ WMMA breaks invariant 1.**  `test-logits-width-probe` on
-27B UD-Q4_K_M (`P=4096`, `GGML_CUDA_MMB=0`) reads `width_purity=FAIL` (worst 0.189196) on this tree and
-`PASS` (0) on bin-r382.  `8d19519d4` enables `mmq_few_wmma` on RDNA3/RDNA4 for dense `MUL_MAT` with a per-type
-min column count (Q4_K/Q5_K 3, Q6_K 5, IQ4_NL 6; max 16), so W=1..2 keeps MMVQ and W≥3 takes a different
-family — a width-dependent arm inside the decode/verify band, which is `GREEDY-PURITY.md` invariant 1.  It
-arrived with the base, so **every rung from R00 carries it and r383 would ship it**.  Options: (1) gate the AMD
-arm off (kill switch, or min column count above the band) and A/B it; (2) adopt it as the band's *single* arm
-(min = 1) — and then the delivery's `--wmma-verify` becomes redundant; (3) amend invariant 1.  This also
-decides R07, whose `mmvq-wmma.cu` is the same mechanism.
+**B2 / D8 — upstream's arm is invalid, the delivery's behaviour wins.**  Landed as `9fab4961e`: the whole AMD
+few-row MMQ WMMA arm is gated **off** at the two selection sites (`mmq_few_wmma_arm_enabled()`); the launch
+dispatch is untouched; `GGML_CUDA_MMQ_FEW_WMMA=1` is the A/B/bisect arm (`DIAGNOSTIC.md` §34, `INVARIANTS.md`
+r383 (R06)).  Option 1 of the three was the faithful one; options 2 (adopt as the band's arm) and 3 (amend
+invariant 1) both change the delivery.  The cost is measured, not ignored: the arm is worth **2-3x at n = 4..8**
+(`test-backend-ops perf -o MUL_MAT -p 'type_a=q4_K'`: n=8 164.4 -> 56.2 µs), and `TODO` **#398** asks whether it
+can become the band's *single* arm (selected from W=1) — which would satisfy invariant 1 by the uniform choice.
+R07's port therefore has **nothing to delete**: the delivery's opt-in `--wmma-verify` stays as it is.
 
-## 11.4 How to resume
+The hunk belongs to **block 07** in the re-cut (no delivery block touches `mmq-few.cu` today) — note it for R18.
 
-1. Read `DECISIONS.md` D8 + D16, answer B1 and B2, record the answers there.
-2. `cd ~/llama.cpp && git status --short && git log --oneline -3` → expect clean, `f44aedc73`.
-3. Apply the answer(s) as a further rung-repair commit on `rebase-r383` (a kill switch / min-column change is
-   a **delivery amendment**: it needs `patches/README.md`, `ENVIRONMENT.md`/`DIAGNOSTIC.md` and
-   `INVARIANTS.md` notes at R18), rebuild, re-run: the width probe (must read `PASS` on both a Q4_K and an
-   IQ3_S model), the 27B UD-Q4_K_M arm, the 4B/35B-A3B text hashes, `MUL_MAT_ID`, and `gate-prefill-logits.sh`
-   (re-record the base from `bin-r06` first if the band changed).
-4. Then R07 (`git cherry-pick 255178d60`) with D8's R07 half already decided by step 1.
+## 11.4 Green, re-verified with the final `bin-r06` (`9fab4961e`)
+
+4B `100 chars sha=1c5d32ac537d`; 35B-A3B Q8_0 2-GPU `-sm tensor` `82 chars sha=923e256a18a4` (== bin-r05);
+`MUL_MAT_ID` **1097/1097**; prefill-logit KLD **0.000000 / 100.000 %** against the base recorded from bin-r05;
+MMB census live; `llama-bench` MMB on→off +1.06/+0.73/+1.21 % at pp512/2048/8192.
+
+## 11.5 Two open items — neither blocks R07
+
+1. **`TODO` #397** (above) — the block-layer hoist.
+2. **The residual width impurity.**  `test-logits-width-probe` on 27B UD-Q4_K_M (`P=4096`, `GGML_CUDA_MMB=0`):
+   bin-r382 **PASS 0**; R06 **FAIL 0.176501** with the few-row arm off (and 0.189196 with it on, so the switch
+   is live).  Something else in the rung tree is width-dependent inside the band — most plausibly the delivery's
+   own band-uniformity work (block 07+: the mmvq per-type `calc_nwarps`/VDR and the MMQ `J` selection that make
+   W=1..8 one arm).  **Re-run this probe at every rung** and name the rung that restores it; if R18 does not, it
+   is a delivery-code loss in the port and rule 13 applies.  Command:
+   `HIP_VISIBLE_DEVICES=0 GGML_CUDA_MMB=0 build-rocm/bin/test-logits-width-probe \
+      /llm/models/Qwen3.8/27B/Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf \
+      ~/llama-cpp-rdna-boosts/prompts/prose-rdna-boosts.txt 4096 512`
+
+## 11.6 How to resume — R07
+
+1. `cd ~/llama.cpp && git status --short && git log --oneline -4` → expect clean, `9fab4961e`.
+2. `git cherry-pick 255178d60` (block 07, 14 files).  It owns the decode/prefill k-quant band, so it is the
+   likely owner of the residual width impurity above — run the probe first, then port, then run it again.
+3. Build, coherence (4B + 35B-A3B), `MUL_MAT_ID`, `gate-prefill-logits.sh` (re-record the base from `bin-r06`
+   first, since this rung may restore the band), the width probe, and a decode A/B against `bin-r06`.
+4. Then the campaign record: `RUNGS.md` §R07, any `DECISIONS.md` entry, a new self-contained handover.

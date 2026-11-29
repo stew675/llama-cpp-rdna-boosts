@@ -958,6 +958,17 @@ on a single device; gfx1100 head-256 prefill (the RDNA3_0 row) **+6.3 % at 32768
 
 ---
 
+## 34. Upstream's RDNA few-row MMQ WMMA, off inside the decode/verify band (block 07, r383)
+
+Nothing to opt in to or tune: the arm is a **width-dependent kernel family**, which a decode/verify band may
+not contain (`GREEDY-PURITY.md` invariant 1), so it is off and the A/B/bisect switch that restores it
+(`GGML_CUDA_MMQ_FEW_WMMA=1`) lives in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §34 with the width-probe numbers
+(`width_purity` FAIL 0.189196 with the arm on, PASS with it off).  The delivery's own band — MMVQ/MMQ, plus
+the opt-in `--wmma-verify` family (`ENVIRONMENT.md` §17) — is unchanged by this section: it only removes
+upstream's arm from the selection, so every width takes exactly the kernel the shipped build took.
+
+---
+
 ## Maintaining this file
 
 The tables are derived from the code, so re-derive rather than trust them after a block change:

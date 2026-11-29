@@ -4783,3 +4783,48 @@ and the first is the general one:
    not be paid by the dense one.  Upstream gates the indirect fetch to Turing ("FIXME this is causing performance
    regressions on AMD/V100") and has no AMD chooser for rows, i.e. upstream's rows form is Turing-only in practice;
    this tree dispatches it on AMD, which is why the two-instantiation structure is required rather than optional.
+
+## r383 (`wip/upstream-rebase-261129/`, R06) — an upstream default that is width-dependent inside the decode/verify band is gated off, not adopted
+
+The r383 re-base's base (`db1165480`) carries upstream `8d19519d4` (`#32224`), which ports the few-row MMQ kernel
+to RDNA3/RDNA4 with 16x16x16 int8 WMMA and **enables it by default** for a dense `MUL_MAT` from a per-type column
+count: Q4_K/Q5_K from 3, Q6_K from 5, IQ4_NL from 6, up to 16 (`mmq_few_wmma_ncols_range`, tuned on a 9070 XT, a
+7900 XTX and a 8060S).  At the delivery's previous base the same predicate required `ampere_mma_available(cc)`, i.e.
+NVIDIA only, so AMD never took it.
+
+**That window is inside the delivery's decode/verify band**, so the arm is a *width-dependent kernel family inside
+the band* — `GREEDY-PURITY.md` invariant 1's exact prohibition — and it measures the way the rule predicts.
+`test-logits-width-probe` (row 0 of a W-token batch must hash the same for every W = 1..8), 27B UD-Q4_K_M
+(Q4_K + IQ3_S), `P=4096`, `ubatch=512`, `GGML_CUDA_MMB=0` so only the `MUL_MAT` band is under test:
+
+| build / arm | `width_purity` | worst `maxdiff_vs_W8` |
+|---|---|---|
+| shipped delivery (r382), arm absent | **PASS** (flat and boundary arms) | 0 |
+| r383 re-base, upstream's arm on | **FAIL** | **0.189196** |
+| r383 re-base, arm off (the delivery) | **FAIL** | **0.176501** |
+
+The third row matters as much as the second: the re-based **rung** tree is not band-pure for a second reason that
+is not the arm (the delivery's band-uniformity work is not applied at R06), so this measurement is a rung probe,
+not a proof that gating the arm made the band pure — `bin-r382` is the pure reference.  What the arm itself is
+worth, op-level (`test-backend-ops perf -o MUL_MAT -p 'type_a=q4_K'`, gfx1201, q4_K, µs/run, arm off -> arm on):
+n=3 74.9 -> 54.7, n=4 91.6 -> 54.9, n=6 126.1 -> 55.5, **n=8 164.4 -> 56.2 (2.9x)**, n=16 68.4 -> 58.6, and
+n=1-2 / n=17 unchanged (the window is 3..16) — i.e. **2-3x on exactly the widths a draft/verify batch uses**.
+So the arm is kept behind `GGML_CUDA_MMQ_FEW_WMMA=1` rather than deleted: the open question (`TODO` #398) is
+whether it can become the band's **single** arm by extending its selection to W=1, which satisfies invariant 1
+by the *uniform* choice and turns the violation into the band's win.
+
+The rule: **an upstream default that changes a kernel family inside the decode/verify band is not adopted because
+it landed, is tuned, or is faster — the band takes one arm (invariant 1) and a measured kernel loss is repaid
+structurally (invariant 5) rather than paid for in purity.**  So the arm is off by default and reachable only
+through the A/B/bisect switch `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §34); the delivery's band is unchanged —
+MMVQ/MMQ plus the opt-in `--wmma-verify` family.  Two consequences worth keeping:
+
+1. **A re-base's base is part of the change under test.**  This did not come from any delivery block; it arrived
+   with the 247 upstream commits, so every rung from R00 carried it and it would have shipped in r383.  The rung
+   ladder only sees it if a *band-purity* instrument runs on the ladder's tree — a text arm ("plain ==
+   `draft-mtp`") can agree on both arms because the divergence is a reduction order inside a near-tie, which is
+   why the width probe, not the speculator gate, is the instrument here.
+2. **`MUL_MAT_ID` is unreachable for this arm on AMD** (`ggml_cuda_mmq_few_min_ncols()` returns 0 whenever the op
+   has ids), while block 06's MMB covers `>= 512` tokens: the two are disjoint by **shape**, not by backend — the
+   block-06 comment that said "`mmq-few.cu` is compiled out under HIP" is wrong after `#32224` and was corrected.
+   Whether the arm can be made band-pure (selected from W=1 so decode and verify share it) is `TODO` #398.

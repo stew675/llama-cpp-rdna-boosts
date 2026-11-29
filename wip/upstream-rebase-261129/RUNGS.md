@@ -26,7 +26,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R03 | 03 | `b12e00817` | 16 files / 23 regions | **D4 OPEN**, D5 | **DONE 2026-11-29** — `160543524`; text `1c5d32ac537d`; `GATED_DELTA_NET` op matrix PASS (one test-tolerance amendment, §R03.4); build green.  With MTP the target now reports `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`: upstream replay is the live rollback path and the delivery's snapshot path is a fallback — D4 |
 | R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `511b7a360`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
 | R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **DONE 2026-11-29 (second session)** — `9ed4ac768` + rung repairs `329216db3`, `6d2965dff`, `5a44ce409`; 306 files / +6397/−837 (32 non-instance files); text `1c5d32ac537d` at f16, bf16, q8_0 and q5_1, `aa6691ba9089` at iq4_nl and q4_0 (== bin-r04 and bin-r382); 3-GPU `-sm tensor` q8_0 `1c5d32ac537d`; `FLASH_ATTN_EXT` **7700/7700**; prefill KLD **0.000000 / 100.000 %** vs an R04-recorded base; gate 50 **PASS** (fold census absent on gfx1201); pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 vs bin-r04 (noise).  Two port bugs found and fixed (quant base pointers, `kv_rows` in the mma) — see §R05.6 |
-| R06 | 06 | `e36c79674` | 1 file / 4 regions | D8 | **PORT LANDED, RUNG BLOCKED 2026-11-29** — `3b9b04d35` + rung repair `f44aedc73`; build green; 4B `1c5d32ac537d`, 35B-A3B 2-GPU tensor `923e256a18a4` (== bin-r05), `MUL_MAT_ID` **1097/1097**, prefill KLD **0.000000 / 100.000 %** vs a bin-r05 base, MMB census live (`MMB_CFG` + 79 `MMB_DENSE`), MMB on/off +0.7..1.2 %.  **Two blockers need the maintainer: B1 the IQ3_S MMB dense prefill aborts on a VMM-pool LIFO assert (the delivery's own block-06 mmb.cu predates block 10's cache + pool_stack), B2 upstream's AMD few-row MMQ WMMA breaks decode/verify width purity (probe FAIL 0.189196 vs bin-r382 PASS).**  See §R06 |
+| R06 | 06 | `e36c79674` | 1 file / 4 regions | D8 → decided, D16 | **DONE 2026-11-29 (with an open purity item)** — `3b9b04d35` + rung repair `f44aedc73`; build green; 4B `1c5d32ac537d`, 35B-A3B 2-GPU tensor `923e256a18a4` (== bin-r05), `MUL_MAT_ID` **1097/1097**, prefill KLD **0.000000 / 100.000 %** vs a bin-r05 base, MMB census live (`MMB_CFG` + 79 `MMB_DENSE`), MMB on/off +0.7..1.2 %.  **B2 is FIXED in-rung** (`9fab4961e`: upstream's AMD few-row MMQ WMMA gated off inside the band, `GGML_CUDA_MMQ_FEW_WMMA=1` keeps it as an A/B arm — it is worth up to 2.9x at n=8, so `TODO` #398 keeps the band-pure question alive); **B1 is the maintainer's call of 2026-11-29 — leave it and hoist in a follow-up campaign (`TODO` #397)**, so R06-R09 run UD-quant shapes with `GGML_CUDA_MMB=0` and the MMB dense/routed validation is owed at R10.  **Open item: the width probe still reads FAIL 0.176501 with the arm off** — a second, unattributed width dependence in the not-yet-applied band work; re-run it every rung.  See §R06 |
 | R07 | 07 | `255178d60` | 3 | D8 | not started |
 | R08 | 08 | `388c0b282` | 8 | D2, D9, D10 | not started |
 | R09 | 09 | `e66f6c5fd` | 11 | D7 | not started |
@@ -613,36 +613,63 @@ Same class on the non-default routed arm: `GGML_CUDA_MMB_TYPES=q8_0 GGML_CUDA_MM
 aborts on the same assert at R06, where bin-r382 is clean and text-identical to the non-MMB path
 (`82 chars sha=923e256a18a4`, 2 x `MMB_GLU`).  **Routed-MMB validation is owed at R10.**
 
-## R06.5 BLOCKER B2 / D8 — upstream's AMD few-row MMQ WMMA breaks decode/verify width purity
+## R06.5 B2 / D8 — upstream's AMD few-row MMQ WMMA, gated off inside the band (`9fab4961e`)
 
 `test-logits-width-probe` (block 06's own probe: row 0 of a W-token batch must hash the same for W = 1..8),
-27B UD-Q4_K_M, `P=4096`, `ubatch=512`, `GGML_CUDA_MMB=0` (so only the MUL_MAT band is under test):
+27B UD-Q4_K_M, `P=4096`, `ubatch=512`, `GGML_CUDA_MMB=0` (so only the `MUL_MAT` band is under test):
 
-| build | result |
-|---|---|
-| **bin-r382** (delivery) | `width_purity=PASS`, flat **and** boundary arms, `maxdiff_vs_W8 = 0` |
-| **R06** (this ladder) | `width_purity=**FAIL**`, worst `maxdiff 0.189196`; W=1..5 differ, W=6..8 share a hash |
+| build / arm | `width_purity` | worst `maxdiff_vs_W8` |
+|---|---|---|
+| **bin-r382** (delivery) | **PASS**, flat and boundary arms | 0 |
+| R06, upstream's arm on | **FAIL** | 0.189196 (W=1..5 differ individually) |
+| R06, arm off (`9fab4961e`, the delivery) | **FAIL** | 0.176501 (W=1, W=2, W=3-4, W=5-8) |
 
-Mechanism (verified by inspection of both bases): `8d19519d4` (*HIP: few-row MMQ with WMMA for RDNA3.5*,
-`#32224`) makes `ggml_cuda_should_use_mmq_few()` live on RDNA3/RDNA4 — at the delivery's base it required
-`ampere_mma_available(cc)`, i.e. NVIDIA only — with a **per-type column window**
-(`mmq_few_wmma_ncols_range`: Q4_K/Q5_K **3**..16, Q6_K **5**..16, IQ4_NL **6**..16, dense MUL_MAT only —
-`has_ids` forces 0, so MUL_MAT_ID is untouched).  Inside the delivery's decode/verify band a W=1..2 decode
-therefore keeps MMVQ and a W=3..16 verify takes `mmq_few_wmma`: a **width-dependent arm inside the band**,
-which is `GREEDY-PURITY.md` invariant 1 verbatim.  It is **not** an R06 regression — the `mmq-few.cu` change
-arrived with the base, so every rung from R00 carries it, and it would ship in r383 unchanged.
+Mechanism (verified in both bases): `8d19519d4` (#32224) makes `ggml_cuda_should_use_mmq_few()` live on
+RDNA3/RDNA4 — at the delivery's base it required `ampere_mma_available(cc)`, i.e. NVIDIA only — with a
+**per-type column window** (`mmq_few_wmma_ncols_range`: Q4_K/Q5_K **3**..16, Q6_K **5**..16, IQ4_NL **6**..16,
+dense `MUL_MAT` only: `has_ids` forces 0).  A W=1..2 decode therefore keeps MMVQ while a W>=3 verify takes
+`mmq_few_wmma`: a width-dependent arm inside the band, `GREEDY-PURITY.md` invariant 1 verbatim.  It arrived with
+the base, so every rung from R00 carried it and r383 would have shipped it.
 
-**D8 answer for R06 itself**: upstream's few-row MMQ and block 06's MMB are **complementary** (≥ 512 tokens
-vs ≤ 16 columns), no delivery kernel is dropped or re-expressed, and the block-06 comment that called the two
-predicates "disjoint by backend" was wrong on both halves (MMB is RDNA-only but prefill-only; few-row MMQ is
-now AMD too) — corrected in-rung.  The real collision is **R07**: the delivery's `mmvq-wmma.cu`
-(`--wmma-verify`, opt-in, width-split, default OFF *because* it is not band-pure) is the same mechanism as
-upstream's now-default-on few-row MMQ WMMA.  Three ways out, for the maintainer (see `DECISIONS.md` D8).
+**Maintainer (2026-11-29): "if upstream's solution breaks the greedy purity invariant, then it's invalid … keep
+what the delivery campaign does since that's correct."**  So the arm is gated **off** at the two selection sites
+(`mmq_few_wmma_arm_enabled()` in `ggml_cuda_mmq_few_min_ncols()` / `ggml_cuda_should_use_mmq_few()`; the launch
+dispatch still keys on `mmq_few_use_wmma()`), reachable only via `GGML_CUDA_MMQ_FEW_WMMA=1` as an A/B arm
+(`DIAGNOSTIC.md` §34, `INVARIANTS.md` r383 (R06)).  NVIDIA keeps upstream's behaviour (out of scope).
+`ENVIRONMENT.md` §34 is the pointer.  The hunk has **no owning delivery block** today (no block touches
+`mmq-few.cu`): it belongs to **block 07** in the final re-cut.
+
+**Why the arm was kept rather than deleted — it is worth a lot.**  Op-level A/B, `test-backend-ops perf -o
+MUL_MAT -p 'type_a=q4_K'`, gfx1201, µs/run, arm off -> on:
+
+| n | m 14336 k 4096 | m 4096 k 14336 | m 4096/6144/6272 k 4096 |
+|---|---|---|---|
+| 1-2 | unchanged | unchanged | unchanged (window starts at 3) |
+| 3 | 74.9 -> 54.7 | 72.0 -> 62.0 | 27.9 -> 22.5 |
+| 4 | 91.6 -> 54.9 | 89.9 -> 62.2 | 31.0 -> 22.6 |
+| 6 | 126.1 -> 55.5 | 124.9 -> 62.8 | - |
+| 8 | 164.4 -> **56.2** | 162.5 -> **63.4** | 49.9 -> 23.1 (**2.16-2.93x**) |
+| 16 | 68.4 -> 58.6 | 84.0 -> 65.1 | - |
+| 17 | unchanged | unchanged | - (window ends at 16) |
+
+i.e. **2-3x on exactly the widths a draft/verify batch uses** (n = n_draft + 1 = 4..8).  `TODO` #398 is
+therefore not "delete the arm": it asks whether the arm can be the band's **single** arm (selected from W=1 too,
+so decode and verify share it — invariant 1 satisfied by the uniform choice), which would convert the violation
+into the band's win.  Until it answers, the delivery's own band is what ships.
+
+**The residual.**  The arm-off row is *not* proof that gating the arm made the band pure: the re-based **rung**
+tree still reads 0.176501.  The arm's removal changes the magnitude and the grouping (so the switch is live),
+and the remainder is a second width dependence in the rung tree — most plausibly the delivery's own
+band-uniformity work (the mmvq per-type `calc_nwarps`/VDR and MMQ `J` selection that makes W=1..8 one arm), which
+lives in block 07 and later and is **not applied at R06**.  `bin-r382` reading PASS on the same model is the
+evidence the shipped *set* is pure.  **Attribution is owed: re-run this probe at every rung** and name the rung
+that restores it; if R18 does not, it is a delivery-code loss in the port and rule 13 applies.
 
 ## R06.6 Owed
 
 | item | why |
 |---|---|
-| routed-MMB (`MMB_ROUTED=1`) arm on an IQ-family MoE | aborts at R06 (B1); owed at R10, and default-off on RDNA4 |
+| routed-MMB (`MMB_ROUTED=1`) arm on an IQ-family MoE | aborts at R06 (B1, `TODO` #397); owed at R10, and default-off on RDNA4 |
 | the IQ3_S dense prefill on gfx1201 | aborts at R06 (B1) until block 10 lands; `GGML_CUDA_MMB=0` is the workaround |
-| the band A/B for upstream's few-row MMQ (op-level, `MUL_MAT` n=1..16) | needs the kill switch B2 asks for before it can be measured |
+| **the residual width impurity** (`test-logits-width-probe` FAIL 0.176501 with the few-row arm off) | unattributed; re-run at **every** rung and name the one that restores it (bin-r382 is PASS 0).  If R18 does not, it is a delivery-code loss in the port |
+| whether the few-row MMQ WMMA can be the band's single arm | `TODO` #398; the op-level curve is already recorded in §R06.5 (2-3x at n=4..8) |

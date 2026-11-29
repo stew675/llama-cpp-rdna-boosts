@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.016 (r383) -- R06 lands the MMB, and the re-base's own base turns out to break the decode/verify band: upstream's AMD few-row MMQ WMMA is gated off
+
+R06 (block 06, `e36c79674`) is in on `rebase-r383`: `3b9b04d35` (the block), `f44aedc73` (rung repair) and
+`9fab4961e` (this entry's amendment), snapshot `bin-r06`.  The port itself was small in substance -- one file,
+four conflict regions, because upstream had moved the whole fusion dispatcher to `fusion.cu`, so the pre-move
+text was dropped and block 06's one real hunk (the MMB fused gate+up+GLU arm) went into `fusion.cu` -- plus one
+auto-merge defect found by reading (`ggml_cuda_mul_mat_id` is `bool` upstream and the MMB-mmid arm merged as
+`return;`).  Green on the default path: 4B `1c5d32ac537d`, 35B-A3B Q8_0 on 2 devices `-sm tensor`
+`923e256a18a4` (== bin-r05), `MUL_MAT_ID` **1097/1097**, prefill-logit KLD **0.000000 / 100.000 %** against a
+base recorded from bin-r05, the MMB census live (`MMB_CFG` + 79 `MMB_DENSE`) and MMB worth +0.7..1.2 % prefill
+on the MoE.
+
+**The finding is not about block 06.**  Two things this rung surfaced are properties of the *delivery's
+layering* and of the *re-base's base*:
+
+1. **The blocks are not dependency-closed** (maintainer's decision: leave it, `TODO` #397 hoists a fix in a
+   follow-up campaign).  Block 06's files use two symbols block 10 defines (`MMVF_MAX_BATCH_SIZE_FLAT`,
+   `bf16_src1_cache` -- hoisted in the rung repair, owned by block 10 in the re-cut), and block 06's `mmb.cu`
+   *is* the pre-block-10 MMB activation cache: on a default-on path (the IQ3_S dense prefill, 27B UD-Q4_K_M,
+   gfx1201) it aborts on the VMM pool's LIFO free assert where the shipped build is clean.  Block 10 replaces that
+   cache with a per-context `mmb_ctx_state` whose evictions go through `pool_stack_kill()`; until R10 the ladder
+   runs such shapes with `GGML_CUDA_MMB=0` and the MMB dense/routed validation is owed there.
+2. **Upstream's new AMD default breaks `GREEDY-PURITY.md` invariant 1.**  `8d19519d4` (`#32224`) enables the
+   few-row MMQ WMMA on RDNA3/RDNA4 for a dense `MUL_MAT` from a per-type column count (Q4_K/Q5_K from 3, Q6_K
+   from 5, IQ4_NL from 6, up to 16) -- widths **inside** the decode/verify band, so a W=1..2 decode keeps MMVQ
+   and a W>=3 verify takes another family.  `test-logits-width-probe` on 27B UD-Q4_K_M (`P=4096`, `MMB=0`) reads
+   `width_purity` **FAIL 0.189196** here against **PASS 0** on the shipped r382.  The arm arrived with the base,
+   so every rung from R00 carried it and r383 would have shipped it.  It is now gated **off** at the two
+   selection sites (`mmq_few_wmma_arm_enabled()`), reachable only as the A/B/bisect arm
+   `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §34, `ENVIRONMENT.md` §34 pointer, `INVARIANTS.md` r383 (R06)),
+   NVIDIA untouched.  It is kept rather than deleted because it is worth **2-3x** at n = 4..8 op-level
+   (`MUL_MAT` q4_K: n=8 164.4 -> 56.2 us, n=1..2 and n=17 unchanged), and `TODO` #398 asks whether it can be
+   turned into the band's *single* arm -- which would satisfy invariant 1 by the uniform choice.
+
+Two items are recorded as owed and do not block R07: `TODO` #397, and the **residual width impurity** --
+`width_purity` still reads FAIL 0.176501 with the few-row arm off, so the rung tree (which does not yet have the
+delivery's block-07+ band-uniformity work) is not pure for a second, unattributed reason; the probe is now a
+per-rung check and the rung that restores it names the block that owes it (if none does by R18 it is a
+delivery-code loss in the port, rule 13).  Records: `wip/upstream-rebase-261129/RUNGS.md` §R06, `DECISIONS.md`
+D8 + D16, `HANDOVER-R06.md` §11.
+
 ## 261129.015 (r383, policy) -- a re-base must not drop delivery code without a measured A/B: R05 nearly lost an 8x FA win
 
 The r383 re-base replaces delivery kernels with upstream's refactored equivalents, one block per rung.  At R05
