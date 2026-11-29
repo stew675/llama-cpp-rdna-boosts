@@ -1,4 +1,4 @@
-# COLD START — r383 upstream re-base (ACTIVE, R00–R06 landed and green, R07 next)
+# COLD START — r383 upstream re-base (ACTIVE, R00–R07 landed, R08 next)
 
 > **RESUMING?  READ [`HANDOVER-R06.md`](HANDOVER-R06.md) §11 FIRST — R06 is done; both blockers were answered on
 > 2026-11-29 (B1/D16 → leave it, `TODO` #397 hoists it in a follow-up campaign; B2/D8 → upstream's AMD few-row
@@ -17,13 +17,12 @@ Campaign: `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261129/`.  Ladder checkou
 cd ~/llama.cpp && git status --short && git branch --show-current && git log --oneline -5
 ```
 
-Expect: clean, `rebase-r383`, tip **`9fab4961e`** (block 06 + the R06 rung repair + the band amendment), twelve
-commits on `db1165480`.
+Expect: clean, `rebase-r383`, tip **`6f80f82f9`** (block 07), thirteen commits on `db1165480`.
 
 | item | value |
 |---|---|
-| rungs landed | **R00-R06 DONE** (R06 with two items recorded, `HANDOVER-R06.md` §11.5) |
-| next rung | **R07 — block 07 `255178d60`** (k-quant boosts: mmvq VDR, Q6_K MMQ, Q1_0, grid pad; 3 expected conflicts).  It owns the decode/prefill band, so run `test-logits-width-probe` before and after it — the rung that restores width purity names the block that owes it |
+| rungs landed | **R00-R07 DONE** (two items carried: `TODO` #397, the width probe) |
+| next rung | **R08 — block 08 `388c0b282`** (the fusion kernel set; 8 expected conflicts, **D2, D9, D10** open).  Run `test-logits-width-probe` **before and after** it: R07 did not restore band uniformity, and the hypothesis (§R07.4) is that the delivery's *row-generic fused* paths — block 08 onward — are what makes W = 1..8 bit-identical.  `RUNGS.md` §R07.4 has the scope tests that rule out FA, MMVQ, MMQ-J and GDN |
 | shipping reference / older A/B | `~/llama.cpp/build-rocm/bin-r382`, `bin-r381` |
 | per-rung snapshots | `bin-r03` … `bin-r06`.  Snapshot each rung as `bin-rNN` |
 | coherence reference | `100 chars sha=1c5d32ac537d` (`Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`) |

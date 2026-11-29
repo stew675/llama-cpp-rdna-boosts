@@ -1,6 +1,9 @@
 # HANDOVER — R06 onward, the r383 upstream re-base — self-contained resume document
 
-> ## ✅ STATUS 2026-11-29 (second session): R06 is **DONE**; both blockers were answered — read §11 first
+> ## ✅ STATUS 2026-11-29 (third session): **R06 and R07 are DONE** — this document's §11 covers R06; R07 is
+> `RUNGS.md` §R07 and the resume point for R08 is `COLD-START.md`.  Read §11 first for the R06 decisions.
+>
+> > ## (original) R06 is **DONE**; both blockers were answered — read §11 first
 >
 > Block 06's port landed, both decisions were taken, and the amendment is in: `3b9b04d35` (block 06) +
 > `f44aedc73` (rung repair) + `9fab4961e` (upstream's AMD few-row MMQ WMMA gated off inside the band), tip of

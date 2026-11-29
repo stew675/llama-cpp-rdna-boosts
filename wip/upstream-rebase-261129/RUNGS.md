@@ -27,7 +27,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `511b7a360`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
 | R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **DONE 2026-11-29 (second session)** — `9ed4ac768` + rung repairs `329216db3`, `6d2965dff`, `5a44ce409`; 306 files / +6397/−837 (32 non-instance files); text `1c5d32ac537d` at f16, bf16, q8_0 and q5_1, `aa6691ba9089` at iq4_nl and q4_0 (== bin-r04 and bin-r382); 3-GPU `-sm tensor` q8_0 `1c5d32ac537d`; `FLASH_ATTN_EXT` **7700/7700**; prefill KLD **0.000000 / 100.000 %** vs an R04-recorded base; gate 50 **PASS** (fold census absent on gfx1201); pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 vs bin-r04 (noise).  Two port bugs found and fixed (quant base pointers, `kv_rows` in the mma) — see §R05.6 |
 | R06 | 06 | `e36c79674` | 1 file / 4 regions | D8 → decided, D16 | **DONE 2026-11-29 (with an open purity item)** — `3b9b04d35` + rung repair `f44aedc73`; build green; 4B `1c5d32ac537d`, 35B-A3B 2-GPU tensor `923e256a18a4` (== bin-r05), `MUL_MAT_ID` **1097/1097**, prefill KLD **0.000000 / 100.000 %** vs a bin-r05 base, MMB census live (`MMB_CFG` + 79 `MMB_DENSE`), MMB on/off +0.7..1.2 %.  **B2 is FIXED in-rung** (`9fab4961e`: upstream's AMD few-row MMQ WMMA gated off inside the band, `GGML_CUDA_MMQ_FEW_WMMA=1` keeps it as an A/B arm — it is worth up to 2.9x at n=8, so `TODO` #398 keeps the band-pure question alive); **B1 is the maintainer's call of 2026-11-29 — leave it and hoist in a follow-up campaign (`TODO` #397)**, so R06-R09 run UD-quant shapes with `GGML_CUDA_MMB=0` and the MMB dense/routed validation is owed at R10.  **Open item: the width probe still reads FAIL 0.176501 with the arm off** — a second, unattributed width dependence in the not-yet-applied band work; re-run it every rung.  See §R06 |
-| R07 | 07 | `255178d60` | 3 | D8 | not started |
+| R07 | 07 | `255178d60` | 3 files / 8 regions | D8 (settled by R06's decision) | **DONE 2026-11-29** — `6f80f82f9`; 14 files / +1633/−137; no markers; build green.  Two real port fixes: the vb kernel reads F32 activations so the `T_y`-typed src1 (upstream's BF16-src1 support) needed a `std::is_same_v<T_y, float>` guard, and the two batched-reduce hits of `warp_reduce_sum` needed upstream's new `only_lane0_is_used` slot set to `false`.  Text `1c5d32ac537d` (4B) / `923e256a18a4` (35B-A3B, 2-GPU tensor); prefill KLD **0.000000 / 100.000 %**; `MUL_MAT_ID` **1097/1097**; decode A/B vs bin-r06: 30B-A3B Q4_K_M pp2048 **4014.9 -> 4071.8** (+1.4 %), tg128 116.83 -> 117.04 (+0.2 %), 4B Q8_0 pp2048 7584.7 -> 7564.6 / tg128 91.96 -> 91.43 (both inside noise).  **Width probe still FAIL (0.208482) — see §R07.4: not fixed by block 07, and now with a mechanism.** |
 | R08 | 08 | `388c0b282` | 8 | D2, D9, D10 | not started |
 | R09 | 09 | `e66f6c5fd` | 11 | D7 | not started |
 | R10 | 10 | `a83d0b580` | 12 | D2 | not started |
@@ -673,3 +673,100 @@ that restores it; if R18 does not, it is a delivery-code loss in the port and ru
 | the IQ3_S dense prefill on gfx1201 | aborts at R06 (B1) until block 10 lands; `GGML_CUDA_MMB=0` is the workaround |
 | **the residual width impurity** (`test-logits-width-probe` FAIL 0.176501 with the few-row arm off) | unattributed; re-run at **every** rung and name the one that restores it (bin-r382 is PASS 0).  If R18 does not, it is a delivery-code loss in the port |
 | whether the few-row MMQ WMMA can be the band's single arm | `TODO` #398; the op-level curve is already recorded in §R06.5 (2-3x at n=4..8) |
+
+---
+
+# R07 — block 07, the k-quant decode/prefill band (mmvq VDR, Q6_K MMQ, Q1_0, grid pad) · **DONE 2026-11-29** — `6f80f82f9`
+
+```
+git cherry-pick 255178d60        # 14 files, +1633/-137 (mmvq-wmma.cu/.cuh are new: 454 lines)
+```
+
+## R07.1 The eight conflict regions (3 files)
+
+| file / region | what | resolution |
+|---|---|---|
+| `ggml-cuda.cu` (1) | block 07 adds `mmvq-wmma.cuh` **and** `moe-weighted-reduction.cuh` | keep `mmvq-wmma.cuh`; the MWR include is dead here (upstream moved its users into `fusion.cu` at #33087) |
+| `mmvq.cu` (1, device table id) | upstream added an **RDNA1** table and maps `RDNA3_5`/`RDNA4_M` to the RDNA2 table; block 07 splits `RDNA3_5` into its own table and `RDNA2` into a `NAVI21` table | union: `RDNA4`, `RDNA3_0`, **`RDNA1`** (upstream), `RDNA3_5` (delivery), `RDNA2 -> NAVI21` (delivery), `RDNA4_M -> RDNA2` |
+| `mmvq.cu` (2, host table id) | the same mapping, host side | the same union |
+| `mmvq.cu` (3, `calc_nwarps`) | upstream adds an RDNA1 branch (4/2 warps by `ncols_dst`); block 07 adds an RDNA3_5 branch (2 warps for Q8_0 over the whole 1..8 range, 1 otherwise — the delivery's band-uniformity rule for Strix Halo) | union: both branches (disjoint `table_id`s) |
+| `mmvq.cu` (4, `calc_rows_per_block`) | upstream adds `MMVQ_PARAMETERS_RDNA1` to the generic switch; block 07 adds a `NAVI21` branch (1/2/4 rows by `ncols_dst`) | union: the NAVI21 branch first, then the generic switch **including** `RDNA1` |
+| `mmvf.cu` (1, `mul_mat_vec_f` signature) | upstream typed the src1 (`T_y`, BF16-src1 support from #32533) and added a `static_assert` + `T_y2` alias; block 07 added the `nrows` parameter and the row guard | union: block 07's `(ids_stride, nrows)` signature **+** upstream's assert/alias |
+| `mmvf.cu` (2, the reduction) | **the rung's real union.** Upstream rewrote `warp_reduce_sum` (HIP DPP/swizzle, #32215) and added an `only_lane0_is_used` template flag, using it in the main loop; block 07 added a `batched_reduce` (one cross-warp exchange for all columns instead of two barriers per column) that needs **every** lane's value | keep block 07's `batched_reduce` **and** upstream's flag form: the batched block calls `warp_reduce_sum<warp_size, false>` (it writes every thread's warp slot), the non-batched loop and the gate reduce take upstream's `(block_size > warp_size \|\| ncols_dst == 1)` flag |
+| `mmvf.cu` (3, `mul_mat_vec_f_vb`) | block 07 inserts a whole new short-row kernel between `mul_mat_vec_f` and `mul_mat_vec_f_switch_fusion`; upstream's side is the template header of `switch_fusion`, which gained `typename T_y = float` | union: the `vb` kernel first, then upstream's template header |
+
+## R07.2 What the build found (both real, one a numerics trap)
+
+1. **The new `mul_mat_vec_f_vb` kernel reads F32 activations.**  Block 07's launcher guard was
+   `(T == float || T == nv_bfloat16) && type_acc == float` — written when the src1 was always `const float *`.
+   With upstream's typed src1, a **BF16 src1** (which #32533 now routes to MMVF for BF16 weights) would have
+   been handed to a kernel that reads it as F32: the compile error (`cannot initialize a parameter of type
+   'const float *' with an lvalue of type 'const __hip_bfloat16 *'`) is what stopped a silent misread.
+   Resolution: `&& std::is_same_v<T_y, float>` — the `vb` path is the delivery's F32-activation fast path and a
+   BF16 src1 keeps upstream's `mul_mat_vec_f`.  **This is exactly the class trap 3 warns about**: the delivery's
+   guard was correct for its own base and *silently wrong* one upstream commit later.
+2. The two batched-reduce hits needed `warp_reduce_sum<warp_size, false>`: `only_lane0_is_used = true` (upstream's
+   default in the band) leaves only lane 0 correct, and `batched_reduce` writes every thread's warp slot.  Getting
+   this wrong would have been a wrong-value bug with no compile error, on the multi-token shapes only.
+
+Nothing else moved: the block's other 12 files applied verbatim (checked line by line: every added line of the
+block's own delta is present in the merged file, and `mmq.cu` / `mmq-load-tiles.cuh` / `mmq-vec-dot.cuh` /
+`vecdotq.cuh` / `common/common.cpp` are byte-identical to the block's delta because upstream never touched them in
+the 247 commits).
+
+## R07.3 Verification
+
+| check | result |
+|---|---|
+| build | green (no markers; `mmvq-wmma` TUs compiled) |
+| 4B Q8_0 f16, 1 GPU | **`100 chars sha=1c5d32ac537d`** == reference |
+| 35B-A3B Q8_0, 2-GPU `-sm tensor`, 5246-token prompt | **`82 chars sha=923e256a18a4`** == bin-r06 |
+| prefill-logit KLD (27B Q8_0, wikitext, ctx 512 × 40) | **0.000000 / 100.000 %** vs the base recorded from bin-r05 (== bin-r06's logits) — PASS |
+| `test-backend-ops -o MUL_MAT_ID` | **1097/1097** |
+| decode/prefill A/B vs **bin-r06** | 30B-A3B Q4_K_M: pp2048 **4014.9 -> 4071.8** (+1.4 %), tg128 116.83 -> 117.04 (+0.2 %).  4B Q8_0: pp2048 7584.7 -> 7564.6, tg128 91.96 -> 91.43 (−0.3 / −0.6 %, both inside the ±0.2/±47 noise).  **No regression; the delivery's block-07 wins were measured on larger-K dense shapes and Strix Halo, so this box reads them as noise.** |
+
+## R07.4 The width probe is still FAIL — and now it has a mechanism
+
+`test-logits-width-probe`, 27B UD-Q4_K_M, `P=4096`, `ubatch=512`, `GGML_CUDA_MMB=0`:
+
+| rung | `width_purity` | worst maxdiff |
+|---|---|---|
+| bin-r382 (delivery) | **PASS** (flat + boundary) | 0 |
+| R06 | FAIL | 0.176501 |
+| R07 | FAIL | 0.208482 |
+
+**The maxdiff is not a damage meter and "more" is not the reading**: it is the worst per-logit gap between a W=1
+and a W=8 decode of the same state, and each rung puts a different kernel mix in the band, so the number moves for
+reasons that have nothing to do with the change under test (R07 *lowers* the number on some widths and raises it on
+others).  What matters is PASS/FAIL, and it is still FAIL — so block 07 is **not** the block that restores
+uniformity.  Scope tests run on this rung's build (each is one probe run, and all of them FAIL):
+
+| arm | reading | what it rules out |
+|---|---|---|
+| default (band on MMVQ) | 0.208482 | — |
+| `FA=0` | 0.124605 | flash attention is not the cause (its own width dependence is a separate, known delta) |
+| band forced to MMQ (temporary `should_use_mmvq -> false` build) | 0.192109 | the MMVQ per-`ncols_dst` kernels are not the *only* cause |
+| `GGML_CUDA_MMQ_J_MAX=16` / `=32` | 0.208482 (unchanged) | MMQ's `J` selection is not it either (J does not move on these shapes) |
+| 4B Q8_0 (dense) | 0.170814 | not a hybrid/GDN effect |
+| 27B Q8_0 (hybrid) | 0.226492 | (same) |
+
+A temporary dispatch trace (`GGML_CUDA_MM_TRACE=1`, reverted) shows what the band actually runs on gfx1201: `mmvq`
+for every quantized type at n = 1..8, `mmvf` for the f16 tensors — i.e. the divergence is inside the per-width
+matvec family itself, in whichever kernel each width picks.
+
+**Hypothesis (with a mechanism, to be confirmed at R08):** the delivery does not make upstream's per-width kernels
+uniform — it serves the band through **row-generic fused paths** that block 08 onward add, and those say so in
+their own comments ("*Their kernels are row-generic, so on RDNA4 and RDNA3_0 the verify band (2..8 tokens) takes
+them too; the quantized values are the ones `quantize_q8_1` would write, so W = 1..8 stay bit-identical*",
+`0008-...patch` line 756).  If that holds, R08 (the fusion kernel set) is where the probe should turn green, and
+the rung that makes it green is the block that owns the band's uniformity.  **Run the probe at R08 before and
+after the rung.**  If it is still red at R18, the port lost the delivery's band work and rule 13 applies.
+
+## R07.5 Owed / carried forward
+
+| item | why |
+|---|---|
+| width purity | still FAIL; mechanism hypothesis in §R07.4 — re-run at R08 (before and after), and at every rung |
+| `--wmma-verify` (the block's opt-in WMMA verify band, default OFF) | untouched by this rung and inert by default; its own gate (`ENVIRONMENT.md` §17, `GREEDY-PURITY.md` §25) is unchanged.  Note it is the *same mechanism* as upstream's gated-off few-row arm (`TODO` #398) |
+| the IQ3_S MMB dense arm / routed MMB (`TODO` #397) | still owed at R10 |
+| decode-band wins on this box | block 07 reads as noise here (4B/30B Q4_K_M); the delivery's own numbers came from larger-K dense shapes and gfx1151 |
