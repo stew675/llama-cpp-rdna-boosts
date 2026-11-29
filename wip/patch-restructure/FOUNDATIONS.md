@@ -88,6 +88,15 @@ One family per TU set, **no cross-family calls** (only downward into F1/F2):
 **Owns:** exactly one delivery TU (`fusion-ext.cu` say) holding the delivery's matchers and arms, plus the
 **call-line seams** in upstream's `fusion.cu`. Arms only: no kernels (they are F3), no new mechanism.
 
+> **T2 amendment (2026-11-29, decision D-A — needs the maintainer's ratification, `LAYER-MAP.md` §2).**
+> Measured: there are **105 fusion-shaped symbols across 20 files**, and the arms call their own file's
+> *statics* (`mmq.cu`, `mmvq.cu`, `norm.cu`, `gated_delta_net.cu`, …).  Gathering them into one TU is not a move
+> — it needs every family's statics exported, i.e. a rewrite of ~100 functions, which rule 13 forbids.  So the
+> map reads F4 as the **extension point**: an arm stays in the TU that implements it (owned by *that* TU's
+> layer), and F4 owns the ordering TU, the dispatcher's own matchers, the fusion kill switches, and the two
+> anchors in upstream's `fusion.cu`.  Effect, measured: the `F3→F4` upward references go 20 → 0 and `F2→F4`
+> 12 → 2 (the two residuals are `HOSTED` moves, `LAYER-MAP.md` §5).
+
 **Why this layer exists at all:** it is the layer the r383 re-base spent two sessions on. Upstream moved its
 dispatcher from `ggml-cuda.cu` to `fusion.cu`; the delivery had authored arms in `ggml-cuda.cu` (block 08) and
 moved them to `ggml-cuda-try-fuse.cu` (block 10). Three placements for the same code, replayed at every
@@ -109,6 +118,16 @@ CLI/args surface.
 last official block touching `common/arg.cpp`, never into `0300`).
 
 ## 3. Mapping today's blocks to layers
+
+**T2 has produced the exhaustive per-file / per-symbol map in [`LAYER-MAP.md`](LAYER-MAP.md)** (with the
+generated tables in [`LAYER-MAP-TABLES.md`](LAYER-MAP-TABLES.md) and the instruments in
+[`INVENTORY-tools/`](INVENTORY-tools/)).  Measured there: 574 files and 1 590 delivery symbols, **0
+unassigned**; 95 upward *layer* references, of which 59 are legal seams, 24 are inversions and 11 are hosted
+family code; and a proposed block numbering for the maintainer's approval.  Where this section's sketch and
+the map disagree, **the map is the measurement** — most notably on F4 (decision **D-A**: F4 is the extension
+*point*, not a museum of every arm) and on knobs (**D-B**: a knob is owned by the layer that reads it).
+
+The sketch below is the original shape, kept as the record of what T2 was asked to resolve.
 
 This is the shape, not the final answer — T2 produces the exhaustive per-symbol map and the maintainer
 approves the numbering before any re-cut.

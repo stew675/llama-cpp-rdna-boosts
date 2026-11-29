@@ -13,19 +13,41 @@ slower while every gate stayed green.)
 
 ## 1. The reference (filled by T1 — do not copy numbers from any record)
 
+**FILLED BY T1 (2026-11-29).**  Every number below was produced by *this* machine on the pristine reference
+build; none was copied from a record.  Provenance (exact commands, log paths, versions of every binary):
+[`T1-REFERENCE.md`](T1-REFERENCE.md).  Raw logs: `~/.cache/rdna-boosts/t1/`.
+
 | item | value |
 |---|---|
-| upstream base | `919794500` (tree `release.json.base_tree`) |
-| applied tip / tree | `a3ca9de0a` / `c1d8dbbb438697b961dd768d3b80a448f12c8fa5` |
-| reference binaries | `~/llama-r382-ref/build-rocm/bin-r382-ref` |
-| reference build stamp | *(commit id from `llama-cli --version`, recorded at T1)* |
-| ROCm line | 10.2.0, gfx1201, VMM on |
-| 4B Q8_0 f16, 1 GPU `-sm layer` | **`100 chars sha=1c5d32ac537d`** |
-| 35B-A3B Q8_0, 2 GPUs `-sm tensor`, 5246-token prose | **`82 chars sha=923e256a18a4`** |
-| prefill-logit KLD base | *(recorded at T1 into `~/.cache/rdna-boosts/gates/…`; the restructured set must read **exactly** `0.000000 / 100.000 %` against it)* |
-| width probe (27B UD-Q4_K_M, `P=4096`, `--ubatch 512`, `GGML_CUDA_MMB=0`) | **`width_purity=PASS`**, (`bin-r382` is the only build that passes) |
-| `test-backend-ops -o MUL_MAT_ID` | `1097/1097` |
-| FA instance set in the CMake **cache** | `…;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3` |
+| upstream base | `919794500` — **verified**: `git rev-parse HEAD^{tree}` = `916941663346eb86004bed77f74e90fcf9c43126` == `release.json.base_tree` |
+| applied tip / tree | `a3ca9de0a` (`a3ca9de0a73e1d4f3c2921c7d16e61895183d15e`) / `c1d8dbbb438697b961dd768d3b80a448f12c8fa5` — **both equal `release.json`**, applied by `scripts/apply-all.sh` only (19 commits, strict `git am`) |
+| reference binaries | `~/llama-r382-ref/build-rocm/bin-r382-ref` (416 MB snapshot of `build-rocm/bin`, taken 2026-11-29; every arm below was run from *this* snapshot) |
+| reference build stamp | `version: 1.0.0-dev (build 12616, commit a3ca9de0a)`, `built with Clang 24.0.0 for Linux x86_64`; every `llama-*`/`llama` binary that accepts `--version` reports the same commit (`~/.cache/rdna-boosts/t1/versions.txt`) |
+| ROCm line | `/opt/rocm-10.2.0-gfx120X` (ROCm 10.2.0), gfx1201, VMM on (`GGML_HIP_NO_VMM=OFF`); also `GGML_HIP_GRAPHS=ON`, `GGML_HIP_RCCL=1`, `GGML_NATIVE=ON`, `GPU_TARGETS=gfx1201` |
+| 4B Q8_0 f16, 1 GPU `-sm layer` | **`100 chars sha=1c5d32ac537d`** (4 runs, identical) |
+| 35B-A3B Q8_0, 2 GPUs `-sm tensor`, 5246-token prose | **`82 chars sha=923e256a18a4`** (3 runs, identical) |
+| prefill-logit KLD base | `~/.cache/rdna-boosts/gates/prefill-logit-gfx1201-Qwen3.8-27B-Q8_0-rocm-10.2.0-gfx120X.kld`, sha256 `ce8bb26fceb4eacf24fb34091cf9a408f4fe578d224be7041b3a1294802b0c91`, base PPL `5.9325`, `build=a3ca9de0a`, `pins=` (none).  Recorded at T1 with `gate-prefill-logits.sh --record`; the record→compare pair (two **separate fresh processes**) read **`0.000000 / 100.000 %`**, so this point is bit-reproducible on this ROCm line without a hipBLASLt pin |
+| width probe (27B UD-Q4_K_M, `P=4096`, `--ubatch 512`, `GGML_CUDA_MMB=0`) | **`width_purity=PASS` (worst maxdiff 0)** — both the `flat` (P=4096) and the `boundary` (P=4348) arms; two runs bit-identical (all 18 `arm=` lines) |
+| `test-backend-ops -o MUL_MAT_ID` | **`1077/1077`** — the oracle value, **ruled by the maintainer 2026-11-29**: the pristine r382 measurement is the truth (the pre-filled `1097/1097` belongs to the r383 ladder base `db1165480`, whose upstream added 19-20 cases; see `T1-REFERENCE.md` §5 F1).  A restructured set must read **1077/1077** too |
+| FA instance set in the CMake **cache** | `GGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3` (`GGML_CUDA_FA_ALL_QUANTS=OFF`) — read from `build-rocm/CMakeCache.txt`, i.e. the value the build actually used |
+
+### 1a. Reference values for the remaining §2 arms (measured at T1, same build, same run session)
+
+§1 only names a few arms; these are the rest of §2's oracle, recorded now so every later task has a
+reference for them.  All are from `bin-r382-ref`, `ROCBLAS_USE_HIPBLASLT=0`, no `-lv` (text arms), `-t 8`;
+the prose prompt is `prompts/prose-rdna-boosts.txt` (sha256 `fabdec65…`, 5246 tokens).
+
+| §2 arm | invocation (beyond `-ngl 99`, `-n 20 --seed 42 --temp 0 --no-display-prompt --single-turn`) | reference |
+|---|---|---|
+| 2 — all-reduce / Meta | 4B Q8_0, `HIP_VISIBLE_DEVICES=0,1,2`, `-sm tensor`, short prompt | **`100 chars sha=1c5d32ac537d`** (3 runs) |
+| 4 — BF16 K/V, short | 4B Q8_0, 1 GPU `-sm layer`, `-fa on -ctk bf16 -ctv bf16`, short prompt | **`100 chars sha=1c5d32ac537d`** |
+| 4 — q8_0 K/V, short | same, `-ctk q8_0 -ctv q8_0` | **`100 chars sha=1c5d32ac537d`** |
+| 4 — BF16 K/V, prose | 4B Q8_0, 1 GPU, `-fa on -ctk bf16 -ctv bf16 -c 8192 -f prose` | **`82 chars sha=e4389bb7c932`** (2 runs) |
+| 4 — q8_0 K/V, prose | same, `-ctk q8_0 -ctv q8_0` | **`82 chars sha=e4389bb7c932`** (2 runs) |
+| 5 — hybrid/GDN, chunked prefill | Flash-Next IQ4_NL (`…-PROJFIX-00001-of-00009.gguf`), `HIP_VISIBLE_DEVICES=0,1,2`, `-sm tensor`, `-fa on -c 8192 -f prose` (a 1-GPU arm **cannot** load it: 67.6 GiB of weights) | **`106 chars sha=ac335ab63982`** (2 runs).  Census (`-lv 4`) non-vacuity: `chunked GDN prefill n=42 K=1 n_seqs=1 (chunked 26 + sequential tail 16, snapshots written …)` |
+| 6 — MoE host-expert | 35B-A3B Q8_0, `HIP_VISIBLE_DEVICES=0,1`, `-sm tensor -ncmoe 48 -c 8192 -f prose`, `MOE_EXPERT_HEATMAP=load` | **`82 chars sha=923e256a18a4`** (2 runs; equal to the all-GPU arm, i.e. the host tier is bit-identical here).  Census non-vacuity: `host experts: pinned … 120/120 pool sources registered`, `MoE expert cache (auto): arena 32640.0 MiB … (100.0 % residency)` |
+| 9 — `test-backend-ops -o FLASH_ATTN_EXT` | 1 device (`HIP_VISIBLE_DEVICES=0`) | **`7581/7581` tests passed**, `2/2 backends passed` |
+| 10 — decode/prefill A/B | *not applicable at T1*: this build **is** the reference.  Arm 10 is a T3-T7 arm (and the op-level read a *placement* change owes is `test-backend-ops perf`) |
 
 ## 2. Arms that must be identical (per task, and at T7 in full)
 
@@ -93,8 +115,8 @@ merge, and `GGML_SCHED_STAGE_SLOTS` defined zero times. Both are the same diseas
 
 | task | acceptance |
 |---|---|
-| T1 | §1 filled from the pristine build; two runs of arm 1 agree |
-| T2 | layer map complete; **maintainer approves the block numbering** (rule 14) |
+| T1 | ✅ **accepted 2026-11-29** — §1 filled from the pristine build; every arm re-ran identically (F1/F2 ruled: the pristine measurement and the source code are the truth) |
+| T2 | ✅ **accepted 2026-11-29** — 574 files / 1 590 symbols, 0 unassigned; the numbering was **approved** (rule 14) |
 | T3 | builds; bit-identical; closure checker 0; symbol set equal |
 | T4 (per family) | bit-identical (or a maintainer-approved measured explanation); symbol set equal for that family; **op-level A/B** for the family's hot shapes |
 | T5 | bit-identical; generated docs byte-identical; `check-offline-tests.sh` green |

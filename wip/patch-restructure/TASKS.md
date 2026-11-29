@@ -15,6 +15,13 @@ Recall the two standing constraints, repeated here because a restructure is exac
 
 ## T1 — Establish and freeze the pristine r382 reference  ·  **MANDATORY FIRST, BLOCKS EVERYTHING**
 
+> **Status 2026-11-29: EXECUTED, awaiting the maintainer's acceptance.**  The reference tree is
+> `~/llama-r382-ref` (tip `a3ca9de0a`, tree `c1d8dbbb…`, both == `release.json`), the binaries are
+> `~/llama-r382-ref/build-rocm/bin-r382-ref`, the measured values are in `ACCEPTANCE.md` §1/§1a and the
+> provenance, determinism runs and three findings (F1 `MUL_MAT_ID` 1077/1077 ≠ the pre-filled 1097/1097;
+> F2 the width probe's "MMB on == off" claim; F3 the KLD base overwrite) are in `T1-REFERENCE.md`.
+> `patches/`, `release.json`, `optional/` and `beta/` are **frozen** until T2 is accepted.
+
 Nothing in this campaign may proceed until the reference exists, is built, and its numbers are recorded. This
 is the oracle for every later task; if the oracle is wrong, the whole campaign is worthless.
 
@@ -90,6 +97,17 @@ A reference taken from either is a false oracle.
 
 ## T2 — Layer map and approval  ·  needs T1
 
+> **Status 2026-11-29: ACCEPTED — the maintainer approved §7's block numbering.**
+> Deliverable: [`LAYER-MAP.md`](LAYER-MAP.md) (rule, decisions D-A/D-B/D-C, per-layer owned content and seam
+> surface, the 5 real inversions + 9 hosted moves + 7 deferrable late-bound lookups (§5, with the
+> upstream-forced vs delivery-authored split), the 49 block violations mapped to the layer that must own each
+> symbol first, and the proposed numbering), with the generated assignment in
+> [`LAYER-MAP-TABLES.md`](LAYER-MAP-TABLES.md).  Instruments: `INVENTORY-tools/{measure.py, LAYER-RULES.tsv,
+> layer_closure.py, closure_classify.py, render_map.py}`.  Measured: **574 files / 1 590 symbols, 0
+> unassigned**; **80** upward layer references = 58 legal seams + 5 inversions + 9 hosted + 7 late-bound
+> + 1 helper.  The 5 inversions are one mechanism in one header (LAYER-MAP §5.1) and are paid in T4's
+> expert-cache step; no separate campaign is needed.
+
 Produce the complete **layer → content** map (`FOUNDATIONS.md` §3): every file and every delivery function
 in the r382 tree assigned to exactly one layer `F0..F7`, with the layer's *public seam surface* named (the
 headers it exposes to later layers).
@@ -124,6 +142,15 @@ r383 campaign's R05 lesson is exactly this class: a *placement* change cost up t
 
 Acceptance per family: bit-identity (or a measured, maintainer-approved explanation), plus `NM`-level
 symbol-set equality for the family's TU (`ACCEPTANCE.md` §3).
+
+**Added at T2's acceptance (2026-11-29): T4 also pays the dependency debt this campaign measured.**
+* in the **expert-cache step**: the 5 real inversions (`LAYER-MAP.md` §5.1 — one hook table in the F1 header,
+  one registration function, five call-site rewrites), acceptance = `gate-host-pool.sh`,
+  `gate-moe-promise.sh`, `gate-prefill-logits.sh` and the text arms, all identical to `bin-r382-ref`;
+* in the **GDN/MoE/TQ steps**: the 9 hosted moves (§5.2), of which the GDN arms in `mmvq.cu` are the one
+  place an **op-level A/B** is mandatory (`RUNGS.md` §R05.8);
+* the 7 late-bound plugin lookups (§5.3) are **explicitly deferred** — no dependency, no gate, and the tidy
+  (a generic buft/capability query) is not part of this campaign.
 
 ## T5 — Move the runtime features and the model/loader seams  ·  needs T4
 

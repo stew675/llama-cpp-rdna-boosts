@@ -16,6 +16,129 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.018 (r382) -- T2: the layer map is measured, not argued -- 574 files and 1 590 delivery symbols, all assigned, and the block numbering is proposed for approval
+
+The patch-restructure campaign's T2 asks for something reviewable: *"a reviewer can point at any delivery
+symbol and say which layer owns it; no symbol is unassigned"*, plus the layer → block numbering (which is the
+maintainer's, `AGENTS.md` rule 14, so it is **proposed, not applied**).  Both exist now:
+`wip/patch-restructure/LAYER-MAP.md` (the judgement) and `LAYER-MAP-TABLES.md` (the mechanical assignment,
+**generated** so it cannot drift), from five tools in `wip/patch-restructure/INVENTORY-tools/`
+(`measure.py` + `LAYER-RULES.tsv` for the assignment, `layer_closure.py` + `closure_classify.py` for the
+closure read, `render_map.py` for the tables).  Everything below is measured on the pristine r382 tree from T1.
+
+**The assignment.**  **574 files, 0 unassigned** (F0 34, F1 37, F2 24, F3 389, F4 3, F5 55, F6 26, F7 6) and
+**1 590 delivery symbols, 0 unassigned** (F0 132, F1 309, F2 89, F3 718, F4 46, F5 183, F6 113, F7 0).  134
+files are touched by more than one block and every one of them is listed file-by-file with its blocks and its
+seam layers; the 59 kernel/helper TUs are individually assigned, the 279 `template-instances/*.cu` are
+instances inside F3, and the 24 deletions + 9 renames are the FA instance set (replaced, not retired).
+
+**The closure read — the campaign's whole point, measured at layer level for the first time.**  **80** upward
+*(F(k) uses F(j>k))* references, classified **against the source**: **58 legal seams** (one call line per
+family entry from `ggml-cuda.cu`, arriving with that family's block — R2(c), the property that makes a block
+independently applicable), **5 real inversions**, **9 hosted family-code moves**, **7 late-bound plugin
+lookups**, 1 test-harness helper.  The split the maintainer asked for — **upstream-forced vs
+delivery-authored** — is in `LAYER-MAP.md` §5: the 58 seams are upstream's structure and are not debt; **all 5
+real inversions are delivery-authored** and are one mechanism in one place (the F1 hook TU and slab calling the
+F3 expert cache: 5 direct calls, fixed with one hook table + one registration function — half a session, paid
+in T4's expert-cache step); the 7 late-bound ones are upstream's own proc-address idiom
+(`ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_region_buft")` from `llama-kv-cache.cpp`) and
+are deferrable, not dependencies.  **No separate intermediate campaign is needed.**  Two corrections came out
+of the classification pass and are recorded: the first cut counted 24 inversions because a name rule put
+`seq_park`/`park_*` in F6 when they are defined *and* called inside `src/` (the KV cache's own mechanism, F5 —
+only the server policy is F6), and because a string in a proc-address lookup is not a call.  `closure.txt`
+reproduces the 49 block-level violations in ~2 s; `layer-closure-verdicts.txt` carries all 80 with verdicts.
+
+**Three structural decisions the map makes (each measured, each the maintainer's to overturn):**
+**D-A** — F4 is the *extension point*, not a museum of every arm: there are 105 fusion-shaped symbols across 20
+files and the arms call their own file's `static`s, so gathering them into one TU is a rewrite of ~100
+functions (rule 13, and the `DUPLICATE`/`MISSING` classes are how that ends).  Arms therefore stay with the TU
+that implements them and F4 owns the ordering TU, the dispatcher's matchers, the switches and the two
+`fusion.cu` anchors — measured effect: `F3→F4` 20 → 0, `F2→F4` 12 → 2.  **D-B** — a knob belongs to the layer
+whose code *reads* it (`F6` owns the `add_opt()` line, `F7` the catalogue entry): 46 symbols reassigned and
+every knob-related upward reference gone.  **D-C** — a test belongs to
+the layer it gates, so a red gate names a layer.
+
+**Proposed numbering (awaiting approval):** 18 official blocks re-derived from the layers + the temporary
+`0300` — F0 plumbing `0000`; F1 scaffolding `0001` and the all-reduce `0002`; F2 API `0003`; F3 families
+`0004`-`0010` (FA, GDN, MoE, small kernels, expert cache, TQ, qwen4exp); F4 `0011`; F5/F6 `0012`-`0017` (model
+seams, MTP, streamed KV, GTT store, server, CLI+docs).  The same *count* as today by coincidence, not by
+inheritance: §6 of the map names the layer that must own each of the 49 violated symbols first, and the
+sentence that decides the campaign is there — today's block 09 is entangled with **five** layers (F0 iface,
+F1 transport, F3 cache engine, F5 scheduler-facing struct, F6 parking), so it cannot be one block under any
+numbering.
+
+**Evidence for the T1 findings' rulings** (maintainer, this session): the pristine measurement is the truth, so
+`MUL_MAT_ID` is **1077/1077** (the `1097/1097` cell was the r383 ladder base's count) and it is corrected in
+`ACCEPTANCE.md`; and the source code wins, so the width probe's *"MMB on == off"* docstring sentence is the
+defect (`GGML_CUDA_MMB` defaults to 1 and the `T>=512` gate is on the prefill), with the one-line correction
+owed at the next re-cut that touches blocks `0005`/`0006`.  Both recorded in `T1-REFERENCE.md` §5.
+
+**Accepted same session (T2 ✓).**  The maintainer approved §7's numbering and asked the next question the map
+raises — "how much of this debt is upstream's, how much is ours, and does it need its own campaign?"  Measured
+answer, now recorded in `LAYER-MAP.md` §5: of **80** upward references, **58 are upstream-forced legal seams
+(not debt)**, **5 are real inversions, 100 % delivery-authored**, 9 are delivery-authored placement (moves), 7
+are late-bound proc-address strings (upstream's own idiom; cosmetic, deferred) and 1 is a helper.  **No
+separate intermediate campaign is needed** — the 5 inversions are one hook table in one header, half a session,
+and they are paid **inside T4's expert-cache step** because a later campaign would re-touch the same files and
+re-run the same gates.  `TASKS.md` T4 now carries that as an explicit acceptance criterion, and the 7
+late-bound lookups are recorded as explicitly deferred.
+
+Two self-corrections came out of that pass, both in the record: the first cut counted 24 inversions because a
+name rule put `seq_park`/`park_*` in F6 when they are defined *and* called inside `src/` (the KV cache's own
+mechanism, F5; only the server policy is F6 — 10 phantom pairs), and because a symbol's *name as a string* in a
+proc-address lookup is not a call (7 pairs).  `closure_classify.py` now checks the call form in the source.
+
+`patches/`, `release.json`, `optional/` and `beta/` remain **frozen**; no block was cut, renumbered or edited,
+and the reference tree `~/llama-r382-ref` was only read.
+
+## 261129.017 (r382) -- the patch-restructure campaign's T1: the pristine r382 reference is reproduced, built, snapshotted and measured on this box; `patches/` is frozen
+
+`wip/patch-restructure/` is the successor to the parked r383 re-base (its verdict: the cost of a rung is now
+dominated by the delivery's **own** coupling, `INVENTORY.md`).  Its acceptance oracle is bit-identity against
+a pristine r382 reference, so T1 is that reference and it blocks everything else.  **T1 is executed and
+awaiting the maintainer's acceptance; it is not a release.**
+
+**The reference.**  A separate checkout `~/llama-r382-ref` (a local clone — not `~/llama.cpp`, the parked
+ladder, and not `~/llama-scratch`), `git checkout 919794500`, applied with `scripts/apply-all.sh` only:
+base tree `916941663346eb86004bed77f74e90fcf9c43126` == `release.json.base_tree`; applied **tip `a3ca9de0a`
+(`a3ca9de0a73e1d4f3c2921c7d16e61895183d15e`) and tree `c1d8dbbb438697b961dd768d3b80a448f12c8fa5`, both equal
+to `release.json`**; 19 commits, strict `git am`, no `-3` fallback.  Cross-check that this is the canonical
+chain and not a look-alike: the applied block commits are the SHA-1s the parked campaign cherry-picked from
+(block 09 `e66f6c5fd` is the SHA `HANDOVER-R08.md` names as R09's source).  `scripts/validate-set.sh` is
+**green** (checksums, strict fresh-tarball apply, optional artifacts `0100`→`6cc971a24` and `0101`→
+`e3d568acf`, cumulative `optional_tree 48c99ffec`, credit register 0 debt, rung file sets 0 unexplained,
+system headers OK).  Built with `~/bin/build-llama-rocm` (ROCm 10.2.0, gfx1201, VMM on) and snapshotted as
+`~/llama-r382-ref/build-rocm/bin-r382-ref`; `llama-cli --version` = `1.0.0-dev (build 12616, commit
+a3ca9de0a)`.  The CMake **cache** confirms the FA instance set
+(`GGML_CUDA_FA_QUANTS=…;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3`).
+
+**The numbers, all measured here** (values: `wip/patch-restructure/ACCEPTANCE.md` §1/§1a; provenance, raw
+logs, determinism: `T1-REFERENCE.md`): 4B Q8_0 1 GPU `-sm layer` `100 chars sha=1c5d32ac537d` (4 runs); 4B
+3 GPUs `-sm tensor` the same; 35B-A3B Q8_0 2 GPUs `-sm tensor` on the 5246-token prose prompt `82 chars
+sha=923e256a18a4` (3 runs); BF16 and q8_0 K/V prose arms `82 chars sha=e4389bb7c932`; Flash-Next IQ4_NL 3
+GPUs — the GDN chunked-prefill arm — `106 chars sha=ac335ab63982` with the `-lv 4` census proving the chunked
+path ran; 35B-A3B `-ncmoe 48` with `MOE_EXPERT_HEATMAP=load` `82 chars sha=923e256a18a4` (host tier pinned,
+100 % residency, 120/120 pool sources); width probe (`27B UD-Q4_K_M`, `P=4096`, `ub 512`, `MMB=0`)
+`width_purity=PASS (worst maxdiff 0)`, two runs bit-identical; prefill-logit base recorded from this build
+(PPL 5.9325, `build=a3ca9de0a`, sha256 `ce8bb26f…`) and its two-fresh-process self-compare reads **0.000000 /
+100.000 %**.  Everything reproducible in a re-run.
+
+**Three findings, reported to the maintainer rather than reconciled** (detail + raw output in
+`T1-REFERENCE.md` §5): (F1) `test-backend-ops -o MUL_MAT_ID` reads **1077/1077** on this build, not the
+`1097/1097` pre-filled in `ACCEPTANCE.md` §1 — `1097` is the count the *r383 ladder base* gives
+(`RUNGS.md`: upstream added 19 cases), so the cell looks carried over from the re-base campaign and the
+expectation is the maintainer's call; (F2) the width probe's own docstring claim *"MMB on == off … MMB must
+never be reachable here"* is false at `P=4096` — `GGML_CUDA_MMB` defaults to **1** (`mmb.cu`), the prefill is
+one 4096-token batch at `ub=512`, so the MMB arm's 18 per-W hashes all differ from the `MMB=0` arm's while
+**both arms are width-pure** (the §1 arm is the kill-switch arm, as the table already said); (F3)
+`gate-prefill-logits.sh --record` overwrote the previous base at the canonical point name (the recording was
+the required action; the WARN line is the only trace of the old one).
+
+**Freeze.**  `patches/`, `release.json`, `optional/` and `beta/` are frozen from now until T2 is accepted —
+nothing in T1 touched them, and no patch may be edited to make a check pass.  T2 is the layer map, and the
+block numbering that follows it is the maintainer's decision (`AGENTS.md` rule 14), so the re-cut does not
+start before that approval.
+
 ## 261129.016 (r383) -- R06 lands the MMB, and the re-base's own base turns out to break the decode/verify band: upstream's AMD few-row MMQ WMMA is gated off
 
 R06 (block 06, `e36c79674`) is in on `rebase-r383`: `3b9b04d35` (the block), `f44aedc73` (rung repair) and

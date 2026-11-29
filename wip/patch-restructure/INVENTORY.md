@@ -4,8 +4,12 @@ Everything here is **measured** from `patches/` and from the r383 re-base's own 
 (`wip/upstream-rebase-261129/RUNGS.md`, `DECISIONS.md`, `HANDOVER-R09.md`). Nothing is estimated. Where a
 number came from a script, the script is reproducible; where it came from a rung, the rung is cited.
 
-Regenerate the tables with `python3 INVENTORY-tools/measure.py` (T2 adds it; the ad-hoc scripts used here are
-two `glob`+regex passes over `patches/0*.patch`).
+Regenerate the tables with `python3 INVENTORY-tools/measure.py` then `python3 INVENTORY-tools/render_map.py`
+(T2 added both, plus `layer_closure.py` / `closure_classify.py` for the layer-level closure read and
+`LAYER-RULES.tsv` for the assignment decisions).  The ad-hoc scripts originally used here were two
+`glob`+regex passes over `patches/0*.patch`; the shipped tools supersede them and add the file/symbol
+assignment of `LAYER-MAP.md`.  Measured today: 574 files, 0 unassigned; 1 590 delivery symbols; 134 contended
+files; **49 block violations** and **95 upward layer references** (59 legal seams, 24 inversions, 11 hosted).
 
 ---
 
