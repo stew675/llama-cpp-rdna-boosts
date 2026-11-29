@@ -38,10 +38,22 @@ reproduces the live tree **byte for byte** (whole-tree `diff -r`, not only the t
 **The 1-GPU Flash-Next arm is worth keeping in mind** (it is the inertness arm on the model every number of record in
 this campaign was taken on, not only on the 35B): `-ncmoe 48 -lme mirror --lazy-mode off` fits the 70 GiB IQ3_XXS tree
 in ONE 32 GiB card with 40 925 MiB of host experts **pinned**, and the state path is correctly untouched there — the
-campaign's switch changes nothing on a single device, and the restored text equals the synchronous arm's.  One odd
-number is *not* the campaign's: the second flush position (245.6 MiB) reads at 0.9 GiB/s in the batched arm (save
-325 ms) **and** in the synchronous arm (save 255 ms), so it belongs to that flush's shape/host-expert state, not to the
-stage; the same 226.5 MiB flush reads at 19.9 GiB/s on the same run.
+campaign's switch changes nothing on a single device, and the restored text equals the synchronous arm's.  One odd number in the first run
+is recorded as an **unexplained transient, not a property**: the 245.6 MiB flush read at **0.9 GiB/s** (save 325 ms)
+in that batched arm and **255 ms** in the synchronous arm, but an identical repeat of the shape reads the *same* flush
+at **13.95 ms (17.2 GiB/s) / 58.4 ms save**, and an in-run A/B settles what it is not:
+
+* **not host-expert streaming contention** (the hypothesis worth testing here): with `-lme mirror` the run has
+  40 925 MiB of pinned experts and an 18 % arena-miss rate (45 580 reaches/turn), and the save that follows the
+  32-token decode still reads at 17-21 GiB/s; putting a **5 s idle gap** before the request that triggers the save
+  leaves the flush unchanged (11.21 → 11.66 ms on the same 245.6 MiB);
+* **not the campaign's path**: the synchronous arm (no stage at all) showed the same 255 ms in its own run;
+* **not the stage's grow** (`dest … 256.0 MiB` is logged 53-63 ms before the flush in *both* the slow and the fast
+  run), and not the compute-buffer drop / 24-table `moe_cache_rearm`, which happens at the same relative point in
+  every run.
+
+So the state path is unaffected by the contention this shape creates — four runs of it read 245.6 MiB at
+13.95 / 13.96 / 11.21 / 11.66 ms — and the one 261 ms reading is a transient of that single run.
 
 ## Still open in step 7 (each is deliberately NOT done here)
 

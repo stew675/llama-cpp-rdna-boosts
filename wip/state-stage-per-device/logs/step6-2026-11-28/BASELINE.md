@@ -55,10 +55,14 @@ destination removes that submission cost but adds a host splice of the *same byt
 `llama-bench -p 512 -n 0 -embd 1` on **Flash-Next** aborts:
 `ggml/src/ggml-backend.cpp:817: GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds")`,
 from `llama_context::decode` → `ggml_backend_tensor_get_async`.  **Reproduced identically on `bin-r378base`**, so it
-precedes the campaign (logs: `reach-embd-bench.txt`, `reach-embd-bench-r378base.txt`).  The embeddings read asks
-`n_outputs * n_embd_out * 4` bytes of the graph's embd tensor and that model's tensor is shorter (qwen4exp's
-`n_embd_out` is not the tensor's row count).  Out of scope here — reported, not fixed; the 35B shape is the
-embeddings arm for step 6.
+precedes the campaign (logs: `reach-embd-bench.txt`, `reach-embd-bench-r378base.txt`).  Measured with a one-off probe
+(reverted) on the failing read: the tensor is **`result_embd_pooled`, `ne = [2560, 512, 1, 1]` (5 242 880 B)**, and the
+read asks **20 971 520 B** = 512 rows x **10 240** floats, i.e. it uses `n_embd_out()` while the graph's tensor is
+`n_embd` wide.  qwen4exp sets `n_embd_out_impl = dsv4_hc_mult * n_embd` (`src/models/qwen4exp.cpp`, hyper-connection
+multiple 4 -> 10 240 vs 2 560).  Both halves are **upstream** (`n_embd_out` and this qwen4exp line: commits from
+2026-08-27 and 2026-10-27), so it is an upstream bug with a delivery-flavoured trigger, and at `n_outputs == 1` it does
+not assert — it silently returns 4 rows' worth of the tensor as one row.  Out of scope here: reported, not fixed (an
+`upstream/` candidate if the maintainer wants one).  The 35B shape is the embeddings arm for step 6.
 
 ## (d) What the baseline therefore says
 
