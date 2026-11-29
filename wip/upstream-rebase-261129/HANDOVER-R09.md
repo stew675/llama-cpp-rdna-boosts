@@ -94,3 +94,32 @@ git merge-file -p --diff3 ours base theirs > merged    # 8 conflicts instead of 
 
 then splice the resolved spans back, watching for a duplicated tail when a hand-built function replaces
 several conflict regions at once (it bit twice at R09; check the brace balance at the seam).
+
+### §3 The blocker, precisely (so it is not re-derived)
+
+Block 09's split loop and `ggml_backend_sched_copy_input` reference **block 12's** transport state and
+helpers, which block 12's patch defines:
+
+| symbol | declared by |
+|---|---|
+| `int pipe_n_host = 0;` / `int pipe_k = -1;` | patch **0012**, lines 3137-3138 |
+| `sched_stage_min_tokens_for()` | patch **0012** (0009 only calls it) |
+| `sched_pipe_choose_bufs()` | patch **0009** line 6107 — but reaches block 12 state |
+| `pipe_wide_prev` / `pipe_wide_cur` | patch **0012** |
+| `moe_cache_residency` | block 15's family |
+| `GGML_SCHED_STAGE_SLOTS` | defined in **no** patch (documented default 8 — hoisted at R09) |
+| `GGML_BACKEND_SPLIT_AXIS_PER_DEVICE` | patch **0300** (hoisted at R09) |
+| `ggml_backend_i::moe_cache_in_place` | patch **0015** (hoisted at R09) |
+
+So block 09's scheduler slice is **not** self-contained: it is the front half of a feature block 12 completes.
+Remaining build diagnostics after the whole-file merge: `pipe_k` ×3, `input` ×3, `sched_stage_min_tokens_for` ×2,
+`moe_cache_residency` ×2, `data` ×1 — i.e. exactly the block-12/15 symbols above, plus scope damage inside the
+hand-spliced `copy_input` seam.
+
+### §4 Recovery of the working state
+
+`~/llama.cpp` has the R09 cherry-pick **in progress**; the branch tip is still `7a4213350` and nothing is
+committed.  To abandon and return to the clean R08 rung: `git cherry-pick --abort`.  The analysis above and the
+merge artifacts in `~/deliv-check/r09/` (`wb.1/2/3` = the three merge stages of `ggml-backend.cpp`,
+`wb.merged` = the whole-file 3-way merge, `ci.*` = the `copy_input` 3-way) are the reusable output; the
+whole-file merge is the correct base and is 245 lines larger than the region-by-region result.
