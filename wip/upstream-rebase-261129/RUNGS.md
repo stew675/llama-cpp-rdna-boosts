@@ -337,26 +337,52 @@ the wide-Q path compiles, and the delivery's unconditional `half2` read is corre
 block-05 amendment.**  The port keeps `&& !use_bf16` as a local invariant guard with a comment saying so.
 Full table: `DECISIONS.md` D13.
 
-## R05.4 What is outstanding
+## R05.4 What is outstanding — and why it is smaller than it looked
 
-1. **`fattn-mma-f16.cuh` (25 conflict regions)** — the last big file.  Port onto upstream's typed kernel:
-   * `band_wide` template parameter + `ggml_cuda_fattn_mma_get_config_rdna` rows + the band's `ncols1`/`P`
-     rules (r314/r315/r316/r322/r372), the per-arch `Q_in_reg`/`Q_in_lds` row and the RDNA3_0 head-256
-     LDS-Q variant;
-   * the band **fetch-ahead** kernel and its two `DECL_FATTN_MMA_F16_BAND_FETCH_AHEAD` TUs;
-   * `kq_derived_t` in `flash_attn_ext_f16_process_tile`/`iter` + the **band skip** (`fattn_kq_group_masked`)
-     for both the ordinary and the fetch-ahead paths;
-   * the untyped **pair dispatch** (R05.1) + `_case_typed` rename + `DECL_FATTN_MMA_F16_CASE` instantiating
-     the dispatcher;
-   * the RDNA2 `guard_tail` reasoning is already in `launch_fattn`.
-2. **`ggml_cuda_fattn_mma_kv_type(K, V)`** — add to `fattn-rdna.cuh` (mirrors `ggml_cuda_fattn_tile_type`,
-   returning F16 when the native policy is off or the operands disagree).  Already referenced by
-   `fattn.cu`'s `get_alloc_size`.
-3. **`fattn-tile-gqa6-fold.cuh`** — re-express as the dedicated `gqa6_fold` instantiation of the ported tile
-   kernel (R05.1) + the census + `force_split` argument, and `scripts/gate-gqa6-fold.sh` on RDNA3_0/RDNA4.
-4. Regenerate the instances, build, then verify: coherence at F16 / BF16 / `-ctk q8_0 -ctv q8_0` /
-   `-ctk iq4_nl`, `test-backend-ops -o FLASH_ATTN_EXT` (full matrix), `gate-prefill-logits.sh`,
-   `gate-gqa6-fold.sh`, an A/B against `bin-r04`, and snapshot `bin-r05`.
+**Scoping discovery (2026-11-29, second pass).**  The mma file's 25 conflict regions made it look like a
+~1500-line re-port from upstream's file.  It is not: **exactly two upstream commits touched
+`fattn-mma-f16.cuh` in the 247-commit re-base**, and only one of them is substantial —
 
-**Estimated remaining work:** the mma file is the bulk (~600 of the block's ~4900 FA lines, but the densest),
-then the fold and the verification ladder.
+```
+git log --oneline 919794500..db1165480 -- ggml/src/ggml-cuda/fattn-mma-f16.cuh
+2a335259c  Flash Attention with indexed bias            # 5 insertions / 3 deletions in this file
+94a1e4b72  CUDA: refactor & deduplicate FA data loading  # 400 lines: delete the loader family, thread T_K/T_V
+```
+
+(`fattn-common.cuh` was touched by the same two, which the R05 port already resolved.)  So the right
+direction for the mma is the **opposite** of the tile: **start from the delivery's file** (`015b1fb31`), where
+the band geometry, the tuned RDNA config rows, the derived mask and the `kq_blocks` skip are all intact and
+verified, and port the two upstream deltas onto it.  The delivery's band code is then never re-derived — which
+is the risk that made this file look expensive.
+
+### The port recipe for `fattn-mma-f16.cuh` (25 conflicts, all now classified)
+
+| conflict | what it is | resolution |
+|---|---|---|
+| 1 (541) | the delivery's loader family (`load_tile_native`, `…_bf16`, `…_impl`, `…_rows`, `…_tile`), 338 lines | **delete** — `94a1e4b72` replaced it with the shared typed `flash_attn_load_tile`; the quantized/bf16 cases are now `ggml_cuda_fattn_kv_dtype` + `flash_attn_load_tile_impl` specialisations (already in the ported `fattn-common.cuh`) |
+| 2, 7, 9-13 | template parameter lists (`iter`, `process_tile`, `flash_attn_ext_f16`) | **union**: HEAD's `typename T_K, typename T_V` **and** the delivery's `bool band_fetch_ahead = false, bool band_wide = false` |
+| 3, 5 | plain K/V tile loads | **take HEAD** (`flash_attn_load_tile<…>` with the typed source; the delivery's extra `kv_native.*` arguments have no meaning now) |
+| 4, 6, 8 | K/V loads **interleaved with the band ring staging** (`flash_attn_ext_f16_band_stage`, `band_advance`, `band_q8`) | **union — the remaining real work**: HEAD's `flash_attn_load_tile<…, T_K, half2>` call *plus* the delivery's `if constexpr (band_fetch)` staging branch, with `flash_attn_ext_f16_band_stage` re-expressed over the typed loader |
+| 14 | kernel signature tail | HEAD's (`s31/s32/s33`, `fattn_indexed_bias bias`, `GGML_UNUSED(bias)`) **+** the delivery's `cell_pos_ptr/tok_lo_ptr/tok_hi_ptr` (derived kq mask); **drop** `kv_native_K/V` |
+| 15, 17 | `V_h2` typed pointer + the `fattn_kv_native_t` local | **take HEAD** (typed `T_V *`); drop the `kv_native` struct |
+| 16, 18 | `process_tile` call sites | **union**: HEAD's typed args + the delivery's `kq_blocks_tile`, `derived`, `stride_Q1/2`, `stride_mask` |
+| 19, 25 | the case function + `DECL_FATTN_MMA_F16_CASE`/band macros | the **untyped pair dispatch** (`…_case` → switch over `ggml_cuda_fattn_mma_kv_type()` → `…_case_typed<..., type_K, type_V, band_wide>`), `DECL_…` instantiating the dispatcher (D11) |
+| 20-23 | `flash_attn_ext_f16<…>` kernel instantiation argument lists + the band fetch-ahead kernel selection | **union** (HEAD's list + `band_fetch_ahead, band_wide`) |
+| 24 | `launch_fattn` arguments | **take HEAD's** typed call (`T_K, T_V`, `async_kv_preload`); drop `FATTN_KV_NATIVE_PER_OPERAND` |
+
+Then, in order:
+
+1. **`ggml_cuda_fattn_mma_kv_type(K, V)`** in `fattn-rdna.cuh` (mirrors `ggml_cuda_fattn_tile_type`, returns
+   F16 when the policy is off or the operands disagree) — already referenced by `fattn.cu`'s
+   `get_alloc_size`, so it must exist before the tree links.
+2. **`fattn-tile-gqa6-fold.cuh`** — replace the 1233-line copy with the dedicated `gqa6_fold` instantiation of
+   the ported tile kernel (R05.1), keep its one-shot `-lv 4` census and the `force_split` argument, and keep
+   `DECL_FATTN_TILE_GQA6_FOLD_CASE()` as the TU's entry point.
+3. Regenerate the instances, build, then the verification ladder: coherence at F16 / BF16 /
+   `-ctk q8_0 -ctv q8_0` / `-ctk iq4_nl`, `test-backend-ops -o FLASH_ATTN_EXT` (full matrix),
+   `scripts/gate-prefill-logits.sh`, `scripts/gate-gqa6-fold.sh`, an A/B against `bin-r04` (pp2048/tg128,
+   `-r 3`), snapshot `bin-r05`.
+
+**Estimated remaining work:** the union in conflicts 4/6/8 (band ring staging over the typed loader) is the
+only piece that needs invention rather than transcription; everything else is mechanical.  Roughly one
+focused session plus the build/verify cycle.
