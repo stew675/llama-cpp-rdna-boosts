@@ -63,6 +63,15 @@ commit is dated 2026-10-25 by its author (block `0300`), which is the reproducib
 built on this box.  A push's exit status is not proof (`CONTAINERS.md`, issue #364), so the `--verify-only` read is
 owed when the worker reports -- it is the next entry, not this one.
 
+**One wrinkle, because the tag was re-cut while the worker was already building.**  The watcher polls by tag
+CREATION date, so it started on the first `v18-919794500-r382` (whose `release.json` still named the working
+chain's tip, `916dc4a70`) before that tag was replaced.  Everything an image is BUILT from is identical -- the
+tree never moved and neither did a patch -- but the image labels name the release's canonical tip (the issue #272
+provenance work), so the in-flight build would ship a tip that no longer exists in `release.json`.  A one-shot
+worker job therefore waits for that build, clears the conclusion and runs the watcher once with
+`FORCE_TAG=v18-919794500-r382`, so the published images carry `a3ca9de0a`.  No image content changes; it is the
+label that had to be re-cut with the tag.
+
 ## 261129.012 (r382) -- PR #379 folded into block 06: the NVFP4 MMB dequant takes its E2M1 table from registers and prefetches its block in `load_regs`, bit-identical, +12 to +18 % prefill on the platforms that reach it
 
 **What it is.** Contributor PR #379 (`@briansp2020`; his tree is `archive/work/pr-379-nvfp4-dequant/contributor/`) makes two small
