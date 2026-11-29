@@ -276,9 +276,13 @@ DFlash2 arm (`draft acceptance` must be unchanged).  The commands and the exact 
    by the gate's switch-off run) and `staged` by the gate's **synchronous** arms (440).  A deletion needs a census from
    the arm that would lose the caller.
 4. **`TODO #393`** — `draft-lilicorr` is now loadable but has no head on this box to exercise it.
-5. **The upstream `-embd 1` abort on qwen4exp is recorded and deliberately NOT fixed** (the maintainer: the re-base may
-   change it).  `result_embd_pooled` is `ne=[2560,512]` and the reader uses `n_embd_out()` = 10 240; at
-   `n_outputs == 1` it silently returns 4 tensor rows as one.  `INVARIANTS.md` r379-wip 261128.020 item 6.
+5. **The upstream `-embd 1` abort on qwen4exp is DEFERRED to the re-base, now tracked as `TODO #394`** (the
+   maintainer: "the situation may change").  `result_embd_pooled` is `ne=[2560,512]` and the reader uses
+   `n_embd_out()` = 10 240; at `n_outputs == 1` it does not assert, it silently returns 4 tensor rows as one, and the
+   pooled modes offset by `n_embd_out` too.  Entirely upstream code (all three lines blame to upstream commits), and
+   **the delivery has no embeddings coverage at all** — no gate and no test greps `--embd` / `/embedding` — so the
+   promotion session should treat "does the re-based tree still do this, and what arm would have caught it" as an
+   explicit item, not as a background note.  `INVARIANTS.md` r379-wip 261128.020 item 6.
 6. **The 0.9 GiB/s flush in one 1-GPU Flash-Next run is a transient, not a property** — four repeats read the same
    245.6 MiB at 11.2-14.0 ms and a 5 s idle gap changes nothing (`logs/step7-2026-11-28/SUMMARY.md`).
 7. **Remaining geometry consumers** in `ggml-backend-meta.cpp` (the per-device `set_tensor_2d` paths, the split-state
