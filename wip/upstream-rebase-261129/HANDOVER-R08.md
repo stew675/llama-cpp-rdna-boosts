@@ -1,5 +1,48 @@
 # HANDOVER — R08 onward, the r383 upstream re-base — self-contained resume document
 
+## STANDING DIRECTIVE — how delivery code may be dropped (maintainer, 2026-11-29)
+
+> **This section is MANDATORY in this handover and in EVERY subsequent handover of this campaign.  Copy it
+> verbatim into each new `HANDOVER-RNN.md`.  It does not expire, it is not superseded by a later decision,
+> and no rung may be closed without it being reproduced.**
+
+**One of the primary features of the delivery repo is OPTIMIZED NATIVE BF16 SUPPORT for all RDNA3 / RDNA3.5 /
+RDNA4 architectures** (stated in `AGENTS.md` and `INVARIANTS.md`).  The delivery repo exists to **override
+upstream's inefficiencies**.  When rebasing, delivery code may be dropped **only** for something that is
+**functionally AND performance-wise identical**.  Almost always, when the delivery repo has something in it,
+it is there because it performs **up to 3× faster** than the upstream version.  Blindly dropping a delivery
+change without verifying why it exists is precisely the wrong thing to do.
+
+**What this means in practice, every rung:**
+
+1. **A delivery override is presumed load-bearing.**  The burden of proof is on the *removal*, not on the
+   code.  "Upstream's is newer / cleaner", "the old code is a copy" and "it is unreachable" are not evidence
+   (`AGENTS.md` rule 13 already says this; this directive says the *default* is to keep).
+2. **Prefer a union to a choice.**  If both forms can coexist — a second matcher, a second arm, a widened
+   signature with defaults, a guarded branch — keep both and let the measurement decide.  Only pick a side
+   when the two are mutually exclusive *in the same slot*.
+3. **Never resolve a region by "take ours" or "take theirs" wholesale.**  Enumerate the differing lines and
+   classify each: *union* / *delivery wins (with a reason)* / *upstream superset (with a proof)*.  A region
+   whose sides differ is never "identical by inspection".
+4. **Removal needs an op-level read on the shapes the code serves** — `test-backend-ops perf`, a kernel
+   census, a VGPR/LDS read — not an end-to-end `llama-bench`, and never a green gate ladder alone
+   (`AGENTS.md` rule 13; `RUNGS.md` §R05.8).
+5. **If it cannot be measured here, it is OWED — never assumed.**  Keep the code and record the debt.
+6. **A delivery arm that cannot fire yet is still kept.**  Its helpers may belong to a later block (the
+   delivery's blocks are not dependency-closed — D16); that is a *hoist*, not a deletion.
+7. **BF16 is a first-class requirement, not an optimisation to trade away.**  Anything touching the BF16
+   path (K/V cache arithmetic, the tile/mma FA instances, the quantize/`type_src1` surface, the compute
+   precision policy) is assumed to be there for the delivery's native-BF16 feature.
+
+**Failure mode this directive exists to prevent:** at R08 the explicitly-scale-aware gate/up/GLU family
+(`ggml_cuda_get_mul_mat_scale`, `ggml_cuda_get_mul_mat_id_scale`, the scale-aware
+`mul_mat_q_fusion_matches`, the 212-line arm, two NVFP4 alloc-dep rules) was taken from upstream and the
+delivery's family dropped as "superseded by upstream's tensor-scale mechanism" — with no measurement.  It
+was restored after the maintainer's correction.  At R09 the same instinct dropped block 09's DPP-XOR arms
+from the `float`/`float2` warp reductions (a documented `ENVIRONMENT.md` speedup) while the auto-merge had
+correctly kept them in the `int` variant.  Both are in the record; do not repeat them.
+
+
 **Read this file only.**  It is complete on its own and it supersedes `HANDOVER-R06.md` (kept as the R06 record),
 `COLD-START.md` (a one-screen summary) and `HANDOVER-R05.md` (historical).  Where this file and an older one
 disagree, this file wins.
