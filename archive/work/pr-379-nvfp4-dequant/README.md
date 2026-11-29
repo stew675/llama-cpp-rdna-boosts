@@ -8,6 +8,15 @@ reference for what it does.  The kill switch is `GGML_CUDA_MMB_FP4_PERM=0` (`DIA
 Thanks to `@briansp2020` (sponsor of PR #379), who also supplied the exactness argument; the checks below
 re-derive it independently rather than taking it.
 
+## What is here
+
+* `microtest.cpp` — the exactness harness (the only thing that proves the two patches are bit-identical)
+* `ab-bench.sh`, `text-arm.sh`, `mtp-4axis.sh`, `mtp-text.sh` — the gfx1201 arms
+* `fingon-run.sh` / `fingon2.sh` (gfx1100) and `halo-run.sh` / `halo2.sh` (gfx1151) — the two default-on rows
+* `logs/` — the `llama-bench` rows, the KLD point and the MTP summaries
+* `contributor/` — **the contributor's own tree exactly as it arrived in PR #379** (`README.md`, the two
+  `.patch` files, `logs/`), moved out of `wip/` untouched when the PR was merged
+
 ## What was asked, and what was found
 
 | claim | verdict |

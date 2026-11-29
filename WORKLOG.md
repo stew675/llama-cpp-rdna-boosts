@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.014 (r382, record) -- PR #379 merged and its record moved out of wip/, and the review reply posted
+
+**Merged, not just folded.**  `693a344e`-style merge commit `b0d7199c` brings the contributor's branch in
+(`wip/mmb-nvfp4-r366/`: his `README.md`, the two `.patch` files, `logs/`), so his authorship is in `main`'s
+history, and the campaign then leaves `wip/` as the rule requires: moved **untouched** to
+`archive/work/pr-379-nvfp4-dequant/contributor/`, beside this campaign's own assessment harness, microtest and
+logs.  No stub is left behind and `wip/CAMPAIGNS.md` never listed it (it arrived on `main` with the merge, and
+left it in the same day).
+
+**The reply** (<https://github.com/stew675/llama-cpp-rdna-boosts/pull/379#issuecomment-7255280963>) records what
+reproduced on three arches, the re-derived exactness checks, the one number that did not reproduce exactly (his
+VGPR deltas are gfx1100's; gfx1201 moves only the RDNA4 256x128 tile, 241 -> 247), and two things the review owes
+him: (a) `mmb_tile_gemm_glu` has its own `load_regs` whose `WTYPE >= 6` arm absorbs 15, so the **fused routed GLU
+path gets the register table but not the prefetch** -- a possible further win that is his to make; and (b) the
+RDNA4 `nvfp4` mask measurement he offered (`KLD 0.000523 / 98.980 %`, control `0.000545 / 98.873 %`, +18 % prefill)
+so the mask question is a measured one rather than an unknown.  Neither is in r382.
+
+**Note the ordering.**  The merge and this move land AFTER the `v18-919794500-r382` tag, so they are record-only:
+`release.json.tree` (`c1d8dbbb4`), the patches, the tip and the published assets are untouched by them.
+
 ## 261129.013 (r382, release cut) -- tagged, main and the fork pushed, the assets published, and the images building on the worker
 
 **The tag.**  `v18-919794500-r382` on `main` at **`07745adc`** (the promotion commit `98628b19` plus the `.tip`
@@ -45,7 +65,7 @@ owed when the worker reports -- it is the next entry, not this one.
 
 ## 261129.012 (r382) -- PR #379 folded into block 06: the NVFP4 MMB dequant takes its E2M1 table from registers and prefetches its block in `load_regs`, bit-identical, +12 to +18 % prefill on the platforms that reach it
 
-**What it is.** Contributor PR #379 (`@briansp2020`, `wip/mmb-nvfp4-r366/` on his branch) makes two small
+**What it is.** Contributor PR #379 (`@briansp2020`; his tree is `archive/work/pr-379-nvfp4-dequant/contributor/`) makes two small
 changes inside `ggml/src/ggml-cuda/mmb.cu`, both in block 06's NVFP4 path.  The dequant (`mmb_dq_row_nvfp4`) ran
 inside `store_lds_a`, between the barriers around the LDS write: one `kvalues_fp4` table load per E2M1 value, and
 `mmb_pack2`'s round-to-nearest adds on a product that is already exact.  (1) The E2M1 values now come from a table
