@@ -146,7 +146,24 @@ Acceptance: the tree builds and is **bit-identical** to `bin-r382-ref` (nothing 
 
 ## T4 — Move kernel families into their own TUs, one family at a time  ·  needs T3
 
-> **Status 2026-11-29: OPENED — the expert-cache step is scoped and blocked on one design decision (below).**
+> **Status 2026-11-29 (session 2): the EXPERT-CACHE STEP is EXECUTED, awaiting acceptance; the nine hosted moves
+> and the family moves are still OPEN.**  Dev tree `~/llama-restructure` commit `33989ec9c`.  All 12 inversion
+> call sites are paid through the T3 seam table, filled per entry as decided: the engine installs its six from a
+> file-scope initialiser in `moe-expert-cache.cu`, the FA family installs `fattn_kv_pair_native_host` from
+> `fattn.cu` (guarded on `GGML_CUDA_NO_FA`, where no staging arena exists), `ggml_backend_cuda_fattn_stage_bound`
+> answers **0** without that row, and `ggml-cuda-slab.cu` no longer includes `moe-expert-cache.h`.  Measured
+> against `bin-r382-ref`: build green; the three text arms `1c5d32ac537d` / `1c5d32ac537d` / `923e256a18a4`;
+> prefill-logit `0.000000 / 100.000 %`; `gate-host-pool.sh` 13 arms 59/59 with `takeover=0`; `gate-moe-promise.sh`
+> `broken=0 repaired=0 stale=1152` (fault arm repairs 240/240, text `c0e7e91d84c4`); **layer closure 80 → 75,
+> INVERT 5 → 0** (= 58 seams + 9 hosted + 7 late-bound + 1 helper); seam anchors 58/58.  The FA row's own proof
+> is a direct dlopen probe (all seven rows installed, the FA row answering the launcher's real predicate), because
+> its only consumer is the `--fit` staging bound and no text arm can see it.  Record: `WORKLOG.md` 261129.021;
+> `LAYER-MAP.md` §5.1 marked paid.
+>
+> **Still open in T4:** the nine hosted moves (§5.2, GDN first — the one mandatory op-level A/B) and the family
+> *moves* proper (FA, then MoE, TQ).  The 7 late-bound lookups (§5.3) stay deferred.
+
+> **Original scope note (2026-11-29, session 1).**
 > Measuring its call sites before editing corrected the layer map's own count, and the correction is a
 > finding: the F1→F3 surface is **73 call sites in 3 files**, not 5 in 2 files.
 >

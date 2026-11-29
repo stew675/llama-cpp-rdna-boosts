@@ -16,6 +16,68 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.021 (r382) -- T4's expert-cache step: the F1 seam table is filled per entry, and the layer closure reads INVERT 0
+
+T4's smallest-blast-radius step pays the only real dependency inversions the layer map found, and it is the one
+place the design decision of 261129.020 had to hold up: **twelve call sites over seven functions in two F1 files**
+(`ggml-cuda-moe-cache-hooks.cu`: `source_pageable` ×3, `upload_pageable`, `serves_in_place`,
+`fattn_kv_pair_native_host`; `ggml-cuda-slab.cu`: `evict_slab_range` ×4, `residency`, `resident_bytes`) now go
+through the T3 seam table instead of calling F3 directly.  **The 61 F1→F3 sites in `ggml-cuda.cu` were not
+touched** — those are the legal one-line-per-op seams.
+
+**The shape is the decided one, and it is per entry, not per table.**  `struct ggml_cuda_moe_cache_ops` grows to
+its seven rows (+`resident_bytes`, +`residency`), each row gets its own `..._set_<row>()` setter (the T3
+all-or-nothing `..._ops_install()` is replaced — that is the decision, not a dead-code deletion), and the layer
+that owns a row fills it: the engine its six from a **file-scope initialiser** in `moe-expert-cache.cu`
+(before `main`, and the table's zero-init is constant-initialised, so the order is safe), the FA family
+`fattn_kv_pair_native_host` from **`fattn.cu`**, because it is a `static inline` in `fattn-rdna.cuh` and only an
+FA-owned TU can take its address (guarded on `GGML_CUDA_NO_FA`, where no staging arena exists at all).
+
+**Each consumer keeps its own "producer absent" answer, and that is what makes the partial table safe.**  The
+probes answer `false`, `serves_in_place`/`residency` answer `false`, `evict_slab_range`/`resident_bytes` answer
+`0`, and `ggml_backend_cuda_fattn_stage_bound` answers **0** — *not* "assume non-native", which is the naive
+whole-struct install that was reverted unbuilt: a NULL FA row there restores issue #367's flat staging reserve
+(eight layers of offload on a 12 GiB card).  With the row absent there is no staging arena to reserve, and 0 is
+also the native-pair answer, so the shipped build is bit-identical and an FA-less build is inert, not wrong.
+
+**Half the win is includes.**  `ggml-cuda-slab.cu` no longer includes `moe-expert-cache.h`, and the hook TU no
+longer includes `fattn-common.cuh`/`fattn-rdna.cuh` (it keeps `moe-expert-cache.h`: its other iface bodies call
+the engine, which is the legal seam class — the task's sentence about the three includes is per file, not all
+three from both).  Both facts are compile-proven by the build, not by inspection.
+
+**Acceptance, all identical to `bin-r382-ref`** (`~/.cache/rdna-boosts/t4/logs/`): build green;
+4B 1-GPU `-sm layer` **100 chars sha=1c5d32ac537d**; 4B 3-GPU `-sm tensor` **100 chars sha=1c5d32ac537d**;
+35B-A3B 2-GPU 5246-token prose **82 chars sha=923e256a18a4**; prefill-logit **`0.000000 / 100.000 %`** (GPU
+fault journal clean); `gate-host-pool.sh` **13 arms, 59/59 checks**, every text arm one hash, `takeover=0` in the
+`fail`/`late` arms, KLD point included; `gate-moe-promise.sh` `seq` **broken=0 repaired=0, stale=1152** (not
+vacuous) and the `fault` arm **broken=240 repaired=240, stale=0**, text `595 chars sha=c0e7e91d84c4`;
+`check-shlib-symbols.sh` 16/16 libraries resolve.
+
+**Layer closure: 80 → 75, `INVERT 5 → 0`** — exactly the target split (58 seams + 9 hosted + 7 late-bound + 1
+helper), with `F1 uses F3` dropping 53 → 48 (the two F1 files' rows are gone).  The T3 anchor list still checks
+**58/58 in place**, so the seam scaffolding and this fill are consistent.
+
+**Two findings, neither reconciled:**
+
+1. **The FA row is invisible to every text arm, so the step's own proof is a direct probe.**  Its only consumer is
+   the `--fit` staging bound, which no greedy-text or KLD arm exercises — a build with that row absent would pass
+   all six acceptance items and be wrong on a memory-tight card.  So the row is asserted directly: a small
+   `dlopen` probe (`~/.cache/rdna-boosts/t4/probe_table.c`) reads the seven rows out of `libggml-hip.so` and
+   reports **all seven installed**, and a second one (`probe_types.c`) confirms the FA row is the launcher's real
+   predicate — native for f16/q4_0/q4_1/q5_0/q5_1/q8_0/iq4_nl/bf16 at cc=1201, staged for every other pair
+   (f32 among them, as before).  Worth adding to a gate rather than a probe (issue #367 is exactly this row),
+   which is the maintainer's call — a gate is a delivery change.
+2. **`gate-moe-promise.sh` defaults `LLAMA_SERVER` to the parked ladder** (`~/llama.cpp/build-rocm/bin/`), so a
+   run that overrides only `LLAMA_CLI` reads a **false red**: its `seq` arm dies at `error: invalid argument:
+   --host-experts` against that tree's older server, and the `fault` arm then aborts because `LLAMA_CLI` and
+   `LLAMA_SERVER` came from different builds.  Both env vars must be pointed at the tree under test (now
+   documented in `COLD-START.md` §4).  `gate-host-pool.sh` takes `LLAMA_CLI` alone.  Not a defect in the change
+   — recorded so the next session does not chase it, and flagged because the campaign forbids opening that tree.
+
+Dev tree `~/llama-restructure` commit `33989ec9c` (T3 `7b1062a7d` + this).  `patches/`, `release.json`,
+`optional/` and `beta/` are untouched — the re-cut is T7.  **T4 still owes the nine hosted moves (§5.2, GDN
+first: the one mandatory op-level A/B) and the family moves proper (FA, then MoE, TQ).**
+
 ## 261129.020 (r382) -- T4 opened: measuring the expert-cache step first corrected the inversion count from 5 to 12
 
 T4 starts with the expert-cache step (smallest blast radius, pays real debt, gates already exist).  Before

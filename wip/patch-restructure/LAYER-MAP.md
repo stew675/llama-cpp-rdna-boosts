@@ -131,12 +131,13 @@ instances of the FA/MMQ/MMF families — they need no moves, only the right bloc
 
 Measured by `layer_closure.py`, classified against the source by `closure_classify.py`
 (`layer-closure-verdicts.txt`): **80 upward references = 58 seams + 5 inversions + 9 hosted + 7 late-bound + 1
-helper.**  The split that matters for planning is **upstream-forced vs delivery-authored**:
+helper**, as measured on the r382 tree.  **After T4's expert-cache step the read is 75 = 58 + 0 + 9 + 7 + 1**
+(§5.1 paid).  The split that matters for planning is **upstream-forced vs delivery-authored**:
 
 | class | n | whose debt | what it costs |
 |---|---:|---|---|
 | **legal seams** — one decline-able call line per kernel family, from the dispatcher | 58 | **upstream-forced, not debt.** Upstream has one dispatcher; a kernel must be called from somewhere, and the call line arrives with the family's block (R2(c)) | nothing beyond the T3 anchor list |
-| **real inversions** — direct calls from a lower layer's *body* into a higher layer | 5 | **100 % delivery-authored** | one session (§5.1) |
+| **real inversions** — direct calls from a lower layer's *body* into a higher layer | 5 → **0** | **100 % delivery-authored** | **paid**, §5.1 |
 | **hosted family code** — a family's arm implemented in another layer's TU | 9 | **delivery-authored placement** (not a dependency: header + impl are in the same TU) | moves inside T4's own steps |
 | **late-bound plugin lookups** — the symbol's *name* as a string in `..._get_proc_address(dev, "…")` | 7 | 6 are **delivery-authored policy smells** (a generic file naming a CUDA plugin), 1 is benign | **deferrable**: no compile- or link-time dependency, and the caller handles `nullptr` |
 | **helper reuse** | 1 | — | none |
@@ -147,21 +148,33 @@ generically with `ggml_backend_dev_buffer_type(dev)`, and the meta backend alrea
 capabilities rather than naming backends.  Where the delivery *does* reach across, it either uses upstream's
 proc-address plugin idiom (7 items, late-bound, harmless) or a direct call (5 items, real debt).
 
-### 5.1 The 5 real inversions (all in the CUDA backend, all one mechanism)
+### 5.1 The 5 real inversions (all in the CUDA backend, all one mechanism) — **PAID 2026-11-29 (T4, dev `33989ec9c`)**
+
+**Paid.**  The layer-closure read is now **INVERT 0** (75 = 58 seams + 9 hosted + 7 late-bound + 1 helper): the
+hook table holds all seven rows, filled per entry by the layer that owns each one (the engine six at file scope
+in `moe-expert-cache.cu`, the FA predicate from `fattn.cu`), and the two F1 files call nothing upward —
+`ggml-cuda-slab.cu` no longer includes `moe-expert-cache.h`, and the hook TU no longer includes
+`fattn-common.cuh`/`fattn-rdna.cuh`.  Each consumer owns its "producer absent" answer, and the staging bound's
+is **0** (issue #367: a flat reserve is what the absent pointer must never restore).  The measured count also
+corrected the table below: the F1→F3 surface was **12 call sites over 7 functions in 2 files**, not 5 functions
+(`moe_cache_residency`/`moe_cache_resident_bytes` were never in the symbol index; hardening `measure.py`'s FUNC
+regex is owed to T6).  Gates: `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-prefill-logits.sh` and the text
+arms, all identical to `bin-r382-ref` — record in `WORKLOG.md` 261129.021.
 
 | id | n | what | the fix |
 |---|---:|---|---|
-| **I-1** | 4 | `ggml-cuda-moe-cache-hooks.cu` (F1) calls `moe_cache_serves_in_place`, `moe_cache_source_pageable`, `moe_cache_upload_pageable`, `ggml_cuda_fattn_kv_pair_native_host` (F3) — and `#include`s `fattn-rdna.cuh` to do it | a **hook table in the F1 header** holding 4 function pointers, installed by the cache engine (F3) at init; the F1 file calls through the table and falls back to "not ours" when a pointer is null |
-| **I-2** | 1 | `ggml-cuda-slab.cu` (F1) calls `moe_cache_evict_slab_range` (F3) | one more pointer in the same table; the slab already passes a callback for its own arena-free re-entry, so the idiom is in place |
+| **I-1** | 4 | `ggml-cuda-moe-cache-hooks.cu` (F1) calls `moe_cache_serves_in_place`, `moe_cache_source_pageable`, `moe_cache_upload_pageable`, `ggml_cuda_fattn_kv_pair_native_host` (F3) — and `#include`s `fattn-rdna.cuh` to do it | **done:** a **hook table in the F1 header**, filled per entry (R3) — the engine's four through their setters, the FA predicate from the FA family's own TU — and the F1 file calls through the table, keeping its pre-engine answer per consumer when a row is absent |
+| **I-2** | 1 | `ggml-cuda-slab.cu` (F1) calls `moe_cache_evict_slab_range` (F3) | **done:** the same table, plus the two residency rows the slab's stats line and the carve decision read (the correction that made this 12 call sites, not 5); the slab already passes a callback for its own arena-free re-entry, so the idiom was in place |
 
-That is the whole of it: **one header, one registration function, five call-site rewrites.**  It is
+That is the whole of it: **one header, seven rows, per-entry setters, twelve call-site rewrites.**  It is
 `INVENTORY.md` §3 item 4 (`ggml_cuda_device_h2d_gbps`, a block-10 header used by block 09) seen from the other
 side — the same file pair, the same disease.
 
 **Cost, measured against the gates that cover this code:** `gate-host-pool.sh` (13 arms: fill/staging/takeover),
-`gate-moe-promise.sh` (the promise lifetime), `gate-prefill-logits.sh` and the text arms.  Half a session, and
-it belongs in **T4's expert-cache step**, not in a separate campaign: those are the same files T4 moves, and a
-later campaign would re-touch them and re-run the same gates — the pattern this campaign exists to end.
+`gate-moe-promise.sh` (the promise lifetime), `gate-prefill-logits.sh` and the text arms — all run and all
+identical to `bin-r382-ref` (the cost came in at one session, as planned).  It belonged in **T4's expert-cache
+step**, not in a separate campaign: these are the same files T4 moves, and a later campaign would re-touch them
+and re-run the same gates — the pattern this campaign exists to end.
 
 ### 5.2 The 9 hosted moves (T4's own steps)
 

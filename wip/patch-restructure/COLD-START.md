@@ -15,7 +15,7 @@ oracle was measured), `TASKS.md` (the ordered plan, T1-T8).
 | **T1** pristine r382 reference | ✅ **accepted.** Tree `~/llama-r382-ref` (tip `a3ca9de0a`, tree `c1d8dbbb…`, both == `release.json`), binaries `~/llama-r382-ref/build-rocm/bin-r382-ref` (+ sha256 manifest in `~/.cache/rdna-boosts/t1/`), oracle in `ACCEPTANCE.md` §1/§1a |
 | **T2** layer map + numbering | ✅ **accepted.** 574 files / 1 590 symbols, 0 unassigned; numbering approved |
 | **T3** seam scaffolding | ✅ **executed, awaiting acceptance** if you have not confirmed it. One header (`struct ggml_cuda_moe_cache_ops` + install point), the 58-anchor checked list, bit-identical to the reference |
-| **T4** family moves + debt payment | ⬜ **OPEN — this is the next task. Start with the expert-cache step (§3 below)** |
+| **T4** family moves + debt payment | 🟡 **IN PROGRESS — the expert-cache step is EXECUTED (session 2, dev tree `33989ec9c`), awaiting acceptance; the nine hosted moves and the family moves are still OPEN.**  The 12 inversion call sites are paid: layer closure **80 → 75, INVERT 5 → 0**. See §3 |
 | T5–T8 | not started |
 
 Delivery-repo commits: `fc43c6dd` (T1+T2), `e1f31f74` (T3), `6e31afc5` (T4 scope), `32b5c97c` (R3 + the
@@ -23,8 +23,9 @@ table's design). **`patches/`, `release.json`, `optional/`, `beta/` are untouche
 `~/llama.cpp` (parked ladder) and `~/llama-scratch` (unrelated WIP) must never be opened.
 
 **The development tree is `~/llama-restructure`** — one long-lived path for the whole campaign (ccache keys on
-absolute paths). Branch `restructure`, HEAD `7b1062a7d`, applied from `919794500` with `apply-all.sh` (tip
-`a3ca9de0a`, tree `c1d8dbbb…` == the reference chain, so `bin-r382-ref` is a valid A/B partner). Build:
+absolute paths). Branch `restructure`, HEAD `33989ec9c` (T4's expert-cache step, on top of the T3 commit
+`7b1062a7d`), applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree `c1d8dbbb…` == the reference
+chain, so `bin-r382-ref` is a valid A/B partner). Build:
 `cd ~/llama-restructure && ~/bin/build-llama-rocm` (incremental ~10 s-3 min warm).
 
 ## 2. The rules this session established that are easy to get wrong
@@ -46,25 +47,33 @@ absolute paths). Branch `restructure`, HEAD `7b1062a7d`, applied from `919794500
 * Never `git apply` the concatenated series; never pass `EXTRA_CMAKE_FLAGS="-DCMAKE_HIP_FLAGS=…"` to
   `~/bin/build-llama-rocm`.
 
-## 3. NEXT: T4's expert-cache step (pays 12 inversions → 0)
+## 3. T4's expert-cache step — **EXECUTED 2026-11-29 (session 2, dev tree `33989ec9c`)**, awaiting acceptance
 
 Measured scope (`TASKS.md` T4): **12 inversion call sites over 7 functions in 2 files** — the F1 hook TU
 (`ggml-cuda-moe-cache-hooks.cu`: `source_pageable` ×3, `upload_pageable`, `serves_in_place`,
 `fattn_kv_pair_native_host`) and the slab (`ggml-cuda-slab.cu`: `evict_slab_range` ×4, `residency`,
 `resident_bytes`). The other 61 F1→F3 sites in `ggml-cuda.cu` are legal one-line-per-op seams: **leave them.**
 
-### 3.1 Implementation order (agreed design, do not redesign)
+**Status: all 12 are paid and the read is `INVERT 0`** (layer closure 80 → 75 = 58 seams + 9 hosted + 7
+late-bound + 1 helper).  §3.1 is kept as the record of what was implemented (it is exactly what shipped, with
+one deviation worth knowing: the accessor now returns the table unconditionally and is never NULL — absence is
+per *entry*, so a caller checks the row, not the pointer; and `ggml-cuda-moe-cache-hooks.cu` still includes
+`moe-expert-cache.h`, because its other iface bodies call the engine and that is the legal seam class, not this
+debt — only `ggml-cuda-slab.cu` could drop it).  §3.2's traps were all avoided.  Raw gate logs and the two
+probes: `~/.cache/rdna-boosts/t4/`.
+
+### 3.1 What was implemented (the agreed design — do not redesign)
 
 1. **Table shape → 7 entries** in `ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh` (`struct
    ggml_cuda_moe_cache_ops`): the 5 already declared + `resident_bytes(int)` +
-   `residency(int, int64_t*, int64_t*, int64_t*)`, and move `evict_slab_range` into the slab group. Exact
+   `residency(int, int64_t*, int64_t*, int64_t*)`, and `evict_slab_range` in the slab group. Exact
    signatures are in `moe-expert-cache.h` lines ~135/148/192/380/387/464.
-2. **Per-entry setters** (not a struct swap): replace the T3 `..._ops_install(const struct ...*)` with
-   e.g. `ggml_cuda_moe_cache_ops_set_engine(const struct ... *)` for the six engine entries and
-   `ggml_cuda_moe_cache_ops_set_fattn(bool (*)(int, ggml_type, ggml_type))` for the FA one, or one setter per
-   entry. Keep `ggml_cuda_moe_cache_ops()` (the read accessor) exactly as it is.
+2. **Per-entry setters** (not a struct swap): the T3 `..._ops_install(const struct ...*)` is **replaced** by
+   seven `ggml_cuda_moe_cache_ops_set_<row>()` setters (one per row), so a partial fill is a legitimate state
+   whose meaning is per entry. `ggml_cuda_moe_cache_ops()` (the read accessor) keeps its signature and returns
+   the one zero-initialised table (never NULL).
 3. **The engine installs its six** from `moe-expert-cache.cu` — a file-scope initialiser is fine and is the
-   ordering-safe choice (the F1 pointer is constant-initialised to null before any dynamic initialiser runs).
+   ordering-safe choice (the F1 table is constant-initialised to all-NULL before any dynamic initialiser runs).
 4. **The FA family installs the seventh at its own init** (`ggml_cuda_fattn_kv_pair_native_host` is a
    `static inline` in `fattn-rdna.cuh:329` — take its address from an FA-owned TU, e.g. `fattn.cu`'s init).
 5. **Rewrite the 10 call sites** with a "not ours" branch. `ggml_backend_cuda_fattn_stage_bound` must answer
@@ -86,7 +95,8 @@ Measured scope (`TASKS.md` T4): **12 inversion call sites over 7 functions in 2 
   above the slab's in the other direction. Do not "simplify" it into a locked read through the table.
 * Do **not** move `ggml-cuda.cu`'s 61 seam calls into the table. They are the legal seam class.
 
-## 4. Acceptance for the step (all must equal `bin-r382-ref`)
+## 4. Acceptance for the step — **MEASURED 2026-11-29, all six equal `bin-r382-ref`** (record: `WORKLOG.md`
+261129.021; raw logs in `~/.cache/rdna-boosts/t4/logs/`)
 
 ```bash
 cd ~/llama-restructure && ~/bin/build-llama-rocm                       # green
@@ -96,14 +106,22 @@ cd ~/llama-restructure && ~/bin/build-llama-rocm                       # green
 #   35B-A3B/2 GPU, 5246-token prose (-c 8192 -f prompts/prose-rdna-boosts.txt) -> 82 chars sha=923e256a18a4
 LLAMA_PPL=~/llama-restructure/build-rocm/bin/llama-perplexity \
   bash ~/llama-cpp-rdna-boosts/scripts/gate-prefill-logits.sh          # 0.000000 / 100.000 %
-bash ~/llama-cpp-rdna-boosts/scripts/gate-host-pool.sh                 # 13 arms, text identical, takeover=0
-bash ~/llama-cpp-rdna-boosts/scripts/gate-moe-promise.sh               # broken=0 repaired=0 with stale>0
+# both gates need the BINARY envs pointed at the dev tree, or they silently use ~/llama.cpp (parked ladder):
+LLAMA_CLI=~/llama-restructure/build-rocm/bin/llama-cli \
+  bash ~/llama-cpp-rdna-boosts/scripts/gate-host-pool.sh               # 13 arms, text identical, takeover=0
+LLAMA_SERVER=~/llama-restructure/build-rocm/bin/llama-server \
+LLAMA_CLI=~/llama-restructure/build-rocm/bin/llama-cli \
+  bash ~/llama-cpp-rdna-boosts/scripts/gate-moe-promise.sh             # broken=0 repaired=0 with stale>0
 python3 wip/patch-restructure/INVENTORY-tools/layer_closure.py --tree ~/llama-restructure
-#   -> INVERT must drop 5 -> 0 (the remaining 75 = 58 seams + 9 hosted + 7 late-bound + 1 helper)
+#   -> INVERT 5 -> 0; the remaining 75 = 58 seams + 9 hosted + 7 late-bound + 1 helper
 ```
 
-Then record: `TASKS.md` T4 status, `LAYER-MAP.md` §5.1 (paid), `WORKLOG.md` (new entry, next `261129.NNN`
-number), and commit in **both** trees (the dev tree carries the code; the delivery repo carries the record).
+**`gate-moe-promise.sh` takes BOTH envs** (setting only `LLAMA_CLI` leaves `LLAMA_SERVER` defaulting to
+`~/llama.cpp/build-rocm/bin/llama-server`, which fails the `seq` arm on `--host-experts` and is a false red).
+`gate-host-pool.sh` takes `LLAMA_CLI` alone.  The FA row of the table is **invisible to the text arms** (its
+only consumer is the `--fit` staging bound), so the step's own proof is the two `~/.cache/rdna-boosts/t4/`
+probes: all seven rows installed, and the FA row answering the launcher's real predicate (native for
+f16/q4_0/q4_1/q5_0/q5_1/q8_0/iq4_nl/bf16 at cc=1201, staged for the rest).
 
 ## 5. Then what (T4's remaining work, in the approved order)
 
@@ -118,5 +136,6 @@ Reference oracle: 4B `1c5d32ac537d` · 4B 3-GPU `1c5d32ac537d` · 35B-A3B 2-GPU 
 prose `e4389bb7c932` · GDN (Flash-Next, 3 GPU) `ac335ab63982` · host-expert `-ncmoe 48` `923e256a18a4` ·
 KLD `0.000000 / 100.000 %` vs `…/prefill-logit-gfx1201-Qwen3.8-27B-Q8_0-rocm-10.2.0-gfx120X.kld` (sha256
 `ce8bb26f…`) · width probe `width_purity=PASS`, 18/18 `arm=` lines · `MUL_MAT_ID` **1077/1077** ·
-`FLASH_ATTN_EXT` **7581/7581** · layer closure 80 = 58 seams + 5 inversions + 9 hosted + 7 late-bound + 1 ·
+`FLASH_ATTN_EXT` **7581/7581** · layer closure **75 = 58 seams + 0 inversions + 9 hosted + 7 late-bound + 1**
+(was 80 = 58 + 5 + 9 + 7 + 1 before the expert-cache step) · seam anchors **58/58 in place** ·
 block closure 49 violations (the thing T7 must zero).
