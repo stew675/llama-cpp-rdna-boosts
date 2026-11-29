@@ -16,6 +16,46 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.010 (r381, docs) -- a web search for the reporter's per-start bimodality finds no published match, but it does find that his per-copy latency is HOST POWER MANAGEMENT, not the link
+
+**Why the search.**  r381 removed every cost the transport added on top of the flip and the reporter confirmed it (#389
+S2 back to r368's 65.4 against 65.7, `transport_req=0.00 GiB`, `work=3840`), leaving the flip itself: 2 of 8 fresh
+starts land in a slow state that costs ~38 % of L1 prefill and ~30 % of L2 decode, **identically on r368 and r381**.
+The maintainer's hypothesis was a chipset-relayed link.  Four parallel searches were run.
+
+**No published report of this symptom exists** (Windows 11, ROCm, R9700, per-start, bimodal H2D latency).  Three
+things found are close enough to act on:
+
+* **A per-start bimodal decode on an R9700 (gfx1201) in a ROCm report** -- two stable values, identical output,
+  decided at process start, only a restart re-rolls it, slow state clocking *higher* -- whose cause turned out to be
+  a **host-side compile-cache load path**, not the link, the clocks or the power manager.  The transferable lesson is
+  the trap, not the cause: a per-start bimodality with byte-identical output can be a host artifact.
+* **An R9700 llama.cpp report that PCIe ASPM is worth +10.8 % decode on a dense model and ~0 on a MoE**
+  (`pcie_aspm.policy=performance`), because L1 exit latency is paid per transaction and a dense model issues many
+  small reads per token, and that the setting resets on every reboot.
+* **Measured chipset-hop latency**: +0.57 us for one AMD PROM21 hop and +0.92 us for two (vs 0.65 us for CPU lanes).
+
+**The magnitude is what decides it, and it excludes the maintainer's hypothesis in its pure form.**  The reporter's
+per-copy cost is 84 us for a 4 B round trip against 37-39 us here, and 249-274 us for 2 MiB against 108-181 us here,
+at the *same* 512 MiB rate (13.3 against 14.4 GB/s).  So the gap is pure latency: width is excluded by the bandwidth
+(a real x4 slot reads 14.4 GB/s on this box), and the chipset hop is excluded by 0.6-0.9 us being two orders of
+magnitude short.  What is left in that magnitude class is link-power-state exit (ASPM L1 2-100 us, L1.1/L1.2 into the
+hundreds), IOMMU translation, and deep C-state exit -- **and all three are disabled on this box at boot**, from
+`/etc/default/grub`: `iommu=off processor.max_cstate=2 pcie_aspm=off`.  So our floor is a floor under that hygiene, and
+a Windows box on the default Balanced plan (`Link State Power Management` = Maximum power saving = L1) is not comparing
+like with like.  On Windows the GPU answers to Windows' power management whatever sits beneath it, and a virtualised
+host (Hyper-V, WSL2, VBS) adds a paravirtualised submission path selected at device init, i.e. a per-start state.
+
+**Shipped.**  `INVARIANTS.md` r381 entry: host link state is part of the measurement, with the magnitude table and the
+grub line as the authority.  The reply is posted on #388 (`#issuecomment-7254138852`) with the four probes ordered by
+cost: read and then disable Windows link-state power management (and the BIOS setting, then reboot so the link
+re-trains), check `msinfo32` for VBS/Hyper-V/Memory Integrity, one arm with hardware-accelerated GPU scheduling off,
+and report median plus p99 with the cold row separate because L1.2's signature is the tail after an idle gap.  The
+prediction is stated so the arm can falsify it: if it is link state, the baseline rises **and** the 2 in 8 flip may
+disappear; if the flip survives at a higher baseline it is a per-start host or driver state and probes 2 and 3 are the
+ones to look at.  Source quality is flagged in the reply: some pointers came through a mirror whose issue numbering
+does not match upstream, so the reports are described rather than cited by number.
+
 ## 261129.009 (r381, release cut) -- tagged, main and the fork pushed, the assets published, and the images queued on the worker
 
 **The tag.**  `v18-919794500-r381` on `main` at `7109b9da`, base `919794500`, tree **`27d16d79f`**, fork tip
