@@ -11,12 +11,12 @@
   GEMM, k-quant decode, chunked GDN prefill, the MoE host tier, the compute buffer, CUDA graph replay, MTP
   draft depth, server prompt admission, the qwen4exp implementation), plus a few capabilities it does not
   (ternary weights on the GPU, the streamed KV, the APU expert store, the host-expert pool).
-- **Get it**:
-  - clone `https://github.com/stew675/llama.cpp`, check out the `rdna-boosts` branch, build as usual; or
-  - apply the patch block series to a clean checkout with `scripts/apply-all.sh`. See [Consumer workflow](#consumer-workflow); or
-  - run a prebuilt ROCm image (7.14.1 and 10.2, `ghcr.io/stew675/llama-cpp-rdna-boosts`): [`CONTAINERS.md`](CONTAINERS.md).
 - **What it costs you**: you are on a pinned base rather than upstream `master`, so you re-apply at each new base or follow the branch.
-- **Where to read next**: [`patches/README.md`](patches/README.md) (per block, its knobs),
+- **Get it**:
+  - apply the patch block series to a clean checkout with `scripts/apply-all.sh`. See [Consumer workflow](#consumer-workflow); or
+  - clone `https://github.com/stew675/llama.cpp`, check out the `rdna-boosts` branch, build as usual; or
+  - run a prebuilt ROCm image (7.14.1 and 10.2, `ghcr.io/stew675/llama-cpp-rdna-boosts`): [`CONTAINERS.md`](CONTAINERS.md).
+- **What to read next**: [`patches/README.md`](patches/README.md) (per block, its knobs),
   [`ENVIRONMENT.md`](ENVIRONMENT.md) and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) (every variable),
   [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md) (measured configuration tables), the top of
   [`WORKLOG.md`](WORKLOG.md) (what changed recently).
@@ -91,11 +91,15 @@ The set targets the **RDNA3 / RDNA3.5 / RDNA4** GPU families, with RDNA2 as best
 
 | family | arches | example parts | status |
 |--------|--------|---------------|--------|
-| RDNA 3 | `gfx1100` | RX 7900 XTX/XT, RX 7800 XT, ... | supported |
+| RDNA 4 | `gfx1200`/`gfx1201` | RX 9060 XT, RX 9070 / 9070 XT, Radeon AI Pro R9700 | supported |
 | RDNA 3.5 | `gfx1150`/`gfx1151` | Strix Point / Strix Halo APUs | supported |
-| RDNA 4 | `gfx1200`/`gfx1201` | RX 9060 XT; RX 9070 / 9070 XT | supported |
+| RDNA 3 | `gfx1100` | RX 7900 XTX/XT, RX 7800 XT, ... | supported |
 | RDNA 2 | `gfx1030` | RX 6800/6800 XT/6900 XT, Radeon Pro V620 | best-effort; externally validated (V620), not run in our fleet |
 
+> **RDNA4 (gfx120x) sees the most benefit** — the WMMA flash-attn path, the chunked-GDN kernel, the k-quant
+> VDR boosts and block 12's internal all-reduce were all first built and validated there. As much of that work
+> as possible is back-ported to the RDNA3/3.5 families instead of being gated off.
+>
 > **Strix Point (`gfx1150`) is in the target set as of 2026-10-05.**  Container images published before then
 > carry no `gfx1150` code object and fail on the first kernel launch (`ROCm error: device kernel image is
 > invalid`); build from source with `gfx1150` in the target list, or set `HSA_OVERRIDE_GFX_VERSION=11.5.1` to
@@ -109,11 +113,6 @@ The set targets the **RDNA3 / RDNA3.5 / RDNA4** GPU families, with RDNA2 as best
 > (`gfx1030`)](CONTAINERS.md#rdna2-gfx1030--best-effort-externally-validated).
 >
 
-> **RDNA4 (gfx120x) sees the most benefit** — the WMMA flash-attn path, the
-chunked-GDN kernel, the k-quant VDR boosts and block 12's internal
-all-reduce were all first built and validated there. As much of that work
-as possible is back-ported to the RDNA3/3.5 families instead of being
-gated off.
 
 ### Repository Layout
 
@@ -224,30 +223,17 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 > from minutes to seconds (282 s -> 4.2 s measured on gfx1201).  It replays the compiler's own objects, so
 > the code is identical; any header change (e.g. `fattn-mma-f16.cuh`) invalidates the whole FA group.
 >
-> **Do not use `git apply` on the concatenated series** — it silently
-> drops hunks (30 files / 2483 lines vs the correct 35 / 6094, verified
-> 2026-08-29). `git am` (or `scripts/apply-all.sh`) is the required flow.
+> **Do not use `git apply` on the concatenated series** — it silently drops hunks (30 files / 2483 lines vs the
+> correct 35 / 6094, verified 2026-08-29). `git am` (or `scripts/apply-all.sh`) is the required flow.
 >
 > **Every HIP configuration builds, including the stock one.**  `GGML_HIP_NO_VMM` defaults to **ON** upstream,
-> so a plain `-DGGML_HIP=ON` build is the *no-VMM* configuration, not the one this repo develops on.  r347-r350
-> shipped a no-VMM link break (`undefined reference to ggml_cuda_pool_peer_copy_ok` in every executable, which a
-> shared library is allowed to hide and lld tolerates --
-> [issue #353](https://github.com/stew675/llama-cpp-rdna-boosts/issues/353)); **r351** fixes it, and that
-> configuration is now built and run on every release, checked by `scripts/check-shlib-symbols.sh` (`ldd -r` over
-> every shipped library, `MANIFESTS.md` gate 40).  The switch selects the per-context allocation **pool** only:
-> the movable-boundary slab and the host-expert tiers use the driver's VMM calls directly and are reached in both
-> configurations -- measured on 35B-A3B `-ncmoe 48` / 1 GPU, the two builds print an identical slab and
-> host-pool census and read the same pinned text (`47 chars sha=49bf8044ec4b`, 2/2 each).
+> so a plain `-DGGML_HIP=ON` build is the *no-VMM* configuration, not the one this repo develops on.
 >
 > **On Windows, the HIP runtime must be the ROCm/TheRock one, not the display driver's.**  `amdhip64_7.dll`
 > normally resolves from `C:\Windows\System32`, i.e. the copy the **Adrenalin** driver ships, and the two are
 > not interchangeable for the host-expert path: on the driver copy the pinned tier stops at ~9.3 GiB of adapter
 > shared memory and latches off (one reported box then spun in the runtime's own wait loop after the
-> post-prefill re-arm -- [issue #278](https://github.com/stew675/llama-cpp-rdna-boosts/issues/278)), where the
-> same binary with the TheRock runtime beside it filled a 141/141-table mirror at 370.7 t/s prefill against
-> 39.8.  Copy the ROCm runtime DLLs next to `llama-server.exe` and check that the startup line names that
-> directory, not `System32`; a box that cannot switch runtimes sets `MOE_HOST_POOL_PIN=0` (correct, slower).
-> Both variables and the diagnosis: `DIAGNOSTIC.md` §1.2.1.
+> post-prefill re-arm
 
 ### When upstream master moves
 
@@ -260,12 +246,11 @@ was retired when the delivery moved to the flat patch set on `main`.
 
 **A re-base also owes `scripts/check-rung-file-sets.py`** (the one check no build can replace): a rung that
 lands fewer files than the patch it replaces still compiles, because the missing hunks live inside other files
--- that is how block 00's `ggml-alloc.c` half was dropped at r328 and shipped for two releases (issue #345).
 Run it **per rung while porting** (`--rung NNNN --new-chain ~/llama.cpp --new-base <base>`) and on the whole
 set before the tag; a deliberate disappearance is a decision row in `patches/FILE-SET-RETIREMENTS.tsv` with a
 reason. `scripts/validate-set.sh` runs it too, so a re-cut that shrinks a block fails the delivery check.
 
-### Upstreaming
+### Upstreaming to mainline llama.cpp
 
 Some blocks are candidates for upstream contribution to
 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp); others are
