@@ -295,7 +295,9 @@ without that report**: PR #375's diagnosis was right, its measurement is why the
 is the reason the *copy layer* was ruled out as the place to fix it (`PR375-ASSESSMENT.md` §3).  Nothing of its code
 ships — the fix is the destination, not the copy — so:
 
-* the **PR reply** should say that plainly, credit the diagnosis, and say why the owner-2D arm and `0002` must not come
+* the **PR reply** is drafted, with the measured comparison table, in
+  [`PR375-REPLY-DRAFT.md`](PR375-REPLY-DRAFT.md) — send it (or edit it) **after** the promotion's ladder has run, since
+  it says "ships in the next release"; it credits the diagnosis and says why the owner-2D arm and `0002` must not come
   back (the first keeps r364 literally true, the second is refuted twice — here and at r173);
 * `CONTRIBUTORS.md` gets a row **only if the maintainer wants the report credited as `reported`** (the patch itself
   carries no hunk of theirs, so no `Co-authored-by`); ask, do not assume;

@@ -390,6 +390,10 @@ both ranks.  `-sm layer` and 1 GPU are the inertness arms.
 
 ## 7. The fallback (maintainer's decision, 2026-11-28)
 
+**Stale as a plan, kept as the record:** the campaign shipped, so this fallback is no longer needed — the measured
+comparison against what shipped, and the reply to the contributor (whose report is why the campaign exists), are in
+[`PR375-REPLY-DRAFT.md`](PR375-REPLY-DRAFT.md).
+
 If this campaign fails or is abandoned, the fallback is **`held-pr375/0001`** — PR #375's first patch — as a
 **block-14 amendment**, with two integration changes:
 

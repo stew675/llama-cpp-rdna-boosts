@@ -73,6 +73,13 @@ link for a fill that has a genuine gather alternative.  A row-block read has one
 peer copy, so the only choice is "stage the chunk" or "one copy per row" — and with a per-device destination the
 choice disappears.
 
+## 4a. Where it stands now: the comparison the reply uses
+
+The campaign shipped (steps 0-8, squashed, awaiting review + promotion), so this PR is **superseded**: its diagnosis
+stands, its mechanism does not need to exist.  The measured side-by-side — base vs `0001` vs what shipped, including
+the two halves that must not come back and why — lives in [`PR375-REPLY-DRAFT.md`](PR375-REPLY-DRAFT.md) together with a
+ready-to-send reply.  Every number there is sourced in §1 above and in `logs/step{3,4,6,8}-2026-11-28/`.
+
 ## 5. What a re-cut of this PR would need (if the campaign fails)
 
 1. `0001` as a **block-14 amendment** with the owner-2D arm removed and the scatter's error path declining
