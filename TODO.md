@@ -114,10 +114,11 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **390** | `optional/two-lane-prefill` (`0100`) **LIVELOCKS on a host-expert tier**: a pair shares its backends between the two lanes while the staging transport's slots are per BACKEND, so the lanes alias one slot and the routed host-weight path's synchronous ids readback then waits behind the other lane's queued work.  Measured on the r369 port (3 x R9700, `-sm layer -ts 1,1,1 -ot blk\.0\.attn_q\.weight=ROCm0`, 35B-A3B Q8_0 `-ncmoe 40 -b 2048 -ub 2048`): lane 0 idles at **3 W** while lanes 1/2 spin at **100 % / ~90 W** with no progress | optional artifact (not the delivery) | **OPEN -- the pair is REFUSED on that tier since r369** (`LLAMA_PREFILL_LANES ignored (... host_experts = 1)`), which is honest: this artifact's record measures staging on that arm as a 14.6 % LOSS, so nothing is given up (the two-arm server measures the same trade on its own host-expert arm at r371-beta: 2888 vs 3855-4157 t/s prefill for staging vs the plain transport, `WORKLOG.md` 261127.023).  Re-entry: only if a host-expert pair is ever wanted -- then the slots must be partitioned per lane (a lane offset, depth <= 2 each) and the ids readback made lane-local, and the arm needs its own gate (the current one refuses it, so the defect cannot regress silently).  `optional/two-lane-prefill/README.md` ("Which layouts it reaches") |
 | **394** | the per-token **embeddings read is mis-sized for any model whose `n_embd_out != n_embd`** (qwen4exp/hc: `n_embd_out` = `dsv4_hc_mult x n_embd`, so 10 240 vs 2 560): `decode`'s read asks `n_outputs * n_embd_out * 4` bytes of `result_embd_pooled`, whose rows are `n_embd` wide.  At `n_outputs > 1` it trips `ggml-backend.cpp` "tensor read out of bounds" and aborts the request; at `n_outputs == 1` it does not assert and **silently returns 4 tensor rows as one embedding row**; the pooled modes (MEAN/CLS/LAST) offset by `n_embd_out` as well, so they are mis-sized too | model / embeddings (delivery, **entirely upstream code**: the reader, the pooled-tensor builder and the qwen4exp `n_embd_out_impl` line all blame to upstream commits) | **OPEN -- DEFERRED by the maintainer 2026-11-28 to the upstream re-base** ("the situation may change").  Reproduced on `bin-r378base`, so it precedes our blocks, and the whole delivery has **no embeddings coverage at all** (no gate, no test greps `--embd` / `/embedding`), which is why nothing caught it.  Re-entry: check the re-based tree first -- if upstream still sizes that read by `n_embd_out()`, decide between an `upstream/` candidate (the reader should use the TENSOR's row width, or the graph should expose the embd at `n_embd_out`; that is upstream's design call) and a local fix, and either way add the missing arm (a multi-token `/embedding` request or `llama-bench -p 512 -n 0 -embd 1` on a split, plus a 1-row arm) or the fix cannot be held.  `INVARIANTS.md` r379-wip `261128.020` item 6, `WORKLOG.md` `261128.020` |
 | **395** | the batched state copy carries **two destination paths** -- the per-device packed set (r379, default) and the single region it replaced -- and `LLAMA_STATE_STAGE_PER_DEVICE=0` is the only way back | cleanup (delivery) | **OPEN -- the deletion is due ONE RELEASE AFTER THE FLIP**, i.e. at r380 or later: the kill switch must first run a release so the old path's behaviour is not lost mid-flight.  Delete the switch, `state_stage()`/`buf_state_stage` and the single-region branches in `llama_io_write_host::flush_async` / `llama_io_read_host::flush_async`, then decide whether `ggml_cuda_rows_to_host`'s `per-row` arm still has a caller (the kill-switch arm reaches it 1 760 times, so its census is the evidence a deletion needs) and whether the `staged` arm keeps its pageable caller.  `patches/README.md` block 12, `DIAGNOSTIC.md` §4 |
+| **396** | the FlashAttention **instantiation structure** is the delivery's own (an untyped mma translation unit per (head, ncols1, ncols2) whose case function dispatches on the runtime K/V pair, one tile TU per same-type pair, a self-contained GQA-6 fold copy) while upstream parameterises every instance by `type_K`/`type_V` and instantiates one pair — the two models collide at every re-base, and the r383 re-base had to choose per rung without being allowed to relitigate it | architecture / build cost (delivery) | **OPEN — campaign after r383**, by the maintainer's decision of 2026-11-29 ("I don't want to make that call in the middle of a re-base").  The call it must answer: untyped-TU + runtime pair dispatch (delivery, few TUs, a switch per instance) vs upstream's typed instances (close to mainline, mma TUs multiplied by the pair count — ~158 mma TUs at one pair today).  Inputs to measure first: the backend cold-build time at 1 vs 9 pairs, the per-instance register allocation the GQA-6 fold was isolated to protect (`INVARIANTS.md` r376), and whether a typed fold instantiation in its own TU holds that allocation (the r383 R05 port re-expressed the fold that way and owes the gate 50 comparison).  §396 |
 
 ## Handle numbering
 
-**New handles append after the highest issued so far, so the next free handle is `#396` (`#395` is the old state path's deletion below, `#394` is the qwen4exp
+**New handles append after the highest issued so far, so the next free handle is `#397` (`#395` is the old state path's deletion below, `#396` the deferred FA instantiation-structure campaign, `#394` is the qwen4exp
 embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two-arm server's r369 port, CLOSED at r371-beta (WORKLOG.md 261127.023), with one wake left: the 3-device `-sm tensor` shapes and the Meta `stage_input` ring were unreachable on the box the port was verified on; `#390` the `0100` host-expert pair livelock it refuses, `#392` the credit-trailer backfill, CLOSED at r370 (WORKLOG.md 261127.021), `#389` was the `0100` port and is CLOSED at r369 (WORKLOG.md 261127.019), `#388`/`#387`/`#386`/`#385` are the r369 plumbing rows, `#383` is the tool-text protection's role-scoped limitation, `#382` its parked redesign, `#381` was block 17's owed gfx1100 arm and is CLOSED at r372 (`WORKLOG.md` 261127.025, the `fingon` gfx1100 run: 12/12 arms, NMSE exactly 0), `#380` is block 17's unverified CUDA build, `#379` is the whole-graph reader-count cache the matchers still owe, `#378` the two-arm server's corruption under heavy load, `#377` the missing `gate-seqpar` prefill-logit base, `#376` the block-17 promotion-time fold, `#375` the cache-off page fault).  `#364`-`#372` and `#374` were issued for the block-17 follow-ups and **retracted (void) on 2026-11-23**; a number is never reused.**  `#NN` is a permanent handle: a `WORKLOG.md` entry that cites `TODO #74` still means the same
 subject after that item has closed and left this file.  The recent ones, so the sequence is auditable:
 
@@ -382,6 +383,48 @@ forgeable **by design** (`#383`) — a forged turn in a `user` message still ret
 site is in scope for review — and the maintainer's r357 call was to take the submission's shape into the delivery and
 park the redesign.  **Re-entry:** upstream offering a tokenizer-side "no special tokens" switch (then the block
 becomes a 20-line call-site change), or a session that is already touching `llama_vocab::tokenize`.
+
+## 396. The FlashAttention instantiation structure is the delivery's, upstream's is typed — pick one, after r383
+
+**Status: OPEN — a campaign of its own, deferred by the maintainer on 2026-11-29** ("I can see that this is
+going to be a major source of tension moving forwards ... I don't want to make that call in the middle of a
+rebase").  Raised while re-basing block 05 onto upstream's `94a1e4b72` (*CUDA: refactor & deduplicate FA data
+loading*), r383 campaign `wip/upstream-rebase-261129/` (`RUNGS.md` §R05, `DECISIONS.md` D11).
+
+**The collision.**  Upstream now makes every FA template instance **K/V-typed** (`fattn-tile-instance-<tk>-<tv>-…`,
+`fattn-mma-f16-instance-<tk>-<tv>-…`) and selects the set from `GGML_CUDA_FA_QUANTS`.  The delivery's block 05
+instead carries:
+
+* **mma**: one *untyped* translation unit per (head size, ncols1, ncols2) — the case function switches on the
+  runtime K/V type and instantiates the native arms (q8_0 / bf16 / q4_0 / q4_1 / q5_0 / q5_1 / iq4_nl) inside it.
+  That is ~158 TUs today; upstream's form would be ~158 x (pairs) TUs at the same total optimisation work, and
+  the mma TUs dominate the backend build;
+* **tile**: one TU per (head size, KV type) — the same count either way, so this half is not contentious;
+* **the GQA-6 fold** (`INVARIANTS.md` r376): a **self-contained kernel copy** (`fattn-tile-gqa6-fold.cuh`) rather
+  than a template parameter, because the runtime-branch form moved the *ordinary* instances' register allocation
+  (VGPR 140 -> 94 on gfx1201) and through it the occupancy the decode/verify KV split is derived from.
+
+**What the campaign must do.**
+
+1. **Measure** the backend cold build at 1 pair vs the delivery's 9 same-type pairs under upstream's scheme
+   (the one number that decides the mma half), and the per-instance VGPR/LDS/occupancy of the tile kernel with a
+   compile-time `gqa6_fold` bool instantiated **in its own TU** (the r383 R05 port does this, so its gate-50
+   arm is the first data point).
+2. **Decide**, then make the delivery consistent: either every FA variant is a typed instance (and the fold
+   becomes a typed instantiation, deleted from the copy form), or the delivery keeps its untyped dispatch and
+   `patches/` documents the divergence where upstream's `CMakeLists`/generator are otherwise authoritative.
+3. **Pay the maintenance debt either way:** if the copy form survives, the fold must be re-synced whenever
+   `flash_attn_tile`/`flash_attn_tile_iter` change (today that is a hand port of ~1200 lines and the r383
+   re-base had to re-do it); if the typed form wins, the fold's own gate (`scripts/gate-gqa6-fold.sh`, gate 50)
+   must prove the ordinary instances' occupancy did not move.
+4. Fold in the two neighbours this exchange exposed: **`GGML_MAX_SRC` 10 -> 11** landed in R05 so the derived kq
+   mask has its own `src[8..10]` (`DECISIONS.md` D12) — confirm on a *second* backend that nothing indexes the
+   old count (hexagon's `HTP_OP_MAX_INPUTS` mirror was bumped with it), and re-check the RDNA2 `q_global` BF16
+   invariant guard (`DECISIONS.md` D13) against whatever `bf16_mma_hardware_available()` says then.
+
+**Why it cannot wait for ever:** every future re-base pays the choice again, rung by rung, with no record of
+*why* each rung chose what it chose outside this campaign.  The r383 answer is "keep the delivery's structure
+(D11)", which is a holding position, not a design.
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 

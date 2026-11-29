@@ -312,9 +312,30 @@ git checkout wip-r05-port -- \
    under `GGML_USE_HIP && RDNA2`, and there is no RDNA2 device in the fleet, which is why nobody saw it), and
    the port therefore **excludes BF16 from `q_global`** (the BF16 wide kernel keeps the LDS path), with a
    widening arm left in `iter_KQ` for whoever enables it later.  Related to D1a.
-3. **`ggi4_nl` is back in the tile set** (the delivery's `--kv iq4_nl` pair).  The build cache's
+3. **`iq4_nl` is back in the tile set** (the delivery's `--kv iq4_nl` pair).  The build cache's
    `GGML_CUDA_FA_QUANTS` must include `iq4_nl-iq4_nl` again; `ggml/CMakeLists.txt`'s default list already does
    (block 05's line).
+
+## R05.3a `GGML_MAX_SRC` 10 -> 11 (D12, decided in-rung)
+
+The first cut shared `src[6..8]` between the derived kq mask and upstream's indexed bias.  The maintainer
+rejected the sharing; the bump is now implemented **in the ported tree**: `GGML_MAX_SRC = 11`,
+`padding[8] -> padding[16]` (so `sizeof(ggml_tensor)` stays a multiple of `GGML_MEM_ALIGN`: 336 -> 352),
+derived = `src[8]/src[9]/src[10]`, bias unchanged at `src[6]/src[7]`, hexagon's `HTP_OP_MAX_INPUTS` mirror
+bumped.  Sites updated: `ggml.c` (setter + asserts), `ggml-cpu/ops.cpp` (2), `fattn-common.cuh`
+(`has_mask` + `launch_fattn`).  **Why it is not cosmetic:** `ggml-cpu`'s `supports_op` calls
+`ggml_validate_flash_attn_ext_indexed_bias()`, which requires `!src[6] && !src[7]` for a non-biased op — a
+derived op holding `cell_pos` in `src[6]` would have been *refused by the CPU backend*.  That validator
+post-dates the delivery's base, so block 05 never met it.  Full reasoning: `DECISIONS.md` D12.
+
+## R05.3b D13 closed — BF16 `q_global` is unreachable on RDNA2 (verified)
+
+`V_DOT2_F32_BF16_AVAILABLE` covers gfx110x/gfx115x/gfx120x only and `bf16_mma_hardware_available()` is
+`cc >= RDNA3` on AMD, so `ggml_cuda_fattn_tile_type()` gives a BF16 cache the **F16** tile instance on RDNA2 —
+which is the only arch where `GGML_CUDA_FATTN_TILE_Q_GLOBAL` is 1.  `use_bf16` is therefore always false where
+the wide-Q path compiles, and the delivery's unconditional `half2` read is correct there.  **Non-issue, no
+block-05 amendment.**  The port keeps `&& !use_bf16` as a local invariant guard with a comment saying so.
+Full table: `DECISIONS.md` D13.
 
 ## R05.4 What is outstanding
 

@@ -188,7 +188,7 @@ dispatch before keeping both.
 
 ---
 
-## D11 — the mma instance structure: one untyped TU per shape with a runtime pair dispatch  ·  **DECIDED in-rung (MERGE, 2026-11-29), flagged for the maintainer**
+## D11 — the mma instance structure: one untyped TU per shape with a runtime pair dispatch  ·  **DECIDED 2026-11-29: keep the delivery's structure; the model question is a post-r383 campaign (`TODO` #396)**
 
 Upstream's `94a1e4b72` made the **mma** template instances K/V-typed too (it instantiates F16 only).  The
 delivery's block 05 mma is a *single* untyped case function per (head, ncols1, ncols2) that dispatches on the
@@ -201,30 +201,63 @@ backend build (R04: 158 mma TUs at one pair).
 becomes a thin runtime dispatch over the K/V pair that calls a renamed `..._case_typed<..., type_K, type_V>`.
 `DECL_FATTN_MMA_F16_CASE` instantiates the dispatcher (7-9 kernel instantiations per TU, the delivery's own cost).
 
-**Why not upstream's form:** it compiles (one typed kernel per TU) is only cheaper if the pair count is 1;
-with 9 pairs the same code is emitted, but into 9× the TUs, i.e. 9× the compile jobs at the same total
-optimisation work.  **The maintainer may prefer upstream's form anyway** (it is closer to mainline and the
-dispatch switch disappears); say so and the rung re-does the mma instantiation as `TYPES_KV_MMA` pairs — expect
-the backend build to go from ~10 min to tens of minutes cold, once per ccache generation.
+**DECISION (maintainer, 2026-11-29): "Ugh, horrible choice.  Keep the delivery file structure. ... I think
+you've made the right call there, but this is something that we'll need to address in its own campaign.  I
+don't want to make that call in the middle of a rebase, so what you did is good for now."**  So R05 keeps the
+untyped TU + runtime pair dispatch, and the *model* question — typed instances (close to mainline) vs the
+delivery's untyped dispatch, and with it whether the GQA-6 fold stays a self-contained copy — is `TODO` #396,
+a campaign after r383.  #396 also owns the two measurements the answer needs (backend cold build at 1 vs 9
+pairs; the tile kernel's VGPR/LDS/occupancy with a compile-time fold instantiation in its own TU).
 
-## D12 — the derived kq mask and upstream's indexed bias both want `src[6..8]`  ·  **RECORDED in-rung (MERGE)**
+## D12 — the derived kq mask and upstream's indexed bias both want `src[6..8]`  ·  **DECIDED 2026-11-29: bump `GGML_MAX_SRC` to 11; the derived form gets `src[8..10]` (implemented in R05)**
 
 `GGML_MAX_SRC` is 10 and upstream's `FLASH_ATTN_EXT` already uses `src[0..5]` (Q,K,V,mask,sinks,kv_rows) plus
 `src[6]`/`src[7]` for the indexed bias (`2a335259c`).  The delivery's derived form needs three tensors
 (`cell_pos`, `tok_lo`, `tok_hi`) and block 05 had already moved it off `src[5]` when `kv_rows` took that slot.
-There is no free slot, so the two **share `src[6..8]`**, disambiguated by the op's indexed-bias flag: a biased
-op always carries the packed mask and never reads the derived slots; a derived op carries no mask and no bias.
-Consumers guard with `has_bias` (launcher) / `mask != nullptr` (CPU ops, choosers).  Alternative if the
-maintainer prefers separation: bump `GGML_MAX_SRC` to 11 (touches every op struct's layout — not proposed).
+The first cut of this rung **shared** the slots, disambiguated by the op's indexed-bias flag.
 
-## D13 — finding: the delivery's `q_global` tile prefill path narrows a BF16 cache to F16  ·  **RECORDED; port excludes BF16 from the path**
+**DECISION (maintainer, 2026-11-29): "Sharing slots makes me uncomfortable and leads to confusion.  I would
+prefer bumping `GGML_MAX_SRC` as the cleaner solution unless that comes with a detrimental overhead, such as
+amplifying memory use or reducing performance."**  Measured cost: **none that matters.**  `sizeof(ggml_tensor)`
+goes **336 -> 352 bytes** (+16: one 8-byte `src[]` pointer and 8 more bytes of the existing tail `padding[]`,
+which must grow to keep `static_assert(sizeof % GGML_MEM_ALIGN == 0)` — 344 is 8 mod 16).  A large graph holds
+tens of thousands of tensors, so the amplification is tens of KB to ~1 MB against GiB-scale allocations; the
+copies that touch the struct (CUDA/SYCL graph capture, `ggml-backend` split buffers) move 16 bytes more per
+node.  Two things DO need care and were done: the hexagon backend's hardcoded `HTP_OP_MAX_INPUTS 10` mirror
+(bumped to 11), and `ggml.h` is a public header, so `sizeof(ggml_tensor)` is ABI — every consumer must be built
+against the same value (in-tree builds and the RPC/virtgpu wire format are both same-build by construction;
+a prebuilt `libggml` paired with a different header is not, exactly as for any other struct change).
+
+**Implemented in R05:** `GGML_MAX_SRC 10 -> 11`, `padding[8] -> padding[16]`, and the derived form moved to
+**`src[8]`/`src[9]`/`src[10]`** (`ggml.c`, `ggml-cpu/ops.cpp`, `fattn-common.cuh`; the indexed bias keeps
+`src[6]`/`src[7]`).
+
+**A trap the sharing would have set, found while doing this:** upstream's
+`ggml_validate_flash_attn_ext_indexed_bias()` requires `!src[6] && !src[7]` for every op that is *not* biased,
+and **`ggml-cpu`'s `supports_op` calls it** (`ggml-cpu.cpp:445`).  A derived op with `cell_pos` in `src[6]`
+would therefore have been *refused by the CPU backend* — the function post-dates the delivery's base, so the
+delivery never hit it.  Separate slots remove the class of problem rather than documenting around it.
+
+## D13 — the `q_global` tile prefill path and a BF16 cache  ·  **VERIFIED 2026-11-29: a non-issue, unreachable by construction; the guard is kept as an invariant**
 
 `flash_attn_q_to_half2()` always converts Q to `half2`, and `flash_attn_tile_iter_KQ`'s `q_global` branch read
 `Qg_base` as `half2` unconditionally — while a BF16 cache's tile in the same kernel holds `nv_bfloat162`
 (`use_bf16`, D1a).  On the wide prefill kernels (`DKQ <= 256 && ncols >= 64`) with a BF16 cache that
-reinterprets BF16 tile bits as F16.  It is reachable only where `GGML_CUDA_FATTN_TILE_Q_GLOBAL` is 1, i.e.
-`GGML_USE_HIP && RDNA2` — and there is no RDNA2 device in the fleet, which is why it was never measured.
-The R05 port **excludes BF16 from `q_global`** (`&& !use_bf16`, the LDS path is taken for a BF16 cache; the
-BF16 wide kernel keeps BF16 arithmetic) and leaves the widening arm in place for whoever enables it later.
-This is a pre-existing delivery defect in block 05, not a re-base regression: report it in `WORKLOG.md` with
-the r370/r376 lineage when the block is re-cut.
+reinterprets BF16 tile bits as F16.  It is reachable only where `GGML_CUDA_FATTN_TILE_Q_GLOBAL` is 1, i.e. `GGML_USE_HIP && RDNA2`.
+
+**Maintainer: "I didn't think RDNA2 had native support for BF16? Please verify, and if it doesn't then does
+this become a non-issue if RDNA2 just uses the f16 path instead by being architecture gated?"** — Correct, and
+yes.  Verified in the tree:
+
+| gate | value on RDNA2 |
+|---|---|
+| `V_DOT2_F32_BF16_AVAILABLE` (`common.cuh`) | defined only for `__gfx1100/1101/1102/1103__`, `__gfx115x__`, `__gfx120x__` — **RDNA2 is not in the list**, so no `v_dot2_f32_bf16` there |
+| `bf16_mma_hardware_available(cc)` | `cc >= GGML_CUDA_CC_RDNA3` for AMD (plus CDNA / Ampere+) — **false on gfx103x** |
+| `ggml_cuda_fattn_tile_type()`'s BF16 arm | requires `bf16_mma_hardware_available(cc)` → **returns F16 on RDNA2**, so the instance is `f16-f16` |
+| `use_bf16` in the kernel (`ggml_cuda_fattn_tile_use_bf16<T_K>()`) | `T_K = half2` for that instance → **always false where `q_global` is enabled** |
+
+So on the only arch where the wide-Q path is compiled, a BF16 cache is **already** on the F16 path, and the
+delivery's unconditional `half2` read is correct there.  **Non-issue; no block-05 amendment is owed.**  The R05
+port keeps `&& !use_bf16` anyway as a *local invariant guard* (the global buffer is `half2`, the BF16 tile is
+`nv_bfloat162`) so that enabling the pair later on another arch cannot silently run F16 arithmetic on BF16 bit
+patterns — the comment in `fattn-tile.cuh` says exactly that, and cites this entry.
