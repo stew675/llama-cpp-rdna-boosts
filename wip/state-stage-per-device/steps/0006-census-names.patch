@@ -1,0 +1,119 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2002,8 +2002,8 @@
+ 
+ // A row-block DEVICE->HOST read, defined with the 2-D interfaces below.  The CUDA buffer's own 2-D read reaches it
+ // long before that, because this backend never issues a 2-D D2H into host memory (see the definition).
+-static void ggml_cuda_rows_to_host(int device, const char * src, void * data, size_t size, size_t n_copies,
+-        size_t stride_tensor, size_t stride_data, cudaStream_t stream, bool sync);
++static void ggml_cuda_rows_to_host(int device, const char * name, const char * src, void * data, size_t size,
++        size_t n_copies, size_t stride_tensor, size_t stride_data, cudaStream_t stream, bool sync);
+ 
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+@@ -2692,7 +2692,7 @@
+     // worth it -- and it is NEVER read with a 2-D copy: a PINNED destination is one device's allocation read by
+     // every device of a split, and the peer grant that direction needs is refused here (see
+     // ggml_cuda_rows_to_host, which also serves the region buffer and the async form).
+-    ggml_cuda_rows_to_host(ctx->device, (const char *) tensor->data + offset, data, size, n_copies,
++    ggml_cuda_rows_to_host(ctx->device, tensor->name, (const char *) tensor->data + offset, data, size, n_copies,
+             stride_tensor, stride_data, cudaStreamPerThread, /*sync =*/ true);
+ }
+ 
+@@ -3914,7 +3914,10 @@
+ // tight line appeared" -- this serves the KV region, the 2-D getters and every other async whole-tensor read too.
+ //
+ // `arm` is which form the read took: `tight` = one 1-D copy of a block whose two pitches are its width, `per-row` =
+-// one 1-D copy per row (the strided async form), `staged` = the device gather + chunked 1-D + host scatter.
++// one 1-D copy per row (the strided async form), `staged` = the device gather + chunked 1-D + host scatter.  The
++// tensor's NAME leads the line: this one entry point serves the state stage's windows, the output/logits read and
++// the layer-input extraction, and step 6 found that a row count alone does not say which of them a line is (the
++// verify-batch logits read and a batch-embeddings read are both "497 KiB rows", and only the name separates them).
+ // `span` is the destination extent the read fills.
+ //
+ // A MIRRORED state window does NOT appear here at all: the meta backend's MIRRORED branch reads a whole tensor
+@@ -3923,19 +3926,23 @@
+ // "one 1-D copy per piece" is that function (ggml-cuda.cu, ggml_backend_cuda_get_tensor_async), not the tight
+ // branch of the row-block path.  So a flush's census lines add up to its MiB MINUS its mirrored windows, and that
+ // remainder is the mirrored population, which must not move.
+-static void ggml_cuda_d2h_census(const char * arm, int device, size_t size, size_t n_copies,
++static void ggml_cuda_d2h_census(const char * name, const char * arm, int device, size_t size, size_t n_copies,
+         size_t stride_tensor, size_t stride_data, bool sync) {
+     static const bool on = getenv("LLAMA_STATE_TIMING") != nullptr;
+     if (!on) {
+         return;
+     }
+     const size_t span = n_copies > 0 ? (n_copies - 1) * stride_data + size : 0;
+-    GGML_LOG_INFO("d2h: dev %d arm=%s %zu B x %zu rows, pitches %zu/%zu, span %.2f MiB, sync=%d\n", device, arm, size,
+-            n_copies, stride_tensor, stride_data, (double) span / 1048576.0, (int) sync);
++    // The TENSOR is named because the same call serves every host read of a split tensor: the state stage's windows,
++    // the output/logits read and the layer-input extraction all arrive here, and a row count alone does not say which
++    // one a line is (wip/state-stage-per-device, step 6).  `%s` on a NULL name is UB, so an unnamed tensor says so.
++    GGML_LOG_INFO("d2h: dev %d '%s' arm=%s %zu B x %zu rows, pitches %zu/%zu, span %.2f MiB, sync=%d\n", device,
++            name != nullptr ? name : "(unnamed)", arm, size, n_copies, stride_tensor, stride_data,
++            (double) span / 1048576.0, (int) sync);
+ }
+ 
+-static void ggml_cuda_rows_to_host(int device, const char * src, void * data, size_t size, size_t n_copies,
+-        size_t stride_tensor, size_t stride_data, cudaStream_t stream, bool sync) {
++static void ggml_cuda_rows_to_host(int device, const char * name, const char * src, void * data, size_t size,
++        size_t n_copies, size_t stride_tensor, size_t stride_data, cudaStream_t stream, bool sync) {
+     if (n_copies == 0 || size == 0) {
+         return;
+     }
+@@ -3956,7 +3963,7 @@
+         if (sync) {
+             check(cudaStreamSynchronize(stream));
+         }
+-        ggml_cuda_d2h_census("tight", device, size, n_copies, stride_tensor, stride_data, sync);
++        ggml_cuda_d2h_census(name, "tight", device, size, n_copies, stride_tensor, stride_data, sync);
+         return;
+     }
+     // `size <= ggml_cuda_pin_chunk_bytes`: a row bigger than the staging pair cannot be staged at all (the chunk
+@@ -3979,7 +3986,7 @@
+                     memcpy((char *) data + (e0 + e) * stride_data, pin + e * size, size);
+                 }
+             }
+-            ggml_cuda_d2h_census("staged", device, size, n_copies, stride_tensor, stride_data, sync);
++            ggml_cuda_d2h_census(name, "staged", device, size, n_copies, stride_tensor, stride_data, sync);
+             return;
+         }
+     }
+@@ -3989,12 +3996,12 @@
+     if (sync) {
+         check(cudaStreamSynchronize(stream));
+     }
+-    ggml_cuda_d2h_census("per-row", device, size, n_copies, stride_tensor, stride_data, sync);
++    ggml_cuda_d2h_census(name, "per-row", device, size, n_copies, stride_tensor, stride_data, sync);
+ }
+ 
+-static void ggml_backend_cuda_kv_region_rows_to_host(ggml_backend_cuda_buffer_context * ctx, const char * src, void * data,
+-        size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+-    ggml_cuda_rows_to_host(ctx->device, src, data, size, n_copies, stride_tensor, stride_data,
++static void ggml_backend_cuda_kv_region_rows_to_host(ggml_backend_cuda_buffer_context * ctx, const char * name,
++        const char * src, void * data, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
++    ggml_cuda_rows_to_host(ctx->device, name, src, data, size, n_copies, stride_tensor, stride_data,
+             cudaStreamPerThread, /*sync =*/ true);
+ }
+ 
+@@ -4092,7 +4099,7 @@
+                     __func__, ctx->device, n_copies, size);
+         }
+     }
+-    ggml_backend_cuda_kv_region_rows_to_host(ctx, (const char *) tensor->data + offset, data, size, n_copies, stride_tensor, stride_data);
++    ggml_backend_cuda_kv_region_rows_to_host(ctx, tensor->name, (const char *) tensor->data + offset, data, size, n_copies, stride_tensor, stride_data);
+ }
+ 
+ // `clear` must not memset the VA reservation: only the mapped units exist.  Every mapped unit is already zero
+@@ -8751,8 +8758,8 @@
+     // what was wrong.  See ggml_cuda_rows_to_host.  The copies stay QUEUED on the context's stream (the caller
+     // batches them behind one backend synchronize, and this stream orders them after the graph that produced the
+     // rows).
+-    ggml_cuda_rows_to_host(cuda_ctx->device, (const char *) tensor->data + offset, data, size, n_copies,
+-            stride_tensor, stride_data, cuda_ctx->stream(), /*sync =*/ false);
++    ggml_cuda_rows_to_host(cuda_ctx->device, tensor->name, (const char *) tensor->data + offset, data, size,
++            n_copies, stride_tensor, stride_data, cuda_ctx->stream(), /*sync =*/ false);
+ }
+ 
+ // Staged cross-device copy (pinned host bounce).

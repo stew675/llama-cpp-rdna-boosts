@@ -1,9 +1,17 @@
 # state-stage-per-device — give the host-read destination to the device that fills it (r369's guarantee, other direction)
 
-**Status: OPEN — STEP 0 (the census) DONE 2026-11-28, opt-in only, nothing in `patches/`, no block, no knob, no
-default moved.**  The census is `steps/0000-census.patch` and its arms are
-[`logs/step0-2026-11-28/SUMMARY.md`](logs/step0-2026-11-28/SUMMARY.md); it corrected two attributions in §1/§3.3
-(see the corrections in place).  Next: §5 step 1, the Meta backend's plan query.  Opened
+**Status: OPEN — STEPS 0-6 DONE and STEP 7.1 (the flip) DONE 2026-11-28; the per-device stage is the DEFAULT, the
+kill switch is `LLAMA_STATE_STAGE_PER_DEVICE=0`, and nothing is in `patches/` (no block; promotion is the
+maintainer's decision).**  Per step: [`logs/step0`](logs/step0-2026-11-28/SUMMARY.md) census,
+[`step1`](logs/step1-2026-11-28/SUMMARY.md) plan query,
+[`step2`](logs/step2-2026-11-28/SUMMARY.md) per-device stage,
+[`step3`](logs/step3-2026-11-28/SUMMARY.md) tight read + splice,
+[`step4`](logs/step4-2026-11-28/SUMMARY.md) restore mirror (and the MIRRORED bug),
+[`step5`](logs/step5-2026-11-28/SUMMARY.md) the reach proof,
+[`step6`](logs/step6-2026-11-28/SUMMARY.md) the output/layer-input **decision** (measured: no code change beyond
+naming the read in the census) with its [`BASELINE.md`](logs/step6-2026-11-28/BASELINE.md), and
+[`step7`](logs/step7-2026-11-28/SUMMARY.md) the default flip.  Remaining: delete the switch + the single-region path
+one release after the flip, the one-walker refactor (§5 step 7.2), the doc debts, and the block decision.  Opened
 2026-11-28 on the maintainer's instruction, when contributor **PR #375** was assessed and **held** (not rejected):
 its fix is measured and correct, but it patches the *copy* where the *destination* is the defect.  The submission
 and its assessment are kept here (`held-pr375/`, [`PR375-ASSESSMENT.md`](PR375-ASSESSMENT.md)); if this campaign
@@ -185,6 +193,14 @@ the *same* change with a different consumer:
 * `buf_layer_inp` (the layer-input buffer, `llama-context.cpp:4258`) is one allocation per context and is read the
   same way.
 
+**Amended by step 6's measurement (2026-11-28) — neither gets the treatment, and the reason is a number.**  A
+per-device destination for these reads is only worth its splice when the row is *small*: the per-row form's cost is
+≈1.5 µs of submission per row, while these rows are the vocab split (496 640 B, i.e. ~50 µs of copy each), and the
+splice that replaces the interleave is a host memcpy of the same bytes.  Measured on the reachable arms: 12 µs saved
+against 52 µs added per 4-row verify step, with the current pinned foreign-owned destination itself 5.5 % *faster*
+than a pageable one.  So this paragraph's "both get the same treatment" is what the campaign proposed and what the
+step-6 arms refuted; see §5 step 6 and `logs/step6-2026-11-28/`.
+
 So "the `result_output` abort goes away for free" means *free in design* — the guarantee is the same and the plan is
 already computed — but it is a **named step in section 5**, not a side effect: a per-device destination for the
 output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PINNED` as the A/B) before it is claimed.
@@ -301,8 +317,29 @@ output buffer is owed its own arm (`-sm tensor`, several rows, `LLAMA_OUTPUT_PIN
    population is `layer_inp` extraction (opt-in) plus batch embeddings.  So the constraint is **do not regress the
    per-token path**: a per-device set for the logits costs one host splice per step, which at `n_outputs == 1` is
    strictly *worse* than the single 1-D copy there is today, and must be measured (decode t/s) before it is shipped.
+   **DONE 2026-11-28 — and the answer is the handover's outcome (c): no copy-path change.**
+   [`logs/step6-2026-11-28/SUMMARY.md`](logs/step6-2026-11-28/SUMMARY.md) + [`BASELINE.md`](logs/step6-2026-11-28/BASELINE.md).
+   What was measured (and it corrects two things in this campaign's own text): the population **is** reachable —
+   `result_output` at a **4-row verify batch is `arm=per-row` on every speculator step** (the shape issue #313's
+   abort recorded), 512 rows with `llama-bench -p 512 -n 0 -embd 1`, and the layer-input host path reads as one
+   contiguous copy (not per-row) on this shape.  But a conversion saves ≈1.5 µs of submission per row and adds a host
+   splice of the same bytes: **12 µs saved against 52 µs added** per verify step (host memcpy measured at
+   80.3 GB/s), i.e. a loss — while the existing pinned foreign-owned destination is itself **5.5 % faster** than the
+   pageable alternative (`LLAMA_OUTPUT_PINNED=0`, 3 interleaved reps).  So the output and layer-input destinations
+   keep one pinned allocation, every read into them stays 1-D (r364's rule, enforced where the copy is issued), and
+   the step ships the one thing that *was* missing: the census now **names the tensor** (`d2h: dev 0 'result_output'
+   arm=per-row …`), because the verify-batch logits read and a batch-embeddings read are the same size and row shape
+   and only the name tells them apart.  What would reopen it: an output read that is row-blocked with ≲1 KiB rows.
 7. **Flip the default, delete the switch**, and only then decide whether `ggml_cuda_rows_to_host`'s staged/gather
-   arms still have a caller.
+   arms still have a caller.  **The flip is DONE (2026-11-28, `steps/0007-default-on.patch`;**
+   [`logs/step7-2026-11-28/SUMMARY.md`](logs/step7-2026-11-28/SUMMARY.md)**)**: `LLAMA_STATE_STAGE_PER_DEVICE` now
+   defaults ON and `=0` is the kill switch — verified default-on (144 `arm=tight`, 0 per-row, text identical to the
+   synchronous arm), kill-switch (the r378 arm reproduced: 144 per-row, 312.75 ms enqueue, "A again" 1 083 ms),
+   3 devices, and 1 GPU (the path declines, zero per-device lines).  Still owed: the switch's **deletion** and the
+   single-region path's removal after one release; and (7.3) **neither** `rows_to_host` arm may be deleted, because
+   the kill-switch census reaches `per-row` (144 / 1 760 reads) and the gate's synchronous arms reach `staged`
+   (440).  The one-walker refactor (7.2) is left as its own session: it rewrites the meta backend's two walkers,
+   which is where step 4's MIRRORED bug came from.
 
 ## 6. The gate ladder (what promotion owes)
 

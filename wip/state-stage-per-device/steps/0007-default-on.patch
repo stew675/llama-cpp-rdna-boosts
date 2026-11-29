@@ -1,0 +1,77 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5079,11 +5079,11 @@
+     llama_io_write_host(
+             uint8_t * p, size_t len, llama_context * lctx = nullptr) : ptr(p), base_ptr(p), buf_size(len), lctx(lctx) {}
+ 
+-    // wip/state-stage-per-device step 3 (LLAMA_STATE_STAGE_PER_DEVICE=1): the SAME batched read, with every piece's
+-    // destination in the packed region of the device that fills it.  One tight 1-D copy per piece per device instead of
+-    // one copy per row, and the interleave moved out of the DMA descriptor and into the host splice below -- which is
+-    // how the 2-D D2H (and the peer grant it needs, INVARIANTS r364) stops existing for these destructinations by
+-    // construction rather than by a refusal path.
++    // wip/state-stage-per-device step 3 (DEFAULT ON since step 7; `LLAMA_STATE_STAGE_PER_DEVICE=0` is the kill
++    // switch): the SAME batched read, with every piece's destination in the packed region of the device that fills it.
++    // One tight 1-D copy per piece per device instead of one copy per row, and the interleave moved out of the DMA
++    // descriptor and into the host splice below -- which is how the 2-D D2H (and the peer grant it needs, INVARIANTS
++    // r364) stops existing for these destinations by construction rather than by a refusal path.
+     //
+     // The structure mirrors the single-region path line for line (same group plan, same one-event-per-(backend, group),
+     // same group -> copy-out order), one level down: a group's copies are its windows' pieces instead of its windows.
+@@ -5451,12 +5451,13 @@
+ public:
+     llama_io_read_host(const uint8_t * p, size_t len, llama_context * lctx = nullptr) : ptr(p), base_ptr(p), lctx(lctx), buf_size(len) {}
+ 
+-    // wip/state-stage-per-device step 4 (LLAMA_STATE_STAGE_PER_DEVICE=1): the restore mirror of the save side's
+-    // flush_async_dev.  The caller's blob is SPLICED into the per-device regions (one contiguous copy per piece per row
+-    // -- the interleave the blob carries and the packed region does not), then each piece is written from the region of
+-    // the device that owns it.  Same overall shape as the single-region path: pack a group, queue that group's writes,
+-    // so the next group's pack overlaps the previous group's transfer; one backend sync at the end (the restore needs
+-    // no events -- nothing is copied out of a region by the host afterwards).
++    // wip/state-stage-per-device step 4 (DEFAULT ON since step 7; `LLAMA_STATE_STAGE_PER_DEVICE=0` is the kill
++    // switch): the restore mirror of the save side's flush_async_dev.  The caller's blob is SPLICED into the
++    // per-device regions (one contiguous copy per piece per row -- the interleave the blob carries and the packed
++    // region does not), then each piece is written from the region of the device that owns it.  Same overall shape as
++    // the single-region path: pack a group, queue that group's writes, so the next group's pack overlaps the previous
++    // group's transfer; one backend sync at the end (the restore needs no events -- nothing is copied out of a region
++    // by the host afterwards).
+     //
+     // Where a piece's rows are contiguous inside its device's slice (`src_pitch == size`, the single-segment case) the
+     // write is ONE 1-D H2D of `n_rows * size` bytes; so is a one-row piece.  Only a multi-row piece whose device rows are
+@@ -6255,8 +6256,12 @@
+     return ggml_backend_meta_dev_n_devs(dev);
+ }
+ 
++// ON by default (step 7): the campaign's gates read 0.37x the synchronous arm with it on and 1.58x with it off, the
++// restored text is byte-identical to the synchronous arm cycle by cycle on every arm, and the single-region path is
++// kept as the kill switch's fallback (`LLAMA_STATE_STAGE_PER_DEVICE=0`) until one release has run it on -- AGENTS.md's
++// default-on policy: a beneficial, gated feature ships ON and the variable exists only to turn it off.
+ bool llama_context::state_stage_dev_on() const {
+-    static const bool on = [] { const char * e = getenv("LLAMA_STATE_STAGE_PER_DEVICE"); return e != nullptr && atoi(e) != 0; }();
++    static const bool on = [] { const char * e = getenv("LLAMA_STATE_STAGE_PER_DEVICE"); return e == nullptr || atoi(e) != 0; }();
+     return on && state_stage_dev_count() > 1;
+ }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -191,12 +191,13 @@
+     uint8_t *      state_stage(size_t size);
+     ggml_backend_t state_backend(const ggml_tensor * t);
+ 
+-    // wip/state-stage-per-device (LLAMA_STATE_STAGE_PER_DEVICE=1, off by default): the batched state copy's
+-    // destination as one PACKED pinned region per simple device of a `-sm tensor` split, instead of the single
+-    // region above.  Every device otherwise reads into simple device 0's allocation at that allocation's row pitch,
+-    // and that pitch is what makes each device's slice of a row a strided copy -- and a strided device->host copy the
+-    // one thing that must never become a 2-D D2H on ROCm (INVARIANTS r364).  A non-split output device (`-sm layer`,
+-    // one GPU) never takes this path: the count is 1 and both accessors decline.
++    // wip/state-stage-per-device (the per-device set is the DEFAULT since step 7; `LLAMA_STATE_STAGE_PER_DEVICE=0` is
++    // the kill switch): the batched state copy's destination as one PACKED pinned region per simple device of a
++    // `-sm tensor` split, instead of the single region above.  Every device otherwise reads into simple device 0's
++    // allocation at that allocation's row pitch, and that pitch is what makes each device's slice of a row a strided
++    // copy -- and a strided device->host copy the one thing that must never become a 2-D D2H on ROCm (INVARIANTS
++    // r364).  A non-split output device (`-sm layer`, one GPU) never takes this path: the count is 1 and both
++    // accessors decline.
+     //
+     // Step 2 of the campaign ALLOCATES the set (sized from the split plan) and leaves every copy where it is, so the
+     // cost of holding it is measured on its own; step 3 points the copies at it.  Nothing reads a region until then.

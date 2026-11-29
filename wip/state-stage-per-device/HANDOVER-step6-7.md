@@ -1,5 +1,28 @@
 # HANDOVER — steps 6 and 7 of `state-stage-per-device` (written 2026-11-28, after step 5)
 
+> **UPDATE 2026-11-28 (same day, a later session): STEPS 6 AND 7.1 ARE DONE — read this box first, then the two
+> SUMMARYs, and treat §1.5/§4 below as the *plan* this session executed rather than as instructions.**
+> * **Step 6 = the handover's outcome (c): no copy-path change.**  Records:
+>   [`logs/step6-2026-11-28/BASELINE.md`](logs/step6-2026-11-28/BASELINE.md) (the §1.5 baseline: per-token rates, the
+>   state arms, and the reachability arms) and [`logs/step6-2026-11-28/SUMMARY.md`](logs/step6-2026-11-28/SUMMARY.md)
+>   (the decision and its numbers).  `steps/0006-census-names.patch` ships what was missing: the `d2h:` line now
+>   **names the tensor**.  Three corrections to what is written below: (i) **`--spec-type draft-dflash2` loads NO
+>   draft** on this build (`uses_dft()` omits DFLASH2) — use `-md <dflash2 gguf>` alone, the GGUF's arch
+>   auto-detects; (ii) the logits read **is** multi-row whenever a speculator verifies (4 rows, `arm=per-row`), so
+>   the population is on the per-token path of every speculative arm; (iii) the 17-row/1 KiB reads in the DFlash2 arm
+>   are the **draft context's KV cache**, not the layer inputs (which read contiguously here).  Also found:
+>   `llama-bench -p 512 -n 0 -embd 1` on **Flash-Next** aborts in `decode` on a pre-existing assert (reproduced on
+>   `bin-r378base`).
+> * **Step 7.1 is done**: `LLAMA_STATE_STAGE_PER_DEVICE` defaults **ON** and `=0` is the kill switch
+>   (`steps/0007-default-on.patch`, [`logs/step7-2026-11-28/SUMMARY.md`](logs/step7-2026-11-28/SUMMARY.md)).  Still
+>   open from §5: the switch's + the single-region path's **deletion** (one release after the flip), the one-walker
+>   refactor (7.2 — its own session), and the promotion/block decision (the maintainer's).  §5.3's answer: **neither**
+>   `rows_to_host` arm may be deleted (the kill-switch arm reaches `per-row` 144 times, the gate's synchronous arms
+>   reach `staged` 440).
+> * A 1-GPU inertness arm exists on Flash-Next itself: `-ncmoe 48 -lme mirror --lazy-mode off` fits the 70 GiB
+>   IQ3_XXS tree in one card, and the campaign's code is inert there (no per-device line, no `d2h:` line, text equal
+>   to the synchronous arm).
+
 **Read this first, then the campaign [README](README.md) (§0-§9 = the live plan), then the step SUMMARY under
 `logs/stepN-2026-11-28/` for whichever step you are touching.**  This file exists so a cold session can continue
 without re-deriving anything: everything below is measured or written down somewhere specific.

@@ -16,6 +16,76 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.021 (r379-wip) -- `state-stage-per-device` STEP 7.1: the per-device state stage is the DEFAULT, and the kill switch reproduces r378 exactly
+
+**What.**  `steps/0007-default-on.patch`: `state_stage_dev_on()` reads `e == nullptr || atoi(e) != 0`, so the per-device
+pinned set is the default and `LLAMA_STATE_STAGE_PER_DEVICE=0` is the kill switch (`AGENTS.md`'s default-on policy --
+a beneficial gated feature ships on, the variable only turns it off).  The single-region path stays as that switch's
+fallback until one release has run it on; its deletion, and the switch's, are the next step (and the promotion itself
+is a block decision).
+
+**Verified on five shapes, not only on the gate.**  Default (no variable): Flash-Next x8 pair -- `05b1745d26b4` /
+`e87d5320af4b`, `tight 48 + one-row 589 + strided 0`, **144 `arm=tight`**, 0 `per-row`; 3 devices -- `1a0016a842ef` /
+`e87d5320af4b`, 144 tight; **1 GPU -- zero `state stage: per-device` lines** (the path declines on a non-meta output
+device and the single region serves the flush); `gate-state-pipe.sh` **0.37x** the synchronous arm and
+`KV_WINDOW=4096` **0.43x**, 5/5 cycles byte-identical; and 1 GPU on **Flash-Next itself** with the host expert set
+pinned (`-ncmoe 48 -lme mirror --lazy-mode off` — 70 GiB IQ3_XXS in one card, 40 925 MiB of experts non-swappable)
+is inert as designed: single region only, **no** per-device line and **no** `d2h:` line, 226.5 MiB flushed in
+11.73 ms, text identical to that shape's own synchronous arm.  The kill switch gives **144 `arm=per-row`**, `state get: 109
+pieces ... enqueue 312.75 ms` and "A again" **1 083 ms** with the same restored text, i.e. r378 reproduced exactly.
+
+**One rule recorded for the future reader.**  Neither `ggml_cuda_rows_to_host` arm may be deleted on the strength of a
+switch-on census: `per-row` is what the kill-switch arm (144 reads) and the gate's switch-off run (1 760) reach, and
+`staged` is what the gate's **synchronous** arms use (440).  A deletion needs a census from the arm that would lose the
+caller.  The one-walker refactor of the Meta backend's read/write walkers is left as its own session -- that is where
+step 4's MIRRORED bug came from.
+
+**State.**  Eight campaign patches (`0000`..`0007`), verified to apply **in order** to a pristine `git archive` of the
+release tip and to reproduce the campaign tree byte for byte; `main` untouched, nothing in `patches/`, no block, no
+release gate moved.  Records: `wip/state-stage-per-device/logs/step7-2026-11-28/SUMMARY.md`, `INVARIANTS.md`
+r379-wip 261128.021, `wip/CAMPAIGNS.md`.
+
+## 261128.020 (r379-wip) -- `state-stage-per-device` STEP 6: the output read IS multi-row on every speculator step, and converting it is a measured loss -- so step 6 is the census, not a copy-path change
+
+**Baseline first (the handover's §1.5).**  `logs/step6-2026-11-28/BASELINE.md`: 66.28 +/- 0.75 (Flash-Next x8 pair),
+105.51 +/- 1.75 (35B `-ncmoe 10`, x8) and 68.84 +/- 1.06 t/s (3 devices) at `-p 0 -n 128 -r 3`; the state arms still
+read the step-5 numbers (shas, `tight 48 + one-row 589`, 144 `arm=tight`, 0 per-row); and the reachability question
+answered by measurement rather than inference.
+
+**What the reachability arms found (three corrections to the handover, all measured).**
+
+1. **The logits read is multi-row whenever a speculator verifies** -- `d2h: dev 0/1 'result_output' arm=per-row
+   496640 B x 4 rows, pitches 496640/993280`, 8 reads over 4 rounds -- so the population is on the per-token path of
+   every speculative arm, and it is exactly the shape issue #313's abort recorded (`5 copies`).  At `n_outputs == 1`
+   there is **no census line at all** (`n_copies == 1` takes the plain contiguous `get_tensor_async`), as the handover
+   said.
+2. **The layer-input extraction is NOT per-row on this shape** (its tensor reads contiguously), and the 17-row / 1 KiB
+   reads the handover attributed to it are the **draft context's KV cache** (`cache_k_l*` / `cache_v_l*` views).
+   `--spec-type draft-dflash2` also loads **no draft at all** on this build (`uses_dft()` omits `DFLASH2`, so `-md` is
+   ignored with a WRN); `-md` alone auto-detects and works.
+3. **A pre-existing abort, reproduced on `bin-r378base`**: `llama-bench -p 512 -n 0 -embd 1` on **Flash-Next** trips
+   the `tensor read out of bounds` assert in `decode` (qwen4exp asks `n_outputs * n_embd_out` of a shorter tensor).  The
+   35B is the embeddings arm; this one is reported, not fixed here.
+
+**Why the answer is "no copy-path change" (handover outcome (c)), with numbers.**  The per-row form costs ~1.5 us of
+submission per row; these rows are 496 640 B, so a 4-row read saves **12 us** by becoming 2 copies, while the host
+splice that replaces the interleave costs **52 us** (4 MiB at the measured 80.3 GB/s host memcpy) -- a 4x loss.  And the
+existing pinned foreign-owned destination is itself the cheap choice: `LLAMA_OUTPUT_PINNED=0` (pageable) reads
+**227.0 t/s** against **240.4 t/s** pinned on the DFlash2 arm (3 interleaved reps), text identical
+(`sha=c79283fa2303`) on both.  So the rule stays what r364 made it -- "never a 2-D D2H", enforced where the copy is
+issued -- and a per-device output stage would add host traffic to buy nothing.
+
+**What the step ships instead.**  `steps/0006-census-names.patch`: the `d2h:` line now **names the tensor** (with
+`(unnamed)` for a tensor without a name).  It is what made the identification above possible -- a verify-batch logits
+read and a batch-embeddings read are the same size and row shape, and only the name separates them.  No copy path, no
+kernel, no numerics changed, so `gate-state-pipe.sh` (0.37x, `KV_WINDOW` 0.43x, 5/5 byte-identical, switch-off 1.58x
+fallback control) plus the per-token rates and `check-gpu-faults.sh` (clean) are the whole ladder; `gate-prefill-logits`
+is not owed and `validate-set.sh` is not touched (campaign-only code).
+
+**Records.**  `wip/state-stage-per-device/logs/step6-2026-11-28/` (`BASELINE.md`, `SUMMARY.md`, the `reach-*` and
+`out-df2-*` arm logs, `gate-step6-on`, `gate-step6-on-window`, `gate-step6-off`); README §3.7 amended and §5 item 6
+marked DONE; `INVARIANTS.md` r379-wip 261128.020.
+
 ## 261128.019 (r379-wip) -- `state-stage-per-device` pauses after STEP 5: a handover for steps 6-7, and a correction -- this campaign fixes no abort
 
 **Why the pause.**  Step 6 touches the per-token output read (a hot path) and was going to be taken at the tail of a

@@ -4481,3 +4481,69 @@ corrected in place on 2026-11-28):
 
 **Record.** `wip/state-stage-per-device/HANDOVER-step6-7.md` (§4 states the measured scope), README §0/§3.7/§5 step 6
 corrected in place; the handover carries the state, the machinery, the traps and the open decisions for steps 6-7.
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.020) — the output read IS multi-row on every speculator step, and a per-device destination for it is a measured LOSS; a census line must name its tensor (`wip/state-stage-per-device/` STEP 6)
+
+Measured on the step-5 tree with the census on (`LLAMA_STATE_TIMING=1`; in `llama-bench` it needs `-v`, because the
+`d2h:` line is a ggml `INFO`):
+
+1. **The multi-row population is reachable, and it is on the per-token path of every speculative arm.**  A verify
+   batch reads the logits as **4 rows** (`d2h: dev 0/1 'result_output' arm=per-row 496640 B x 4 rows, pitches
+   496640/993280` — 8 reads, 4 rounds x 2 devices), which is the shape issue #313's abort recorded (`5 copies`), and
+   it is the same read a batch-embeddings arm produces (`512 rows`, `llama-bench -p 512 -n 0 -embd 1 -v`).  At
+   `n_outputs == 1` there is **no census line at all**: `n_copies == 1` takes `ggml_backend_tensor_get_2d_async`'s
+   plain-`get_tensor_async` fallback, i.e. one contiguous 1-D copy per device.
+2. **But the row is large, so packing it is a loss.**  The per-row form costs ~1.5 µs of submission per row (step 0);
+   these rows are 496 640 B, so a 4-row read saves **12 µs** by becoming 2 copies and pays a host splice of the same
+   bytes — **52 µs** at the measured 80.3 GB/s host memcpy.  The destination's own weight, from the existing
+   `LLAMA_OUTPUT_PINNED` A/B (3 interleaved reps on the DFlash2 arm): pinned **240.4** vs pageable **227.0 t/s**, so
+   the *pinned foreign-owned* allocation is 5.5 % **faster** than the alternative, and the text is identical
+   (`sha=c79283fa2303`) on both.  Rule: a per-device destination pays only when the rows are small (the state path's
+   512 B); for a 496 KB row the interleave is free and the splice is not.
+3. **The layer-input extraction is not in the per-row class on this shape** (the handover expected it to be): its
+   tensor reads as one contiguous copy, so it never enters `rows_to_host`.  The 17-row/1 KiB reads in the same arm are
+   the **draft context's KV cache** (`cache_k_l*` / `cache_v_l*` views) — a fact that only the tensor's name gave.
+4. **A census line must name its tensor.**  Two different reads here are the *same* size and row shape (a verify-batch
+   logits read and a batch-embeddings read are both `496640 B x N rows`), so a row count cannot identify the read and
+   the name is the field that makes the census readable.  `d2h:` now leads with it.
+5. **`--spec-type draft-dflash2` does not load a draft on this build**: `common_params_speculative::uses_dft()` does
+   not list `COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2`, so `-md` is ignored with a WRN ("no enabled speculative type
+   drafts with a model").  The arm that works is `-md <dflash2 gguf>` **with no `--spec-type`** (the GGUF's `dflash`
+   arch auto-detects `draft-dflash`, and the loaded head picks the driver).  Reported, not changed here.
+6. **A pre-existing abort, reproduced on `bin-r378base`**: `llama-bench -p 512 -n 0 -embd 1` on **Flash-Next** trips
+   `ggml-backend.cpp:817 GGML_ASSERT(offset + size <= ggml_nbytes(tensor))` from `decode` — the embeddings read asks
+   `n_outputs * n_embd_out` bytes of a shorter tensor on qwen4exp.  It precedes the campaign (the 35B shape is fine),
+   and it is nobody's step-6 fix.
+
+**Record.** `wip/state-stage-per-device/logs/step6-2026-11-28/` (`BASELINE.md`, `SUMMARY.md`, the arms under
+`reach-*` / `out-df2-*`); `steps/0006-census-names.patch`; README §3.7 amended and §5 item 6 marked DONE with the
+decision.
+
+## r379-wip (2026-11-28, `WORKLOG.md` 261128.021) — the per-device state stage is DEFAULT ON, and neither `rows_to_host` arm may be deleted on the strength of a switch-on census (`wip/state-stage-per-device/` STEP 7.1)
+
+1. **The flip is verified on four shapes, not by the gate alone.**  Default (no variable): Flash-Next x8 pair — shas
+   `05b1745d26b4`/`e87d5320af4b`, `tight 48 + one-row 589 + strided 0`, **144 `arm=tight`**, 0 `per-row`; 3 devices —
+   `1a0016a842ef`/`e87d5320af4b`, 144 tight; **1 GPU — zero `state stage: per-device` lines** (the path declines on a
+   non-meta output device by construction and the single region is used); `gate-state-pipe.sh` **0.37x** and
+   `KV_WINDOW=4096` **0.43x**, 5/5 cycles byte-identical to the synchronous arm.  The 1-GPU inertness arm was also
+   taken on **Flash-Next itself**, with host experts pinned (`-ncmoe 48 -lme mirror --lazy-mode off` fits the 70 GiB
+   IQ3_XXS tree in one 32 GiB card with 40 925 MiB of host experts non-swappable): the single region serves the flush
+   (`dest ROCm_Host on ROCm0, 240.0 MiB`), there is **no per-device line and no `d2h:` line at all** (one device
+   means every window is already one contiguous copy — 226.5 MiB in **11.73 ms**, 19.9 GiB/s), and the restored text
+   equals its own `LLAMA_STATE_ASYNC=0` arm (`a2731686e343` / `e87d5320af4b`).  A per-device stage would be pure
+   overhead there, which is why `state_stage_dev_count() > 1` is part of the switch's condition.
+2. **The kill switch reproduces r378 exactly**, which is what makes it a switch and not a rewrite:
+   `LLAMA_STATE_STAGE_PER_DEVICE=0` gives **144 `arm=per-row`**, `state get: 109 pieces … enqueue 312.75 ms`, and
+   "A again" **1 083 ms** with the same restored text.
+3. **`ggml_cuda_rows_to_host`'s `per-row` and `staged` arms both still have callers** and must not be deleted on the
+   strength of a switch-on census: the kill-switch arm reaches `per-row` 144 times (and the gate's switch-off run
+   1 760 times across its four batched arms), and `staged` is what the gate's **synchronous** arms use (440 reads).
+   A future deletion needs a census from the arm that would lose the caller, not from the default run.
+4. **The delivery is untouched.**  The campaign is `wip/` code with a kill switch; promotion (a block decision) and
+   the switch's removal are the maintainer's, and the doc debts (`DIAGNOSTIC.md`'s `LLAMA_STATE_TIMING` row, an
+   `ENVIRONMENT.md` row for the opt-out, the block-12 note, `CONTRIBUTORS.md` if PR #375 ships) are owed *then*, in
+   the same change that folds the code into `patches/`.
+
+**Record.** `wip/state-stage-per-device/logs/step7-2026-11-28/` (`SUMMARY.md`, `out-default-on`, `out-killswitch`,
+`out-default-3dev`, `out-onedev`, `gate-default`, `gate-default-window`); `steps/0007-default-on.patch`; the series
+`0000`..`0007` applied in order to a pristine `git archive` of the release tip reproduces the campaign tree exactly.
