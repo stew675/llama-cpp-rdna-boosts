@@ -1,0 +1,136 @@
+# Critical decision points — 2026-11-29 re-base
+
+Every entry is a place where **upstream now implements, or is refactoring, something the delivery owns**.  The
+policy is `AGENTS.md` → *Report findings before shipping*: the delivery's code is never dropped because
+upstream's "looked newer".  A rung that reaches an `OPEN` entry **stops and asks**.
+
+- **A — subsumption.**  Upstream landed a feature the delivery also ships.  Dropping ours is a code deletion
+  and needs the maintainer's word, even when the answer is obvious.
+- **B — structural collision.**  Upstream refactored the surface a feature sits on.  Resolving it in-rung is
+  the ladder's job; it becomes a decision only if the refactor leaves the feature no home (or a better one).
+
+Entry numbers are **campaign-local** (`D1`…).  Status: `OPEN` = waiting on the maintainer · `DECIDED` =
+answered · `MERGE` = resolved inside the rung (recorded in `RUNGS.md`, not a question).
+
+---
+
+## D4 — upstream's GDN replay replaces the snapshot rollback block 03 bounds  ·  **OPEN**
+
+**Claim.**  Block 03's chunked GDN prefill carries a K-snapshot rollback: `ggml_gated_delta_net(ctx, ..., K,
+n_rs_batch)` writes up to K per-token state snapshots, and the chunked kernel may skip them when the batch is
+above `n_rs_batch` (a batch that long is never a rollback target).  Upstream `d35dc4d9e` (*GDN: use replay
+instead of rollback*, 2026-11-27, 52 files) **removed the snapshot model for delta-net**: the op now takes the
+previous ubatch's pending inputs and replays them, `ggml_gated_delta_net_ext(..., keep)` is K == 1, the K form
+is deprecated, and `llama-context.cpp` turns `rs_replay` on automatically for every delta-net/KDA arch when
+`n_rs_seq > 0`.
+
+**Evidence (measured on the R03 build, `-lv 4`).**
+
+| item | value |
+|---|---|
+| Qwen3.5-4B, `--spec-type draft-mtp` | `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4` |
+| where replay is chosen | `llama-context.cpp`: `cparams.rs_replay = n_rs_seq > 0 && arch in {QWEN35, QWEN35MOE, QWEN4EXP, CLOVER_MOE, KIMI_K3, KIMI_K31, GLM5_NEXT, BAILINGMOE3, RAON1_MINI}` |
+| where the delivery's snapshot path is chosen | `build_recurrent_attn`'s `keep = n_rs_seq > 0` branch, **only after** the `rs_replay` early return |
+| consequence | the delivery's K-snapshot path is a **fallback** and `n_rs_batch` is inert under replay (K == 1, no snapshots to skip) |
+| the chunked kernel | **unaffected** — it dispatches on `K == 1`, prefill > 16 for both modes (`RUNGS.md` §R03.3) |
+
+**Options.**
+
+1. **Adopt upstream's replay and retire the delivery's snapshot rollback** (recommended).  Delete the
+   `n_rs_batch` plumbing (`ggml.h`, `ggml.c` op param 3, `delta-net-base.cpp`'s K branch, the cparams field and
+   the ctor parameter), keep block 03's **chunked kernels** and their dispatch, and drop the now-unreachable
+   `if (!keep)`/K-snapshot branch in `build_recurrent_attn`.  The delivery keeps the win it actually ships
+   (chunked GDN prefill) on upstream's state model, and the ladder stops carrying a second rollback engine.
+2. Keep both as unioned at R03.  Cost: a second rollback model, `n_rs_batch` in the public-ish API, and a
+   fallback path that no supported arch reaches — but no code is deleted and the decision can wait.
+3. Keep ours as primary (force `rs_replay=false` for the delivery's arches).  Rejected on sight: it would
+   undo an upstream correctness/design change to preserve a mechanism upstream deliberately replaced, and the
+   replay model uses **one** state plane (less memory) instead of K+1.
+
+**Needs the maintainer because:** option 1 deletes delivery code (the snapshot bound and its API/op-param
+plumbing), and it changes which rollback model the delivery's own gates exercise.  R03 currently ships option
+2 (union), so the ladder is not blocked either way.
+
+**Open question for option 1:** do `gate-spec-*`/`gate-kv-*` arms still non-vacuously reach a *rollback* (they
+must, via replay), and does `n_rs_batch`'s meaning move to upstream's `rs_max`?  A short gate sweep is owed
+before the final cut either way.
+
+---
+
+## D1 — upstream parameterises the tile/mma FA instances by K/V type  ·  **PAUSED at R04 — ask before the re-port**
+
+`94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, 75 files) makes the tile and mma template
+instances K/V-typed (`fattn-tile-instance-<tk>-<tv>-dkq..-dv..`) and instantiates **only `f16-f16`**
+(`generate_cu_files.py`: `TYPES_KV_TILE_MMA = ["GGML_TYPE_F16"]`); the vec kernel keeps its pre-existing full
+type matrix (bf16 vec predates the base).  The delivery's block 04 adds a **native-BF16 tile/MMA** path and
+block 05 a **native quantized K/V tile** path.  It is **not subsumed**: upstream built the mechanism but
+implements only F16.
+
+The collision is that the mechanism is new and the delivery's loaders are the old hand-rolled ones:
+
+| upstream | delivery |
+|---|---|
+| `flash_attn_load_tile_impl<..., T_src, T_dst>` (`fattn-common.cuh:705-936`), specialisations `(half2, half2)` and `(half2, float)` only | `flash_attn_tile_load_tile` overloads: half2, BF16→F16 converting, quantized (block 05) |
+| `ggml_cuda_fattn_kv_dtype<type>()` (`fattn-common.cuh:941`) — **only the F16 arm** | `type_KV` switch in the tile kernel |
+| `flash_attn_tile_iter_KQ` / `flash_attn_tile_iter` templated on `T_vec_dot, T_K, T_V` | single `type_KV` parameter |
+| tile/mma instances `{tk}-{tv}`; F16 only | `DECL_FATTN_TILE_CASE(DKQ, DV)` |
+
+**Recommended resolution (MERGE, no delivery feature dropped):** extend `ggml_cuda_fattn_kv_dtype` and add the
+`flash_attn_load_tile_impl` specialisations for BF16 and block 05's quantized K/V; make the 2-byte bf16
+`T_vec_dot` follow the `half2` stride/branch logic; re-express the delivery's tile kernel as `type_K`/`type_V`
+instances and add the `bf16-bf16` (and quantized) rows to `generate_cu_files.py`.  Keep upstream's
+`indexed_bias` and `use_kv_rows` parameters — the delivery's old kernel has neither, so taking "ours" would
+delete two upstream features.
+
+**Why ask:** R04 is 29 conflict regions in the delivery's core prefill FA path and the re-port is a dedicated
+session's work.  It deletes nothing, but it is large enough that the maintainer should confirm the direction
+(and whether to keep the delivery's `n_rs_batch`/snapshot API from D4 in the same pass).
+
+## D2 — the fusion dispatcher moved out of `ggml-cuda.cu`  ·  **OPEN (at R08/R10)**
+
+`b671865c7` (*move the fusion code out of ggml-cuda.cu*, +2460/−2434) puts upstream's fusions in
+`fusion.cu`/`fusion.cuh`.  The delivery's dispatcher and fusions live in `ggml-cuda.cu` (block 10:
+`ggml-cuda-try-fuse.cu`) and in block 08's kernels.  Structural; the resolution is to follow upstream's file
+layout (relocate, no feature change) unless the move gives the delivery's arms no home.
+
+## D3 — upstream's Flash-Attention **indexed bias**  ·  **OPEN (at R11)**
+
+`2a335259c` (*Flash Attention with indexed bias*, 11 files) and `c94333133` (hy_v4 DSA iSWA) touch the QSA /
+indexer / mask surface block 11 owns.  The r328 decision (D3 there) was "keep the delivery's qwen4exp —
+bit-identical on Flash-Next, +31 % decode".  This campaign must check whether upstream's indexed bias is the
+same mechanism or an additional one before re-affirming.
+
+## D5 — recurrent states read in place  ·  **MERGE at R03**
+
+`7b74cb92d` adds `in_place`/`from_cache` to `build_rs` and `get_rs_snapshots()`.  Unioned: the delivery's
+`s_copy_extra` moved-cell gather runs after upstream's new call; no feature lost (`RUNGS.md` §R03.1).
+
+## D6 — TP "assign data to single device" changes the split-state default  ·  **RECORDED at R00**
+
+`dc8e7ebf5` makes `SPLIT_AXIS_UNKNOWN` the no-info default and `NONE` a *positive* "all data on one device"
+state (and removes the `NONE` assert).  R00 adopted upstream's `UNKNOWN` at the three "not in a meta buffer"
+sites while keeping the delivery's cold-helper/alias-chain structure.  **This is also the change to re-examine
+against `0300`** (the temporary `-sm relaxed-tensor` block) at R18: if upstream's single-device assignment
+fixes the case `0300` works around, the temporary block may finally be droppable.  Not a decision until
+measured.
+
+## D7 — `moe-cache` cross-backend experts / host-weight copy  ·  **OPEN (at R09/R15)**
+
+`e7ec6361d` (*moe-cache: support experts selected on another backend*) and `5bacb7c86` (*copy all experts of a
+host weight shared by several nodes*) touch the surface blocks 09/15 own.  Rung-level unless upstream's
+handling makes a delivery path redundant.
+
+## D8 — HIP few-row MMQ with WMMA for RDNA3.5  ·  **OPEN (at R06/R07)**
+
+`8d19519d4` (+514/−17) and `46f4da217` (zero blocks) touch `mmq-few.cu`/`quantize.cu`, the surface blocks
+06/07 own.  RDNA3.5-gated, so gfx1201 numerics are untouched; check for a duplicated kernel or a replaced
+dispatch before keeping both.
+
+## D9 — upstream fuses top-k MoE weight norm + sum bias  ·  **OPEN (at R08/R12)**
+
+`51ab45e3c` (3 files) overlaps the delivery's `topk-moe` fusions.  If it is the same fusion, keep one.
+
+## D10 — upstream fuses RMS_NORM + MUL + MROPE/IMROPE  ·  **OPEN (at R08)**
+
+`922cff91e` (3 files) overlaps the delivery's narrow-row norm fusion / rope-fusion work.  Check coverage
+(which layouts, which backends) before deciding.
