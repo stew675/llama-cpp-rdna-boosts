@@ -16,6 +16,48 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.011 (r381, verification) -- fingon (gfx1100, PCIe 4.0 x16) verified: the fill probe reads 25.0 GB/s, so r381 is INERT there, layout and text identical to the pre-r381 rule
+
+**The gap this closes.**  r381 was verified on gfx1201 (GPU0 and GPU1 of the primary box) and on nothing else.  The
+change alters behaviour only on a link whose fill rate is below 10 GB/s, so the arch-independence had to be checked
+rather than assumed: a gfx1100 host is a different kernel set, a different ROCm line in its own build and a different
+slot.
+
+**What was run, on `fingon` (RX 7900 XTX, gfx1100, PCIe 4.0 x16, ROCm 10.2.0, Qwen3.6-35B-A3B Q4_K_M
+`-ncmoe 30 --host-experts pool`, `-c 8192 -ub 2048`, `prompts/prose-rdna-boosts.txt`).**  The r381 tree was
+materialised in a scratch worktree from `919794500` + `rdna-boosts-all.patch` and **its tree compared against
+`release.json.tree`** (`27d16d79f`, exact), then built with `~/bin/build-llama-rocm-102`
+(`BUILD_DIR=build-r381-102`, 0 errors) -- a non-destructive worktree, so fingon's own branch and build were not
+touched.
+
+| | arm A: r381 default | arm B: `GGML_SCHED_STAGE_FILL_KEEPUP=0` (the pre-r381 rule) |
+|---|---:|---:|
+| fill probe (delivery's own, 5 x 2 MiB pinned) | **25.0 GB/s** (median 84 us) | (skipped by design) |
+| verdict | `at or above it`, floor 10.0 | -- |
+| `SLAB_INIT transport_req` | 0.62 GiB | 0.62 GiB |
+| `SLAB_STATS wide-drop work=` | 3 072.0 MiB | 3 072.0 MiB |
+| re-armed at the drop | 3 tables | 3 tables |
+| 48-token greedy text | `df3ab1a2efb8` | `df3ab1a2efb8` |
+
+**2.5x the floor, and byte-identical against the pre-r381 rule in layout, eviction, re-arm and text** -- which is the
+property the change was designed for: above the floor nothing moves, so a box that stages keeps staging exactly as it
+did.  `utilities/h2d-latency/` on the same card reads 25.08 GB/s at 2 MiB pinned (25.6 us 4 B round trip), i.e. the
+delivery's probe and the tool agree to 1.5 %.
+
+**Two things learned about the box, recorded because they will bite again.**  (a) `~/bin/build-llama-rocm-714` is the
+only build script there by that name and it pins `/opt/rocm-7.14-gfx1100` in a fixed `-B build-rocm`; overriding its
+ROCm path to 10.2 to test the canonical line **fails** in `amd_hip_bf16.h` (`__ocml_exp10_f32` undeclared) because
+that script lacks the include-order guard the primary box's scripts carry, so `/usr/include/hip` (Fedora's ROCm 7.1)
+wins over the 10.2 tree's headers.  The right script is `~/bin/build-llama-rocm-102`, which builds cleanly.  (b) HIP
+enumerates **one** device on fingon (`HIP_VISIBLE_DEVICES=1` reports no device), so only gfx1100 device 0 could be
+measured.
+
+**Still not verified on gfx1151 (the Strix Halo APU), and that is stated rather than implied.**  What was checked for
+the other arches is the part that could break them: the new translation unit compiles for **gfx1100 and gfx1151** with
+the delivery's own compile flags (`-fsyntax-only`, both `--offload-arch`), and no symbol is added to any shared
+library (`check-shlib-symbols.sh` clean).  On an APU the verdict is not even asked: the probe only runs inside the
+`moe_cache_host_pool_requested()` branch, and the GTT arena path disarms the slab before the carve is decided.
+
 ## 261129.010 (r381, docs) -- a web search for the reporter's per-start bimodality finds no published match, but it does find that his per-copy latency is HOST POWER MANAGEMENT, not the link
 
 **Why the search.**  r381 removed every cost the transport added on top of the flip and the reporter confirmed it (#389
