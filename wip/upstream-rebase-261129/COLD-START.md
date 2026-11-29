@@ -1,9 +1,9 @@
 # COLD START — r383 upstream re-base (ACTIVE, R00–R07 landed, R08 next)
 
-> **RESUMING?  READ [`HANDOVER-R06.md`](HANDOVER-R06.md) §11 FIRST — R06 is done; both blockers were answered on
-> 2026-11-29 (B1/D16 → leave it, `TODO` #397 hoists it in a follow-up campaign; B2/D8 → upstream's AMD few-row
-> MMQ WMMA is gated off inside the band, `9fab4961e`).  Two open items are recorded there (§11.5): `TODO` #397 and
-> the residual width-purity probe.**  This card is the one-screen summary of the whole campaign.
+> **RESUMING?  READ [`HANDOVER-R08.md`](HANDOVER-R08.md) — it is self-contained, it supersedes
+> `HANDOVER-R06.md`, and its §7 is a measured playbook for the next rung (R08), produced by a trial
+> cherry-pick: 21 conflict regions / 8 files, the 12 delivery fusion symbols that have no home, and the
+> D2/D9/D10/D17 decisions with recommendations.**  This card is the one-screen summary.
 
 **Read this first, then `HANDOVER.md` (the detailed handover), `RUNGS.md` (the ladder) and `DECISIONS.md`
 (open decisions).**
@@ -22,7 +22,7 @@ Expect: clean, `rebase-r383`, tip **`6f80f82f9`** (block 07), thirteen commits o
 | item | value |
 |---|---|
 | rungs landed | **R00-R07 DONE** (two items carried: `TODO` #397, the width probe) |
-| next rung | **R08 — block 08 `388c0b282`** (the fusion kernel set; 8 expected conflicts, **D2, D9, D10** open).  Run `test-logits-width-probe` **before and after** it: R07 did not restore band uniformity, and the hypothesis (§R07.4) is that the delivery's *row-generic fused* paths — block 08 onward — are what makes W = 1..8 bit-identical.  `RUNGS.md` §R07.4 has the scope tests that rule out FA, MMVQ, MMQ-J and GDN |
+| next rung | **R08 — block 08 `388c0b282`**, the fusion kernel set: **21 conflict regions / 8 files measured** (one of them 2301 lines), 32 of its 45 `ggml-cuda.cu` hunks target functions upstream moved into `fusion.cu`.  **Ask D2 first** (where the delivery's ~600 lines of fusion arms live), then follow `HANDOVER-R08.md` §7 |
 | shipping reference / older A/B | `~/llama.cpp/build-rocm/bin-r382`, `bin-r381` |
 | per-rung snapshots | `bin-r03` … `bin-r06`.  Snapshot each rung as `bin-rNN` |
 | coherence reference | `100 chars sha=1c5d32ac537d` (`Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`) |

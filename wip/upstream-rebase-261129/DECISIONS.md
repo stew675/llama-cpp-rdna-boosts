@@ -257,14 +257,27 @@ check, since `check-rung-file-sets.py` only sees a shrunk file *set*).  For the 
 the fix), and the two hoisted symbols stay an R06 rung repair owned by block 10 in the re-cut.  Nothing in
 `patches/` changes either way.
 
+
 ## D9 — upstream fuses top-k MoE weight norm + sum bias  ·  **OPEN (at R08/R12)**
 
-`51ab45e3c` (3 files) overlaps the delivery's `topk-moe` fusions.  If it is the same fusion, keep one.
+`51ab45e3c` (+43/−23, 3 files) overlaps the delivery's `topk-moe` fusions.  **Measured at R08 prep (body diff of
+`ggml_cuda_topk_moe_fusion`: block 08's version vs `fusion.cu`'s): upstream's is the delivery's function PLUS a
+norm-bias extension** — `args.norm_bias`, and the `SCALE`-with-scale-1 alternative to the `CLAMP` denominator
+("DeepSeek-V4.1, Inkling 2").  Same arms, same order, nothing of the delivery's superseded.  **Recommended
+resolution (pending the R08 rung): take upstream's matcher wholesale, port the delivery's
+`ggml_cuda_topk_moe_fusion_disabled` kill-switch and block 08's `topk-moe.cu` additions (+234 lines: the
+`GGML_CUDA_TOPK_SORTED` deterministic tie-break and the score/weight kernels) on top.**  `HANDOVER-R08.md` §7.3.
 
 ## D10 — upstream fuses RMS_NORM + MUL + MROPE/IMROPE  ·  **OPEN (at R08)**
 
-`922cff91e` (3 files) overlaps the delivery's narrow-row norm fusion / rope-fusion work.  Check coverage
-(which layouts, which backends) before deciding.
+`922cff91e` (+116/−66, 3 files) overlaps the delivery's narrow-row norm fusion / rope-fusion work.  **Measured at
+R08 prep: upstream's `ggml_cuda_should_fuse_rms_norm_mul_rope` is a SUPERSET of the delivery's** — it accepts
+`GGML_ROPE_TYPE_MROPE`/`IMROPE` and validates the `sections[]` array, and `rope.cu` got a block-size tuning for
+multi-token ncols <= 256; the delivery's matcher is the pre-MROPE version (NORMAL/NEOX only) sitting in
+`fusion.cu`.  The kernel already supports MROPE here (block 04 took upstream's `rope.cu` and added the BF16
+destination arm — D1a).  **Recommended: take upstream's matcher**; the delivery's own ROPE->SET_ROWS arm
+(`ggml_cuda_should_fuse_rope_set_rows`, r328) is a different fusion and is part of the D2 relocation, not a merge.
+`HANDOVER-R08.md` §7.4.
 
 ---
 
@@ -398,3 +411,18 @@ text and the decode-width KLD point before the artifact is called shippable.
 `TODO` #396's VGPR question is therefore answered for the fold (its own TU ⇒ the ordinary instantiations'
 register allocation cannot move); the *tile count* also dropped from 108 to 96 TUs because the unreachable
 `f8_e4m3-f8_e4m3` tile instances were dropped (see `RUNGS.md` §R05.6 item 7).
+
+## D17 — upstream's Inkling-2 chain fusions landed on the delivery's norm/L2 territory  ·  **OPEN (at R08)**
+
+`0e4e925e8` (*CUDA: fuse the Inkling 2 short conv, depth mix, loop controller, L2 clip and situ chains*, #33060)
+adds `l2_clip_f32` + `ggml_cuda_op_l2_clip` to `norm.cu/.cuh`, a new `inkling2.cu` (396 lines), **608 lines of
+matchers in `fusion.cu`**, and 332 lines of `test-backend-ops` coverage — i.e. the same file and the same
+dispatcher region block 08's arms occupy, next to the delivery's `l2_norm_pair` / `norm_l2_gate` /
+`ssm_conv_l2_gatebeta` work.  It was not in the original D1-D15 register because the pre-flight overlap map only
+counted *delivery*-side churn.
+
+These are different ops and different chains, so the expected resolution is a **plain union** (both kernel sets,
+both matcher families).  One thing to check before accepting it: whether any `ggml_cuda_can_fuse(...)`
+op-sequence **collides** with a delivery arm — the first match wins, so the matcher order would become a numerics
+decision.  If a collision exists, stop and ask.  Either way the answer is recorded here and in `RUNGS.md` §R08.
+`HANDOVER-R08.md` §7.5.
