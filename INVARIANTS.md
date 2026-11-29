@@ -4510,10 +4510,14 @@ Measured on the step-5 tree with the census on (`LLAMA_STATE_TIMING=1`; in `llam
    not list `COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2`, so `-md` is ignored with a WRN ("no enabled speculative type
    drafts with a model").  The arm that works is `-md <dflash2 gguf>` **with no `--spec-type`** (the GGUF's `dflash`
    arch auto-detects `draft-dflash`, and the loaded head picks the driver).  Reported, not changed here.
-6. **A pre-existing abort, reproduced on `bin-r378base`**: `llama-bench -p 512 -n 0 -embd 1` on **Flash-Next** trips
-   `ggml-backend.cpp:817 GGML_ASSERT(offset + size <= ggml_nbytes(tensor))` from `decode` — the embeddings read asks
-   `n_outputs * n_embd_out` bytes of a shorter tensor on qwen4exp.  It precedes the campaign (the 35B shape is fine),
-   and it is nobody's step-6 fix.
+6. **A pre-existing abort, reproduced on `bin-r378base` and localised**: `llama-bench -p 512 -n 0 -embd 1` on
+   **Flash-Next** trips `ggml-backend.cpp:817 GGML_ASSERT(offset + size <= ggml_nbytes(tensor))` from `decode`.  A
+   one-off probe (reverted) names the read: `result_embd_pooled`, `ne = [2560, 512, 1, 1]` (5 242 880 B), read as 512
+   rows x **10 240** floats = 20 971 520 B — the reader uses `n_embd_out()` while the tensor is `n_embd` wide, and
+   qwen4exp sets `n_embd_out_impl = dsv4_hc_mult * n_embd` (4x).  Both halves are **upstream** (the reader, and that
+   qwen4exp line: 2026-10-27 and 2026-08-27), so it is an upstream bug with a delivery-flavoured trigger; at
+   `n_outputs == 1` it does not assert, it silently returns 4 tensor rows as one.  Not a step-6 fix, and the 35B shape
+   is the embeddings arm.
 
 **Record.** `wip/state-stage-per-device/logs/step6-2026-11-28/` (`BASELINE.md`, `SUMMARY.md`, the arms under
 `reach-*` / `out-df2-*`); `steps/0006-census-names.patch`; README §3.7 amended and §5 item 6 marked DONE with the
@@ -4521,7 +4525,7 @@ decision.
 
 ## r379-wip (2026-11-28, `WORKLOG.md` 261128.021) — the per-device state stage is DEFAULT ON, and neither `rows_to_host` arm may be deleted on the strength of a switch-on census (`wip/state-stage-per-device/` STEP 7.1)
 
-1. **The flip is verified on four shapes, not by the gate alone.**  Default (no variable): Flash-Next x8 pair — shas
+1. **The flip is verified on five shapes, not by the gate alone.**  Default (no variable): Flash-Next x8 pair — shas
    `05b1745d26b4`/`e87d5320af4b`, `tight 48 + one-row 589 + strided 0`, **144 `arm=tight`**, 0 `per-row`; 3 devices —
    `1a0016a842ef`/`e87d5320af4b`, 144 tight; **1 GPU — zero `state stage: per-device` lines** (the path declines on a
    non-meta output device by construction and the single region is used); `gate-state-pipe.sh` **0.37x** and
