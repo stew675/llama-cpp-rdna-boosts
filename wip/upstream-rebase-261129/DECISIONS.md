@@ -101,7 +101,7 @@ and the (upstream) natively-bf16 vec kernel all work; what was not carried is th
 `v_dot2_f32_bf16` math variant** of the tile kernel, which is a different implementation detail from "BF16
 support".
 
-## D1a — the native-BF16 math variant of the tile kernel  ·  **OPEN — maintainer to confirm**
+## D1a — the native-BF16 math variant of the tile kernel  ·  **DECIDED 2026-11-29: PORT IT — BF16 arithmetic is a correctness requirement**
 
 The delivery's block-04 tile kernel kept K/Q in BF16 and used `v_dot2_f32_bf16` for both phases (with
 `v_perm_b32` row pairing, `T_KQ = nv_bfloat16`, a bf16 KQ conversion for the PV phase).  R04 re-expresses BF16
@@ -125,11 +125,17 @@ is the faithful choice and the perf cost measured so far is ≤ 1 % on one shape
 `git grep`); the converting path does not need them.  They stay until the maintainer's D1a call: used again if
 the native path is ported, removed at the final cut (zero tombstones) if it is not.
 
-**Options.**  (1) accept the converting path (recommended: the measurement does not justify a second math path,
-and it keeps the delivery closest to mainline); (2) port the native path as a `T_vec_dot = nv_bfloat162`
-variant of upstream's `iter`/kernel (the delivery's PV code is the reference; a contained follow-up); (3) keep
-both behind a switch — rejected, two FA paths is what D1 exists to avoid.  **The maintainer answered "explain
-this first": no BF16 feature is being dropped, only the math variant is deferred.**  Quantized K/V (block 05)
+**DECISION (maintainer, 2026-11-29): port the native BF16 path (option 2).**  The BF16 arithmetic was added
+for **correctness** — BF16's 8-bit exponent holds logit/K–V outliers that F16 clamps or denormalises — so the
+converting path re-introduces exactly the limitation native BF16 exists to remove.  Matching greedy text and a
+passing op matrix at ordinary magnitudes are **not** evidence that the range is safe (the same class as "a
+uniform prefill shift is invisible to text").  The perf table above is therefore irrelevant to the choice.
+
+Implementation: make upstream's typed kernel generic over the *math* type as well — `T_vec_dot = nv_bfloat162`
+for a BF16/BF16 tile instance — and graft the delivery's BF16 branch bodies (bf16 `K_k`/`Q_k` in the KQ phase,
+bf16 KQ conversion + `v_perm_b32` row pairing + `v_dot2_f32_bf16` in the PV phase) into upstream's
+`flash_attn_tile_iter_KQ`/`flash_attn_tile_iter`.  It stays **one** FA path (a type instantiation of upstream's
+kernel), which is what D1 is for.  The `common.cuh` helpers become live again.  Quantized K/V (block 05)
 follows the same pattern at R05.
 
 ## D2 — the fusion dispatcher moved out of `ggml-cuda.cu`  ·  **OPEN (at R08/R10)**
