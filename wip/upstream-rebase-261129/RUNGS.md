@@ -537,5 +537,5 @@ measurement, on the shapes that code serves, before the delivery's version goes.
 | item | why it is owed |
 |---|---|
 | the GQA-6 fold (instantiation vs the 1233-line copy, `fold_defer_rescale` dropped) | RDNA3_0-only; gate 50 on gfx1201 proves only the refusal.  Needs `ssh fingon` (gfx1100): the census firing, fold-vs-kill-switch text + decode-width KLD, and the `INVARIANTS.md` r376 VGPR claim |
-| quantized mma instances run `nstages = 0`, `swz = false` (the delivery's loader had a cp_async and a swizzled arm for a quantized source too) | inert on AMD (no cp_async there, swizzle is Turing-only) but a loss on NVIDIA — out of scope to benchmark here, in scope to state |
+| ~~quantized mma instances run `nstages = 0`, `swz = false`~~ | **CLOSED BY POLICY (maintainer, 2026-11-29): NVIDIA-only work is out of scope — keep upstream's behaviour.**  Inert on AMD (no cp_async, swizzle is Turing-only), so this stays as is and is not owed |
 | `KV_indirection`'s residual six losses | `TODO` #396 (per-rows kernel instantiation), after the release |
