@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.022 (r382) -- T4's GDN step: all five GDN entry points leave mmvq.cu, and the closure metric's frozen index shows up
+
+T4's first family move (LAYER-MAP.md §5.2 item H-1), in the approved order.  The GDN family's matchers were
+implemented in F2's hottest TU; they now live in `ggml-cuda-gdn-arms.cu` / `ggml-cuda-gdn-arms.cuh`, moved
+**verbatim**, in two commits:
+
+* `286b4634c` -- the SSM **conv-input** fold and the **pre-scan** chain (`ggml_cuda_ssm_conv_in_try_fuse`,
+  `ggml_cuda_ssm_prescan_match_at`, `ggml_cuda_ssm_prescan_try_fuse` + their `static` impl), 187 lines.  They
+  read only `common.cuh`, `gdn-conv.cuh` and mmvq's PUBLIC entry points, so the call is F3 -> F2 = downward.
+  `ggml_cuda_gdn_epi_enabled()` moved to **`mmvq.cuh`**, not to the GDN TU: F2 reads that knob too (the
+  alpha/beta/z row concat), and D-B says a knob belongs to the layer that reads it -- moving it into F3 would
+  have CREATED an F2 -> F3 inversion to clear one.
+* `9038bc4ac` -- the **verify-band epilogue** matcher (`ggml_cuda_gdn_epi_verify_try_fuse`).  It needed four
+  mmvq internals, so the F2 API widening the map prescribed happened with it, each piece to the home D-B
+  points at: `enum mmvq_parameter_table_id` + the host `get_device_table_id(int cc)` and `mmvq_gdn_epi_type` +
+  `struct mmvq_gdn_epi_m` to `mmvq.cuh`; `mmvq_gdn_epi_find`/`_log` **de-static'd** and declared there but
+  still DEFINED in mmvq.cu (the row-concat arm that stays owns them -- moving them would have made that arm
+  the new inversion); and `mmvq_rdna3_0_small_m{,_type,_weight}` + `MMVQ_RDNA3_SMALL_M_MIN` from
+  `mmvq-rdna-params.cuh` to `mmvq-rdna.cuh`, because that params header builds on mmvq.cu's
+  `calc_nwarps()`/`calc_rows_per_block()` and cannot be included from any other TU (it failed the build
+  exactly that way first).
+
+**No device code and no kernel moved**: every relocated line is host-side matcher logic, so the R05 placement
+hazard (a re-instantiated or outlined kernel) does not apply.  The instrument that says so is the gate that
+exists for these two matchers, run on both builds: `gate-gdn-epi.sh` **PASS** -- the mechanism census fires in
+decode AND in the verify band for both the f32 and the Q4_K projection families, the fused text is
+byte-identical to the fused-off chain at `-ub 2/4/8/512`, and the fused arm is still ahead of the unfused one
+(f32 114.4-115.0 vs 110.8-112.4 t/s, Q4_K 146.8-149.3 vs 144.8-147.9).  Text arms and the prefill-logit gate
+were re-run on the second commit and are unchanged: `1c5d32ac537d` / `1c5d32ac537d` / `923e256a18a4`, KLD
+`0.000000 / 100.000 %`.
+
+**Finding: the layer-closure number is patch-derived, so it lags a definition move until T7.**  `measure.py`
+derives a symbol's DEFINING FILE from `patches/` (which patch introduced it), while `layer_closure.py`
+re-scans the tree for uses.  So after a definition move the use side updates immediately but the ownership
+side still says "defined by mmvq.cu (F3)": the read went 75 -> 72 -> 73, and the *73* contains
+`mmvq.cuh -> mmvq_gdn_epi_log`, which exists only because `mmvq.cuh` now DECLARES an F2 symbol the frozen
+index still files under F3.  A re-measure with `measure.py --tree <restructured>` does not help (it reads the
+patches too).  **Consequence for T6/T7: the closure number only becomes a clean read after the re-cut** -- T6
+should either teach `measure.py` to read the tree it is given (it already has `--tree`; the symbol table is
+what is patch-bound) or state that the metric is a post-re-cut gate.  Recording it now so nobody tries to
+"fix" the 73.
+
+**Structurally** the five GDN entry points named by the map are all in `ggml-cuda-gdn-arms.{cu,cuh}`, and
+mmvq.cu/.cuh carry only mmvq's own epilogue device helper, the shared matcher and the row-concat arm that
+reads it.  **Remaining HOSTED pairs (5):** `mmvf.cu -> ggml_cuda_sigmoid_mul_add_fusable` (needs a decision:
+the predicate is read by F2's arm and by F3's `unary.cu`, so its F2 home has to be chosen -- `mmvf.cuh` is
+semantically wrong and a new F2 "fusion predicates" header is a block-structure choice for the maintainer),
+`mmvq.cu -> ggml_cuda_mwr_{exact,debug}` (the MWR fold arm itself has to move: it is MoE family code inside
+`ggml_cuda_mul_mat_vec_q`'s dispatch body), and `dequantize.cuh -> ggml_cuda_tq1_0_trit` (a device helper:
+the TQ dequantize rows have to move as a family).  Then the family moves proper (FA, MoE, TQ) and T5.
+
+Dev tree `~/llama-restructure` at `9038bc4ac` (three commits on top of the T3 state).  `patches/`,
+`release.json`, `optional/`, `beta/` untouched.
+
 ## 261129.021 (r382) -- T4's expert-cache step: the F1 seam table is filled per entry, and the layer closure reads INVERT 0
 
 T4's smallest-blast-radius step pays the only real dependency inversions the layer map found, and it is the one

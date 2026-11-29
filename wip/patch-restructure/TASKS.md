@@ -160,8 +160,15 @@ Acceptance: the tree builds and is **bit-identical** to `bin-r382-ref` (nothing 
 > its only consumer is the `--fit` staging bound and no text arm can see it.  Record: `WORKLOG.md` 261129.021;
 > `LAYER-MAP.md` §5.1 marked paid.
 >
-> **Still open in T4:** the nine hosted moves (§5.2, GDN first — the one mandatory op-level A/B) and the family
-> *moves* proper (FA, then MoE, TQ).  The 7 late-bound lookups (§5.3) stay deferred.
+> **Still open in T4:** the nine hosted moves (§5.2) — **3 of 9 done** (the three GDN matcher pairs plus the
+> `gdn_epi_enabled` knob, WORKLOG 261129.022): the GDN family TU `ggml-cuda-gdn-arms.{cu,cuh}` now carries
+> all five GDN entry points, dev tree `9038bc4ac`.  Remaining: `mmvf.cu -> ggml_cuda_sigmoid_mul_add_fusable`
+> (needs an F2 home chosen for a shared fusion predicate), `mmvq.cu -> ggml_cuda_mwr_{exact,debug}` (the MWR
+> fold arm itself moves — MoE family code inside the mmvq dispatch body), `dequantize.cuh ->
+> ggml_cuda_tq1_0_trit` (TQ family device rows), and `mmvq.cuh -> ggml_cuda_gdn_epi_verify_try_fuse`'s
+> **frozen-index** leftover (paid structurally; the metric only reflects it after the T7 re-cut — see
+> WORKLOG 261129.022's finding).  Then the family *moves* proper (FA, then MoE, TQ).  The 7 late-bound
+> lookups (§5.3) stay deferred.
 
 > **Original scope note (2026-11-29, session 1).**
 > Measuring its call sites before editing corrected the layer map's own count, and the correction is a
