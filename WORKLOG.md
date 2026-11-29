@@ -16,7 +16,150 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261129.003 -- `state-stage-per-device` review round: SIXTEEN findings closed by changing the code, and one of them was a real defect -- a mid-row window wrote the WRONG ROWS
+## 261129.005 (r379, release cut) -- tagged, main and the fork pushed, the assets published, and the images queued on the worker
+
+**The tag.**  `v18-919794500-r379` on `main` at `70006101` (the promotion commit `7d47964f` plus the `.tip` record),
+base `919794500`, tree **`c113e2cc6`**, fork tip **`f81cca2c6`**.  CI green: `Validate delivery set` on `main` and on the
+tag, and `Release patch set` published the four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`,
+`SHA256SUMS`) -- <https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v18-919794500-r379>.
+
+**`.tip` is the re-cut's, not the working chain's.**  `scripts/fork-refresh.sh` re-cut the fork branch from `patches/`
+at `919794500`, confirmed the applied tree equals `.tree`, and printed `f81cca2c6`; `release.json` records that after
+the push.  The working chain in `~/llama.cpp` (`promote-r379`, tip `c5fb6b01b`) is a different commit with the same
+tree and is not recorded (AGENTS.md, the `.tip` rule and its four traps).  The fork's `rdna-boosts` verifies at
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` = `f81cca2c67d44816db45738c82298f4bc34960d0`
+= `.tip`.
+
+**The fork branch was pushed**: `d4dd34a93...f81cca2c6` on `git@github.com:stew675/llama.cpp.git`, personal fork only,
+`--force-with-lease`.  Nothing was pushed to upstream.
+
+**Container images: QUEUED, not yet published.**  `scripts/build-containers.sh --verify-only` on the new tag reads
+**15/23 present, 8 missing** -- every `*-v18-919794500-r379` tag is `manifest unknown` and the moving tags still carry
+the r378 digest (`sha256:4d33ad84…`), which is exactly the expected state before the off-host worker watcher
+(`scripts/container-watch.sh` on `radiance`) picks the tag up and runs that tag's `build-containers.sh --push --prune`.
+Nothing was built on the primary box.  **Re-run `--verify-only` after the worker reports** -- a push's exit status is
+not proof (issue #364), and until it reads 23/23 this release's images are outstanding.
+
+**Two nits recorded, neither fixed here** (both pre-existing, both would change a block this promotion did not touch):
+`git am` warns `new blank line at EOF` while applying **block 10** (cosmetic; the file ships that way since at least
+r378), and block 10's patch is otherwise clean.  The r379 per-block file-set reconciliation reports 1 **moved** entry,
+which is the `d2h:` census landing in block 14 instead of 12.
+
+**The PR #375 reply was posted** (<https://github.com/stew675/llama-cpp-rdna-boosts/pull/375#issuecomment-7249605988>)
+after the ladder, with every number re-checked against `logs/arms-2026-11-28.txt` and re-taken on the shipped build.
+Four numbers in the draft were wrong and are corrected in `archive/work/state-stage-per-device/PR375-REPLY-DRAFT.md`:
+the r378 enqueue `312.3` -> **313.3 ms**, PR `0001`'s restore turn `688.2` -> **687.3 ms** (688.2 was the `0001`+`0002`
+arm), the 566 MiB `0002` row `147.6 / 90.6 / 102.4` -> **156.2 / 98.7 / 99.4 ms** (the arms file's values; the old
+triple appears in no log), and "shipped" `1.7-2.1` -> **1.2-2.0 ms** of enqueue.  The campaign README's and
+`PR375-ASSESSMENT.md`'s copies of the stale `0002` triple are corrected too.
+
+## 261129.004 -- the r379 promotion ladder on the PROMOTED build: every gate green, the kill switch reproduces r378, and the four text oracles unchanged
+
+**The owning gate** (`gate-state-pipe.sh`, default `-sm tensor`, 2 GPU): **PASS**, 5/5 cycles byte-identical,
+**0.36x** the synchronous arm (15.2 vs 41.8 ms) — and its census ties to the backend's arms exactly as the campaign
+recorded: `tight 40 + one-row 360 + strided 0` with `per-row copies expected 0` over 112 flushes, **1 760
+`arm=tight`** with the switch on and **440 `arm=staged`** on the synchronous arms.  `KV_WINDOW=4096`: **PASS**,
+**0.43x** (18.5 vs 42.9 ms).  **Kill switch** (`LLAMA_STATE_STAGE_PER_DEVICE=0`): **PASS**, **1.56x** and
+**1 760 `arm=per-row`** / 440 staged — the r378 shape, which is what makes the win a measurement rather than a claim.
+
+| gate | result |
+|---|---|
+| `tests/test-backend-meta-plan` | **26/26** |
+| `gate-meta-seg-drain.sh` | PASS (90 drains, one text `e2dde701fc04` over 4 loads) |
+| `gate-ckpt-reuse.sh SM=tensor NGPU=2` | PASS, non-vacuous (288 pieces in 2 regions, save and restore) |
+| `gate-spec-reuse-window.sh` | PASS (6/6 turns, both draft classes) |
+| `gate-spec-ckpt-device.sh` | PASS (device == host bytes, `-nkvo` keeps the host path) |
+| `gate-prefill-logits.sh` | PASS -- mean KLD **0.000000**, same-top-p **100.000 %** |
+| `ctest -R test-llama-context\|test-backend-meta-plan\|test-backend-tensor` | `test-llama-context` aborts on `GGML_SCHED_DEBUG_REALLOC=1`'s "unexpected graph reallocation" -- **and the r378 reference build (`bin-r378base`) aborts identically, same node counts (385/175/185)**, so the failing set is unchanged.  The other five pass |
+| Flash-Next x8 pair | text **`05b1745d26b4` / `e87d5320af4b`**, `tight 48 + one-row 589 + strided 0`, 144 `arm=tight`, 0 per-row, saves **73.2 / 87.5 / 22.0 ms** against r378's 428.7 / 505.1 / 375.8, "A again" **661.4 ms** against 1 092.9 |
+| Flash-Next 3 devices | **`1a0016a842ef`**, 925 pieces in 3 regions, same classes, "A again" **633.9 ms** |
+| `-sm relaxed-tensor` (new arm) | per-device stage engaged, same class profile, restore-consistent |
+
+**One thing that is NOT a regression, recorded so it is not re-derived.**  The 3-device arm's **B** text moved between
+two runs of byte-identical code (`e87d5320af4b` -> `e6a415f37347`; "A again" still == "A" every time), and with
+`ROCBLAS_USE_HIPBLASLT=0` the whole set changes again (`a1a3231353ac` / `e87d5320af4b`).  That is `GREEDY-PURITY.md`
+§44's per-start hipBLASLt solution lottery, not the change: **a 3-device B hash is not a reference**, and a fresh-process
+comparison needs the library pinned.  The x8 pair — the shape every campaign number is recorded on — reproduces both
+hashes exactly on every run.
+
+**Delivery checks**: `validate-set.sh` GREEN (checksums, strict apply from a fresh tarball, 19 patches, both optional
+artifacts alone and cumulative `89dcfe5bf`, the conflict-marker sweep, the Windows scan over 530 added files, and the
+credit register with **0 debt rows**); `check-shlib-symbols.sh` 16/16; `check-windows-paths.sh` 4 928 paths;
+`check-rung-file-sets.py` **0 unexplained** (1 moved, 2 new) both per-rung (09/12/14) and on the whole set;
+`check-gen-docs.sh` ok; `check-credit.sh` 45 handles / 41 rows / 0 debt.
+
+## 261129.003 -- `state-stage-per-device` PROMOTED into blocks 09 / 12 / 14 (no new block, no renumbering), and the promoted chain's tree is byte-identical to the reviewed artifact
+
+**The decision** (the maintainer's): amend two existing blocks and the one that owns the instrumented function — **no
+new block, no renumbering**.  `0009` takes the split plan, the iface member, `ggml_backend_meta_split_plan` as the one
+walker, the plan oracle and the explicit-NULL iface field in every backend; `0012` takes the per-device pinned set, the
+two splices, the switch and the state census; `0014` takes the `d2h:` census.
+
+**One block-structure finding, reported before the cut and resolved by the layering itself.**  The census hunk was
+proposed for `0012` and does **not** belong there: `ggml_cuda_rows_to_host` — the function it instruments — is
+introduced by block `0014`, so at `0012` the hunk has nothing to attach to (the 3-way apply conflicted on exactly
+that).  It applies **cleanly** at `0014`.  So the census went to `0014`, which is the alternative the review named,
+for a mechanical reason rather than a preference.
+
+**The cut.**  `~/llama.cpp`: block 09 amended in place (author/date preserved), blocks 10-11 replayed; block 12 amended,
+13 replayed; block 14 amended, 15-17 and 0300 replayed.  Two conflicts were resolved, both by taking the campaign's
+structure (it was cut ON TOP of the later blocks, so it already carries them):
+`ggml-backend-meta.cpp` at block 13 (block 13's axis-1 row-range splice IS the plan's first branch, generalised —
+its two explanatory comments were carried into the re-cut so the block's documentation survives the rewrite) and at
+block 0300 (the `PARTIAL` write and the `PER_DEVICE` abort, which the campaign rewrote in place; 0300 keeps its split
+mode, its amax scalar and its split-state decision, 12 files, 130 -> 123 added lines).
+
+**The proof that the block split is content-neutral**: `git am` of the wip artifact on `3a4a96b61` produces tree
+**`c113e2cc6c65122a56709fff792d8db5dc4e6c1b`**, and the promoted 19-block chain's tip produces **the same tree**.
+The artifact *is* the delivery, byte for byte — so every number measured on the campaign tree is a number about the
+shipped tree.
+
+**`26fa4a2d` (the block-09 `uses_dft()` amendment) is carried, not cherry-picked.**  It was already inside block 09 in
+the `~/llama.cpp` chain (`9dc922d87`), so the re-cut block 09 carries its `common/common.h` hunk and it reaches `main`
+with this promotion; no separate `main` commit was needed.
+
+**`release.json`**: `release` `v18-919794500-r379`, base `919794500`, tip **`c5fb6b01b`**, tree **`c113e2cc6`**,
+optional `0100` -> `a5d851e87` / `0101` -> `98de0b22b`, cumulative optional tree `89dcfe5bf`.  Both optional artifacts
+were **re-cut against the new default tree** (the rule: an optional artifact is rebased onto every release) — they still
+applied strictly, but their pre-image had moved.
+
+**Record.** `patches/` (19 default patches + `rdna-boosts-all.patch`), `release.json`, `patches/README.md` (the r379
+notes at blocks 09/12/14), `CONTRIBUTORS.md` (the `reported` row, trailer in block 12).
+
+## 261129.002 -- `state-stage-per-device` review round, the gate ladder on the re-cut tree: the plan oracle at 26/26, `gate-state-pipe` 0.37x / 0.43x with the kill switch reproducing r378, and every text oracle unchanged
+
+**What.**  The campaign's own ladder (handover §6.2) re-run on the re-cut artifact, so the shipped tree is the one the
+numbers describe.  Build: the campaign tree rebuilt at `~/llama-scratch` (0 errors, no new warnings).
+
+| gate / arm | result |
+|---|---|
+| `tests/test-backend-meta-plan` | **26/26** (the two new mid-row write-only cases; was 24) |
+| `gate-state-pipe.sh` | **PASS**, 5/5 cycles byte-identical, **0.37x** (15.2 vs 41.4 ms) |
+| `gate-state-pipe.sh KV_WINDOW=4096` | **PASS**, **0.43x** (18.5 vs 43.0 ms) |
+| `gate-state-pipe.sh` + `LLAMA_STATE_STAGE_PER_DEVICE=0` | **PASS**, **1.56x** -- the r378 shape reproduced exactly (`1 760 arm=per-row` / `440 arm=staged`, the single region allocated) |
+| `gate-meta-seg-drain.sh` | **PASS** (90 drains in one `-lm none` load, one text across 4 loads, no fault) |
+| `gate-ckpt-reuse.sh` (`SM=tensor NGPU=2`) | **PASS** -- and non-vacuous: 288 pieces in 2 regions, save *and* restore, `row-aligned 48/48`, `strided 0` |
+| `gate-spec-reuse-window.sh` | **PASS** (6/6 turns, both mrope classes, faults clean) |
+| `gate-prefill-logits.sh` | **PASS** -- mean KLD **0.000000**, same-top-p **100.000 %** |
+| Flash-Next x8 pair (`-sm tensor`) | text **`05b1745d26b4` / `e87d5320af4b`** (= every step), `tight 48 + one-row 589 + strided 0`, **144 `arm=tight`**, 0 per-row, saves **75.8 / 84.7 / 23.3 ms**, "A again" **667.2 ms** |
+| 3 devices (0,1,2) | **`1a0016a842ef` / `e87d5320af4b`**, 925 pieces in 3 regions, same class profile, 144 `arm=tight`, "A again" **623.7 ms** |
+| 1 GPU + host experts pinned | **`a2731686e343` / `e87d5320af4b`**, **0** per-device lines (inert), single region, 0 faults |
+| `-sm relaxed-tensor`, x8 pair | **`a2731686e343` / `e87d5320af4b`**, per-device stage ENGAGED, same class profile, restore-consistent |
+
+**Census tie, re-read on the new build.**  `gate-state-pipe`'s switch-on arms read `tight 0 + one-row 360 + strided 0`
+with `per-row copies expected 0` over 112 flushes and **1 760 `arm=tight`**; the synchronous arms read **440
+`arm=staged`**; the kill-switch arm reads **1 760 `arm=per-row`** and 440 staged.  The frontend's classes and the
+backend's arms are the same numbers on every arm, which is the campaign's non-vacuity claim.
+
+**One thing that is NOT a regression, recorded so it is not re-derived.**  The seg-drain text moved (`8e7cb6422ad1` ->
+`e2dde701fc04`) because step 8 had overridden `PROMPT` (5 384 prompt tokens vs the gate default's 4 290); the gate's
+own oracles (identical with the drain on and off, one text across 4 loads, no fault) pass.  Compare *arms*, never a
+gate's hash across different prompts.
+
+**Record.**  `logs/` under `~/.cache/rdna-boosts/gates/r379-review/`; `WORKLOG.md` 261129.003 (the fixes those gates
+cover).
+
+## 261129.001 -- `state-stage-per-device` review round: SIXTEEN findings closed by changing the code, and one of them was a real defect -- a mid-row window wrote the WRONG ROWS
 
 **What.**  The code review the handover asked for (its §4 map, plus §4.6's two questions) was run on the squashed
 artifact.  Sixteen findings were reported to the maintainer and **all sixteen closed in the code** (his instruction:
@@ -61,149 +204,6 @@ a property of the split mode, not of this change.
 **Record.**  `INVARIANTS.md` r379 261129.002 (the plan's destination offsets are window-relative -- the bug's lesson);
 the campaign `HANDOVER-REVIEW-AND-PROMOTION.md` §11 (the round, in full) and §2 (the re-cut ids);
 `archive/work/state-stage-per-device/state-stage-per-device.patch`.
-
-## 261129.002 -- `state-stage-per-device` review round, the gate ladder on the re-cut tree: the plan oracle at 26/26, `gate-state-pipe` 0.37x / 0.43x with the kill switch reproducing r378, and every text oracle unchanged
-
-**What.**  The campaign's own ladder (handover §6.2) re-run on the re-cut artifact, so the shipped tree is the one the
-numbers describe.  Build: the campaign tree rebuilt at `~/llama-scratch` (0 errors, no new warnings).
-
-| gate / arm | result |
-|---|---|
-| `tests/test-backend-meta-plan` | **26/26** (the two new mid-row write-only cases; was 24) |
-| `gate-state-pipe.sh` | **PASS**, 5/5 cycles byte-identical, **0.37x** (15.2 vs 41.4 ms) |
-| `gate-state-pipe.sh KV_WINDOW=4096` | **PASS**, **0.43x** (18.5 vs 43.0 ms) |
-| `gate-state-pipe.sh` + `LLAMA_STATE_STAGE_PER_DEVICE=0` | **PASS**, **1.56x** -- the r378 shape reproduced exactly (`1 760 arm=per-row` / `440 arm=staged`, the single region allocated) |
-| `gate-meta-seg-drain.sh` | **PASS** (90 drains in one `-lm none` load, one text across 4 loads, no fault) |
-| `gate-ckpt-reuse.sh` (`SM=tensor NGPU=2`) | **PASS** -- and non-vacuous: 288 pieces in 2 regions, save *and* restore, `row-aligned 48/48`, `strided 0` |
-| `gate-spec-reuse-window.sh` | **PASS** (6/6 turns, both mrope classes, faults clean) |
-| `gate-prefill-logits.sh` | **PASS** -- mean KLD **0.000000**, same-top-p **100.000 %** |
-| Flash-Next x8 pair (`-sm tensor`) | text **`05b1745d26b4` / `e87d5320af4b`** (= every step), `tight 48 + one-row 589 + strided 0`, **144 `arm=tight`**, 0 per-row, saves **75.8 / 84.7 / 23.3 ms**, "A again" **667.2 ms** |
-| 3 devices (0,1,2) | **`1a0016a842ef` / `e87d5320af4b`**, 925 pieces in 3 regions, same class profile, 144 `arm=tight`, "A again" **623.7 ms** |
-| 1 GPU + host experts pinned | **`a2731686e343` / `e87d5320af4b`**, **0** per-device lines (inert), single region, 0 faults |
-| `-sm relaxed-tensor`, x8 pair | **`a2731686e343` / `e87d5320af4b`**, per-device stage ENGAGED, same class profile, restore-consistent |
-
-**Census tie, re-read on the new build.**  `gate-state-pipe`'s switch-on arms read `tight 0 + one-row 360 + strided 0`
-with `per-row copies expected 0` over 112 flushes and **1 760 `arm=tight`**; the synchronous arms read **440
-`arm=staged`**; the kill-switch arm reads **1 760 `arm=per-row`** and 440 staged.  The frontend's classes and the
-backend's arms are the same numbers on every arm, which is the campaign's non-vacuity claim.
-
-**One thing that is NOT a regression, recorded so it is not re-derived.**  The seg-drain text moved (`8e7cb6422ad1` ->
-`e2dde701fc04`) because step 8 had overridden `PROMPT` (5 384 prompt tokens vs the gate default's 4 290); the gate's
-own oracles (identical with the drain on and off, one text across 4 loads, no fault) pass.  Compare *arms*, never a
-gate's hash across different prompts.
-
-**Record.**  `logs/` under `~/.cache/rdna-boosts/gates/r379-review/`; `WORKLOG.md` 261129.003 (the fixes those gates
-cover).
-
-## 261129.004 -- `state-stage-per-device` PROMOTED into blocks 09 / 12 / 14 (no new block, no renumbering), and the promoted chain's tree is byte-identical to the reviewed artifact
-
-**The decision** (the maintainer's): amend two existing blocks and the one that owns the instrumented function — **no
-new block, no renumbering**.  `0009` takes the split plan, the iface member, `ggml_backend_meta_split_plan` as the one
-walker, the plan oracle and the explicit-NULL iface field in every backend; `0012` takes the per-device pinned set, the
-two splices, the switch and the state census; `0014` takes the `d2h:` census.
-
-**One block-structure finding, reported before the cut and resolved by the layering itself.**  The census hunk was
-proposed for `0012` and does **not** belong there: `ggml_cuda_rows_to_host` — the function it instruments — is
-introduced by block `0014`, so at `0012` the hunk has nothing to attach to (the 3-way apply conflicted on exactly
-that).  It applies **cleanly** at `0014`.  So the census went to `0014`, which is the alternative the review named,
-for a mechanical reason rather than a preference.
-
-**The cut.**  `~/llama.cpp`: block 09 amended in place (author/date preserved), blocks 10-11 replayed; block 12 amended,
-13 replayed; block 14 amended, 15-17 and 0300 replayed.  Two conflicts were resolved, both by taking the campaign's
-structure (it was cut ON TOP of the later blocks, so it already carries them):
-`ggml-backend-meta.cpp` at block 13 (block 13's axis-1 row-range splice IS the plan's first branch, generalised —
-its two explanatory comments were carried into the re-cut so the block's documentation survives the rewrite) and at
-block 0300 (the `PARTIAL` write and the `PER_DEVICE` abort, which the campaign rewrote in place; 0300 keeps its split
-mode, its amax scalar and its split-state decision, 12 files, 130 -> 123 added lines).
-
-**The proof that the block split is content-neutral**: `git am` of the wip artifact on `3a4a96b61` produces tree
-**`c113e2cc6c65122a56709fff792d8db5dc4e6c1b`**, and the promoted 19-block chain's tip produces **the same tree**.
-The artifact *is* the delivery, byte for byte — so every number measured on the campaign tree is a number about the
-shipped tree.
-
-**`26fa4a2d` (the block-09 `uses_dft()` amendment) is carried, not cherry-picked.**  It was already inside block 09 in
-the `~/llama.cpp` chain (`9dc922d87`), so the re-cut block 09 carries its `common/common.h` hunk and it reaches `main`
-with this promotion; no separate `main` commit was needed.
-
-**`release.json`**: `release` `v18-919794500-r379`, base `919794500`, tip **`c5fb6b01b`**, tree **`c113e2cc6`**,
-optional `0100` -> `a5d851e87` / `0101` -> `98de0b22b`, cumulative optional tree `89dcfe5bf`.  Both optional artifacts
-were **re-cut against the new default tree** (the rule: an optional artifact is rebased onto every release) — they still
-applied strictly, but their pre-image had moved.
-
-**Record.** `patches/` (19 default patches + `rdna-boosts-all.patch`), `release.json`, `patches/README.md` (the r379
-notes at blocks 09/12/14), `CONTRIBUTORS.md` (the `reported` row, trailer in block 12).
-
-## 261129.005 -- the r379 promotion ladder on the PROMOTED build: every gate green, the kill switch reproduces r378, and the four text oracles unchanged
-
-**The owning gate** (`gate-state-pipe.sh`, default `-sm tensor`, 2 GPU): **PASS**, 5/5 cycles byte-identical,
-**0.36x** the synchronous arm (15.2 vs 41.8 ms) — and its census ties to the backend's arms exactly as the campaign
-recorded: `tight 40 + one-row 360 + strided 0` with `per-row copies expected 0` over 112 flushes, **1 760
-`arm=tight`** with the switch on and **440 `arm=staged`** on the synchronous arms.  `KV_WINDOW=4096`: **PASS**,
-**0.43x** (18.5 vs 42.9 ms).  **Kill switch** (`LLAMA_STATE_STAGE_PER_DEVICE=0`): **PASS**, **1.56x** and
-**1 760 `arm=per-row`** / 440 staged — the r378 shape, which is what makes the win a measurement rather than a claim.
-
-| gate | result |
-|---|---|
-| `tests/test-backend-meta-plan` | **26/26** |
-| `gate-meta-seg-drain.sh` | PASS (90 drains, one text `e2dde701fc04` over 4 loads) |
-| `gate-ckpt-reuse.sh SM=tensor NGPU=2` | PASS, non-vacuous (288 pieces in 2 regions, save and restore) |
-| `gate-spec-reuse-window.sh` | PASS (6/6 turns, both draft classes) |
-| `gate-spec-ckpt-device.sh` | PASS (device == host bytes, `-nkvo` keeps the host path) |
-| `gate-prefill-logits.sh` | PASS -- mean KLD **0.000000**, same-top-p **100.000 %** |
-| `ctest -R test-llama-context\|test-backend-meta-plan\|test-backend-tensor` | `test-llama-context` aborts on `GGML_SCHED_DEBUG_REALLOC=1`'s "unexpected graph reallocation" -- **and the r378 reference build (`bin-r378base`) aborts identically, same node counts (385/175/185)**, so the failing set is unchanged.  The other five pass |
-| Flash-Next x8 pair | text **`05b1745d26b4` / `e87d5320af4b`**, `tight 48 + one-row 589 + strided 0`, 144 `arm=tight`, 0 per-row, saves **73.2 / 87.5 / 22.0 ms** against r378's 428.7 / 505.1 / 375.8, "A again" **661.4 ms** against 1 092.9 |
-| Flash-Next 3 devices | **`1a0016a842ef`**, 925 pieces in 3 regions, same classes, "A again" **633.9 ms** |
-| `-sm relaxed-tensor` (new arm) | per-device stage engaged, same class profile, restore-consistent |
-
-**One thing that is NOT a regression, recorded so it is not re-derived.**  The 3-device arm's **B** text moved between
-two runs of byte-identical code (`e87d5320af4b` -> `e6a415f37347`; "A again" still == "A" every time), and with
-`ROCBLAS_USE_HIPBLASLT=0` the whole set changes again (`a1a3231353ac` / `e87d5320af4b`).  That is `GREEDY-PURITY.md`
-§44's per-start hipBLASLt solution lottery, not the change: **a 3-device B hash is not a reference**, and a fresh-process
-comparison needs the library pinned.  The x8 pair — the shape every campaign number is recorded on — reproduces both
-hashes exactly on every run.
-
-**Delivery checks**: `validate-set.sh` GREEN (checksums, strict apply from a fresh tarball, 19 patches, both optional
-artifacts alone and cumulative `89dcfe5bf`, the conflict-marker sweep, the Windows scan over 530 added files, and the
-credit register with **0 debt rows**); `check-shlib-symbols.sh` 16/16; `check-windows-paths.sh` 4 928 paths;
-`check-rung-file-sets.py` **0 unexplained** (1 moved, 2 new) both per-rung (09/12/14) and on the whole set;
-`check-gen-docs.sh` ok; `check-credit.sh` 45 handles / 41 rows / 0 debt.
-
-## 261129.006 (r379, release cut) -- tagged, main and the fork pushed, the assets published, and the images queued on the worker
-
-**The tag.**  `v18-919794500-r379` on `main` at `70006101` (the promotion commit `7d47964f` plus the `.tip` record),
-base `919794500`, tree **`c113e2cc6`**, fork tip **`f81cca2c6`**.  CI green: `Validate delivery set` on `main` and on the
-tag, and `Release patch set` published the four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`,
-`SHA256SUMS`) -- <https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v18-919794500-r379>.
-
-**`.tip` is the re-cut's, not the working chain's.**  `scripts/fork-refresh.sh` re-cut the fork branch from `patches/`
-at `919794500`, confirmed the applied tree equals `.tree`, and printed `f81cca2c6`; `release.json` records that after
-the push.  The working chain in `~/llama.cpp` (`promote-r379`, tip `c5fb6b01b`) is a different commit with the same
-tree and is not recorded (AGENTS.md, the `.tip` rule and its four traps).  The fork's `rdna-boosts` verifies at
-`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` = `f81cca2c67d44816db45738c82298f4bc34960d0`
-= `.tip`.
-
-**The fork branch was pushed**: `d4dd34a93...f81cca2c6` on `git@github.com:stew675/llama.cpp.git`, personal fork only,
-`--force-with-lease`.  Nothing was pushed to upstream.
-
-**Container images: QUEUED, not yet published.**  `scripts/build-containers.sh --verify-only` on the new tag reads
-**15/23 present, 8 missing** -- every `*-v18-919794500-r379` tag is `manifest unknown` and the moving tags still carry
-the r378 digest (`sha256:4d33ad84…`), which is exactly the expected state before the off-host worker watcher
-(`scripts/container-watch.sh` on `radiance`) picks the tag up and runs that tag's `build-containers.sh --push --prune`.
-Nothing was built on the primary box.  **Re-run `--verify-only` after the worker reports** -- a push's exit status is
-not proof (issue #364), and until it reads 23/23 this release's images are outstanding.
-
-**Two nits recorded, neither fixed here** (both pre-existing, both would change a block this promotion did not touch):
-`git am` warns `new blank line at EOF` while applying **block 10** (cosmetic; the file ships that way since at least
-r378), and block 10's patch is otherwise clean.  The r379 per-block file-set reconciliation reports 1 **moved** entry,
-which is the `d2h:` census landing in block 14 instead of 12.
-
-**The PR #375 reply was posted** (<https://github.com/stew675/llama-cpp-rdna-boosts/pull/375#issuecomment-7249605988>)
-after the ladder, with every number re-checked against `logs/arms-2026-11-28.txt` and re-taken on the shipped build.
-Four numbers in the draft were wrong and are corrected in `archive/work/state-stage-per-device/PR375-REPLY-DRAFT.md`:
-the r378 enqueue `312.3` -> **313.3 ms**, PR `0001`'s restore turn `688.2` -> **687.3 ms** (688.2 was the `0001`+`0002`
-arm), the 566 MiB `0002` row `147.6 / 90.6 / 102.4` -> **156.2 / 98.7 / 99.4 ms** (the arms file's values; the old
-triple appears in no log), and "shipped" `1.7-2.1` -> **1.2-2.0 ms** of enqueue.  The campaign README's and
-`PR375-ASSESSMENT.md`'s copies of the stale `0002` triple are corrected too.
 
 ## Archive index — days before today
 

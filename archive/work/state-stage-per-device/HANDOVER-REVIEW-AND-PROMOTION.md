@@ -369,7 +369,7 @@ point a large gate artifact at `/tmp` (tmpfs).
 
 The code review of §4 was run on the §2 artifact, and **sixteen findings were closed by changing the code** (the
 maintainer's instruction: prefer fixing the code over documenting an inconsistency).  They are recorded in
-`WORKLOG.md` 261129.001-003 and the artifact was re-cut: 24 files, +1565 −196, sha256
+`WORKLOG.md` 261129.001-002 and the artifact was re-cut: 24 files, +1565 −196, sha256
 `f411d816484d05981a0f86f3995072a9dab1a8ee053aa28c54e30b3f51d3274f`, tree `c113e2cc6…` -- which is
 **exactly the tree the promoted 19-block chain produces**, so the artifact and the delivery are the same bytes.
 
@@ -380,7 +380,7 @@ read (and wrote) the wrong rows: `data + p.dst_off` instead of `data + (pos - of
 every row-aligned window — which is every window a state copy produces, so no gate, no arm and no campaign step could
 see it — and it was caught the first time the write oracle ran a mid-row fused window.  Fixed, and the case that
 holds it is `axis0-segments-midrow-{2,3}d`, which is also the only coverage the fused tail zero-fill has ever had
-(`INVARIANTS.md` r379 261129.002).
+(`INVARIANTS.md` r379 261129.001).
 
 The rest, in the order they mattered:
 

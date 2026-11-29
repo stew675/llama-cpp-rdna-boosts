@@ -4593,7 +4593,7 @@ decision.
 
 ---
 
-### r379 261129.002 — a split plan's destination offsets are relative to the window it was ASKED about, never to the caller's offset
+### r379 261129.001 — a split plan's destination offsets are relative to the window it was ASKED about, never to the caller's offset
 
 `ggml_backend_buffer_get_tensor_split_plan(buffer, tensor, offset, size, …)` returns pieces whose `dst_off` is an
 offset into **the window `[offset, offset+size)` that the call named**.  A consumer that issues several plans for one
@@ -4617,5 +4617,5 @@ a head row, whole rows and a tail row) — must therefore re-base every piece by
   row-aligned and never reached it.  `axis0-segments-midrow-{2,3}d` (write-only: a mid-row *read* of a fused tensor has
   never been supported, and the plan asserts it exactly as the getter it replaced did) now holds both.
 
-**Record.** `archive/work/state-stage-per-device/HANDOVER-REVIEW-AND-PROMOTION.md` §11; `WORKLOG.md` 261129.003;
+**Record.** `archive/work/state-stage-per-device/HANDOVER-REVIEW-AND-PROMOTION.md` §11; `WORKLOG.md` 261129.001;
 `tests/test-backend-meta-plan.cpp` (26/26).

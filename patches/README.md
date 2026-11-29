@@ -2291,7 +2291,7 @@ stock-relative `llama-batched-bench -npl 1,4,8` arm.
 >   than left to C++ zero-init, so no backend gains a `-Wmissing-field-initializers` warning.
 >
 > Verified: `test-backend-meta-plan` 26/26; `gate-meta-seg-drain` PASS (90 drains, one text over 4 loads); the
-> prefill-logit gate KLD **0.000000** / same-top-p 100 %; `validate-set.sh` green.  Records: `WORKLOG.md` 261129.003,
+> prefill-logit gate KLD **0.000000** / same-top-p 100 %; `validate-set.sh` green.  Records: `WORKLOG.md` 261129.001,
 > `INVARIANTS.md` r379, the campaign's `README.md`/`HANDOVER…md` §11.
 
 > **Amendment 2026-11-28 (`common/common.h`): `uses_dft()` names EVERY model-drafting speculative type —
@@ -4808,7 +4808,7 @@ cannot tell the two arms apart).  Record: `archive/work/qsa-topk-regular/`.
 >
 > Verified: `gate-state-pipe` both modes + the kill switch, `gate-ckpt-reuse` (`SM=tensor NGPU=2`, non-vacuous),
 > `gate-spec-reuse-window`, `gate-spec-ckpt-device`, `gate-meta-seg-drain`, `gate-prefill-logits` (KLD 0.000000),
-> and the four text oracles.  Records: `WORKLOG.md` 261129.002-003, `INVARIANTS.md` r379.
+> and the four text oracles.  Records: `WORKLOG.md` 261129.001-004, `INVARIANTS.md` r379.
 
 > **r375 amendment (GitHub issue #368, `@DanoPTT`): the stage-vs-gather transport is decided from a MEASUREMENT,
 > and three switches that lied are fixed.**  The selector's final form lives in this block, so the change to it
