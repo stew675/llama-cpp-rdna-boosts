@@ -1,0 +1,80 @@
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 6bb27a8a8..f72831343 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -3582,6 +3582,55 @@ static void pool_reap_locked(host_pool_t & p) {
+ // wip/host-read-transport: the monitor's view of a fill.  `pool_transport_observe_locked` is cheap (one
+ // early return unless `auto` is on) and it must see the WALL time of the whole fill, which is what a slow
+ // mapping fill (a fault storm) costs the run.
++
++// GGML_MOE_FILL_DRAIN=1 (DIAGNOSTIC, NOT a fix): drain the device before a fill writes memory that the GPU
++// may still be reading.  On the DISCRETE tier (gfx1201) there are two such fills: (a) a host `pread` straight
++// into the pinned pool, whose bytes the gather kernel reads over UVA, and (b) an arena slot filled from the
++// pool or the host.  Nothing in the CUDA/HIP API orders a HOST write against an in-flight kernel; only a drain
++// (or an event recorded by the pool's readers and waited on here) does.  The GTT/UMA arena tier (gfx1151) is
++// deliberately NOT covered: its direct fill already stream-synchronises, and this path does not run there.
++// It answers one question in an A/B ("is the Windows NaN a fill-vs-compute race?") and costs a sync per fill,
++// so it is a bisect arm and never a candidate fix.  Its own line proves the arm was reached.
++static bool moe_fill_drain_on() {
++    static const bool on = getenv("GGML_MOE_FILL_DRAIN") != nullptr;
++    return on;
++}
++static void moe_fill_drain(int which, const void * stream) {
++    if (!moe_fill_drain_on()) {
++        return;
++    }
++    if (stream != nullptr) {
++        // A synchronize is illegal inside a stream capture.  Skip rather than break it, and say so once, so an
++        // arm that never drained cannot be read as "the fill is innocent".
++#if defined(GGML_USE_HIP)
++        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
++        const bool cap_ok = hipStreamIsCapturing((cudaStream_t) stream, &cap) == hipSuccess;
++        const bool capturing = cap != hipStreamCaptureStatusNone;
++#else
++        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++        const bool cap_ok = cudaStreamIsCapturing((cudaStream_t) stream, &cap) == cudaSuccess;
++        const bool capturing = cap != cudaStreamCaptureStatusNone;
++#endif
++        if (!cap_ok || capturing) {
++            (void) cudaGetLastError();
++            static bool said_once = false;
++            if (!said_once) {
++                said_once = true;
++                GGML_LOG_WARN("%s: MOE_FILL_DRAIN skipped a %s fill under stream capture (this arm cannot "
++                              "cover a captured graph)\n", __func__, which == 0 ? "pool" : "arena");
++            }
++            return;
++        }
++    }
++    static bool said[2] = { false, false };
++    if (!said[which]) {
++        said[which] = true;
++        GGML_LOG_WARN("%s: MOE_FILL_DRAIN armed at the %s fill (diagnostic: one device sync per fill)\n",
++                      __func__, which == 0 ? "pool" : "arena");
++    }
++    (void) cudaDeviceSynchronize();
++}
++
+ static bool pool_fill_slot_locked_impl(host_pool_t & p, int expert, char * dst);
+ static bool pool_fill_slot_locked(host_pool_t & p, int expert, char * dst) {
+     // THE PROBE-FILL A/B: every `probe_every` fills, the NEXT arm serves this fill instead.  Same bytes, so the
+@@ -3591,6 +3640,7 @@ static bool pool_fill_slot_locked(host_pool_t & p, int expert, char * dst) {
+     // stopped moving, `0 % N == 0` stayed true and EVERY fill became a probe (measured: 42 746 probes serving
+     // 42 746 fills, 3 106 ms of host read time, and once the ladder reached `file` every probe was a `dio` read
+     // -- 67 ms/token instead of 39).  A feedback loop with no reference to the path it gates.
++    moe_fill_drain(0, nullptr);   // GGML_MOE_FILL_DRAIN: the gather may still be reading this pool slot
+     g_pool_tr_fill_calls++;
+     if (g_pool_tr_mode == 3 && g_pool_tr_probe_every > 0 &&
+         (g_pool_tr_fill_calls % g_pool_tr_probe_every) == 0) {
+@@ -5044,6 +5094,11 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
+     if (t.host == nullptr || t.host_bytes == 0 || t.expert_bytes == 0) {
+         return k_no_host_source;
+     }
++    // GGML_MOE_FILL_DRAIN: an arena slot must not be refilled while an in-flight kernel still reads it.  The
++    // GTT tier has its own stream drain for this; this one is the discrete path's.
++    if (!g_gtt_arena) {
++        moe_fill_drain(1, stream);
++    }
+     // wip/apu-expert-gtt P4b: the same direct read serves the SIZING fills (heat seed, identity, the prefill
+     // seed).  They pass stream 0 and run before any graph exists, so `fill_slot_direct_locked` skips the drain
+     // -- which is what makes it a pure win there: measured 6 720 seed fills taking 2 730 ms through the bounce
