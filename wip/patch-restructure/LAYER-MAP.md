@@ -193,10 +193,15 @@ and re-run the same gates — the pattern this campaign exists to end.
   (`static inline`), because a predicate both a dispatch TU and a family TU must ask has to sit at or below the
   dispatch layer.
 
-**Do not read the layer-closure number mid-restructure:** `measure.py` takes a symbol's DEFINING file from
-`patches/`, so a *definition* move is invisible to `layer_closure.py` until the T7 re-cut (the use side does
-update).  The current 73 contains exactly one such artifact (`mmvq.cuh -> mmvq_gdn_epi_log`, a declaration of an
-F2 symbol the frozen index still files under F3).
+**The closure number is now measurable mid-restructure: `measure.py --relocate` (added at 261129.025) follows a
+DEFINITION move**, taking a symbol's file — and so its layer — from the tree when the patch-recorded file no
+longer defines it (it writes `relocations.tsv`; measured on the T4 tree: 84 moves followed, 0 ambiguous).  With
+it the restructured tree reads **66 = 57 seams + 0 inversions + 1 hosted + 7 late-bound + 1 helper**, against the
+r382 baseline's 80.  All 5 inversions and 8 of the 9 hosted pairs are *gone*, not just invisible.  The single
+residual HOSTED row is `mmvq.cuh -> mmvq_gdn_epi_log`: the symbol is F2 code (a shared matcher helper defined in
+mmvq.cu) that one LAYER-RULES row (`mmvq.cu`, `(ssm_|SSM_|gdn_|GDN_|prescan)` → F3) still files under F3 — a rule
+written when the GDN family lived in that TU.  Narrowing it is owed **at the re-cut** (it would also re-write the
+r382 baseline, which is why it is not done now).
 
 | id | n | what | the fix |
 |---|---:|---|---|

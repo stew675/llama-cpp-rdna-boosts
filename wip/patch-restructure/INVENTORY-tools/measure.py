@@ -14,7 +14,15 @@ Assignment is rule-based (`LAYERS`) with explicit per-path overrides (`PATH_LAYE
 (`BLOCK_SPLIT`) -- a file created by one block is that block's business; a file touched by several blocks is
 assigned by its *content*, which is why the contended files carry an override and a note.
 
-Usage:  ./measure.py [--tree ~/llama-r382-ref] [--out .]     (defaults: the reference tree, this directory)
+Usage:  ./measure.py [--tree ~/llama-r382-ref] [--patches DIR] [--out .] [--relocate]
+        (defaults: the reference tree, this directory)
+
+  `--relocate` follows a DEFINITION MOVE: a symbol's file -- and therefore its layer -- is taken from
+  `--tree` when the file the patch records no longer defines it.  Without it the index is the r382
+  measurement (the committed baseline); with it, a RESTRUCTURED tree can be measured before the re-cut.
+  It writes `relocations.tsv` (symbol, was, now, block) so every move it followed is reviewable, and it
+  never guesses: a symbol defined in more than one candidate file is reported as AMBIGUOUS and left alone.
+  Measured on the T4 tree: 84 relocations, 0 ambiguous.
 """
 import argparse, collections, os, re, subprocess, sys
 
@@ -82,6 +90,7 @@ PATH_LAYER = {
     "ggml/src/ggml-cuda/ggml-cuda-arena.cu":      ("F1", "", "arena accounting"),
     "ggml/src/ggml-cuda/ggml-cuda-arena.cuh":     ("F1", "", ""),
     "ggml/src/ggml-cuda/ggml-cuda-slab.cu":       ("F1", "F3", "slab: the staging foundation every family calls down into"),
+    "ggml/src/ggml-cuda/fusion-predicates.cuh":  ("F2", "F3", "shared host-side graph-shape predicates: read by the|dispatch TUs, asked by the family TUs (T4)"),
     "ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu": ("F1", "", "VMM region/pool"),
     "ggml/src/ggml-cuda/ggml-cuda-vmm-region.h":  ("F1", "", ""),
     "ggml/src/ggml-cuda/ggml-cuda-vmm.h":         ("F1", "", ""),
@@ -409,11 +418,64 @@ def layer_for(path):
     return ("?", "", "UNASSIGNED")
 
 
+def _defines(tree, path, name, cls):
+    """Does `path` (in `tree`) DEFINE `name`?  A prototype (`;`) is not a definition; a body (`{`) is."""
+    full = os.path.join(tree, path)
+    try:
+        lines = open(full, encoding="utf-8", errors="replace").read().split("\n")
+    except OSError:
+        return False
+    for i, l in enumerate(lines):
+        if cls == "DEFINE":
+            m = DEFINE_RE.match(l)
+            if m and m.group(1) == name:
+                return True
+            continue
+        m = DEF_RE.match(l)
+        if not m or m.group(1) != name:
+            continue
+        if l.rstrip().endswith("{"):
+            return True
+        nxt = next((x for x in lines[i + 1:i + 4] if x.strip()), "")
+        if nxt.lstrip().startswith("{"):
+            return True
+    return False
+
+
+def relocate(tree, symbols, owned):
+    """Follow a DEFINITION MOVE: the patch records where a symbol was *authored*, the tree is the authority on where
+    it is now.  Only a symbol whose recorded file no longer defines it is relocated, and only when exactly one file
+    in the tree does -- anything ambiguous is left alone and reported.  Returns [(name, was, now, cls, block)]).
+    """
+    # one pass: which files define anything at all (contents are read once, ~600 files)
+    cand = []
+    for root in ("ggml/src", "src"):
+        for dirpath, _dirs, files in os.walk(os.path.join(tree, root)):
+            for fn in files:
+                if fn.endswith((".cu", ".cuh", ".h", ".cpp")):
+                    cand.append(os.path.relpath(os.path.join(dirpath, fn), tree))
+    cand.sort()
+    out, ambiguous = [], []
+    for nm, (cls, path, block) in list(symbols.items()):
+        if _defines(tree, path, nm, cls):
+            continue
+        hits = [c for c in cand if c != path and _defines(tree, c, nm, cls)]
+        if len(hits) == 1:
+            out.append((nm, path, hits[0], cls, block))
+            symbols[nm] = (cls, hits[0], block)
+        elif hits:
+            ambiguous.append((nm, path, hits))
+    return out, ambiguous
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tree", default=os.path.expanduser("~/llama-r382-ref"))
     ap.add_argument("--patches", default=None)
     ap.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__)))
+    ap.add_argument("--relocate", action="store_true",
+                    help="follow a DEFINITION MOVE: take a symbol's file (and so its layer) from the tree\n                         when the patch-recorded file no longer defines it.  Off by default, because the\n                         committed index is the r382 measurement; use it on a restructured tree.",
+                    default=False)
     a = ap.parse_args()
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     patches = a.patches or os.path.join(repo, "patches")
@@ -474,6 +536,24 @@ def main():
                 m = OPT_RE.search(l)
                 if m and m.group(1) not in upstream_names:
                     symbols.setdefault(m.group(1), ("OPTION", path, block))
+
+    # ---- follow DEFINITION MOVES (opt-in: the committed index is the r382 measurement) ---------------
+    # A restructure moves code, and a moved DEFINITION changes a symbol's layer.  The patch records where a symbol
+    # was authored; `--relocate` lets the tree correct that, so a restructured tree can be measured without waiting
+    # for the re-cut.  Ambiguous cases are reported, never guessed.
+    relocs, ambiguous = ([], [])
+    if a.relocate:
+        relocs, ambiguous = relocate(a.tree, symbols, fb)
+        for nm, was, now, cls, block in relocs:
+            fb.setdefault(now, set()).add(block)
+            status.setdefault(now, "A")
+        with open(os.path.join(a.out, "relocations.tsv"), "w") as fh:
+            fh.write("symbol\tclass\tpatch_file\ttree_file\tblock\n")
+            for nm, was, now, cls, block in sorted(relocs):
+                fh.write(f"{nm}\t{cls}\t{was}\t{now}\t{block}\n")
+        print(f"relocations: {len(relocs)} definition move(s) followed, {len(ambiguous)} ambiguous (reported, not moved)")
+        for nm, was, hits in ambiguous:
+            print(f"  AMBIGUOUS {nm}: recorded {was}, defined in {hits[:3]}")
 
     # ---- write inventory.tsv ---------------------------------------------------------
     inv_path = os.path.join(a.out, "inventory.tsv")

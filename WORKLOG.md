@@ -16,6 +16,43 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.025 (r382) -- the closure check becomes measurable mid-restructure (`measure.py --relocate`), and the family moves are measured to be no-ops
+
+Two findings worth more than the code they replace.
+
+**1. The layer-closure number can now be taken on a restructured tree.**  At 261129.022 I reported that
+`layer_closure.py` cannot see a definition move, because `measure.py` takes a symbol's DEFINING file from
+`patches/`.  That made the campaign's primary metric useless exactly when it mattered (T4's moves) and left T6's
+acceptance ("red on r382, green on the restructured set") untestable.  `measure.py` now has **`--relocate`**: for
+each symbol, if the patch-recorded file no longer DEFINES it, the tree decides — and only when exactly one file in
+the tree defines it (a prototype is not a definition, a body is).  Every move it follows is written to
+`relocations.tsv`; anything ambiguous is reported and left alone.  Measured on the T4 tree: **84 relocations, 0
+ambiguous** — and they are all real (the patch authored a symbol in a header that only declares it, or a later block
+moved it: `ggml_backend_cuda_stage_*` out of `ggml-cuda.cu` into the hooks TU, `ggml_cuda_slab_*` into the slab,
+`mmvq_gdn_epi_*`/`sigmoid_mul_add_*`/`tq1_0_trit` where this campaign put them).  The restructured read is
+**66 = 57 seams + 0 inversions + 1 hosted + 7 late-bound + 1 helper** against the r382 baseline's 80: all five
+inversions and eight of the nine hosted pairs are *gone*, not merely invisible.  The one residual HOSTED row is
+`mmvq.cuh -> mmvq_gdn_epi_log` — F2 code one LAYER-RULES row still files under F3 (a rule written when the GDN
+family lived in mmvq.cu); narrowing it is owed **at the re-cut** because it would also re-write the r382 baseline.
+
+**2. The "family moves proper" are (almost) no-ops, and that is a measurement, not an assumption.**  Every F3
+family already has its own TU — FA (`fattn-*`), GDN (`gated_delta_net*`/`gdn-conv*`), MoE
+(`mmb*`/`topk-moe*`/`moe-weighted-reduction*`), TQ (`tq.cu`), hc (`dsv4-hc*`), PLE (`ple-conv*`), norm/unary — and
+`LAYER-MAP.md` §4 already said the 279 `template-instances/*.cu` "need no moves, only the right block".  So the FA
+step the plan listed first has nothing to move: its files are all F3 and its contention (`04,05,10`) is *within* F3,
+i.e. block assignment, which is T7's business and the maintainer's call.  One piece of family code does still live in
+an F2 TU: the GDN **SSM prescan kernels and their launchers** in `mmvq.cu` (`ssm_op_softplus`/`_sigmoid`,
+`ssm_gate_beta_fused_q8_0`, `ssm_conv_l2_gatebeta_fused`, `ggml_cuda_op_ssm_*`).  That placement is dependency-bound
+**on purpose**: those launchers must compute the same `nwarps`/`rows_per_block` as the dense mmvq weight launch they
+replace (`mmvq-rdna-params.cuh` says so in its own comment), and `calc_nwarps`/`calc_rows_per_block` are
+upstream-derived functions in `mmvq.cu` — exposing them widens the re-base surface (rule 13's burden of proof) for a
+row on a metric that does not measure reference violations.  Recorded in `TASKS.md` T4 as a decision, not a skip.
+
+**Consequence for the plan:** T4's *code* work is complete.  What remains for T4 is nothing; T5 (runtime features /
+model-loader seams), T6 (wire the *block*-level checker, which is the one that must go green for the re-cut) and T7
+(the re-cut, where the LAYER-RULES row is narrowed and the block assignment of the already-correct files happens) are
+untouched.  Tools: `INVENTORY-tools/measure.py` (`--relocate`, `relocations.tsv`).
+
 ## 261129.024 (r382) -- `gate-mwr-exact.sh` re-baselined: the anchor was stale, and the gate is green again (`TODO` #399 closed)
 
 Reported at 261129.023 as RED on every build including the pristine reference.  The maintainer's ruling was to fix the

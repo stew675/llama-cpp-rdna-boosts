@@ -171,10 +171,19 @@ Acceptance: the tree builds and is **bit-identical** to `bin-r382-ref` (nothing 
 > **The layer-closure number is patch-derived and cannot see a definition move** (WORKLOG 261129.022's finding): it
 > reads 71 and the residual rows are artifacts, verified by grep.  Do not chase them; T6/T7 own the index.
 >
-> **What remains in T4 is the family moves proper** — FA first (343 files, mostly instance bookkeeping), then MoE,
-> then TQ — with the op-level A/B (`test-backend-ops perf`, whose noise floor is now recorded at 7/301 shapes beyond
-> ±3 % on an identical binary) wherever a placement can move codegen.  The 7 late-bound lookups (§5.3) stay
-> deferred.
+> **The family moves proper are measured to be (almost) no-ops, and the measurement is the deliverable**
+> (261129.025).  `grep`-and-index over the tree: every F3 family already has its own TU (`fattn-*`, `gated_delta_net*`/
+> `gdn-conv*`, `mmb*`/`topk-moe*`/`moe-weighted-reduction*`, `tq.cu`, `dsv4-hc*`, `ple-conv*`, `norm*`, `unary*`), and
+> `LAYER-MAP` §4 already says the 279 `template-instances/*.cu` "need no moves, only the right block".  The one
+> family code still living in an F2 TU is the GDN **SSM prescan kernels + their launchers** in `mmvq.cu`
+> (`ssm_op_softplus/sigmoid`, `ssm_gate_beta_fused_q8_0`, `ssm_conv_l2_gatebeta_fused`, `ggml_cuda_op_ssm_*`), and
+> that placement is *dependency-bound on purpose*: the launchers must compute the same `nwarps`/`rows_per_block` as
+> the dense mmvq weight launch they replace (`mmvq-rdna-params.cuh`'s own comment says so), and
+> `calc_nwarps`/`calc_rows_per_block` are upstream-derived functions in `mmvq.cu` — exposing them widens the re-base
+> surface for no measured benefit (rule 13).  **So T4's remaining work is not a move**; it is the block assignment of
+> the files that already sit in the right layer (T7), with the op-level A/B (noise floor recorded: 7/301 shapes
+> beyond ±3 % on an identical binary) wherever a placement does change codegen.  The 7 late-bound lookups (§5.3)
+> stay deferred.
 
 > **Original scope note (2026-11-29, session 1).**
 > Measuring its call sites before editing corrected the layer map's own count, and the correction is a

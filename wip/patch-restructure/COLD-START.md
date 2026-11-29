@@ -15,7 +15,7 @@ oracle was measured), `TASKS.md` (the ordered plan, T1-T8).
 | **T1** pristine r382 reference | ✅ **accepted.** Tree `~/llama-r382-ref` (tip `a3ca9de0a`, tree `c1d8dbbb…`, both == `release.json`), binaries `~/llama-r382-ref/build-rocm/bin-r382-ref` (+ sha256 manifest in `~/.cache/rdna-boosts/t1/`), oracle in `ACCEPTANCE.md` §1/§1a |
 | **T2** layer map + numbering | ✅ **accepted.** 574 files / 1 590 symbols, 0 unassigned; numbering approved |
 | **T3** seam scaffolding | ✅ **executed, awaiting acceptance** if you have not confirmed it. One header (`struct ggml_cuda_moe_cache_ops` + install point), the 58-anchor checked list, bit-identical to the reference |
-| **T4** family moves + debt payment | 🟡 **IN PROGRESS, awaiting acceptance.**  Expert-cache step EXECUTED (`33989ec9c`): 12 inversions paid, **INVERT 5 → 0** (closure 80 → 75).  GDN step EXECUTED (`9038bc4ac`).  Hosted-pair debt **CLOSED (`d04cd31ba`)** — all **9 of 9** paid structurally (GDN family TU, MWR knobs via the context, TQ trit → `dequantize.cuh`, sigmoid predicate → new `fusion-predicates.cuh`).  Closure reads 71 on the use-scan; the residual rows are patch-index artifacts (read `LAYER-MAP.md` §5.2 before trusting the number).  **Remaining: the family moves proper — FA, then MoE, TQ** |
+| **T4** family moves + debt payment | 🟡 **IN PROGRESS, awaiting acceptance.**  Expert-cache step EXECUTED (`33989ec9c`, INVERT 5 → 0); GDN step (`9038bc4ac`); hosted-pair debt **CLOSED** (`d04cd31ba`, 9 of 9); the last gate anchor re-baselined (`0c2f8fec`, delivery).  Layer closure on the restructured tree, measured with the NEW tree-truthful index (`measure.py --relocate`): **66 = 57 seams + 0 inversions + 1 hosted + 7 late-bound + 1 helper**, against the r382 baseline's 80 — the single residual hosted row is one stale LAYER-RULES row, owed at the re-cut.  **The family moves proper are measured to be no-ops** (every F3 family already has its own TU; TASKS.md T4 carries the one dependency-bound exception and why it stays).  **T4's code work is therefore complete**; what is left belongs to T6/T7 |
 | T5–T8 | not started |
 
 Delivery-repo commits: `fc43c6dd` (T1+T2), `e1f31f74` (T3), `6e31afc5` (T4 scope), `32b5c97c` (R3 + the
@@ -35,6 +35,9 @@ absolute paths). Branch `restructure`, HEAD `d04cd31ba` (the hosted-pair close-o
   **down**; only the reverse is forbidden. **Never delete an unused provision as dead code.** A table is
   *shaped* in the foundation and *filled per entry* by the layer that owns each entry, so a partial fill means
   "that producer is not present" — never a silently half-working install.
+* **The layer-closure number must be measured with `measure.py --relocate` on a restructured tree** (261129.025):
+  without it the index is the r382 *patch-derived* baseline and a definition move is invisible.  Read `66`, with
+  the one residual row explained in `LAYER-MAP.md` §5.2 — do not try to "fix" it before the re-cut.
 * **A table must be complete-or-absent per consumer.** Each consumer defines its own "producer absent" answer
   (see §3.2: the staging bound answers `0`, which is the same answer as the native-pair branch).
 * **Text/hash arms take no `-lv`; census arms take `-lv 4`; `-lv 3` is never correct.**
