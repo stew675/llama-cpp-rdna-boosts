@@ -1,0 +1,66 @@
+From 94930029358b0aab1cf1f00b4ff2f58e2b1ed981 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Fri, 27 Nov 2026 09:11:09 -0800
+Subject: [PATCH 2/3] ggml-cuda: Q / K norm+rope pair looks past a plain
+ RMS_NORM
+
+gemma4 normalizes V with a plain RMS_NORM (no weight MUL) between the Q chain and the K chain. ggml_cuda_qk_pair_k_at took that norm as the K chain and the QK rotation stopped at it, so the pair never formed on the 25 sliding-window layers (the 5 global layers, which have no V projection, paired only after the matcher fix). A plain RMS_NORM is now skipped by the matcher and moved with the projections by the rotation. Same nodes, one stream: bit-identical. gfx1100 gemma-4-26B-A4B MXFP4_MOE decode: 813 -> 758 kernels per token (30 pairs, and the rotation also lets 25 V / K projections row-concat with Q). tg128 flat (120.1) because that Q + V row concat is ~7.5 us slower than its two launches here; with GGML_CUDA_MMVQ_ROW_CONCAT=0 the pair gives 122.0 (+1.8 %). GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN=0: off.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 7 +++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu          | 9 +++++++--
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 528ee1d63f..b6395c97a0 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -1119,9 +1119,16 @@ static int ggml_cuda_qk_pair_k_at(const ggml_cgraph * cgraph, const int i, const
+     if (q_rope->type != GGML_TYPE_F32 || q_norm->src[0]->ne[0] >= 1024 || q_rope->src[1] == nullptr) {
+         return 0;
+     }
++    // a plain RMS_NORM in between (no weight MUL after it, e.g. gemma4's V norm) is not the K chain: look past it.
++    // GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN=0: off (the first RMS_NORM is taken, as before).
++    static const bool skip_plain = [] { const char * e = getenv("GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN"); return e == nullptr || atoi(e) != 0; }();
+     int j = -1;
+     for (int n = i + 3; n < std::min(cgraph->n_nodes, i + 16); ++n) {
+         if (cgraph->nodes[n]->op == GGML_OP_RMS_NORM) {
++            const ggml_tensor * nx = n + 1 < cgraph->n_nodes ? cgraph->nodes[n + 1] : nullptr;
++            if (skip_plain && (nx == nullptr || nx->op != GGML_OP_MUL || (nx->src[0] != cgraph->nodes[n] && nx->src[1] != cgraph->nodes[n]))) {
++                continue;
++            }
+             j = n;
+             break;
+         }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5b2176f279..a8b10b026b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -10468,6 +10468,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+         // chains, the views they read and everything downstream of them) behind the Q chain.  Same nodes, one stream:
+         // bit-identical.  1-token graphs only (the row concat is a 1-token fusion; prefill keeps the stock order).
+         // GGML_CUDA_QK_ROTATE_HADAMARD=0: off (the Q chain then ends at its ROPE, as before).
++        static const bool qk_skip_plain = [] { const char * e = getenv("GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN"); return e == nullptr || atoi(e) != 0; }();
+         static const bool qk_rotate_had = [] { const char * e = getenv("GGML_CUDA_QK_ROTATE_HADAMARD"); return e == nullptr || atoi(e) != 0; }();
+         const auto is_had = [](const ggml_tensor * t) {
+             return t->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(t, 1) == GGML_HINT_SRC0_IS_HADAMARD;
+@@ -10495,11 +10496,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+             bool ok = true;
+             for (int k = q_end + 1; k < std::min(cgraph->n_nodes - 2, q_end + 16) && ok; ++k) {
+                 const ggml_tensor * t = n[k];
+-                if (t->op == GGML_OP_RMS_NORM) {
++                // a plain RMS_NORM (no weight MUL after it: gemma4's V norm) is not the K chain; it moves with the
++                // projections (GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN=0: off, as ggml_cuda_qk_pair_k_at)
++                const bool plain = qk_skip_plain && t->op == GGML_OP_RMS_NORM &&
++                                   !(n[k + 1]->op == GGML_OP_MUL && (n[k + 1]->src[0] == t || n[k + 1]->src[1] == t));
++                if (t->op == GGML_OP_RMS_NORM && !plain) {
+                     j = k;
+                     break;
+                 }
+-                ok = t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW;
++                ok = t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || plain;
+                 for (int s = 0; s < GGML_MAX_SRC && t->src[s] && ok; ++s) {
+                     const ggml_tensor * r = t->src[s];
+                     while (r->view_src) {
+-- 
+2.53.0
+
