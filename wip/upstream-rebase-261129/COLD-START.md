@@ -16,7 +16,7 @@ Campaign: `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261129/`.  Ladder checkou
 cd ~/llama.cpp && git status --short && git branch --show-current && git log --oneline -5
 ```
 
-Expect: clean, `rebase-r383`, tip **`329216db3`** (`block 05` + its rung repair), seven commits on `db1165480`.
+Expect: clean, `rebase-r383`, tip **`5a44ce409`** (`block 05` + three rung repairs), nine commits on `db1165480`.
 
 | item | value |
 |---|---|
@@ -27,6 +27,14 @@ Expect: clean, `rebase-r383`, tip **`329216db3`** (`block 05` + its rung repair)
 | coherence reference | `100 chars sha=1c5d32ac537d` (`Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`) |
 | build | `cd ~/llama.cpp && ~/bin/build-llama-rocm` |
 | FA instance set (R05 onward) | `GGML_CUDA_FA_QUANTS` must name `iq4_nl-iq4_nl` (block 05 legalises it).  It is a `CACHE STRING`, so an older `build-rocm` keeps the old list — fix `build-rocm/CMakeCache.txt` once (trap 1 in `HANDOVER-R05.md` §5.4) |
+
+## §0.1 The rule R05 cost us (read before touching any kernel)
+
+**A re-base must not drop or re-express delivery code without a measured A/B of that code, with an OP-LEVEL
+instrument, on the shapes it serves.**  R05 nearly lost the delivery its biggest FA win (up to **8.0x** on
+attention-heavy prefill) to a "correct and looks free" replacement that no gate, no same-seed text and no
+`llama-bench` A/B could see.  `AGENTS.md` rule 13, `INVARIANTS.md` r383, `RUNGS.md` §R05.8.  Every remaining
+rung replaces delivery kernels; each one owes its own measurement before the delivery's version goes.
 
 ## §1 Traps that already bit this campaign
 

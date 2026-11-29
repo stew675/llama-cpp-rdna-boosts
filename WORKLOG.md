@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.015 (r383, policy) -- a re-base must not drop delivery code without a measured A/B: R05 nearly lost an 8x FA win
+
+The r383 re-base replaces delivery kernels with upstream's refactored equivalents, one block per rung.  At R05
+(block 05, the FA band + native quantized K/V + derived kq mask) two such replacements went in because they
+were *correct* and *looked free*: the delivery's two-instantiation K/V tile loader for the mma became
+upstream's single implementation with an unconditional `indices ? indices[k] : k`, and the delivery's
+`gqa_ratio_eff` threshold quantity became upstream's `ncols2`.  The first was not free.  With a
+data-dependent row index the addressing stops being affine, the compiler gives up the unrolled/prefetched
+load ladder, and an op-level A/B over the 134-shape `FLASH_ATTN_EXT` matrix (`test-backend-ops perf`,
+gfx1201) reads **1581 -> 196 ms (8.0x)** on hsk 128 / GQA 4 / kv 65536 / nb 4096 f16, **2.15x** on q8_0 deep
+prefill (kv 45056 / nb 16) and **1.33x** on f16 pp4096, with every decode shape unchanged.  It shipped as
+"one uniform select per row, and pp2048/tg128 are inside the noise" -- an end-to-end benchmark is blind to a
+kernel that is a small fraction of the step, and a green gate ladder (same-seed text, the FA op matrix,
+prefill KLD, gate 50) measures values, not speed.
+
+The delivery's structure is restored, `__noinline__` on the row-list arm included (its own comment records
+*why*: inlining both arms costs 16 B/thread of scratch and 25 % of the kernel, `TODO` #302).  The second
+deviation was measured too and is **neutral** (median ratio 1.000 over the matrix), and is reverted as well --
+nothing measurable argued for it, which is the rule rather than a preference.
+
+New policy `AGENTS.md` rule 13 (and `INVARIANTS.md` r383 with the numbers and the three mechanisms): a
+re-base, refactor or cleanup must not drop or re-express delivery code without a measured A/B of *that code*,
+with an **op-level** instrument, on the shapes it serves; "upstream's version is cleaner", "it is a copy" and
+"it is unreachable" are all claims that need the measurement or a reachability proof.  Items that cannot be
+measured on this box (an RDNA3_0-only or NVIDIA-only path) are owed and tracked, not assumed -- R05 owes the
+GQA-6 fold to `ssh fingon` (gfx1100) and states the quantized-mma `nstages`/`swz` loss on NVIDIA.
+Campaign record: `wip/upstream-rebase-261129/RUNGS.md` §R05.8, `DECISIONS.md` D14.
+
 ## 261129.014 (r382, record) -- PR #379 merged and its record moved out of wip/, and the review reply posted
 
 **Merged, not just folded.**  `693a344e`-style merge commit `b0d7199c` brings the contributor's branch in

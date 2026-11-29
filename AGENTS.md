@@ -94,12 +94,23 @@ touch.
     `archive/worklog/WORKLOG-<YYYYMMDD>.md` and add its row to the index — plus the per-block note in
     `patches/README.md` when a block's contents change.
 12. **Report findings before you commit, not after** (see the next section).
-13. **ALWAYS ask before creating a new delivery patch block.**  A new block, a block renumbering, or a
+13. **Never drop or re-express delivery code without a measured A/B of that code.**  This applies to every
+    re-base, refactor, "upstream's version is newer" port and every cleanup, and it is the rule that broke
+    at R05 of the r383 re-base: a two-instantiation loader was replaced by a single correct-but-different one,
+    and the replacement gave up up to **8x** on attention-heavy prefill shapes while every end-to-end number
+    and every gate stayed green (`INVARIANTS.md` r383).  Measure with an **op-level** instrument
+    (`test-backend-ops perf`, a kernel census, a VGPR/LDS read) on the shapes the code serves — an
+    end-to-end `llama-bench` A/B is blind to a kernel that is a small fraction of the step, and a green gate
+    ladder is not evidence.  "Upstream's version is cleaner", "the old code is a copy" and "it is
+    unreachable" are all claims that need the measurement or the reachability proof (see the `f8_e4m3`
+    instance drop at R05: unreachable *because* `ggml_cuda_fattn_tile_type` maps it to the F16 instance).
+    When the measurement cannot be run here (another arch), the item is owed and tracked, never assumed.
+14. **ALWAYS ask before creating a new delivery patch block.**  A new block, a block renumbering, or a
     change that moves a feature across block boundaries is the maintainer's decision — never a gate
     outcome.  A green gate ladder, a validated win, a passing PR or an optional artifact ready to
     promote are **not** approval.  Stop and ask before cutting, adding or renumbering a block, and before
     any release commit/tag/push that depends on that structure.  See the promotion rules below.
-14. **Credit the person whose work you are shipping** (`CONTRIBUTORS.md`): an external contribution is
+15. **Credit the person whose work you are shipping** (`CONTRIBUTORS.md`): an external contribution is
     co-owned, and the credit goes into the PATCH, not only into a document — the section below is
     mandatory and `scripts/check-credit.sh` enforces its mechanical half.
 

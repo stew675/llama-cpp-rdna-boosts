@@ -4746,3 +4746,40 @@ NVFP4 dense MMB prefill **+12 to +18 %** on the platforms that reach it (gfx1100
 excludes `nvfp4`, so gfx1201 is inert unless forced), bit-identical (KLD `-0.000000`, text unchanged, `tg128`
 unchanged since `mmb_min_t` keeps MMB out of decode), and the only VGPR movement is the RDNA4 256x128 dense tile
 (241 -> 247, no new spills).  Record: `patches/README.md` block 06, `DIAGNOSTIC.md` 10.3.
+
+## r383 (`wip/upstream-rebase-261129/`, R05) — a re-base must not DELETE delivery code without a measured A/B: the block-05 row-list loader was worth up to 8x
+
+The r383 re-base replaces delivery kernels with upstream's refactored equivalents.  Two of R05's replacements were
+"obviously free" and one of them was not: the delivery's **two-instantiation K/V tile loader** for the mma
+(the dense arm inline and select-free, the `kv_rows` row-list arm a `__noinline__` device function) was replaced
+by upstream's single implementation with an unconditional `indices ? … : …`.  It is *correct* either way; it was
+**not** free.  Measured on gfx1201 with `test-backend-ops perf -o FLASH_ATTN_EXT` over the full 134-shape matrix,
+delivery structure vs the single implementation:
+
+| | |
+|---|---|
+| shapes faster with the delivery structure | **38** (86 within ±2 %, 6 slower by 2.6-6.7 %) |
+| best | **8.0x** — hsk 128, GQA 4, kv 65536, nb 4096, f16: 1560 → 196 ms |
+| q8_0 deep prefill | **2.15x** — kv 45056, nb 16: 1557 → 725 us |
+| f16 pp4096 | **1.33x** — 6540 → 4914 us |
+| decode (nb 1) | unchanged on every shape |
+
+The mechanism is not the select itself: with a runtime `indices` in the loop the row index stops being affine, so
+the compiler gives up the unrolled/prefetched load ladder (`ggml_cuda_unroll<6>`).  Three rules come out of it,
+and the first is the general one:
+
+1. **A re-base must not delete or re-express delivery code without a measured A/B of that code**, on the shapes
+   it serves, with an op-level instrument (`test-backend-ops perf`) — an end-to-end `llama-bench` run is *blind*
+   to it: the 4B pp2048 number moved by −0.6 % (inside noise) while the FA op it depends on was up to 8x slower on
+   other shapes.  "Upstream's version is newer/cleaner" is not evidence.
+2. **The `__noinline__` is load-bearing, in both directions.**  Inlining *both* arms costs 16 B/thread of scratch
+   and 25 % of the kernel on the shapes that do not use rows (block 05's own measurement, `TODO` #302: 19.6 →
+   14.6 ms on 30B-A3B pp512); making the row-list arm a real device function instead leaves a call-site cost of
+   2.6-6.7 % on six register-bound shapes.  The delivery chose `__noinline__`; the residual six are the price of
+   the rows form existing at all, and removing them needs the rows form to be its own kernel *instantiation* —
+   `TODO` #396's question, not a re-base decision.
+3. **The rows form is opt-in and a measured loss on RDNA** (`LLAMA_KV_ROWS_DISABLE=0`, r359), so this path exists
+   to be *correct*: it must still be dispatched and still be measured, but it is not a fast path and its cost may
+   not be paid by the dense one.  Upstream gates the indirect fetch to Turing ("FIXME this is causing performance
+   regressions on AMD/V100") and has no AMD chooser for rows, i.e. upstream's rows form is Turing-only in practice;
+   this tree dispatches it on AMD, which is why the two-instantiation structure is required rather than optional.

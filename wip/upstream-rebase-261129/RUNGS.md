@@ -25,7 +25,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R02 | 02 | `c6fa98a0e` | 2 | | **DONE 2026-11-29** — `ab0f471aa`; unions (`rs_replay` + `n_rs_batch` in `llama-cparams.h`, both new tests in `tests/CMakeLists.txt`); text `1c5d32ac537d`; `test-speculative-adaptive` PASS |
 | R03 | 03 | `b12e00817` | 16 files / 23 regions | **D4 OPEN**, D5 | **DONE 2026-11-29** — `160543524`; text `1c5d32ac537d`; `GATED_DELTA_NET` op matrix PASS (one test-tolerance amendment, §R03.4); build green.  With MTP the target now reports `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`: upstream replay is the live rollback path and the delivery's snapshot path is a fallback — D4 |
 | R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `511b7a360`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
-| R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **DONE 2026-11-29 (second session)** — `9ed4ac768` + rung repair `329216db3`; 306 files / +6397/−837 (32 non-instance files); text `1c5d32ac537d` at f16, bf16, q8_0 and q5_1, `aa6691ba9089` at iq4_nl and q4_0 (== bin-r04 and bin-r382); 3-GPU `-sm tensor` q8_0 `1c5d32ac537d`; `FLASH_ATTN_EXT` **7700/7700**; prefill KLD **0.000000 / 100.000 %** vs an R04-recorded base; gate 50 **PASS** (fold census absent on gfx1201); pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 vs bin-r04 (noise).  Two port bugs found and fixed (quant base pointers, `kv_rows` in the mma) — see §R05.6 |
+| R05 | 05 | `015b1fb31` | 12 files / 73 regions + template-instance noise | D1, **D11, D12, D13** | **DONE 2026-11-29 (second session)** — `9ed4ac768` + rung repairs `329216db3`, `6d2965dff`, `5a44ce409`; 306 files / +6397/−837 (32 non-instance files); text `1c5d32ac537d` at f16, bf16, q8_0 and q5_1, `aa6691ba9089` at iq4_nl and q4_0 (== bin-r04 and bin-r382); 3-GPU `-sm tensor` q8_0 `1c5d32ac537d`; `FLASH_ATTN_EXT` **7700/7700**; prefill KLD **0.000000 / 100.000 %** vs an R04-recorded base; gate 50 **PASS** (fold census absent on gfx1201); pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 vs bin-r04 (noise).  Two port bugs found and fixed (quant base pointers, `kv_rows` in the mma) — see §R05.6 |
 | R06 | 06 | `e36c79674` | 1 | D8 | not started |
 | R07 | 07 | `255178d60` | 3 | D8 | not started |
 | R08 | 08 | `388c0b282` | 8 | D2, D9, D10 | not started |
@@ -423,11 +423,11 @@ in its own TU with the launcher reduced to ~90 lines.
 3. **The `kv_rows` row-list form was silently ignored on AMD** (42 FAIL on the matrix, all `type_KV=f16`,
    `n_cells`/`n_slices`).  Upstream gates the indirect row fetch to Turing with a `FIXME` ("causing
    performance regressions on AMD/V100"), but this tree **dispatches** the rows form to the mma on AMD too
-   (block 05's own chooser block, byte-identical to the delivery), and the delivery's
-   `flash_attn_ext_f16_load_tile_rows` — which the port deleted — used to read the list.  `KV_indirection`
-   is now unconditionally true: one uniform `indices ? … : …` select per row, null on every dense form.
-   pp2048/tg128 measured within noise of bin-r04 afterwards.  **This is the port decision most worth a
-   second opinion** (see §R05.7 item 1).
+   (block 05's own chooser block, byte-identical to the delivery), and the delivery's row reader — which the
+   port deleted — used to read the list.  **First cut: `KV_indirection = true` unconditionally.**  That was
+   correct and looked free, and it was neither free nor measured: see §R05.8, where the delivery's
+   two-instantiation loader (dense arm inline and select-free, rows arm `__noinline__`) turns out to be worth
+   up to **8x** on attention-heavy prefill.  It is restored in `6d2965dff`.
 4. **The fold needed its launcher written, not just its kernel re-expressed.**  The WIP tree's
    `fattn-tile-gqa6-fold.cuh` was still the 1233-line copy (referencing loaders that no longer exist), and
    nothing dispatched the fold at all.  Both are in `329216db3`: the copy is gone, the launcher is
@@ -489,3 +489,53 @@ pp2048 7455.2 ± 45.1 vs 7499.6 ± 51.4 and tg128 91.39 ± 0.08 vs 91.54 ± 0.41
    now that the kernel is an instantiation with the ordinary rescale instead of the copy with
    `fold_defer_rescale`.  Do this before the final cut, and while there also re-check `INVARIANTS.md` r376's
    VGPR claim (the instantiation is in its own TU, which is the argument it does not move).
+## R05.8 The deviation that nearly cost the delivery its biggest FA win (read this before R06)
+
+**What happened.**  Block 05's mma carries its own K/V tile loader in two instantiations: the dense arm
+inline and select-free, and the `kv_rows` row-list arm as a `__noinline__` device function (with the
+delivery's own comment: *"`__noinline__` on purpose … letting the compiler inline BOTH specialisations into
+one loop costs 16 B/thread of scratch and 25 % of the kernel"*, `TODO` #302, 19.6 → 14.6 ms on 30B-A3B
+pp512).  The port replaced both with upstream's single implementation plus an unconditional
+`indices ? indices[k] : k`, which is *correct* and looks free.  It is not: with a data-dependent row index
+the addressing stops being affine and the compiler gives up the unrolled/prefetched load ladder
+(`ggml_cuda_unroll<6>`).  The delivery's structure is restored, `__noinline__` included.
+
+**Op-level A/B** (`test-backend-ops perf -o FLASH_ATTN_EXT`, gfx1201, full 134-shape matrix; the delivery
+structure against the unconditional-indirection version):
+
+| | |
+|---|---|
+| faster with the delivery structure | **38** shapes (86 within ±2 %, 6 slower by 2.6-6.7 %) |
+| best | **8.0x** — hsk 128, GQA 4, kv 65536, nb 4096, f16: 1560 → 196 ms |
+| q8_0 deep prefill | **2.15x** — kv 45056, nb 16: 1557 → 725 us |
+| f16 pp4096 | **1.33x** — 6540 → 4914 us |
+| every decode shape (nb 1) | unchanged |
+
+**Why the gate ladder did not catch it.**  Same-seed text, the FA op *matrix* (correctness), the prefill-KLD
+gate and gate 50 all pass on either version — they test values, not speed.  `llama-bench pp2048` on the 4B
+moved −0.6 % (inside noise) because FA is a small fraction of that step; the 8x is visible only on
+attention-heavy shapes.  **An end-to-end benchmark cannot audit a kernel swap.**  The residual 6 losses are
+the call-site cost of the row-list arm existing in the same kernel (caller-saved state around a real device
+call) — the trade the delivery shipped; removing them needs the rows form to be its own kernel
+instantiation, which is `TODO` #396.
+
+**The second deviation, same class, measured and kept.**  The port had also replaced the delivery's
+`gqa_ratio_eff` with upstream's `ncols2` in the four mma-vs-tile thresholds (they differ for GQA
+5/6/7/12/20: `ncols2` is the box — 8 for GQA 5 — where `gqa_ratio_eff` is the largest power of two dividing
+the ratio, i.e. 1).  Restored (`5a44ce409`) after an op-level A/B: **neutral** (median ratio 1.000, 122/134
+shapes within ±2 %, the extremes re-measure inside run-to-run variance).  It stays as the delivery has it
+because nothing measurable argued for the deviation — which is the rule, not a preference.
+
+**The rule, and where it now lives.**  `AGENTS.md` rule 13 ("never drop or re-express delivery code without
+a measured A/B of that code", with the op-level-instrument requirement and the explicit warning that an
+end-to-end benchmark is blind) and `INVARIANTS.md` r383 (the table above plus the three mechanisms).  It
+applies to **every remaining rung**: R06-R18 each replace delivery kernels, and each must carry its own
+measurement, on the shapes that code serves, before the delivery's version goes.
+
+**Still owed from R05** (cannot be measured on this box — no RDNA3_0, no NVIDIA):
+
+| item | why it is owed |
+|---|---|
+| the GQA-6 fold (instantiation vs the 1233-line copy, `fold_defer_rescale` dropped) | RDNA3_0-only; gate 50 on gfx1201 proves only the refusal.  Needs `ssh fingon` (gfx1100): the census firing, fold-vs-kill-switch text + decode-width KLD, and the `INVARIANTS.md` r376 VGPR claim |
+| quantized mma instances run `nstages = 0`, `swz = false` (the delivery's loader had a cp_async and a swizzled arm for a quantized source too) | inert on AMD (no cp_async there, swizzle is Turing-only) but a loss on NVIDIA — out of scope to benchmark here, in scope to state |
+| `KV_indirection`'s residual six losses | `TODO` #396 (per-rows kernel instantiation), after the release |

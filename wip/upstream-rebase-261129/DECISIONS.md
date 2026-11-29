@@ -264,7 +264,7 @@ patterns — the comment in `fattn-tile.cuh` says exactly that, and cites this e
 
 ---
 
-## D14 — the mma's `KV_indirection` on AMD: the delivery's row-list reader was deleted by the port  ·  **RESOLVED IN R05, flagged for the final cut**
+## D14 — the mma's `KV_indirection` on AMD: the delivery's two-instantiation row-list loader  ·  **RESOLVED IN R05: the delivery's structure restored (measured, up to 8x)**
 
 **Claim.**  `kv_rows` (upstream `#29510`, `src[5]` = a per-mask-column compacted cell list) is dispatched to
 the **mma** kernel by this delivery's own chooser block (`fattn.cu`, "only the MMA kernel reads K/V through
@@ -279,22 +279,30 @@ deleted with the rest of the loader family.
 rather than rounding.  bin-r04 (no `kv_rows` chooser block, so the op took another path) passed.  Every case
 went green with `KV_indirection = true`.
 
-**Resolution taken (MERGE, correctness first):** `KV_indirection` is unconditionally `true` in
-`flash_attn_ext_f16_iter` / `_process_tile`.  On a dense form `indices` is null, so the cost is one uniform
-select per row; measured pp2048 7455 vs 7500 and tg128 91.4 vs 91.5 against bin-r04, i.e. inside the noise.
+**First cut (worse, and wrong to keep):** `KV_indirection = true` unconditionally.  Correct, and it priced
+out as "one uniform select per row, null on the dense forms" — pp2048/tg128 against bin-r04 were inside the
+noise.  **That measurement was blind**: the select is not the cost, the *loss of affine addressing* is.  With
+a data-dependent row index the compiler gives up the unrolled/prefetched load ladder, and an op-level A/B over
+the 134-shape FA matrix (`test-backend-ops perf`) reads **1581 → 196 ms (8.0x)** on hsk 128 / GQA 4 / kv 65536
+/ nb 4096 f16, **2.15x** on q8_0 deep prefill, **1.33x** on f16 pp4096, with every decode shape unchanged.
 
-**Why this is flagged and not simply closed:** upstream's `FIXME` is a real measurement, and the delivery's
-`LLAMA_KV_ROWS_DISABLE=0` opt-in is itself a *measured loss* on RDNA at every shape (r359) — so this path
-exists to be correct, not to be fast.  The two alternatives both cost something:
+**DECISION (R05, `6d2965dff`): restore the delivery's structure exactly.**  Two loader instantiations, the
+dense arm inline and select-free, the row-list arm `__noinline__` — the delivery's own engineering, including
+its reason (*"letting the compiler inline BOTH specialisations into one loop costs 16 B/thread of scratch and
+25 % of the kernel"*, `TODO` #302).  `flash_attn_ext_f16_load_tile` is the wrapper, `…_load_tile_rows` the
+`__noinline__` arm.  Residual: 6 of 134 shapes are 2.6-6.7 % slower than the (wrong) unconditional-indirect
+version, which is the call-site cost of the row-list arm existing in the same kernel — the trade r382 shipped.
 
-1. a `use_kv_rows` template parameter on the mma kernel (the delivery's model) — doubles the mma kernel
-   instantiations per TU (softcap × sparse × rows), which is the cost D11 exists to avoid;
-2. refuse the rows form on AMD in the chooser — then a user who sets `LLAMA_KV_ROWS_DISABLE=0` loses flash
-   attention entirely (CPU fallback) instead of getting a slightly slower kernel.
+**What is left open, and where:** zeroing those six needs the rows form to be its own kernel *instantiation*
+(a `use_kv_rows` template parameter), which doubles the mma instantiations and is `TODO` #396's question, not
+a re-base one.  The rows form itself stays **opt-in and a measured loss on RDNA** (`LLAMA_KV_ROWS_DISABLE=0`,
+r359): it exists to be correct, and it must not be paid for by the dense path — which is precisely what the
+two-instantiation structure guarantees and the single-implementation version did not.
 
-Option "indirect unconditionally" is what shipped in R05.  Revisit if the final gate ladder shows a decode
-regression on a rows-enabled configuration, or if `TODO` #396 chooses typed mma instances (in which case the
-rows form can have its own instance for free).
+**Process outcome (`AGENTS.md` rule 13, `INVARIANTS.md` r383):** a re-base must not drop or re-express
+delivery code without a measured A/B of *that code*, using an op-level instrument on the shapes it serves.
+An end-to-end benchmark is blind to a kernel that is a fraction of the step, and a green gate ladder measures
+values, not speed.
 
 ## D15 — the padded GQA-6 fold: instantiation, not copy  ·  **DONE (R05), answers half of `TODO` #396**
 
