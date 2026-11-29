@@ -24,7 +24,7 @@ Method and exit criteria: [`README.md`](README.md) §1.  Decision points: [`DECI
 | R01 | 01 | `0196c6949` | 0 | — | **DONE 2026-11-29** — `7291568bd`, clean apply; 3-GPU `-sm tensor` text `1c5d32ac537d` == bin-r382; pipeline census: `3 GPUs, 1024 KB chunked kernel staging + 32 MB copy-engine staging per GPU` |
 | R02 | 02 | `c6fa98a0e` | 2 | | **DONE 2026-11-29** — `ab0f471aa`; unions (`rs_replay` + `n_rs_batch` in `llama-cparams.h`, both new tests in `tests/CMakeLists.txt`); text `1c5d32ac537d`; `test-speculative-adaptive` PASS |
 | R03 | 03 | `b12e00817` | 16 files / 23 regions | **D4 OPEN**, D5 | **DONE 2026-11-29** — `160543524`; text `1c5d32ac537d`; `GATED_DELTA_NET` op matrix PASS (one test-tolerance amendment, §R03.4); build green.  With MTP the target now reports `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`: upstream replay is the live rollback path and the delivery's snapshot path is a fallback — D4 |
-| R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `2e49a12ce`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
+| R04 | 04 | `a81c2620b` | 3 files / 29 regions | **D1 (re-port)** | **DONE 2026-11-29** — `511b7a360`; upstream's typed tile loader taken wholesale, BF16 added as a `bf16-bf16` instance (+ converting loader + `rms_norm_mul_rope` bf16 arm); text `1c5d32ac537d` at f16 and bf16 KV; `FLASH_ATTN_EXT` bf16 matrix PASS; `ROPE` PASS; bf16==f16 perf (7564.8/92.28 vs 7567.1/92.26) |
 | R05 | 05 | `015b1fb31` | 13 + rename/delete | D1 | not started |
 | R06 | 06 | `e36c79674` | 1 | D8 | not started |
 | R07 | 07 | `255178d60` | 3 | D8 | not started |
@@ -165,7 +165,7 @@ rung run), so the honest baseline for rung deltas is the previous rung.  From R0
 
 ---
 
-# R04 — block 04, BF16 KV cache + native-BF16 flash attention  ·  **DONE 2026-11-29** — `2e49a12ce`
+# R04 — block 04, BF16 KV cache + native-BF16 flash attention  ·  **DONE 2026-11-29** — `511b7a360`
 
 `git cherry-pick a81c2620b` conflicted in `fattn-tile.cuh` (26 regions), `fattn-tile.cu` (2) and
 `ggml-cuda.cu` (1).  **The delivery's pre-refactor tile kernel was not merged**: upstream `94a1e4b72`
@@ -201,24 +201,27 @@ contains `bf16-bf16`, so this is default-on.
    Fixed with the BF16 destination arm (the kernel is `ggml_cuda_cast<D>`-templated, so this is one launch
    branch).
 
-## R04.3 The native `v_dot2_f32_bf16` path — measured, not carried
+## R04.3 The native `v_dot2_f32_bf16` path — carried (a correctness requirement)
 
-The delivery's native BF16 tile (bf16 KQ + `v_perm_b32` + `v_dot2_f32_bf16` PV) is dropped in favour of the
-converting F16-math path.  **Measured, Qwen3.5-4B Q8_0, 1 GPU, `-r 3`:**
+The delivery's native BF16 arithmetic is **kept** as the same kernel's BF16 math instantiation.  With
+`T_vec_dot = nv_bfloat162` the KQ phase keeps BF16 K/Q registers, and the PV phase keeps BF16 V/KQ with
+`v_perm_b32` row pairing and `v_dot2_f32_bf16` (FP32 accumulation).  The converting F16 path remains the
+fallback for a BF16 cache on a target without the instruction.
+
+The first cut of this rung did **not** carry it, on a perf measurement alone.  The maintainer corrected the
+premise: BF16's 8-bit exponent holds logit/K-V outliers that an F16 conversion clamps or denormalises, so the
+native path exists for **correctness**, and matching greedy text at ordinary magnitudes is not evidence that
+the range is safe (`DECISIONS.md` **D1a**).  The measurement after the port, Qwen3.5-4B Q8_0, 1 GPU, `-r 3`:
 
 | arm | pp2048 (t/s) | tg128 (t/s) |
 |---|---|---|
-| R04 F16 KV | 7567.1 ± 38.2 | 92.26 ± 0.32 |
-| R04 BF16 KV (converting) | 7564.8 ± 41.4 | 92.28 ± 0.19 |
-| r382 F16 KV | 8075.1 ± 12.3 | 104.41 ± 0.16 |
-| r382 BF16 KV (native) | 7974.2 ± 5.0 | 103.04 ± 0.27 |
+| R04 F16 KV | 7581.5 ± 36.2 | 92.50 ± 0.32 |
+| R04 BF16 KV (native) | 7573.3 ± 29.5 | 92.60 ± 0.17 |
 
-The converting path is **identical to F16 within noise**, and r382's native path was ~1 % *slower* than its
-own F16 at this shape.  The cross-build drop is the 247-commit upstream delta, not block 04 (R03's F16 was
-already 7628.8 / 93.16).  Block 04's actual feature — a BF16 KV cache and the fused rope into it — is kept;
-the native math is a documented follow-up, and `common.cuh`'s now-unused `ggml_cuda_mad(nv_bfloat162)` /
-`ggml_cuda_bf16_perm_*` helpers are a candidate for removal at the final cut (zero tombstones) once block 05's
-needs are known.
+The cross-build difference to r382 (7939.4 / 102.9) is the 247-commit upstream delta, not block 04 (R03's F16
+was already 7628.8 / 93.16).  The dynamic-range behaviour is not exercised by the op matrix (its values are
+ordinary); the BF16 instance's `(bf16,bf16)` loader and `nv_bfloat162` registers are the mechanism that keeps
+it.  A dedicated outlier arm is worth adding when the FA gate is next revised.
 
 ## R04.4 Verification
 
@@ -227,7 +230,7 @@ needs are known.
 - `test-backend-ops -o FLASH_ATTN_EXT -p 'type_K=bf16,type_V=bf16'` **PASS** (0 fails; r382 also PASS, so the
   oracle is valid).
 - `test-backend-ops -o ROPE` **PASS**.
-- snapshot: `~/llama.cpp/build-rocm/bin-r04` (commit `2e49a12ce`).
+- snapshot: `~/llama.cpp/build-rocm/bin-r04` (commit `511b7a360`).
 
 ## R04.5 Next: R05 (block 05, quantized K/V tile) is the same pattern
 

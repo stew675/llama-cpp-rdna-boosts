@@ -93,15 +93,14 @@ instances and add the `bf16-bf16` (and quantized) rows to `generate_cu_files.py`
 `indexed_bias` and `use_kv_rows` parameters — the delivery's old kernel has neither, so taking "ours" would
 delete two upstream features.
 
-**DECISION (maintainer, 2026-11-29): confirm the re-port.**  It landed at R04 (`2e49a12ce`): the BF16 tile is
+**DECISION (maintainer, 2026-11-29): confirm the re-port.**  It landed at R04 (`511b7a360`): the BF16 tile is
 now a `bf16-bf16` instance on upstream's `flash_attn_load_tile_impl` plus two loader specialisations, the
 launcher's hardcoded `need_f16` is type-derived, and upstream's new fused `rms_norm_mul_rope` got a BF16
-destination arm.  **BF16 KV support itself is kept** — the cache type, the tile instance, the bf16 rope fusion
-and the (upstream) natively-bf16 vec kernel all work; what was not carried is the delivery's **native
-`v_dot2_f32_bf16` math variant** of the tile kernel, which is a different implementation detail from "BF16
-support".
+destination arm.  The delivery's native `v_dot2_f32_bf16` math variant of the tile kernel is **carried too**
+(`D1a`): with `T_vec_dot = nv_bfloat162` the KQ and PV phases keep BF16 registers and use the BF16 dot2
+instruction, so the cache's 8-bit exponent is never narrowed to F16.
 
-## D1a — the native-BF16 math variant of the tile kernel  ·  **DECIDED 2026-11-29: PORT IT — BF16 arithmetic is a correctness requirement**
+## D1a — the native-BF16 math variant of the tile kernel  ·  **DECIDED 2026-11-29 and LANDED at R04: BF16 arithmetic is a correctness requirement**
 
 The delivery's block-04 tile kernel kept K/Q in BF16 and used `v_dot2_f32_bf16` for both phases (with
 `v_perm_b32` row pairing, `T_KQ = nv_bfloat16`, a bf16 KQ conversion for the PV phase).  R04 re-expresses BF16
@@ -125,7 +124,7 @@ is the faithful choice and the perf cost measured so far is ≤ 1 % on one shape
 `git grep`); the converting path does not need them.  They stay until the maintainer's D1a call: used again if
 the native path is ported, removed at the final cut (zero tombstones) if it is not.
 
-**DECISION (maintainer, 2026-11-29): port the native BF16 path (option 2).**  The BF16 arithmetic was added
+**DECISION (maintainer, 2026-11-29): port the native BF16 path (option 2) — LANDED in R04 `511b7a360`.**  The BF16 arithmetic was added
 for **correctness** — BF16's 8-bit exponent holds logit/K–V outliers that F16 clamps or denormalises — so the
 converting path re-introduces exactly the limitation native BF16 exists to remove.  Matching greedy text and a
 passing op matrix at ordinary magnitudes are **not** evidence that the range is safe (the same class as "a
