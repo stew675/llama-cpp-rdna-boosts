@@ -37,6 +37,18 @@ unbuilt** rather than shipped, and the development tree is back at the T3 commit
 because the same shape -- "a half-populated table looks installed" -- is the class of defect that a green gate
 ladder does not see.
 
+**Decision taken on the blocker (maintainer, same session): foundation-first provisioning is the rule.**  The
+table's shape is the foundation (F1), and each entry is filled by the layer that owns it — the engine six, the
+FA family the seventh, at its own init — which only works with **per-entry setters** (a partial install is a
+legitimate state whose meaning is "that producer is not present", not a half-working struct swap).  Each
+consumer then owns its "producer absent" answer: `ggml_backend_cuda_fattn_stage_bound` answers **0** without the
+FA pointer, because a build without the FA family has no staging arena to reserve — identical to the
+native-pair branch, so the shipped build stays bit-identical and the FA-less build is inert rather than wrong.
+Recorded as **rule R3** in `FOUNDATIONS.md`, together with its two review consequences (do not delete an unused
+provision as "dead"; shape a table in the foundation and fill it per entry).  It is the same direction the
+closure rule wants — provisioning flows up the block order, usage flows down — and it is why the FA-less case
+is a legitimate build rather than an error.
+
 Nothing else changed: `patches/`, `release.json`, `optional/`, `beta/` untouched, and the dev tree is clean at
 its T3 state.
 

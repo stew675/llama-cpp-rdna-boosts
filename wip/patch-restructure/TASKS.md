@@ -158,8 +158,15 @@ Acceptance: the tree builds and is **bit-identical** to `bin-r382-ref` (nothing 
 > `moe_cache_residency` / `moe_cache_resident_bytes` were never in the symbol index — `measure.py`'s FUNC
 > regex misses a declaration whose return type sits on the previous line; hardening that is owed to T6).
 >
-> **The blocker, and why it is a decision rather than a chore:** the hook table cannot be installed with
-> `fattn_kv_pair_native_host = nullptr`.  That pointer answers `ggml_backend_cuda_fattn_stage_bound`, and a null
+> **DECIDED 2026-11-29 (maintainer, option 1 + rule R3):** the table's *shape* is a foundation (F1), and each
+> entry is **filled by the layer that owns it** — the engine fills six, the FA family fills
+> `fattn_kv_pair_native_host` at its own init.  That means **per-entry setters** (a partial install is a
+> legitimate state, not a half-working struct swap), and each consumer defines its "producer not present"
+> answer explicitly: `ggml_backend_cuda_fattn_stage_bound` answers **0** when the pointer is absent, because a
+> build without the FA family has no staging arena to reserve — the same answer as the native-pair branch, so
+> the shipped build is bit-identical and the FA-less build is merely inert.
+>
+> **The hazard this replaced:** installing the whole struct at once with `fattn_kv_pair_native_host = nullptr`.  That pointer answers `ggml_backend_cuda_fattn_stage_bound`, and a null
 > entry there would make it report a non-zero bound again — issue #367's flat reserve, **eight layers of
 > offload on a 12 GiB card**.  A table is therefore complete-or-absent: either the FA family (F3) also installs
 > that one pointer when it initialises, or the hooks TU keeps that single call direct until the FA step lands.
