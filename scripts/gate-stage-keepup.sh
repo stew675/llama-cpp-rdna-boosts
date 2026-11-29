@@ -88,12 +88,12 @@ run_arm() {
     ( cd "$MODEL_DIR" && env HIP_VISIBLE_DEVICES="$DEV" MOE_HOST_POOL_RAM_PCT=85 MOE_HOST_LIMIT_FRAC=85 \
         GGML_CUDA_SLAB_HEADROOM_MIB=1536 MOE_GATHER_NSPLIT=4 MOE_EXPERT_HEATMAP=0 \
         GGML_CUDA_SLAB_STATS=1 "$@" \
-        timeout 900 "$CLI" "${common[@]}" > "$tlog" 2>&1 )
+        timeout 420 "$CLI" "${common[@]}" > "$tlog" 2>&1 )
     local trc=$?
     ( cd "$MODEL_DIR" && env HIP_VISIBLE_DEVICES="$DEV" MOE_HOST_POOL_RAM_PCT=85 MOE_HOST_LIMIT_FRAC=85 \
         GGML_CUDA_SLAB_HEADROOM_MIB=1536 MOE_GATHER_NSPLIT=4 MOE_EXPERT_HEATMAP=0 \
         GGML_CUDA_SLAB_STATS=1 "$@" \
-        timeout 900 "$CLI" "${common[@]}" -lv 4 > "$clog" 2>&1 )
+        timeout 420 "$CLI" "${common[@]}" -lv 4 > "$clog" 2>&1 )
     local crc=$?
     if [ $trc -ne 0 ] || [ $crc -ne 0 ]; then
         say "  [$tag] llama-cli exit $trc/$crc (see $OUT/$tag.*.log)"
