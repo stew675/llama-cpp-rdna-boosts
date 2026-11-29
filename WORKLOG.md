@@ -45,6 +45,11 @@ to stock r379; the `all` build of the whole set at the tip.
 lines for this tag; their resolution is verified with `scripts/build-containers.sh --verify-only` once it reports
 (issue #364's rule: a push's exit status is not proof).
 
+**The PR reply** is posted on #380 (`#issuecomment-7250359410`): the four-arm table, what shipped and the two changes to
+the contributor's patch, the two things his repro exposed that it does not cover (the pinned `id_slot` gap — live in the
+DEFAULT configuration — and the pre-existing red `test_systemone_shared_prompt`), the gate list, how to get r380, and a
+request to re-run his 130K-agent MTP shape and a pinned-slot variant.
+
 ## 261129.006 (r380) -- PR #380 folded into block 12 (the idle slots are saved and cleared BEFORE the prompt-cache restore), plus two block-16 amendments the reproduction found
 
 **What arrived.**  Contributor PR #380 (`briansp2020`): with `--cache-idle-slots` on a unified KV cache and the lazy
