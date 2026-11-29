@@ -52,6 +52,23 @@ wins over the 10.2 tree's headers.  The right script is `~/bin/build-llama-rocm-
 enumerates **one** device on fingon (`HIP_VISIBLE_DEVICES=1` reports no device), so only gfx1100 device 0 could be
 measured.
 
+**The build-script defects that verification exposed are repaired (fingon's `~/bin`).**
+`build-llama-rocm-714` there was an old 139-line variant with two defects: it hardcoded `-B build-rocm` with an
+unconditional `rm -rf build-rocm` (so a test build wiped the box's canonical one), and it had **no include-order
+guard**, so pointing it at another ROCm tree compiled Fedora's `/usr/include/hip` (ROCm 7.1) headers against that
+tree's libraries and died in `amd_hip_bf16.h` with `__ocml_exp10_f32` undeclared.  It is now the primary box's
+canonical script, adapted for the box: `ROCM_714="${ROCM_714:-/opt/rocm-7.14-gfx1100}"` (the tree is overridable
+now, which is what the guard makes safe), `BUILD_DIR` overridable with `build-rocm` kept as the default because
+other programs on the host name it, `gfx1100` targets, the re-toolchain refusal, and both guard checks (the flag
+reaches the HIP compile line, and the compiler really resolves `<hip/hip_bf16.h>` from the tree).  The pre-repair
+file is kept as `~/bin/build-llama-rocm-714.bak-pre-r381`.  Verified three ways: the guard **fires** when
+`EXTRA_CMAKE_FLAGS` clobbers `CMAKE_HIP_FLAGS` (`flags.make does not carry -isystem...`, loudly, before any
+compile); the case that used to fail now **builds** (`ROCM_714=/opt/rocm-10.2.0-gfx1100`, 0 errors); and the native
+7.14 default still builds and runs (`--version` reports Clang 23.0.0, i.e. the 7.14 toolchain).  Both builds pass
+`check-shlib-symbols.sh` (16 libraries, every symbol resolved).  fingon's `build-llama-rocm-102` is left alone: it
+already carries the guard and works, though it is an older variant than the primary's (no UI options, a pinned
+`JOBS=16`, no `GGML_HIP_NO_VMM=OFF`), which is worth aligning at some point rather than today.
+
 **Still not verified on gfx1151 (the Strix Halo APU), and that is stated rather than implied.**  What was checked for
 the other arches is the part that could break them: the new translation unit compiles for **gfx1100 and gfx1151** with
 the delivery's own compile flags (`-fsyntax-only`, both `--offload-arch`), and no symbol is added to any shared
