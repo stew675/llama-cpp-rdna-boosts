@@ -14,7 +14,7 @@ answered · `MERGE` = resolved inside the rung (recorded in `RUNGS.md`, not a qu
 
 ---
 
-## D4 — upstream's GDN replay replaces the snapshot rollback block 03 bounds  ·  **OPEN**
+## D4 — upstream's GDN replay replaces the snapshot rollback block 03 bounds  ·  **DECIDED 2026-11-29: keep the union; the final A/B decides**
 
 **Claim.**  Block 03's chunked GDN prefill carries a K-snapshot rollback: `ggml_gated_delta_net(ctx, ..., K,
 n_rs_batch)` writes up to K per-token state snapshots, and the chunked kernel may skip them when the batch is
@@ -47,9 +47,11 @@ is deprecated, and `llama-context.cpp` turns `rs_replay` on automatically for ev
    undo an upstream correctness/design change to preserve a mechanism upstream deliberately replaced, and the
    replay model uses **one** state plane (less memory) instead of K+1.
 
-**Needs the maintainer because:** option 1 deletes delivery code (the snapshot bound and its API/op-param
-plumbing), and it changes which rollback model the delivery's own gates exercise.  R03 currently ships option
-2 (union), so the ladder is not blocked either way.
+**DECISION (maintainer, 2026-11-29): option 2 for now — keep the union exactly as R03 landed it.**  The snapshot
+path stays in the tree through the climb; at the **final rung**, run an A/B (replay vs the snapshot fallback on
+the delivery's own MTP/rollback shapes, plus the chunked-prefill arms) and let the measurement decide whether
+the snapshot is retired (**removed from code, zero tombstones**) or kept.  Record the A/B in `RUNGS.md`
+(§R18) and `WORKLOG.md` at that point.  Nothing in this entry asks to drop code now.
 
 **Open question for option 1:** do `gate-spec-*`/`gate-kv-*` arms still non-vacuously reach a *rollback* (they
 must, via replay), and does `n_rs_batch`'s meaning move to upstream's `rs_max`?  A short gate sweep is owed
@@ -57,7 +59,7 @@ before the final cut either way.
 
 ---
 
-## D1 — upstream parameterises the tile/mma FA instances by K/V type  ·  **PAUSED at R04 — ask before the re-port**
+## D1 — upstream parameterises the tile/mma FA instances by K/V type  ·  **DECIDED 2026-11-29: re-port onto upstream's loader; stay close to mainline**
 
 `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, 75 files) makes the tile and mma template
 instances K/V-typed (`fattn-tile-instance-<tk>-<tv>-dkq..-dv..`) and instantiates **only `f16-f16`**
@@ -82,9 +84,11 @@ instances and add the `bf16-bf16` (and quantized) rows to `generate_cu_files.py`
 `indexed_bias` and `use_kv_rows` parameters — the delivery's old kernel has neither, so taking "ours" would
 delete two upstream features.
 
-**Why ask:** R04 is 29 conflict regions in the delivery's core prefill FA path and the re-port is a dedicated
-session's work.  It deletes nothing, but it is large enough that the maintainer should confirm the direction
-(and whether to keep the delivery's `n_rs_batch`/snapshot API from D4 in the same pass).
+**DECISION (maintainer, 2026-11-29): confirm the re-port.**  The delivery keeps its native-BF16/quantized
+**prefill** FA, but it is re-expressed as upstream `type_K`/`type_V` instance rows and loader specialisations
+rather than a second FA implementation — the maintainer's explicit preference is to stay close to mainline here.
+The pre-rebase binaries (`bin-r382`) remain the A/B reference for the ported path.  `n_rs_batch`/the snapshot API
+is handled under D4 (keep the union; final A/B), not in this rung.
 
 ## D2 — the fusion dispatcher moved out of `ggml-cuda.cu`  ·  **OPEN (at R08/R10)**
 

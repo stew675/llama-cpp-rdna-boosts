@@ -16,7 +16,7 @@ Expect: clean, `rebase-r383`, tip **`160543524`** (`block 03`), four commits on 
 | item | value |
 |---|---|
 | rungs landed | **R00, R01, R02, R03** (blocks 00–03) |
-| next rung | **R04 — block 04 `a81c2620b`, PAUSED at the structural FA collision** (`RUNGS.md` §R04, `DECISIONS.md` D1).  The cherry-pick was aborted; start it fresh once the D1 direction is confirmed |
+| next rung | **R04 — block 04 `a81c2620b`, re-port CONFIRMED 2026-11-29** (D1: re-express the BF16/quantized tile FA on upstream's typed loader, stay close to mainline).  The previous cherry-pick was aborted; start fresh |
 | shipping reference / older A/B | `~/llama.cpp/build-rocm/bin-r382`, `bin-r381` |
 | per-rung snapshots | `bin-r03` (R03).  Snapshot each rung as `bin-rNN` from R04 on |
 | coherence reference | `100 chars sha=1c5d32ac537d` (`Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`) |
@@ -42,6 +42,7 @@ Expect: clean, `rebase-r383`, tip **`160543524`** (`block 03`), four commits on 
 
 ## §2 Open decisions
 
-`DECISIONS.md`: **D4 is OPEN** (upstream GDN replay vs the delivery's snapshot rollback — R03 ships the union,
-so the ladder is not blocked).  D1/D2/D3 are pending at R04/R05, R08/R10, R11.  Stop and ask the maintainer
-before deleting delivery code; record the answer in `DECISIONS.md` and the rung in `RUNGS.md`.
+`DECISIONS.md`: **D4 DECIDED** — keep the union; the A/B at the final rung decides whether the snapshot is
+retired (zero tombstones).  **D1 DECIDED** — re-port the BF16/quantized tile FA onto upstream's typed loader,
+close to mainline.  D2/D3 are pending at R08/R10 and R11.  Stop and ask before deleting delivery code; record
+the answer in `DECISIONS.md` and the rung in `RUNGS.md`.
