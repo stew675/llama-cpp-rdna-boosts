@@ -1,4 +1,4 @@
-From 72db732c8ab20fb59d49f5270c64da156143a3aa Mon Sep 17 00:00:00 2001
+From 9dc922d8731addcbee6f1f21efc8a9564857e412 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Wed, 21 Oct 2026 10:40:32 -0500
 Subject: [PATCH 09/18] rdna-boosts: block 09: host-resident MoE (iface,
@@ -80,7 +80,7 @@ Reported-by: plchldr <plchldr@users.noreply.github.com>
  common/CMakeLists.txt                         |    2 +
  common/arg.cpp                                |   96 +-
  common/common.cpp                             |  337 +-
- common/common.h                               |   92 +-
+ common/common.h                               |  101 +-
  common/draft-reserve.cpp                      |  236 +
  common/draft-reserve.h                        |   44 +
  common/fit.cpp                                |  501 +-
@@ -147,7 +147,7 @@ Reported-by: plchldr <plchldr@users.noreply.github.com>
  tests/test-backend-tensor.cpp                 |    3 +
  tools/cli/cli.cpp                             |    6 +
  tools/llama-bench/llama-bench.cpp             |   65 +-
- 70 files changed, 19018 insertions(+), 548 deletions(-)
+ 70 files changed, 19027 insertions(+), 548 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
@@ -765,7 +765,7 @@ index b71a0b05e..b5bd5e3d1 100644
      // issue #238: a multimodal projector feeds 2-D (M-RoPE) positions into this context, and the packed KQ
      // mask must be part of the compute reserve for those.  Without a projector the context only ever sees
 diff --git a/common/common.h b/common/common.h
-index c686d1258..fae3744ad 100644
+index c686d1258..d4ccf3899 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -20,6 +20,7 @@
@@ -785,7 +785,7 @@ index c686d1258..fae3744ad 100644
  
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
-@@ -419,6 +422,28 @@ struct common_params_speculative {
+@@ -419,6 +422,37 @@ struct common_params_speculative {
          return !draft.mparams.empty();
      }
  
@@ -800,6 +800,13 @@ index c686d1258..fae3744ad 100644
 +        return uses_dft() && (has_dft() || has_mtp());
 +    }
 +
++    // KEEP THIS LIST COMPLETE.  Every type that drafts with a model must be named here or `-md` is ignored
++    // silently (only a WRN is printed) -- which is exactly what happened to `draft-dflash2`/`draft-lilicorr`:
++    // upstream #32016 added both types after this predicate was written, `need_n_rs_seq()` below was extended at
++    // the re-base and this list was not, so `--spec-type draft-dflash2 -md <head>` loaded no drafter at all
++    // (`wip/state-stage-per-device`, found 2026-11-28).  The set is "every enum value whose impl drafts with a
++    // model", i.e. everything above the n-gram block except NONE: the n-gram types and NONE are model-free by
++    // construction, and a new model-drafting type must be added HERE and to `need_n_rs_seq()` in one change.
 +    bool uses_dft() const {
 +        return std::any_of(types.begin(), types.end(), [](auto t) {
 +            return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
@@ -807,14 +814,16 @@ index c686d1258..fae3744ad 100644
 +                   t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
 +                   t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE ||
 +                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
-+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
++                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
++                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
++                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
 +        });
 +    }
 +
      bool has_mtp() const {
          return std::any_of(types.begin(), types.end(), [](auto t) {
              return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
-@@ -527,6 +552,21 @@ struct common_params {
+@@ -527,6 +561,21 @@ struct common_params {
  
      enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
  
@@ -836,7 +845,7 @@ index c686d1258..fae3744ad 100644
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
  
-@@ -614,6 +654,16 @@ struct common_params {
+@@ -614,6 +663,16 @@ struct common_params {
      bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
      bool kv_unified        = false; // enable unified KV cache
  
@@ -853,7 +862,7 @@ index c686d1258..fae3744ad 100644
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
      bool verbose_prompt    = false; // print prompt tokens before generation
      bool display_prompt    = true;  // print prompt before generation
-@@ -962,6 +1012,33 @@ std::string wstring_to_utf8(const std::wstring & str);
+@@ -962,6 +1021,33 @@ std::string wstring_to_utf8(const std::wstring & str);
  std::string common_get_env(const std::string & name);
  void        common_set_env(const std::string & name, const std::string & value);
  
@@ -887,7 +896,7 @@ index c686d1258..fae3744ad 100644
  //
  // Filesystem utils
  //
-@@ -1039,12 +1116,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1039,12 +1125,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {
@@ -910,7 +919,7 @@ index c686d1258..fae3744ad 100644
      common_sampler * sampler(llama_seq_id seq_id);
      void reset_samplers();
  
-@@ -1057,7 +1143,7 @@ private:
+@@ -1057,7 +1152,7 @@ private:
  
  using common_init_result_ptr = std::unique_ptr<common_init_result>;
  
@@ -919,7 +928,7 @@ index c686d1258..fae3744ad 100644
  
  struct llama_model_params   common_model_params_to_llama  (      common_params & params);
  struct llama_context_params common_context_params_to_llama(const common_params & params);
-@@ -1324,6 +1410,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
+@@ -1324,6 +1419,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
  inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
      // keep strings alive and avoid leaking memory by storing them in a static list
      static std::list<std::string> buft_override_strings;

@@ -21,7 +21,14 @@
 >   reach `staged` 440).
 > * A 1-GPU inertness arm exists on Flash-Next itself: `-ncmoe 48 -lme mirror --lazy-mode off` fits the 70 GiB
 >   IQ3_XXS tree in one card, and the campaign's code is inert there (no per-device line, no `d2h:` line, text equal
->   to the synchronous arm).
+>   to the synchronous arm).  The 245.6 MiB flush's one 0.9 GiB/s reading in the first such run is **not**
+>   reproducible and **not** expert-streaming contention: the same shape repeats at 13.95 / 13.96 / 11.21 / 11.66 ms
+>   and a 5 s idle gap moves nothing (`logs/step7-2026-11-28/SUMMARY.md`).
+> * **The delivery moved under the campaign (same day):** block 09 was amended for the `uses_dft()` drift this session
+>   found (`draft-dflash2`/`draft-lilicorr` were not in the predicate, so `--spec-type draft-dflash2` loaded no draft)
+>   -- `WORKLOG.md` 261128.022, `patches/README.md` block 09.  The delivery tip is now `3a4a96b61` (tree `8e21d5625`),
+>   `~/llama-scratch` sits on that tip **plus** `steps/0000..0007`, and the campaign's recorded arms remain valid: the
+>   amendment touches only `common/common.h`'s speculative-type predicate, which no state/output arm uses.
 
 **Read this first, then the campaign [README](README.md) (§0-§9 = the live plan), then the step SUMMARY under
 `logs/stepN-2026-11-28/` for whichever step you are touching.**  This file exists so a cold session can continue

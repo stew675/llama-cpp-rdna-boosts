@@ -551,6 +551,18 @@ per-row dot product is unchanged by construction).  Do not add a KLD arm for it 
 observed: an arm that never fires passes vacuously.  The same gap is recorded in the r304 release entry and in
 the PR #322 reply, so it is a stated limitation, not a claim.
 
+### #393 — `draft-lilicorr` has no arm on this box: the type is now loadable, the driver is unexercised (r378)
+
+**Accepted limitation** (r378 amendment, `WORKLOG.md` 261128.022).  `uses_dft()` now names `draft-dflash2` and
+`draft-lilicorr` (block 09 amendment), so `--spec-type draft-lilicorr -md <head>` loads its drafter instead of being
+ignored -- but there is **no LiliCorr head on this box**, so only the DFlash2 half of the fix has an arm
+(`--spec-type draft-dflash2 -md Qwen3.6-35B-A3B-DFlash2-Q8_0.gguf` -> `draft acceptance = 0.95833`, text equal to the
+`-md`-alone auto-detect arm and to the plain no-drafter arm).  What would close it: any LiliCorr (or DFlash/DFlash2-with-
+scorer) GGUF, then the same four-arm shape -- `--spec-type draft-lilicorr -md <head>`, `-md` alone, `--spec-type none
+-md`, and no `-md` -- with identical greedy text on the first three and the `none` arm's one WRN; the drafting arm must
+show a `draft acceptance` line and `DFlash target features`.  Nothing else is owed: the predicate is a list over
+implementations that already shipped, and the delivery builds and validates with it.
+
 ### No handle — TQ1_0 / TQ2_0 (`MUL_MAT_ID`, draft decoding, a non-AVX2 CPU reference)
 
 Block 17's `MUL_MAT_ID` is **not implemented**: a TQ (ternary) MoE keeps its expert tables on the CPU backend by

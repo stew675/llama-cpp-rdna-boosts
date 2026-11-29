@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261128.022 (r378 amendment) -- block 09: `uses_dft()` now names `draft-dflash2` and `draft-lilicorr` -- the re-base forgot them, and an arm was measuring `none` in their name
+
+**The defect.**  `common_params_speculative::uses_dft()`/`has_aux()` (delivery code, block 09, 2026-10-21) gate the draft
+model's load, its context, the MoE draft reserve and the preload.  Upstream **#32016** (`32bdc3a89`, 2026-11-14)
+introduced the `draft-dflash2` and `draft-lilicorr` *types*; the r328 re-base extended `need_n_rs_seq()` in the same
+struct and left `uses_dft()` as it was.  So `--spec-type draft-dflash2 -md <head>` loaded **no drafter** (one WRN,
+"no enabled speculative type drafts with a model") and every such arm silently measured `--spec-type none` -- which is
+exactly what `wip/prefill-decode-arms-v2` recorded on 2026-11-24 ("`none` == `draft-dflash2`", read there as evidence
+that the arm allocated no second compute buffer).  Found while building a speculator arm for
+`wip/state-stage-per-device` (r378), reproduced against `bin-r378base`.
+
+**The fix** (block 09 amended, `common/common.h` only): both types join the predicate, with a comment that `uses_dft()`
+and `need_n_rs_seq()` must move together when a new model-drafting type arrives.  **Verified at the amended tip**
+(`3a4a96b61`, tree `8e21d5625`): `--spec-type draft-dflash2 -md <DFlash2 head>` now drafts --
+`draft acceptance = 0.95833 (23 accepted / 24 generated)`, identical to the `-md`-alone auto-detect arm and the same
+greedy text (`sha c79283fa2303`, and the same text as the plain no-drafter arm); `--spec-type none -md` still ignores
+the drafter (its one WRN) and a no-`-md` run is unchanged.  `draft-lilicorr` follows the same path but has no arm on
+this box (no LiliCorr head -- `TODO`).
+
+**The cut.**  `~/llama.cpp`'s block 09 was amended (`git commit --amend`, author and date preserved) and blocks
+10-0300 replayed onto it (`git rebase --onto`, clean); the working chain's tip moved `d4dd34a93 -> 3a4a96b61` and its
+tree `976fd14dc -> 8e21d5625`, with **only `common/common.h`** differing.  `patches/` regenerated from it (0009's body
+plus the `From` lines 0010-0300), `rdna-boosts-all.patch` regenerated, and `release.json` refreshed with the canonical
+chain rebuilt from the new patches by `scripts/apply-all.sh` at `919794500`: **tip `1395b8cbe`, tree `8e21d5625`**, and
+the two optional artifacts' trees refreshed (they still cut and apply strictly on the new default tree; `0100` alone
+`2d7fb0a09`, `0101` alone `26cac2b27`, both `2ada31312`).  `scripts/validate-set.sh` **green** end to end (checksums,
+fresh-tarball strict apply, conflict scan, both optional artifacts, the file-set reconciliation 582 files / 193 defines /
+609 envs / 14 options with 0 unexplained, and the system-header closure check).
+
+**State of the record.**  The `release` label stays `v18-919794500-r378` and the r378 tag's artifacts are unchanged, so
+the in-tree `patches/`, `rdna-boosts-all.patch` and `release.json` are **ahead of the tag** and ride the next cut --
+which is the upstream re-base already scheduled for 2026-11-29 (announced by the maintainer), so no revision is spent on
+this.  The fork's `rdna-boosts` branch and the container images are part of a release, not of an amendment; both stay
+with r378 until that cut.  `wip/prefill-decode-arms-v2`'s 2026-11-24 row is *annotated by this entry*, not rewritten
+(dated records are not edited in place), and `TODO` now carries the `draft-lilicorr` arm as an accepted limitation.
+
 ## 261128.021 (r379-wip) -- `state-stage-per-device` STEP 7.1: the per-device state stage is the DEFAULT, and the kill switch reproduces r378 exactly
 
 **What.**  `steps/0007-default-on.patch`: `state_stage_dev_on()` reads `e == nullptr || atoi(e) != 0`, so the per-device

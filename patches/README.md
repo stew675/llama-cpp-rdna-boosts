@@ -2257,6 +2257,23 @@ stock-relative `llama-batched-bench -npl 1,4,8` arm.
 
 ## Block 09 — host-resident MoE: iface, scheduler, expert cache, staging rings
 
+> **Amendment 2026-11-28 (`common/common.h`): `uses_dft()` names EVERY model-drafting speculative type —
+> `draft-dflash2` and `draft-lilicorr` were missing.**  `uses_dft()`/`has_aux()` (this block, 2026-10-21) gate the
+> draft model's load, its context and the draft reserve; upstream **#32016** (`32bdc3a89`, 2026-11-14, re-based at
+> r328) introduced both *types*, and the re-base extended `need_n_rs_seq()` — twenty lines below in the same struct —
+> but not `uses_dft()`.  Consequence, measured: `--spec-type draft-dflash2 -md <head>` loaded **no drafter at all**
+> (only a WRN, "no enabled speculative type drafts with a model"), so such an arm silently measures `--spec-type none`;
+> `wip/prefill-decode-arms-v2` recorded exactly that on 2026-11-24 ("`none` == `draft-dflash2`") and the finding was made
+> in `wip/state-stage-per-device` (r378) while building a speculator arm.  The fix adds both types and a comment that
+> the list and `need_n_rs_seq()` must move together (a new model-drafting type goes in both, one change).
+> **Verified at the tip**: `--spec-type draft-dflash2 -md <DFlash2 head>` now loads the drafter and reads
+> `draft acceptance = 0.95833 (23 accepted / 24 generated)` — identical to the `-md`-alone auto-detect arm, same greedy
+> text (`sha c79283fa2303` on both) and the same text as the plain no-drafter arm; `--spec-type none -md <head>` still
+> ignores the drafter with its one WRN, and a run with no `-md` is unchanged.  `draft-lilicorr` takes the same path but
+> has **no arm on this box** (no LiliCorr head to load — `TODO`) .  No gate moved: this is a predicate over
+> already-shipped implementations, and `validate-set.sh` (checksums, fresh-tarball strict apply, optional artifacts,
+> the file-set reconciliation) is green on the amended set.
+
 > **r369 amendment (promotion of `archive/work/flash-next-prefill/`): the H2D staging transport is a PIPELINE, and the
 > scheduler now chooses between it and the gather by MEASUREMENT.**  Folded in from the campaign as one layer over
 > the blocks whose territory it touches (09 gets the scheduler, the cache engine and the iface; 10 the slab/region;

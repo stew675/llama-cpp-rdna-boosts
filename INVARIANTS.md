@@ -4506,10 +4506,15 @@ Measured on the step-5 tree with the census on (`LLAMA_STATE_TIMING=1`; in `llam
 4. **A census line must name its tensor.**  Two different reads here are the *same* size and row shape (a verify-batch
    logits read and a batch-embeddings read are both `496640 B x N rows`), so a row count cannot identify the read and
    the name is the field that makes the census readable.  `d2h:` now leads with it.
-5. **`--spec-type draft-dflash2` does not load a draft on this build**: `common_params_speculative::uses_dft()` does
-   not list `COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2`, so `-md` is ignored with a WRN ("no enabled speculative type
-   drafts with a model").  The arm that works is `-md <dflash2 gguf>` **with no `--spec-type`** (the GGUF's `dflash`
-   arch auto-detects `draft-dflash`, and the loaded head picks the driver).  Reported, not changed here.
+5. **`--spec-type draft-dflash2` loaded no draft (FIXED 2026-11-28, block 09 amendment)**: `uses_dft()` did not list
+   `COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2` (nor `…_LILICORR`), so `-md` was ignored with a WRN ("no enabled
+   speculative type drafts with a model") and such an arm silently measured `--spec-type none` -- which is what
+   `wip/prefill-decode-arms-v2` recorded on 2026-11-24 as "`none` == `draft-dflash2`".  Upstream #32016 added both
+   types after the predicate was written and the r328 re-base extended `need_n_rs_seq()` but not `uses_dft()`; the
+   predicate now names them, and at the amended tip `--spec-type draft-dflash2 -md <head>` drafts
+   (`draft acceptance = 0.95833`, text `c79283fa2303`, equal to the auto-detect arm) while `--spec-type none -md`
+   still ignores the drafter.  The working `-md <dflash2 gguf>`-alone invocation (arch auto-detect -> `draft-dflash`)
+   is unchanged.  `draft-lilicorr` has no arm here (no head on the box, `TODO`).
 6. **A pre-existing abort, reproduced on `bin-r378base` and localised**: `llama-bench -p 512 -n 0 -embd 1` on
    **Flash-Next** trips `ggml-backend.cpp:817 GGML_ASSERT(offset + size <= ggml_nbytes(tensor))` from `decode`.  A
    one-off probe (reverted) names the read: `result_embd_pooled`, `ne = [2560, 512, 1, 1]` (5 242 880 B), read as 512
