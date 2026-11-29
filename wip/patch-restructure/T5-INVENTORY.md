@@ -1,0 +1,86 @@
+# T5-INVENTORY — the F5/F6 footprint, measured (2026-11-29, dev tree `d04cd31ba`)
+
+T5 moves the runtime features and the model/loader/context seams (F5/F6).  This file is its *measurement*, the
+same way `LAYER-MAP.md` was T2's: what the delivery actually adds to each upstream F5/F6 file, by block, so the
+order of work is chosen from numbers and not from the layer map's prose.
+
+Reproduce:
+
+```bash
+python3 - <<'EOF'
+import glob, re, collections
+FILES = ["src/llama-context.cpp","src/llama-kv-cache.cpp","src/llama-model-loader.cpp",
+         "src/llama-model.cpp","src/llama-graph.cpp","src/llama-ext.h","src/llama-cparams.h"]
+for p in sorted(glob.glob("patches/0*.patch")):
+    blk, txt = p.split("/")[-1][:4], open(p, errors="replace").read()
+    for m in re.finditer(r'^diff --git a/(\S+) b/(\S+)\s*$(.*?)(?=^diff --git |\Z)', txt, re.M|re.S):
+        if m.group(2) in FILES:
+            print(blk, m.group(2), sum(1 for l in m.group(3).split("\n") if l.startswith("+") and not l.startswith("+++")))
+EOF
+```
+
+## 1. What T5 is NOT: it pays no layer debt
+
+The layer-closure read on the restructured tree (`measure.py --relocate`, 66 rows) contains **no F5/F6 upward
+reference except the 7 late-bound proc-address lookups** (`LAYER-MAP.md` §5.3, explicitly deferred: no compile- or
+link-time dependency, and the caller handles `nullptr`).  So T5 is **not** a layer-closure task.  What it buys is
+**re-base surface**: how much of upstream's hot generic files a re-base has to re-resolve by hand.
+
+That distinction decides whether T5 should move code at all, and it is the maintainer's call (the campaign's
+standing directive: delivery code is presumed load-bearing, and rule 13's burden of proof sits on any change).
+
+## 2. The footprint: 9 356 added lines in 7 upstream files
+
+| file | total | blocks (block: added lines) |
+|---|---:|---|
+| `src/llama-context.cpp` | **3249** | 0012:1590 0005:620 0010:446 0009:381 0000:92 0002:61 0014:29 0013:18 0003:5 0011:4 0300:3 |
+| `src/llama-model-loader.cpp` | **2659** | 0014:865 0015:803 0009:684 0000:164 0012:94 0011:49 |
+| `src/llama-kv-cache.cpp` | **2035** | 0014:1346 0012:359 0005:275 0011:50 0009:5 |
+| `src/llama-model.cpp` | 918 | 0009:304 0014:212 0013:149 0012:107 0010:65 0011:44 0000:17 0002:8 0300:7 0003:5 |
+| `src/llama-graph.cpp` | 297 | 0005:152 0003:80 0012:28 0011:22 0010:8 0013:7 |
+| `src/llama-ext.h` | 171 | 0014:90 0010:40 0012:20 0009:11 0002:10 |
+| `src/llama-cparams.h` | 27 | 0009:11 0014:9 0005:4 0013:2 0002:1 |
+
+By feature (summing the block's cells):
+
+| block | feature | F5/F6 lines | its own gate |
+|---|---|---:|---|
+| 0014 | streamed KV (`--kv-window`, attendance pool, MTP draft ring) | ~2551 | `gate-kv-residency.sh`, `gate-spec-draft-window.sh` |
+| 0012 | campaign remainder (CPU wins, state copy, Meta split state) | ~2198 | `gate-seqpar.sh`, `gate-state-pipe.sh` |
+| 0015 | UMA GTT expert store | 803 | `gate-uma-experts.sh` |
+| 0009 | host-resident MoE (iface, cache, pool) | ~1385 | `gate-host-pool.sh`, `gate-moe-promise.sh` |
+| 0005 | FA band, native K/V, GQA-6 fold | ~1051 | `gate-gqa6-fold.sh`, `gate-prefill-logits.sh` |
+| 0010 | slab, fusion dispatcher, graph capture | ~527 | `gate-graph-replay-width.sh`, `gate-node-budget.sh` |
+| 0013 | MTP draft vocabulary subset | ~176 | `gate-mtp-dev-rows.sh` (partial) |
+| 0000/0002/0003/0011/0300 | foundation, adaptive MTP, chunked GDN, qwen4exp, `-sm relaxed-tensor` | ~460 | as their own steps |
+
+## 3. `common/arg.cpp` is already in the sanctioned seam form — do not move it
+
+399 added lines, 11 blocks.  Shape histogram of the added lines: **124 are help/example strings** (`"…",` and
+`.set_examples`), **11 are `add_opt(common_arg(...))` registrations**, **8 are the `[](common_params &, const
+std::string &)` handler lambdas** (validation + the param assignment: 7 `throw std::invalid_argument`), the rest is
+punctuation.  So the file already satisfies T5's stated form — *one registration line + a small handler* — and its
+11-block contention is **inherent**: upstream's `arg.cpp` is the only place an option can be registered.  There is
+nothing to move here, and no seam header would help.
+
+## 4. What the measurement implies (for the sequencing decision)
+
+1. **The large bodies are the work, and they are the least-gated code in the delivery.** `llama-context.cpp`
+   (3249), `model-loader.cpp` (2659) and `kv-cache.cpp` (2035) hold real feature logic (a 1590-line block 12
+   body; 865 + 803 lines of the expert-store/streamed-KV loaders; 1346 lines of the KV region mirror).  Moving
+   them is a *re-expression* of delivery code under rule 13, so each move owes its feature's gate plus a measured
+   A/B — and a wrong move here is invisible to text (it is loader/context plumbing).
+2. **The features with the strongest existing gates are the cheapest to move safely.** 0014 (streamed KV) and
+   0015 (GTT store) both have dedicated gates that exercise their code directly; 0012's state-copy and Meta
+   split-state halves have `gate-state-pipe.sh` / `gate-seqpar.sh`.
+3. **A "one seam header + one handler call per hook" split is only meaningful where the delivery logic is
+   self-contained.** Several of these bodies are *not* (they interleave with upstream's own context/loader flow at
+   many points — e.g. the block-12 body in `llama-context.cpp`), and splitting those into a delivery TU means
+   passing upstream state through an opaque handle: a large diff with no gate that can see it.
+
+**Recommendation (needs the maintainer's decision):** do not relocate F5/F6 for its own sake.  Take the
+`common/arg.cpp` result as the model — *the seam form is satisfied where the handler is small, and contention
+there is inherent* — and spend T5's effort on the two features whose bodies are self-contained **and** gated
+(0014 streamed KV, then 0015 GTT store), leaving the interleaved bodies in place with a recorded reason.  The
+alternative ordering (T6 first, so T7's block-level checker is green and the re-cut is not waiting on T5) is at
+least as defensible, and cheaper.

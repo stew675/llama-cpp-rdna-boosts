@@ -239,6 +239,18 @@ symbol-set equality for the family's TU (`ACCEPTANCE.md` §3).
 
 ## T5 — Move the runtime features and the model/loader seams  ·  needs T4
 
+> **Status 2026-11-29: MEASURED, awaiting a sequencing decision.**  [`T5-INVENTORY.md`](T5-INVENTORY.md) is the
+> scope: **9 356 added lines in 7 upstream F5/F6 files**, by block/feature, and two results that change the
+> task's shape.  (1) **T5 pays no layer debt** — the closure read has no F5/F6 upward reference except the 7
+> late-bound lookups (§5.3, deferred), so this is a *re-base-surface* task, which is the maintainer's call and
+> not a gate outcome.  (2) **`common/arg.cpp` is already in the sanctioned seam form** (11 registrations, 8 small
+> handler lambdas, 124 help-text lines) and its contention is inherent — upstream's `arg.cpp` is the only
+> registration point, so there is nothing to move there.  The bodies that remain are the least-gated code in the
+> delivery (`llama-context.cpp` 3249, `model-loader.cpp` 2659, `kv-cache.cpp` 2035), where a move is a
+> re-expression under rule 13 and owes its feature's gate plus a measured A/B.  The inventory's recommendation:
+> move only the self-contained, gated features (0014 streamed KV, then 0015 GTT store) and record why the
+> interleaved bodies stay.
+
 Same discipline for `F5`/`F6` (streamed KV, GTT store, server, speculator, CLI/args, model/graph/context).
 These are the areas with the worst contention (`common/arg.cpp` 11 blocks, `src/llama-context.cpp` 11,
 `src/llama-model.cpp` 10); the seam form for them is *one option registration line + one handler call*, and
