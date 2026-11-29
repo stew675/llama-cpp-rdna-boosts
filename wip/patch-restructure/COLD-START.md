@@ -15,7 +15,7 @@ oracle was measured), `TASKS.md` (the ordered plan, T1-T8).
 | **T1** pristine r382 reference | ✅ **accepted.** Tree `~/llama-r382-ref` (tip `a3ca9de0a`, tree `c1d8dbbb…`, both == `release.json`), binaries `~/llama-r382-ref/build-rocm/bin-r382-ref` (+ sha256 manifest in `~/.cache/rdna-boosts/t1/`), oracle in `ACCEPTANCE.md` §1/§1a |
 | **T2** layer map + numbering | ✅ **accepted.** 574 files / 1 590 symbols, 0 unassigned; numbering approved |
 | **T3** seam scaffolding | ✅ **executed, awaiting acceptance** if you have not confirmed it. One header (`struct ggml_cuda_moe_cache_ops` + install point), the 58-anchor checked list, bit-identical to the reference |
-| **T4** family moves + debt payment | 🟡 **IN PROGRESS, awaiting acceptance.**  Expert-cache step EXECUTED (`33989ec9c`): the 12 inversion call sites paid, **INVERT 5 → 0** (closure 80 → 75).  GDN step EXECUTED (`9038bc4ac`): all five GDN entry points now live in `ggml-cuda-gdn-arms.{cu,cuh}`, **3 of the 9 hosted moves paid** (+ the `gdn_epi_enabled` knob to `mmvq.cuh`).  Closure **75 → 72** on the use-scan (§3/§5 of `LAYER-MAP.md`; read the frozen-index caveat there).  Remaining: 5 hosted pairs, then the FA/MoE/TQ family moves |
+| **T4** family moves + debt payment | 🟡 **IN PROGRESS, awaiting acceptance.**  Expert-cache step EXECUTED (`33989ec9c`): 12 inversions paid, **INVERT 5 → 0** (closure 80 → 75).  GDN step EXECUTED (`9038bc4ac`).  Hosted-pair debt **CLOSED (`d04cd31ba`)** — all **9 of 9** paid structurally (GDN family TU, MWR knobs via the context, TQ trit → `dequantize.cuh`, sigmoid predicate → new `fusion-predicates.cuh`).  Closure reads 71 on the use-scan; the residual rows are patch-index artifacts (read `LAYER-MAP.md` §5.2 before trusting the number).  **Remaining: the family moves proper — FA, then MoE, TQ** |
 | T5–T8 | not started |
 
 Delivery-repo commits: `fc43c6dd` (T1+T2), `e1f31f74` (T3), `6e31afc5` (T4 scope), `32b5c97c` (R3 + the
@@ -23,8 +23,8 @@ table's design). **`patches/`, `release.json`, `optional/`, `beta/` are untouche
 `~/llama.cpp` (parked ladder) and `~/llama-scratch` (unrelated WIP) must never be opened.
 
 **The development tree is `~/llama-restructure`** — one long-lived path for the whole campaign (ccache keys on
-absolute paths). Branch `restructure`, HEAD `9038bc4ac` (the GDN step, on top of the expert-cache step
-`33989ec9c` and the T3 commit `7b1062a7d`), applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree
+absolute paths). Branch `restructure`, HEAD `d04cd31ba` (the hosted-pair close-out, on top of the GDN step
+`9038bc4ac`, the expert-cache step `33989ec9c` and the T3 commit `7b1062a7d`), applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree
 `c1d8dbbb…` == the reference chain, so `bin-r382-ref` is a valid A/B partner). Build:
 `cd ~/llama-restructure && ~/bin/build-llama-rocm` (incremental ~10 s-3 min warm).
 

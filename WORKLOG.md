@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.023 (r382) -- T4: the last four hosted pairs are paid, and all nine are now structurally done
+
+The remaining HOSTED pairs of `LAYER-MAP.md` §5.2, each fixed in the shape its own dependency needs (dev tree
+`d04cd31ba`).  No kernel, no dispatch decision and no fusion behaviour changed -- two edits are data plumbing and
+one is a relocation.
+
+* **`mmvq.cu -> ggml_cuda_mwr_exact` / `_mwr_debug`** (F3, the MoE weighted reduction).  The mmvq launcher named
+  both knobs while serving the down+reduction fold.  They are the *reduction owner's* decisions, so they are now
+  taken where the fold is **armed** (`ggml_cuda_mwr_fold_mark`, which already read both) and carried to the
+  launcher as `ctx.mwr_fold_contract` / `ctx.mwr_fold_log`, valid exactly when `mwr_fold_experts` is the launched
+  node.  `mmvq.cu` no longer includes `moe-weighted-reduction.cuh`, and the fold-aside census reads the armed flag.
+* **`dequantize.cuh -> ggml_cuda_tq1_0_trit`** (filed F3 as `common.cuh`).  The trit decoder is a *type* helper
+  shared by F2's dequantize rows and the TQ family's kernels, so the 21 lines move out of `common.cuh` -- a header
+  the rules file layers per symbol, which is how it ended up under the kernel families -- into `dequantize.cuh`,
+  next to the TQ1_0/TQ2_0 rows it serves.  `tq.cu` reads it downward.
+* **`mmvf.cu -> ggml_cuda_sigmoid_mul_add_fusable`** (F3, `unary.cu`).  A predicate that BOTH a dispatch TU (mmvf's
+  MUL_MAT + sigmoid-mul-add arm) and a family TU (unary's own arm) must ask cannot live at or above the family, or
+  the dispatcher grows an upward reference -- the thing this campaign exists to end.  It moves to a new F2 header
+  **`fusion-predicates.cuh`** (`static inline`, with its `_disjoint` helper), the same pattern the delivery already
+  uses for the shared BF16/q8_1 surface; `unary.cu` drops both definitions and the declaration, and both readers
+  include it.  This is the decision flagged at 261129.022 as needing a maintainer call, taken as the least
+  surprising of the options: no existing F2 header could host it without a false semantic claim, and a dedicated
+  F2 header keeps the DWIM out of `mmvf.cuh`.
+
+**Verified:** build green; text arms `1c5d32ac537d` / `1c5d32ac537d` / `923e256a18a4`; `gate-prefill-logits.sh`
+`0.000000 / 100.000 %`; **`gate-tq.sh` 18/18 PASS** (NMSE exactly 0 on 61 `MUL_MAT` + 16 `GET_ROWS` cases, the
+three-arm text identity, every census, the dense-model neutrality, a 3-GPU split -- this is the gate for the trit
+move); **`gate-host-pool.sh` 59/59, 13 arms, `takeover=0`** (AGENTS pins it for a weighted-reduction read change:
+the down fold is a gate-less `moe_cache_fusion_serve()` site); `gate-mwr-exact.sh` green on every check it owns --
+and one it cannot pass for an unrelated reason, below.
+
+**Finding (opened as `TODO` #399): `gate-mwr-exact.sh` is RED on every build, including the r382 reference.**  Its
+pre-r324 `BEFORE_HASH` anchor (`bd111389f051`) now reads `862 chars d6c6f8229956`, and the **pristine reference
+binary reads the identical `d6c6f8229956`** -- measured directly for this entry
+(`~/.cache/rdna-boosts/t4/logs/ref-before.log`), so it is an aged anchor, not a regression from anything here.  The
+gate's own header forbids re-recording without a deliberate re-baseline, which is why it has not been: that arm is
+the only evidence of what the two kill switches restore.  The decision (re-baseline on r382 / bisect the change
+that moved the arm / retire the arm and keep `default == the unfused chain`) is the maintainer's, and until then the
+gate cannot gate.  Everything else it checks passes: `fold=163 aside=163 decline=0`, `default == the unfused chain`
+(1000 chars `9a4e51a510e7`), `EXACT=0` moves the text, the dense arm identical, the host-expert shape identical.
+
+**State of the debt:** all **nine** HOSTED pairs are paid structurally.  The layer-closure number reads **71**
+(80 → 75 → 72 → 71) and cannot show the rest, because its symbol table is patch-derived: a *definition* move is
+invisible until the T7 re-cut (finding at 261129.022).  The residual rows are artifacts, each verified by grep in
+the tree: `ggml_cuda_gdn_epi_enabled` and `mmvq_gdn_epi_type` are `static inline` in `mmvq.cuh`,
+`ggml_cuda_tq1_0_trit` is in `dequantize.cuh`, `ggml_cuda_sigmoid_mul_add_fusable` is in `fusion-predicates.cuh`,
+and `mmvq_gdn_epi_log` is defined in `mmvq.cu` (F2) with only the GDN TU reading it.  A tree-derived index would
+read ~66, with the dispatcher's read of the GDN kill switch reclassified as a legal seam.  **T4's remaining work is
+the family moves proper (FA, MoE, TQ) -- the hosted-move debt is closed.**
+
 ## 261129.022 (r382) -- T4's GDN step: all five GDN entry points leave mmvq.cu, and the closure metric's frozen index shows up
 
 T4's first family move (LAYER-MAP.md §5.2 item H-1), in the approved order.  The GDN family's matchers were

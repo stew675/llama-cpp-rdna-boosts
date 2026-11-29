@@ -176,15 +176,22 @@ identical to `bin-r382-ref` (the cost came in at one session, as planned).  It b
 step**, not in a separate campaign: these are the same files T4 moves, and a later campaign would re-touch them
 and re-run the same gates — the pattern this campaign exists to end.
 
-### 5.2 The 9 hosted moves (T4's own steps) — **3 of 9 paid 2026-11-29 (GDN step, dev `9038bc4ac`)**
+### 5.2 The 9 hosted moves (T4's own steps) — **ALL 9 PAID 2026-11-29 (dev `d04cd31ba`)**
 
-The GDN slice is done: all five GDN entry points live in `ggml-cuda-gdn-arms.{cu,cuh}` (moved verbatim, host
-code only, `gate-gdn-epi.sh` PASS with its mechanism census firing in decode and the verify band), the F2 API
-widening went to the homes D-B points at (`mmvq.cuh` for the table-id enum/selector and the shared epilogue
-match state, `mmvq-rdna.cuh` for the self-contained `small_m` policy), and `mmvq.cu`/`.cuh` keep only their own
-epilogue device helper, the shared matcher and the row-concat arm that owns it.  What is left: the
-`sigmoid_mul_add_fusable` predicate (an F2 home has to be chosen), the MWR fold arm (MoE family code inside
-`ggml_cuda_mul_mat_vec_q`), and the TQ trit device rows.  Record: `WORKLOG.md` 261129.022.
+**All nine are paid** (`WORKLOG.md` 261129.022 and .023):
+
+* **GDN (5):** all five GDN entry points live in `ggml-cuda-gdn-arms.{cu,cuh}`, moved verbatim (host code only;
+  `gate-gdn-epi.sh` PASS with the mechanism census firing in decode and the verify band).  The F2 API widening went
+  to the homes D-B points at: `mmvq.cuh` for the table-id enum/selector and the shared epilogue match state,
+  `mmvq-rdna.cuh` for the self-contained `small_m` policy.  `mmvq.cu`/`.cuh` keep only their own epilogue device
+  helper, the shared matcher and the row-concat arm that owns them.
+* **MoE (2):** the fold's two arithmetic/census knobs are taken where the fold is armed (the reduction's own TU) and
+  carried in the context, so the mmvq launcher names no kernel-family symbol.
+* **TQ (1):** the trit decoder is a *type* helper, so it moved out of `common.cuh` (layered per symbol) into
+  `dequantize.cuh`; `tq.cu` reads it downward.
+* **norm/unary (1):** the shared sigmoid-mul-add predicate moved to a new F2 header `fusion-predicates.cuh`
+  (`static inline`), because a predicate both a dispatch TU and a family TU must ask has to sit at or below the
+  dispatch layer.
 
 **Do not read the layer-closure number mid-restructure:** `measure.py` takes a symbol's DEFINING file from
 `patches/`, so a *definition* move is invisible to `layer_closure.py` until the T7 re-cut (the use side does
