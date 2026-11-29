@@ -113,6 +113,18 @@ Measured (Qwen3.5-4B Q8_0, 1 GPU, `-r 3`, pp2048/tg128): R04 BF16 **7564.8 / 92.
 104.41**, i.e. ~1 % *slower*.  One shape only; the arithmetic path is not bit-identical to r382's native path
 (the coherence text and the bf16 op matrix match/pass, but no bit-identity is claimed).
 
+**The caveat that matters more than the perf:** BF16 has FP32's **8-bit exponent**; F16 has **5** (max 65504,
+min normal ~6.1e-5).  Converting BF16 K/V to F16 therefore narrows the cache's dynamic range — a value above
+65504 clamps and a very small one denormalises — which the native BF16 path does not do.  The op matrix and the
+coherence text do not show it at these magnitudes, but it is a **semantic** difference, not only a speed one.
+If "native-BF16 flash attention" in block 04's title means BF16 *arithmetic* (not just a BF16 cache), option 2
+is the faithful choice and the perf cost measured so far is ≤ 1 % on one shape.
+
+**Dead-code note:** `ggml_cuda_mad(float &, nv_bfloat162, nv_bfloat162)`, `ggml_cuda_bf16_perm_ll/hh` and
+`V_DOT2_F32_BF16_AVAILABLE` in `common.cuh` currently have **no users** in the ladder tree (verified with
+`git grep`); the converting path does not need them.  They stay until the maintainer's D1a call: used again if
+the native path is ported, removed at the final cut (zero tombstones) if it is not.
+
 **Options.**  (1) accept the converting path (recommended: the measurement does not justify a second math path,
 and it keeps the delivery closest to mainline); (2) port the native path as a `T_vec_dot = nv_bfloat162`
 variant of upstream's `iter`/kernel (the delivery's PV code is the reference; a contained follow-up); (3) keep
