@@ -45,7 +45,8 @@ decode AND in the verify band for both the f32 and the Q4_K projection families,
 byte-identical to the fused-off chain at `-ub 2/4/8/512`, and the fused arm is still ahead of the unfused one
 (f32 114.4-115.0 vs 110.8-112.4 t/s, Q4_K 146.8-149.3 vs 144.8-147.9).  Text arms and the prefill-logit gate
 were re-run on the second commit and are unchanged: `1c5d32ac537d` / `1c5d32ac537d` / `923e256a18a4`, KLD
-`0.000000 / 100.000 %`.
+`0.000000 / 100.000 %`; and the two T1 op oracles still read `MUL_MAT_ID` **1077/1077** and `FLASH_ATTN_EXT`
+**7581/7581**.
 
 **Finding: the layer-closure number is patch-derived, so it lags a definition move until T7.**  `measure.py`
 derives a symbol's DEFINING FILE from `patches/` (which patch introduced it), while `layer_closure.py`
@@ -57,6 +58,16 @@ patches too).  **Consequence for T6/T7: the closure number only becomes a clean 
 should either teach `measure.py` to read the tree it is given (it already has `--tree`; the symbol table is
 what is patch-bound) or state that the metric is a post-re-cut gate.  Recording it now so nobody tries to
 "fix" the 73.
+
+**The op-level A/B, and the instrument's own noise floor.**  `test-backend-ops perf -o MUL_MAT` on the reference
+binary and on the GDN build, both with `ROCBLAS_USE_HIPBLASLT=0` (`INVARIANTS.md` §44 -- the first attempt without
+it read a +150 % `iq2_xxs` outlier, which is the lottery, not a placement): 301 shapes, **291 within ±3 %**, and
+the run-to-run total **+0.18 %**.  The outliers cannot be attributed to the move, because the SAME reference
+binary re-run against itself puts **7 of 301 shapes beyond ±3 %** -- including `iq2_xxs` n=5 **-29.6 %**, `q5_K
+m=640 n=512` **-20.4 %**, `q4_K m=14336 n=33` **+3.7 %** and `q8_0 m=12288 n=1` **-4.2 %** -- and every
+move-vs-reference outlier is one of those shapes.  So the placement is perf-neutral **and** the campaign now has
+the instrument's noise floor written down (7/301 shapes, up to ±30 % on the wide-n MMQ/hipBLAS faces), which the
+later T4 steps need in order not to chase a 5 % "regression" that a re-run produces on an identical binary.
 
 **Structurally** the five GDN entry points named by the map are all in `ggml-cuda-gdn-arms.{cu,cuh}`, and
 mmvq.cu/.cuh carry only mmvq's own epilogue device helper, the shared matcher and the row-concat arm that
