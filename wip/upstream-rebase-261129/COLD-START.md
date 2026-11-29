@@ -1,7 +1,8 @@
-# COLD START — r383 upstream re-base (ACTIVE, R00–R04 landed, R05 IN PROGRESS)
+# COLD START — r383 upstream re-base (ACTIVE, R00–R05 landed, R06 next)
 
-> **If you are resuming R05, read [`HANDOVER-R05.md`](HANDOVER-R05.md)** — it is self-contained.  This card is
-> the one-screen summary of the whole campaign.
+> **R05 is DONE** — its full record (resolutions, the two port bugs, every verification number and the
+> findings for the final cut) is `RUNGS.md` §R05.6/§R05.7.  This card is the one-screen summary of the whole
+> campaign; `HANDOVER-R05.md` is the historical resume document for that rung.
 
 **Read this first, then `HANDOVER.md` (the detailed handover), `RUNGS.md` (the ladder) and `DECISIONS.md`
 (open decisions).**
@@ -15,17 +16,17 @@ Campaign: `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261129/`.  Ladder checkou
 cd ~/llama.cpp && git status --short && git branch --show-current && git log --oneline -5
 ```
 
-Expect: clean, `rebase-r383`, tip **`511b7a360`** (`block 04`), five commits on `db1165480`.
+Expect: clean, `rebase-r383`, tip **`329216db3`** (`block 05` + its rung repair), seven commits on `db1165480`.
 
 | item | value |
 |---|---|
-| rungs landed | **R00, R01, R02, R03, R04** (blocks 00–04) |
-| next rung | **R05 — block 05 `015b1fb31`**, *in progress*: 8 of its 12 conflicted files are resolved and preserved at branch **`wip-r05-port`** (`8e8f68eca`, parent `511b7a360`); the ladder branch itself is clean at R04.  Resume procedure + the full resolution table: `RUNGS.md` §R05.  Outstanding: `fattn-mma-f16.cuh` (band + derived/kq_blocks + the untyped pair dispatch), `ggml_cuda_fattn_mma_kv_type()`, the gqa6-fold re-expression, then generate/build/verify |
+| rungs landed | **R00, R01, R02, R03, R04, R05** (blocks 00–05) |
+| next rung | **R06 — block 06 `e36c79674`, the MMB** (1 expected conflict, **D8** open).  Start it exactly like the others: `git cherry-pick e36c79674` on `rebase-r383`, resolve, `~/bin/build-llama-rocm`, coherence, then the rung's own gate (`RUNGS.md` ledger + the `AGENTS.md` gate table: an MMB per-arch row change owes a `llama-bench` prefill depth curve in both arms of the field, `gate-prefill-logits.sh` on the MoE shape, and same-seed text) |
 | shipping reference / older A/B | `~/llama.cpp/build-rocm/bin-r382`, `bin-r381` |
-| per-rung snapshots | `bin-r03`, `bin-r04`.  Snapshot each rung as `bin-rNN` |
+| per-rung snapshots | `bin-r03` … `bin-r05`.  Snapshot each rung as `bin-rNN` |
 | coherence reference | `100 chars sha=1c5d32ac537d` (`Qwen3.5-4B-Q8_0`, 1 GPU, `-sm layer`) |
 | build | `cd ~/llama.cpp && ~/bin/build-llama-rocm` |
-| pre-R05 FA instance set | `EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3'` — the r382 cache names `iq4_nl-iq4_nl`, which only block 05 legalises |
+| FA instance set (R05 onward) | `GGML_CUDA_FA_QUANTS` must name `iq4_nl-iq4_nl` (block 05 legalises it).  It is a `CACHE STRING`, so an older `build-rocm` keeps the old list — fix `build-rocm/CMakeCache.txt` once (trap 1 in `HANDOVER-R05.md` §5.4) |
 
 ## §1 Traps that already bit this campaign
 
