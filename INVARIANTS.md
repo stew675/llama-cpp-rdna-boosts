@@ -4619,3 +4619,38 @@ a head row, whole rows and a tail row) — must therefore re-base every piece by
 
 **Record.** `archive/work/state-stage-per-device/HANDOVER-REVIEW-AND-PROMOTION.md` §11; `WORKLOG.md` 261129.001;
 `tests/test-backend-meta-plan.cpp` (26/26).
+
+### r380 261129.006 — an idle slot's cells are a resource the LAUNCH path must free, not the post-launch pass; and a pinned EMPTY slot must ask the prompt cache
+
+With a unified KV cache and `--cache-idle-slots`, a slot that stops processing keeps its cells until the next task
+starts.  Until r379 that hand-back happened AFTER `launch_slot_with_task()`, so the launching slot's restore
+(`update_prompt_cache`) ran against a cache the idle slots were still holding:
+
+* a restore that needs their cells FAILS (`state_read_meta: failed to find N available cells in kv cache` ->
+  `failed to load prompt from cache`) and the whole prompt is re-prefilled — the room-making retry
+  (`prompt_load_with_room`) is gated on `LLAMA_SERVER_LAZY_IDLE_SLOTS`, and the eager pass is by definition the
+  non-lazy arm, so the one arm that needs the retry is the one arm that cannot have it;
+* a restore that FITS is placed above their cells, so the sequence carries that cell offset for its whole life, and
+  any consumer whose layout check wants cell `j` at position `j` refuses every ubatch of it (the QSA indexer's
+  regular-layout top-k path).
+
+**The rule**: whatever a launch has to take away from the idle slots it takes BEFORE the restore, and it holds out of
+the cache the entry the restore will consume (the `held` idiom `update_prompt_cache` already used on the lazy path),
+because saving the others can evict it.  Child slots of an `n > 1` task are exempt: their prefix cells are shared with
+the parent through `seq_cp`.
+
+**The companion fact, measured on the same repro**: a request that PINS `id_slot` onto an empty slot never reached the
+prompt cache at all — `server_slot_sched::select()` set `update_cache` only on the LCP-similarity and empty/LRU
+branches, and an empty slot has no cells of its own to reuse, so a pinned client re-prefilled from zero.  It is
+reachable in the DEFAULT configuration because the lazy KV-full path
+(`try_clear_idle_slots`) saves the least recently used idle slot and clears it.  A pinned slot that HOLDS a prompt
+must keep `update_cache = false`: its cells are reused by the common-prefix path, and the save would be a
+multi-gigabyte host copy per request.
+
+**Also at r380, a test-visibility fact**: `share_prompt_budget()` gives a `WAIT_OTHER` child no share, so a
+prompt-budget gate placed above the child check hides the wait it exists to report (upstream's
+`test_systemone.py::test_systemone_shared_prompt` counted 0 where it expects 2 per request, red since the gate
+landed).  A guard that filters slots must sit BELOW a branch that only classifies them.
+
+**Record.** `WORKLOG.md` 261129.006; `archive/work/idle-clear-first/` (the campaign, with the r379/r380 arms in
+`logs/r379-r380/`); `benchmarks/2026-11-29-idle-clear-first.md`; `GREEDY-PURITY.md` §113.

@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.006 (r380) -- PR #380 folded into block 12 (the idle slots are saved and cleared BEFORE the prompt-cache restore), plus two block-16 amendments the reproduction found
+
+**What arrived.**  Contributor PR #380 (`briansp2020`): with `--cache-idle-slots` on a unified KV cache and the lazy
+idle slots OFF, `process_single_task` restored the launching slot's prompt while the other idle slots still held their
+cells, and saved/cleared them only after the launch.  Two effects: a restore that needed those cells failed
+(`state_read_meta: failed to find N available cells in kv cache` -> `failed to load prompt from cache`) and the whole
+prompt was re-prefilled -- the room-making retry `prompt_load_with_room` is gated on the lazy arm, so the one arm that
+needs it is the one arm that cannot have it -- and a restore that DID fit was placed above the idle slots' cells and
+kept that offset for the sequence's life, which the QSA indexer's regular top-k path (cell `j` at position `j`)
+declines on every ubatch of.  The PR carried a 41-line patch, a repro client and two logs, cut against r366.
+
+**Re-verified before the fold, on r379** (`archive/work/idle-clear-first/logs/r379-r380/`, one R9700, Qwen3.5-4B-Q8_0,
+`-c 65536 -np 2 -kvu -b 2048 -ub 2048 -cram 8192 -lv 4`, agents of 40 457 and 30 277 tokens that cannot both be
+resident, then A's 42 397-token next turn): the patch **applied and built unchanged**, and every claim reproduced.
+A's turn re-prefilled **42 397 tokens in 7.45 s** with the failed-restore pair in the log, against **1 944 in 0.48 s**
+with the fold; the both-fit arm (32 288 + 32 312) restores (1 944) but LANDS above the idle slot's cells; the default
+configuration's eight greedy API responses hash identically before and after (`cda382d1ef33b394`, `c7266567b3313dae`,
+`960783ba5808826b`, `93daea73d25babbf`).
+
+**What shipped.**  Folded into **block `0012`** (no new block, no renumbering) as the contributor wrote it, with two
+changes: the draft's `LLAMA_SERVER_IDLE_CLEAR_FIRST` kill switch is **dropped** (the fix is unconditional on a path the
+default configuration never reaches, so there is no arm to restore) and the pre-restore save also emits the existing
+`__TEST_TAG_CACHE_IDLE_SLOT__` hook, so gate 12's non-vacuity check still sees an eager save.  Credit:
+`Co-authored-by: briansp2020 <bsp2020@gmail.com>` in the block commit, the `CONTRIBUTORS.md` row and the
+`patches/README.md` note.
+
+**Two amendments in block `0016` that the work turned up.**
+
+1. **A pinned `id_slot` onto an EMPTY slot never asked the prompt cache.**  `server_slot_sched::select()` set
+   `update_cache` only on the LCP-similarity and empty/LRU branches, so a pinned request kept `false` -- and an empty
+   slot has no cells of its own to reuse.  This is reachable in the DEFAULT configuration, because the lazy KV-full
+   path saves the least recently used idle slot and clears it (`try_clear_idle_slots`): measured on stock r379 with the
+   lazy slots ON and `id_slot` pinned, A's turn re-prefilled **42 397 tokens in 7.47 s** where the restore reads
+   **1 944 in 0.48 s**.  Now `update_cache = ret->prompt->tokens.empty()`; a pinned slot that HOLDS a prompt keeps
+   `false` on purpose (its cells are reused by the common-prefix path and the save would be a multi-gigabyte host copy
+   per request), and an empty save is a no-op.  It is upstream's shape (identical code in `master`), so it is fixed
+   here rather than reported.
+2. **The `WAIT_OTHER` child check sat BELOW the prompt-budget gate.**  `share_prompt_budget()` deliberately gives a
+   waiting child no share, so its budget IS 0 and the gate swallowed the wait -- upstream's own
+   `tools/server/tests/unit/test_systemone.py::test_systemone_shared_prompt` counted **0** where it expects 2 per
+   request, and had been red since the gate landed (stock r379 reads the same 0; it is invisible to
+   `check-offline-tests.sh`, which runs C++ ctest only).  No tokens moved.  The check now runs first.
+
+**Gates.**  `tools/server/tests/unit/test_kv_keep_only_active.py` **3/3** (lazy, `LLAMA_SERVER_LAZY_IDLE_SLOTS=0`,
+`--no-cache-idle-slots`); `test_systemone.py` + `test_rerank.py` + the above **103/103** (the systemone arm goes 0 -> 4
+waits); `scripts/gate-park-idle-slots.sh` (its `lazyoff` arm is the reference park is compared against, so a placement
+change has to be read through it); the four arms of the two-agent table above; the default configuration's eight greedy
+hashes unchanged; `scripts/validate-set.sh` and `scripts/check-credit.sh` on the re-cut.  The two python arms were run
+with a trimmed session fixture (upstream's `load_all()` downloads every preset model); that fixture is a scratch
+harness, not part of the delivery, and the three files are the block-12 gate.
+
+**Record.**  `archive/work/idle-clear-first/` (the closed campaign, moved out of `wip/`), `benchmarks/2026-11-29-idle-clear-first.md`,
+`GREEDY-PURITY.md` §113, `INVARIANTS.md` r380, `patches/README.md` blocks 12/16, `MANIFESTS.md` block-12 row (r380).
+
 ## 261129.005 (r379, release cut) -- tagged, main and the fork pushed, the assets published, and the images queued on the worker
 
 **The tag.**  `v18-919794500-r379` on `main` at `70006101` (the promotion commit `7d47964f` plus the `.tip` record),

@@ -1,3 +1,22 @@
+> **PROMOTED at r380 into block `0012`** (contributor PR #380, `briansp2020`) — no new block, no renumbering.  This
+> directory is the closed campaign record, not work in flight.  What shipped is the `0001` patch here with two
+> changes: the `LLAMA_SERVER_IDLE_CLEAR_FIRST` kill switch is **dropped** (the fix is unconditional on the path it
+> touches, which the default configuration never reaches), and the pre-restore save also emits the existing
+> `__TEST_TAG_CACHE_IDLE_SLOT__` hook so gate 12's non-vacuity check still sees an eager save.
+>
+> **Re-verified on the r379 tree before the fold** (`logs/r379-r380/`, one R9700, Qwen3.5-4B-Q8_0, `-c 65536 -np 2
+> -kvu -cram 8192`, two agents taking turns — A 40.5k tokens, B 30.3k, then A's next turn): the submitted patch
+> applied and built unchanged, and A's second turn re-prefilled the whole **42 397** tokens in 7.45 s with the
+> `state_read_meta: failed to find 40464 available cells` → `failed to load prompt from cache` pair, against
+> **1 944** tokens in 0.48 s with the fold.  The both-fit arm (32.3k + 32.3k) restores at cell 0 instead of above the
+> idle slot's cells, and the default configuration's eight greedy API responses hash identically.
+>
+> **The reproduction exposed a second, neighbouring gap** that this campaign never claimed and that is fixed
+> separately in block `0016` (`server_slot_sched::select`, r380): a request that **pins** `id_slot` onto an **empty**
+> slot left `update_cache = false`, so the prompt cache was never consulted — reachable in the DEFAULT configuration,
+> because the lazy KV-full path saves the least recently used idle slot and clears it.  Measured on stock r379:
+> 42 397 tokens in 7.47 s where the restore reads 1 944 in 0.48 s.
+
 # wip/idle-clear-first-r366: server -- with lazy idle slots off, save and clear the idle slots before the prompt-cache restore
 
 Thank you for the prompt-cache room retry (`prompt_load_with_room`) and the idle-slot parking. With the lazy idle slots on, two long agents that cannot both fit in the KV cache take turns cleanly. We run with `LLAMA_SERVER_LAZY_IDLE_SLOTS=0`, because on our production setup the lazy idle slots still cost 4-6 % decode (the output is now stable, thanks to the parking). With the lazy idle slots off, we found that the same workload re-processes each agent's whole prompt on every turn after the first. We're sharing the data and a small patch (0001) in case it's useful. With the default settings nothing changes, nothing is urgent on our side, and we run it in our own build in the meantime.

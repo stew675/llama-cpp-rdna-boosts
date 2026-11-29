@@ -4772,6 +4772,25 @@ cannot tell the two arms apart).  Record: `archive/work/qsa-topk-regular/`.
 
 ## Block 12 — campaign remainder
 
+> **r380 amendment (contributor PR #380, `briansp2020`): with the lazy idle slots OFF, the idle slots are saved to the
+> prompt cache and cleared BEFORE the launching slot restores its prompt, not after the launch.**  The eager pass ran
+> after the launch, so a restore found the other idle slots' cells in the way and two things followed: a restore that
+> NEEDED them failed (`state_read_meta: failed to find N available cells in kv cache` -> `failed to load prompt from
+> cache`) and the whole prompt was processed again — the room-making retry (`prompt_load_with_room`) runs only with the
+> lazy idle slots on; and a restore that DID fit was placed ABOVE their cells, which were cleared a moment later, so the
+> sequence kept that cell offset for its whole life and the QSA indexer top-k regular path (cell j at position j)
+> declined on every ubatch of it.  The entry this task will restore is held out of the cache while the others are saved
+> (the same idiom `update_prompt_cache()` uses on the lazy path), so their saving cannot evict it; the after-launch pass
+> still runs and finds these slots empty, and child slots of an `n > 1` task (whose prefix cells are shared through
+> `seq_cp`) are left alone.  Unconditional on that path, **inert in the default configuration** — with the lazy idle
+> slots on (a unified cache's default) the code is not reached — so no knob is carried.  Measured (r379 + this change,
+> one R9700, Qwen3.5-4B-Q8_0, `-c 65536 -np 2 -kvu -cram 8192`, `LLAMA_SERVER_LAZY_IDLE_SLOTS=0`, two agents taking
+> turns — A 40.5 k tokens, B 30.3 k, then A's next turn): A's second turn re-prefilled **42 397 tokens in 7.45 s ->
+> 1 944 in 0.48 s**, with the failed-restore pair gone; the both-fit arm (32.3 k + 32.3 k) restores at cell 0 instead of
+> above the idle slot's cells; the default configuration's eight greedy API responses hash identically.  Gate:
+> `tools/server/tests/unit/test_kv_keep_only_active.py` 3/3 plus those two arms; record:
+> `archive/work/idle-clear-first/`, `benchmarks/2026-11-29-idle-clear-first.md`.
+
 > **r379 amendment (promotion of `archive/work/state-stage-per-device/`): the batched state copy's destination is ONE PACKED
 > PINNED REGION PER SIMPLE DEVICE, so every state read is a tight 1-D copy onto the device that owns it.**
 > `state_stage()` and both `flush_async()` paths used to read every device of a `-sm tensor` split into *simple device
@@ -6953,6 +6972,26 @@ and each arm must take the transport its load mode names; every text arm still `
 green.  Record: `WORKLOG.md` 261122.004, `INVARIANTS.md` (r344).
 
 ## Block 16 — the server's prompt admission policy (the fair share, `-ib`, the skew, the duty cycle)
+
+> **r380 amendment 1: a request that PINS `id_slot` onto an EMPTY slot now asks the prompt cache for its prompt.**
+> `server_slot_sched::select()` took the pinned slot and left `update_cache = false` (upstream's shape), so the prompt
+> cache was never consulted — and an empty slot has no cells of its own to reuse, so its whole prompt was reprocessed.
+> It is reachable in the DEFAULT configuration: a unified cache that runs out of room saves the least recently used idle
+> slot and clears it (`try_clear_idle_slots`), and the agent that comes back to its own slot then prefills from zero
+> (measured on r379: **42 397 tokens in 7.47 s**, where a restore reads 1 944 in 0.48 s).  A pinned slot that HOLDS a
+> prompt keeps `update_cache = false` on purpose — its cells are reused by the common-prefix path, and
+> `update_prompt_cache()`'s save would be a multi-gigabyte host copy per request — and an empty slot's save is a no-op,
+> so the arm costs nothing.  Found while re-verifying PR #380 (block 12's r380 amendment); the same reproduced arm is
+> in `archive/work/idle-clear-first/logs/r379-r380/`.
+>
+> **r380 amendment 2 (a defect this release's server suite found): the `WAIT_OTHER` child check runs BEFORE the
+> prompt-budget gate.**  `share_prompt_budget()` deliberately leaves a waiting child out of the share (it adds no
+> tokens until its parent's shared prefix exists), so the child's budget IS 0 and the gate swallowed the very wait it
+> exists to report — upstream's own `tools/server/tests/unit/test_systemone.py::test_systemone_shared_prompt` counted
+> **0** waits where it expects 2 per request.  The arm was already red on stock r379 (same 0), which is how it was
+> found: it is invisible to `check-offline-tests.sh` (C++ ctest only).  No tokens moved — a waiting child returns
+> either way — so this is ordering, not arithmetic.  With it: `unit/test_systemone.py` + `unit/test_rerank.py` +
+> `unit/test_kv_keep_only_active.py` **103/103** green.
 
 > **r377 amendment (contributor PR #372, `briansp2020`): the reserve's own limit — a reply that outgrows it now ends
 > with a LENGTH STOP instead of an HTTP 500, and it is DEFAULT ON (`LLAMA_SERVER_KV_FULL_STOP=0` is the kill switch).**

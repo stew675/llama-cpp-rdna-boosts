@@ -1,6 +1,6 @@
-From 8af46461a5cdacc54bdc751a51a5023284e8df41 Mon Sep 17 00:00:00 2001
+From aa3d7866d7e74f4995aa8f9d5594c9f63730553e Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
-Date: Wed, 11 Nov 2026 12:06:03 -0600
+Date: Sat, 28 Nov 2026 21:26:14 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 12: campaign remainder (CPU wins,
  backend iface fills, DFlash, FA build grouping, server prompt cache)
 
@@ -171,7 +171,27 @@ Measured on the x8 pair (Flash-Next GSQ-RCO IQ3_XXS): save of a 226.5 MiB state 
 synchronous and 0.55x -> 0.43x windowed, 144 tight copies and 0 per-row.  Restored text byte-identical to the
 synchronous arm cycle by cycle on every arm.
 
+New at r380 (contributor PR #380, @briansp2020): with the lazy idle slots OFF, the idle slots are saved to the
+prompt cache and cleared BEFORE the launching slot restores its prompt, not after the launch.  Until r379 the
+restore ran while the other idle slots still held their cells, so a restore that needed them FAILED ("failed to
+find N available cells in kv cache" -> "failed to load prompt from cache") and the whole prompt was processed
+again -- the room-making retry (prompt_load_with_room) runs only with the lazy idle slots on -- and a restore that
+DID fit was placed ABOVE their cells, which were cleared a moment later, so the sequence kept that cell offset for
+its whole life and the QSA indexer top-k regular path (cell j at position j) declined on every ubatch of it.  The
+entry this task will restore is held out of the cache while the others are saved (the same idiom
+update_prompt_cache uses on the lazy path), so their saving cannot evict it; the after-launch pass still runs and
+finds these slots empty, and child slots of an n > 1 task (whose prefix cells are shared through seq_cp) are left
+as they are.  Unconditional on that path and INERT in the default configuration: with the lazy idle slots on (a
+unified cache's default) the code is not reached, so no knob is carried.
+
+Measured (r379 tree + this change, one R9700, Qwen3.5-4B-Q8_0, -c 65536 -np 2 -kvu -cram 8192,
+LLAMA_SERVER_LAZY_IDLE_SLOTS=0, two agents taking turns: A 40.5k tokens, B 30.3k, then A's next turn): A's
+second turn re-prefilled 42 397 tokens in 7.45 s before and 1 944 in 0.48 s after, with the failed-restore lines
+gone; the both-fit arm (32.3k + 32.3k) restores at cell 0 instead of above the idle slot's cells; the default
+configuration's eight greedy API responses hash identically with and without the change.
+
 Reported-by: briansp2020 <bsp2020@gmail.com>
+Co-authored-by: briansp2020 <bsp2020@gmail.com>
 ---
  common/arg.cpp                                |   32 +-
  common/common.cpp                             |   11 +
@@ -238,11 +258,11 @@ Reported-by: briansp2020 <bsp2020@gmail.com>
  tools/llama-bench/llama-bench.cpp             |    4 +-
  tools/server/server-common.cpp                |  353 +-
  tools/server/server-common.h                  |    8 +
- tools/server/server-context.cpp               |  380 +-
+ tools/server/server-context.cpp               |  418 +-
  tools/server/server-slot-sched.cpp            |  114 +-
  tools/server/server-slot-sched.h              |   14 +
  .../tests/unit/test_kv_keep_only_active.py    |   60 +-
- 69 files changed, 12322 insertions(+), 1471 deletions(-)
+ 69 files changed, 12360 insertions(+), 1471 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index f36b39cf0..ebd7320eb 100644
@@ -17351,7 +17371,7 @@ index 911bb31d7..ce6c588c6 100644
  json oaicompat_completion_params_parse(const json & body);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index c852e55c9..fde607ac3 100644
+index c852e55c9..ce7e4243f 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -307,6 +307,14 @@ struct server_slot {
@@ -17573,7 +17593,7 @@ index c852e55c9..fde607ac3 100644
              {
                  auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
                  auto it = params_base.default_template_kwargs.find("preserve_reasoning");
-@@ -1861,15 +2048,100 @@ private:
+@@ -1861,15 +2048,134 @@ private:
  
          const int64_t t_start = ggml_time_us();
  
@@ -17632,6 +17652,40 @@ index c852e55c9..fde607ac3 100644
 +        }
 +    }
 +
++    // With the lazy idle slots OFF, every idle slot is saved to the prompt cache and cleared AFTER the launch below, so a
++    // restore runs while the other idle slots still hold their cells (a unified KV cache).  Two things follow: a restore
++    // that needs those cells FAILS ("failed to find N available cells in kv cache", then "failed to load prompt from
++    // cache") and the whole prompt is processed again, because the room-making retry above runs only with the lazy idle
++    // slots on; and a restore that DOES fit is placed above their cells, which are cleared a moment later, so the
++    // sequence keeps that cell offset for its whole life -- and a layout check that wants cell j at position j, such as
++    // the QSA indexer top-k regular path (ggml/src/ggml-cuda/indexer-topk.cu), then declines on every ubatch of it.
++    //
++    // So save and clear them before the restore instead.  The entry this task will restore is held out of the cache while
++    // they are saved, as update_prompt_cache() does on the lazy path, so their saving cannot evict it.  The after-launch
++    // pass still runs and finds these slots empty.  Child slots of an n > 1 task share the parent's prefix cells through
++    // seq_cp and are left as they are.  (r380, contributor PR #380.)
++    void save_clear_idle_slots_before_restore(const server_slot & keep, const std::vector<server_slot *> & children,
++            const server_task & task) {
++        std::list<server_prompt_cache_state> held;
++        auto it = prompt_cache->find(keep.prompt, task.tokens, get_task_lora(task));
++        if (it != prompt_cache->states.end()) {
++            held.splice(held.begin(), prompt_cache->states, it);
++        }
++        for (auto & other : slots) {
++            if (&other == &keep || other.is_processing() || other.prompt.n_tokens() == 0 ||
++                    std::find(children.begin(), children.end(), &other) != children.end()) {
++                continue;
++            }
++            SLT_TRC(other, "%s", "saving idle slot to prompt cache before the restore\n");
++            if (other.prompt_save(*prompt_cache)) {
++                SLT_DBG(other, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
++                prompt_cache->update();
++            }
++            other.prompt_clear();
++        }
++        prompt_cache->states.splice(prompt_cache->states.end(), held);
++    }
++
 +    // park_idle_slots: the idle slots go up first, so the low cells are free, then the slots that run come down
 +    void park_idle_slots_for_launch() {
 +        if (park_supported < 0) {
@@ -17675,7 +17729,7 @@ index c852e55c9..fde607ac3 100644
      }
  
      // return true if at least one slot has been cleared
-@@ -1877,13 +2149,33 @@ private:
+@@ -1877,13 +2183,33 @@ private:
      //       - smarter decision which slot to clear (LRU or longest prompt?)
      //       - move slot to level 2 cache instead of removing?
      //       - instead of purging, try to store and resume later?
@@ -17710,7 +17764,7 @@ index c852e55c9..fde607ac3 100644
          for (auto & slot : slots) {
              if (slot.is_processing()) {
                  continue;
-@@ -2690,6 +2982,28 @@ private:
+@@ -2690,6 +3016,28 @@ private:
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
  
@@ -17739,7 +17793,7 @@ index c852e55c9..fde607ac3 100644
          // evict checkpoints within min-step of a previous checkpoint, unless they were
          // created by the current task
          // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-@@ -2702,6 +3016,7 @@ private:
+@@ -2702,6 +3050,7 @@ private:
                  SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                          cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
  
@@ -17747,7 +17801,7 @@ index c852e55c9..fde607ac3 100644
                  it = slot.prompt.checkpoints.erase(it);
                  continue;
              }
-@@ -2712,7 +3027,8 @@ private:
+@@ -2712,7 +3061,8 @@ private:
  
          while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
              // make room for the new checkpoint, if needed
@@ -17757,7 +17811,7 @@ index c852e55c9..fde607ac3 100644
  
              SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                      cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-@@ -2726,6 +3042,7 @@ private:
+@@ -2726,6 +3076,7 @@ private:
              for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                  if ((*it)->n_tokens == n_tokens_new) {
                      SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
@@ -17765,7 +17819,7 @@ index c852e55c9..fde607ac3 100644
                      it = slot.prompt.checkpoints.erase(it);
                  } else {
                      ++it;
-@@ -2743,6 +3060,12 @@ private:
+@@ -2743,6 +3094,12 @@ private:
          //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
          cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
  
@@ -17778,7 +17832,18 @@ index c852e55c9..fde607ac3 100644
          cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
          cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
          // stash the draft's speculative state with the checkpoint
-@@ -3053,7 +3376,11 @@ private:
+@@ -3039,6 +3396,10 @@ private:
+                     }
+ 
+                     // the task is not deferred past this point
++                    if (plan.update_cache && prompt_cache && params_base.cache_idle_slots &&
++                            !lazy_idle_slots && params_base.kv_unified) {
++                        save_clear_idle_slots_before_restore(*slot, child_slots, task);
++                    }
+                     if (plan.update_cache && prompt_cache) {
+                         update_prompt_cache(*slot, task);
+                     }
+@@ -3053,7 +3414,11 @@ private:
                          break; // drop the task
                      }
  
@@ -17791,7 +17856,7 @@ index c852e55c9..fde607ac3 100644
                          for (auto & slot : slots) {
                              if (!slot.is_processing()) {
                                  SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-@@ -3877,7 +4204,14 @@ private:
+@@ -3877,7 +4242,14 @@ private:
                              slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                          }
  
@@ -17807,7 +17872,7 @@ index c852e55c9..fde607ac3 100644
  
                          const bool spec_reject = slot.use_spec_rejection();
  
-@@ -3886,7 +4220,7 @@ private:
+@@ -3886,7 +4258,7 @@ private:
                              /* .n_max    = */ n_draft_max,
                              /* .pos0     = */ slot.prompt.tokens.pos_next(),
                              /* .id_last  = */ slot.sampled,
@@ -17816,7 +17881,7 @@ index c852e55c9..fde607ac3 100644
                              /* .result   = */ &slot.spec_draft,
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
-@@ -3937,7 +4271,7 @@ private:
+@@ -3937,7 +4309,7 @@ private:
                  if (use_ckpt_tgt) {
                      //const int64_t t_start = ggml_time_us();
  
@@ -17825,7 +17890,7 @@ index c852e55c9..fde607ac3 100644
  
                      //const int64_t t_total = ggml_time_us() - t_start;
                      //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-@@ -4009,6 +4343,8 @@ private:
+@@ -4009,6 +4381,8 @@ private:
  
                          slot.state = SLOT_STATE_PROCESSING_PROMPT;
  
@@ -17834,7 +17899,7 @@ index c852e55c9..fde607ac3 100644
                          if (spec) {
                              common_speculative_set_prompt_end(spec.get(), slot.id, slot.task->tokens.pos_next());
                          }
-@@ -4256,6 +4592,10 @@ private:
+@@ -4256,6 +4630,10 @@ private:
                                          // restore the draft's speculative state
                                          common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
  
@@ -17845,7 +17910,7 @@ index c852e55c9..fde607ac3 100644
                                          SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                      }
                                  }
-@@ -4275,6 +4615,7 @@ private:
+@@ -4275,6 +4653,7 @@ private:
                                      const auto & cur = **it;
                                      if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                          SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
@@ -17853,7 +17918,7 @@ index c852e55c9..fde607ac3 100644
                                          it = slot.prompt.checkpoints.erase(it);
                                      } else {
                                          ++it;
-@@ -4965,7 +5306,7 @@ private:
+@@ -4965,7 +5344,7 @@ private:
  
                          SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
  
@@ -17862,7 +17927,7 @@ index c852e55c9..fde607ac3 100644
  
                          if (slot.ctx_dft) {
                              GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-@@ -5346,8 +5687,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5346,8 +5725,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
          // process prompt
          std::vector<server_tokens> inputs;
  
@@ -17874,7 +17939,7 @@ index c852e55c9..fde607ac3 100644
              inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
          } else {
              // Everything else, including multimodal completions.
-@@ -6416,7 +6759,20 @@ void server_routes::init_routes() {
+@@ -6416,7 +6797,20 @@ void server_routes::init_routes() {
              meta->chat_params,
              files,
              session);
@@ -17896,7 +17961,7 @@ index c852e55c9..fde607ac3 100644
          return res;
      };
  
-@@ -7275,7 +7631,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -7275,7 +7669,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
  
      // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
      size_t n_tokens;

@@ -1,6 +1,6 @@
-From 762df7e867c1e400390ee423af2d17f2809556d2 Mon Sep 17 00:00:00 2001
+From b890d0705465fee9f9bc12b52585987946bcefb4 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
-Date: Mon, 16 Nov 2026 23:43:27 -0600
+Date: Sat, 28 Nov 2026 21:39:18 -0600
 Subject: [PATCH 16/18] rdna-boosts: block 16: the server's prompt admission
  policy -- max-min fair share of the step, an interactive batch size (-ib)
  that applies only while a decoder waits, a shortest-remaining skew, the
@@ -133,18 +133,35 @@ Measured (r377, -c 8192 -np 4 -kvu, one R9700, Qwen3.5-4B-Q8_0, LLAMA_SERVER_KV_
 one 200 with all 3000; with --spec-type draft-mtp --spec-draft-n-max 3 the stock failure is "speculative
 batch index 4 is not inside the current sub-batch [0, 4)" and the amendment reads the same two 200s; the
 kill switch reads the two 500s again, and a pair whose replies fit is byte-identical to the stock build.
+
+New at r380: a request that PINS id_slot onto an EMPTY slot now asks the prompt cache for its prompt.  select()
+took the pinned slot and left update_cache = false (upstream's shape), so the cache was never consulted -- and an
+empty pinned slot has no cells of its own to reuse, so its whole prompt was reprocessed.  It is reachable in the
+DEFAULT configuration: a unified cache that runs out of room saves the least recently used idle slot to the cache
+and clears it (try_clear_idle_slots), and the agent that comes back to its own slot then prefills from zero
+(measured r379: 42 397 tokens in 7.47 s, where a restore reads 1 944 in 0.48 s).  A pinned slot that HOLDS a
+prompt keeps update_cache = false on purpose: its cells are reused by the common-prefix path, and
+update_prompt_cache's save would be a multi-gigabyte host copy per request; an empty slot's save is a no-op, so
+the arm costs nothing.
+
+Also at r380, a defect this release's server suite found: the WAIT_OTHER child check sat BELOW the prompt-budget
+gate, so a child waiting for its parent's shared prefix was swallowed by a gate that deliberately leaves it out of
+the share (share_prompt_budget() gives a WAIT_OTHER slot no budget at all).  No tokens moved -- a waiting child
+returns either way -- but the wait is the upstream test's evidence, and
+tools/server/tests/unit/test_systemone.py::test_systemone_shared_prompt counted 0 where it expects 2 per request
+(the arm is pre-existing red: stock r379 reads the same 0).  The check now runs first.
 ---
  common/arg.cpp                     |  17 +
  common/common.h                    |  10 +
  tools/cli/README.md                |  18 +-
  tools/completion/README.md         |  14 +-
  tools/server/README.md             |  19 +-
- tools/server/server-context.cpp    | 580 ++++++++++++++++++++++++++++-
+ tools/server/server-context.cpp    | 596 ++++++++++++++++++++++++++++-
  tools/server/server-queue.cpp      |  11 +
  tools/server/server-queue.h        |   4 +
- tools/server/server-slot-sched.cpp |  13 +-
+ tools/server/server-slot-sched.cpp |  21 +-
  tools/server/server-slot-sched.h   |  24 ++
- 10 files changed, 687 insertions(+), 23 deletions(-)
+ 10 files changed, 705 insertions(+), 29 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index d2b704095..65be52fa2 100644
@@ -387,7 +404,7 @@ index 3c89ff19d..f341443fa 100644
  | `--spec-draft-n-start N` | initial adaptive MTP draft depth: the first verify round of each generation starts here instead of the default cold start.  Clamped to [--spec-draft-n-min-adaptive, --spec-draft-n-max].  Use it to start deeper when the workload settles high (e.g. verbatim recall) or shallower for a short generation at a deep context, where a wide verify batch costs more.  Unset: three steps below the ceiling, bounded by the floor.<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_START) |
  | `--spec-synth-len L` | target mean synthetic acceptance length, including the target token (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_LEN) |
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index fde607ac3..0fa463667 100644
+index ce7e4243f..4a4f49b0f 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1165,8 +1165,132 @@ private:
@@ -649,7 +666,7 @@ index fde607ac3..0fa463667 100644
      // call only when the task is sure to launch on the slot
      void update_prompt_cache(server_slot & slot, const server_task & task) {
          SRV_TRC("%s", "updating prompt cache\n");
-@@ -2144,6 +2366,123 @@ private:
+@@ -2178,6 +2400,123 @@ private:
          }
      }
  
@@ -773,7 +790,7 @@ index fde607ac3..0fa463667 100644
      // return true if at least one slot has been cleared
      // TODO: improve logic
      //       - smarter decision which slot to clear (LRU or longest prompt?)
-@@ -3337,7 +3676,11 @@ private:
+@@ -3371,7 +3710,11 @@ private:
  
                      if (slot == nullptr) {
                          // if no slot is available, we defer this task for processing later
@@ -786,7 +803,7 @@ index fde607ac3..0fa463667 100644
                          queue_tasks.defer(std::move(task));
                          break;
                      }
-@@ -3886,6 +4229,26 @@ private:
+@@ -3924,6 +4267,26 @@ private:
  
                  metrics_flush_idle();
  
@@ -813,7 +830,7 @@ index fde607ac3..0fa463667 100644
                  return; // skip further processing
  
              } else {
-@@ -4076,6 +4439,71 @@ private:
+@@ -4114,6 +4477,71 @@ private:
          });
      }
  
@@ -885,7 +902,7 @@ index fde607ac3..0fa463667 100644
      void pre_decode() {
          // apply context-shift if needed
          // TODO: simplify and improve
-@@ -4145,6 +4573,8 @@ private:
+@@ -4183,6 +4611,8 @@ private:
              }
          });
  
@@ -894,7 +911,7 @@ index fde607ac3..0fa463667 100644
          // start populating the batch for this iteration
          batch.clear();
  
-@@ -4300,12 +4730,115 @@ private:
+@@ -4338,12 +4768,115 @@ private:
          auto & alora_scale       = batch.alora_scale;
          auto & alora_disabled_id = batch.alora_disabled_id;
  
@@ -1011,7 +1028,24 @@ index fde607ac3..0fa463667 100644
                      return; // batch is full, skip remaining slots
                  }
  
-@@ -4313,6 +4846,13 @@ private:
+@@ -4351,18 +4884,29 @@ private:
+                     return;
+                 }
+ 
+-                // check if we can batch this slot with the previous one
+-                if (slot_batched && !slot_batched->can_batch_with(slot)) {
+-                    return;
+-                }
+-
+-                // check if this is a child slot
++                // check if this is a child slot -- BEFORE the prompt-budget gate below, and that is not a cosmetic
++                // ordering: share_prompt_budget() deliberately leaves a WAIT_OTHER child out of the share (it adds no
++                // tokens until its parent's shared prefix exists), so its budget IS 0 and the gate would swallow the
++                // wait it is here to report -- which is what made upstream's own
++                // tools/server/tests/unit/test_systemone.py arm read 0 waits where it counts 2 per request (r380).
+                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
+                     SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
+                     SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
                      return;
                  }
  
@@ -1022,10 +1056,15 @@ index fde607ac3..0fa463667 100644
 +                    return;
 +                }
 +
-                 // check if we can batch this slot with the previous one
-                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
++                // check if we can batch this slot with the previous one
++                if (slot_batched && !slot_batched->can_batch_with(slot)) {
++                    return;
++                }
++
+                 // no prompt, the rows come from the audio stream
+                 if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
                      return;
-@@ -4652,7 +5192,7 @@ private:
+@@ -4690,7 +5234,7 @@ private:
  
                      if (!slot.can_split()) {
                          // cannot fit the prompt in the current batch - will try next iter
@@ -1034,7 +1073,7 @@ index fde607ac3..0fa463667 100644
                              return;
                          }
                      }
-@@ -4772,8 +5312,12 @@ private:
+@@ -4810,8 +5354,12 @@ private:
  
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
@@ -1049,7 +1088,7 @@ index fde607ac3..0fa463667 100644
                          // get next token to process
                          llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                          if (cur_tok == LLAMA_TOKEN_NULL) {
-@@ -4786,7 +5330,7 @@ private:
+@@ -4824,7 +5372,7 @@ private:
                          }
  
                          // the outputs of a decision are read from one batch, do not split them
@@ -1058,7 +1097,7 @@ index fde607ac3..0fa463667 100644
                              break;
                          }
  
-@@ -4849,6 +5393,9 @@ private:
+@@ -4887,6 +5435,9 @@ private:
                      // the number of tokens added to the batch for the current slot
                      const auto n_tokens_cur = batch.size() - n_tokens_prev;
  
@@ -1068,7 +1107,7 @@ index fde607ac3..0fa463667 100644
                      const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
  
                      const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
-@@ -4913,6 +5460,10 @@ private:
+@@ -4951,6 +5502,10 @@ private:
                  }
              });
          }
@@ -1079,7 +1118,7 @@ index fde607ac3..0fa463667 100644
      }
  
      // see https://github.com/ggml-org/llama.cpp/pull/29969
-@@ -5535,6 +6086,23 @@ void server_context::start_loop() {
+@@ -5573,6 +6128,23 @@ void server_context::start_loop() {
  
  void server_context::terminate() {
      impl->queue_tasks.terminate();
@@ -1141,7 +1180,7 @@ index f9d66be64..c6f9c9a12 100644
      // returns immediately if not sleeping
      // the server then stays awake until the caller calls release_inflight()
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index c6e2738aa..bd2eed2a6 100644
+index c6e2738aa..955d5bc1e 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -432,6 +432,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
@@ -1158,7 +1197,7 @@ index c6e2738aa..bd2eed2a6 100644
      // if a specific slot is requested, use it (still goes through cache update logic below)
      if (task.id_slot != -1 && !slots.empty()) {
          // note: allow id_slot to be out of bounds (wrap around)
-@@ -447,7 +454,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -447,9 +454,17 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
          if (ret) {
              // a busy slot is returned untouched, the caller defers the task
              if (ret->is_processing) {
@@ -1166,8 +1205,18 @@ index c6e2738aa..bd2eed2a6 100644
 +                return { ret->id, false, server_slot_refusal::no_slot };
              }
  
++            // an EMPTY pinned slot has no cells of its own to reuse, so the prompt cache is the only way to avoid
++            // reprocessing its whole prompt -- and it is emptied for want of room in a unified cache (the lazy idle
++            // slots' try_clear_idle_slots saves it to the cache and clears it; with them off, the pass after every
++            // launch does).  An empty save is a no-op, so this costs nothing.  A pinned slot that HOLDS a prompt keeps
++            // update_cache = false on purpose: its cells are reused by the common-prefix path, and update_prompt_cache's
++            // save would be a multi-gigabyte host copy per request (r380).
++            update_cache = ret->prompt->tokens.empty();
++
              SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
-@@ -526,11 +533,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+         }
+     }
+@@ -526,11 +541,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
      }
  
      if (ret == nullptr) {

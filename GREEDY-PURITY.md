@@ -3435,3 +3435,49 @@ is where the arithmetic has to be *shown*.
 **Record.**  This entry; `scripts/gate-shexp-down-gate.sh` (`MANIFESTS.md` gate 48); `DIAGNOSTIC.md` §32;
 `patches/README.md` block 08 (r371); `INVARIANTS.md` r371; `WORKLOG.md` 261127.022;
 `benchmarks/2026-11-27-shexp-down-epilogue-rounding.md`; GitHub issue #377.
+
+## 113 (r380, blocks 12/16) — a launch must take back the idle slots' KV cells BEFORE it restores a prompt, and a pinned slot with no cells must ask the cache; a slot the policy EXCLUDED from a share must not be filtered by it
+
+**Claim.**  A `llama-server` workload of two long agents that take turns, with the lazy idle slots off
+(`LLAMA_SERVER_LAZY_IDLE_SLOTS=0`), re-processed each agent's whole prompt on every turn after the first: r379
+re-prefilled **42 397** tokens in 7.45 s on the second agent's turn, where restoring its own state reads **1 944**
+in 0.48 s.  The submitted diagnosis (contributor PR #380, `briansp2020`) was exact: with `--cache-idle-slots` on a
+unified KV cache, `process_single_task` restored the launching slot's prompt while the other idle slots still held
+their cells and saved/cleared them only after the launch, so a restore that needed those cells failed
+(`state_read_meta: failed to find 40464 available cells in kv cache` -> `failed to load prompt from cache`) and the
+prompt was processed again — the room-making retry (`prompt_load_with_room`) runs only in the lazy arm, which is the
+one that does not need it.  A restore that DID fit was placed ABOVE the idle slots' cells and kept that offset for
+the sequence's whole life; the QSA indexer's top-k regular-layout path requires cell `j` to hold position `j`
+(`ggml/src/ggml-cuda/indexer-topk.cu`, `indexer_topk_regular_check`), so it declined on every ubatch of it — the
+reporter measured a first-turn append at **1 623 t/s** against **2 421 t/s** with the fix.
+
+**Rule.**  Three parts.
+
+1. *Cells an idle slot is holding are a resource the LAUNCH path must take back, not the post-launch pass.*  Anything
+   the launch must reclaim from idle slots it reclaims BEFORE the restore, and it holds the entry it is about to
+   consume out of the cache while the others are saved (`held`, the idiom `update_prompt_cache()` already used on
+   the lazy path), because a save can evict it.  Child slots of an `n > 1` task are exempt — their prefix cells are
+   shared with the parent through `seq_cp`.
+2. *A restore's PLACEMENT is part of the fix, not a side effect.*  Making the retry work (clear-and-retry on failure)
+   would have fixed the re-prefill and left the offset, and the offset is what a per-cell layout consumer refuses to
+   decode with.  The pre-restore clear fixes both, which is why the fold is an ordering change rather than a retry.
+3. *A pinned slot with no cells must ask the cache; a slot a policy EXCLUDED from a share must not be filtered by it.*
+   `server_slot_sched::select()` gave `update_cache = false` on the `id_slot` path (upstream's shape), so a pinned
+   empty slot — reachable in the DEFAULT configuration, because the lazy KV-full path saves the least recently used
+   idle slot and clears it — re-prefilled from zero (**42 397** in 7.47 s).  It is now `update_cache = ret->prompt->
+   tokens.empty()`, and a pinned slot that HOLDS a prompt keeps `false` on purpose (its cells are reused by the
+   common-prefix path; the save would be a multi-gigabyte host copy per request).  The same class in the batch loop:
+   `share_prompt_budget()` gives a `WAIT_OTHER` child no share, so the prompt-budget gate above the child check
+   swallowed the wait — upstream's `test_systemone.py::test_systemone_shared_prompt` counted **0** where it expects
+   2 per request, red since the gate landed and invisible to `check-offline-tests.sh` (C++ ctest only).
+
+**Measured** (one R9700, Qwen3.5-4B-Q8_0, `-c 65536 -np 2 -kvu -cram 8192`, two agents — A 40.5 k tokens,
+B 30.3 k, then A's next turn): stock r379, lazy slots off: **42 397** tokens re-prefilled in 7.45 s, with the
+failed-restore pair in the log; r379 + the fold: **1 944** in 0.48 s and no failed restore.  Both-fit arm (32.3 k +
+32.3 k): stock restores above the idle slot's cells, the fold restores at cell 0.  Pinned variant, DEFAULT lazy
+config: 42 397 in 7.47 s -> 1 944 in 0.48 s.  Default configuration's eight greedy API responses hash identically
+before and after (`cda382d1ef33b394`, `c7266567b3313dae`, `960783ba5808826b`, `93daea73d25babbf`).  Python server
+suite: `test_kv_keep_only_active.py` 3/3, `test_systemone.py` + `test_rerank.py` all green (**103/103**).
+
+**Record.** `WORKLOG.md` 261129.006; `archive/work/idle-clear-first/` (the campaign + `logs/r379-r380/`);
+`benchmarks/2026-11-29-idle-clear-first.md`; `INVARIANTS.md` r380; `patches/README.md` blocks 12 and 16.
