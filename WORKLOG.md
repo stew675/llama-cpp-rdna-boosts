@@ -168,6 +168,43 @@ credit register with **0 debt rows**); `check-shlib-symbols.sh` 16/16; `check-wi
 `check-rung-file-sets.py` **0 unexplained** (1 moved, 2 new) both per-rung (09/12/14) and on the whole set;
 `check-gen-docs.sh` ok; `check-credit.sh` 45 handles / 41 rows / 0 debt.
 
+## 261129.006 (r379, release cut) -- tagged, main and the fork pushed, the assets published, and the images queued on the worker
+
+**The tag.**  `v18-919794500-r379` on `main` at `70006101` (the promotion commit `7d47964f` plus the `.tip` record),
+base `919794500`, tree **`c113e2cc6`**, fork tip **`f81cca2c6`**.  CI green: `Validate delivery set` on `main` and on the
+tag, and `Release patch set` published the four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`,
+`SHA256SUMS`) -- <https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v18-919794500-r379>.
+
+**`.tip` is the re-cut's, not the working chain's.**  `scripts/fork-refresh.sh` re-cut the fork branch from `patches/`
+at `919794500`, confirmed the applied tree equals `.tree`, and printed `f81cca2c6`; `release.json` records that after
+the push.  The working chain in `~/llama.cpp` (`promote-r379`, tip `c5fb6b01b`) is a different commit with the same
+tree and is not recorded (AGENTS.md, the `.tip` rule and its four traps).  The fork's `rdna-boosts` verifies at
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` = `f81cca2c67d44816db45738c82298f4bc34960d0`
+= `.tip`.
+
+**The fork branch was pushed**: `d4dd34a93...f81cca2c6` on `git@github.com:stew675/llama.cpp.git`, personal fork only,
+`--force-with-lease`.  Nothing was pushed to upstream.
+
+**Container images: QUEUED, not yet published.**  `scripts/build-containers.sh --verify-only` on the new tag reads
+**15/23 present, 8 missing** -- every `*-v18-919794500-r379` tag is `manifest unknown` and the moving tags still carry
+the r378 digest (`sha256:4d33ad84…`), which is exactly the expected state before the off-host worker watcher
+(`scripts/container-watch.sh` on `radiance`) picks the tag up and runs that tag's `build-containers.sh --push --prune`.
+Nothing was built on the primary box.  **Re-run `--verify-only` after the worker reports** -- a push's exit status is
+not proof (issue #364), and until it reads 23/23 this release's images are outstanding.
+
+**Two nits recorded, neither fixed here** (both pre-existing, both would change a block this promotion did not touch):
+`git am` warns `new blank line at EOF` while applying **block 10** (cosmetic; the file ships that way since at least
+r378), and block 10's patch is otherwise clean.  The r379 per-block file-set reconciliation reports 1 **moved** entry,
+which is the `d2h:` census landing in block 14 instead of 12.
+
+**The PR #375 reply was posted** (<https://github.com/stew675/llama-cpp-rdna-boosts/pull/375#issuecomment-7249605988>)
+after the ladder, with every number re-checked against `logs/arms-2026-11-28.txt` and re-taken on the shipped build.
+Four numbers in the draft were wrong and are corrected in `archive/work/state-stage-per-device/PR375-REPLY-DRAFT.md`:
+the r378 enqueue `312.3` -> **313.3 ms**, PR `0001`'s restore turn `688.2` -> **687.3 ms** (688.2 was the `0001`+`0002`
+arm), the 566 MiB `0002` row `147.6 / 90.6 / 102.4` -> **156.2 / 98.7 / 99.4 ms** (the arms file's values; the old
+triple appears in no log), and "shipped" `1.7-2.1` -> **1.2-2.0 ms** of enqueue.  The campaign README's and
+`PR375-ASSESSMENT.md`'s copies of the stale `0002` triple are corrected too.
+
 ## Archive index — days before today
 
 | day | entries | ids | file |

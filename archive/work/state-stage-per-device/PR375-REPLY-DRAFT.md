@@ -38,7 +38,7 @@ Read the 0.36x-vs-0.45x row with care: `gate-state-pipe` times **save + load**, 
 > what we shipped and why it isn't your patch.
 >
 > **Your diagnosis was right and it is now the record.**  Reproduced on r378: a 226.5 MiB state saved in 428-505 ms,
-> with 312 ms of that inside the enqueue, because the async path issues one 1-D copy per token row (207 408 queued
+> with 313 ms of that inside the enqueue, because the async path issues one 1-D copy per token row (207 408 queued
 > copies on this shape, ≈1.5 µs each).  Your `0001` takes that to 0.6-4.6 ms of enqueue and 39-97 ms of wall, and the
 > text is identical in every arm — measured here, not just on your box.
 >
@@ -70,12 +70,13 @@ Read the 0.36x-vs-0.45x row with care: `gate-state-pipe` times **save + load**, 
 >
 > The whole campaign is written up in the repo under `archive/work/state-stage-per-device/` (per-step records, the invariants it
 > had to learn — a MIRRORED window is read from one device and must be written to all — and a CPU-only oracle that
-> drives the read and the write through the same split plan).  It ships in the next release, default on, with
-> `LLAMA_STATE_STAGE_PER_DEVICE=0` as the kill switch.
+> drives the read and the write through the same split plan).  It **shipped in `v18-919794500-r379`**, default on,
+> with `LLAMA_STATE_STAGE_PER_DEVICE=0` as the kill switch — thank you for reporting it, the census in your report is
+> what the fix is measured against.
 >
-> If you'd like, I'll add you to `CONTRIBUTORS.md` as **reported** for this — your diagnosis is what started it.  No
-> code of yours ships, so a co-author trailer would be wrong; if you'd rather it were recorded differently, tell me and
-> I'll do that instead.
+> It is recorded in `CONTRIBUTORS.md` as **reported**, with a `Reported-by:` trailer in the block that carries the fix
+> (block 12) — your diagnosis is what started it.  No code of yours ships, so a co-author trailer would be wrong; if
+> you'd rather it were recorded differently, tell me and I'll change it.
 
 Keep the last paragraph only if the maintainer wants the credit row (the campaign's `CONTRIBUTORS.md` decision is the
 maintainer's; the identity from the submission is `bsp2020 <bsp2020@gmail.com>` / `@briansp2020`).
