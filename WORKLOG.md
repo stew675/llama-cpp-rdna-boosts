@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.013 (r382, release cut) -- tagged, main and the fork pushed, the assets published, and the images building on the worker
+
+**The tag.**  `v18-919794500-r382` on `main` at **`07745adc`** (the promotion commit `98628b19` plus the `.tip`
+record), pushed with `main`; the `Release patch set` workflow published the four assets
+(`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`) --
+<https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v18-919794500-r382>.
+
+**The `.tip` trap fired again, and it was caught before anything consumed it.**  The first cut recorded
+`916dc4a70` -- the *working chain's* head in `~/llama.cpp`, which is a rebased chain whose committer dates are the
+re-cut's wall clock.  `scripts/fork-refresh.sh` reported `release.json .tip does NOT match: 916dc4a70` and printed
+the reproducible value, `a3ca9de0a`; two consecutive `apply-all.sh` re-cuts on `919794500` both read it, so the tag
+was re-cut (release deleted, tag deleted locally and remotely, `make-release.sh --tip a3ca9de0a`, re-tagged) before
+anything had cloned it.  The tree never moved (`c1d8dbbb4` throughout).  The rule is the one `AGENTS.md` states:
+`.tip` is what `apply-all.sh` PRODUCES from `.base`, never what the working chain's HEAD says, and it is the only
+SHA to record.
+
+**The fork.**  `rdna-boosts` re-cut from `919794500` with `scripts/fork-refresh.sh --build --gates --push`: the
+applied tree equals `release.json.tree` (`c1d8dbbb4`), 19 commits, tip `a3ca9de0a`, and the force-with-lease push
+took it from `5f16ee8fe` (r381) to `a3ca9de0a`.  Freshness read off the REF, not the commit dates:
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` -> `a3ca9de0a73e1...`.  The branch's newest
+commit is dated 2026-10-25 by its author (block `0300`), which is the reproducibility contract, not staleness.
+
+**The images.**  The worker watcher on `radiance` picked the tag up and is running its own
+`scripts/build-containers.sh --push --prune` (`~/.cache/rdna-containers/build-v18-919794500-r382.log`); nothing was
+built on this box.  A push's exit status is not proof (`CONTAINERS.md`, issue #364), so the `--verify-only` read is
+owed when the worker reports -- it is the next entry, not this one.
+
 ## 261129.012 (r382) -- PR #379 folded into block 06: the NVFP4 MMB dequant takes its E2M1 table from registers and prefetches its block in `load_regs`, bit-identical, +12 to +18 % prefill on the platforms that reach it
 
 **What it is.** Contributor PR #379 (`@briansp2020`, `wip/mmb-nvfp4-r366/` on his branch) makes two small
