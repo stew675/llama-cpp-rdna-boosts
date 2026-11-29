@@ -1,6 +1,7 @@
 # COLD START — r383 upstream re-base (ACTIVE, R00–R03 landed)
 
-**Read this first, then `RUNGS.md` (the ladder) and `DECISIONS.md` (open decisions).**
+**Read this first, then `HANDOVER.md` (the detailed handover), `RUNGS.md` (the ladder) and `DECISIONS.md`
+(open decisions).**
 
 Campaign: `~/llama-cpp-rdna-boosts/wip/upstream-rebase-261129/`.  Ladder checkout: `~/llama.cpp`, branch
 **`rebase-r383`** (never commit to `master` there — it is the pristine `db1165480` snapshot).
