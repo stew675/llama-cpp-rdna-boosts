@@ -1,4 +1,4 @@
-From aa3d7866d7e74f4995aa8f9d5594c9f63730553e Mon Sep 17 00:00:00 2001
+From 8baf150d93b11633b8c0655fff9679ba4b284715 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sat, 28 Nov 2026 21:26:14 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 12: campaign remainder (CPU wins,
@@ -205,7 +205,7 @@ Co-authored-by: briansp2020 <bsp2020@gmail.com>
  ggml/src/ggml-alloc.c                         |   82 +-
  ggml/src/ggml-backend-impl.h                  |   76 +-
  ggml/src/ggml-backend-meta.cpp                |  631 +-
- ggml/src/ggml-backend.cpp                     |  816 ++-
+ ggml/src/ggml-backend.cpp                     |  844 ++-
  ggml/src/ggml-cpu/arch/x86/quants.c           |  115 +-
  ggml/src/ggml-cpu/ggml-cpu.c                  |   24 +
  ggml/src/ggml-cpu/ggml-cpu.cpp                |    2 +-
@@ -214,7 +214,7 @@ Co-authored-by: briansp2020 <bsp2020@gmail.com>
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cuh   |    5 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  253 +-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    2 +-
- ggml/src/ggml-cuda/ggml-cuda.cu               |  806 ++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  903 ++-
  ggml/src/ggml-cuda/hyperconn.cu               |   55 +-
  ggml/src/ggml-cuda/moe-expert-cache.cu        | 5500 +++++++++++++++--
  ggml/src/ggml-cuda/moe-expert-cache.h         |   94 +-
@@ -262,7 +262,7 @@ Co-authored-by: briansp2020 <bsp2020@gmail.com>
  tools/server/server-slot-sched.cpp            |  114 +-
  tools/server/server-slot-sched.h              |   14 +
  .../tests/unit/test_kv_keep_only_active.py    |   60 +-
- 69 files changed, 12360 insertions(+), 1471 deletions(-)
+ 69 files changed, 12484 insertions(+), 1472 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index f36b39cf0..ebd7320eb 100644
@@ -2333,7 +2333,7 @@ index 8c1e0499f..9aa8f3b7e 100644
  
  bool ggml_backend_is_meta(ggml_backend_t backend) {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 5871243c7..7c217925d 100644
+index 5871243c7..4a0dd1b32 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -24,6 +24,7 @@
@@ -2588,7 +2588,7 @@ index 5871243c7..7c217925d 100644
          return false;
      }
      for (int ni = 0; ni < split->graph.n_nodes; ni++) {
-@@ -3021,124 +3147,209 @@ static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backe
+@@ -3021,124 +3147,229 @@ static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backe
      return false;
  }
  
@@ -2636,6 +2636,20 @@ index 5871243c7..7c217925d 100644
 +    }();
 +    if (!on || backend->iface.moe_cache_residency == nullptr) {
 +        return false;   // no selector, or the backend cannot say: keep the gather
++    }
++    // Mark this graph WIDE before anything can decline it (issue #388).  The width gate's own answer counts as
++    // wide, and so does an explicit "stage every batch" (`GGML_SCHED_STAGE_MIN_TOKENS=0`, gate <= 0) above the
++    // capture limit -- otherwise that arm would never reach this selector at all and would silently gather, which
++    // is not what the knob says.  This used to run AFTER the "is a region carved?" test below, so a run with NO
++    // transport region (the r362 zero-carve layout, `GGML_SCHED_STAGE_SELECT=0`, and since r381 any link whose
++    // fill cannot keep up) never set `pipe_wide_prev` and never logged its decision -- the reporter's note in
++    // issue #388: "the line is printed only with GGML_SCHED_STAGE_SELECT_DEBUG set".
++    const int64_t tok_g = sched_stage_batch_tokens(split);
++    {
++        const int64_t gate = sched_stage_min_tokens(sched);
++        if (gate > 0 ? tok_g >= gate : tok_g > SCHED_STAGE_CAPTURE_SAFE_TOKENS) {
++            sched->pipe_wide_cur = true;
++        }
      }
 -    if (sched_stage_min_tokens_for(sched, split) > 0 &&
 -        sched_stage_batch_tokens(split) < sched_stage_min_tokens_for(sched, split)) {
@@ -2675,7 +2689,6 @@ index 5871243c7..7c217925d 100644
 -        struct ggml_tensor * in_cpy = tensor_copy(split->inputs[i], split->backend_id, sched->cur_copy);
 -        if (sched_input_gatherable(sched, split, in_cpy)) {
 -            return;
--        }
 +    // IS THE REGION THERE?  The transport region is carved by the WIDE compute view's placement and released at
 +    // every prefill -> decode transition, while the scheduler issues its first fill BEFORE that placement.  Staging
 +    // into an uncarved slab is refused (`h2d_stage_buffer`: "slab-only here ... per-slot capacity 0") and the split
@@ -2686,6 +2699,16 @@ index 5871243c7..7c217925d 100644
 +    // configurations (the cache keeps the whole host set, or staging is off), where the gather is the transport.
 +    if (ggml_backend_dev_slab_enabled(ggml_backend_get_device(backend)) &&
 +        ggml_backend_dev_slab_stage_region(ggml_backend_get_device(backend)) == 0) {
++        // No region is carved, so there is nothing to stage INTO: the transport is the gather for this graph.
++        // Say so once per prefill (issue #388: the reason must be readable at -lv 4, not only under the debug
++        // variable), because "gather" here is a layout answer rather than a measurement.
++        static int64_t n = 0;
++        if (n++ < 8) {
++            GGML_LOG_INFO("%s: transport: no H2D staging region is carved on this run, so every host table "
++                          "gathers (%lld tok) -- the transport declined at load (GGML_SCHED_STAGE_SELECT=0, "
++                          "GGML_SCHED_STAGE=0, or a link whose fill cannot keep up: GGML_SCHED_STAGE_FILL_GBPS)\n",
++                          __func__, (long long) tok_g);
+         }
 +        return false;
      }
 -    // The split passed the enable and width gates.  A backend that owns its own staging (the meta
@@ -2705,24 +2728,22 @@ index 5871243c7..7c217925d 100644
 -        struct ggml_tensor * input_cpy = tensor_copy(split->inputs[i], split->backend_id, sched->cur_copy);
 -        if (sched_input_gatherable(sched, split, input_cpy)) {
 -            continue;
+-        }
+-        n_host_inputs++;
 +    int64_t covered = 0, host_bytes = 0, gather_read = -1;
 +    backend->iface.moe_cache_residency(backend, &covered, &host_bytes, &gather_read);
 +    GGML_UNUSED(gather_read);
-+    const int64_t tok = sched_stage_batch_tokens(split);
++    const int64_t tok = tok_g;
 +    if (tok <= 0 || host_bytes <= covered) {
 +        return false;   // fully resident (or nothing to read): the gather fetches nothing
-+    }
-+    // Mark this graph WIDE (it is what lets the NEXT wide graph stage).  The width gate's own answer counts as
-+    // wide, and so does an explicit "stage every batch" (`GGML_SCHED_STAGE_MIN_TOKENS=0`, gate <= 0) above the
-+    // capture limit -- otherwise that arm would never reach this selector at all and would silently gather, which
-+    // is not what the knob says.
-+    const int64_t gate = sched_stage_min_tokens(sched);
-+    if (gate > 0 ? tok >= gate : tok > SCHED_STAGE_CAPTURE_SAFE_TOKENS) {
-+        sched->pipe_wide_cur = true;
-+    }
+     }
+-    if (n_host_inputs == 0 || n_host_inputs > sched->stage_n_slots) {
+-        return;
 +    if (!sched->pipe_wide_prev) {
 +        return false;   // the first wide ubatch has nothing to overlap the fill with: gather this one
-+    }
+     }
+-    if (backend->iface.stage_buffer == NULL) {
+-        return;
 +    const double exposed = (double) (host_bytes - covered);
 +    // THE MEASURED RULE (issue #368).  Once any wide graph has let the gather take an offloaded expert table, this
 +    // scheduler knows what that gather actually reads per token on THIS box, shape and prompt -- so the transport is
@@ -2752,29 +2773,26 @@ index 5871243c7..7c217925d 100644
 +    const double ratio    = measured ? fill_bpt / (double) sched->tr_gather_bpt : 0.0;
 +    const double us_per_tok = bw > 0.0f ? fill_bpt / ((double) bw * 1.0e9) * 1.0e6 : 0.0;
 +    const bool stage = measured ? ratio <= fill_ratio : us_per_tok >= thr_us;
-+    if (getenv("GGML_SCHED_STAGE_SELECT_DEBUG") != nullptr) {
++    // The decision is INFO, not gated on `GGML_SCHED_STAGE_SELECT_DEBUG` (issue #388: the reporter's first run
++    // could not read it because the line needed the debug variable, and a transport decision nobody can see is
++    // not auditable).  One line per wide graph, capped so a long prefill cannot flood the log.
++    {
 +        static int64_t n_logged = 0;
-+        if (n_logged++ < 400) {
++        if (n_logged++ < 64) {
 +            if (measured) {
 +                GGML_LOG_INFO("%s: transport: fill %.2f MB/tok (exposed %.1f MiB / %lld tok) against the gather's "
-+                              "MEASURED %.2f MB/tok = %.2fx vs %.1fx -> %s (cache band %lld tok)\n",
++                              "MEASURED %.2f MB/tok = %.2fx vs %.1fx -> %s (cache band %lld tok, link %.1f GB/s)\n",
 +                              __func__, fill_bpt / 1e6, exposed / (1024.0 * 1024.0), (long long) tok,
 +                              (double) sched->tr_gather_bpt / 1e6, ratio, fill_ratio,
-+                              stage ? "STAGE" : "gather", (long long) sched_moe_cache_band(backend));
++                              stage ? "STAGE" : "gather", (long long) sched_moe_cache_band(backend),
++                              (double) bw);
 +            } else {
 +                GGML_LOG_INFO("%s: transport: exposed %.1f MiB / %lld tok at %.1f GB/s = %.1f us/tok vs %.1f "
 +                              "(nothing measured yet) -> %s (cache band %lld tok)\n",
 +                              __func__, exposed / (1024.0 * 1024.0), (long long) tok, (double) bw, us_per_tok,
 +                              thr_us, stage ? "STAGE" : "gather", (long long) sched_moe_cache_band(backend));
 +            }
-         }
--        n_host_inputs++;
--    }
--    if (n_host_inputs == 0 || n_host_inputs > sched->stage_n_slots) {
--        return;
--    }
--    if (backend->iface.stage_buffer == NULL) {
--        return;
++        }
      }
 +    return stage;
 +}
@@ -2905,7 +2923,7 @@ index 5871243c7..7c217925d 100644
  }
  
  // r35 (default ON; this was the r33 opt-in A/B candidate).  A split input that is (a view of) a user
-@@ -3149,6 +3360,19 @@ static void sched_stage_issue(ggml_backend_sched_t sched, struct ggml_backend_sc
+@@ -3149,6 +3380,19 @@ static void sched_stage_issue(ggml_backend_sched_t sched, struct ggml_backend_sc
  // This forces the synchronous copy for these tensors while leaving the host-resident weight uploads
  // on the async/staged path.  Issue #87; the reporter confirmed the fix.
  // `GGML_SCHED_SYNC_GRAPH_INPUTS=0` restores the r26 behaviour (A/B / bisect only).
@@ -2925,7 +2943,7 @@ index 5871243c7..7c217925d 100644
  static bool sched_sync_graph_inputs(void) {
      static const bool enabled = [] {
          const char * e = GGML_ENV_STR("GGML_SCHED_SYNC_GRAPH_INPUTS");
-@@ -3197,6 +3421,24 @@ struct ggml_backend_sched_copy_state {
+@@ -3197,6 +3441,24 @@ struct ggml_backend_sched_copy_state {
  // then used-expert pruning); upstream #29943 moved the pruning to llama_context::
  // sched_copy_experts, but the delivery keeps it here so the scheduler stays cache-aware
  // and upstream's llama_moe_cache (behind --moe-cache-mib) stays dormant.
@@ -2950,7 +2968,7 @@ index 5871243c7..7c217925d 100644
  static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input, ggml_backend_sched_copy_state & st) {
      const int split_backend_id = split->backend_id;
      ggml_backend_t split_backend = sched->backends[split_backend_id];
-@@ -3299,13 +3541,20 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3299,13 +3561,20 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          // wip/moe-expert-cache (session 7) takeover fast path: an identity table reads the
          // arena with its own routing ids.  Take the input over BEFORE the ids readback so the
          // readback, the full device synchronize it forces, the used-expert pruning and the copy
@@ -2975,7 +2993,7 @@ index 5871243c7..7c217925d 100644
                  return;
              }
          }
-@@ -3375,7 +3624,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3375,7 +3644,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
              // experts from the host master into `input_cpy`, reading the routing on the device,
              // so the host ids readback and its full device synchronize are skipped.  A backend
              // that cannot serve the layout (or the gate off) falls through to the host path.
@@ -2984,7 +3002,7 @@ index 5871243c7..7c217925d 100644
                  ids_tensor->buffer != NULL && !ggml_backend_buffer_is_host(ids_tensor->buffer) &&
                  split_backend->iface.moe_cache_gather != NULL) {
                  // NO `wait_before_overwrite()`: the gather runs on the split backend's COMPUTE
-@@ -3385,6 +3634,9 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3385,6 +3654,9 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                  // per-op full device synchronize (SCHEDSYNC 1.12 -> ~0.1 ms/call on `-sm tensor`).
                  if (split_backend->iface.moe_cache_gather(
                          split_backend, input, input_cpy, ids_tensor, 0, -1)) {
@@ -2994,7 +3012,7 @@ index 5871243c7..7c217925d 100644
                      return;
                  }
              }
-@@ -3521,10 +3773,27 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3521,10 +3793,27 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                      ggml_backend_synchronize(split_backend);
                  }
                  ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input_cpy));
@@ -3024,7 +3042,7 @@ index 5871243c7..7c217925d 100644
                  ggml_backend_synchronize(input_backend);
                  if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                      ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-@@ -3533,6 +3802,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3533,6 +3822,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                  }
                  ggml_backend_tensor_copy(input, input_cpy);
              }
@@ -3032,7 +3050,7 @@ index 5871243c7..7c217925d 100644
          }
      }
  }
-@@ -3598,19 +3868,240 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -3598,19 +3888,240 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  }
  
@@ -3274,7 +3292,7 @@ index 5871243c7..7c217925d 100644
  
          // ensure the previous split's async work has completed before we start
          // this split, the allocator may have reused buffer regions across splits
-@@ -3700,6 +4191,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -3700,6 +4211,31 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          prev_backend_id = split_backend_id;
      }
  
@@ -3283,18 +3301,30 @@ index 5871243c7..7c217925d 100644
 +    // one and says nothing about a wide ubatch -- the sample is therefore taken from the WIDEST graph so far, which
 +    // is also the width the decision is made at in a steady prefill.  Only a graph that actually let the gather
 +    // take a host table is a sample; anything else leaves the last measurement standing.
++    //
++    // issue #388: at the widest width the sample is the MINIMUM, not the latest.  The reporter's fresh-start
++    // sequence reads 1.49 MB/tok on the first visit and 0.14-0.18 on the other fifteen, i.e. one cold sample put
++    // the ratio at 2.02x against a 2.0x threshold and a whole prefill staged on it.  The gather's read is what a
++    // staged fill has to BEAT, so keeping the best measurement is the honest direction: a start that genuinely
++    // reads a lot (his slow state, 2.73 MB/tok on every sample) still reads its own value, while a single heavy
++    // outlier can no longer flip the transport.  A WIDER graph re-bases the sample (its own first reading).
 +    if (sched->tr_gathered_cur && sched->tr_read0 >= 0 && tr_tok > 0) {
 +        const int64_t now = sched_gather_read(sched);
-+        if (now > sched->tr_read0 && tr_tok > sched->tr_gather_tok) {
-+            sched->tr_gather_bpt = (now - sched->tr_read0) / tr_tok;
-+            sched->tr_gather_tok = tr_tok;
++        if (now > sched->tr_read0) {
++            const int64_t bpt = (now - sched->tr_read0) / tr_tok;
++            if (tr_tok > sched->tr_gather_tok) {
++                sched->tr_gather_bpt = bpt;
++                sched->tr_gather_tok = tr_tok;
++            } else if (tr_tok == sched->tr_gather_tok && bpt < sched->tr_gather_bpt) {
++                sched->tr_gather_bpt = bpt;
++            }
 +        }
 +    }
 +
      // After the whole graph: a wide graph has now been executed, so the NEXT one may stage (the selector keeps
      // the gather for the first, which has nothing to overlap its fill with).
      sched->pipe_wide_prev = sched->pipe_wide_prev || sched->pipe_wide_cur;
-@@ -3821,6 +4325,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -3821,6 +4357,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
          sched->pipe_cur  = 0;
          sched->pipe_wide_prev = false;
          sched->pipe_wide_cur  = false;
@@ -3305,7 +3335,7 @@ index 5871243c7..7c217925d 100644
          sched->pipe_n_buf    = sched_pipe_choose_bufs(sched, NULL);   // re-derived per graph (the arena lands later)
          sched->pipe_held     = false;
          for (int i = 0; i < GGML_SCHED_PIPE_MAX_BUFS; i++) {
-@@ -3840,8 +4348,19 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -3840,8 +4380,19 @@ ggml_backend_sched_t ggml_backend_sched_new(
          // win over staging was an artifact of the corruption.  `GGML_SCHED_DEVGATHER=1` re-enables it
          // (A/B only - it is not reliable for a multi-ubatch prefill until its destination is made
          // persistent/never-reused).
@@ -3326,7 +3356,7 @@ index 5871243c7..7c217925d 100644
          if (sched->stage_enabled) {
              bool stage_capable = false;
              for (int b = 0; b < sched->n_backends; b++) {
-@@ -3879,7 +4398,10 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -3879,7 +4430,10 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -3338,7 +3368,7 @@ index 5871243c7..7c217925d 100644
              ggml_backend_event_free(sched->stage_done_ev[b][s]);
              ggml_backend_event_free(sched->stage_free_ev[b][s]);
          }
-@@ -4006,6 +4528,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+@@ -4006,6 +4560,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      for (int i = 0; i < sched->n_backends; i++) {
          ggml_backend_synchronize(sched->backends[i]);
@@ -3562,7 +3592,7 @@ index 9282ca299..cc8978d50 100644
          /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
          /* .context = */ new ggml::cpu::repack::extra_buffer_type(),
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-index 60b7cb402..d42aec048 100644
+index 46098d124..ddd48ee6e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 @@ -60,10 +60,29 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
@@ -3630,7 +3660,7 @@ index 60b7cb402..d42aec048 100644
      if (host_gather) {
          void * pin = cuda_ctx->h2d_pin_buffer(slot, total);
          if (pin == nullptr) {
-@@ -234,12 +263,34 @@ bool ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tenso
+@@ -310,12 +339,34 @@ bool ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tenso
  // Session 7 identity fast path (see moe-expert-cache.h).  Called by the scheduler before it reads the
  // routing ids back to the host: a true lets it skip the readback, the full device synchronize it forces,
  // the used-expert pruning and the copy, because the consumer reads the compact arena with the raw ids.
@@ -3668,10 +3698,10 @@ index 60b7cb402..d42aec048 100644
      const ggml_backend_cuda_context * cuda_ctx = (const ggml_backend_cuda_context *) backend->context;
      return moe_cache_max_tok_dev(cuda_ctx->device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
-index 6ad7fb9bc..9c3b42b8b 100644
+index 6aad4bd44..8db210635 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
-@@ -27,8 +27,11 @@ float  ggml_cuda_device_h2d_gbps(int device);
+@@ -37,8 +37,11 @@ float  ggml_cuda_device_h2d_fill_gbps(int device, size_t piece);
  // freezes the count through `ggml_backend_cuda_transport_bufs_set` and re-requests the slab's transport region for it.
  void   ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_bytes);
  bool   ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const int32_t * ids, int64_t n_used, int64_t n_tok, size_t ids_nb0, size_t ids_nb1, size_t slice_off, int split_axis, const struct ggml_backend_moe_slice * slices, int n_slices);
@@ -4030,7 +4060,7 @@ index d2c043ff2..06521064f 100644
          if (node->ne[2] > MOE_EXPERT_CACHE_MAX_TOK) {
              // TODO #133 / TODO #327: ABOVE the band an identity (fully resident) table is served IN PLACE -- the
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 0d3801920..e75ce74fc 100644
+index 0d3801920..d76d73de4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2992,6 +2992,10 @@ struct ggml_backend_cuda_comm_context {
@@ -4061,14 +4091,14 @@ index 0d3801920..e75ce74fc 100644
 -        GGML_ASSERT(tensors[i] != nullptr && ggml_nelements(tensors[i]) == ne &&
 -                    ggml_is_contiguously_allocated(tensors[i]));
 -    }
--
--    const int n = (int) nb;
 +// Grow the copy-engine scratch (ce_buf / ce_tmp / ce_tmp2, `need` bytes each on every rank) if it is smaller.
 +// false = it cannot be grown (OOM or over GGML_CUDA_AR_CE_SCRATCH_MIB); the caller falls back before any
 +// collective phase has run.  Shared by the all-reduce and the sequence-parallel reduce-scatter / all-gather.
 +// Callers of the copy-engine scratch: the all-reduce, and the sequence-parallel reduce-scatter / all-gather.
 +enum ggml_cuda_ce_for { GGML_CUDA_CE_FOR_ALLREDUCE, GGML_CUDA_CE_FOR_REDUCE_SCATTER, GGML_CUDA_CE_FOR_ALL_GATHER };
  
+-    const int n = (int) nb;
+-
 -    // Chunk c covers [off[c], off[c+1]); the first `rem` chunks take one extra element when ne is
 -    // not divisible by n.  Direct sends (no ring relay): for n = 3 every transfer is one hop.
 -    std::vector<int64_t> off(n + 1);
@@ -4811,7 +4841,7 @@ index 0d3801920..e75ce74fc 100644
          GGML_LOG_INFO("%s: the transport's buffer count is pinned at %d by GGML_SCHED_PIPELINE_BUFS (or an alias); "
                        "the residency rule's answer (%d) is not applied\n", __func__, env, n);
          return;
-@@ -9585,6 +10118,70 @@ void ggml_cuda_h2d_stage_cap_set(size_t bytes) {
+@@ -9585,6 +10118,159 @@ void ggml_cuda_h2d_stage_cap_set(size_t bytes) {
      g_h2d_stage_cap_bytes = bytes;
  }
  
@@ -4842,9 +4872,92 @@ index 0d3801920..e75ce74fc 100644
 +// staging.  Latched once, read by every request.  -1 = not asked yet.
 +static int g_transport_zero_carve = -1;
 +
++// issue #388/#389: THE FILL MUST BE ABLE TO KEEP UP.  The staged fill moves one DMA per host RUN of experts
++// (~1.6-1.9 MiB on this model class) and the copy engine serializes them, so what a fill achieves is
++// `piece / (latency + piece/bandwidth)` -- NOT the 512 MiB ceiling the transport policy was written against.
++// Two boxes can calibrate within 10 % of each other and fill 1.7x apart (measured: 13.4 GB/s here against 8.1 on
++// the reporter's PCIe 3.0 x16 box, whose 512 MiB rates are 14.4 and 12.5-13.3).  The fill has to hide behind the
++// prefill's compute, and the compute consumes ~3 MB/token at 2 500-3 100 t/s on the delivery's own shapes, i.e.
++// the fill needs >= 7.5 GB/s and comfortably ~10.
++//
++// Below the floor the staged transport cannot pay for itself on ANY shape, and it does not merely fail to pay:
++// the transport region is what pushes the prefill view above the always-resident decode band, so a carve for a
++// transport that cannot keep up costs the arena twice -- once while the prefill evicts into it, once after the
++// drop when the arena has to refill (issue #389: the reporter's short decode after a long prefill is 21 % slow
++// against r368, whose layout had no region at all).  So the region is not carved: the r362 zero-carve layout
++// stands, the transport is the gather, and the decision cannot be re-taken at runtime because the link cannot
++// change under it.  That is the same answer `GGML_SCHED_STAGE_SELECT=0` gives, arrived at from a measurement
++// instead of from the operator.
++//
++// This is a GATE, not a re-tuning: a box whose fill is above the floor keeps every decision it had (the runtime
++// rule below is untouched), so the delivery's own arms are behaviourally identical by construction.
++static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve), 0 = can, -1 = not asked
++
++// The floor, in GB/s.  `GGML_SCHED_STAGE_FILL_GBPS` overrides; `GGML_SCHED_STAGE_FILL_KEEPUP=0` removes the test
++// (restores the pre-r381 rule: carve whenever staging could be chosen).
++static float slab_transport_fill_floor_gbps(void) {
++    static const float v = [] {
++        const char * e = getenv("GGML_SCHED_STAGE_FILL_GBPS");
++        const double d = e != nullptr ? atof(e) : 0.0;
++        return (float) (d > 0.0 ? d : 10.0);
++    }();
++    return v;
++}
++
++// The probe's copy size, in bytes: the staged fill's own granularity.
++static size_t slab_transport_fill_piece(size_t max_host_table) {
++    static const size_t mib = [] {
++        const char * e = getenv("GGML_SCHED_STAGE_FILL_MIB");
++        const long v = e != nullptr ? atol(e) : 0;
++        return (size_t) (v > 0 ? v : 2);
++    }();
++    size_t piece = mib << 20;
++    // Never probe wider than the largest table a fill can move (a tiny model would otherwise measure a copy the
++    // transport never issues).
++    if (max_host_table > 0 && piece > max_host_table) {
++        piece = max_host_table;
++    }
++    return piece < (size_t) 4096 ? (size_t) 4096 : piece;
++}
++
++static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
++    if (g_transport_fill_verdict >= 0) {
++        return g_transport_fill_verdict != 0;
++    }
++    const char * off = getenv("GGML_SCHED_STAGE_FILL_KEEPUP");
++    if (off != nullptr && off[0] != '\0' && atoi(off) == 0) {
++        g_transport_fill_verdict = 1;
++        return true;
++    }
++    const size_t piece = slab_transport_fill_piece(max_host_table);
++    const float  fill  = ggml_cuda_device_h2d_fill_gbps(device, piece);
++    if (fill <= 0.0f) {
++        g_transport_fill_verdict = 1;   // no verdict: keep the pre-existing behaviour
++        return true;
++    }
++    const float floor_gbps = slab_transport_fill_floor_gbps();
++    const float link       = ggml_cuda_device_h2d_gbps(device);   // 0.0 when the scheduler has not calibrated yet
++    g_transport_fill_verdict = fill < floor_gbps ? 0 : 1;
++    if (link > 0.0f) {
++        GGML_LOG_INFO("%s: device %d: the 512 MiB link ceiling is %.1f GB/s against the fill's %.1f GB/s at "
++                      "%.1f MiB per copy\n", __func__, device, (double) link, (double) fill,
++                      (double) piece / 1048576.0);
++    }
++    GGML_LOG_INFO("%s: device %d: transport fill check: the staged fill moves %.1f MiB per copy at %.1f GB/s, "
++                  "the floor is %.1f GB/s -> %s\n", __func__, device, (double) piece / 1048576.0, (double) fill,
++                  (double) floor_gbps,
++                  fill < floor_gbps ? "BELOW it: the staged transport cannot hide behind the prefill's compute on "
++                                      "this link, so no transport region is carved and the gather is the "
++                                      "transport (GGML_SCHED_STAGE_FILL_GBPS overrides, "
++                                      "GGML_SCHED_STAGE_FILL_KEEPUP=0 disables this test)"
++                                    : "at or above it: the staged transport stays reachable and the runtime "
++                                      "selector decides as before");
++    return g_transport_fill_verdict != 0;
++}
++
 +// Latch the answer.  Only legal where the cache mutex is NOT held, so it runs from `slab_stage_region_bytes`
 +// (the model-load preflight and the context's stage-cap hook), never from the region request itself.
-+static bool slab_stage_region_zero_carve_latch(void) {
++static bool slab_stage_region_zero_carve_latch(int device, size_t max_host_table) {
 +    if (g_transport_zero_carve < 0) {
 +        bool zero = false;
 +        if (moe_cache_host_pool_requested()) {
@@ -4857,6 +4970,12 @@ index 0d3801920..e75ce74fc 100644
 +            // gather modes gather a pool-backed table, so the test is `!= 0`.
 +            const bool gathers_pool     = dg == nullptr || dg[0] == '\0' || atoi(dg) != 0;
 +            zero = staging_disabled || (selector_off && gathers_pool);
++            // issue #388/#389: and a link whose fill cannot keep up gets the same answer, whatever the operator's
++            // switches say (a transport region for a fill that cannot hide is pure loss -- see
++            // `slab_transport_fill_keepup`).
++            if (!zero) {
++                zero = !slab_transport_fill_keepup(device, max_host_table);
++            }
 +        }
 +        g_transport_zero_carve = zero ? 1 : 0;
 +    }
@@ -4869,11 +4988,11 @@ index 0d3801920..e75ce74fc 100644
 +    return g_transport_zero_carve == 1;
 +}
 +
-+static size_t slab_stage_region_bytes(size_t max_host_table) {
++static size_t slab_stage_region_bytes(int device, size_t max_host_table) {
 +    // Bytes the movable-boundary slab should reserve for the whole-table H2D staging transport: one slot per
 +    // host table (see `h2d_stage_region_bytes`), or nothing when this run's transport is not the staging one.
 +    // This is the one place the rule is ASKED, so it is also where the answer is latched for the late callers.
-+    if (slab_stage_region_zero_carve_latch()) {
++    if (slab_stage_region_zero_carve_latch(device, max_host_table)) {
 +        return 0;
 +    }
 +    return ggml_backend_cuda_context::h2d_stage_region_bytes(max_host_table);
@@ -4882,7 +5001,7 @@ index 0d3801920..e75ce74fc 100644
  // wip/flash-next-prefill: DERIVE the transport region's request -- one buffer's bytes times the
  // transport's DEPTH, capped -- and publish it to the slab.  This is the ONLY place the two halves are combined:
  // the context publishes the unit (it knows the model's largest split set), the residency rule publishes the
-@@ -9602,51 +10199,14 @@ static void ggml_cuda_transport_region_request(void) {
+@@ -9602,51 +10288,14 @@ static void ggml_cuda_transport_region_request(void) {
      }
      // `ggml_cuda_slab_set_stage_region` drops an IDLE carve when the value changes, so the first prefill of a
      // process uses the depth the residency rule settled on instead of the provisional one.
@@ -4941,7 +5060,16 @@ index 0d3801920..e75ce74fc 100644
  }
  
  // wip/flash-next-prefill: choose the H2D transport's buffer COUNT from the expert cache's SETTLED ARENA, not from
-@@ -9795,6 +10355,35 @@ static int ggml_backend_cuda_device_moe_cache_band(ggml_backend_dev_t dev) {
+@@ -9761,7 +10410,7 @@ static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev,
+         // slab from birth and never competes with the post-slab consumers for free VRAM.  The context may
+         // later re-apply an auto-size cap (`slab_set_stage_cap`) before the slab actually exists.
+         g_stage_max_table = max_host_table_bytes;
+-        ggml_cuda_slab_set_stage_region(slab_stage_region_bytes(max_host_table_bytes));
++        ggml_cuda_slab_set_stage_region(slab_stage_region_bytes(ctx->device, max_host_table_bytes));
+         // This model HAS host-resident experts, so the work/arena split is meaningful -- arm the slab.
+         // Dense models never reach here (`llama_model_moe_cache_preflight` skips an empty host-expert map),
+         // which is what keeps the slab off them.  Runs before the context, so before any compute buffer.
+@@ -9795,6 +10444,35 @@ static int ggml_backend_cuda_device_moe_cache_band(ggml_backend_dev_t dev) {
      return moe_cache_enabled() ? moe_cache_max_tok_dev(ctx->device) : 0;
  }
  
@@ -4977,7 +5105,7 @@ index 0d3801920..e75ce74fc 100644
  static bool ggml_backend_cuda_device_moe_cache_rearm(ggml_backend_dev_t dev) {
      // OPEN 2 (TODO #42): re-arm the expert-cache arena after a compute-buffer drop returned the VRAM.
      (void) dev;
-@@ -9814,6 +10403,11 @@ static void ggml_backend_cuda_device_moe_cache_set_host_pool(ggml_backend_dev_t
+@@ -9814,6 +10492,11 @@ static void ggml_backend_cuda_device_moe_cache_set_host_pool(ggml_backend_dev_t
  
  // wip/host-expert-tier: the persisted heat prior, so the loader can fill the pinned host-master tier in
  // descending hotness.  The prior is process-global in the cache, so any CUDA device serves.
@@ -4989,7 +5117,7 @@ index 0d3801920..e75ce74fc 100644
  static void ggml_backend_cuda_device_moe_cache_set_host_pool_budget(ggml_backend_dev_t dev, size_t bytes) {
      (void) dev;
      moe_cache_set_host_pool_budget(bytes);
-@@ -9837,6 +10431,19 @@ static void ggml_backend_cuda_device_moe_cache_set_host_source(ggml_backend_dev_
+@@ -9837,6 +10520,19 @@ static void ggml_backend_cuda_device_moe_cache_set_host_source(ggml_backend_dev_
      moe_cache_set_host_source(tensor_data, path, offs, n_experts, host_bytes, total_bytes);
  }
  
@@ -5009,7 +5137,24 @@ index 0d3801920..e75ce74fc 100644
  static size_t ggml_backend_cuda_device_slab_work_size(ggml_backend_dev_t dev) {
      // OPEN 2 (TODO #42): the movable-boundary slab WORK region's current size (the boundary), or 0 when this
      // device has no slab.  `llama_context` compares it against the narrow size it last settled on to decide
-@@ -9981,15 +10588,18 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -9871,12 +10567,14 @@ static size_t ggml_backend_cuda_device_slab_stage_slots(ggml_backend_dev_t dev)
+ static void ggml_backend_cuda_device_slab_set_stage_cap(ggml_backend_dev_t dev, size_t bytes) {
+     // wip/slab-ring-region (issue #164): apply the context's auto-sized ring cap and recompute the region
+     // the slab will carve.  Runs BEFORE the slab exists (context reserve), so the whole layout sees it.
+-    GGML_UNUSED(dev);
+     ggml_cuda_h2d_stage_cap_set(bytes);
+     if (g_transport_unit_bytes > 0) {
+         ggml_cuda_transport_region_request();   // the region is `unit x depth`, capped by this
+     } else {
+-        ggml_cuda_slab_set_stage_region(slab_stage_region_bytes(g_stage_max_table));
++        const ggml_backend_cuda_device_context * dev_ctx =
++            (const ggml_backend_cuda_device_context *) dev->context;
++        ggml_cuda_slab_set_stage_region(slab_stage_region_bytes(dev_ctx != nullptr ? dev_ctx->device : 0,
++                                                                g_stage_max_table));
+     }
+ }
+ 
+@@ -9981,15 +10679,18 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .moe_cache_set_host_pool   = */ ggml_backend_cuda_device_moe_cache_set_host_pool,
      /* .moe_cache_set_host_source = */ ggml_backend_cuda_device_moe_cache_set_host_source,
      /* .slab_compute_plain        = */ ggml_backend_cuda_device_slab_compute_plain,
@@ -5032,7 +5177,7 @@ index 0d3801920..e75ce74fc 100644
  };
  
  // backend reg
-@@ -10104,6 +10714,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -10104,6 +10805,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
          return (void *)ggml_backend_cuda_comm_allreduce_tensor;
      }

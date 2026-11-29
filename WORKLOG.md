@@ -16,6 +16,79 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.008 (r381) -- issues #388 / #389: a staged fill is priced by its OWN rate, a link that cannot keep up carves NOTHING, and the transport decision is readable
+
+**The two issues are one mechanism seen from both ends.**  #389 is @DanoPTT's 21 % short-decode loss on r369+ ("the
+carve is never used while gather is chosen" + "about 2 GiB of extra wide work"); #388 is his per-start bimodal state,
+where the r375 selector measures the slow state *correctly* and then picks staging, which loses 10-15 % on his link.
+Both reduce to the same sentence: **the transport region was being carved for a fill that cannot pay for it.**
+
+**The measurement that was missing.**  Staging's whole advantage is the copy engine's overlap, so it only pays if
+the fill hides behind the prefill's compute.  The policy priced that with `ggml_cuda_device_h2d_gbps` -- the **512 MiB**
+calibration, i.e. the link's ceiling.  A staged fill does not move 512 MiB: it issues **one DMA per host run of
+experts** (~2 MiB on this model class) and the copy engine serializes them, so what a fill achieves is
+`piece / (latency + piece/bandwidth)`.  Measured (`utilities/h2d-latency/`, and a new 5 x 2 MiB pinned probe in the
+backend):
+
+| box | 512 MiB ceiling | 2 MiB copy | fill @ 2 MiB | staged vs gather, field shape |
+|---|---:|---:|---:|---|
+| GPU0, PCIe 5.0 x16 | 28.8 GB/s | 108 us | 19.4 GB/s | staging **+19 %** |
+| GPU1, M.2 x4 | 14.4 GB/s | 181 us | 11.6 GB/s | staging **+34 %** |
+| @DanoPTT's, PCIe 3.0 x16, Windows | 12.5-13.3 GB/s | 249-274 us | ~7.9 GB/s | staging **-10 % (slow state) .. -38 %** |
+
+Two boxes 8 % apart on the ceiling fill **1.5x** apart, and the fit says why: GPU1 is bandwidth-bound (5 us of
+latency + 75.6 us/MiB) while his is latency-bound (92 us + 82.9 us/MiB).
+
+**#389's "extra 2 GiB" is the transport PYRAMID, not a wider compute buffer.**  Our slow-link card reproduces his
+3456 MiB exactly, and the decomposition is the answer to his own question ("is this the r369 promotion ... or
+something else?"): the prefill compute view is **byte-identical** in both layouts (3 328 MiB), and the whole delta is
+the region (1 408) + its cushion (256) + the 1 792 MiB narrow floor the view is placed ABOVE only once a region
+exists.  `work=` at the wide drop 7 104 against 3 648 MiB; prefill evictions 3 642 (22 tables) against 316 (2);
+re-armed 24 against 3.
+
+**What shipped (three small changes, no new block).**
+
+1. **The fill-keepup verdict** (block 09's probe + block 10's carve rule, `slab_transport_fill_keepup`): at the
+   model-load preflight the backend measures the fill's own rate (5 pinned 2 MiB copies, median, its own
+   `H2D FILL rate calibration` line) and **below `GGML_SCHED_STAGE_FILL_GBPS` (default 10 GB/s) the region is not
+   carved at all** -- the r362 zero-carve layout stands and the gather is the transport, latched for the run.  This
+   is a GATE, not a re-tuning: a box above the floor keeps every decision AND every layout it had, so the delivery's
+   own arms are behaviourally identical by construction (verified, not assumed: default / forced-decline /
+   kill-switch all read one text hash).
+2. **The selector is audible and steady** (block 12): the `transport: fill ... = <r>x vs <t>x -> STAGE|gather` line is
+   **INFO at `-lv 4`** instead of needing `GGML_SCHED_STAGE_SELECT_DEBUG` (his doc note), a run with no carve prints
+   its own reason, `pipe_wide_cur` is set before the no-region test so a zero-carve run still measures, and the
+   gather's per-token sample is kept as the **minimum** at the widest width -- his first visit read 1.49 MB/tok
+   against 0.14-0.18 on the other fifteen, i.e. one cold sample sat 1 % from the 2.0x threshold and a whole prefill
+   staged on it, while a genuinely heavy start still reads its own value.
+3. **The forced-decline arm is reachable without a slow link** (`GGML_SCHED_STAGE_FILL_GBPS=999`), which is what
+   makes the new gate possible on this box.
+
+**Gates, all on the r381 tree.**  `scripts/gate-stage-keepup.sh` **PASS** on GPU0 (fill 18.7/17.2 GB/s) and GPU1
+(11.6/11.3): the probe printed, the declined arm read `BELOW it` and `transport_req=0.00 GiB`, its `work=` fell
+5 056 -> 1 280 MiB with evictions 3 698 -> 188, the kill switch carved again and skipped the probe, and all three
+arms generated `bfe4242c6a53`.  `scripts/validate-set.sh` **OK** (strict tarball apply, tree `27d16d79f`, both
+optional trees, credit 0 debt, rung file-sets 0 unexplained / 3 new envs, system headers);
+`scripts/check-shlib-symbols.sh` **OK** (16 libraries); `scripts/check-gen-docs.sh` **OK**;
+`scripts/gate-prefill-logits.sh` **0.000000 / 100.000 %** with a clean GPU journal.  Text identity on the field
+shape across five arms (r380 base, r380 `STAGE_SELECT=0`, r381 default, r381 declined, GPU0 r381): S1/L1/S2/L2 =
+`b9fe6a3762 / 98c4f67d6e / b9fe6a3762 / 923ebdaa5c` in every arm.
+
+**What this does NOT fix, stated plainly.**  (a) The *cause* of the per-start arena hit-rate flip itself (0.9701
+against 0.9495 on his box, with an identical residency map and stand-down set) is upstream of the transport and does
+not reproduce on any of our three links; what is fixed is that the flip can no longer also cost 10-15 % of prefill by
+flipping the transport, and that it can no longer cost the arena 3 456 MiB of pyramid.  (b) A box whose fill PASSES
+the floor but whose volume rule says gather (his good state, if his link passed) still pays the carve for that
+prefill: the load-time verdict is the honest place to decide, because a runtime release would have to move the
+prefill view mid-graph.  (c) `GGML_SCHED_PIPELINE_BUFS=1` remains a legitimate arm for a staging box (it shrinks the
+carve by 896 MiB and bought him +2.6 t/s), but it is no longer the answer to his shape -- the fill verdict is.
+
+**Docs.**  `ENVIRONMENT.md` §31 (the three measurements, the pyramid, the two new knobs), `DIAGNOSTIC.md` §31 (the
+kill switch, the forced-decline lever and the census lines), `INVARIANTS.md` r381 (five items), `patches/README.md`
+blocks 09 / 10 / 12, `MANIFESTS.md` per-block row 10 (r381) and the `AGENTS.md` gate table, `scripts/README.md`,
+`benchmarks/2026-11-29-stage-fill-keepup.md`, `utilities/h2d-latency/` (the tool that found it).  The campaign record
+is `wip/issue-388-389/` (harness + the five visit arms).
+
 ## 261129.007 (r380, release cut) -- tagged, main and the fork pushed, the assets published, and the images queued on the worker
 
 **The tag.**  `v18-919794500-r380` on `main` at `d96962f9` (the fold plus the regenerated set, the optional re-cuts,

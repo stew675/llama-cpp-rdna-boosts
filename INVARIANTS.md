@@ -4654,3 +4654,39 @@ landed).  A guard that filters slots must sit BELOW a branch that only classifie
 
 **Record.** `WORKLOG.md` 261129.006; `archive/work/idle-clear-first/` (the campaign, with the r379/r380 arms in
 `logs/r379-r380/`); `benchmarks/2026-11-29-idle-clear-first.md`; `GREEDY-PURITY.md` §113.
+
+### r381 — the staged fill is priced by its own rate at one DMA's granularity, never by the link's ceiling
+
+The H2D bandwidth calibration (`512 MiB x3`, `H2D bandwidth calibration: <x> GB/s`) is the link's **ceiling** and
+it is the wrong number for every transport decision the delivery takes with it.  A staged fill does not move
+512 MiB: it issues **one DMA per host run of experts** and the copy engine serializes them, so what a fill achieves
+is `piece / (latency + piece/bandwidth)`.  Measured (`utilities/h2d-latency/`, and the delivery's own 5 x 2 MiB
+pinned probe at load):
+
+| box | 512 MiB ceiling | 2 MiB pinned copy | fill rate at 2 MiB | staged vs gather |
+|---|---:|---:|---:|---|
+| R9700, PCIe 5.0 x16 | 28.8 GB/s | 108 us | 19.4 GB/s | staging +19 % |
+| R9700, M.2 x4 (14.5 GB/s) | 14.4 GB/s | 181 us | 11.6 GB/s | staging +34 % |
+| the reporter's, PCIe 3.0 x16, Windows | 12.5-13.3 GB/s | 249-274 us | ~7.9 GB/s | staging -10 % (slow state) .. -38 % |
+
+1. **Two boxes 8 % apart on the ceiling fill 1.5x apart, and that is what decides the transport.**  A fill that
+   cannot hide behind the prefill's compute makes staging the critical path, and it does not merely fail to pay:
+   the transport region is what pushes the prefill view above the always-resident decode band, so it is paid twice
+   (the prefill's eviction, then the refill after the drop).
+2. **The pyramid is 3456 MiB and it is the WHOLE r369 -> r368 prefill regression** (issue #389, whose reporter
+   decomposed it as "1408 carve + ~2 GiB extra wide work").  There is no extra wide work: the prefill compute view
+   is byte-identical in both layouts (3328 MiB on the field shape), and the delta is the region (1408) + its
+   cushion (256) + the narrow floor (1792) that the view is placed ABOVE once a region exists.  Measured on
+   our slow-link card: `work=` 7104 MiB and 3 698 MiB evicted with the carve against 3648 MiB and 188 MiB without.
+3. **So the carve follows a measurement taken at load, not a model**: below `GGML_SCHED_STAGE_FILL_GBPS` (10 GB/s)
+   the region is not carved at all and the gather is the transport, latched for the run.  Above it nothing changes,
+   which is what makes this safe -- the delivery's own arms keep every decision by construction (verified: the
+   default, the forced-decline and the kill-switch arms read one text hash, and the gate asserts both layouts).
+4. **A sample must not decide a whole prefill.**  The gather's per-token read is kept as the MINIMUM at the widest
+   width (the reporter's first visit read 1.49 MB/tok against 0.14-0.18 on the other fifteen, i.e. one cold sample
+   sat 1 % from the 2.0x threshold), and a genuinely heavy start still reads its own value.
+5. **A decision nobody can read is not auditable.**  The transport line is INFO at `-lv 4` (it needed
+   `GGML_SCHED_STAGE_SELECT_DEBUG` before), and a run with no carved region says so in its own words.
+
+**Record.** `WORKLOG.md` 261129.008-009; `benchmarks/2026-11-29-stage-fill-keepup.md`;
+`scripts/gate-stage-keepup.sh`; `utilities/h2d-latency/`; GitHub issues #388, #389.

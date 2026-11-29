@@ -1,4 +1,4 @@
-From b2edfb1d4f078f7faa83f34097632947a30a7fe8 Mon Sep 17 00:00:00 2001
+From 132d66c795739ce389329649c6a93fe46158da9e Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 8 Nov 2026 07:16:53 -0600
 Subject: [PATCH 10/18] rdna-boosts: block 10: slab, fusion dispatcher and
@@ -228,8 +228,8 @@ Co-authored-by: DanoPTT <petrik@mms-softec.sk>
  ggml/src/ggml-cuda/gdn-conv.cuh               |   13 +-
  ggml/src/ggml-cuda/ggml-cuda-arena.cu         |   70 +
  ggml/src/ggml-cuda/ggml-cuda-arena.cuh        |   15 +
- .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |  319 +
- .../ggml-cuda/ggml-cuda-moe-cache-hooks.cuh   |   37 +
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |  395 +
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cuh   |   47 +
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          | 2154 +++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      | 3542 +++++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh     |   43 +
@@ -284,7 +284,7 @@ Co-authored-by: DanoPTT <petrik@mms-softec.sk>
  tests/test-kv-cache.cpp                       |    9 +-
  tests/test-logits-width-probe.cpp             |  234 +-
  tools/server/server-context.cpp               |   30 +-
- 91 files changed, 19312 insertions(+), 5829 deletions(-)
+ 91 files changed, 19398 insertions(+), 5829 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-store.cu
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-store.cuh
  create mode 100644 ggml/src/ggml-cuda/ggml-cuda-arena.cu
@@ -6114,10 +6114,10 @@ index 000000000..07f58164d
 +int ggml_backend_cuda_buffer_type_device(ggml_backend_buffer_type_t buft);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 new file mode 100644
-index 000000000..60b7cb402
+index 000000000..46098d124
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,395 @@
 +// MoE expert-cache callbacks + op-offload staging hooks (block 06/09) and the FA/H2D staging
 +// accounting.  Split out of ggml-cuda.cu (an upstream hub).
 +
@@ -6345,6 +6345,82 @@ index 000000000..60b7cb402
 +    return g_h2d_bw[device];
 +}
 +
++// issue #388/#389: the STAGED FILL's effective rate at the size it actually moves.
++//
++// The 512 MiB calibration above measures the link's ceiling, and the transport policy was written against it.
++// A staged fill does not move 512 MiB: it issues one DMA per host RUN of experts (~1.6-1.9 MiB on this model
++// class, `213037 MiB / 123258 DMAs` on the Flash-Next field shape) and the copy engine serializes them, so what
++// a fill achieves is `piece / (latency + piece/bandwidth)` -- the reporter's box reads 175 us for 1 MiB where
++// this one reads 81 us, while their 512 MiB rates differ by only 8 % (12.5-13.3 against 14.4 GB/s).  Two boxes
++// with the same ceiling therefore fill at 8.1 and 13.4 GB/s, and that difference is what decides whether a fill
++// can hide behind a prefill's compute (issue #388: on the slow box the fill is the critical path, so staging
++// loses to the gather even at a fill/gather volume ratio of 1.1).
++//
++// The probe is small (a 2 MiB pinned source, `GGML_SCHED_STAGE_FILL_MIB`) and FORCED, because its consumer -- the
++// transport region's carve decision -- runs at the model-load preflight, before the slab exists and long before
++// the scheduler's lazy 512 MiB calibration.  The buffers are allocated and released inside the call: 4 MiB of
++// transient VRAM, no slab interaction (there is no slab yet), no retained allocation.
++static float g_h2d_fill_bw[GGML_CUDA_MAX_DEVICES];
++static size_t g_h2d_fill_piece[GGML_CUDA_MAX_DEVICES] = {};
++
++float ggml_cuda_device_h2d_fill_gbps(int device, size_t piece) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return 0.0f;
++    }
++    if (g_h2d_fill_piece[device] == piece) {
++        return g_h2d_fill_bw[device];   // cached (0.0 = a probe that was refused: do not retry every call)
++    }
++    ggml_cuda_set_device(device);
++    g_h2d_fill_piece[device] = piece;
++    g_h2d_fill_bw[device]   = 0.0f;
++
++    void * h = nullptr;
++    void * d = nullptr;
++    // Pinned on the host side: the host-expert tier's source is the pinned pool, so this is the copy the fill
++    // really issues.  A failure falls back to pageable (which measures the same above 1 MiB on both boxes).
++    const bool pinned = hipHostMalloc(&h, piece, hipHostMallocDefault) == hipSuccess;
++    if (!pinned) {
++        (void) hipGetLastError();
++        h = malloc(piece);
++    }
++    if (h == nullptr || cudaMalloc(&d, piece) != cudaSuccess) {
++        (void) cudaGetLastError();
++        if (d != nullptr) { (void) cudaFree(d); }
++        if (h != nullptr) { if (pinned) { (void) hipHostFree(h); } else { free(h); } }
++        GGML_LOG_INFO("%s: device %d: fill-rate probe REFUSED (allocation), the transport keeps the pre-existing "
++                      "rule\n", __func__, device);
++        return 0.0f;
++    }
++    memset(h, 1, piece);
++    CUDA_CHECK(cudaMemcpy(d, h, piece, cudaMemcpyHostToDevice));   // warm-up + fault both sides
++    CUDA_CHECK(cudaDeviceSynchronize());
++
++    double best = 0.0;
++    int64_t us[5] = {};
++    for (int i = 0; i < 5; ++i) {
++        const int64_t t0 = ggml_time_us();
++        CUDA_CHECK(cudaMemcpy(d, h, piece, cudaMemcpyHostToDevice));
++        CUDA_CHECK(cudaDeviceSynchronize());
++        us[i] = ggml_time_us() - t0;
++    }
++    std::sort(us, us + 5);
++    const int64_t med = us[2];
++    if (med <= 0) {
++        best = 0.0;
++    } else {
++        best = (double) piece / ((double) med * 1.0e3);   // bytes / us -> GB/s
++    }
++    g_h2d_fill_bw[device] = float(best);
++    GGML_LOG_INFO("%s: device %d: H2D FILL rate calibration: %.1f GB/s at %.1f MiB per copy (%s, median of 5: "
++                  "%lld/%lld/%lld/%lld/%lld us) -- the staged transport's granularity, not the 512 MiB link "
++                  "ceiling\n", __func__, device, best, (double) piece / 1048576.0,
++                  pinned ? "pinned" : "pageable", (long long) us[0], (long long) us[1], (long long) us[2],
++                  (long long) us[3], (long long) us[4]);
++    (void) cudaFree(d);
++    if (pinned) { (void) hipHostFree(h); } else { free(h); }
++    return g_h2d_fill_bw[device];
++}
++
 +bool ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const int32_t * ids, int64_t n_used, int64_t n_tok, size_t ids_nb0, size_t ids_nb1, size_t slice_off, int split_axis, const struct ggml_backend_moe_slice * slices, int n_slices) {
 +    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
 +    ggml_cuda_set_device(ctx->device);   // issue #294: the scheduler leaves another split's device current
@@ -6440,10 +6516,10 @@ index 000000000..60b7cb402
 \ No newline at end of file
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
 new file mode 100644
-index 000000000..6ad7fb9bc
+index 000000000..6aad4bd44
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,47 @@
 +// MoE expert-cache callbacks + op-offload staging hooks and the FA/H2D staging accounting.
 +// Split out of ggml-cuda.cu (an upstream hub); declared here, defined in
 +// ggml-cuda-moe-cache-hooks.cu.  The thin device-API wrappers (which touch the private
@@ -6467,6 +6543,16 @@ index 000000000..6ad7fb9bc
 +// backend handle) so a link-dependent policy can read the DEVICE's own link.  Returns the cached value once the
 +// scheduler has calibrated; 0.0 when it has not run yet (callers must treat 0 as "unknown", not "slow").
 +float  ggml_cuda_device_h2d_gbps(int device);
++
++// issue #388/#389: what the STAGED FILL's copy actually costs, as an effective rate at the granularity the fill
++// moves (`piece` bytes, pinned host -> device, median of a few copies).  `ggml_cuda_device_h2d_gbps` answers
++// "how fast is one 512 MiB copy" and that is the wrong number for a fill that issues one ~2 MiB DMA per host run
++// of experts: two boxes whose 512 MiB rates differ by 20 % can differ 2x here because of per-copy latency, and
++// that is exactly the pair GitHub issues #388/#389 are about.  This one FORCES its own (small) probe -- the
++// transport's carve decision is taken at the model-load preflight, long before the scheduler's calibration runs
++// -- so a caller does not need the 512 MiB one.  0.0 = unknown (probe refused); callers treat that as "no
++// verdict" and keep the pre-existing behaviour.
++float  ggml_cuda_device_h2d_fill_gbps(int device, size_t piece);
 +// wip/flash-next-prefill: choose the H2D transport's buffer COUNT from the expert cache's SETTLED
 +// arena (`arena_bytes` = the arena this run got, `host_bytes` = the host expert set it serves).  Called from the
 +// cache's deferred sizing, i.e. after the slab has grown and the arena is settled; it applies the residency rule,

@@ -873,11 +873,40 @@ The measured shape of it (2 cards `-sm tensor`, GSQ-IQ3_XXS 89k, `-ub 8192`, rep
 `-lme mirror --lazy-mode off`): staged beats gather by **+8.1 % at 40 % coverage** and +3.4 % at 60 %, loses 2.1 %
 at 80 % and ties at ~100 % — a crossover ~70 %, which is what the 38 µs rule predicts for that link.
 
+**The fill must be able to KEEP UP, and that is a separate measurement (r381, issues #388/#389).**  Staging's whole
+advantage is the copy engine's overlap, so it only pays if the fill **hides behind the prefill's compute**.  The
+policy priced it with the 512 MiB H2D bandwidth calibration, which is the link's *ceiling* — but a staged fill does
+not move 512 MiB, it issues **one DMA per host run of experts** (~2 MiB on this model class) and the copy engine
+serializes them, so what a fill achieves is `piece / (latency + piece/bandwidth)`:
+
+| box | 512 MiB ceiling | fill at 2 MiB | staged vs gather, field shape |
+|---|---:|---:|---|
+| R9700, PCIe 5.0 x16 | 28.8 GB/s | 19.4 GB/s | staging **+19 %** (the delivery's own arms) |
+| R9700, M.2 x4 (14.5 GB/s) | 14.4 GB/s | 11.6 GB/s | staging **+34 %** |
+| the reporter's, PCIe 3.0 x16, Windows | 12.5-13.3 GB/s | ~7.9 GB/s | staging **-10 % (his slow state) to -38 %** |
+
+Two boxes 8 % apart on the ceiling fill **1.5x** apart, and that is what decides the transport.  On the reporter's
+box the fill is the prefill's critical path, so the region the transport carved was paid for twice: as arena
+evicted *during* the prefill, and again as the refill *after* the drop (issue #389: a short decode after a long
+prefill is 21 % slow against r368, whose layout had no region at all — measured on our slow-link card, the region
+pyramid is **+3456 MiB** of work band and 3 698 vs 188 MiB of prefill eviction, and his own arithmetic decomposes
+the same 3456 MiB).
+
+So at the model-load preflight the backend measures the fill's **own** rate — 5 pinned 2 MiB copies, median, its
+`H2D FILL rate calibration` line — and below `GGML_SCHED_STAGE_FILL_GBPS` it **carves nothing**: the region request
+is 0, the selector's "is a region carved?" test answers no, every host table gathers, and the layout is the r362
+zero-carve one.  **Above the floor nothing changes at all**, which is what makes this a gate rather than a
+re-tuning: every decision the delivery's own arms made is preserved by construction.  The verdict is latched, so it
+cannot flap, and it is reported once with the numbers behind it (`transport fill check: ... -> at or above it |
+BELOW it`).
+
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_SCHED_PIPELINE` | unset = **on** | tuning | The pipeline.  `0` leaves every host weight to the serial whole-table upload (§31 of `DIAGNOSTIC.md`). |
 | `GGML_SCHED_PIPELINE_BUFS` | unset = the residency rule | tuning | The buffer count, 0–3 (0 = GATHER, a real answer: no region carved, the selector keeps the gather); `GGML_SCHED_STAGE_SLOTS` is the alias the released block documents.  A user value wins over the rule. |
 | `GGML_SCHED_STAGE_SELECT` | unset = **on** | tuning | The stage-vs-gather selector at prefill width.  `0` restores the gather for every pool-backed table, and also stops the transport region being carved at all (`DIAGNOSTIC.md` §31). |
+| `GGML_SCHED_STAGE_FILL_GBPS` | `10` | tuning | The **fill-keepup floor**, in GB/s, on the fill's OWN rate at one DMA's granularity (not the link's ceiling).  Below it the staged transport cannot hide behind the prefill's compute on this link, so no region is carved and the gather is the transport — for the whole run, latched at the preflight.  The default sits between the measured points above (11.6-19.4 GB/s stage here, ~7.9 declines); raise it to be stricter about staging, lower it to allow staging on a slower link (`0`/unset restores 10). |
+| `GGML_SCHED_STAGE_FILL_MIB` | `2` | tuning | The fill probe's copy size in MiB — the granularity one fill DMA moves on this model class (~1.6-1.9 MiB measured from `host DMAs` vs MiB in the prefill census).  Clamped to the model's largest host table. |
 | `GGML_SCHED_STAGE_FILL_RATIO` | `2.0` | tuning | The measured selector's threshold: stage only if the whole-table fill moves no more than this multiple of the host bytes the device gather **measured** it would read.  The physical bound is 2.0 (staging's overlap can save at most the gather's own read, and the delivery's measured overlap efficiency is 50 %); lower is more gather-favouring, higher more stage-favouring. |
 | `GGML_SCHED_STAGE_EXPOSE_US` | `38` | tuning | The **fallback** crossover in µs/token, used only for graphs before the first gather measurement (host bytes the staged ubatch would pull ÷ the device's calibrated H2D bandwidth). |
 | `GGML_CUDA_SLAB_TRANSPORT_HEADROOM_CHUNKS` | `2` | tuning | The cushion above the decode/verify band, in compute chunks; `0` = no cushion. |

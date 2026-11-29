@@ -2311,6 +2311,16 @@ stock-relative `llama-batched-bench -npl 1,4,8` arm.
 > already-shipped implementations, and `validate-set.sh` (checksums, fresh-tarball strict apply, optional artifacts,
 > the file-set reconciliation) is green on the amended set.
 
+> **r381 amendment (GitHub issues #388 / #389): the staged fill is priced by its OWN rate, and a link that cannot
+> keep up carves nothing.**  The transport policy priced a fill with the 512 MiB H2D bandwidth calibration, which is
+> the link's ceiling; a fill moves one ~2 MiB DMA per host run of experts and serializes them, so two boxes 8 % apart
+> on the ceiling fill 1.5x apart (19.4 / 11.6 GB/s here against the reporter's ~7.9) and that decides the transport.
+> This block now carries the probe (`ggml_cuda_device_h2d_fill_gbps`, 5 pinned 2 MiB copies, median, its own line at
+> load) and the zero-carve verdict it feeds (`slab_transport_fill_keepup`), together with the region's release for a
+> gather-only run; block 10 owns the layout the verdict produces, block 12 the selector lines.  Knobs
+> `GGML_SCHED_STAGE_FILL_GBPS` / `_MIB`, kill switch `GGML_SCHED_STAGE_FILL_KEEPUP=0`; gate
+> `scripts/gate-stage-keepup.sh` (MANIFESTS gate 10, r381); record `benchmarks/2026-11-29-stage-fill-keepup.md`.
+>
 > **r369 amendment (promotion of `archive/work/flash-next-prefill/`): the H2D staging transport is a PIPELINE, and the
 > scheduler now chooses between it and the gather by MEASUREMENT.**  Folded in from the campaign as one layer over
 > the blocks whose territory it touches (09 gets the scheduler, the cache engine and the iface; 10 the slab/region;
@@ -3237,6 +3247,15 @@ next item) and the census to expect is `direct` ~= 0 with `properties_changed` i
 > two more delivery defects, fixed in their own blocks (`0012` zero-length state piece, `0014` device lookup);
 > `INVARIANTS.md` r374.
 
+> **r381 amendment (issues #388 / #389): what a GATHER-only run must not pay for.**  A carved transport region is not
+> free even when nothing fills it: it sits above the decode/verify band, so the prefill view is placed above the band
+> AND the region, and the prefill's work boundary carries 1 408 (region) + 256 (cushion) + 1 792 (the narrow floor it
+> no longer overlaps) = **3 456 MiB** more than the zero-carve layout — measured on the field shape as `work=` 7 104
+> against 3 648 MiB and 3 642 against 316 MiB of prefill eviction, with the prefill compute view byte-identical
+> (3 328 MiB) in both.  That is the whole of the reporter's "r369 r378 costs 21 % of a short decode": there is no
+> wider compute buffer to find.  The zero-carve path is therefore reachable from a measurement (block 09's fill
+> probe), not only from `GGML_SCHED_STAGE_SELECT=0`, and this block is where the layout answer it produces lives.
+>
 > **r369 amendment (promotion of `archive/work/flash-next-prefill/`): the slab's TRANSPORT REGION, its cushion and its depth
 > authority.**  The staging region is no longer a ring hole sized by a MiB cap: it is DERIVED as one transport
 > buffer × the pipeline depth, capped at 1/4 of the smallest staging device's VRAM, and it is CARVED per wide pass
@@ -4771,6 +4790,16 @@ Gate: `scripts/gate-qsa-topk-regular.sh` (it asserts a measured delta AND the ce
 cannot tell the two arms apart).  Record: `archive/work/qsa-topk-regular/`.
 
 ## Block 12 — campaign remainder
+
+### r381 amendment — the transport decision is readable, and one sample cannot flip a prefill
+
+* `ggml/src/ggml-backend.cpp`: the selector's decision line is **INFO at `-lv 4`** (`transport: fill ... = <r>x vs
+  <t>x -> STAGE|gather`) instead of being gated on `GGML_SCHED_STAGE_SELECT_DEBUG` (issue #388: the reporter's first
+  run could not read it), and a run with no carved region prints its own reason.  `pipe_wide_cur` is set BEFORE the
+  no-region test, so a zero-carve run still measures and logs.
+* The gather's per-token sample is kept as the **minimum at the widest width**: the reporter's first visit read
+  1.49 MB/tok against 0.14-0.18 on the other fifteen, i.e. one cold sample sat 1 % from the 2.0x threshold and a
+  whole prefill staged on it.  A genuinely heavy start still reads its own value.
 
 > **r380 amendment (contributor PR #380, `briansp2020`): with the lazy idle slots OFF, the idle slots are saved to the
 > prompt cache and cleared BEFORE the launching slot restores its prompt, not after the launch.**  The eager pass ran
