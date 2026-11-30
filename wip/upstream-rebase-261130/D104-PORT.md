@@ -87,11 +87,11 @@ the finished port tree as the resolution) is the LAST step, so no half-resolved 
 |---|---|---|
 | **S1 build plumbing** | `ggml/cmake/common.cmake` (`ggml_cuda_fattn_instances` + the delivery's `iq4_nl` in `FA_TYPES` + a `fattn-mma-f16-band-*` glob), `ggml/src/ggml-hip/CMakeLists.txt`, `ggml/src/ggml-cuda/CMakeLists.txt` | **done** |
 | **S2 generator** | `generate_cu_files.py`: upstream's typed form + the delivery's extra types and its band/wide/GQA-6 additions | **done** — 81 tile TUs (typed pairs, all head sizes), 81 vec, 162 mma + band (runtime-typed), the GQA-6 fold; committed as `c1c1fc5d9` |
-| **S3 `fattn-common.cuh`** | upstream's `flash_attn_load_tile_impl` matrix as the base; re-home C1-C6 | TODO |
-| **S4 `fattn-vec.cuh`** | the delivery's 12-line delta | TODO |
-| **S5 tile family** | `fattn-tile.cuh`/`.cu`: typed cases, GQA-6 fold, the tile loader split, `q_global` | TODO |
-| **S6 mma family** | `fattn-mma-f16.cuh`: T-30's two-loader, the native-KV arms, the band | TODO |
-| **S7 dispatcher** | `fattn.cu`: `ggml_cuda_get_best_fattn_kernel`, the band predicates, the kv_rows branch | TODO |
+| **S3 `fattn-common.cuh`** | upstream's typed kernel contract + `launch_fattn`; re-home C1-C6 | **done, parses clean** — `using fattn_kernel_t` with upstream's typed pointers + the delivery's `Q_h2`/`kq_blocks`/derived-mask/native-K,V/partial operands; `launch_fattn` takes `T_K_stride`/`T_V_stride` + the delivery's `force_split`.  322 lines changed, `d4f65d6d0` |
+| **S4 `fattn-vec.cuh`** | the delivery's 12-line delta | **done** — upstream's typed parameters + the delivery's extras and `FATTN_KV_NATIVE_NONE`; parses clean through `launch_fattn` |
+| **S5 tile family** | `fattn-tile.cuh`/`.cu`: typed cases, GQA-6 fold, the tile loader split, `q_global` | next (2 + 28 regions) |
+| **S6 mma family** | `fattn-mma-f16.cuh`: T-30's two-loader, the native-KV arms, the band | next (26 regions) |
+| **S7 dispatcher** | `fattn.cu`: `ggml_cuda_get_best_fattn_kernel`, the band predicates, the kv_rows branch | **done** — `type_K,type_V` threaded through `switch_ncols1`/`switch_ncols2` and the delivery's band cases; `f9a18090a` |
 | **S8 regenerate + build** | run the generator from `template-instances/` (T-8), then `~/bin/build-llama-rocm` | TODO |
 | **S9 instruments** | 134-shape A/B vs the baseline, 7581-case correctness, `gate-prefill-logits.sh`, text arms, `preserve.py` | TODO |
 | **S10 land** | merge `94a1e4b72` into the port branch with the port tree as the resolution, then move `carry`; records | TODO |
@@ -163,3 +163,20 @@ one instantiation per `(DKQ, DV, ncols1, ncols2, type_K, type_V, band_wide, …)
 arm inline and select-free, rows arm `__noinline__`, both as `T_K`/`T_V` specialisations); the band's
 fetch-ahead/wide variants become typed cases of their own.  The runtime-dispatch variant is the documented
 **revert point** if the 134-shape A/B or the correctness matrix reads against.
+
+## Verification so far (and one method note)
+
+`preserve.py` and the op matrix need the whole set, so until S8 the check is narrower and cheaper: **compile the
+headers themselves** with this build's own flags (`compile_commands.json`), via one-TU probes:
+
+* `#include "fattn-common.cuh"` → compiles clean (it caught the duplicate `launch_params` that the 3-way left
+  behind: upstream's copy of the main launch survived next to the delivery's — the **r385 item-1** class, found by
+  the compiler rather than by reading);
+* `#include "fattn-vec.cuh"` → compiles clean, which also instantiates `launch_fattn<…>` and therefore checks the
+  new typed contract end to end for that family.
+
+⚠️ **Method trap hit here (worth recording):** a batch of `str.replace()` edits applied to a file written from
+upstream's text can **silently no-op** when the pattern differs by a space — `fattn-vec.cuh` was briefly committed
+with the delivery's extras but *without* its `launch_fattn` selector because two replacements had not matched and
+nothing asserted.  Every replacement in this port now carries an `assert` and is re-grepped; a `git diff --stat`
+that is smaller than expected is a signal, not a rounding difference.
