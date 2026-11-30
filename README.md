@@ -172,25 +172,6 @@ translation units, knobs, invariants and gate); the long-form per-feature notes 
 under the r382 numbering, are in
 [`archive/docs/patch-notes-history.md`](archive/docs/patch-notes-history.md).
 
-**What the `layer` column means (`F0`-`F7`).**  A layer is a **dependency rank**, not a subsystem grouping: layer
-`F(k)` may reference only `F(0..k-1)` — no block may use a symbol, header, field, `#define`, option or variable a
-LATER block introduces (checked mechanically by `scripts/check-block-closure.py`, 0 rows at r383).  That property is
-what makes each block independently applicable and independently testable.  **`F` is for Foundation**, not Layer:
-the model is a stack of foundations (`wip/patch-restructure/FOUNDATIONS.md`), and the letter names what a position
-in the stack *is*; `L0`-`L7` would say the same numbers and nothing more.
-
-| layer | what it owns | blocks |
-|---|---|---|
-| **F0** | ggml core plumbing: the iface slots upstream lacks, the split-axis vocabulary, the shared `#define`s, the allocator's dependency surface, cross-backend consistency | `0000` |
-| **F1** | CUDA backend scaffolding: the context additions, `common.cuh` helpers, the pool/slab/arena (called *down* into by everything), graph capture/replay, the staging transport, the dispatcher extension point | `0001`, `0002` |
-| **F2** | the quantize and dispatch **API**: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures (signatures here, kernels in F3) | `0003` |
-| **F3** | the kernel families — where most of the code lives, because kernels are the product | `0004`-`0010` |
-| **F4** | the fusion extension: the ordering TU, the matchers, the kill switches, the upstream anchors — arms only, no kernels | `0011` |
-| **F5** | the model/loader/graph/context seams: one registration line plus one handler call per site | `0012`, `0013` (`F5/F6`) |
-| **F6** | the runtime features: streamed KV, the UMA GTT expert store / `-lme`, the server, the speculator, the CLI/args surface | `0013`-`0017` |
-| **F7** | docs and the env catalogues, incl. the three generated tool docs | `0017` (`F6/F7`) |
-
-| patch | layer | what the layer carries |
 |-------|-------|------------------------|
 | [`0000`](patches/README.md#0000--f0--the-foundational-iface) | **F0** | the foundational iface: op/subtype slots, the split-axis vocabulary, the shared `#define`s, `graph_optimize`'s parameters, the Meta split-state, the allocator's dependency surface (a GLU may take its gate's memory) and the cross-backend consistency rules. |
 | [`0001`](patches/README.md#0001--f1--the-cuda-backend-scaffolding) | **F1** | the CUDA backend's scaffolding: context/pool/slab/arena/VMM, the KV-pool surface, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the dispatcher (`ggml-cuda.cu`) and the CPU-side wins. |
@@ -212,6 +193,26 @@ in the stack *is*; `L0`-`L7` would say the same numbers and nothing more.
 | [`0017`](patches/README.md#0017--f6f7--the-cliargs-surface-and-the-catalogues) | **F6/F7** | the CLI/args surface (one `add_opt()` line per option, the `-of` tag table), the two catalogues (`ENVIRONMENT.md`, `DIAGNOSTIC.md`) and the three generated docs. |
 | [`0300`](patches/README.md#0300--f0f1--temporary--sm-relaxed-tensor) | **F0/F1** | **TEMPORARY**: `-sm relaxed-tensor`, a tensor split that also admits a replicated tensor whose values differ per device (`flint`/`mellum`/`mistral4`).  In the default apply but **not an official block**; deleting the patch returns the tree to `-sm tensor`. |
 
+### Patch Organization Layers (What does F0 - F7 mean)
+
+**`F` stands for Foundation Layer**. A patch foundation layer is a **dependency rank**.  It is a referential hierarchy around which to organize patch dependencies.
+That is to say, layer `F(k)` may reference only `F(0..k-1)` — no block may use a symbol, header, field, `#define`, option or variable a
+LATER block introduces (checked mechanically by `scripts/check-block-closure.py`, 0 rows at r383).
+
+This oragnizational property is what makes each block independently applicable and independently testable.  
+
+| layer | what it owns | blocks |
+|---|---|---|
+| **F0** | ggml core plumbing: the iface slots upstream lacks, the split-axis vocabulary, the shared `#define`s, the allocator's dependency surface, cross-backend consistency | `0000` |
+| **F1** | CUDA backend scaffolding: the context additions, `common.cuh` helpers, the pool/slab/arena (called *down* into by everything), graph capture/replay, the staging transport, the dispatcher extension point | `0001`, `0002` |
+| **F2** | the quantize and dispatch **API**: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures (signatures here, kernels in F3) | `0003` |
+| **F3** | the kernel families — where most of the code lives, because kernels are the product | `0004`-`0010` |
+| **F4** | the fusion extension: the ordering TU, the matchers, the kill switches, the upstream anchors — arms only, no kernels | `0011` |
+| **F5** | the model/loader/graph/context seams: one registration line plus one handler call per site | `0012`, `0013` (`F5/F6`) |
+| **F6** | the runtime features: streamed KV, the UMA GTT expert store / `-lme`, the server, the speculator, the CLI/args surface | `0013`-`0017` |
+| **F7** | docs and the env catalogues, incl. the three generated tool docs | `0017` (`F6/F7`) |
+
+| patch | layer | what the layer carries |
 ### Consumer workflow
 
 ```
