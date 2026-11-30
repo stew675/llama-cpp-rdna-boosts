@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.026 (r382) -- T5 opens: 0014's five slices move 1 564 lines out of `llama-kv-cache.cpp`, and the KV-residency gate's red turns out to be a process-group bug
+
+T5 is the campaign's largest task (9 356 added lines in 7 upstream F5/F6 files, `T5-INVENTORY.md`) and it pays **no
+layer debt** — the tree-truthful closure read has no F5/F6 upward reference except the 7 deferred late-bound
+lookups.  So it is a *re-base-surface* task, and the maintainer chose **path (a)**: move the large bodies
+feature-by-feature, self-contained, *"more work now, but less work in future"*.  Decisions of record (with the
+other five of the day) are now in `COLD-START.md` §1.
+
+**0014 streamed KV, five slices, `src/llama-kv-cache.cpp` 5094 → 3530 (1 564 lines out, 31 %), all gated:**
+
+| slice | what moved | gate |
+|---|---|---|
+| 1 | the whole KV **region/pool provider** block (429) → `src/llama-kv-region.cpp` + `.h`; 12 helpers de-static'd, 2 grow typedefs, the split-buft typedef, `llama_kv_spill_cost` and `g_kv_region_probe` to the header | `gate-kv-residency` |
+| 2 | the constructor's **window / attendance-pool decision** (328, one contiguous insertion) → `llama_kv_cache::kv_window_setup(...)`; interface = **10** constructor inputs, every one really read | `gate-kv-residency` 67/67 |
+| 3 | **nine whole member definitions** (146, `kv_pool_bytes`, `is_streaming`, `~llama_kv_cache`, the `kv_pool_*` accessors, `grow_regions`): **zero interface** | `gate-kv-residency` 67/67 |
+| 4 | the **pool views/accessors** + **block 05's derived kq mask** (360): **zero interface** | `gate-prefill-logits` 0.000000/100.000 % (the mask is prefill code) + `gate-kv-residency` |
+| 5 | the **sequence-parking** machinery (304: `park_*`, `seq_park`, `seq_unpark`, `can_park`, `LLAMA_KV_PARK_DEBUG`): **zero interface** | `gate-park-idle-slots` PASS, non-vacuous (6 park + 2 unpark moves traced) |
+
+**The predictor this leaves behind (measured, not assumed):** a block that is *already a whole function* moves for
+free — zero interface, one build; a block that is *statements inside an upstream function* costs exactly the
+parameter list the compiler names (slice 2: ten inputs, two build iterations, no reasoning).  The four remaining
+0014 groups are all inside upstream methods, so they are the slice-2 shape.
+
+**Finding (fixed, `54f5af24`): the KV-residency gate graded a killed arm as a wrong value.**  At slice 5 the
+`pstale` section failed with `LLAMA_KV_POOL_DROP=0 reads bad ''`.  Not the code: this build is
+`-DLLAMA_SUBPROCESS`, so `llama-server` **forks the worker that owns the KV cache**; the gate signalled the
+launcher, the worker survived, its `~llama_kv_cache` never ran, so the `.stats` file (written by that destructor)
+never appeared and `pool_field` read the absence as `bad ''` — a *content* failure reported for an arm that never
+reached teardown.  Reproduced on a single arm (launcher killed, worker still listening on the port, no stats file).
+The fix: `setsid` the arm so it owns a process group, signal the GROUP, wait for the `.stats` **file** (the
+destructor's own signal that teardown ran), and fail a killed arm with its own class — *"the arm was killed before
+its cache destructor ran (an interrupt, an OOM kill or a hung teardown)"* — so that message can never again be
+confused with a wrong value.  Verified on ONE arm: the stats line appears **1 s** after the group SIGTERM.
+
+**Process note, recorded because it cost real time:** the maintainer objected to a full multi-arm gate run when one
+arm would answer the question, and interrupted two of them; a later 60-70 s *silent* poll read as a hang and was
+interrupted too, and I mis-attributed that to a gate race before re-checking.  The rules that follow are in
+`COLD-START.md` §4: run the smallest instrument that answers the question, use the gate's section selectors or a
+single arm, never let a command go silent while it waits, and treat "a killed arm graded as a wrong value" as a
+gate bug rather than a result.
+
 ## 261129.025 (r382) -- the closure check becomes measurable mid-restructure (`measure.py --relocate`), and the family moves are measured to be no-ops
 
 Two findings worth more than the code they replace.

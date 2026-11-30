@@ -239,7 +239,10 @@ symbol-set equality for the family's TU (`ACCEPTANCE.md` §3).
 
 ## T5 — Move the runtime features and the model/loader seams  ·  needs T4
 
-> **Status 2026-11-29: DECIDED — path (a), move the large F5/F6 bodies feature-by-feature** (the maintainer:
+> **Status 2026-11-29 (session 3): IN PROGRESS — 0014 streamed KV, 5 slices, 1 564 lines out of
+> `src/llama-kv-cache.cpp` (5094 → 3530).**  See `T5-INVENTORY.md` §5 for the per-slice log (what moved, its
+> interface cost, its gate) and `COLD-START.md` §3 for what is left of 0014 and the slice shape to expect.
+> The decision that opened the task: **path (a), move the large F5/F6 bodies feature-by-feature** (the maintainer:
 > "it keeps the features self-contained and will make future rebasing far more mechanical ... more work now, but less
 > work in future"), T5 then T6 then T7.  First move: **0014 streamed KV**.  The measurement below is what the
 > sequencing was chosen from.  [`T5-INVENTORY.md`](T5-INVENTORY.md) is the
