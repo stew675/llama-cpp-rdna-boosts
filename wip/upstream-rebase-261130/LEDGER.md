@@ -104,11 +104,10 @@ classified structural, so the expectation is ~44 colliding commits of small port
 | 1 | A070 | `1d3aad2fd` | server: ask exec_shell_command for a short description of the command | 2 | `PASS` | — | clean |
 | 1 | A071 | `87f816e87` | metal : support BF16/F32 src1 for MUL_MAT and MUL_MAT_ID | 33 | `PASS` | — | clean |
 | 1 | A072 | `30ec35ae2` | quantize: add option to automatically choose optimal quant types | 9 | `PASS` | — | PORT: `layer_info` takes upstream's `tname` reflow; test registration UNION |
-| 1 | A073 | `239242322` | FA compact bias | 14 | | | **expected STOP — D101** |
-| 1 | B1 | — | re-cut at ord 073 | — | | | tree must equal `carry^{tree}` at 073 |
+| 1 | A073 | `239242322` | FA compact bias | 4 UU of 18 | `n/a` | — | **STOP — D101.**  Probed and **aborted**: 4 conflicted files, 3 of them pure unions; the one real collision is the `FLASH_ATTN_EXT` `src[]` table (`src[6..8]` derived mask vs upstream's `src[6..7]` bias).  Awaiting the maintainer's A/B answer (DECISIONS.md D101). |
 | 1 | C1 | — | `make-patches` / `make-release` / `validate-set` | — | | | hop commit in the delivery repo |
 
-### Checkpoints on the way to A073 (2026-12-01)
+### Checkpoints on the way to A073 (2026-11-30)
 
 | step | what | result |
 |---|---|---|

@@ -13,6 +13,17 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
+## Where the ladder is right now (2026-11-30, end of the hop-1 session)
+
+`rebase-261130/carry` = **`c9d368c26`** = ord **`A072`** (`30ec35ae2` `quantize: … choose optimal quant types`).
+`A001`-`A072` are carried and green (72 merges, 10 of them ports; `preserve.py` **PASS**, a per-merge line-level
+check **PASS**, `llama-cli`/`llama-bench` build at A072).  **`A073` (`239242322`, FA compact bias) is the first
+structural stop: D101 is OPEN and the ladder is stopped there** — the collision was probed and aborted, its shape
+is in `DECISIONS.md` D101 ("the STOP, characterised") and the ledger's `A073` row.  No `recut` branch exists yet
+and nothing is half-resolved.  Do not climb past A073 until the maintainer answers D101.
+
+---
+
 ## The 30-second state check
 
 ```bash

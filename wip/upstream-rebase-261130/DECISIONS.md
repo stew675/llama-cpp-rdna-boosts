@@ -64,6 +64,46 @@ required evidence is the `FLASH_ATTN_EXT` 134-shape op matrix in both bias arms 
 
 **Where it will be resolved.**  The hop that stops at ord 073.  **Expect three hops to touch this seam.**
 
+### D101 — the STOP, characterised (2026-11-30, hop 1 at `A073`)
+
+`239242322` was merged into `carry` to measure the collision and then **aborted** (nothing staged, the tree is
+back at `c9d368c26` = `A072`).  The measured shape of it:
+
+* **The conflict is 4 files, and 3 of them are pure unions.**  `ggml/include/ggml.h` (1 hunk: declarations
+  appended at the same anchor), `ggml/src/ggml.c` (1 hunk: upstream appends `ggml_flash_attn_ext_has_indexed_bias`
+  + `add_indexed_bias` where the delivery appends its QSA/indexer/pool block), `ggml/src/ggml-cpu/ops.cpp`
+  (2 hunks, the CPU reference) and `tests/test-backend-ops.cpp` (4 hunks, the new cases).  Every other file
+  (12 backends' `supports_op`, `ggml-backend-meta.cpp`, `fattn.cu`) auto-merged clean.
+* **The one real collision is the `src[]` slot table on `GGML_OP_FLASH_ATTN_EXT`.**  The delivery owns
+  `src[6]=cell_pos`, `src[7]=tok_lo`, `src[8]=tok_hi` (the derived kq mask, `ggml_flash_attn_ext_add_kq_derived`)
+  and op params `0..4` (`scale, max_bias, logit_softcap, prec, n_kv_max`); upstream's bias takes
+  `src[6]=table`, `src[7]=indices` and op params `[5]`.  `op_params[5]` is free here, `src[9]`/`src[10]` are
+  free (`GGML_MAX_SRC` is 11), so **the two CAN coexist in one TU** — the layout has to be re-decided, which is
+  exactly what `T-34` says the R05 split already intended ("derived form at the top", `src[8..10]`).
+* **A finding that shrinks the cost.**  Upstream's own CUDA/HIP path **declines the fused kernel** when an
+  indexed bias is present (`ggml_flash_attn_ext_has_indexed_bias(dst) -> BEST_FATTN_KERNEL_NONE`, 4 lines at
+  the top of `ggml_cuda_get_best_fattn_kernel`), and implements the bias only as a **CPU reference**.  So
+  option 1's *"every one of the 261 instances changes"* is **not owed** for the union: the delivery can take
+  upstream's decline rule and its kernels never read the bias (bias-carrying graphs run where upstream runs
+  them — the CPU — which is upstream's own behaviour, not a delivery regression).
+* **What the union would then cost:** the derived mask moves `6,7,8 -> 8,9,10`, i.e. a renumbering in
+  `ggml_flash_attn_ext_add_kq_derived`, the reader in `fattn-common.cuh` and its five users
+  (`fattn-tile.cuh`, `fattn-tile-gqa6-fold.cuh`, `fattn-mma-f16.cuh`, `fattn.cu`, `ggml-cuda.cu`) plus the meta
+  backend; **no kernel signature, no instance, no loader change.**  Upstream's 4-line decline then goes in at
+  the top of the delivery's chooser (which already has the `BEST_FATTN_KERNEL_NONE` path).
+
+**So the two candidate answers, both keeping the delivery's FA mechanism:**
+
+| option | what it is | cost | what is lost |
+|---|---|---|---|
+| **A** (recommended) | relocate the derived mask to `src[8..10]` (T-34's R05 layout), take upstream's bias API + its **decline rule**; bias-carrying FA runs on the CPU reference exactly as it does upstream | ~8 files of slot renumbering, 0 instances | nothing; the bias op form is simply not HIP-accelerated (upstream does not accelerate it either) |
+| **B** | option A **plus** teach the delivery's tile/mma kernels to read the bias | the `src[]` grows one input in ~6 kernel TUs and the instance set is re-cut; plus the 134-shape op matrix in both bias arms | nothing, but it is a **new feature**, not a re-base, and it must be measured (the T-30-class bar) |
+
+Option 1 as written in this register (union with the kernels learning the bias, 261 instances) is now known to
+be option **B**, and it is not required for correctness.  **The ladder stays stopped here until the maintainer
+picks A or B** — and note that `2a335259c` (ord 204) and `aa631e031` (ord 262) re-touch the same seam, so the
+choice is made once and applied three times, the later two being re-expressions of this one.
+
 ---
 
 ## D102 — GDN: upstream's replay replaces the delivery's bounded snapshot rollback  ·  **OPEN**
@@ -248,7 +288,7 @@ sparse op form) and the census showing the chooser can reach it.  **Where.**  Th
 | id | ord | upstream | status | hop touched |
 |---|---|---|---|---|
 | D100 | — | direction of the union | **DECIDED 2026-11-30** | all |
-| D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | OPEN | — |
+| D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | OPEN — **the ladder is STOPPED here (A073)**; characterised 2026-11-30, option A (relocate + decline) recommended | hop 1 |
 | D102 | 079 | GDN replay vs snapshot rollback | OPEN | — |
 | D103 | 135 | input async copies vs the async-input ring | OPEN | — |
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN | — |
