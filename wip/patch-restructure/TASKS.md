@@ -311,6 +311,15 @@ one-line violation of each of the four classes is caught.
 > `park_give_up_copy`, `park_give_up_batch`) appear in no patch: they are extracted **statements**, so each inherits
 > the block whose code it implements (0014 for the pool/window/ring, 0012 for the parking ones).
 >
+> **The split surfaces a real block DEPENDENCY, and it needs the numbering decision (`TASKS.md` T7's own "and the
+> maintainer's numbering").**  Measured from the current tree: parking (attributed to **0012**) and the region/pool
+> (**0014**) are *mutually* dependent -- `park_move` calls `kv_pool_invalidate` (0014), and 0014's `get_n_kv_used` /
+> `seq_rm_scan` / `find_slot_ring` call `park_bound` (0012).  They share a file today, so the checker cannot see it;
+> split into per-block TUs it becomes two inversions.  Options: **(a)** parking moves INTO block 14 (one layer: the
+> park bound IS the region's watermark), **(b)** the two `park_bound` users move down into 0012's layer, or
+> **(c)** two allowlist rows.  (a) is the one the code argues for; it is a block-structure decision, so it is asked,
+> not taken.
+>
 > Remaining steps: the split (build + gates after) → the block chain at `release.json.base` → `make-patches.sh` →
 > `make-release.sh` → `validate-set.sh` + `check-rung-file-sets.py` per rung → **`BLOCK_CLOSURE_STRICT=1` zero**.
 
