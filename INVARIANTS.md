@@ -4864,3 +4864,19 @@ contributions, so the r383 set carries **no per-block `Co-authored-by:`/`Reporte
 `CONTRIBUTORS.md` is the register and a row's form is `register`; the **`author`** form is kept where a block IS
 whole-cloth one person's work (block `0009`, the TQ path of PR #358), because a `From:` line adds no message noise.
 `scripts/check-credit.sh` accepts both and still fails a claimed form that is not in the named patch.
+
+**A sixth, because it was mis-stated once and will be asked again: the r383 applied tree is NOT the r382 applied
+tree, and no document may call it "unchanged".**  r382 is `c1d8dbbb…` (4 934 files), r383 is `585cce84…`
+(4 947 files); the delta is the restructure itself, measured 2026-11-29 by tree comparison and a whitespace-normalised
+line multiset: **4 909 files byte-identical**, 25 changed (they lose 3 568 lines: `llama-kv-cache.cpp` −1 896,
+`llama-model-loader.cpp` −1 297, `llama-context.cpp` −385, `mmvq.cu` −298, ...), **13 TUs added** (4 355 lines:
+`llama-kv-region`, `llama-expert-tier`, `llama-expert-gtt`, `llama-kv-park`, `llama-kv-mask`,
+`llama-context-{seams,mask}`, `llama-state-pipe`, `llama-loader-mlock`, `ggml-cuda-gdn-arms.{cu,cuh}`,
+`fusion-predicates.cuh`), 0 deleted.  After normalising indentation the whole textual delta is 63 distinct lines,
+and each is a move artefact: a free `static` helper that became a class member (the extracted TU needs the class
+state), an inline statement that became T5's extracted helper (`if (!parked.empty()) park_refresh();` →
+`park_refresh_if_any()`, whose body IS the moved lines), an extracted signature taking `idxs` instead of `res`, four
+`#include`s that moved with their code, and reworded comments.  So the guarantee is **behavioural**, proven by the
+oracle arms (text `1c5d32ac537d`/`1c5d32ac537d`/`923e256a18a4`, KLD `0.000000`/`100.000 %`, `MUL_MAT_ID`
+1 077/1 077, `FLASH_ATTN_EXT` 7 581/7 581, width probe PASS, layer closure 66) — never source identity.  For a source
+diff the base is `919794500`, not the previous release's applied tree (`wip/patch-restructure/ACCEPTANCE.md` §1b).

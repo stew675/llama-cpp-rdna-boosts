@@ -9,8 +9,6 @@ If a number moves, it is a **finding** for the maintainer, not a rounding error,
 "re-record". (The parked campaign's R05 is the cautionary tale: a placement change measured up to **8×**
 slower while every gate stayed green.)
 
----
-
 ## 1. The reference (filled by T1 — do not copy numbers from any record)
 
 **FILLED BY T1 (2026-11-29).**  Every number below was produced by *this* machine on the pristine reference
@@ -30,6 +28,40 @@ build; none was copied from a record.  Provenance (exact commands, log paths, ve
 | width probe (27B UD-Q4_K_M, `P=4096`, `--ubatch 512`, `GGML_CUDA_MMB=0`) | **`width_purity=PASS` (worst maxdiff 0)** — both the `flat` (P=4096) and the `boundary` (P=4348) arms; two runs bit-identical (all 18 `arm=` lines) |
 | `test-backend-ops -o MUL_MAT_ID` | **`1077/1077`** — the oracle value, **ruled by the maintainer 2026-11-29**: the pristine r382 measurement is the truth (the pre-filled `1097/1097` belongs to the r383 ladder base `db1165480`, whose upstream added 19-20 cases; see `T1-REFERENCE.md` §5 F1).  A restructured set must read **1077/1077** too |
 | FA instance set in the CMake **cache** | `GGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3` (`GGML_CUDA_FA_ALL_QUANTS=OFF`) — read from `build-rocm/CMakeCache.txt`, i.e. the value the build actually used |
+
+### 1b. What "bit-identity" does NOT mean: the r383 tree is not the r382 tree
+
+"Bit-identity" here is **behavioural**, measured by the oracle arms below — it has never meant "the delivered source
+is the same file set".  The restructure *is* a source change: it moves the delivery's code out of upstream files into
+delivery TUs so a re-base touches seams instead of 3 000-line bodies.  Measured on the two applied trees
+(2026-11-29; `git ls-tree` + a line multiset over every text file, `~/llama-r382-ref@a3ca9de0a` vs the r383 applied
+tree):
+
+| | |
+|---|---|
+| applied trees | r382 **`c1d8dbbb…`** (4934 files) vs r383 **`585cce84…`** (4947 files) — **different trees** |
+| byte-identical files (mode+blob) | **4909** of 4934 |
+| changed | **25** — they *lose* 3 568 lines in total (`llama-kv-cache.cpp` −1 896, `llama-model-loader.cpp` −1 297, `llama-context.cpp` −385, `mmvq.cu` −298, …) |
+| new | **13** delivery TUs, 4 355 lines (`llama-kv-region`, `llama-expert-tier`, `llama-expert-gtt`, `llama-kv-park`, `llama-kv-mask`, `llama-context-{seams,mask}`, `llama-state-pipe`, `llama-loader-mlock`, `ggml-cuda-gdn-arms.{cu,cuh}`, `fusion-predicates.cuh`) |
+| deleted / renamed | **0** |
+| whole-tree line multiset, **whitespace-normalised** | 66 occurrences (63 distinct) only in r382, 866 (560) only in r383 |
+
+Those 63 normalised lines are the *whole* textual delta, and each is a move artefact, not a logic change:
+
+* a free `static` helper becoming a class member because the extracted TU needs the class's state
+  (`llama_kv_region_buft`, `kv_pool_cells_request`, `llama_host_experts_mode_apply`, the `mmvq_gdn_epi_*` statics, …);
+* an inline statement becoming T5's extracted helper (`if (!parked.empty()) park_refresh();` → `park_refresh_if_any()`,
+  whose body is the moved lines) and an extracted function's signature taking `idxs` instead of the `res` struct;
+* four `#include`s that moved with the code, and a handful of reworded comments;
+* a few calls re-wrapped to a different line width.
+
+Everything else is **indentation** — the same lines, re-nested in their new home.  So the two trees are not the same
+and must never be quoted as "the same tree"; the claim is that the *behaviour* is identical, which the §2 arms
+measure.  Two consequences: (a) `~/llama-r382-ref` is an A/B partner on numbers, not a diff base — for a source diff
+the base is `919794500`; (b) a placement that *could* change codegen still owes an op-level A/B (`AGENTS.md` rule 13,
+the R05 8× lesson) — that is why the hot kernel families kept their own TUs instead of being re-expressed.
+
+---
 
 ### 1a. Reference values for the remaining §2 arms (measured at T1, same build, same run session)
 

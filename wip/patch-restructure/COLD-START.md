@@ -147,8 +147,12 @@ Each fix is **one line's owner** in `chain.py`'s map or a `BLOCK-MAP.tsv` row �
   the first was `field_shaped` for locals).
 * **The checker's own baseline was wrong in both directions**: 26 false rows (comments, strings, upstream symbols a
   block merely rewrites, local/parameter name reuse) and 9 real ones hidden by a context-line subtraction.
-* `~/llama-r382-ref` remains the A/B partner: the chain's tree equals the dev tree, and the dev tree equals the
-  reference chain's tree, so `bin-r382-ref` still matches every text arm.
+* `~/llama-r382-ref` remains the A/B partner, on **behaviour, not on tree**: the chain's tree equals the dev tree
+  (`585cce84…`), while the reference's applied tree is `c1d8dbbb…` — the restructure's seam extraction is a real
+  source-layout difference (25 files changed, 13 TUs added, 4909 of 4934 files byte-identical; measured
+  2026-11-29).  `bin-r382-ref` still matches every text arm, KLD point and op matrix because the extraction is
+  behaviour-preserving, which is the campaign's acceptance criterion (`ACCEPTANCE.md` §1) — never quote it as
+  "same tree".
 
 ## 6. Numbers you will want without re-deriving them
 

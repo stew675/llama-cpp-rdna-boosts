@@ -110,6 +110,19 @@ verification rows kept as history), `AGENTS.md`'s numbering section + credit sec
 `INVARIANTS.md` (r383), `TODO` #397 closed as done-by-construction, and the stale block counts in
 `make-patches.sh`/`validate-set.sh`/`gate-per-block-build.sh`.
 
+**CORRECTION (asked, and worth recording): the applied tree is NOT the r382 tree.**  The release commit's wording
+("the tree is unchanged from r382") was wrong, and the campaign's `COLD-START.md` had the same slip ("the dev tree
+equals the reference chain's tree").  Measured 2026-11-29 by tree comparison and a whitespace-normalised line multiset:
+r382 applies to **`c1d8dbbb…`** (4 934 files) and r383 to **`585cce84…`** (4 947), with **4 909 files byte-identical**,
+**25 changed** (losing 3 568 lines: `llama-kv-cache.cpp` −1 896, `llama-model-loader.cpp` −1 297, `llama-context.cpp`
+−385, `mmvq.cu` −298, ...) and **13 TUs added** (4 355 lines, the seam extraction), 0 deleted.  Normalising
+indentation leaves a 63-distinct-line delta, every one a move artefact (a `static` helper that became a class member,
+an inline statement that became `park_refresh_if_any()`, an extracted signature taking `idxs` for `res`, four moved
+`#include`s, reworded comments).  So the property the delivery ships is **functional identity**, proven by the oracle
+arms above — not source identity.  Recorded in `INVARIANTS.md` (r383, sixth fact) and
+`wip/patch-restructure/ACCEPTANCE.md` §1b; for a source diff the base is `919794500`, never the previous release's
+applied tree.
+
 **Final acceptance (all measured after the last re-cut):** `validate-set.sh` **green**, and
 `BLOCK_CLOSURE_STRICT=1 validate-set.sh` **green with 0 unexplained** — checksums, base tree, strict apply of all 19
 patches (tree `585cce84…`), block-tree scans, both optional artifacts + the cumulative order, Windows portability,
