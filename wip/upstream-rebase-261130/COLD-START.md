@@ -13,10 +13,10 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A182` are carried; the ladder is STOPPED at `A183` = D105**
+## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A183` are carried; the ladder is STOPPED at `A184` = `b671865c7`** (the `ggml-cuda.cu` fusion split, which is a re-home of block 10's dispatcher)
 
-**`A080`-`A182` are carried.**  `rebase-261130/carry` = **`71c3ab1ec`** (`A182`, tree **`a89f28d81`**), clean, no
-`MERGE_HEAD`; the last upstream commit carried is `28148b5f0`.  `A160` landed as `7d7198dd2`, and the eleven
+**`A080`-`A183` are carried.**  `rebase-261130/carry` = **`d1cfc0a46`** (`A183`, tree **`30d48203d`**), clean, no
+`MERGE_HEAD`; the last upstream commit carried is `09c141064`.  `A160` landed as `7d7198dd2`, and the eleven
 hops after it (`A161`-`A181`) are one run: **four ports among eleven hops, every resolution
 "delivery's mechanism + upstream's capability"** (conflicted files: `ggml-sycl/ggml-sycl.cpp` at `A169`,
 `tests/test-backend-ops.cpp` at `A173`, `ggml-cuda/fattn.cu` at `A179`, `ggml-cuda/ggml-cuda.cu` +
@@ -43,25 +43,34 @@ or kept according to that choice.  `D108` therefore stays OPEN for its own quest
 *tensor-placement* kind takes the delivery's predicate; one that is genuinely about the plain-tensor rule `0300`
 exists to relax keeps upstream's shape until that decision.
 
-**NEXT ACTION — one OPEN entry, and nothing may be resolved before the maintainer answers:**
+**`A183` is LANDED (D105 = option 1, the maintainer's "go").**  Upstream's typed-src1 mechanism is in whole (the
+quantizers templated on `src_t`, `mul_mat_vec_f`'s `T_y`, `ggml_cuda_should_use_mmvf(type_src1, ..., mul_mat_id)`);
+the delivery's F32-only arms **refuse** a BF16 src1 instead of reading it as floats: `ggml_cuda_mul_mat_q` asserts
+it before the fused GLU path, both MMVF/MMVQ **fusion** predicates refuse it (so BF16 takes the plain kernel), and
+`mul_mat_vec_f_vb` declines.  The `T_y` parameter is **appended after** the delivery's `gate_beta`/`sig_mul_add`
+so existing instantiations keep their positions, and `mmvf_src1_ok()` is the one rule shared by the `mul_mat_id`
+dispatch and `mul_mat_id_needs_sync`.  `LLAMA_MOE_AMAX_SKIP` is now catalogued (`DIAGNOSTIC.md` 36).
 
-* **`A183` = `09c141064`** (*BF16 `src1` for `MUL_MAT`/`MUL_MAT_ID`*, ord 183, 14 files) — `D105`, OPEN: a BF16
-  `src1` reaching the delivery's **F32-only** GLU/swiglu quantizers and `vb` kernel (`TRAPS.md` T-33), which
-  computes garbage silently.  `D105` option 1 is the D100 answer and needs no measurement — keep the F32-only
-  kernels, add the type predicate + `GGML_ASSERT` so a BF16 `src1` fails loudly, and make the fusion predicates
-  refuse BF16 for those arms.  Options 2 (teach the kernels BF16) and 3 (take upstream's generic quantizer) are
-  real changes that need measurement.  **The hop also owes** the `LLAMA_MOE_AMAX_SKIP` catalogue row in
-  `ENVIRONMENT.md`/`DIAGNOSTIC.md` (carried-forward register).
+**NEXT ACTION — no OPEN entry blocks the next hop; the stop is a STRUCTURE judgement, not a decision:**
+
+* **`A184` = `b671865c7`** (*CUDA: move the fusion code out of `ggml-cuda.cu`*, ord 185, **+76/-2434**) is
+  upstream doing what this delivery already did in block 10: it deletes the inline fusion dispatcher the delivery
+  re-homed into `ggml-cuda-try-fuse.cu` and moves it to `ggml-cuda-fuse.cu`.  Expect the merge to be almost
+  entirely "ours deletes what upstream deletes" plus upstream's new file, and expect the *capability* deltas it
+  carries to need porting into the re-homed copy (the same shape as `A181`).  **Read it before merging**: a hop
+  that REORGANISES the delivery's own dispatcher is the one place a re-home can silently change call order
+  (`TRAPS.md` T-41, T-30's class), so it owes the full-set build **and** `gate-prefusion`-class evidence if any
+  predicate moves; if the resolution turns out to be a design choice rather than a move, that is a STOP AND ASK.
 
 **`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream.  The ladder
-position is now **`28148b5f0`**, so the next hop is
+position is now **`09c141064`**, so the next hop is
 
 ```
-wip/upstream-rebase-261130/preserve.py --before 51ab45e3c 550d1ae01 --after 28148b5f0 <new carry>
+wip/upstream-rebase-261130/preserve.py --before 28148b5f0 71c3ab1ec --after 09c141064 <new carry>
 ```
 
 (the pairing that produced the last PASS; advance both sides as each hop lands).  What the two runs read:
-**PASS** at `A160`, over the eleven-hop run, and at `A182` (0 lost, 0 renamed) (0 lost; instances 13697/13697,
+**PASS** at `A160`, over the eleven-hop run, at `A182` and at `A183` (0 lost, 0 renamed) (0 lost; instances 13697/13697,
 files 1949, `#define`s 162, options 13, env 485; the 876 pre-existing unreachable instances unchanged — **do
 not remove them**, `TODO` #403 owns that and it is still gated on the climb finishing).
 

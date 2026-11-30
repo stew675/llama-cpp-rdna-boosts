@@ -957,3 +957,32 @@ each engine is judged against itself.  The purity rules that do apply are unchan
 engine itself is block `0005`'s (the gdn op, the CUDA kernel's dispatch and `delta-net-base.cpp`'s graph
 builder).  The campaign that decides the delivery's future engine — and owes the A/B above — is `TODO` **#401**
 (`wip/upstream-rebase-261130/DECISIONS.md` D102 has the full register entry).
+
+## 36. The MoE amax rescaling (`LLAMA_MOE_AMAX_SKIP`), upstream's arm carried by the re-base (blocks 06/09)
+
+**What it is.**  For the architectures `llm_arch_mmid_down_bf16()` names, the routed down projection
+(`ffn_down_exps`) is fed through an **amax rescale**: `build_amax_src1_f16()` takes the per-row max of the
+activation, divides by 1024 (the F16 headroom), runs the matmul and multiplies the result back
+(`llm_graph_amax_src1`, `src/llama-graph.cpp`).  It exists because those experts' down projection is consumed as
+F16 and a raw activation can overflow it.
+
+**Why it is a diagnostic and not an end-user variable.**  Setting the variable at all — **any value, presence is
+the switch** — switches `ffn_down_exps`'s src1 precision policy to `GGML_PREC_BF16`, which is what
+`use_amax` tests; the rescale then disappears from the graph and the matmul takes the BF16 activation path
+instead.  That is a **numerics** change (a different activation path, not a tuning knob), so it is a bisect/A-B
+arm: it exists to attribute a difference to the rescale, never to configure a deployment.
+
+| variable | default | what it does |
+|---|---|---|
+| `LLAMA_MOE_AMAX_SKIP` | **unset (rescaling ON)** | any value: logs `LLAMA_MOE_AMAX_SKIP is set - the MoE amax rescaling is disabled`, sets `GGML_PREC_BF16` on `ffn_down_exps` for the `llm_arch_mmid_down_bf16()` archs, and the graph then builds no amax passthrough |
+
+**Why it matters to the split rules.**  The amax op **cannot be split across devices**, which is why the
+flint/mellum/mistral4 architectures are denied `-sm tensor` (`[TAG_MOE_AMAX_SCALE]`, `llm_arch_supports_sm_tensor`)
+and why `0300`'s `-sm relaxed-tensor` exists — that mode admits the per-device scalar the rescale produces.  A run
+that sets this variable on one of those architectures is therefore **not** testing the relaxed-tensor path; say
+which arm a number was taken in.
+
+**Where it lands.**  `src/llama-model.cpp`'s `load_prec_policy()` (upstream `87f816e87`, carried by the re-base at
+`A071`) and `llm_graph_context`'s `build_amax_src1_f16`/`use_amax` site (block 06's MoE layer).  It is **not**
+covered by a release gate: reaching it needs an amax-arch model on a multi-device split, and the delivery
+validates none of those on this box — the arm is recorded here so a future measurement names it correctly.

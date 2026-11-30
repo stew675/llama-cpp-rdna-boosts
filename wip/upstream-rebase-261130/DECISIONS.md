@@ -651,7 +651,7 @@ hops:**
 instance names (mechanically derivable from the old and new generator output) and for upstream's 21 typed f16-f16
 mma instance files, which this tree does not carry; plus the four declaration-macro rows already added.
 
-## D105 — BF16 `src1` reaches F32-only delivery kernels  ·  **OPEN (small, but a silent-corruption class)**
+## D105 — BF16 `src1` reaches F32-only delivery kernels  ·  **DECIDED 2026-11-30 — option 1, LANDED as `A183` = `d1cfc0a46`** (the entry below is the characterisation that made it a decision)
 
 **Claim.**  `09c141064` (*BF16 src1 for MUL_MAT / MUL_MAT_ID*, ord 183, 14 files) lets a BF16 `src1` into the
 fused `mul_mat_q` path.  The delivery's GLU/swiglu quantizers and its `vb` kernel are **F32-only**
@@ -666,6 +666,30 @@ of validated arithmetic; ask, and measure.
 **What would settle it.**  Option 1 is the D100 answer and needs no measurement; options 2/3 do.
 **Where.**  The hop at ord 183.  **Do not ship the hop without the assert** — that is the difference between a
 crash and silent wrong numbers.
+
+### D105 — option 1, landed (2026-11-30, `A183` = `d1cfc0a46`)
+
+The maintainer's answer was option 1 ("go"), and the hop landed it: upstream's typed-src1 **mechanism** whole, the
+delivery's F32-only kernels **still F32-only and refusing a BF16 src1 loudly**.  What that means in the tree:
+
+* `ggml_cuda_mul_mat_q` asserts `(!swiglu && !swiglu_dense) || src1->type == GGML_TYPE_F32` **above** upstream's
+  own F32/BF16 assert, i.e. the fused GLU path cannot reach its `const float *` quantizers with BF16 (the
+  quantizers themselves keep `const float *` parameters, so the type system refuses it as well);
+* the delivery's two MMVF **fusion** predicates and the MMVQ **fusion** predicate refuse a BF16 src1 outright: the
+  fused arms (the gate/beta shared-expert epilogue, the scale-mul-add, the GLU/MUL epilogues, the verify band's
+  pre-filled Q8_1) read src1 as scalars, so BF16 takes the **plain** kernel upstream's commit taught to read it.
+  The `_vb` launch (short-row decode) is likewise F32-src1 only and simply declines for BF16 — a lost
+  optimisation, never a wrong number;
+* upstream's BF16 path itself landed whole, including the `T_y` template parameter (appended after the delivery's
+  `gate_beta`/`sig_mul_add` so its instantiations keep their positions) and the `mmvf_src1_ok()` rule shared by
+  the `mul_mat_id` dispatch and the CUDA-graph no-sync predicate.
+
+**Measured:** `MUL_MAT -p type_b=bf16` 35/35, `MUL_MAT_ID -p type_b=bf16` 10/10, `MUL_MAT_FUSION -p
+type_b=bf16` OK (ROCm0); `gate-prefill-logits.sh` mean KLD 0.000000 / same-top-p 100.000 %; the H0 text arms
+unchanged; `check-shlib-symbols.sh` 29/29; `preserve.py` PASS.  **Owed, not assumed:** options 2/3 (teach the
+fused arms BF16 arithmetic, or take upstream's generic quantizer) remain unmeasured, and the *declined* fusion
+shapes are recorded here so a future win on them is a change with a number, not a cleanup.  Nothing in this
+delivery produces a BF16 activation on its validated models, so the hop's shapes are upstream's new op cases.
 
 ---
 
@@ -842,9 +866,9 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D102 | 079 | GDN replay vs snapshot rollback | **DECIDED 2026-11-30 — option 1 (union, both engines), delivery behaviour preserved (`rs_replay` off by default, `LLAMA_RS_REPLAY=1` is the A/B arm), and the PORT to replay is OUT OF SCOPE: a new campaign, `TODO` #401**: merge probed/aborted, 20 files / 44 hunks characterised, option 1 (union) recommended; upstream only *deprecated* the snapshot entry point, so the snapshot engine and `n_rs_batch` survive the union | hop 1-2 |
 | D103 | 135 | input async copies vs the async-input ring | DECIDED (union) | `A135` = `d8a5933b9` |
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | **DECIDED 2026-11-30 — option 1**: upstream's typed-instance mechanism with the delivery's behaviour re-expressed inside it; typed instances for BOTH families per the maintainer's priority (compile time accepted), T-30's two-instantiation loader preserved, the 134-shape A/B as the gate.  Port staged on `rebase-261130/d104-port` (`wip/upstream-rebase-261130/D104-PORT.md`); `carry` stays at `2ab780e9b` until it lands | — |
-| D105 | 183 | BF16 `src1` vs F32-only kernels | OPEN | — |
+| D105 | 183 | BF16 `src1` vs F32-only kernels | **DECIDED (option 1)** | `A183` = `d1cfc0a46` |
 | D106 | 221 | fp8/nvfp4 quant scales (42 files) | OPEN | — |
 | D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
-| D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision) | — |
+| D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision); the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
 | D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |

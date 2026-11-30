@@ -994,3 +994,11 @@ for a known-risky correctness workaround.
 replay engine over the delivery's default snapshot rollback for an A/B measurement, it is default-off, and
 nothing a user configures depends on it. This section exists only because the two catalogues share section
 numbers; it carries no end-user variable.
+
+## 36. The MoE amax rescaling (`LLAMA_MOE_AMAX_SKIP`) — a diagnostic arm, not an end-user variable
+
+`LLAMA_MOE_AMAX_SKIP` is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §36, **not here**: it switches the routed
+down projection off the F16 amax rescale onto the BF16 activation path, which is a numerics change used to
+attribute a difference to that rescale. It is default-unset (the rescaling is ON) and nothing a user configures
+depends on it; it also changes which `-sm` modes an amax architecture can take. This section exists only because
+the two catalogues share section numbers; it carries no end-user variable.

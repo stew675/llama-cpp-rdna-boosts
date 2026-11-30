@@ -16,7 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261130.028 (no release) — hop 2 Phase A climbs `A160`-`A182` (5 ports, 18 clean) and STOPS at `A183` = **D105**
+## 261130.029 (no release) — `A183` = **D105 landed (option 1)**: upstream's BF16 `src1` mechanism whole, the delivery's F32-only arms refusing it; `A182` landed first on the maintainer's word
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D105 DECIDED** (+ the
+landed section) and **D108**'s landing answer + precedent, `LEDGER.md` `A182`/`A183` rows, `COLD-START.md`.
+**No `patches/` or `release.json` change** — the re-cut is the next `B` (D110), so no revision.
+`carry` = **`d1cfc0a46`** (`A183`), tree **`30d48203d`**, clean, one build of it green.
+
+**`A182`** (*refuse `SPLIT_MODE_TENSOR` for Hadamard-folded models*) was the first hop in the delta to add a
+split-validation rule, so it was asked, not decided.  The maintainer's answer: land it now, with the delivery's
+predicate, and revisit the gate when the new split-mode's own block decision (D108) is taken.  Landed as
+`71c3ab1ec` with `llm_split_mode_is_tensor_like()` — `-sm relaxed-tensor` places the weights exactly as
+`-sm tensor`, so upstream's strict equality would have let it reach the very meta-backend assert the gate exists
+to prevent.  D108 itself stays OPEN for its own question.
+
+**`A183`** is the campaign's planned D105 stop, answered "option 1".  Upstream's typed-src1 mechanism lands whole
+(the quantizers templated on `src_t` with `quantize_load4`/`load8` and `quantize_launch_typed()`, `mul_mat_vec_f`'s
+`T_y`, `ggml_cuda_should_use_mmvf(type_src1, ..., mul_mat_id)`, the cublas/MMF gates), and the delivery's
+F32-only arms **refuse** a BF16 src1 instead of reading it as floats (`TRAPS.md` T-33): an assert at
+`ggml_cuda_mul_mat_q` above upstream's own, both MMVF/MMVQ **fusion** predicates, and `mul_mat_vec_f_vb` — a BF16
+src1 takes the plain kernel upstream just taught to read it.  Everything the delivery owns survives: the chunked
+`gfx1151` halo-box quantize grid, the GLU/swiglu quantizers and their swiglu entry, block 10's re-homed
+dispatcher, the Q8_1 per-graph cache, the shared-expert gate/beta arms.  `T_y` was appended after the delivery's
+`gate_beta`/`sig_mul_add` flags so every existing instantiation keeps its argument positions, and the new
+`mmvf_src1_ok()` is the single rule the `mul_mat_id` dispatch and `mul_mat_id_needs_sync` share, so the
+CUDA-graph no-sync predicate still agrees with the dispatch exactly.
+
+**Measured.**  `all` build green; `test-backend-ops` on ROCm0 — `MUL_MAT -p type_b=bf16` **35/35**,
+`MUL_MAT_ID -p type_b=bf16` **10/10**, `MUL_MAT_FUSION -p type_b=bf16` **OK** (upstream's new cases, including the
+BF16-src1 fusion shapes this hop deliberately declines); `gate-prefill-logits.sh` **mean KLD 0.000000 /
+same-top-p 100.000 %**; H0 text arms **`1c5d32ac537d`** / **`627b2ebd7792`** unchanged; `check-shlib-symbols.sh`
+**29/29** (the guard for the new template instantiations); `preserve.py` **PASS** (0 lost, 0 renamed);
+`check-gpu-faults.sh` clean.
+
+**Also paid.**  `LLAMA_MOE_AMAX_SKIP` is catalogued in `DIAGNOSTIC.md` 36 (with the `ENVIRONMENT.md` pointer): what
+it switches (`ffn_down_exps` src1 precision to BF16, so `use_amax` builds no amax passthrough), why it is a
+numerics diagnostic rather than an option, and what it does to the `-sm` rules — the amax op cannot be split,
+which is why the amax architectures are denied `-sm tensor` and why `0300` exists.
+
+## 261130.028 (no release) — hop 2 Phase A climbs `A160`-`A182` (5 ports, 18 clean); `A182` was the split-validation stop, answered later the same session (261130.029)
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` `A160`-`A182` rows,
 `DECISIONS.md` **D108** (the evidence, and the maintainer's landing answer), `COLD-START.md` (position + next action), `preserve.py`.
@@ -67,7 +105,8 @@ reproduce and `check-gpu-faults.sh` is clean.  `D108` itself stays OPEN for its 
 promote `0300`).
 
 **Where it stopped.**  `A183` = `09c141064` (BF16 `src1` into the delivery's F32-only GLU/swiglu quantizers and `vb`
-kernel, ord 183) is `D105`, OPEN — a stop point in the campaign's own plan, so the ladder waits there.
+kernel, ord 183) is `D105`, OPEN — a stop point in the campaign's own plan.  Both stops were answered the same
+session; the landing is `261130.029` above.
 
 ## 261130.027 (no release) — D104 LANDED: `A159` = `f233a3137`, the FA family on upstream's typed-instance mechanism, `carry` moved; two rulings recorded and one follow-up campaign opened (`TODO` #403)
 
