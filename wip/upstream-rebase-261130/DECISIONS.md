@@ -550,6 +550,36 @@ is chosen — that A/B is the whole reason T-30 is a trap, and it cannot be infe
 `llama-bench`.  **So this is a decision, not a hop's mechanical union: the ladder stops here until the maintainer
 answers.**
 
+**Premises, verified against the commit (T-39b — do not act on an unverified premise):**
+
+* **`TYPES_KV_TILE_MMA = ["GGML_TYPE_F16"]`** in the new `generate_cu_files.py`: the **mma** family is
+  instantiated `f16-f16` **only**, as D104 says.  The **tile**/`vec` families keep upstream's `TYPES_KV` =
+  f16, q4_0, q4_1, q5_0, q5_1, q8_0, **bf16**, **f8_e4m3** — but **not** the delivery's `IQ4_NL`, and the
+  delivery's **mma** instances per type (its native-BF16 MMA arm, T-32) have no upstream counterpart at all.
+* **The dedup is `if constexpr`, not a runtime select.**  `fattn-common.cuh` gains
+  `flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse,
+  KV_indirection, use_swizzle, T_src, T_dst>` — a **template-specialisation matrix** with
+  `if constexpr (KV_indirection)` and a `static_assert(!use_sparse || KV_indirection, …)` on every
+  specialisation.  So upstream *does* keep the row indirection at **compile time** (T-36's concern), and the
+  thing T-30 measured — "one implementation plus an unconditional `indices ? indices[k] : k`" — is **not**
+  what this commit writes.  What it does do is move the loader into a template matrix in a **shared header**
+  that both families instantiate from, which changes the inlining decisions around the delivery's
+  `__noinline__` row-list arm (`fattn-mma-f16.cuh:848`, "`__noinline__` on purpose: it is the rare path").
+  **That boundary is what the A/B must read — not a claim that upstream's form is slower by construction.**
+* The delivery's runtime K/V switch is **host-side per launch** (`ggml_cuda_flash_attn_ext_tile_case_type`,
+  `switch (ggml_cuda_fattn_tile_type(K, V, cc))`), so moving to typed instances is a *build-time/instance-count*
+  question, not a measured per-token cost.  Its instance count is the real cost: **120 + 179 files** here.
+
+**The options, expanded (the maintainer picks; this is a decision, not a gate outcome):**
+
+| # | what lands | cost / risk | owes |
+|---|---|---|---|
+| **1. union on the typed mechanism** (D104 option 1) | upstream's `flash_attn_load_tile_impl` matrix + typed instances + CMake/`generate_cu_files.py` plumbing; the delivery's behaviour re-expressed **inside** it — the `__noinline__` rows arm as its own specialisation, `IQ4_NL` and the delivery's per-type **mma** instances added to `TYPES_KV`/`TYPES_KV_TILE_MMA`, the GQA-6 fold and band/wide cases as typed cases, the derived mask keeping `src[8..10]` | the campaign's largest port: 299 instance files renamed/regenerated, the two big headers re-authored, `generate_cu_files.py` regenerated (never hand-merged, T-8) | the **134-shape `test-backend-ops perf -o FLASH_ATTN_EXT`** A/B vs the r383 structure (the `__noinline__` boundary is the measured question), plus `gate-prefill-logits.sh` and the FA correctness matrix |
+| **2. keep the delivery's FA structure, harvest only the non-FA parts of `94a1e4b72`** | `cp-async.cuh`, `scripts/hip/gcn-cdna-vgpr-check.py`, the `ggml-hip`/`ggml-musa` CMake plumbing; every `fattn-*` file, the instance set and `FA_QUANTS` stay the delivery's | **permanent structural divergence** on the delivery's flagship feature: every later upstream FA/instance commit conflicts, and `check-rung-file-sets.py` needs a decision row for the upstream files not carried | nothing new (the FA code is byte-identical), but the divergence and the un-carried upstream files must be recorded as a decision |
+| **3. take upstream's loader wholesale** | upstream's structure with the delivery's behaviour dropped where it does not fit | the T-30 class: up to **8×** on attention-heavy prefill if the row-list specialisation is lost, invisible to every gate | the same A/B — and, if it reads against, a maintainer-accepted measured loss |
+| **4. skip `94a1e4b72` for now and keep climbing** | the ladder continues at `A160` with the delivery's FA structure untouched; the port becomes its own campaign (the D102/`TODO` #401 pattern) | the skipped commit's *later* dependants (`sync : ggml` syncs, any further FA touch in the 269) still conflict against the delivery's instance set, so the debt is deferred, not avoided; the skip must be recorded (a `FILE-SET-RETIREMENTS`-style decision row + `SCOPE.md`) | nothing up front; the port's own campaign owes the A/B |
+| **5. hybrid by family** — take the refactor for **`fattn-tile`**/`vec` (upstream keeps every type there, and the delivery's tile instances already carry the type in the name), keep the delivery's **`fattn-mma-f16`** structure (where T-30 lives) | a typed tile family + the delivery's mma family, with `fattn-common.cuh` carrying both forms | two mechanisms in one shared header, the GQA-6 fold and band/wide cases are tile-side so they must be re-expressed anyway; `FA_QUANTS` becomes two lists | the A/B, restricted to the tile family plus a full-matrix regression read |
+
 **State at the stop, all green:** `all` build on `2ab780e9b`; H0 text arms identical to the pre-`A136` values
 (`1c5d32ac537d` 4B 1-GPU `-sm layer`, `627b2ebd7792` 35B-A3B `-ncmoe 24` 2-GPU `-sm tensor`);
 `preserve.py --before 62d6c8cb3 d8a5933b9 --after c94333133 2ab780e9b` **PASS** (0 lost: 485 env names, 365 files,
