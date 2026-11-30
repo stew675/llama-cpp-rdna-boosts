@@ -117,6 +117,9 @@ least as defensible, and cheaper.
 
 | **8** | **0015 + 0009, the loader**: the whole expert tier's loader side out of `src/llama-model-loader.cpp` into the new TU `src/llama-expert-tier.cpp` — `host_expert_buft`, `set_host_experts_umem`, `host_expert_selected`, `plan_host_expert_placement` (193), `plan_gtt_expert_store` (653), `report_host_expert_placement` (58) and their three helpers — **1 170 lines, interface = 2 de-static'd helpers** (both declared in `llama-model-loader.h`; the compiler named them). `llama-model-loader.cpp` 3783 → **2613** (31 %) | `gate-host-pool.sh` **PASS, 59/59, all 13 arms** + its own KLD record/compare + text arms. `gate-uma-experts.sh` is not runnable on gfx1201 (discrete: the store is inert by design, the arms read empty censuses) |
 
+| **9** | **0012, state pipeline**: `llama_context`'s staged state transport (`state_stage`, the per-device counters/events, `state_pipe_event`, `state_backend`) out of `llama-context.cpp` into the new TU `src/llama-state-pipe.cpp` — **269 lines, zero interface** (measured first: one of only 6 whole-definition hunks in a file with 168 inside-method ones). `llama-context.cpp` 7986 → **7717** | `gate-state-pipe.sh` **PASS** (pipe/copy0/pipe1/read1/sync, 5/5 cycles byte-identical, batched 0.36-0.64x sync vs a 3.0x bound) + text arms |
+| **9b** | **measured and REVERTED**: `llama_model::max_host_weight_tensor_bytes` is a whole function but reaches `llama_model::impl`, defined in `llama-model.cpp` — a move needs that impl exposed.  "Whole function" is necessary, not sufficient. | — |
+
 **0014 is COMPLETE: `src/llama-kv-cache.cpp` 5094 → 3197 — 1897 delivery lines out of upstream's file (37 %), across 7
 slices**, `src/llama-kv-region.cpp` 2062.  What is left in the cache TU is the **seam and nothing else**: one call
 line per hook (10 members), the three one-statement `kv_pool_invalidate()`/`parked.clear()` splices, the

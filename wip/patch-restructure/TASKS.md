@@ -265,13 +265,15 @@ the handler lives in a delivery TU.
 Acceptance: bit-identity; `scripts/gen-docs` regenerated and the generated docs byte-identical to the
 reference's (`tools/{cli,completion,server}/README.md`); `check-offline-tests.sh` green.
 
-## T6 — Finish and wire the closure checker  ·  ✅ **DONE 2026-11-29** (advisory; T7 flips it strict)
+## T6 — Finish and wire the closure checker  ·  ✅ **DONE 2026-11-29** (ratchet; T7 drives it to 0)
 
 > **Status 2026-11-29: `scripts/check-block-closure.py` + `validate-set.sh` check 11.**  The checker moved out of
 > `wip/` into `scripts/` (it is a delivery check now) and runs on every `validate-set.sh`; it is **ADVISORY by
 > default** because the r382 set reads **49 violations** and zeroing them is T7's acceptance test -- flipping the
 > default to strict belongs in T7's commit, not in one that would redden every push in between.
-> **`BLOCK_CLOSURE_STRICT=1` is the hard gate T7 must make default-and-green.**  WORKLOG 261129.029.
+> **RATCHET (2026-11-29, the maintainer's decision):** the default fails only when the count **grows**
+> (`RATCHET_VIOLATIONS = 49`), so a NEW inversion fails immediately while the pre-existing 49 do not redden every
+> push; `--strict` = zero is T7's acceptance form (`BLOCK_CLOSURE_STRICT=1`).  WORKLOG 261129.029/261129.030.
 
 `check-block-closure.py` must fail when **any** block references, from a later block:
 

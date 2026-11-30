@@ -16,6 +16,24 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.030 (r382) -- T5 continues (0012's state pipeline, 269 lines) and T6 gains the RATCHET: a new inversion fails, the 49 old ones do not
+
+`llama_context`'s staged state transport -- the contiguous run of whole members from `state_stage` to
+`state_backend` -- moved verbatim into the new TU **`src/llama-state-pipe.cpp`** (269 lines, `llama-context.cpp`
+7986 → 7717, zero interface).  `gate-state-pipe.sh` **PASS**: every arm restores 5/5 cycles byte-identical to
+`LLAMA_STATE_ASYNC=0` and the batched arms are 0.36-0.64x the synchronous one against a 3.0x bound.
+
+**The ratchet (the maintainer's `middle path`, F3 of the session report).**  `scripts/check-block-closure.py`
+gained `RATCHET_VIOLATIONS = 49`, `--max-violations N` and `--strict`: the default **fails only when the count
+GROWS**, so a new inversion fails immediately without reddening every push until T7; `--strict` (zero) is T7's
+acceptance form, wired as `BLOCK_CLOSURE_STRICT=1` in `validate-set.sh`.  Lowering the constant is part of the
+commit that removes an inversion.
+
+**One measurement that closes a door:** `llama_model::max_host_weight_tensor_bytes` is a whole function but is
+**not** movable -- it reaches `llama_model::impl`, which is defined inside `llama-model.cpp`, so a move needs that
+impl exposed.  "Whole function" is necessary for a free move, not sufficient; the model TU's 827 inside-method
+lines have no cheap remainder.
+
 ## 261129.029 (r382) -- T5: 0015/0009's loader side leaves `llama-model-loader.cpp` (1 170 lines), and T6 wires the block-closure checker into `validate-set.sh`
 
 The whole delivery block of `src/llama-model-loader.cpp` -- every method that decides **where** a model's expert

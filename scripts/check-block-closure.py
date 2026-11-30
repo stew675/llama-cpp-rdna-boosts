@@ -29,7 +29,15 @@ PERFORMANCE (measured)
 
 USAGE
     ./check-block-closure.py [--patches patches/] [--allow patches/BLOCK-CLOSURE-ALLOW.tsv] [-v]
-    exit 0 = closed, exit 1 = violations, exit 2 = usage/parse error
+                             [--max-violations N | --strict]
+    exit 0 = closed OR within the ratchet, exit 1 = ABOVE the ratchet (a NEW inversion), exit 2 = usage/parse
+
+THE RATCHET (T6, 2026-11-29)
+    The r382 set carries 49 inversions and the re-cut (T7) must drive them to 0.  A hard gate from day one
+    would redden every push in between -- and a red gate is one people skip -- while destroying T7's signal for
+    "this inversion is mine".  So the default fails only when the count GROWS (`RATCHET_VIOLATIONS` = 49) and
+    `--strict` (= `--max-violations 0`) is the acceptance form.  `validate-set.sh` runs the ratchet by default
+    and `BLOCK_CLOSURE_STRICT=1` runs `--strict`.
 """
 
 import argparse, glob, os, re, sys, collections
@@ -74,11 +82,22 @@ ENV_RE    = re.compile(r'(?:getenv|GGML_ENV_STR|GGML_ENV_I32)\s*\(\s*"([A-Za-z_]
 OPT_RE    = re.compile(r'"(--[a-z0-9][a-z0-9-]{2,})"')
 INCLUDE_RE= re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 
+# The r382 baseline: the number of inversions the pre-restructure set carries, i.e. what the T7 re-cut must
+# drive to zero.  It may only ever go DOWN; lowering it is part of the commit that removes an inversion.
+RATCHET_VIOLATIONS = 49
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--patches", default="patches")
     ap.add_argument("--allow", default="patches/BLOCK-CLOSURE-ALLOW.tsv")
     ap.add_argument("-v", "--verbose", action="store_true")
+    # THE RATCHET (T6, the maintainer's `middle path` of 2026-11-29): the count may not GROW.  The r382 set
+    # reads 49, and every one of them is a real inversion the re-cut must remove -- but a gate that is red from
+    # the day it is wired is a gate people learn to skip, and T7 then has no signal for "I introduced this one".
+    # So the baseline is a number, `--strict` is zero, and a NEW inversion fails immediately.
+    ap.add_argument("--max-violations", type=int, default=RATCHET_VIOLATIONS,
+                    help=f"fail only above this many violations (default {RATCHET_VIOLATIONS}, the r382 baseline)")
+    ap.add_argument("--strict", action="store_true", help="fail on ANY violation (== --max-violations 0)")
     a = ap.parse_args()
 
     files = sorted(glob.glob(os.path.join(a.patches, "0*.patch")))
@@ -174,8 +193,15 @@ def main():
             total += 1
             print(f"  block {block}  {p:48s}  {what:38s}  <- introduced by {later}")
 
-    print(f"\n{total} violation(s)" + ("" if total else " -- CLOSED"))
-    return 1 if total else 0
+    limit = 0 if a.strict else a.max_violations
+    if total == 0:
+        print("\n0 violation(s) -- CLOSED")
+        return 0
+    if total <= limit:
+        print(f"\n{total} violation(s) -- within the ratchet ({limit}); the re-cut must drive this to 0")
+        return 0
+    print(f"\n{total} violation(s) -- ABOVE the ratchet ({limit}): {total - limit} NEW inversion(s) in this set")
+    return 1
 
 if __name__ == "__main__":
     sys.exit(main())

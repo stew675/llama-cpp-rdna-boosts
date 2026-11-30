@@ -314,19 +314,20 @@ command -v python3 >/dev/null || fail "python3 is required by scripts/check-bloc
 # CLI option or environment variable that a LATER block introduces -- that is what makes each block applicable
 # and testable on its own, and what keeps a rung's gate ladder from being partly vacuous.
 #
-# ADVISORY until the re-cut lands, and this is the ONE place the campaign's state is visible in the delivery's
-# own checks: on the r382 set the checker reads **49 violations**, and zeroing them is T7's acceptance test
-# (a restructured set applied as new blocks).  Flipping the default to strict IS that acceptance, so it happens
-# in T7's commit together with `release.json` -- not here, where it would redden every push in between.
-# `BLOCK_CLOSURE_STRICT=1` runs it as a hard gate now (T7 uses exactly that to prove the re-cut).
+# THE RATCHET (the maintainer's middle path, 2026-11-29): the count may not GROW.  The r382 set reads 49
+# inversions and every one of them is real -- but a gate that is red from the day it is wired is a gate people
+# learn to skip, and T7 would lose the signal for "I introduced this one".  So: default = the ratchet (fail only
+# above 49, i.e. a NEW inversion fails immediately); BLOCK_CLOSURE_STRICT=1 = `--strict` (zero), which is T7's
+# acceptance form; and lowering `RATCHET_VIOLATIONS` in check-block-closure.py is part of the commit that removes
+# an inversion.
 if [ "${BLOCK_CLOSURE_STRICT:-0}" = "1" ]; then
-  python3 "$REPO_DIR/scripts/check-block-closure.py" --patches "$REPO_DIR/patches" \
+  python3 "$REPO_DIR/scripts/check-block-closure.py" --patches "$REPO_DIR/patches" --strict \
     || fail "block closure failed: a block references something a LATER block introduces (see above).
        Fix the order, or record a decision row in patches/BLOCK-CLOSURE-ALLOW.tsv (block<TAB>what<TAB>reason)."
 else
-  python3 "$REPO_DIR/scripts/check-block-closure.py" --patches "$REPO_DIR/patches" >/dev/null 2>&1 \
-    && echo "     block closure: closed" \
-    || echo "     block closure: OPEN (49 violations on the r382 set -- T7's acceptance test; BLOCK_CLOSURE_STRICT=1 prints them)"
+  python3 "$REPO_DIR/scripts/check-block-closure.py" --patches "$REPO_DIR/patches" \
+    || fail "block closure: a NEW inversion was introduced (the count grew above the ratchet).  Fix the order
+       or record a decision row in patches/BLOCK-CLOSURE-ALLOW.tsv."
 fi
 
 echo "==> OK: base $base, $n_blocks official + ${n_temporary:-0} temporary = $n_default default blocks, $n_optional optional; applied tree ${tree:-$got}"
