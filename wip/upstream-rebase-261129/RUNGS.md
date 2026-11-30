@@ -781,9 +781,10 @@ top.  38 files, +5858/−461.
 
 ### R08.2 D2, decided and executed: ONE dispatcher, in upstream's `fusion.cu`
 
-The maintainer's directive (verbatim intent): *"1 dispatcher onto which future upstream updates can be
-mapped onto, which includes all of our delivery repo's expectations… not break existing functionality or
-correctness… no performance regressions."*  The evidence that made this a real decision and not a
+The maintainer's directive, in substance (not quoted — see `AGENTS.md` → *Editing the docs*): one dispatcher
+that future upstream updates can be mapped onto, which carries every expectation of the delivery repo, breaks
+neither existing functionality nor correctness, and regresses no performance.  The evidence that made this a real
+decision and not a
 preference is in `DECISIONS.md` D2: **neither dispatcher is a superset.**  Both sides independently moved
 the same `static int ggml_cuda_try_fuse` out of `ggml-cuda.cu` (base: `ggml-cuda.cu:4469`, no `fusion.cu`),
 the 17 inherited `ggml_cuda_can_fuse` op-sequences are identical, and then they diverge — upstream has 0

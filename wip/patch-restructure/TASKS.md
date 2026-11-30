@@ -298,10 +298,10 @@ one-line violation of each of the four classes is caught.
 ## T7 — Re-cut the patch set from the layers  ·  needs T4, T5, T6, and the maintainer's numbering
 
 > **Status 2026-11-29: step 1 (the block split) is DONE; the chain's numbering is DECIDED -- LAYER BLOCKS.**  The
-> maintainer, 2026-11-29: *"I 100% confirm layer based blocks as it is the only way we're going to be able to easily do
-> rebases against upstream in future. We will be dropping the current block categorizations as a matter of necessity.
-> We can still broadly label them according to the features that they have at their highest level even if the
-> infrastructure to support those features may be defined in the foundational patch blocks."*  So the chain is cut on
+> maintainer, 2026-11-29 (in substance, not quoted): layer-based blocks are confirmed, because they are the only
+> way future upstream re-bases stay tractable; the current block categorisations are therefore dropped as a
+> necessity, while each block may still be labelled by the highest-level feature it carries even though the
+> infrastructure that feature needs is defined in the foundational blocks.  So the chain is cut on
 > `LAYER-MAP.md` §7 (`18` official + `0300`, **19 patch files**), each patch spanning many TUs exactly as a layer does,
 > and a TU may receive hunks from several blocks.  Today's web-block ids are the attribution oracle inside `patches/`
 > only.  The closure ratchet is re-baselined to the honest count (decision 0b) -- the instrument had been hiding every

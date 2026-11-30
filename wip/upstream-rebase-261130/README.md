@@ -8,37 +8,30 @@ again.  They are kept **for their trap lists and their measured mechanism facts 
 
 ---
 
-## 0. THE DIRECTIVE — reproduced verbatim, and binding on every step
+## 0. THE DIRECTIVE — the maintainer's standing instruction, binding on every step
 
-> **Critical Importance:** This delivery repo has its own way of handling certain key aspects, such as kernel
-> fusions, BF16 support, adaptive MTP, tensor-split support, hybrid all-reduce, chunked gated-delta net, flash
-> attention, MMQ quantz, host-resident MoE, qwen4exp, streaming KV, and other items.  There exists almost zero
-> scenarios that I am aware of where the upstream's code outperforms or is more numerically correct than what
-> this patch repo provides.  When in doubt, favour a patch repo's functionality over base-line llama.cpp
-> functionality.
->
-> The goal here is a **functional union of the feature set** while preserving the performance and numeric
-> benefits that this delivery repo provides.
->
-> This delivery repo has tried very hard to structurally co-exist as an overlay onto baseline llama.cpp's
-> code-base.  Where two competing scheduling sites exist, create a single union where the delivery repo's
-> approach takes priority, and only use the baseline llama.cpp feature set when the delivery repo has no
-> functional equivalent for that particular feature.
->
-> Always stop and ask the maintainer for these critical decision points though before dropping any delivery
-> repo code.
+Stated in substance (the record paraphrases decisions; it does not quote them — see `AGENTS.md` →
+*Editing the docs*).  The delivery repo diverges from upstream on purpose in a long list of areas — kernel
+fusion, BF16, adaptive MTP, tensor split, hybrid all-reduce, chunked GDN, flash attention, MMQ quant types,
+host-resident MoE, qwen4exp, streaming KV and more — and on essentially none of them does the maintainer expect
+upstream's version to be faster or more numerically correct.  Where the two disagree, **the delivery's behaviour
+wins** unless a measurement says otherwise.
 
-And the procedure, also verbatim (the maintainer's, 2026-11-30):
+The goal is a **functional union of the feature set** that keeps the delivery's performance and numeric
+properties.  The delivery is an overlay that has been built to co-exist; where two competing scheduling sites
+exist, make **one** union in which the delivery's approach has priority, and use upstream's feature only where
+the delivery has no functional equivalent.  **Dropping delivery code is never a resolution on its own — ask
+first.**
 
-> 1. Start with a pristine delivery tree with all delivery repo patches applied
-> 2. Start fast-forwarding main-line commits, one at a time, until a structural conflict is reached that
->    can't be easily resolved in a few lines
-> 3. Now move a pristine upstream branch up to the commit where the structural conflict occurs (i.e. without
->    the delivery patches)
-> 4. Now apply the delivery patches one at a time, and resolve the conflicts at each patch application.
-> 5. Once all delivery patches are applied, perform a full validation of all the delivery repo's features
-> 6. Once all green, re-cut the delivery patch set at the new baseline and commit
-> 7. If not yet caught up to the main-line tip, go back to Step 2
+The ladder procedure the maintainer set for the campaign, again in substance:
+
+1. Start from a pristine delivery tree with the whole set applied.
+2. Fast-forward upstream commits one at a time until a conflict appears that cannot be resolved in a few lines.
+3. Move a pristine upstream branch up to the commit where that conflict happens.
+4. Apply the delivery patches one at a time onto it, resolving at each application.
+5. Validate every delivery feature.
+6. When everything is green, re-cut the set at the new baseline and commit.
+7. If the tip is not reached yet, go back to step 2.
 
 ### 0.1 THE DIRECTION — the one rule that decides every conflict
 

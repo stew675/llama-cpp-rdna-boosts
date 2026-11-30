@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.022 (no release) — docs convention: the maintainer's decisions are recorded in SUBSTANCE, never quoted
+
+`AGENTS.md` → *Editing the docs* gains the rule, and the live records are rewritten to it: **never quote the
+maintainer's decisions word for word.**  A decision is recorded as its substance, who made it and the date
+(`DECISIONS.md` D103 now reads "the maintainer's ruling, 2026-11-30: with no measured benefit, retire the arm",
+not a quotation); no "verbatim" blocks and no `*"…"*` renderings of an instruction, in a record, a commit message or
+a `TODO` row.  Quoting *upstream's code*, a prompt, a log or a third party's own published text is unaffected.
+
+Why: a quotation pins wording that a later session then treats as a specification, and freezing the maintainer's
+wording in a document is not the maintainer's intent.
+
+Rewritten sites: `AGENTS.md` (the rule), `wip/upstream-rebase-261130/README.md` §0 (the directive and the ladder
+procedure, now paraphrased), `DECISIONS.md` D100/D101/D102/D103/D104/D110, `COLD-START.md`, `TODO.md` #401,
+`WORKLOG.md` (the D103 ruling line), and the parked campaigns' maintainer notes that were still quoted
+(`wip/upstream-rebase-261129/DECISIONS.md`, `RUNGS.md`), plus `wip/patch-restructure/TASKS.md`,
+`wip/bimodal-slab/README.md` and `wip/adaptive-kv-stream-comparison/README.md`.  `archive/` is history and is left
+as it was written.  No code, `patches/`, `release.json` or gate is touched, so no revision (D110).
+
+---
+
 ## 261130.016 (no release) — hop 2 Phase A climbs `A136`-`A158` (2 unions, 20 clean) and stops at `A159`, where **D104** is the campaign's largest port and is now characterised and **OPEN**
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` `A136`-`A159`,
@@ -163,8 +183,8 @@ not fence the destination).  Upstream can drop the synchronize because its async
 pipeline parallelism; the source side is the delivery's own pinned-ring snapshot, this is the destination side.
 Both answers are written out in `DECISIONS.md` D103, with the measurement that would retire either one.
 
-**The ruling, and what it changed (`8b9a7f94c` in `~/llama.cpp`).**  On Q1 the maintainer ruled: *"if there is no
-measured performance benefit of keeping it, then retire it"* — so **`GGML_SCHED_EVENTS` is retired**: the scheduler
+**The ruling, and what it changed (`8b9a7f94c` in `~/llama.cpp`).**  On Q1 the maintainer ruled that an arm with
+no measured performance benefit is to be retired — so **`GGML_SCHED_EVENTS` is retired**: the scheduler
 now creates its per-backend events only when it has more than one graph copy (upstream's own condition), and a
 single-copy configuration takes the `ggml_backend_synchronize()` fallback.  Three consequences worth recording:
 the fallback is **stronger** ordering than the event wait, so the direction cannot break the pre-r12 `-sm layer` +
@@ -466,7 +486,7 @@ not a valid comparison — it is cited for its **traps** only (`TRAPS.md` T-42).
 4. **`~/llama.cpp` carries 20+ stale exploratory branches** (`opt-*`, `r362-chain`, `cum377`, `promote-*`, …).  Not
 touched; they do not interfere with the ladder, but a session that lists branches will see them.
 
-**The campaign's own docs:** `README.md` (directive verbatim, direction rule, structural-stop definition, done
+**The campaign's own docs:** `README.md` (the directive in substance, direction rule, structural-stop definition, done
 criteria), `PROCEDURE.md` (three conflict questions, hop loop, re-cut recipe + tree oracle, validation tiers
 H0/H1/H2, recovery), `SCOPE.md`, `CONFLICT-MAP.tsv`, `BLOCK-SURFACE.tsv`, `scope.sh`, `preserve.py`, `TRAPS.md`,
 `DECISIONS.md`, `LEDGER.md`, `COLD-START.md`.  `wip/CAMPAIGNS.md` updated; both earlier re-base campaigns are marked

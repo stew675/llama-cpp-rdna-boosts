@@ -631,6 +631,13 @@ an entry in place, with the `rNN` of the change); `AGENTS.md` is **policy only**
 record, no release narrative).  **Release narrative belongs in the WORKLOG and nowhere else** — do not paste
 a release summary into `README.md`, `BASELINE.md` or `MANIFESTS.md`; point at `WORKLOG.md` instead.
 
+**Never quote the maintainer's decisions word for word.**  Record a decision's **substance**, who made it and the
+date (`DECISIONS.md` D103 reads "the maintainer's ruling, 2026-11-30: with no measured benefit, retire the arm",
+not a quotation).  No "verbatim" blocks, no `*"…"*` renderings of an instruction, in a record, a commit message or a
+`TODO` row.  Quoting *upstream's code*, a prompt or a third party's own published text is unaffected — this rule is
+about the maintainer's words.  The reason is practical: a quotation pins wording that a later session then treats
+as a specification, and it is not the maintainer's to have frozen in a document.
+
 **A new fact goes to `INVARIANTS.md`, appended** (its entries are ordered by when they were learned, so
 append; and keep the `(rNN)`/PR tag so a reader can find the narrative). A *policy* goes here; a *number of
 record* goes to `WORKLOG.md` or `benchmarks/`.  If `AGENTS.md` grows a section that is really a reference

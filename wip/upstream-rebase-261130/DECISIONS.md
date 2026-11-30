@@ -19,15 +19,13 @@ delivery arm.  It may not REPLACE the delivery's with upstream's.  A replacement
 
 ---
 
-## D100 — the direction of the union  ·  **DECIDED 2026-11-30 (the maintainer, verbatim)**
+## D100 — the direction of the union  ·  **DECIDED 2026-11-30 (the maintainer's ruling)**
 
-> "The original rebase attempt made a lot of mistakes, and kept trying to replace the delivery repo's
-> features/changes with upstream's.  I very specifically want to avoid a repeat of that mistake.  We are
-> adding upstream's new features here, not replacing the delivery's features with upstream's."
->
-> "There exists almost zero scenarios that I am aware of where the upstream's code outperforms or is more
-> numerically correct than what this patch repo provides.  When in doubt, favour a patch repo's functionality
-> over base-line llama.cpp functionality."
+**The ruling, in substance:** the first re-base attempt failed by repeatedly substituting upstream's
+implementations for the delivery's; that must not be repeated.  This campaign **adds** upstream's features and
+does **not** replace the delivery's.  The maintainer's working assumption is that upstream's code is essentially
+never faster or more numerically correct than the delivery's, so when the two are in doubt the delivery's
+behaviour is the one kept — subject only to a measurement that says otherwise (`AGENTS.md` rule 13).
 
 **What it binds.**  Every conflict resolution (`PROCEDURE.md` §0), the reading of every `DECISIONS` entry
 below, and `preserve.py` (which fails a hop that loses an owned name).  **Upstream landing a feature is the
@@ -66,8 +64,9 @@ required evidence is the `FLASH_ATTN_EXT` 134-shape op matrix in both bias arms 
 
 ### D101 — the STOP, characterised (2026-11-30, hop 1 at `A073`)
 
-**THE DECISION (the maintainer, 2026-11-30, verbatim):** *"Move the delivery up then.  It seems to be the best
-approach"* — option **A**, and the two-table alternative was considered and rejected (see below).
+**THE DECISION (the maintainer, 2026-11-30):** option **A** — the delivery's `FLASH_ATTN_EXT` slots move up to
+the top of the range, so upstream's numbering stays byte-identical to upstream's.  The two-table alternative was
+considered and rejected (see below).
 
 **Why moving the delivery up is the answer, and a two-table dispatch is not.**  `src[]` is a positional ABI, not
 a dispatch table: every reader is `dst->src[k]` in host *and* device (templated CUDA) code, and the graph passes
@@ -228,13 +227,13 @@ owed either way is the **A/B at the final hop** (`gate-spec-gdn-split.sh`, the c
 the 4 items above plus one careful read of the `ggml-cuda.cu` region.  Estimate one working session to the tree
 oracle, and the re-cut (`B2`) is then mechanical by hop 1's method.
 
-### D102 — THE DECISION (the maintainer, 2026-11-30, verbatim)
+### D102 — THE DECISION (the maintainer, 2026-11-30)
 
-> *"Yes, this is a real structural pain-point that deserves its own campaign to resolve properly.  Take option 1.
-> Preserve the current delivery repo behaviour, and file a TODO item to create a new campaign to address this
-> properly.  Ideally the delivery repo should move to the new replay approach.  It is a cleaner mechanism, but I
-> don't yet know what the side effects are.  So, let's play it safe.  Keep the delivery repo's snapshot and consider
-> the port to be outside of the scope of this rebase and to be handled in a new campaign."*
+**The decision, in substance:** option **1** — this is a real structural pain point that deserves its own
+campaign.  Keep the delivery's behaviour as it is now, and file a `TODO` row for that campaign.  The delivery
+should ideally move to upstream's replay eventually, because it is the cleaner mechanism, but its side effects
+are not yet known: the safe move is to keep the delivery's snapshot engine, treat the port to replay as **out of
+scope for this re-base**, and give it its own campaign (`TODO` #401).
 
 So, concretely, for `A079` and the re-cut that follows it:
 
@@ -353,8 +352,7 @@ top of the delivery's ring (which is the backend's `set_tensor_async`, i.e. what
    change that needs no hop if a shape ever shows a gain.  (`DIAGNOSTIC.md` also records it as the pre-r12
    garbage-prefill workaround, fixed but kept as a kill-switch.)
 
-   **THE RULING (the maintainer, 2026-11-30, verbatim): *"If there is no measured performance benefit of keeping it,
-   then retire it."***  Done in the fork tree as `8b9a7f94c`: the events are created only at `n_copies > 1`
+   **THE RULING (the maintainer, 2026-11-30): with no measured performance benefit to keeping the arm, retire it.**  Done in the fork tree as `8b9a7f94c`: the events are created only at `n_copies > 1`
    (upstream's own condition), a single-copy configuration takes the `ggml_backend_synchronize()` fallback, and the
    getenv is gone.  Retiring is the **conservative** direction — the fallback synchronizes more, never less, so the
    pre-r12 `-sm layer` + host-expert ordering this switch was introduced for cannot be broken by it — and it deletes
@@ -591,8 +589,9 @@ upstream's *not-yet-carried* typed ones and reports 6 phantom losses (measured h
 
 ### D104 — the maintainer's priority (2026-11-30), and what it settles
 
-**Verbatim:** *"My priority is this: I want the full run-time performance benefits that the delivery repo provides,
-and I want the correctness that it provides, and I don't mind paying some additional compile time to achieve it."*
+**The priority, in substance:** the delivery's full run-time performance and its correctness come first, and
+additional compile time is explicitly acceptable to get them (the r383 restructure had already won about four
+minutes across 24 CPUs).
 
 That is the tie-breaker for every remaining question in this port, so it is recorded as the rule:
 
@@ -711,8 +710,8 @@ nothing is tagged, nothing is pushed, no image is published.  But `.release` can
 counter advanced by one (`AGENTS.md`: previous release revision + 1, read from `git tag --list 'v*-r*'`).
 `validate-set.sh` does not check the name; the tree/tip/base fields are what it (and CI) verify.
 
-**The answer (the maintainer, 2026-11-30, verbatim):** *"Moving the release version is fine for tracking
-purposes."*  So **every hop advances the revision** — hop 1 is `r384`, hop 2 will be `r385` — because
+**The answer (the maintainer, 2026-11-30): advancing the release version for tracking purposes is fine.**
+So **every hop advances the revision** — hop 1 is `r384`, hop 2 will be `r385` — because
 `release.json` is rewritten at each hop and its base component has moved.  This is bookkeeping, not a release:
 `.release` is still not tagged until `H2`.  A hop that does **not** re-cut (an `A`-only session, or one that
 stops before `B`/`C`) leaves `release.json` untouched and takes no revision.

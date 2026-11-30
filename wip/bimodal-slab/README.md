@@ -204,8 +204,8 @@ policy could fix.
 
 ### 3.5 The real defect: the arena is sized **once**, against the *prefill* boundary
 
-Reported symptom (maintainer, 2026-11-15): *"the usable arena size when in decode-only mode seems to
-shrink when ubatch grows"*. It does, and neither the phase nor the reload is responsible.
+Reported symptom (maintainer, 2026-11-15, in substance): the usable arena size in decode-only mode appears
+to shrink as the ubatch grows.  It does, and neither the phase nor the reload is responsible.
 
 **Measured — the arena region in the decode steady state vs the arena the cache sized itself to**
 (`llama-cli`, `GGML_CUDA_SLAB_STATS=1`; the last `SLAB_STATS` line of a run is post-drop, i.e. `work ==

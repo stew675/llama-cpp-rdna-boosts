@@ -179,9 +179,9 @@ entry were wrong):
    added `F8_E4M3` src0, a `BF16` src1 and a `mul_mat_id_rule`.  Taking upstream's predicate without
    confirming the delivery's `mmvf` kernel has those arms is exactly R07's `T_y` trap in predicate form.
 
-**DECISION (maintainer, 2026-11-29, verbatim intent):** *"I would like 1 dispatcher onto which future
-upstream updates can be mapped onto, which includes all of our delivery repo's expectations.  I want it to not
-break existing functionality or correctness, and I don't want it to introduce any performance regressions."*
+**DECISION (maintainer, 2026-11-29):** one dispatcher that future upstream updates can be carried
+onto, rather than a mechanism of the delivery's own that upstream must be translated into — the
+substance is carried below, the wording is not quoted (see `AGENTS.md` → *Editing the docs*).
 
 So: **`ggml_cuda_try_fuse` lives in `fusion.cu`, and the delivery's arms are re-expressed inside it using
 upstream's own idiom** — `static int ggml_cuda_try_fuse_<name>(...)` helpers, one `if (int n = ...) return n;`

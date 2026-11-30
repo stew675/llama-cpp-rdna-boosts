@@ -396,11 +396,10 @@ becomes a 20-line call-site change), or a session that is already touching `llam
 
 ## 401. The GDN rollback engine: port the delivery to upstream's replay (a campaign, not a re-base step)
 
-**Why this is not part of the 261130 re-base (the maintainer, 2026-11-30, verbatim):** *"this is a real structural
-pain-point that deserves its own campaign to resolve properly.  Take option 1.  Preserve the current delivery repo
-behaviour, and file a TODO item to create a new campaign to address this properly.  Ideally the delivery repo
-should move to the new replay approach.  It is a cleaner mechanism, but I don't yet know what the side effects
-are.  So, let's play it safe."*
+**Why this is not part of the 261130 re-base (the maintainer's decision, 2026-11-30):** it is a real structural
+pain point, it belongs in its own campaign, and the safe move is to keep the delivery's current behaviour and file
+this row.  Moving the delivery to the replay approach is desirable eventually — it is the cleaner mechanism — but
+its side effects are not yet known, so the port is out of scope for a re-base.
 
 **What the re-base landed (so the campaign has a starting point).**  `d35dc4d9e` (ord 079, 52 files) replaces the
 per-token state-snapshot rollback with a **replay** model: the gdn op takes the previous ubatch's pending inputs

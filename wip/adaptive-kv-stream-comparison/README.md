@@ -2,9 +2,9 @@
 
 **Status: OPEN — a study.  Nothing here is in `patches/`, nothing is applied, no block is proposed, and no `TODO`
 handle was taken: the decisions (§4's `S1`-`S3`, the calibration text, and whether any of it is worth building) are
-deferred deliberately.**  Opened 2026-11-28 on the maintainer's question: *"there is another solution where someone ported a different adaptive KV
-cache streaming into a much older version of rdna-boosts — are there lessons/benefits we can learn that may be
-applicable to our version of the feature?"*, with the standing caveat that **our implementation's
+deferred deliberately.**  Opened 2026-11-28 on the maintainer's question — in substance, whether a different
+adaptive KV-cache streaming that was ported into a much older version of rdna-boosts holds lessons worth applying
+here — with the standing caveat that **our implementation's
 user-configuration surface is clumsy, largely because of Qwen3.8-Flash-Next (KV pool vs KV window)**.
 
 Read order: §1 the two designs, §2 the measurements (the deliverable), §3 findings `F1`-`F9`, **§4 the scoped

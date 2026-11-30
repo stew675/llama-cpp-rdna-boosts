@@ -2,7 +2,7 @@
 
 A new session, no memory of the last one.  Read in this order; do not skip to the commands.
 
-1. [`README.md`](README.md) §0 — the directive (verbatim).  **§0.1 is the direction rule:
+1. [`README.md`](README.md) §0 — the directive (in substance).  **§0.1 is the direction rule:
    we ADD upstream, we do not REPLACE the delivery**; §0.2 is the guard that makes it mechanical.  Nothing below
    makes sense without it.
 2. [`PROCEDURE.md`](PROCEDURE.md) §0 — the three questions for a conflict, and the `preserve.py` guard.
