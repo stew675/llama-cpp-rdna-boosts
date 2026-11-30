@@ -105,14 +105,15 @@ least as defensible, and cheaper.
 
 | date | feature | what moved | gate |
 |---|---|---|---|
+| 261129.029 | **0014 streamed KV, slice 4** | **360 lines, no interface**: the pool's views/accessors (`kv_pool_view` + `get_k_pool`/`get_v_pool`, `has_kv_pool`, `build_kv_pool_resolve`, `build_kv_pool_drop`, six 3-line context forwards) and **block 05's derived kq mask** (`kq_mask_derivable*`, `set_input_kq_derived`, 231 lines). `llama-kv-cache.cpp` 4194 → **3834** | `gate-prefill-logits.sh` **0.000000 / 100.000 %** (derived mask is prefill code) + `gate-kv-residency.sh` **PASS, 67** + text arms |
 | 261129.028 | **0014 streamed KV, slice 3** | nine whole member definitions, **146 lines, ZERO interface** (measured: no file-local dependency at all): `kv_pool_bytes`, `is_streaming`, `~llama_kv_cache`, `kv_pool_page_cells`, `kv_pool_blocks_per_row`, `kv_pool_serves`, `kv_pool_invalidate`, `llama_kv_cache_context::kv_pool_serves`, `grow_regions`. `llama-kv-cache.cpp` 4340 → **4194** | `gate-kv-residency.sh` **PASS, 67 checks**; text arms + KLD unchanged |
 | 261129.027 | **0014 streamed KV, slice 2** | the constructor's window / attendance-pool setup: a single contiguous **328-line** insertion out of `llama_kv_cache::llama_kv_cache` into `llama_kv_cache::kv_window_setup(...)` in `src/llama-kv-region.cpp`. `llama-kv-cache.cpp` 4666 → 4340 (**754 out of this file** since T5 began). Interface: **10** constructor inputs the block really reads (`kv_size`, `type_k`, `type_v`, `no_alloc`, `offload`, `n_layer`, the layer filter, `v_enabled`, `kv_pool_capable`, `kv_pool_cells`); `is_mla` recomputed; `model`/`hparams`/`v_trans`/`other` are members. Verbatim otherwise | `gate-kv-residency.sh` **PASS, 67 checks**; text arms + KLD unchanged |
 | 261129.026 | **0014 streamed KV, slice 1** | the whole KV region/pool **provider block**, 429 lines, out of `src/llama-kv-cache.cpp` (5094 → 4665) into `src/llama-kv-region.cpp` + `.h`; `static` dropped on the 12 helpers the cache calls, the 2 grow typedefs + the split-buft typedef + `llama_kv_spill_cost` + `g_kv_region_probe` moved to the header, `src/CMakeLists.txt` +1 line. `kv_pool_view` stays (used by the cache's own accessors). Interfaces: CLI/context half already in `llama-ext.h` | `gate-kv-residency.sh` **PASS** (the only gate that reaches it: the region is opt-in), text arms + KLD unchanged |
 
-**Cumulative: `src/llama-kv-cache.cpp` 5094 → 4194 (900 delivery lines out of upstream's file), 1125 still in it.**
+**Cumulative: `src/llama-kv-cache.cpp` 5094 → 3834 — 1260 delivery lines out of upstream's file (25 %), 865 still in it.**
 
-Remaining 0014: a 304-line hunk after `seq_keep` (the park/window-spill machinery), the `find_slot` spill (116),
-the constructor's later splices (mirror tensor creation ~110, page-table init ~23, three ~25-35 line blocks),
-`memory_breakdown` (40 + 30).  All are *inside* upstream methods, so each is the slice-2 shape (a member-function
+Remaining 0014 (~865 lines): the park/window-spill machinery after `seq_keep` (~110 across four hunks), the
+`find_slot` spill (~69 net), the constructor's mirror-tensor + page-table splices (~110 + ~23 + three 25-35 line
+blocks), `memory_breakdown` (40 + 30), and small splices in `seq_rm`/`seq_cp`/`clear`/`get_can_shift`.  All are *inside* upstream methods, so each is the slice-2 shape (a member-function
 extraction whose cost is the interface the compiler names).  Then 0015 (GTT store: one 679-line loader addition + 3 splices),
 0012 (~2198, state copy + Meta split state), 0009 (~1385), 0005 (~1051).
