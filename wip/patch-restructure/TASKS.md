@@ -390,6 +390,18 @@ one-line violation of each of the four classes is caught.
 > Remaining steps: **the numbering decision (above)** → the block chain at `release.json.base` → `make-patches.sh` →
 > `make-release.sh` → `validate-set.sh` + `check-rung-file-sets.py` per rung → **`BLOCK_CLOSURE_STRICT=1` zero**.
 
+> **T7 STEP 3a (pay the surface) — MEASURED, and the plan is per-cluster, not a vtable.**  `chain-report.txt`'s
+> "STAGE 3a" section is the measurement: the 195 remaining rows are ~8 clusters with different instruments, not one
+> problem.  The two that matter: **13 of the 0001→0008 site(s) are splices inside UPSTREAM functions** (R2(c)
+> anchors — attribution, no code), and the rest of that cluster are delivery shims that *cannot* leave
+> `ggml-cuda.cu` because they touch the private `ggml_backend_cuda_device_context` (a map row, no code).  Only the
+> **36 DEFINE/FIELD/HEADER rows need code**, and they are placement moves (`LAYER-MAP.md` §6: the `#define`, struct
+> field or `#include` must be *defined* by the layer that must own it first), i.e. no behaviour change.
+> **The "finish the hook table" recommendation is CORRECTED by the measurement**: the hook table's job is the
+> *questions* F1 asks about F3's state (T4 paid those, §5.1), not the engine's *operational* API — a 39-row vtable
+> would add a second declaration of that API, lose the compiler's signature checking, and would **not** reduce the
+> re-base surface at all (the call lines stay where they are).  Three global attribution rules were tried and are
+> rejected with numbers: `--r2c` 212→374, `--func-owner` 212→219, and the shim BLOCK-MAP rows alone 212→195 (kept).
 > **T7 STEP 2 (the attribution instrument) IS BUILT — 2026-11-29.**  `INVENTORY-tools/chain.py` + `BLOCK-MAP.tsv`:
 > the whole-set diff `919794500..d710a9723` (587 files, 105 040 insertions, 7 152 deletions) is attributed line by
 > line against `patches/` by EXACT content (the restructure's verbatim moves make that exact), with the

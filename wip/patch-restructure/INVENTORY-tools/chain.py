@@ -253,6 +253,10 @@ def main():
     ap.add_argument("--out", default=HERE)
     ap.add_argument("--block-map", default=os.path.join(HERE, "BLOCK-MAP.tsv"))
     ap.add_argument("--anchors", default=os.path.join(HERE, "SEAMS-ANCHORS.tsv"))
+    ap.add_argument("--func-owner", action="store_true",
+                    help="a delivery-authored FUNCTION travels with the block that owns the function, wherever its "
+                         "file sits (an F1 shim that exists only to forward into a later layer is that layer's "
+                         "code, not F1's).  This is R2(c) at function granularity and it needs no code change.")
     ap.add_argument("--r2c", action="store_true",
                     help="apply R2(c) to EVERY call line, not only the 58 SEAMS-ANCHORS rows: a line that mentions a "
                          "later block's symbol is attributed to that symbol's block (the call line arrives with the "
@@ -341,6 +345,10 @@ def main():
             if new is None:
                 print(f"error: no BLOCK-MAP row for layer {lay} ({path}:{tip_ln}, symbol {sym})", file=sys.stderr)
                 return 2
+            if a.func_owner and sym and orc.def_owner.get(sym):
+                fb = symbol_block(sym)
+                if fb and fb > new:
+                    new, why, conf = fb, "func:" + sym, "func-owner"
             if a.r2c:
                 # R2(c) on NEW blocks: if this line mentions a symbol whose own block is LATER than the block this
                 # line would land in, the line ARRIVES WITH THE CALLEE'S block -- that is what makes the seam

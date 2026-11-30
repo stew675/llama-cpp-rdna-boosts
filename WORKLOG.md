@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.038 (r382) — T7 step 3a: the surface is measured, and the vtable I recommended is the wrong instrument for it (the hook table is for QUESTIONS, not for the engine's API)
+
+Stage 3a was "pay the surface so the cut's closure reaches zero". The first thing it produced is a measurement that
+**corrects the recommendation I made an hour earlier**, and the correction is worth more than the code would have
+been.
+
+The 195 remaining rows are not one problem. Measured per cluster (each global rule that follows was tried, and is
+rejected *with its number*):
+
+| cluster (uses -> introduced by) | rows | names | shape / instrument |
+|---|---:|---:|---|
+| 0001 -> 0008 | 38 | 37 | engine API called from F1. **13 of the sites are splices inside UPSTREAM functions** (`ggml_cuda_mul_mat_id`, `ggml_backend_cuda_init`, `ggml_backend_cuda_graph_compute`, `ggml_cuda_graph_check_compability`, `ggml_backend_cuda_set_tensor_async`, …) → R2(c) anchors, i.e. attribution, no code. The rest are delivery F1 shims that **cannot leave `ggml-cuda.cu`** (they touch the private `ggml_backend_cuda_device_context`) → a map row, no code |
+| 0001 -> 0006 / 0010 / 0003 / 0005 / 0004 / 0007 / 0011 / 0014 | ~80 | ~80 | the dispatcher and F1's own compute/slab path calling families: the 48 `SEAMS-ANCHORS` rows are the enumerated part, the remainder is the same shape unenumerated |
+| 0000 -> 0008 | 16 | 7 | the iface field initialisers (`ggml-backend.h`/`.cpp`, F0) naming engine shims → map rows, same story |
+| 0012 -> 0014 | 14 | 9 | F5's loader/cache headers declaring the streamed-KV provider's entry points → a **placement** fix (the declaration belongs to the later block's commit) + the one allowlisted `kv_pool_invalidate` row |
+| 0004 -> 0012, 0007 -> 0012 | 11 | 11 | FA / the F3 remainder using model APIs: the genuine, small inversions |
+| DEFINE 5 · FIELD 18 · HEADER 13 | **36** | 29 | the only rows that need CODE, and they are placement moves: the `#define`/field/`#include` must be **defined by the layer that must own it first** (`LAYER-MAP.md` §6) — no behaviour change |
+
+**The correction.** I recommended "finish the hook table" for this surface. The measurement says that is the wrong
+instrument here: the seam table's job is the **questions** F1 asks about F3's state (pageability, residency, the FA
+predicate, slab eviction — the seven rows T4 paid, §5.1), not the engine's **operational** API. A 39-row vtable for
+`moe_cache_init/update/register/gather/remap/…` would (a) add a second declaration of an API we already own, (b)
+lose the compiler's signature checking, (c) need a setter per row — the shape whose half-installed state was issue
+#367 — and (d) **not reduce the re-base surface at all**, because the call lines stay exactly where they are. A hook
+table changes the *dependency direction*, not the number of splices; for these rows the direction is better fixed by
+attribution (`R2(c)`: the line arrives with the callee's block) and, where a shim genuinely belongs to the engine,
+by a map row.
+
+**Three global rules tried and rejected, each kept as a flag so the measurement is the argument:**
+`--r2c` ("any later symbol mentioned on the line claims it") **212 → 374** — a line that also mentions an F5 API
+symbol cascades into the wrong block and becomes the source of new rows. `--func-owner` ("a delivery function
+travels with its own block") **212 → 219**. A per-symbol `BLOCK-MAP` row for the engine's iface shims **212 → 195**
+— that one is kept, because those 17 rows are a shim's honest owner.
+
+So R2(c) is not a rule that can be applied by a string match; it is a **per-cluster judgement** with eight cases, and
+Stage 3a's work is: the four map-row clusters (no code), the anchors for the upstream splices (no code), the **36
+placement moves (code, no behaviour change, gated)**, and the two small genuine inversions (0004→0012, 0007→0012).
+
 ## 261129.037 (r382) — T7 step 2: the per-line attribution instrument, and the one mechanism (R2(c) seam lines) that stands between it and a zero-closure cut
 
 A block's commit is a set of `+` lines, so the chain cannot be cut by file ownership. `INVENTORY-tools/chain.py` +

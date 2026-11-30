@@ -111,8 +111,14 @@ the whole-set diff **105 040 added + 7 152 removed lines, 0 with no block** (`ch
 read on that attribution is **212** rows against the patch mode's 32 — one mechanism: every **seam line** (the F1
 dispatcher's `#include`/call into a family) sits in the earlier file, while R2(c) says it *arrives with the callee's
 block*.  A general "any mentioned later symbol claims the line" rule reads 212 → 374 and is rejected (kept behind
-`--r2c`).  **The fork is asked, not assumed:** extend the enumerated SEAMS-ANCHORS set to every seam include/call
-line (mechanical, ~150 rows), or keep those lines with their file and treat 212 as the cut's worklist.
+`--r2c`).  **The fork was MEASURED and neither offered option is right** (`WORKLOG.md` 261129.038, `INVENTORY-tools/chain-report.txt`
+"STAGE 3a"): the 195 rows are ~8 clusters with different instruments.  The seam table is for the *questions* F1 asks
+about F3 (T4 paid those), **not** for the engine's operational API — a 39-row vtable would add a second declaration of
+an API we own, lose the compiler's signatures, and would not reduce the re-base surface at all (the call lines stay
+put).  Global rules tried and rejected with numbers: `--r2c` 212→374, `--func-owner` 212→219, a shim map row
+212→195 (kept).  **Stage 3a is:** map rows for the shim clusters (no code) · R2(c) anchors for the 13 upstream
+splices (no code) · **36 DEFINE/FIELD/HEADER placement moves (code, no behaviour change)** · the two small genuine
+inversions (0004→0012, 0007→0012).
 
 Then, in order: build the block chain in a clean tree at `release.json.base` (`919794500`), one commit per block →
 `scripts/make-patches.sh` → `scripts/make-release.sh` → `scripts/validate-set.sh` +
