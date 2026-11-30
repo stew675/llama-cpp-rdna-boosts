@@ -65,6 +65,9 @@
 #     pstale_ref    no pool + the SPARSE decode arm (`LLAMA_QSA_DENSE_DECODE_UNTIL=0`): the text the pool
 #                   must reproduce, i.e. the correct answer
 #     pstale_res    `--kv-attendance-pool on`: must read `bad 0` and reproduce pstale_ref's 2nd-request text
+#   Every pstale arm's counters come from the cache DESTRUCTOR, so the shutdown helper waits for the arm's stats
+#   FILE (not merely for the process to exit) and reports a killed arm as a killed arm rather than as a wrong
+#   value -- a distinction that cost a false red once (WORKLOG.md 261129.030).
 #     pstale_ctl    the same pool + `LLAMA_KV_POOL_DROP=0`: must read `bad > 0`, or the arm is VACUOUS (a
 #                   gate that cannot see the class it was added for)
 #   One llama-server per arm (the two requests are POSTs to /completion, `cache_prompt: false` so the second
@@ -377,9 +380,13 @@ pstale_arm() {
         fail "$arm: port $port already answers -- another server is running"; return 1
     fi
     : > "$out"
+    # `setsid`: the binary is built -DLLAMA_SUBPROCESS, i.e. the process this line starts FORKS THE WORKER that
+    # owns the KV cache.  Signalling only the launcher leaves the worker alive and its destructor never runs, so
+    # the pool's stats file (written there) never appears -- measured, and the false red this comment replaces
+    # (WORKLOG.md 261129.030).  Its own process group makes every signal below reach the worker.
     HIP_VISIBLE_DEVICES="${PSTALE_DEVS:-${RUN_DEVS:-0}}" ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load \
         LLAMA_KV_POOL_VERIFY=1 LLAMA_KV_POOL_STATS="$KEEPOUT/$arm.stats" env "$@" \
-        timeout 2400 "$LLAMA_SERVER" -m "$MODEL_POOL" -ngl 99 -fit off -c "$CTX_POOL" -ctk q8_0 -ctv q8_0 \
+        setsid timeout 2400 "$LLAMA_SERVER" -m "$MODEL_POOL" -ngl 99 -fit off -c "$CTX_POOL" -ctk q8_0 -ctv q8_0 \
             -ncmoe 48 -ot 'per_layer_token_embd.*=CPU' -lm none -lzm off -b 2048 -ub 2048 \
             --kv-attendance-pool "$pool" --port "$port" --host 127.0.0.1 >"$err" 2>&1 &
     local pid=$!
@@ -390,17 +397,30 @@ pstale_arm() {
         sleep 2
     done
     if [ "$ready" != 1 ]; then
-        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        kill -TERM -"$pid" 2>/dev/null; wait "$pid" 2>/dev/null
         fail "$arm: llama-server never became ready (see $err)"; return 1
     fi
     local rc=0
     for n in $PSTALE_ENTRIES_RUN; do
         pstale_req "$port" "$KEEPOUT/pstale-n$n.txt" >>"$out" 2>>"$err" || rc=1
     done
-    # graceful first: the pool's counters (and the verify `bad` total) are written at teardown
-    kill "$pid" 2>/dev/null
-    for i in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    # graceful first: the pool's counters (and the verify `bad` total) are written by the cache's DESTRUCTOR at
+    # teardown, so wait for the arm's stats FILE -- that file IS the signal that the destructor ran -- instead of
+    # only waiting for the process to exit.  A killed arm (an external interrupt, an OOM kill, a hung teardown)
+    # used to leave no file and be graded as a wrong VALUE (`bad ''`), which says nothing about the code under
+    # test: it is now reported as the distinct class it is.
+    kill -TERM -"$pid" 2>/dev/null
+    for i in $(seq 1 60); do
+        [ -s "$KEEPOUT/$arm.stats" ] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    for i in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -9 -"$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    if [ ! -s "$KEEPOUT/$arm.stats" ]; then
+        fail "$arm: no stats line at teardown -- the arm was killed before its cache destructor ran (an interrupt, an OOM kill or a hung teardown), so its pool counters cannot be graded"
+        return 1
+    fi
     [ "$rc" = 0 ] && return 0
     fail "$arm: a /completion request failed (see $err)"
     return 1
