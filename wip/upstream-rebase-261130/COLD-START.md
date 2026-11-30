@@ -98,12 +98,12 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip (2ab780e9b = A158; A159 is the D104 port)
-git rev-parse rebase-261130/carry^{tree}          # a45c998f1 (NOT release.json.tree: an A-only section moves no patch)
-git log --oneline -1 rebase-261130/d104-port       # the D104 port's tip (S3b = d4f65d6d0; carry is untouched)
+git log --oneline -1 rebase-261130/carry          # the climb's tip: 668a8aee6 (A218 + the A217 hardening)
+git rev-parse rebase-261130/carry^{tree}          # dd7779198 (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/a219-try        # the stopped A219 attempt: 8ec4700e2 (D111)
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
-git log --oneline -1                             # the delivery repo's record commit (261130.025)
+git log --oneline -1                             # the delivery repo's record commit (261130.032)
 ./wip/upstream-rebase-261130/scope.sh             # ~5 min; re-measures the surface, rewrites the TSVs
 ```
 
