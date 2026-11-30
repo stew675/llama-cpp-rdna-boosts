@@ -16,6 +16,108 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.040 (r383) — T7 tail: the cut's closure is **0**, and the delivery is re-cut as 19 LAYER patches (`patches/` + `release.json` + both optional artifacts), with four decisions left open
+
+The Stage-3 tail's last 18 rows were never a rule problem — every blanket variant had already been measured and
+rejected — so they were closed one row at a time, on **ownership only**: after each step the chain still
+reconstructs the restructured tree byte for byte (`585cce84e79bb0f5fb68dfd9da4fc8d64f0f4f55`) and the 19 exported
+patches still `git am` onto it (20 commits incl. the base).
+
+**The three changes that closed 18 → 0** (`INVENTORY-tools/chain-report.txt` → "STAGE 3a TAIL" is the record):
+
+1. **`scripts/check-block-closure.py`: `PARAM_RE`, second scope (6 rows).**  `pool_k`/`pool_v` are a delivery
+   struct field in a 0012 header *and* a parameter of the `ggml.h`/`ggml.c`/`kv-pool.cu` pool ops.  A prototype's
+   parameter list is **one per line** in this tree, so the delimiter before the type is the **line start**, and a
+   multi-word type needs its first word allowed (`struct ggml_tensor  * pool_k,`).  `(?:[({,]|\A)` plus an optional
+   `struct|class|enum|union|typename`.  The r382 baseline drops 32 → **31** with it — one r382 row
+   (`pool_v`, a local in `qwen4exp.cpp`) was the same collision — so `RATCHET_VIOLATIONS` is 31 from here.
+2. **`chain.py`: the include-target rule (1 row, the HEADER row).**  `patches/` is the r382 oracle, so it has never
+   heard of the three TUs and three kernel headers the **restructure** created; an `#include` of such a header now
+   arrives with the **cut's own** first-appearance block for that file — for a path the r382 set never touches
+   (the first attempt took any path's earliest block and pulled **eight** `#include "llama-impl.h"` lines to 0300,
+   visible immediately as 0300 going 11 → 17 files; 0300 is also excluded as a creation point).
+3. **`INVENTORY-tools/LINE-OWNERS.tsv`, a per-line review table applied *after* the fixpoint (12 rows).**  The
+   residue is lines whose own text both declares and uses a name — a token-level attribution cannot disambiguate
+   that, which is exactly why the blanket rules failed.  Eleven reviewed rows: the `kq_mask_*` declarations →
+   **0004** (their earliest reader), the MTP draft params in `common/common.h` → **0013**, `kv_pool_init_tables`'s
+   declaration and call → **0014** (R2(c) at the call), the whole `ggml_cuda_gdn_gather_index` declaration →
+   **0005** (its parameter list makes it 0005's dependency, and a member cannot precede its struct), and the two
+   `qsa_inps` reads → **0012** (the class they read arrives there).  `chain.py` **fails** if a row stops matching.
+
+**Stage 4, measured.** `patches/` = 19 patches from `~/llama-recut c5a8c66 t7-chain` (the chain's subjects were
+already the delivery form, `rdna-boosts: block NNNN: <label>`); `rdna-boosts-all.patch` 130 423 lines;
+`release.json` = **`v18-919794500-r383`**, `.tip` **`40fcedf6e`**, `.tree` `585cce84…`, `.optional_tree`
+`d64dbd85…`; `apply-all.sh` on a clean `919794500` clone applies all 19 strictly and lands on `585cce84…`.
+`check-rung-file-sets.py` reconciles the transition with **three LOSS rows** (all three are add-then-remove/no-op
+pairs *inside* the r382 set: `GGML_CUDA_CONV_FUSION_MULTI` and `GGML_CUDA_SLAB_RING_MIB` are read by one r382 block
+and deleted by another, and `LLAMA_FTYPE_PREFIX` is upstream's, re-written identically) plus a new **`renumber`
+decision kind** — because this transition renumbers the blocks, a per-block file count cannot be compared, so the
+check reports it as informational and LOSS/GONE/symbols/set totals still gate.
+`optional/0100` and `optional/0101` are re-cut against the new default tree and both apply cleanly; both were
+re-exported and their trees recorded.
+
+**Gate ladder at the tip** (the numbers above): build green, **0 warnings**; text arms **`1c5d32ac537d`** (4B 1-GPU
+`-sm layer`) / **`1c5d32ac537d`** (4B 3-GPU `-sm tensor`) / **`923e256a18a4`** (35B-A3B 2-GPU prose); prefill-logit
+**`0.000000 / 100.000 %`**; layer closure **66**.  The tree is byte-identical to the one gated at 261129.035, so the
+rest of that ladder stands rather than being re-run.
+
+**FOUR DECISIONS ARE OPEN (reported before the commit, `AGENTS.md`), and they are why `BLOCK_CLOSURE_STRICT=1
+validate-set.sh` has not been recorded yet:**
+
+1. **The credit trailers (`check-credit.sh` fails: 14 rows + 13 debt rows).**  `chain-cut.sh` writes
+   `rdna-boosts: block NNNN: <label>` and **nothing else**, so every block lost its `Co-authored-by:` /
+   `Reported-by:` / `Suggested-by:` trailers, and old block 0017's `--author` identity (overdoingism, the TQ work)
+   is gone too.  A layer block mixes several old blocks' lines, so "which new block carries whom" is a mapping
+   decision, not a mechanical one: the measured matrix (`owner-detail.tsv`, old → new, dominant shares) is
+   `0000→0012 24 % / 0000 19 % / 0001 17 %` · `0001→0002 51 % / 0001 34 %` · `0002→0013 43 % / 0014 25 %` ·
+   `0005→0004 80 %` · `0006→0006 78 %` · `0007→0003 88 %` · `0008→0007 42 % / 0003 37 %` · `0009→0008 37 % /
+   0000 19 % / 0001 15 % / 0012 13 %` · `0010→0001 30 % / 0011 20 % / 0007 12 %` · `0011→0010 43 % / 0012 26 %` ·
+   `0012→0008 37 % / 0012 30 %` · `0013→0012 65 % / 0013 31 %` · `0014→0014 39 % / 0001 26 % / 0012 22 %` ·
+   `0015→0008 63 %` · `0016→0016 91 %` · `0017→0009 75 %`.  Recommended: per **contribution** (each
+   `CONTRIBUTORS.md` row re-pointed at the new block that carries *that feature's* code, one trailer set per
+   block, pinned in a table so a re-cut cannot drift), with the `author` form for the TQ block (`0009`).  The
+   seven old blocks whose lines are genuinely spread decide whether a contributor also gets a trailer on the
+   second/third block — more faithful, noisier.
+2. **`wip/prefill-decode-arms` no longer applies** (6 files conflict: `ggml-backend.cpp`, `ggml-cuda-slab.cu`,
+   `ggml-cuda.cu`, `llama-context.cpp`, `llama-kv-cache.cpp/.h` — the six files the restructure moved code out of;
+   the old blob hashes are not in this repo so `am -3` cannot even build the ancestor).  The artifact was frozen on
+   2026-11-23 as a code reproduction and the 2026-11-24 decision makes `wip/prefill-decode-arms-v2` its replacement,
+   so re-cutting it would contradict both.  Recommended: move it to `archive/work/` with this record (the AGENTS
+   path for a candidate that is finished with) rather than re-cut a frozen design.
+3. **The one allowlisted closure row is now vacuous.**  R2(c) moves the four `kv_pool_invalidate()` call lines (and
+   the declaration) to 0014, so the cut reads **0 with `--allow /dev/null`**: the 0012 → 0014 edge the register
+   accepted is gone by attribution.  `BLOCK-CLOSURE-ALLOW.tsv`'s own rule says a row that stops matching is deleted
+   in the commit that removes it — which also empties `TODO` #400's *closure* premise (the writer-driven pool is
+   still a design option, not a layering requirement).
+4. **The per-block commit message bodies are gone** with the re-cut: the layer blocks carry the subject only, and
+   the per-block documentation has to live in `patches/README.md` (restated by layer) — which, with `MANIFESTS.md`,
+   `AGENTS.md`'s numbering section, `INVARIANTS.md` and `TODO` #397, is the remaining doc pass.
+
+**The four decisions, taken (maintainer, 2026-11-29):** ① the credit **trailers are dropped** — `CONTRIBUTORS.md`
+is the register, and every row was re-pointed at the LAYER block that carries that contribution's code (with the
+r382 block kept beside it for provenance); the `author` form is kept for the one whole-cloth block, so block `0009`'s
+commit is `--author` @overdoingism and `chain-cut.sh` reads an optional fourth `BLOCKS.tsv` column for it.
+`scripts/check-credit.sh` gained the **`register`** form (recorded, no trailer claimed — neither a claim it could
+verify nor debt `--strict` fails), and its docstring + `AGENTS.md`'s credit section state the decision.  ②
+`beta/prefill-decode-arms/` **moved back to `wip/prefill-decode-arms/`** with a STATUS block (it does not apply to
+the layer tree; `wip/` is never applied) and a CAMPAIGNS row; `beta/` is empty and its README says why.  ③ the
+allowlist row was **deleted** (`patches/BLOCK-CLOSURE-ALLOW.tsv` records why, "no rows at r383") and `TODO` #400 was
+closed with it — the writer-driven pool was a layering workaround, not a requirement.  ④ the doc pass landed:
+`patches/README.md`'s **layer sections** (one per block, the r382 feature-block notes kept below under the old
+numbering with the `old -> new` map), `README.md`'s block table, `MANIFESTS.md`'s apply order (dated per-block
+verification rows kept as history), `AGENTS.md`'s numbering section + credit section + the `patches/` layout row,
+`INVARIANTS.md` (r383), `TODO` #397 closed as done-by-construction, and the stale block counts in
+`make-patches.sh`/`validate-set.sh`/`gate-per-block-build.sh`.
+
+**Final acceptance (all measured after the last re-cut):** `validate-set.sh` **green**, and
+`BLOCK_CLOSURE_STRICT=1 validate-set.sh` **green with 0 unexplained** — checksums, base tree, strict apply of all 19
+patches (tree `585cce84…`), block-tree scans, both optional artifacts + the cumulative order, Windows portability,
+the include closure, the credit register (**0 debt**), the rung reconciliation (0 unexplained), and the block
+closure (**0 violation(s) -- CLOSED**).  `release.json` = **`v18-919794500-r383`**, `.tip` **`f584ff670`**,
+`.optional_tree` `d64dbd85…`; the optional-applied tree builds (`gate-optional-build.sh` PASS) and `0101`'s own gate
+reads **14/14**.  The codes' text arms, KLD and layer closure are the ones above: the re-cut moved no byte of the
+tree, so they were measured once on it.
+
 ## 261129.039 (r382) — T7 step 3: THE CHAIN IS CUT — 19 layer commits from `919794500`, and it reproduces the restructured tree exactly
 
 `INVENTORY-tools/chain_build.py` turns the attribution into rung trees; `~/llama-recut` receives them as one commit

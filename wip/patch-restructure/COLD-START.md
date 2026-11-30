@@ -1,4 +1,4 @@
-# COLD-START — patch-restructure, resume point (2026-11-29, end of session 4)
+# COLD-START — patch-restructure, resume point (2026-11-29, end of session 5)
 
 **Read this file, then `INVENTORY-tools/chain-report.txt` (the measured record of the chain and its closure), then
 `TASKS.md` T7.** Everything else is detail: `TASKS.md` says where each task stands, `LAYER-MAP.md` is the layer
@@ -20,7 +20,8 @@ campaign's).
 | **T7 step 1** the seam-TU block split | ✅ **done.** Nine TUs, one per block, all gated (`T5-INVENTORY.md` §6) |
 | **T7 step 2** the attribution instrument | ✅ **done.** `chain.py` + `BLOCK-MAP.tsv`: 105 081 added + 7 454 removed lines attributed, **0 with no block** |
 | **T7 step 3** THE CHAIN | ✅ **CUT AND PROVEN.** 19 layer commits in `~/llama-recut` (tag **`t7-chain`**), tip tree **`585cce84…` == the restructured tree**, and the 19 exported patches `git am` in order onto that same tree |
-| **T7 tail** closure → 0 | 🟡 **234 → 18 by attribution alone**, tree unchanged. The residue is 18 enumerated rows (below) that need a per-line review, not another rule |
+| **T7 tail** closure → 0 | ✅ **0** (18 rows closed: 6 by the checker's `PARAM_RE` second scope, 1 by the include-target rule, 12 by `LINE-OWNERS.tsv`), tree unchanged. r382 baseline 32 → 31 |
+| **T7 step 4** delivery mechanics | 🟡 `patches/` + `release.json` (`v18-919794500-r383`) cut and applying; rung file sets reconciled (3 LOSS rows + the `renumber` row); `validate-set.sh` checks 1-8 PASS; optional re-cut; **gates all green** (text `1c5d32ac537d`/`1c5d32ac537d`/`923e256a18a4`, KLD `0.000000`/`100 %`, layer closure 66).  **DONE**: the credit decision (trailers dropped, `CONTRIBUTORS.md` is the register, `register` form + `author` for block 0009), `beta/prefill-decode-arms` moved back to `wip/`, the allowlist row deleted, the docs updated (patches/README layer sections, README, MANIFESTS, AGENTS, INVARIANTS, TODO #397/#400 closed), and **`BLOCK_CLOSURE_STRICT=1 validate-set.sh` GREEN** (`v18-919794500-r383`, `.tip` `f584ff670`) |
 | **T8** close the campaign | ⬜ |
 
 **The re-cut's shape is DECIDED (2026-11-29, decision 0 — do not re-litigate):** the chain cuts on **LAYER blocks**
@@ -37,12 +38,21 @@ re-attempted: a blanket R2(c) rule (212 → 374), `--func-owner` (212 → 219), 
 operational API (does not reduce the re-base surface at all), and rule (b) reading the pre-R2(c) content owner
 (429 declarations moved, count unchanged).
 
+**Session 5 (2026-11-29) — the cut's closure is 0 and the delivery is re-cut.**  The 18 rows were closed by three
+instrument/ownership changes and one reviewed table (`INVENTORY-tools/LINE-OWNERS.tsv`), never by moving code: the
+chain still reconstructs `585cce84…` and the 19 exported patches still `git am` onto it.  `patches/` (19 layer
+patches), `release.json` (`v18-919794500-r383`, `.tip` `40fcedf6e`), `optional/0100`, `optional/0101` and the rung
+file-set rows are cut; the measured gates are in `chain-report.txt` "STAGE 3a TAIL".  The four decisions that were open are taken and recorded in `WORKLOG.md` 261129.040: the credit
+trailers were dropped (the register is the record; block 0009 keeps the `author` form), the two-arm server
+moved back to `wip/`, the vacuous `BLOCK-CLOSURE-ALLOW.tsv` row was deleted (`TODO` #400 closed), and the docs
+carry the layer structure.  `BLOCK_CLOSURE_STRICT=1 validate-set.sh` is **green**.
+
 ## 2. The trees, the tags, the artifacts
 
 | what | where | how it is pinned |
 |---|---|---|
 | the dev tree (delivery code, restructured) | `~/llama-restructure`, branch `restructure` | **tag `t7-restructured`** (= HEAD `f4fb459d4`), tree **`585cce84…`** |
-| the chain (19 layer commits, from `919794500`) | `~/llama-recut` | **tag `t7-chain`**, tip tree **`585cce84…`**; base commit `c5a8c66` is the base tree `91694166…` |
+| the chain (19 layer commits, from `919794500`) | `~/llama-recut` | **tag `t7-chain`** (re-cut 2026-11-29 session 5), tip tree **`585cce84…`**; base commit `c5a8c66` is the base tree `91694166…`; tags `t7-opt0100`, `t7-opt0101`, `t7-optall` carry the re-cut optional artifacts |
 | pristine r382 reference | `~/llama-r382-ref` | `a3ca9de0a` (do not modify) |
 | rung trees (20 ×, 346 MB) | `~/.cache/rdna-boosts/t7/rungs/` | regenerated in **~3 s** by `chain_build.py` |
 | the cut's 19 exported patches | `~/.cache/rdna-boosts/t7/cutpatches/` | `git format-patch c5a8c66..t7-chain` |
@@ -96,7 +106,8 @@ Each fix is **one line's owner** in `chain.py`'s map or a `BLOCK-MAP.tsv` row �
 4. **`scripts/check-rung-file-sets.py --rung NNNN`** per rung, then the whole set; a deliberate disappearance is a row
    in `patches/FILE-SET-RETIREMENTS.tsv` (the 24 deleted files and the 9 renames are the candidates).
 5. **`scripts/validate-set.sh`**, then `BLOCK_CLOSURE_STRICT=1 scripts/validate-set.sh` — the acceptance form.
-6. **`optional/0100`, `optional/0101`, `beta/prefill-decode-arms/`** re-cut against the new default tree.
+6. **`optional/0100`, `optional/0101`** re-cut against the new default tree (done; `beta/` is empty -- the
+   two-arm server is `wip/prefill-decode-arms/` and is never applied).
 7. **Build + the gate ladder at the tip** (`MANIFESTS.md` → Release gates), the reference `bin-r382-ref` arms, and
    `scripts/gate-prefill-logits.sh`.
 8. **`patches/README.md`** per-block notes by layer; **`MANIFESTS.md`** gate list + the closure check; **`AGENTS.md`**

@@ -11,6 +11,11 @@
 # USAGE
 #   ./chain-cut.sh --repo ~/llama-recut --rungs ~/.cache/rdna-boosts/t7/rungs [--base-ref <sha>]
 #
+# A block may name an AUTHOR in BLOCKS.tsv's optional fourth column (only block 0009 does: the TQ1_0/TQ2_0 path is
+# whole-cloth contributor PR #358, and the credit policy makes them the block's author rather than a trailer).  No
+# other block carries a trailer: the r383 layer re-cut drops the per-block Co-authored-by/Reported-by trailers by the
+# maintainer's decision (CONTRIBUTORS.md is the register; the layer blocks mix several contributions).
+#
 #   --repo       a clean git checkout whose HEAD is the base commit (chain_build.py's rung 00 holds the same tree)
 #   --rungs      the directory chain_build.py wrote (`r00-base`, `r0000` ... `r0300`)
 #   --base-ref   reset the repo to this commit first (default: the current HEAD)
@@ -42,7 +47,7 @@ cd "$REPO"
 if [ -n "$BASE_REF" ]; then git reset -q --hard "$BASE_REF"; fi
 
 n=0
-while IFS=$'\t' read -r blk layer label; do
+while IFS=$'\t' read -r blk layer label author; do
   case "$blk" in ''|'#'*) continue ;; esac
   R="$RUNGS/r$blk"
   [ -d "$R" ] || { echo "chain-cut: rung $R is missing" >&2; exit 1; }
@@ -56,8 +61,16 @@ while IFS=$'\t' read -r blk layer label; do
       cp -a -- "$p" "$REPO/$p"
     done )
   git add -A
-  git -c user.name="rdna-boosts recut" -c user.email="recut@local" \
-      commit -q -m "rdna-boosts: block $blk: $label"
+  # <author> is empty for every block but the one that IS whole-cloth an external contributor's work (BLOCKS.tsv
+  # explains why 0009 carries one): AGENTS.md's credit policy makes that person the block's AUTHOR.  The committer
+  # is always the series identity, so `apply-all.sh`'s determinism is unaffected.
+  if [ -n "${author:-}" ]; then
+    git -c user.name="rdna-boosts recut" -c user.email="recut@local" \
+        commit -q --author="$author" -m "rdna-boosts: block $blk: $label"
+  else
+    git -c user.name="rdna-boosts recut" -c user.email="recut@local" \
+        commit -q -m "rdna-boosts: block $blk: $label"
+  fi
   after=$(git rev-parse HEAD)
   [ "$before" != "$after" ] || { echo "chain-cut: block $blk committed NOTHING" >&2; exit 1; }
   printf "  %s  %-7s %s\n" "$blk" "$layer" "$(git show --shortstat --oneline HEAD | tail -1 | sed 's/^ *//')"

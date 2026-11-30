@@ -309,13 +309,50 @@ def fixpoint(out_add, out_det, orc, rounds, anchors, layer_and_block, sym_block_
         ms.discard(None)
         mentions.append(ms)
         text.append(line)
-    # the include target of an #include line is a mention too (a header created by a block)
+
+    # the include target of an `#include` line is a mention too (a header a block introduces).  THE ORDER OF THE
+    # TWO SOURCES MATTERS: `patches/` is the r382 oracle, so it knows only the headers the r382 set created; the
+    # nine TUs and three kernel headers the RESTRUCTURE created (T4/T5/T7) are in no patch, and a header whose
+    # *lines* are split across several blocks does not "belong" to the patch that first created it either.  So the
+    # CUT's own first appearance wins when it has one -- that is the rung the file really starts at, which is what
+    # the closure checker reads off the exported patches (measured: ggml-cuda-gdn-arms.cuh is created by the rung
+    # 0005 patch, while the r382 oracle has no such file at all, and the include in ggml-cuda.cu stayed at 0001).
+    def first_by_path(ds):
+        """path -> the earliest block that owns one of its ADDED lines, for the paths `patches/` has never seen
+        (the nine TUs and three kernel headers the restructure itself created).  A path the r382 set already
+        touches is deliberately EXCLUDED: its lines' blocks say who writes it, not when it was created, and an
+        upstream header a later block merely edits (`llama-impl.h` is 0300's by one symbol) would otherwise pull
+        every `#include` of it to that block -- measured, it moved eight include lines to 0300."""
+        first = {}
+        by_base = {}
+        for d in ds:
+            p, b = d[5], d[0]
+            if p in orc.touched:
+                continue
+            if p not in first or rank(b) < rank(first[p]):
+                first[p] = b
+            by_base.setdefault(os.path.basename(p), set()).add(p)
+        return first, by_base
+
+    def include_target(line, includer, first, by_base):
+        m = INCLUDE_RE.match(line)
+        if not m:
+            return None
+        inc = m.group(1)
+        cands = [inc, os.path.normpath(os.path.join(os.path.dirname(includer), inc))]
+        cands += sorted(by_base.get(os.path.basename(inc), ()))
+        # 0300 is TEMPORARY and applied last: when a created header's earliest line happens to be its, the header
+        # still has to exist at the block whose code it carries, so it is not a candidate for the creation point.
+        cblocks = [first[p] for p in cands if p in first and first[p] != "0300"]
+        if cblocks:
+            return min(cblocks, key=rank)
+        return orc.creator_block_of_header(os.path.basename(inc))
+
+    first, by_base = first_by_path(det)
     for i, t in enumerate(text):
-        m = INCLUDE_RE.match(t)
-        if m:
-            hb = orc.creator_block_of_header(os.path.basename(m.group(1)))
-            if hb:
-                mentions[i].add(hb)
+        hb = include_target(t, det[i][5], first, by_base)
+        if hb:
+            mentions[i].add(hb)
 
     for rnd in range(rounds):
         moved_a = moved_b = ambiguous = 0
@@ -374,6 +411,48 @@ def fixpoint(out_add, out_det, orc, rounds, anchors, layer_and_block, sym_block_
 def text_of(line):
     return line
 
+def load_line_owners(path):
+    """`LINE-OWNERS.tsv` -> [(path, block, reason, text)].  The per-LINE review the T7 tail ends with.
+
+    WHY A TABLE AND NOT A THIRD RULE: the residue is lines whose own text both declares and uses a name, which a
+    token-level attribution cannot disambiguate, and every rule variant tried on it was measured and rejected (a
+    blanket R2(c) 212 -> 374; `--func-owner` 212 -> 219; rule (b) reading the pre-R2(c) content owner moved 429
+    declarations and changed the count by 0).  Each row here is one reviewed decision: `path<TAB>block<TAB>reason
+    <TAB>text` (the text is LAST so it may contain tabs).  A row that matches no line is an error -- a table that
+    quietly stops applying is worse than no table.
+    """
+    out = []
+    if not os.path.exists(path):
+        return out
+    for n, line in enumerate(open(path, encoding="utf-8", errors="replace"), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.rstrip("\n").split("\t", 3)
+        if len(f) < 4:
+            print(f"error: {path}:{n}: expected path<TAB>block<TAB>reason<TAB>text", file=sys.stderr)
+            raise SystemExit(2)
+        out.append((f[0], f[1], f[2], f[3]))
+    return out
+
+
+def apply_line_owners(out_det, owners):
+    """Pin reviewed lines to their block, after the fixpoint has run (so a row always wins over a rule).
+    Ownership only: the text of every line is untouched, so the tip tree cannot move."""
+    det = [list(d) for d in out_det]
+    moved = collections.Counter()
+    for path, block, why, text in owners:
+        hit = [d for d in det if d[5] == path and d[7] == text]
+        if not hit:
+            print(f"error: LINE-OWNERS: no added line in {path} reads {text[:80]!r}", file=sys.stderr)
+            raise SystemExit(2)
+        for d in hit:
+            if d[0] != block:
+                moved[(path, block, why)] += 1
+                d[0] = block
+            d[2] = "line-owner"
+    return moved, [tuple(d) for d in det]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tree", required=True)
@@ -398,6 +477,10 @@ def main():
                          "later block's symbol is attributed to that symbol's block (the call line arrives with the "
                          "callee).  Measured both ways -- the two numbers are what the decision is made on.")
     ap.add_argument("--detail", action="store_true", help="write owner-detail.tsv (the rule that decided each line)")
+    ap.add_argument("--line-owners", default=os.path.join(HERE, "LINE-OWNERS.tsv"),
+                    help="the per-LINE review table applied AFTER the fixpoint (path, block, reason, exact text); "
+                         "the tail of the closure residue is lines whose text both declares and uses a name, which "
+                         "no rule can disambiguate -- so the last rows are pinned by hand and recorded here")
     ap.add_argument("--max-unowned", type=int, default=0)
     a = ap.parse_args()
 
@@ -539,6 +622,14 @@ def main():
     globals()["out_add_orig"] = list(out_add)
     if a.fixpoint:
         out_add, out_det = fixpoint(out_add, out_det, orc, a.fixpoint, anchors, layer_and_block, symbol_block)
+    owners = load_line_owners(a.line_owners)
+    if owners:
+        moved, out_det = apply_line_owners(out_det, owners)
+        newf = {(r[1], r[2]): r[3] for r in out_add_orig}
+        out_add = [(d[0], d[5], d[6], newf.get((d[5], d[6]), 0)) for d in out_det]
+        print(f"line-owners: {len(owners)} reviewed row(s), {sum(moved.values())} line(s) re-pinned", file=sys.stderr)
+        for (p, b, why), n in sorted(moved.items()):
+            print(f"  {b}  {n:4d} line(s)  {p}  ({why})", file=sys.stderr)
     unowned = [d for d in out_det if d[1] == "????"]
     newlines = [d for d in out_det if d[2] == "file:new"]
     with open(os.path.join(a.out, "owner.tsv"), "w") as fh:

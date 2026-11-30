@@ -233,3 +233,65 @@ block's user) moved 429 declarations instead of 103 and changed the count by **0
 text both declares and uses the name, which a token-level attribution cannot disambiguate.  So the honest next step
 is per-line: pin those ~18 declaring lines to their earliest user by hand (they are enumerated above), which is a
 review, not an algorithm.
+
+=== STAGE 3a TAIL: THE CUT'S CLOSURE IS 0 (2026-11-29, session 5)
+All 18 rows are closed.  Ownership moved; NOT ONE BYTE of content did -- the chain still reconstructs
+`585cce84e79bb0f5fb68dfd9da4fc8d64f0f4f55` after every step, and the 19 exported patches still `git am` onto it
+(20 commits incl. the base, tree equal).
+
+  cut closure, measured on the exported patches:  18 -> 0   (FIELD 15 -> 0, HEADER 1 -> 0, SYMBOL 2 -> 0)
+  r382 baseline: 32 -> 31 (the second-scope PARAM_RE removes one r382 row that is a NAME COLLISION, not a
+                 dependency: `pool_v`, a local in qwen4exp.cpp vs 0014's struct field)
+
+FOUR changes, each one measured on its own:
+
+1. `scripts/check-block-closure.py` PARAM_RE, second scope (6 rows: `pool_k`/`pool_v` in ggml.h, ggml.c and
+   kv-pool.cu).  A prototype parameter list is ONE PER LINE in this tree, so the delimiter before the type is
+   the LINE START, not a `(`/`,` (`struct ggml_tensor  * pool_k,` is a line of its own) -- and a multi-word type
+   needs its first word allowed ahead of the type token.  `(?:[({,]|\A)` + an optional
+   struct/class/enum/union/typename.  The FIELD class already treats a parameter-position name as a reuse
+   candidate (bf501fc0); this is the same rule reaching the lines that scope could not see.  Instrument only:
+   no owner moved, and the cut's 6 rows were collisions.
+
+2. chain.py `include_target()` (1 row: the HEADER row for ggml-cuda-gdn-arms.cuh).  `patches/` is the r382
+   oracle, so it knows only the headers the r382 set created; the three TUs and three kernel headers the
+   RESTRUCTURE created (T4/T5/T7) are in no patch.  The include of such a header now arrives with the CUT's own
+   first-appearance block for that file -- and only for a path the r382 set never touches: the first attempt
+   took any path's earliest block, which pulled eight `#include "llama-impl.h"` lines to 0300 (llama-impl.h is
+   0300's by one symbol), visible at once in the 0300 rung's file list (11 -> 17 files).  0300 is also excluded
+   as a creation point (it is temporary and applied last).
+
+3. `LINE-OWNERS.tsv`, a per-LINE review table applied AFTER the fixpoint (11 rows -> 12 rows closed).  The
+   residue is lines whose OWN TEXT both declares and uses a name, which a token-level attribution cannot
+   disambiguate (that is why every blanket variant was rejected); so the last rows are pinned by hand, one
+   reviewed decision per row, with the reason.  chain.py FAILS if a row stops matching a line.
+     src/llama-context.h      kq_mask_kvs_done, kq_mask_kvs_store, kq_mask_pos_2d_seen        -> 0004
+     src/llama-cparams.h      kq_mask_pos_2d, kq_mask_packed_reserve                          -> 0004
+     common/common.h          n_min_adaptive, n_start, cache_type_k_set/_set, mtp_vocab       -> 0013
+     src/llama-kv-cache.h/.cpp  kv_pool_init_tables (declaration + call, R2(c) at the call)   -> 0014
+     ggml-cuda-try-fuse.cuh   the whole `ggml_cuda_gdn_gather_index` declaration               -> 0005
+     src/models/qwen4exp.cpp  the two `qsa_inps` reads                                        -> 0012
+   Two of those are DECLARATION-first reads (the member cannot leave a class that arrives later), and two are
+   the reverse (the reader arrives with the declaration): a member cannot precede its struct, so for
+   `n_concat` the STRUCT moves -- block 0005's `ggml_cuda_gdn_store_gather_deferrable()` takes the type as a
+   PARAMETER, so the type has to exist at rung 0005 (that is the dependency the checker sees only through
+   `n_concat`, because `n_gdn` is 5 characters and `delivery_shape()` wants >= 6).
+
+STAGE 4 (delivery mechanics), measured:
+  patches/          19 default patches from `~/llama-recut c5a8c66 t7-chain` (subjects already
+                    `rdna-boosts: block NNNN: <label>`); rdna-boosts-all.patch 130423 lines
+  apply-all.sh      on a clean 919794500 clone: all 19 apply strictly, tree 585cce84..., applied tip 40fcedf6e
+  release.json      v18-919794500-r383, tip 40fcedf6e, tree 585cce84..., optional_tree d64dbd85...
+  rung file sets    3 LOSS rows + one `renumber` row (the transition renumbers the blocks: a block is a LAYER,
+                    so a per-block file count is not comparable; LOSS/GONE/symbols/set totals still gate)
+  validate-set.sh   1-8 PASS (checksums, base tree, strict apply, block scans, optional apply + cumulative
+                    order, windows portability) and check on the credit register FAILS: the chain's commits
+                    carry only the subject, so every block lost its Co-authored-by/Reported-by/Suggested-by
+                    trailers and old block 0017 lost its --author identity.  NOT a re-cut defect to fix by
+                    hand: the layer blocks mix old blocks' lines, so the mapping old-contribution -> new block
+                    is a decision (see LINE-OWNERS/log, WORKLOG 261129.040)
+  optional/0100,0101  re-cut against the new default tree, both apply cleanly (git am -3), trees recorded
+  beta/prefill-decode-arms  DOES NOT APPLY: 6 files conflict (the six the restructure moved code out of);
+                    frozen 2026-11-23 and superseded by wip/prefill-decode-arms-v2 (decision 2026-11-24)
+  gates at the tip  build green (0 warnings); 4B 1-GPU layer 1c5d32ac537d; 4B 3-GPU tensor 1c5d32ac537d;
+                    35B-A3B 2-GPU prose 923e256a18a4; prefill-logit KLD 0.000000 / 100.000 %; layer closure 66

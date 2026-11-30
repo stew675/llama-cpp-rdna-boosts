@@ -459,6 +459,23 @@ Acceptance: strict apply from `919794500` in order, one commit per LAYER block; 
 equals `~/llama-restructure`'s; `check-rung-file-sets.py` per rung; closure checker zero unexplained; bit-identity per
 `ACCEPTANCE.md`; the reference `bin-r382-ref` still matches every arm.
 
+## T7 — session 5 (2026-11-29): the tail is CLOSED and the delivery is re-cut
+
+| step | state | evidence |
+|---|---|---|
+| 3a the last 18 closure rows | ✅ **0** | 6 by the checker's `PARAM_RE` second scope (r382 baseline 32 → 31), 1 by `chain.py`'s include-target rule (a header the RESTRUCTURE created has no r382 creator, so the include arrives with the cut's own first-appearance block), 12 by `LINE-OWNERS.tsv` — a reviewed per-line table applied after the fixpoint.  Ownership only: the chain still reconstructs `585cce84…` |
+| 4.1 delivery-convention subjects | ✅ already the chain's form | `BLOCKS.tsv` labels; `rdna-boosts: block NNNN: <label>` |
+| 4.2 `make-patches.sh` | ✅ 19 patches + the net patch | `~/llama-recut c5a8c66 t7-chain`; `apply-all.sh` on a clean base applies strictly and lands on `585cce84…`, applied tip `40fcedf6e` |
+| 4.3 `make-release.sh` | ✅ `v18-919794500-r383` | `.tip` `40fcedf6e`, `.tree` `585cce84…`, `.optional_tree` `d64dbd85…` |
+| 4.4 rung file sets | ✅ reconciled | 3 LOSS rows (all add-then-remove / no-op pairs inside r382) + a new **`renumber` decision kind** for this transition |
+| 4.5 `validate-set.sh` | ✅ green, and **`BLOCK_CLOSURE_STRICT=1` green** (0 unexplained) | the credit decision: trailers dropped, `CONTRIBUTORS.md` is the register (`register` form), block 0009 keeps the `author` form via `BLOCKS.tsv`'s optional 4th column (WORKLOG 261129.040 §1) |
+| 4.6 optional / beta re-cut | ✅ 0100 + 0101 re-cut, both applying, the cumulative tree **builds** (`gate-optional-build.sh` PASS) and `0101`'s gate reads 14/14; the two-arm server moved back to `wip/prefill-decode-arms/` (never applied) | `beta/` is empty; STATUS block in the moved README (WORKLOG 261129.040 §2) |
+| 4.7 build + gates | ✅ | build green 0 warnings; text `1c5d32ac537d`/`1c5d32ac537d`/`923e256a18a4`; KLD `0.000000`/`100 %`; layer closure 66 |
+| 4.8 docs | ✅ | `patches/README.md` layer sections (+ the r382 notes kept below with the `old -> new` map), `README.md`'s block table, `MANIFESTS.md` apply order, `AGENTS.md` numbering + credit + layout, `INVARIANTS.md` (r383), `TODO` #397/#400 closed, `CONTRIBUTORS.md` re-pointed |
+
+The `BLOCK-CLOSURE-ALLOW.tsv` row is now **vacuous** (R2(c) moved the `kv_pool_invalidate()` calls to 0014; the cut
+reads 0 with `--allow /dev/null`), so it is deleted with the decision recorded, per that file's own rule.
+
 ## T7 — session close-out (2026-11-29): what the next session picks up
 
 The chain is cut and proven; the closure is 18 and the residue is enumerated.  `COLD-START.md` §3a has the six
