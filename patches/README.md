@@ -142,7 +142,7 @@ code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the ch
 … plus ~65 smaller edits that keep the shared lists consistent across backends (CPU, RPC, Vulkan/Metal/SYCL
 dispatch tables — consistency only, never behaviour).
 
-**Knobs** `GGML_GLU_INPLACE` (the in-place rule), `GGML_SCHED_EVENTS`/`GGML_SCHED_COPY_EVENT` (per-copy events),
+**Knobs** `GGML_GLU_INPLACE` (the in-place rule), `GGML_SCHED_EVENTS`/`GGML_SCHED_COPY_EVENT` (per-copy events — **`GGML_SCHED_EVENTS` is RETIRED in the fork tree** (`8b9a7f94c`, the maintainer's D103 ruling: the events are created only at `n_copies > 1`, measured neutral at `n_copies == 1`); this block still carries it until the next re-cut drops it, `WORKLOG.md` 261130.014, `DIAGNOSTIC.md` §2),
 `GGML_META_*` (the Meta backend's cache/segment arms), `LLAMA_SEQPAR*` (sequence-parallel splits).
 
 **Notes** every later block may reference this one; nothing here may reference a later layer.  A KV-cache type, an
