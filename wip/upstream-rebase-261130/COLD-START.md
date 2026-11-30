@@ -13,32 +13,30 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30) — **D103 is DECIDED; its merge is the next action**
+## Where the ladder is right now (2026-11-30) — **`A135` is landed and green; the climb resumes at `A136`**
 
-**`A080`-`A134` are carried and green.  `A135` = `62d6c8cb3` (*ggml: allow input async copies*) is D103: both of its
-sub-questions are answered, the resolution is written out in [`DECISIONS.md`](DECISIONS.md) §"D103 — THE
-RESOLUTION", and the merge is NOT applied** (probed twice, aborted cleanly each time).
+**`A080`-`A135` are carried and green.**  `A135` = `62d6c8cb3` (*ggml: allow input async copies*, #30685) is
+**D103, DECIDED and IMPLEMENTED** as the union: `rebase-261130/carry` = **`d8a5933b9`**, tree **`1f6ff5e80`**,
+clean, no `MERGE_HEAD`.  The per-region resolution is the merge commit's body; the evidence is
+[`DECISIONS.md`](DECISIONS.md) §"D103 — DECIDED, and the merge's evidence" and [`LEDGER.md`](LEDGER.md)'s `A135` row
+(the four pre-merge text shas reproduced, the `-ub 1`/`-ub 8` snapshot guarantee at one sha over 12 runs, decode
+t/s neutral-to-positive vs the `GGML_CUDA_ASYNC_INPUT_BATCH=0` control, `gate-prefill-logits.sh` KLD −0.000000 on a
+pre-merge-recorded base, `preserve.py` PASS, `check-gpu-faults.sh` clean).
 
-* `rebase-261130/carry` = **`8b9a7f94c`**, tree **`6b49c8aec`**, clean, **no `MERGE_HEAD`**.  The tip carries the
-  whole climb plus two delivery changes made outside a merge: the `fixups` commit (`5ca4e8640`) and the
-  **`GGML_SCHED_EVENTS` retirement** (`8b9a7f94c`, the maintainer's D103 ruling).
 * `release.json` = **`v18-d35dc4d9e-r385`**, `patches/` = hop 2's re-cut — **both unchanged by the `A` work**
   (D110).  `rebase-261130/recut` names hop 2's re-cut (`aa463c85b`, tree `2026bee3d`) and is one hop stale by
   design.
 * **The next `B` owes a `patches/FILE-SET-RETIREMENTS.tsv` row** for the retired `GGML_SCHED_EVENTS` (block `0000`),
   or `check-rung-file-sets.py` reads the env-var loss as unexplained.
-* Green at the tip: whole-set build, greedy text `1c5d32ac537d` (1-GPU `-sm layer` **and** 3-GPU `-sm tensor`),
-  `preserve.py` (0 lost, 485 env names), `check-gpu-faults.sh`, and the hop-2 optional tree's gate 47.
+* `carry`'s tip also carries two delivery changes made outside a merge: the `fixups` commit (`5ca4e8640`) and the
+  `GGML_SCHED_EVENTS` retirement (`8b9a7f94c`, the maintainer's D103 ruling).
 
-**NEXT ACTION — implement D103, exactly as `DECISIONS.md` §"D103 — THE RESOLUTION" lays out.**  In one line: merge
-`62d6c8cb3` (`git merge --no-ff --no-edit`), resolve `ggml/src/ggml-backend.cpp`'s **5 regions** (signature → `bool`
-+ `copy_state &`, upstream's fast path as an early `return true`, the delivery's `else` block whole with every
-`return;` → `return false;`, `host_read_pending |= …`, and upstream's `fast_async_host_input[b]` line beside the
-retirement comment), **re-add** the `pipeline_parallel` synchronize upstream deleted in
-`src/llama-context.cpp`, then build + run the evidence table in that section (the four pre-merge text shas are
-already captured, including the one shape where pipeline parallelism is ON), and record it.  **Then continue the
-climb from `A136`**; the next `OPEN` decision is **D104 (ord 159, `94a1e4b72`, the FA data-loading refactor — the
-campaign's largest single port)**, so the ladder will stop again around `A158`.
+**NEXT ACTION — climb from `A136`.**  One merge per step (`git merge --no-ff --no-edit "$next"`), a ledger row each,
+`preserve.py` at the hop, and the whole-set build after any union that touches a delivery-owned function
+(`INVARIANTS.md` r385).  The next **OPEN** decision is **D104 (ord `159`, `94a1e4b72`, the FA data-loading
+refactor — the campaign's largest single port)**, so the ladder stops around **`A158`**; **an OPEN entry at the stop
+point means STOP AND ASK**, with the collision characterised (probe, measure its shape, `git merge --abort`, write
+"the STOP, characterised" in `DECISIONS.md`, ask).
 
 **Do not re-ask, they are settled:** D110 (the revision advances per hop), the `optional/` re-cut at every hop, D102
 (the snapshot engine stays live; the replay port is `TODO` #401), D103 sub-question 1 (retire `GGML_SCHED_EVENTS`) and
@@ -67,11 +65,11 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip (5ca4e8640 after the hop-2 A section)
-git rev-parse rebase-261130/carry^{tree}          # 94b73781f (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/carry          # the climb's tip (d8a5933b9 = A135 after the hop-2 A section)
+git rev-parse rebase-261130/carry^{tree}          # 1f6ff5e80 (NOT release.json.tree: an A-only section moves no patch)
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
-git log --oneline -1                             # the delivery repo's record commit (261130.014)
+git log --oneline -1                             # the delivery repo's record commit (261130.015)
 ./wip/upstream-rebase-261130/scope.sh             # ~5 min; re-measures the surface, rewrites the TSVs
 ```
 

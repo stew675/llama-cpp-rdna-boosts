@@ -274,7 +274,7 @@ split), `gate-ckpt-reuse.sh`, and the prefill-logit KLD — all with `rs_replay`
 
 ---
 
-## D103 — upstream's graph-input async copies vs the delivery's async-input ring  ·  **OPEN — the ladder is STOPPED here at `A134`** (probed, aborted, characterised below)
+## D103 — upstream's graph-input async copies vs the delivery's async-input ring  ·  **DECIDED 2026-11-30, implemented as `A135` = `d8a5933b9`** (the evidence is at the end of "THE RESOLUTION"; the STOP that made it a decision is characterised below)
 
 **Claim.**  `62d6c8cb3` (*ggml: allow input async copies*, ord 135, 20 files) gives the graph-input upload path
 an async form.  The delivery owns that path twice over: `GGML_CUDA_ASYNC_INPUT*` (the per-thread ring,
@@ -295,7 +295,7 @@ the rest.  (3) Replace the ring — needs the op-level A/B and a maintainer deci
 `set_tensor_async` snapshot-guarantee check (100.000 % on the self-KLD control at `-ub 1` and `-ub 8`).
 **Where.**  The hop that stops at ord 135.
 
-### D103 — the STOP, characterised (2026-11-30, hop 2 at `A134`; the ladder is stopped here)
+### D103 — the STOP, characterised (2026-11-30, hop 2 at `A134`; superseded the same day by `A135`)
 
 The ladder reached `A134` (`5bd90fa0e`, *common : implement named tool choice*) and ord **`135` `62d6c8cb3`
 (*ggml: allow input async copies*, 21 files) is the next step.  The merge was **probed and aborted cleanly** —
@@ -390,7 +390,7 @@ one text arm on a `pipeline_parallel` shape to show the auto-merged `llama-conte
 `copy_input`, `copy_experts` returning `true`, `GGML_SCHED_EVENTS` kept), and run the three-shape + snapshot A/B as
 this hop's evidence — or defer `62d6c8cb3` to its own campaign and keep climbing past it?
 
-### D103 — THE RESOLUTION (decided 2026-11-30; **implementation is the new session's first task**)
+### D103 — THE RESOLUTION (decided 2026-11-30; **implemented 2026-11-30 as `A135`**, see the evidence below)
 
 Both sub-questions are answered above (`GGML_SCHED_EVENTS` **retired** in the fork tree as `8b9a7f94c`; the
 `pipeline_parallel` bracket **kept**).  What follows is the exact resolution to apply — written down because the
@@ -440,6 +440,37 @@ greedy text read one sha); decode t/s with `GGML_CUDA_ASYNC_INPUT_BATCH=0` as th
 `scripts/check-gpu-faults.sh`.  Then the records: the ledger `A135` row, `D103` → **DECIDED** with the evidence,
 `WORKLOG.md`, `COLD-START.md`, and — because the merge touches no `patches/` file — the next re-cut still owes the
 `FILE-SET-RETIREMENTS.tsv` row for the retired `GGML_SCHED_EVENTS`.
+
+### D103 — DECIDED, and the merge's evidence (2026-11-30, `A135` = `d8a5933b9`, tree `1f6ff5e80`)
+
+Implemented exactly as "THE RESOLUTION" specifies; the merge commit's body is the per-region record and the ledger's
+`A135` row carries the full evidence list.  The numbers, in short:
+
+* `all` build green (`~/bin/build-llama-rocm`), **and** the four pre-merge text shas reproduce **exactly**:
+  `1c5d32ac537d` (4B, 1 GPU `-sm layer`) / `1c5d32ac537d` (4B, 3 GPU `-sm tensor`) / `9d322259ff60` (27B UD-Q4_K_XL,
+  2 devices `-sm layer`) / `627b2ebd7792` (35B-A3B Q8_0, `-ncmoe 24`, 2 devices).
+* The one shape where the re-added bracket is LIVE still says so: 27B 2-device `-sm layer` at `-lv 4` reads
+  `pipeline parallelism enabled` and `sched copies = 4`.
+* The **snapshot guarantee** holds: 4B, `prompts/reasoning.txt` (385 tokens, a multi-ubatch prefill), `-ub 1` and
+  `-ub 8`, 3 repeats in each of {default, `GGML_CUDA_ASYNC_INPUT=0`} — **12/12 runs read one sha `d6159be46d2e`**
+  (613 chars).  A ring that did not snapshot would read the next ubatch's bytes and vary run to run; the control
+  agreeing at both widths is the point.
+* Decode t/s, `GGML_CUDA_ASYNC_INPUT_BATCH=0` as the control, tg128, `-t 8`, `ROCBLAS_USE_HIPBLASLT=0`,
+  `MOE_EXPERT_HEATMAP=load` on the MoE arm: 4B 1 GPU **103.62 ± 0.36** / 102.90 ± 0.09; 27B 2 devices
+  **25.84 ± 0.39** / 26.29 ± 0.30 (CIs overlap); 35B-A3B `-ncmoe 24` 2 devices **75.83 ± 0.49** / 73.31 ± 0.35.
+  The batched upload the delivery's ring exists for is **neutral-to-positive** on all three, so the ring stays as
+  the default and the hop needed no throughput decision.
+* `scripts/gate-prefill-logits.sh` against a base recorded on the **pre-merge** build (`8b9a7f94c`, the same
+  3-device `-sm tensor` point): **mean KLD −0.000000, same-top-p 100.000 %** — PASS.  (Recording the base pre-merge
+  is what makes the number mean "this merge", not "the whole climb".)
+* `preserve.py --before 5bd90fa0e 8b9a7f94c --after 62d6c8cb3 d8a5933b9`: **PASS**, 0 lost (485 env names, 365
+  files, 158 `#define`s, 13 CLI options, 261 FA instances), i.e. the union dropped no delivery name.
+* `scripts/check-gpu-faults.sh` over every arm's log and the journal window: clean.
+
+Owed from here (unchanged, register in `LEDGER.md`): the `pipeline_parallel` bracket's *retirement* would owe N
+repeats of a `-sm layer` 3-device shape at `-ub 1`/`-ub 8` reading one text start-to-start with
+`GGML_CUDA_ASYNC_INPUT=0` as the control — it is kept, not retired, so this is a forward note only.  And the next
+re-cut owes the `FILE-SET-RETIREMENTS.tsv` row for the retired `GGML_SCHED_EVENTS` (block `0000`).
 
 ---
 
@@ -629,7 +660,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D100 | — | direction of the union | **DECIDED 2026-11-30** | all |
 | D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | **DECIDED 2026-11-30 — option A** (fork slots at the top of `src[]`: 8,9,10; `GGML_MAX_SRC` 10 -> 12; upstream's bias keeps 6,7 + its decline rule).  Resolved at `A073`; ord 204/262 now import upstream's numbering unchanged | hop 1 |
 | D102 | 079 | GDN replay vs snapshot rollback | **DECIDED 2026-11-30 — option 1 (union, both engines), delivery behaviour preserved (`rs_replay` off by default, `LLAMA_RS_REPLAY=1` is the A/B arm), and the PORT to replay is OUT OF SCOPE: a new campaign, `TODO` #401**: merge probed/aborted, 20 files / 44 hunks characterised, option 1 (union) recommended; upstream only *deprecated* the snapshot entry point, so the snapshot engine and `n_rs_batch` survive the union | hop 1-2 |
-| D103 | 135 | input async copies vs the async-input ring | OPEN | — |
+| D103 | 135 | input async copies vs the async-input ring | DECIDED (union) | `A135` = `d8a5933b9` |
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN | — |
 | D105 | 183 | BF16 `src1` vs F32-only kernels | OPEN | — |
 | D106 | 221 | fp8/nvfp4 quant scales (42 files) | OPEN | — |

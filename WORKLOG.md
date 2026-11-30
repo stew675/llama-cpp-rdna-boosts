@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.015 (no release) — hop 2 Phase A resumes past D103: `A135` (upstream's graph-input async copies) landed as the union, and the ladder climbs again from `A136`
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D103 DECIDED** (the ruling,
+the per-region resolution and now the evidence), `LEDGER.md` `A135`.  **No `patches/` or `release.json` change**:
+Phase A only, so no revision is taken (D110).
+
+**The merge.**  `62d6c8cb3` (*ggml: allow input async copies*, #30685) → `d8a5933b9`, tree `1f6ff5e80`.  One
+conflicted file (`ggml/src/ggml-backend.cpp`, 5 regions, all inside `ggml_backend_sched_copy_input`, the delivery's
+most loaded function); 20 of 21 files auto-merged, the whole mechanical half included.  The resolution is the union
+D103 wrote down: `bool ... (…, ggml_backend_sched_copy_state & st)`; upstream's fast host-input path as an early
+`return true` **before** the delivery's input branch; the delivery's **entire** `else { … }` block kept whole
+(pipeline in-place consume, Meta `stage_input` ring, the five `moe_cache_*` hooks, the pruned `copy_experts`, the
+`set_tensor_async` tail) with all ten `return;` → `return false;` and the `bool` contract stated inline — its host
+sources are the **read-only** expert master / model weights, never a per-ubatch host buffer; `host_read_pending |=
+…(sched, split, input, st)` in the caller; upstream's props query beside the kept `GGML_SCHED_EVENTS` retirement
+comment.  The `pipeline_parallel` synchronize upstream deletes is **re-added** in `src/llama-context.cpp` with a
+comment naming the decision.  One auto-merged hunk was reviewed rather than assumed: upstream's dst-stream
+read-order wait in the CUDA backend's `cpy_tensor_async_impl` is the same hazard the delivery's r220 per-copy-event
+path covers, and it runs ahead of the `ev_nowait` branch, which still touches neither the shared `copy_event` nor
+the destination stream.
+
+**The evidence** (D103's own criterion).  `all` build green; the four **pre-merge text shas reproduce exactly** —
+`1c5d32ac537d` (4B, 1 GPU `-sm layer`), `1c5d32ac537d` (4B, 3 GPU `-sm tensor`), `9d322259ff60` (27B UD-Q4_K_XL,
+2 devices, the **pipeline-parallel** shape, whose `-lv 4` census still reads `pipeline parallelism enabled` +
+`sched copies = 4`), `627b2ebd7792` (35B-A3B `-ncmoe 24`).  **The snapshot guarantee holds**: 4B,
+`prompts/reasoning.txt`, `-ub 1` and `-ub 8`, 3 repeats × {default, `GGML_CUDA_ASYNC_INPUT=0`} → **12/12 runs, one
+sha `d6159be46d2e`**.  **Decode t/s** with `GGML_CUDA_ASYNC_INPUT_BATCH=0` as the control (tg128, `-t 8`,
+`ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load` on the MoE arm): 4B 1-GPU **103.62 ± 0.36** vs 102.90 ± 0.09;
+27B 2-device **25.84 ± 0.39** vs 26.29 ± 0.30 (CIs overlap); 35B-A3B `-ncmoe 24` **75.83 ± 0.49** vs 73.31 ± 0.35 —
+the batched upload the delivery's ring exists for is neutral-to-positive everywhere, so the ring stays the default.
+`gate-prefill-logits.sh` against a base recorded on the **pre-merge** build reads **mean KLD −0.000000 / same-top-p
+100.000 %** (3-device `-sm tensor`); `preserve.py` **PASS** (0 lost); `check-gpu-faults.sh` clean.
+
+**Next:** the climb resumes at `A136`, one merge per step, `preserve.py` at the hop and the whole-set build after any
+union that touches a delivery-owned function.  The next **OPEN** decision is **D104** (ord `159`, `94a1e4b72`, the
+FA data-loading refactor), so the ladder stops around `A158` — and a stop there is **STOP AND ASK** with the
+collision characterised.  Carried forward: the next re-cut owes the `FILE-SET-RETIREMENTS.tsv` row for the retired
+`GGML_SCHED_EVENTS` (block `0000`).
+
+---
+
 ## 261130.014 (no release) — hop 2 Phase A resumes: `A080`-`A134` carried (4 unions, 2 fixups the build earned) and the ladder stops at `A134`, where **D103 is still OPEN** and the collision is characterised
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` rows `A080`-`A135` + "the
