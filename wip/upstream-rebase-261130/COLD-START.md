@@ -13,109 +13,76 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A195` are carried; the next hop is `A196` = `0e4e925e8`, and it is a PORT into block 10's dispatcher, not a merge (T-45)**
+## Where the ladder is right now (2026-11-30, session 6) — **`A196`-`A218` are carried; the ladder is STOPPED at `A219` on `D111` (OPEN)**
 
-**`A080`-`A195` are carried.**  `rebase-261130/carry` = **`1d60b5681`** (`A195`, tree `b4d88d65d`), clean, no
-`MERGE_HEAD`; the last upstream commit carried is `6aad4c7ef`.  `A160` landed as `7d7198dd2`, and the eleven
-hops after it (`A161`-`A181`) are one run: **four ports among eleven hops, every resolution
-"delivery's mechanism + upstream's capability"** (conflicted files: `ggml-sycl/ggml-sycl.cpp` at `A169`,
-`tests/test-backend-ops.cpp` at `A173`, `ggml-cuda/fattn.cu` at `A179`, `ggml-cuda/ggml-cuda.cu` +
-`topk-moe.cu` at `A181`; `A161`-`A168`, `A170`-`A178`, `A180` were clean) — the two substantive ones are `A173` (upstream's
-backend-aware `max_nmse_err` + `kda`/`n_slots` added *beside* the delivery's `K` and its no-arg tolerance in
-both GDN test classes) and `A181` (upstream's norm-bias divisor ported into the delivery's **re-homed**
-dispatcher `ggml-cuda-try-fuse.cu`, with the delivery's bit-exact norm reduction kept and only the denominator
-widened).  `A179` is a fix the delivery needed as much as upstream did: the DKQ = 576 tile dispatch ABORTS for
-a GQA ratio not divisible by 4, and upstream's guard turns that into "unsupported".
+**`A196`-`A218` are carried.**  `rebase-261130/carry` = **`0ff50c854`** (`A218`), rebuilt and green, no `MERGE_HEAD`;
+the last upstream commit carried is `2a8bf0f59`.  Two of the 23 hops were large ports and the rest were clean:
 
-**Two things to know before the next session reads the diffs:**
-* `A181`'s port means `args.norm_bias` is now set by `ggml_cuda_topk_moe_fusion` in `ggml-cuda-try-fuse.cu`
-  (block 10's re-home), **not** in `ggml-cuda.cu` — that file keeps only the deleted inline copy's tombstone
-  comment plus `ggml_backend_cuda_graph_optimize`'s ops list;
-* `A179` leaves the delivery's final `return tile_kernel;` in the chooser: it is upstream's variable, and the
-  rationale in the comment is the delivery's own 576 dispatch, not upstream's table.
+* **`A196`** (`0e4e925e8`, the Inkling 2 chain fusions) is the T-45 port: its 608 lines of fusion arms were re-homed
+  **byte-identically** into `ggml-cuda-try-fuse.cu` (block 10's dispatcher) behind the four ordering-critical
+  early-outs, with `inkling2.cu`/`inkling2.cuh` and the `l2_clip` kernel landing exactly as upstream wrote them.
+  Non-vacuity was proved with a temporary probe (16/4/70/22/4 launches, one per registered case) before it was
+  removed -- `test-backend-ops`' `OK` alone is the shape of a vacuous result.
+* **`A204`** (`2a335259c`, FA with indexed bias) is the hard port: upstream's mechanism re-expressed inside the
+  delivery's FA stack (every delivery operand appended after upstream's, the mask+bias taken at the delivery's own
+  site so it is applied **once**, `fattn_normalize` inside the KV-chunk partial structure, the native arm and the
+  padded GQA-6 fold kept).  **Read `TODO` #404 and D111 before touching FA again**: a biased op is forced onto the
+  **F16-staged tile pair** (`ggml_cuda_fattn_tile_type_op`, used by the dispatcher *and* the node's scratch sizing)
+  because the delivery's **native** q8_0/q4_0/bf16 tile read reads **NaN** for a biased op -- and the first cut of
+  that fix (forcing staging without the matching scratch predicate) wrote past an unreserved scratch and faulted.
 
-**`A185` is the second re-home collapse, and it creates a standing obligation.**  Upstream moved the whole fusion
-dispatcher out of `ggml-cuda.cu` into a new `fusion.cu`; this tree does **not** carry that file -- block 10's
-`ggml-cuda-try-fuse.cu` is the one dispatcher (verified a pure move; the only upstream fusion name with no
-counterpart, `ggml_cuda_match_moe_weighted_reduction`, is the delivery's own `moe_weighted_reduction_try_fuse`
-arm).  **Therefore every later commit that edits `fusion.cu` is a PORT into `ggml-cuda-try-fuse.cu`** and
-`git status` must be checked for that path every hop from here (`TRAPS.md` **T-45**).  `A189` was the mirror case
-on a script: upstream deleted `gcn-cdna-vgpr-check.py` and the delivery's 22 renamed FA kernel names had to be
-carried into its replacement `gcn-cdna-metrics.py`.
+**`A219` = `7b74cb92d` is STOPPED (`D111` OPEN, the maintainer's decision).**  Upstream's in-place recurrent-state
+read merges cleanly and builds, and the 4B dense arm is unchanged, but the **35B-A3B (GDN hybrid + MoE) H0 arm
+regresses from `627b2ebd7792` to degenerate text** (`4299d0132d2d`).  The delivery's GDN `-> cpy` cache fusion is
+excluded by its own kill switch (`GGML_CUDA_DISABLE_GDN_CPY=1` reads the same text), and `get_rs_in_place()` already
+refuses the in-place read on every snapshot/`rs_z`/extra-state/moved-cell shape -- so the suspect is the delivery's
+own chunked-GDN state read (upstream carries the equivalent RWKV "read the old state before overwriting" fix; this
+tree has no such guard).  `DECISIONS.md` D111 characterises it and lists the three resolutions (guard / fix / defer).
+**The A219 attempt is preserved on `rebase-261130/a219-try` = `8ec4700e2`** -- nothing is half-merged, and `carry` is
+green.
 
-**`A182` is LANDED on the maintainer's word (2026-11-30).**  Its refusal takes the delivery's predicate
-(`llm_split_mode_is_tensor_like()`), because `0300`'s `-sm relaxed-tensor` places the weights exactly as
-`-sm tensor` and the strict equality would let it reach the abort the gate exists to prevent; the maintainer's
-ruling is that the gate is **revisited when the new split-mode's own block decision (D108) is taken** — removed
-or kept according to that choice.  `D108` therefore stays OPEN for its own question (refresh / retire / promote
-`0300`), which the landing does not answer.  Precedent for the rest of the climb: an upstream refusal of a
-*tensor-placement* kind takes the delivery's predicate; one that is genuinely about the plain-tensor rule `0300`
-exists to relax keeps upstream's shape until that decision.
+**The next session's first action is the maintainer's answer to D111, not a command.**  If it is (a) the guard,
+the change is in `llama_memory_recurrent_context::get_rs_in_place()`; if (b) the kernel fix, the A/B is
+`test-backend-ops -o GATED_DELTA_NET` + `gate-prefill-logits.sh` on the 35B-A3B; if (c) defer, `A219` stays parked
+and the ladder continues at `A220` (`15fcfc735`).  After `A219` is settled the next stop is **`D106` = `a38695013`
+(ord 221)**, which is one hop further than it was last session.
 
-**`A183` is LANDED (D105 = option 1, the maintainer's "go").**  Upstream's typed-src1 mechanism is in whole (the
-quantizers templated on `src_t`, `mul_mat_vec_f`'s `T_y`, `ggml_cuda_should_use_mmvf(type_src1, ..., mul_mat_id)`);
-the delivery's F32-only arms **refuse** a BF16 src1 instead of reading it as floats: `ggml_cuda_mul_mat_q` asserts
-it before the fused GLU path, both MMVF/MMVQ **fusion** predicates refuse it (so BF16 takes the plain kernel), and
-`mul_mat_vec_f_vb` declines.  The `T_y` parameter is **appended after** the delivery's `gate_beta`/`sig_mul_add`
-so existing instantiations keep their positions, and `mmvf_src1_ok()` is the one rule shared by the `mul_mat_id`
-dispatch and `mul_mat_id_needs_sync`.  `LLAMA_MOE_AMAX_SKIP` is now catalogued (`DIAGNOSTIC.md` 36).
-
-**NEXT ACTION — no OPEN entry blocks the next hop; the next one is a PORT, so budget for it:**
-
-* **`A196` = `0e4e925e8`** (*CUDA: fuse the Inkling 2 short conv, depth mix, loop controller, L2 clip and situ
-  chains*, ~1000 lines) adds **~608 lines of new fusion arms to upstream's `fusion.cu`**, plus a new
-  `ggml-cuda/inkling2.cu`+`.cuh` (the kernels) and 113 lines in `norm.cu`.  The kernels and `norm.cu` land as
-  upstream's; **the arms must be re-homed into `ggml-cuda-try-fuse.cu`'s dispatcher with the delivery's predicates
-  and memory-range checks** (`ggml_cuda_check_fusion_memory_ranges`, the reader-count rule, `TRAPS.md` T-45).  `git`
-  will try to resurrect `fusion.cu` as a new file: **do not take it.**  No delivery model is Inkling 2, so the
-  instrument is the op matrix (`test-backend-ops -o L2_NORM`, the new fused-op cases in
-  `tests/test-backend-ops.cpp` if any) plus the build -- and the arms deserve a read against the delivery's
-  fusion-memory rule before they are enabled.
-* Then `A197`-`A220` toward **`D106` = `a38695013` (ord 221)**, the fp8/nvfp4 quant scales (42 shared files), which
-  is the next `OPEN` decision.
-
-**`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream.  The ladder
-position is now **`6aad4c7ef`**, so the next hop is
+**`preserve.py`** (`TRAPS.md` T-43/T-44 -- pass the ladder position, never `master`'s tip):
 
 ```
-wip/upstream-rebase-261130/preserve.py --before b671865c7 4917ce1f4 --after 6aad4c7ef <new carry>
+wip/upstream-rebase-261130/preserve.py --before 6aad4c7ef 1d60b5681 --after 2a8bf0f59 0ff50c854   # the A196-A218 window
 ```
 
-**Read `TRAPS.md` T-44 before believing a `LOST` line**: after a big upstream MOVE the tool can drop a name out of
-the surface on *both* sides (measured at `A185`: `GGML_CUDA_ALLREDUCE` and `GGML_CUDA_GRAPH_CHUNK_SIZE` read LOST
-while the tree still has both `getenv` lines at the same line numbers; the previous-position control reads
-PASS 485/485).  Grep the tree first.
+(the pairing this session last read: **PASS**, 0 lost, 0 renamed; instances 13697/13697, files 1949, `#define`s 162,
+options 13, env 483/483; the 876 pre-existing unreachable instances are unchanged -- **do not remove them**,
+`TODO` #403 owns that and it is gated on the climb finishing).  A one-hop pairing at the next hop is
+`--before 2a8bf0f59 0ff50c854 --after <that commit> <new carry>`.
 
-(the pairing that produced the last PASS; advance both sides as each hop lands).  What the two runs read:
-**PASS** at `A160`, over the eleven-hop run, at `A182` and at `A183` (0 lost, 0 renamed) (0 lost; instances 13697/13697,
-files 1949, `#define`s 162, options 13, env 485; the 876 pre-existing unreachable instances unchanged — **do
-not remove them**, `TODO` #403 owns that and it is still gated on the climb finishing).
+**Instruments this session spent (do not re-pay for them):** the whole-set build after every union;
+`test-backend-ops -o FLASH_ATTN_EXT` **7666 OK / 0 FAIL** (the biased-op matrix is the new part; 2392 "not supported"
+are the kv_rows+bias cases the chooser refuses and shapes no type pair compiles); `-o GATED_DELTA_NET`,
+`-o GATED_DELTA_NET_CACHE_FUSION`, `-o L2_NORM`/`L2_CLIP`/`SITU`/`SHORT_CONV`/`DEPTH_MIX`/`LOOP_CTRL`,
+`-o MUL_MAT_FUSION`; `gate-prefill-logits.sh` **mean KLD -0.000000 / same-top-p 100.000 %** (35B-A3B Q8_0,
+`--device 0,1,2 --sm tensor`); `check-shlib-symbols.sh` **29/29**; the H0 text arms
+**`1c5d32ac537d`** (4B Q8_0, 1 GPU, `-sm layer`) and **`627b2ebd7792`** (35B-A3B Q8_0, `-ncmoe 24`, 2 GPUs,
+`-sm layer`); `check-gpu-faults.sh` clean over the final runs (the three journal page faults in this session's window
+are the pre-fixup aborted FA runs used to characterise `TODO` #404 -- nothing after them faults).
 
-**Instruments this run used, so the next one does not pay for them again:** the whole-set build after every
-union; `test-backend-ops -o GATED_DELTA_NET` and `-o GATED_DELTA_NET_CACHE_FUSION` (the A173 union, with the
-new `n_slots`/GET_ROWS cases); `test-backend-ops -o TOPK_MOE`; `FLASH_ATTN_EXT -p hsk=576` **169/169** plus
-`support` mode for A179's refusal; the H0 text arms `1c5d32ac537d` (4B, 1 GPU) and `627b2ebd7792` (35B-A3B
-`-ncmoe 24`, 2 GPUs) re-read at the end of the run; `check-gpu-faults.sh` clean.
-
-**Branch and state block for a cold session (verified at session-5 close):** `master` = `81a22ceb7` (pristine,
-never commit on it) · `rebase-261130/carry` = `1d60b5681` (tree `b4d88d65d`), clean, no `MERGE_HEAD` ·
-`rebase-261130/d104-port` is **reset to `f233a3137`** (the D104 port merge, an ancestor of `carry`): it is no longer
-the ladder's tip, it only staged that port, and the `A160` merge that briefly sat on it is in `carry`'s history ·
-`rebase-261130/recut` = `aa463c85b` (hop 2's re-cut, stale **by design** — the next re-cut is the next `B`, D110) ·
-`release.json` = `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/`
-and `release.json` move only at the next B) · `build-rocm` present and green at the tip · H0 references
-`1c5d32ac537d` (4B Q8_0, 1 GPU, `-sm layer`) and `627b2ebd7792` (35B-A3B Q8_0, `-ncmoe 24`, 2 GPUs) · FA material
-for any future comparison: `~/.cache/rdna-boosts/gates/a159/fa134-baseline-2ab780e9b.txt`,
-`fa-correctness-baseline-2ab780e9b.txt`, `fa-perf-baseline-2ab780e9b.csv`.
+**Branch and state block for a cold session (verified at session-6 close):** `master` = `81a22ceb7` (pristine, never
+commit on it) · `rebase-261130/carry` = **`0ff50c854`** (`A218`), green · `rebase-261130/a219-try` = **`8ec4700e2`**
+(the stopped `A219` attempt, preserved for D111) · `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an
+ancestor of `carry`) · `rebase-261130/recut` = `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is
+the next `B`, D110) · `release.json` = `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d`
+(**UNCHANGED**: `patches/` and `release.json` move only at the next B) · `build-rocm` present and green at
+`0ff50c854`.
 
 If `git status --short` shows unmerged paths, a `MERGE_HEAD` or an `am` in flight, stop and repair first
-(`git reset --hard <tip>` is the safe one — `TRAPS.md` T-5).
+(`git reset --hard <tip>` is the safe one -- `TRAPS.md` T-5).
 
-**Do not re-ask, they are settled:** D110, D102, D103, D104 (both rulings bind: the 134-shape A/B is accepted
-as measured — `TODO` #403 owns the q8_0 follow-up and it is **not** re-litigated inside a hop — and
-`preserve.py` judges function + reachability, so a RENAMED line is proved reachable, a LOST line is a stop and
-an UNREACHABLE line is dead weight for #403), the `optional/` re-cut at every hop, and the docs convention
-(decisions recorded in substance, never quoted).
+**Do not re-ask, they are settled:** D110, D102, D103, D104 (both rulings bind: the 134-shape A/B is accepted as
+measured -- `TODO` #403 owns the q8_0 follow-up -- and `preserve.py` judges function + reachability), D105 (option 1,
+landed), the `optional/` re-cut at every hop, and the docs convention (decisions recorded in substance, never
+quoted).
 
 ## Where the ladder was at the end of the hop-1 carry session (2026-11-30, superseded by the section above)
 

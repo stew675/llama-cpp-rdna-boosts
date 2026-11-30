@@ -799,6 +799,43 @@ sparse op form) and the census showing the chooser can reach it.  **Where.**  Th
 
 ---
 
+## D111 — upstream's in-place recurrent-state read changes the greedy text of a delivery-validated GDN model  ·  **OPEN**
+
+**Where.**  `A219` = `7b74cb92d` (*graph : read recurrent states in place instead of copying*, #28841/#30139).  The
+merge itself resolves in one place (`llm_graph_context::build_rs`'s call gains upstream's `in_place, from_cache`; the
+delivery's `s_copy_extra` rollback-planes block stays verbatim) and the tree builds green.
+
+**The measurement.**  The 35B-A3B (Qwen3.6, GDN hybrid + MoE) H0 arm at `-ncmoe 24 -sm layer`, 2 GPUs,
+`--seed 42 --temp 0 -n 20`, reads **`627b2ebd7792`** (89 chars, coherent) at `A218` and **`4299d0132d2d`** (67 chars,
+**degenerate**: "Here" repeated) at `A219`.  The 4B dense arm (`1c5d32ac537d`, no recurrent layers) is unchanged.
+So this is a content regression on a delivery-validated shape, not a near-tie.
+
+**What was excluded.**  The delivery's `gated_delta_net -> cpy` cache fusion (block 03's masked-boundary store) is
+**not** the mechanism: `GGML_CUDA_DISABLE_GDN_CPY=1` reads the same `4299d0132d2d`.  The delivery's own gate,
+`llama_memory_recurrent_context::get_rs_in_place()`, already refuses the in-place read whenever the snapshot engine is
+armed, `rs_z` is set, extra states exist, or a cell is not in its own slot -- so the corrupt shape is the *plain*
+path: `get_rs_snapshots()` false, every `cells[head+i].src0 == head+i`.
+
+**The remaining suspects** (in the order they would be probed): (1) the delivery's **chunked-GDN** prefill kernel
+(`GGML_CUDA_GDN_CHUNKED_*`, block 03) reading the state tensor *while* the same launch's epilogue/next chunk writes
+it -- upstream's commit carries an equivalent fix for RWKV6/7 ("read its old state before overwriting") and the
+delivery's chunked GDN has no such guard; (2) `build_rs`'s zero-length `s_copy_rows` view under `rs_in_place`
+interacting with a delivery consumer that assumes a non-empty `s_copy`; (3) the `s_*` row mapping for the *hybrid*
+memory type when the graph reads the cache directly.
+
+**The decision the maintainer owns.**  Either
+(a) **guard**: extend `get_rs_in_place()` to refuse in-place wherever the delivery's own recurrent path is the live
+one (the chunked-GDN archs), keeping upstream's read for the models it is proven on -- a delivery-predicate change,
+cheap, and the shape the campaign has used for every other delivery-vs-upstream mechanism (D101/D102/D104);
+(b) **fix**: give the chunked-GDN kernel the RWKV-style read-then-write guard so the in-place read is correct
+everywhere -- a kernel change that owes an op-level A/B (`test-backend-ops -o GATED_DELTA_NET`, the KLD gate) under
+`AGENTS.md` rule 13; or
+(c) **defer** `A219` entirely (leave it uncarried, record it as parked).
+
+**State while this is open.**  The ladder is stopped at `A219`: `rebase-261130/carry` is reset to
+**`0ff50c854`** (the `A218` merge, green, both H0 arms reproduce), and the A219 attempt is preserved for the decision
+on **`rebase-261130/a219-try`** = `8ec4700e2`.  Nothing is half-merged.
+
 ## D110 — the hop's delivery identity: a re-base hop rewrites `release.json`, so what is it called?  ·  **DECIDED 2026-11-30 (the maintainer): the revision ADVANCES PER HOP**
 
 **Claim.**  Phase B re-cuts `patches/` and Phase C runs `make-release.sh`, which rewrites `base`, `base_tree`,
@@ -872,3 +909,4 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision); the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
 | D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |
+| D111 | 219 | upstream's in-place recurrent-state read vs the delivery's GDN path | **OPEN** — the merge resolves and builds, but the 35B-A3B H0 arm regresses from `627b2ebd7792` to degenerate text; the GDN cpy fusion is excluded | `A219` attempt on `rebase-261130/a219-try` |

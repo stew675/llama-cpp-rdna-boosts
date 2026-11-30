@@ -665,6 +665,20 @@ per-row dot product is unchanged by construction).  Do not add a KLD arm for it 
 observed: an arm that never fires passes vacuously.  The same gap is recorded in the r304 release entry and in
 the PR #322 reply, so it is a stated limitation, not a claim.
 
+### #404 — the native q8_0/q4_0/bf16 tile read reads NaN for an *indexed-bias* FA op (r385 re-base, A204)
+
+**Open, no delivery model reaches it.**  The r385 re-base's `A204` (`2a335259c`, indexed-bias Flash Attention) was
+ported and its `FLASH_ATTN_EXT` matrix is 7666 OK / 0 FAIL, but only because a biased op is now forced onto the
+**F16-staged tile pair** (`ggml_cuda_fattn_tile_type_op`): with the delivery's *native* q8_0/q4_0 tile instance a
+biased op reads **NaN** for `hs=128 nh=2 gqa=3 kv=768 nb=7 n_stream=2 sinks=1` over exact-size K/V (the bias term
+was excluded first -- ignoring it kept the NaN -- and `GGML_CUDA_FA_KV_NATIVE=0`, which selects the f16 pair, reads
+the CPU result).  What would close it: the equivalent of `GGML_CUDA_FA_KV_NATIVE=0` for a biased op, i.e. find which
+of the native arm's row/stride assumptions the bias geometry violates (the leading candidate is a row window that
+assumes the cache's slack, which an exact-size operand does not have) and give the native arm the checked form; then
+`FLASH_ATTN_EXT -p "n_bins=[1-9]"` must read green with the native pair selected.  No delivery model is an
+indexed-bias op, so this is a capability debt, not a shipping defect; it is recorded here rather than left in the
+hop's ledger.
+
 ### #393 — `draft-lilicorr` has no arm on this box: the type is now loadable, the driver is unexercised (r378)
 
 **Accepted limitation** (r378 amendment, `WORKLOG.md` 261128.022).  `uses_dft()` now names `draft-dflash2` and

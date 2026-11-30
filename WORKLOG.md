@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.031 (no release) — hop 3 Phase A: `A196`-`A218` carried (2 large ports, 20 clean), the ladder stops at `A219` on an OPEN decision (D111)
+
+**Where the ladder is.**  `rebase-261130/carry` = **`0ff50c854`** (`A218`), tree green, both H0 arms reproduce; the
+next hop is `A219` = `7b74cb92d`, which is **stopped** (D111), so the ladder's last carried upstream commit is
+`2a8bf0f59` (`A218`) -- that is the `--after` upstream for the next `preserve.py` run once `A219` is decided.
+`release.json` and `patches/` are untouched: this was an `A`-only session (the next `B` is D110's re-cut).
+
+**Two ports and 20 clean hops.**  `A196` (`0e4e925e8`, the Inkling 2 chain fusions) was a port by construction --
+608 lines of fusion arms land in upstream's `fusion.cu`, which this tree does not carry (T-45), so they were
+re-homed byte-identically into block 10's dispatcher (`ggml-cuda-try-fuse.cu`) behind the delivery's four
+ordering-critical early-outs, with the new `inkling2.cu`/`.cuh` and the `l2_clip` kernel landing as upstream wrote
+them.  A temporary probe proved each of the five new arms **fires** (16/4/70/22/4 launches, one per registered case)
+before it was removed, because `test-backend-ops`' `OK` alone is the shape of a vacuous result.  `A204`
+(`2a335259c`, FA with indexed bias) was the harder one: upstream's bias mechanism was re-expressed inside the
+delivery's FA stack -- every delivery operand appended after upstream's, the mask+bias term applied once at the
+delivery's own site, `fattn_normalize` inside the delivery's KV-chunk partial structure, the native K/V arm and the
+padded GQA-6 fold kept -- and both defects it exposed were found by the FA matrix (see below).
+
+**The finding of the session (also `D111`, `TODO` #404).**  The indexed-bias FA matrix read **NaN** for a biased op
+over the delivery's *native* q8_0/q4_0 tile instance; the bias term was excluded first (ignoring it kept the NaN)
+and `GGML_CUDA_FA_KV_NATIVE=0` -- which selects the f16 pair -- read the CPU result.  The resolution takes upstream's
+own configuration for a biased op (the **F16-staged tile pair**, `ggml_cuda_fattn_tile_type_op`, used by the
+dispatcher *and* the node's scratch sizing so the pair, `need_f16` and the reserved scratch cannot disagree), which
+leaves the native read's win untouched on every non-biased shape and owes the biased-op native read to `TODO` #404.
+The first cut of that fix (forcing staging without the matching scratch predicate) was itself a fault: it wrote past
+a scratch the allocator had not reserved, the same class the delivery's own comment records for the 7581-case matrix.
+
+**Why the ladder stops at `A219`.**  Upstream's in-place recurrent-state read merges cleanly and builds, but the
+35B-A3B GDN hybrid H0 arm regresses from `627b2ebd7792` to degenerate text (`4299d0132d2d`, "Here" repeated) while
+the 4B dense arm is unchanged.  The delivery's GDN cache fusion is excluded by its kill switch, so the suspect is the
+delivery's own chunked-GDN state read (upstream carries the equivalent RWKV fix; the delivery has no such guard) --
+a delivery-predicate-or-kernel decision the maintainer owns (`DECISIONS.md` D111, three options).  The attempt is
+preserved on `rebase-261130/a219-try`; nothing is half-merged and no delivery file is left dirty.
+
+**Instruments spent, for the next session.**  `test-backend-ops -o FLASH_ATTN_EXT` **7666 OK / 0 FAIL** (the
+biased-op matrix is the new part; 2392 "not supported" are the kv_rows+bias cases the chooser refuses and the shapes
+no pair compiles); `-o GATED_DELTA_NET`, `-o GATED_DELTA_NET_CACHE_FUSION`, `-o L2_NORM`/`L2_CLIP`/`SITU`/
+`SHORT_CONV`/`DEPTH_MIX`/`LOOP_CTRL`, `-o MUL_MAT_FUSION`; `gate-prefill-logits.sh` **mean KLD -0.000000 /
+top-p 100.000 %**; `check-shlib-symbols.sh` 29/29; `preserve.py` **PASS** at both ports (0 lost, 0 renamed); the whole
+set builds green after every union (`~/bin/build-llama-rocm`).
+
 ## 261130.030 (no release) — hop 2 Phase A continues: `A184`-`A195` carried (3 ports, 9 clean), and the `fusion.cu` move creates a standing port obligation
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` `A184`-`A195` rows,
