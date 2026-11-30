@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.033 (r382) -- **T5 is DONE** (maintainer's declaration) and T7 opens with its blocking measurement: the seam TUs must be split along BLOCK lines
+
+**T5 closed.**  Eleven shipped slices moved **2 442 delivery lines** out of upstream's F5/F6 files into four seam TUs,
+each gated by its feature's own instrument, with three further attempts measured and reverted (261129.032) -- the
+completion criterion is "every self-contained block out; the fragments are the seam", which the maintainer ruled on
+2026-11-29.  Final state: `llama-kv-cache.cpp` 5094 → 3197, `llama-model-loader.cpp` 3783 → 2486,
+`llama-context.cpp` 7986 → 7602; new TUs `llama-kv-region` (2 062), `llama-expert-tier` (1 333), `llama-state-pipe`
+(307), `llama-context-seams` (136).
+
+**T7's first step is a blocker, and it is now measured.**  T5's TUs follow the *feature*; the delivery's blocks follow
+a different line, and a block's patch may not carry another block's code -- the closure checker would fail it.  So:
+
+| TU | blocks inside it | split |
+|---|---|---|
+| `llama-state-pipe.cpp` | 0012 | clean |
+| `llama-kv-region.cpp` | **0014** (provider/pool/window/`find_slot_ring`/`get_n_kv_used`) + **0005** (`kq_mask_*`) + **0012** (parking) | 3-way |
+| `llama-expert-tier.cpp` | **0009** (host master/pool) + **0015** (GTT store) + 0000 (`mlock_ranges`) | 2-3-way |
+| `llama-context-seams.cpp` | **0009** (`sched_alt_*`) + **0005** (`kq_mask_kvs`, `verify_batch_width`) | 2-way |
+
+The ten functions T5 invented appear in **no** patch (they are extracted statements), so each inherits the block whose
+code it implements -- 0014 for the pool/window/ring, 0012 for the parking entry points.  That rule is what keeps the
+split honest, and it is written down in `TASKS.md` T7 so the re-cut can be executed mechanically.
+
 ## 261129.032 (r382) -- T5: what "complete" can mean, established by trying it -- the remainder is 8 blocks per method plus fragments, and the whole-method shortcut is rejected
 
 The maintainer asked for T5 to be completed fully (option (b): keep going into the small splices).  Two attempts,

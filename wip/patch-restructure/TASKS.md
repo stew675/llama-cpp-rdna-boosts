@@ -237,7 +237,7 @@ symbol-set equality for the family's TU (`ACCEPTANCE.md` §3).
 * the 7 late-bound plugin lookups (§5.3) are **explicitly deferred** — no dependency, no gate, and the tidy
   (a generic buft/capability query) is not part of this campaign.
 
-## T5 — Move the runtime features and the model/loader seams  ·  needs T4
+## T5 — Move the runtime features and the model/loader seams  ·  ✅ **DONE 2026-11-29** (declared by the maintainer)
 
 > **Status 2026-11-29 (session 3): IN PROGRESS — 11 slices, 2 442 delivery lines moved into FOUR seam TUs.**
 > 0014 streamed KV is COMPLETE (`llama-kv-cache.cpp` 5094 → 3197); `llama-model-loader.cpp` 3783 → 2488;
@@ -293,6 +293,26 @@ Acceptance: red on the r382 set with the known list; green on the restructured s
 one-line violation of each of the four classes is caught.
 
 ## T7 — Re-cut the patch set from the layers  ·  needs T4, T5, T6, and the maintainer's numbering
+
+> **Status 2026-11-29: STARTED — step 1 is the block split of the seam TUs, and it is MEASURED.**  T5 moved delivery
+> code into four TUs that follow the *feature*; the blocks follow a *different* line, so each TU has to be split
+> along block lines before anything can be cut (a block's patch may not carry another block's code, or the closure
+> checker fails).  Attribution measured from `patches/` (which block's added lines first define each symbol):
+>
+> | TU | belongs to | split needed |
+> |---|---|---|
+> | `src/llama-state-pipe.cpp` (307) | **0012** | none — clean |
+> | `src/llama-kv-region.cpp` (2 062) | 0014 (provider, pool, window, `find_slot_ring`, `get_n_kv_used`) + **0005** (`kq_mask_derivable*`, `set_input_kq_derived`) + **0012** (parking: `park_*`, `seq_park`, `seq_unpark`, `can_park`) | **3-way split** |
+> | `src/llama-expert-tier.cpp` (1 333) | 0009 (host master/pool: `host_expert_buft`, `host_expert_selected`, `plan_host_expert_placement`, `report_*`) + **0015** (`plan_gtt_expert_store`, `set_host_experts_umem`) + 0000's `mlock_ranges` | **2-3-way split** |
+> | `src/llama-context-seams.cpp` (136) | 0009 (`sched_alt_*`) + **0005** (`kq_mask_kvs`, `kq_mask_packed_reachable`, `verify_batch_width`) | **2-way split** |
+>
+> The ten functions T5 *invented* (`kv_region_buft_pick`, `kv_pool_mirror_setup`, `kv_pool_layer_tables`,
+> `kv_pool_init_tables`, `kv_memory_breakdown`, `find_slot_ring`, `seq_rm_scan`, `park_refresh_if_any`,
+> `park_give_up_copy`, `park_give_up_batch`) appear in no patch: they are extracted **statements**, so each inherits
+> the block whose code it implements (0014 for the pool/window/ring, 0012 for the parking ones).
+>
+> Remaining steps: the split (build + gates after) → the block chain at `release.json.base` → `make-patches.sh` →
+> `make-release.sh` → `validate-set.sh` + `check-rung-file-sets.py` per rung → **`BLOCK_CLOSURE_STRICT=1` zero**.
 
 `scripts/make-patches.sh` from a canonical fork rebuilt at `release.json.base`, one commit per approved
 block, in layer order. Then `scripts/make-release.sh` (never hand-edit hashes), `validate-set.sh`,
