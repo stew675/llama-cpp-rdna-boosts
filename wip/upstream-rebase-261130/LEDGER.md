@@ -105,9 +105,34 @@ classified structural, so the expectation is ~44 colliding commits of small port
 | 1 | A071 | `87f816e87` | metal : support BF16/F32 src1 for MUL_MAT and MUL_MAT_ID | 33 | `PASS` | — | clean |
 | 1 | A072 | `30ec35ae2` | quantize: add option to automatically choose optimal quant types | 9 | `PASS` | — | PORT: `layer_info` takes upstream's `tname` reflow; test registration UNION |
 | 1 | A073 | `239242322` | FA compact bias | 20 | `PASS` | H1 | **PORT (STOP resolved, D101 = option A).**  Fork's FA_EXT slots move to `src[8..10]` (`GGML_MAX_SRC` 10 -> **12**, in pairs: 11 breaks the `sizeof(ggml_tensor) % 16` assert), upstream's bias keeps `src[6..7]` byte-identical to upstream; RPC patch 11 -> 12 because `rpc_tensor.src[]` widened.  Bias arm is **VACUOUS** here (no backend implements it yet -- upstream split the CUDA side out); derived arm 34/34 on ROCm0 AND on CPU, FA matrix 7581/7581 (9762/9762 CPU-only), KLD 0.000000 / top-p 100 %. |
+| 1 | B1 | — | re-cut at ord 073 (`P` = `239242322`, `T` = `bdb21c448^{tree}` = `ebe249334`) | 19 | | | **probed, then aborted cleanly** (nothing staged, `recut` deleted, `carry` = `A073`): the per-block attribution is the next session's work, method + ownership map below |
 | 1 | C1 | — | `make-patches` / `make-release` / `validate-set` | — | | | hop commit in the delivery repo |
 
-### Checkpoints on the way to A073 (2026-11-30)
+### B1 — the re-cut, how far the probe got and what it established (2026-11-30, not started in earnest)
+
+`git checkout -B rebase-261130/recut 239242322` then `git am -3 patches/0000-*.patch` **conflicts in 4 files**
+(`ggml-rpc.h` 1 hunk, `ggml.h` 1, `ggml.c` 3, `tests/CMakeLists.txt` 1).  The series was aborted
+(`git am --abort`, branch deleted) so nothing is half-applied; `carry` is at `bdb21c448`, tree `ebe249334` = `T`.
+
+**What the probe established — the method for the re-cut:**
+
+1. **A file that only ONE block touches can be taken from `T` whole.**  The ownership map over `patches/`:
+   * `ggml/include/ggml-rpc.h` → **block 0000 only** → `git checkout $T -- ggml/include/ggml-rpc.h`.
+   * `tests/CMakeLists.txt` → 0000 and 0007.
+   * `ggml/include/ggml.h`, `ggml/src/ggml.c` → 0000, 0003, 0007, 0012.
+   So the two shared files are the only ones needing per-hunk trimming: at block 0000, `T`'s content **minus**
+   the 0003/0007/0012 deltas for those two files.  (The delta is available from the old chain:
+   `git diff <block N-1> <block N> -- <file>`.)
+2. **The numbers come from `T`, not from the patch.**  `RPC_PROTO_PATCH_VERSION` is **12** and
+   `GGML_OP_COUNT` is **110** in `T` (A038 moved SIGMOID_BACK into *upstream*; A073 widened
+   `rpc_tensor.src[]`), and `GGML_MAX_SRC` is **12**.  Block 0000's old patch says 10/109 — resolving it from
+   the patch would be wrong now.
+3. **`GGML_FA_EXT_SRC_KQ_DERIVED_*` is new** (it exists in no patch: it was introduced on `carry` at A073), so
+   the re-cut has to introduce it — block **0000** owns it, with `GGML_MAX_SRC` (the range policy is
+   foundational), while block **0004** owns the readers and the `add_kq_derived` assignment.
+4. **A later block that applies as an EMPTY commit is the mis-attribution signal** (its lines were swallowed by
+   an earlier block's resolution).  Fix with `git rebase -i` on the short chain, never by editing `patches/`.
+5. `git am -3` needs `GIT_EDITOR=true`; the strict apply cannot match a moved base (expected, COLD-START).
 
 | step | what | result |
 |---|---|---|

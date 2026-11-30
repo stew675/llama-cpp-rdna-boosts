@@ -15,7 +15,12 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ## Where the ladder is right now (2026-11-30, end of the hop-1 session)
 
-`rebase-261130/carry` = **`c9d368c26`** = ord **`A072`** (`30ec35ae2` `quantize: … choose optimal quant types`).
+`rebase-261130/carry` = **`bdb21c448`** = ord **`A073`** (`239242322` `ggml: compact bias on the existing
+FLASH_ATTN_EXT`), tree `ebe249334` — the campaign's first structural stop, **resolved by decision D101 = option A**
+(the fork's `FLASH_ATTN_EXT` slots moved to `src[8..10]`, `GGML_MAX_SRC` 10 -> 12, upstream's bias keeps
+`src[6..7]`).  **Next action: Phase B, the re-cut at `P` = `239242322`** — the method and the ownership map are in
+`LEDGER.md` §"B1 — the re-cut, how far the probe got"; the probe was aborted cleanly, so `rebase-261130/recut`
+does not exist and nothing is half-applied.
 `A001`-`A072` are carried and green (72 merges, 10 of them ports; `preserve.py` **PASS**, a per-merge line-level
 check **PASS**, `llama-cli`/`llama-bench` build at A072).  **`A073` (`239242322`, FA compact bias) is the first
 structural stop: D101 is OPEN and the ladder is stopped there** — the collision was probed and aborted, its shape
