@@ -21,7 +21,7 @@ WHAT IT DOES
        failure (`--max-unowned 0`), and every unresolved line is printed with its neighbour context.
 
 USAGE
-    ./chain.py --tree ~/llama-restructure --base 919794500 --tip d710a9723 [--out .] [--detail] [--max-unowned N]
+    ./chain.py --tree ~/llama-restructure --base 919794500 --tip f4fb459d4 (tag `t7-restructured`) [--out .] [--detail] [--max-unowned N]
 
 EXIT  0 = every line attributed (or within --max-unowned), 1 = unowned lines present, 2 = usage/parse error.
 """

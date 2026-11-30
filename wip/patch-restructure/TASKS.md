@@ -310,7 +310,7 @@ one-line violation of each of the four classes is caught.
 > T5 moved delivery code into four TUs that follow the *feature*; the blocks follow a *different* line, so each TU
 > had to be split along block lines before anything could be cut (a block's patch may not carry another block's code,
 > or the closure checker fails).  Attribution measured from `patches/` (which block's added lines first define each
-> symbol).  **Executed 2026-11-29, dev tree `d710a9723`** -- see the row set in `T5-INVENTORY.md` §5 (T7 rows) and
+> symbol).  **Executed 2026-11-29, dev tree `f4fb459d4 (tag `t7-restructured`)`** -- see the row set in `T5-INVENTORY.md` §5 (T7 rows) and
 > `WORKLOG.md` 261129.035 for the gates:
 >
 > | file | block | was |
@@ -421,7 +421,7 @@ one-line violation of each of the four classes is caught.
 > re-base surface at all (the call lines stay where they are).  Three global attribution rules were tried and are
 > rejected with numbers: `--r2c` 212→374, `--func-owner` 212→219, and the shim BLOCK-MAP rows alone 212→195 (kept).
 > **T7 STEP 2 (the attribution instrument) IS BUILT — 2026-11-29.**  `INVENTORY-tools/chain.py` + `BLOCK-MAP.tsv`:
-> the whole-set diff `919794500..d710a9723` (587 files, 105 040 insertions, 7 152 deletions) is attributed line by
+> the whole-set diff `919794500..f4fb459d4 (tag `t7-restructured`)` (587 files, 105 040 insertions, 7 152 deletions) is attributed line by
 > line against `patches/` by EXACT content (the restructure's verbatim moves make that exact), with the
 > resolution order content -> same file -> enclosing definition -> file, and R2(c) seam lines taken from
 > `SEAMS-ANCHORS.tsv` (a dispatcher call line arrives with the CALLEE's block).  Result: **105 040 added + 7 152
@@ -458,6 +458,13 @@ file that genuinely disappears (a move within the delivery is *not* a retirement
 Acceptance: strict apply from `919794500` in order, one commit per LAYER block; every rung applies; the tip tree
 equals `~/llama-restructure`'s; `check-rung-file-sets.py` per rung; closure checker zero unexplained; bit-identity per
 `ACCEPTANCE.md`; the reference `bin-r382-ref` still matches every arm.
+
+## T7 — session close-out (2026-11-29): what the next session picks up
+
+The chain is cut and proven; the closure is 18 and the residue is enumerated.  `COLD-START.md` §3a has the six
+clusters with the fix for each (one line's owner or one `BLOCK-MAP.tsv` row per fix), §3b has the Stage-4 order, and
+§2 has the reproduce-from-nothing command block (~25 s).  Trees are pinned by **tags**: `t7-restructured`
+(`~/llama-restructure`) and `t7-chain` (`~/llama-recut`); both carry tree `585cce84…`.
 
 ## T8 — Close the campaign
 

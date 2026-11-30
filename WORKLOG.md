@@ -56,7 +56,32 @@ placement code moves** (the 36 DEFINE/FIELD/HEADER rows are "which commit's `+` 
 definition"). Then: delivery-convention subjects (`rdna-boosts: block NN: …`), `check-rung-file-sets.py` per rung,
 `make-release.sh`, `validate-set.sh`, the `optional/`+`beta/` re-cut, the gate ladder at the tip, and T8.
 
-### 261129.039b — the Stage-3 tail: the cut's closure goes 234 → 20 by attribution alone, and the tree does not move a byte
+### 261129.040 (r382) — session close-out: the chain is cut and proven; the tail's residue is 18 enumerated rows, and every artifact is pinned by a tag
+
+The session's end state, in the order a reader will need it:
+
+* **The chain exists and is proven** (`WORKLOG.md` 261129.039): 19 layer commits from `919794500`, tip tree
+  `585cce84e79bb0f5fb68dfd9da4fc8d64f0f4f55` == the restructured tree, and the 19 exported patches `git am` in order
+  onto that same tree. Both end proofs read 0 mismatches over 596 touched files.
+* **The tail moved the closure 234 → 18** by attribution only (`261129.039b`, `bf501fc0`), with the tree unchanged.
+  The residue is 18 rows in six named clusters; every one is either a name *reuse* (a delivery struct field that is
+  also a parameter name) or a *declaration* that must sit with its earliest reader — a per-line review, enumerated in
+  `INVENTORY-tools/chain-report.txt` and in `COLD-START.md` §3a with the fix for each.
+* **Three instrument rules were re-derived the hard way and are now written down** (`COLD-START.md` §5): the tip
+  proof must *reconstruct* (a verbatim shortcut passed everything); a created file keeps its final newline and a
+  file's mode is part of the tree; and R2(c) must exclude declaration lines or the ownership fixpoint oscillates.
+* **The harness lesson of the day**: `/tmp` is tmpfs here, and 620 MB of this campaign was in it (`627eab34`).  Every
+  durable artifact now lives under `~/.cache/rdna-boosts/t7/` or in a repo, `chain_build.py` refuses a tmpfs `--out`,
+  and the tools that *were* scratch scripts (`chain-cut.sh`, `BLOCKS.tsv`) are in git.
+* **A doc naming a hash must name a reachable one.** `d710a9723` was amended away mid-session and the records still
+  named it; the resume point is now pinned by **tags** — `t7-restructured` (`~/llama-restructure`, `f4fb459d4`) and
+  `t7-chain` (`~/llama-recut`) — and every document was corrected.  Re-running the attribution from the tag produces
+  a byte-identical `owner.tsv`, so the pinning is verified, not assumed.
+
+`COLD-START.md` has been rewritten as the resume point for the next session: the state table, the trees/tags/artifacts,
+the six-cluster residue with its fixes, the full Stage-4 order, the operating rules (including the `/tmp` rule) and the
+`do not re-derive` facts.
+## 261129.039b — the Stage-3 tail: the cut's closure goes 234 → 20 by attribution alone, and the tree does not move a byte
 
 The 205/234 rows were never going to be fixed by moving code. They are **ownership** questions — *which commit's
 `+` line carries an existing line* — and the campaign already states both rules:
@@ -161,7 +186,7 @@ placement moves (code, no behaviour change, gated)**, and the two small genuine 
 A block's commit is a set of `+` lines, so the chain cannot be cut by file ownership. `INVENTORY-tools/chain.py` +
 `BLOCK-MAP.tsv` are that instrument, and they now attribute the whole restructure.
 
-**What it does.** Takes the whole-set diff `919794500..d710a9723` (587 files, 105 040 insertions, 7 152 deletions)
+**What it does.** Takes the whole-set diff `919794500..f4fb459d4 (tag `t7-restructured`)` (587 files, 105 040 insertions, 7 152 deletions)
 and, for every added and removed line, finds the block that introduced it from `patches/` by **exact content** —
 exact because the restructure moved code verbatim. Ambiguity is resolved in a fixed order (content → same file →
 the enclosing definition's owner → the file's block), every line records which rule decided it (`--detail`), and
@@ -266,7 +291,7 @@ no owners → the base).  Then **Stage 3**, the chain.
 A block's patch may contain only its own code, and a file is created by exactly one block's commit — so the seam
 TUs T5 created had to be cut along block lines before anything can be re-cut.  `patches/` is the attribution oracle
 (the earliest block that adds a definition); every function T5 invented is an extracted *statement* and inherits the
-block whose code it implements.  **Everything moved VERBATIM.**  Dev tree `d710a9723`.
+block whose code it implements.  **Everything moved VERBATIM.**  Dev tree `f4fb459d4 (tag `t7-restructured`)`.
 
 | file | block | lines | from |
 |---|---|---:|---|

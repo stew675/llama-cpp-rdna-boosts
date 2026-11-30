@@ -13,7 +13,7 @@ content-addressed, so a delete+add at the same rung produces exactly the tree a 
 reconstruction a pure per-file walk.
 
 USAGE
-    ./chain_build.py --tree ~/llama-restructure --base 919794500 --tip d710a9723 \\
+    ./chain_build.py --tree ~/llama-restructure --base 919794500 --tip f4fb459d4 (tag `t7-restructured`) \\
                      --owners owner.tsv --del del.tsv --out ~/llama-recut [--verify-only]
 
 EXIT  0 = both ends proved, 1 = a mismatch (the file and the first differing line are printed), 2 = usage.

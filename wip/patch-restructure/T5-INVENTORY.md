@@ -143,7 +143,7 @@ splices (~50), and a few 1-5 line tail hunks.  All are *inside* upstream methods
 extraction whose cost is the interface the compiler names).  Then 0015 (GTT store: one 679-line loader addition + 3 splices),
 0012 (~2198, state copy + Meta split state), 0009 (~1385), 0005 (~1051).
 
-## 6. T7 step 1 — the seam TUs split along BLOCK lines (2026-11-29, dev tree `d710a9723`)
+## 6. T7 step 1 — the seam TUs split along BLOCK lines (2026-11-29, dev tree `f4fb459d4 (tag `t7-restructured`)`)
 
 T5's four seam TUs followed the *feature*; the patches follow the *block*, and a file is created by exactly one
 block's commit.  `patches/` is the attribution oracle (the earliest block that adds a definition); every function
