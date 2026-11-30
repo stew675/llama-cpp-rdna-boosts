@@ -85,8 +85,11 @@ its successor and the decision that made the rename — a delivery KNOB is never
 
 **Run it at every hop.  A `LOST` line is a stop, not a warning.**  A `RENAMED` line is not a failure, but it
 is not free either: the tool only prints it once it has PROVED the rename reachable — for an FA instance that
-its family's host select still names its type pair, for a renamed macro that its successor is really in use in
-the tree.  A rename nothing can reach is reported `LOST`, which is the point of the check.
+its family's host select can still produce its type pair, for a renamed macro that its successor is really in
+use in the tree.  A rename nothing can reach is reported `LOST`, which is the point of the check.  Reachability
+is judged at **both** points, so the tool also names the dead weight: an instance that was never reachable at
+either point (the delivery's 12 `f8_e4m3` tile TUs) is reported for **removal**, not preserved, and removing it
+reads as a cleanup rather than a loss.
 
 ### 0.3 The two things that must never happen
 

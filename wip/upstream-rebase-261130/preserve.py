@@ -34,6 +34,16 @@ reported LOST only when its kernel shape (and its type, when the declaration nam
 has no counterpart -- never merely because its file was renamed.  Every other category
 is still compared as a plain name set.
 
+**And reachability is judged at BOTH points** (the same ruling, second half): a kernel the
+old point carried that is unreachable at the new point is a LOST kernel, but one that was
+NEVER reachable before either is dead weight -- reported for REMOVAL, not for preservation
+("if they were never connected before, then consider removing them").  So an instance whose
+declaration disappears is a loss only if it was reachable at the old point; removing
+never-connected kernels reads as a cleanup.  "Reachable" is the intersection of what the
+dispatch NAMES and what its host selector can RETURN -- for the tile family that is
+`ggml_cuda_fattn_tile_type()`'s image, which is why the delivery's `f8_e4m3` tile instances
+(12) are dead at every point: the arms exist, the selector never picks them.
+
 Usage
     ./preserve.py --before <up> <deliv> --after <up> <deliv>
     ./preserve.py --before 919794500 rebase-261130/carry --after 81a22ceb7 rebase-261130/carry
@@ -136,29 +146,39 @@ def name_in_tree(deliv, name, path="ggml/src/ggml-cuda"):
 
 # ---------------------------------------------------------------- reachability
 #
-# A rename is only a rename if the renamed thing can still be REACHED: an instance TU that declares a
-# K/V pair no dispatcher can select, or a declaration macro whose successor is declared and never
-# used, is a LOSS whatever its name (`DECISIONS.md` D104, the maintainer's ruling of 2026-11-30).  So
-# every tolerated rename is proved reachable against the tree, and an unprovable one is reported LOST.
+# A rename is only a rename if the renamed thing can still be REACHED (`DECISIONS.md` D104, the
+# maintainer's rulings of 2026-11-30): an instance TU that declares a K/V pair no dispatcher can
+# select, or a declaration macro whose successor is declared and never used, is a LOSS whatever its
+# name.  And reachability is judged at BOTH points -- an instance that was never connected BEFORE is
+# pre-existing dead weight (the maintainer: "if they were never connected before, then consider
+# removing them"), which is reported for removal and is not a regression.
 #
-# For an FA instance that means the family's HOST selection chain names its type pair -- the chain is
-# what turns a runtime ggml_type into the template argument the instance was built for:
-#   * the tile family reads ONE K/V type, so its select is the diagonal test FATTN_TILE_CASE(T) in
-#     fattn-tile.cu (tile_type == GGML_TYPE_T);
-#   * the mma family names every pair it can reach with FATTN_MMA_CASE(TK, TV), the 81 pairs being
-#     written as the 9 FATTN_MMA_PAIRS_ROW(TK) rows plus the 9 diagonal FATTN_MMA_CASE(T, T) arms;
-#   * the vec family names its pairs with FATTN_VEC_CASES_ALL_D(TK, TV);
+# For an FA instance, "reachable" means the family's HOST selection can produce its type pair, which
+# is what turns a runtime ggml_type into the template argument the instance was built for:
+#   * the TILE family reads ONE K/V type, and since TODO 71 that choice is the one function
+#     ggml_cuda_fattn_tile_type() -- so its reachable set is what that function can RETURN (its
+#     ggml_cuda_fattn_native_ggml_type() image, BF16, and the F16 default), NOT every name its switch
+#     mentions.  That is the difference between "the dispatch names it" and "the dispatch can pick
+#     it": f8_e4m3 is named by the delivery's arms but the selector never returns it.
+#   * the MMA family's pair is the operand type pair itself, so every pair its case chain names is
+#     reachable (and at the pre-typed point, every type its runtime arm chain could read natively);
+#   * the VEC family names its pairs explicitly;
 #   * the padded GQA-6 fold is q8_0 only.
-# A family whose selection chain cannot be found proves nothing, so its rename is NOT tolerated.
+# A family whose selector cannot be found proves nothing, so nothing of it is counted reachable.
 DISPATCH_FILES = {
-    "tile":                ("ggml/src/ggml-cuda/fattn-tile.cu",),
-    "mma-f16":             ("ggml/src/ggml-cuda/fattn.cu",),
-    "mma-f16-band-fetch-ahead":       ("ggml/src/ggml-cuda/fattn.cu",),
-    "mma-f16-band-wide":              ("ggml/src/ggml-cuda/fattn.cu",),
-    "mma-f16-band-wide-fetch-ahead":  ("ggml/src/ggml-cuda/fattn.cu",),
-    "vec":                 ("ggml/src/ggml-cuda/fattn.cu",),
-    "tile-gqa6-fold":      ("ggml/src/ggml-cuda/fattn-tile.cuh",),
+    "tile":                           ("ggml/src/ggml-cuda/fattn-tile.cu",),
+    "mma-f16":                        ("ggml/src/ggml-cuda/fattn.cu",
+                                       "ggml/src/ggml-cuda/fattn-mma-f16.cuh"),
+    "mma-f16-band-fetch-ahead":       ("ggml/src/ggml-cuda/fattn.cu",
+                                       "ggml/src/ggml-cuda/fattn-mma-f16.cuh"),
+    "mma-f16-band-wide":              ("ggml/src/ggml-cuda/fattn.cu",
+                                       "ggml/src/ggml-cuda/fattn-mma-f16.cuh"),
+    "mma-f16-band-wide-fetch-ahead":  ("ggml/src/ggml-cuda/fattn.cu",
+                                       "ggml/src/ggml-cuda/fattn-mma-f16.cuh"),
+    "vec":                            ("ggml/src/ggml-cuda/fattn.cu",),
+    "tile-gqa6-fold":                 ("ggml/src/ggml-cuda/fattn-tile.cuh",),
 }
+TYPES_KV = ("F16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "BF16", "IQ4_NL", "F8_E4M3")
 
 
 def _dispatch_text(deliv, paths):
@@ -171,45 +191,71 @@ def _dispatch_text(deliv, paths):
     return text
 
 
-def selectable_pairs(deliv):
-    """The (type_K, type_V) pairs each family's host selection chain can name at `deliv`."""
+def tile_reachable_types(dispatch, selector):
+    """The K/V types the tile family can actually reach at `deliv`: what the dispatch NAMES and what
+    ggml_cuda_fattn_tile_type() can RETURN, intersected.  Either alone is a half-truth: a selector that
+    can return a type no arm dispatches falls back to f16-f16 (and the launcher, which asks the
+    selector, then does not stage -- a garbage read), and an arm the selector never returns is dead."""
+    arms = set(re.findall(r"FATTN_TILE_CASE\(\s*([A-Z0-9_]+)\s*\)", dispatch or "")) | \
+           set(re.findall(r"case GGML_TYPE_([A-Z0-9_]+):", dispatch or ""))
+    arms.add("F16")                           # every spelling has the f16 staging default
+    if selector is None or "ggml_cuda_fattn_tile_type" not in selector:
+        return arms
+    image = set()
+    # ggml_cuda_fattn_native_ggml_type(): FATTN_KV_NATIVE_X -> GGML_TYPE_Y
+    for tok in re.findall(r"case FATTN_KV_NATIVE_([A-Z0-9_]+):\s*return GGML_TYPE_([A-Z0-9_]+);", selector):
+        image.add(tok[1])
+    if re.search(r"return GGML_TYPE_BF16;", selector):
+        image.add("BF16")                     # the native-BF16 arm of ggml_cuda_fattn_tile_type
+    image.add("F16")                          # the staging default
+    return arms & image
+
+
+def reachable_pairs(deliv):
+    """The (type_K, type_V) pairs each family's host selection can actually produce at `deliv`."""
     out = {k: set() for k in DISPATCH_FILES}
     for family, paths in DISPATCH_FILES.items():
         text = _dispatch_text(deliv, paths)
         if text is None:
-            deliv_ok = False
             continue
+        dispatch = text
         if family == "tile":
-            # one K/V type for both operands: the diagonal arms of the runtime select
-            for tk in re.findall(r"FATTN_TILE_CASE\(\s*([A-Z0-9_]+)\s*\)", text):
-                out[family].add((tk, tk))
+            selector = _dispatch_text(deliv, ("ggml/src/ggml-cuda/fattn-rdna.cuh",))
+            for t in tile_reachable_types(dispatch, selector):
+                out[family].add((t, t))       # one K/V type for both operands
         elif family == "vec":
             for tk, tv in re.findall(r"FATTN_VEC_CASES_ALL_D\(\s*([A-Z0-9_]+)\s*,\s*([A-Z0-9_]+)\s*\)", text):
                 out[family].add((tk, tv))
         elif family == "tile-gqa6-fold":
-            if "fa_tile_gqa6_fold" in text and "FATTN_TILE_GQA6_FOLD" in text:
+            if "fa_tile_gqa6_fold" in text and "ggml_cuda_flash_attn_ext_tile_gqa6_fold_case" in text:
                 out[family].add(("Q8_0", "Q8_0"))
         else:
+            # the typed spelling: the pair is a template argument of the case
             for tk, tv in re.findall(r"FATTN_MMA_CASE\(\s*([A-Z0-9_]+)\s*,\s*([A-Z0-9_]+)\s*\)", text):
                 out[family].add((tk, tv))
-            # FATTN_MMA_PAIRS_ROW(TK) expands over every TV of TYPES_KV (all nine names appear in the
-            # FATTN_MMA_CASE(TK, TV) arms of the row macro), so the row is a full 9-pair row.
             for tk in re.findall(r"FATTN_MMA_PAIRS_ROW\(\s*([A-Z0-9_]+)\s*\)", text):
-                for tv in ("F16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "BF16", "IQ4_NL", "F8_E4M3"):
+                for tv in TYPES_KV:
                     out[family].add((tk, tv))
+            # the pre-typed spelling: the kernel read these types through its runtime arm chain
+            for t in re.findall(r"GGML_CUDA_FATTN_MMA_NATIVE_ARM\(\s*FATTN_KV_NATIVE_[A-Z0-9_]+\s*,\s*GGML_TYPE_([A-Z0-9_]+)\s*\)", text):
+                out[family].add((t, t))
+            if "FATTN_KV_NATIVE_BF16" in text and "load_tile_bf16" in text:
+                out[family].add(("BF16", "BF16"))
+            if "FATTN_TILE_CASE" in text or "FATTN_MMA_CASE" in text:
+                out[family].add(("F16", "F16"))   # the staging default is always reachable
     return out
 
 
 def instance_reachable(key, pairs):
-    """Can the family's select name this instance's type pair?  Type-less keys prove nothing to prove."""
+    """Can the family's selection produce this instance's type pair?  A type-less key has nothing to prove."""
     parts = key.split(":")
     family = parts[0]
     if len(parts) < 4:                 # a declaration that names no type (the old runtime-typed form)
         return True, "declared without a type (runtime-dispatched at the time)"
     tk, tv = parts[2].upper(), parts[3].upper()
     ok = (tk, tv) in pairs.get(family, set())
-    return ok, (f"{family} select names {tk}-{tv}" if ok else
-                f"{family} select does NOT name {tk}-{tv} (the dispatcher cannot reach this instance)")
+    return ok, (f"{family} select can produce {tk}-{tv}" if ok else
+                f"{family} select can NEVER produce {tk}-{tv} (nothing can reach this instance)")
 
 
 def _type_short(tok):
@@ -335,15 +381,27 @@ def main():
             return (parts[0] + ":" + parts[1]) in after_shapes
         return False
 
-    # Reachability: the family's host select must be able to NAME each instance's type pair, and a
-    # renamed declaration macro's successor must be USED (see the reachability block).  Proved here once.
-    pairs = selectable_pairs(a.after[1])
+    # Reachability is judged at BOTH points: a kernel that was never connected BEFORE is pre-existing
+    # dead weight (report it for removal), while one that WAS reachable and is not now is a loss.
+    before_pairs = reachable_pairs(a.before[1])
+    after_pairs  = reachable_pairs(a.after[1])
 
     lost, renamed, accepted = {}, [], []
+    dead_removed = []          # carried before, gone now, and never reachable before either
     for k in ORDER:
         keep = []
         for name in sorted(before[k] - after[k]):
             if k == "instance" and instance_survives(name):
+                continue
+            # An instance that is gone: losses are kernels that WERE reachable, so a kernel that was
+            # never reachable at the old point either is dead weight being removed -- a cleanup, not
+            # a loss (the maintainer's rule: never connected means drop it, do not preserve it).
+            if k == "instance":
+                was_ok, why = instance_reachable(name, before_pairs)
+                if not was_ok:
+                    dead_removed.append((name, why))
+                    continue
+                keep.append(name)
                 continue
             # A renamed GENERATED instance TU is not a lost kernel: the kernels themselves are the
             # instance surface above (`kind:shape[:types]`), which is compared by function.
@@ -380,21 +438,28 @@ def main():
     # kernel the new point declares but no dispatcher can SELECT is a loss, however it is named.  A
     # matched instance (it stands in for one the old point carried) that fails this is LOST; an
     # ADDITION that fails it was never owned, so it is reported loudly as unreachable dead weight.
-    # An instance the old point carried and the new one declares but cannot reach is a LOST kernel; an
-    # unreachable ADDITION (a pair/type the old point never had) is dead weight, reported separately.
+    # Instance reachability, three ways:
+    #   * reachable BEFORE and not now        -> LOST (a regression, whatever the name)
+    #   * unreachable BEFORE and unreachable now -> pre-existing dead weight: report, removal candidate
+    #   * not carried by the old point at all and unreachable now -> dead weight added by this change
     before_typed = set(before["instance"])
     before_typeless = {k for k in before["instance"] if len(k.split(":")) == 2}
-    unreachable_new = []
+    dead_preexisting, dead_added = [], []
     for name in sorted(after["instance"]):
-        ok, why = instance_reachable(name, pairs)
+        ok, why = instance_reachable(name, after_pairs)
         if ok:
             continue
         parts = name.split(":")
         shape = "%s:%s" % (parts[0], parts[1]) if len(parts) >= 2 else name
-        if name in before_typed or shape in before_typeless:
+        carried = name in before_typed or shape in before_typeless
+        if not carried:
+            dead_added.append((name, why))
+            continue
+        was_ok, _ = instance_reachable(name if name in before_typed else shape, before_pairs)
+        if was_ok:
             lost["instance"].append(f"{name}  [{why}]")
         else:
-            unreachable_new.append((name, why))
+            dead_preexisting.append((name, why))
 
     print(f"{'':22} {'before':>7} {'after':>7} {'added':>7} {'LOST':>6} {'renamed':>8}")
     for k in ORDER:
@@ -416,12 +481,22 @@ def main():
     for k, name in accepted:
         print(f"  ACCEPTED  {LABEL[k]}: {name}   (decision row owed in DECISIONS.md)")
 
-    if unreachable_new:
+    if dead_removed:
+        print(f"\n  REMOVED, and that is a cleanup ({len(dead_removed)}): they were never reachable at the old")
+        print(f"  point either, so nothing functional is gone.")
+        print(f"    e.g. {dead_removed[0][0]}")
+
+    for label, group, why in (
+            ("UNREACHABLE, pre-existing dead weight", dead_preexisting,
+             "never connected at either point -- consider REMOVING them (they cost compile time and prove nothing)"),
+            ("UNREACHABLE, added by this change", dead_added,
+             "this change declares kernels nothing can select -- consider not emitting them")):
+        if not group:
+            continue
         fams = {}
-        for name, why in unreachable_new:
+        for name, reason in group:
             fams.setdefault(name.split(":")[0], []).append(name)
-        print(f"\n  DECLARED BUT UNREACHABLE ({len(unreachable_new)}) -- not a loss (the old point never")
-        print(f"  carried them), but dead weight: no dispatcher can select these.")
+        print(f"\n  {label} ({len(group)}) -- not a loss ({why}).")
         for fam, names in sorted(fams.items()):
             print(f"    {fam}: {len(names)} instance(s), e.g. {names[0]}")
 

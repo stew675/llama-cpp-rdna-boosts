@@ -58,10 +58,15 @@ every tolerated rename:
   mma/vec pairs); an instance the old point carried whose pair the select no longer names is reported LOST;
 * a renamed declaration macro is named in the script's `RENAMED_DEFINES` table with its successor and the
   decision, and passes only when the successor (or the code that replaced it) is really IN USE in the tree.
-Both controls are negative-controlled: deleting one pair TU loses its 12 kernels, and deleting
-`FATTN_TILE_CASE(Q8_0)` from the dispatcher (so the TUs exist but nothing can select them) loses the same 12
-with "the dispatcher cannot reach this instance".  A pair the old point never had and the new one cannot
-reach is reported as DECLARED BUT UNREACHABLE — dead weight, not a loss.
+"Reachable" is the intersection of what the dispatcher NAMES and what its host selector can RETURN (for the
+tile family, `ggml_cuda_fattn_tile_type()`'s image — which is why `f8_e4m3` is dead at every point).
+Reachability is judged at **both** points: an instance the old point carried that the new one cannot reach is
+`LOST`, while one that was never reachable before either is reported as UNREACHABLE DEAD WEIGHT — to be
+REMOVED rather than preserved, and removing it reads as a cleanup.
+
+Three controls: deleting one pair TU loses its 12 kernels; deleting `FATTN_TILE_CASE(Q8_0)` from the
+dispatcher (TUs present, nothing can select them) loses the same 12 with "nothing can reach this instance";
+and deleting the never-reachable `f8_e4m3` tile TU PASSES, reported as a cleanup.
 
 A green build, an identical text hash and a passing gate ladder **cannot** see a replacement.  This can.
 
