@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.014 (no release) — hop 2 Phase A resumes: `A080`-`A134` carried (4 unions, 2 fixups the build earned) and the ladder stops at `A134`, where **D103 is still OPEN** and the collision is characterised
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` rows `A080`-`A135` + "the
+climb's three findings", `DECISIONS.md` D103 "the STOP, characterised", `INVARIANTS.md` `r385`.  **No revision, no
+tag, no push, no image**: `release.json` and `patches/` are untouched (an `A`-only session takes no revision, D110).
+
+**What landed.**  30 colliding upstream commits carried onto the re-cut chain: **25 clean, 4 unions, 1 port+guard**,
+then a `STOP`.  `preserve.py` **PASS** across the whole climb (`--before d35dc4d9e 038d01533 --after 5bd90fa0e
+rebase-261130/carry`: 261 FA instances / 365 files / 13 options / 158 `#define`s / **485** env names, **0 lost**).
+**H0: the same-seed greedy text is byte-identical to the re-cut tree's**, on both a 1-GPU `-sm layer` arm and a
+3-GPU `-sm tensor` arm — `100 chars sha=1c5d32ac537d` on all four runs (the re-cut build and the climb's tip build),
+with the `all` target green at both and `check-gpu-faults.sh` clean.
+
+**The four unions** (no second, and none a choice — detail per row in the ledger): **A089** the prompt-cache lookup
+(upstream's `find_better(…, int & lcp) const` + const `has_better` + the lookup moved into
+`server_slot_sched::select`, over the delivery's *mutable* `find()`, which survives as a thin wrapper because the
+residency policy holds the chosen entry out of its own save's eviction); **A102** upstream's extracted
+`cache_idle_slots(id_slot_keep)` retry beside the delivery's lazy-idle-slot `prompt_load_with_room`; **A106**
+MROPE/IMROPE in the fused norm+mul+rope path — the *kernel* half was already the delivery's, so what landed is
+upstream's `rope_mrope_pos_idx` helper (one copy, delivery's single-`powf` kept) and a **degenerate-sections guard**
+the delivery's predicate lacked (a section list summing to `<= 0` divides by zero), while upstream's block-size
+ladder is **owed**, not taken; **A131** `graph_optimize` scratch reservation (`add_scratch` + the dep nodes) over
+the delivery's two-pass params.  **A107** is the one port+guard: upstream's Vulkan chunked-GDN replay landed clean
+and the review caught a **pre-existing** r383 gap — Vulkan claimed **any** `K` while writing one final state, so a
+`K > 1` rollback would have restored unwritten slots; gated (`K != 1 → CPU`), validation owed.
+
+**Two auto-merge defects were caught and fixed by hand** (the T-3 class, invisible to any build): A089 left the
+delivery's `server_slot_plan::why` at `no_slot` on a path that HAD chosen a slot (upstream's `{ ret->id, false }`
+against a 3-member aggregate whose default is `no_slot`), and A131's `mark_params` in the Meta backend shifted by
+one when `add_scratch` was inserted mid-struct (T-6).  **And three of my own resolutions were wrong** — A106's
+`rope.cu` kept upstream's body after a hunk resolved to `ours`, A131's `test-alloc.cpp` left `test_glu_inplace`
+unclosed — both found only by the **whole-set build at the end of the climb**, fixed in one `fixups` commit, and
+generalised into `INVARIANTS.md` `r385` (read a `ours` region to its closing brace; build the set after a union of a
+delivery-owned function).  One cosmetic defect is recorded, not fixed: the A114 merge commit carries the A106
+subject (an `amend` on the wrong HEAD; the tree is right).
+
+**Where it stops, and why it asks.**  `A135` = `62d6c8cb3` (*ggml: allow input async copies*) — **D103 is OPEN**.
+Probed and aborted cleanly (`carry` = `5ca4e8640`, tree `94b73781f`, no `MERGE_HEAD`, no branch created): 20 of the
+21 files auto-merge, **including the whole mechanical half** (`fast_async_host_input` in `ggml-backend.h`, the CUDA
+device setting it true, the sched's per-backend array + props query, `tests/test-backend-sched.cpp`) **and**
+`llama-context.cpp`'s deletion of the `pipeline_parallel` synchronize; the 5 conflicted regions are all in
+`ggml_backend_sched_copy_input`, where the delivery put the pipeline in-place consume, the Meta `stage_input` ring,
+five `moe_cache_*` hooks, the pruned expert upload (**which is itself an async HOST read and so must report it**),
+and the `GGML_SCHED_EVENTS` arm.  The two sub-questions the maintainer owns — keep `GGML_SCHED_EVENTS` or take
+upstream's `n_copies > 1`; and whether the auto-merged `llama-context.cpp` removal is safe with the delivery's ring
+underneath — are written out in D103, with the A/B that settles either way (`GGML_CUDA_ASYNC_INPUT_BATCH=0` control,
+3 shapes, the `set_tensor_async` snapshot-guarantee check at `-ub 1`/`-ub 8`, one `pipeline_parallel` text arm).
+
+**Also this session:** gate 47 (`gate-optional-build.sh`) run on the hop-2 optional tree — **PASS** (367 s, the
+cumulative tree `513dde306` builds), closing the r370-class obligation that a re-cut of `optional/` otherwise leaves
+to the consumer.
+
+---
+
 ## 261130.013 (no release) — hop 2 B2+C2: the re-cut reproduces the `A079` union BYTE-FOR-BYTE on the first pass and `patches/` is re-cut at `d35dc4d9e` (`v18-d35dc4d9e-r385`)
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` §"Hop 2 — B2/C2" (the stops

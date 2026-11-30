@@ -274,7 +274,7 @@ split), `gate-ckpt-reuse.sh`, and the prefill-logit KLD — all with `rs_replay`
 
 ---
 
-## D103 — upstream's graph-input async copies vs the delivery's async-input ring  ·  **OPEN**
+## D103 — upstream's graph-input async copies vs the delivery's async-input ring  ·  **OPEN — the ladder is STOPPED here at `A134`** (probed, aborted, characterised below)
 
 **Claim.**  `62d6c8cb3` (*ggml: allow input async copies*, ord 135, 20 files) gives the graph-input upload path
 an async form.  The delivery owns that path twice over: `GGML_CUDA_ASYNC_INPUT*` (the per-thread ring,
@@ -294,6 +294,65 @@ the rest.  (3) Replace the ring — needs the op-level A/B and a maintainer deci
 **What would settle it.**  `GGML_CUDA_ASYNC_INPUT_BATCH=0` as the control, decode t/s on 3 shapes, plus the
 `set_tensor_async` snapshot-guarantee check (100.000 % on the self-KLD control at `-ub 1` and `-ub 8`).
 **Where.**  The hop that stops at ord 135.
+
+### D103 — the STOP, characterised (2026-11-30, hop 2 at `A134`; the ladder is stopped here)
+
+The ladder reached `A134` (`5bd90fa0e`, *common : implement named tool choice*) and ord **`135` `62d6c8cb3`
+(*ggml: allow input async copies*, 21 files) is the next step.  The merge was **probed and aborted cleanly** —
+`git merge --no-ff --no-edit 62d6c8cb3` → 5 conflict regions, `git merge --abort` → `rebase-261130/carry` is
+`5ca4e8640` with tree `94b73781f` and no `MERGE_HEAD` (re-probed on the fixed tree: same one file, same 5 regions).  Nothing is half-resolved and no branch was created.
+
+**What auto-merged, and it is most of it.**  20 of the 21 files merge without a conflict, **including** the whole
+mechanical half of the feature: `ggml_backend_dev_caps::fast_async_host_input` (`ggml/include/ggml-backend.h`), the
+CUDA device's `/* .fast_async_host_input = */ true` (`ggml-cuda.cu`, so the fast path WOULD fire on this box),
+`ggml_backend_sched::fast_async_host_input[]` and the per-backend props query, the `+1`-line `set_tensor_async`
+plumbing in twelve other backends, `tests/test-backend-sched.cpp` (+107), `tests/test-alloc.cpp` (the dummy device's
+`get_props`), and **`src/llama-context.cpp`'s deletion of the `ggml_backend_sched_synchronize()` that guarded
+`pipeline_parallel` graph reuse** — i.e. upstream's replacement of that synchronize is already in the working tree
+of a merge that is otherwise unresolved.
+
+**What conflicts is ONE file — `ggml/src/ggml-backend.cpp`, 5 regions — and it is the delivery's single most
+loaded function.**  `ggml_backend_sched_copy_input` is where block `0001`/`0008`/`0011`/`0015` put the whole input
+transport:
+
+| the delivery's mechanism, inside the same function | what upstream's `bool` return + host-sync contract does to it |
+|---|---|
+| the signature itself: `void (…, ggml_backend_sched_copy_state & st)` (the per-scheduler ids readback cache) vs upstream's `bool (…)` | both sides changed the same parameter list and the return type; every one of the delivery's ~15 early `return;` paths becomes a `return false` **or** `return true`, and that decision is a *correctness* one, not a rename |
+| the pipeline in-place consume (`sched->pipe_on`, `sched_pipe_entry_off`, `sched_stage_ev`) | returns early **after** consuming the pipeline slot; upstream's caller now expects to know whether a host read is in flight |
+| the Meta backend's per-device `stage_input` ring hand-off | ditto — it takes over the ordering itself |
+| the MoE expert-cache ladder: `moe_cache_take_over`, `moe_cache_remap` (twice), `moe_cache_gather`, `moe_cache_update`, `moe_cache_prefill_stream` | each is an early `return` that skips the copy entirely |
+| **the pruned expert upload (`copy_experts` → `ggml_backend_tensor_set_async` from the HOST MASTER)** | **this one is an async host read under upstream's own definition, so the union must return `true` from it** — miss it and the host master can be reused by the next split while a copy of it is still in flight.  That is exactly the class of defect the new return value exists to prevent, and it is a *union* hazard, not an upstream bug |
+| `wait_before_overwrite()` (the per-backend event ring, `GGML_SCHED_EVENTS`), `callback_copy`, the `cpy_tensor_async` fallback | the tail of the function, which upstream also rewrote |
+| the `if (sched->n_copies > 1 || sched_events)` event-ring creation vs upstream's `if (sched->n_copies > 1)` | the last region: upstream *drops* the delivery's `GGML_SCHED_EVENTS` opt-out condition (ported from PR #51, defaulted ON at r26 with a measured 861 → 1072 t/s on `-ub 8192`).  Taking upstream's condition would delete that arm |
+
+**Why it is a decision and not a resolution.**  Superficially this is option 1 (union) and the mechanical half is
+already in.  What is *not* mechanical is that upstream's fast path and the delivery's ring are two different
+answers to the same question ("who orders a host → device input write"), and upstream's change is **exactly** the
+arrangement PR #194 was declined for: it makes each host input its own `set_tensor_async` call, and the documented
+cost of taking uploads out of the batched path is the `GGML_CUDA_ASYNC_INPUT_BATCH` drain (−1.2 %/−2.3 % measured
+when the per-context ring was declined; the whole reason the delivery's ring batches).  On this box both arms are
+*reachable and default-on* for the first time, and nothing in this hop measures which wins.
+
+**The union is what the direction rule asks for** — upstream's capability (one async write per host input, one
+synchronize instead of N blocking copies, the `fast_async_host_input` cap, the caller-side `host_read_pending`) on
+top of the delivery's ring (which is the backend's `set_tensor_async`, i.e. what upstream's fast path *calls*), with
+`copy_experts` taught to report its host read.  Two sub-questions the maintainer owns:
+
+1. **`GGML_SCHED_EVENTS`**: keep the delivery's `|| sched_events` condition (the 861 → 1072 t/s arm) or take
+   upstream's `n_copies > 1` (which would retire the arm)?  Keeping it is a one-line union; taking upstream's is a
+   delivery-mechanism deletion.
+2. **The `llama-context.cpp` synchronize removal** is already auto-merged.  With the delivery's ring underneath,
+   is that removal safe (the ring's lazy-done event covers it) or does the pipeline-parallel case need the
+   delivery's bracket back?  `GGML_CUDA_ASYNC_INPUT_LAZY_DONE` exists precisely for this, but nobody has measured
+   it under a *graph reuse* with the ring armed.
+
+**What is owed either way, per D103's own criterion:** `GGML_CUDA_ASYNC_INPUT_BATCH=0` as the control, decode t/s
+on 3 shapes, plus the `set_tensor_async` snapshot-guarantee check (self-KLD 100.000 % at `-ub 1` and `-ub 8`), and
+one text arm on a `pipeline_parallel` shape to show the auto-merged `llama-context.cpp` removal changes no token.
+
+**Question for the maintainer.**  Proceed with the union (upstream's fast path as an early branch of the delivery's
+`copy_input`, `copy_experts` returning `true`, `GGML_SCHED_EVENTS` kept), and run the three-shape + snapshot A/B as
+this hop's evidence — or defer `62d6c8cb3` to its own campaign and keep climbing past it?
 
 ---
 

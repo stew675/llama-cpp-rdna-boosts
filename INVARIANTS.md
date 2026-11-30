@@ -4926,3 +4926,29 @@ existed in no r383 patch at hop 1 (D101's slot policy, upstream's `MMVQ_PARAMETE
 readers), because they arrived as merge resolutions rather than as block edits.  A re-cut that only replays the
 patches loses them; the tree oracle catches it, and each must be re-homed into the block that owns the region it
 touches (`0000`, `0003`, `0004` respectively).
+
+## r385 (2026-11-30, `wip/upstream-rebase-261130/LEDGER.md` hop 2, "the climb's three findings") — two ways a resolved conflict is silently incomplete, and one way a merged struct silently shifts a positional initializer
+
+1. **"No markers left" is not "the conflict is resolved".**  A conflict hunk covers only the *differing* lines, so the
+   text **after** the `>>>>>>>` belongs to whichever side git picked for the shared tail — when upstream rewrote a
+   whole function and the delivery had restructured it, keeping `ours` for the hunk left **upstream's body** in place
+   after it.  Measured at hop 2, A106 `rope.cu`: the hunk said `ours`, the tail was upstream's, and the result
+   declared `sections` twice and referenced a `launch_block`/`supports_mrope` this tree does not have (16 compile
+   errors).  The rule: after resolving a region from `ours`, **read it to its closing brace**; for a function the
+   delivery restructured, take the whole function from `ours` and re-apply only the intended upstream additions
+   (A106's were one `__device__` helper plus its call site).
+2. **A union that appends one side's function after the other's must close the first one explicitly.**  A131's
+   `tests/test-alloc.cpp` kept the delivery's `test_glu_inplace` and upstream's `test_graph_optimize_scratch`; the
+   delivery function's last `}` was inside the shared tail, so upstream's `static void …` definitions landed *inside*
+   it (`function definition is not allowed here`, 10 errors).  Same class as (1), one level up.
+3. **T-6 is not hypothetical: a field inserted MID-struct shifts every positional initializer after it, and the
+   build catches it one commit later.**  A131 inserted `add_scratch` second in `ggml_backend_graph_optimize_params`;
+   the scheduler's initializer was unioned by hand, but the **Meta backend's** `mark_params` (the delivery's
+   two-pass, marks-only pass — upstream has no such site) shifted by one and failed with
+   `void* ← bool` / `bool ← nullptr` / `const ggml_cgraph* ← bool`.  A delivery-only positional initializer of a
+   struct upstream extends is invisible to upstream's own CI; grep the struct name across the tree, not just the
+   conflict.
+4. **Therefore: build the applied set after every union, not once per hop.**  All three defects were committed and
+   found only by the whole-set build at the end of the climb (they were fixed in one fixup commit,
+   `LEDGER.md`'s `fixups` row).  A hop's per-block build contract does not exist (`r332`) — but a *merge* that
+   unions a function the delivery owns is not a block boundary; it is a change to the set, and it owes the set build.

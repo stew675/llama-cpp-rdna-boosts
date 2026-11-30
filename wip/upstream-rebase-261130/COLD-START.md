@@ -13,41 +13,40 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, end of the hop-2 B2/C2 session)
+## Where the ladder is right now (2026-11-30, end of the hop-2 Phase A session) — **STOPPED: D103 is OPEN**
 
-**HOP 2 IS CLOSED.**  Phase A carried `A074`-`A079` (the structural stop `A079` = upstream's *GDN: use replay
-instead of rollback* resolved under **D102 = option 1**, the union); **B2 re-cut the patch set at `P` = `d35dc4d9e`
-with `T` = `2026bee3dfade8699d172edbbdf059d4e7772eeb` as the byte-equality oracle — TREE ORACLE OK on the first
-complete pass — and C2 re-cut the artifacts and the metadata.**
+**Hop 2's Phase A has resumed and climbed `A080` → `A134`, and it now STOPS at `A134`: the next step is `A135` =
+`62d6c8cb3` (*ggml: allow input async copies*), which is decision D103, and D103 is still `OPEN`.**  The merge was
+probed and aborted cleanly — nothing is half-resolved, no branch was created.
 
-* `rebase-261130/recut` = `aa463c85b` (19 blocks on `d35dc4d9e`), tree `2026bee3d…` = `T`; closure **0**; every
-  block's **file set is identical to the r383 chain's** (the direct check that the attribution did not shift).
-* `rebase-261130/carry` was re-pointed at `recut` (same tree, new ancestry).
-* `release.json` = **`v18-d35dc4d9e-r385`**, base `d35dc4d9e` / tree `9b25f1aaa`, **tip `7f4b20cca`** (the
-  `apply-all.sh` product on a throw-away clone, reproduced twice — *not* the recut chain's own tip), tree
-  `2026bee3d`, optional trees `5f75ff0c4` / `07735b9c7`, cumulative `513dde306`.
-* `validate-set.sh` **green**, `preserve.py` **PASS** (0 lost; envs 484 → 485 = `LLAMA_RS_REPLAY`, defines
-  154 → 158, files/files/options unchanged), `check-rung-file-sets.py` 0 unexplained / 5 new (the hop's own
-  additions).  `~/bin/build-llama-rocm` green on the applied set.
-* The risky, reusable fact this session bought: the reverse-delta must be **`git apply -R --3way`**, never
-  `patch -R` (`INVARIANTS.md` `r384-wip`; a fuzzy `patch -R` deleted delivery lines silently on
-  `gated_delta_net.cu`).  Full account: `LEDGER.md` §"Hop 2 — B2/C2".
+* `rebase-261130/carry` = **`5ca4e8640`**, tree **`94b73781f`** (`A134` + one `fixups` commit).  **`recut` still
+  names the hop-**2** re-cut (`aa463c85b`, tree `2026bee3d`) — it is one hop stale by design; the next `B` run
+  re-cuts at the stop commit.
+* `release.json` = **`v18-d35dc4d9e-r385`** and `patches/` = hop 2's re-cut: **unchanged by this session** (an
+  `A`-only session takes no revision, D110).
+* The climb: 30 colliding commits, **25 clean / 4 unions / 1 port+guard**, `preserve.py` **PASS** (0 lost, 485 env
+  names), whole-set build green, and **H0 text byte-identical to the re-cut tree** (`100 chars sha=1c5d32ac537d` on
+  a 1-GPU `-sm layer` and a 3-GPU `-sm tensor` arm, on both builds), `check-gpu-faults.sh` clean.
+* `optional/` gate 47 (`gate-optional-build.sh`) **PASS** on the hop-2 cumulative tree (`513dde306`, 367 s).
 
-**NEXT ACTION: resume Phase A at `A080`.**
+**NEXT ACTION — ask the maintainer, do not resolve.**  Read `DECISIONS.md` D103 "the STOP, characterised" (written
+this session): 20 of `62d6c8cb3`'s 21 files auto-merge, and the 5 conflicted regions are all inside
+`ggml_backend_sched_copy_input`, where the delivery owns the pipeline in-place consume, the Meta `stage_input` ring,
+five `moe_cache_*` hooks, the pruned expert upload (**itself an async host read — the union must make it return
+`true`**) and the `GGML_SCHED_EVENTS` arm.  The two questions the maintainer owns: keep `GGML_SCHED_EVENTS` (or take
+upstream's `n_copies > 1`, retiring the measured 861 → 1072 t/s arm), and whether the auto-merged
+`llama-context.cpp` removal of the `pipeline_parallel` synchronize is safe with the delivery's ring underneath.  The
+A/B that settles either way is in D103.
 
-```bash
-cd ~/llama.cpp && git checkout rebase-261130/carry && git status --short   # must be empty
-next=$(git rev-list --reverse --no-merges master ^rebase-261130/carry | head -1)
-# expect 38b9cad71d14fa69b20393f42ebcd22ced77934e : quantize : make local const static for MSVC (#32902)
-```
+**Two method facts from this session** (`INVARIANTS.md` `r385`): a conflict hunk covers only the differing lines, so
+a region resolved from `ours` must be read to its **closing brace** (A106's `rope.cu` kept upstream's body after the
+hunk), and a union that appends one side's function after the other must close the first explicitly (A131's
+`test-alloc.cpp`).  Both were found only by the **whole-set build** — build the set after every union of a
+delivery-owned function, not once per hop.  `T-6` bit too: a mid-struct field shifted the Meta backend's positional
+initializer.
 
-Then climb as `PROCEDURE.md` §2 says, one merge + one ledger row per commit, `preserve.py` at every hop and a
-per-merge line-level check whenever a merge is more than trivial.  **The next decision stop is D103 (ord 135,
-`62d6c8cb3` *ggml: allow input async copies*), which is still `OPEN`** — probe it, abort, characterise it under
-"the STOP, characterised", and ask; do not resolve it.  D102's port-to-replay stays out of scope (`TODO` #401) and
-**no hop may flip `rs_replay`'s default**.
-
-**Do not re-ask, they are settled:** D110 (the revision advances per hop) and the `optional/` re-cut at every hop.
+**Do not re-ask, they are settled:** D110 (the revision advances per hop), the `optional/` re-cut at every hop, and
+D102 (the snapshot engine stays live; the replay port is `TODO` #401).
 
 ---
 
@@ -72,11 +71,11 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # = rebase-261130/recut (aa463c85b after hop 2)
-git rev-parse rebase-261130/carry^{tree}          # must equal release.json.tree (2026bee3d after hop 2); .tip is 7f4b20cca, same tree
+git log --oneline -1 rebase-261130/carry          # the climb's tip (5ca4e8640 after the hop-2 A section)
+git rev-parse rebase-261130/carry^{tree}          # 94b73781f (NOT release.json.tree: an A-only section moves no patch)
+jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
-git log --oneline -1                             # the hop commit (261130.013)
-jq -r '.release,.base,.tip,.tree' release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
+git log --oneline -1                             # the delivery repo's record commit (261130.014)
 ./wip/upstream-rebase-261130/scope.sh             # ~5 min; re-measures the surface, rewrites the TSVs
 ```
 
