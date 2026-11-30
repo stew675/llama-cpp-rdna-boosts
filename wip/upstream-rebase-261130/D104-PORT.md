@@ -86,7 +86,7 @@ the finished port tree as the resolution) is the LAST step, so no half-resolved 
 | stage | scope | state |
 |---|---|---|
 | **S1 build plumbing** | `ggml/cmake/common.cmake` (`ggml_cuda_fattn_instances` + the delivery's `iq4_nl` in `FA_TYPES` + a `fattn-mma-f16-band-*` glob), `ggml/src/ggml-hip/CMakeLists.txt`, `ggml/src/ggml-cuda/CMakeLists.txt` | **done** |
-| **S2 generator** | `generate_cu_files.py`: upstream's typed form + the delivery's extra types and its band/wide/GQA-6 additions | next |
+| **S2 generator** | `generate_cu_files.py`: upstream's typed form + the delivery's extra types and its band/wide/GQA-6 additions | **done** — 81 tile TUs (typed pairs, all head sizes), 81 vec, 162 mma + band (runtime-typed), the GQA-6 fold; committed as `c1c1fc5d9` |
 | **S3 `fattn-common.cuh`** | upstream's `flash_attn_load_tile_impl` matrix as the base; re-home C1-C6 | TODO |
 | **S4 `fattn-vec.cuh`** | the delivery's 12-line delta | TODO |
 | **S5 tile family** | `fattn-tile.cuh`/`.cu`: typed cases, GQA-6 fold, the tile loader split, `q_global` | TODO |
