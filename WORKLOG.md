@@ -103,8 +103,9 @@ verify nor debt `--strict` fails), and its docstring + `AGENTS.md`'s credit sect
 the layer tree; `wip/` is never applied) and a CAMPAIGNS row; `beta/` is empty and its README says why.  ③ the
 allowlist row was **deleted** (`patches/BLOCK-CLOSURE-ALLOW.tsv` records why, "no rows at r383") and `TODO` #400 was
 closed with it — the writer-driven pool was a layering workaround, not a requirement.  ④ the doc pass landed:
-`patches/README.md`'s **layer sections** (one per block, the r382 feature-block notes kept below under the old
-numbering with the `old -> new` map), `README.md`'s block table, `MANIFESTS.md`'s apply order (dated per-block
+`patches/README.md` rebuilt as a per-block **content** reference (the maintainer's review: it had read like a
+worklog -- the dated narratives moved to `archive/docs/patch-notes-history.md` and each block now carries an
+inventory of what it adds, its knobs, its notes and its gate), `README.md`'s block table, `MANIFESTS.md`'s apply order (dated per-block
 verification rows kept as history), `AGENTS.md`'s numbering section + credit section + the `patches/` layout row,
 `INVARIANTS.md` (r383), `TODO` #397 closed as done-by-construction, and the stale block counts in
 `make-patches.sh`/`validate-set.sh`/`gate-per-block-build.sh`.

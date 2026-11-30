@@ -471,7 +471,7 @@ equals `~/llama-restructure`'s; `check-rung-file-sets.py` per rung; closure chec
 | 4.5 `validate-set.sh` | ✅ green, and **`BLOCK_CLOSURE_STRICT=1` green** (0 unexplained) | the credit decision: trailers dropped, `CONTRIBUTORS.md` is the register (`register` form), block 0009 keeps the `author` form via `BLOCKS.tsv`'s optional 4th column (WORKLOG 261129.040 §1) |
 | 4.6 optional / beta re-cut | ✅ 0100 + 0101 re-cut, both applying, the cumulative tree **builds** (`gate-optional-build.sh` PASS) and `0101`'s gate reads 14/14; the two-arm server moved back to `wip/prefill-decode-arms/` (never applied) | `beta/` is empty; STATUS block in the moved README (WORKLOG 261129.040 §2) |
 | 4.7 build + gates | ✅ | build green 0 warnings; text `1c5d32ac537d`/`1c5d32ac537d`/`923e256a18a4`; KLD `0.000000`/`100 %`; layer closure 66 |
-| 4.8 docs | ✅ | `patches/README.md` layer sections (+ the r382 notes kept below with the `old -> new` map), `README.md`'s block table, `MANIFESTS.md` apply order, `AGENTS.md` numbering + credit + layout, `INVARIANTS.md` (r383), `TODO` #397/#400 closed, `CONTRIBUTORS.md` re-pointed |
+| 4.8 docs | ✅ | `patches/README.md` rewritten as a per-block CONTENT reference (inventory + knobs + notes + gate per block; the r382 per-feature notes moved to `archive/docs/patch-notes-history.md` with the `old -> new` map), `README.md`'s block table, `MANIFESTS.md` apply order, `AGENTS.md` numbering + credit + layout, `INVARIANTS.md` (r383), `TODO` #397/#400 closed, `CONTRIBUTORS.md` re-pointed |
 
 The `BLOCK-CLOSURE-ALLOW.tsv` row is now **vacuous** (R2(c) moved the `kv_pool_invalidate()` calls to 0014; the cut
 reads 0 with `--allow /dev/null`), so it is deleted with the decision recorded, per that file's own rule.
