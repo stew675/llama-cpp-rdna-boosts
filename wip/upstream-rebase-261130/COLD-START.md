@@ -36,7 +36,8 @@ instances, the loader-matrix layout, and the port's two traps.
 * `preserve.py` now judges FUNCTION, and proves a rename reachable at both points (a rename nothing can select is
   LOST; a kernel never reachable at either point is dead weight to REMOVE).  It found two such sets — 12 `f8_e4m3`
   tile instances and 864 mixed tile pairs — both recorded in `TODO` #403 for removal, which needs a generator +
-  CMake change and is asked before it is cut.
+  CMake change and is asked before it is cut.  **Do not remove the `f8_e4m3` ones during the climb**: a commit still
+  ahead references `f8_e4m3`, so today's reachability verdict is not the final tree's (`TODO` #403 says so).
 
 **NEXT ACTION — the ladder resumes: `A160`**, i.e. the next upstream commit after `94a1e4b72` on the pinned
 snapshot.  `DECISIONS.md` has **D105 OPEN** (ord 183, BF16 `src1` into F32-only delivery kernels), so a hop will

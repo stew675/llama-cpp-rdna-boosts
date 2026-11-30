@@ -487,6 +487,13 @@ with no tile TU (`GGML_CUDA_FA_QUANTS=f8_e4m3-f8_e4m3` would otherwise hit the f
 keep the mma/vec TU as the requirement and make the tile TU optional per combination.  A generator + CMake change,
 not a block change: ask before cutting it, since it changes the instance set a release ships.
 
+**⚠️ DO NOT remove the `f8_e4m3` instances yet, even though they read dead (the maintainer, 2026-11-30).**  A commit
+still ahead in the 261130 climb *references/uses* `f8_e4m3`, so the reachability proof is a statement about the
+tree as it is TODAY, not about the tree the climb ends on: removing them now would pre-empt a later hop and make
+that hop's own port harder for no gain.  The removal is therefore gated on the climb finishing (or on that commit
+landing and being re-measured), and this row is the campaign that owns it.  The same caution applies to the 864
+mixed tile pairs, which are dead by construction (one K/V type) rather than by a future reference.
+
 **Re-entry condition:** the next FA touch on this seam, or a q8_0-KV prefill measurement that matters to a release
 gate.  **Records:** `wip/upstream-rebase-261130/D104-PORT.md` (the S9 read), `DECISIONS.md` D104 (the decision and
 the priority), `wip/upstream-rebase-261130/LEDGER.md` (`A159`).
