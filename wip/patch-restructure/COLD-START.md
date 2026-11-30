@@ -13,7 +13,7 @@ each task stands. Everything else is detail.**
 | **T2** layer map + numbering | ✅ **accepted** (574 files / 1 590 symbols, 0 unassigned) |
 | **T3** seam scaffolding | ✅ **ACCEPTED 2026-11-29** |
 | **T4** debt payment | ✅ **ACCEPTED 2026-11-29.** Expert-cache step (12 inversions → `INVERT 0`), GDN step, **9 of 9 hosted pairs**, the stale `gate-mwr-exact` anchor re-baselined, `measure.py --relocate` (tree-truthful index) reading **66** on the restructured tree, and the measurement that the family *moves* are no-ops. Dev tree reached `d04cd31ba` |
-| **T5** runtime features + loader seams | 🟡 **IN PROGRESS — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  **0014 streamed KV is COMPLETE** (7 slices, **1 897 lines out of `src/llama-kv-cache.cpp` (5094 → 3197, 37 %)**), and **0015/0009's loader side is out** (1 170 lines, `llama-model-loader.cpp` 3783 → 2613, new TU `src/llama-expert-tier.cpp`), all gated.  Dev tree `fd38d2c64` |
+| **T5** runtime features + loader seams | 🟡 **IN PROGRESS — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  **0014 streamed KV is COMPLETE** (7 slices, **1 897 lines out of `src/llama-kv-cache.cpp` (5094 → 3197, 37 %)**), **0015/0009's loader side is out** (1 170 lines), plus **0012's state pipeline** (269), **0009/0005's context seams** (114) and the loader's **`mlock_ranges`** (125) — four new seam TUs, every slice gated.  `llama-kv-cache.cpp` 5094 → 3197, `llama-model-loader.cpp` 3783 → 2488, `llama-context.cpp` 7986 → 7603.  Dev tree `0979da764` |
 | **T6** block-closure checker | ✅ **ACCEPTED 2026-11-29** — `scripts/check-block-closure.py` + `validate-set.sh` check 11. **ADVISORY by default** (the r382 set reads 49 violations; zeroing them is T7's acceptance), `BLOCK_CLOSURE_STRICT=1` = the hard gate T7 makes default-and-green |
 | **T7** re-cut | ⬜ **ready to start** (T6 done).  Two NEW TUs must be placed into blocks by the re-cut, like `src/fusion-predicates.cuh` (decision 4): **`src/llama-kv-region.cpp`** (block 14's whole body, 2 062 lines) and **`src/llama-expert-tier.cpp`** (blocks 09/15's loader side, 1 203 lines).  Acceptance: `BLOCK_CLOSURE_STRICT=1 scripts/validate-set.sh` green (49 → 0) |
 | **T8** close the campaign | ⬜ |
@@ -37,7 +37,7 @@ Delivery-repo commits this campaign (newest first): `54f5af24` (gate-kv-residenc
 ## 2. The development tree
 
 `~/llama-restructure` — one long-lived path for the campaign (ccache keys on absolute paths). Branch `restructure`,
-**HEAD `fd38d2c64`**, applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree `c1d8dbbb…` == the
+**HEAD `0979da764`**, applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree `c1d8dbbb…` == the
 reference chain, so `bin-r382-ref` is a valid A/B partner). Build: `cd ~/llama-restructure && ~/bin/build-llama-rocm`
 (warm ~10 s–3 min). **Never** open `~/llama.cpp` (parked ladder) or `~/llama-scratch`.
 
@@ -56,31 +56,31 @@ the `get_n_kv` pad body + `graph_extra_entries` + `kv_n_pad_prefill_default` tha
 **0009** (~1 385, `gate-host-pool.sh` / `gate-moe-promise.sh`), **0005** (~1 051, `gate-gqa6-fold.sh` /
 `gate-prefill-logits.sh`).
 
-### The measured shape of what is left (2026-11-29, `diff -U0` against `919794500`, whole-definition vs
-### inside-method hunks) — READ THIS BEFORE CHOOSING THE NEXT SLICE
+### The measured shape of what is left (re-measured 2026-11-29 after slices 9-11) — READ BEFORE CHOOSING THE NEXT SLICE
 
-| file | added | hunks | **whole-definition** hunks | **inside-method** hunks |
-|---|---:|---:|---|---|
-| `src/llama-context.cpp` | 3 059 | 174 | **6 (394 lines)** — `state_stage` (270, 0012), `sched_alt_select` (115, 0010), 4 small | **168 (2 665 lines)** |
-| `src/llama-model.cpp` | 894 | 43 | 1 — `max_host_weight_tensor_bytes` (67) | 42 (827) |
-| `src/llama-graph.cpp` | 297 | 59 | 5 (26 lines total) | 54 (271) |
-| `src/llama-ext.h` | 159 | 8 | 0 (declarations only — this IS the seam surface) | 8 (159) |
-| `src/llama-cparams.h` | 22 | 5 | 0 | 5 (22) |
-| `src/llama-model-loader.cpp` | 667 remain | 27 | 0 after the 1 170-line move | 27 (667) |
+Remaining delivery lines in the five F5/F6 files (`diff -U0` against `919794500`, added lines):
 
-**Read:** the loader and the KV cache are done because their delivery code was *whole methods*.  `llama-context.cpp`
--- the biggest single prize left (3 059 lines) -- is the opposite: **168 statement-level splices**, which is the
-inventory's §4.3 warning confirmed by measurement.  So the cheap part of what is left is small (the 6 + 1 + 5 whole
-definitions, ~490 lines, free moves), and everything else is the slice-2/slice-6 shape at scale: pick a feature,
-extract its statements to a member in a delivery TU, and gate it with that feature's own gate
-(`gate-state-pipe` / `gate-seqpar` for 0012, `gate-graph-replay-width` / `gate-node-budget` for 0010,
-`gate-mtp-dev-rows` for 0013, `gate-gqa6-fold` / `gate-prefill-logits` for 0005, `gate-host-pool` /
-`gate-moe-promise` for 0009).
+| file | added | whole-definition hunks left | the rest |
+|---|---:|---|---|
+| `src/llama-context.cpp` | 2 543 | **5 (394 lines)** — the 2 789-line original minus the 269-line state pipe and the 114-line seams | **~2 100 lines in 160+ inside-method hunks** |
+| `src/llama-model.cpp` | 836 | 1 (`max_host_weight_tensor_bytes`, 19) — **NOT movable** (reaches `llama_model::impl`) | 42 hunks |
+| `src/llama-graph.cpp` | 261 | 5 (26 lines total) | 54 hunks |
+| `src/llama-ext.h` | 138 | 0 — declarations only (**this IS the seam surface**) | 8 hunks |
+| `src/llama-cparams.h` | 19 | 0 | 5 hunks |
+| `src/llama-model-loader.cpp` | 525 | 0 after the 1 170 + 125 moves | 50 hunks |
 
-**The predictor, measured over seven slices and now a law:** every block that was *already a whole function/member* moved
-for free (slices 1, 3, 4, 5, 7); the only interface came from the blocks that were *statements inside a function*
-(slice 2: 10 constructor inputs, found by the compiler in two build iterations; slice 6: 21 params over 10 members,
-of which one is a `std::function`).  Expect 0015's 679-line insertion to be the slice-2 shape.
+**The doors that are now closed by measurement** (do not re-open them by hoping): `llama_model::max_host_weight_tensor_bytes`
+needs `llama_model::impl`; the ~800-line batched state-I/O region (`llama_io_write_host`/`llama_io_read_host`, hunks
+of 282 + 289 + 230) extends classes that are **upstream's** and declared in the same TU; and the 281-line run at
+`llama-context.cpp` +2875 sits in the MIDDLE of `process_ubatch` with `alt`/`res`/`gf`/`gparams`/`status` consumed by
+the upstream code below it.  Each needs a *declaration or an upstream method's flow* moved, i.e. a re-expression of
+upstream code — outside this campaign's scope by rule 13.
+
+**So the remainder is one shape only: a self-contained sub-block inside an upstream method.**  The recipe that has
+worked (six times now): read the block, list what it reads from before / defines for after, extract it to a member
+in the matching seam TU, let the compiler name the interface, gate with that feature's own gate.  Suggested order by
+(lines ÷ gate cost): `llama-graph.cpp`'s 261 (gate `gate-prefill-logits`, ~3 min) → `llama-context.cpp`'s 0009
+host-pool block at +4234 (69, gate `gate-host-pool`) → the loader's 525 (gate `gate-host-pool` / `gate-kv-residency`).
 
 **Per-slice acceptance:** build green; the feature's own gate; the three text arms; `gate-prefill-logits.sh` **only
 when the slice touches prefill code** (slice 4 did — the derived kq mask; slices 1-3, 5, 6, 7 did not, and that is

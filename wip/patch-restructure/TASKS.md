@@ -239,9 +239,11 @@ symbol-set equality for the family's TU (`ACCEPTANCE.md` §3).
 
 ## T5 — Move the runtime features and the model/loader seams  ·  needs T4
 
-> **Status 2026-11-29 (session 3): IN PROGRESS — 0014 streamed KV COMPLETE (7 slices, 1 897 lines out of
-> `src/llama-kv-cache.cpp`, 5094 → 3197, 37 %); next 0015 (GTT store).**  See `T5-INVENTORY.md` §5 for the per-slice log
-> (what moved, its interface cost, its gate) and `COLD-START.md` §3 for what is next and the slice shape to expect.
+> **Status 2026-11-29 (session 3): IN PROGRESS — 11 slices, 2 442 delivery lines moved into FOUR seam TUs.**
+> 0014 streamed KV is COMPLETE (`llama-kv-cache.cpp` 5094 → 3197); `llama-model-loader.cpp` 3783 → 2488;
+> `llama-context.cpp` 7986 → 7603; new TUs `llama-kv-region` / `llama-expert-tier` / `llama-state-pipe` /
+> `llama-context-seams`.  `T5-INVENTORY.md` §5 is the per-slice log (what moved, its interface cost, its gate);
+> `COLD-START.md` §3 has the re-measured remainder and the three doors measurement has CLOSED.
 > The decision that opened the task: **path (a), move the large F5/F6 bodies feature-by-feature** (the maintainer:
 > "it keeps the features self-contained and will make future rebasing far more mechanical ... more work now, but less
 > work in future"), T5 then T6 then T7.  First move: **0014 streamed KV**.  The measurement below is what the

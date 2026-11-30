@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.031 (r382) -- T5: the context's scheduling/mask seams (114) and the loader's `mlock_ranges` (125), and the two doors the remainder closes
+
+Two more free moves, both measured before the move and both gated by their own feature's instrument:
+
+* **`src/llama-context-seams.cpp`** (114 lines): `sched_alt_select`/`sched_alt_for` (block 09's second scheduler,
+  the one the host-resident MoE offload runs on), `kq_mask_kvs`/`kq_mask_packed_reachable` (block 05's derived
+  mask) and `verify_batch_width`.  `llama-context.cpp` **7717 → 7603**.  `gate-prefill-logits.sh` **0.000000 /
+  100.000 %**; the alt scheduler and the verify width are visible on the 35B arm.
+* **`lazy_read::mlock_ranges`** (125) out of the loader into `src/llama-expert-tier.cpp`.  `llama-model-loader.cpp`
+  **2613 → 2488**.  `gate-host-read-transport.sh` **PASS**, including the `mlock-hole` / `mlock-nohole` arms that
+  are exactly its oracle ("the `-lme` holes are left PAGEABLE", "322 MiB pinned of 47962 MiB holes").
+
+**T5 running total:** `llama-kv-cache.cpp` 5094 → 3197 (=0014 complete), `llama-model-loader.cpp` 3783 → 2488,
+`llama-context.cpp` 7986 → 7603, and four new seam TUs (`llama-kv-region`, `llama-expert-tier`, `llama-state-pipe`,
+`llama-context-seams`).  Nothing has needed a semantic decision; every slice was verified by its feature's gate.
+
+**Two doors this session closed by measurement** (they are why the remainder is not "more of the same"):
+`llama_model::max_host_weight_tensor_bytes` reaches `llama_model::impl` (defined in its own TU), and the ~800-line
+batched state-I/O region (`llama_io_write_host` / `llama_io_read_host`) extends classes that are **upstream's**,
+declared in the same file.  Both need a *declaration* moved, i.e. a re-expression of upstream code, which rule 13
+puts outside this campaign's scope.
+
 ## 261129.030 (r382) -- T5 continues (0012's state pipeline, 269 lines) and T6 gains the RATCHET: a new inversion fails, the 49 old ones do not
 
 `llama_context`'s staged state transport -- the contiguous run of whole members from `state_stage` to
