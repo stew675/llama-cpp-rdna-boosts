@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.025 (no release) — D104 port handed over at S3b: `carry` green at `A158`, the port staged on `rebase-261130/d104-port`, instruments and helper tools in place
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D104 DECIDED (option 1)**,
+[`D104-PORT.md`](wip/upstream-rebase-261130/D104-PORT.md) (stage table, per-mechanism checklist, measured build
+cost), `LEDGER.md` `P1`-`P4`, `COLD-START.md` (the position paragraph).  **No `patches/` or `release.json` change**,
+so no revision (D110).
+
+**State.**  `carry` = **`2ab780e9b`**, tree `a45c998f1`, green, clean — the ladder's next step is `A159`
+(`94a1e4b72`), i.e. D104 itself, which cannot be merged until the port is finished.  The port is staged on
+**`rebase-261130/d104-port`**: S1 build plumbing, S2 instance set, S3a `fattn-vec.cuh` + `fattn.cu`, S3b
+`fattn-common.cuh` — the last two verified by *compiling the headers on their own*, which is what caught a
+duplicate launch block a 3-way merge had left behind (**`INVARIANTS.md` r385 item 1**).
+
+**Baselines recorded before anything moved** (`~/.cache/rdna-boosts/gates/a159/`): the **134-line**
+`test-backend-ops perf -o FLASH_ATTN_EXT` matrix and the **7581/7581** correctness matrix, both on `2ab780e9b` —
+the r383 FA structure, i.e. the reference the port must not regress.
+
+**Three helper tools** now live in the campaign directory, so the next session does not re-derive them:
+`fa-3way.sh` (the 3-way of one FA file against the **ladder position** `c94333133`, without entering merge state),
+`fa-header-probe.sh` (compile one FA header with the build's own flags — the per-file check while the set cannot
+build), `fa134-ab.py` (the shape-by-shape A/B of two perf matrices, the T-30 instrument).
+
+**The port's shape, in one line.**  Tile takes upstream's typed instances cheaply (**81** TUs, fewer than the 120
+before); the mma family is converted to typed instances too, on the maintainer's priority — its runtime K/V dispatch
+is given up in exchange for convergence, with T-30's two-instantiation loader preserved inside the typed form and the
+runtime-dispatch variant kept as the documented revert point if the A/B reads against.  Measured cost of the whole
+conversion: **+1.6 min cold / +1.8 min per mma-header edit on 24 cores**.
+
+**Next:** S5 (`fattn-tile.cu` 2 regions, `fattn-tile.cuh` 28), then S6 (`fattn-mma-f16.cuh` 26 — the largest piece),
+then S8 regenerate + whole-set build, S9 the instruments, S10 the merge and the move of `carry`.
+
+---
+
 ## 261130.022 (no release) — docs convention: the maintainer's decisions are recorded in SUBSTANCE, never quoted
 
 `AGENTS.md` → *Editing the docs* gains the rule, and the live records are rewritten to it: **never quote the

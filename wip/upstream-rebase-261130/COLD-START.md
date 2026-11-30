@@ -13,39 +13,56 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30) — **`A158` is carried and green; the ladder is STOPPED at `A159`, where D104 is OPEN**
+## Where the ladder is right now (2026-11-30) — **D104 is DECIDED (option 1) and its port is under way on `rebase-261130/d104-port`; `carry` is green and stopped at `A159`**
 
-**`A080`-`A158` are carried and green.**  `rebase-261130/carry` = **`2ab780e9b`**, tree **`a45c998f1`**, clean, **no
-`MERGE_HEAD`**.  `A159` = `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*) is **D104**, probed and
-aborted cleanly — **27 conflicted paths, 70 content regions plus 17 path-level ones** — and its shape, its three
-options and what it owes are [`DECISIONS.md`](DECISIONS.md) §"D104 — the STOP, characterised".  **An `OPEN` entry at
-the stop point means STOP AND ASK: there is nothing to climb until the maintainer answers.**
+**`A080`-`A158` are carried and green.**  `rebase-261130/carry` = **`2ab780e9b`**, tree **`a45c998f1`**, clean, no
+`MERGE_HEAD`.  The ladder's next step is `A159` = `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*),
+which is **D104**: decided as **option 1** — upstream's typed-instance mechanism with the delivery's behaviour
+re-expressed inside it — and, on the maintainer's priority (runtime behaviour and correctness first, compile time
+acceptable), with **typed instances for both families**.
 
-* `release.json` = **`v18-d35dc4d9e-r385`**, `patches/` = hop 2's re-cut — **both unchanged by the `A` work**
-  (D110).  `rebase-261130/recut` names hop 2's re-cut (`aa463c85b`, tree `2026bee3d`) and is one hop stale by
-  design.
+**The port is staged on `rebase-261130/d104-port` (cut from `carry`) and `carry` is NOT touched until it builds and
+passes its instruments.**  The stage table, the per-mechanism checklist and the two structural findings are
+[`D104-PORT.md`](D104-PORT.md); in short:
+
+| stage | state |
+|---|---|
+| S1 build plumbing (`cmake/common.cmake`, both backend `CMakeLists`) | **done** (`aea908785`) |
+| S2 instance set, regenerated (81 typed tile TUs, 81 vec, mma unchanged in form) | **done** (`c1c1fc5d9`) |
+| S3a `fattn-vec.cuh` + `fattn.cu` (types threaded through the dispatcher) | **done** (`f9a18090a`) |
+| S3b `fattn-common.cuh` (the typed kernel contract + `launch_fattn`) | **done** (`d4f65d6d0`), parses clean |
+| **S5 tile family** `fattn-tile.cu` (2 regions) + `fattn-tile.cuh` (**28**) | **next** |
+| **S6 mma family** `fattn-mma-f16.cuh` (**26** regions) | after S5 — the largest single piece |
+| S8 regenerate + whole-set build · S9 the instruments · S10 merge `94a1e4b72` into the port branch, move `carry` | — |
+
+**Instruments already recorded** (on `2ab780e9b`, i.e. the r383 FA structure — the reference the port must not
+regress), in `~/.cache/rdna-boosts/gates/a159/`:
+`fa134-baseline-2ab780e9b.txt` (the 134-line `test-backend-ops perf` matrix) and
+`fa-correctness-baseline-2ab780e9b.txt` (**7581/7581** cases pass).  Compare with
+[`fa134-ab.py`](fa134-ab.py).
+
+* `release.json` = **`v18-d35dc4d9e-r385`**, `patches/` = hop 2's re-cut — **both unchanged by all of this**
+  (D110).  `rebase-261130/recut` names hop 2's re-cut (`aa463c85b`, tree `2026bee3d`).
 * **The next `B` owes a `patches/FILE-SET-RETIREMENTS.tsv` row** for the retired `GGML_SCHED_EVENTS` (block `0000`),
-  or `check-rung-file-sets.py` reads the env-var loss as unexplained.
-* `carry`'s tip also carries two delivery changes made outside a merge: the `fixups` commit (`5ca4e8640`) and the
-  `GGML_SCHED_EVENTS` retirement (`8b9a7f94c`, the maintainer's D103 ruling), plus one hand union that arrived as a
-  port (`A156`, `A158`).
-* Green at the stop: whole-set `all` build, H0 text arms (`1c5d32ac537d` 4B 1-GPU `-sm layer`, `627b2ebd7792`
+  and — from this port — for the two mechanisms it retires: the 512-head build-order hoist, and (if the typed
+  conversion lands as planned) upstream's 21 typed f16-f16 mma instance files.
+* Green at `carry`: whole-set `all` build, H0 text arms (`1c5d32ac537d` 4B 1-GPU `-sm layer`, `627b2ebd7792`
   35B-A3B `-ncmoe 24` 2-GPU `-sm tensor`), `preserve.py` **PASS** (0 lost).
 
-**NEXT ACTION — get D104's answer, then implement it.**  Whatever is decided, it owes the **134-shape
-`test-backend-ops perf -o FLASH_ATTN_EXT`** A/B against the r383 structure (`TRAPS.md` T-30: the two-instantiation
-`kv_rows` loader is worth up to 8× and no gate sees it) — and if option 1 is chosen, `generate_cu_files.py`'s
-instance forms are regenerated, never hand-merged (`TRAPS.md` T-8).  When the merge lands, the ladder continues at
-`A160` (the next `OPEN` decisions are D105 at ord 183 and the later ones — check `DECISIONS.md` before each rung).
+**NEXT ACTION — port S5, then S6** ([`D104-PORT.md`](D104-PORT.md) has the per-file checklist).  Use
+[`fa-3way.sh`](fa-3way.sh) to get each file's 3-way against the **ladder position** `c94333133`, resolve region by
+region with the delivery's own text as the reference, and [`fa-header-probe.sh`](fa-header-probe.sh) to compile the
+file on its own before moving on.  Then S8-S10: regenerate, whole-set build, the four instruments, and only then
+merge `94a1e4b72` into the port branch with the port tree as the resolution and move `carry`.
 
 **Do not re-ask, they are settled:** D110 (the revision advances per hop), the `optional/` re-cut at every hop, D102
-(the snapshot engine stays live; the replay port is `TODO` #401), D103 sub-question 1 (retire `GGML_SCHED_EVENTS`) and
-sub-question 2 (keep the `pipeline_parallel` bracket).
+(the snapshot engine stays live; the replay port is `TODO` #401), D103 (retire `GGML_SCHED_EVENTS`, keep the
+`pipeline_parallel` bracket), D104 (option 1, typed instances for both families, T-30's loader preserved) and the
+docs convention (decisions recorded in substance, never quoted).
 
 **`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream
-(`--after c94333133 2ab780e9b`), never `master`'s tip, or a clean hop reads 6 phantom losses.
-
----
+(`--after c94333133 2ab780e9b` while `carry` is at `A158`), never `master`'s tip, or a clean hop reads 6 phantom
+losses.
 
 ## Where the ladder was at the end of the hop-1 carry session (2026-11-30, superseded by the section above)
 
@@ -68,11 +85,12 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip (2ab780e9b = A158; the ladder is stopped at A159)
+git log --oneline -1 rebase-261130/carry          # the climb's tip (2ab780e9b = A158; A159 is the D104 port)
 git rev-parse rebase-261130/carry^{tree}          # a45c998f1 (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/d104-port       # the D104 port's tip (S3b = d4f65d6d0; carry is untouched)
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
-git log --oneline -1                             # the delivery repo's record commit (261130.016)
+git log --oneline -1                             # the delivery repo's record commit (261130.025)
 ./wip/upstream-rebase-261130/scope.sh             # ~5 min; re-measures the surface, rewrites the TSVs
 ```
 
