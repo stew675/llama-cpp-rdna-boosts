@@ -117,7 +117,33 @@ classified structural, so the expectation is ~44 colliding commits of small port
 | 2 | A076 | `8355b8862` | ui: remove the Matte theme and the Light surfaces setting (#32906) | 16 | `PASS` | — | clean |
 | 2 | A077 | `fd24ee26a` | opencl: fetch the Adreno binary kernel library at configure time for Windows on Snapdragon (#31759) | 4 | `PASS` | — | clean |
 | 2 | A078 | `c212d25ad` | server : preserve a prompt-cache entry until restores succeed (#32828) | 1 | `PASS` | H0 (build) | **PORT (union).**  Upstream stops releasing the cache entry's data inside `load()` (a failed restore must leave the entry usable); the delivery's spare-buffer pool released it mid-`load()` too.  Resolution keeps upstream's `const auto &` + no mid-`load()` release **and** the delivery's `recycle()` pair, moved to the point where the entry itself leaves the cache (beside `states.erase(it_best)`), which is the shape every other erase site in that TU already has.  Dropping `recycle()` would delete a delivery mechanism; keeping it where it was would keep the half-consumed-entry bug.  `llama-cli`/`llama-bench`/`test-backend-ops` build at A078 |
-| 2 | A079 | `d35dc4d9e` | GDN: use replay instead of rollback (#31669) | 52 | — | — | **STRUCTURAL STOP — D102** (merge probed, characterised and **aborted cleanly**; nothing staged, `carry` = `7edb54fa2` = A078).  Shape below |
+| 2 | A079 | `d35dc4d9e` | GDN: use replay instead of rollback (#31669) | 52 | `PASS` | H1 | **PORT (STOP resolved, D102 = option 1 — union, both engines, delivery behaviour preserved).**  20 conflicted files, every one a union; `.rs_replay` defaults OFF (the delivery's snapshot engine stays the live path), upstream's replay is behind the new `LLAMA_RS_REPLAY=1` A/B arm, and the port is out of scope (`TODO` #401).  `n_rs_batch` moves to op param **[3]** (upstream took [1] = n_pend, [2] = keep).  Evidence: **same-seed text pre-merge == post-merge** on GDN + `draft-mtp` 2-GPU (`50f9531775ec` both), `test-backend-ops -o GATED_DELTA_NET` **111/111** + `GATED_DELTA_NET_CACHE_FUSION` OK, `gate-spec-gdn-split.sh` **PASS** (one tail 16 for all four speculator sets, identical text, ngram non-vacuity 53.33 > 16.00), `gate-ckpt-reuse.sh` **PASS**, `gate-prefill-logits.sh` **mean KLD 0.000000 / top-p 100.000 %**, replay non-vacuity at `-lv 4` (`rs_replay = true` + `rs_seq replay`), H0 arms `b065f37593b3` / `4ac3a523160f`, `check-gpu-faults.sh` clean.  The union's per-file resolutions are below |
+
+### A079 — what the union cost, and the four places it needed reasoning (2026-11-30, hop 2)
+
+The bulk is **signature threading**: `n_rs_batch` and `rs_replay` are the same argument slot in a chain the
+delivery added one member to, so both are appended side by side through `cparams` → the five memory-context
+ctors (`llama-memory-recurrent`, `-hybrid`, `-hybrid-idx`, `-hybrid-iswa`) and their four `llama-model.cpp` call
+sites → `llama-graph`'s inp builders → the ggml op.  Four places needed a decision:
+
+1. **The op (`ggml.h`/`ggml.c`, block 0000's region).**  One `ggml_gated_delta_net_impl(…, pend_*, K,
+   n_rs_batch, keep)` with **both** public wrappers: upstream's `_ext(…, n_rs_batch, keep)` and the delivery's
+   `ggml_gated_delta_net(…, K, n_rs_batch)` (not deprecated in this tree — it is the live path).  Op params:
+   `[0] = K`, `[1] = n_pend`, `[2] = keep`, **`[3] = n_rs_batch`** — the delivery's value had to move out of
+   `[1]`, and the only reader in the tree is `gated_delta_net.cu`'s `keep_rs` line.
+2. **`cparams.rs_replay` is false by default** — upstream's arch list is kept verbatim but gated on the new
+   `LLAMA_RS_REPLAY` arm (read once as a value), so the delivery's text and its `n_rs_batch` semantics are
+   untouched by the re-base and the A/B (and #401) have their switch.
+3. **The two auto-merge defects that would have shipped silently** (T-3): `tests/test-backend-ops.cpp` lost the
+   delivery's `K` member, `op_desc`, `run_whole_graph` and the `max_nmse_err` override from *both* GDN test
+   classes, and 12 of upstream's case-list calls then bound a `bool` to `K` (→ `GGML_ASSERT(K >= 1)` at graph
+   build).  Both classes are restored from `HEAD` verbatim and upstream's 6 K==1 fused-cache shapes are added
+   beside the delivery's K>1 ones.  The `-lv 4`/`GATED_DELTA_NET` arm is what caught it — **an op matrix run is
+   not optional on a merge like this**.
+4. **`ggml-cuda.cu`'s 1854-line conflict** is the delivery's moved-out fusion dispatcher, not an upstream edit:
+   upstream's only change to that file is a 41-line replay input-cpy capture inside
+   `ggml_cuda_try_gdn_cache_fusion`, which block 10 moved to `gated_delta_net.cu` — ported there, otherwise the
+   `fused_cache.in_dst` fields that upstream's replay writes into would be dead.
 
 ### B1 — the work map (measured, 2026-11-30)
 

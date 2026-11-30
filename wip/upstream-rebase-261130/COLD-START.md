@@ -15,31 +15,44 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ## Where the ladder is right now (2026-11-30, end of the hop-2 carry session)
 
-**The ladder is STOPPED at `A079` = `d35dc4d9e` (*GDN: use replay instead of rollback*), and it is
-`DECISIONS.md` D102 that stops it — the entry is `OPEN` and its STOP is already characterised (§"D102 — the STOP,
-characterised"), so there is nothing to do but wait for the maintainer's answer.**
+**Hop 2's Phase A is DONE: the ladder carried `A074`-`A079` and `A079` (the structural stop) is RESOLVED under
+D102 = option 1 — the union, with the delivery's snapshot engine kept as the live path.**  `rebase-261130/carry`
+= **`038d01533`** (the `A079` merge), and it is green: same-seed text identical pre- vs post-merge
+(`50f9531775ec`, GDN + `draft-mtp` 2-GPU), `test-backend-ops -o GATED_DELTA_NET` 111/111,
+`gate-spec-gdn-split.sh` / `gate-ckpt-reuse.sh` / `gate-prefill-logits.sh` (KLD 0.000000) all PASS, H0 text arms
+`b065f37593b3` / `4ac3a523160f`, no GPU faults.
 
-`rebase-261130/carry` = **`7edb54fa2`** = `A078` (`c212d25ad`), tree unchanged in the files `patches/` owns except
-`tools/server/server-slot-sched.cpp` (A078's union).  **Hop 1 is closed**: `patches/` + `release.json` are re-cut
-at `239242322` (`v18-239242322-r384`, `.tip` `8cf9a98df`, tree `ebe249334`, `validate-set.sh` green, `preserve.py`
-PASS) and `carry` was re-pointed at `recut`.  Hop 2 has carried `A074`-`A078` (4 clean, 1 port) and built green at
-`A078`.
+**NEXT ACTION: `B2` — the re-cut at `P` = `d35dc4d9e`** (Phase B of `PROCEDURE.md` §3, exactly as hop 1's B1 —
+the method, the reverse-delta attribution trick and the orphan-split rule are in `INVARIANTS.md` `r384-wip`):
 
-**Answer D102 with option 1 (union) and the climb resumes at `A079`**: the merge was probed and aborted, so
-re-do `git merge --no-ff d35dc4d9e` and work the 20 conflicted files — 15 are pure signature threading
-(`n_rs_batch` **and** `rs_replay`, appended side by side through `cparams` → the memory contexts →
-`llama-graph` → the op), and the four that need thought are listed in the entry.  Upstream's CUDA replay preamble
-**auto-merged clean**, so the kernel side is the dispatch matrix (`KDA` × `keep_rs` × `replay`) — upstream's
-`GDN_LAUNCH` macro is where it goes.  Then `B2`/`C2` (re-cut at `P` = `d35dc4d9e`, `C2` takes `r385`, and the
-two `optional/` artifacts are re-cut **again** — that is settled policy, D110).
+```bash
+cd ~/llama.cpp
+T=$(git rev-parse rebase-261130/carry^{tree}); P=d35dc4d9e
+git checkout -B rebase-261130/recut "$P"
+for f in ~/llama-cpp-rdna-boosts/patches/*.patch; do GIT_EDITOR=true git am -3 "$f" || break; done
+test "$(git rev-parse HEAD^{tree})" = "$T" && echo "TREE ORACLE OK"
+python3 ~/llama-cpp-rdna-boosts/scripts/check-block-closure.py     # must print 0
+```
 
-**Settled at hop 1, so do not re-ask:** D110 — **the delivery revision advances per hop**; an `A`-only session (or
-one that stops before `B`/`C`) leaves `release.json` untouched.  **`optional/0100`+`0101` are re-cut at EVERY hop.**
+**Expect the same 20-file union to come back, now re-attributed to blocks** — `0000` (the op: `_impl`, both
+wrappers, `n_rs_batch` in op param **[3]**), `0005` (the GDN family: the CUDA kernel's `beta_sigmoid`/`s_ids`/
+`s_row_stride` arms beside `gdn_replay_args`, the chunked `src_pend` guard, the dispatch matrix, the
+`build_recurrent_attn` snapshot body + the `rs_replay` branch, `delta-net-base.cpp`), `0012` (cparams, the five
+memory ctors, `llama-graph`'s `s_copy_extra` beside `rep_n`/`rep_cols`, `rs_replay` defaulting OFF via the
+`LLAMA_RS_REPLAY` arm — the arm and its `DIAGNOSTIC.md` §35 section belong to block `0012`'s layer), `0007`/`0012`
+(the restored `test-backend-ops` GDN classes + upstream's K==1 cases), `0016` (nothing new), `0300` (nothing).
+Reverse-delta the later blocks' deltas out of `T` per file, as at B1; the **one thing that must NOT be
+reverse-delta'd away** is A079's own resolution (it IS `T`).
 
-The facts to carry into the next hop: the attribution method, the orphan-split rule (the r383 chain splits
-multi-line constructs across blocks and those commits do not compile — give the whole construct to the earliest
-block) and the three carry-resolution pieces that live in no patch — all in `INVARIANTS.md` `r384-wip` and
-`DECISIONS.md`'s B1 findings.
+Then `C2`: `make-patches.sh`, `make-release.sh` with `--release v18-d35dc4d9e-r385` (**D110: the revision advances
+per hop**), both `optional/` artifacts re-cut onto the new tree (settled policy), `validate-set.sh`,
+`preserve.py --before 919794500 f584ff670 --after d35dc4d9e rebase-261130/recut`,
+`check-rung-file-sets.py`, hop commit on `rebase-261130`, then `carry` re-pointed at `recut`.  Phase A resumes at
+`A080`; the next `OPEN` decision on the ladder is **D103** (ord 135).
+
+**Do not re-ask, they are settled:** D110 (revision advances per hop; an `A`-only session leaves `release.json`
+alone) and the `optional/` re-cut at every hop.  **D102's port-to-replay is out of scope — `TODO` #401 — and no
+hop may flip `rs_replay`'s default.**
 
 ---
 

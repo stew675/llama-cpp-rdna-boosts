@@ -922,3 +922,38 @@ where a **kill-switch, A/B arm, test hook or diagnostic** goes.  A kill-switch i
 it (`unset = on`, `0` = off) and must say what turning it off restores, because that is the only thing an A/B
 comparison can be anchored on.  A diagnostic must say what it makes observable and why the observation matters —
 a diagnostic that only prints is not worth a row.
+
+## 35. The GDN rollback engine: snapshot (default) vs upstream's replay (`LLAMA_RS_REPLAY`), block 05 (re-base 261130, D102)
+
+**What it is.**  A delta-net/KDA model that rolls back (any speculative decode: `--spec-type draft-mtp`,
+`ngram-*`, a DFlash drafter) does it one of two ways.  **The delivery's SNAPSHOT engine is the default**: the
+`GGML_OP_GATED_DELTA_NET` op keeps `K = n_rs_seq + 1` per-token state snapshots and a rollback restores one,
+bounded by `n_rs_batch` and the cell's `rs_max`.  **Upstream's REPLAY engine** (upstream `d35dc4d9e`, *GDN: use
+replay instead of rollback*) keeps no snapshots: the op carries the previous ubatch's pending inputs
+(`pend_k`/`pend_v`/`pend_gb`/`n_rep`) and replays them, so a rollback only drops pending tokens.
+
+**Why the switch exists.**  The re-base carries **both** engines (decision D102 = option 1).  Moving the delivery
+onto replay is deliberately **out of scope for the re-base**: replay is the cleaner mechanism, but its cost on the
+delivery's own shapes (the chunked GDN prefill, `n_rs_batch`, the extra-state snapshots, the streamed-KV pool) is
+unmeasured.  So the replay engine ships **compiled and off**, and this variable is the only way to reach it.
+
+| variable | default | what it does |
+|---|---|---|
+| `LLAMA_RS_REPLAY` | **unset (off)** | `1` lets `cparams.rs_replay` take upstream's auto-enable rule for the delta-net/KDA architectures when `n_rs_seq > 0`, i.e. the A/B arm selectable per run.  `0` or unset keeps the delivery's snapshot engine.  It is **read once per context** (a cached `getenv()` pointer is unsafe on Windows) and it only *gates* upstream's architecture list — it cannot enable replay on an architecture upstream does not list |
+
+**This is an A/B arm, not an end-user option.**  Nothing measures replay as a win on this delivery yet, so it is
+never default-on and nothing in `ENVIRONMENT.md` depends on it.  Its one obligation is **non-vacuity**: an arm
+that reads `LLAMA_RS_REPLAY=1` must show the engine really engaged, which is visible at `-lv 4` as
+`llama_context: rs_replay = true` and the memory module's `rs seg` tag (`... 4 rs_seq replay), R (f32): ...`).
+A run that prints `rs_replay = false` and no ` replay` tag has not tested the replay path, whatever its text says
+(`MANIFESTS.md`'s "a gate that cannot fire is not a pass").
+
+**What it cannot tell you.**  The two engines give *different* greedy text on a rollback shape (different
+arithmetic order), so cross-arm text identity is **not** a validity check here and must never be used as one —
+each engine is judged against itself.  The purity rules that do apply are unchanged (`GREEDY-PURITY.md` invariant
+1): a W = 1..8 batch must hash the same within one engine, whichever one is selected.
+
+**Where it lands.**  The switch is read in `src/llama-context.cpp`'s cparams block (block `0012`'s layer); the
+engine itself is block `0005`'s (the gdn op, the CUDA kernel's dispatch and `delta-net-base.cpp`'s graph
+builder).  The campaign that decides the delivery's future engine — and owes the A/B above — is `TODO` **#401**
+(`wip/upstream-rebase-261130/DECISIONS.md` D102 has the full register entry).

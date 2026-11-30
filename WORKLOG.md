@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.012 (no release) — hop 2 Phase A closes: D102 decided as the union, `A079` (upstream's GDN replay) resolved with the delivery's snapshot engine kept live, and the port filed as its own campaign (`TODO` #401)
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D102** (decided, and what
+landed), `LEDGER.md` `A079` + "what the union cost", `TODO.md` **#401**, `DIAGNOSTIC.md` §35.  **No `patches/` or
+`release.json` change**: Phase A only, so no revision is taken (D110).
+
+**The decision (the maintainer, 2026-11-30).**  Option 1: union, both engines compiled; **the delivery keeps its
+snapshot rollback as the live path** (`rs_replay` off by default), upstream's replay sits behind a new **A/B arm**
+`LLAMA_RS_REPLAY=1`, and **porting the delivery onto replay is out of scope for this re-base** — its own campaign,
+`TODO` #401, because replay is the cleaner mechanism but its side effects on the delivery's MTP/draft rollback,
+chunked prefill, `n_rs_batch` and extra-state snapshots are unmeasured.
+
+**What the union cost.**  20 conflicted files, every one a union (detail in the ledger): the op grows one
+`_impl` with **both** public wrappers and `n_rs_batch` moves to **op param [3]** (upstream took [1] = `n_pend`,
+[2] = `keep`); `rs_replay` is appended beside `n_rs_batch` through `cparams`, five memory-context constructors and
+four call sites; `llama-graph`'s rs input carries the delivery's `s_copy_extra` **and** upstream's
+`rep_n`/`rep_cols`; `delta-net-base.cpp` branches to upstream's `build_recurrent_attn_replay()` and keeps the
+delivery's snapshot body verbatim otherwise; the CUDA GDN kernel keeps its `beta_sigmoid`/`s_ids`/`s_row_stride`
+arms beside `gdn_replay_args`, skips the chunked path for a replay op and runs the full
+`KDA x keep_rs x replay` launch matrix; upstream's 41-line replay input-cpy capture is ported into the TU that
+block 10 moved it to.  **Two auto-merge defects were caught and fixed** (`INVARIANTS.md` T-3 class): the GDN test
+classes had silently lost `K`/`op_desc`/`run_whole_graph`/`max_nmse_err` — which then bound a `bool` to `K` and
+aborted in `ggml_gated_delta_net_impl` — and the fused-cache `in_dst` fields would have been dead.
+
+**The evidence.**  Same-seed greedy text is **byte-identical pre-merge vs post-merge** on a GDN + `draft-mtp`
+2-GPU shape (`50f9531775ec` both, `rs_replay` off) — that is the proof the re-base preserved the delivery's
+behaviour.  `test-backend-ops -o GATED_DELTA_NET` **111/111** and `-o GATED_DELTA_NET_CACHE_FUSION` OK (both
+engines' cases), `gate-spec-gdn-split.sh` **PASS** (one 16-token prefill tail for all four speculator sets while
+`n_rs_batch` reads 0/5/16/65, text identical, the n-gram arm non-vacuous at 53.33 vs 16.00), `gate-ckpt-reuse.sh`
+**PASS**, `gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p 100.000 %**, H0 arms `b065f37593b3` /
+`4ac3a523160f`, `check-gpu-faults.sh` clean.  The replay arm is **non-vacuous**: `LLAMA_RS_REPLAY=1` at `-lv 4`
+prints `rs_replay = true` and `rs_seq replay` from the memory module.
+
+**Next:** `B2`/`C2` — the re-cut at `P` = `d35dc4d9e` with `carry`'s tree as the oracle, then `release.json`
+=`r385` and the two `optional/` artifacts re-cut again (settled policy).  `COLD-START.md` carries the recipe and
+the expected per-block attribution.
+
+---
+
 ## 261130.010 (no release) — hop 2: A074-A078 carried (4 clean, 1 union port) and the ladder stops at A079, where upstream replaces the GDN rollback engine
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` hop-2 rows, `DECISIONS.md`

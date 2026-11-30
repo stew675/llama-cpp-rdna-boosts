@@ -987,3 +987,10 @@ value-gated, and `*_FUSE_*` changed from opt-in to kill-switch.  Give each new v
 **class**, plus a line in the relevant block's `patches/README.md` note — and follow the repo's convention:
 default-on if it helps, with the variable as the kill-switch that restores the old behaviour; default-off only
 for a known-risky correctness workaround.
+
+## 35. The GDN rollback engine (`LLAMA_RS_REPLAY`) — a diagnostic arm, not an end-user variable
+
+`LLAMA_RS_REPLAY` is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §35, **not here**: it selects upstream's
+replay engine over the delivery's default snapshot rollback for an A/B measurement, it is default-off, and
+nothing a user configures depends on it. This section exists only because the two catalogues share section
+numbers; it carries no end-user variable.

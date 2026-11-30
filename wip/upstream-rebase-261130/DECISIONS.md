@@ -253,6 +253,19 @@ So, concretely, for `A079` and the re-cut that follows it:
    (what the snapshot engine is buying, the A/B matrix, the side effects nobody has measured, then the one-way
    delete).  Nothing in this re-base may pre-empt that decision.
 
+**What landed at `A079` (carry `038d01533`, hop 2).**  The union above, in 20 conflicted files — 15 pure
+signature threading, 4 needing reasoning (the op's `_impl`/two wrappers and the `n_rs_batch` -> op param **[3]**
+move, `rs_replay` gated off, the two `test-backend-ops` classes the auto-merge silently shrank, and the 41-line
+replay input-cpy capture ported into the TU block 10 moved).  **The evidence that the delivery's behaviour did
+not move:** same-seed greedy text is byte-identical pre-merge vs post-merge on a GDN + `draft-mtp` 2-GPU shape
+(`50f9531775ec` both, `rs_replay` off); `test-backend-ops -o GATED_DELTA_NET` **111/111** (both engines' cases)
+and `-o GATED_DELTA_NET_CACHE_FUSION` OK; `gate-spec-gdn-split.sh` **PASS** (one 16-token prefill tail for all
+four speculator sets while `n_rs_batch` reads 0/5/16/65, text identical, the n-gram arm non-vacuous at 53.33 vs
+16.00 mean accept); `gate-ckpt-reuse.sh` **PASS**; `gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p
+100.000 %**.  **And that the replay engine is REAL, not merely compiled:** `LLAMA_RS_REPLAY=1` at `-lv 4` prints
+`rs_replay = true` and the memory module's `rs_seq replay` tag, i.e. the arm reaches upstream's code.  That is
+exactly the non-vacuity the arm exists for; **no A/B verdict is drawn from it** — that is #401's job.
+
 **What is owed by this hop, then, is not the A/B** (that moved to #401) **but the proof that the union changes
 nothing in the delivery's behaviour**: same-seed greedy text on the delivery's rollback shapes
 (`-sm tensor` 2- and 3-device, MTP/draft arms), `gate-spec-gdn-split.sh` (a speculator must not choose the prefill
