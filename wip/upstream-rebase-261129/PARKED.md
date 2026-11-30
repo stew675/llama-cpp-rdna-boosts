@@ -9,6 +9,16 @@ are not dependency-closed: block 09's `moe-expert-cache.cu` is byte-identical to
 the ladder tree) while defining none of them. Climbing further would have meant landing blocks 09+10+12+15 as
 one rung, and then meeting the same coupling again later.
 
+**Its working tree and branches are GONE (2026-11-30, the maintainer's instruction: "utterly broken, and I do not
+want it to interfere with the rebase that will occur later today based upon the restructured patch set").**
+`~/llama.cpp` was found on `rebase-r383` (`7a4213350`) with 77 index/worktree entries, 10 of them **unmerged**
+conflicted paths, an empty `.git/MERGE_HEAD` and a cherry-pick in progress — a conflict resolution abandoned
+mid-flight.  The exact bytes were salvaged, then deleted with the branches: **`rebase-r383` (`7a4213350`) and
+`wip-r05-port` (`cc2536fc4`) no longer exist**, five dead `/tmp` worktree registrations are pruned, and that checkout
+now holds the r383 consumer state (`rdna-boosts` at `f584ff670`) and upstream `master` only.  So the shas this file
+and `RUNGS.md` cite are **historical**: re-derive nothing from them, and start the re-base from the restructured patch
+set (`WORKLOG.md` 261130.001).
+
 **Successor campaigns:**
 
 | campaign | why |
