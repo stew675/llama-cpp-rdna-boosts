@@ -1,4 +1,4 @@
-From ee3b58109c98974b4265d13a2d39351cb8de26d6 Mon Sep 17 00:00:00 2001
+From d9da10f5f278932f8fb1a8d31e638e3e87e16954 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
@@ -99,10 +99,10 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-context.cpp               | 1061 ++++++++++++++++-
  tools/server/server-queue.cpp                 |   11 +
  tools/server/server-queue.h                   |    4 +
- tools/server/server-slot-sched.cpp            |  132 +-
+ tools/server/server-slot-sched.cpp            |  129 +-
  tools/server/server-slot-sched.h              |   36 +
  .../tests/unit/test_kv_keep_only_active.py    |   60 +-
- 97 files changed, 2180 insertions(+), 63 deletions(-)
+ 97 files changed, 2181 insertions(+), 59 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index 17c939a74..3a08ee05c 100644
@@ -435,7 +435,7 @@ index b44d61183..caa1b58fd 100644
          // backend without one must answer.
          size_t (*gtt_store_free_bytes)(ggml_backend_dev_t dev);
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 397c5b695..5a60308d6 100644
+index 82d6da178..ca44cadb3 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -171,6 +171,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
@@ -454,7 +454,7 @@ index 397c5b695..5a60308d6 100644
  static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
      ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
      for (ggml_backend_dev_t d : ctx->simple_devs) {
-@@ -1717,6 +1719,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1728,6 +1730,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          // TOKEN_SCATTER (sequence parallelism): contiguous token slices (equal, or one token more on the first
          // T % n devices) of a mirrored input -- or of a partial sum
          // whose all-reduce graph_compute turns into a reduce-scatter (assume_sync sees that one as mirrored
@@ -462,7 +462,7 @@ index 397c5b695..5a60308d6 100644
          if (tensor->op == GGML_OP_TOKEN_SCATTER) {
              const int axis = ggml_get_op_params_i32(tensor, 0);
              GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
-@@ -1725,6 +1728,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1736,6 +1739,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              for (int k = axis + 1; k < GGML_MAX_DIMS; k++) {
                  GGML_ASSERT(tensor->ne[k] == 1 && "token_scatter: the token axis must be the slowest dim");
              }
@@ -470,7 +470,7 @@ index 397c5b695..5a60308d6 100644
              ggml_backend_meta_split_state ret = {ggml_backend_meta_split_axis(axis), {0}, {1}, 1};
              const int64_t nt = tensor->ne[axis];
              for (size_t j = 0; j < n_bufs; j++) {
-@@ -2091,6 +2095,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -2102,6 +2106,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
      };
      // Resolve THIS tensor's cache version before the walk (TODO #330): a version switch here would move the
      // version the walk is about to fill, and the walk would then be stranded.  A switch is a search of the
@@ -478,7 +478,7 @@ index 397c5b695..5a60308d6 100644
      // one; under the pin a nested lookup only invalidates its own stale entry instead.
      const std::pair key = std::make_pair(tensor, assume_sync);
      auto * cache = &buf_ctx->split_state_cache[buf_ctx->split_state_cache_cur];
-@@ -2108,6 +2113,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -2119,6 +2124,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              it = cache->end();
              return;
          }
@@ -486,7 +486,7 @@ index 397c5b695..5a60308d6 100644
          int k_new = -1;
          for (int k = 0; k < buf_ctx->n_split_state_caches && k_new < 0; k++) {
              if (k == buf_ctx->split_state_cache_cur) {
-@@ -2182,6 +2188,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -2193,6 +2199,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
      const bool verify_hit = it != cache->end() && ss_verify && !ss_verify_active;
      if (it == cache->end() || verify_hit) {
          ss_verify_active = ss_verify_active || verify_hit;   // the recomputation's own source lookups are not verified
@@ -494,7 +494,7 @@ index 397c5b695..5a60308d6 100644
          const ggml_backend_meta_split_state ss = calculate_split_state();
          if (verify_hit) {
              bool same = ss.axis == c.axis && ss.n_segments == c.n_segments;
-@@ -2232,6 +2239,7 @@ static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
+@@ -2243,6 +2250,7 @@ static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
  // allocator has not given its inherited buffer yet.  Out of line on purpose: the hot dispatcher below
  // runs on every tensor of every graph allocation (~10k lookups per decode step under `-sm tensor`), so
  // it keeps the exact pre-#170 two-test shape and this path -- which only the #170 alias case and host
@@ -502,7 +502,7 @@ index 397c5b695..5a60308d6 100644
  #if defined(__GNUC__)
  #  define GGML_META_COLD __attribute__((noinline, cold))
  #else
-@@ -2649,6 +2657,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -2660,6 +2668,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
          // inside.  Whole rows are one description; the ragged ends are one plan call each (see set_row_clipped).
          const size_t row_stride = axis == GGML_BACKEND_SPLIT_AXIS_0 ? tensor->nb[1] : tensor->nb[2];
          // FLAT rows: a 3-D/4-D tensor's rows run on across the outer dimensions (they are contiguous), so the bound is
@@ -510,7 +510,7 @@ index 397c5b695..5a60308d6 100644
          const size_t ne_rows    = ggml_nbytes(tensor) / row_stride;
  
          size_t pos = offset;
-@@ -2690,6 +2699,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -2701,6 +2710,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
          return;
      }
  
@@ -518,7 +518,7 @@ index 397c5b695..5a60308d6 100644
      // replicated run (`mirrored`) is written to EVERY device because the plan names the one that reads it.
      for (const auto & p : ggml_backend_meta_plan_pieces(tensor, offset, size, __func__)) {
          const size_t j_first = p.mirrored ? 0 : (size_t) p.device;
-@@ -3218,6 +3228,7 @@ struct ggml_backend_meta_context {
+@@ -3229,6 +3239,7 @@ struct ggml_backend_meta_context {
      // chunked upload can then hand the NEXT chunk -- whose first bytes are real weight data -- to the
      // SYNCHRONOUS splice, and a synchronous write is not ordered against copies already queued on a device
      // stream: a late guard zeroes those bytes, so two loads of the same file produce different weights (each
@@ -526,7 +526,7 @@ index 397c5b695..5a60308d6 100644
      // segmented upload may still be in flight on a model/weights buffer"; the synchronous arm drains it
      // first, which also restores the intended ordering (guard first, real bytes after).
      bool                        seg_upload_async_pending = false;
-@@ -3369,6 +3380,7 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend);
+@@ -3380,6 +3391,7 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend);
  // Issue #308, kill switch: `GGML_META_SEG_DRAIN=0` restores the pre-fix ordering (the synchronous splice does
  // not wait for a queued async segmented upload) so the fix has an A/B and bisect arm.  The census
  // (`GGML_META_SEG_DRAIN_LOG=1`) prints one line per drain, because a fix whose firing is invisible cannot be
@@ -534,7 +534,7 @@ index 397c5b695..5a60308d6 100644
  static bool ggml_backend_meta_seg_drain_enabled() {
      static const bool on = [] {
          const char * e = getenv("GGML_META_SEG_DRAIN");
-@@ -3728,6 +3740,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
+@@ -3739,6 +3751,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
  
      // MIRRORED: a single contiguous copy per device covers the whole tensor.
      // Split op-offload (wip/tensor-split-expert-split): the tensor is uploaded whole and each device
@@ -542,7 +542,7 @@ index 397c5b695..5a60308d6 100644
      // host into the ring slot -- which keeps the transfer on the copy stream (queueable) instead of the
      // in-order spliced path, whose pre-upload host synchronize exposed it (§25).
      const size_t size = ggml_nbytes(input_cpy);
-@@ -5069,6 +5082,7 @@ static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
+@@ -5080,6 +5093,7 @@ static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
  
  // A split table must be servable on EVERY device before the ring is skipped, so this is all-or-nothing (and
  // "asked" -- a split of devices that do not implement the query keeps the ring as before).
@@ -550,7 +550,7 @@ index 397c5b695..5a60308d6 100644
  // input over only if ALL of them can (a mixed outcome would leave one device reading an arena nobody
  // filled).
  static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const struct ggml_tensor * weight,
-@@ -5096,8 +5110,11 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
+@@ -5107,8 +5121,11 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
      return all;
  }
  
@@ -562,7 +562,7 @@ index 397c5b695..5a60308d6 100644
  static bool ggml_backend_meta_moe_cache_in_place(ggml_backend_t backend, const struct ggml_tensor * weight,
          const struct ggml_tensor * weight_cpy, int64_t n_tok) {
      if (weight == nullptr || weight_cpy == nullptr || weight->ne[2] < 1) {
-@@ -5287,6 +5304,7 @@ static bool ggml_backend_meta_moe_cache_remap(ggml_backend_t backend, const stru
+@@ -5298,6 +5315,7 @@ static bool ggml_backend_meta_moe_cache_remap(ggml_backend_t backend, const stru
          }
          if (!simple_backend->iface.moe_cache_remap(simple_backend, weight, simple_tensor, ids_j, check_only)) {
              // Short-circuit BOTH passes: on the check pass one device's no is the whole answer, and on the
@@ -1090,10 +1090,10 @@ index 9eccd3560..98f8e0745 100644
      // ggml_cuda_flash_attn_ext_get_f16_extra_data).  Every other backend keeps its allocation.
      const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 5da926a52..8ea066fda 100644
+index 943c13f87..390656372 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
-@@ -481,6 +481,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
+@@ -614,6 +614,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
          // H * n_seqs of 5..7 is unmeasured and takes the sequential kernel.
          // This does NOT reintroduce the issue-#309 impurity: n_seqs is a property of the batch, not of a
          // speculator (a draft/verify batch on one sequence keeps n_seqs == 1), and n_rs_batch is not read
@@ -3509,7 +3509,7 @@ index 764e1b1e9..aaa6d50cd 100644
              (kq_mask_multiseq_seen || !cparams.kq_mask_derived || kq_mask_kvs().empty() ||
               !llama_kv_cache::kq_mask_derived_multiseq_enabled());
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 5a849bb6f..633d8f1c9 100644
+index 9d345c917..86bb24119 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -238,6 +238,7 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
@@ -3520,7 +3520,7 @@ index 5a849bb6f..633d8f1c9 100644
  //
  // Measured (Strix Halo, gfx1151, Qwen3.8 Flash-Next IQ4_NL, `--kv-unified`, ONE active slot, 15.5K depth):
  // plain decode `-c 32768` 11.0 t/s and 25 backend splits in the decode graph, against 32.5 t/s with
-@@ -703,6 +704,7 @@ llama_context::llama_context(
+@@ -724,6 +725,7 @@ llama_context::llama_context(
      // it.  For an M-RoPE model (Qwen3.x is IMROPE even for text) that is a batch carrying non-degenerate
      // 2-D positions, i.e. an image/audio chunk from a multimodal projector.  Two signals decide it:
      //   * `params.pos_2d` - the caller declares that 2-D positions can reach this context (`common` sets
@@ -3528,7 +3528,7 @@ index 5a849bb6f..633d8f1c9 100644
      //     never has to grow later;
      //   * `kq_mask_pos_2d_seen` - latched in decode() when a 2-D batch actually arrives from a caller that
      //     did not declare it, which forces one re-reserve with the packed mask.
-@@ -1226,6 +1228,7 @@ llama_context::llama_context(
+@@ -1248,6 +1250,7 @@ llama_context::llama_context(
          // wip/first-prefill-latency: reserve the wide prefill work region in the slab BEFORE the MoE
          // cache's priming sizing (during the warmup) places the arena.  `sched_reserve` has just measured
          // the widest compute layout, so its largest compute buffer is the wide view; pinning that much
@@ -3536,7 +3536,7 @@ index 5a849bb6f..633d8f1c9 100644
          // will use, instead of taking it and being evicted back on the first request.
          if (!model.moe_host_expert_bytes.empty()) {
              size_t wide_bytes = 0;
-@@ -1317,6 +1320,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -1339,6 +1342,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              // the probe graph could not be built or does not fit the scheduler's per-tensor tables.  Nothing
              // was verified, so the fused op is disabled (its unfused path is the reference); the reserve
              // that follows this probe reports the model's own graph as a hard failure if that does not fit
@@ -3544,7 +3544,7 @@ index 5a849bb6f..633d8f1c9 100644
              LLAMA_LOG_WARN("%s: %s: the probe graph could not be reserved, set to disabled\n", func, probe.name);
              enabled = false;
              return;
-@@ -1546,6 +1550,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -1568,6 +1572,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
  //     depends on the *cache* rather than only on the batch - which is why the decode() latch exists.
  //   * alibi, which encodes a *value* (the distance) rather than a predicate.
  // Every other reason the derived form is skipped is already covered without this predicate:
@@ -3552,7 +3552,7 @@ index 5a849bb6f..633d8f1c9 100644
  //     branch at all, so their reserve graph already holds the packed mask;
  //   * alibi, a multi-stream KV cache and a disabled flash attention disable the derived form globally
  //     (resolve_fused_ops()'s probe), so those reserves are packed anyway - the alibi term above is
-@@ -1554,11 +1559,13 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -1576,11 +1581,13 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
  //     pads to at least 256 cells, so the stride gate always holds (verified on gfx1100 with a
  //     text-only append at an off-stride position: every prefill graph logged DERIVED);
  //   * a `n_tokens <= 8` batch, and a multi-sequence batch of at most KQ_DERIVED_MULTISEQ_MIN_TOKENS (32)
@@ -3566,7 +3566,7 @@ index 5a849bb6f..633d8f1c9 100644
  void llama_context::sched_new(const sched_params & params) {
      // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
      if (sched && params.can_reuse(sched_params_cur)) {
-@@ -4678,6 +4685,7 @@ private:
+@@ -4700,6 +4707,7 @@ private:
  // as async copies into one reused pinned staging area, synchronize each backend once, and copy to the caller's
  // buffer on the host.  Restores are batched the same way through the same stage (llama_io_read_host, below;
  // LLAMA_STATE_ASYNC_READ=0 keeps their per-tensor synchronous sets).  States above LLAMA_STATE_ASYNC_MAX_MIB (default
@@ -3574,7 +3574,7 @@ index 5a849bb6f..633d8f1c9 100644
  //
  // Fold (r96, PR #189): the staging buffer (`state_stage`) is kept by the context across saves and rounded up to
  // 16 MiB, so a context holds the checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory
-@@ -4704,6 +4712,7 @@ static bool llama_state_async_enabled(size_t total) {
+@@ -4726,6 +4734,7 @@ static bool llama_state_async_enabled(size_t total) {
  // the next group's pack never overwrites a range a queued copy still reads; the SAVE side records one event per
  // (backend, group) AFTER that group's copies are queued and synchronizes it before the group is copied out (an
  // event re-recorded for a later group would move past the earlier one, hence one event per group); and a
@@ -3582,7 +3582,7 @@ index 5a849bb6f..633d8f1c9 100644
  // the single `llama_state_sync_all` path, exactly as before.  The restore side needs no events: it queues each
  // group's `set_async` and keeps the one-per-backend sync at the end.
  static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & sizes, size_t total) {
-@@ -4740,6 +4749,7 @@ static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & s
+@@ -4762,6 +4771,7 @@ static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & s
  //     the threads are where this box's win is and the streaming stores are free; three or more threads lose to two
  //     on a dual-channel DDR5 controller.
  // The copy is per group (see llama_state_pipe_groups), and the group loop stays the caller's: a group's device
@@ -3590,7 +3590,7 @@ index 5a849bb6f..633d8f1c9 100644
  // LLAMA_STATE_COPY_THREADS: 0 = the pre-r152 path (one plain memcpy per piece), 1 = streaming stores on one
  // thread, N = streaming stores on N threads (default 2).  States below 16 MiB keep the plain copy: the whole copy
  // is then a few hundred us and a thread hand-off costs more than it saves.
-@@ -4864,6 +4874,7 @@ struct llama_state_copy_job {
+@@ -4886,6 +4896,7 @@ struct llama_state_copy_job {
  // (~100 MB/s) against 21.9/38.9 ms for the same bytes over the host path.  Queue one band of pieces through the
  // context's pinned state stage and synchronize once per band instead: 14.7/17.2 ms, i.e. 150x, and the
  // single-device arm (which copies on the device and never reaches this) is unchanged at 3.0/3.2 ms.
@@ -3598,7 +3598,7 @@ index 5a849bb6f..633d8f1c9 100644
  // STAGE_MIB=0 which is the A/B arm).
  static bool llama_state_copy_staged(llama_context * lctx, const std::vector<llama_state_copy_job> & jobs) {
      static const size_t band_max = [] {
-@@ -4944,6 +4955,7 @@ static bool llama_state_copy_window_ok(const ggml_tensor * t, size_t off, size_t
+@@ -4966,6 +4977,7 @@ static bool llama_state_copy_window_ok(const ggml_tensor * t, size_t off, size_t
  }
  
  // whether a copy into `buf` has to be staged: the destination cannot copy on device (the meta backend), so
@@ -3914,10 +3914,10 @@ index d5ec13a77..1a392e94b 100644
      // `mlock` 1070-1282 t/s with a 13 t/s rep in one run and `MemAvailable` bottoming at 1.0 GiB (VmRSS
      // 76.1 GiB); `mlockr` 1250-1286 t/s flat, every rep.  `-lzm off` is the other stable arm (1263-1296).
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index 232a373a6..9f8ce4507 100644
+index ec794d754..5b856d115 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
-@@ -41,6 +41,7 @@ public:
+@@ -42,6 +42,7 @@ public:
      const layer_filter_cb & filter_recr,
                              /* the indexer cache exists only if this is given */
      const layer_filter_cb & filter_idx,
@@ -3926,10 +3926,10 @@ index 232a373a6..9f8ce4507 100644
                       int32_t kv_pool_cells = 0);
  
 diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
-index 393ffcb38..371203648 100644
+index e1d99003c..f44fc4f0c 100644
 --- a/src/llama-memory-hybrid.h
 +++ b/src/llama-memory-hybrid.h
-@@ -41,6 +41,7 @@ public:
+@@ -42,6 +42,7 @@ public:
                              /* layer filters */
      const layer_filter_cb & filter_attn = nullptr,
      const layer_filter_cb & filter_recr = nullptr,
@@ -4148,10 +4148,10 @@ index bfea61a0f..b4324eaa9 100644
          std::set<std::string>                  tensors;
          // tensors read into a private host buffer (not served from the mapping)
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 4d59ef801..318dfd831 100644
+index a89179000..752e2b981 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -1007,6 +1007,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -1059,6 +1059,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              // multiple of it, but never below lcm(blck_size, 64) (MMB needs K % 64 on the down).
              //
              // WHY: Flash-Next's 640-wide experts / shared expert otherwise split 256 / 384 at two devices -- the
@@ -4159,7 +4159,7 @@ index 4d59ef801..318dfd831 100644
              // (tensor_axis_0), so their SPLIT-AXIS boundaries stay identical and only the grouping changes.
              //
              // WHY OPT-IN (r338): the granularity IS the reduction's grouping, so enabling this moves the logits of
-@@ -2288,6 +2289,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2340,6 +2341,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
          std::vector<ggml_backend_buffer_ptr> bufs;
  
@@ -4168,7 +4168,7 @@ index 4d59ef801..318dfd831 100644
          // a host-pointer buffer over the mapping -- that is the whole point of `off` -- so it takes
          // the plain host-buffer path below and the loader reads its tensors into RAM.
          const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
-@@ -2322,6 +2325,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2374,6 +2377,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                  }
              }
  
@@ -4176,7 +4176,7 @@ index 4d59ef801..318dfd831 100644
              for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                  const auto * w = ml.get_weight(ggml_get_name(t));
                  if (w != nullptr) {
-@@ -2453,7 +2457,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2505,7 +2509,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -4186,7 +4186,7 @@ index 4d59ef801..318dfd831 100644
      // bytes than the same run without the exemption, not the whole expert set.
      if (use_mlock && !ml.no_alloc && !pimpl->mlock_mmaps.empty()) {
          size_t pinned = 0;
-@@ -2487,6 +2493,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2539,6 +2545,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      // TODO #135: refuse a degenerate `-sm tensor` spread of the host-resident expert tables (a silent ~5x
      // decode cliff).  It goes here, not earlier: a host-expert tensor does not have its host buffer until
@@ -4219,7 +4219,7 @@ index 55002df6a..d85b819a3 100644
          // shape r379-wip measured at 313 ms of enqueue, and what wip/state-stage-per-device/ replaces with one
          // region per device (so this line is also how the new path proves it ran).
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 2558da9bf..f933ab18d 100644
+index 318b89357..4de69a1ac 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -45,6 +45,7 @@ static constexpr int64_t HC_BF16_MAX_TOKENS = 16;
@@ -4299,10 +4299,10 @@ index 01336ece7..cc4426605 100644
  // WHY THIS EXISTS (wip/state-stage-per-device, STEP 1)
  //   A state copy's destination was always ONE device's pinned allocation, which every device of a `-sm tensor` split
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index cf3b44224..eccee173b 100644
+index 1b959d79d..f2b8bec77 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11845,6 +11845,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -11974,6 +11974,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
      // the 128-dim GQA dispatch: ratios 5, 6, 7 and 12 on 8 and 4 K/V heads with query widths 1..16 (9..16 are the
      // n-gram verify rows), q8_0 and f16 K/V, and at kv 4096 a 256-cell group masked for every row (the packed
@@ -4310,7 +4310,7 @@ index cf3b44224..eccee173b 100644
      // dispatcher/width coverage and `GGML_HIP_FA_BAND_WMMA_H128=1` runs the same cases through the band.
      for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
          for (int64_t nh : { 8, 4 }) {
-@@ -14269,6 +14270,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14416,6 +14417,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  
      // RDNA4 decode/verify band (fattn-common.cuh: ggml_cuda_fattn_band_wmma_applies): the band
      // folds the GQA group into ncols2 = 8.  A ratio above 8 (the qwen4exp head-256 gqa 12, issue
@@ -4318,7 +4318,7 @@ index cf3b44224..eccee173b 100644
      // the dst write; the CPU reference is the oracle for that masking.  nb <= 8 is the band's
      // decode/verify width range and kv % FATTN_KQ_STRIDE (256) == 0 is its alignment condition.
      for (int nb : {1, 3, 5, 8}) {
-@@ -14508,6 +14510,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14655,6 +14657,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      // The one derived shape that reaches the TILE launcher's GQA choice (r268): head 512 is above
      // RDNA3_5's WMMA cap (320) and above RDNA3_0's, and a fallback/WMMA-off layout sends every head
      // above the cap to the tile kernel.  K/V is FATTN_KQ_STRIDE-aligned and the GQA ratio is even, so
@@ -4326,7 +4326,7 @@ index cf3b44224..eccee173b 100644
      // on gfx1201 (cap 576) the MMA kernel answers it instead, which is the other arm of the same
      // predicate.  Without this case the tile dispatch is reached only by an aligned derived op that
      // never occurs in the suite, so the change would ship with no oracle.
-@@ -14909,6 +14912,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15077,6 +15080,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  #endif
  
      // FLASH_ATTN_QSA (qwen4exp): the fused sparse attention reads only the indexer-selected
@@ -6318,7 +6318,7 @@ index f9d66be64..c6f9c9a12 100644
      // returns immediately if not sleeping
      // the server then stays awake until the caller calls release_inflight()
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 6f80aace7..955d5bc1e 100644
+index 952a78cb4..ee4783b9a 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -6,6 +6,10 @@
@@ -6484,29 +6484,19 @@ index 6f80aace7..955d5bc1e 100644
          SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
  
          const int64_t t_start = ggml_time_us();
-@@ -224,8 +321,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
-                 return false;
-             }
+@@ -250,6 +347,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
  
--            data.clear();
--            data.shrink_to_fit();
-+            recycle(std::move(data));
-+            data = {};
-         }
+         prompt = std::move(it_best->prompt);
  
-         {
-@@ -242,8 +339,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
-                     return false;
-                 }
++        // the entry is only released once the WHOLE restore has succeeded (upstream #32828): a failure above
++        // leaves it in `states`, so its buffers must still be there for the next attempt.  The delivery's spare
++        // pool gets them here, at the same point the entry itself goes -- every other erase site does this.
++        recycle(std::move(it_best->data.main));
++        recycle(std::move(it_best->data.drft));
+         states.erase(it_best);
  
--                data.clear();
--                data.shrink_to_fit();
-+                recycle(std::move(data));
-+                data = {};
-             }
-         }
- 
-@@ -335,6 +432,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+@@ -329,6 +431,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
  
      bool update_cache = false;
  
@@ -6520,7 +6510,7 @@ index 6f80aace7..955d5bc1e 100644
      // if a specific slot is requested, use it (still goes through cache update logic below)
      if (task.id_slot != -1 && !slots.empty()) {
          // note: allow id_slot to be out of bounds (wrap around)
-@@ -350,9 +454,17 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -344,9 +453,17 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
          if (ret) {
              // a busy slot is returned untouched, the caller defers the task
              if (ret->is_processing) {
@@ -6539,7 +6529,7 @@ index 6f80aace7..955d5bc1e 100644
              SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
          }
      }
-@@ -429,11 +541,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -423,11 +540,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
      }
  
      if (ret == nullptr) {

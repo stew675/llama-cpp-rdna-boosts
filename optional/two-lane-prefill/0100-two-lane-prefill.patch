@@ -1,4 +1,4 @@
-From f7ee2c4e921df7d9ef485faa34296da7379e91d0 Mon Sep 17 00:00:00 2001
+From f001e23848f8807beece91e79ef6871df1431cc9 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 16:50:09 -0600
 Subject: [PATCH] rdna-boosts: block 0100: two-lane prefill for a draft-mtp
@@ -1240,10 +1240,10 @@ index 5254c50db..5e3e9eea6 100644
      LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
      LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index cc65c82e4..906d27d65 100644
+index 670dd9200..1a0fdefca 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1773,6 +1773,74 @@ void llama_context::sched_reserve() {
+@@ -1795,6 +1795,74 @@ void llama_context::sched_reserve() {
          }
      }
  
@@ -1318,7 +1318,7 @@ index cc65c82e4..906d27d65 100644
      // wip/moe-verify-fusions (narrow-2): re-affirm the pinned narrow-2 floor for the MTP draft context
      // from its measured compute size.  The region is established lazily on the draft's first allocation
      // (its widest reserve); this keeps the pin at least as large as that layout.  A no-op for the target
-@@ -1892,6 +1960,10 @@ uint32_t llama_context::n_ubatch() const {
+@@ -1914,6 +1982,10 @@ uint32_t llama_context::n_ubatch() const {
      return cparams.n_ubatch;
  }
  
@@ -1329,7 +1329,7 @@ index cc65c82e4..906d27d65 100644
  uint32_t llama_context::n_seq_max() const {
      return cparams.n_seq_max;
  }
-@@ -2750,7 +2822,7 @@ bool llama_context::set_adapter_cvec(
+@@ -2772,7 +2844,7 @@ bool llama_context::set_adapter_cvec(
      // one), so 512 MiB is comfortably below anything worth reclaiming.
      static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
  
@@ -1338,7 +1338,7 @@ index cc65c82e4..906d27d65 100644
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
          ret = GGML_STATUS_FAILED;
-@@ -2889,7 +2961,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2911,7 +2983,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
      // post-prefill re-arm sizes against the FULL (disarmed) arena instead of the ring-reduced one.  It does
      // NOT piggyback on the compute-buffer drop: the drop only fires when the work boundary actually grew,
      // while the ring is used on every wide pass.  `stage_set` is a no-op when the state already matches.
@@ -1351,7 +1351,7 @@ index cc65c82e4..906d27d65 100644
          const bool ring_arm = ubatch.n_tokens >= 64;
          // wip/slab-ring-region (issue #164): the narrow -> wide drop below exists only to force the wide
          // view to re-place ABOVE a carved stage region so the ring arms.  When the slab carved no hole
-@@ -2921,7 +2997,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2943,7 +3019,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              ggml_backend_sched_drop_buffers(sched.get());
          }
      }
@@ -1360,7 +1360,7 @@ index cc65c82e4..906d27d65 100644
          ggml_backend_sched_drop_buffers(sched.get());
          // re-reserve the widest post-prefill (verify) layout so the first decode graphs fit.
          // The reserve must use the CURRENT ubatch's sequence count, not a fixed 1: the memory context
-@@ -3034,33 +3110,35 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3056,33 +3132,35 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          }
      }
  
@@ -1404,7 +1404,7 @@ index cc65c82e4..906d27d65 100644
  
          //const auto t_start_us = ggml_time_us();
  
-@@ -3085,7 +3163,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3107,7 +3185,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                  ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use);
              }
          }
@@ -1413,7 +1413,7 @@ index cc65c82e4..906d27d65 100644
          if (is_draft) {
              for (const auto & d : model.devices) {
                  ggml_backend_dev_slab_compute_narrow2(d.dev, false);
-@@ -3098,19 +3176,39 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3120,19 +3198,39 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -1454,7 +1454,7 @@ index cc65c82e4..906d27d65 100644
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-@@ -3523,8 +3621,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3545,8 +3643,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      llama_memory_context_ptr mctx;
  
@@ -1484,7 +1484,7 @@ index cc65c82e4..906d27d65 100644
          if (!mctx) {
              return -2;
          }
-@@ -3590,11 +3708,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3612,11 +3730,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      }();
  
      // complete the async device->host readbacks issued for one ubatch
@@ -1498,7 +1498,7 @@ index cc65c82e4..906d27d65 100644
          if (backend != nullptr) {
              ggml_backend_synchronize(backend);
          }
-@@ -3634,65 +3752,59 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3656,65 +3774,59 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
      }
  
@@ -1612,7 +1612,7 @@ index cc65c82e4..906d27d65 100644
          auto * t_logits  = res->get_logits();
          auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
          auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
-@@ -3702,8 +3814,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3724,8 +3836,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
  
          // extract logits
@@ -1623,7 +1623,7 @@ index cc65c82e4..906d27d65 100644
              GGML_ASSERT(backend_res != nullptr);
              GGML_ASSERT(logits.data != nullptr);
  
-@@ -3718,7 +3830,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3740,7 +3852,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          // extract embeddings
          if (embd.data && t_embd && n_outputs > 0) {
@@ -1632,7 +1632,7 @@ index cc65c82e4..906d27d65 100644
              GGML_ASSERT(backend_embd != nullptr);
  
              switch (cparams.pooling_type) {
-@@ -3746,9 +3858,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3768,9 +3880,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                          // output dimension, which differs from input dimension for deepstack models (e.g. qwen3vl)
                          const uint32_t n_embd_out = hparams.n_embd_out();
  
@@ -1645,7 +1645,7 @@ index cc65c82e4..906d27d65 100644
  
                              embd_seq_out[seq_id].resize(n_embd_out);
                              ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_embd_out*seq_idx)*sizeof(float), n_embd_out*sizeof(float));
-@@ -3761,9 +3873,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3783,9 +3895,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
                          const uint32_t n_cls_out = hparams.n_cls_out;
  
@@ -1658,7 +1658,7 @@ index cc65c82e4..906d27d65 100644
  
                              embd_seq_out[seq_id].resize(n_cls_out);
                              ggml_backend_tensor_get_async(backend_embd, t_embd, embd_seq_out[seq_id].data(), (n_cls_out*seq_idx)*sizeof(float), n_cls_out*sizeof(float));
-@@ -3777,7 +3889,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3799,7 +3911,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
  
          // [TAG_EXTRACT_TARGET_EMBEDDINGS]
@@ -1667,7 +1667,7 @@ index cc65c82e4..906d27d65 100644
          const bool layer_inp_read = extract_all_idxs;
          bool nextn_read = false;
  
-@@ -3785,12 +3897,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3807,12 +3919,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
          {
              const bool masked    = cparams.embeddings_nextn_masked;
@@ -1682,7 +1682,7 @@ index cc65c82e4..906d27d65 100644
              // read back (its host rows stay stale).  Embedding (vision) rows are always read: under M-RoPE the text
              // after an image resumes at a jumped section-0 position, so the last image row can be the h(p - 1) of an
              // ingested row although its own position is below the threshold.  The scan runs only when the nextn rows
-@@ -3798,14 +3910,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3820,14 +3932,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              bool nextn_unneeded = false;
              if (nextn_rows && !masked && nextn_readback_skip) {
                  nextn_unneeded = true;
@@ -1702,7 +1702,7 @@ index cc65c82e4..906d27d65 100644
                      }
                  }
              }
-@@ -3814,10 +3926,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3836,10 +3948,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              if (nextn_rows && !write_h_nextn) {
                  if (nextn_unneeded) {
                      // the host row bookkeeping below is kept: embd_batch_idxs must stay aligned with the dense unmasked
@@ -1715,7 +1715,7 @@ index cc65c82e4..906d27d65 100644
                      GGML_ASSERT(backend_h != nullptr);
  
                      const uint32_t n_embd  = hparams.n_embd_out();
-@@ -3832,9 +3944,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3854,9 +3966,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
  
          if (extract_all_idxs) {
@@ -1727,7 +1727,7 @@ index cc65c82e4..906d27d65 100644
              embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
          }
  
-@@ -3842,54 +3954,160 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3864,54 +3976,160 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              const auto stride = n_vocab;
  
              // async copy the sampling data from the backend to the host
@@ -1924,7 +1924,7 @@ index cc65c82e4..906d27d65 100644
      } while (true);
  
      if (layer_inp_dev && ev_layer_inp_written) {
-@@ -4185,7 +4403,11 @@ ggml_backend_buffer_type_t llama_context::output_host_buft() const {
+@@ -4207,7 +4425,11 @@ ggml_backend_buffer_type_t llama_context::output_host_buft() const {
      return buft;
  }
  
@@ -1937,7 +1937,7 @@ index cc65c82e4..906d27d65 100644
      if (cparams.embeddings_layer_inp_dev) {
          return false;
      }
-@@ -4216,7 +4438,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
+@@ -4238,7 +4460,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
          const size_t dst_offset = token_offset * row_floats;
          GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
  
@@ -1946,7 +1946,7 @@ index cc65c82e4..906d27d65 100644
          GGML_ASSERT(backend != nullptr);
          // Tensor-split backends require a zero source offset.
          ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
-@@ -4356,6 +4578,18 @@ llm_graph_result * llama_context::get_gf_res_prev(bool alt) {
+@@ -4378,6 +4600,18 @@ llm_graph_result * llama_context::get_gf_res_prev(bool alt) {
      return res.get();
  }
  
@@ -1965,7 +1965,7 @@ index cc65c82e4..906d27d65 100644
  // pack sampler outputs into as few sequences as possible before using sequences without samplers
  static void ubatch_prepare_reserve(
                llama_ubatch                            & ubatch,
-@@ -4415,7 +4649,7 @@ static void ubatch_prepare_reserve(
+@@ -4437,7 +4671,7 @@ static void ubatch_prepare_reserve(
  
  ggml_cgraph * llama_context::graph_reserve(
          uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs_l, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
@@ -1974,7 +1974,7 @@ index cc65c82e4..906d27d65 100644
      LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs_l);
      GGML_ASSERT(n_outputs_l >= 1);
  
-@@ -4424,7 +4658,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4446,7 +4680,7 @@ ggml_cgraph * llama_context::graph_reserve(
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs_l);
      }
  
@@ -1983,7 +1983,7 @@ index cc65c82e4..906d27d65 100644
  
      // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
      for (auto & res : gf_res_prev) {
-@@ -4432,6 +4666,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4454,6 +4688,9 @@ ggml_cgraph * llama_context::graph_reserve(
      }
      gf_res_prev_active = nullptr;
      gf_res_prev_active_alt = nullptr;
@@ -1993,7 +1993,7 @@ index cc65c82e4..906d27d65 100644
  
      // store the n_outputs as it is, and restore it afterwards
      // TODO: not sure if needed, might simplify in the future by removing this
-@@ -4446,7 +4683,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4468,7 +4705,7 @@ ggml_cgraph * llama_context::graph_reserve(
  
      auto * res = gf_res_reserve.get();
  
@@ -2002,7 +2002,7 @@ index cc65c82e4..906d27d65 100644
  
      // The derived kq mask is a *per-batch* optimization, so a batch it cannot serve allocates the
      // packed mask, n_kv*n_tokens*2 bytes - and at a deep context that is hundreds of MiB, which a
-@@ -4494,9 +4731,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4516,9 +4753,9 @@ ggml_cgraph * llama_context::graph_reserve(
      // initialize scheduler with the specified graph
      if (split_only) {
          if (sizes) {
@@ -2014,7 +2014,7 @@ index cc65c82e4..906d27d65 100644
          }
      } else {
          // wip/moe-verify-fusions (narrow-2): the MTP draft context (identified by `ctx_other`, set for
-@@ -4515,7 +4752,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4537,7 +4774,7 @@ ggml_cgraph * llama_context::graph_reserve(
                  ggml_backend_dev_slab_compute_narrow2(d.dev, true);
              }
          }
@@ -2023,7 +2023,7 @@ index cc65c82e4..906d27d65 100644
          if (is_draft) {
              for (const auto & d : model.devices) {
                  ggml_backend_dev_slab_compute_narrow2(d.dev, false);
-@@ -4535,13 +4772,15 @@ llm_graph_params llama_context::graph_params(
+@@ -4557,13 +4794,15 @@ llm_graph_params llama_context::graph_params(
                          llm_graph_result * res,
                        const llama_ubatch & ubatch,
              const llama_memory_context_i * mctx,
@@ -2041,7 +2041,7 @@ index cc65c82e4..906d27d65 100644
          /*.backend_cpu =*/ backend_cpu,
          /*.cvec        =*/ cvec.get(),
          /*.loras       =*/ loras.get(),
-@@ -4598,6 +4837,15 @@ ggml_status llama_context::graph_compute(
+@@ -4620,6 +4859,15 @@ ggml_status llama_context::graph_compute(
          set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
      }
  
@@ -2057,7 +2057,7 @@ index cc65c82e4..906d27d65 100644
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-@@ -4608,6 +4856,29 @@ ggml_status llama_context::graph_compute(
+@@ -4630,6 +4878,29 @@ ggml_status llama_context::graph_compute(
      return status;
  }
  
@@ -2087,7 +2087,7 @@ index cc65c82e4..906d27d65 100644
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
-@@ -4641,7 +4912,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
+@@ -4663,7 +4934,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                  for (const auto & backend : backends) {
                      if (ggml_backend_get_device(backend.get()) == dev_layer) {
                          if (ggml_backend_supports_op(backend.get(), cur)) {
@@ -2096,7 +2096,7 @@ index cc65c82e4..906d27d65 100644
                          }
                      }
                  }
-@@ -7023,6 +7294,10 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
+@@ -7045,6 +7316,10 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
      return ctx->n_ubatch();
  }
  
@@ -2206,10 +2206,10 @@ index 3eb07ba04..8a684f44a 100644
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index a57ee19e6..08ccb9365 100644
+index 5f824e259..33a9431d6 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -75,6 +75,7 @@ struct llama_cparams {
+@@ -78,6 +78,7 @@ struct llama_cparams {
      ggml_type type_k;          // KV cache types, as handed to the memory module (the qwen4exp
      ggml_type type_v;          // QSA arm selection needs to know what the sparse kernel can read)
      bool pipeline_parallel;

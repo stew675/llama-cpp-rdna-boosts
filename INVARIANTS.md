@@ -4901,12 +4901,25 @@ diffstat moves by ≤ 4 lines and the applied tree is `T` byte-for-byte.
 
 **How to reproduce the attribution without re-deciding it.**  For a file the current block shares with LATER
 blocks, the block's content is `git show T:<file>` with `git diff <that block's old-chain commit> <old tip> --
-<file>` **reverse-applied** (`patch -R`; a file only the current block touches reverses to nothing, i.e. "take it
-from `T`").  The old-chain commit ids are `git log <old tip>`'s 19 rows, so the reversal *is* the attribution.
-Then audit: diff the result against the block's own patch and classify every differing line — at hop 1 the only
-classes were D101's `src[]` renumbering and this orphan split.  The final check is the tree oracle plus a per-block
-diffstat comparison against the old chain (a block whose hunk was swallowed shows up as a diffstat far from its
-old one, and as an EMPTY commit in the worst case).
+<file>` **reverse-applied** (a file only the current block touches reverses to nothing, i.e. "take it from `T`").
+The old-chain commit ids are `git log <old tip>`'s 19 rows, so the reversal *is* the attribution.  Then audit: diff
+the result against the block's own patch and classify every differing line — at hop 1 the only classes were D101's
+`src[]` renumbering and this orphan split.  The final check is the tree oracle plus a per-block diffstat comparison
+against the old chain (a block whose hunk was swallowed shows up as a diffstat far from its old one, and as an
+EMPTY commit in the worst case).
+
+**Reverse it with `git apply -R --3way`, never with `patch -R` (measured at hop 2, `gated_delta_net.cu`).**  A
+plain `patch -R` matches context fuzzily and accepts large offsets, so where `T`'s text has moved (the A079 union
+inserted lines inside every region `gated_delta_net.cu` cares about) it applied hunks **133-155 lines away from
+their context** and deleted unrelated delivery lines — including the first line of a two-line function signature
+and a `const bool` that a `return 0` then read.  No marker is left, so the damage is silent.  `git apply -R
+--3way` uses the old chain's blob ids from the diff's `index` line as the merge base, gives a **conflict block**
+where `T` really diverged, and the resolution of that block is "keep `ours`" — `T` is the oracle, so a carry
+resolution is never reverse-delta'd away (hop 2 had exactly two such conflicts, both A079's `n_rs_batch` → op param
+`[3]` line and its `if (chunked_on && src_pend == nullptr)` guard).  A hunk that is *legitimately* later-block
+content still reverses out — which is why the r383 chain's own orphan splits reappear in the re-cut's intermediate
+commits: that is the status quo (`r332`, no per-block build contract), not a defect, and only the constructs where
+upstream's new text landed *inside* the split are repaired.
 
 **Corollary — a carry's merge resolutions have no home in the patch set.**  Three pieces of `carry` content
 existed in no r383 patch at hop 1 (D101's slot policy, upstream's `MMVQ_PARAMETERS_RDNA1` row, the D101 named-slot

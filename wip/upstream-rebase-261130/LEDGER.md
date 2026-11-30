@@ -222,8 +222,6 @@ Two findings raised for the maintainer (both deferred, neither blocks the ladder
    (`llama-graph.cpp` x2, the inert probe).  Nothing can set it false in this tree (no env var, no CLI flag), so
    the `fused_lid == false` arm is unreachable — no defect, but the field is now a comment-only instrument.
 
-## Hop 2 — …
-
 ---
 
 ### B1 — the re-cut, carried out (2026-11-30, hop 1, session 3)
@@ -281,7 +279,73 @@ green; `preserve.py` PASS; closure 0.  **No gate is re-run at this hop and none 
 `T` byte-for-byte, whose gate ladder was established at `A073` (FA op matrix 7581/7581, derived arm 34/34, KLD
 0.000000, text arms) — this hop's claim is "the patch set reproduces `T` exactly", and that is what was measured.
 
-## Hop 2 — …
+## Hop 2 — B2/C2 (2026-11-30, hop 2, session 2): the re-cut at `d35dc4d9e`, and the artifacts
+
+`T` = `2026bee3dfade8699d172edbbdf059d4e7772eeb` (= `rebase-261130/carry`'s tree, the `A079` union).
+`P` = `d35dc4d9e` (tree `9b25f1aaa`).  **No tag, no push, no image: a hop is not a release.**
+
+### B2 — the re-cut, carried out
+
+`git checkout -B rebase-261130/recut d35dc4d9e`, then `git am -3` each block `0000…0017`, `0300`.
+**TREE ORACLE OK on the first complete pass** — `HEAD^{tree}` = `2026bee3d…` = `T`, byte for byte;
+`check-block-closure.py` **0**; **19 commits, none empty, and every block's file set is byte-identical to the r383
+chain's** (74/90/3/51/312/18/18/137/18/4/16/17/162/9/25/3/97/7/11 — no file moved across a block boundary, which is
+the direct check that the attribution did not shift).
+
+The probe's prediction held: the stops are the `A079` seam, once per layer that touches it.
+
+| block | files that conflicted | what the resolution was |
+|---|---|---|
+| `0000` | `ggml.h`, `ggml.c`, `ggml-vulkan-debug.cpp` | `T` with blocks `0003/0007/0012`'s deltas reversed out → one `ggml_gated_delta_net_impl(…, pend_*, K, n_rs_batch, keep)` behind **both** wrappers (`_ext(…, n_rs_batch, keep)`, `ggml_gated_delta_net(…, K, n_rs_batch)` not deprecated in this tree), op params `[0]=K [1]=n_pend [2]=keep [3]=n_rs_batch`; the Vulkan debug cloner clones whichever engine the op carries (`src[6] != nullptr`) — 0000 is the only block that touches that file, so it is taken from `T` |
+| `0001` | `ggml-cuda.cu` | one 1854-line conflict, and it is the delivery's **moved-out fusion dispatcher**, not an upstream edit: `T` minus `0007/0010/0012`'s deltas, which is what gives the file `ggml_cuda_graph_evaluate_and_capture(…, ggml_cuda_graph * graph)` (the delivery's keyed cache) with the matchers left to `ggml-cuda-try-fuse.cu` |
+| `0005` | `gated_delta_net.cu` | `T` minus `0007/0010/0012/0016`'s deltas.  **The two 3-way conflicts were both `A079`'s own resolution and both kept `T`'s text**: the `n_rs_batch` → op param `[3]` line, and `if (chunked_on && src_pend == nullptr)`.  Upstream's replay machinery lands here as its own content — `gdn_replay_args` + the build above the chunked dispatch, the `KDA × keep_rs × replay` launch matrix, and upstream's 41-line replay input-cpy capture (upstream's only edit to `ggml-cuda.cu`, ported into the TU `0010` moved `ggml_cuda_try_gdn_cache_fusion` to) |
+| `0007` | `tests/test-backend-ops.cpp` | `T` minus `0010/0011/0012`'s deltas — the restored GDN classes (`K`, `op_desc`, `run_whole_graph`, `max_nmse_err`) stay here, and upstream's six `K == 1` fused-cache shapes sit beside the delivery's `K > 1` ones |
+| `0012` | `gated_delta_net.cu`, `llama-context.cpp`, `llama-cparams.h`, `llama-graph.{cpp,h}`, `llama-memory-{hybrid-idx,hybrid-iswa,hybrid,recurrent}.{cpp,h}`, `llama-model.cpp`, `models/delta-net-base.cpp`, `models/qwen4exp.cpp` (15) | `T` minus `0013…0300`'s deltas where they exist (`llama-cparams.h`, `llama-graph.cpp/h`, `llama-memory-recurrent.*`, `delta-net-base.cpp` are 0012's alone → taken from `T` whole).  This is the signature-threading layer: `n_rs_batch` **and** `rs_replay` through `cparams` → the five memory ctors → the four `llama-model.cpp` call sites → `llama-graph`, `s_copy_extra` beside `rep_n`/`rep_cols`, the `rs_max` swap under `if (!rs_replay)`, and the `LLAMA_RS_REPLAY` arm (`DIAGNOSTIC.md` §35) read **once** as a value |
+| `0016` | `tools/server/server-slot-sched.cpp` | 0016 is the only block that touches it → taken from `T` whole (`std::min(n_batch_fill, n_batch_max)`) |
+| `0300` | — | applied cleanly (`ggml-backend-meta.cpp`'s hunks are elsewhere) |
+| `0002/0003/0004/0006/0008…0011/0013/0014/0015/0017` | — | applied cleanly (this hop's upstream delta does not reach their regions the way hop 1's `239242322` did) |
+
+**Method note (measured, `INVARIANTS.md` `r384-wip`).**  The reversal must be `git apply -R --3way`, **not**
+`patch -R`: on `gated_delta_net.cu` a fuzzy `patch -R` applied hunks up to **155 lines** from their context and
+silently deleted delivery lines (half a function signature, a `const bool` its `return 0` read).  The 3-way form
+leaves a conflict block exactly where `T` really diverged, and "keep ours" is the carry resolution.  The two
+conflicts it reported on that file are the only two, and both are `A079`'s.
+
+**Per-block diffstat vs the r383 chain** (the check that a hunk was not swallowed): every block's *insertions* moved
+only where the union's content landed — `0000` +68, `0005` +57, `0007` +79, `0012` +118, `0016` +3 — and no block's
+*file count* moved at all.  Deletions differ per block because the base moved (`P` ≠ `919794500`), which is
+expected and is why the file set is the readable comparison, not the deletion count.
+
+### C2 — the artifacts, the release metadata and the guard
+
+* `optional/0100` and `optional/0101` re-cut onto the **new** default tree (each on its own branch off the recut tip,
+  `make-patches.sh --optional` requires `parent == tip`): `0100` alone → `5f75ff0c4`, `0101` alone → `07735b9c7`,
+  cumulative (numeric order) → `513dde306`.  All three applied **cleanly**, no conflict.
+* `make-patches.sh ~/llama.cpp d35dc4d9e <recut> --optional 0100=<rev>:two-lane-prefill --optional
+  0101=<rev>:mixed-kv` → 18 official + 1 temporary = 19 default patches, both optional artifacts.
+* `.tip` = **`7f4b20cca`** — `apply-all.sh`'s product on a throw-away clone at `d35dc4d9e`, **reproduced twice**
+  (identical tip and tree both runs), which is the `AGENTS.md` trap-(a) rule: the recut chain's own tip
+  (`aa463c85b`) carries the same tree but is *not* the recorded value.
+* `release.json` = **`v18-d35dc4d9e-r385`**, base `d35dc4d9e`, base tree `9b25f1aaa`, tip `7f4b20cca`, tree
+  `2026bee3d`, optional trees `5f75ff0c4`/`07735b9c7`, `optional_tree` `513dde306` (D110: the revision advances
+  per hop).
+* `scripts/validate-set.sh` **green**: fresh tarball, strict `git am`, both optional artifacts alone **and** in
+  numeric order, Windows lint, credit register (43 rows, 0 debt), closure **0**, system-header closure.
+* `preserve.py --before 919794500 f584ff670 --after d35dc4d9e rebase-261130/recut` **PASS**, 0 lost: 261 FA
+  instances, 365 files, 13 CLI options, `#define`s **154 → 158** (+4: the D101 slot defines), env names **484 →
+  485** (+1: `LLAMA_RS_REPLAY`).
+* `check-rung-file-sets.py` (against the newest tag, `v18-919794500-r383`): **0 unexplained, 0 lost, 0 gone, 0
+  shrunk**, 1 decision row (hop 1's `src/llama-quant.cpp` retirement), **5 new** — hop 2's own additions, which is
+  the expected reading inside a hop.
+
+### What is owed from here
+
+Nothing new.  The re-cut changed **no tree content**, so no gate is re-run: the ladder established on `T` at
+`A079` (same-seed text identical pre/post merge `50f9531775ec`; `GATED_DELTA_NET` 111/111 +
+`GATED_DELTA_NET_CACHE_FUSION` OK; `gate-spec-gdn-split.sh`, `gate-ckpt-reuse.sh`,
+`gate-prefill-logits.sh` KLD 0.000000 and `check-gpu-faults.sh` all PASS) still describes it.  This hop's claim is
+"the patch set reproduces `T` exactly at the new base", and that is what was measured.  The `all` build is the only
+H0 owed (T-11: build after the commit) and it is green.
 
 ---
 

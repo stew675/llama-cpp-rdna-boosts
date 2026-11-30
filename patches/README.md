@@ -125,16 +125,16 @@ options (the full catalogue with defaults is `ENVIRONMENT.md`/`DIAGNOSTIC.md`); 
 code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the check that would catch a regression.
 
 ### `0000` — F0 · the foundational iface
-*+7320 / −368 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
+*+7363 / −390 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
 
 | lines | file | what it is |
 |---:|---|---|
 | 2672 | `ggml/src/ggml-backend-meta.cpp` | the Meta backend: the split-state cache and its warm walk, segmented upload and the drain, the cross-device redirect |
 | 2015 | `ggml/src/ggml-backend.cpp` | the scheduler's iface end: the graph-pass hooks, the per-copy event plumbing, the stage/backup policy surface |
-| 626 | `ggml/src/ggml.c` | the op and subtype slots, the shared op-parameter block, `graph_optimize`'s parameters |
+| 631 | `ggml/src/ggml.c` | the op and subtype slots, the shared op-parameter block, `graph_optimize`'s parameters |
 | 368 | `tests/test-backend-meta-plan.cpp` | the Meta placement/split-state unit test |
 | 361 | `ggml/src/ggml-backend-impl.h` | the backend iface slots every family extends (`offload_op`, `slab_stage_set`, the fused-op probes) |
-| 272 | `ggml/include/ggml.h` | the public op/subtype declarations, `ggml_split_mode`, the KV-pool op signatures |
+| 322 | `ggml/include/ggml.h` | the public op/subtype declarations, `ggml_split_mode`, the KV-pool op signatures |
 | 240 | `ggml/include/ggml-backend.h` | the public backend/capability surface |
 | 228 | `ggml/src/ggml-alloc.c` | the allocator's dependency surface: `ggml_op_can_inplace`, the unused-view release, the layout fingerprint |
 | 64 | `tests/test-alloc.cpp` | the in-place rule's unit test |
@@ -153,7 +153,13 @@ kq mask owns the top of the range as `GGML_FA_EXT_SRC_KQ_DERIVED_{CELL_POS,TOK_L
 any slot upstream has taken (its bias keeps `src[6]`/`src[7]`), with the policy written next to the define and
 held by a `static_assert`.  `GGML_MAX_SRC` must move in **pairs** — `src[]` is the last member of
 `struct ggml_tensor` and `ggml.c` asserts the size is 16-byte aligned, so 10 → 11 does not compile.  Owner of the
-slot *numbers*: this block; owner of the *readers*: `0004`.
+slot *numbers*: this block; owner of the *readers*: `0004`.  **The GDN op's op-parameter block is also this
+block's** (re-base 261130, hop 2, D102): `ggml_gated_delta_net_impl(…, pend_*, K, n_rs_batch, keep)` is one
+private constructor behind **both** public entry points — the delivery's snapshot form
+`ggml_gated_delta_net(…, K, n_rs_batch)` (the live path, not deprecated in this tree) and upstream's replay form
+`ggml_gated_delta_net_ext(…, n_rs_batch, keep)` — with `[0] = K`, `[1] = n_pend`, `[2] = keep`, `[3] =
+n_rs_batch`, because upstream took `[1]`/`[2]` for replay and the delivery's value had to move to `[3]`.  The
+Vulkan debug cloner clones whichever engine the op carries (a replay op owns `src[6..9]`).
 
 **Gate** `scripts/gate-glu-inplace.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`, `gate-fused-probe-splits.sh`,
 `gate-node-budget.sh`.
@@ -161,7 +167,7 @@ slot *numbers*: this block; owner of the *readers*: `0004`.
 **Credit** @overdoingism (the in-place GLU), @slavap (the per-copy input event on this iface).
 
 ### `0001` — F1 · the CUDA backend scaffolding
-*+14632 / −2552 · 90 files · absorbed r382 10 (30 %), 14 (26 %), 12 (7 %)*
+*+14627 / −2588 · 90 files · absorbed r382 10 (30 %), 14 (26 %), 12 (7 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -281,7 +287,7 @@ not accelerate the bias form and upstream does not either.
 buffer guards), @d32768 (masked-V and the prefill staging bound), @a-n-t-0 (the issue-#30 reproduction).
 
 ### `0005` — F3 · the GDN family
-*+4067 / −14 · 18 files · absorbed r382 03 (84 %), 12 (6 %)*
+*+4124 / −17 · 18 files · absorbed r382 03 (84 %), 12 (6 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -290,7 +296,7 @@ buffer guards), @d32768 (masked-V and the prefill staging bound), @a-n-t-0 (the 
 | 694 | `gated_delta_net_chunked.cu` | the f32 chunked-prefill kernel and its split-K body |
 | 467 | `ggml/src/ggml-cuda/gdn-conv.cu` | the direct conv kernel (it steps aside for the pre-scan) |
 | 375 | `ggml/src/ggml-cuda/gdn-conv-store.cu` | the conv-state store/rollback and the conv-state gather's deferral check |
-| 368 | `ggml/src/ggml-cuda/gated_delta_net.cu` | the op entry and the per-arch dispatch |
+| 425 | `ggml/src/ggml-cuda/gated_delta_net.cu` | the op entry, the per-arch dispatch, the replay engine's args and input-cpy capture |
 | 57 | `gated_delta_net_chunked.cuh` | the chunked kernel's declarations (`n_rs_batch`, the thresholds) |
 | 46 | `ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu` | the arms' seam TU (the SSM conv-input fold, the pre-scan) — the rest of that TU is T4/T7 scaffolding |
 
@@ -300,7 +306,13 @@ state-gather and epi fusors), `GGML_CUDA_CONV_*`, `GDN_DBG_*` (the debug arms).
 **Notes** the two chunked-GDN headers carry the **Apache-2.0 attribution** for the libr4d-derived kernels
 (`third_party/radiance/`, `NOTICE`) — never edit them, replace them whole on a new radiance pin.  The prescan
 launchers compute the same `nwarps`/`rows_per_block` as the dense mmvq weight launch they replace, which is why they
-live beside it.
+live beside it.  **Since the 261130 re-base (hop 2) this block also carries upstream's REPLAY engine** (D102 =
+option 1, `TODO` #401): `gdn_replay_args` and its build sit above the chunked dispatch, `if (chunked_on &&
+src_pend == nullptr)` keeps a replay op on the sequential kernel (the chunked kernel neither replays nor writes
+per-token states), the launch matrix is `KDA × keep_rs × replay`, and upstream's 41-line replay input-cpy capture
+lives in this TU because block `0010` moved `ggml_cuda_try_gdn_cache_fusion` here.  The delivery's
+`beta_sigmoid`/`s_ids`/`s_row_stride` decode-band arms are unchanged — the delivery's **snapshot** engine is the
+live path (`cparams.rs_replay` is off; the arm is `LLAMA_RS_REPLAY=1`, `DIAGNOSTIC.md` §35).
 
 **Gate** `gate-gdn-epi.sh` (+ `tests/test-fusion-gate-beta-multiseq`), `gate-spec-gdn-split.sh`,
 `gate-prefill-logits.sh`, `gate-glu-inplace.sh`.
@@ -335,12 +347,12 @@ a gate-less `moe_cache_fusion_serve()` site).
 @noctrex (the RDNA3_0 routed stand-down, issue #385).
 
 ### `0007` — F3 · the small kernels
-*+7008 / −558 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
+*+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
 
 | lines | file | what it is |
 |---:|---|---|
 | 941 | `ggml/src/ggml-cuda/mmvq.cu` | the k-split mat-vec body and its row/block parameters |
-| 910 | `tests/test-backend-ops.cpp` | the op matrix (the delivery's own expectations, incl. the TQ and FA arms) |
+| 989 | `tests/test-backend-ops.cpp` | the op matrix (the delivery's own expectations, incl. the TQ and FA arms, the GDN snapshot/replay classes) |
 | 800 | `ggml/src/ggml-cuda/norm.cu` | the norm kernels (+ the one-warp narrow RMS_NORM arm) |
 | 524 | `ggml/src/ggml-cuda/rope.cu` | the rope kernels (fwht/rotate arms, the 2-D/NeoX variants) |
 | 454 | `ggml/src/ggml-cuda/unary.cu` | the unary/activation kernels |
@@ -359,7 +371,11 @@ convert, the `unary*`/`norm*` variants).
 `GGML_CUDA_DISABLE_L2_NORM_PAIR`, `GGML_CUDA_FUSE_CPY_BATCH`, `GGML_CUDA_GRID_STALL_PAD`.
 
 **Notes** the instance lists here are generated (`generate_cu_files.py` is mode 755 and is part of the tree — a
-mode-only change is invisible to `git diff --text` but not to the tree hash).
+mode-only change is invisible to `git diff --text` but not to the tree hash).  `tests/test-backend-ops.cpp`'s two
+**GDN classes** are the op matrix's hardest surface and the place an auto-merge silently degrades: they must keep
+the delivery's `K`, `op_desc`, `run_whole_graph` and `max_nmse_err` members (a class that loses `K` binds a `bool`
+to it and aborts at graph build, `INVARIANTS.md` T-3), and upstream's six `K == 1` fused-cache shapes sit beside
+the delivery's `K > 1` ones (re-base 261130, hop 2 / `A079`).
 
 **Gate** `gate-norm-rows-alias.sh`, `gate-glu-inplace.sh`, `gate-grid-stall-pad.sh`, `gate-fusion-alias-copy.sh`,
 `gate-prefill-logits.sh`, `test-logits-width-probe` (the band-purity oracle).
@@ -467,7 +483,7 @@ expert table out of an aliasing fusion.
 **Credit** @Nyshone (the Q8_1 MUL fusion's view-aware reader count).
 
 ### `0012` — F5 · the model/loader/graph/context seams
-*+15892 / −1013 · 162 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+*+15992 / −1039 · 162 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -490,7 +506,12 @@ expert table out of an aliasing fusion.
 **Notes** this is the seam layer, so it carries the largest file set after the FA instances.  A `ctx_other` is the
 constructor's adoption rule; a draft context with its own cache is not this layer's.  The delivery's four tests
 (`test-kv-cache`, `test-fp8-kv`, `test-arg-parser`, `test-llama-context`) are never exempt from
-`check-offline-tests.sh`.
+`check-offline-tests.sh`.  **The GDN rollback seam is here** (re-base 261130, hop 2): `cparams` carries `n_rs_batch`
+_and_ upstream's `rs_replay`; both are threaded through the five memory-context constructors and the four
+`llama-model.cpp` call sites; `llama-graph`'s rs input carries the delivery's `s_copy_extra` beside upstream's
+`rep_n`/`rep_cols` (+ `set_extra_input`/`set_input_rep`); `rs_max` is swapped out under `if (!rs_replay)`.  The
+`LLAMA_RS_REPLAY` arm (read **once** as a value — a cached `getenv()` pointer is unsafe on Windows) gates
+upstream's architecture list, so **no hop may flip `rs_replay`'s default**: that is `TODO` #401's campaign.
 
 **Gate** `gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`,
 `gate-kv-residency.sh`, `check-offline-tests.sh`.
@@ -575,7 +596,7 @@ run `gate-host-pool.sh` there instead.
 **Credit** @tazmaniax (the gfx1100 `-lme`/GTT diagnosis, issue #347).
 
 ### `0016` — F6 · the server
-*+2180 / −63 · 97 files · absorbed r382 16 (91 %), 00 (2 %)*
+*+2181 / −59 · 97 files · absorbed r382 16 (91 %), 00 (2 %)*
 
 | lines | file | what it is |
 |---:|---|---|

@@ -16,6 +16,67 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.013 (no release) — hop 2 B2+C2: the re-cut reproduces the `A079` union BYTE-FOR-BYTE on the first pass and `patches/` is re-cut at `d35dc4d9e` (`v18-d35dc4d9e-r385`)
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` §"Hop 2 — B2/C2" (the stops
+and every resolution), `COLD-START.md` (position paragraph rewritten), `INVARIANTS.md` `r384-wip` (the reversal
+method, corrected below), `DECISIONS.md` D102 (settled at `A079`) and D110 (the revision advances per hop).  **No
+tag, no push, no image: a hop is not a release.**  (The probe that preceded this session is commit `a982627d`,
+labelled `261130.013` in its message; its record is `COLD-START.md` + the commit, so this entry carries that id.)
+
+**What landed.**  `rebase-261130/recut` applies the 19 blocks in order on `P` = `d35dc4d9e` and its tree is
+`2026bee3d…` — **identical to `rebase-261130/carry`'s tree `T`**, i.e. the patch set reproduces the `A079` union
+exactly at the new base.  `check-block-closure.py` **0**; 19 commits, none empty; and **every block's file set is
+byte-identical to the r383 chain's** (74/90/3/51/312/18/18/137/18/4/16/17/162/9/25/3/97/7/11) — the direct evidence
+that the attribution did not shift a file across a block boundary.
+
+**What it cost.**  13 files in 6 of the 19 blocks, and every resolution was `T` with the **later** blocks' deltas
+reversed out — never a choice, and never `A079`'s own resolution (the ledger lists all six).  The `A079` union now
+has a home in the layer that owns each region: block `0000` the op (`ggml_gated_delta_net_impl` behind **both**
+wrappers, `n_rs_batch` at op param **[3]**), `0005` the GDN replay machinery beside the delivery's snapshot kernel
+(`gdn_replay_args`, `if (chunked_on && src_pend == nullptr)`, the `KDA × keep_rs × replay` matrix, upstream's
+41-line input-cpy capture in the TU block `0010` moved), `0007` the restored `test-backend-ops` GDN classes plus
+upstream's six `K == 1` shapes, `0012` the `n_rs_batch`/`rs_replay` threading, `s_copy_extra` beside
+`rep_n`/`rep_cols`, the `rs_max` swap and the `LLAMA_RS_REPLAY` arm (`DIAGNOSTIC.md` §35), `0016` its server file.
+Per-block diffstat moved only where the union's content landed (`0000` +68, `0005` +57, `0007` +79, `0012` +118,
+`0016` +3 insertions) — no block's file count moved at all.
+
+**One method correction, measured (it can silently delete code).**  The reverse-delta must be
+**`git apply -R --3way`**, not `patch -R`: on `gated_delta_net.cu` a fuzzy `patch -R` applied hunks up to **155
+lines** from their context and deleted delivery lines with no marker left (half a two-line function signature, a
+`const bool` its `return 0` read).  The 3-way form leaves a conflict block only where `T` genuinely diverged, and
+"keep ours" there *is* the carry resolution — hop 2 had exactly two such conflicts, both `A079`'s.  Recorded in
+`INVARIANTS.md` `r384-wip`; the residue (the r383 chain's own multi-line split across blocks) is the documented
+status quo (`r332`, no per-block build contract), not a defect.
+
+**Artifacts + metadata (C2).**  Both `optional/` artifacts re-cut onto the **new** default tree (each on its own
+branch off the recut tip; all three applies clean — `0100` alone `5f75ff0c4`, `0101` alone `07735b9c7`, cumulative
+`513dde306`), `make-patches.sh` (18 official + 1 temporary + both optional), `make-release.sh` →
+`release.json` = **`v18-d35dc4d9e-r385`**, base `d35dc4d9e` / base tree `9b25f1aaa`, **tip `7f4b20cca`** (the
+`apply-all.sh` product on a throw-away clone, **reproduced twice** — *not* the recut chain's own `aa463c85b`, which
+carries the same tree; `AGENTS.md` trap (a)), tree `2026bee3d`, optional trees `5f75ff0c4`/`07735b9c7` and
+cumulative `513dde306`.  `validate-set.sh` **green** (fresh tarball, strict apply, both optional artifacts alone
+**and** in numeric order, Windows lint, credit register 43 rows / 0 debt, closure 0, system-header closure);
+`preserve.py` **PASS**, 0 lost — 261 FA instances / 365 files / 13 CLI options / `#define`s **154 → 158** (+4,
+D101's slot defines) / env names **484 → 485** (+1, `LLAMA_RS_REPLAY`);
+`check-rung-file-sets.py` **0 unexplained, 0 lost, 0 shrunk**, 1 decision row (hop 1's `llama-quant.cpp`
+retirement) and **5 new** (this hop's own additions, the expected reading inside a hop).
+
+**H0.**  The `all` build (`~/bin/build-llama-rocm`) is green from the applied set.  **No gate is owed or re-run**:
+the re-cut changed no tree content, so the ladder established on `T` at `A079` still describes it (same-seed text
+identical pre/post merge `50f9531775ec`; `GATED_DELTA_NET` 111/111 + `GATED_DELTA_NET_CACHE_FUSION` OK;
+`gate-spec-gdn-split.sh`, `gate-ckpt-reuse.sh`, `gate-prefill-logits.sh` KLD 0.000000, `check-gpu-faults.sh` — all
+PASS).  This hop's claim is "the set reproduces `T` exactly at the new base", and that is what was measured.
+`patches/README.md` was updated where a block's content moved (`0000`, `0005`, `0007`, `0012` notes + the size
+headers).
+
+**Where it goes next.**  `carry` was re-pointed at `recut` (same tree, new ancestry), so **Phase A resumes at
+`A080`** (`38b9cad71` *quantize : make local const static for MSVC*).  The next decision stop is **D103 (ord 135,
+`62d6c8cb3` *ggml: allow input async copies*), still `OPEN`** — probe, abort, characterise and ask; D102's
+port-to-replay stays out of scope (`TODO` #401) and **no hop may flip `rs_replay`'s default**.
+
+---
+
 ## 261130.012 (no release) — hop 2 Phase A closes: D102 decided as the union, `A079` (upstream's GDN replay) resolved with the delivery's snapshot engine kept live, and the port filed as its own campaign (`TODO` #401)
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D102** (decided, and what
