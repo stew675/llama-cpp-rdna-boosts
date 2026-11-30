@@ -16,6 +16,62 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.036 (r382) — T7 unblocked: the chain cuts on LAYER blocks, and the closure checker is corrected from 49 to 32 (the instrument was wrong in both directions)
+
+**Decision 0 (maintainer, this session, do not re-litigate):** *"I 100% confirm layer based blocks as it is the only
+way we're going to be able to easily do rebases against upstream in future. We will be dropping the current block
+categorizations as a matter of necessity. We can still broadly label them according to the features that they have at
+their highest level even if the infrastructure to support those features may be defined in the foundational patch
+blocks."*  So the re-cut is `LAYER-MAP.md` §7: **19 patch files** (18 official + `0300`), **each patch spanning many
+TUs**, and **a TU receiving hunks from more than one block**.  Today's web-block ids survive **only** as the
+attribution oracle inside `patches/`.  Recorded in `COLD-START.md` (decision 0), `TASKS.md` T7, `LAYER-MAP.md` §7.
+
+**Decision 0b (same session):** *re-baseline the closure ratchet to the honest count.*  Done, and the correction is
+larger than expected — the delivered **49 was wrong in both directions**:
+
+* **26 false rows removed.** A name in a **comment** is not a use (`park_move` ×2, `qsa_op_supported`,
+  `lightning_indexer_op_supported`, `ggml_cuda_lightning_indexer_generic_supported`, `hc_mul_rn`,
+  `ggml_cuda_slab_arm`, `ggml_cuda_graph_trace`, `GGML_MMVQ_RDNA4_DECODE_GRID`, `moe_cache_host_pool_requested`,
+  `pool_rerank_from_heat_locked`, `moe_cache_serves_in_place`, `MMVF_MAX_BATCH_SIZE_FLAT`-in-`ggml-cuda.cu`,
+  `MOE_HOST_POOL_RAM_PCT` ×2, `MOE_EXPERT_SEED`); a name inside a **string** is not a dependency — that is
+  `LAYER-MAP.md` §5.3's own rule for the plugin lookups, and it removes the four `ggml_backend_cuda_*_stage_*` rows; a
+  name whose definition the **pre-image already had** is upstream's or an earlier block's, even when a block rewrites
+  it (`ubatch_reserve` ×2, `ggml_cuda_should_fuse_mul_mat`, `i0_diff`); and a FIELD row whose two spellings are
+  **locals** (or a name upstream also uses) is a collision, not a dependency (`q8_1_size` ×3, `slot_bytes`,
+  `stage_ok`, `stream_no`, `expert_bounds` ×2).
+* **9 real rows added**, all of them hidden by the old filter's worst property: it subtracted every identifier that
+  appeared on **any** patch's *context* line, so a later block that **moved** a delivery definition made that name
+  look like upstream (`vmm_granularity` ×2, `arena_bytes_delta`, `ggml_cuda_moe_transport_decide`,
+  `ggml_cuda_check_fusion_memory_ranges`, `vec_dot_q4_K_q8_1_vdr4_dense`, `ggml_backend_dev_slab_stage_set` ×2,
+  `llama_get_ctx_other`).
+* **Two classes were structurally broken and are now repaired:** the **ENV** class matched only three accessor
+  spellings and not `env_int(` — the delivery's common one — and its `isupper()` filter excluded every ALL-CAPS
+  variable; the **DEFINE** class had the same `isupper()` problem (it registered nothing upper-case).  ENV remains
+  **inert by construction** (a variable has no declaration point, so its first reader is its introducer) and says so
+  in the docstring; its real layering check is the catalogue's own F7 block.
+* **49 → 32**, every remaining row real and every one mapped to the layer that must own it first (`LAYER-MAP.md` §6
+  rewritten: 16 groups, `ggml_backend_dev_slab_*` ×14 rows being the one bulk group).
+
+The instrument is now: the right **direction** (a definition the pre-image had is not an introduction), **comments
+and strings stripped** for uses while the ENV/OPTION classes search their own accessor, `FIELD` restricted to a plain
+declaration of a name nothing else uses, `ENV`/`DEFINE` released from the type-oriented `isupper()` test.  Verified:
+the **synthetic self-test** still catches a one-line violation of each of the four tested classes (HEADER, DEFINE,
+SYMBOL, FIELD) and reads **0** on the legal direction; `--strict` exits 1 at 32, `--max-violations 31` exits 1 and the
+default exits 0; `scripts/validate-set.sh` is green end to end (fresh-tarball strict apply, `c1d8dbbb…`, 18 + 1 = 19
+default blocks, 2 optional, closure within the ratchet).
+
+**Also added, and honestly flagged EXPERIMENTAL**: `--owners`/`--tree` (measure an *attributed cut* instead of the
+patch text — the re-cut's acceptance instrument) and `--export-owners` (derive an owners TSV from `patches/` against
+a checkout).  It is **not** wired into `validate-set.sh`, and it is **not yet equivalent** to the patch mode: on
+`~/llama-r382-ref` the reverse export reads 14 rows against 32, for three identified reasons (33 454 added lines live
+in 24 paths the set ultimately deletes; a cut has no pre-image, so the introducer is decided purely by line
+ownership; and the FIELD class loses its "used nowhere else" test).  T7 step 2 owns making the authored attribution
+and the patch text agree, and the rung tree byte-for-byte comparison is the check that replaces equivalence.
+
+Next: **Stage 2** — the layer→block mapping table plus the per-line attribution instrument (`owner.tsv`) over the
+dev tree at `919794500`, with `unmatched = 0` / `ambiguous = 0` and the two rung proofs (all owners → the dev tree,
+no owners → the base).  Then **Stage 3**, the chain.
+
 ## 261129.035 (r382) — T7 step 1: the four T5 seam TUs are split along BLOCK lines (nine TUs, one per block), and the split finds the chain's real shape
 
 A block's patch may contain only its own code, and a file is created by exactly one block's commit — so the seam

@@ -2,7 +2,8 @@
 """layer_closure.py -- "no layer references a later layer" measured on the r382 tree (T2's proof instrument).
 
 The foundations rule (FOUNDATIONS.md) is: F(k) may reference only F(0..k-1).  `check-block-closure.py` checks
-it at BLOCK granularity (and reports 49 violations on r382); this script checks it at LAYER granularity on the
+it at BLOCK granularity (and reports 32 violations on r382, corrected 2026-11-29); this script checks it at LAYER
+granularity on the
 applied tree, which is what the layer map has to satisfy and what the re-cut has to preserve.
 
 Method

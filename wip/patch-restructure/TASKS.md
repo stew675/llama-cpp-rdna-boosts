@@ -102,7 +102,7 @@ A reference taken from either is a false oracle.
 > **Status 2026-11-29: ACCEPTED — the maintainer approved §7's block numbering.**
 > Deliverable: [`LAYER-MAP.md`](LAYER-MAP.md) (rule, decisions D-A/D-B/D-C, per-layer owned content and seam
 > surface, the 5 real inversions + 9 hosted moves + 7 deferrable late-bound lookups (§5, with the
-> upstream-forced vs delivery-authored split), the 49 block violations mapped to the layer that must own each
+> upstream-forced vs delivery-authored split), the 32 block violations mapped to the layer that must own each
 > symbol first, and the proposed numbering), with the generated assignment in
 > [`LAYER-MAP-TABLES.md`](LAYER-MAP-TABLES.md).  Instruments: `INVENTORY-tools/{measure.py, LAYER-RULES.tsv,
 > layer_closure.py, closure_classify.py, render_map.py}`.  Measured: **574 files / 1 590 symbols, 0
@@ -269,12 +269,15 @@ reference's (`tools/{cli,completion,server}/README.md`); `check-offline-tests.sh
 
 ## T6 — Finish and wire the closure checker  ·  ✅ **DONE 2026-11-29** (ratchet; T7 drives it to 0)
 
-> **Status 2026-11-29: `scripts/check-block-closure.py` + `validate-set.sh` check 11.**  The checker moved out of
+> **Status 2026-11-29: `scripts/check-block-closure.py` + `validate-set.sh` check 11, and the instrument was
+> CORRECTED on 2026-11-29 (T7 decision 0b) -- the baseline is 32, not 49; see the checker's docstring for the 26
+> false rows and the 9 hidden ones.**  The checker moved out of
 > `wip/` into `scripts/` (it is a delivery check now) and runs on every `validate-set.sh`; it is **ADVISORY by
-> default** because the r382 set reads **49 violations** and zeroing them is T7's acceptance test -- flipping the
-> default to strict belongs in T7's commit, not in one that would redden every push in between.
+> default** because the r382 set reads **32 violations** (49 until the 2026-11-29 correction, decision 0b) and
+> zeroing them is T7's acceptance test -- flipping the default to strict belongs in T7's commit, not in one that
+> would redden every push in between.
 > **RATCHET (2026-11-29, the maintainer's decision):** the default fails only when the count **grows**
-> (`RATCHET_VIOLATIONS = 49`), so a NEW inversion fails immediately while the pre-existing 49 do not redden every
+> (`RATCHET_VIOLATIONS = 32`), so a NEW inversion fails immediately while the pre-existing 32 do not redden every
 > push; `--strict` = zero is T7's acceptance form (`BLOCK_CLOSURE_STRICT=1`).  WORKLOG 261129.029/261129.030.
 
 `check-block-closure.py` must fail when **any** block references, from a later block:
@@ -294,7 +297,16 @@ one-line violation of each of the four classes is caught.
 
 ## T7 — Re-cut the patch set from the layers  ·  needs T4, T5, T6, and the maintainer's numbering
 
-> **Status 2026-11-29: step 1 (the block split) is DONE; step 2 (the chain) has an OPEN numbering question.**
+> **Status 2026-11-29: step 1 (the block split) is DONE; the chain's numbering is DECIDED -- LAYER BLOCKS.**  The
+> maintainer, 2026-11-29: *"I 100% confirm layer based blocks as it is the only way we're going to be able to easily do
+> rebases against upstream in future. We will be dropping the current block categorizations as a matter of necessity.
+> We can still broadly label them according to the features that they have at their highest level even if the
+> infrastructure to support those features may be defined in the foundational patch blocks."*  So the chain is cut on
+> `LAYER-MAP.md` §7 (`18` official + `0300`, **19 patch files**), each patch spanning many TUs exactly as a layer does,
+> and a TU may receive hunks from several blocks.  Today's web-block ids are the attribution oracle inside `patches/`
+> only.  The closure ratchet is re-baselined to the honest count (decision 0b) -- the instrument had been hiding every
+> symbol whose definition a later block *moved*.
+>
 > T5 moved delivery code into four TUs that follow the *feature*; the blocks follow a *different* line, so each TU
 > had to be split along block lines before anything could be cut (a block's patch may not carry another block's code,
 > or the closure checker fails).  Attribution measured from `patches/` (which block's added lines first define each
@@ -319,13 +331,13 @@ one-line violation of each of the four classes is caught.
 > earlier block's file is legal, and is the pattern the r382 set already uses); *earlier*-block code in a later
 > block's file is what forced the four extractions.  The original table is kept below as the measurement it was.
 >
-> **OPEN: which numbering does the chain use?**  `LAYER-MAP.md` §7's layer numbering is APPROVED (18 official + 1
-> temporary, "absorbs today" per row) while the step above is attributed by today's block ids, and the two are not
-> the same structure: under §7 a file/line lands in the block that owns its *layer*, so e.g. today's 0005 (FA) code
-> becomes new `0004` and today's 0014 becomes new `0014` only by coincidence of subject.  The 49 -> 0 target is
-> reachable **only** under the layer numbering (`§6`'s "must be owned by" column: `GGML_CUDA_DPP_XOR` -> F1, etc.),
-> because a re-cut with today's block boundaries reproduces today's 49 exactly.  This is a block-structure decision
-> (AGENTS.md rule 14) and is asked, not assumed.
+> **The numbering question is ANSWERED (layer blocks).**  What it costs, in one paragraph: a file is one block's, but
+> a **function body carries several blocks' lines** (four measured later-block amendments of an earlier block's
+> function), so each block's commit is a set of `+` lines and the chain is built by line-level attribution; only three
+> layers span several blocks and need an explicit sub-table (**F1** -> 0001/0002, **F3** -> 0004..0010 by kernel family,
+> **F6** -> 0014/0015/0016/0017), which `INVENTORY-tools/LAYER-RULES.tsv` + `measure.py`'s `PATH_LAYER` already almost
+> express.  Rung "all owners" must reproduce `~/llama-restructure`'s tree byte for byte; rung "none" must reproduce
+> `919794500`.
 >
 > Attribution measured from `patches/` (which block's added lines first define each symbol):
 >
@@ -391,7 +403,8 @@ block, in layer order. Then `scripts/make-release.sh` (never hand-edit hashes), 
 `check-rung-file-sets.py` per rung **and** on the whole set, and a `FILE-SET-RETIREMENTS.tsv` row for every
 file that genuinely disappears (a move within the delivery is *not* a retirement).
 
-Acceptance: strict apply from `919794500` in order; closure checker zero; bit-identity per
+Acceptance: strict apply from `919794500` in order, one commit per LAYER block; every rung applies; the tip tree
+equals `~/llama-restructure`'s; `check-rung-file-sets.py` per rung; closure checker zero unexplained; bit-identity per
 `ACCEPTANCE.md`; the reference `bin-r382-ref` still matches every arm.
 
 ## T8 — Close the campaign

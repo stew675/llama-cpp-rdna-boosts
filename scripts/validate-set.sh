@@ -314,12 +314,15 @@ command -v python3 >/dev/null || fail "python3 is required by scripts/check-bloc
 # CLI option or environment variable that a LATER block introduces -- that is what makes each block applicable
 # and testable on its own, and what keeps a rung's gate ladder from being partly vacuous.
 #
-# THE RATCHET (the maintainer's middle path, 2026-11-29): the count may not GROW.  The r382 set reads 49
-# inversions and every one of them is real -- but a gate that is red from the day it is wired is a gate people
-# learn to skip, and T7 would lose the signal for "I introduced this one".  So: default = the ratchet (fail only
-# above 49, i.e. a NEW inversion fails immediately); BLOCK_CLOSURE_STRICT=1 = `--strict` (zero), which is T7's
-# acceptance form; and lowering `RATCHET_VIOLATIONS` in check-block-closure.py is part of the commit that removes
-# an inversion.
+# THE RATCHET (the maintainer's middle path, 2026-11-29): the count may not GROW.  The r382 set reads 32
+# inversions -- the first figure, 49, was CORRECTED on 2026-11-29 (decision 0b) because the instrument was wrong in
+# both directions: 26 of the 49 were a name in a comment or a string, an upstream symbol a block merely rewrites, or
+# two locals sharing a spelling, and 9 real rows were hidden by a filter that subtracted any name a patch's context
+# lines mentioned.  Every one of the 32 is real.  A gate that is red from the day it is wired is a gate people learn to
+# skip, and T7 would lose the signal for "I introduced this one", so: default = the ratchet (fail only above 32,
+# i.e. a NEW inversion fails immediately); BLOCK_CLOSURE_STRICT=1 = `--strict` (zero), which is T7's acceptance
+# form; and lowering `RATCHET_VIOLATIONS` in check-block-closure.py is part of the commit that removes an
+# inversion.
 if [ "${BLOCK_CLOSURE_STRICT:-0}" = "1" ]; then
   python3 "$REPO_DIR/scripts/check-block-closure.py" --patches "$REPO_DIR/patches" --strict \
     || fail "block closure failed: a block references something a LATER block introduces (see above).

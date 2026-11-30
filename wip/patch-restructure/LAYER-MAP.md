@@ -1,7 +1,14 @@
 # LAYER-MAP — the layer → content map (T2 deliverable)
 
-**Status 2026-11-29: MEASURED, and §7's block numbering is APPROVED by the maintainer** (`AGENTS.md` rule 14).
-T2 is accepted; T3 may start.  §5 carries the measured **upstream-forced vs delivery-authored** split of the
+**Status 2026-11-29: MEASURED, and §7's block numbering is APPROVED by the maintainer** (`AGENTS.md` rule 14), and
+**re-confirmed on 2026-11-29 as the numbering the T7 re-cut CUTS ON** — *"I 100% confirm layer based blocks as it is the
+only way we're going to be able to easily do rebases against upstream in future. We will be dropping the current block
+categorizations as a matter of necessity. We can still broadly label them according to the features that they have at
+their highest level even if the infrastructure to support those features may be defined in the foundational patch
+blocks."*  So: a block **is** a layer; the **label** in §7's *content* column names the highest-level feature it
+carries, the **content** is that layer plus whatever foundational infrastructure the feature needs, and today's
+web-block ids survive only as the attribution oracle inside `patches/`.  T2 is accepted; T3-T6 are done; T7 is the
+re-cut.  §5 carries the measured **upstream-forced vs delivery-authored** split of the
 dependency findings, which is the input to "is a separate de-inversion campaign needed?" — the answer is **no**
 (§5.1: five delivery-authored direct calls, one mechanism, half a session, paid inside T4).
 
@@ -223,32 +230,60 @@ it arrives with its family's block, it declines when the op is not that family's
 `SEAMS.md` §4 currently lists 11 anchors as seeds; T3 promotes these 58 into the full table with the exact
 anchor text and the `grep -c` that must return 1.
 
-## 6. The 49 block violations, each mapped to the layer that must own it first
+## 6. The block violations, each mapped to the layer that must own it first — **32, corrected 2026-11-29**
 
 `closure.txt` is the block-level measurement (`check-block-closure.py`); this table is the *fix* — the symbol
 moves **down** to that layer, and the block that owns the layer must carry it before the block that uses it.
 Read this as the re-cut's ordering constraint.
 
-| block that uses it | symbol(s) | introduced by | must be owned by |
+**The number was 49 until 2026-11-29** (maintainer's decision 0b, T7): the instrument was wrong in *both*
+directions, and the correction is argued row by row in `check-block-closure.py`'s docstring.  **26 of the 49 were
+false rows** — a name in a comment (`park_move` ×2, `qsa_op_supported`, `hc_mul_rn`, `ggml_cuda_slab_arm`,
+`ggml_cuda_graph_trace`, …), a name inside a **string** (the four `ggml_backend_cuda_*_stage_*` late-bound
+proc-address lookups, which §5.3 already says are not dependencies), an upstream symbol a block merely rewrites
+(`ubatch_reserve` ×2, `ggml_cuda_should_fuse_mul_mat`, `i0_diff`), or two locals sharing a spelling
+(`q8_1_size` ×3, `slot_bytes`, `stage_ok`, `stream_no`, `expert_bounds` ×2) — and **9 real rows were hidden** by a
+filter that subtracted every name any patch's context lines mentioned, so a block that *moved* a delivery
+definition made it look like upstream.  49 - 26 + 9 = **32**, and that is the number that may only go down.
+
+| uses (block) | symbol(s) | introduced by | must be owned by |
 |---|---|---|---|
-| 0001, 0008 | `GGML_CUDA_DPP_XOR`, `ggml_cuda_xor_lane` | 0009 | **F1** (the warp-reduce helper is scaffolding) |
-| 0001 | `ggml_cuda_slab_arm`, `ggml_cuda_graph_trace` | 0010 | **F1** |
-| 0006 | `MMVF_MAX_BATCH_SIZE_FLAT`, `bf16_src1_cache`, `ggml_cuda_bf16_src1_cache_on` | 0010 | **F2** (the API half; `INVENTORY.md` §3 item 1) |
-| 0007 | `GGML_MMVQ_RDNA4_DECODE_GRID` | 0008 | **F2** |
-| 0008 | `q8_1_size` | 0010 | **F1** (the q8_1 cache) |
-| 0008 | `ggml_cuda_should_fuse_mul_mat`, `topk_moe_fusion_disabled` | 0009 | **F4** |
-| 0008, 0011 | `hc_mul_rn` | 0011 | **F3** (hc kernels) |
-| 0009, 0010 | `slab_*` (8 dev hooks + `stage_*`), `stage_ok`, `slot_bytes` | 0010 | **F0** (iface) + **F1** (impl) |
-| 0009, 0010 | `pool_rerank_from_heat_locked`, `moe_cache_serves_in_place`, `pool_transport_name`, `PF_PASS_REPORT`, `moe_cache_in_place` | 0012, 0015 | **F3** (the cache engine) |
-| 0009 | `pipe_*` (12 fields), `sched_stage_min_tokens_for()` | 0012 | **F1** (the ring is transport) |
-| 0009 | `GGML_SCHED_STAGE_SLOTS` — **used as an array bound by 0009, defined by no patch** | — | **F0** (the define), and the arrays are the **F1** ring, so 0009's scheduler half must follow the transport block |
-| 0009 | `ggml_backend_cuda_h2d_stage_used`, `_stage_bound`, `ggml_cuda_device_h2d_gbps` | 0010 | **F1** |
-| 0009 | `ggml_cuda_moe_transport_decide` | 0012 | **F1/F3** (decide is transport policy → F1; the cache calls down) |
-| 0009 | `ggml_backend_split_axis_per_device` enum value | 0300 | **F0** (the enum), when 0300 is admitted |
-| 0009 | `park_move` | 0012 | **F0/F6** (see I-4) |
-| 0010 | `ubatch_reserve` | 0012 | **F5** |
-| 0011 | `i0_diff` (04 ← 05), `qsa_op_supported`, `lightning_indexer_op_supported` | 0005, 0011 | **F3** |
-| 0011 | `pool_v` | 0014 | **F6** (`I-4`) |
+| 0001, 0008 | `GGML_CUDA_DPP_XOR` (define) | 0009 | **F1** — the warp-reduce helper is scaffolding (`common.cuh`) |
+| 0001, 0008 | `ggml_cuda_xor_lane` | 0009 | **F1** |
+| 0006 | `MMVF_MAX_BATCH_SIZE_FLAT` (define) | 0010 | **F2** — the API half (`INVENTORY.md` §3 item 1) |
+| 0006 | `ggml_cuda_bf16_src1_cache_on` | 0010 | **F2** — the src1 cache is API |
+| 0007 | `vec_dot_q4_K_q8_1_vdr4_dense` | 0010 | **F2** — the vec-dot table |
+| 0000 | `llama_get_ctx_other` | 0010 | **F5** — a public accessor |
+| 0002 | `make_ctx` (test harness) | 0013 | **F5** (`tests/`) — the helper the depth oracle needs |
+| 0008 | `ggml_cuda_check_fusion_memory_ranges` | 0009 | **F4** — a fusion's range check |
+| 0009 (7 decls in `ggml-backend.h`, 5 in `ggml-backend-meta.cpp`, 2 in `ggml-backend.cpp`) | `ggml_backend_dev_slab_enabled`, `_reserve_wide`, `_set_stage_cap`, `_set_stage_unit`, `_stage_region`, `_stage_set`, `_stage_slots` | 0010 | **F0** (the iface slots) + **F1** (the implementation) |
+| 0009 | `ggml_cuda_device_h2d_gbps` | 0010 | **F1** — the staged transport's rate probe |
+| 0009 | `ggml_cuda_moe_transport_decide` | 0010 | **F1/F3** — transport policy → F1, the cache calls down |
+| 0009 | `arena_bytes_delta` | 0015 | **F1** — arena accounting |
+| 0009, 0010 | `vmm_granularity` | 0014 | **F1** — VMM region granularity is scaffolding; 0014 reads it down |
+| 0010 | `PF_PASS_REPORT` (define) | 0015 | **F3** — the prefill-stream report |
+| 0010 | `pool_transport_name` | 0012 | **F1/F3** — the transport census |
+| 0011 | `pool_v` (field) | 0014 | **F6** (see I-4 below) |
+
+**Not in the table but still owed:** `GGML_SCHED_STAGE_SLOTS` is **used as an array bound by 0009 and defined by
+no patch** — it is not a violation row because the checker can only compare blocks, and the fix is **F0** (the
+define, carried by the block that owns the shared header) with the arrays in the **F1** ring, so 0009's scheduler
+half follows the transport block.  Same shape: `moe_cache_in_place` (§2's positional-initialiser trap), the
+`pipe_*` fields and `slot_bytes` are real cross-layer surface the re-cut places by the layer, not rows here.
+
+**I-1..I-3** are §5.1's five measured inversions (one mechanism, the hook table) and are **paid**.  **I-4** is the one
+edge no re-ordering removes, and it is the row the closing register carries: parking is a **block-12 feature end to
+end** (mechanism *and* callers -- `common/common.cpp`'s `common_memory::seq_park`/`can_park` and the server's
+`LLAMA_SERVER_PARK_IDLE_SLOTS` are all added by patch 0012) while the attendance pool is **0014**'s, and a park MOVES
+cells, so `park_move` must drop the pool's residency claims: **`park_move` (0012) -> `kv_pool_invalidate()` (0014)**.
+Moving parking up to 0014 would invert the edge (the callers are lower), moving the pool's readers down would leave
+window/ring code dead in a lower rung, so the edge is **allowlisted** -- `patches/BLOCK-CLOSURE-ALLOW.tsv`, decided
+2026-11-29 (option (c) of four), with `TODO` #400 for the only fix that would delete the row (make the pool
+writer-driven, so 0014 notices a rewritten cell instead of being told).  `--strict` still reads **0 unexplained**
+because an allowlisted edge counts as explained.  (`pool_v`, the other 0014 entry in the table above, is a different
+and legal-direction case: block 11's qwen4exp model file reads a struct field the pool's block adds, i.e. an earlier
+block reading a later one -- that one is fixed by *placement* at the re-cut (the field arrives with 0014), not by a
+row.)
 
 **The one fact to carry forward:** the block that is most entangled (0009) is entangled with **five** layers
 (F0 iface, F1 transport, F3 cache engine, F5 scheduler-facing struct, F6 parking) — so it cannot be one block

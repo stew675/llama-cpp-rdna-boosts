@@ -8,7 +8,8 @@ Everything T2's layer map is built on comes from this file, so it is a *measurem
   symbols.tsv     one row per delivery symbol: class (FUNC/DEFINE/FIELD/ENV/OPTION/TYPE), the file that
                   defines it, the block that introduced it, and the layer that owns it
   summary.txt     the counts a reviewer checks the map against (files/layers/symbols)
-  closure.txt     `check-block-closure.py`'s report on the current `patches/` (49 violations on r382)
+  closure.txt     `check-block-closure.py`'s report on the current `patches/` (32 violations on r382; 49 was the
+                  uncorrected figure -- see the checker's docstring, corrected 2026-11-29)
 
 Assignment is rule-based (`LAYERS`) with explicit per-path overrides (`PATH_LAYER`) and per-block splits
 (`BLOCK_SPLIT`) -- a file created by one block is that block's business; a file touched by several blocks is

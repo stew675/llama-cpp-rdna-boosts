@@ -22,7 +22,7 @@ one exception: it only compiles.  See `TODO` #294's record (`WORKLOG.md` 261108.
 ```bash
 scripts/apply-all.sh /path/to/llama.cpp [this-repo]   # strict 18/18 git am, tree checked vs release.json
 scripts/validate-set.sh                               # checksums + a fresh-tarball strict apply (~1 min, no build)
-scripts/check-block-closure.py                         # T6: no block may reference a symbol/header/#define/field/option/env var a LATER block introduces (advisory in validate-set.sh until T7 zeros the 49 r382 violations; BLOCK_CLOSURE_STRICT=1)
+scripts/check-block-closure.py                         # T6: no block may reference a symbol/header/#define/field/option/env var a LATER block introduces (ADVISORY in validate-set.sh with a ratchet at the 32 r382 violations, corrected 2026-11-29; BLOCK_CLOSURE_STRICT=1 = zero, T7's acceptance)
 scripts/check-rung-file-sets.py                        # re-base file-set reconciliation: every block must still carry what the patch it replaces carried (TODO #358; `--rung N --new-chain ~/llama.cpp --new-base <sha>` per rung)
 scripts/gate-per-block-build.sh --changed-from <prev>  # BISECT ONLY (r332): which block broke a build; never a release gate
 scripts/check-hipblaslt-lottery.sh                     # the per-start hipBLASLt solution-lottery CHECK (not a gate, r340): the delivery default sends 0 dispatches and reads one class; with MMF32=0 the candidate list decides -- 1 (10.2) vs 18 (10.1) (GREEDY-PURITY §44, TODO #362 done)

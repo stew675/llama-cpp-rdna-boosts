@@ -14,8 +14,8 @@ each task stands. Everything else is detail.**
 | **T3** seam scaffolding | ✅ **ACCEPTED 2026-11-29** |
 | **T4** debt payment | ✅ **ACCEPTED 2026-11-29.** Expert-cache step (12 inversions → `INVERT 0`), GDN step, **9 of 9 hosted pairs**, the stale `gate-mwr-exact` anchor re-baselined, `measure.py --relocate` (tree-truthful index) reading **66** on the restructured tree, and the measurement that the family *moves* are no-ops. Dev tree reached `d04cd31ba` |
 | **T5** runtime features + loader seams | ✅ **DONE 2026-11-29 (declared)** — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  **0014 streamed KV is COMPLETE** (7 slices, **1 897 lines out of `src/llama-kv-cache.cpp` (5094 → 3197, 37 %)**), **0015/0009's loader side is out** (1 170 lines), plus **0012's state pipeline** (269), **0009/0005's context seams** (114) and the loader's **`mlock_ranges`** (125) — four new seam TUs, every slice gated.  `llama-kv-cache.cpp` 5094 → 3197, `llama-model-loader.cpp` 3783 → 2488, `llama-context.cpp` 7986 → 7603.  Dev tree `0979da764` |
-| **T6** block-closure checker | ✅ **ACCEPTED 2026-11-29** — `scripts/check-block-closure.py` + `validate-set.sh` check 11. **ADVISORY by default** (the r382 set reads 49 violations; zeroing them is T7's acceptance), `BLOCK_CLOSURE_STRICT=1` = the hard gate T7 makes default-and-green |
-| **T7** re-cut | 🟡 **STEP 1 DONE 2026-11-29, step 2 BLOCKED on one question.**  The block split of the four seam TUs is executed (dev tree `d710a9723`): **nine TUs, one per block** (`llama-kv-region` 0014 / `llama-kv-mask` 0005 / `llama-kv-park` 0012 / `llama-expert-tier` 0009 / `llama-expert-gtt` 0015 / `llama-loader-mlock` 0000 / `llama-context-seams` 0009 / `llama-context-mask` 0005 / `llama-state-pipe` 0012), every one gated (`T5-INVENTORY.md` §6, `WORKLOG.md` 261129.035).  Two attribution corrections: `set_host_experts_umem` is 0014's and `verify_batch_width` is 0012's (both measured in `patches/`).  **OPEN: which block numbering does the chain use** — today's ids (attributed above) or `LAYER-MAP.md` §7's approved layer numbering?  Only §7 reaches `BLOCK_CLOSURE_STRICT=1` = 0, because a re-cut with today's boundaries reproduces today's 49; and §7 makes a block's commit a set of `+` LINES, not a set of files.  Not assumed — asked.  The one block inversion stays DECIDED: option (c), `patches/BLOCK-CLOSURE-ALLOW.tsv`, `TODO` #400 for the writer-driven pool |
+| **T6** block-closure checker | ✅ **ACCEPTED 2026-11-29** — `scripts/check-block-closure.py` + `validate-set.sh` check 11. **ADVISORY by default** with the ratchet at the r382 set's **32** real violations (**CORRECTED 2026-11-29, decision 0b**: the first figure, 49, was wrong in both directions -- 26 false rows and 9 hidden ones; zeroing the 32 is T7's acceptance), `BLOCK_CLOSURE_STRICT=1` = the hard gate T7 makes default-and-green |
+| **T7** re-cut | 🟡 **STEP 1 DONE 2026-11-29; step 2 (the chain) UNBLOCKED, cuts on LAYER blocks.**  The block split of the four seam TUs is executed (dev tree `d710a9723`): **nine TUs, one per block** (`llama-kv-region` 0014 / `llama-kv-mask` 0005 / `llama-kv-park` 0012 / `llama-expert-tier` 0009 / `llama-expert-gtt` 0015 / `llama-loader-mlock` 0000 / `llama-context-seams` 0009 / `llama-context-mask` 0005 / `llama-state-pipe` 0012), every one gated (`T5-INVENTORY.md` §6, `WORKLOG.md` 261129.035).  Two attribution corrections: `set_host_experts_umem` is 0014's and `verify_batch_width` is 0012's (both measured in `patches/`).  **The chain's numbering is DECIDED (2026-11-29, decision 0 below): `LAYER-MAP.md` §7's layer blocks**, 18 official + 1 temporary, 19 patch files, each spanning many TUs and a TU receiving several blocks' hunks; a block's commit is a set of `+` LINES, not a set of files (§3).  The one block inversion stays DECIDED: option (c), `patches/BLOCK-CLOSURE-ALLOW.tsv`, `TODO` #400 for the writer-driven pool |
 | **T8** close the campaign | ⬜ |
 
 Delivery-repo commits this campaign (newest first): `d33129c2` (COLD-START §3 for this session), `014e96e2`
@@ -27,6 +27,17 @@ process-group fix), `39db2b49` (T5 slice-4 log), `7a342321`/`6e6714b4`/`799f0b78
 
 **Decisions taken by the maintainer on 2026-11-29 (do not re-litigate):**
 
+0. **THE CHAIN IS CUT ON LAYER BLOCKS (`LAYER-MAP.md` §7), 18 official + 1 temporary**, confirmed by the maintainer
+   2026-11-29: *"I 100% confirm layer based blocks as it is the only way we're going to be able to easily do rebases
+   against upstream in future. We will be dropping the current block categorizations as a matter of necessity. We can
+   still broadly label them according to the features that they have at their highest level even if the infrastructure
+   to support those features may be defined in the foundational patch blocks."*  So a block **is** a layer; its
+   **label** names the highest-level feature it carries and its **content** is that layer plus whatever foundational
+   infrastructure the feature needs; today's web-block ids survive only as the attribution oracle inside `patches/`.
+   19 patch files, many TUs per patch, some TUs touched by several patches.
+0b. **The closure ratchet is re-baselined to the HONEST count** (`check-block-closure.py`, 2026-11-29): the
+   context-line subtraction that hid moved definitions is removed, the new number is the baseline, and the delta per
+   symbol is recorded in `MANIFESTS.md`/`WORKLOG.md`.  It may only go down from there.
 1. **T3 + T4 accepted.**
 2. **T5 = path (a)**: move the large F5/F6 bodies feature-by-feature — *"it keeps the features self-contained and
    will make future rebasing far more mechanical … more work now, but less work in future"*.
@@ -60,32 +71,40 @@ needed a split; they are added into that file by their own block's commit.
 | `src/llama-expert-tier.cpp` (1 333) | **0009** (`host_expert_buft`, `host_expert_selected`, `plan_host_expert_placement`, `report_host_expert_placement`, `host_experts_available_bytes`, `host_expert_layer_of`, `llama_host_experts_mode_apply`) + **0015** (`plan_gtt_expert_store`) + 0000 (`lazy_read::mlock_ranges`) + 0014's `set_host_experts_umem` (stays) | 3-way | 534 / 701 / 149 |
 | `src/llama-context-seams.cpp` (157) | **0009** (`sched_alt_*`) + **0005** (`kq_mask_kvs`, `kq_mask_packed_reachable`) + **0012**'s `verify_batch_width` (stays) | 2-way | 105 / 70 |
 
-### The one question that blocks the chain: TODAY'S BLOCK IDS, OR `LAYER-MAP.md` §7's LAYER NUMBERING?
+### The one question that BLOCKED the chain is now ANSWERED — layer blocks
 
-Everything above is attributed by **today's** block ids because that is what `patches/` can answer.  But
-`LAYER-MAP.md` §7 already has the maintainer's approval for a **different, layer-based numbering** (18 official +
-1 temporary), and the acceptance target — `BLOCK_CLOSURE_STRICT=1` reading **0** — is reachable only under it: §6's
-"must be owned by" column moves each of the 49 symbols **down** to the layer that must own it first
-(`GGML_CUDA_DPP_XOR` -> F1, `q8_1_size` -> F1, the `slab_*` hooks -> F0/F1, `hc_mul_rn` -> F3, ...), while a re-cut
-with today's boundaries reproduces the same 49 by construction.  Three consequences to decide, in order:
+Everything above is attributed by **today's** block ids because that is what `patches/` can answer.  **The chain is
+cut on `LAYER-MAP.md` §7's approved layer numbering** (maintainer, 2026-11-29: *"I 100% confirm layer based blocks
+as it is the only way we're going to be able to easily do rebases against upstream in future"*).  That gives
+**19 patch files** (18 official + `0300`); **each patch spans many TUs** (a layer creates its own TUs and amends
+upstream files with seam lines); and **a TU may receive hunks from more than one block** (a later block amending an
+earlier block's file -- the four measured cases).  Today's ids stay as the attribution oracle only.
 
-1. **the numbering** — §7 (layer) or today's ids (feature)?  If §7, the mapping from today's attribution to the new
-   ids is §7's "absorbs today" column plus `INVENTORY-tools/LAYER-RULES.tsv` per symbol, and the five TUs split
-   above are the *file-level* prerequisite already in place.
-2. **the granularity of a commit** — a *file* is one block's, but a **function body carries several blocks' lines**
-   (four measured instances, all later-block amendments of an earlier block's function: `seq_park`, 
-   `plan_host_expert_placement`, `mlock_ranges` ×2).  So each commit is a set of `+` lines, and the chain must be
-   built by **line-level attribution** (relocated symbols + the amendment hunks), not by file ownership.  That is a
-   tooling decision: extend `measure.py --relocate` into a per-line `owner()` and cut the chain from it, or cut it
-   by hand per block and verify each rung with the closure checker.
-3. **the seed tree** — the chain is cut at `release.json.base` (`919794500`) from the *dev tree's* content, so the
-   re-cut must reproduce `~/llama-restructure`'s tree byte for byte at the tip (that is the check that says the
-   attribution lost nothing).
+Three consequences, now decided rather than asked:
+
+1. **the mapping** -- today's attribution -> layer is `INVENTORY-tools/LAYER-RULES.tsv` (per symbol) + `measure.py`'s
+   `PATH_LAYER` (per file); layer -> new block id is `LAYER-MAP.md` §7.  Only three layers span several blocks and
+   need an explicit sub-table: **F1 -> 0001/0002**, **F3 -> 0004..0010** (by kernel family, which T4's per-family TUs
+   already make file-granular) and **F6 -> 0014/0015/0016/0017**.
+2. **the granularity of a commit** -- a *file* is one block's, but a **function body carries several blocks' lines**
+   (four measured instances, all later-block amendments of an earlier block's function: `seq_park`,
+   `plan_host_expert_placement`, `mlock_ranges` x2).  So each commit is a set of `+` lines and the chain must be built
+   by **line-level attribution** (relocated symbols + the amendment hunks), not by file ownership.
+3. **the seed tree** -- the chain is cut at `release.json.base` (`919794500`) from the *dev tree's* content, so rung
+   "all owners" must reproduce `~/llama-restructure`'s tree byte for byte (that is the check that says the
+   attribution lost nothing) and rung "no owners" must reproduce `919794500`.
 
 **Rule for the ten functions T5 invented** (they appear in no patch, they are extracted statements): each inherits the
 block whose code it implements — 0014 for the pool/window/ring, 0012 for the parking entry points.  `patches/` is the
 attribution oracle (`grep -l <symbol> patches/0*.patch`); when a symbol is new, the *statements it was extracted from*
 decide.
+
+**Stage 0 + 1 are DONE (2026-11-29):** the layer decision is recorded (decision 0), the closure ratchet is
+re-baselined to the **honest 32** (decision 0b; the delivered 49 had 26 false rows and hid 9 real ones -- the
+full argument is in `check-block-closure.py`'s docstring, `LAYER-MAP.md` §6 and `WORKLOG.md` 261129.036), the
+synthetic self-test still catches a one-line violation of each of the four tested classes, and
+`scripts/validate-set.sh` is green.  `--owners`/`--tree` exist for the cut but are **experimental and not
+equivalent** to the patch mode yet -- do not read a 0 there as a pass (see the script's note).
 
 Then, in order: build the block chain in a clean tree at `release.json.base` (`919794500`), one commit per block →
 `scripts/make-patches.sh` → `scripts/make-release.sh` → `scripts/validate-set.sh` +
@@ -189,7 +208,7 @@ Reference oracle: 4B 1-GPU `-sm layer` **`1c5d32ac537d`** · 4B 3-GPU `-sm tenso
 KLD **`0.000000 / 100.000 %`** vs the base in `~/.cache/rdna-boosts/gates/` · `MUL_MAT_ID` **1077/1077** ·
 `FLASH_ATTN_EXT` **7581/7581** · layer closure **66 = 57 seams + 0 inversions + 1 hosted + 7 late-bound + 1 helper**
 (the one hosted row is a stale `LAYER-RULES` row, owed at T7) · seam anchors **58/58 in place** · block closure
-**49 violations** (the thing T7 must zero).
+**32 violations** (the thing T7 must zero; 49 was the uncorrected figure -- decision 0b, `WORKLOG.md` 261129.036).
 
 File sizes in the dev tree: `src/llama-kv-cache.cpp` **3530** (was 5094), and the nine block-per-file TUs of
 `T5-INVENTORY.md` §6 (`llama-kv-region` 1408, `llama-kv-mask` 295, `llama-kv-park` 394, `llama-expert-tier` 534,
