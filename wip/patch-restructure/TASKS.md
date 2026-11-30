@@ -389,6 +389,28 @@ one-line violation of each of the four classes is caught.
 >
 > Remaining steps: **the numbering decision (above)** → the block chain at `release.json.base` → `make-patches.sh` →
 > `make-release.sh` → `validate-set.sh` + `check-rung-file-sets.py` per rung → **`BLOCK_CLOSURE_STRICT=1` zero**.
+
+> **T7 STEP 2 (the attribution instrument) IS BUILT — 2026-11-29.**  `INVENTORY-tools/chain.py` + `BLOCK-MAP.tsv`:
+> the whole-set diff `919794500..d710a9723` (587 files, 105 040 insertions, 7 152 deletions) is attributed line by
+> line against `patches/` by EXACT content (the restructure's verbatim moves make that exact), with the
+> resolution order content -> same file -> enclosing definition -> file, and R2(c) seam lines taken from
+> `SEAMS-ANCHORS.tsv` (a dispatcher call line arrives with the CALLEE's block).  Result: **105 040 added + 7 152
+> removed lines attributed, 0 with no block** (369 of them are the restructure's own comments, owned by their
+> file's block; 655 are upstream lines the restructure moved).  `measure.py` now knows the nine seam TUs' layers
+> (they postdate the map) and `BLOCK-MAP.tsv`'s 47 rules are the layer -> block table (only F1/F2/F3/F4/F5/F6 need
+> sub-rows; F0 and F7 are 1:1).
+>
+> **The closure read on that attribution is the open question, not a failure:** it reads **212** rows, against the
+> patch-mode 32 -- and the difference is one mechanism.  A layer cut puts every *seam line* (the dispatcher's
+> `#include` and call into a family) in the F1 file, so the earlier block appears to reference the later one; R2(c)
+> says the line arrives with the callee's block, which is exactly how the r382 patches were cut (each family's patch
+> adds its own dispatch lines).  The enumerated anchor list (58) covers part of that surface; the rest
+> (`moe_cache_*` calls, the `#include` lines of every family header) is the same shape but unenumerated.  **A
+> general "any mentioned later symbol claims the line" rule was measured and REJECTED: 212 -> 374**, because a line
+> that mentions an F5 API symbol as well cascades into the wrong block (kept behind `--r2c` as the record).  So the
+> fork is: **extend the enumerated anchors to every seam include/call line** (mechanical, reviewable, ~150 rows), or
+> **leave those lines with their file's block and treat the 212 as the cut's worklist** (per-case decisions).
+> Asked, not assumed.
 > Two under-reporting gaps in `scripts/check-block-closure.py` were found while doing this and are owed before the
 > strict run can be trusted: (i) a name that appears on **any** patch's *context* line is subtracted as "upstream",
 > so a delivery symbol whose definition was *moved* by a later patch is invisible to the check

@@ -253,6 +253,18 @@ PATH_LAYER = {
     "src/llama-lazy-reader.cpp":                  ("F5", "", "the lazy loader (block 11)"),
     "src/llama-lazy-reader.h":                    ("F5", "", ""),
     "src/llama-moe-cache.cpp":                    ("F3", "F5", "the llama-side half of the expert cache (F3 owns the engine)"),
+    # ---- the seam TUs the restructure created (T5/T7).  They did not exist when the r382 map was measured, so
+    # they are listed here explicitly: their LAYER comes from what they contain, not from their path.
+    "src/llama-kv-region.cpp":                    ("F6", "F5 F1", "streamed KV: the region provider + window + attendance pool (block 14's body)"),
+    "src/llama-kv-region.h":                      ("F6", "F5", "the cache-side provider interface"),
+    "src/llama-kv-mask.cpp":                      ("F3", "F5 F6", "the derived kq mask: block 05's attention-shape work"),
+    "src/llama-kv-park.cpp":                      ("F5", "F6", "sequence parking: the cache's own mechanism (the server POLICY is F6)"),
+    "src/llama-expert-tier.cpp":                  ("F6", "F5", "the host-expert tier's loader side: the -lme placement + its census"),
+    "src/llama-expert-gtt.cpp":                   ("F6", "F5 F3", "the UMA GTT expert store's loader side"),
+    "src/llama-loader-mlock.cpp":                 ("F1", "F5", "`lazy_read::mlock_ranges`: the --load-mode pin, a load/transport concern"),
+    "src/llama-context-seams.cpp":                ("F5", "F1", "the second scheduler + the verify width"),
+    "src/llama-context-mask.cpp":                 ("F3", "F5", "which caches the derived kq mask reads"),
+    "src/llama-state-pipe.cpp":                   ("F5", "F1", "the staged state transport (upstream's state_* keep their definitions)"),
     "include/llama.h":                            ("F5", "F0 F6", "the public API: additive fields only"),
 
     # ---- F6: runtime features --------------------------------------------------------------------

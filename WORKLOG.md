@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.037 (r382) — T7 step 2: the per-line attribution instrument, and the one mechanism (R2(c) seam lines) that stands between it and a zero-closure cut
+
+A block's commit is a set of `+` lines, so the chain cannot be cut by file ownership. `INVENTORY-tools/chain.py` +
+`BLOCK-MAP.tsv` are that instrument, and they now attribute the whole restructure.
+
+**What it does.** Takes the whole-set diff `919794500..d710a9723` (587 files, 105 040 insertions, 7 152 deletions)
+and, for every added and removed line, finds the block that introduced it from `patches/` by **exact content** —
+exact because the restructure moved code verbatim. Ambiguity is resolved in a fixed order (content → same file →
+the enclosing definition's owner → the file's block), every line records which rule decided it (`--detail`), and
+R2(c) seam lines come from `SEAMS-ANCHORS.tsv`. The old block then maps to the new one through `BLOCK-MAP.tsv` (47
+rules; the layer of a *line* still comes from `measure.py`, so the map never decides a layer, only which block a
+layer's content lands in).
+
+**Measured result** (`INVENTORY-tools/chain-report.txt`, reproducible):
+
+| | |
+|---|---:|
+| added lines attributed | **105 040** |
+| — by exact content | 71 927 |
+| — content + same file / + enclosing symbol / + earliest | 12 983 / 14 625 / 3 728 |
+| — enclosing symbol only | 753 |
+| — the file's block (upstream line the restructure MOVED) | 655 |
+| — the file's block (a NEW line: the restructure's own comments/headers) | 369 |
+| removed lines attributed | **7 152** |
+| **lines with no block at all** | **0** |
+
+Two supporting changes: `measure.py`'s `PATH_LAYER` now names the seam TUs T5/T7 created (they postdate the map, so
+they were falling back to `src/` → F5), and `chain.py` knows the three TUs T4 created (`fusion-predicates.cuh`, the
+two `ggml-cuda-gdn-arms.*`), whose enclosing symbols are block 10's — measured, not guessed.
+
+**The open question, and it is one mechanism.** The closure read *on this attribution* is **212** rows, against the
+patch mode's 32. The gap is not a defect of the instrument: a layer cut puts every seam line — the dispatcher's
+`#include` of a family header, and its call into that family — in the **F1** file, so block 0001 appears to
+reference every later block. R2(c) (`SEAMS.md` §4) says such a line **arrives with the callee's block**, and that is
+exactly how the r382 patches were cut: each family's patch adds its own dispatch lines. The enumerated anchor list
+(58 rows) covers part of the surface (48 F1→F3, 5 F1→F2, 5 F1→F4); the rest — the `moe_cache_*` calls and every
+family header's `#include` — is the same shape and unenumerated.
+
+**A general rule was tried and rejected by measurement.** "Any later symbol mentioned on the line claims it" reads
+**212 → 374**, because a line that also mentions an F5 API symbol (`llama_get_memory` and friends) cascades into the
+wrong block and then becomes the *source* of new rows. It is kept behind `chain.py --r2c` as the record of the
+measurement, and it is not the answer.
+
+So the fork, which is a block-structure decision and therefore the maintainer's: **(a)** extend the enumerated anchor
+set to every seam include/call line — mechanical, reviewable, ~150 more rows, and it reproduces what the r382
+patches already do; or **(b)** leave those lines with their file's block and treat the 212 as the cut's worklist,
+deciding each cluster by hand. Stage 3 (the chain) is blocked on that answer, because it decides *which commit each
+of those lines lands in*.
+
 ## 261129.036 (r382) — T7 unblocked: the chain cuts on LAYER blocks, and the closure checker is corrected from 49 to 32 (the instrument was wrong in both directions)
 
 **Decision 0 (maintainer, this session, do not re-litigate):** *"I 100% confirm layer based blocks as it is the only

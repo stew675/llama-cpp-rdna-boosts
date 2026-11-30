@@ -106,6 +106,14 @@ synthetic self-test still catches a one-line violation of each of the four teste
 `scripts/validate-set.sh` is green.  `--owners`/`--tree` exist for the cut but are **experimental and not
 equivalent** to the patch mode yet -- do not read a 0 there as a pass (see the script's note).
 
+**Stage 2 (the attribution instrument) is DONE (2026-11-29):** `INVENTORY-tools/chain.py` + `BLOCK-MAP.tsv` attribute
+the whole-set diff **105 040 added + 7 152 removed lines, 0 with no block** (`chain-report.txt`), and the closure
+read on that attribution is **212** rows against the patch mode's 32 — one mechanism: every **seam line** (the F1
+dispatcher's `#include`/call into a family) sits in the earlier file, while R2(c) says it *arrives with the callee's
+block*.  A general "any mentioned later symbol claims the line" rule reads 212 → 374 and is rejected (kept behind
+`--r2c`).  **The fork is asked, not assumed:** extend the enumerated SEAMS-ANCHORS set to every seam include/call
+line (mechanical, ~150 rows), or keep those lines with their file and treat 212 as the cut's worklist.
+
 Then, in order: build the block chain in a clean tree at `release.json.base` (`919794500`), one commit per block →
 `scripts/make-patches.sh` → `scripts/make-release.sh` → `scripts/validate-set.sh` +
 `scripts/check-rung-file-sets.py` **per rung** → **`BLOCK_CLOSURE_STRICT=1` reads zero unexplained** (one allowlisted

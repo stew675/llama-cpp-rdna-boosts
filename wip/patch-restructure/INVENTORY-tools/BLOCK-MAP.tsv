@@ -1,0 +1,87 @@
+# BLOCK-MAP.tsv -- the layer -> NEW BLOCK table the T7 re-cut cuts with (read by INVENTORY-tools/chain.py).
+#
+# The numbering is LAYER-MAP.md §7 (approved 2026-11-29, re-confirmed as the numbering the cut uses).  A block IS a
+# layer: the LABEL names the highest-level feature it carries, the CONTENT is that layer plus whatever foundational
+# infrastructure the feature needs.  Today's web-block ids are the attribution oracle inside `patches/` only.
+#
+# Columns, TAB-separated:
+#   kind    layer (the fallback for a whole layer) | prefix | path | symbol
+#   match   the path prefix / exact path / symbol regex (`*` for a `layer` row)
+#   layer   the LAYER-RULES / PATH_LAYER layer this row applies to, or * for any
+#   block   the new block id
+#   note    why -- this column is what a reviewer reads
+#
+# ORDER IS SIGNIFICANT, first match wins: the specific rows come before the `layer` fallback of the same layer, a
+# narrower prefix before the prefix that contains it (`tools/server/` before `tools/`), and the temporary block
+# first of all (its content is F0/F1-shaped, so a layer fallback would otherwise claim it).  Five of the eight
+# layers map to exactly one block; the sub-tables exist only for the edges that do not.  The layer of a *line*
+# comes from `measure.py` (LAYER-RULES.tsv by symbol, then PATH_LAYER by file), so this file never decides a
+# layer -- only which block a layer's content lands in.
+
+# --------------------------------------------------------------------------- 0300 -- TEMPORARY, applied last
+symbol	^(split_axis|relaxed_tensor|SPLIT_AXIS_PER_DEVICE|llama_split_axis)	*	0300	the TEMPORARY `-sm relaxed-tensor` block: same content, same ordinal, applied last
+
+# --------------------------------------------------------------------------- F0 -> 0000
+layer	*	F0	0000	F0: iface slots, graph_optimize params, split axes, shared #defines, Meta split-state, alloc-dep surface, cross-backend consistency
+
+# --------------------------------------------------------------------------- F1 -> 0001, except the all-reduce
+prefix	ggml/src/ggml-cuda/allreduce	F1	0002	the hybrid HIP all-reduce + its RDNA4 gate: own gate, own measurement (LAYER-MAP §7 keeps it separate)
+layer	*	F1	0001	F1: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, staging transport, q8_1 cache, common.cuh helpers, the CPU wins
+
+# --------------------------------------------------------------------------- F2 -> 0003
+layer	*	F2	0003	F2: quantize/dispatch API -- type_src1, n_chunks, GLU quantizers, mmq/mmvq/mmvf signatures, mmf32, BF16 src1 cache, vec-dot, mmvq-rdna.cuh
+
+# ---- F2 / F3 / F4 BY CALLEE.  A dispatcher seam line (SEAMS.md §4, SEAMS-ANCHORS.tsv) lives in an F1 file but
+# ---- R2(c) says it ARRIVES WITH THE CALLEE'S BLOCK, so these rows are keyed on the symbol, not the path.
+symbol	^(MMVF_MAX_BATCH_SIZE_FLAT|MMVQ_MOE_MAX_BATCH_SIZE|ggml_cuda_bf16_src1_cache|ggml_cuda_bf16_producer|bf16_src1)	F2	0003	the src1/bf16 cache + the MMB dispatch bound are F2 API
+symbol	^(ggml_cuda_mul_mat_q|ggml_cuda_mul_mat_vec_q|ggml_cuda_mul_mat_vec_f|ggml_cuda_quantize|quantize_|ggml_cuda_mmf32|ggml_cuda_mmvq_wmma|ggml_cuda_should_use_mmq)	F2	0003	the dispatch/quantize API half
+symbol	^(ggml_cuda_fattn|fattn_|ggml_cuda_flash_attn|kq_mask_derivable|KQ_DERIVED|set_input_kq_derived)	F3	0004	FA family
+symbol	^(ggml_cuda_op_gated_delta_net|ggml_cuda_gdn|gdn_|ggml_cuda_chunked|chunked_gdn)	F3	0005	GDN family
+symbol	^(ggml_cuda_mul_mat_mmb|ggml_cuda_mul_mat_id_mmb|ggml_cuda_mmb|mmb_)	F3	0006	MoE: MMB family
+symbol	^(ggml_cuda_mul_mat_id_|ggml_cuda_topk_moe|topk_moe_|ggml_cuda_moe_weighted|moe_weighted|moe_fold|ggml_cuda_mmvq_moe)	F3	0006	MoE: routing + the weighted reduction
+symbol	^(ggml_cuda_moe_cache|moe_cache_|ggml_cuda_slab_|slab_)	F3	0008	the expert-cache engine + slab residency (slab_* symbols are F3 even where the TU is F1)
+symbol	^(ggml_cuda_tq|tq_)	F3	0009	TQ ternary
+symbol	^(ggml_cuda_hc|hc_|ggml_cuda_qwen4exp|qwen4exp_|lightning_indexer|ggml_cuda_lightning|qsa_|ggml_cuda_qsa|indexer_)	F3	0010	qwen4exp hc / indexer / QSA
+symbol	^(ggml_cuda_try_fuse|ggml_cuda_can_fuse|ggml_cuda_fusion|ggml_cuda_should_fuse|ggml_cuda_find_mul|ggml_cuda_count_uses|ggml_cuda_check_fusion)	F4	0011	the fusion extension: one ordering TU + the matchers
+
+# --------------------------------------------------------------------------- F3 -> 0004..0010, one block per family (T4's per-family TUs make this file-granular)
+symbol	^(kq_mask_derivable|KQ_DERIVED|set_input_kq_derived)	F3	0004	the derived kq mask is FA's (block 05's), so it lands with the FA family wherever its TU sits
+path	src/llama-kv-mask.cpp	F3	0004	the mask TU, split out of the streamed-KV provider at T7
+path	src/llama-context-mask.cpp	F3	0004	the context's mask forwards, likewise
+prefix	ggml/src/ggml-cuda/fattn	F3	0004	FA: tile/mma/band, native quant K/V, derived kq mask, GQA-6 fold, BF16 dst arm, the 279 instances
+prefix	ggml/src/ggml-cuda/gated_delta_net	F3	0005	GDN: chunked prefill (+bf16/gfx11), conv, conv-store, gather deferral, its ssm/epi/prescan arms
+prefix	ggml/src/ggml-cuda/gdn	F3	0005	GDN conv / conv-store (same family)
+prefix	ggml/src/ggml-cuda/mmb	F3	0006	MoE: MMB quantized prefill GEMM
+prefix	ggml/src/ggml-cuda/mmvq-moe	F3	0006	MoE: the routed decode family
+prefix	ggml/src/ggml-cuda/topk-moe	F3	0006	MoE: top-k routing
+prefix	ggml/src/ggml-cuda/moe-weighted-reduction	F3	0006	MoE: the weighted reduction + its fold
+prefix	ggml/src/ggml-moe-weighted-reduction	F3	0006	and its public contract header
+prefix	ggml/src/ggml-cuda/moe-expert-cache	F3	0008	the expert-cache engine + slab residency + the hook implementations (I-1)
+prefix	ggml/src/ggml-cuda/gtt-expert-store	F3	0008	the store's CUDA side: the layer map puts this file in F3 (the engine); its budget/placement side is F6 -> 0015
+prefix	ggml/src/ggml-cuda/tq	F3	0009	TQ1_0/TQ2_0 ternary + its fusor
+prefix	ggml/src/ggml-cuda/hyperconn	F3	0010	qwen4exp hyper-connection kernels
+prefix	ggml/src/ggml-cuda/hc-	F3	0010	hc mix / base-copy kernels
+prefix	ggml/src/ggml-cuda/dsv4-hc	F3	0010	the dsv4 hc kernel
+prefix	ggml/src/ggml-cuda/lightning-indexer	F3	0010	the lightning indexer family
+prefix	ggml/src/ggml-cuda/indexer-	F3	0010	indexer score / topk
+layer	*	F3	0007	F3 remainder: the small kernels -- norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the FA/MMQ instance lists
+
+# --------------------------------------------------------------------------- F4 -> 0011
+layer	*	F4	0011	F4: the fusion extension -- the ordering TU, the dispatcher matchers, the two `fusion.cu` anchors
+
+# --------------------------------------------------------------------------- F5 -> 0012, except the draft/MTP family
+symbol	^(draft_|spec_|mtp_|llama_mtp|n_draft)	F5	0013	the MTP/draft family: adaptive draft depth, draft vocabulary subset, the draft reserve
+symbol	^(llama_sampler_mtp|llama_set_draft|llama_get_draft)	F5	0013	draft-side llama API
+layer	*	F5	0012	F5: model/loader/graph/context seams -- BF16 KV cache type, cparams, graph builder, loader hook, llama-ext
+
+# --------------------------------------------------------------------------- F6 -> 0014..0017
+symbol	^(plan_gtt|gtt_store|set_host_experts_umem|host_experts_store|host_expert|llama_host_experts)	F6	0015	the UMA GTT store + the `-lme` host-expert budget and its placement
+prefix	tools/server/	F6	0016	the server: admission, KV full stop, fair share/duty, idle-slot parking
+prefix	common/arg.cpp	F6	0017	every delivery option is ONE add_opt() line: the CLI/args surface owns it
+prefix	tools/	F6	0017	the CLI surface
+prefix	common/draft-reserve	F6	0013	the draft-reserve split rides with MTP
+prefix	common/speculative	F6	0013	the speculator's draft-depth half rides with MTP
+layer	*	F6	0014	F6 remainder: streamed KV (the region provider, window, pool, ring), the speculator's other half, fit advisories, common
+
+# --------------------------------------------------------------------------- F7 -> 0017
+layer	*	F7	0017	F7: the env catalogues (ENVIRONMENT.md, DIAGNOSTIC.md) and the three GENERATED tool docs
