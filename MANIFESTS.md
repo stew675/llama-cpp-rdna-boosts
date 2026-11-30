@@ -44,7 +44,8 @@ blocks `0000`-`0017` plus the temporary `0300`, applied in filename order.  The 
 feature the layer carries; its content is that layer plus the foundational infrastructure the feature needs, and
 **one TU may receive hunks from several blocks**.  What each layer carries in detail is
 [`patches/README.md`](patches/README.md)'s layer sections (the r382 feature-block notes are kept there under the
-old numbering); the closure property is `scripts/check-block-closure.py` (gate 44, **0 rows** at r383).
+old numbering); the closure property is `scripts/check-block-closure.py` (`validate-set.sh` check 11, ratcheted and --
+with `BLOCK_CLOSURE_STRICT=1` -- the acceptance form: **0 rows** at r383, allowlist empty).
 
 | # | layer | what the block is | notes |
 |---|---|---|---|

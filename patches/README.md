@@ -784,7 +784,7 @@ is the *n*-th layer of the delivery, its label names the **highest-level feature
 that layer plus whatever foundational infrastructure that feature needs.  So a block is no longer a feature
 grouping: **one TU may receive hunks from several blocks**, and a block's commit is a set of added *lines*, not a
 set of files.  The per-line ownership is the re-cut's instrument
-(`wip/patch-restructure/INVENTORY-tools/`), the closure property is `scripts/check-block-closure.py` (gate 44:
+(`wip/patch-restructure/INVENTORY-tools/`), the closure property is `scripts/check-block-closure.py` (`validate-set.sh` check 11:
 **0 rows**, allowlist empty), and the r382 feature-block notes are kept below the layer sections for the detail
 that has not changed.
 
