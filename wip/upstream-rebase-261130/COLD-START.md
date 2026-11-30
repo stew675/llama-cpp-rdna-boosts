@@ -13,54 +13,63 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30) — **D104 is LANDED; `carry` = `f233a3137` = `A159`, and the next step is the ladder's `A160`**
+## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A181` are carried; the ladder is STOPPED at `A182` (D108) with `A183` = D105 right behind it**
 
-**`A080`-`A159` are carried.**  `rebase-261130/carry` = **`f233a3137`** (`A159`, tree **`a460fb0eb`**), clean, no
-`MERGE_HEAD`.  `A159` is `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*), landed as **D104 option 1**
-after a six-commit port on `rebase-261130/d104-port`: the merge's tree IS that port's verified tree, byte for byte.
+**`A080`-`A181` are carried.**  `rebase-261130/carry` = **`550d1ae01`** (`A181`, tree **`3071c3d4b`**), clean, no
+`MERGE_HEAD`; the last upstream commit carried is `51ab45e3c`.  `A160` landed as `7d7198dd2`, and the eleven
+hops after it (`A161`-`A181`) are one run: **four ports among eleven hops, every resolution
+"delivery's mechanism + upstream's capability"** (conflicted files: `ggml-sycl/ggml-sycl.cpp` at `A169`,
+`tests/test-backend-ops.cpp` at `A173`, `ggml-cuda/fattn.cu` at `A179`, `ggml-cuda/ggml-cuda.cu` +
+`topk-moe.cu` at `A181`; `A161`-`A168`, `A170`-`A178`, `A180` were clean) — the two substantive ones are `A173` (upstream's
+backend-aware `max_nmse_err` + `kda`/`n_slots` added *beside* the delivery's `K` and its no-arg tolerance in
+both GDN test classes) and `A181` (upstream's norm-bias divisor ported into the delivery's **re-homed**
+dispatcher `ggml-cuda-try-fuse.cu`, with the delivery's bit-exact norm reduction kept and only the denominator
+widened).  `A179` is a fix the delivery needed as much as upstream did: the DKQ = 576 tile dispatch ABORTS for
+a GQA ratio not divisible by 4, and upstream's guard turns that into "unsupported".
 
-**Read [`D104-PORT.md`](D104-PORT.md) before touching any FlashAttention file.**  It carries the per-mechanism
-checklist (which of C1-C6 / T1-T5 / M1-M6 / D1-D4 / B1-B4 landed where), the measured build cost of the typed
-instances, the loader-matrix layout, and the port's two traps.
+**Two things to know before the next session reads the diffs:**
+* `A181`'s port means `args.norm_bias` is now set by `ggml_cuda_topk_moe_fusion` in `ggml-cuda-try-fuse.cu`
+  (block 10's re-home), **not** in `ggml-cuda.cu` — that file keeps only the deleted inline copy's tombstone
+  comment plus `ggml_backend_cuda_graph_optimize`'s ops list;
+* `A179` leaves the delivery's final `return tile_kernel;` in the chooser: it is upstream's variable, and the
+  rationale in the comment is the delivery's own 576 dispatch, not upstream's table.
 
-**What the port measured, in one line each:** the `all` build green; `check-shlib-symbols.sh` 24/24; the
-**7581-case `FLASH_ATTN_EXT` matrix 7583 OK / 0 FAIL** (it found three real defects, all fixed in `3e234b35a`);
-`gate-prefill-logits.sh` **0.000000 KLD / 100 % top-p**; the H0 text arms `1c5d32ac537d` and `627b2ebd7792`;
-`check-gpu-faults.sh` clean; `preserve.py` **PASS** (0 lost, 265 renames each proved reachable).
+**NEXT ACTION — two OPEN entries, in this order, and nothing may be resolved before the maintainer answers:**
 
-**Two things are OWED and recorded, not open questions** (`DECISIONS.md` D104 "LANDED"):
+1. **`A182` = `28148b5f0`** (*refuse SPLIT_MODE_TENSOR for Hadamard-folded models*, #33080) — the first hop in
+   the delta that adds a **split-validation** rule, i.e. `D108`'s territory.  It merges **cleanly** (probed and
+   aborted; nothing half-applied).  Its predicate is the strict `split_mode() == LLAMA_SPLIT_MODE_TENSOR`, which
+   is incomplete under the delivery: `0300`'s `-sm relaxed-tensor` places identically and would still reach the
+   meta-backend assert this commit exists to prevent.  The evidence and the two mechanical resolutions are in
+   `DECISIONS.md` D108's "evidence found in the climb" section.
+2. **`A183` = `09c141064`** (*BF16 `src1` for `MUL_MAT`/`MUL_MAT_ID`*, ord 183) — `D105`, OPEN: a BF16 `src1`
+   into the delivery's F32-only GLU/swiglu quantizers and `vb` kernel.  `D105` option 1 (the predicate +
+   `GGML_ASSERT`, fusion refuses BF16) is the D100 answer and needs no measurement; the entry also owes the
+   `LLAMA_MOE_AMAX_SKIP` catalogue row in `ENVIRONMENT.md`/`DIAGNOSTIC.md` (carried-forward register).
 
-* the 134-shape FA A/B is not neutral — 58 shapes faster, 6 slower, the two coherent losses being q8_0 prefill at
-  hsk 256 GQA 8 (1.10x / 1.08x).  The maintainer accepted it as measured (option C); the follow-up campaign is
-  **`TODO` #403**, and its first step is a same-day control build.  **Do not re-measure it inside a hop.**
-* `preserve.py` now judges FUNCTION, and proves a rename reachable at both points (a rename nothing can select is
-  LOST; a kernel never reachable at either point is dead weight to REMOVE).  It found two such sets — 12 `f8_e4m3`
-  tile instances and 864 mixed tile pairs — both recorded in `TODO` #403 for removal, which needs a generator +
-  CMake change and is asked before it is cut.  **Do not remove the `f8_e4m3` ones during the climb**: a commit still
-  ahead references `f8_e4m3`, so today's reachability verdict is not the final tree's (`TODO` #403 says so).
-
-**NEXT ACTION — the ladder resumes: `A160`**, i.e. the next upstream commit after `94a1e4b72` on the pinned
-snapshot.  `DECISIONS.md` has **D105 OPEN** (ord 183, BF16 `src1` into F32-only delivery kernels), so a hop will
-reach it soon: **an `OPEN` entry at or before the stop point means stop and ask.**  The next `B` (the re-cut) also
-still owes the `patches/FILE-SET-RETIREMENTS.tsv` rows the port left (the 261 old instance-file names, emitted
-mechanically from the old/new generator output, and upstream's 21 typed f16-f16 mma instance files) plus the
-`GGML_SCHED_EVENTS` row from D103 and the 512-head build-order hoist row.
-
-**Do not re-ask, they are settled:** D110 (the revision advances per hop), the `optional/` re-cut at every hop, D102
-(the snapshot engine stays live; the replay port is `TODO` #401), D103 (retire `GGML_SCHED_EVENTS`, keep the
-`pipeline_parallel` bracket), D104 (option 1, typed instances for both families, land as measured) and the docs
-convention (decisions recorded in substance, never quoted).
-
-**`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream, never `master`'s
-tip.  **The ladder position is now `94a1e4b72`** (it was `c94333133` while `A159` was in flight), so the next hop is
+**`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream.  The ladder
+position is now **`51ab45e3c`**, so the next hop is
 
 ```
-wip/upstream-rebase-261130/preserve.py --before 94a1e4b72 f233a3137 --after 94a1e4b72 <new carry>
+wip/upstream-rebase-261130/preserve.py --before 2d5b3ddde 7d7198dd2 --after 51ab45e3c <new carry>
 ```
 
-and the pairing advances with every hop that lands.  Its verdict semantics changed at this landing: a `RENAMED`
-line has been PROVED reachable, a `LOST` line is a stop, and an `UNREACHABLE` line is dead weight to remove (see
-`preserve.py`'s docstring and `DECISIONS.md` D104 "LANDED").
+(the pairing that produced the last PASS; advance both sides as each hop lands).  What the two runs read:
+**PASS** at `A160` (0 lost, 0 renamed) and **PASS** over the eleven-hop run (0 lost; instances 13697/13697,
+files 1949, `#define`s 162, options 13, env 485; the 876 pre-existing unreachable instances unchanged — **do
+not remove them**, `TODO` #403 owns that and it is still gated on the climb finishing).
+
+**Instruments this run used, so the next one does not pay for them again:** the whole-set build after every
+union; `test-backend-ops -o GATED_DELTA_NET` and `-o GATED_DELTA_NET_CACHE_FUSION` (the A173 union, with the
+new `n_slots`/GET_ROWS cases); `test-backend-ops -o TOPK_MOE`; `FLASH_ATTN_EXT -p hsk=576` **169/169** plus
+`support` mode for A179's refusal; the H0 text arms `1c5d32ac537d` (4B, 1 GPU) and `627b2ebd7792` (35B-A3B
+`-ncmoe 24`, 2 GPUs) re-read at the end of the run; `check-gpu-faults.sh` clean.
+
+**Do not re-ask, they are settled:** D110, D102, D103, D104 (both rulings bind: the 134-shape A/B is accepted
+as measured — `TODO` #403 owns the q8_0 follow-up and it is **not** re-litigated inside a hop — and
+`preserve.py` judges function + reachability, so a RENAMED line is proved reachable, a LOST line is a stop and
+an UNREACHABLE line is dead weight for #403), the `optional/` re-cut at every hop, and the docs convention
+(decisions recorded in substance, never quoted).
 
 ## Where the ladder was at the end of the hop-1 carry session (2026-11-30, superseded by the section above)
 

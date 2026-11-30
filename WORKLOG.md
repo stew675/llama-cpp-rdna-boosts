@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.028 (no release) — hop 2 Phase A climbs `A160`-`A181` (4 ports, 18 clean) and STOPS at `A182`, where **D108** meets upstream's first split-validation rule of the delta
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` `A160`-`A181` rows,
+`DECISIONS.md` **D108** ("evidence found in the climb"), `COLD-START.md` (position + next action), `preserve.py`.
+**No `patches/` or `release.json` change** — the re-cut is the next `B` (D110), so no revision.
+
+**State.**  `rebase-261130/carry` = **`550d1ae01`** (`A181`), tree **`3071c3d4b`**, clean, one build of it green;
+the last upstream commit carried is `51ab45e3c`.  `A160` landed as `7d7198dd2`; `A161`-`A181` are the run after it.
+Four hops needed a resolution, eighteen were clean.
+
+**The ports, one line each.**  `A160` (*indexed bias in the Inkling 2 graph*): only the
+`mem_hybrid_iswa_rel` `build_attn()` overload and the model file move, as scoped; the one resolution is a guard the
+delivery needs — `build_attn_mha()` now consults the **derived-kq-mask** registration keyed on the mask it was
+handed, and an indexed bias is summed into that mask, so the lookup declines when `bias_table != nullptr`
+(pre-port behaviour, and the alternative crashes on a mask-less node).  D101 holds: the bias keeps `src[6..7]`, the
+derived mask `src[8..10]`.  `A169` (*SYCL conv-window fusion*): the backend interface initialiser is the delivery's
+eight `stage_*` slots **plus** upstream's `graph_optimize`.  `A173` (*Hexagon 2.0*, 111 files): the whole backend
+half auto-merged; the six hunks in `tests/test-backend-ops.cpp` are upstream's **backend-aware**
+`max_nmse_err(ggml_backend_t)` arriving at the delivery's two GDN test classes — both overloads kept (the HTP
+tolerances fall through to the delivery's no-arg bf16-chunked gate), `kda`/`n_slots` added **after** the delivery's
+`K` (whose slot-6 position every delivery call site depends on; upstream's two new call sites were re-expressed, not
+left to bind `false` to K).  `A181` (*top-k MoE norm bias*): a **re-home** port — the delivery moved that dispatcher
+to `ggml-cuda-try-fuse.cu` (block 10), so upstream's `SCALE(sum, 1, bias)` divisor arm lands there, with the
+delivery's bit-exact norm reduction kept (lane-j sum, `w / wt_sum`, not a reciprocal multiply) and only the
+denominator widened to `max(wt_sum, clamp_val) + norm_bias` — `+ 0.0f` on the CLAMP arm.
+
+**`A179` is a fix the delivery needed as much as upstream did.**  The DKQ = 576 tile dispatch takes `ncols2` 16 or 4
+and has no variant for a GQA ratio not divisible by 4, so the old selection ABORTED (`GGML_ABORT("fatal error")`)
+where upstream's new guard now reports "unsupported".  `FLASH_ATTN_EXT -p hsk=576` reads **169/169 OK** and
+`support` mode shows the new ratio-2 rows as `NOT SUPPORTED`.  No shape the delivery reaches moves: every 576 ratio
+it takes is a multiple of 4.
+
+**Instruments.**  The whole-set build after every union; `test-backend-ops -o GATED_DELTA_NET` and
+`-o GATED_DELTA_NET_CACHE_FUSION` (the `A173` union — the delivery's snapshot form serves upstream's new
+`GET_ROWS(n_slots)` state); `-o TOPK_MOE`; the 576 FA subset; the H0 text arms **`1c5d32ac537d`** and
+**`627b2ebd7792`** re-read at the end (the MoE arm is the one that runs the `A181` fusion); `preserve.py` **PASS**
+at `A160` and over the run (0 lost, 0 renamed, instances 13697, files 1949, `#define`s 162, options 13, env 485);
+`check-gpu-faults.sh` clean.
+
+**Where it stopped, and why it is a stop.**  `A182` = `28148b5f0` (*refuse `SPLIT_MODE_TENSOR` for Hadamard-folded
+models*) is the first hop in the delta that adds a **split-validation** rule — D108's territory.  It merges cleanly
+(probed and aborted; nothing half-applied), but its predicate is the strict `split_mode() == LLAMA_SPLIT_MODE_TENSOR`
+while `0300`'s `-sm relaxed-tensor` places identically, so as written the refusal is **incomplete under the delivery**
+and `-sm relaxed-tensor` would still reach the meta-backend assert the commit exists to prevent.  Both candidate
+resolutions (land it with `llm_split_mode_is_tensor_like()`, or land it verbatim) are mechanical, but the hop edits a
+split-validation site and D108 is OPEN — **asked, not decided**.  `A183` = `09c141064` (BF16 `src1`, ord 183) is
+`D105`, OPEN, immediately behind it.
+
 ## 261130.027 (no release) — D104 LANDED: `A159` = `f233a3137`, the FA family on upstream's typed-instance mechanism, `carry` moved; two rulings recorded and one follow-up campaign opened (`TODO` #403)
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D104 LANDED** (+ the two

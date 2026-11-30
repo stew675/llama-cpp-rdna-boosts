@@ -723,6 +723,37 @@ to an official block — needs its own gates and the maintainer's word.
 **What would settle it.**  Read upstream's current split validation and state which condition the relaxation
 still relaxes; then the maintainer picks.  **Where.**  The last hop (`0300` is applied last).
 
+### D108 — evidence found in the climb (2026-11-30, session 5, at `A182`; the entry stays OPEN)
+
+The climb reached `A182` = `28148b5f0` (*llama : refuse SPLIT_MODE_TENSOR for Hadamard-folded models*,
+#33080), which is **the first hop in the delta that adds a split-validation rule**, so the ladder stopped
+there (`A160`-`A181` are carried; the merge of `A182` was probed and aborted, nothing is half-applied).
+
+**What the hop does.**  In `llama_model_base::load_hparams_hadamard` it throws when a `prism.hadamard`
+model is loaded with `-sm tensor`: the rotation blocks of `ffn_down`/`attn_output`/`ssm_out` would straddle
+the device slices, and the `ssm_out` permutation from tiled to grouped GDN head order lands the split on
+`n_rep` (3 for 2 devices).  It merges **cleanly** with the delivery's tree.
+
+**Why it is not a hop resolution.**  Its predicate is `split_mode() == LLAMA_SPLIT_MODE_TENSOR` -- a strict
+equality.  The delivery's `0300` adds a fourth mode, `LLAMA_SPLIT_MODE_RELAXED_TENSOR`, and
+`src/llama-impl.h` carries the rule that every "is this the tensor path?" check must use
+`llm_split_mode_is_tensor_like()` instead, because TENSOR and RELAXED_TENSOR place the weights **identically**
+(one Meta device over the sub-devices).  So as written, upstream's refusal would be **incomplete** under the
+delivery: `-sm relaxed-tensor` on a `prism.hadamard` model would pass the gate and hit the same
+`GGML_ASSERT(split_state.ne[j] % div == 0)` abort in the meta backend that the commit exists to prevent.
+
+**The two candidate resolutions, both mechanical, and why neither is taken here:**
+1. land the refusal with the delivery's predicate (`llm_split_mode_is_tensor_like(split_mode())`) -- this is
+   the delivery's own documented rule, and it changes no block;
+2. land it verbatim and let `-sm relaxed-tensor` keep the abort -- wrong by (1)'s rule.
+
+Either way the hop **edits a split-validation site**, which is exactly what this entry reserves for the
+maintainer, and the answer to "which condition does `0300` still relax" now has a second half: upstream's
+delta adds model-family refusals of its own (`llm_arch_supports_sm_tensor`'s rows for the new archs, RAON1
+included, and this `prism.hadamard` gate).  So the question for the maintainer is the entry's own plus one:
+does `0300` stay a *relaxation* of the arch rule (options 1-3 as written), and does every upstream refusal
+added in this delta get the `llm_split_mode_is_tensor_like()` predicate as it lands?
+
 ---
 
 ## D109 — upstream's GCN sparse FA kernel on the delivery's dispatch  ·  **OPEN**
