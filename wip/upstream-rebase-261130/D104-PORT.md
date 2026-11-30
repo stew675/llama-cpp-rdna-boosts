@@ -145,17 +145,21 @@ delivery's native BF16/quantized staging arms would each have to be re-expressed
 typed mma is therefore **affordable** and remains a live option; it is a correctness-risk/effort trade, not a build
 cost one.
 
-**F-B · The mma family CANNOT take per-pair instances without a ~1700-TU explosion — its native-KV read is a
-runtime dispatch by design (T-36).**  The delivery's mma kernel is **one instantiation per
-`(DKQ, DV, ncols1, ncols2, …)`** that handles *every* K/V type at run time: `flash_attn_ext_f16_load_tile` branches
-on `ggml_cuda_fattn_kv_native_type(K)` / `(V)` and calls `flash_attn_ext_f16_load_tile_native<GGML_TYPE_Q8_0|Q4_0|
-Q4_1|Q5_0|Q5_1|IQ4_NL>` or `_bf16`, else the staged F16 path (`GGML_CUDA_FATTN_MMA_NATIVE_ARM`).  That is why the
-tree has 162 generic `…-dkqNN-dvNN[-type].cu` files instead of 21 typed ones.  Instantiating upstream's
-`(type_K, type_V)` pairs for **all** of the delivery's types would be **9 × 9 pairs × 21 `ncols` files ≈ 1700 TUs**
-(the delivery's type set is a superset of upstream's `TYPES_KV_TILE_MMA = [F16]`), and each TU is already the
-largest single compile in the backend (~200 s at the delivery's per-head/per-type split, per the generator's own
-comment).  **So the mma port keeps the delivery's runtime native-KV dispatch** — `T-36`'s rule ("keep the untyped
-structure, add the quantized/BF16 pairs as dispatch targets, do not explode the TU count") — and takes upstream's
-**loader mechanism** (`flash_attn_load_tile_impl` as the staged F16/F32 path's template matrix, `T_K`/`T_V` as the
-*staged* types) underneath it.  This is the one place where option 1 is **union of mechanism, not of
-parameterisation**, and it is a `T-36`/`D104`-supported deviation — the maintainer should see it as such.
+**F-B (amended 2026-11-30) · The mma family's instance form is a *compile-cost* choice, not a fidelity choice — and
+the maintainer's priority settles it in favour of upstream's typed form.**  The delivery's mma kernel is **one
+instantiation per `(DKQ, DV, ncols1, ncols2, …)`** that handles *every* K/V type at run time:
+`flash_attn_ext_f16_load_tile` branches on `ggml_cuda_fattn_kv_native_type(K)` / `(V)` and calls
+`flash_attn_ext_f16_load_tile_native<GGML_TYPE_Q8_0|Q4_0|Q4_1|Q5_0|Q5_1|IQ4_NL>` or `_bf16`, else the staged F16
+path (`GGML_CUDA_FATTN_MMA_NATIVE_ARM`).  That is why the tree has 162 generic `…-dkqNN-dvNN[-type].cu` files
+instead of 21 typed ones, and why the native arm chain duplicates the WMMA kernel once per KV type inside each TU.
+
+The measured cost of the two forms (table below) is **+50 % on the mma family, ≈ +1.6 min wall on a full cold build
+(24 cores), ≈ +1.8 min per edit of `fattn-mma-f16.cuh`** — so the runtime dispatch buys **compile time, not
+fidelity**, and compile time is explicitly not a constraint (`DECISIONS.md` §"D104 — the maintainer's priority").
+**So the mma family is converted to typed instances as well**, with the delivery's behaviour inside the typed form:
+one instantiation per `(DKQ, DV, ncols1, ncols2, type_K, type_V, band_wide, …)`;
+`flash_attn_ext_f16_load_tile_native<T_src, …>` / `_bf16` become specialisations of upstream's
+`flash_attn_load_tile_impl` matrix instead of runtime arms; **T-30's two-instantiation loader is preserved** (dense
+arm inline and select-free, rows arm `__noinline__`, both as `T_K`/`T_V` specialisations); the band's
+fetch-ahead/wide variants become typed cases of their own.  The runtime-dispatch variant is the documented
+**revert point** if the 134-shape A/B or the correctness matrix reads against.

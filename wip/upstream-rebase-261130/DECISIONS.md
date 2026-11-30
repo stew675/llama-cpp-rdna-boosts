@@ -589,6 +589,31 @@ upstream's *not-yet-carried* typed ones and reports 6 phantom losses (measured h
 
 ---
 
+### D104 — the maintainer's priority (2026-11-30), and what it settles
+
+**Verbatim:** *"My priority is this: I want the full run-time performance benefits that the delivery repo provides,
+and I want the correctness that it provides, and I don't mind paying some additional compile time to achieve it."*
+
+That is the tie-breaker for every remaining question in this port, so it is recorded as the rule:
+
+1. **Runtime behaviour and correctness outrank everything.**  A resolution that is cheaper to maintain but changes
+   what the kernel does on this box is rejected, whoever wrote the newer version.
+2. **Build time is a convenience, not a constraint** (the r383 restructure already bought ~4 min across 24 CPUs).
+   A structurally better overlay may therefore cost compile time — but `GGML_CUDA_FA_QUANTS=all` stays a 13-20 h
+   single-core configuration and is still not a shipping default.
+3. **Converging with upstream is a MEANS, not the goal**: adopting upstream's mechanism is worth effort because it
+   lowers the cost of every *future* re-base, but never at the price of (1).
+
+**Consequence (amends port finding F-B in [`D104-PORT.md`](D104-PORT.md)).**  The mma family is converted to
+upstream's **typed instances as well** (per diagonal type pair, keeping the delivery's kernel bodies, its band
+geometry and T-30's two-instantiation loader *inside* the typed form), because with the measured build cost
+(+1.6 min cold, +1.8 min per mma-header edit on 24 cores) there is nothing to buy by keeping the runtime dispatch
+except avoiding work.  The runtime-dispatch variant stays available as the **revert point** if the 134-shape A/B or
+the correctness matrix reads against (the port is staged on `rebase-261130/d104-port`, and the pre-port header is
+`carry`'s).
+
+---
+
 ## D105 — BF16 `src1` reaches F32-only delivery kernels  ·  **OPEN (small, but a silent-corruption class)**
 
 **Claim.**  `09c141064` (*BF16 src1 for MUL_MAT / MUL_MAT_ID*, ord 183, 14 files) lets a BF16 `src1` into the
