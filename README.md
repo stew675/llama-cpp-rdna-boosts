@@ -172,6 +172,7 @@ translation units, knobs, invariants and gate); the long-form per-feature notes 
 under the r382 numbering, are in
 [`archive/docs/patch-notes-history.md`](archive/docs/patch-notes-history.md).
 
+| patch | layer | what the layer carries |
 |-------|-------|------------------------|
 | [`0000`](patches/README.md#0000--f0--the-foundational-iface) | **F0** | the foundational iface: op/subtype slots, the split-axis vocabulary, the shared `#define`s, `graph_optimize`'s parameters, the Meta split-state, the allocator's dependency surface (a GLU may take its gate's memory) and the cross-backend consistency rules. |
 | [`0001`](patches/README.md#0001--f1--the-cuda-backend-scaffolding) | **F1** | the CUDA backend's scaffolding: context/pool/slab/arena/VMM, the KV-pool surface, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the dispatcher (`ggml-cuda.cu`) and the CPU-side wins. |
