@@ -35,7 +35,7 @@ first item on the agenda, never the answer.**
 
 ---
 
-## D101 — FA bias: three upstream commits bite the same seam  ·  **OPEN**
+## D101 — FA bias: three upstream commits bite the same seam  ·  **DECIDED 2026-11-30 — option A**
 
 **Claim.**  Upstream adds a **compact bias** to the existing `FLASH_ATTN_EXT` (`239242322`, ord 073, 14 files),
 then a second **indexed bias** path (`2a335259c`, ord 204, 9 files), then **cleans up the bias API**
@@ -65,6 +65,41 @@ required evidence is the `FLASH_ATTN_EXT` 134-shape op matrix in both bias arms 
 **Where it will be resolved.**  The hop that stops at ord 073.  **Expect three hops to touch this seam.**
 
 ### D101 — the STOP, characterised (2026-11-30, hop 1 at `A073`)
+
+**THE DECISION (the maintainer, 2026-11-30, verbatim):** *"Move the delivery up then.  It seems to be the best
+approach"* — option **A**, and the two-table alternative was considered and rejected (see below).
+
+**Why moving the delivery up is the answer, and a two-table dispatch is not.**  `src[]` is a positional ABI, not
+a dispatch table: every reader is `dst->src[k]` in host *and* device (templated CUDA) code, and the graph passes
+that walk it (`ggml_op_can_inplace`, use counting, the scheduler's copy, the RPC wire struct) need a
+compile-time slot.  A "consult the delivery's table, then upstream's" scheme would have to be static anyway —
+which is exactly the constant set this decision lands — and it would not remove the collision, because the
+colliding writes are **upstream's own hardcoded `src[6]`/`src[7]`**: remapping *their* side re-collides on every
+upstream commit that touches it (ord 204, ord 262, and anything after).  Putting the **fork's** slots at the top
+of the range is asymmetric in our favour: upstream's numbering stays byte-identical to upstream's, and a future
+upstream slot extension then costs **no relocation at all**.
+
+**What landed (carry `bdb21c448`, hop `A073`):** `GGML_MAX_SRC` 10 -> **12** with the fork's slots named
+`GGML_FA_EXT_SRC_KQ_DERIVED_{CELL_POS,TOK_LO,TOK_HI}` = 8, 9, 10 (upstream's bias keeps 6, 7), the policy
+written next to the define and enforced by a `static_assert`; readers updated in `ggml.c`,
+`ggml-cpu/ops.cpp` (2 loops), `fattn-common.cuh` (predicate + loader) and `fattn.cu`; `RPC_PROTO_PATCH_VERSION`
+11 -> 12 because `rpc_tensor.src[]` widened.  **Two facts paid for on the way:**
+
+1. **`GGML_MAX_SRC` must move in PAIRS** — `ggml.c` asserts `sizeof(struct ggml_tensor) % GGML_MEM_ALIGN == 0`
+   and `src[]` is the last member, so 10 -> 11 fires that assert.  `T-34`'s "bump to 11" would not compile;
+   the correct step is 10 -> 12.
+2. **The bias arm is VACUOUS in this tree** (reported as vacuous, not green): upstream's own CUDA/HIP chooser
+   declines a bias-carrying node, the CPU *refuses* it in `supports_op` (its implementation is the test oracle),
+   and upstream split the CUDA implementation out of this PR — so `test-backend-ops -o FLASH_ATTN_EXT -p
+   'n_bins='` runs **0/0**.  Nothing regressed; there is simply no backend to compare yet.
+
+**Evidence for the hop:** `test-backend-ops -o FLASH_ATTN_EXT` **7581/7581** on ROCm0+CPU (CPU alone
+**9762/9762**), the fork's derived arm **34/34 on ROCm0 and 34/34 on CPU** (the relocated slots work on the
+kernels *and* the reference), the `-lv 4` census prints `derived kq mask flash attention enabled`,
+`gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p 100.000 %** against the r383-era base (the 73-commit
+re-base is bit-identical on that prefill point), and same-seed text on the dense 4B (1 GPU) and the MoE
+35B-A3B (2-GPU `-sm tensor`).  **No op-level FA A/B is owed**: no kernel changed, only the slot indices, and the
+`derived=1` cases above are the op-level read that they did not.
 
 `239242322` was merged into `carry` to measure the collision and then **aborted** (nothing staged, the tree is
 back at `c9d368c26` = `A072`).  The measured shape of it:
@@ -288,7 +323,7 @@ sparse op form) and the census showing the chooser can reach it.  **Where.**  Th
 | id | ord | upstream | status | hop touched |
 |---|---|---|---|---|
 | D100 | — | direction of the union | **DECIDED 2026-11-30** | all |
-| D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | OPEN — **the ladder is STOPPED here (A073)**; characterised 2026-11-30, option A (relocate + decline) recommended | hop 1 |
+| D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | **DECIDED 2026-11-30 — option A** (fork slots at the top of `src[]`: 8,9,10; `GGML_MAX_SRC` 10 -> 12; upstream's bias keeps 6,7 + its decline rule).  Resolved at `A073`; ord 204/262 now import upstream's numbering unchanged | hop 1 |
 | D102 | 079 | GDN replay vs snapshot rollback | OPEN | — |
 | D103 | 135 | input async copies vs the async-input ring | OPEN | — |
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN | — |
