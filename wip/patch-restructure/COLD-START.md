@@ -15,7 +15,7 @@ each task stands. Everything else is detail.**
 | **T4** debt payment | ✅ **ACCEPTED 2026-11-29.** Expert-cache step (12 inversions → `INVERT 0`), GDN step, **9 of 9 hosted pairs**, the stale `gate-mwr-exact` anchor re-baselined, `measure.py --relocate` (tree-truthful index) reading **66** on the restructured tree, and the measurement that the family *moves* are no-ops. Dev tree reached `d04cd31ba` |
 | **T5** runtime features + loader seams | ✅ **DONE 2026-11-29 (declared)** — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  **0014 streamed KV is COMPLETE** (7 slices, **1 897 lines out of `src/llama-kv-cache.cpp` (5094 → 3197, 37 %)**), **0015/0009's loader side is out** (1 170 lines), plus **0012's state pipeline** (269), **0009/0005's context seams** (114) and the loader's **`mlock_ranges`** (125) — four new seam TUs, every slice gated.  `llama-kv-cache.cpp` 5094 → 3197, `llama-model-loader.cpp` 3783 → 2488, `llama-context.cpp` 7986 → 7603.  Dev tree `0979da764` |
 | **T6** block-closure checker | ✅ **ACCEPTED 2026-11-29** — `scripts/check-block-closure.py` + `validate-set.sh` check 11. **ADVISORY by default** (the r382 set reads 49 violations; zeroing them is T7's acceptance), `BLOCK_CLOSURE_STRICT=1` = the hard gate T7 makes default-and-green |
-| **T7** re-cut | 🟡 **STARTED — step 1 is the BLOCK SPLIT of the four seam TUs, measured and written up in `TASKS.md` T7.**  Two NEW TUs must be placed into blocks by the re-cut, like `src/fusion-predicates.cuh` (decision 4): **`src/llama-kv-region.cpp`** (block 14's whole body, 2 062 lines) and **`src/llama-expert-tier.cpp`** (blocks 09/15's loader side, 1 203 lines).  Acceptance: `BLOCK_CLOSURE_STRICT=1 scripts/validate-set.sh` green (49 → 0) |
+| **T7** re-cut | 🟡 **STARTED — step 1 (the block split of the four seam TUs) is next; see §3.**  The one block inversion is DECIDED: option (c), `patches/BLOCK-CLOSURE-ALLOW.tsv`, `TODO` #400 for the writer-driven pool |  Two NEW TUs must be placed into blocks by the re-cut, like `src/fusion-predicates.cuh` (decision 4): **`src/llama-kv-region.cpp`** (block 14's whole body, 2 062 lines) and **`src/llama-expert-tier.cpp`** (blocks 09/15's loader side, 1 203 lines).  Acceptance: `BLOCK_CLOSURE_STRICT=1 scripts/validate-set.sh` green (49 → 0) |
 | **T8** close the campaign | ⬜ |
 
 Delivery-repo commits this campaign (newest first): `54f5af24` (gate-kv-residency process-group fix), `39db2b49`
@@ -41,20 +41,33 @@ Delivery-repo commits this campaign (newest first): `54f5af24` (gate-kv-residenc
 reference chain, so `bin-r382-ref` is a valid A/B partner). Build: `cd ~/llama-restructure && ~/bin/build-llama-rocm`
 (warm ~10 s–3 min). **Never** open `~/llama.cpp` (parked ladder) or `~/llama-scratch`.
 
-## 3. NEXT: 0015 (GTT store)
+## 3. NEXT: T7 — the re-cut, starting with the BLOCK SPLIT
 
-**0014 is COMPLETE** (7 slices, 1 897 lines, `T5-INVENTORY.md` §5).  Next is **0015, the UMA GTT expert store**:
-**803 added lines in `src/llama-model-loader.cpp`** — one **679-line** loader addition (the store's shape decision and
-its fill) plus 3 small splices — gate **`gate-uma-experts.sh`** (plus `gate-prefill-server-slots.sh` for the two-slot
-shape).  Shape: the 679-line body is *one contiguous insertion inside a loader method*, so expect the slice-2 shape
-(a member extraction whose interface is what the compiler names), and read `T5-INVENTORY.md` §3b: 0015's loader
-hunks are 8 with 803 added lines, the largest 679 — i.e. the delivery's most self-contained large body after
-0014's provider.
+T5 is done and T6 is done; the block-inversion decision is taken (option (c)).  **Step 1 of T7 is the block split of
+the four seam TUs**, because a block's patch may not carry another block's code (the closure checker fails it):
 
-After 0015: **0012** (state copy + Meta split state, gates `gate-state-pipe.sh` / `gate-seqpar.sh`, and it owns
-the `get_n_kv` pad body + `graph_extra_entries` + `kv_n_pad_prefill_default` that 0014 deliberately left),
-**0009** (~1 385, `gate-host-pool.sh` / `gate-moe-promise.sh`), **0005** (~1 051, `gate-gqa6-fold.sh` /
-`gate-prefill-logits.sh`).
+| TU | blocks inside it | split |
+|---|---|---|
+| `src/llama-state-pipe.cpp` (307) | 0012 | **clean — nothing to do** |
+| `src/llama-kv-region.cpp` (2 062) | **0014** (provider/pool/window/`find_slot_ring`/`get_n_kv_used`) + **0005** (`kq_mask_derivable*`, `set_input_kq_derived`) + **0012** (parking: `park_*`, `seq_park`, `seq_unpark`, `can_park`, `seq_rm_scan`, `park_refresh_if_any`, `park_give_up_*`) | **3-way** |
+| `src/llama-expert-tier.cpp` (1 333) | **0009** (`host_expert_buft`, `host_expert_selected`, `plan_host_expert_placement`, `report_host_expert_placement`) + **0015** (`plan_gtt_expert_store`, `set_host_experts_umem`) + 0000 (`lazy_read::mlock_ranges`) | **2-3-way** |
+| `src/llama-context-seams.cpp` (136) | **0009** (`sched_alt_*`) + **0005** (`kq_mask_kvs`, `kq_mask_packed_reachable`, `verify_batch_width`) | **2-way** |
+
+**Rule for the ten functions T5 invented** (they appear in no patch, they are extracted statements): each inherits the
+block whose code it implements — 0014 for the pool/window/ring, 0012 for the parking entry points.  `patches/` is the
+attribution oracle (`grep -l <symbol> patches/0*.patch`); when a symbol is new, the *statements it was extracted from*
+decide.
+
+Then, in order: rebuild + each feature's own gate after the split → build the block chain in a clean tree at
+`release.json.base` (`919794500`), one commit per block → `scripts/make-patches.sh` → `scripts/make-release.sh` →
+`scripts/validate-set.sh` + `scripts/check-rung-file-sets.py` **per rung** → **`BLOCK_CLOSURE_STRICT=1` reads zero
+unexplained** (one allowlisted row, `patches/BLOCK-CLOSURE-ALLOW.tsv`) → T8.
+
+**Gates for the split steps:** kv-region 0005 part → `gate-prefill-logits.sh`; kv-region 0012/0014 parts →
+`gate-kv-residency.sh --window-only|--pool-only` + `gate-park-idle-slots.sh`; expert-tier 0009/0015 parts →
+`gate-host-pool.sh` (+ `gate-host-read-transport.sh` for `mlock_ranges`); context-seams → `gate-prefill-logits.sh`.
+Point every binary env at the dev tree (`LLAMA_CLI`, `LLAMA_SERVER`, `LLAMA_PPL`, `BIN`) or the gates silently use
+`~/llama.cpp`.
 
 ### The measured shape of what is left (re-measured 2026-11-29 after slices 9-11) — READ BEFORE CHOOSING THE NEXT SLICE
 
