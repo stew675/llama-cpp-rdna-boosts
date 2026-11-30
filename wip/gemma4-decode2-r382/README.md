@@ -28,7 +28,7 @@ Kernels per token: 555 -> 505.
   - f16 KV: hub 14000, norm4 14000 and V fold 12000 calls compared;
   - q8_0 KV: hub and norm4 10000 calls each (`logs/gfx1100-bitchk.log`).
 
-  On the R9700 the same check found 0 mismatches (hub 9976, norm4 9976 and V fold 8600 calls). That run was on our own r382-based branch, which also carries three gemma patches that aren't part of this PR.
+  On the R9700 (stock r382 + #396 + this PR, default switches) the same check found 0 mismatches: hub 9976, norm4 9976 and V fold 8600 calls (`logs/r9700-bitchk-gemma.log`).
 - **Greedy replies.** Byte-identical between stock r382, r382 + #396, and r382 + #396 + this PR on:
   - gemma-4-26B-A4B MXFP4_MOE, with f16 and with q8_0 KV;
   - Qwen3-30B-A3B Q4_K_M;
@@ -47,7 +47,7 @@ Kernels per token: 555 -> 505.
 
 Per patch, cumulative, tg128, three rounds (part 1b): #396 123.8 -> 0001 129.9 (+4.9 %) -> 0002 136.5 (+5.1 %) -> 0003 138.3 (+1.4 %).
 
-- **R9700 (gfx1201).** A stock r382 run on one R9700 (stock / + #396 / + this PR, same method) is in progress; we'll add it as a comment here.
+- **R9700 (gfx1201).** Stock r382 on one R9700 (ROCm 10.2), the same three arms over three rotated rounds (`logs/r9700-bench-gemma.log`; build flags and arm definitions in `logs/r9700-README.txt`): tg128 stock 97.70 / 97.63 / 97.54, + #396 104.41 / 104.40 / 104.38, + #396 + this PR 112.25 / 112.27 / 112.12 (+7.5 % over #396, +14.9 % over stock). pp512 is flat within noise. Greedy replies are identical across the three arms on gemma (`logs/r9700-depth2-gemma.log`), and Qwen3.8-27B MXFP4 tg128 is unchanged (`logs/r9700-bench-qwen38-27b.log`).
 - **Other models.** tg128 for Llama-3.2-1B, Qwen3-30B-A3B, Qwen3.6-35B-A3B and Qwen3.8-27B MXFP4 is within noise of stock and of #396 (part 2). In the part 2 pp512 column, round 1 runs stock first after each model load, which reads low; round 2 is the fair comparison.
 - **Prefill.** All three fusions are one-token only, so prefill is unchanged (gemma pp512 above).
 
