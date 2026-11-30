@@ -42,8 +42,9 @@ I do not want it to interfere with the rebase that will occur later today based 
 `~/llama.cpp` was on `rebase-r383` (`7a4213350`) with 77 index/worktree entries — 10 of them **unmerged** conflicting
 paths — an **empty `.git/MERGE_HEAD`** and a cherry-pick in progress: a conflict resolution abandoned mid-flight.
 The exact bytes of all 77 paths and the full git bookkeeping were captured to a salvage directory first
-(`~/.cache/rdna-boosts/salvage/rebase-r383-conflict-*`, 8.6 MB of sources), and then **deleted with the branches**
-once the maintainer confirmed: `rebase-r383` (`7a4213350`) and `wip-r05-port` (`cc2536fc4`) are gone, five dead
+(`~/.cache/rdna-boosts/salvage/rebase-r383-conflict-*`, 8.6 MB of sources) so that nothing was lost before I touched
+the tree; once the maintainer confirmed the ladder was worthless, that salvage was **removed too**, together with the
+branches: `rebase-r383` (`7a4213350`) and `wip-r05-port` (`cc2536fc4`) are gone, five dead
 `/tmp` worktree registrations pruned, and no `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`rebase-*` state remains.  What is left
 in that checkout is the consumer state above (branch `rdna-boosts` at `f584ff670`) and `master` (upstream
 `db1165480`); the historical `opt*`/`recut*`/`promote*` branches and the `~/llama-pristine-r383`,
