@@ -311,14 +311,30 @@ one-line violation of each of the four classes is caught.
 > `park_give_up_copy`, `park_give_up_batch`) appear in no patch: they are extracted **statements**, so each inherits
 > the block whose code it implements (0014 for the pool/window/ring, 0012 for the parking ones).
 >
-> **The split surfaces a real block DEPENDENCY, and it needs the numbering decision (`TASKS.md` T7's own "and the
-> maintainer's numbering").**  Measured from the current tree: parking (attributed to **0012**) and the region/pool
-> (**0014**) are *mutually* dependent -- `park_move` calls `kv_pool_invalidate` (0014), and 0014's `get_n_kv_used` /
-> `seq_rm_scan` / `find_slot_ring` call `park_bound` (0012).  They share a file today, so the checker cannot see it;
-> split into per-block TUs it becomes two inversions.  Options: **(a)** parking moves INTO block 14 (one layer: the
-> park bound IS the region's watermark), **(b)** the two `park_bound` users move down into 0012's layer, or
-> **(c)** two allowlist rows.  (a) is the one the code argues for; it is a block-structure decision, so it is asked,
-> not taken.
+> **The split surfaces ONE block inversion, and the measurement RANKS the options (corrected 2026-11-29: it is one,
+> not two).**  Parking is a **0012** feature *end to end* -- its mechanism (`park_*`, `seq_park`, `can_park` in
+> `llama-kv-cache.cpp`) **and** its callers (`common/common.cpp`'s `common_memory::seq_park`/`can_park` and the
+> server's `LLAMA_SERVER_PARK_IDLE_SLOTS`) are all added by patch 0012.  The other direction is **legal**: 0014's
+> `get_n_kv_used`/`seq_rm_scan`/`find_slot_ring` reading `park_bound` is a later block reading an earlier one.  So
+> exactly one illegal edge exists: **`park_move` (0012) calls `kv_pool_invalidate` (0014)**.
+>
+> * **(a) parking into 0014 -- REJECTED by measurement:** the callers include `common/` and the server (F6), so the
+>   mechanism cannot move without either the reverse inversion or a block that mixes a KV-placement layer with
+>   server code.
+> * **(b) move the `park_bound` readers down into 0012 -- pointless:** those references are already legal, and moving
+>   `get_n_kv_used`/`find_slot_ring` down would put window/ring code in a lower rung where nothing calls it (dead
+>   code in that rung -- the anti-pattern the closure rule exists for).
+> * **(c) ONE allowlist row** in `patches/BLOCK-CLOSURE-ALLOW.tsv`: `0012 | kv_pool_invalidate | parking rewrites
+>   cells in place, so the pool's residency claims must be dropped (0014); the row records a layering constraint that
+>   no re-ordering removes without making the pool writer-driven (a 0014 design change with its own gate)`.
+>   `--strict` still reads **0 unexplained**, so the ratchet still reaches zero.
+> * **(d) the layering-clean fix, and the only one that would remove even that row:** make the pool **writer-driven**
+>   -- 0014's resolver notices a rewritten cell (a cell/epoch stamp) instead of being told.  Real design work on 0014
+>   with a correctness risk and only `gate-kv-residency` to see it; a follow-up, not a re-cut step.
+>
+> **Recommendation: (c) now, (d) as a `TODO` if the pool's invalidation ever needs revisiting.**  (c) is the least
+> debt because it keeps every block's *contents* honest and costs one documented row -- the register's purpose --
+> instead of moving a default-on server feature across layers.
 >
 > Remaining steps: the split (build + gates after) → the block chain at `release.json.base` → `make-patches.sh` →
 > `make-release.sh` → `validate-set.sh` + `check-rung-file-sets.py` per rung → **`BLOCK_CLOSURE_STRICT=1` zero**.
