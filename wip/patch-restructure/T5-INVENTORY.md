@@ -105,9 +105,10 @@ least as defensible, and cheaper.
 
 | date | feature | what moved | gate |
 |---|---|---|---|
+| 261129.027 | **0014 streamed KV, slice 2** | the constructor's window / attendance-pool setup: a single contiguous **328-line** insertion out of `llama_kv_cache::llama_kv_cache` into `llama_kv_cache::kv_window_setup(...)` in `src/llama-kv-region.cpp`. `llama-kv-cache.cpp` 4666 → 4340 (**754 out of this file** since T5 began). Interface: **10** constructor inputs the block really reads (`kv_size`, `type_k`, `type_v`, `no_alloc`, `offload`, `n_layer`, the layer filter, `v_enabled`, `kv_pool_capable`, `kv_pool_cells`); `is_mla` recomputed; `model`/`hparams`/`v_trans`/`other` are members. Verbatim otherwise | `gate-kv-residency.sh` **PASS, 67 checks**; text arms + KLD unchanged |
 | 261129.026 | **0014 streamed KV, slice 1** | the whole KV region/pool **provider block**, 429 lines, out of `src/llama-kv-cache.cpp` (5094 → 4665) into `src/llama-kv-region.cpp` + `.h`; `static` dropped on the 12 helpers the cache calls, the 2 grow typedefs + the split-buft typedef + `llama_kv_spill_cost` + `g_kv_region_probe` moved to the header, `src/CMakeLists.txt` +1 line. `kv_pool_view` stays (used by the cache's own accessors). Interfaces: CLI/context half already in `llama-ext.h` | `gate-kv-residency.sh` **PASS** (the only gate that reaches it: the region is opt-in), text arms + KLD unchanged |
 
-Remaining 0014 slices: the ~328 lines spliced into `llama_kv_cache::llama_kv_cache` (the window/pool setup), the
-window bookkeeping (`is_streaming` 177, `grow_regions` 48, `kv_pool_*` accessors ~60), the `find_slot` window
-spill (116), `park`/`memory_breakdown` splices.  Then 0015 (GTT store: one 679-line loader addition + 3 splices),
+Remaining 0014 slices: the window bookkeeping (`is_streaming` 177, `grow_regions` 48, `kv_pool_*` accessors ~60),
+the `find_slot` window spill (116), `park`/`memory_breakdown` splices — all *inside* upstream methods, so each is
+the same member-function extraction shape as slice 2, and the interface cost is what the compiler names.  Then 0015 (GTT store: one 679-line loader addition + 3 splices),
 0012 (~2198, state copy + Meta split state), 0009 (~1385), 0005 (~1051).
