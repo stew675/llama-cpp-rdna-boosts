@@ -92,9 +92,51 @@ the finished port tree as the resolution) is the LAST step, so no half-resolved 
 | **S5 tile family** | `fattn-tile.cuh`/`.cu`: typed cases, GQA-6 fold, the tile loader split, `q_global` | next (2 + 28 regions) |
 | **S6 mma family** | `fattn-mma-f16.cuh`: T-30's two-loader, the native-KV arms, the band | next (26 regions) |
 | **S7 dispatcher** | `fattn.cu`: `ggml_cuda_get_best_fattn_kernel`, the band predicates, the kv_rows branch | **done** — `type_K,type_V` threaded through `switch_ncols1`/`switch_ncols2` and the delivery's band cases; `f9a18090a` |
-| **S8 regenerate + build** | run the generator from `template-instances/` (T-8), then `~/bin/build-llama-rocm` | TODO |
-| **S9 instruments** | 134-shape A/B vs the baseline, 7581-case correctness, `gate-prefill-logits.sh`, text arms, `preserve.py` | TODO |
-| **S10 land** | merge `94a1e4b72` into the port branch with the port tree as the resolution, then move `carry`; records | TODO |
+| **S8 regenerate + build** | run the generator from `template-instances/` (T-8), then `~/bin/build-llama-rocm` | **done** — `3fffa8fc5` (the generator's mma half redone TYPED: one TU per (pair, ncols1, ncols2) with every head size inside, upstream's grouping) + `25cbe4380` (the tile glob) — `all` build green, 220 fattn TUs at the shipped 9-pair default |
+| **S9 instruments** | 134-shape A/B vs the baseline, 7581-case correctness, `gate-prefill-logits.sh`, text arms, `preserve.py` | **ran; two read against** — see "the S9 read" below |
+| **S10 land** | merge `94a1e4b72` into the port branch with the port tree as the resolution, then move `carry`; records | **NOT started** — stopped at S9's findings for a decision |
+
+### The S9 read (2026-11-30, `rebase-261130/d104-port` = `3e234b35a`)
+
+Everything below ran on ONE build of the port tree (`~/bin/build-llama-rocm`, the `all` profile).
+
+**Green.**
+
+* `all` build; `scripts/check-shlib-symbols.sh` — all 24 shared libraries resolve every symbol.
+* **`test-backend-ops -o FLASH_ATTN_EXT -b ROCm0`: 7583 OK / 0 FAIL** (`2ab780e9b`'s baseline records the same
+  count).  It found three REAL defects on the way, all fixed in `3e234b35a` — read that commit: (1) the launcher
+  carried ONE native-read override for both operands where a typed instance's capability is per operand;
+  (2) the node's scratch sizing still asked the untyped question, so a mixed f16-q8_0 pair's classic V conversion
+  wrote past the allocation (`sentinel mismatch: sent_6`, hsk 64/128/256, nb 35); (3) K/V strides must be BYTES
+  (a q4_0 row of head 96 is 54 bytes), so `GGML_ASSERT(nb11 % sizeof(T_K_stride))` fired in three launches.
+* `scripts/gate-prefill-logits.sh`: **mean KLD 0.000000, same-top-p 100.000 %** (27B Q8_0, 1 device, f16 KV) — the
+  default FA path is bit-identical to the recorded r383 base.
+* H0 text arms: 4B Q8_0 1-GPU `-sm layer` **`1c5d32ac537d`**, 35B-A3B Q8_0 2-GPU `-ncmoe 24`
+  **`627b2ebd7792`** (both `-sm layer` and `-sm tensor`, i.e. the split does not move it).
+* `scripts/check-gpu-faults.sh` over every arm log and the kernel journal: clean.
+
+**Read against — two items, both for the maintainer.**
+
+1. **The 134-shape FA perf A/B is not neutral.**  Median of 3 port runs vs
+   `fa134-baseline-2ab780e9b.txt` (the port's own run-to-run spread is ~±2 %, so these are outside it):
+   **58 shapes faster (>2 %)**, 69 within ±2 %, **6 slower (>2 %)**.  The two coherent losses are both q8_0
+   prefill at hsk 256, GQA 8, kv 32768: **nb=2048 26.71 → 29.45 ms (1.10x)** and **nb=1024 13.90 → 15.02 ms
+   (1.08x)**, stable across all three runs.  `GGML_CUDA_FA_KV_NATIVE=0` on the same shapes reads 37.0 / 19.5 ms,
+   so the native dequant arm is still worth its keep — the loss is INSIDE the typed (q8_0,q8_0) instance's path,
+   not a fall back to staging.  The wins are mostly f16 prefill at hsk 256/128 (best 0.801x), which is what
+   removing the dead native arms from the f16 instance should buy.  **Not explained, not accepted: the A/B has no
+   same-day control build (the baseline is a single run recorded on `2ab780e9b` on an earlier day).**
+2. **`preserve.py` reports 526 lost names.**  `--before c94333133 2ab780e9b --after c94333133 3e234b35a`:
+   FA quant instances 261 → 1782 (**261 lost**), files the delivery adds 365 → 1970 (**261 lost**), `#define`s
+   158 → 162 (**4 lost**), CLI options 13 → 13 (0), **environment variables 485 → 485 (0 lost)**.  Every lost name
+   is the typed-instance RENAME this port exists to make: the delivery's per-(head, type) file names
+   (`fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq40-dv40.cu`) are upstream's per-(pair, ncols) names with the
+   heads inside, and the four `#define`s are `DECL_FATTN_TILE_CASE_TYPE`, `EXTERN_DECL_FATTN_TILE_CASES`,
+   `EXTERN_DECL_FATTN_TILE_CASE_TYPE` and `GGML_CUDA_FATTN_MMA_NATIVE_ARM` (replaced by upstream's
+   `DECL_FATTN_TILE_CASE(DKQ, DV, type_K, type_V)` and by the `if constexpr` arms).  No instantiation and no knob
+   is gone -- the count rises 261 → 1782 and the 7581-case matrix is green -- but `preserve.py`'s model is a NAME
+   SET, so a decided rename still reads as a loss.  The campaign's stop rule applies: this needs the maintainer
+   (accept with `FILE-SET-RETIREMENTS.tsv` rows, or teach the tool to normalise instance names).
 
 ## Two structural findings that bound "option 1" (measured from the two trees, S1)
 
