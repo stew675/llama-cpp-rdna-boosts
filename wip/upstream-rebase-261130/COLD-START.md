@@ -22,6 +22,10 @@ D102 = option 1 — the union, with the delivery's snapshot engine kept as the l
 `gate-spec-gdn-split.sh` / `gate-ckpt-reuse.sh` / `gate-prefill-logits.sh` (KLD 0.000000) all PASS, H0 text arms
 `b065f37593b3` / `4ac3a523160f`, no GPU faults.
 
+**B2 was PROBED and the branch deleted again** (nothing half-applied): `git checkout -B rebase-261130/recut
+d35dc4d9e` + `git am -3` on block `0000` conflicts in **3 files** (`ggml.h` — the same GDN-op seam A079 resolved,
+`ggml.c`, `ggml-vulkan-debug.cpp`), i.e. the same shape as hop 1's B1 and the same reverse-delta method applies.
+
 **NEXT ACTION: `B2` — the re-cut at `P` = `d35dc4d9e`** (Phase B of `PROCEDURE.md` §3, exactly as hop 1's B1 —
 the method, the reverse-delta attribution trick and the orphan-split rule are in `INVARIANTS.md` `r384-wip`):
 
