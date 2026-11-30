@@ -294,10 +294,40 @@ one-line violation of each of the four classes is caught.
 
 ## T7 — Re-cut the patch set from the layers  ·  needs T4, T5, T6, and the maintainer's numbering
 
-> **Status 2026-11-29: STARTED — step 1 is the block split of the seam TUs, and it is MEASURED.**  T5 moved delivery
-> code into four TUs that follow the *feature*; the blocks follow a *different* line, so each TU has to be split
-> along block lines before anything can be cut (a block's patch may not carry another block's code, or the closure
-> checker fails).  Attribution measured from `patches/` (which block's added lines first define each symbol):
+> **Status 2026-11-29: step 1 (the block split) is DONE; step 2 (the chain) has an OPEN numbering question.**
+> T5 moved delivery code into four TUs that follow the *feature*; the blocks follow a *different* line, so each TU
+> had to be split along block lines before anything could be cut (a block's patch may not carry another block's code,
+> or the closure checker fails).  Attribution measured from `patches/` (which block's added lines first define each
+> symbol).  **Executed 2026-11-29, dev tree `d710a9723`** -- see the row set in `T5-INVENTORY.md` §5 (T7 rows) and
+> `WORKLOG.md` 261129.035 for the gates:
+>
+> | file | block | was |
+> |---|---|---|
+> | `src/llama-kv-region.cpp` (1 408) | 0014 | 2 062 |
+> | `src/llama-kv-mask.cpp` (295, NEW) | 0005 | — |
+> | `src/llama-kv-park.cpp` (394, NEW) | 0012 | — |
+> | `src/llama-expert-tier.cpp` (534) | 0009 | 1 333 |
+> | `src/llama-expert-gtt.cpp` (701, NEW) | 0015 | — |
+> | `src/llama-loader-mlock.cpp` (149, NEW) | 0000 | — |
+> | `src/llama-context-seams.cpp` (105) | 0009 (+0012's `verify_batch_width`) | 157 |
+> | `src/llama-context-mask.cpp` (70, NEW) | 0005 | — |
+> | `src/llama-state-pipe.cpp` (307) | 0012 | clean already |
+>
+> Two attribution corrections came out of it, both from `patches/` rather than from the table below:
+> **`set_host_experts_umem` is introduced by 0014, not 0015**, and **`verify_batch_width` by 0012, not 0005**.  Both
+> are *later*-block code, so each stays inside the file its own block does not create (a later block amending an
+> earlier block's file is legal, and is the pattern the r382 set already uses); *earlier*-block code in a later
+> block's file is what forced the four extractions.  The original table is kept below as the measurement it was.
+>
+> **OPEN: which numbering does the chain use?**  `LAYER-MAP.md` §7's layer numbering is APPROVED (18 official + 1
+> temporary, "absorbs today" per row) while the step above is attributed by today's block ids, and the two are not
+> the same structure: under §7 a file/line lands in the block that owns its *layer*, so e.g. today's 0005 (FA) code
+> becomes new `0004` and today's 0014 becomes new `0014` only by coincidence of subject.  The 49 -> 0 target is
+> reachable **only** under the layer numbering (`§6`'s "must be owned by" column: `GGML_CUDA_DPP_XOR` -> F1, etc.),
+> because a re-cut with today's block boundaries reproduces today's 49 exactly.  This is a block-structure decision
+> (AGENTS.md rule 14) and is asked, not assumed.
+>
+> Attribution measured from `patches/` (which block's added lines first define each symbol):
 >
 > | TU | belongs to | split needed |
 > |---|---|---|
@@ -336,8 +366,25 @@ one-line violation of each of the four classes is caught.
 > debt because it keeps every block's *contents* honest and costs one documented row -- the register's purpose --
 > instead of moving a default-on server feature across layers.
 >
-> Remaining steps: the split (build + gates after) → the block chain at `release.json.base` → `make-patches.sh` →
+> **The split is DONE (2026-11-29).**  The measurement it produced, beyond the splits themselves: the seam TUs also
+> carried **three later-block amendments** (0014's `kv_region || kv_pool_page` decline inside 0012's `seq_park`, 0015's
+> `plan_gtt_expert_store` call inside 0009's `plan_host_expert_placement`, and 0009's `host_experts_available_bytes`
+> plus 0015's `LLAMA_LAZY_MLOCK_RESERVE_MIB` reserve block inside 0000's `mlock_ranges`).  None is an inversion -- a
+> later block amending an earlier block's function is legal -- but they are the proof that a *function body* can
+> carry several blocks' lines, i.e. **the chain cannot be cut by file ownership alone**: each block's commit is a set
+> of `+` lines, and line-level attribution is the chain's real work.  That is the same finding as T5's "fragments are
+> the seam", seen from the cutting side.
+>
+> Remaining steps: **the numbering decision (above)** → the block chain at `release.json.base` → `make-patches.sh` →
 > `make-release.sh` → `validate-set.sh` + `check-rung-file-sets.py` per rung → **`BLOCK_CLOSURE_STRICT=1` zero**.
+> Two under-reporting gaps in `scripts/check-block-closure.py` were found while doing this and are owed before the
+> strict run can be trusted: (i) a name that appears on **any** patch's *context* line is subtracted as "upstream",
+> so a delivery symbol whose definition was *moved* by a later patch is invisible to the check
+> (`host_experts_available_bytes` and `plan_gtt_expert_store` are both defined by a patch and both vanish this way --
+> the first is 0009's and is read by 0000, the second is 0015's and is called from 0009, so the direction that matters
+> was only decidable by reading the `+` lines, not by the 49); and (ii) the checker measures `patches/` only, so the
+> five new TUs are measured by nothing until the re-cut exists.  Neither is a defect of the split; both are a
+> precondition for "0 unexplained" meaning what it says.
 
 `scripts/make-patches.sh` from a canonical fork rebuilt at `release.json.base`, one commit per approved
 block, in layer order. Then `scripts/make-release.sh` (never hand-edit hashes), `validate-set.sh`,

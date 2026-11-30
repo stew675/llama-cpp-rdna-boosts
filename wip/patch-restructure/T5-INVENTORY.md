@@ -142,3 +142,46 @@ small ones), the `find_slot` spill (~69 net), `memory_breakdown` (40 + 30), the 
 splices (~50), and a few 1-5 line tail hunks.  All are *inside* upstream methods, so each is the slice-2 shape (a member-function
 extraction whose cost is the interface the compiler names).  Then 0015 (GTT store: one 679-line loader addition + 3 splices),
 0012 (~2198, state copy + Meta split state), 0009 (~1385), 0005 (~1051).
+
+## 6. T7 step 1 — the seam TUs split along BLOCK lines (2026-11-29, dev tree `d710a9723`)
+
+T5's four seam TUs followed the *feature*; the patches follow the *block*, and a file is created by exactly one
+block's commit.  `patches/` is the attribution oracle (the earliest block that adds a definition); every function
+T5 invented inherits the block whose statements it was extracted from.  **Moved VERBATIM** — no logic changed.
+
+| step | what moved | interface | gate |
+|---|---|---|---|
+| **T7.1** | `src/llama-kv-mask.cpp` (NEW, 295) out of `llama-kv-region.cpp`: block 05's derived kq mask — `kq_mask_derived_multiseq_enabled`, `kq_mask_derivable_seqs`, `kq_mask_derivable`, `set_input_kq_derived`, `KQ_DERIVED_SEQ_STRIDE` and the two `llama_kv_cache_context` forwards | none (whole functions) | `gate-prefill-logits.sh` **0.000000 / 100.000 %** |
+| **T7.2** | `src/llama-kv-park.cpp` (NEW, 394) out of `llama-kv-region.cpp`: block 12's parking — `llama_kv_park_debug`, `park_bound`, `park_refresh`, `park_move`, `park_compact`, `llama_kv_cache_seq_run`, `seq_park`, `seq_unpark`, `seq_parked`, `can_park`, `seq_rm_scan`, `park_refresh_if_any`, `park_give_up_copy`, `park_give_up_batch` | none | `gate-park-idle-slots.sh` **PASS** (non-vacuous: parkoff differs on every request) + `gate-kv-residency --window-only/--pool-only` **PASS** |
+| **T7.3** | `src/llama-kv-region.cpp` 2062 → **1408**: block 14 keeps the provider, `kv_window_setup`, the pool members/views, the constructor splices, `find_slot_ring`, `kv_memory_breakdown`, `get_n_kv_used` | none | as T7.2 |
+| **T7.4** | `src/llama-expert-gtt.cpp` (NEW, 701) out of `llama-expert-tier.cpp`: block 15's `plan_gtt_expert_store` | **1 declaration**: `host_expert_layer_of` de-static'd and declared in `llama-model-loader.h` (the compiler named it; same shape as slice 8's two helpers) | `gate-host-pool.sh` **59/59** (the store is inert on a discrete GPU by design) |
+| **T7.5** | `src/llama-loader-mlock.cpp` (NEW, 149) out of `llama-expert-tier.cpp`: block 00's `lazy_read::mlock_ranges` | none | `gate-host-read-transport.sh` **30/30**, incl. `mlock-hole` (47962 MiB of holes left pageable, 322 MiB pinned) and `mlock-nohole` |
+| **T7.6** | `src/llama-expert-tier.cpp` 1333 → **534**: block 09 keeps `llama_host_experts_mode_apply`, `host_expert_buft`, `host_experts_available_bytes`, `host_expert_layer_of`, `host_expert_selected`, `plan_host_expert_placement`, `report_host_expert_placement` | — | as T7.4 |
+| **T7.7** | `src/llama-context-mask.cpp` (NEW, 70) out of `llama-context-seams.cpp`: block 05's `kq_mask_kvs`, `kq_mask_packed_reachable` | none | `gate-prefill-logits.sh` **0.000000 / 100.000 %** |
+| **T7.8** | `src/llama-context-seams.cpp` 157 → **105**: block 09 keeps `sched_alt_select`/`sched_alt_for`; **0012's `verify_batch_width` stays** (a later block's code in an earlier block's file is legal) | none | text arms |
+| — | `src/llama-state-pipe.cpp` (307) | already one block (0012) | measured, not moved |
+
+**Two attribution corrections** (both measured, both against `COLD-START.md` §3's table as written):
+`set_host_experts_umem` is introduced by **0014**, not 0015 (`patches/0014`, the `+` definition), and
+`verify_batch_width` by **0012**, not 0005 (`patches/0012`, both the declaration and the body).  Each is **later**
+than the creator of the file it sits in, so neither creates an inversion and neither needs its own TU: it is added
+into that file by its own block's commit.
+
+**The direction that matters, measured**: for each resulting file, scan every line for tokens that some *later*
+block introduces.  Result: **no new inversion**.  The hits are all legal, and they split into the two classes the
+re-cut must handle:
+* the one **allowlisted edge**: `park_move` (0012) -> `kv_pool_invalidate` (0014) — `patches/BLOCK-CLOSURE-ALLOW.tsv`;
+* **later-block amendments inside an earlier block's function** (4, all legal): 0014's `kv_region || kv_pool_page`
+   decline inside 0012's `seq_park`; 0015's `plan_gtt_expert_store(...)` call inside 0009's
+   `plan_host_expert_placement`; 0009's `avail = host_experts_available_bytes()` and 0015's
+   `LLAMA_LAZY_MLOCK_RESERVE_MIB` reserve block inside 0000's `mlock_ranges`.
+
+**What that last list means for the chain**: a *function body* carries several blocks' lines, so a block's commit is
+a set of `+` lines, not a set of files.  Splitting the TUs makes the **file** boundary honest (the earlier block can
+own the file it must create); it does not remove line-level attribution, which is the chain's real work.
+
+**Accepted**: build green (no new warnings); text arms **1c5d32ac537d / 1c5d32ac537d / 923e256a18a4**; layer closure
+**66** (unchanged — the new files are `src/` (`F5`, seam `F6`) like their sources, the layer assignment of their
+*content* is a re-cut mapping question, not this step's).  Note the instrument's own boundary: `layer_closure.py`
+scans the 574 files in `inventory.tsv`, which is derived from `patches/`, so the five newly created TUs are outside it
+until the re-cut adds them — the same blind spot T5's four TUs had, and it clears at the chain step.

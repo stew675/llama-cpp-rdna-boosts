@@ -16,6 +16,70 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.035 (r382) — T7 step 1: the four T5 seam TUs are split along BLOCK lines (nine TUs, one per block), and the split finds the chain's real shape
+
+A block's patch may contain only its own code, and a file is created by exactly one block's commit — so the seam
+TUs T5 created had to be cut along block lines before anything can be re-cut.  `patches/` is the attribution oracle
+(the earliest block that adds a definition); every function T5 invented is an extracted *statement* and inherits the
+block whose code it implements.  **Everything moved VERBATIM.**  Dev tree `d710a9723`.
+
+| file | block | lines | from |
+|---|---|---:|---|
+| `src/llama-kv-region.cpp` | 0014 | 1 408 | 2 062 (region provider, `kv_window_setup`, pool members/views, the constructor splices, `find_slot_ring`, `kv_memory_breakdown`, `get_n_kv_used`) |
+| `src/llama-kv-mask.cpp` (NEW) | 0005 | 295 | the derived kq mask (cache side + the two `llama_kv_cache_context` forwards) |
+| `src/llama-kv-park.cpp` (NEW) | 0012 | 394 | parking: `park_*`, `park_compact`, `llama_kv_cache_seq_run`, `seq_park`/`seq_unpark`/`seq_parked`/`can_park`, `seq_rm_scan`, `park_refresh_if_any`, `park_give_up_*` |
+| `src/llama-expert-tier.cpp` | 0009 | 534 | `llama_host_experts_mode_apply`, `host_expert_buft`, `host_experts_available_bytes`, `host_expert_layer_of`, `host_expert_selected`, `plan_host_expert_placement`, `report_host_expert_placement` |
+| `src/llama-expert-gtt.cpp` (NEW) | 0015 | 701 | `plan_gtt_expert_store` |
+| `src/llama-loader-mlock.cpp` (NEW) | 0000 | 149 | `lazy_read::mlock_ranges` |
+| `src/llama-context-seams.cpp` | 0009 | 105 | `sched_alt_select`/`sched_alt_for` **+ 0012's `verify_batch_width`** |
+| `src/llama-context-mask.cpp` (NEW) | 0005 | 70 | `kq_mask_kvs`, `kq_mask_packed_reachable` |
+| `src/llama-state-pipe.cpp` | 0012 | 307 | unchanged — already one block |
+
+**Two attribution corrections, measured rather than assumed.**  COLD-START §3 put `set_host_experts_umem` in block
+15 and `verify_batch_width` in block 05; `patches/` says **0014** and **0012** respectively (both: the `+` definition
+line, and for the second the *declaration* too).  Neither needs a TU of its own, because both are **later** than the
+creator of the file they live in, and a later block amending an earlier block's file is legal — it is the pattern the
+r382 set already uses everywhere.
+
+**Interface cost: one declaration.**  `host_expert_layer_of` is de-static'd and declared in `llama-model-loader.h`
+beside `host_experts_available_bytes` (which T5 slice 8 did the same for) because the GTT store's planner, now in its
+own TU, needs it.  The compiler named it; no reasoning was involved.  Everything else moved free — nine TUs, one
+interface line.
+
+**The measurement that matters for the chain: a function body carries several blocks' lines.**  Decomposing each
+resulting file into "defined/introduced by which block" found **no new inversion** — the one allowlisted edge survives
+(`park_move` -> `kv_pool_invalidate`, 0012 -> 0014) — and exactly four **later-block amendments** of an earlier block's
+function, all legal and all of them proof that a block's commit is a set of `+` **lines**, not a set of files:
+
+* 0014's `if (kv_region || kv_pool_page != 0)` decline inside 0012's `seq_park`;
+* 0015's `plan_gtt_expert_store(n_layer_trunk)` call inside 0009's `plan_host_expert_placement`;
+* 0009's `avail = host_experts_available_bytes()` and 0015's `LLAMA_LAZY_MLOCK_RESERVE_MIB` reserve block inside
+  0000's `mlock_ranges`.
+
+So the split makes the **file** boundary honest (an earlier block can now own the file it must create); it does not
+remove line-level attribution, which is the chain's real work.  Same finding as T5's "the fragments are the seam",
+seen from the cutting side.
+
+**Verified (gates pointed at the dev tree, `ROCBLAS_USE_HIPBLASLT=0`, text arms with no `-lv`, `-t 8`):** build green,
+no new warnings; text arms **`1c5d32ac537d` / `1c5d32ac537d` / `923e256a18a4`**; `gate-kv-residency.sh --window-only`
+**PASS** and `--pool-only` **PASS** (resident arms leave the placement, counters non-zero); `gate-park-idle-slots.sh`
+**PASS** and non-vacuous (`parkoff` differs from `lazyoff` on every request); `gate-prefill-logits.sh`
+**0.000000 / 100.000 %**; `gate-host-pool.sh` **59/59**; `gate-host-read-transport.sh` **30/30** including
+`mlock-hole` (47 962 MiB of holes left pageable, 322 MiB pinned) and `mlock-nohole`; layer closure **66** (unchanged —
+the new files take `src/`'s F5/seam-F6 like their sources).
+
+**Two `check-block-closure.py` gaps found on the way, owed before `--strict` can be trusted.**  (i) A name that
+appears on **any** patch's *context* line is subtracted as "upstream", so a delivery symbol whose definition a later
+block *moved* is invisible: `host_experts_available_bytes` (0009's) and `plan_gtt_expert_store` (0015's) both vanish
+that way, and which direction their edges run had to be read off the `+` lines.  (ii) The checker reads `patches/`
+only, so the nine TUs above are measured by nothing until the re-cut exists.
+
+**Open, and asked before any chain is cut (AGENTS.md rule 14):** which block numbering does the chain use — **today's
+feature ids**, which is what `patches/` can attribute, or **`LAYER-MAP.md` §7's approved layer numbering**?  Only §7
+reaches `BLOCK_CLOSURE_STRICT=1` = 0 (its §6 column moves each of the 49 symbols down to the layer that must own it
+first; a re-cut on today's boundaries reproduces the 49 by construction).  And under either numbering the chain has to
+be cut by line attribution, not file ownership, for the reason above.
+
 ## 261129.034 (r382) -- T7: the block-inversion decision is TAKEN -- option (c), ONE documented row, and the writer-driven pool filed as `TODO` #400
 
 The one illegal edge the split exposes is `park_move` (block 12) calling block 14's `kv_pool_invalidate()`: parking
