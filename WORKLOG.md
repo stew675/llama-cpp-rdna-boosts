@@ -56,6 +56,44 @@ placement code moves** (the 36 DEFINE/FIELD/HEADER rows are "which commit's `+` 
 definition"). Then: delivery-convention subjects (`rdna-boosts: block NN: …`), `check-rung-file-sets.py` per rung,
 `make-release.sh`, `validate-set.sh`, the `optional/`+`beta/` re-cut, the gate ladder at the tip, and T8.
 
+### 261129.039b — the Stage-3 tail: the cut's closure goes 234 → 20 by attribution alone, and the tree does not move a byte
+
+The 205/234 rows were never going to be fixed by moving code. They are **ownership** questions — *which commit's
+`+` line carries an existing line* — and the campaign already states both rules:
+
+* **R2(c)** (`SEAMS.md` §4): a line that mentions a later block's symbol **arrives with that block**. When a line
+  touches several later blocks it goes with the **latest** of them, because that is the only ordering in which every
+  mention on it points down.
+* **LAYER-MAP §6** ("the layer that must own it first"): a `#define`, a struct field or a member declaration moves
+  **down** to the earliest block that reads it.
+
+`chain.py --fixpoint` (default 8; it converges in **one** round) applies them in that order over the emitted
+attribution: **5792 use lines and 103 declarations moved**, then nothing. The cut was then rebuilt, re-exported and
+re-measured:
+
+| | before | after |
+|---|---:|---:|
+| DEFINE | 5 | **0** |
+| FIELD | 45 | 17 |
+| HEADER | 29 | 1 |
+| SYMBOL | 155 | 2 |
+| **total** | **234** | **20** |
+| chain tip tree | `585cce84…` | **`585cce84…`** (unchanged — ownership moved, content did not) |
+
+**Two things the fixpoint taught, both by measurement rather than by reasoning.** (i) Declarations must be excluded
+from rule (a): with both rules able to touch a declaration line the pair oscillates — *409 moves per round, six
+rounds running*. (ii) `decl_name()` has to recognise all three declaration shapes (column-0 definition, indented
+member, header field); with only the column-0 form, `pool_k`/`pool_v` and `kv_pool_init_tables` stayed with the model
+block that declared them, which was 26 of a 44-row intermediate.
+
+**The residue is 20 rows in four named clusters**, and every one is one of two shapes — a name *reused* in a
+parameter position (`pool_k`/`pool_v` are a delivery struct field **and** a parameter name in `ggml.h`/`kv-pool.cu`;
+the same collision class the checker already fixed for locals), or a declaration that must move down to its earliest
+user (`kq_mask_kvs_store`, `kq_mask_pos_2d`, `n_start`, `n_min_adaptive`, `mtp_vocab`, `cache_type_k_set/_v_set`,
+`n_concat`, `kv_pool_init_tables`, and one HEADER row). Both treatments are precision work on *attribution*, not a
+re-cut and not a block-structure decision — but both change the number the gate reports, so they are the next step
+rather than something to call done here.
+
 ### 261129.039a — the artifacts leave `/tmp` (they were one reboot from being lost)
 
 Caught by the maintainer: the Stage-3 artifacts were written to `/tmp`, which on these boxes is **tmpfs** — 620 MB of

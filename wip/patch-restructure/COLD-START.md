@@ -123,8 +123,9 @@ inversions (0004→0012, 0007→0012).
 **Stage 3 (the chain) IS CUT (2026-11-29):** `INVENTORY-tools/chain_build.py` + `~/llama-recut` = **19 commits, one per
 layer block**, from the base.  Proven: base tree `91694166…`; chain tip `585cce84…` **==** the restructured tree; the
 19 exported patches `git am` in order onto the same tree; both end proofs 0 mismatch over 596 files.  The cut's own
-closure reads **205** (5 DEFINE + 45 FIELD + 155 SYMBOL) = the cluster table in `chain-report.txt`.  See
-`WORKLOG.md` 261129.039.
+closure reads **20** after the attribution fixpoint (234 before it; 5 DEFINE/45 FIELD/29 HEADER/155 SYMBOL at the
+first cut), with the tree unchanged — the residue is four named clusters in `chain-report.txt` ("STAGE 3 TAIL").
+See `WORKLOG.md` 261129.039.
 
 Then, in order: build the block chain in a clean tree at `release.json.base` (`919794500`), one commit per block →
 `scripts/make-patches.sh` → `scripts/make-release.sh` → `scripts/validate-set.sh` +

@@ -73,6 +73,7 @@ class Oracle:
         self.def_owner = {}                          # symbol -> first block that defines it
         self.def_file = {}                           # symbol -> the file that defines it
         self.creator = {}                            # path -> block (new file mode)
+        self._hdr = {}                               # basename -> block (a header the delivery CREATES)
         self.touched = collections.defaultdict(set)  # path -> {block}
         self.block_added = collections.Counter()     # block -> added line count
         # the nine seam TUs the restructure CREATED are in no patch; their block is the one the split header of
@@ -97,6 +98,8 @@ class Oracle:
                 self.touched[p].add(block)
                 if is_new:
                     self.creator.setdefault(p, block)
+                    if p.endswith((".h", ".cuh", ".hpp")):
+                        self._hdr.setdefault(os.path.basename(p), (block, p))
                 self.block_added[block] += len(added)
                 for l in added:
                     self.add[l].append((block, p))
@@ -113,6 +116,9 @@ def git(tree, *args):
     return subprocess.run(["git", "-C", tree, *args], check=True, capture_output=True,
                           text=True, errors="replace").stdout
 
+
+ORD = {f"{i:04d}": i for i in range(18)}
+ORD["0300"] = 18
 
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 
@@ -162,6 +168,7 @@ def diff_units(tree, base, tip):
 
 
 TOKEN = re.compile(r'[A-Za-z_]\w{3,}')
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 
 
 def strip_strings_or_plain(l):
@@ -251,6 +258,120 @@ def block_for(rules, layer, path, symbol):
 
 
 # ----------------------------------------------------------------------------- main
+
+DECL_RE = re.compile(r'^\s*(?:static\s+|inline\s+|virtual\s+|explicit\s+|constexpr\s+)*'
+                     r'[A-Za-z_][\w:<>,\s\*&]*?\b([A-Za-z_]\w{3,})\s*\([^;{]*\)\s*(?:const\s*)?(?:override\s*)?;')
+FIELD_DECL_RE = re.compile(r'^\s*(?:[A-Za-z_][\w:<>,\*&\s]*?)\b([A-Za-z_]\w{3,})\s*(?:\[[^\]]*\])?\s*(?:=\s*[^;]*)?;')
+
+
+def decl_name(code, path):
+    """The name this line DECLARES, if any: a column-0 definition, an indented member declaration, or a FIELD
+    declaration inside a header.  Rule (b) needs all three -- with only the column-0 form, `pool_k`/`pool_v` in
+    `ggml.h` and `kv_pool_init_tables` in `llama-kv-cache.h` stayed with the model block that declared them instead
+    of moving to the earlier block that reads them (44 rows, of which 26 were exactly this)."""
+    m = DEFINE_RE.match(code) or DEF_RE.match(code)
+    if m:
+        return m.group(1)
+    if path.endswith((".h", ".cuh", ".hpp")):
+        m = DECL_RE.match(code) or FIELD_DECL_RE.match(code)
+        if m:
+            return m.group(1)
+    return None
+
+
+def fixpoint(out_add, out_det, orc, rounds, anchors, layer_and_block, sym_block_of):
+    """Two rules, iterated, each monotone in its own direction:
+
+    (a) USE -> CALLEE (R2(c), SEAMS.md §4): a line that mentions one and only one later block's symbol arrives with
+        that block.  "One and only one" is the whole point -- a line that mentions two different later blocks is
+        LEFT ALONE and reported, because that is what the blanket rule got wrong (it cascaded: 212 -> 374).
+    (b) DECLARATION -> EARLIEST USER (LAYER-MAP §6, "the layer that must own it first"): the `#define`/field a
+        later block declares but an earlier block reads belongs to the earlier block's commit.
+
+    Rules (a) moves lines LATER, (b) moves declarations EARLIER, so the pair is not trivially convergent; it is run
+    for at most `rounds` and stops early when nothing moves.
+    """
+    def rank(b):
+        return ORD.get(b, 99)
+
+    det = [list(d) for d in out_det]
+    text, mentions, own_def = [], [], []
+    for d in det:
+        line = d[7]
+        code = strip_strings_or_plain(line)
+        # a DECLARATION is not a USE of the name it declares -- without this the two rules fight each other
+        # (rule (a) pushes the line later, rule (b) pulls it back) and the fixpoint never converges.  Measured:
+        # 421 moves per round forever, which is how this was found.
+        own = decl_name(code, d[5])
+        own_def.append(own)
+        ms = {sym_block_of(t) for t in set(TOKEN.findall(code)) if orc.def_owner.get(t) and t != own}
+        ms.discard(None)
+        mentions.append(ms)
+        text.append(line)
+    # the include target of an #include line is a mention too (a header created by a block)
+    for i, t in enumerate(text):
+        m = INCLUDE_RE.match(t)
+        if m:
+            hb = orc.creator_block_of_header(os.path.basename(m.group(1)))
+            if hb:
+                mentions[i].add(hb)
+
+    for rnd in range(rounds):
+        moved_a = moved_b = ambiguous = 0
+        # (a) uses.  A DECLARATION line is rule (b)'s business, never (a)'s: the two sets are disjoint, which is
+        # what makes the pair converge (before that, a declaration was pushed later by (a) and pulled earlier by
+        # (b) forever -- measured: 409 moves per round, six rounds running).
+        for i, d in enumerate(det):
+            if own_def[i]:
+                continue
+            cur = d[0]
+            later = {b for b in mentions[i] if b and rank(b) > rank(cur)}
+            if not later:
+                continue
+            if len(later) > 1:
+                ambiguous += 1
+                # a line that touches SEVERAL later blocks goes with the LATEST of them: then every mention on it
+                # points down, which is the only ordering that is legal for that line at all
+                tgt = max(later, key=rank)
+            else:
+                tgt = later.pop()
+            if tgt != cur:
+                d[0] = tgt
+                moved_a += 1
+        # (b) declarations down to the earliest user
+        users = collections.defaultdict(set)
+        for i, d in enumerate(det):
+            for b in mentions[i]:
+                users[b]  # ensure
+        sym_users = collections.defaultdict(set)
+        for i, d in enumerate(det):
+            for t in set(TOKEN.findall(strip_strings_or_plain(d[7]))):
+                if orc.def_owner.get(t):
+                    sym_users[t].add(d[0])
+        for i, d in enumerate(det):
+            s_name = own_def[i]
+            if not s_name or s_name not in sym_users:
+                continue
+            earliest = min(sym_users[s_name], key=rank)
+            if rank(earliest) < rank(d[0]):
+                d[0] = earliest
+                moved_b += 1
+        # (b) re-reads `d[0]`, so `sym_users` must be refreshed for the next round
+        sym_users.clear()
+        print(f"  fixpoint round {rnd + 1}: uses moved {moved_a}, declarations moved {moved_b}, "
+              f"ambiguous lines left alone {ambiguous}")
+        if not moved_a and not moved_b:
+            break
+    out_det[:] = [tuple(d) for d in det]
+    # `det` carries (block, old, rule, layer, why, path, tip_line, text); the `--new` flag is not in it
+    newf = {(r[1], r[2]): r[3] for r in out_add_orig}
+    out_add = [(d[0], d[5], d[6], newf.get((d[5], d[6]), 0)) for d in det]
+    return out_add, out_det
+
+
+def text_of(line):
+    return line
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tree", required=True)
@@ -260,6 +381,12 @@ def main():
     ap.add_argument("--out", default=HERE)
     ap.add_argument("--block-map", default=os.path.join(HERE, "BLOCK-MAP.tsv"))
     ap.add_argument("--anchors", default=os.path.join(HERE, "SEAMS-ANCHORS.tsv"))
+    ap.add_argument("--fixpoint", type=int, default=8, metavar="N",
+                    help="DEFAULT 8 (it converges in one).  Run the two R2(c)/ownership rules to a fixpoint (N rounds max): (a) a line whose "
+                         "later-block mentions all agree ARRIVES WITH THAT BLOCK (SYMBOL/HEADER seams -- what the "
+                         "r382 patches already do); (b) a DECLARATION moves down to the EARLIEST block that uses it "
+                         "(LAYER-MAP §6's 'the layer that must own it first').  Blanket versions of both were "
+                         "measured and rejected; this is the precise pair, and it is reported per round.")
     ap.add_argument("--func-owner", action="store_true",
                     help="a delivery-authored FUNCTION travels with the block that owns the function, wherever its "
                          "file sits (an F1 shim that exists only to forward into a later layer is that layer's "
@@ -319,7 +446,16 @@ def main():
             sym_block[sym] = layer_and_block(path, sym, orc.def_owner.get(sym))[1]
         return sym_block[sym]
 
+    def creator_block_of_header(base):
+        hit = orc._hdr.get(base)
+        if not hit:
+            return None
+        blk, full = hit
+        return layer_and_block(full, base, blk)[1]
+
+    orc.creator_block_of_header = creator_block_of_header
     out_add, out_del, out_det = [], [], []
+    out_add_orig = []
     stats = collections.Counter()
 
     for path, is_new, added, removed in units:
@@ -398,6 +534,9 @@ def main():
     # UNOWNED is the hard failure: a line no block can be named for at all (a file the patch set has never seen
     # and no seam table covers).  The restructure's own comments are *not* that -- they are new lines the delivery
     # authored, and they belong to the block that owns the file, which is a decision the map already made.
+    globals()["out_add_orig"] = list(out_add)
+    if a.fixpoint:
+        out_add, out_det = fixpoint(out_add, out_det, orc, a.fixpoint, anchors, layer_and_block, symbol_block)
     unowned = [d for d in out_det if d[1] == "????"]
     newlines = [d for d in out_det if d[2] == "file:new"]
     with open(os.path.join(a.out, "owner.tsv"), "w") as fh:

@@ -390,6 +390,15 @@ one-line violation of each of the four classes is caught.
 > Remaining steps: **the numbering decision (above)** → the block chain at `release.json.base` → `make-patches.sh` →
 > `make-release.sh` → `validate-set.sh` + `check-rung-file-sets.py` per rung → **`BLOCK_CLOSURE_STRICT=1` zero**.
 
+> **T7 STEP 3 TAIL — the cut's closure is 234 → 20, by attribution only (2026-11-29).**  `chain.py --fixpoint`
+> (default 8, converges in 1) applies the two rules the campaign already states: **R2(c)** — a line that mentions a
+> later block's symbol arrives with that block (the latest one when it touches several, which is the only legal
+> ordering for such a line) — and **LAYER-MAP §6** — a `#define`/field/member declaration moves DOWN to the earliest
+> block that reads it.  Round 1: 5792 use lines + 103 declarations moved; round 2: nothing.  **The cut's closure reads
+> 20** (FIELD 17, HEADER 1, SYMBOL 2) and **the chain's tip tree is still `585cce84…`** — ownership moved, not one
+> byte of content.  The residue is four named clusters, all of the same two shapes (name reuse in a PARAMETER
+> position — the collision class the checker already fixed for locals — and a declaration that must move to its
+> earliest user); see `chain-report.txt` "STAGE 3 TAIL".  **Nothing there is a re-cut or a block-structure decision.**
 > **T7 STEP 3 (the chain) IS CUT — 2026-11-29.**  `INVENTORY-tools/chain_build.py` materialises the rung trees from the
 > attribution and proves both ends; `~/llama-recut` holds them as **19 commits, one per layer block**.  Measured:
 > base tree `91694166…` (== `release.json.base_tree`), chain tip tree **`585cce84…` == the restructured tree**, and
