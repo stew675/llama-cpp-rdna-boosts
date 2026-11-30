@@ -16,6 +16,68 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.003 (no release) — the re-base campaign is set up: the maintainer's PING-PONG ladder, a mechanically-guarded direction rule, and the collision surface measured
+
+The maintainer asked for a new `wip/` campaign **before** any climbing, using the procedure from their brief and
+**not** the abandoned campaign's method: carry upstream commits into the pristine delivery tree one at a time, and
+re-cut the block set only where a *structural* conflict forces a re-decision.  Nothing is applied, built or
+committed to `patches/` by this entry; no release is cut.
+
+**The failure being designed out.**  The first re-base attempt kept re-expressing the delivery's mechanisms in
+upstream's idiom until upstream's code stood where the delivery's had been.  One such "cleaner" substitution (the
+FA row-list loader, `INVARIANTS.md` r383) cost up to **8×** on attention-heavy prefill while every text hash, the
+FA op matrix, the prefill-KLD gate and the whole gate ladder stayed **green**.  So the campaign's direction rule is
+not advice, it is an instrument: `wip/upstream-rebase-261130/preserve.py` extracts the delivery's owned names from
+`git diff <upstream> <carry>` and **fails the hop** if one disappears — **484 env vars, 365 added files, 154
+`#define`s, 13 CLI options, 261 FA quant instances** at the start.  Negative-controlled the same day (a deleted
+`mmvq-rdna.cuh` is reported as 3 losses, exit 1), because a check that cannot fail is not a check.
+
+**Scope, measured (`wip/upstream-rebase-261130/scope.sh`, ~5 min, read-only):**
+
+| | |
+|---|---|
+| old base → new snapshot | `919794500` → **`81a22ceb7`** (2026-11-30; 269 commits, 1 285 files, +124 502/−44 349) |
+| delivery files / upstream files / **shared** | 587 / 1 285 / **146** |
+| **upstream commits that collide** | **148 of 269** (121 are clean merges; 25 of the shared files are generated FA instances) |
+| structural hot spots | **9** — FA bias ×3 (`239242322`+`2a335259c`+`aa631e031`), GDN replay (`d35dc4d9e`), input async copies (`62d6c8cb3`), the FA data-loading refactor (`94a1e4b72`), BF16 `src1` (`09c141064`), fp8/nvfp4 scales (`a38695013`, 42 files), HIP ddp sum (`ec3dac264`), `0300`'s split rule |
+| expectation | **6-9 hops**, not 148 and not 1 |
+
+The per-block surface is `BLOCK-SURFACE.tsv` (widest: `0012` 68 shared files, `0007` 40, `0016` 39, `0000` 38;
+`0002` **0**, because upstream's ddp sum-reduction is not the all-reduce seam the delivery replaces).
+
+**State left behind in `~/llama.cpp`** — nothing half-resolved, nothing built:
+
+| ref | value | role |
+|---|---|---|
+| `master` | **`81a22ceb7`** (ff'd from `db1165480`; the maintainer's snapshot) | pristine upstream, never carries delivery code |
+| `rebase-261130/carry` | `f584ff670`, tree **`585cce84e` == `release.json.tree`** | the delivery tree the ladder carries; the tree oracle |
+| `rebase-261130/recut` | *not created yet* | created at the first structural stop (expected at ord **073**) |
+
+A smoke probe of the mechanics was run and reverted: upstream #1 (``b2e659ec2``) merges **clean**; #2
+(``e3c3f666a``, the RDNA1 MMVQ parameter table) conflicts in **one file** (`mmvq.cu`) and is the campaign's
+archetype port — upstream adds an enum value and a table the delivery replaced with `mmvq-rdna.cuh`, so the
+resolution is **add upstream's RDNA1 row to the delivery's table**, never "take upstream's table".
+
+**Findings, reported before any commit that depends on them:**
+
+1. **Nine decision points are `OPEN`** (`DECISIONS.md` D101-D109).  The ladder stops at whichever it reaches first;
+none is answerable from a gate, and D108 (`0300`'s disposition) is a **block-structure** decision, not a hop's.
+2. **`wip/patch-restructure/README.md` still reads "IN PROGRESS — T4 is the next task"** and its `CAMPAIGNS.md`
+row agrees, but the restructure **shipped** as r383 (`AGENTS.md` cites its approved layer map, `check-block-closure.py`
+reads **0**, `patches/README.md` carries the layer sections).  Its status banner is stale; **not corrected here**
+— it is another campaign's charter and the correction is the maintainer's call (archive it, or re-banner it).
+3. **`wip/upstream-rebase-261129/` is 22 commits stale as evidence.**  It laddered at `db1165480`; the snapshot is
+`81a22ceb7`.  Three of those 22 are real collisions (`aa631e031` alone is 23 files).  Its rung numbers are therefore
+not a valid comparison — it is cited for its **traps** only (`TRAPS.md` T-42).
+4. **`~/llama.cpp` carries 20+ stale exploratory branches** (`opt-*`, `r362-chain`, `cum377`, `promote-*`, …).  Not
+touched; they do not interfere with the ladder, but a session that lists branches will see them.
+
+**The campaign's own docs:** `README.md` (directive verbatim, direction rule, structural-stop definition, done
+criteria), `PROCEDURE.md` (three conflict questions, hop loop, re-cut recipe + tree oracle, validation tiers
+H0/H1/H2, recovery), `SCOPE.md`, `CONFLICT-MAP.tsv`, `BLOCK-SURFACE.tsv`, `scope.sh`, `preserve.py`, `TRAPS.md`,
+`DECISIONS.md`, `LEDGER.md`, `COLD-START.md`.  `wip/CAMPAIGNS.md` updated; both earlier re-base campaigns are marked
+**superseded as a procedure** and kept for their directives and their traps.
+
 ## 261130.002 (r383) — r383 IS LIVE: the delivery repo, the tag and the GitHub Release are published, and the fork's `rdna-boosts` is refreshed to `.tip`
 
 The maintainer's go-ahead ("we're good to go live with r383").  Every publish step in `AGENTS.md`'s Pushing policy,

@@ -1,0 +1,96 @@
+# COLD-START — resume in five minutes
+
+A new session, no memory of the last one.  Read in this order; do not skip to the commands.
+
+1. [`README.md`](README.md) §0 — the directive (verbatim).  **§0.1 is the direction rule:
+   we ADD upstream, we do not REPLACE the delivery**; §0.2 is the guard that makes it mechanical.  Nothing below
+   makes sense without it.
+2. [`PROCEDURE.md`](PROCEDURE.md) §0 — the three questions for a conflict, and the `preserve.py` guard.
+3. [`LEDGER.md`](LEDGER.md) — the first row that is not `DONE` is where you start.
+4. [`DECISIONS.md`](DECISIONS.md) — **any `OPEN` entry at or before your stop point means STOP AND ASK**;
+   there is nothing to do until the maintainer answers.
+5. [`TRAPS.md`](TRAPS.md) Part 1 (merge mechanics) and Part 3 (the measured facts).  Parts 2 and 4 as needed.
+
+---
+
+## The 30-second state check
+
+```bash
+cd ~/llama.cpp
+git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
+git log --oneline -1 rebase-261130/carry          # the delivery tree (last hop's tip)
+git rev-parse  rebase-261130/carry^{tree}         # must equal release.json.tree at a hop boundary
+cd ~/llama-cpp-rdna-boosts
+./wip/upstream-rebase-261130/scope.sh             # ~5 min; re-measures the surface, rewrites the TSVs
+```
+
+If `master` moved since the ledger's last entry: `git merge --ff-only origin/master`, re-run `scope.sh`,
+append the new tail to `SCOPE.md` §4, and keep climbing — the ladder is **ordinal**-based, so new commits are
+simply more `A` steps at the end.
+
+If `carry`'s tree does **not** match the ledger's recorded tree, the last session left a half-resolved state:
+
+```bash
+git status --short          # any unmerged path or a MERGE_HEAD means: finish it or reset it, never leave it
+git rev-parse -q --verify MERGE_HEAD && echo "a merge is in progress"
+```
+
+---
+
+## The commands, in one block
+
+```bash
+# --- Phase A: carry one upstream commit -------------------------------------
+cd ~/llama.cpp && git checkout rebase-261130/carry
+next=$(git rev-list --reverse --no-merges master ^rebase-261130/carry | head -1)
+git log --oneline -1 "$next"                      # confirm it is the next ordinal in CONFLICT-MAP.tsv
+git merge --no-ff --no-edit "$next"
+#   clean        -> ledger row CLEAN, next commit
+#   mechanical   -> resolve by UNION / delivery+capability (PROCEDURE §0), commit, ledger row PORT
+#   structural   -> resolve by hand (that resolution is the oracle), commit, ledger row STOP, go to B
+
+# --- Phase B: re-cut at the stop commit P -----------------------------------
+T=$(git rev-parse rebase-261130/carry^{tree}); P=$(git rev-parse rebase-261130/carry)
+git checkout -B rebase-261130/recut "$P"
+for f in ~/llama-cpp-rdna-boosts/patches/*.patch; do
+  GIT_EDITOR=true git am -3 "$f" || break         # resolve, git add, GIT_EDITOR=true git am --continue
+done
+test "$(git rev-parse HEAD^{tree})" = "$T" && echo "TREE ORACLE OK" || echo "TREE ORACLE MISMATCH"
+python3 ~/llama-cpp-rdna-boosts/scripts/check-block-closure.py    # must print 0
+
+# --- Phase C: artifacts, guard, validate, commit ---------------------------
+cd ~/llama-cpp-rdna-boosts
+./wip/upstream-rebase-261130/preserve.py --before <up_before> <carry_before> --after <P> rebase-261130/recut
+scripts/make-patches.sh && scripts/make-release.sh && scripts/validate-set.sh
+git add -A && git commit -m "rebase hop <n>: re-cut at <P> ..."
+cd ~/llama.cpp && git checkout rebase-261130/carry && git reset --hard rebase-261130/recut
+```
+
+(Phase C's `git reset --hard` is safe and expected: the recut tree **is** `T`, only the ancestry moves.)
+
+---
+
+## Things that will make you think something is broken when it is not
+
+| symptom | truth |
+|---|---|
+| `master`'s tip is dated 2026-11-30 but the delivery's `rdna-boosts` branch looks months old | the fork's commits are stamped from their author dates by design (`AGENTS.md` → Pushing policy trap (d)) |
+| a pristine (no-delivery) build hangs on its first GPU compute | the VMM/address-reserve path the delivery reverts; build it with `-DGGML_HIP_NO_VMM=ON` (T-13) |
+| a multi-device arm aborts at load with `ROCm error: invalid kernel file` | an unpinned `HIP_VISIBLE_DEVICES` picked up the iGPU (T-21) |
+| the width probe reads FAIL | a known, un-owned, hoisted defect — not necessarily your hop (T-39a) |
+| an IQ3_S / UD-quant prefill aborts | the known MMB dense-prefill defect `TODO` #397, not a re-base regression (T-38) |
+| `preserve.py` reports a lost env var / file / `#define` | **that is a replacement.**  Revert the resolution; do not `--accept` it without a decision (D100) |
+| `git am -3` stops on `0000` | expected: the strict apply cannot match on a moved base.  `-3` is the path |
+| a block "applies but the tree disagrees" | the hunk landed in the wrong layer; fix with `git rebase -i` on the 19-commit chain, never by editing a patch file |
+
+---
+
+## Where the campaign's own history lives
+
+* `LEDGER.md` — every step, with the preserved/gates verdicts.
+* `DECISIONS.md` — the register; `OPEN` = a stop.
+* `SCOPE.md` §4 — the snapshot's tail, appended whenever `master` moves.
+* `WORKLOG.md` (delivery repo) — the dated record; this campaign's entries are `261130.003` onward.
+* `wip/upstream-rebase-261129/` — the abandoned campaign.  **Read it for its traps only**
+  (distilled into `TRAPS.md`); do not follow its method, and do not treat its rung numbers as a comparison
+  (its base is 22 commits behind this campaign's snapshot, `TRAPS.md` T-42).

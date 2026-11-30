@@ -1,0 +1,259 @@
+# DECISIONS — the re-base's register
+
+**Numbering is `D100`+ and is campaign-local.**  The abandoned campaign's `D1`-`D17` are *evidence*, not
+rulings: where one of them measured something, this register cites it as `PRECEDENT` and does not re-derive
+it.  Where one of them was **wrong** (`TRAPS.md` T-39b) that is said so.
+
+**Status vocabulary**
+
+| status | meaning |
+|---|---|
+| `OPEN` | waiting on the maintainer.  **The ladder stops here.** |
+| `DECIDED <date>` | answered by the maintainer; the answer binds every later hop |
+| `MERGE` | resolved inside a hop without a policy question; the ledger records it, this file does not |
+| `OWED` | the answer needs a measurement this box cannot make; the code stays, a `TODO` row is opened |
+
+**The standing rule for every entry.**  A resolution may ADD upstream's capability and may UNION it with a
+delivery arm.  It may not REPLACE the delivery's with upstream's.  A replacement needs a maintainer decision
+*and* an op-level measurement of the delivery code being removed (`AGENTS.md` rule 13).
+
+---
+
+## D100 — the direction of the union  ·  **DECIDED 2026-11-30 (the maintainer, verbatim)**
+
+> "The original rebase attempt made a lot of mistakes, and kept trying to replace the delivery repo's
+> features/changes with upstream's.  I very specifically want to avoid a repeat of that mistake.  We are
+> adding upstream's new features here, not replacing the delivery's features with upstream's."
+>
+> "There exists almost zero scenarios that I am aware of where the upstream's code outperforms or is more
+> numerically correct than what this patch repo provides.  When in doubt, favour a patch repo's functionality
+> over base-line llama.cpp functionality."
+
+**What it binds.**  Every conflict resolution (`PROCEDURE.md` §0), the reading of every `DECISIONS` entry
+below, and `preserve.py` (which fails a hop that loses an owned name).  **Upstream landing a feature is the
+first item on the agenda, never the answer.**
+
+---
+
+## D101 — FA bias: three upstream commits bite the same seam  ·  **OPEN**
+
+**Claim.**  Upstream adds a **compact bias** to the existing `FLASH_ATTN_EXT` (`239242322`, ord 073, 14 files),
+then a second **indexed bias** path (`2a335259c`, ord 204, 9 files), then **cleans up the bias API**
+(`aa631e031`, ord 262, 23 files).  The delivery's FA family is a dispatch of its own: tile/mma/band, native
+quantized and native BF16 K/V, the **derived kq mask** (which `D12`/`T-34` gave `src[8..10]` by raising
+`GGML_MAX_SRC` to 11), and the GQA-6 fold.
+
+**Why it is not mechanical.**  This is not an added table row: bias is a *new `src[]` input with a new shape
+contract* on the op the delivery already re-implemented.  Three commits means the seam is resolved three
+times; the third one will re-express whatever the first two produced.
+
+**Options.**
+
+1. **Union (recommended).**  Take upstream's bias representation as an additional input on the delivery's FA
+   dispatch: the delivery's kernels learn to read it, the delivery's loader and band rules are untouched, the
+   derived mask keeps its slots.  Cost: the delivery's `fattn-tile`/`fattn-mma`/`fattn-vec` signatures each
+   grow one input, and every one of the 261 instances changes.
+2. Take upstream's FA path for bias-carrying graphs and the delivery's for everything else (two dispatchers).
+   Rejected on sight: two FA dispatchers is two kernels' worth of placement question and a second source of
+   `n_cols`/band drift.
+3. Take upstream's FA wholesale where bias is present.  **This is D100's forbidden case** and would need the
+   T-30-class op-level A/B on the bias-carrying shapes before it could even be discussed.
+
+**What would settle it.**  Nothing — it is a design choice, made by the maintainer.  After the choice, the
+required evidence is the `FLASH_ATTN_EXT` 134-shape op matrix in both bias arms plus the text/KLD pairs.
+
+**Where it will be resolved.**  The hop that stops at ord 073.  **Expect three hops to touch this seam.**
+
+---
+
+## D102 — GDN: upstream's replay replaces the delivery's bounded snapshot rollback  ·  **OPEN**
+
+**Claim.**  `d35dc4d9e` (*GDN: use replay instead of rollback*, ord 079, 32 files, +1265/−231) removes the
+per-token state-snapshot model for delta-net: the op takes the previous ubatch's pending inputs and replays
+them; `ggml_gated_delta_net_ext(..., keep)` becomes K == 1 and the K form is deprecated;
+`llama-context.cpp` turns `rs_replay` on automatically for the delta-net/KDA archs when `n_rs_seq > 0`.
+The delivery's block `0005` carries the chunked GDN prefill *and* bounds its snapshots with `n_rs_batch`.
+The delivery's win is the **chunked kernel**, not the snapshot engine.
+
+**PRECEDENT (measured, R03 of the abandoned campaign — evidence, not a ruling).**  On its build the target
+reported `n_rs_seq=3`, **`rs_replay=true`**, `n_rs_batch=4`, i.e. upstream's replay was the live rollback path
+and the delivery's snapshot path was already a **fallback**; the chunked kernel was **unaffected** (it
+dispatches on `K == 1`, prefill > 16, in both modes).  That measurement was at `db1165480` — 22 commits behind
+this campaign's snapshot — so treat it as an expectation to re-confirm, not a fact.
+
+**Options.**
+
+1. **Union while climbing; A/B at the final hop (the abandoned campaign's amendment).**  Keep both paths
+   compiled.  At the last hop, A/B replay vs the snapshot fallback on the delivery's own MTP/rollback shapes
+   plus the chunked-prefill arms, then: snapshot wins → keep the union **and make the snapshot the default**
+   for the shapes the A/B covers; replay wins → drop the snapshot path **entirely** (no `#if 0`, no tombstone),
+   together with the `n_rs_batch` plumbing, in one change.
+2. Drop the snapshot path now.  Would be a deletion of delivery code on an inherited premise (T-39b) — ask.
+3. Force `rs_replay=false` for the delivery's archs to keep the snapshot primary.  Undoes an upstream
+   correctness/design change to preserve a mechanism upstream deliberately replaced — ask first, and it is
+   probably wrong (replay uses one state plane, not K+1).
+
+**What would settle it.**  Option 1's A/B: `gate-spec-gdn-split.sh`, the chunked-prefill arms,
+`gate-ckpt-reuse.sh` (rollback is the checkpoint path), and the text/KLD pairs.
+**Where.**  The hop that stops at ord 079.
+
+---
+
+## D103 — upstream's graph-input async copies vs the delivery's async-input ring  ·  **OPEN**
+
+**Claim.**  `62d6c8cb3` (*ggml: allow input async copies*, ord 135, 20 files) gives the graph-input upload path
+an async form.  The delivery owns that path twice over: `GGML_CUDA_ASYNC_INPUT*` (the per-thread ring,
+`GREEDY-PURITY`-adjacent, with `GGML_CUDA_ASYNC_INPUT_BATCH`'s batched upload kernel) and the pinned-ring
+ownership rules.  There is a *measured* history here: PR #194's per-context ring was **declined** because it
+drained the batched upload queue (−1.2 %/−2.3 %), and the later re-assessment showed the cost is that these
+uploads leave the batched path and become one `cudaMemcpyAsync` each.
+
+**Why it is not mechanical.**  Two async upload paths over the same destination is a correctness question
+(ordering/fencing against graph replay) and a throughput question (batched vs per-copy).  Taking upstream's
+form and dropping the ring is exactly the replacement D100 forbids.
+
+**Options.**  (1) Union: upstream's `set_tensor_async` semantic on the delivery's ring, with the ring's
+ordering state and the batched kernel intact.  (2) Upstream's path for shapes the ring declines, the ring for
+the rest.  (3) Replace the ring — needs the op-level A/B and a maintainer decision.
+
+**What would settle it.**  `GGML_CUDA_ASYNC_INPUT_BATCH=0` as the control, decode t/s on 3 shapes, plus the
+`set_tensor_async` snapshot-guarantee check (100.000 % on the self-KLD control at `-ub 1` and `-ub 8`).
+**Where.**  The hop that stops at ord 135.
+
+---
+
+## D104 — upstream's FA data-loading refactor vs the delivery's loaders  ·  **OPEN, and the most expensive**
+
+**Claim.**  `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, ord 159, 34 files, +743/−874) makes
+the tile and mma instances **K/V-typed** (`fattn-tile-instance-<tk>-<tv>-dkq..-dv..`) and instantiates only
+`f16-f16`; the loader moves out of the kernel bodies.
+
+**What the delivery owns here, all of it measured (see `TRAPS.md`):**
+* **T-30 — the two-instantiation row-list loader**, worth up to **8×** on attention-heavy prefill.  Upstream's
+  single-loader + `indices ? indices[k] : k` is the exact change that loses it, and it is *invisible* to text,
+  the FA correctness matrix, the KLD gate and `llama-bench`.
+* **T-32 — native BF16 K/V *and* BF16 arithmetic.**  Upstream builds the typed mechanism but implements f16
+  only, so this is **not** subsumption of the BF16 path.
+* **T-34 — the derived kq mask's `src[8..10]`.**
+* **T-35 — the GQA-6 fold as an instantiation.**
+* **T-36 — one untyped TU per shape with a runtime type-pair dispatch** (vs upstream's per-pair instances).
+
+**Options.**
+
+1. **Union (recommended).**  Take upstream's typed-instance *mechanism* (it is where the build system and
+   `generate_cu_files.py` are going) and **re-express the delivery's behaviour inside it**: the dense and
+   `kv_rows` loaders stay two instantiations (`__noinline__` included), the BF16 and quantized pairs are added
+   as instance types, the derived mask keeps its slots, the GQA-6 fold stays its own instantiation.
+   The delivery's whole delta is then expressible as "more instance types + the two-loader structure".
+2. Keep the delivery's untyped instantiations and ignore upstream's loader.  Costs: `generate_cu_files.py`
+   and `CMakeLists.txt` diverge on every upstream touch, forever — a structurally worse overlay, which is the
+   one thing `D100` does *not* forbid fixing.
+3. Take upstream's loader wholesale.  **Forbidden without the op-level A/B of T-30**, and the A/B's answer is
+   known in advance (8× against it).
+
+**What would settle it.**  The direction is settled by D100 (option 1).  The *evidence* owed afterwards:
+`test-backend-ops perf -o FLASH_ATTN_EXT` over the 134-shape matrix vs the r383 structure, and the two-loader
+grep (`__noinline__`, the `kv_rows` instantiation) present in the tree.
+**Where.**  The hop that stops at ord 159.  **This is the campaign's largest single port.**
+
+---
+
+## D105 — BF16 `src1` reaches F32-only delivery kernels  ·  **OPEN (small, but a silent-corruption class)**
+
+**Claim.**  `09c141064` (*BF16 src1 for MUL_MAT / MUL_MAT_ID*, ord 183, 14 files) lets a BF16 `src1` into the
+fused `mul_mat_q` path.  The delivery's GLU/swiglu quantizers and its `vb` kernel are **F32-only**
+(`TRAPS.md` T-33), and its fusion predicates assume it.
+
+**Options.**  (1) Union: keep the F32-only kernels, add the type predicate + `GGML_ASSERT`
+(`!swiglu || src1->type == GGML_TYPE_F32`, `std::is_same_v<T_y, float>`) so a BF16 `src1` **fails loudly
+instead of computing garbage**, and make the fusion predicate refuse BF16 for those arms.  (2) Teach the
+kernels BF16 — a real feature, not a re-base.  (3) Take upstream's F32/BF16-generic quantizer — a replacement
+of validated arithmetic; ask, and measure.
+
+**What would settle it.**  Option 1 is the D100 answer and needs no measurement; options 2/3 do.
+**Where.**  The hop at ord 183.  **Do not ship the hop without the assert** — that is the difference between a
+crash and silent wrong numbers.
+
+---
+
+## D106 — upstream's fp8/nvfp4 quant-scale representation (the widest commit)  ·  **OPEN (breadth)**
+
+**Claim.**  `a38695013` (*quant scales for fp8 and nvfp4*, ord 221, **42 shared files**, +1091/−636) adds a
+scale representation threaded through the type tables, the quantize path, every backend's dispatch and the
+converters.  The delivery extends those same tables **per type**, for every quant it accelerates.
+
+**Why it is not mechanical.**  It is 42 files of mostly-shallow edits — the risk is not one hard hunk, it is
+losing a per-type row across the sweep (`preserve.py`'s FA-instance and `#define` sets, plus
+`check-rung-file-sets.py`, are the instruments).
+
+**Options.**  Union, per type: upstream's scale rows land in the delivery's tables for the types the delivery
+does not specialise; the delivery's kernels keep their own path for the types it does.  No deletion is in
+scope.
+
+**What would settle it.**  `test-backend-ops -o MUL_MAT_ID` and the per-quant op matrix, plus the prefill-logit
+gate (the quantize path is a prefill kernel).  **Where.**  The hop at ord 221.
+
+---
+
+## D107 — upstream's HIP ddp sum-reduction vs the delivery's hybrid all-reduce  ·  **OPEN**
+
+**Claim.**  `ec3dac264` (*HIP: implement a ddp path for sum reduction operator*, ord 242, 10 files) adds a
+HIP reduction path.  The delivery's block `0002` **replaces** the all-reduce with its hybrid HIP
+implementation (and a butterfly fallback with the wall-clock spin budget of `issue #139`), and it is
+*reachable only under a multi-device `tensor` split* — the one configuration where a wrong union is silent at
+1 GPU.
+
+**Options.**  (1) Union: upstream's ddp sum path becomes another arm of the delivery's reduction, chosen by the
+condition that already selects arms there; the delivery's all-reduce stays the default for its own shapes.
+(2) Keep them disjoint on the operator/op-type (ddp sum vs all-reduce) — likely the honest answer, and it
+needs a check that they do not both claim a graph.
+
+**What would settle it.**  The `tensor`-split arm is mandatory (`--sm tensor --device 0,1,2`): a single device
+has no comm layer, so a bare gate passes a broken arm.  Then `gate-prefill-logits.sh` and the 3-GPU text.
+**Where.**  The hop at ord 242.
+
+---
+
+## D108 — `0300` (`-sm relaxed-tensor`, TEMPORARY) meets upstream's split changes  ·  **OPEN — and it is a BLOCK decision**
+
+**Claim.**  `0300` is a **temporary** block (not counted in `v<N>`) that relaxes upstream's split validation.
+Its entire value is a local relaxation of an upstream rule; upstream's `-sm` axis moved in this delta.
+
+**Why this one is different.**  Retiring `0300`, folding it into an official block, or renumbering it are all
+**block-structure decisions** (`AGENTS.md` rule 14: *ALWAYS ask before creating a new delivery patch block*;
+the same applies to removing one).  A hop may not decide it.
+
+**Options.**  (1) Refresh the relaxation against upstream's new rule (keep it temporary).  (2) Retire it
+because upstream's rule now does what the relaxation wanted — requires proof, not assertion.  (3) Promote it
+to an official block — needs its own gates and the maintainer's word.
+
+**What would settle it.**  Read upstream's current split validation and state which condition the relaxation
+still relaxes; then the maintainer picks.  **Where.**  The last hop (`0300` is applied last).
+
+---
+
+## D109 — upstream's GCN sparse FA kernel on the delivery's dispatch  ·  **OPEN**
+
+**Claim.**  `bb5aacd61` (*ggml-cuda: Add GCN HIP sparse fattn*, ord 255, 3 files) adds an FA kernel variant.
+It lands on the dispatch the delivery owns and has re-shaped twice (`D101`, `D104`).
+
+**Options.**  Union: the sparse kernel becomes another dispatch target behind the delivery's chooser, subject
+to the delivery's band/`ncols` rules.  **What would settle it.**  `test-backend-ops -o FLASH_ATTN_EXT` (the
+sparse op form) and the census showing the chooser can reach it.  **Where.**  The hop at ord 255.
+
+---
+
+## Register index
+
+| id | ord | upstream | status | hop touched |
+|---|---|---|---|---|
+| D100 | — | direction of the union | **DECIDED 2026-11-30** | all |
+| D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | OPEN | — |
+| D102 | 079 | GDN replay vs snapshot rollback | OPEN | — |
+| D103 | 135 | input async copies vs the async-input ring | OPEN | — |
+| D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN | — |
+| D105 | 183 | BF16 `src1` vs F32-only kernels | OPEN | — |
+| D106 | 221 | fp8/nvfp4 quant scales (42 files) | OPEN | — |
+| D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
+| D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision) | — |
+| D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |

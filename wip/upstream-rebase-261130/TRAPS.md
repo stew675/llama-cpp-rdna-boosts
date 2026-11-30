@@ -1,0 +1,175 @@
+# TRAPS — carried forward from the abandoned campaign, plus the measured facts
+
+**Read this before the first merge.**  Everything here was paid for once.  The abandoned campaign
+(`wip/upstream-rebase-261129/`) was **wrong about its method** and is not climbed again — but its *scars* are
+real and are reproduced here so they are not re-earned.  Where a fact was measured, the measurement is named;
+re-deriving it is not caution, it is waste.
+
+The rule: **a trap that has bitten twice is recorded here, not in a session's memory.**
+
+---
+
+## Part 1 — merge mechanics (all have bitten)
+
+**T-1 · The archetype conflict: upstream adds a row, the delivery keeps its own table.**
+`e3c3f666a` (upstream commit #2) adds `MMVQ_PARAMETERS_RDNA1` to upstream's `mmvq_parameter_table_id` enum and
+a `get_vdr_mmvq()` table in `mmvq.cu`; the delivery replaced both with `mmvq-rdna.cuh`.  The resolution is
+**not** "take upstream's table": it is *add upstream's RDNA1 row to the delivery's table*.  Expect 30-40 of
+these in phase A.  They are mechanical, they take two minutes each, and getting the direction wrong here is
+how the campaign drifts.
+
+**T-2 · `git merge-file` silently drops whole definitions.**  The abandoned campaign's R08 lost three delivery
+helper *definitions* (`ggml_cuda_should_fuse_mul_q8_1`, `ggml_cuda_find_mul_q8_1_matmul`,
+`ggml_cuda_topk_moe_fusion_disabled`) whose call sites survived — it builds green by luck or fails at link.
+**After every text-level merge, grep every relocated symbol back in by name.**  `preserve.py` catches a lost
+*name*; it cannot catch a lost *body* under a surviving name.
+
+**T-3 · An auto-merged hunk can be semantically wrong, and the build cannot see it.**  Two of the abandoned
+campaign's five R05 defects compiled fine and produced wrong numbers.  Named instances: `n_rs_batch`/`n_pend`
+(R03), `need_f16` on a BF16 instance (R04), `gqa_ratio_eff`/pointer arithmetic (R05), a `return;` in a `bool`
+function (R06), a `T_y`-typed `src1` reaching an F32-only kernel and a `warp_reduce_sum` lane-0 flag (R07).
+**Read every hunk in every file both sides touched**, even the ones git resolved by itself.
+
+**T-4 · Signature drift is where the silent bugs live.**  Parameter order, a `bool` return becoming `void`, a
+`static` becoming shared, the same default argument in two declarations, a `const void *` where the delivery
+wanted `const float *`.  (`src1_d` is just `(const float *) src1->data` — prefer the tensor when the new API
+takes `const void *`.)
+
+**T-5 · `git merge --abort` after staging a resolution does not do what you think.**  Abort is safe *before*
+you `git add` a resolution; after, use `git reset --hard <tip>`.  And `git merge --no-commit` leaves no
+sequencer state, so the abort refuses.  The abandoned campaign's `~/llama.cpp` was found with **10 unmerged
+paths, an empty `.git/MERGE_HEAD` and a cherry-pick in progress** — an abandoned mid-flight resolution.
+**Never leave a merge half-resolved.**
+
+**T-6 · Positional struct initialisers shift** when upstream inserts a field mid-struct.  **Append, always**,
+and re-read every positional initialiser in the files you touched.
+
+**T-7 · A `#define` nobody owns** (`GGML_SCHED_STAGE_SLOTS`) compiles only because a comment says "8".  Grep
+the name; if it is defined nowhere, that is a dropped definition (T-2), not a default.
+
+**T-8 · `generate_cu_files.py` is manual and its output is committed.**  Run it **from**
+`ggml/src/ggml-cuda/template-instances/`; only the intended instance files may appear in `git status`.  25 of
+the 146 shared files are instances — never hand-merge one.
+
+**T-9 · The FA_QUANTS CMake cache does not follow `ggml/CMakeLists.txt`.**  `GGML_CUDA_FA_QUANTS` is a
+`CACHE STRING`, so an existing `build-rocm` keeps the old list.  If an instance looks "missing", check
+`build-rocm/CMakeCache.txt` before the source.
+
+**T-10 · A gate can be VACUOUS and read green.**  If the arm a gate tests belongs to a later block, the gate
+proves nothing.  `fused=0 declined=0`, `error: invalid argument: --host-experts`, an absent census line — all
+**VACUOUS**, never "pass".  Every delivery arm must be shown to **fire**, not merely to compile.
+
+**T-11 · The `--version` stamp is the HEAD at build time.**  Build *after* the commit/`--continue`, not during.
+
+**T-12 · GPU faults drop `gpucore.*.gpu` (~240 MB) in the cwd.**  `git status --short` before `git add -A`.
+
+**T-13 · A pristine (no-delivery) upstream build may hang on its first GPU compute** on this ROCm line: the
+VMM/address-reserve path, which the delivery's block 0001 reverts.  A pristine oracle build therefore needs
+`-DGGML_HIP_NO_VMM=ON`.  Do not use one of the delivery binaries as the "upstream" side of an A/B.
+
+---
+
+## Part 2 — harness traps (repeat offenders)
+
+**T-20 · `-lv` is chosen by the arm.**  Text/hash arms take **no `-lv`** (the same stream carries the text);
+census/mechanism arms take **`-lv 4`**.  **`-lv 3` is the trap** — it corrupts the hash *and* still hides the
+ggml censuses, because `LLAMA_LOG_INFO` maps to `LOG_LEVEL_TRACE`.
+
+**T-21 · Pin `HIP_VISIBLE_DEVICES`.**  The 9950X3D's iGPU is enumerated as a HIP device; the delivery builds
+gfx1201 only, so an unpinned multi-device arm aborts at load with `ROCm error: invalid kernel file` — which
+looks exactly like a defect in the change under test.  `0` / `0,1` / `0,1,2`.
+
+**T-22 · Large artifacts never go in `/tmp`** (tmpfs, 46 GiB shared with the model page cache).  KLD bases
+live in `~/.cache/rdna-boosts/gates`.
+
+**T-23 · A fresh-process comparison needs `ROCBLAS_USE_HIPBLASLT=0`** on that run only (§44: the per-start
+solution lottery), and a MoE A/B needs the residency prior pinned (`MOE_EXPERT_HEATMAP=load`), because
+residency selects the kernel set and the sets are not bit-identical.
+
+**T-24 · Never benchmark in parallel; size `-t 8`** so the GPU IRQ cores stay free.
+
+**T-25 · `test-backend-ops` modes:** default = correctness, `perf` = timing, `support` = probes.  `-o <op>`,
+`-p <regex>` matched against the case's `vars()` string.
+
+**T-26 · Greedy text is a per-device-count reference** on a tensor split.  Cross-device-count text is *not* a
+purity gate on the MoE tensor split (`INVARIANTS.md`); judge a build change within one device count.
+
+---
+
+## Part 3 — MEASURED MECHANISM FACTS (do not re-derive, do not trade away)
+
+These were paid for at op level.  They bind the direction question in `PROCEDURE.md` §0: a resolution that
+undoes one of these is a *replacement*, whatever it looks like.
+
+**T-30 · The FA row-list loader is TWO instantiations, and that is worth up to 8×.**  The delivery's
+`fattn-mma-f16.cuh` carries its K/V tile loader twice: the dense arm inline and select-free, and the `kv_rows`
+row-list arm as a `__noinline__` device function — the delivery's own comment: *"`__noinline__` on purpose …
+letting the compiler inline BOTH specialisations into one loop costs 16 B/thread of scratch and 25 % of the
+kernel"* (`TODO` #302).  Replacing both with one implementation plus an unconditional `indices ? indices[k] : k`
+is **correct and looks free** — it is not: a data-dependent row index stops the addressing being affine and
+the compiler gives up the `ggml_cuda_unroll<6>` load ladder.  Measured op-level on gfx1201, 134-shape
+`FLASH_ATTN_EXT` matrix: **38 shapes faster with the delivery structure**, best **8.0×** (hsk 128, GQA 4,
+kv 65536, nb 4096, f16: 1560 → 196 ms), q8_0 deep prefill **2.15×**, f16 pp4096 **1.33×**, every decode shape
+unchanged.  **The gate ladder did not see it**: same text, FA correctness matrix, prefill-KLD and `llama-bench
+pp2048` (−0.6 %, noise).  Source: `wip/upstream-rebase-261129/RUNGS.md` §R05.8, `INVARIANTS.md` r383.
+
+**T-31 · `gqa_ratio_eff` ≠ `ncols2` in the four mma-vs-tile thresholds.**  They differ for GQA 5/6/7/12/20
+(`ncols2` is the box — 8 for GQA 5 — where `gqa_ratio_eff` is the largest power of two dividing the ratio,
+i.e. 1).  Substituting upstream's `ncols2` measured **neutral** (median 1.000, 122/134 within ±2 %), so the
+delivery's form stays — "nothing measurable argued for the deviation" is the rule, in both directions.
+
+**T-32 · Native BF16 K/V *and* native BF16 arithmetic are both required.**  Block 0004 adds a native-BF16
+tile/MMA path and the `v_dot2_f32_bf16` path; upstream's typed-instance mechanism implements **f16 only**
+(`generate_cu_files.py`: `TYPES_KV_TILE_MMA = ["GGML_TYPE_F16"]`).  Upstream building the *mechanism* is not
+subsumption of the *path*.  A BF16 KV cache without the native math arm is a correctness/precision
+regression, not a simplification.
+
+**T-33 · A BF16 `src1` reaching a kernel that reads `const float *` computes garbage, silently.**  The
+delivery's GLU/swiglu quantizers and the `vb` kernel are F32-only.  Guards go in as predicates **and**
+asserts (`GGML_ASSERT(!swiglu || src1->type == GGML_TYPE_F32)`, `std::is_same_v<T_y, float>`), and the fusion
+predicate must refuse BF16 for those arms.  Upstream's `09c141064` (BF16 src1) is exactly the commit that
+makes this reachable.
+
+**T-34 · `GGML_MAX_SRC` is 11, and the delivery's derived kq mask owns `src[8..10]`.**  Upstream's indexed-bias
+work also wants `src[6..8]`; the split was decided at R05 (bump to 11, derived form at the top).  Any
+resolution that takes upstream's bias slot layout wholesale collides with the delivery's mask.
+
+**T-35 · The padded GQA-6 fold is an INSTANTIATION, not a copy.**  Block 0004's fold (`fattn-tile-gqa6-fold.cuh`,
+`ncols2 = 8`) must stay a separate instantiation; folding it into the copy is the T-30 class of loss.  It is
+RDNA3_0-only, so it **cannot be validated on this box** — `gate-gqa6-fold.sh` on gfx1201 proves only the
+*refusal*.  That is OWED, not passed.
+
+**T-36 · The mma instance structure is one untyped TU per shape with a runtime type-pair dispatch.**  Upstream
+`94a1e4b72` instantiates per (K,V) type pair.  The delivery's structure was chosen deliberately; keep it and
+add the quantized/BF16 pairs as *dispatch targets*, do not explode the TU count.  (`TODO` #396 keeps the
+per-rows kernel-instantiation question alive after the release.)
+
+**T-37 · A BF16 `q_global` tile-prefill path is unreachable on RDNA2 by construction** — the guard is kept as
+an invariant; do not "fix" it into reach.
+
+**T-38 · The IQ3_S MMB dense prefill abort (B1) is a known, accepted, hoisted defect** (`TODO` #397), not a
+re-base regression.  It surfaces whenever a UD-quant shape reaches the MMB dense path; the abandoned campaign
+worked around it with `GGML_CUDA_MMB=0`.  Do not chase it inside a hop.
+
+**T-39 · The width probe FAIL and the two "premise was false" findings.**  (a) The abandoned campaign's R06/R07
+width probe stayed FAIL through two rungs and was **not** owned by the block it was blamed on — do not assume a
+red probe is the current hop's.  (b) Two `DECISIONS.md` premises there were simply wrong (D10's "pre-MROPE
+only", and "upstream's `add_alloc_deps` is a superset"); **verify a decision's premise against the tree before
+acting on it.**
+
+---
+
+## Part 4 — the traps this campaign adds (found 2026-11-30 while scoping)
+
+**T-40 · 148 of 269 upstream commits collide, and 25 of the shared files are generated FA instances.**  Do not
+size the work off the commit count, and do not hand-merge an instance (`T-8`).
+
+**T-41 · Upstream *split* `ggml-cuda.cu`** (199 insertions vs **2 379** deletions in the shared file set).
+Every delivery seam that lives in `ggml-cuda.cu` (the dispatcher, the launch sites, the fusion entry) has to be
+**re-homed**, not re-written — and a re-home that quietly changes the call order is a placement change
+(`T-30`'s class, invisible to every gate).
+
+**T-42 · The snapshot is a moving target.**  `master` was ff'd to `81a22ceb7` on 2026-11-30; the abandoned
+campaign laddered at `db1165480`, which is 22 commits behind it — so **none of its rung numbers are a valid
+comparison for this campaign** and three of those 22 commits are real collisions (SCOPE §4).  Pin the snapshot;
+if it moves, re-run `scope.sh` before touching a conflict.
