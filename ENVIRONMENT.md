@@ -682,7 +682,7 @@ split.  `-lv 4` prints the configuration once at startup and `-lv 5` adds the pe
 
 ## 23. The two-arm server (block 17 until r352) — **beta only, absent from a default build**
 
-Every variable in this section belongs to the frozen candidate in [`beta/prefill-decode-arms/`](beta/prefill-decode-arms/README.md)
+Every variable in this section belongs to the frozen candidate in [`wip/prefill-decode-arms/`](wip/prefill-decode-arms/README.md)
 and only exists in a checkout applied with `apply-all.sh --include-beta`.  Nothing here is a delivery default
 or a delivery knob.  §24 is the authoritative catalogue for the v2 design, which replaces this one in its
 entirety on promotion; the rows below are what the frozen artifact reads.

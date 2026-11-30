@@ -19,7 +19,7 @@ candidate patch + the ask (STEP 12).**  Read `§0.0 START HERE` first; it is the
 | build | `~/bin/build-llama-rocm` → `build-rocm` (ROCm **10.2.0**); fast loop `cmake --build build-rocm --target llama-cli llama-server -j 16` |
 | extra build dirs | **`build-ref`** = a build of the delivery tip `089f90067` (the "pre-change build": the reference for a regression question), **`build-bisect`** = the last bisect rung's build.  Both at the same source path, so ccache stays warm |
 | landings | STEP 0-6e, **7a**, **7d**, **7c**, **7e** (STEP 4 broke the external draft head on a tensor split), **8** (the gate set), **7f** (a borrowing context carried an uninitialized `cparams.type_k`), **9** (the shape/latency/memory matrix), **10a/10/10b** (the speculator on the pair, six memory defects, the per-aux-context reserve) — §1.2 |
-| **next action** | **STEP 11 and STEP 12 are DONE (2026-11-24)** — see the STATUS block below.  The delivery sweep is green (16/16 gates on `ffaee2c52`) and `beta/prefill-decode-arms/` has been REPLACED by this design's candidate (tree `84ffb1ef1c`).  **The only open item is the maintainer's promotion decision (block 17)**, plus the residuals in §7 |
+| **next action** | **STEP 11 and STEP 12 are DONE (2026-11-24)** — see the STATUS block below.  The delivery sweep is green (16/16 gates on `ffaee2c52`) and `wip/prefill-decode-arms/` has been REPLACED by this design's candidate (tree `84ffb1ef1c`).  **The only open item is the maintainer's promotion decision (block 17)**, plus the residuals in §7 |
 | what is NOT done | nothing in `patches/` changes; **no block exists**; the candidate is a `beta/` artifact awaiting an external validation window (`BETA-TESTING.md`).  The campaign's own gates are green but are NOT delivery gates |
 
 ---
@@ -38,7 +38,7 @@ candidate patch + the ask (STEP 12).**  Read `§0.0 START HERE` first; it is the
   BEFORE the ladder, not after), and `gate-kv-residency.sh`'s default `MODEL_POOL` (+ its `-Q8_0` sidecar) was
   **missing from the box**, not stale gate debt: the gate PASSed on `GSQ-RCO-IQ3_S` and then on its own defaults once
   the model tree was restored, and `TODO` #369 stays at three gates.  `INVARIANTS.md` r380-wip.
-* **STEP 12 — the candidate**: `beta/prefill-decode-arms/` replaced whole (three files), ONE `format-patch` commit,
+* **STEP 12 — the candidate**: `wip/prefill-decode-arms/` replaced whole (three files), ONE `format-patch` commit,
   sha256 `a2badad1…e366fe3c`, 42 files, +3073/−741, cut against the **release tree** `27db9bfd4` and applying to
   tree **`e24d88b31e`** — re-cut twice since (STEP 13's cancel fix, STEP 14's one-RCCL-per-process fix), each verified
   by a fresh clone + strict `git am` and by `apply-all.sh --include-beta`.  The 21 `steps/` replay reproduces the
@@ -104,8 +104,8 @@ campaign's evidence is tied to that tree and its `build-rocm` (ROCm 10.2.0).
 **STEP 12 — the candidate (commands: §3 STEP 12, 12.1; the directory contract is 12.2)**
 
 6. Cut the patch from a **canonical** chain: `scripts/apply-all.sh` on a clean `~/llama.cpp` at `release.json.base`
-   → apply the campaign's own steps → `git diff <base> > beta/prefill-decode-arms/prefill-decode-arms.patch`.
-7. **Replace `beta/prefill-decode-arms/` entirely** (`README.md`, `BETA-TESTING.md`, the one `.patch`; delete the
+   → apply the campaign's own steps → `git diff <base> > wip/prefill-decode-arms/prefill-decode-arms.patch`.
+7. **Replace `wip/prefill-decode-arms/` entirely** (`README.md`, `BETA-TESTING.md`, the one `.patch`; delete the
    old design text — the maintainer's decision 2026-11-24).  It is ONE self-contained patch: on promotion it is
    **delivery block 17**, a modification to the lower-numbered blocks.
 8. Report: the measured trade/memory/shapes, what is validated and what is not, the residuals (§7), and
@@ -126,7 +126,7 @@ create a block; "fix" a delivery gate by changing the gate; or read the archived
 **DO NOT READ, for any reason, "to see what the old one did":** `archive/work/prefill-decode-arms/`,
 `archive/work/prefill-decode-arms-followups/` (incl. its `DESIGN-REVIEW-2026-11-23.md`),
 `archive/work/prefill-transfer-overlap/`, and the design / "hard-won rules" halves of
-`beta/prefill-decode-arms/README.md`.  That material is **wrong at the root** (a second context that *views* and
+`wip/prefill-decode-arms/README.md`.  That material is **wrong at the root** (a second context that *views* and
 *co-owns* the first's memory, recurrent state copied between two modules) and an agent that reads it rebuilds
 those assumptions.  The one exception was used and closed at STEP 1 (three backend hunks of the beta patch).
 
@@ -211,7 +211,7 @@ Code tips: 7a `e460f0dea`, 7d `55aaf5398`, 7c `16131c077`, 7e `3013e880a`, 7f `f
   plus STEP 10's `gate-arms-spec.sh`, each printing its own non-vacuity line.  `RUNS.md` has the numbers;
   `INVARIANTS.md` r368/r369-wip and r375..r378-wip the facts.
 * **STEP 12:** the candidate patch + the promotion ask — §0.0 steps 6-8, §3 STEP 12.  The artifact REPLACES
-  `beta/prefill-decode-arms/` whole and is ONE patch; promotion is block 17 and the maintainer's decision.
+  `wip/prefill-decode-arms/` whole and is ONE patch; promotion is block 17 and the maintainer's decision.
 
 ---
 
@@ -543,7 +543,7 @@ Notes that cost this campaign time:
 
 ### STEP 12 — the candidate patch and the ask  (12.1 the cut, 12.2 the beta contract, 12.3 the report)
 
-**The maintainer's decision (2026-11-24): this work COMPLETELY REPLACES `beta/prefill-decode-arms/`** — the old
+**The maintainer's decision (2026-11-24): this work COMPLETELY REPLACES `wip/prefill-decode-arms/`** — the old
 directory's design text, README and patch are deleted, not kept beside it — **and on promotion it is delivery block
 17 as ONE self-contained patch**, a modification to the lower-numbered blocks.  Promotion is still asked (§6).
 
@@ -578,7 +578,7 @@ that silently drops hunks).
 Then, and this is the deliverable:
 
 ```bash
-git diff 919794500 > ~/llama-cpp-rdna-boosts/beta/prefill-decode-arms/prefill-decode-arms.patch
+git diff 919794500 > ~/llama-cpp-rdna-boosts/wip/prefill-decode-arms/prefill-decode-arms.patch
 git diff --stat 919794500 | tail -3        # record the size in the README
 ```
 
@@ -593,7 +593,7 @@ git rev-parse HEAD^{tree}        # must equal the tree you cut it from (`git rev
 
 #### 12.2 The beta directory contract
 
-`beta/prefill-decode-arms/` must contain **exactly three files** (the shape `scripts/apply-all.sh --include-beta`
+`wip/prefill-decode-arms/` must contain **exactly three files** (the shape `scripts/apply-all.sh --include-beta`
 expects, and the shape the delivery's `beta/` policy describes):
 
 | file | what it must say |
@@ -740,7 +740,7 @@ gate contract — read the entries for the gates you run, not just the gate's ow
 ## 7. Open questions for the maintainer (ask before deciding alone)
 
 1. **Where should the slab changes live? -- ANSWERED by the maintainer (2026-11-24): ONE self-contained
-   patch-block, and it becomes delivery block 17.**  This work **completely replaces `beta/prefill-decode-arms/`**
+   patch-block, and it becomes delivery block 17.**  This work **completely replaces `wip/prefill-decode-arms/`**
    (the old artifact's design/README/patch are deleted, `PLAN.md` STEP 12 / `AGENTS.md`), and on promotion it is
    **block 17 as a MODIFICATION to the lower-numbered blocks** — it edits files blocks 12/15 own
    (`ggml-cuda-slab.cu`) and the llama_context/llama.h layer, and that is exactly what a block on top is for.

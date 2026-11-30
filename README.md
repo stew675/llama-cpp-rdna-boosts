@@ -164,31 +164,33 @@ The set targets the **RDNA3 / RDNA3.5 / RDNA4** GPU families, with RDNA2 as best
 
 One `git am` commit per row, applied in filename order: `0000`-`0017` then `0300`.  The optional
 `0100`/`0101` are **not** in this table and never in the default apply -- see
-[`optional/README.md`](optional/README.md).  A row is one sentence; the block number links to its
-section in [`patches/README.md`](patches/README.md), which carries the detail (what it contains, its
-knobs, its invariants and the dated amendments).
+[`optional/README.md`](optional/README.md).  **Since r383 a block is a LAYER**: the label names the
+highest-level feature the layer carries, its content is that layer plus whatever foundational
+infrastructure the feature needs, and one TU may receive hunks from several blocks (so the per-feature
+detail lives in the layer sections of [`patches/README.md`](patches/README.md), which this table's
+block number links to).  The r382 feature-block notes are kept there too, under the old numbering.
 
-| patch | subject | concern |
-|-------|---------|---------|
-| [`0000`](patches/README.md#block-00--foundation-band-uniformity-the-meta-wrapper-the-allocator) | **foundation** | band-uniformity and allocator fixes, the Meta wrapper, and the meta hot-path dispatcher. |
-| [`0001`](patches/README.md#block-01--hybrid-hip-all-reduce) | **hybrid HIP all-reduce** (RDNA4-gated) | the internal all-reduce, with its large-tensor arm chosen per model (copy engine for a dense model, RCCL's ring for a host-offloaded one); gate [`scripts/gate-prefill-logits.sh`](scripts/gate-prefill-logits.sh). |
-| [`0002`](patches/README.md#block-02--adaptive-mtp-draft-depth) | **adaptive MTP draft depth** (`--spec-type draft-mtp-adaptive`) | the draft depth follows acceptance, and the draft KV type follows `-ctk`/`-ctv` unless `-ctkd`/`-ctvd` pins it. |
-| [`0003`](patches/README.md#block-03--chunked-gated-delta-net-prefill--the-recurrent-rollback-tracker) | **chunked gated-delta-net prefill** (bf16/WMMA) | the chunked GDN prefill kernel per architecture plus its per-sequence rollback tracker. |
-| [`0004`](patches/README.md#block-04--bf16-kv-cache--native-bf16-flash-attention) | **BF16 KV cache + native-BF16 flash attention** | a BF16 KV cache read natively by the flash-attention kernels, no F16 scratch. |
-| [`0005`](patches/README.md#block-05--the-fa-band-native-quantized-k-v-the-derived-kq-mask) | **flash-attention band, native quantized K-V, derived kq mask** | the band kernel and the derived mask, with a per-shape work gate that keeps the band only where it pays. |
-| [`0006`](patches/README.md#block-06--mmb-and-mmf32-the-quantized-and-the-f32-prefill-gemm) | **MMB quantized prefill GEMM** | the bf16-WMMA dequant-weight prefill GEMM (and the F32 one), dispatched per architecture at runtime. |
-| [`0007`](patches/README.md#block-07--k-quant-boosts-mmvq-vdr-q6_k-mmq-q1_0-grid-pad) | **k-quant boosts** | the mmvq VDR dot products, Q6_K MMQ, Q1_0 and the grid-stall pad. |
-| [`0008`](patches/README.md#block-08--fused-kernels-including-the-fused-moe-gateupglu) | **fused kernels** | the conv1d/RMS/top-k-MoE/verify fusions and the fused MoE gate+up+GLU. |
-| [`0009`](patches/README.md#block-09--host-resident-moe-iface-scheduler-expert-cache-staging-rings) | **host-resident MoE** | the host-expert tier: iface, scheduler, expert cache, movable-boundary slab and prefill staging. |
-| [`0010`](patches/README.md#block-10--the-slab-the-fusion-dispatcher-the-async-input-ring-infrastructure) | **infrastructure** | the slab, the fusion dispatcher, the async input ring and the GDN/RoPE decode fusions, split out of `ggml-cuda.cu`. |
-| [`0011`](patches/README.md#block-11--qwen4exp-model-hyper-connections-lazy-reader-qsaindexer) | **qwen4exp** (Qwen3.8-Flash-Next) | the model graph, hyper-connections, the managed lazy reader and the QSA/indexer. |
-| [`0012`](patches/README.md#block-12--campaign-remainder) | **campaign remainder** | CPU-side wins, DFlash, mmap reclaim, the batched state copy and the host-expert pool. |
-| [`0013`](patches/README.md#block-13--mtp-draft-vocabulary-subset---spec-draft-mtp-vocab-n-opt-in) | **MTP draft vocabulary subset** (**opt-in**, default off) | the MTP draft scores only the LM-head rows below `N` and scatters them into an `-inf` row, so the target's verification is untouched. |
-| [`0014`](patches/README.md#block-14--the-streamed-kv-the-resident-window---kv-window-the-attendance-pool---kv-attendance-pool-and-the-mtp-draft-window---spec-draft-kv-window-default-0) | **streamed KV** (**all three placements opt-in, default OFF since r247**) | the resident window `--kv-window`, the attendance pool `--kv-attendance-pool` and the MTP draft ring `--spec-draft-kv-window` -- fittability features, so a config whose KV fits pays nothing for them. |
-| [`0015`](patches/README.md#block-15--the-uma-gtt-expert-store-an-apus-moe-expert-set-served-from-one-registered-region--lme-sizes-it) | **UMA GTT expert store** | an APU's expert set in one registered, `mlock`ed region that `-lme` sizes (and opts into streaming), inert on a discrete GPU. |
-| [`0016`](patches/README.md#block-16--the-servers-prompt-admission-policy-the-fair-share--ib-the-skew-the-duty-cycle) | **the server's prompt admission policy** | the max-min fair share of a step, `-ib`, the shortest-remaining skew and the decode duty cycle, plus (since r365) the KV admission of a whole task; gates [`scripts/gate-prefill-fairness.sh`](scripts/gate-prefill-fairness.sh), [`scripts/gate-prefill-duty.sh`](scripts/gate-prefill-duty.sh), [`scripts/gate-kv-admit.sh`](scripts/gate-kv-admit.sh). |
-| [`0017`](patches/README.md#block-17--tq1_0--tq2_0-ternary-weights-on-the-gpu-new-at-r356-contributor-pr-358) | **TQ1_0 / TQ2_0 (ternary) weights on the GPU** (**default-on**) | `MUL_MAT`, `GET_ROWS` and the dequantise rows for both ternary types, bit-identical to the CPU's AVX2 path (contributor PR #358); gate [`scripts/gate-tq.sh`](scripts/gate-tq.sh). |
-| [`0300`](patches/README.md#block-0300---sm-relaxed-tensor-for-the-moe-amax-arches-temporary-expect-removal) | **`-sm relaxed-tensor`** (**TEMPORARY**, `flint`/`mellum`/`mistral4` only) | a tensor split that also admits a replicated tensor whose values differ per GPU (the MoE amax row max); not a supported feature, expect removal. |
+| patch | layer | what the layer carries |
+|-------|-------|------------------------|
+| [`0000`](patches/README.md#0000--f0-the-foundational-iface) | **F0** | the foundational iface: op/subtype slots, the split-axis vocabulary, the shared `#define`s, `graph_optimize`'s parameters, the Meta split-state, the allocator's dependency surface (a GLU may take its gate's memory) and the cross-backend consistency rules. |
+| [`0001`](patches/README.md#0001--f1-the-cuda-backend-scaffolding) | **F1** | the CUDA backend's scaffolding: context/pool/slab/arena/VMM, the KV-pool surface, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the dispatcher (`ggml-cuda.cu`) and the CPU-side wins. |
+| [`0002`](patches/README.md#0002--f1-the-hybrid-hip-all-reduce) | **F1** | the hybrid HIP all-reduce and its RDNA4 gate, with the per-model large-tensor arm (copy engine or RCCL). |
+| [`0003`](patches/README.md#0003--f2-the-quantizedispatch-api) | **F2** | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, `mmf32`, the BF16 src1 cache, the vec-dot family (VDR, Q6_K) and `mmvq-rdna`. |
+| [`0004`](patches/README.md#0004--f3-the-fa-family) | **F3** | the flash-attention family: tile/MMA/band, the native quantized K/V pair, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm and every instantiation. |
+| [`0005`](patches/README.md#0005--f3-the-gdn-family) | **F3** | the gated-delta-net family: chunked prefill (bf16/gfx11), conv, conv-store, the gather deferral and the ssm/epi/prescan arms. |
+| [`0006`](patches/README.md#0006--f3-the-moe-family) | **F3** | the MoE family: the MMB quantized prefill GEMM (dense and routed), top-k routing, the weighted reduction and its fold, the routed decode family. |
+| [`0007`](patches/README.md#0007--f3-the-small-kernels) | **F3** | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool and the remaining instance lists. |
+| [`0008`](patches/README.md#0008--f3-the-expert-cache-engine) | **F3** | the expert-cache engine: slab residency, the hook implementations and the UMA store's CUDA side. |
+| [`0009`](patches/README.md#0009--f3-tq10tq20-on-the-gpu-author-overdoingism) | **F3** | TQ1_0/TQ2_0 (ternary) weights on the GPU -- `MUL_MAT`, `GET_ROWS`, the dequantise rows -- bit-identical to the CPU backend's x86 AVX2 path, plus the TQ fusor.  **Default-on**; whole-cloth contributor PR #358, so the commit's author is the contributor. |
+| [`0010`](patches/README.md#0010--f3-the-qwen4exp-family) | **F3** | the qwen4exp family: the hyper-connection kernels, the lightning indexer, the QSA pack and its per-ratio input sets. |
+| [`0011`](patches/README.md#0011--f4-the-fusion-extension) | **F4** | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors and the reader-count rules. |
+| [`0012`](patches/README.md#0012--f5-the-modelloadergraphcontext-seams) | **F5** | the model/loader/graph/context seams: the BF16 KV cache type, the cparams, the graph builder, the loader hook, `llama-ext`, the state pipeline and the mask forwards. |
+| [`0013`](patches/README.md#0013--f5f6-the-mtp-draft-family) | **F5/F6** | the MTP draft family: adaptive draft depth, the draft vocabulary subset (`--spec-draft-mtp-vocab N`), the draft reserve, the drafter's cache alignment and the MTP target h-rows path. |
+| [`0014`](patches/README.md#0014--f6-the-streamed-kv) | **F6** | the streamed KV: the growable region, the fixed-VRAM resident **window** (`--kv-window`), the attendance **pool** (`--kv-attendance-pool`) and the MTP **draft ring** (`--spec-draft-kv-window`) -- **all three opt-in, default OFF**. |
+| [`0015`](patches/README.md#0015--f6-the-uma-gtt-expert-store) | **F6** | the UMA GTT expert store and the `-lme` host-expert budget, which sizes an APU's store and a discrete GPU's pinned per-expert pool. |
+| [`0016`](patches/README.md#0016--f6-the-server) | **F6** | the server: the prompt admission policy (max-min fair share, `-ib`, the skew, the duty cycle), the KV admission and full stop, and idle-slot parking. |
+| [`0017`](patches/README.md#0017--f6f7-the-cliargs-surface-and-the-catalogues) | **F6/F7** | the CLI/args surface (one `add_opt()` line per option, the `-of` tag table), the two catalogues (`ENVIRONMENT.md`, `DIAGNOSTIC.md`) and the three generated docs. |
+| [`0300`](patches/README.md#0300--temporary--sm-relaxed-tensor) | **F0/F1** | **TEMPORARY**: `-sm relaxed-tensor`, a tensor split that also admits a replicated tensor whose values differ per device (`flint`/`mellum`/`mistral4`).  In the default apply but **not an official block**; deleting the patch returns the tree to `-sm tensor`. |
 
 ### Consumer workflow
 

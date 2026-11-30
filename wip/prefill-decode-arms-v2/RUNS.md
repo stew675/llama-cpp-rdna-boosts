@@ -108,7 +108,7 @@ requires `size <= ggml_cuda_pin_chunk_bytes` (it could overflow the 64 MiB chunk
 
 ### The artifact's layout (261124.008)
 
-`beta/prefill-decode-arms/` carries the fix as its **own patch file**, so it can be dropped whole at promotion
+`wip/prefill-decode-arms/` carries the fix as its **own patch file**, so it can be dropped whole at promotion
 instead of re-cutting the block-17 patch:
 
 | file | what | sha256 | size |
@@ -281,7 +281,7 @@ journal clean.
    the tree (`GSQ-IQ3_XXS` + `-Q8_0` sidecar; PASS, 89.07 %) -- an **environment gap, not gate debt**: its arms are
    self-referential, so nothing needs repointing and `TODO` #369 stays at three gates.
 
-### STEP 12: the candidate — `beta/prefill-decode-arms/` replaced, one patch, round-tripped
+### STEP 12: the candidate — `wip/prefill-decode-arms/` replaced, one patch, round-tripped
 
 Cut from a canonical chain, not from `arms-v2`:
 
@@ -1255,7 +1255,7 @@ Files: `include/llama.h`, `src/llama-context.h`, `src/llama-context.cpp` (79 ins
 | A6 | 2 slots `--kv-unified`, 2 concurrent greedy | `{142 ch 7bd542418112, 207 ch 6ce1f88dd5f7}` — unchanged |
 | A6 startup shape | `baseline/norm-log.sh … --drop-prefix 'slot (launch_slot_\|print_timing\|release\|select)'` vs `baseline/A6-startup-shape.txt` | **identical** (`diff` empty, 11 lines) |
 | A4 | `gate-prefill-logits.sh` (no `--record`) | mean KLD **0.000000**, same-top-p **100.000 %**, journal clean |
-| `gate-draft-ctx.sh --quick` | external MTP head (Flash-Next GSQ-RCO-IQ3_S + shared Q8_0 head), 1 device | text arms **5/5 PASS** — plain and 2 `draft-mtp` runs all `e7aae6034b4f`, acceptance 0.81429, no same-model refusal.  **census arm FAIL by construction**: it greps for `is a context of ANOTHER model (a draft head)`, which exists only in `beta/prefill-decode-arms/prefill-decode-arms.patch` — the r352 withdrawal deleted the generic `ctx_other` arm it belonged to (`AGENTS.md`: this gate is **beta-only since r352**).  Verified not mine: `grep -rn "ANOTHER model" src/*.cpp` finds nothing |
+| `gate-draft-ctx.sh --quick` | external MTP head (Flash-Next GSQ-RCO-IQ3_S + shared Q8_0 head), 1 device | text arms **5/5 PASS** — plain and 2 `draft-mtp` runs all `e7aae6034b4f`, acceptance 0.81429, no same-model refusal.  **census arm FAIL by construction**: it greps for `is a context of ANOTHER model (a draft head)`, which exists only in `wip/prefill-decode-arms/prefill-decode-arms.patch` — the r352 withdrawal deleted the generic `ctx_other` arm it belonged to (`AGENTS.md`: this gate is **beta-only since r352**).  Verified not mine: `grep -rn "ANOTHER model" src/*.cpp` finds nothing |
 | build | `~/bin/build-llama-rocm` | clean |
 
 ### The two probe failures found on the way (both were MINE, and both are now facts)

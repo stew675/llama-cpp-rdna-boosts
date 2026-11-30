@@ -2303,7 +2303,7 @@ block 17.
 1. **A withdrawal is verifiable when the artifact reproduces the old tree exactly.**  Block 17 left
    `patches/` at r352.  The check is not "the block still builds somewhere": it is that applying the beta
    artifact to the new default tree produces the **previous release tree byte for byte** (measured:
-   default tip `e695c46ce` / tree `0d2f70e6c`; `beta/prefill-decode-arms/prefill-decode-arms.patch`
+   default tip `e695c46ce` / tree `0d2f70e6c`; `wip/prefill-decode-arms/prefill-decode-arms.patch`
    applied alone → tree `8851b0d02`, i.e. r351's `.tree`).  That proves the withdrawal removed exactly the
    block and nothing else, so a default checkout is the r351 tree minus block 17 and no other r may have
    to be re-verified for behaviour.  The block 17 → 0300 **order** changed (0300 used to sit on top of
@@ -3052,7 +3052,7 @@ it removed an abort (r374-wip) -- so the per-shape rule above stands, now on the
 
 ## r380-wip (2026-11-24, `WORKLOG.md` 261124.003) — a stale TOOL binary beside a fresh `libllama` segfaults, and the delivery sweep owes the whole-set build FIRST (`prefill-decode-arms` v2 STEP 11/12)
 
-*No delivery revision:* `wip/prefill-decode-arms-v2/`, `beta/prefill-decode-arms/`.
+*No delivery revision:* `wip/prefill-decode-arms-v2/`, `wip/prefill-decode-arms/`.
 
 1. **`llama-perplexity` (and `llama-gen-docs`) segfaulted with ESegv on start, and it was a STALE BUILD ARTIFACT --
    not a defect in the change under test.**  The tools are thin execs plus a `libllama-<tool>-impl.so` plugin linked
@@ -3089,7 +3089,7 @@ it removed an abort (r374-wip) -- so the per-shape rule above stands, now on the
 
 ## r381-wip (2026-11-24, `WORKLOG.md` 261124.004) — a slot teardown must QUIESCE the arm that may be mid-round on it (`prefill-decode-arms` v2 STEP 13, from a beta tester)
 
-*No delivery revision:* `wip/prefill-decode-arms-v2/`, `beta/prefill-decode-arms/`.
+*No delivery revision:* `wip/prefill-decode-arms-v2/`, `wip/prefill-decode-arms/`.
 
 1. **A main-thread `release()` of a DECODE-owned slot is a data race on the slot, and `server_slot::release()` had
    no arm guard on the CANCEL path.**  Aborting one of two long generations (a client disconnect -> a
@@ -3134,7 +3134,7 @@ it removed an abort (r374-wip) -- so the per-shape rule above stands, now on the
 
 ## r383-wip (2026-11-24, `WORKLOG.md` 261124.005) — ONE RCCL comm layer per process: an auxiliary context must never add another (`prefill-decode-arms` v2 STEP 14, from a beta tester)
 
-*No delivery revision:* `wip/prefill-decode-arms-v2/`, `beta/prefill-decode-arms/`.
+*No delivery revision:* `wip/prefill-decode-arms-v2/`, `wip/prefill-decode-arms/`.
 
 1. **A second `llama_context` on a `-sm tensor` split aborted the process with
    `*** bit out of range 0 - FD_SETSIZE on fd_set ***`, and it was the FD COUNT, not memory.**  RCCL's IPC rings cost
@@ -3159,7 +3159,7 @@ it removed an abort (r374-wip) -- so the per-shape rule above stands, now on the
 
 ## r384-wip (2026-11-24, `WORKLOG.md` 261124.007) — a 2-D D2H copy into a pinned buffer ANOTHER device owns is refused on this box: row blocks are read as 1-D copies (`prefill-decode-arms` v2 STEP 15)
 
-*No delivery revision:* `wip/prefill-decode-arms-v2/`, `beta/prefill-decode-arms/`.
+*No delivery revision:* `wip/prefill-decode-arms-v2/`, `wip/prefill-decode-arms/`.
 
 1. **The Meta backend's 2-D arithmetic was not the defect** (it was the campaign's first suspect).  Measured at the
    abort, `result_output` = f32 `ne=[248320,5,1,1]`, `nb[1]=993280`, `split_state.axis=0`, `n_segments=1`,
@@ -3201,7 +3201,7 @@ it removed an abort (r374-wip) -- so the per-shape rule above stands, now on the
 
 ## r385-wip (2026-11-24, `WORKLOG.md` 261124.009) — a disabled compute-buffer drop silently costs CUDA graph capture, and that is ~half the decode rate: fence the drop, do not disable it (`prefill-decode-arms` v2 STEP 16)
 
-*No delivery revision:* `wip/prefill-decode-arms-v2/`, `beta/prefill-decode-arms/`.
+*No delivery revision:* `wip/prefill-decode-arms-v2/`, `wip/prefill-decode-arms/`.
 
 1. **With the pair on, uncontested decode was half of the single-context rate and the pair was innocent.**
    Measured on the maintainer's `runme` shape (Flash-Next GSQ-IQ3_XXS, `-ncmoe 47`, pool, `-sm tensor` 2 devices,
@@ -3874,9 +3874,9 @@ box's ±2 % band); the change adds two scalar instructions to a `threadIdx.x == 
 `GREEDY-PURITY.md` §112; `DIAGNOSTIC.md` §32; `patches/README.md` block 08 (r371); `WORKLOG.md` 261127.022;
 issue #377 (@overdoingism).
 
-## r371-wip (2026-11-27, `WORKLOG.md` 261127.023, beta artifact) — r369's staged transport is BACKEND state booked per SCHEDULER, so two concurrent contexts cannot share it; and a decode step's routed ids cannot be filled ahead (`beta/prefill-decode-arms` port, `TODO` #391)
+## r371-wip (2026-11-27, `WORKLOG.md` 261127.023, beta artifact) — r369's staged transport is BACKEND state booked per SCHEDULER, so two concurrent contexts cannot share it; and a decode step's routed ids cannot be filled ahead (`wip/prefill-decode-arms` port, `TODO` #391)
 
-`beta/prefill-decode-arms` (the two-arm server: one `llama_memory_i`, two `llama_context`s computing on two
+`wip/prefill-decode-arms` (the two-arm server: one `llama_memory_i`, two `llama_context`s computing on two
 threads) was cut against the r368 tree and stopped applying at r369, which promoted the H2D staging transport.  The
 rebase is mechanical; the port is the transport decision, and the reason is a property of r369's design rather than
 of this artifact.  Six things worth keeping (they apply to any second scheduler on one backend set, e.g.
@@ -3933,7 +3933,7 @@ of this artifact.  Six things worth keeping (they apply to any second scheduler 
    behaviour, not wording), and give the shapes a device override (`DEVS3`/`DEVS2`) so a single-GPU box can run
    them at all — the Meta `stage_input` arms then go unexercised, which must be SAID in the result.
 
-**Record.** `beta/prefill-decode-arms/README.md` (*The r369 port*), `BETA-TESTING.md`;
+**Record.** `wip/prefill-decode-arms/README.md` (*The r369 port*), `BETA-TESTING.md`;
 `scripts/gate-arms-spec.sh` (both log forms, `DEVS3`/`DEVS2`); `WORKLOG.md` 261127.023; `TODO` #391 (closed),
 #387 (evidence), #390 (the same constraint for the two-lane artifact).
 
@@ -4828,3 +4828,39 @@ MMVQ/MMQ plus the opt-in `--wmma-verify` family.  Two consequences worth keeping
    has ids), while block 06's MMB covers `>= 512` tokens: the two are disjoint by **shape**, not by backend — the
    block-06 comment that said "`mmq-few.cu` is compiled out under HIP" is wrong after `#32224` and was corrected.
    Whether the arm can be made band-pure (selected from W=1 so decode and verify share it) is `TODO` #398.
+
+## r383 — the layer re-cut: a block is a LAYER, and the closure is 0 by ownership, not by code
+
+The delivery was re-cut from the restructured tree as **19 LAYER blocks** (`0000`-`0017` + `0300`, the maintainer's
+decision 2026-11-29, `wip/patch-restructure/LAYER-MAP.md` §7).  Five facts, each measured, that a future re-cut
+must not re-derive:
+
+1. **A block's commit is a set of `+` LINES, not a set of files**, and that is now the *stated* shape rather than a
+   workaround: one TU receives hunks from several blocks (block `0012` alone touches 162 files), so the chain is
+   cut by per-line attribution (`wip/patch-restructure/INVENTORY-tools/chain.py` + `LINE-OWNERS.tsv`) and proven by
+   reconstructing the tip tree at the last rung, never by returning the tip verbatim.
+2. **The closure is 0, and every row was closed by OWNERSHIP.**  18 rows: 6 by the checker's `PARAM_RE` second scope,
+   1 by the include-target rule, 11 by the reviewed `LINE-OWNERS.tsv`.  **Not one byte of content moved** — the
+   chain still reconstructs `585cce84e79bb0f5fb68dfd9da4fc8d64f0f4f55`, which is the property to check after every
+   owner change.  The r382 baseline fell 32 -> **31** with the same precision fix.
+3. **A prototype parameter list is ONE PER LINE in this tree**, so the delimiter before a parameter's type is the
+   **line start**, not a `(`/`,`: `struct ggml_tensor  * pool_k,` is a line of its own.  Without that (and the
+   multi-word type's leading keyword) `pool_k`/`pool_v` register as a 0012 struct field and six rows survive that
+   are a name collision, not a dependency.  Same class as `field_shaped`'s local exclusion, one scope further out.
+4. **An `#include` of a header the restructure CREATED has no r382 creator**, so the include line is attributed by
+   the *file's* owner and a HEADER row appears (`ggml-cuda-gdn-arms.cuh`, 0001 <- 0005).  The fix is the CUT's own
+   first-appearance block for that file — and only for a path the r382 set never touches: the first attempt took
+   any path's earliest block and pulled **eight** `#include "llama-impl.h"` lines to `0300`, because `llama-impl.h`
+   is 0300's by one symbol.  `0300` is also excluded as a creation point (temporary, applied last).
+5. **R2(c) can delete an ACCEPTED closure exception.**  The one allowlisted edge (`0012` -> `0014`,
+   `park_move` -> `kv_pool_invalidate`) disappeared when the call lines arrived with block 14: the register
+   (`patches/BLOCK-CLOSURE-ALLOW.tsv`) now has **no rows** and the cut reads 0 with `--allow /dev/null`.  So an
+   allowlist row is not a permanent piece of the delivery structure — re-measure it at every re-cut, and delete it
+   in the commit that removes the edge (the file's own rule).  `TODO` #400 (the writer-driven pool) was closed with
+   it: it was a layering workaround, not a requirement.
+
+Two consequences for the credit policy, both the maintainer's decision of 2026-11-29: a layer block mixes several
+contributions, so the r383 set carries **no per-block `Co-authored-by:`/`Reported-by:` trailers** —
+`CONTRIBUTORS.md` is the register and a row's form is `register`; the **`author`** form is kept where a block IS
+whole-cloth one person's work (block `0009`, the TQ path of PR #358), because a `From:` line adds no message noise.
+`scripts/check-credit.sh` accepts both and still fails a claimed form that is not in the named patch.
