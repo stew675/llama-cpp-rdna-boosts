@@ -308,4 +308,25 @@ python3 "$REPO_DIR/scripts/check-system-headers.py" --root "$src" --diff-from "H
      file does not include, or guards an #if on a system macro -- guard the OS (#if defined(__linux__))
      so a missing include is a compile error, and add the include (issue #348, INVARIANTS r342)."
 
+echo "==> checking block closure (no block may depend on a later block)"
+command -v python3 >/dev/null || fail "python3 is required by scripts/check-block-closure.py"
+# T6 wired this in, T7 must ZERO it.  The rule: no block may reference a symbol, header, #define, struct field,
+# CLI option or environment variable that a LATER block introduces -- that is what makes each block applicable
+# and testable on its own, and what keeps a rung's gate ladder from being partly vacuous.
+#
+# ADVISORY until the re-cut lands, and this is the ONE place the campaign's state is visible in the delivery's
+# own checks: on the r382 set the checker reads **49 violations**, and zeroing them is T7's acceptance test
+# (a restructured set applied as new blocks).  Flipping the default to strict IS that acceptance, so it happens
+# in T7's commit together with `release.json` -- not here, where it would redden every push in between.
+# `BLOCK_CLOSURE_STRICT=1` runs it as a hard gate now (T7 uses exactly that to prove the re-cut).
+if [ "${BLOCK_CLOSURE_STRICT:-0}" = "1" ]; then
+  python3 "$REPO_DIR/scripts/check-block-closure.py" --patches "$REPO_DIR/patches" \
+    || fail "block closure failed: a block references something a LATER block introduces (see above).
+       Fix the order, or record a decision row in patches/BLOCK-CLOSURE-ALLOW.tsv (block<TAB>what<TAB>reason)."
+else
+  python3 "$REPO_DIR/scripts/check-block-closure.py" --patches "$REPO_DIR/patches" >/dev/null 2>&1 \
+    && echo "     block closure: closed" \
+    || echo "     block closure: OPEN (49 violations on the r382 set -- T7's acceptance test; BLOCK_CLOSURE_STRICT=1 prints them)"
+fi
+
 echo "==> OK: base $base, $n_blocks official + ${n_temporary:-0} temporary = $n_default default blocks, $n_optional optional; applied tree ${tree:-$got}"

@@ -16,7 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261129.028 (r382) -- T5: **0014 streamed KV is COMPLETE** -- 1 897 lines out of `llama-kv-cache.cpp` (37 %) across seven slices, and the seam is all that is left
+## 261129.029 (r382) -- T5: 0015/0009's loader side leaves `llama-model-loader.cpp` (1 170 lines), and T6 wires the block-closure checker into `validate-set.sh`
+
+The whole delivery block of `src/llama-model-loader.cpp` -- every method that decides **where** a model's expert
+weights live -- moved verbatim into the new TU `src/llama-expert-tier.cpp`: `host_expert_buft`,
+`set_host_experts_umem`, `host_expert_selected`, `plan_host_expert_placement` (193), `plan_gtt_expert_store`
+(653), `report_host_expert_placement` (58), plus the three file-scope helpers they use.  `llama-model-loader.cpp`
+**3783 → 2613 (31 %)**.  Interface: **2 de-static'd helpers**, both named by the compiler because a seam line in
+`load_all_data` and an upstream-mode splice call them from the cache TU; declared in `llama-model-loader.h`.
+1 170 moved lines compared line-for-line against the pre-move file -- exactly those two signatures differ.
+
+**Verification:** build green; **`gate-host-pool.sh` PASS, 59/59 checks over all 13 arms** (including the gate's
+own KLD record+compare) -- this is the moved code's oracle on this box; text arms `1c5d32ac537d` /
+`1c5d32ac537d` / `923e256a18a4`; layer closure 66.  **`gate-uma-experts.sh` cannot run here**: gfx1201 is
+discrete and the GTT store is inert by measurement, so every store arm reads an empty census (recorded as such
+rather than passed off as a result).
+
+**T6 (block closure) is wired.**  `wip/patch-restructure/check-block-closure.py` moved to
+`scripts/check-block-closure.py` and `validate-set.sh` gained check 11: no block may reference a symbol, header,
+`#define`, struct field, CLI option or environment variable a **later** block introduces.  It is **advisory by
+default** -- and that is a decision, recorded here: the r382 set reads **49 violations**, and zeroing them *is*
+T7's acceptance test, so flipping the default to strict is part of T7's commit (together with `release.json`),
+not something that reddens every push in between.  `BLOCK_CLOSURE_STRICT=1` runs it as a hard gate today, which
+is exactly how T7 proves the re-cut.  `validate-set.sh` is green with it in place (18 official + 1 temporary, tree
+`c1d8dbbb…`).
+ -- 1 897 lines out of `llama-kv-cache.cpp` (37 %) across seven slices, and the seam is all that is left
 
 Slice 7 moved the last two whole-function blocks -- `get_n_kv_used` (the **unpadded** extent: the windowed KV's spill
 boundary and the pinned-RAM accounting follow the cells that exist, issue #314 F7) and the two
@@ -41,6 +65,8 @@ with those features.
 `gate-prefill-logits.sh` **0.000000 / 100.000 %** (mandatory: the forwards sit on the derived mask's path); text
 arms `1c5d32ac537d` / `1c5d32ac537d` / `923e256a18a4`; layer closure **66**.  Next: **0015, the GTT expert store**
 (803 lines in `llama-model-loader.cpp`, gate `gate-uma-experts.sh`).
+
+## 261129.028 (r382) -- T5: **0014 streamed KV is COMPLETE** -- 1 897 lines out of `llama-kv-cache.cpp` (37 %) across seven slices, and the seam is all that is left
 
 ## 261129.027 (r382) -- T5 slice 6: the last four 0014 groups leave `llama-kv-cache.cpp` (310 lines), and the two-request arms' teardown turns out to be two gate bugs
 

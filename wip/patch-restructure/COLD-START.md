@@ -13,8 +13,8 @@ each task stands. Everything else is detail.**
 | **T2** layer map + numbering | ✅ **accepted** (574 files / 1 590 symbols, 0 unassigned) |
 | **T3** seam scaffolding | ✅ **ACCEPTED 2026-11-29** |
 | **T4** debt payment | ✅ **ACCEPTED 2026-11-29.** Expert-cache step (12 inversions → `INVERT 0`), GDN step, **9 of 9 hosted pairs**, the stale `gate-mwr-exact` anchor re-baselined, `measure.py --relocate` (tree-truthful index) reading **66** on the restructured tree, and the measurement that the family *moves* are no-ops. Dev tree reached `d04cd31ba` |
-| **T5** runtime features + loader seams | 🟡 **IN PROGRESS — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  **0014 streamed KV is COMPLETE**: 7 slices, **1 897 lines out of `src/llama-kv-cache.cpp` (5094 → 3197, 37 %)**, all gated.  Dev tree `1e5c9f522` |
-| **T6** block-closure checker | ⬜ **next after T5** — wire `check-block-closure.py` into `scripts/validate-set.sh`; it is T7's acceptance test |
+| **T5** runtime features + loader seams | 🟡 **IN PROGRESS — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  **0014 streamed KV is COMPLETE** (7 slices, **1 897 lines out of `src/llama-kv-cache.cpp` (5094 → 3197, 37 %)**), and **0015/0009's loader side is out** (1 170 lines, `llama-model-loader.cpp` 3783 → 2613, new TU `src/llama-expert-tier.cpp`), all gated.  Dev tree `fd38d2c64` |
+| **T6** block-closure checker | ✅ **ACCEPTED 2026-11-29** — `scripts/check-block-closure.py` + `validate-set.sh` check 11. **ADVISORY by default** (the r382 set reads 49 violations; zeroing them is T7's acceptance), `BLOCK_CLOSURE_STRICT=1` = the hard gate T7 makes default-and-green |
 | **T7** re-cut | ⬜ after T6 |
 | **T8** close the campaign | ⬜ |
 
@@ -37,7 +37,7 @@ Delivery-repo commits this campaign (newest first): `54f5af24` (gate-kv-residenc
 ## 2. The development tree
 
 `~/llama-restructure` — one long-lived path for the campaign (ccache keys on absolute paths). Branch `restructure`,
-**HEAD `1e5c9f522`**, applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree `c1d8dbbb…` == the
+**HEAD `fd38d2c64`**, applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree `c1d8dbbb…` == the
 reference chain, so `bin-r382-ref` is a valid A/B partner). Build: `cd ~/llama-restructure && ~/bin/build-llama-rocm`
 (warm ~10 s–3 min). **Never** open `~/llama.cpp` (parked ladder) or `~/llama-scratch`.
 

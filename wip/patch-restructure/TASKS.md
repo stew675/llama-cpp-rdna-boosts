@@ -265,7 +265,13 @@ the handler lives in a delivery TU.
 Acceptance: bit-identity; `scripts/gen-docs` regenerated and the generated docs byte-identical to the
 reference's (`tools/{cli,completion,server}/README.md`); `check-offline-tests.sh` green.
 
-## T6 — Finish and wire the closure checker  ·  can start after T2
+## T6 — Finish and wire the closure checker  ·  ✅ **DONE 2026-11-29** (advisory; T7 flips it strict)
+
+> **Status 2026-11-29: `scripts/check-block-closure.py` + `validate-set.sh` check 11.**  The checker moved out of
+> `wip/` into `scripts/` (it is a delivery check now) and runs on every `validate-set.sh`; it is **ADVISORY by
+> default** because the r382 set reads **49 violations** and zeroing them is T7's acceptance test -- flipping the
+> default to strict belongs in T7's commit, not in one that would redden every push in between.
+> **`BLOCK_CLOSURE_STRICT=1` is the hard gate T7 must make default-and-green.**  WORKLOG 261129.029.
 
 `check-block-closure.py` must fail when **any** block references, from a later block:
 
