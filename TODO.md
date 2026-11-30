@@ -114,6 +114,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **390** | `optional/two-lane-prefill` (`0100`) **LIVELOCKS on a host-expert tier**: a pair shares its backends between the two lanes while the staging transport's slots are per BACKEND, so the lanes alias one slot and the routed host-weight path's synchronous ids readback then waits behind the other lane's queued work.  Measured on the r369 port (3 x R9700, `-sm layer -ts 1,1,1 -ot blk\.0\.attn_q\.weight=ROCm0`, 35B-A3B Q8_0 `-ncmoe 40 -b 2048 -ub 2048`): lane 0 idles at **3 W** while lanes 1/2 spin at **100 % / ~90 W** with no progress | optional artifact (not the delivery) | **OPEN -- the pair is REFUSED on that tier since r369** (`LLAMA_PREFILL_LANES ignored (... host_experts = 1)`), which is honest: this artifact's record measures staging on that arm as a 14.6 % LOSS, so nothing is given up (the two-arm server measures the same trade on its own host-expert arm at r371-beta: 2888 vs 3855-4157 t/s prefill for staging vs the plain transport, `WORKLOG.md` 261127.023).  Re-entry: only if a host-expert pair is ever wanted -- then the slots must be partitioned per lane (a lane offset, depth <= 2 each) and the ids readback made lane-local, and the arm needs its own gate (the current one refuses it, so the defect cannot regress silently).  `optional/two-lane-prefill/README.md` ("Which layouts it reaches") |
 | **394** | the per-token **embeddings read is mis-sized for any model whose `n_embd_out != n_embd`** (qwen4exp/hc: `n_embd_out` = `dsv4_hc_mult x n_embd`, so 10 240 vs 2 560): `decode`'s read asks `n_outputs * n_embd_out * 4` bytes of `result_embd_pooled`, whose rows are `n_embd` wide.  At `n_outputs > 1` it trips `ggml-backend.cpp` "tensor read out of bounds" and aborts the request; at `n_outputs == 1` it does not assert and **silently returns 4 tensor rows as one embedding row**; the pooled modes (MEAN/CLS/LAST) offset by `n_embd_out` as well, so they are mis-sized too | model / embeddings (delivery, **entirely upstream code**: the reader, the pooled-tensor builder and the qwen4exp `n_embd_out_impl` line all blame to upstream commits) | **OPEN -- DEFERRED by the maintainer 2026-11-28 to the upstream re-base** ("the situation may change").  Reproduced on `bin-r378base`, so it precedes our blocks, and the whole delivery has **no embeddings coverage at all** (no gate, no test greps `--embd` / `/embedding`), which is why nothing caught it.  Re-entry: check the re-based tree first -- if upstream still sizes that read by `n_embd_out()`, decide between an `upstream/` candidate (the reader should use the TENSOR's row width, or the graph should expose the embd at `n_embd_out`; that is upstream's design call) and a local fix, and either way add the missing arm (a multi-token `/embedding` request or `llama-bench -p 512 -n 0 -embd 1` on a split, plus a 1-row arm) or the fix cannot be held.  `INVARIANTS.md` r379-wip `261128.020` item 6, `WORKLOG.md` `261128.020` |
 | **395** | the batched state copy carries **two destination paths** -- the per-device packed set (r379, default) and the single region it replaced -- and `LLAMA_STATE_STAGE_PER_DEVICE=0` is the only way back | cleanup (delivery) | **OPEN -- the deletion is due ONE RELEASE AFTER THE FLIP**, i.e. at r380 or later: the kill switch must first run a release so the old path's behaviour is not lost mid-flight.  Delete the switch, `state_stage()`/`buf_state_stage` and the single-region branches in `llama_io_write_host::flush_async` / `llama_io_read_host::flush_async`, then decide whether `ggml_cuda_rows_to_host`'s `per-row` arm still has a caller (the kill-switch arm reaches it 1 760 times, so its census is the evidence a deletion needs) and whether the `staged` arm keeps its pageable caller.  `patches/README.md` block 12, `DIAGNOSTIC.md` §4 |
+| **401** | the delivery's GDN rollback is **upstream's snapshot engine**; upstream replaced it (*GDN: use replay instead of rollback*, `d35dc4d9e`) and the 261130 re-base now carries **both**, with the snapshot path kept as the live one and upstream's replay behind `LLAMA_RS_REPLAY=1` (D102 option 1).  Replay is the cleaner mechanism and the delivery should probably move to it — but nobody knows its side effects on the delivery's own shapes (MTP/draft rollback, the chunked prefill kernel, `n_rs_batch`, the extra-state snapshots) | architecture / **new campaign** (delivery, scoped OUT of the 261130 re-base by the maintainer 2026-11-30) | **OPEN — needs its own campaign**: write `wip/gdn-replay-port/` (goal, the A/B plan, the rung list), then measure before changing a default. §401 |
 
 
 
@@ -124,7 +125,7 @@ existed to remove the one `0012` -> `0014` block-closure edge, and the layer re-
 **attribution** instead (R2(c): the `kv_pool_invalidate()` calls arrive with block 14, so `patches/BLOCK-CLOSURE-ALLOW.tsv`
 has no rows and the cut reads 0 with `--allow /dev/null`).  It is a design option, not a layering requirement
 (WORKLOG.md 261129.040).  `#397` is CLOSED too (done by construction: the layer blocks are the hoist).  **The next
-free handle is `#401`.**
+free handle is `#402`.**
 **New handles append after the highest issued so far, so the next free handle was `#400` (`#399` was the aged `gate-mwr-exact.sh` pre-r324 text anchor: **issued and CLOSED the same day**, 2026-11-29 -- the maintainer ruled the anchor stale on the evidence in `WORKLOG.md` 261129.024, and the gate re-baselined and re-run green) (`#397` is the block-layer dependency / MMB-cache hoist follow-up, `#398` the few-row MMQ WMMA band-purity question) (`#395` is the old state path's deletion below, `#396` the deferred FA instantiation-structure campaign, `#394` is the qwen4exp
 embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two-arm server's r369 port, CLOSED at r371-beta (WORKLOG.md 261127.023), with one wake left: the 3-device `-sm tensor` shapes and the Meta `stage_input` ring were unreachable on the box the port was verified on; `#390` the `0100` host-expert pair livelock it refuses, `#392` the credit-trailer backfill, CLOSED at r370 (WORKLOG.md 261127.021), `#389` was the `0100` port and is CLOSED at r369 (WORKLOG.md 261127.019), `#388`/`#387`/`#386`/`#385` are the r369 plumbing rows, `#383` is the tool-text protection's role-scoped limitation, `#382` its parked redesign, `#381` was block 17's owed gfx1100 arm and is CLOSED at r372 (`WORKLOG.md` 261127.025, the `fingon` gfx1100 run: 12/12 arms, NMSE exactly 0), `#380` is block 17's unverified CUDA build, `#379` is the whole-graph reader-count cache the matchers still owe, `#378` the two-arm server's corruption under heavy load, `#377` the missing `gate-seqpar` prefill-logit base, `#376` the block-17 promotion-time fold, `#375` the cache-off page fault).  `#364`-`#372` and `#374` were issued for the block-17 follow-ups and **retracted (void) on 2026-11-23**; a number is never reused.**  `#NN` is a permanent handle: a `WORKLOG.md` entry that cites `TODO #74` still means the same
 subject after that item has closed and left this file.  The recent ones, so the sequence is auditable:
@@ -390,6 +391,49 @@ forgeable **by design** (`#383`) — a forged turn in a `user` message still ret
 site is in scope for review — and the maintainer's r357 call was to take the submission's shape into the delivery and
 park the redesign.  **Re-entry:** upstream offering a tokenizer-side "no special tokens" switch (then the block
 becomes a 20-line call-site change), or a session that is already touching `llama_vocab::tokenize`.
+
+## 401. The GDN rollback engine: port the delivery to upstream's replay (a campaign, not a re-base step)
+
+**Why this is not part of the 261130 re-base (the maintainer, 2026-11-30, verbatim):** *"this is a real structural
+pain-point that deserves its own campaign to resolve properly.  Take option 1.  Preserve the current delivery repo
+behaviour, and file a TODO item to create a new campaign to address this properly.  Ideally the delivery repo
+should move to the new replay approach.  It is a cleaner mechanism, but I don't yet know what the side effects
+are.  So, let's play it safe."*
+
+**What the re-base landed (so the campaign has a starting point).**  `d35dc4d9e` (ord 079, 52 files) replaces the
+per-token state-snapshot rollback with a **replay** model: the gdn op takes the previous ubatch's pending inputs
+(`pend_k`/`pend_v`/`pend_gb`/`n_rep`) and replays them before the new tokens, `ggml_gated_delta_net_ext(…, keep)`
+is the new entry point, `ggml_gated_delta_net(…, K)` is `GGML_DEPRECATED` (it still works — the `K` snapshot path
+was **not** deleted upstream), and `cparams.rs_replay` is auto-set for the delta-net/KDA architectures when
+`n_rs_seq > 0`.  The delivery's `carry` merge (`DECISIONS.md` D102, `wip/upstream-rebase-261130/`) keeps **both**
+engines: `n_rs_batch` and the snapshot path remain the live path, upstream's replay is compiled and is reachable
+only through the A/B arm below.  That is a holding position, not an end state.
+
+**What the campaign must answer, in order.**
+
+1. **What the delivery's snapshot engine is actually buying.**  The delivery's win is documented as the **chunked
+   GDN prefill kernel** and the `n_rs_batch` bound, *not* the snapshot engine itself (`DECISIONS.md` D102's
+   precedent: upstream's replay was already the live rollback path on the abandoned campaign's build, with the
+   chunked kernel unaffected because it dispatches on `K == 1`).  Re-confirm that on this tree, at ord 079 or later.
+2. **The A/B**, on the delivery's own shapes: `scripts/gate-spec-gdn-split.sh` (a speculator must not choose the
+   prefill split), the chunked-prefill arms, `scripts/gate-ckpt-reuse.sh` (rollback is the checkpoint path), the
+   MTP four-axis protocol (`benchmarks/mtp-adaptive-methodology.md`) and the text/KLD pairs — replay vs snapshot,
+   per architecture (delta-net, KDA, qwen4exp), on one, two and three devices.
+3. **The side effects nobody has measured yet**, which is the reason for the campaign: the replay path keeps the
+   *pending columns* of the last ubatch alive in every memory module (a second copy of the last ubatch's K/V/g for
+   every sequence), so it trades the snapshot planes for a different memory shape at `n_rs_seq` = 0 too; the
+   extra-state snapshot machinery (`s_copy_extra`, `find_slot`'s `rs_max` swap) exists only for the snapshot form
+   and is what the delivery's **streamed KV / parked-slot** work interacts with (block 14); and `--kv-unified`,
+   the attendance pool and the recurrent hybrid module all take part in the choice.
+4. **Then decide**: replay wins → delete the snapshot engine **and** `n_rs_batch` in one change (no `#if 0`, no
+   tombstone — `AGENTS.md`), having shown what the deletion costs at op level; snapshot wins → keep the union and
+   make the snapshot the default for the shapes the A/B covers, and say so in `patches/README.md` block 0005.
+
+**Re-entry condition (when this becomes urgent):** the first time an upstream commit touches the same seam again
+(ord 204/262-style re-touches of a mechanism), or a delivery measurement that the snapshot engine's cost shows up
+in, or the moment a *second* architecture needs replay to work at all.  **Records:** `DECISIONS.md` D102 (the
+register entry, the stop and the characterisation), `wip/upstream-rebase-261130/LEDGER.md` (`A079`),
+`DIAGNOSTIC.md` §35 (the A/B arm), `patches/README.md` block `0005`.
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 

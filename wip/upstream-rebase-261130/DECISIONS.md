@@ -141,7 +141,7 @@ choice is made once and applied three times, the later two being re-expressions 
 
 ---
 
-## D102 — GDN: upstream's replay replaces the delivery's bounded snapshot rollback  ·  **OPEN**
+## D102 — GDN: upstream's replay replaces the delivery's bounded snapshot rollback  ·  **DECIDED 2026-11-30 — option 1, and the replay port is OUT OF SCOPE for this re-base**
 
 **Claim.**  `d35dc4d9e` (*GDN: use replay instead of rollback*, ord 079, 32 files, +1265/−231) removes the
 per-token state-snapshot model for delta-net: the op takes the previous ubatch's pending inputs and replays
@@ -227,6 +227,37 @@ owed either way is the **A/B at the final hop** (`gate-spec-gdn-split.sh`, the c
 **Cost, so the answer is cheap to give.**  ~20 files, of which 15 are pure signature threading; the thinking is in
 the 4 items above plus one careful read of the `ggml-cuda.cu` region.  Estimate one working session to the tree
 oracle, and the re-cut (`B2`) is then mechanical by hop 1's method.
+
+### D102 — THE DECISION (the maintainer, 2026-11-30, verbatim)
+
+> *"Yes, this is a real structural pain-point that deserves its own campaign to resolve properly.  Take option 1.
+> Preserve the current delivery repo behaviour, and file a TODO item to create a new campaign to address this
+> properly.  Ideally the delivery repo should move to the new replay approach.  It is a cleaner mechanism, but I
+> don't yet know what the side effects are.  So, let's play it safe.  Keep the delivery repo's snapshot and consider
+> the port to be outside of the scope of this rebase and to be handled in a new campaign."*
+
+So, concretely, for `A079` and the re-cut that follows it:
+
+1. **Union, both engines compiled.**  Upstream's replay (`_ext`, `pend_*`, `gdn_replay_args`, the per-backend
+   replay loops) lands in full, and the delivery's snapshot path (`n_rs_batch`, the `K > 1` snapshots,
+   `s_copy_extra`, the chunked GDN prefill kernel) stays **exactly as it is today** — nothing is deleted, nothing
+   is stubbed.
+2. **The delivery's behaviour is preserved**: `cparams.rs_replay` is **false by default** for every architecture,
+   i.e. the snapshot engine remains the live rollback path (`D102`'s option 3 as a *holding position*, not as an
+   attempt to undo upstream: upstream's auto-enable rule is kept in the code, gated off).  The delivery's text and
+   its `n_rs_batch` semantics are therefore unchanged by this re-base.
+3. **Upstream's replay is reachable only through a new A/B arm**, `LLAMA_RS_REPLAY=1` (`DIAGNOSTIC.md` §35) —
+   default off.  That is the switch the future campaign and the owed A/B need; it is documented as a *diagnostic*,
+   never as an end-user option, because nothing measures it as a win yet.
+4. **The port of the delivery to replay is a separate campaign**: `TODO.md` **#401**, whose section carries the plan
+   (what the snapshot engine is buying, the A/B matrix, the side effects nobody has measured, then the one-way
+   delete).  Nothing in this re-base may pre-empt that decision.
+
+**What is owed by this hop, then, is not the A/B** (that moved to #401) **but the proof that the union changes
+nothing in the delivery's behaviour**: same-seed greedy text on the delivery's rollback shapes
+(`-sm tensor` 2- and 3-device, MTP/draft arms), `gate-spec-gdn-split.sh` (a speculator must not choose the prefill
+split), `gate-ckpt-reuse.sh`, and the prefill-logit KLD — all with `rs_replay` off, plus one census arm with
+`LLAMA_RS_REPLAY=1` that shows the replay path is real (it must reach upstream's code, not merely compile).
 
 ---
 
@@ -438,7 +469,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 |---|---|---|---|---|
 | D100 | — | direction of the union | **DECIDED 2026-11-30** | all |
 | D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | **DECIDED 2026-11-30 — option A** (fork slots at the top of `src[]`: 8,9,10; `GGML_MAX_SRC` 10 -> 12; upstream's bias keeps 6,7 + its decline rule).  Resolved at `A073`; ord 204/262 now import upstream's numbering unchanged | hop 1 |
-| D102 | 079 | GDN replay vs snapshot rollback | **OPEN — ladder STOPPED here at `A079`**: merge probed/aborted, 20 files / 44 hunks characterised, option 1 (union) recommended; upstream only *deprecated* the snapshot entry point, so the snapshot engine and `n_rs_batch` survive the union | hop 1-2 |
+| D102 | 079 | GDN replay vs snapshot rollback | **DECIDED 2026-11-30 — option 1 (union, both engines), delivery behaviour preserved (`rs_replay` off by default, `LLAMA_RS_REPLAY=1` is the A/B arm), and the PORT to replay is OUT OF SCOPE: a new campaign, `TODO` #401**: merge probed/aborted, 20 files / 44 hunks characterised, option 1 (union) recommended; upstream only *deprecated* the snapshot entry point, so the snapshot engine and `n_rs_batch` survive the union | hop 1-2 |
 | D103 | 135 | input async copies vs the async-input ring | OPEN | — |
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN | — |
 | D105 | 183 | BF16 `src1` vs F32-only kernels | OPEN | — |
