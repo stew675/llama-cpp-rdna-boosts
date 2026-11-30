@@ -213,7 +213,6 @@ This oragnizational property is what makes each block independently applicable a
 | **F6** | the runtime features: streamed KV, the UMA GTT expert store / `-lme`, the server, the speculator, the CLI/args surface | `0013`-`0017` |
 | **F7** | docs and the env catalogues, incl. the three generated tool docs | `0017` (`F6/F7`) |
 
-| patch | layer | what the layer carries |
 ### Consumer workflow
 
 ```
