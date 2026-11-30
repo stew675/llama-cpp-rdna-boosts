@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.033 (no release) — `A219` landed: the in-place recurrent-state read is correct, and what broke it was a HALF-FOLDED GDN conv (a fold's eligibility, not a kernel)
+
+**What landed.**  `rebase-261130/carry` = **`c62cbb381`**, tree `a0a9e4ae2`, built green (`build 12964`): the `A219`
+merge (`7b74cb92d`, #28841/#30139 — the in-place recurrent-state read) plus the two-predicate fix in the delivery's GDN
+conv fold.  Last upstream commit carried is now `7b74cb92d`; the next hop is `A220` = `15fcfc735` and the next stop is
+`D106` = `a38695013` (ord 221), which is OPEN.  `patches/` and `release.json` are untouched (an `A`-only session takes
+no revision, D110).
+
+**D111's false negative, and the arm that replaced it.**  The previous session's "restoring the pre-hop reader still
+moves the text" was measured with `state_copy = inp->s_copy_rows` still in place — zero-length while `rs_in_place` is
+true — so its restore read a 0-row gather and the arm could not have passed.  This session put a 1-bit selector on
+`build_rs` (0 = the pre-hop gathered reader, 1 = `from_cache` + move cpy, 2 = the `A219` default) and got the clean
+answer: mode 0 `627b2ebd7792`, mode 2 `4299d0132d2d`, mode 1 the ABORT the previous session saw (an empty gather plus
+a move cpy of `n_seqs` rows, i.e. a path that exists only in the probe).  **That selector is the whole instrument**:
+no kernel switch reaches this class.
+
+**The mechanism, by tensor and then by fusion.**  In place for the conv state (`cache_r_l*`) only reproduces the
+regression; in place for the ssm state (`cache_s_l*`) only is clean — so it is `build_conv_state`'s read, not
+`build_recurrent_attn`.  `GGML_CUDA_DISABLE_CONV_FUSION=1` and `GGML_CUDA_FUSE_GDN_CONV_VERIFY=0` both restore the
+reference text; the prescan, the conv-in epilogue and the cpy-batch fusions do not.  `GGML_CUDA_CONV_DEBUG=1` then
+shows *why*: the fold was already declining **only its snapshot leg** in the in-place case (`snap=0`, against
+`snap=1` before the hop, with the same 178 fusions), because `gdn_conv_snap_safe` refuses a snapshot destination that
+overlaps the state — and in place the destination *is* the state row.  Half-folded is a configuration nobody measured:
+the `CONCAT` was folded (so the state columns never materialize) while the snapshot `CPY` stayed in the graph, and that
+`CPY` writes the row the conv reads, **between** the read and the conv.
+
+**The fix** (`ggml/src/ggml-cuda/gdn-conv.cu`, block 03's conv fold; no kernel is touched, so the owed instrument is
+the fold's own bit-identity claim, already measured): `gdn_conv_snap_safe` now **accepts** the destination that IS the
+state row (same `data`, same `nbytes`, both contiguous) and still refuses every other overlap — the kernel reads each
+channel's three taps into `sr[3]` *before* it writes the write-back, which its own comment states; and `gdn_conv_check`
+declines the **whole** match when the fold cannot be taken and a destination is the state row, so
+`GGML_CUDA_DISABLE_GDN_CONV_SNAP=1` and any refused shape fall back to the chain, which materializes the `CONCAT`
+before the store — the order upstream's new `build_rs` contract names.
+
+**Measured.**  H0 **`627b2ebd7792`** (35B-A3B Q8_0, `-ncmoe 24`, both `-sm layer` 2 GPU and `-sm tensor` 3 GPU) and
+**`1c5d32ac537d`** (4B Q8_0, 1 GPU and 3 GPU); the four fold arms (default, snapshot fold off, norm fold off, conv
+fusion off) all read `627b2ebd7792` where three of them read degenerate text before the fix; the census proves the fold
+really fires in place (`snap=1`, `dst == state`, `ne` 24576 both); `test-backend-ops -o GATED_DELTA_NET` **112/112** and
+`-o GATED_DELTA_NET_CACHE_FUSION` **17/17** on ROCm0; `scripts/gate-prefill-logits.sh` (35B-A3B, `--device 0,1,2
+--sm tensor`) **mean KLD -0.000000 / same-top-p 100.000 %** against the recorded base; `check-shlib-symbols.sh`
+**29/29**; `check-gpu-faults.sh` clean (the box's only kernel faults are the three pre-existing 16:27-16:28 clusters
+from the aborted pre-fixup FA runs); `preserve.py --before 2a8bf0f59 0ff50c854 --after 7b74cb92d c62cbb381` **PASS**
+(0 lost, 0 renamed — the 876 unreachable tile instances are the pre-existing dead weight `TODO` #403 owns).
+
+**Recorded.**  `LEDGER.md` `A219` row + a session-8 follow-up (the probe table), a `fixups` row for `c62cbb381`, and
+the hop-3 state table; `DECISIONS.md` `D111` **DECIDED** (option (b), landed) with the mechanism and the false negative;
+`INVARIANTS.md` `r385` (hop 3) — a fold that removes a materialization turns "read the cache" into a read-after-write,
+and *that* has to be decided in the fold's eligibility; `TRAPS.md` T-46 gains the corollary in that entry;
+`DIAGNOSTIC.md`'s `GGML_CUDA_DISABLE_GDN_CONV_SNAP` row now names the state-row exception.
+
 ## 261130.032 (no release) — D111 option (b) taken but the mechanism is not a kernel: four candidate causes excluded by measurement, and an `A217` hardening
 
 **The decision, and what it cost to act on it.**  The maintainer chose option (b) for `D111` ("fix it properly", i.e.

@@ -109,6 +109,17 @@ session must not re-run it.  A corollary for the merge itself: an upstream hop t
 a *runtime* change to the delivery's graph-reuse decisions even when every kernel is untouched, so read the five
 `can_reuse` bodies as part of the resolution, not as incidental context.
 
+**T-46's postscript (session 8, `A219` LANDED).**  The localiser was not a switch at all but a **1-bit selector on the
+graph builder** (`build_rs`: 0 = the pre-hop gathered reader, 1 = `from_cache` + move cpy, 2 = the new default), then
+the same idea one level down: *which state tensor* is read in place (the conv state `cache_r_l*` breaks, the ssm state
+`cache_s_l*` does not) and *which fusion* is enabled (`GGML_CUDA_DISABLE_CONV_FUSION=1` fixed it,
+`GGML_CUDA_DISABLE_SSM_PRESCAN=1` / `_SSM_CONV_IN=1` / `GGML_CUDA_FUSE_CPY_BATCH=0` did not).  Check an arm's control
+before believing its result: the alleged "restore the pre-hop reader" that still moved the text had left
+`state_copy = inp->s_copy_rows` in place, which is zero-length while `rs_in_place` is true, so it read a 0-row gather
+and could never have passed.  The mechanism was a **half-folded** conv (the `CONCAT` folded, the snapshot `CPY` not),
+i.e. a fold's ELIGIBILITY -- which is exactly why no kernel switch could see it.  `INVARIANTS.md` `r385` (hop 3)
+carries the rule.
+
 ## Part 3 — MEASURED MECHANISM FACTS (do not re-derive, do not trade away)
 
 These were paid for at op level.  They bind the direction question in `PROCEDURE.md` §0: a resolution that

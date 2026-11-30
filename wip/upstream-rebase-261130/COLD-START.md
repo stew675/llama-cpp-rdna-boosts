@@ -13,11 +13,13 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 7) — **`A196`-`A218` are carried; the ladder is STOPPED at `A219`, whose option (b) work is SCOPED and not started**
+## Where the ladder is right now (2026-11-30, session 8) — **`A196`-`A219` are carried and green; the next hop is `A220` and the next stop is `D106` (OPEN)**
 
-**`rebase-261130/carry` = `668a8aee6`**, tree `dd7779198`, rebuilt green, no `MERGE_HEAD`.  That is the `A218` merge
-(`0ff50c854`, last upstream commit carried `2a8bf0f59`) **plus one delivery-file commit**, the `A217` hardening
-(`668a8aee6`: a cross-check assert, no behaviour change).  Twenty-three hops are carried -- two of them ports:
+**`rebase-261130/carry` = `c62cbb381`**, tree `a0a9e4ae2`, rebuilt green (`build 12964`), no `MERGE_HEAD`.  That is the
+`A219` merge (`8ec4700e2`, last upstream commit carried `7b74cb92d`) **plus two delivery-file commits**: the `A217`
+hardening (`fa36ef7ad` here, `668a8aee6` on the pre-`A219` chain -- the same diff, a different parent so a different id;
+a cross-check assert, no behaviour change) and the `A219` integration fix (`c62cbb381`, below).  Twenty-four hops are
+carried -- three of them ports:
 
 * **`A196`** (`0e4e925e8`, the Inkling 2 chain fusions) is the T-45 port: its 608 lines of fusion arms were re-homed
   **byte-identically** into `ggml-cuda-try-fuse.cu` (block 10's dispatcher) behind the four ordering-critical
@@ -32,42 +34,42 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
   sizing) -- see `TODO` #404 (now an accepted limitation, not a bug) and the `A204`/`fixups` ledger rows.  The first
   cut of that pin forced staging *without* the matching scratch predicate and wrote past an unreserved scratch.
 
-**`A219` = `7b74cb92d` is the stop, and its mechanism is NOT what it first looked like.**  The merge resolves in one
-place (`build_rs`'s call gains upstream's `in_place, from_cache`; the delivery's `s_copy_extra` block stays verbatim)
-and builds, but the **35B-A3B (GDN hybrid + MoE) H0 arm regresses from `627b2ebd7792` to degenerate text**
-(`4299d0132d2d`) while the 4B dense arm is unchanged -- bisected at the hop.  The maintainer chose **option (b), "fix
-it properly"**, and the follow-up session **excluded every candidate mechanism by measurement** (all in `D111`):
+**`A219` = `7b74cb92d` is CARRIED (`c62cbb381`), and its mechanism was not a kernel.**  The merge resolves in one place
+(`build_rs`'s call gains upstream's `in_place, from_cache`; the delivery's `s_copy_extra` block stays verbatim) and
+builds, but the **35B-A3B (GDN hybrid + MoE) H0 arm regressed to degenerate text** (`4299d0132d2d`) while the 4B dense
+arm was unchanged.  Session 7 excluded every kernel mechanism (`D111`'s evidence block) and session 8 found the real
+one with a **1-bit selector on the graph builder**:
 
-| candidate | test | verdict |
-|---|---|---|
-| chunked-GDN read-while-write | `GGML_CUDA_GDN_CHUNKED=0`, `GGML_CUDA_GDN_CHUNKED_BF16=0` | still degenerate -> **an RWKV-style guard in that kernel would fix nothing** |
-| GDN `-> cpy` cache fusion | `GGML_CUDA_DISABLE_GDN_CPY=1` | still degenerate |
-| upstream's replay engine | `LLAMA_RS_REPLAY=1` | still degenerate |
-| the `from_cache` reader choice | pre-hop reader forced under `!in_place` | still degenerate (and forced `in_place=false` ABORTS: a path that never existed) |
-| an uninitialised `rs_in_place`/`s_copy_rows` (r385 item 3) | default-init + null-safe `state_copy` | still degenerate -> the fields are set |
+| probe | reading |
+|---|---|
+| `build_rs` mode 0 (pre-hop gathered reader) / mode 2 (the `A219` default) | `627b2ebd7792` / `4299d0132d2d` — the reader **is** the delta (session 7's "restore still moves it" had left a 0-row gather) |
+| in place for the **conv** state only / for the **ssm** state only | degenerate / `627b2ebd7792` — it is `build_conv_state`'s read |
+| `GGML_CUDA_DISABLE_CONV_FUSION=1`, `GGML_CUDA_FUSE_GDN_CONV_VERIFY=0` | both restore the reference — the delivery's **GDN conv fold** |
+| `GGML_CUDA_CONV_DEBUG=1` | `snap=0` in place, `snap=1` before the hop: the fold declined **only its snapshot leg** |
 
-**What is left, i.e. the work to start with:** `A219`'s **graph-reuse integration** -- the five `can_reuse` conditions
-(`llm_graph_input_rs::can_reuse` and the four `llm_graph_input_mem_hybrid*::can_reuse`) that now compare
-`inp->rs_in_place` against a *live* `get_rs_in_place()` -- plus `build_rs_inp_impl`/`build_rs`'s new
-`from_cache`/`in_place` split as it meets the **delivery's** hybrid input builder and its snapshot engine.  Read those
-five bodies, both `build_rs`, `llm_build_delta_net_base::build_recurrent_attn` (the snapshot engine, the live path) and
-the `s_copy`/`s_copy_extra`/`get_s_l` consumers **together** before changing anything; the shape of the fix is an
-`LLAMA_RS_IN_PLACE` scope (an env arm only to prove the split, per the default-on rule) rather than a kernel change.
-**Acceptance: the 35B-A3B H0 arm reads `627b2ebd7792` again, with the in-place read active where it is proven, and
-the 4B arm stays `1c5d32ac537d`.**
+The delivery's conv fold refuses a snapshot destination that overlaps the state, and in place the destination *is* the
+state row — so the `CONCAT` was folded (the state columns never materialize) while the snapshot `CPY` stayed in the
+graph, writing the row the conv reads **between** the read and the conv.  The fix (two predicates in `gdn-conv.cu`, no
+kernel change): the fold **takes** the destination that IS the state row (the kernel reads each channel's three taps
+before it writes the write-back), and the match **declines entirely** when the fold cannot be taken, so the diagnostic
+arm and any refused shape fall back to the chain (which materializes the `CONCAT` before the store — upstream's
+`build_rs` rule).  Measured: H0 `627b2ebd7792` / `1c5d32ac537d` on `-sm layer` and `-sm tensor`, all four fold arms
+identical, `GATED_DELTA_NET` 112/112, `_CACHE_FUSION` 17/17, prefill-logit KLD -0.000000 / top-p 100.000 %,
+`check-shlib-symbols.sh` 29/29, `preserve.py` PASS.  Rule recorded: `INVARIANTS.md` `r385` (hop 3), `TRAPS.md` T-46's
+postscript.
 
-**Nothing is half-merged:** the `A219` attempt is preserved on **`rebase-261130/a219-try` = `8ec4700e2`** (a working
-tree of it is also on `rebase-261130/a219-work`, same commit, uncommitted experiments reverted).  If `A219` is
-deferred instead, the ladder resumes at **`A220` = `15fcfc735`** and the next stop is **`D106` = `a38695013`
-(ord 221)** either way.
+**Nothing is half-merged:** `rebase-261130/a219-try` = `8ec4700e2` is the port's base (superseded by `carry`), and
+`rebase-261130/a219-work` carries the same commit.  The ladder resumes at **`A220` = `15fcfc735`**; the next stop is
+**`D106` = `a38695013` (ord 221)**, which is OPEN.
 
-**Branch and state block for a cold session (verified at session-6 close):** `master` = `81a22ceb7` (pristine, never
-commit on it) · `rebase-261130/carry` = **`668a8aee6`** (`A218` + the `A217` hardening), tree `dd7779198`, green · `rebase-261130/a219-try` = **`8ec4700e2`**
-(the stopped `A219` attempt, preserved for D111) · `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an
-ancestor of `carry`) · `rebase-261130/recut` = `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is
-the next `B`, D110) · `release.json` = `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d`
-(**UNCHANGED**: `patches/` and `release.json` move only at the next B) · `build-rocm` present and green at
-`668a8aee6`.
+**Branch and state block for a cold session (verified at session-8 close):** `master` = `81a22ceb7` (pristine, never
+commit on it) · `rebase-261130/carry` = **`c62cbb381`** (`A219` + the `A217` hardening + the `A219` integration fix),
+tree `a0a9e4ae2`, green (`build 12964`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
+· `rebase-261130/a219-try` = **`8ec4700e2`** (the pre-fix `A219` attempt, kept as the port's base) ·
+`rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
+`aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =
+`v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/` and
+`release.json` move only at the next B) · `build-rocm` present and green at `c62cbb381`.
 
 If `git status --short` shows unmerged paths, a `MERGE_HEAD` or an `am` in flight, stop and repair first
 (`git reset --hard <tip>` is the safe one -- `TRAPS.md` T-5).
@@ -98,9 +100,9 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip: 668a8aee6 (A218 + the A217 hardening)
-git rev-parse rebase-261130/carry^{tree}          # dd7779198 (NOT release.json.tree: an A-only section moves no patch)
-git log --oneline -1 rebase-261130/a219-try        # the stopped A219 attempt: 8ec4700e2 (D111)
+git log --oneline -1 rebase-261130/carry          # the climb's tip: c62cbb381 (A219 + the A217 hardening + the A219 fix)
+git rev-parse rebase-261130/carry^{tree}          # a0a9e4ae2 (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/a219-try        # the pre-fix A219 attempt: 8ec4700e2
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
 git log --oneline -1                             # the delivery repo's record commit (261130.032)

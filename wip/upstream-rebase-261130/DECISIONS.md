@@ -799,7 +799,7 @@ sparse op form) and the census showing the chooser can reach it.  **Where.**  Th
 
 ---
 
-## D111 — upstream's in-place recurrent-state read changes the greedy text of a delivery-validated GDN model  ·  **OPEN**
+## D111 — upstream's in-place recurrent-state read changes the greedy text of a delivery-validated GDN model  ·  **DECIDED 2026-11-30 (the maintainer: option (b), "fix it properly"), LANDED as `c62cbb381`**
 
 **Where.**  `A219` = `7b74cb92d` (*graph : read recurrent states in place instead of copying*, #28841/#30139).  The
 merge itself resolves in one place (`llm_graph_context::build_rs`'s call gains upstream's `in_place, from_cache`; the
@@ -856,7 +856,38 @@ that reads `build_rs_inp_impl`, the five `can_reuse` bodies, `llm_build_delta_ne
 delivery's `s_copy`/`s_copy_extra`/`get_s_l` consumers together, with `LLAMA_RS_IN_PLACE` scoped to the shapes it can
 prove.  Nothing in this session changed the parked state below.
 
-**State while this is open.**  The ladder is stopped at `A219`: `rebase-261130/carry` is **`668a8aee6`** -- the
+**LANDED (session 8, 2026-11-30) — the mechanism is the GDN conv fold's own eligibility, and the fix is two predicates.**
+
+Option (b) was taken as a *port of the hop's integration* (not a kernel guard, per the evidence block above).  The isolation was
+instrument-first and is recorded step by step in `LEDGER.md`'s `A219` session-8 follow-up; the four facts that decide it:
+
+1. The delta is the **reader**, and this session's earlier "restoring the pre-hop reader still moves the text" was a **false
+   negative**: that restore left `state_copy = inp->s_copy_rows`, which is zero-length while `rs_in_place` is true, so it read a
+   0-row gather.  With the full gather restored the arm reproduces `627b2ebd7792`.
+2. It is the **conv state** (`cache_r_l*` in place → degenerate; `cache_s_l*` in place → clean), i.e. `build_conv_state`, not
+   `build_recurrent_attn`.  The GDN op's own state read already orders its store after the read, which is upstream's rule.
+3. It is the **delivery's GDN conv fold** (`gdn-conv.cu`): `GGML_CUDA_DISABLE_CONV_FUSION=1` and
+   `GGML_CUDA_FUSE_GDN_CONV_VERIFY=0` restore the reference text; the prescan, the conv-in epilogue and the cpy-batch fusions
+   do not (`GGML_CUDA_DISABLE_SSM_PRESCAN=1` / `_SSM_CONV_IN=1` / `GGML_CUDA_FUSE_CPY_BATCH=0` all still read the wrong text).
+4. The fold was already **half-declining**: `GGML_CUDA_CONV_DEBUG=1` reads `snap=0` in place and `snap=1` before the hop, with
+   the same number of fusions, because `gdn_conv_snap_safe` refuses a snapshot destination that overlaps the state — and in
+   place the destination *is* the state row.  So the CONCAT was folded (the state columns never materialize) while the snapshot
+   CPY stayed in the graph, and that CPY writes the row the conv reads, **between** the read and the conv.
+
+**The fix** (in the fold's predicates; no kernel change, so no op-level A/B is owed — the fold is the arm the delivery already
+measured as bit-identical to the chain): `gdn_conv_snap_safe` accepts the destination that IS the state row (same `data`, same
+`ggml_nbytes`, both contiguous — the kernel reads each channel's three taps into `sr[3]` before writing the write-back, which its
+own comment states) and still refuses every other overlap; and `gdn_conv_check` declines the whole match when the fold is not
+taken and a destination is the state row, so `GGML_CUDA_DISABLE_GDN_CONV_SNAP=1` and any refused shape fall back to the chain,
+which materializes the CONCAT before the store (upstream's `build_rs` contract).  Measured after: H0 `627b2ebd7792` /
+`1c5d32ac537d` on both splits, all four fold arms `627b2ebd7792`, `GATED_DELTA_NET` 112/112 and `_CACHE_FUSION` 17/17,
+prefill-logit KLD -0.000000 / same-top-p 100.000 %, `check-shlib-symbols.sh` 29/29, `preserve.py` PASS.
+
+**Recorded for the next campaign:** the general rule this earns is in `INVARIANTS.md` (`r385`, hop 3) — a *fold that removes a
+materialization* can turn an upstream read-into-the-cache into a read-after-write, and the fold's eligibility, not the kernel,
+is where that has to be decided.
+
+**State while this was open.**  The ladder is stopped at `A219`: `rebase-261130/carry` is **`668a8aee6`** -- the
 `A218` merge (`0ff50c854`, green, both H0 arms reproduce) plus one delivery-file commit, the `A217` hardening
 (`668a8aee6`, a cross-check assert with no behaviour change) -- and the A219 attempt is preserved for the decision on
 **`rebase-261130/a219-try`** = `8ec4700e2`.  Nothing is half-merged.
@@ -934,4 +965,4 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision); the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
 | D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |
-| D111 | 219 | upstream's in-place recurrent-state read vs the delivery's GDN path | **OPEN** — the merge resolves and builds, but the 35B-A3B H0 arm regresses from `627b2ebd7792` to degenerate text; the GDN cpy fusion is excluded | `A219` attempt on `rebase-261130/a219-try` |
+| D111 | 219 | upstream's in-place recurrent-state read vs the delivery's GDN path | **DECIDED 2026-11-30 — option (b) (fix it properly), LANDED**: the delta is the *conv-state* read, and the delivery's GDN conv fold was half-declining (`snap=0` in place) so its store landed between the read and the conv; the fold now takes the write-back-to-that-row destination and the match declines entirely when it cannot — `gdn-conv.cu` only, no kernel change | `A219` = `7b74cb92d`, carried as `c62cbb381` |

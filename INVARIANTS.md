@@ -4952,3 +4952,37 @@ touches (`0000`, `0003`, `0004` respectively).
    found only by the whole-set build at the end of the climb (they were fixed in one fixup commit,
    `LEDGER.md`'s `fixups` row).  A hop's per-block build contract does not exist (`r332`) — but a *merge* that
    unions a function the delivery owns is not a block boundary; it is a change to the set, and it owes the set build.
+
+## r385 (2026-11-30, hop 3, `wip/upstream-rebase-261130/LEDGER.md` `A219`) — a FOLD that removes a materialization turns "read the cache" into a read-after-write, and the fold's ELIGIBILITY is where that has to be decided
+
+**The fact.**  Upstream `7b74cb92d` (#28841) hands the recurrent readers a *view of the cache* instead of a gathered
+copy, and its `build_rs` documents the one obligation that comes with it: *expand every reader of the returned tensor
+before the store into `s`*.  A delivery **fold** can satisfy that by node order — or it can remove the materialization
+the rule depends on.  The delivery's GDN conv fold (`gdn-conv.cu`, block 03) does the second: it folds the CONCAT into
+the conv kernel, so the concat's state columns are never materialized (the kernel reads `state` itself), while its
+*snapshot* leg — the CPY that writes the new conv state back into that same row — was separately declined by
+`gdn_conv_snap_safe` because the destination then **overlaps** the state.  Half-folded is not a configuration either
+side was measured in: the store landed between the read and the conv, and the conv read the state the store had already
+replaced.  Measured on the 35B-A3B H0 arm: `627b2ebd7792` → `4299d0132d2d` ("Here" repeated), while the same hop is
+byte-identical on the 4B dense arm and on the *ssm* state in place (whose store is expanded after the read).
+
+**The rule.**  When carrying an in-place read against a delivery fold, decide it in the **fold's eligibility**, and
+ask of every fold arm that writes a tensor another arm reads: *does the fused kernel read it before it writes it?*
+The conv kernel does (each thread takes its channel's three taps into registers first, and its own comment names the
+write-back), so the correct predicate is "this destination IS the state row" (same `data`, same `nbytes`, both
+contiguous) — **accept**, not refuse — and every other overlap stays refused.  And when the fold cannot be taken, the
+whole match must decline, not just the snapshot leg: the chain materializes the CONCAT before the store, which is
+upstream's order.  Two predicates, no kernel change.
+
+**Do not trust a "restore the old reader" arm that leaves the new selector in place.**  The same session's earlier
+negative (`D111`, "restoring the pre-hop reader still moves the text") was a false negative: the restore kept
+`state_copy = s_copy_rows`, which is zero-length while `rs_in_place` is true, so it read a 0-row gather.  A reader
+restore has to restore the *index list* and the reader branch together, and the arm must be shown to differ from the
+default (mode 0 read `627b2ebd7792` and mode 2 `4299d0132d2d` — a 1-bit selector on `build_rs` was enough, and it is
+the cheap instrument for this class: nothing in the kernel switches sees it).
+
+**Bisect such a hop by TENSOR, then by FUSION, not by kernel.**  `GGML_CUDA_GDN_CHUNKED`, `_BF16`, `LLAMA_RS_REPLAY`,
+`GGML_CUDA_DISABLE_GDN_CPY`, the prescan, the conv-in epilogue and the cpy-batch fusion were all excluded; the arms that
+localised it were "in place for the conv state only" (broken) vs "for the ssm state only" (clean) and
+`GGML_CUDA_DISABLE_CONV_FUSION=1` / `FUSE_GDN_CONV_VERIFY=0` (both restored the reference).  This is `T-46`'s rule with
+its second half: the switch that fixes it names the *mechanism*, and the switch that does not must be written down.
