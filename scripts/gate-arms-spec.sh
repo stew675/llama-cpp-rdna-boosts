@@ -175,7 +175,7 @@ gen = acc = mean = None
 for m in re.finditer(r"statistics\s+draft-mtp(?:-adaptive)?:.*?#gen drafts =\s*(\d+),\s*"
                      r"#acc drafts =\s*(\d+).*?#mean acc len = ([\d.]+)", txt):
     gen, acc, mean = m.group(1), m.group(2), m.group(3)
-# ... and the v2 candidate (beta/prefill-decode-arms) prints the SLOT timing form, once per request:
+# ... and the v2 candidate (wip/prefill-decode-arms) prints the SLOT timing form, once per request:
 #   `draft acceptance = 0.59804 (   61 accepted /   102 generated), mean len =  2.79`
 # `#gen` is what the drafter produced and `#acc` what survived the verify, so the fields map one to one.
 for m in re.finditer(r"draft acceptance =\s*[\d.]+\s*\(\s*(\d+) accepted /\s*(\d+) generated\),\s*"

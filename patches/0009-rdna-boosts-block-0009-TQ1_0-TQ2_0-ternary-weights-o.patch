@@ -1,451 +1,52 @@
-From 8ee48c1d0e60de0dd88290bf7f22abdadac7bbb8 Mon Sep 17 00:00:00 2001
+From 35e9cef650f4d627d9e4ffe758a92b8e449262b4 Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
-Date: Mon, 23 Nov 2026 22:37:36 +0800
-Subject: [PATCH 17/18] rdna-boosts: block 17: TQ1_0 / TQ2_0 (ternary) weights
- on the GPU -- MUL_MAT and GET_ROWS, bit-identical to the CPU backend's AVX2
- path
+Date: Sun, 29 Nov 2026 23:47:50 -0600
+Subject: [PATCH 09/18] rdna-boosts: block 0009: TQ1_0/TQ2_0 ternary weights on
+ the GPU and the TQ fusor
 
-Ternary weights (TQ1_0 / TQ2_0) had no GPU path: supports_op refused them, so the weights stayed in host memory and the
-CPU backend ran every matmul over them, and a ternary model (BitNet b1.58 and its conversions) decoded at CPU speed with
--ngl 99.  This adds MUL_MAT (not MUL_MAT_ID), GET_ROWS and the to_fp16 / fp32 / bf16 conversions.
-
-- The MUL_MAT result is bit-identical to the CPU backend's x86 AVX2 path (ggml_vec_dot_tq{1,2}_0_q8_K), for every batch
-  size: src1 is quantized to Q8_K as quantize_row_q8_K_ref does, each 256-value block's integer dot is split into the
-  CPU's eight 32-bit lanes (lane L takes the values whose index mod 32 is 4L..4L+3, minus the Q8_K bsums of values
-  32L..32L+31), each lane is accumulated over the blocks with an UNFUSED mul and add by y.d*x.d, and the eight lanes are
-  summed in hsum_float_8's order (tq.cuh).  The mul/add is not fused into an fma: a Release ggml-cpu build emits
-  `vmulps` + `vaddps` for the CPU's `_mm256_add_ps(_mm256_mul_ps(..), sumf)` and no `vfmadd`, so `fmaf` in the kernels is
-  a 1-ULP-per-block difference from the CPU (which shows up as a nonzero test-backend-ops NMSE on every k > 256 -- see
-  the note in tq.cu).  Both TQ kernels, `GGML_CUDA_CC_IS_RDNA4`'s int8-WMMA one included, use the same unfused add.
-- Decode (one src1 column): a vec kernel that quantizes src1 into shared memory itself (no quantize launch).  With
-  GGML_CUDA_TQ_FUSE (on unless 0) it also takes the Q, K and V projections in one launch, gate + up + SWIGLU (written as
-  the GLU kernel computes it), and a matmul + its residual ADD; and graph_optimize moves the V / K projections directly
-  behind the Q projection so that the three are adjacent, on one stream.  Every fused result is that of the separate ops
-  on this backend, bit for bit.
-- 2..16 columns: a quantize kernel and a small-batch kernel (dp4a).  Larger batches on RDNA4: int8 WMMA, one K = 32 MMA
-  per block and CPU lane, the accumulator starting at minus the lane's Q8_K sum (TQ1_0 is converted to TQ2_0 first -- the
-  same values -- and that conversion reads the weight flat, so a strided TQ1_0 weight keeps the small-batch kernel,
-  which takes every batch).  Elsewhere the small-batch kernel takes every batch.
-- GGML_CUDA_TQ=0 refuses the types again (the previous behaviour, the CPU backend runs them);
-  GGML_CUDA_TQ_CENSUS=1 logs the launches per path when the context is freed.
-
-Measured on one R9700 (gfx1201), llama-bench -fa 1 -p 512 -n 128 -r 3, mean t/s, against GGML_CUDA_TQ=0 (the CPU backend,
-i.e. the behaviour before this block): Llama3-8B-1.58 TQ2_0 pp512 4177 vs 258, tg128 181.5 vs 21.8; TQ1_0 3693 vs 99.5,
-198.2 vs 16.1.  Same-seed greedy text is identical in all three arms (the default, GGML_CUDA_TQ_FUSE=0 and
-GGML_CUDA_TQ=0) on both models, on 1 GPU and on a 3-GPU -sm layer / -sm tensor split, and identical over a 200-token
-generation; test-backend-ops -o MUL_MAT -p type_a=tq is 61/61 with LLAMA_TEST_OP_NMSE=1 reading exactly 0 on all 305
-reported values, and GET_ROWS 16/16 with all 84 reading exactly 0.  A non-TQ model's text and throughput are unchanged
-(gfx1201 and gfx1100/gfx1151 arms in the release record).
-
-Not covered by this block: MUL_MAT_ID (a MoE with TQ experts keeps them on the CPU backend), draft/MTP decoding, a
-non-x86 CPU reference, and the CUDA (nvcc) build of tq.cu -- only the HIP build is compiled here.
-
-Gate: scripts/gate-tq.sh.  Knobs: ENVIRONMENT.md section 25.  Record: archive/work/tq-hip/.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- ggml/src/ggml-cuda/common.cuh            |  27 +
- ggml/src/ggml-cuda/convert.cu            |  38 ++
- ggml/src/ggml-cuda/dequantize.cuh        |  28 +
- ggml/src/ggml-cuda/getrows.cu            |  12 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |  84 +++
- ggml/src/ggml-cuda/ggml-cuda.cu          |  64 +++
- ggml/src/ggml-cuda/mmvq.cu               |   4 +-
- ggml/src/ggml-cuda/tq.cu                 | 696 +++++++++++++++++++++++
- ggml/src/ggml-cuda/tq.cuh                |  23 +
- 9 files changed, 974 insertions(+), 2 deletions(-)
- create mode 100644 ggml/src/ggml-cuda/tq.cu
- create mode 100644 ggml/src/ggml-cuda/tq.cuh
+ ggml/src/ggml-cuda/dequantize.cuh |   1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu   |   8 +
+ ggml/src/ggml-cuda/tq.cu          | 691 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/tq.cuh         |  18 +
+ 4 files changed, 718 insertions(+)
 
-diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 453674ea6..a35ecf326 100644
---- a/ggml/src/ggml-cuda/common.cuh
-+++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1466,6 +1466,28 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_NL> {
-     static constexpr int bs = sizeof(block_iq4_nl);
- };
- 
-+// TQ1_0 (ggml-quants.c dequantize_row_tq1_0): the trit 0..2 of value e (0..255) of a block, the stored value being trit - 1.
-+// qs[0..31] hold values 0..159 (digit e/32 of byte e%32), qs[32..47] values 160..239 (digit (e-160)/16 of byte
-+// 32 + (e-160)%16), qh[0..3] values 240..255 (digit (e-240)/4 of byte (e-240)%4); digit n of byte b is
-+// ((uint8_t) (b*3^n) * 3) >> 8.
-+static __device__ __forceinline__ int ggml_cuda_tq1_0_trit(const block_tq1_0 * x, const int e) {
-+    int b;
-+    int n;
-+    if (e < 160) {
-+        b = x->qs[e % 32];
-+        n = e / 32;
-+    } else if (e < 240) {
-+        b = x->qs[32 + (e - 160) % 16];
-+        n = (e - 160) / 16;
-+    } else {
-+        b = x->qh[(e - 240) % 4];
-+        n = (e - 240) / 4;
-+    }
-+    const int     p = n == 0 ? 1 : n == 1 ? 3 : n == 2 ? 9 : n == 3 ? 27 : 81;
-+    const uint8_t q = (uint8_t) (b * p);
-+    return ((uint16_t) q * 3) >> 8;
-+}
-+
- template<>
- struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
-     static constexpr int qk = QK_K;
-@@ -1954,6 +1976,11 @@ struct ggml_backend_cuda_context {
-     // GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0 declined.  All three are counted AT THE GATE NODE, i.e. where the host walks
-     // the graph, so a replayed graph adds nothing.
-     uint64_t            gdn_norm_gate_census[3] = {};
-+    // census (GGML_CUDA_TQ_CENSUS=1, logged when the context is freed): TQ1_0 / TQ2_0 weights, [0] MUL_MAT through the
-+    // small-batch kernel, [1] MUL_MAT through the MMA kernel, [2] GET_ROWS, [3] decode launches of the vec kernel, [4] the
-+    // nodes they took on top of the first matmul (fused matmuls and ADDs; GGML_CUDA_TQ_FUSE=0: none).  Host-side calls: a replayed graph
-+    // adds nothing.
-+    uint64_t            tq_census[5] = {};
-     const ggml_tensor * glu_q8_1_mm   = nullptr;
-     std::vector<q8_1_cache_entry> q8_1_cache;
-     size_t q8_1_arena_pos = 0;
-diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
-index eaaadd427..e63153b15 100644
---- a/ggml/src/ggml-cuda/convert.cu
-+++ b/ggml/src/ggml-cuda/convert.cu
-@@ -138,6 +138,20 @@ static __global__ void dequantize_block_q4_1(const void * __restrict__ vx, dst_t
- 
- //================================== k-quants
- 
-+template<typename dst_t>
-+static __global__ void dequantize_block_tq1_0(const void * __restrict__ vx, dst_t * __restrict__ yy) {
-+    const int64_t i = blockIdx.x;
-+
-+    dequantize_tq1_0(vx, i, yy + i*QK_K, threadIdx.x);
-+}
-+
-+template<typename dst_t>
-+static __global__ void dequantize_block_tq2_0(const void * __restrict__ vx, dst_t * __restrict__ yy) {
-+    const int64_t i = blockIdx.x;
-+
-+    dequantize_tq2_0(vx, i, yy + i*QK_K, threadIdx.x);
-+}
-+
- template<typename dst_t>
- static __global__ void dequantize_block_q2_K(const void * __restrict__ vx, dst_t * __restrict__ yy) {
-     const int64_t i = blockIdx.x;
-@@ -275,6 +289,18 @@ static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half *
-     }
- }
- 
-+template<typename dst_t>
-+static void dequantize_row_tq1_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
-+    const int nb = k / QK_K;
-+    dequantize_block_tq1_0<<<nb, 64, 0, stream>>>(vx, y);
-+}
-+
-+template<typename dst_t>
-+static void dequantize_row_tq2_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
-+    const int nb = k / QK_K;
-+    dequantize_block_tq2_0<<<nb, 64, 0, stream>>>(vx, y);
-+}
-+
- template<typename dst_t>
- static void dequantize_row_q2_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
-     const int nb = k / QK_K;
-@@ -509,6 +535,10 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
-             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
-         case GGML_TYPE_Q8_0:
-             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
-+        case GGML_TYPE_TQ1_0:
-+            return dequantize_row_tq1_0_cuda;
-+        case GGML_TYPE_TQ2_0:
-+            return dequantize_row_tq2_0_cuda;
-         case GGML_TYPE_Q2_K:
-             return dequantize_row_q2_K_cuda;
-         case GGML_TYPE_Q3_K:
-@@ -571,6 +601,10 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
-                 return dequantize_block_q8_0_f16_cuda;
-             }
-             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
-+        case GGML_TYPE_TQ1_0:
-+            return dequantize_row_tq1_0_cuda;
-+        case GGML_TYPE_TQ2_0:
-+            return dequantize_row_tq2_0_cuda;
-         case GGML_TYPE_Q2_K:
-             return dequantize_row_q2_K_cuda;
-         case GGML_TYPE_Q3_K:
-@@ -630,6 +664,10 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
-             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
-         case GGML_TYPE_Q8_0:
-             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
-+        case GGML_TYPE_TQ1_0:
-+            return dequantize_row_tq1_0_cuda;
-+        case GGML_TYPE_TQ2_0:
-+            return dequantize_row_tq2_0_cuda;
-         case GGML_TYPE_Q2_K:
-             return dequantize_row_q2_K_cuda;
-         case GGML_TYPE_Q3_K:
 diff --git a/ggml/src/ggml-cuda/dequantize.cuh b/ggml/src/ggml-cuda/dequantize.cuh
-index a8cf54eb5..bb245e930 100644
+index 41bd677..311c44e 100644
 --- a/ggml/src/ggml-cuda/dequantize.cuh
 +++ b/ggml/src/ggml-cuda/dequantize.cuh
-@@ -448,6 +448,34 @@ static __device__ __forceinline__ void dequantize_iq4_xs(const void * vx, const
-     }
- }
- 
-+// TQ1_0 / TQ2_0 (ternary): 64 threads per block, 4 values each; value = (trit - 1) * d as in ggml-quants.c
-+template<typename dst_t>
-+static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
-+    const block_tq1_0 * x = (const block_tq1_0 *) vx + ib;
-+
-+    const float d = __half2float(x->d);
-+#pragma unroll
-+    for (int k = 0; k < 4; ++k) {
-+        const int e = tid + 64*k;
+@@ -483,6 +483,7 @@ static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const i
+ #pragma unroll
+     for (int k = 0; k < 4; ++k) {
+         const int e = tid + 64*k;
 +        yy[e] = ggml_cuda_cast<dst_t>((float) (ggml_cuda_tq1_0_trit(x, e) - 1) * d);
-+    }
-+}
-+
-+template<typename dst_t>
-+static __device__ __forceinline__ void dequantize_tq2_0(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
-+    const block_tq2_0 * x = (const block_tq2_0 *) vx + ib;
-+
-+    // value 128*h + 32*l + m is bits 2l..2l+1 of qs[32*h + m]; thread tid takes byte tid
-+    const int     h = tid / 32;
-+    const int     m = tid % 32;
-+    const uint8_t q = x->qs[tid];
-+    const float   d = __half2float(x->d);
-+#pragma unroll
-+    for (int l = 0; l < 4; ++l) {
-+        yy[128*h + 32*l + m] = ggml_cuda_cast<dst_t>((float) (((q >> (2*l)) & 3) - 1) * d);
-+    }
-+}
-+
- template<typename dst_t>
- static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
- 
-diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
-index 16421bb49..0bf2444ce 100644
---- a/ggml/src/ggml-cuda/getrows.cu
-+++ b/ggml/src/ggml-cuda/getrows.cu
-@@ -369,6 +369,14 @@ static void ggml_cuda_get_rows_switch_src0_type(
-             get_rows_cuda_q<QK8_0, QR8_0, dequantize_q8_0>(src0_d, src1_d, dst_d,
-                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
-             break;
-+        case GGML_TYPE_TQ1_0:
-+            get_rows_cuda_kq<64, dst_t, dequantize_tq1_0<dst_t>>(src0_d, src1_d, dst_d,
-+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
-+            break;
-+        case GGML_TYPE_TQ2_0:
-+            get_rows_cuda_kq<64, dst_t, dequantize_tq2_0<dst_t>>(src0_d, src1_d, dst_d,
-+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
-+            break;
-         case GGML_TYPE_Q2_K:
-             get_rows_cuda_kq<64, dst_t, dequantize_q2_K<dst_t>>(src0_d, src1_d, dst_d,
-                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
-@@ -474,6 +482,10 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-     const ggml_tensor * src0 = dst->src[0];
-     const ggml_tensor * src1 = dst->src[1];
- 
-+    if (src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) {
-+        ctx.tq_census[2]++;
-+    }
-+
-     cudaStream_t stream = ctx.stream();
- 
-     GGML_TENSOR_BINARY_OP_LOCALS
-diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 06521064f..558d46a24 100644
---- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -68,6 +68,7 @@
- #include "ggml-cuda/sumrows.cuh"
- #include "ggml-cuda/top-k.cuh"
- #include "ggml-cuda/mean.cuh"
-+#include "ggml-cuda/tq.cuh"
- #include "ggml-cuda/tsembd.cuh"
- #include "ggml-cuda/topk-moe.cuh"
- #include "ggml-cuda/unary.cuh"
-@@ -2226,6 +2227,84 @@ static const ggml_tensor * ggml_cuda_get_mul_mat_id_scale(const ggml_tensor * re
-     return scale;
+     }
  }
  
-+// TQ1_0 / TQ2_0 weights, one src1 column (tq.cu's vec kernel): gate + up + SWIGLU as one launch that writes the GLU,
-+// a matmul and the ADD of its result (the residual) as one launch that writes the ADD, or two or three matmuls over the
-+// same src1 (e.g. the K and V projections) as one launch.  Every row keeps its own
-+// unchanged dot product, and the GLU is computed as the GLU kernel does, so the results are those of the separate ops.
-+// Returns the index offset of the last fused node.  GGML_CUDA_TQ_FUSE=0: off.
-+static int ggml_cuda_tq_try_fuse(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
-+    static const bool on = [] { const char * e = getenv("GGML_CUDA_TQ_FUSE"); return e == nullptr || atoi(e) != 0; }();
-+    const ggml_tensor * node = cgraph->nodes[i];
-+    if (!on || node->op != GGML_OP_MUL_MAT || !ggml_cuda_mul_mat_tq_vec_ok(node)) {
-+        return 0;
-+    }
-+    const auto same = [&](const ggml_tensor * t) {
-+        return t->op == GGML_OP_MUL_MAT && (t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == node->src[1] &&
-+               t->src[0]->type == node->src[0]->type && t->src[0]->ne[0] == node->src[0]->ne[0] &&
-+               ggml_cuda_mul_mat_tq_vec_ok(t) && ggml_is_matrix(t->src[0]) && ggml_is_vector(t) && ggml_is_contiguous(t);
-+    };
-+    if (!same(node)) {
-+        return 0;
-+    }
-+    if (i + 2 < cgraph->n_nodes) {
-+        const ggml_tensor * mm1 = cgraph->nodes[i + 1];
-+        ggml_tensor       * glu = cgraph->nodes[i + 2];
-+        const ggml_op ops[3]    = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
-+        const int     out[1]    = { i + 2 };
-+        if (glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && !ggml_get_op_params_i32(glu, 1) &&
-+                glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) && same(mm1) &&
-+                ((glu->src[0] == node && glu->src[1] == mm1) || (glu->src[0] == mm1 && glu->src[1] == node)) &&
-+                ggml_are_same_shape(node->src[0], mm1->src[0]) && ggml_are_same_shape(glu, node) &&
-+                ggml_can_fuse_subgraph(cgraph, i, 3, ops, out, 1) && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out, 1)) {
-+            const ggml_tensor * mm[2] = { glu->src[0], glu->src[1] }; // gate, up
-+            ggml_cuda_mul_mat_tq_vec(*ctx, mm, 2, glu, nullptr);
-+            return 2;
-+        }
-+    }
-+
-+    // matmul + ADD (the residual): the sum is written by the matmul's threads, element by element, so the ADD may write in
-+    // place over its other operand, but not over the matmul's src1, which other thread blocks may still be reading
-+    if (i + 1 < cgraph->n_nodes) {
-+        ggml_tensor   * add    = cgraph->nodes[i + 1];
-+        const ggml_op   ops[2] = { GGML_OP_MUL_MAT, GGML_OP_ADD };
-+        const int       out[1] = { i + 1 };
-+        const ggml_tensor * res = add->src[0] == node ? add->src[1] : add->src[0];
-+        const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
-+            const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a), b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
-+            return a0 < b1 && b0 < a1;
-+        };
-+        if (add->op == GGML_OP_ADD && (add->src[0] == node || add->src[1] == node) && res != node &&
-+                add->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && ggml_are_same_shape(add, node) &&
-+                ggml_are_same_shape(res, add) && ggml_is_contiguous(add) && ggml_is_contiguous(res) &&
-+                ggml_can_fuse_subgraph(cgraph, i, 2, ops, out, 1) && !overlap(add, node->src[1]) && !overlap(res, node->src[1]) &&
-+                (!overlap(add, res) || add->data == res->data)) {
-+            const ggml_tensor * mm[1] = { node };
-+            ggml_cuda_mul_mat_tq_vec(*ctx, mm, 1, nullptr, add);
-+            return 1;
-+        }
-+    }
-+
-+    const ggml_tensor * mm[3] = { node, nullptr, nullptr };
-+    int n    = 1;
-+    int last = i;
-+    for (int j = i + 1; j < std::min(cgraph->n_nodes, i + 8) && n < 3; ++j) {
-+        const ggml_tensor * t = cgraph->nodes[j];
-+        if (ggml_cuda_is_view_or_noop(t)) {
-+            continue;
-+        }
-+        if (!same(t)) {
-+            break;
-+        }
-+        mm[n++] = t;
-+        last    = j;
-+    }
-+    if (n < 2) {
-+        return 0;
-+    }
-+    ggml_cuda_mul_mat_tq_vec(*ctx, mm, n, nullptr, nullptr);
-+    return last - i;
-+}
-+
- int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
- 
-     if (ggml_cuda_fusion_disabled()) {
-@@ -3019,6 +3098,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
-         return fused_node_count - 1;
-     }
- 
-+    // TQ1_0 / TQ2_0 decode (tq.cu): gate + up + SWIGLU, or two or three matmuls over the same src1, in one launch
-+    if (const int n_tq = ggml_cuda_tq_try_fuse(cuda_ctx, cgraph, i)) {
-+        return n_tq;
-+    }
-+
-     // Dual-output mmvq fusion (owned by mmvq.cu).  The row concat runs first (the submitter's order, measured identical to
-     // the reverse on gfx1100/gfx1201 -- see the block-15 notes in patches/README.md): it appends the rows of two more
-     // same-src1 matmuls to the largest weight's launch, while the dual-output keeps the equal-height pair it owns.
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8a303f797..e2b133686 100644
+index 54cba3c..eab4a96 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -47,6 +47,7 @@
- #include "ggml-cuda/mmq-few.cuh"
+@@ -46,6 +46,7 @@
  #include "ggml-cuda/mmvf.cuh"
  #include "ggml-cuda/mmvq.cuh"
+ #include "ggml-cuda/ggml-cuda-gdn-arms.cuh"   // the GDN family's SSM fusion arms (patch-restructure T4: H-1)
 +#include "ggml-cuda/tq.cuh"
  #include "ggml-cuda/mmvq-wmma.cuh"
  #include "ggml-cuda/moe-weighted-reduction.cuh"
  #include "ggml-cuda/mmf32.cuh"
-@@ -1878,6 +1879,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
-                           (unsigned long long) gdn_norm_gate_census[1], (unsigned long long) gdn_norm_gate_census[2]);
-         }
-     }
-+    {
-+        static const bool census = [] { const char * e = getenv("GGML_CUDA_TQ_CENSUS"); return e != nullptr && atoi(e) != 0; }();
-+        if (census) {
-+            GGML_LOG_WARN("TQ_CENSUS dev=%d mul_mat small=%llu mma=%llu get_rows=%llu vec=%llu vec_fused=%llu\n", device,
-+                          (unsigned long long) tq_census[0], (unsigned long long) tq_census[1], (unsigned long long) tq_census[2],
-+                          (unsigned long long) tq_census[3], (unsigned long long) tq_census[4]);
-+        }
-+    }
-     h2d_stage_free();
- 
-     for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
-@@ -7663,6 +7672,11 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
- static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -6268,6 +6269,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      GGML_TENSOR_BINARY_OP_LOCALS
  
-+    if (src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) {
+     if (src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) {
 +        ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);   // supports_op admits only what it takes (tq.cuh)
-+        return;
-+    }
-+
-     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
          return;
-     }
-@@ -10566,6 +10580,42 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
-             i = j + 2;
-         }
- 
-+        // TQ1_0 / TQ2_0, 1-token graphs, attention without a Q norm (Llama, BitNet): the model graph runs the Q projection and
-+        // its RESHAPE + ROPE before the V and K projections over the same input, so the decode fusion
-+        // (ggml_cuda_tq_try_fuse) could take only V and K.  Move the V / K projections (MUL_MAT + the RESHAPE / VIEW of
-+        // them, which read none of the Q nodes) directly behind the Q projection: the same nodes, one stream, so the
-+        // results are bit-identical.  Structural only.  GGML_CUDA_TQ_FUSE=0: off.
-+        static const bool tq_fuse = [] { const char * e = getenv("GGML_CUDA_TQ_FUSE"); return e == nullptr || atoi(e) != 0; }();
-+        for (int i = 0; tq_fuse && i + 3 < cgraph->n_nodes; ++i) {
-+            ggml_tensor ** n = cgraph->nodes;
-+            const auto is_tq_mm = [&](const ggml_tensor * t) {
-+                return t->op == GGML_OP_MUL_MAT && t->ne[1] == 1 && t->src[1] == n[i]->src[1] &&
-+                       (t->src[0]->type == GGML_TYPE_TQ1_0 || t->src[0]->type == GGML_TYPE_TQ2_0);
-+            };
-+            if (!is_tq_mm(n[i]) || n[i + 1]->op != GGML_OP_RESHAPE || n[i + 1]->src[0] != n[i] ||
-+                    n[i + 2]->op != GGML_OP_ROPE || n[i + 2]->src[0] != n[i + 1]) {
-+                continue;
-+            }
-+            int j   = i + 3;
-+            int nmm = 0;
-+            for (; j < std::min(cgraph->n_nodes, i + 11); ++j) {
-+                const ggml_tensor * t = n[j];
-+                bool view_of_moved = false;
-+                for (int k = i + 3; k < j && !view_of_moved; ++k) {
-+                    view_of_moved = (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] == n[k] && n[k]->op == GGML_OP_MUL_MAT;
-+                }
-+                if (is_tq_mm(t)) {
-+                    ++nmm;
-+                } else if (!view_of_moved) {
-+                    break;
-+                }
-+            }
-+            if (nmm > 0) {
-+                std::rotate(n + i + 1, n + i + 3, n + j);
-+                i = j - 1;
-+            }
-+        }
-+
-         // Small projections and a larger one over the same input (Qwen3.5/3.6 GDN: ssm_beta and ssm_alpha, 32 rows, then
-         // the attn_gate z projection a few nodes later): from the first MUL_MAT of <= 256 rows, gather the later MUL_MATs
-         // with the same activation, weight type and K (any number of small ones, one larger one) directly after it, so
-@@ -11405,6 +11455,13 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
- }
- 
+     if (nodes[node_idx]->op == GGML_OP_ARGSORT) {
+         args.delayed_softmax = true;
+@@ -10439,6 +10441,10 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
  // TODO: move these functions here
-+// TQ1_0 / TQ2_0 (ternary) weights on the GPU: MUL_MAT (tq.cu, bit-identical to the CPU backend's x86 AVX2 path) and
-+// GET_ROWS.  GGML_CUDA_TQ=0: not supported, so the weights stay in host memory and the CPU backend runs them, as before.
-+static bool ggml_cuda_tq_on() {
+ // GET_ROWS.  GGML_CUDA_TQ=0: not supported, so the weights stay in host memory and the CPU backend runs them, as before.
+ static bool ggml_cuda_tq_on() {
 +    static const bool on = [] { const char * e = getenv("GGML_CUDA_TQ"); return e == nullptr || atoi(e) != 0; }();
 +    return on;
 +}
@@ -453,49 +54,29 @@ index 8a303f797..e2b133686 100644
  static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
  
-@@ -11478,6 +11535,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
-                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
+@@ -10513,6 +10519,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
-+                if (a->type == GGML_TYPE_TQ1_0 || a->type == GGML_TYPE_TQ2_0) {
-+                    // MUL_MAT only: MUL_MAT_ID has no TQ path, its experts stay with the CPU backend
+                 if (a->type == GGML_TYPE_TQ1_0 || a->type == GGML_TYPE_TQ2_0) {
 +                    return ggml_cuda_tq_on() && op->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_tq_supported(a, b, op);
-+                }
+                 }
                  if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                      return false;
-                 }
-@@ -11544,6 +11605,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
-             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+@@ -10581,6 +10588,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_GET_ROWS:
              {
-+                if (op->src[0]->type == GGML_TYPE_TQ1_0 || op->src[0]->type == GGML_TYPE_TQ2_0) {
+                 if (op->src[0]->type == GGML_TYPE_TQ1_0 || op->src[0]->type == GGML_TYPE_TQ2_0) {
 +                    return ggml_cuda_tq_on();
-+                }
+                 }
                  switch (op->src[0]->type) {
                      case GGML_TYPE_F16:
-                     case GGML_TYPE_F32:
-diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 5b0c72c1d..8d9805ec5 100644
---- a/ggml/src/ggml-cuda/mmvq.cu
-+++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -375,8 +375,8 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
- }
- 
- bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
--    if (!ggml_is_quantized(type)) {
--        return false;
-+    if (!ggml_is_quantized(type) || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0) {
-+        return false; // TQ1_0 / TQ2_0: tq.cu
-     }
-     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
-     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
 diff --git a/ggml/src/ggml-cuda/tq.cu b/ggml/src/ggml-cuda/tq.cu
-new file mode 100644
-index 000000000..e61444692
---- /dev/null
+index e35d851..e5b532e 100644
+--- a/ggml/src/ggml-cuda/tq.cu
 +++ b/ggml/src/ggml-cuda/tq.cu
-@@ -0,0 +1,696 @@
+@@ -1,2 +1,693 @@
 +#include "tq.cuh"
++#include "dequantize.cuh"     // ggml_cuda_tq1_0_trit: the F2 TQ trit decoder (patch-restructure T4)
 +#include "mma.cuh"
 +#include "unary.cuh"
 +#include "vecdotq.cuh"
@@ -533,7 +114,6 @@ index 000000000..e61444692
 +#define TQ_MMA_BM      (16*TQ_MMA_WARPS) // MMA kernel: weight rows per thread block
 +#define TQ_MMA_BN      16         // MMA kernel: src1 columns per thread block
 +
-+// Weight blocks the small-batch and vec kernels load ahead: more only crowds the caches (TQ1_0 has more decoding to cover).
 +template <ggml_type type> static constexpr __device__ int tq_unroll() { return type == GGML_TYPE_TQ1_0 ? 2 : 1; }
 +
 +// src1 as quantize_row_q8_K_ref quantizes it, stored lane-major: q[32L + 4k + r] is value 32k + 4L + r, bsum[L] the sum of
@@ -1053,7 +633,7 @@ index 000000000..e61444692
 +    }
 +}
 +
-+bool ggml_cuda_mul_mat_tq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+ bool ggml_cuda_mul_mat_tq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 +    if (src0->type != GGML_TYPE_TQ1_0 && src0->type != GGML_TYPE_TQ2_0) {
 +        return false;
 +    }
@@ -1071,7 +651,6 @@ index 000000000..e61444692
 +    cudaStream_t stream = ctx.stream();
 +
 +    const int  cc  = ggml_cuda_info().devices[ctx.device].cc;
-+    // elsewhere the small-batch kernel takes every batch; TQ1_0's MMA path converts the whole weight flat
 +    // (below), so a weight that is not contiguous keeps the small-batch kernel there instead of asserting.
 +    const bool mma = ne11 > TQ_SMALL_MAX && GGML_CUDA_CC_IS_RDNA4(cc) &&
 +        (type != GGML_TYPE_TQ1_0 || ggml_is_contiguous(src0));
@@ -1107,7 +686,6 @@ index 000000000..e61444692
 +    const ggml_tensor * src0 = mm->src[0];
 +    const ggml_tensor * src1 = mm->src[1];
 +    return mm->op == GGML_OP_MUL_MAT && ggml_cuda_mul_mat_tq_supported(src0, src1, mm) && src1->ne[1] == 1 &&
-+        (size_t) (src0->ne[0]/QK_K)*sizeof(block_q8_tq) <= TQ_VEC_SMEM;
 +}
 +
 +template <ggml_type type, bool glu>
@@ -1118,7 +696,6 @@ index 000000000..e61444692
 +    const ggml_tensor * dst  = mm[0];
 +    const int nb   = src0->ne[0]/QK_K;
 +    const int rows = glu ? a.row_end[0] : a.row_end[n - 1];
-+    // the thread blocks take turns on the row groups, so that fewer of them quantize src1
 +    const int  rows_f = TQ_VEC_THREADS/TQ_LANES;
 +    const int  nsm    = ggml_cuda_info().devices[ctx.device].nsm;
 +    const dim3 grid(std::min((rows + rows_f - 1)/rows_f, TQ_VEC_BPSM*nsm), 1, src1->ne[2]*src1->ne[3]);
@@ -1160,7 +737,7 @@ index 000000000..e61444692
 +    }
 +}
 +
-+void ggml_cuda_mul_mat_tq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+ void ggml_cuda_mul_mat_tq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 +    GGML_TENSOR_BINARY_OP_LOCALS;
 +    GGML_ASSERT(ggml_cuda_mul_mat_tq_supported(src0, src1, dst));
 +
@@ -1192,27 +769,23 @@ index 000000000..e61444692
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/tq.cuh b/ggml/src/ggml-cuda/tq.cuh
-new file mode 100644
-index 000000000..1cd38146d
---- /dev/null
+index 4e9b111..976099b 100644
+--- a/ggml/src/ggml-cuda/tq.cuh
 +++ b/ggml/src/ggml-cuda/tq.cuh
-@@ -0,0 +1,23 @@
+@@ -1,2 +1,20 @@
 +#pragma once
 +
 +#include "common.cuh"
 +
-+// TQ1_0 / TQ2_0 (ternary) MUL_MAT.  The result is bit-identical to the CPU backend's x86 AVX2 path
-+// (ggml_vec_dot_tq{1,2}_0_q8_K after quantize_row_q8_K_ref), for every batch size:
 +//   - src1 is quantized to Q8_K exactly as quantize_row_q8_K_ref does (no contraction: mul, then add of the rounding constant);
 +//   - per 256-value block, the integer dot is split into the CPU's eight 32-bit lanes (lane L takes the values whose index
 +//     mod 32 is 4L..4L+3, minus the Q8_K bsums of values 32L..32L+31), each lane accumulated over the blocks with one
 +//     UNFUSED mul and add by (y.d * x.d) -- the CPU's mul/add is not contracted into an fma, see tq.cu -- and the eight
 +//     lanes summed in hsum_float_8's order.
-+bool ggml_cuda_mul_mat_tq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+ bool ggml_cuda_mul_mat_tq_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 +
-+void ggml_cuda_mul_mat_tq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ void ggml_cuda_mul_mat_tq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 +
-+// Decode (one src1 column): whether mm can take the vec kernel, and the vec kernel for n = 1..3 such matmuls over the
 +// same src1 in one launch (the rows of each unchanged); or with glu (n = 2: gate, up) the SWIGLU of the two, written to
 +// glu; or with add (n = 1) the ADD of the result and add's other operand, written to add.  The fused results are those
 +// of the separate ops on this backend, bit for bit.

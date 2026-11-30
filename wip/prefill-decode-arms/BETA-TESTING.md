@@ -1,4 +1,7 @@
-# BETA-TESTING — `beta/prefill-decode-arms` (the two-arm server)
+# TEST LADDER (historical) — `wip/prefill-decode-arms` (the two-arm server)
+
+**NOT APPLYABLE at r383**: the candidate is cut against the r382 tree and `wip/` is never applied.  This
+checklist is kept as the test ladder a re-port has to satisfy; see the STATUS block in `README.md`.
 
 Run the ladder **in order**; each arm is one GPU job, never two at once.  Expect ~20 minutes for A1-A6 on a
 2-GPU box, plus the build.  Report back the block at the end of §5 — the numbers are what decides whether this is
@@ -27,7 +30,7 @@ git checkout 919794500
 bash "$DELIVERY/scripts/apply-all.sh" --include-beta .
 ```
 
-It must print `Applied tip: 5e844cbc6 (...)`, then apply `beta/prefill-decode-arms/prefill-decode-arms.patch` (ONE
+It must print `Applied tip: 5e844cbc6 (...)`, then apply `wip/prefill-decode-arms/prefill-decode-arms.patch` (ONE
 patch), then:
 
 ```

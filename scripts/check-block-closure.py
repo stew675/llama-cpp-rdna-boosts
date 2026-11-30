@@ -57,9 +57,10 @@ USAGE
     exit 0 = closed OR within the ratchet, exit 1 = ABOVE the ratchet (a NEW inversion), exit 2 = usage/parse
 
 THE RATCHET (T6, 2026-11-29)
-    The r382 set carries 32 inversions (49 until the 2026-11-29 correction) and the re-cut (T7) must drive them
+    The r382 set carries 32 inversions (31 since the 2026-11-30 PARAM_RE second scope; 49 until the 2026-11-29
+    correction) and the re-cut (T7) must drive them
     to 0.  A hard gate from day one would redden every push in between -- and a red gate is one people skip --
-    while destroying T7's signal for "this inversion is mine".  So the default fails only when the count GROWS (`RATCHET_VIOLATIONS` = 32) and
+    while destroying T7's signal for "this inversion is mine".  So the default fails only when the count GROWS (`RATCHET_VIOLATIONS` = 31) and
     `--strict` (= `--max-violations 0`) is the acceptance form.  `validate-set.sh` runs the ratchet by default
     and `BLOCK_CLOSURE_STRICT=1` runs `--strict`.
 """
@@ -201,7 +202,14 @@ FIELD_RE  = re.compile(r'^\s*(?:[A-Za-z_][\w:<>,\*&\s]*?)\b([A-Za-z_]\w{3,})\s*(
 # a delivery struct field in one header and a *parameter* in `ggml.h`/`kv-pool.cu` prototypes (measured on the T7
 # cut: 10 of 17 FIELD rows).  Same class as the local-variable collisions `field_shaped` already excludes, one scope
 # out -- so the FIELD class ignores such names (a FIELD row that survives this is a real one).
-PARAM_RE  = re.compile(r'[({,]\s*(?:const\s+)?[A-Za-z_][\w:<>]*\s*[\*&]*\s*([A-Za-z_]\w{2,})\s*(?=[,)])')
+#
+# SECOND SCOPE (2026-11-30, T7 tail): a prototype's parameter list is usually ONE PER LINE in this tree, so the
+# delimiter before the type is the LINE START, not a `(` or `,` (`struct ggml_tensor  * pool_k,` is a line of its
+# own).  `\A` is that delimiter, and a multi-word type needs its FIRST word (`struct`/`class`/`enum`/`union`/
+# `typename`) allowed ahead of the type token.  Without these two, `pool_k`/`pool_v` registered as 0012's struct
+# fields and six rows survived that are a name collision, not a dependency (measured: 18 -> 12, no r382 change).
+PARAM_RE  = re.compile(r'(?:[({,]|\A)\s*(?:(?:struct|class|enum|union|typename)\s+)?(?:const\s+)?'
+                       r'[A-Za-z_][\w:<>]*\s*[\*&]*\s*([A-Za-z_]\w{2,})\s*(?=[,)])')
 ENV_RE    = re.compile(r'(?:getenv|env_int|env_str|GGML_ENV_STR|GGML_ENV_I32)\s*\(\s*"([A-Za-z_]\w{3,})"')
 OPT_RE    = re.compile(r'"(--[a-z0-9][a-z0-9-]{2,})"')
 INCLUDE_RE= re.compile(r'^\s*#\s*include\s+"([^"]+)"')

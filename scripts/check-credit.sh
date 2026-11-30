@@ -15,8 +15,19 @@
 #   HARD  * every `landed in` block of a row exists as `patches/NNNN-*.patch`, and every artifact exists as
 #         `optional/<dir>/01NN-*.patch`;
 #   HARD  * the credit form a row claims is really in that patch: `author` -> the patch's `From:` line carries that
-#         name; `co-author` -> the patch has a `Co-authored-by:` line carrying that name; `none` is the recorded
-#         debt and is allowed (it is REPORTED, never silently dropped);
+#         name; `co-author` -> the patch has a `Co-authored-by:` line carrying that name; `reported`/`suggested` ->
+#         the matching trailer; `register` -> recorded in CONTRIBUTORS.md ONLY, with no trailer claimed (see below);
+#         `none` is the recorded debt and is allowed (it is REPORTED, never silently dropped);
+#
+# THE `register` FORM (r383, 2026-11-29 -- the maintainer's decision)
+#   The r383 layer re-cut renumbers the blocks so that a block is a LAYER (`LAYER-MAP.md` §7), and each layer block
+#   mixes lines from several old feature blocks, so a per-block `Co-authored-by:` would have to list most of the
+#   register on several blocks at once -- noise, not credit.  The maintainer's decision: the r383 set carries NO
+#   per-block trailers; `CONTRIBUTORS.md` IS the record.  `register` says exactly that, so the row is neither a
+#   trailer claim (which the check would verify) nor debt (which the next message re-cut is expected to pay).  The
+#   `author` form is still used for a block that IS whole-cloth one person's work (block 0009, the TQ1_0/TQ2_0 path
+#   of contributor PR #358: a `From:` line, no message noise), and the optional artifacts keep their trailers
+#   because those commits were carried through the re-cut verbatim.
 #   INFO  * the debt rows are printed, because they are the list the next message re-cut pays;
 #   INFO  * `--strict` turns the debt into a failure (use it once `TODO` #392 has cleared the list; it is not yet
 #         wired into validate-set, so a release is never red for a credit trailer it never had).
@@ -81,8 +92,8 @@ while IFS='|' read -r _ c_who c_what c_where c_ev c_credit _; do
     [ -n "$ident" ] || ident="$name"
 
     case "$credit" in
-        author|co-author|reported|suggested|none) ;;
-        *) bad "row $row_no ($name): unknown credit form '$credit' (author | co-author | reported | suggested | none)"; continue ;;
+        author|co-author|reported|suggested|register|none) ;;
+        *) bad "row $row_no ($name): unknown credit form '$credit' (author | co-author | reported | suggested | register | none)"; continue ;;
     esac
 
     case "$where" in
@@ -110,6 +121,8 @@ while IFS='|' read -r _ c_who c_what c_where c_ev c_credit _; do
         suggested)
             grep -qiF "$ident" <(grep -iE "^Suggested-by: " "$p" || true) ||
                 { debt=$((debt + 1)); note "  debt: $name ($credit) -> $(basename "$p") (no Suggested-by: yet; TODO #392)"; } ;;
+        register)
+            : ;;   # recorded in the register only; r383 carries no per-block trailers (see the note above)
         none)
             debt=$((debt + 1))
             note "  debt: $name -> $(basename "$p") (no trailer yet; TODO #392 pays it at the next message re-cut)" ;;

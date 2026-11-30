@@ -1,0 +1,2154 @@
+From fb0cc4188f2984a446a8a45155679df2fd9baba7 Mon Sep 17 00:00:00 2001
+From: rdna-boosts recut <recut@local>
+Date: Sun, 29 Nov 2026 23:47:53 -0600
+Subject: [PATCH 13/18] rdna-boosts: block 0013: the MTP draft family: adaptive
+ draft depth, the draft vocabulary subset, the draft reserve
+
+---
+ common/common.h                |   5 +
+ common/draft-reserve.cpp       | 282 ++++++++++
+ common/draft-reserve.h         |  53 ++
+ common/speculative-adaptive.h  | 142 +++++
+ common/speculative.cpp         | 912 ++++++++++++++++++++++++++++++---
+ common/speculative.h           |  49 +-
+ src/llama-context.cpp          |   2 +
+ src/llama-model.cpp            | 141 ++++-
+ tests/test-mtp-draft-vocab.cpp |  14 +
+ 9 files changed, 1519 insertions(+), 81 deletions(-)
+ create mode 100644 common/draft-reserve.cpp
+ create mode 100644 common/draft-reserve.h
+ create mode 100644 common/speculative-adaptive.h
+
+diff --git a/common/common.h b/common/common.h
+index 249f097..d4021b8 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -344,6 +344,8 @@ struct common_params_model {
+ struct common_params_speculative_draft {
+     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
+     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
++    int32_t n_min_adaptive = 3; // minimum adaptive MTP draft depth (the default cold start is three steps below --spec-draft-n-max, bounded by this floor)
++    int32_t n_start        = 0; // explicit initial adaptive MTP draft depth; 0 = the default (clamped to [n_min_adaptive, n_max])
+ 
+     float p_split = 0.1f; // speculative decoding split probability
+     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+@@ -364,6 +366,9 @@ struct common_params_speculative_draft {
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
++    bool cache_type_k_set = false;
++    bool cache_type_v_set = false;
++    int32_t mtp_vocab = 0;
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+ 
+diff --git a/common/draft-reserve.cpp b/common/draft-reserve.cpp
+new file mode 100644
+index 0000000..befd8e4
+--- /dev/null
++++ b/common/draft-reserve.cpp
+@@ -0,0 +1,282 @@
++#include "draft-reserve.h"
++
++#include "log.h"
++
++#include "gguf.h"
++
++#include "../src/llama-ext.h"
++
++#include <algorithm>
++#include <cstring>
++#include <vector>
++
++// ---------------------------------------------------------------------------------------------
++// wip/slab-transient-absorption (step 1): the draft reserve, derived instead of assumed.
++//
++// The slab holds back `headroom + aux` at creation; the speculative draft context is created afterwards,
++// so its VRAM comes out of that reserve (measured: 3 584 MiB on the field config, 4 000 MiB for the same
++// draft at `-c 204800`).  The flat constant is exactly the first and short for the second, and the reserve
++// cannot be revised once the slab is mapped -- so an UNDER-estimate is what must be avoided (an outside
++// `cudaMalloc` aborting is the failure mode; a surplus is reclaimed by `slab_extend`).
++//
++// Terms, and how each is obtained:
++//   weights : the draft GGUF's total tensor bytes, EXACT (mmap mode, all layers on the device).  This is
++//             the dominant term (2 647 MiB of the 3 584 measured) and the part that differs between draft
++//             models, so it is the piece worth deriving per model.  A draft with some layers on the CPU
++//             only over-estimates, which is the safe direction.
++//   kv      : `n_ctx` tokens x (k + v) per KV layer, at the REAL element size of the KV types in use, plus
++//             any declared indexer key cache at f32 (the QSA/indexer caches are not covered by `-ctk`).
++//             KV layers = `nextn_predict_layers` when the GGUF declares an MTP head (the head only ever
++//             holds its own layer's KV), else `block_count` for a standalone draft model.
++//   compute : the draft context's compute buffer.  NOT derivable without building a graph; it is read back
++//             MEASURED from the context's `sched_reserve`, and it grows with the draft's CONTEXT in 256 MiB
++//             lumps -- 0.75 GiB at <= 65536 cells up to 1.75 GiB at 262144 on the field config
++//             (2026-11-04, gfx1201, Flash-Next GSQ-RCO IQ3_S + its shared MTP head, `-ub 4096`, q8_0 KV,
++//             per device) -- so the estimate uses the measured 768 MiB FLOOR, not a flat tier.
++//
++// Calibration (2026-10-17, gfx1201, `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, qwen4exp MTP head,
++// q8_0 KV): weights 2 647 (GGUF) + kv 300/459 (this function, `-c 131072`/`-c 204800`) + compute 1 024 +
++// slack 192 = 4 163 / 4 322 MiB against a MEASURED 3 584 / 4 000.  It over-estimates by ~550 / ~320 MiB:
++// the compute term is the biggest single reason (the real buffer is 512-768 MiB at the `-c 16384` that
++// calibration used, which is why the floor below is the measured MINIMUM and not the field value), and
++// over-estimating is the intended bias -- `slab_extend` reclaims a surplus once the draft is resident.
++// ---------------------------------------------------------------------------------------------
++
++namespace {
++
++// A conservative f32 element size for a cache whose dtype the GGUF does not pin (the indexer K cache is
++// not covered by `-ctk`; treating it as f32 keeps the term an upper bound).
++constexpr size_t F32_BYTES = 4;
++
++// Bytes per element of a block-quantised row: keep the fraction (q8_0 is 34/32 = 1.0625, not 2 -- rounding
++// the block ratio up to a whole byte doubles the KV term for every quantised cache type).
++double type_bytes_per_elem(ggml_type t) {
++    const size_t bs = ggml_blck_size(t);
++    if (bs == 0) {
++        return (double) F32_BYTES;
++    }
++    return (double) ggml_type_size(t) / (double) bs;
++}
++
++// uint-ish scalar or the max of an array (per-layer `head_count_kv` is an array in some models).
++bool read_u32_max(const gguf_context * g, const std::string & key, uint32_t & out) {
++    const int64_t id = gguf_find_key(g, key.c_str());
++    if (id < 0) {
++        return false;
++    }
++    switch (gguf_get_kv_type(g, id)) {
++        case GGUF_TYPE_UINT8:  out = gguf_get_val_u8 (g, id); return true;
++        case GGUF_TYPE_UINT16: out = gguf_get_val_u16(g, id); return true;
++        case GGUF_TYPE_UINT32: out = gguf_get_val_u32(g, id); return true;
++        case GGUF_TYPE_UINT64: out = (uint32_t) gguf_get_val_u64(g, id); return true;
++        case GGUF_TYPE_INT32:  out = (uint32_t) gguf_get_val_i32(g, id); return true;
++        case GGUF_TYPE_INT64:  out = (uint32_t) gguf_get_val_i64(g, id); return true;
++        case GGUF_TYPE_ARRAY: {
++            const uint32_t n = (uint32_t) gguf_get_arr_n(g, id);
++            if (n == 0) {
++                return false;
++            }
++            uint32_t mx = 0;
++            switch (gguf_get_arr_type(g, id)) {
++                case GGUF_TYPE_UINT32: {
++                    const uint32_t * d = (const uint32_t *) gguf_get_arr_data(g, id);
++                    for (uint32_t i = 0; i < n; ++i) mx = std::max(mx, d[i]);
++                    break;
++                }
++                case GGUF_TYPE_INT32: {
++                    const int32_t * d = (const int32_t *) gguf_get_arr_data(g, id);
++                    for (uint32_t i = 0; i < n; ++i) mx = std::max(mx, (uint32_t) d[i]);
++                    break;
++                }
++                default:
++                    return false;
++            }
++            out = mx;
++            return true;
++        }
++        default:
++            return false;
++    }
++}
++
++} // namespace
++
++common_draft_reserve common_draft_reserve_estimate(const std::string & path,
++                                                   uint32_t n_ctx,
++                                                   uint32_t n_ubatch,
++                                                   ggml_type type_k,
++                                                   ggml_type type_v,
++                                                   bool shares_model,
++                                                   uint32_t n_seq_max,
++                                                   bool kv_unified,
++                                                   int32_t draft_kv_window) {
++    common_draft_reserve r;
++
++    if (path.empty()) {
++        r.note = "no draft GGUF (shared / embedded MTP head): the weights are the target's, so this estimate"
++                 " does not apply";
++        return r;
++    }
++
++    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
++    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
++    if (g == nullptr) {
++        r.note = "could not read the draft GGUF metadata";
++        return r;
++    }
++
++    const int64_t ka = gguf_find_key(g, "general.architecture");
++    if (ka < 0) {
++        r.note = "draft GGUF has no general.architecture";
++        gguf_free(g);
++        return r;
++    }
++    const std::string arch = gguf_get_val_str(g, ka);
++
++    // --- weights: exact, the dominant term -----------------------------------------------------
++    size_t weights = 0;
++    const int64_t n_tensors = gguf_get_n_tensors(g);
++    for (int64_t i = 0; i < n_tensors; ++i) {
++        weights += gguf_get_tensor_size(g, i);
++    }
++    // a shared-weights draft (an embedded MTP head) owns no weights: it runs the target's nextn layer, and
++    // charging them again is what the flat constant did
++    r.weights = shares_model ? 0 : weights;
++
++    // `n_ctx == 0` means "from the model": estimating the KV with 0 would UNDER-estimate the reserve (the
++    // dangerous direction), so fall back to the context the draft itself declares as its trained maximum.
++    if (n_ctx == 0) {
++        uint32_t ctx_train = 0;
++        if (read_u32_max(g, arch + ".context_length", ctx_train) && ctx_train > 0) {
++            n_ctx = ctx_train;
++        }
++    }
++
++    // --- KV: needs the layer geometry ----------------------------------------------------------
++    uint32_t block_count = 0;
++    uint32_t n_nextn      = 0;
++    (void) read_u32_max(g, arch + ".nextn_predict_layers", n_nextn);   // absent for a standalone draft
++
++    // `shares_model` (an MTP draft with no GGUF of its own) is only right for a model that DECLARES its MTP
++    // head: qwen3.5/3.6/3.8 carry `nextn_predict_layers`, while qwen4exp/Flash-Next keeps its head in a
++    // separate `mtp-*.gguf` -- and that file's path is not known yet when this estimate runs, so reading the
++    // TARGET would charge 48 layers of KV to a draft the window does not even apply to.  Decline instead,
++    // and the caller keeps the flat constant.
++    if (shares_model && n_nextn == 0) {
++        r.note = "the model declares no embedded MTP head (nextn_predict_layers); keeping the flat constant";
++        gguf_free(g);
++        return r;
++    }
++
++    if (!read_u32_max(g, arch + ".block_count", block_count) || block_count == 0) {
++        r.note = "draft GGUF has no usable block_count";
++        gguf_free(g);
++        return r;
++    }
++    const uint32_t kv_layers = n_nextn > 0 ? n_nextn : block_count;
++
++    uint32_t k_len = 0;
++    uint32_t v_len = 0;
++    bool have_lens = read_u32_max(g, arch + ".attention.key_length", k_len) &&
++                     read_u32_max(g, arch + ".attention.value_length", v_len);
++    uint32_t n_head_kv = 1;
++    if (!read_u32_max(g, arch + ".attention.head_count_kv", n_head_kv) || n_head_kv == 0) {
++        n_head_kv = 1;
++    }
++    if (!have_lens) {
++        // fall back to n_embd / n_head (the per-head width) when the GGUF does not pin them
++        uint32_t n_embd = 0, n_head = 0;
++        if (!read_u32_max(g, arch + ".embedding_length", n_embd) ||
++            !read_u32_max(g, arch + ".attention.head_count", n_head) || n_head == 0) {
++            r.note = "draft GGUF does not declare attention key/value lengths";
++            gguf_free(g);
++            return r;
++        }
++        k_len = n_embd / n_head;
++        v_len = k_len;
++    }
++
++    // declared indexer key cache (QSA / DFlash-style sparse attention): one more k row per layer
++    uint32_t idx_len = 0, idx_heads = 0;
++    const bool have_indexer = read_u32_max(g, arch + ".attention.indexer.key_length", idx_len) &&
++                             read_u32_max(g, arch + ".attention.indexer.head_count", idx_heads);
++
++    // KV layers the draft OWNS.  A `shared_kv_layers` draft (gemma4-assistant) does not allocate its own K/V at
++    // all: llama_kv_cache's layer_share_cb reuses the TARGET's tensors (`layers.push_back(layer_share)`), and
++    // kv_size is overridden to the source cache's.  Charging the full KV for it reserved 18 022 MiB for a
++    // drafter that allocates 0 -- at the default 262144 context that is what starved the MoE arena to
++    // 13 752 MiB / 4564 slots (h=0.897, 41.0 t/s against 93.1 with the context pinned).
++    uint32_t n_shared = 0;
++    (void) read_u32_max(g, arch + ".attention.shared_kv_layers", n_shared);
++    const bool shares_kv = arch == "gemma4-assistant" || n_shared >= kv_layers;
++    const uint32_t kv_own = shares_kv ? 0 : kv_layers - n_shared;
++
++    gguf_free(g);
++
++    const double attn_per_tok = (double) kv_own * (double) n_head_kv *
++                                ((double) k_len * type_bytes_per_elem(type_k) +
++                                 (double) v_len * type_bytes_per_elem(type_v));
++    const double idx_per_tok  = have_indexer
++                              ? (double) kv_own * (double) idx_heads * (double) idx_len * (double) F32_BYTES
++                              : 0.0;
++    // +10 % for per-row block padding and the KQ-mask padding llama.cpp adds to the cell count.
++    //
++    // The MTP drafter's KV window (llama-ext.h) is honoured here for the same reason the cache takes it: the
++    // estimate is what the slab holds back in `aux_reserve`, so an un-windowed estimate leaves the freed VRAM
++    // unspent instead of handing it to the expert arena.
++    // The draft KV window applies ONLY to an embedded MTP head (`shares_model`), which is the cache
++    // `create_memory`'s plain kv_cache branch builds.  A separate draft GGUF (qwen4exp's `-md` MTP head) keeps
++    // its full `-c` cache, so sizing ITS reserve by the window under-charges it by (n_ctx - W) cells -- the
++    // direction the file's header calls dangerous.
++    //
++    // The cell count comes from `llama_spec_draft_kv_cells()`, the same function the cache itself uses, so the
++    // reserve cannot disagree with the allocation: under `--kv-unified` the window is granted per SEQUENCE and
++    // the cache is `(win + one batch) x n_seq_max` cells (issue #264).
++    //
++    // A per-STREAM cache (no `--kv-unified`) gets one `kv_size`-cell stream per sequence, so the TOTAL is
++    // `n_seq_max x` the returned per-stream count -- charging one stream for a multi-slot server would
++    // under-charge the reserve by `(n_seq_max - 1) x (win + n_ubatch)` cells (the direction the header calls
++    // dangerous).  An un-windowed estimate already returns `n_ctx` cells, which IS the total.
++    uint32_t draft_win = 0;
++    const uint32_t draft_cells = shares_model
++                               ? llama_spec_draft_kv_cells(n_ctx, n_ubatch, n_seq_max, kv_unified, draft_kv_window,
++                                                           &draft_win)
++                               : 0;
++    const size_t   kv_cells     = draft_cells != 0
++                                ? (size_t) draft_cells
++                                  * (size_t) (kv_unified ? 1u : std::max<uint32_t>(1, n_seq_max))
++                                : (size_t) n_ctx;
++    r.kv = (size_t) ((double) kv_cells * (attn_per_tok + idx_per_tok) * 1.10);
++
++    // --- compute + slack: measured, not assumed ------------------------------------------------
++    // A measured tier here was wrong in both directions: the draft context's compute buffer is read back
++    // MEASURED (`sched_reserve`'s per-backend size) and it grows with the draft's CONTEXT, so the old flat
++    // 512 MiB (`-ub 4096`) / 768 MiB (`-ub 6144`) pair -- both measured at `-c 16384` -- is 2-3.5x short at
++    // any context this config is actually run at.  Measured per device, same config as the header:
++    //
++    //     -c      : 32768 65536 98304 131072 163840 196608 204800 229376 262144
++    //     2 GPUs  :  .75   .75   1.00  1.00   1.25   1.25   1.50   1.50   1.75  GiB
++    //     1 GPU   :                         1.25 (at 204800)                     GiB
++    //
++    // It stays a FLOOR, because over-estimating is not free either: on a box with no VRAM left,
++    // `slab_extend` cannot reclaim a surplus and it stays unmapped.  Reserve the measured minimum plus the
++    // one term that does key on the target's ubatch (a wide ubatch measured +256 MiB at `-c 16384`); where
++    // the real buffer is larger the surplus is a placement question, not a reserve one.
++    r.compute = ((n_ubatch > 4096 ? (size_t) 1024 : (size_t) 768)) << 20;
++    r.slack   = (size_t) 192 << 20;   // measured ~135
++
++    r.total = r.weights + r.kv + r.compute + r.slack;
++    r.ok    = r.total > 0;
++
++    LOG_INF("%s: draft reserve estimate for '%s': weights %.0f + kv %.0f (%u x %u layers, %u kv heads,"
++            " %u/%u head dims, indexer %s%s) + compute %.0f + slack %.0f = %.0f MiB (n_ctx %u, kv cells %zu%s%s)\n",
++            __func__, path.c_str(),
++            (double) r.weights / 1048576.0, (double) r.kv / 1048576.0, kv_own, kv_layers, n_head_kv,
++            k_len, v_len, have_indexer ? "yes" : "no",
++            shares_kv ? ", KV shared with the target (0 owned)" : "",
++            (double) r.compute / 1048576.0, (double) r.slack / 1048576.0, (double) r.total / 1048576.0,
++            n_ctx, kv_cells, draft_cells != 0 ? ", MTP draft window" : "",
++            shares_model ? ", weights shared with the target (0 charged)" : "");
++
++    return r;
++}
+diff --git a/common/draft-reserve.h b/common/draft-reserve.h
+new file mode 100644
+index 0000000..675bc2c
+--- /dev/null
++++ b/common/draft-reserve.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++// wip/slab-transient-absorption (step 1): DERIVE the slab's auxiliary ("draft") reserve from the draft
++// model's own GGUF instead of the flat `LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT`.
++//
++// Background: the movable-boundary slab holds back `headroom + aux` at creation, and the MTP / speculative
++// draft context is created AFTER the slab, so its VRAM comes out of that reserve.  The reserve is a one-shot
++// decision (the slab's mapping cannot be reduced later), and getting it wrong is asymmetric:
++//   - too SMALL: the draft eats the headroom, the outside cushion collapses and an outside `cudaMalloc`
++//     aborts the run (the slab cannot unmap sub-ranges to help);
++//   - too LARGE: the surplus is reclaimed into the arena by `ggml_cuda_slab_extend` when the draft left more
++//     than `headroom` outside, so it mostly costs nothing.
++// Measured on the field config (2026-10-17): the draft's real footprint is 3 584 MiB at
++// `-ub 4096 -c 131072` and 4 000 MiB at `-ub 6144 -c 204800` -- the flat 3 584 constant is exactly the
++// first and ~416 MiB short for the second, which is why a long-context run needs a bigger reserve than the
++// constant implies.  The weights are 2 647 MiB of it (the draft GGUF's tensor bytes, exact); the rest is KV
++//
++// This estimate is deliberately CONSERVATIVE where the metadata is ambiguous (it returns `ok = false`
++// rather than guessing when a key it needs is missing, and the caller then keeps the constant).
++
++#include "ggml.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++struct common_draft_reserve {
++    size_t weights = 0;   // draft weights that must be resident on the device (sum of GGUF tensor bytes)
++    size_t kv      = 0;   // KV cache for `n_ctx`: attention k+v per layer + any declared indexer cache
++    size_t compute = 0;   // the draft context's compute buffer (a measured tier keyed on the ubatch)
++    size_t slack   = 0;   // the draft's own load / steady-state transients
++    size_t total   = 0;   // weights + kv + compute + slack  ->  MOE_EXPERT_CACHE_AUX_RESERVE_MIB
++
++    bool        ok   = false;   // false: the GGUF did not declare what we need -> keep the constant
++    std::string note;           // why it failed, for the log
++};
++
++// Estimate the post-slab VRAM `path` (a draft GGUF) will need for `n_ctx` with the given KV types.
++// `shares_model`: the draft runs the TARGET's weights (an embedded MTP head), so the weights term is 0 and
++// `path` is the target's GGUF -- the caller only passes `true` when the draft's KV window is active, so an
++// un-windowed run keeps the flat `LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT` it has always had.
++// `n_seq_max` / `kv_unified` size the MTP draft window the same way the cache does
++// (`llama_spec_draft_kv_cells()`): a unified cache holds every sequence in one stream, so its window is
++// granted per sequence and its cell count is `(win + one batch) x n_seq_max` (issue #264).
++common_draft_reserve common_draft_reserve_estimate(const std::string & path,
++                                                   uint32_t n_ctx,
++                                                   uint32_t n_ubatch,
++                                                   ggml_type type_k,
++                                                   ggml_type type_v,
++                                                   bool shares_model = false,
++                                                   uint32_t n_seq_max = 1,
++                                                   bool kv_unified = false,
++                                                   int32_t draft_kv_window = -1);
+diff --git a/common/speculative-adaptive.h b/common/speculative-adaptive.h
+new file mode 100644
+index 0000000..1f8e8a6
+--- /dev/null
++++ b/common/speculative-adaptive.h
+@@ -0,0 +1,142 @@
++#pragma once
++
++#include <algorithm>
++
++// Adaptive draft depth controller for MTP speculative decoding (draft-mtp-adaptive).
++//
++// Single credit-bucket state machine. Every verification result moves a bucket B
++// by (n_accepted - depth), except that a full accept (n_accepted >= depth) is
++// flipped to add max(1, n_accepted - 1) instead: a deeper or longer accept is
++// worth more, so climbing accelerates with depth.  Feeding another speculator's
++// rounds (ngram-mod) into this bucket was measured and is deliberately NOT done
++// (see common_speculative_impl_draft_mtp::accept): with this controller's
++// cap - 3 cold start the feed is a no-op, and a weak ngram win on novel content
++// is not evidence about the MTP content.  Any shortfall drains
++// depth - n_accepted, i.e. a miss of k tokens subtracts k. There is no special
++// case for truncated drafts: a p_min-truncated draft is just a miss of the
++// tokens it came up short, which keeps the controller honest about the depth
++// it actually holds.
++//
++// B starts at the drop pressure D = max(60, 10*depth) on every depth change.
++// When B reaches the cap T = D + climb_budget() the depth climbs one step; when
++// B falls to 0 the depth drops one step. The surplus above the cap (bounded at
++// the depth, so at most one step per update) carries into the new depth's
++// bucket, and a deficit below zero carries down the same way, instead of being
++// discarded.
++//
++// The bucket's drift (its expected change per verification round) is what
++// locates the right depth, and its zero-crossing lands on the throughput
++// optimum of every workload measured: code ~9, reasoning/prose/phase-switching
++// at the floor, verbatim recall at the ceiling. That is the property the credit
++// function above buys, and it needs no tuning. The constants do, because the
++// delivery's acceptance is higher than mainline's and therefore raises the
++// drift at every depth, which turns a careful upstream compromise into a
++// trigger-happy one at the top of the range:
++//
++//   * climb_budget grows with depth, 20 + 6*(depth - 1). A flat 20 is small
++//     enough that a lucky streak of full accepts fills the bucket, and because
++//     the credit grows with depth the next few accepts cascade the depth up
++//     several steps (measured: 9 -> 10 -> 11 -> 12 in 16 rounds after six
++//     consecutive full accepts at depth 8, then a slow drain back down). A
++//     depth-scaled budget makes the top of the range resist a streak the way
++//     the floor already does.
++//
++//   * drop_pressure is steeper, max(60, 10*depth) rather than max(20, 4*depth),
++//     which damps the slow 6 <-> 12 limit cycle the flat budget produced
++//     (measured 40 depth changes in 477 verification rounds, and each change
++//     costs a rollback and a re-draft).
++//
++//   * the cold start is cap - 3 rather than the floor. The expensive direction
++//     is the climb: off the floor a step costs ~20 net full accepts, and the
++//     controller burned a third of a 3000-token run reaching the plateau --
++//     which is the entire advantage of a higher ceiling. Settling *down* is
++//     cheap even for a workload whose equilibrium is the floor, because its
++//     drift is strongly negative up there, so starting near the plateau costs a
++//     reasoning or mixed workload almost nothing while a code workload starts
++//     on its optimum.  The start is only the entry point of the drift, so it
++//     can be overridden per context with --spec-draft-n-start (clamped to
++//     [floor, cap]) -- a workload generated at a deep context pays more for a
++//     wide verify batch than one generated shallow, and there the lower start
++//     wins.
++struct common_speculative_adaptive {
++    int n_cur    = 0; // current adaptive draft depth N
++    int n_bucket = 0; // accumulated bucket: net accepted surplus over the depth
++
++    // accumulated (n_cur - n_accepted) needed to drop one step from depth N
++    int drop_pressure(void) const {
++        return std::max(60, n_cur * 10);
++    }
++
++    // net full-accept-equivalents needed to climb one step from depth N; grows
++    // with depth so one lucky streak cannot cascade the depth upward
++    int climb_budget(void) const {
++        return 20 + 6 * (n_cur - 1);
++    }
++
++    // bucket cap: drop pressure plus the climb budget, so climbing from the
++    // reset point costs climb_budget() net full-accept-equivalents
++    int bucket_cap(void) const {
++        return drop_pressure() + climb_budget();
++    }
++
++    // cold start; the default is three steps below the ceiling, bounded by the
++    // floor, and n_start > 0 overrides it (--spec-draft-n-start, clamped to
++    // [floor, cap]); the drift then settles the depth in whichever direction the
++    // workload calls for
++    void reset(int n_max, int n_min_adaptive, int n_start = 0) {
++        const int cap   = std::max(1, n_max);
++        const int floor = std::max(1, n_min_adaptive);
++
++        n_cur    = n_start > 0 ? std::min(cap, std::max(floor, n_start))
++                               : std::min(cap, std::max(floor, cap - 3));
++        n_bucket = drop_pressure();
++    }
++
++    // feed one verification result from this implementation's own draft:
++    // n_accepted is the number of tokens the target accepted this round.  A
++    // round whose accepted draft came from another speculator (ngram-mod) is
++    // NOT fed -- see common_speculative_impl_draft_mtp::accept() and the note
++    // at the top of this file
++    void update(int n_accepted, int n_max, int n_min_adaptive) {
++        const int cap   = std::max(1, n_max);
++        const int floor = std::max(1, n_min_adaptive);
++
++        int delta;
++
++        if (n_accepted >= n_cur) {
++            delta = std::max(1, n_accepted - 1);
++        } else {
++            delta = n_accepted - n_cur;
++        }
++
++        n_bucket += delta;
++
++        // At the bucket boundaries adjust the current depth if possible. Otherwise
++        // both n_cur and n_bucket always get clamped to their minimum/maximum values.
++        // The surplus above the cap (clamped at the depth, so at most one climb per
++        // update) carries into the new depth's bucket, and a deficit below zero
++        // carries down the same way, instead of being discarded
++        if (n_bucket >= bucket_cap()) {
++            // At or above the high water mark
++            if (n_cur < cap) {
++                n_bucket = std::min(n_bucket, bucket_cap() + n_cur);
++                n_bucket -= bucket_cap();
++                n_cur++;
++                n_bucket += drop_pressure();
++            } else {
++                n_cur = cap;
++                n_bucket = bucket_cap();
++            }
++        } else if (n_bucket <= 0) {
++            // At or below low water mark
++            if (n_cur > floor) {
++                n_bucket -= drop_pressure();
++                n_cur--;
++                n_bucket += bucket_cap();
++            } else {
++                n_cur = floor;
++                n_bucket = 0;
++            }
++        }
++    }
++};
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index b40eb55..2d94d4c 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -9,6 +9,9 @@
+ #include "ngram-map.h"
+ #include "ngram-mod.h"
+ #include "sampling.h"
++#include "speculative-adaptive.h"
++
++#include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn_from (used by the MTP prompt-tail ingest)
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -30,6 +33,47 @@
+ #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
+ #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
+ 
++// A draft context's KV cache has to stay contiguous with the rows a process() call ingests into it: the batch
++// check requires the first ingested position to be the cache's seq_pos_max + 1.  It does not stay contiguous on
++// its own, because a prompt is routinely only partially reused - the slot keeps a prefix from an earlier task, so
++// the draft's rows end below the first row the new task ingests.  Two causes, one shape:
++//   - the ingest tail (LLAMA_DFLASH_INGEST_TAIL / LLAMA_MTP_INGEST_TAIL): the draft ingests only the last n_swa rows
++//     of the prompt, so a prefix kept from a shorter earlier prompt is entirely below the new prompt's window;
++//   - a restored context checkpoint, which can skip the task (and only the task) forward.
++// The stale prefix carries nothing - every row is older than the window of the prompt's end, so no later row can
++// attend to it - and dropping it makes the draft start a fresh run at the first ingested row, exactly as it does
++// for a first-ever prompt.  Only a strict (non-M-RoPE) draft needs that: the batch check lets an M-RoPE draft jump
++// forward, and those rows are attended while they are still inside the window, so nothing changes there.
++// The other direction (the draft ahead of the target, e.g. after a restore) is rejected by both rules, so the
++// overlapping tail is always trimmed - this call re-ingests those positions.
++static void spec_draft_align_cache(llama_context * ctx_dft, llama_seq_id seq_id, llama_pos pos_first, bool strict_pos) {
++    auto * mem = llama_get_memory(ctx_dft);
++    if (mem == nullptr || pos_first < 0) {
++        return;
++    }
++
++    const llama_pos pos_max = llama_memory_seq_pos_max(mem, seq_id);
++
++    if (pos_max < 0 || pos_max + 1 == pos_first) {
++        return;
++    }
++
++    if (pos_max + 1 > pos_first) {
++        const bool ok = llama_memory_seq_rm(mem, seq_id, pos_first, -1);
++        COM_DBG("%s: draft cache of sequence %d trimmed to %d (the batch starts at %d) - %s\n",
++                __func__, (int) seq_id, (int) pos_first, (int) pos_first, ok ? "ok" : "failed");
++        return;
++    }
++
++    if (!strict_pos) {
++        return;
++    }
++
++    const bool ok = llama_memory_seq_rm(mem, seq_id, -1, -1);
++    COM_DBG("%s: draft cache of sequence %d dropped its stale prefix (pos_max = %d, the batch starts at %d) - %s\n",
++            __func__, (int) seq_id, (int) pos_max, (int) pos_first, ok ? "ok" : "failed");
++}
++
+ // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
+ // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
+ static void spec_retune(
+@@ -70,19 +114,20 @@ static void spec_retune(
+ }
+ 
+ const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
+-    {"none",           COMMON_SPECULATIVE_TYPE_NONE},
+-    {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
+-    {"draft-eagle3",   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
+-    {"draft-mtp",      COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+-    {"draft-dflash",   COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
+-    {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+-    {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
+-    {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+-    {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
+-    {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+-    {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+-    {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
++    {"none",               COMMON_SPECULATIVE_TYPE_NONE},
++    {"draft-simple",       COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
++    {"draft-eagle3",       COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
++    {"draft-mtp",          COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
++    {"draft-mtp-adaptive", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE},
++    {"draft-dflash",       COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
++    {"draft-dspark",       COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
++    {"draft-dflash2",      COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
++    {"draft-lilicorr",     COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
++    {"ngram-simple",       COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
++    {"ngram-map-k",        COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
++    {"ngram-map-k4v",      COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
++    {"ngram-mod",          COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
++    {"ngram-cache",        COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+ };
+ 
+ static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
+@@ -172,6 +217,59 @@ bool common_speculative_are_compatible(
+ 
+ using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
+ 
++// TODO #234: verify-batch alignment across the sequences drafted in one call (see align_draft_caps()).
++//
++// `llama_memory_hybrid::init_batch()` splits a decode batch with `llama_batch_allocr::split_equal()`, which
++// takes one token per sequence set per round and STOPS when the shortest set runs out.  Every sequence that
++// verifies in the same step must therefore present the SAME row count (its sampled token plus its draft);
++// otherwise the longer sequence's drafted tail becomes a SECOND ubatch and the target model runs a full
++// extra pass for that one step.  Nothing in the fixed-depth path produced a difference (every slot drafted
++// `n_max`), but the adaptive controller holds a per-sequence depth, so two verifying slots routinely
++// disagree and one decode becomes two passes.  Measured on the r152 tree (Qwen3.8-27B UD-Q4_K_XL, 2x R9700
++// on the x8 root ports, `-sm tensor --parallel 2 --kv-unified -c 32768 -fa on`, greedy, `n_predict 400`):
++// two slots at DIVERGING adaptive depths aggregate 108.1 t/s against 145.6 t/s for two slots whose drafts are
++// the same length (73.5/57.5 vs 98.5/78.5 per slot), and at 3 GPUs 86.9 vs 132.2 t/s.  Same two prompts, so
++// the whole difference is the split.  Padding the shorter sequence to the same length is NOT an option: a
++// padded row advances the recurrent state in `mem_recr->prepare()`.
++//
++// So: a drafter that chooses its own length per sequence (`draft-mtp-adaptive`) aligns its sequences' caps to
++// one width in the call, which is `align_draft_caps()`.  It is deliberately NOT a cut of the finished drafts
++// to the shortest one: that was measured and it is a LOSS wherever the lengths differ because of CONTENT
++// rather than a cap.  On the reporter's own chain (`--spec-type ngram-mod,draft-dflash` with a DFlash2 draft,
++// 27B, 2 GPU, recall + prose, `-n 200`) the `min` cut fires on every step whose n-gram match is shorter than
++// the DFlash block, truncates the OTHER slot's good draft, and the pair aggregates 65.6 -> 61.7 t/s (-6 %)
++// while the prose slot's acceptance falls 74 % -> 50 %: splits 12 -> 1, and the lost proposals cost far more
++// than the removed pass.  The cut is right only for a mismatch a CAP caused (the band bound, or a slot that is
++// running out of tokens), which `align_draft_caps()` handles inside the one drafter whose caps those are.
++// Every part of it is inert with a single drafting sequence, which is every `llama-cli` / MTP gate run.
++static bool spec_align_enabled() {
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_SPEC_ALIGN");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    return enabled;
++}
++
++// the verify width the decode kernels serve from their small-batch families (MMVQ/MMVF, and the FA decode
++// tile); the aligned draft depth is bounded by it so a multi-slot verify batch does not leave them
++//
++// `LLAMA_SPEC_ALIGN_WIDTH_BAND` (default 16, 0/1 = off) applies only where there is no MoE expert-cache
++// arena: on a host-expert config the arena's own band replaces it (`band`, which answers a different
++// question -- how many rows the arena serves from VRAM -- and is 0 without one).  Measured on r184 (4
++// concurrent slots, `draft-mtp-adaptive`, `--spec-draft-n-max 7`, one binary): an unbounded depth of 7 per
++// slot (28-32 rows) costs 31.8 % on 35B-A3B 3 GPU, 27.5 % on qwen4exp 2 GPU and 9.5 % on dense 27B 3 GPU
++// against the same arms bounded at 16 rows; width 16 also beats width 8 on 3 of 4 fixed-depth shapes, so
++// 16 is the bound and not 8.  Inert with fewer than 3 drafting sequences (16 / 2 - 1 = 7 = a single
++// sequence's own cap).
++static int spec_align_width_band() {
++    static const int band = []() {
++        const char * env = getenv("LLAMA_SPEC_ALIGN_WIDTH_BAND");
++        const int v = env != nullptr ? atoi(env) : 16;
++        return v > 1 ? v : 0;
++    }();
++    return band;
++}
++
+ // state of an implementation of speculative decoding
+ //
+ // each implementation has a unique type and a state that is implementation-specific
+@@ -208,10 +306,17 @@ struct common_speculative_impl {
+ 
+     virtual bool process(const common_batch & batch) = 0;
+ 
++    // optional: the prompt of `seq_id` about to be processed ends at position `n_prompt` (exclusive)
++    virtual void set_prompt_end(llama_seq_id /*seq_id*/, llama_pos /*n_prompt*/) {}
++
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+ 
++    // optional: report a partial acceptance that the context could not apply
++    // (checkpoint-restore path); accept() will not be called for that round
++    virtual void accept_partial(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/) {}
++
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+@@ -1001,9 +1106,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+     int32_t     block_size    = 0;
+     llama_token mask_token_id = 0;
+ 
++    bool    is_mrope   = false;
++    bool    strict_pos = true;  // the draft's batch check requires consecutive positions (no M-RoPE jump)
++
+     // block-internal attention
+     bool causal_attn = false;
+ 
++    // every layer of the draft attends over a sliding window of n_swa positions: a prompt row older than the last n_swa
++    // positions of the prompt never reaches a draft, so it is not ingested (LLAMA_DFLASH_INGEST_TAIL=0: every row).
++    // Exact because DFlash sets LLAMA_SWA_TYPE_STANDARD unconditionally (src/models/dflash.cpp): the mask is
++    // p1 - p0 >= n_swa, so a prompt's last n_swa positions are exactly the rows a first generation row can attend to.
++    // (A LLAMA_SWA_TYPE_CHUNKED window reaches back to the chunk start -- up to 2*n_swa-1 -- and would need a wider tail.)
++    int32_t                ingest_window = 0;
++    std::vector<llama_pos> ingest_from;
++
+     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
+     uint32_t        target_layer_ids_n = 0;
+ 
+@@ -1065,10 +1181,25 @@ protected:
+ 
+         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
+ 
++        // LLAMA_DFLASH_INGEST_TAIL=0: ingest every prompt row.  DFlash's mask is a strict window, so only the
++        // prompt's last n_swa rows can reach a draft (see the field's comment above).
++        {
++            const char *  e     = getenv("LLAMA_DFLASH_INGEST_TAIL");
++            const int32_t n_swa = llama_model_n_swa(model_dft);
++            if ((e == nullptr || atoi(e) != 0) && n_swa > 0 && llama_model_n_layer_swa(model_dft) == llama_model_n_layer(model_dft)) {
++                ingest_window = n_swa;
++            }
++            ingest_from.assign(n_seq, 0);
++        }
++
+         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
+         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
+         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
+                 block_size, mask_token_id, target_layer_ids_n);
++        if (ingest_window > 0) {
++            LOG_INF("%s: - every layer has a %d-position window: a prompt is ingested from its last %d positions\n", __func__,
++                    ingest_window, ingest_window);
++        }
+     }
+ 
+     void init(const dflash_options & opt) {
+@@ -1089,6 +1220,14 @@ protected:
+         batch        = common_batch(ctx_dft);
+         batch_inject = common_batch(ctx_dft);
+ 
++        // embd batches on an M-RoPE draft carry 4 position rows per token
++        is_mrope = llama_model_rope_type(model_dft) == LLAMA_ROPE_TYPE_MROPE;
++        // an M-RoPE draft is the one context the batch check lets jump forward (see spec_draft_align_cache())
++        {
++            const llama_rope_type rope_type = llama_model_rope_type(model_dft);
++            strict_pos = rope_type != LLAMA_ROPE_TYPE_MROPE && rope_type != LLAMA_ROPE_TYPE_IMROPE;
++        }
++
+         smpls.resize(n_seq);
+         for (auto & s : smpls) {
+             common_params_sampling sparams;
+@@ -1126,6 +1265,14 @@ protected:
+                     [](int32_t a, int32_t b) { return a >= b; }) == target_layer_ids + target_layer_ids_n;
+ 
+             use_dev_features = opt.dev_features && ascending && (env == nullptr || atoi(env) != 0);
++            // The delivery's F1 forced the host path here when the target had host-resident MoE experts (-ncmoe)
++            // and more than one sequence: r163 measured the armed slab breaking the draft's device reads (draft
++            // acceptance near 0, one sequence or GGML_CUDA_SLAB=0 fine).  Re-measured on the re-based slab at R13
++            // (Flash-Next GSQ and 35B-A3B, -ncmoe 10 and 24, 2 slots, -sm layer): the device buffer and the host
++            // copies give identical acceptance (same accepted/generated counts, same mean block length) and the
++            // same wall time, so the guard is gone.  LLAMA_DFLASH_DEV=0 still forces the host path anywhere.
++            // LiliCorr passes dev_features = false in its options (it reads h_nextn back) and DFlash2/plain DFlash
++            // pass true, so the option alone carries the per-type rule.
+             if (use_dev_features) {
+                 llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+                 use_dev_features = llama_supports_embd_row(ctx_dft);
+@@ -1177,6 +1324,12 @@ public:
+         }
+     }
+ 
++    void set_prompt_end(llama_seq_id seq_id, llama_pos n_prompt) override {
++        if (ingest_window > 0 && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++            ingest_from[seq_id] = std::max<llama_pos>(0, n_prompt - ingest_window);
++        }
++    }
++
+     bool process(const common_batch & batch_in) override {
+         if (batch_in.size() <= 0) {
+             return true;
+@@ -1208,6 +1361,42 @@ public:
+             }
+         }
+ 
++        // prompt rows before the draft's window of the prompt's end are never attended to; a batch left with none (a
++        // long prompt's leading ubatches) returns before the wait on the target, so the target's ubatches stay queued
++        if (ingest_window > 0) {
++            bool any = false;
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                while (i_batch_beg[seq_id] >= 0 && i_batch_beg[seq_id] <= i_batch_end[seq_id] &&
++                       batch_in.tokens[i_batch_beg[seq_id]].pos[0] < ingest_from[seq_id]) {
++                    i_batch_beg[seq_id]++;
++                }
++                if (i_batch_beg[seq_id] > i_batch_end[seq_id]) {
++                    i_batch_beg[seq_id] = -1;
++                }
++                // generation reached (a row at the prompt end or later): later position shifts never skip rows
++                if (i_batch_end[seq_id] >= 0 && batch_in.tokens[i_batch_end[seq_id]].pos[0] >= ingest_from[seq_id] + ingest_window) {
++                    ingest_from[seq_id] = 0;
++                }
++                any = any || i_batch_beg[seq_id] >= 0;
++            }
++            if (!any) {
++                return true;
++            }
++        }
++
++        // The draft's cache must stay contiguous with the rows this call ingests: the batch check requires the first
++        // injected position to be the cache's seq_pos_max + 1.  It does NOT stay contiguous on its own, because a
++        // prompt is routinely only partially reused (see spec_draft_align_cache()).  Only the token path: an embedding
++        // batch may legitimately pin all of its rows to one position (an M-RoPE image).
++        if (has_tokens) {
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0) {
++                    spec_draft_align_cache(this->params.ctx_dft, seq_id,
++                            batch_in.tokens[i_batch_beg[seq_id]].pos[0], strict_pos);
++                }
++            }
++        }
++
+         auto * ctx_tgt = this->params.ctx_tgt;
+         auto * ctx_dft = this->params.ctx_dft;
+ 
+@@ -1790,6 +1979,20 @@ public:
+     }
+ };
+ 
++// LLAMA_MTP_DEV_ROWS=1: keep the target's MTP hidden rows in a device buffer and let the drafter read them in place,
++// i.e. upstream #31927's path.  NOT the default: it is NEUTRAL here (dense Qwen3.8-27B Q5_K_XL, one R9700, q8_0 KV:
++// 47.9/48.0/47.9 t/s against 47.9/47.9/48.0 at a 61.5k-token prompt, 49.2 against 49.2 on a 5.2k one with -n 512),
++// and a Windows/HIP user measured it as a -1.3 to -1.6 % decode LOSS at every depth from 63k to 161k, with identical
++// text and identical draft acceptance (GitHub issue #318).  So the delivery ships the host readback (the pre-#31927
++// behaviour) and keeps the device path as an opt-in, for an A/B on a platform where it is cheaper.  See ENVIRONMENT.md.
++static bool mtp_dev_rows_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_MTP_DEV_ROWS");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return enabled;
++}
++
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -1811,6 +2014,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_mtp_layers  = 1;
+     bool    is_mem_shared = false;   // gemma4
+     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
++    bool    strict_pos    = true;    // the draft's batch check requires consecutive positions (no M-RoPE jump)
+ 
+     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
+     // The last h-row of one process() call needs the first token of the NEXT
+@@ -1834,9 +2038,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     bool    dev_rows    = false;
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+-
+-    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
++    // per-sequence "do not draft" latch, set when the drafter could not place a batch even into an empty
++    // cache (issue #297).  Sticky for the request so one poison chunk cannot make every later chunk pay the
++    // drop-and-retry; `begin()` clears it.  Drafting is optional, so skipping it never changes the text.
++    std::vector<bool> dft_skip;
++
++    // Adaptive draft depth (draft-mtp-adaptive), see common_speculative_adaptive
++    bool adaptive = false;
++    std::vector<int> n_cap;   // [n_seq] effective draft cap for the current draft() call
++    std::vector<int> n_last;  // [n_seq] drafts attempted in the most recent draft() call; reset once fed back
++    std::vector<common_speculative_adaptive> adaptive_ctrl; // [n_seq] per-seq adaptive depth controller
++
++    // issue #234: align the drafting sequences' caps so one verify ubatch covers them all, and the
++    // MoE expert-cache verify band (`band`, 0 when no arena is active) that bounds how wide that ubatch
++    // may get before the cache stops serving the routed experts from VRAM.  `band` is set by the
++    // expert-cache integration once the arena's real state is known (`llama_model_moe_cache_band()`).
++    bool    align = true;
++    int32_t band  = 0;
++    std::vector<int> n_hard;  // [n_seq] the hard cap of this call: --spec-draft-n-max and the caller's n_max
++
++    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool adaptive = false, bool align = true)
++        : common_speculative_impl(adaptive ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE : COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+     {
+         auto * ctx_tgt = this->params.ctx_tgt;
+@@ -1848,6 +2070,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 "MTP input row width must match the target h_nextn width");
+         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
+ 
++        this->adaptive = adaptive;
++        // n_cap/n_last are written by the shared draft loop in both modes
++        n_cap.assign(n_seq, 0);
++        n_hard.assign(n_seq, 0);
++        n_last.assign(n_seq, 0);
++
++        // issue #234: the verify-band bound of the aligned depth is read once here, after the target context
++        // exists, because `llama_model_moe_cache_band()` answers from the arena's real state (0 = the slab
++        // declined or there is no host-expert cache, in which case the aligned depth is unbounded)
++        this->align = align;
++        this->band  = llama_model_moe_cache_band(llama_get_model(ctx_tgt));
++
+         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
+         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
+         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
+@@ -1885,12 +2119,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+ 
+-        is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
++        // ctx_other is set for two different reasons: gemma4 assistants share the target KV, while
++        // shared-NextN MTP heads (nextn_shared_target_tensors, e.g. the qwen4exp shared sidecar,
++        // eagle3, dflash) only borrow the target's token_embd/output and keep their own KV.  Only
++        // the former may reuse the target position for every draft token and skip the catch-up
++        // decode; without the arch guard a shared-NextN head takes that arm and every draft round
++        // past the first dies on the M-RoPE X < Y check.  Upstream bug (04eb4c446, #23398).
++        char arch[64] = {0};
++        llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
++        is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt && std::strcmp(arch, "gemma4-assistant") == 0;
+         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
++        // the target's own rope decides whether a forward position jump is legal for the draft batch (a shared
++        // cache is the target's, so it is never realigned either - see spec_draft_align_cache())
++        {
++            const llama_rope_type rope_type = llama_model_rope_type(llama_get_model(ctx_dft));
++            strict_pos = rope_type != LLAMA_ROPE_TYPE_MROPE && rope_type != LLAMA_ROPE_TYPE_IMROPE;
++        }
+ 
+         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
+         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+ 
++        // remember the user n_max: chain_heads caps it at the model MTP layer
++        // count, and the adaptive range abort below must explain the cap
++        const int32_t n_max_user = this->params.n_max;
+         if (chain_heads) {
+             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
+ 
+@@ -1901,6 +2152,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+         this->n_max = this->params.n_max;
+ 
++        if (adaptive) {
++            // a floor above the ceiling would pin the depth below the floor, so the
++            // configuration is invalid
++            if (this->params.n_min_adaptive < 1 || this->params.n_min_adaptive > this->params.n_max) {
++                if (n_max_user > this->params.n_max) {
++                    // n_max was capped by the MTP layer count, not by the user
++                    throw std::runtime_error(string_format(
++                            "invalid adaptive draft range: n_min_adaptive=%d, n_max=%d (n_max is capped by the model MTP layer count %d; set --spec-draft-n-min-adaptive to at most %d)",
++                            this->params.n_min_adaptive, this->params.n_max, n_mtp_layers, n_mtp_layers));
++                }
++                throw std::runtime_error(string_format(
++                        "invalid adaptive draft range: n_min_adaptive=%d, n_max=%d (n_min_adaptive must be in [1, n_max])",
++                        this->params.n_min_adaptive, this->params.n_max));
++            }
++
++            adaptive_ctrl.assign(n_seq, common_speculative_adaptive());
++            for (uint32_t s = 0; s < n_seq; ++s) {
++                // start at --spec-draft-n-start when set, otherwise the default cold
++                // start (cap - 3, bounded by the floor); the controller settles from
++                // there once acceptance feedback arrives
++                adaptive_ctrl[s].reset(this->params.n_max, this->params.n_min_adaptive, this->params.n_start);
++            }
++            if (this->params.n_min > 0) {
++                SPC_WRN("%s", "--spec-draft-n-min is not used in adaptive mode; use --spec-draft-n-min-adaptive for the floor\n");
++            }
++            SPC_TRC("%s", "adaptive draft depth enabled (draft-mtp-adaptive)\n");
++        }
++
+         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+ 
+         i_last.assign(n_seq, -1);
+@@ -1914,7 +2193,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         verify_row0.assign(n_seq, -1);
+ 
+         // shared memory and chained heads keep the host rows
+-        if (!is_mem_shared && !chain_heads) {
++        if (!is_mem_shared && !chain_heads && mtp_dev_rows_enabled()) {
+             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
+             if (!dev_rows) {
+                 llama_set_ctx_state_src(ctx_dft, nullptr);
+@@ -1922,6 +2201,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++        dft_skip.assign(n_seq, false);
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+@@ -1946,6 +2226,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
++        // a new request retries drafting even if the previous one disabled it (issue #297)
++        if ((size_t) seq_id < dft_skip.size()) {
++            dft_skip[seq_id] = false;
++        }
++
++        // new generation: the depth learned for the previous content is stale,
++        // so the controller starts over from --spec-draft-n-start (or the default
++        // cold start), even for an empty prompt
++        if (adaptive) {
++            adaptive_ctrl[seq_id].reset(this->params.n_max, this->params.n_min_adaptive, this->params.n_start);
++        }
++
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+             return;
+@@ -1963,6 +2255,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+     }
+ 
++    // LLAMA_MTP_INGEST_TAIL=<tokens>: feed the draft only the last <tokens> positions of each prompt.  The draft
++    // attends over its own KV, so the skipped prefix only narrows what it can look back on when drafting; the target
++    // verifies every drafted token, so output is unchanged.  Generation positions are always fed.  0/unset: every row.
++    std::vector<llama_pos> ingest_from;
++    std::vector<llama_pos> ingest_prompt_end;   // prompt phase of each seq: -1 once its first generation row is seen
++
++    void set_prompt_end(llama_seq_id seq_id, llama_pos n_prompt) override {
++        static const int32_t tail = [] {
++            const char * e = getenv("LLAMA_MTP_INGEST_TAIL");
++            return e != nullptr ? atoi(e) : 0;
++        }();
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        if (ingest_from.size() < (size_t) n_seq) {
++            ingest_from.assign(n_seq, 0);
++            ingest_prompt_end.assign(n_seq, -1);
++        }
++        ingest_from[seq_id]       = tail > 0 ? std::max<llama_pos>(0, n_prompt - tail) : 0;
++        ingest_prompt_end[seq_id] = n_prompt;
++        // the target's nextn rows below ingest_from - 1 are never read: neither ingested, nor (as a batch's last row,
++        // pending_h) the h(p - 1) of an ingested row p.  Kept equal to max(0, ingest_from - 1) at every reset below.
++        llama_set_embeddings_nextn_from(this->params.ctx_tgt, seq_id, ingest_from[seq_id] - 1);
++    }
++
++    // a prompt batch whose every row is below ingest_from - 1 (prompt phase): nothing to ingest, and its last row
++    // cannot be the h(p - 1) of an ingested row, so return before the getters synchronize the target.  Vision rows
++    // never qualify (M-RoPE: the text after an image resumes at a jumped position; same rule as the target side).
++    bool prompt_batch_unneeded(const common_batch & batch_in) const {
++        if (ingest_prompt_end.empty()) {
++            return false;
++        }
++        for (int k = 0; k < batch_in.size(); ++k) {
++            const auto & t = batch_in.tokens[k];
++            if (t.id == LLAMA_TOKEN_NULL || (size_t) t.seq_id >= ingest_prompt_end.size() ||
++                ingest_prompt_end[t.seq_id] < 0 || t.pos[0] >= ingest_from[t.seq_id] - 1) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     bool process(const common_batch & batch_in) override {
+         if (batch_in.size() <= 0) {
+             return true;
+@@ -1972,6 +2306,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return true;
+         }
+ 
++        // LLAMA_MTP_TAIL_READBACK=0 disables both halves of the prompt-tail readback skip: this early return (which is
++        // what stops llama_get_embeddings_nextn()'s ctx->synchronize() from draining both backends after every prompt
++        // ubatch) and the target's set_embeddings_nextn_from threshold.  That is the pre-r118 behaviour.
++        static const bool tail_readback_skip = [] {
++            const char * e = getenv("LLAMA_MTP_TAIL_READBACK");
++            return e == nullptr || atoi(e) != 0;
++        }();
++        if (tail_readback_skip && prompt_batch_unneeded(batch_in)) {
++            return true;
++        }
++
+         const int32_t n_tokens = batch_in.size();
+ 
+         // remember the first and last batch index for each sequence
+@@ -2015,11 +2360,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+ 
++            // the first position of each sequence that this call actually ingests (a row below the tail is skipped)
++            std::vector<llama_pos> ingest_first(n_seq, -1);
++
+             for (int k = 0; k < n_tokens; ++k) {
+                 const auto & t = batch_in.tokens[k];
+ 
+                 const llama_seq_id seq_id = t.seq_id;
+ 
++                if ((size_t) seq_id < ingest_prompt_end.size() && ingest_prompt_end[seq_id] >= 0) {
++                    if (t.pos[0] >= ingest_prompt_end[seq_id]) {
++                        // generation reached: the prompt phase is over, so later position shifts never skip rows
++                        ingest_from[seq_id]       = 0;
++                        ingest_prompt_end[seq_id] = -1;
++                        llama_set_embeddings_nextn_from(ctx_tgt, seq_id, 0);
++                    } else if (t.pos[0] < ingest_from[seq_id]) {
++                        continue;   // LLAMA_MTP_INGEST_TAIL: a prompt row before the ingested tail
++                    }
++                }
++
+                 // vision tokens carry an embedding instead of an id
+                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
+                     ? batch.add(t.id, t.pos[0], seq_id, false)
+@@ -2039,33 +2398,76 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+             auto * mem_dft = llama_get_memory(ctx_dft);
+ 
+-            bool ok = true;
+-            for (int head = 0; head < n_mtp_layers; ++head) {
+-                if (chain_heads) {
+-                    // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
+-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+-                        if (i_batch_beg[seq_id] < 0) {
+-                            continue;
++            // a partially reused prompt leaves the cache ending below the first row ingested here (see
++            // spec_draft_align_cache()); a shared cache is the target's, so it is never touched
++            if (!is_mem_shared) {
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    spec_draft_align_cache(ctx_dft, seq_id, ingest_first[seq_id], strict_pos);
++                }
++            }
++
++            // The drafter's KV is LOSSY by design (a window, or a ring that evicted its oldest cells), so a
++            // batch it cannot place must cost ACCEPTANCE, never the request: a draft-only failure used to
++            // return false, and the server turned that into HTTP 500 "failed to process speculative batch" /
++            // "failed to process mtmd chunk" (issue #297).  Run the heads, and on a failure drop the draft KV
++            // of the batch's sequences -- a batch is always placeable in an empty draft cache -- then retry
++            // once.  A retry that still fails only disables drafting for those sequences until the next
++            // request (`begin()`); the target decodes the tokens itself and the output is unchanged.
++            auto run_heads = [&]() -> int32_t {
++                for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
++                    if (chain_heads) {
++                        // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
++                        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                            if (i_batch_beg[seq_id] < 0) {
++                                continue;
++                            }
++                            llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
+                         }
+-                        llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
++                        llama_set_nextn_layer_offset(ctx_dft, head);
++                    }
++
++                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++                    if (rc != 0) {
++                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
++                                head, (int) rc, (int) batch_in.tokens[0].pos[0]);
++                        return rc;
++                    }
++                }
++                return 0;
++            };
++
++            int32_t rc = run_heads();
++
++            if (rc != 0) {
++                SPC_WRN("draft decode failed (rc=%d, pos=%d): dropping the draft KV and retrying once\n",
++                        (int) rc, (int) batch_in.tokens[0].pos[0]);
++
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (i_batch_beg[seq_id] >= 0) {
++                        llama_memory_seq_rm(mem_dft, seq_id, 0, -1);
+                     }
+-                    llama_set_nextn_layer_offset(ctx_dft, head);
+                 }
+ 
+-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++                rc = run_heads();
++
+                 if (rc != 0) {
+-                    SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+-                            head, (int) rc, (int) batch_in.tokens[0].pos[0]);
+-                    ok = false;
+-                    break;
++                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                        if (i_batch_beg[seq_id] >= 0) {
++                            dft_skip[seq_id] = true;
++                        }
++                    }
++                    SPC_ERR("the drafter cannot place this batch even in an empty cache (rc=%d): drafting is "
++                            "disabled for the rest of this request\n", (int) rc);
+                 }
+             }
+ 
+             if (chain_heads) {
+                 llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
+             }
+-            if (!ok) {
+-                return false;
++
++            if (rc != 0) {
++                // never fail the request for a drafter-only failure (issue #297)
++                return true;
+             }
+         }
+ 
+@@ -2074,19 +2476,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+ 
+-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
++            int32_t h_rows   = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
++            int32_t h_offset = i_batch_beg[seq_id];
++
++            // a shared-KV target (gemma4 assistant) reuses the target position for every draft token, so a
++            // batch whose last token is not an output needs no row at all
+             if (is_mem_shared && !batch_in.tokens[i_batch_end[seq_id]].output) {
+                 verify_h_rows[seq_id] = 0;
+                 continue;
+             }
+ 
+-            const bool all_rows_output = std::all_of(
+-                    batch_in.tokens.begin() + i_batch_beg[seq_id],
+-                    batch_in.tokens.begin() + i_batch_end[seq_id] + 1,
+-                    [](const common_batch::token & token) { return token.output; });
+-            const int32_t h_rows = is_mem_shared && !all_rows_output ? 1 : n_rows;
+-            const int32_t h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
++            // A prompt batch (still inside the prompt reported by set_prompt_end): accept() only ever follows a verify
++            // batch, whose own process() refills verify_h, so only the last row (the next pending_h) is needed (a
++            // 2048-row prompt ubatch copied ~84 MB here).  Verify batches, of any length, keep every row.  The prompt
++            // phase also ends here, so the shared-memory path (which skips the ingest loop above) ends it too.
++            const llama_pos pos_end  = batch_in.tokens[i_batch_end[seq_id]].pos[0];
++            const bool      have_end = (size_t) seq_id < ingest_prompt_end.size() && ingest_prompt_end[seq_id] >= 0;
++            if (have_end && pos_end >= ingest_prompt_end[seq_id]) {
++                ingest_from[seq_id]       = 0;   // generation reached
++                ingest_prompt_end[seq_id] = -1;
++                llama_set_embeddings_nextn_from(ctx_tgt, seq_id, 0);
++            } else if (h_rows > 1 && have_end) {
++                h_offset += h_rows - 1;
++                h_rows    = 1;
++            }
+ 
++            // a shared-KV target whose batch mixes output and non-output rows only needs the last one
++            if (is_mem_shared) {
++                const bool all_rows_output = std::all_of(
++                        batch_in.tokens.begin() + i_batch_beg[seq_id],
++                        batch_in.tokens.begin() + i_batch_end[seq_id] + 1,
++                        [](const common_batch::token & token) { return token.output; });
++                if (!all_rows_output) {
++                    h_offset = i_batch_end[seq_id];
++                    h_rows   = 1;
++                }
++            }
+             verify_h_rows[seq_id] = h_rows;
+ 
+             if (dev_rows) {
+@@ -2126,8 +2551,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+ 
++            if ((size_t) seq_id < dft_skip.size() && dft_skip[seq_id]) {
++                // the drafter could not place a batch for this sequence (issue #297): decode without drafts
++                // for the rest of the request rather than retrying a poison chunk on every step
++                dp.drafting = false;
++                continue;
++            }
++
+             n_drafting++;
+             drafting[seq_id] = true;
++
++            // effective draft cap for this step: adaptive depth (or the user n_max),
++            // then clamped by the per-call context bound from the server
++            n_cap[seq_id] = adaptive ? adaptive_ctrl[seq_id].n_cur : params.n_max;
++            n_hard[seq_id] = params.n_max;
++            if (dp.n_max > 0 && dp.n_max < n_cap[seq_id]) {
++                n_cap[seq_id] = dp.n_max;
++            }
++            if (dp.n_max > 0 && dp.n_max < n_hard[seq_id]) {
++                n_hard[seq_id] = dp.n_max;
++            }
++
+             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
+             if (!params.probabilistic) {
+                 dp.result_q = nullptr;
+@@ -2153,6 +2597,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+ 
++        if (align && n_drafting > 1) {
++            align_draft_caps(drafting, n_drafting);
++        }
++
+         int i = 0;
+ 
+         while (n_drafting > 0) {
+@@ -2223,7 +2671,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (n_cap[seq_id] <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2270,17 +2718,108 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+ 
+-            if (dp.result->size() < (size_t) params.n_min) {
++            n_last[seq_id] = (int) dp.result->size();
++
++            // the adaptive controller decides its own depth, so the generic n_min
++            // draft cutoff does not apply to it
++            if (!adaptive && dp.result->size() < (size_t) params.n_min) {
+                 dp.result->clear();
+             }
+         }
+     }
+ 
+-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
++    // issue #234: give every drafting sequence the same draft cap for this call, so all of them present the
++    // same number of rows to the verify batch (see spec_align_enabled() for the why and the numbers).
++    //
++    // The aligned width is
++    //   max over the drafting sequences of their cap        (raise a shallow sequence to the deepest one; the
++    //                                                        adaptive depth is worth more than a fixed one)
++    //   bounded by the smallest HARD cap in the call        (--spec-draft-n-max, the MTP layer cap and the
++    //                                                        caller's per-slot n_max, which the server lowers as a
++    //                                                        response runs out of tokens)
++    //   bounded by the verify width                         (the width applies to the WHOLE verify batch, so
++    //                                                        n_drafting sequences may use width / n_drafting - 1
++    //                                                        rows each: the expert cache's band when an arena
++    //                                                        is active, otherwise the decode kernels'
++    //                                                        small-batch width -- spec_align_width_band())
++    // so no sequence is ever asked for more than it would draft when it runs alone.  Lowering a sequence to
++    // the smallest hard cap (the second bound) is deliberate and is the only case where the width shrinks: it
++    // is transient (a response nearing its end) and it keeps the pair in one ubatch.  This is the ONE place a
++    // verify width is equalized: it never touches another implementation's draft, which is why the generic
++    // "cut the drafts to the shortest" is not here (spec_align_enabled() records what it measured).
++    void align_draft_caps(const std::vector<bool> & drafting, int n_drafting) {
++        int n_align   = 0;
++        int n_hard_lo = 0;
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (!drafting[seq_id]) {
++                continue;
++            }
++
++            n_align   = std::max(n_align, n_cap[seq_id]);
++            n_hard_lo = n_hard_lo == 0 ? n_hard[seq_id] : std::min(n_hard_lo, n_hard[seq_id]);
++        }
++
++        if (n_hard_lo > 0) {
++            n_align = std::min(n_align, n_hard_lo);
++        }
++
++        // the arena band where there is one, the kernels' small-batch width where there is not
++        const int width_band = band > 1 ? band : spec_align_width_band();
++
++        if (width_band > 1) {
++            n_align = std::min(n_align, std::max(0, width_band / n_drafting - 1));
++        }
++
++        if (n_align <= 0) {
++            return;
++        }
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (drafting[seq_id] && n_cap[seq_id] != n_align) {
++                SPC_DBG("aligned draft depth seq %d: %d -> %d (width band %d, drafting %d, hard %d)\n",
++                        (int) seq_id, n_cap[seq_id], n_align, width_band, n_drafting, n_hard_lo);
++                n_cap[seq_id] = n_align;
++            }
++        }
++    }
++
++    // feed one acceptance result to the adaptive controller; n_last[seq_id] is the
++    // draft length of this round and is reset so a replayed round is not counted.
++    // The bucketed controller compares the accepted count to the depth it holds,
++    // so a draft that came up short is a miss rather than a truncated accept.
++    void adaptive_feedback(llama_seq_id seq_id, uint16_t n_accepted) {
++        if (!adaptive || n_last[seq_id] <= 0) {
++            return;
++        }
++
++        const int depth_before = adaptive_ctrl[seq_id].n_cur;
++        adaptive_ctrl[seq_id].update(n_accepted, params.n_max, params.n_min_adaptive);
++        if (adaptive_ctrl[seq_id].n_cur != depth_before) {
++            // the depth transitions are the user-visible part of the adaptive
++            // behaviour -- they explain the decode throughput a run reports --
++            // so they are reported at TRC rather than DBG
++            SPC_TRC("adaptive draft depth seq %d: %d -> %d (n_draft=%d, n_accepted=%d, n_bucket=%d)\n",
++                    (int) seq_id, depth_before, adaptive_ctrl[seq_id].n_cur, n_last[seq_id], n_accepted,
++                    adaptive_ctrl[seq_id].n_bucket);
++        }
++
++        n_last[seq_id] = 0;
++    }
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
+ 
++        // update the adaptive controller only when this implementation produced the
++        // accepted draft; on is_other the stats belong to a different speculator.
++        // a replay round (cached draft restored from a checkpoint) has n_last == 0
++        // and is skipped here
++        if (!is_other) {
++            adaptive_feedback(seq_id, n_accepted);
++        }
++
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+             return;
+@@ -2320,6 +2859,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+     }
++
++    // partial acceptance on a context that cannot roll back: the rejected draft
++    // suffix is checkpoint-restored and replayed next round, so the acceptance
++    // feedback is delivered here instead of in accept()
++    void accept_partial(llama_seq_id seq_id, uint16_t n_accepted) override {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++
++        adaptive_feedback(seq_id, n_accepted);
++    }
+ };
+ 
+ // state of self-speculation (simple implementation, not ngram-map)
+@@ -2802,20 +3352,21 @@ const char * common_speculative_all_types_str() {
+ 
+ std::string common_speculative_type_to_str(common_speculative_type type) {
+     switch (type) {
+-        case COMMON_SPECULATIVE_TYPE_NONE:           return "none";
+-        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:   return "draft-simple";
+-        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:   return "draft-eagle3";
+-        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:      return "draft-mtp";
+-        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:   return "draft-dflash";
+-        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
+-        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
+-        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+-        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
+-        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
+-        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
+-        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
+-        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+-        default:                                     return "unknown";
++        case COMMON_SPECULATIVE_TYPE_NONE:               return "none";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:       return "draft-simple";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:       return "draft-eagle3";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:          return "draft-mtp";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE: return "draft-mtp-adaptive";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:       return "draft-dflash";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:       return "draft-dspark";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:      return "draft-dflash2";
++        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:     return "draft-lilicorr";
++        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:       return "ngram-simple";
++        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:        return "ngram-map-k";
++        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:      return "ngram-map-k4v";
++        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:          return "ngram-mod";
++        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:        return "ngram-cache";
++        default:                                         return "unknown";
+     }
+ }
+ 
+@@ -2897,6 +3448,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
++            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+@@ -3022,6 +3574,15 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
+     return spec->synth_probs;
+ }
+ 
++uint32_t common_speculative_draft_n_ubatch(uint32_t n_ubatch_tgt) {
++    const char * e = getenv("MTP_DRAFT_N_UBATCH");
++    const int64_t draft_ub = e != nullptr ? atoll(e) : 512;   // 0 = no cap (use the target's -ub)
++    if (draft_ub > 0) {
++        return (uint32_t) std::max<int64_t>(1, std::min<int64_t>(draft_ub, (int64_t) n_ubatch_tgt));
++    }
++    return n_ubatch_tgt;
++}
++
+ common_params common_base_params_to_speculative(const common_params & params) {
+     const bool has_draft = params.speculative.has_dft();
+ 
+@@ -3031,6 +3592,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
+     result.embedding    = false;
+     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
+ 
++    // issue #238: the draft context only ever sees the target's text positions, never an image/audio chunk,
++    // so it must not inherit --mmproj and reserve the packed KQ mask for 2-D positions it cannot receive
++    result.mmproj.path.clear();
++
+     if (has_draft) {
+         // default to global devices value
+         if (!params_spec.devices.empty()) {
+@@ -3054,8 +3619,16 @@ common_params common_base_params_to_speculative(const common_params & params) {
+         }
+     }
+ 
+-    result.cache_type_k  = params_spec.cache_type_k;
+-    result.cache_type_v  = params_spec.cache_type_v;
++    // r125 (issue #216): the draft context follows the main KV cache type unless the draft's own type
++    // was set explicitly (-ctkd / -ctvd / their env vars).  Upstream defaults the draft to f16 whatever
++    // -ctk / -ctv says, which is invisible and costs VRAM: on a dense 27B MTP run (-c 131072) the draft
++    // context's single attention layer held 512 MiB of f16 KV against 144 MiB at q4_0, i.e. 368 MiB that
++    // a 16 GiB card cannot spare.  It costs ~2 % decode (the draft's own attention over a quantized
++    // cache) and NOTHING in the output: the draft only proposes, the target verifies, and the greedy
++    // text is byte-identical across the two draft KV types.  So the cheap type follows the main one by
++    // default and an explicit -ctkd / -ctvd still pins whatever the user asked for.
++    result.cache_type_k  = params_spec.cache_type_k_set ? params_spec.cache_type_k : params.cache_type_k;
++    result.cache_type_v  = params_spec.cache_type_v_set ? params_spec.cache_type_v : params.cache_type_v;
+     result.n_outputs_max = params.n_parallel;
+     result.n_outputs_max_per_seq = 1;
+ 
+@@ -3066,6 +3639,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
+     // the MoE cache is only used by the target context
+     result.moe_cache_size = 0;
+ 
++    // the ATTENDANCE POOL is the trunk cache's placement (its decode read is the sparse QSA arm); a draft
++    // context reads densely, so it never takes one -- and its layers are nextn/indexer geometry, which the
++    // cache's own eligibility check would decline anyway
++    result.kv_region_pool = 0;
++
+     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
+     // TODO: refactor such properties to be announced by the speculative types
+     //       something like `struct common_speculative_type_props common_speculative_type_get_props(...);`
+@@ -3098,37 +3676,94 @@ struct common_speculative_init_result::impl {
+     llama_context_ptr context;
+ };
+ 
++llama_model_ptr common_speculative_load_model(common_params & params) {
++    if (!params.speculative.has_dft()) {
++        return nullptr;   // MTP runs on the target model's weights
++    }
++    auto mparams = common_model_params_to_llama(params);
++    // The draft model's own host-expert placement (`--spec-draft-n-cpu-moe`), not the target's `-ncmoe`.
++    mparams.n_cpu_moe_from_end = params.speculative.draft.n_cpu_moe;
++    mparams.allow_nextn_cpu_offload = true;
++
++    const std::string model_path = params.speculative.draft.mparams.path;
++    LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
++    return llama_model_ptr(llama_model_load_from_file(model_path.c_str(), mparams));
++}
++
+ common_speculative_init_result::common_speculative_init_result(
+     common_params & params,
+       llama_model * model_tgt,
+-    llama_context * ctx_tgt) :
++    llama_context * ctx_tgt,
++    llama_model * model_dft_pre) :
+     pimpl(new impl{}) {
+-    const bool has_draft = params.speculative.has_dft();
+-    const bool spec_mtp = std::find(params.speculative.types.begin(),
+-                                    params.speculative.types.end(),
+-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
++    // `has_dft()` only means `-md` was given: a type that never drafts with a model
++    // (`--spec-type none`, the n-gram types) must not create a context for it -- its warm-up needs the
++    // target's hidden state (gemma4-assistant) and aborts.
++    const bool has_draft = params.speculative.has_dft() && params.speculative.uses_dft();
++    const bool spec_mtp = params.speculative.has_mtp();
+ 
+     auto mparams = common_model_params_to_llama(params);
++    // The draft model's own host-expert placement (`--spec-draft-n-cpu-moe`), not the target's `-ncmoe`.
++    mparams.n_cpu_moe_from_end = params.speculative.draft.n_cpu_moe;
+     auto cparams = common_context_params_to_llama(params);
+ 
+     if (spec_mtp) {
+-        cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++        cparams.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
++        cparams.mtp_draft_vocab = params.speculative.draft.mtp_vocab;
++
++        // LLAMA_MTP_DRAFT_OP_OFFLOAD=0: keep the draft context's host-resident ops (e.g. the MTP
++        // layer's experts under -otd exps=CPU) on the host instead of offloading them to the device
++        // for prefill-sized batches.  With the expert cache armed (MOE_EXPERT_CACHE_MIB) the offload
++        // stages full-size copies of those weights in the draft context's compute buffer; disabling
++        // it frees them (measured 610 MiB on a qwen4exp shared Q8_0 head, no throughput cost).
++        // Opt-in: unset keeps the previous behaviour.  See wip/mtp-draft-op-offload/.
++        const char * env = getenv("LLAMA_MTP_DRAFT_OP_OFFLOAD");
++        if (env != nullptr && atoi(env) == 0) {
++            cparams.op_offload = false;
++        }
+     }
+ 
+     // the draft context holds as many tokens per sequence as the target context
+     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+ 
++    // MTP draft compute-buffer cap (TODO #42 / OPEN 1): the draft's encoder injection is fed in
++    // `n_ubatch` chunks, so its compute buffer during the target's first prefill is sized for that
++    // chunk (~1.6-1.7 GiB/device at the target's full `-ub`).  The draft only drafts `n_max+1` tokens
++    // and the injection is fast in small chunks, so cap it at 512 by default; the freed VRAM goes to
++    // the MoE expert arena (the `-ub 8192` decode DoD).  `MTP_DRAFT_N_UBATCH=0` restores the target's
++    // `-ub`; a positive value overrides the 512 default.
++    //
++    // The cap is the DRAFT CACHE's `n_ubatch`, so it also decides how many spare cells its KV window keeps
++    // (`win + one batch`).  Anything that sizes that KV must ask `common_speculative_draft_n_ubatch()` and
++    // not read the target's `-ub` -- the two disagreed by 512 cells until issue #297.
++    if (spec_mtp) {
++        cparams.n_ubatch = common_speculative_draft_n_ubatch(cparams.n_ubatch);
++    }
++
+     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
+     //       the extra memory for small models is likely negligible?
+     cparams.n_rs_seq  = 0;
++    cparams.n_rs_batch = 1;
+     cparams.ctx_other = ctx_tgt;
+ 
+     std::string model_path;
+     if (has_draft) {
+         model_path = params.speculative.draft.mparams.path;
+-        LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
+ 
+-        llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
++        // wip/slab-transient-absorption (step 4): `common_init_result` normally loads the draft model
++        // before the target context, so the slab is sized from the free VRAM measured with it resident.
++        llama_model * model_dft = model_dft_pre;
++        if (model_dft == nullptr) {
++            LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
++
++            // The separate draft model's own `--spec-draft-n-cpu-moe` / `--spec-draft-cpu-moe` must be
++            // honoured: allow its CPU overrides to match its nextn/MTP head layer.  (The main model's
++            // `-ncmoe` never lands here -- `common_base_params_to_speculative` replaced the overrides with
++            // the draft's -- but this makes the intent explicit.)
++            mparams.allow_nextn_cpu_offload = true;
++
++            model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
++        }
+         if (model_dft == NULL) {
+             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
+             return;
+@@ -3156,6 +3791,15 @@ common_speculative_init_result::common_speculative_init_result(
+ 
+         pimpl->context.reset(ctx_dft);
+     }
++
++    // WIP r42 / stage 2 (TODO #42): the MTP draft context reserves its compute buffers at construction,
++    // sized for the target's full -ub (~1.7 GiB per device).  That resident dead weight is what makes
++    // the target's first-prefill compute growth (a contiguous ~11.8 GiB allocation) run out of VRAM on
++    // 2 GPUs.  Release the draft buffers here (before the target's first prefill); the draft is not used
++    // during the target's prefill and re-reserves lazily on its first real (n_max+1-token) graph.
++    if (spec_mtp && pimpl->context) {
++        llama_context_drop_compute_buffers(pimpl->context.get());
++    }
+ }
+ 
+ common_speculative_init_result::~common_speculative_init_result() = default;
+@@ -3168,8 +3812,9 @@ llama_context * common_speculative_init_result::context() {
+     return pimpl->context.get();
+ }
+ 
+-common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
+-    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
++common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt,
++                                                                       llama_model * model_dft) {
++    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt, model_dft);
+ }
+ 
+ common_speculative_output_limits common_speculative_get_output_limits(
+@@ -3199,6 +3844,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+             throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark and draft-lilicorr cannot be combined");
+         }
+ 
++        // the same rule for the MTP pair: `draft-mtp` and `draft-mtp-adaptive` are one implementation class
++        // (`common_speculative_impl_draft_mtp`) over ONE ctx_dft, so enabling both builds two impls that each
++        // run process() on every batch and advance the same draft context twice.  Rejected, not merged.
++        // (Restored at r342: the r328 re-base dropped this check with block 02's old hunk, issue #348.)
++        if ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) &&
++            (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE))) {
++            throw std::runtime_error("draft-mtp and draft-mtp-adaptive cannot be enabled together");
++        }
++
+         auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
+             if (available && (enabled_configs & (1u << type))) {
+                 configs.emplace_back(type, params);
+@@ -3206,7 +3860,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         };
+ 
+         // when adding a new type - update here the logic above
+-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
++        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+ 
+         // this list here defines the priority of the speculators
+         // the one with highest priority are listed first
+@@ -3217,16 +3871,20 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+ 
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
+-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
+-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
+-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   params.draft.ctx_dft != nullptr);
+-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
+-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
+-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,       params.draft.ctx_dft != nullptr);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,          params.draft.ctx_dft != nullptr);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, params.draft.ctx_dft != nullptr);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,       params.draft.ctx_dft != nullptr);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,       params.draft.ctx_dft != nullptr);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,      params.draft.ctx_dft != nullptr);
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR,     params.draft.ctx_dft != nullptr);
+     }
+ 
+     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
+ 
++    // issue #234: read once, handed to the implementations that choose a per-sequence draft length
++    const bool align = spec_align_enabled();
++
+     for (const common_speculative_config & config : configs) {
+         switch (config.type) {
+             case COMMON_SPECULATIVE_TYPE_NONE:
+@@ -3240,7 +3898,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                 break;
+             }
+             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
+-                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
++                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq, /*adaptive=*/ false, align));
++                break;
++            }
++            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE: {
++                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq, /*adaptive=*/ true, align));
+                 break;
+             }
+             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+@@ -3415,6 +4077,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+     }
+ }
+ 
++void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos n_prompt) {
++    if (spec == nullptr) {
++        return;
++    }
++    for (auto & impl : spec->impls) {
++        impl->set_prompt_end(seq_id, n_prompt);
++    }
++}
++
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+     bool result = true;
+ 
+@@ -3555,6 +4226,17 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+     }
+ }
+ 
++void common_speculative_accept_partial(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
++    common_speculative_impl * impl = spec->impl_last[seq_id];
++
++    if (impl == nullptr) {
++        GGML_ASSERT(n_accepted == 0);
++        return;
++    }
++
++    impl->accept_partial(seq_id, n_accepted);
++}
++
+ // TODO: support the case of more than one speculative implementations having a state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
+     if (spec == nullptr) {
+@@ -3625,3 +4307,77 @@ void common_speculative_print_stats(const common_speculative * spec) {
+                 str_perf.c_str());
+     }
+ }
++
++int32_t common_speculative_ngram_n_max(const common_params_speculative * spec) {
++    if (spec == nullptr) {
++        return 0;
++    }
++
++    // Only an enabled speculator's width matters: an unused type's `n_max`/`size_m` is inert (the same
++    // rule `common_speculative_clamp_ngram_n_max` uses).
++    const auto enabled = [spec](common_speculative_type type) {
++        return std::find(spec->types.begin(), spec->types.end(), type) != spec->types.end();
++    };
++
++    int32_t n_max = 0;
++    if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD)) {
++        n_max = std::max(n_max, spec->ngram_mod.n_max);
++    }
++    // `ngram-cache` has a fixed 8-token draft and no knob, so it cannot exceed the band.
++    if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE)) {
++        n_max = std::max<int32_t>(n_max, spec->ngram_simple.size_m);
++    }
++    if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)) {
++        n_max = std::max<int32_t>(n_max, spec->ngram_map_k.size_m);
++    }
++    if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)) {
++        n_max = std::max<int32_t>(n_max, spec->ngram_map_k4v.size_m);
++    }
++    return n_max;
++}
++
++bool common_speculative_clamp_ngram_n_max(common_params_speculative * spec, int32_t cap) {
++    if (spec == nullptr || cap <= 0) {
++        return false;
++    }
++
++    // Only touch a speculator that is actually enabled: an unused type's draft length is inert, and
++    // clamping it would emit a notice for a config that never drafts with it.
++    const auto enabled = [spec](common_speculative_type type) {
++        return std::find(spec->types.begin(), spec->types.end(), type) != spec->types.end();
++    };
++
++    bool clamped = false;
++
++    // ngram-mod: `n_max` is the draft length; `n_min` is the floor below which a draft is discarded
++    // (see `common_speculative_impl_ngram_mod::draft_one`), so clamping only `n_max` would leave the
++    // default `n_min 48` and silently turn the speculator off.
++    if (enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD) && spec->ngram_mod.n_max > cap) {
++        SPC_WRN("ngram-mod: draft length %d -> %d (the MoE expert cache serves a verify batch of at most %d "
++                "tokens from its arena; a wider one streams the routed experts from host memory every step). "
++                "Set LLAMA_SPEC_NGRAM_MOD_BAND_CLAMP=0 to keep %d, or raise the band with "
++                "GGML_MOE_CACHE_MAX_TOK if the device supports it.\n",
++                spec->ngram_mod.n_max, cap, cap + 1, spec->ngram_mod.n_max);
++        spec->ngram_mod.n_max = cap;
++        if (spec->ngram_mod.n_min > spec->ngram_mod.n_max) {
++            spec->ngram_mod.n_min = spec->ngram_mod.n_max;
++        }
++        clamped = true;
++    }
++
++    // The ngram-map family's draft length is `size_m` (uint16_t, 48 by default).
++    const auto clamp_map = [cap, &clamped, &enabled](common_speculative_type type, const char * name,
++                                                     common_params_speculative_ngram_map & m) {
++        if (enabled(type) && (int32_t) m.size_m > cap) {
++            SPC_WRN("%s: draft length %u -> %d (MoE expert-cache verify band, see the ngram-mod note).\n",
++                    name, (unsigned) m.size_m, cap);
++            m.size_m = (uint16_t) cap;
++            clamped = true;
++        }
++    };
++    clamp_map(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  "ngram-simple",  spec->ngram_simple);
++    clamp_map(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,   "ngram-map-k",   spec->ngram_map_k);
++    clamp_map(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, "ngram-map-k4v", spec->ngram_map_k4v);
++
++    return clamped;
++}
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f..aa7aa5e 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -37,6 +37,12 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
+ 
+ common_params common_base_params_to_speculative(const common_params & params);
+ 
++// The MTP draft context's ubatch (`MTP_DRAFT_N_UBATCH`, default 512, 0 = no cap).  The draft context caps
++// `n_ubatch` here to keep its compute buffer small (TODO #42), and its KV window's "one batch of spare room"
++// is sized from it -- so anything that SIZES the draft context's KV (the slab's draft reserve, `--fit`) must
++// use this value and not the target's `-ub`, or the two disagree about the cache's geometry (issue #297).
++uint32_t common_speculative_draft_n_ubatch(uint32_t n_ubatch_tgt);
++
+ struct common_speculative_output_limits {
+     int32_t total;
+     int32_t per_seq;
+@@ -89,12 +95,21 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
++// the prompt of `seq_id` about to be processed ends at position `n_prompt` (exclusive); lets the MTP draft limit its
++// prompt ingestion (LLAMA_MTP_INGEST_TAIL)
++void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos n_prompt);
++
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
+ // informs the speculative context that n_accepted tokens were accepted by the target model
+ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+ 
++// report a partial acceptance that the context could not apply (checkpoint-restore
++// path); the full accept() will not be called for this round, so implementations
++// with cross-round state (e.g. the adaptive depth controller) get the feedback here
++void common_speculative_accept_partial(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
++
+ // (optional) get/set internal state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+@@ -102,14 +117,43 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);
+ 
++// TODO #59: clamp the draft length of every DRAFTLESS (n-gram) speculator to `cap` tokens, so a verify
++// batch (`n_draft + 1` rows) can stay inside the MoE expert cache's decode/verify band.
++//
++// `--spec-ngram-mod-n-max` and the ngram-map family's `size_m` are unbounded width controls (48..64 by
++// default); the MTP/draft family is already bounded to 15 by `LLAMA_SPEC_DRAFT_N_MAX_CLAMP`.  Above the
++// arena band the cache stops serving the routed `MUL_MAT_ID` from VRAM and the routed experts are
++// streamed from the pinned host master on every verify step, which on a host-expert config costs far
++// more than the extra accepted tokens buy (measured 2x R9700 `-ncmoe 36`, Flash-Next IQ4_NL, `-n 2000`:
++// `band - 1` when the target model's cache is active; a device-resident or CPU-expert config reports no
++// band and is never clamped (there the wide draft IS the win: 144.7 -> 378.7 t/s measured).
++//
++// `ngram-cache` has a fixed 8-token draft and no knob, so it is left alone.  `n_min` is lowered with
++// `n_max` (ngram-mod discards a draft shorter than `n_min`, so a naked `n_max` clamp would silently
++// disable it on the default `n_min 48`).  Returns true when anything was clamped.
++bool common_speculative_clamp_ngram_n_max(common_params_speculative * spec, int32_t cap);
++
++// The widest draft any ENABLED draftless (n-gram) speculator can produce, 0 when none is enabled.  The
++// draft-based family's depth is `speculative.draft.n_max`; this is the other half, and it is what the
++// (`n_max + 1` rows) just as an MTP depth is.
++int32_t common_speculative_ngram_n_max(const common_params_speculative * spec);
++
+ struct common_speculative_deleter {
+     void operator()(common_speculative * s) { common_speculative_free(s); }
+ };
+ 
+ typedef std::unique_ptr<common_speculative, common_speculative_deleter> common_speculative_ptr;
+ 
++// BEFORE creating the target context, so the draft's weights are resident when the slab sizes itself from
++// the free VRAM it measures -- their per-device (asymmetric) footprint is then measured, not predicted.
++// The draft CONTEXT still comes after the target context (it needs `ctx_other`).  Returns nullptr when the
++// speculation runs on the target's own weights (MTP) or there is no draft.
++llama_model_ptr common_speculative_load_model(common_params & params);
++
+ struct common_speculative_init_result {
+-    common_speculative_init_result(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
++    // `model_dft` (optional) is an already loaded draft model; ownership is transferred here.
++    common_speculative_init_result(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt,
++                                   llama_model * model_dft = nullptr);
+     ~common_speculative_init_result();
+ 
+     llama_model   * model();
+@@ -122,4 +166,5 @@ private:
+ 
+ using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_init_result>;
+ 
+-common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
++common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt,
++                                                                       llama_model * model_dft = nullptr);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c41b75b..8776df4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1207,11 +1207,13 @@ llama_context::llama_context(
+ 
+         // the draft vocabulary subset belongs to this context; contexts that ask for the same N share one copy
+         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.mtp_draft_vocab > 0) {
++            mtp_draft = model.mtp_draft_vocab_get(params.mtp_draft_vocab);
+             if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
+                 // shared-NextN sidecar (nextn_shared_target_tensors): this draft owns no LM head and its graph scores
+                 // with the head it borrows from the target model (see qwen4exp.cpp) - build the subset from that same
+                 // head. Fit-probe contexts (no_alloc) never see an allocated head; skipping them keeps the fitting
+                 // pass from allocating the subset outside its estimate
++                mtp_draft = llama_get_model(cparams.ctx_other)->mtp_draft_vocab_get(params.mtp_draft_vocab,
+                         /*shared_target_head=*/true);
+             }
+             if (mtp_draft) {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 226c3a2..93dac29 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3232,7 +3232,147 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
+ 
+ // A token id cutoff selects common tokens only if ids follow BPE merge order (an earlier merge is a more frequent pair).
+ // Check it: the vocab must be BPE, and ids must increase with the rank of the first merge that makes each token.
++static bool mtp_draft_vocab_ids_follow_merge_order(const llama_vocab & vocab, std::string & why) {
++    if (vocab.get_type() != LLAMA_VOCAB_TYPE_BPE) {
++        why = "the tokenizer is not BPE";
++        return false;
++    }
++    const std::vector<std::string> merges = vocab.get_bpe_merges();
++    const int n_vocab = (int) vocab.n_tokens();
++    if (merges.size() < (size_t) n_vocab / 2) {
++        why = format("the tokenizer has only %zu merges for %d tokens", merges.size(), n_vocab);
++        return false;
++    }
++    std::vector<uint8_t> seen((size_t) n_vocab, 0);
++    llama_token prev = -1;
++    size_t n_first = 0;
++    size_t n_out_of_order = 0;
++    for (const std::string & m : merges) {
++        const size_t sp = m.find(' ');
++        if (sp == std::string::npos) {
++            continue;
++        }
++        const llama_token id = vocab.text_to_token(m.substr(0, sp) + m.substr(sp + 1));
++        if (id == LLAMA_TOKEN_NULL || id < 0 || id >= n_vocab || seen[(size_t) id]) {
++            continue;
++        }
++        seen[(size_t) id] = 1;
++        n_first++;
++        // Compare with the PREVIOUS merge-produced id, not with the running maximum: a tokenizer may map an
++        // early merge to a high id (gemma4 maps a few leading-space pieces to 2559xx) and that single peak
++        // would otherwise mark every later id as out of order.  A handful of inverted pairs are tolerated —
++        // they are a rounding error against the ordering, which is what a token-id cutoff needs.
++        if (prev >= 0 && id < prev) {
++            n_out_of_order++;
++        }
++        prev = id;
++    }
++    if (n_first < (size_t) n_vocab / 2 || n_out_of_order > n_first / 100) {
++        why = format("token ids do not follow BPE merge order (%zu of %zu merge-produced tokens out of order)",
++                n_out_of_order, n_first);
++        return false;
++    }
++    return true;
++}
++
+ std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(int32_t n_keep, bool shared_target_head) const {
++    const ggml_tensor * out = output;
++    // probe contexts (common_fit_params) use a model with unallocated weights: no subset
++    if (n_keep <= 0 || out == nullptr || out->buffer == nullptr || out->data == nullptr) {
++        return nullptr;
++    }
++    // only the MTP graphs that were taught the subset use it, and only when they score with the model LM head:
++    // qwen35/qwen35moe/qwen4exp (their nextn block or the borrowed target head), and gemma4-assistant, whose
++    // `output` is its own tied token embedding
++    const bool own_head_always = arch == LLM_ARCH_GEMMA4_ASSISTANT;
++    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP &&
++            arch != LLM_ARCH_GEMMA4 && !own_head_always) {
++        LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d ignored: not supported for this model\n", __func__, n_keep);
++        return nullptr;
++    }
++    // The nextn checks apply to a model whose own MTP block scores with this head.  They are skipped for a
++    // shared-NextN target (it owns no MTP block, n_layer_nextn == 0, so the layers[n_layer()] access would read
++    // past its layer array; the consumer there is the sidecar's graph, checked against src) and for
++    // gemma4-assistant, whose layer array has exactly n_layer() entries and no nextn sub-struct at all.
++    if (!own_head_always && !shared_target_head && (hparams.n_layer_nextn == 0 ||
++            layers[hparams.n_layer()].nextn.shared_head_head != nullptr)) {
++        LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d ignored: not supported for this model\n", __func__, n_keep);
++        return nullptr;
++    }
++    const int n_vocab = (int) vocab.n_tokens();
++    if (n_keep >= n_vocab) {
++        return nullptr;
++    }
++
++    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(out->buffer);
++
++    // the lock covers the build, so that contexts created at the same time with the same n_keep share one subset
++    std::lock_guard<std::mutex> lock(pimpl->mtp_draft_mutex);
++
++    auto & cache = pimpl->mtp_draft_cache;
++    for (auto it = cache.begin(); it != cache.end(); ) {
++        it = it->second.expired() ? cache.erase(it) : std::next(it);
++    }
++    const auto key = std::make_pair(n_keep, buft);
++    if (auto it = cache.find(key); it != cache.end()) {
++        return it->second.lock();
++    }
++
++    std::string why;
++    if (!mtp_draft_vocab_ids_follow_merge_order(vocab, why)) {
++        LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d ignored: %s\n", __func__, n_keep, why.c_str());
++        return nullptr;
++    }
++    std::vector<int64_t> ids;
++    ids.reserve(n_vocab);
++    for (int t = 0; t < n_vocab; ++t) {
++        const int attr = (int) vocab.token_get_attr(t);
++        if (t < n_keep || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
++            ids.push_back(t);
++        }
++    }
++    const int64_t n_sel = (int64_t) ids.size();
++    if (n_sel >= out->ne[1]) {
++        return nullptr;
++    }
++    const size_t row_bytes = out->nb[1];
++    std::vector<uint8_t> host((size_t) n_sel * row_bytes);
++    for (size_t j = 0; j < ids.size(); ) {
++        size_t k = j;
++        while (k + 1 < ids.size() && ids[k + 1] == ids[k] + 1) {
++            k++;
++        }
++        ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) ids[j] * row_bytes, (k - j + 1) * row_bytes);
++        j = k + 1;
++    }
++
++    auto res = std::make_shared<llama_mtp_draft_vocab>();
++    res->n_keep = n_keep;
++    res->src    = out;
++
++    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
++    res->ctx.reset(ggml_init(ip));
++    res->head = ggml_new_tensor_2d(res->ctx.get(), out->type, out->ne[0], n_sel);
++    res->ids  = ggml_new_tensor_1d(res->ctx.get(), GGML_TYPE_I64, n_sel);
++    ggml_format_name(res->head, "mtp_draft_head_%d", n_keep);
++    ggml_format_name(res->ids,  "mtp_draft_ids_%d",  n_keep);
++    res->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(res->ctx.get(), buft));
++    if (!res->buf) {
++        LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d: buffer allocation failed, drafting over the full vocabulary\n", __func__, n_keep);
++        return nullptr;
++    }
++    ggml_backend_buffer_set_usage(res->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    ggml_backend_tensor_set(res->head, host.data(), 0, host.size());
++    ggml_backend_tensor_set(res->ids, ids.data(), 0, ids.size() * sizeof(int64_t));
++
++    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d: MTP draft head uses %lld of %lld rows (%.2f MiB of %s, %s)\n", __func__, n_keep,
++                   (long long) n_sel, (long long) out->ne[1], (double) (n_sel * row_bytes) / 1048576.0, ggml_type_name(out->type),
++                   ggml_backend_buft_name(buft));
++
++    cache[key] = res;
++    return res;
++}
++
+ float llama_model::get_rope_freq_base (const llama_cparams & cparams, int il) const {
+     return hparams.is_swa(il) ? hparams.rope_freq_base_train_swa : cparams.rope_freq_base;
+ }
+@@ -3729,7 +3869,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         /* filter_recr       */ std::move(f_recr),
+                         /* filter_idx        */ std::move(f_idx));
+                 }
+-                     arch == LLM_ARCH_BAILINGMOE3);
+ 
+                 const bool mtp_on_hybrid_nemotron =
+                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
+diff --git a/tests/test-mtp-draft-vocab.cpp b/tests/test-mtp-draft-vocab.cpp
+index b286108..f6b7e98 100644
+--- a/tests/test-mtp-draft-vocab.cpp
++++ b/tests/test-mtp-draft-vocab.cpp
+@@ -52,6 +52,19 @@ static llama_context_ptr make_ctx(llama_model * model, int32_t n_vocab_draft) {
+ 
+ // true for the token ids a context with mtp_draft_vocab = n may draft
+ static std::vector<uint8_t> draft_mask(const llama_vocab * vocab, int32_t n) {
++    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++    std::vector<uint8_t> mask((size_t) n_vocab, 1);
++    if (n <= 0 || n >= n_vocab) {
++        return mask;
++    }
++    for (int32_t t = 0; t < n_vocab; ++t) {
++        const int attr = (int) llama_vocab_get_attr(vocab, t);
++        mask[(size_t) t] = t < n || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED));
++    }
++    return mask;
++}
++
++// decode one token with a pseudo-random hidden state at position pos; return the draft logits
+ static bool decode_step(llama_model * model, llama_context * ctx, llama_pos pos, std::vector<float> & out) {
+     const int32_t n_embd  = llama_model_n_embd_out(model);
+     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+@@ -141,6 +154,7 @@ static bool run_interleaved(llama_model * model, const std::string & name, std::
+         for (size_t i = 0; i < ctxs.size(); ++i) {
+             const std::string label = name + " step " + std::to_string(step) + " ctx " + std::string(1, char('A' + i)) +
+                                       " (N=" + std::to_string(ctxs[i].n_vocab_draft) + ")";
++            ok &= check_logits(label, logits[i], draft_mask(vocab, ctxs[i].n_vocab_draft),
+                                ref && ctxs[i].n_vocab_draft != 0 ? *ref : std::vector<float>());
+         }
+     }
+-- 
+2.56.1
+

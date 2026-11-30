@@ -34,7 +34,7 @@
 > small-batch kernel (the MMA path converts the weight flat and asserted on contiguity — a decline, not an abort),
 > and the commit's claims are restated to what reproduces here.  Block 17 is default-on (`GGML_CUDA_TQ=0` refuses
 > the types again) and inert for every non-TQ model (text and throughput identical, 1 GPU and 3-GPU `-sm tensor`).
-> The number 17 was the two-arm server's until r352 (it stays in `beta/prefill-decode-arms/`); the ordinal is
+> The number 17 was the two-arm server's until r352 (it stays in `wip/prefill-decode-arms/`); the ordinal is
 > positional again, exactly as `0101`'s was after r288.
 
 > **r334: three RDNA2 (`gfx1030`) items from contributor PR #338, folded into the blocks that own the code —
@@ -719,22 +719,30 @@ and every environment variable is catalogued in [`../ENVIRONMENT.md`](../ENVIRON
 > **Dated notes.**  This file used to be the running record of block amendments (16-block numbering,
 > `r1`..`r93`).  That history is preserved verbatim in
 > [`../archive/docs/patch-notes-history.md`](../archive/docs/patch-notes-history.md) and is what
-> `WORKLOG.md` entries and `archive/work/<campaign>/` records cite.  Everything below describes the
-> **current** blocks in **V2.0** numbering.
+> `WORKLOG.md` entries and `archive/work/<campaign>/` records cite.
+>
+> **r383 (2026-11-29): the blocks are LAYERS.**  The set was re-cut on `LAYER-MAP.md` §7 — 18 official layer
+> blocks `0000`-`0017` plus the temporary `0300` — so a block number no longer names a feature grouping.  The
+> **layer** sections below are the current reference; the sections after *The r382 feature-block notes
+> (HISTORICAL)* keep the per-feature detail (knobs, purity notes, measurements) under the **r382** numbering,
+> with the `old → new` mapping stated there and in the index's provenance column.  The re-cut's record is
+> `WORKLOG.md` 261129.040, and its instrument is `wip/patch-restructure/INVENTORY-tools/`.
 
 ## Apply
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout "$(jq -r .base /path/to/rdna-boosts/release.json)"
-bash /path/to/rdna-boosts/scripts/apply-all.sh .          # creates branch rdna-boosts, 16 commits
-bash /path/to/rdna-boosts/scripts/apply-all.sh --include-beta .   # + beta/*/*.patch (NOT the release tree)
+bash /path/to/rdna-boosts/scripts/apply-all.sh .          # creates branch rdna-boosts, 19 commits
+bash /path/to/rdna-boosts/scripts/apply-all.sh --include-optional .   # + a [y/N] per optional 01xx artifact
 ```
 
 All blocks with **`git am`**, in order.  `git apply` on the concatenated series silently drops hunks; the
-manual equivalent is `git am patches/00[0-9][0-9]-*.patch patches/03[0-9][0-9]-*.patch` (official
-`0000`-`0016`, then the temporary `0300`).  `apply-all.sh` asserts the applied tree equals
-`release.json.tree` on the strict path.
+manual equivalent is `git am patches/00[0-9][0-9]-*.patch patches/03[0-9][0-9]-*.patch` (the 18 official
+`0000`-`0017`, then the temporary `0300`).  `apply-all.sh` asserts the applied tree equals
+`release.json.tree` on the strict path.  **A block is a LAYER since r383** — the summary below, the block
+sections and the r382 feature-block notes explain that shape; `--include-beta` exists for a candidate in
+`beta/` and `beta/` is empty at r383 (the two-arm server moved back to `wip/`, where nothing is ever applied).
 
 ## The r328 re-base (2026-11-21) — same delivery, new base
 
@@ -769,40 +777,197 @@ paragraph).  What moved, per block, that a reader would notice:
 The per-rung record (conflict tables, exit criteria, findings) is `wip/upstream-rebase-261120/RUNGS.md`; the
 numbered decisions are its `DECISIONS.md`.
 
-## Block index
+## Block index — the r383 LAYER blocks
 
-Sizes are `git diff` line counts against the block's parent (i.e. what that one commit adds), and matter
-only as a rough shape.
+**A block is a LAYER** (the maintainer's decision, 2026-11-29, `wip/patch-restructure/LAYER-MAP.md` §7): block `N`
+is the *n*-th layer of the delivery, its label names the **highest-level feature it carries**, and its content is
+that layer plus whatever foundational infrastructure that feature needs.  So a block is no longer a feature
+grouping: **one TU may receive hunks from several blocks**, and a block's commit is a set of added *lines*, not a
+set of files.  The per-line ownership is the re-cut's instrument
+(`wip/patch-restructure/INVENTORY-tools/`), the closure property is `scripts/check-block-closure.py` (gate 44:
+**0 rows**, allowlist empty), and the r382 feature-block notes are kept below the layer sections for the detail
+that has not changed.
 
-| # | patch | subject | +/− | files |
-|---|---|---|---|---|
-| 00 | `0000-…-block-00-foundation-band-uniformity-Meta` | foundation: band uniformity, Meta wrapper, allocator (+ r323: a GLU may take its gate's memory, `GGML_GLU_INPLACE`; + r237: `--lazy-mode mlockr`, i.e. populate then **release** the lazy table's pin — see the block section) | +1068 / −263 | 36 |
-| 01 | `0001-…-block-01-hybrid-HIP-all-reduce-RDNA4-gat` | hybrid HIP all-reduce (+ r259: `GGML_CUDA_ALLREDUCE=q8ce` — the copy-engine chain with a **lossy, opt-in** 8-bit wire: q8_0 blocks of Walsh-Hadamard-rotated values, any rank count, +8-13 % prefill on the delivery's own 3-device box; the concept is contributor PR #298) | +2901 / −49 | 4 |
-| 02 | `0002-…-block-02-adaptive-MTP-draft-depth` | adaptive MTP draft depth (+ r218: `spec_draft_align_cache()` realigns the drafter's KV with the batch it ingests, issue #272) | +1445 / −113 | 24 |
-| 03 | `0003-…-block-03-chunked-gated-delta-net-prefill` | chunked GDN prefill + rollback tracker (+ r241: the conv-state store's rollback index is built once per graph per device instead of once per conv layer, `LLAMA_SHARE_SLOT_REV=0` the kill switch — GitHub issue #291) | +3373 / −31 | 25 |
-| 04 | `0004-…-block-04-BF16-KV-cache-and-native-BF16-f` | BF16 KV cache + native-BF16 FA | +606 / −195 | 8 |
-| 05 | `0005-…-block-05-flash-attention-band-native-qua` | FA band / native quantized K-V / derived kq mask (+ the three kq-mask fills that lacked their sibling's buffer guard, r131; + the band's fully-masked group skip, r133; + r160: the packed kq mask is only **reserved** where a batch needing it is reachable, issue #238; + r164: the derived input is reusable on hybrid models, PR #242; + r172: the derived mask covers batches of several sequences — 1.03 GiB device + 0.94 GiB host back on a 2-slot unified server, PR #247; + r208: RDNA2 (gfx1030) prefill — the `q_global` threshold 16 → 64 and the D=256 `ncols2` cap lift, and the clamped in-bounds tail — PR #270/#271; + r254: `resolve_fused_ops`' `multi_stream` names `LLM_ARCH_DEEPSEEK41`, so the derived-kq-mask probe is skipped on V4.1's always-per-sequence cache (`llama-server -np 4 --kv-unified` aborted at `deepseek41.cpp:552` before this) — GitHub issue #300; + r268: the launchers' GQA choice asks the one mask predicate; + **r314 (contributor PR #329, @overdoingism): the band also takes 128-dim heads whose GQA ratio is not a multiple of 8** (5, 6, 7, 9..12 -- outside the band an odd ratio folds nothing, so a GQA 7 decode reads each K/V head once per query head), in the band's existing 128-dim `ncols1 <= 4` instances and its 32-column block for every query width (no new config rows, no new instances, no 64-column row and no fetch-ahead for this head size).  It is **on where it pays, not unconditionally**: `ggml_cuda_fattn_band_wmma_h128_applies()` takes a 128-dim layer only when `K->ne[1] * passes_saved >= 20000`, where `passes_saved` is the tile's pass count minus the band's (`ceil(ratio/ncols2_tile) - ceil(ratio/8)`) -- the measured crossover of the class, since the band's fixed per-layer cost (the packed-mask prepass, the `P = nsm` fixup combine) is not amortized over a short cache (band/tile at the decode width: 1.26 at 2048 / 0.94 at 4096 for ratio 5, 1.05 / 0.72 for ratio 7, 1.24 / 0.96 for 10 at 4096/8192, 1.45 / 0.91 for 12 at 4096/32768).  `K->ne[1]` is the layer's KV cache size and the test is **never** the used length (a verify batch moves that by `W-1` rows, and a decode step and its verify must take one kernel -- `GREEDY-PURITY.md` 36); this is what keeps a sliding-window layer, whose cache holds `n_swa + n_ubatch` cells for the whole run, on the tile kernel: unconditional, the band cost ricursive 65B (64 of 80 layers windowed at 1024) **4.5-5.8 %** of decode at d0..d32K, and 0 % at d0/d4K plus -0.5..-0.9 % at d16K/d32K with the gate.  `GGML_HIP_FA_BAND_WMMA_H128` = `auto` (default) / `0` (kill switch) / `1` (forced, the measurement arm); `GGML_HIP_FA_BAND_H128_MIN_WORK` is the constant.  The 2-D launch is additionally guarded on the compiled instance (`Q->ne[0] == 256 || ncols1 <= 4`), so a 128-dim op cannot be launched with `gridDim.y = P` against an instance whose band path is compiled out. `test-backend-ops` gains 384 cases (ratios 5/6/7/12, 8 and 4 K/V heads, widths 1..16, q8_0/f16 at kv 512/1024/4096 with a 256-cell masked group, plus q8_0/f16/**bf16** at kv 32768 for the band itself); the band's oracle is that suite run with `GGML_HIP_FA_BAND_WMMA_H128=1`, because the auto gate sends the short-cache cases to the tile kernel (`MANIFESTS.md` gate 05); + **r315 (`TODO` #345): the 256-dim head class gets the same work gate** -- `ggml_cuda_fattn_band_wmma_h256_applies()`, `K->ne[1] * max(passes_tile - passes_band, 1) >= 20000` (`GGML_HIP_FA_BAND_WMMA_H256` = `auto`/`0`/`1`, `GGML_HIP_FA_BAND_H256_MIN_WORK`), i.e. band from 10000 cells for GQA 6 and 20000 for GQA 8 and GQA 12.  The 256-dim band is a **verify-width** kernel: at the decode width it loses 2.64 (q8_0) / 1.96 (f16) at 512 cells, 1.26 / 1.48 at 4096 and is at best 0.96 / 1.09 at 8192, while at verify width 8 it wins 0.76 / 0.71 at 1024 and 0.18 / 0.25 at 32768; the class's published-default losses were **-4.6 % (27B d0), -9.8 % (35B-A3B d0), -4.0 % (Flash-Next d0)** of tg64 and -4.7 % on the 27B's `draft-mtp n3` arm, and with the gate they read **+4.4/+1.8/+1.8/0.0/0.0 %** (27B d0/4K/8K/16K/32K), **+7.4/+3.1 %** (35B-A3B), **+3.1/+2.3 %** (Flash-Next) and **+2.0 %** (35B-A3B MTP n3), at **-1.1 %** on the 27B MTP n3 arm at a 5.2K cache, with the deep `draft-mtp n7` arm kept where the band is worth **+6.4 %** (20.5K prompt).  The `max(..., 1)` floor is what gates GQA 8 (which folds whole outside the band, so the band saves no passes there but still measures 2.46x worse at the decode width and 0.45 better at a deep verify width) by cells instead of disabling it.  Two corrections are carried here: `K->ne[1]` at the FA op is the **padded used length**, not the cache size (`INVARIANTS.md` r315 corrects r314 item 1; the 8192/16384 readings are the graph-reservation pass), so the gate can flip exactly once per run and a verify batch straddling that 256-cell boundary takes the other family for one step -- measured 0.327 maxdiff at P=9980, 0 in every constant-family arm (`GREEDY-PURITY.md` 96/97); and `TODO` #345 route (b) (adaptive `P = min(nsm, ceil(cells/nbatch_fa))`) is refuted by measurement -- at depth there are no idle blocks, and at a short cache the idle blocks are free while a smaller `P` serialises the KV iterations (512 cells: P8 52.6 us vs P16 31.1).  Gate: `MANIFESTS.md` gate 05; record: `benchmarks/2026-11-18-fa-band-h256.md`
-`ggml_cuda_flash_attn_ext_has_mask()` (moved to `fattn-common.cuh`), so a derived op takes the same `ncols2` as the
-packed one on a tile-selected layout, +0.6-1.3 % pp512 there and one abort class closed — contributor PR #303) | +6394 / −754 | 341 |
-| 06 | `0006-…-block-06-MMB-quantized-prefill-GEMM` | MMB quantized prefill GEMM (+ r132: the per-arch dispatch keys on the running device, not the primary; + r245: the policy accessors are per DEVICE too) | +3001 / −17 | 11 |
-| 07 | `0007-…-block-07-k-quant-boosts-mmvq-VDR-Q6_K-MM` | k-quant boosts (VDR, Q6_K MMQ, Q1_0, grid pad) (+ r368: the dense Q5_K VDR-4 dot product and the opt-in `GGML_CUDA_Q6K_MMQ` band — issue #374; + r378: the dense **Q6_K** VDR-4 dot product, the third RDNA4 build-time opt-in — contributor PR #386) | +1628 / −141 | 14 |
-| 08 | `0008-…-block-08-fused-kernels-old-08-fusions-ol` | fused kernels + fused MoE (+ r132: the Q8_1 cache's view-offset keying and source-range guard; + r145: the rms_norm reduction-order selector — strided by default, `GGML_CUDA_RMS_NORM_VEC=1` opts into upstream #29720's float4 grouping; + r161: the dense arm's `!ids` assert no longer gates the routed fused gate arm — issue #241; + r368: Q5_K and IQ4_XS take 2 rows per block at the RDNA3 verify widths — issue #374) | +5834 / −461 | 38 |
-| 09 | `0009-…-block-09-host-resident-MoE-iface-schedul` | host-resident MoE: iface, scheduler, cache, slab hooks (+ r120: the second draft scheduler's slot is per arch, DFlash2 fix; + r132: the split-state cache hit returns instead of copying; + r144: the traffic report's decode-band census + the `GGML_CUDA_GRAPH_TRACE` graph-call counters; + r149: the graph-cache key carries the subgraph's weight identity, so a split graph's per-layer subgraphs replay — TODO #107; + r203: PR #266's sync-free decode-band device remap and the in-place pool read, `GGML_MOE_DEVREMAP`/`MOE_HOST_POOL_COLD`; + r221: the remap is **tensor-split and covering-pool aware** (the Meta backend forwards it per device, and a host pool that covers its tensor is a cold source) — TODO #269; + r209: **Windows** — the WDDM free-VRAM figure behind `cudaMemGetInfo` (`GGML_CUDA_WDDM_FREE`) and the working-set release of an uploaded tensor's mapping — PR #269; + r250: the staging **redirect** form is RETIRED (`GGML_SCHED_STAGE_MODE` deleted — `TODO` #284) and a degenerate `-sm tensor` spread of host-resident expert tables is REFUSED at load (`check_host_expert_split_shares()`, `TODO` #135); + r253: the demand fill OWNS its device (`moe_cache_update_host` switches to the table's device and names a caller that did not, issue #294) and a bounce entry whose drain event cannot be queried is reported instead of being silently reused; + r269: the Meta split copy zeroes each device's unwritten next-expert guard, so a Q8_0 `ffn_down_exps` table on `-sm tensor -ncmoe` no longer emits repeated `/`); + r292: the arena is settled against the capacity a prefill -> decode drop returns (demand-gated; see the r292 note below); + r297: the prefill MoE fusions' **in-place contract** (`moe_cache_fusion_serve()` — NONE / IN_PLACE / MIXED-stand-down, per lane via `moe_cache_get_table`) plus the `-lv 4` prefill-fusion census, and the fusion guard's above-band stand-down is REMOVED because it was dead code (a routed host-weight op is its own single-node split, so the fusions cannot fire for a cache-managed table — `INVARIANTS.md` r297, `TODO` #327 retired); + r317: the DECODE band gets the same contract and its own census (`mmvf_glu`/`mmvq_glu` in_place/staged + `mixed_lanes`, issue #294) | +18265 / −547 | 70 |
-| 10 | `0010-…-block-10-slab-fusion-dispatcher-async-in` | slab + fusion dispatcher + async input ring (infrastructure) (+ r199: PR #262's `q4_0` KV cache write fold, `GGML_CUDA_KV_FOLD_Q4_0`; + **r343: the slab headroom default is `1408 + 128 x n_gpu` MiB (1536 / 1664 / 1792)**, it was `1152 + 128 x n_gpu` (1280 / 1408 / 1536) at r206 -- the +256 MiB base buys the allocation a SECOND context's graph makes after the slab has extended (the two-arm server's 2-row decode graph asks 741.48 MiB in one allocation, `INVARIANTS.md` r343), and it costs no arena on a budgeted shape; + r206: the slab headroom default was `1152 + 128 x n_gpu` MiB (1280 / 1408 / 1536), it was `640 + 128 x n_gpu`; + r132: its two gated-q8_1 launch arms take the same guard; graph_optimize selects its own device; + r139: the compute-buffer chunk follows a live slab, issue #214; + r158: the replay guard compares the live tensors in place with a source-packed store, the graph key is built once per call; + r159: the FA prefill staging arena gains a **KV-chunked ring** (`GGML_CUDA_FA_STAGE_CHUNK`) and an **eager allocation mode** (`GGML_CUDA_FA_STAGE_PREALLOC=2`), both opt-in; + r160: the reserve-reason note records that the M-RoPE term is a declared/reachable 2-D capability, not "any M-RoPE model" — see the block section; + r174: the M-RoPE section power is computed once, PR #249; + r183: PR #256's three GDN decode folds, its shared-expert gate fold and the 2-D copy guard; + r186: the conv fusion's single-device gate is gone, so the fusion and the r183 folds now run on `-sm tensor`/`-sm layer` too; + r187: PR #258's five quantized-KV decode folds; + r188: PR #259's shared-expert lane Q8_1 publish; + r189: the r183 2-D copy guard gets a vectorised fallback for the copies it refuses; + r198: PR #260's mixed K-quant x Q6_K row concat, its `.inc` ksplit body and the codegen fix for the r192 MTP hold; + r202: the fusion-gate oracle's 33-case matrix, tests only; + r203: PR #266's `moe_cache_remap` hook wrapper, relocated here with the other iface wrappers; + r205: the `q5_0` and `iq4_nl` KV cache write folds, `GGML_CUDA_KV_FOLD_Q5_0` / `GGML_CUDA_KV_FOLD_IQ4_NL`, and the shared `RMR_FWHT_LAUNCH` dispatch — `TODO` #120 closed; + r225: the norm-rows fusion's gate `MUL_MAT` pre-dispatch checks the byte ranges of what it reads at launch and declines on an overlap, so the alloc dep that makes it safe on the scheduler path is no longer the only guard — issue #276; + r238: the plain norm-rows match clears `m.pre` and the gated match writes it only on success, so a DECLINED SILU-gated match no longer hands a gate `MUL_MAT` to the plain path — GitHub issue #285; + r240: `GGML_CUDA_POOL_STACK_CENSUS` reports what a graph still holds on the device pool stack at its end (live vs dead-but-blocked), and both per-graph activation caches (BF16 src1, MMB) reuse their block instead of replacing it per layer — GitHub issue #290; + r244: PR #292's GDN conv on the `#31660` rollback store (`gdn_conv_check` takes the 4-D window view and its `SET_ROWS`) and that conv step as one kernel (`gdn-conv-store.cu`, `GGML_CUDA_FUSE_GDN_CONV_STORE`), which also stands down with `GGML_CUDA_DISABLE_CONV_FUSION`; + r249: PR #295's one-kernel step also takes a **multi-sequence** ubatch, 1..8 sequences one block row each, with the state left as the `GET_ROWS` copy when `S > 1` and the census printing `S=` once per sequence count; + r250: `GGML_FORCE_N_RS_SEQ` refuses a ubatch narrower than `n_rs_seq + 2` with one line instead of aborting in `split_equal` — `TODO` #315; + r251: the `GGML_CUDA_GRAPH_OPT` branch streams move to a reserved range above the copy streams (branches 5..7, copy streams 1..4, `copy_stream()` unchanged), `is_valid()`'s range indexing is base-relative, and a `-lv 4` census prints both ranges -- `TODO` #283; + r253: `moe_cache_update`, `moe_cache_gather` and `moe_cache_remap` set the backend's device before they touch the arena, which every other hook in the same file already did -- issue #294; + r254: `dsv4_cache` names `LLM_ARCH_DEEPSEEK41`, the two synthetic reserve probes in `process_ubatch` take a **full-cache** memory context and `cparams.n_seq_max` for a dsv4 cache (`probe_mctx()`/`probe_n_rs_seqs()`; the live context's write ubatch made `cpy_k` assert), and `top_k_argsort_cuda` gathers the sorted indices with a kernel (`top_k_gather_rows`) instead of `cudaMemcpy2DAsync`, which the driver refuses into a movable-boundary-slab view — GitHub issue #300; + r269: the segmented async tail guard gets the same per-device zero fill; + r297: the fusion SITES take the in-place contract — the MMB routed gate+up+GLU triple, both MMQ gate+up+GLU triples, `ggml_cuda_mul_mat_q_pair` (optional `src0`/`ids` overrides, so both lanes and the one shared quantize reach the arena) and the MMQ `swiglu->down` fold — each standing down on `MOE_CACHE_SERVE_MIXED`; inert on every config measured, byte-identical to r296 on the staged arms (`TODO` #327, `benchmarks/2026-11-16-prefill-in-place-fusion-contract.md`)) + r317: every routed fused launch resolves the expert cache first (`moe_cache_fusion_serve()`: IN_PLACE arena copies, NONE + `moe_cache_repair_copy`, MIXED stands down) -- issue #294; + r324: the expert weighted sum is computed without fma contraction on BOTH paths behind one knob (`GGML_CUDA_MWR_EXACT`) and the reduction fold takes precedence over the MUL-only down fold (`GGML_CUDA_MWR_FOLD_FIRST`), with the fold's serve conditions enforced at the arming site -- contributor PR #335; + r321: the serve query's placement contract is corrected and completed (GitHub issue #332) -- a **single-lane** caller (`gate == nullptr`: the decode down fold, the single-lane routed bias/scale folds, the RDNA3_5 MMQ `swiglu -> down` fold) was read as "the gate lane is satisfied" and therefore answered **MIXED** for a STAGED table, so every gate-less fusion stood down whenever its table was staged and its kernel set was a function of residency again; it now answers **NONE** (launch on the scheduler's copies), and the STAGED answer itself re-fills every staged lane whose take-over promise a mid-pass eviction broke, so the three site-local `moe_cache_repair_copy` calls are removed and the five fused sites that had none (the MMQ shared-quantize pair, the MMB routed triple, the two MMQ triples) are covered by construction.  Census: 35B-A3B 1 GPU `-ncmoe 24` `mmvq_glu=166/0 mixed_lanes=112` -> `166/112 mixed_lanes=0`; text byte-identical in every arm, MTP acceptance identical to the digit, prefill KLD 0.000000 -- `INVARIANTS.md` r321; + **r326 (contributor PR #336, `@overdoingism`): the graph-replay width band is `GGML_CUDA_GRAPH_MAX_TOKENS` (default 16, was `MMVQ_MAX_BATCH_SIZE` = 8)**, so a *repeating* 9..16-row graph is replayed like the <= 8-row band -- the 4-slot server under `LLAMA_SPEC_ALIGN` (a fixed 16-row verify every step) measured **178.1 -> 184.3 t/s (+3.5 %)** on 27B UD-Q4_K_XL and +1.8 % on 4B, `llama-batched-bench -npl 16` +1.2 % on both, `-npl 1/4/8` and the delivery default (`--spec-draft-n-max 7`, at most an 8-row verify) census-identical and byte-identical.  A width that MOVES pays a capture per new width (3-device `-sm tensor` at `n_max 15`: captures 150-240 -> 1350-1430, and that shape's rate is bimodal in BOTH arms, `GREEDY-PURITY.md` 11 -- an accepted limitation, `ENVIRONMENT.md` 7.4), and 9..16-row PRE-FILL ubatches (short prompt, prefill tail, small `-ub`) are captured too.  Because a 9..16-row op above the 8-row band STAGES its FA scratch, the staging arena may no longer be grown from inside a capture (`ggml_backend_cuda_context::capturing`, one WARN the first time; the call reads the K/V cache natively instead) -- the old "a multi-token graph is never captured" argument is retired in `fattn-common.cuh`.  `GGML_CUDA_GRAPH_MAX_TOKENS=8` restores r325 bit for bit.  Gate: `scripts/gate-graph-replay-width.sh`; record: `benchmarks/2026-11-20-graph-replay-16-tokens.md` -- `INVARIANTS.md` r326; + r368: the host VDR + dispatch case of the dense Q5_K kernel (issue #374); + r374: the two offline ctests that encoded upstream's mixed-K/V rule follow this block's same-type policy (issue #382); + r378: the host VDR + dispatch case of the dense Q6_K kernel (contributor PR #386) | +19312 / −5847 | 91 |
-| 11 | `0011-…-block-11-qwen4exp-model-hyper-connection` | qwen4exp model/QSA/HC/lazy reader/indexer cache (+ r140/r141: the combine+norm fusion reads the pinned inject, reduces like the chain it replaces, and reaches merged-tensor GGUFs — issue #226; + r142: the separate-tensor mixer emits its inject GEMM beside the down GEMM, restoring the BF16 src1 reuse, +3.4 % prefill; + r148: the HC inject logit is the chain's 1/hc-**scaled** scatter logit in the fused mixer too, so the fused pair agrees with the model's own chain — issue #228; + r190: the fused indexer scorer and the derived indexer pool read **quantized** indexer keys (q8_0 + the q4/q5 family + iq4_nl), so `-ctk q8_0` takes the fast path, TODO #118; + r209: **Windows** — the host-resident PLE gather prefetches a ubatch's rows through `llama_prefetch_rows`, as gemma4 and deepseek41 already did — PR #269; + r242: the prefill chain **`DSV4_HC_POST -> RMS_NORM -> MUL(gamma)`** is one kernel (`dsv4_hc_post_rms_f32`), and the two BF16-GEMM activation producers write their RNE BF16 copy in the same pass (`bf16_src1_cache`), so the rocBLAS BF16 hc GEMMs skip their conversion -- contributor PR #288, `GGML_CUDA_HC_POST_RMS` / `GGML_CUDA_BF16_PRODUCER`, +6.0-8.1 % prefill on a 2-device `-sm tensor` qwen4exp arm; + r243: the **host PLE gather** writes the rows straight into the graph input and fans out over `--threads` (one thread per 4096 rows) -- contributor PR #289, `LLAMA_PLE_DIRECT` / `LLAMA_PLE_THREADS`, +1.3 % prefill on the `-ub 4096` delivery arm) | +13556 / −508 | 52 |
-| 12 | `0012-…-block-12-campaign-remainder-CPU-wins-bac` | campaign remainder (+ r227: the host pool's disk tier is real on Windows (`ReadFile`/`FILE_FLAG_NO_BUFFERING`), a refused pool allocation reports and latches, and the exit census prints from the model teardown with the pinned tier's realized bytes and, on Windows, the adapter's aperture budget; + r224: the host-expert pool campaign — a DECODE-ranked pool, an eviction demote with in-budget headroom, coalesced prefill reads, and the heat-save truncation fix; + r221: a host pool that covers its tensor has nothing to re-rank, so `pool_rerank_from_heat_locked` returns before any bookkeeping — the write-once layout the decode remap's cold map needs, TODO #269; + r106: Meta `ALL_GATHER`, DFlash2 `-sm tensor`, slab narrow-2; + r111/r112: `--host-experts pool` drops the pinned master; FRAC 80 + O_DIRECT defaults; + r119: batched state restore; + r130: DFlash ingest tail, server prompt-cache residency; + r143: the expert cache drops a model's tables at `llama_model_free`; + r146: parking moves a mirroring indexer cache with the attention cache, issue #227; + r147: the host pool's fifth portability helper, issue #231; + r155: a restored context checkpoint is not saved again and dropped checkpoints' buffers are recycled, PR #236; + r162: a DFlash draft reserves its KV injection at `-ub` and its noise block at `n_seq × block`, not the lm_head over `n_ubatch`; + r163: the DFlash target writes its extracted layer inputs into F1's device store from inside the graph, so they are no longer graph outputs, and the host rows are reserved only when the host path runs — issue #240; + r173: a new prompt-cache state buffer is faulted in with huge pages, PR #248; + r203: PR #266's `g_dr_key_to_id` reindex in `moe_cache_forget_all` and the `heat_dec` tally in the lag policy; + r209: **Windows** — the host pool and the KV spill ceiling read `GlobalMemoryStatusEx` as their available-RAM figure — PR #269; + r218: the DFlash/DSpark drafter's KV is realigned with the batch it ingests so a partially reused prompt cannot invalidate it, issue #272) (+ r237: the prefill-arena fix — the arena arms on the first complete table set, and the scheduler registers every split's host-expert tables before the first one computes, so `-sm tensor` arms too; pp512 438 -> 1209 on `-ncmoe 48`; + r240: the `hc_combine_norm` base copy is the last pool allocation of its window and is killed right after the launch, so a `-sm layer` prefill graph no longer holds one copy per layer — GitHub issue #290; + r244: PR #292's DFlash layer-input copies move to just after each layer (`build_layer_inp_dev()`, `LLAMA_LAYER_INP_EARLY`) — the target's compute buffer 756.97 → 624.99 MiB / 580.99 MiB on dense 27B + DFlash2; + r253: `moe_cache_register` sets the backend's device first, like the other cache hooks -- issue #294; + r254: the early narrow-floor probe uses the same full-cache context (`probe_mctx()`), and `tests/test-llama-archs.cpp` runs the dsv4 arches' `Host experts` row (`DEEPSEEK4`/`DEEPSEEK41` in `host_experts_test()`, which is the regression arm for the `cpy_k` assert) with a `moe_cache_test()` split so the tiny device-cache rows stay DEEPSEEK2-only — GitHub issue #300; + r258: an identity expert table is served IN PLACE in the prefill band (`moe_cache_in_place`, the take-over's band gate lifted for identity tables only) -- `TODO` #133; + r294: the DEMAND TRANSPORT is `--load-mode` alone — `MOE_HOST_POOL_DIO` and `MOE_HOST_POOL_TRANSPORT` are REMOVED, `--load-mode none` fills through a buffered `pread` like the load it names, and `-lme mirror` states a covering pool instead of inferring one; and a PINNED `dio` transport now asks the platform question `pool_transport_apply_locked` used to skip; **r295: `parse_env()`'s own diagnostics are no longer swallowed** — a `--fit` run parses the environment inside the FIT PROBE, whose `common_fit_log_scope` demotes every level below its own to `GGML_LOG_LEVEL_DEBUG`, which `common_log_add` drops at every default verbosity, so the lines are buffered (`env_logf`) and flushed by the first caller that cannot be inside a quiet probe (a routed op, the first pool build, or the exit census) -- `TODO` #332; + r299: the `MOE_HOST_POOL_PIN_FAULT=late` latch waits for the first ROUTED op as well as `g_sized`, so the `pinlate` arm reproduces issue #278's field shape again (the sizing-at-registration move had degenerated it to 1 pool of 141); its MIXTURE is gated on the KLD, not the text -- `TODO` #282 retired, `INVARIANTS.md` r299; + r374: a zero-length device-state piece is skipped instead of copied, so a scattered sequence restore no longer aborts the offline `test-llama-context` -- issue #382; **r375: the stage-vs-gather transport is decided from a MEASURED gather read** (`GGML_SCHED_STAGE_FILL_RATIO`, the count in the gather kernel and its pinned mirror) instead of from coverage against a fixed 38 µs, and the three switches that lied are fixed: `GGML_SCHED_PIPELINE_BUFS=0` (GATHER) parsed as unset, r362's zero-carve rule undone by the late region requests, and `GGML_SCHED_STAGE=0` taking the serial upload -- issue #368) | +11382 / −1402 | 69 |
-| 13 | `0013-…-block-13-MTP-draft-vocabulary-subset-spe` | MTP draft vocabulary subset (`--spec-draft-mtp-vocab N`, opt-in) | +588 / −8 | 19 |
-| 14 | `0014-…-block-14-the-streamed-KV-a-fixed-VRAM-re` | **streamed KV** (opt-in, `--kv-window N\|auto`; the attendance pool `--kv-attendance-pool on\|off`; the MTP draft window `--spec-draft-kv-window N\|auto`, default `0`) (+ r248: the MTP draft window is a true ring for batches whose positions do not advance, a drafter failure can no longer fail a request, and the reserve reads the draft context's own ubatch — issue #297; + r264: the attendance pool is NOT SUPPORTED on a shared host/device pool (refused by design, one WARN — `TODO` #300 retired), `--fit` offers a placement only where this model+device can take it and prints the advice at WARN, and `gate-kv-residency.sh` grades the refusal, the hint and its own UMA reference arm; + r286: a region-backed buffer's 2-D state directions are **1-D only in both interfaces** (a 2-D device copy on the window's VMM region is refused by the driver on some stacks, which aborted a mixed gfx1100+gfx1201 `-sm tensor` server's prompt-cache save — issue #313), the block is gathered/scattered on the device (`ggml_cuda_cpy_2d_rows`) so a slot save+load went 4 686 → 24.5 ms on a windowed split, `--kv-window`/`--kv-attendance-pool` are common options (they were missing from `llama-bench` and every other non-server tool), `llama-bench` accepts `--kv-window`, and the spill's per-token cost is modelled on the **calibrated in-place read rate** (16-29 GB/s on gfx1201, its own measurement rather than the copy engine's, which is the number that diverges on a card reading its aperture slowly) — `ENVIRONMENT.md` §17.0, `benchmarks/2026-11-14-kv-window-313.md`); **r294: this is the block that makes a hole MAPPING-BACKED, so it carries the storage/transport split** — `host_expert_master_mapped()` (a hole set exists and `llama_mmap::SUPPORTED`) replaces five `use_mmap` tests, in `host_expert_buft`, both pool gates, `init_mappings` and the per-tensor mapped-or-read decision, so NO load mode can turn `-lme` into "pin the whole set" (measured: `-lme 30` under `--load-mode dio` pinned 48 284.6 MiB with no pool before, 31 363.7 MiB with the pool after, 0 mapping memcpys in both); **r295: the shipped text loses the superseded `11-26 %` spill cost** — `common/arg.cpp`'s `--kv-window` help line and `common/fit.cpp`'s placement hint now say the cost is linear in the depth past the window (nothing at or above the run depth), which is what the docs have said since r292 -- `TODO` #331, no computed number moves ; **r363: a batch that writes the mirror WITHOUT resolving through the pool — a prefill chunk, the QSA dense/shortcut arm — now DROPS the pages it wrote** (`ggml_kv_pool_drop`, the same `GGML_OP_KV_POOL` op with param 1 = 1; `LLAMA_KV_POOL_DROP=0` is the A/B arm), because the writer rule re-filled a resident page only when the batch that wrote it also resolved: a second request over a shared prefix read the first request's stale pool copies (225 M mismatching words under `LLAMA_KV_POOL_VERIFY=1`, a 90-entry prompt answered as "91 entries"; GitHub PR #369, `WORKLOG.md` 261125.010), and `gate-kv-residency.sh` gained the two-request arm that catches the class; **r364: a row-block device->host read is never a 2-D copy** (`ggml_cuda_rows_to_host()`): on ROCm a 2-D D2H into host memory needs a peer grant of the destination's pinned allocation, which is refused on a box whose slabs leave the driver no room, and llama.cpp's output/state buffers are ONE device's allocation read by every device of a `-sm tensor` split -- the abort `TODO` #124 recorded ("2-D read of 'result_output' failed (invalid argument)") and the delivery- level half of the two-arm campaign's STEP 15 (`TODO` #376 closed); the async form also selected no device before it issued its copy; **r374: the window plan and the pool mirror read the model's device plan only when they are ENGAGED** (a windowless, poolless cache used to ask `dev_layer(0)` for nothing and abort a model built without one -- `test-kv-cache`'s synthetic models), and the option's argument pair is ordered shortest-first for `test-arg-parser` -- issue #382 | +8205 / −991 | 51 |
-| 15 | `0015-…-block-15-the-UMA-GTT-expert-store-an-APU` | **the UMA GTT expert store** (an APU's MoE expert set in one registered, mlocked region; `-lme` sizes it and is the streaming opt-in) | new in r263: the arena tier per `-lme`, the MTP head pinned outside that budget, the direct fill, the RDNA3_5 transport start arm and prefill streaming.  A model whose weights do not fit RAM is refused at load with the fix; the store/arena is inert on a discrete GPU (measured); **r294: the PLACEMENT transport is the one decision that must NOT follow `--load-mode`,** so `MOE_HOST_POOL_BULK_DIO` is renamed `MOE_HOST_POOL_PLACEMENT_MODE=dio|buffered` and is reported once per load (`+1 675 MiB` of page cache on `dio` against `+31 796 MiB` on `buffered` for a 47.9 GiB placement, measured cold), and `-lme mirror` reaches the GTT store's budget too; **r295: the pool exchange's inertness is NAMED** — the exit census reports `sink no-demote tables (...)`, the sub-mirror pools whose demote cannot be expressed (`n_slices != 0` or `host_bytes != expert_bytes`), so a `-sm tensor` split's `0 demoted / 0 declines / 0 retirements` carries its reason -- `TODO` #334; **r337: the ARENA arm declares its hole set, so its master is the read-only model mapping** (issue #347).  The arena makes no `-lme` plan by construction, so `host_expert_master_mapped()` said "not mapped" and the loader allocated a pageable copy of the WHOLE expert set on every `--load-mode` (18 662.0 MiB / 23 649 MiB peak `RssAnon` on 35B-A3B; 46 800 MiB in the reporter's Flash-Next).  `plan_gtt_expert_store()` now records its tables in `host_experts_holes`, and the predicate accepts the arena as a hole source; the two census lines that named the discrete pool on this tier were corrected; **r375: the iface member this block appends gains `gather_read`** (the gather's cumulative host bytes, issue #368) | +4949 / −368 | 16 |
-| 16 | `0016-…-block-16-the-server-s-prompt-admission-p` | **the server's prompt admission policy**: the max-min fair share of the step, the per-step `CHUNK`, the shortest-remaining `SKEW` and the prefill/decode `DUTY` cycle (moved OUT of block 12 at r301 -- `TODO` #339; `ENVIRONMENT.md` §22) **and, since r365, the KV admission of a whole task** (`server_slot_sched::admit`, the reply reserve `LLAMA_SERVER_KV_ADMIT_RESERVE`, the `LLAMA_SERVER_KV_ADMIT` kill switch; `ENVIRONMENT.md` §29, PR #370; **r373: the share divides the pass's budget**, so a two-prompt window is split 1024/1024 instead of 1365/682 -- PR #376; **r374: the generated docs are regenerated** for block 14's reordered `--kv-region-pool, --kv-attendance-pool` pair -- issue #382; **r377: the KV full stop**, `kv_full_check()` at the top of `pre_decode()` plus the `n_batch_fill` cap in the prompt pass, default ON with `LLAMA_SERVER_KV_FULL_STOP=0` as the kill switch -- a reply that outgrows its reserve ends with a length stop instead of an HTTP 500, contributor PR #372, `DIAGNOSTIC.md` §29) | +687 / −23 | 10 |
-| 17 | `0017-…-block-17-TQ1_0-TQ2_0-ternary-weights-on-` | **TQ1_0 / TQ2_0 (ternary) weights on the GPU**: `MUL_MAT` + `GET_ROWS` + the fp16/fp32/bf16 conversions, bit-identical to the CPU's AVX2 path (default-on, `GGML_CUDA_TQ=0` refuses the types again) — contributor PR #358, r356 | +974 / −2 | 9 |
-| — | *(withdrawn)* | **the two-arm server — was block 17 until r352, withdrawn from the delivery**; it lives in [`../beta/prefill-decode-arms/`](../beta/prefill-decode-arms/README.md) (apply with `--include-beta`), it is not counted in `v<N>`, and its gates are beta-only | — | — |
-| 0300 | `0300-…-block-0300-relaxed-tensor-split-mode-TEM` | **TEMPORARY**: `-sm relaxed-tensor` — tensor split with a per-device MoE amax scalar for `flint`/`mellum`/`mistral4` (in the default apply, but NOT an official block: it is not counted in `v<N>`) | +130 / −17 | 12 |
+Sizes are `git diff` line counts against the block's parent (what that one commit adds), measured on the r383
+chain.  The **provenance** column is the measured line share of the r382 feature blocks each layer absorbed
+(`wip/patch-restructure/INVENTORY-tools/owner-detail.tsv`).
 
-Block 05's file count is `template-instances/*.cu` (the FA kernel instantiations); block 10 is the
-infrastructure split out of `ggml-cuda.cu` (slab/arena/try-fuse TUs) and block 11 is the qwen4exp
-architecture (model, QSA/indexer/HC kernels, lazy reader) that used to share block 10 with it — the r109
-split, tree-identical.
+| # | layer | label | +/− | files | absorbed (r382 → line share) |
+|---|---|---|---|---|---|
+| `0000` | F0 | foundational iface: op/subtype slots, split axes, shared `#define`s, `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | +7295 / −367 | 74 | old 00 19 %, 09 19 %, 10 10 % |
+| `0001` | F1 | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | +14632 / −2552 | 90 | old 10 30 %, 14 26 %, 12 7 % |
+| `0002` | F1 | the hybrid HIP all-reduce and its RDNA4 gate | +1679 / −6 | 3 | old 01 51 % |
+| `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` | +5680 / −661 | 51 | old 07 88 %, 08 37 % |
+| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances | +9135 / −587 | 312 | old 05 80 %, 03 2 % |
+| `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv, conv-store, the gather deferral, its ssm/epi/prescan arms | +4067 / −14 | 18 | old 03 84 %, 12 6 % |
+| `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family | +4159 / −76 | 18 | old 06 78 %, 08 9 % |
+| `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7002 / −555 | 137 | old 08 42 %, 10 12 % |
+| `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14602 | 18 | old 09 37 %, 12 37 %, 15 63 % |
+| `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +718 | 4 | old 17 75 % |
+| `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +5973 / −69 | 16 | old 11 43 %, 12 26 % |
+| `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +4031 | 17 | old 10 20 %, 12 8 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext` | +15874 / −1011 | 162 | old 09 13 %, 12 30 %, 00 24 % |
+| `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +1519 / −81 | 9 | old 02 43 %, 13 31 % |
+| `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring | +5453 / −1314 | 25 | old 14 39 %, 12 22 % |
+| `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +780 | 3 | old 15 13 %, 09 5 % |
+| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking | +2178 / −63 | 97 | old 16 91 %, 00 2 % |
+| `0017` | F6/F7 | the CLI/args surface, the two catalogues and the three generated docs | +530 / −47 | 7 | old 12 6 %, 03 8 % |
+| `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +108 / −11 | 11 | old 0300 100 % |
+
+Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14602` is the expert
+cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+---
+
+## The layer blocks — what each one is
+
+**Read this section, not the block numbers, when you want a feature.**  Each entry says what the layer *carries*
+(the label, expanded), what it *absorbed* from the r382 feature blocks, and where its knobs and its gate live —
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` (same section numbers) are the variable catalogue and `MANIFESTS.md` → *Release
+gates* is the gate contract, so neither is duplicated here.  `Credit` names the contributions the register
+(`../CONTRIBUTORS.md`) records against this block; the r383 re-cut carries no per-block trailers, and the one
+`author` form is block `0009`'s.
+
+### `0000` — F0, the foundational iface
+The delivery's cross-cutting surface: the `ggml` op/subtype slots, the split-axis vocabulary (`0300`'s
+`relaxed_tensor` excepted), the shared `#define`s, `graph_optimize`'s parameter block, the Meta backend's
+split-state cache, the backend iface slots the engine and the families extend, and the allocator's dependency
+surface (a GLU may take its gate's memory, `GGML_GLU_INPLACE`).  Every later layer may reference it.  Knobs/switch:
+`DIAGNOSTIC.md` `GGML_GLU_INPLACE`, `GGML_META_*`, `GGML_CUDA_DISABLE_FUSION`; gate: `gate-glu-inplace.sh`,
+`gate-meta-seg-drain.sh`, `gate-seqpar.sh`, `gate-fused-probe-splits.sh`.  Credit: @overdoingism (the in-place
+GLU), @slavap (the per-copy input event on this iface).
+
+### `0001` — F1, the CUDA backend scaffolding
+The engine's own layer: the device context/pool, the slab and its VMM/arena, the KV-pool scaffolding, graph
+capture+replay and the node budget, the staging transport and its carve/probe, the q8_1 cache, `common.cuh`'s
+helpers, the CPU-side wins (`getrows`, the offload min-batch rule) and the engine's iface shims.  This is where
+`ggml-cuda.cu`'s dispatcher lives — the file 15 r382 blocks used to contend on.  Gates: `gate-stage-keepup.sh`
+(the transport carve/probe), `gate-graph-replay-width.sh`, `gate-node-budget.sh`, `gate-shlib-symbols.sh`,
+`check-gpu-faults.sh`.  Credit: @briansp2020 (the scheduler/slab/offload series, the Windows host-memory work),
+@DanoPTT (the reports behind the r369 transport).
+
+### `0002` — F1, the hybrid HIP all-reduce
+The all-reduce with its RDNA4 gate and the copy-engine chain (`GGML_CUDA_ALLREDUCE`), kept as its own block
+because it has its own gate and its own measurement.  Gate: `gate-prefill-logits.sh` on a **multi-device
+`-sm tensor`** arm (a single device never reaches it).  Credit: @briansp2020, @mjohanning99 (the original
+contribution).
+
+### `0003` — F2, the quantize/dispatch API
+The quantize API (`type_src1`, `n_chunks`), the GLU quantizers, the mmq/mmvq/mmvf entry signatures, `mmf32`, the
+BF16 src1 cache and producer, the vec-dot family (incl. the VDR and Q6_K dense dots) and `mmvq-rdna`'s
+parameters.  Gates: `gate-prefill-logits.sh` (a dispatch change is not bit-neutral), `test-backend-ops
+-o MUL_MAT`.  Credit: @burnoutIA (the verify-band WMMA `iu8` matvec), @mjohanning99 (the dense Q5_K VDR-4 dot and
+the RDNA3 Q6_K MMQ band), @DanoPTT (the dense Q6_K VDR-4 dot).
+
+### `0004` — F3, the FA family
+Tile / MMA / band prefill and decode, the native quantized K/V pair, the derived kq mask, the padded GQA-6 fold,
+the BF16 destination arm, and every FA instantiation.  Its own layer because the family carries the widest set of
+shape decisions.  Gates: `gate-gqa6-fold.sh`, `gate-mixed-kv.sh` (with `0101`), `gate-prefill-logits.sh`,
+`test-backend-ops -o FLASH_ATTN_EXT`.  Credit: @kapojko (the padded GQA-6 fold), @mjohanning99 (the split-aware
+`ncols2` rule for head-256), @ravel7524 (the RDNA3 head-256 prefill), @jstamagal (the FA tile cap and the RDNA2
+items), @RikshaDriver (the kq-mask buffer guards), @d32768 (masked-V and the prefill staging bound), @a-n-t-0
+(the issue-#30 reproduction).
+
+### `0005` — F3, the GDN family
+Chunked gated-delta-net prefill (with the bf16 and gfx11 arms), the conv and conv-store TUs, the gather deferral
+and its index predicate, and the ssm/epi/prescan arms.  The chunked kernels carry the Apache-2.0 attribution in
+`../third_party/radiance/`.  Gates: `gate-gdn-epi.sh`, `gate-spec-gdn-split.sh`, `gate-prefill-logits.sh`,
+`gate-glu-inplace.sh` (the fold's in-place rule).  Credit: none outstanding (the family predates the register).
+
+### `0006` — F3, the MoE family
+The MMB quantized prefill GEMM (dense and routed), top-k routing, the weighted reduction and its fold, and the
+routed decode family.  Gates: `gate-mwr-exact.sh` (the fold must equal the unfused chain's text and KLD),
+`gate-prefill-logits.sh` on a MoE shape, and the MMB depth curve in both `GGML_CUDA_MMB_ROUTED` arms.  Credit:
+@briansp2020 (BF16 dense MMB, the NVFP4 LUT dequant), @overdoingism (the down epilogue's rounding), @noctrex (the
+RDNA3_0 `mmb_arch_defaults` routed stand-down).
+
+### `0007` — F3, the small kernels
+Norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, and
+the remaining instance lists.  Gates: `gate-norm-rows-alias.sh`, `gate-hc-base-copy.sh` where the hc family
+touches it, plus `gate-prefill-logits.sh`.  Credit: @burnoutIA (the fused MoE / k-quant decode trailers),
+@jstamagal (the BF16 `RMS_NORM`+`MUL` abort).
+
+### `0008` — F3, the expert-cache engine
+The slab's residency engine, the hook implementations, and the UMA store's CUDA side: the piece that decides what
+the expert cache keeps, evicts and stages.  Gates: `gate-host-pool.sh` (13 arms, the fill/staging faults),
+`gate-moe-promise.sh` (a promise's lifetime), `gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh` on the MoE
+shape.  Credit: @plchldr (the `-sm layer` garbage-prefill / event-ordering fix), @xxyygt (the MoE device-remap
+findings).
+
+### `0009` — F3, TQ1_0/TQ2_0 on the GPU (author: @overdoingism)
+The ternary types' `MUL_MAT`/`GET_ROWS` and the fp16/fp32/bf16 dequantise rows, bit-identical to the CPU
+backend's x86 AVX2 path, plus the TQ fusor and the `graph_optimize` reorder.  This is the delivery's one block
+that is **whole-cloth an external contribution** (PR #358), so the commit's `From:` line is its author's.  Gate:
+`gate-tq.sh` (the op oracle's NMSE must read exactly 0, the three-arm text identity, the census, the non-TQ
+neutrality hash).
+
+### `0010` — F3, the qwen4exp family
+The hyper-connection kernels (mix/combine/base copy), the lightning indexer (score/top-k), the QSA pack and its
+per-ratio input sets, and the family's graph builders.  Gates: `gate-hc-fusions.sh`, `gate-hc-base-copy.sh`,
+`gate-fusion-alias-copy.sh`.  Credit: @briansp2020 (the qwen4exp hyper-connection chain, sequence parallelism).
+
+### `0011` — F4, the fusion extension
+The ordering TU (`ggml-cuda-try-fuse.cu`), the dispatcher matchers, the upstream anchors, and the reader-count
+rules that keep a fused intermediate from being read twice.  Gates: `gate-lora-fusion.sh` (a synthetic adapter's
+delta must survive the fused chain), `gate-fusion-alias-copy.sh`, `gate-fused-probe-splits.sh`.  Credit: @Nyshone
+(the Q8_1 MUL fusion's view-aware reader count).
+
+### `0012` — F5, the model/loader/graph/context seams
+The BF16 KV cache type and the cparams, the graph builder, the loader hook, `llama-ext`, the state pipeline, the
+context's mask forwards, the Meta split-state's warm walk, and the `llama_*` API additions the rest uses.  Gates:
+`gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`, `gate-offline-tests.sh`
+(the delivery's four tests are never exempt).  Credit: @briansp2020 (Windows host memory, the batched state copy's
+destination), @slavap (the per-copy input event), @autopeasant (the offline ctest sweep).
+
+### `0013` — F5/F6, the MTP draft family
+Adaptive draft depth, the draft vocabulary subset, the draft reserve, the drafter's own KV/cache alignment and the
+MTP target h-rows path.  Gates: `gate-mtp-dev-rows.sh`, `gate-spec-align.sh`, `gate-spec-width-band.sh`,
+`gate-spec-gdn-split.sh`, `gate-spec-reuse-window.sh`.  Credit: Simon Teixidor, Laurent Zuijdwijk, Martino B (the
+draft vocabulary subset), @hermeticvm (the drafter's KV realignment, issue #272).
+
+### `0014` — F6, the streamed KV
+The growable KV region, the fixed-VRAM resident **window**, the attendance **pool**, the MTP draft ring, the
+speculator's common half, the fit advisories and the streaming knobs.  Block 14's three features are
+**opt-in and default OFF** (they are fittability features that cost decode where the KV fits).  Gates:
+`gate-kv-residency.sh` (window + pool arms), `gate-kv-admit.sh`, `gate-stage-keepup.sh` where the fill transport
+is reachable, `gate-prefill-logits.sh`.  Credit: @briansp2020 (the attendance pool's stale-KV drop, the `-of` tag
+layer), @mjohanning99 (the S2 exact top-k fast path).
+
+### `0015` — F6, the UMA GTT expert store
+An APU's MoE expert set in one registered `mlock`ed region, the `-lme` host-expert budget and its placement
+(store on an APU, pinned per-expert host pool on a discrete GPU), the arena/LFRU residency and the prefill stream.
+Gate: `gate-uma-experts.sh` (`inplace`, `pfcp`), `gate-host-pool.sh` (discrete), `gate-prefill-logits.sh`.
+Credit: @tazmaniax (the gfx1100 `-lme`/GTT diagnosis).
+
+### `0016` — F6, the server
+The prompt admission policy (max-min fair share, per-step chunk, skew, duty cycle), the KV admission and the KV
+full stop, and idle-slot parking.  Gates: `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-kv-admit.sh`,
+`gate-park-idle-slots.sh`, `gate-prefill-server-slots.sh`.  Credit: @briansp2020 (KV admission, the KV full stop,
+the max-min share, the idle-slot save/clear ordering), @overdoingism (the tool-text protection).
+
+### `0017` — F6/F7, the CLI/args surface and the catalogues
+Every delivery option is one `add_opt()` line plus one handler call in a delivery TU, so this block carries the
+`arg.cpp` registrations, the `-of`/`--optional-features` tag table, the two catalogues (`ENVIRONMENT.md`,
+`DIAGNOSTIC.md`) and the three **generated** docs (`tools/{cli,completion,server}/README.md`, checked by
+`scripts/check-gen-docs.sh`).  Gate: `check-offline-tests.sh` (the parser tests) + `check-gen-docs.sh`.  Credit:
+@briansp2020 (the `-of` tags).
+
+### `0300` — TEMPORARY, `-sm relaxed-tensor`
+A local relaxation of upstream #31081: a tensor split with a per-device MoE amax scalar, for `flint`/`mellum`/
+`mistral4`.  **Not a supported feature** and not an official block: it is in the default apply but not counted in
+`v<N>`, and deleting its patch returns the tree to `-sm tensor` everywhere.  `TODO` #104 tracks it.
+
+---
+
+## The r382 feature-block notes (HISTORICAL — the blocks were renumbered at r383)
+
+Everything from here down was written when a block *was* a feature grouping, and the block numbers in these
+sections mean the **r382** numbering.  They are kept because they carry the per-feature detail (the knobs, the
+purity notes, the measurements) that the layer sections above deliberately do not repeat.  To go from a feature
+to its layer block, use the layer sections (or the provenance column in the index): `old 00 → 0012/0000/0001`,
+`old 01 → 0002`, `old 02 → 0013`, `old 03 → 0005`, `old 04 → 0004`, `old 05 → 0004`, `old 06 → 0006`,
+`old 07 → 0003`, `old 08 → 0007`, `old 09 → 0008`, `old 10 → 0001`, `old 11 → 0010`, `old 12 → 0008/0012`,
+`old 13 → 0013`, `old 14 → 0014`, `old 15 → 0008/0015`, `old 16 → 0016`, `old 17 → 0009`, `old 0300 → 0300`.
 
 ---
 
@@ -7310,12 +7475,12 @@ releaseable, and its open issues (a GPU page fault on the cache-disabled host ti
 the pair OFF, an abort at a request boundary on a qwen4exp shape, and the two-arm features themselves)
 have not been settled, so it was withdrawn rather than shipped.
 
-* It lives in [`../beta/prefill-decode-arms/`](../beta/prefill-decode-arms/README.md) as one optional
+* It lives in [`../wip/prefill-decode-arms/`](../wip/prefill-decode-arms/README.md) as one optional
   candidate; apply it with `scripts/apply-all.sh --include-beta` (never by default).
 * `release.json` recorded **17 official blocks** (`n_blocks`, prefix `v17-`) from r352 until r355; from r356 it
   is 18 (`v18-`) because a different block 17 — the TQ block above — took the number.
 * The block's full per-block reference (what it contains, its knobs, its measured numbers and its gate
-  ladder) moved verbatim into `beta/prefill-decode-arms/README.md` at r352 — this set no longer carries it.
+  ladder) moved verbatim into `wip/prefill-decode-arms/README.md` at r352 — this set no longer carries it.
 * Its gates (`gate-arms-spec.sh`, `gate-draft-ctx.sh`, `gate-arms-soak.sh`, and the block-17 rows of
   `MANIFESTS.md`) are **beta-only** from r352: they are not release gates and nothing in `patches/` needs
   them to be green.

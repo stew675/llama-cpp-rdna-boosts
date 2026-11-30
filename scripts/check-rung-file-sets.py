@@ -106,7 +106,7 @@ RE_SUBJECT = re.compile(r'^rdna-boosts: block (\d{2}|\d{4}):')
 ARG_CPP = 'common/arg.cpp'
 
 # Item kinds, in report order.  `block` is synthetic (it names the block itself).
-KINDS = ('file', 'define', 'env', 'option', 'block')
+KINDS = ('file', 'define', 'env', 'option', 'block', 'renumber')
 
 
 @dataclass
@@ -379,7 +379,7 @@ class Finding:
 
 
 def compare(old: dict[Key, Patch], new: dict[Key, Patch], shrink_pct: float,
-            only: set[str] | None) -> list[Finding]:
+            only: set[str] | None, renumber: bool = False) -> list[Finding]:
     findings: list[Finding] = []
     shrink = shrink_pct / 100.0
 
@@ -448,6 +448,16 @@ def compare(old: dict[Key, Patch], new: dict[Key, Patch], shrink_pct: float,
                     'MOVED', num, 'file', f,
                     f'block {num} adds {na} line(s) here, was {oa}{where}; the set adds {set_new}, '
                     f'was {set_old}'))
+            elif renumber:
+                # A RENUMBERED transition (the `renumber` decision row): a block is a LAYER in the new set
+                # and the old block with the same number carried a different set of files, so a block-level
+                # line count is not comparable.  The SET's totals are still checked -- a LOSS (set total 0)
+                # and the symbol classes still fail -- and the summary prints the whole-set totals.
+                findings.append(Finding(
+                    'MOVED', num, 'file', f,
+                    f'block {num} adds {na} line(s) here, was {oa}'
+                    f'{where}; the set adds {set_new}, was {set_old} ({100 * (set_new - set_old) / set_old:+.0f} %). '
+                    f'The blocks were RENUMBERED (a block is a layer), so this row is informational'))
             else:
                 findings.append(Finding(
                     'SHRUNK', num, 'file', f,
@@ -555,7 +565,15 @@ def main(argv: list[str]) -> int:
     allow_path = '' if args.no_allow else (args.allow or os.path.join(args.repo, 'patches',
                                                                      'FILE-SET-RETIREMENTS.tsv'))
     rows = load_allowlist(allow_path)
-    findings = compare(old, new, args.shrink_pct, only)
+    # A `renumber` row scoped to this transition switches the comparison to SET level: the blocks were
+    # renumbered (a block is a layer now), so a per-block file count cannot be compared across it.  The
+    # decision lives in the retirement tables, not in the caller, so `validate-set.sh` needs no flag.
+    renumb = [r for r in rows if r.frm in ('*', old_id) and r.kind == 'renumber']
+    if renumb:
+        print(f'check-rung-file-sets: BLOCK RENUMBERING for this transition '
+              f'({os.path.basename(allow_path)}:{renumb[0].line}) -- per-block file counts are informational; '
+              f'LOSS, GONE and the symbol classes still gate, and the set totals above are the check')
+    findings = compare(old, new, args.shrink_pct, only, renumber=bool(renumb))
     for f in findings:
         if f.cls in ('LOSS', 'SHRUNK', 'GONE'):
             f.row = allowlist_match(rows, old_id, f.block, f.kind, f.item)

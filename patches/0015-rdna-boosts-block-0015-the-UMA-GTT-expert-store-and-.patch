@@ -1,0 +1,829 @@
+From b3a4e5be34b1680b297496260f3af9796cea8eec Mon Sep 17 00:00:00 2001
+From: rdna-boosts recut <recut@local>
+Date: Sun, 29 Nov 2026 23:47:55 -0600
+Subject: [PATCH 15/18] rdna-boosts: block 0015: the UMA GTT expert store and
+ the -lme host-expert budget
+
+---
+ src/llama-expert-gtt.cpp          | 639 ++++++++++++++++++++++++++++++
+ src/llama-expert-tier.cpp         | 131 ++++++
+ tools/llama-bench/llama-bench.cpp |  10 +
+ 3 files changed, 780 insertions(+)
+
+diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
+index fc13cb2..341815d 100644
+--- a/src/llama-expert-gtt.cpp
++++ b/src/llama-expert-gtt.cpp
+@@ -45,3 +45,642 @@ static const size_t GiB = 1024*MiB;
+ // and there is no eviction this phase.  So: the hottest whole tables that fit are resident, everything else
+ // keeps its layer's device buffer, and the census says so out loud rather than implying a streaming tier.
+ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
++    // Today's state and today's message, so `MOE_EXPERT_GTT=0` reproduces the log byte for byte.
++    host_experts_policy = "shared host/device memory pool (integrated GPU): no host expert tensors";
++
++    // register the GTT store either: that would make the fit pass commit the very memory it is trying to measure,
++    if (no_alloc) {
++        return;
++    }
++
++    // `-lme` IS THE OPT-IN (maintainer decision, 2026-11-11): *"-lme turns on the arena, to allow for the
++    // possibility to stream models that don't fit from disk for the portions that don't fit in the GTT store."*
++    // `host_experts_limit_gib` is -1 when the flag was never given (`0` = `-lme auto`, `>0` = N GiB), so this is
++    // the difference between "the operator asked for an expert residency budget" and "nobody did".  Without it:
++    //   * the store is still sized from MemAvailable and PLACEMENT may engage (a fitting model keeps its hot
++    //     subset registered -- measured neutral-to-positive, and it is the delivery's default-on behaviour);
++    //   * but the ARENA never engages, and therefore nothing may be streamed: a model whose weights do not fit in
++    //     RAM is REFUSED with the fix (pass `-lme`) instead of being made to run by a tier the operator did not
++    //     ask for.  That is the `gtt_store_can_stream` flag below, and it is what keeps the arena an explicit
++    const bool lme_given = host_experts_limit_gib >= 0;
++
++    // --- 1. the candidate set: every resident expert bank ------------------------------------------
++    // Unlike the discrete arm there is no `-ncmoe` selection to honour (it is refused on this device), so the
++    // candidates are all of the model's expert banks.  `ne[2] >= 2` filters a `scale`/`bias` side vector.
++    struct cand_t {
++        std::string name;
++        int         layer        = -1;
++        int         n_experts    = 0;
++        size_t      expert_bytes = 0;
++        size_t      nbytes       = 0;
++        int64_t     score        = 0;
++    };
++    std::vector<cand_t> cands;        // the TRUNK (what `-lme`'s budget buys)
++    std::vector<cand_t> head_cands;   // the MTP/nextn HEAD (pinned, outside that budget -- see below)
++    size_t total = 0;
++    size_t padded_total = 0;
++    size_t head_padded  = 0;
++    for (const auto & kv : weights_map) {
++        const std::string & name = kv.first;
++        if (name.find("exps") == std::string::npos) {
++            continue;
++        }
++        const ggml_tensor * t = kv.second.tensor;
++        if (t == nullptr || t->ne[2] < 2) {
++            continue;
++        }
++        cand_t c;
++        c.name         = name;
++        c.layer        = host_expert_layer_of(name);
++        c.n_experts    = (int) t->ne[2];
++        c.expert_bytes = (size_t) t->nb[2];   // one (tensor, expert) slot -- the heat prior's own unit
++        c.nbytes       = ggml_nbytes(t);
++        // The GTT store's alignment is one page per tensor (the buffer type's contract) and the region's extent is
++        // what gets registered, so the budget is spent on PADDED sizes.  The +4 KiB covers the buffer type's
++        // own `get_alloc_size` (a quantized tensor reserves one padded row past its end, which the GTT store must
++        // keep -- see that function); it is an over-estimate of at most 4 KiB per table, so the extent is safe
++        // by construction and the arithmetic below can never hand the buffer type more than the region holds.
++        // wip/apu-expert-gtt P3c: an MTP/nextn head sits at `layers[n_layer()]` and above, so its expert tables
++        // are the candidates whose layer index is NOT part of the trunk.  They are PINNED (maintainer decision,
++        // 2026-11-11): the head is metadata overhead read on every draft step, so `-lme N` does not get to trade
++        // it away, and its bytes sit on top of that budget rather than inside it.
++        if (n_layer_trunk > 0 && c.layer >= n_layer_trunk) {
++            // part of the expert set at all -- counting them would spend store (and a GGUF read) on tensors no
++            // graph will ever touch.  This is also what makes the "whole set" carve the trunk's own set.
++            if (load_mtp) {
++                total       += c.nbytes;
++                head_padded += GGML_PAD(c.nbytes + 4096, 4096);
++                head_cands.push_back(std::move(c));
++            }
++            continue;
++        }
++        total        += c.nbytes;
++        padded_total += GGML_PAD(c.nbytes + 4096, 4096);
++        cands.push_back(std::move(c));
++    }
++    // A model whose expert tables are ALL head (a standalone MTP drafter loaded as the target, or a trunk with
++    // no routed experts) has nothing to pin them against: keep today's uniform arithmetic rather than treating
++    // the whole expert set as overhead (`-lme` would then stop being a cap at all).
++    if (cands.empty()) {
++        cands = std::move(head_cands);
++        head_cands.clear();
++        padded_total = head_padded;
++        head_padded  = 0;
++    }
++    host_experts_store_head_bytes = head_padded;
++    if (cands.empty()) {
++        return;
++    }
++
++    // The arena needs at least ONE slot per expert table: a table the store cannot hold a slot for would have to be
++    // served from the pageable model mapping, which is a fatal GPU fault on this hardware (no XNANCH, no
++    // page-fault retry), not a slow path.  Computed once here because both the lock policy (a clamp that cannot
++    // fund this is not a streaming tier) and the shape decision below need it.
++    size_t arena_min = 0;
++    for (const auto & c : cands) {
++        arena_min += GGML_PAD(c.expert_bytes + 512, 4096);
++    }
++    for (const auto & c : head_cands) {
++        arena_min += GGML_PAD(c.expert_bytes + 512, 4096);
++    }
++
++    // --- 2. the budget: `-lme N`, or `auto` = MOE_HOST_LIMIT_FRAC of MemAvailable --------------------
++    const size_t avail = host_experts_available_bytes();
++    int frac = 80;
++    if (const char * e = getenv("MOE_HOST_LIMIT_FRAC")) {
++        const int v = atoi(e);
++        if (v > 0 && v <= 100) {
++            frac = v;
++        }
++    }
++    const double mib = 1024.0 * 1024.0;
++    const size_t auto_cap = avail > 0 ? avail * (size_t) frac / 100 : 0;
++    size_t      budget    = 0;
++    std::string source;
++    if (host_experts_limit_gib > 0) {
++        budget = (size_t) host_experts_limit_gib * 1024ull * 1024ull * 1024ull;
++        source = format("-lme %lld", (long long) host_experts_limit_gib);
++    } else if (host_experts_limit_gib == -2) {
++        // `-lme mirror`: the whole set, stated.  The registered region still has to be lockable and to fit the
++        // machine (the clamps below are physical feasibility, not a preference), so they stay.
++        budget = padded_total;
++        source  = "-lme mirror (the whole expert set, explicitly)";
++    } else if (auto_cap > 0) {
++        budget = auto_cap;
++        source = format("auto: %d%% of MemAvailable -> a %.1f MiB cap", frac, (double) auto_cap / mib);
++    } else {
++        budget = padded_total;
++        source = "auto: MemAvailable unknown -> the whole expert set";
++    }
++    // P3c: the head's bytes never come out of the budget -- they are added to the extent below.
++    if (head_padded > 0) {
++        source += format(" (+ the %.1f MiB MTP/nextn head, pinned outside it)", (double) head_padded / mib);
++    }
++    // The GTT store is registered, RESERVED host memory, so two ceilings apply, both read once:
++    //   1. the machine's own memory -- `-lme N` above 90%% of it is already refused by the arg parser, and this is
++    //      the same rule applied to the `auto` arm and to a host whose memory changed since the parse;
++    //   2. RLIMIT_MEMLOCK, because `cudaHostRegister` alone does NOT pin an `mmap` region (probe 16,
++    //      MEASUREMENTS.md §15): without `mlock` the kernel splits its huge pages and swaps 0-436 MiB per 2 GiB
++    //      out under pressure, and the next GPU read pays a one-off 12-37x stall for the driver's re-fault.
++    //      `MOE_EXPERT_GTT_MLOCK=0` turns locking off, and the backend then reports SIZE_MAX so this policy is
++    //      exactly what it was before locking existed.
++    if (avail > 0 && budget > avail / 10 * 9) {
++        budget = avail / 10 * 9;
++        source += format(", clamped to 90%% of MemAvailable (%.1f MiB)", (double) budget / mib);
++    }
++
++    // The weights' own footprint, the ceiling they may occupy, and the SHAPE decision that follows from it.  All
++    // three are computed once here because the LOCK policy below reasons about the same numbers: a model whose
++    // weights exceed 90 % of MemAvailable has a shortfall that must live somewhere else, and on an APU the only
++    // thing below RAM is the page cache.
++    size_t weights_total = 0;
++    for (const auto & kv : weights_map) {
++        if (kv.second.tensor != nullptr) {
++            weights_total += ggml_nbytes(kv.second.tensor);
++        }
++    }
++    const size_t fit_cap_now = avail > 0 ? avail - avail / 10 : 0;
++    const char * arena_env   = getenv("MOE_EXPERT_GTT_ARENA");
++    // Tri-state (maintainer decision, 2026-11-11): unset = the SHAPE FOLLOWS THE BUDGET, `=1` forces the arena,
++    // `=0` forces placement.  A fixed A/B arm must pin it -- the default depends on the model and on `-lme`.
++    const bool   arena_wanted = arena_env != nullptr ? atoi(arena_env) != 0 : true;
++
++    // --- 2b. the lock: a clamp when it is an optimisation, a refusal when it is the difference between
++    //         running and not running ----------------------------------------------------------------
++    // Only an integrated device can offer a GTT store, so only its limit is asked for.
++    size_t lockable = SIZE_MAX;
++    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            continue;
++        }
++        lockable = std::min(lockable, ggml_backend_dev_gtt_store_lockable(d));
++    }
++    // NB: SIZE_MAX means "no lock policy applies" -- either the limit is unlimited, or `MOE_EXPERT_GTT_MLOCK=0`
++    // turned locking off.  The loader cannot tell those apart and must not try: the GTT store's own census
++    // reports the truth (`mlocked X of Y` / `NOT locked ... RECLAIMABLE`), and all this function needs is the
++    // number the policy is clamped to.
++
++    // TODO #319 (r284): what the ARENA actually needs, asked for from the backend that owns it.  `arena_min`
++    // (one slot per expert table) is the hardware minimum, not the tier's minimum: the cache declines a store
++    // below its own floor (`moe_cache_gtt_arena_floor`, 2 GiB), and below it the arena can serve no table at
++    // all.  Testing `arena_min` alone let a clamp land in [arena_min, floor): the loader took it as a
++    // was refused with "the arena is unavailable on this device" plus the advice to pass `-lme` -- which the
++    // operator had already done.  One number for both tests, so the refusal can only fire when the tier truly
++    // cannot engage.
++    size_t arena_floor = 0;
++    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            continue;
++        }
++        arena_floor = std::max(arena_floor, ggml_backend_dev_gtt_store_arena_min(d));
++    }
++    const size_t arena_need = std::max(arena_min, arena_floor);
++    const std::string arena_need_str = arena_need == arena_min
++        ? format("one slot per expert table, %.1f MiB", (double) arena_min / mib)
++        : format("one slot per expert table %.1f MiB and the GTT arena's own floor %.1f MiB",
++                 (double) arena_min / mib, (double) arena_floor / mib);
++
++    // `-lme` is a CAP, not a floor: never register space no expert can occupy.  `extent_trunk` is the part the
++    // budget buys; the head's tables (P3c) are on top of it, because they are not the policy's to spend.
++    size_t extent_trunk = std::min(budget, padded_total);
++    size_t extent       = extent_trunk + head_padded;
++
++    if (extent > lockable) {
++        // The store cannot be locked as asked.  Two questions decide what happens, and the second is the one that
++        // matters: **can this model run without a locked store at all?**  Weights may occupy at most 90 % of
++        // MemAvailable (the same 10 % reserve the `-lme` argv check applies); whatever exceeds that is the
++        // minimum the GTT store has to hold, because on an APU there is nowhere else for it to live.
++        const size_t weights   = weights_total;
++        const size_t fit_cap   = fit_cap_now;
++        const size_t shortfall = weights > fit_cap ? weights - fit_cap : 0;
++        const size_t honour    = std::min(lockable, padded_total + head_padded);   // what the limit still lets us lock+place
++        // A clamp smaller than the smallest candidate table buys nothing at all -- do not register (and lock) a
++        // region no expert can occupy, go straight to the decline/refuse branch.
++        size_t smallest = padded_total;
++        for (const auto & c : cands) {
++            smallest = std::min(smallest, GGML_PAD(c.nbytes + 4096, 4096));
++        }
++        const bool clamp_useful = honour >= smallest;
++        const std::string lim  = lockable == SIZE_MAX ? "unlimited" : format("%.1f MiB", (double) lockable / mib);
++        // Whether a store that fits can make a >RAM model RUNNABLE.  Today it cannot: the GTT store is a static
++        // placement with no eviction (P3) and no streaming fill (P4/P5), so the experts that do not fit still
++        // 13 GiB swap on a 123 GiB box (2026-10-19).  So a model that cannot fit is refused rather than left to
++        // thrash.  P3/P4 flip this to true, and the clamp branch below becomes reachable.
++        // P3/P4/P5 have landed, so a LOCKED store CAN stream -- and that is what makes a set larger than RAM
++        // runnable.  It is gated on `-lme` (maintainer decision, 2026-11-11): an operator who asked for a budget
++        // gets the streaming tier, and one who did not gets the pre-campaign behaviour (decline/refuse) instead of
++        // a tier they never asked for.  The clamp must still cover one slot per expert table, or the arena could
++        // not serve a single table and placement would over-commit -- that is checked below with `arena_min`.
++        const bool gtt_store_can_stream = lme_given;
++        const bool clamps_but_cannot_stream = clamp_useful && honour >= shortfall && !gtt_store_can_stream;
++        const char * advice =
++            "Raise RLIMIT_MEMLOCK (`ulimit -l` shows it): `LimitMEMLOCK=infinity` in the systemd unit, "
++            "`DefaultLimitMEMLOCK=infinity` in /etc/systemd/system.conf, `* - memlock unlimited` in "
++            "/etc/security/limits.conf, or run with CAP_IPC_LOCK.  `-lme auto` sizes the GTT store to whatever "
++            "the limit allows.";
++        const std::string advice_need = format("`-lme` asks for %.1f MiB of it and this tier needs at least %.1f "
++            "MiB to stream anything (%s).  %s", (double) extent / mib, (double) arena_need / mib,
++            arena_need_str.c_str(), advice);
++
++        if (shortfall == 0 && !clamp_useful) {
++            // (a) the model fits without the store, and the limit is too small to buy a useful one: this is an
++            // optimisation, not a lifeline -- decline it and keep today's behaviour.
++            LLAMA_LOG_WARN("%s: no GTT expert store: %s resolves to %.1f MiB and RLIMIT_MEMLOCK is %s.  This model "
++                           "fits in RAM without it (weights %.1f MiB of %.1f MiB MemAvailable), so the expert "
++                           "weights keep their layer's device buffer.  %s\n", __func__, source.c_str(),
++                           (double) extent / mib, lim.c_str(), (double) weights / mib, (double) avail / mib, advice);
++            return;
++        }
++        if (shortfall == 0) {
++            LLAMA_LOG_WARN("%s: %s resolves to %.1f MiB but RLIMIT_MEMLOCK is %s; clamping the GTT store to %.1f "
++                           "MiB (this model fits in RAM anyway, so this is an optimisation).  %s\n", __func__,
++                           source.c_str(), (double) extent / mib, lim.c_str(), (double) honour / mib, advice);
++            extent = honour;
++            extent_trunk = honour > head_padded ? honour - head_padded : 0;
++            source += format(", clamped to RLIMIT_MEMLOCK (%.1f MiB)", (double) lockable / mib);
++        } else if (clamp_useful && honour >= shortfall && honour >= arena_need && gtt_store_can_stream) {
++            // (b) the model does NOT fit in RAM, but the clamp still covers what RAM cannot give it: run.
++            LLAMA_LOG_WARN("%s: %s resolves to %.1f MiB but RLIMIT_MEMLOCK is %s; clamping the GTT store to %.1f "
++                           "MiB, which still covers the %.1f MiB this model cannot fit in RAM.  %s\n", __func__,
++                           source.c_str(), (double) extent / mib, lim.c_str(), (double) honour / mib,
++                           (double) shortfall / mib, advice);
++            extent = honour;
++            extent_trunk = honour > head_padded ? honour - head_padded : 0;
++            source += format(", clamped to RLIMIT_MEMLOCK (%.1f MiB)", (double) lockable / mib);
++        } else {
++            // (c) it cannot be honoured and the model cannot run without it: REFUSE, before a byte is read.
++            throw std::runtime_error(format(
++                "GTT expert store: this model cannot run with an unlocked store, and the store cannot be "
++                "locked.\n"
++                "  weights             %.1f MiB\n"
++                "  MemAvailable        %.1f MiB  (90%% of it is %.1f MiB: the ceiling the weights may occupy)\n"
++                "  shortfall           %.1f MiB  must live in the GTT store for this model to run at all\n"
++                "  asked for           %.1f MiB  (%s)\n"
++                "  RLIMIT_MEMLOCK      %s\n"
++                "  could honour        %.1f MiB\n"
++                "A registered-only GTT store is RECLAIMABLE under memory pressure -- the kernel swaps parts of it "
++                "and the next GPU read stalls 12-37x while the driver faults them back (measured, "
++                "wip/apu-expert-gtt/MEASUREMENTS.md §15) -- so it cannot be what makes this model fit.%s  %s",
++                (double) weights / mib, (double) avail / mib, (double) fit_cap / mib, (double) shortfall / mib,
++                (double) extent / mib, source.c_str(), lim.c_str(), (double) honour / mib,
++                clamps_but_cannot_stream
++                    ? "\n  And even a LOCKED store of that size would not make it runnable: streaming is opted in BY "
++                      "`-lme`, so without a budget the store this clamp could buy is a placement tier -- the "
++                      "experts that do not fit would still take their layer's device buffer and the load would "
++                      "over-commit."
++                    : "",
++                !gtt_store_can_stream ? advice : advice_need.c_str()));
++        }
++    }
++    if (extent < 4096) {
++        LLAMA_LOG_WARN("%s: no GTT expert store: the %.1f MiB budget (from %s) is smaller than a page\n",
++                       __func__, (double) extent / mib, source.c_str());
++        return;
++    }
++
++    // --- 2c. The SHAPE: RESIDENCY when the budget cannot hold the set, PLACEMENT when it can ------------
++    //
++    // `-lme` means what its own help text says: *cap the NON-SWAPPABLE memory spent on MoE experts*.  On an APU
++    // that promise decides the shape:
++    //   * the store CAN hold the whole expert set -> PLACEMENT: every expert is placed in the registered region,
++    //     nothing is evicted, nothing is read from the file.  This is the low-risk arm and the fastest one.
++    //   * it CANNOT (the ordinary case for `-lme N` below the set) -> the excess has to live somewhere else, and
++    //     the only place on this box is the FILE-BACKED PAGE CACHE -- which is reclaimable, i.e. it honours the
++    //     "non-swappable" cap.  That is the ARENA: the store is the cache's slot storage, the expert tensors
++    //     stay as holes in the read-only model mapping, and LFRU residency serves every read.
++    //
++    // MEASURED, and it is why the rule is keyed on the budget rather than on the model's fit (2026-11-11): with
++    // `-lme 4` on a 35B-A3B (an 18.2 GiB expert set, a model that FITS this box), placement leaves 34 GiB of
++    // anonymous, non-reclaimable memory in use (lowest MemAvailable 92 489 MiB) while the arena leaves 20.4 GiB
++    // (106 064 MiB) -- a 13.6 GiB difference, because the arena's unplaced experts are reclaimable page cache.
++    // The price of the cap is real too: 1453 -> 382 t/s prefill and 62.5 -> 31.6 t/s decode, from a 25.5 % miss
++    // rate (25 212 fills per 96 tokens).  `-lme auto` (the default) asks for no cap, so a set that fits the store
++    // is PLACED and runs at full speed; an explicit small `-lme` asks for a cap and gets the arena, as documented.
++    //
++    // `MOE_EXPERT_GTT_ARENA=1` forces the arena and `=0` forces placement, so an operator can override either
++    // way; the arena can only engage where there is something to stream (the condition below).
++    //
++    // NOTE the old form was `getenv(...) != nullptr`, i.e. `MOE_EXPERT_GTT_ARENA=0` ENABLED the tier.  A tri-state
++    // that cannot spell "off" is not a switch, so it is parsed now.
++
++    // --- 2c-bis. a store may ALREADY BE LIVE for this process ----------------------------------------
++    //
++    // A second model is a normal shape, not an edge case: the MTP head can be a SEPARATE model file (Flash-Next's
++    // `mtp-...-shared-*.gguf`: one qwen4exp nextn block, 3 expert tables, 2.6 GiB), and llama-bench reloads the
++    // must not:
++    //   * SIZE it or grow it -- the extent is the FIRST model's budget, and it was clamped to RLIMIT_MEMLOCK and
++    //     to 90 % of MemAvailable for that model;
++    //     it would silently shrink the trunk's arena (measured: 2 550 MiB of a 8 192 MiB arena);
++    //   * ask for a carve it cannot get -- `ggml_backend_cuda_gtt_store_buffer_type_alloc_buffer` returning null
++    //     fail-soft decline the code used to claim.
++    // So: place within what is actually FREE, and decline cleanly (the weights keep their layer's device buffer,
++    // which on UMA is the same host RAM and is already fully resident) when that is not a whole table.
++    size_t live_free = SIZE_MAX;
++    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            continue;
++        }
++        const size_t f = ggml_backend_dev_gtt_store_free_bytes(d);
++        if (f != SIZE_MAX && f < live_free) {
++            live_free = f;
++        }
++    }
++    const bool store_live = live_free != SIZE_MAX;
++    if (store_live) {
++        size_t smallest_table = padded_total;
++        for (const auto & c : cands) {
++            smallest_table = std::min(smallest_table, GGML_PAD(c.nbytes + 4096, 4096));
++        }
++        if (live_free < smallest_table) {
++            LLAMA_LOG_WARN("%s: a GTT expert store is already live on this device and has %.1f MiB free, less than "
++                           "the smallest expert table (%.1f MiB), so this load places nothing in it: %s.  On UMA "
++                           "the device buffer is the same host RAM the store would have held, it is already fully "
++                           "resident, and it is NOT a cache table -- so these draft weights cannot be evicted.  "
++                           "The shape this happens for is the SEPARATE MTP drafter model (e.g. Flash-Next's "
++                           "`mtp-...-shared-*.gguf`), whose 3 head tables are its whole expert set.\n", __func__,
++                           (double) live_free / mib, (double) smallest_table / mib,
++                           live_free == 0
++                               ? "the region is either this run's ARENA (its extent is the trunk's budget, and "
++                                 "carving the head out of it would shrink the trunk's residency) or a placement "
++                                 "carve that filled it"
++                               : "what is left of the live store");
++            return;
++        }
++        LLAMA_LOG_WARN("%s: a GTT expert store is already live on this device with %.1f MiB free; this load sizes "
++                       "nothing and takes no arena tier -- it places at most that much in it and keeps everything "
++                       "else in its layer's device buffer (a second model: the head of a separate MTP drafter, or "
++                       "a reload of the same model)\n", __func__, (double) live_free / mib);
++        if (live_free < extent) {
++            extent_trunk = live_free > head_padded ? live_free - head_padded : 0;
++            extent       = std::min(extent, live_free);
++            source += format(", capped to the live store's %.1f MiB free", (double) live_free / mib);
++        }
++    }
++
++    // The test is the TRUNK: `extent` already carries the head's bytes on top of the budget (P3c), so comparing
++    // the total against the trunk's own padded size would never engage the arena on a model with a head.
++    if (arena_wanted && lme_given && !store_live && extent_trunk < padded_total) {
++        // Every table must be able to hold at least one slot, or the cache would serve some op from the
++        // pageable mapping -- a fatal GPU fault on this hardware, not a slow path.  Ask for the sum of one slot
++        // per table, and at least the arena's own floor (#319: below it the cache declines the store, so a
++        // store in between cannot stream anything), before enabling the tier at all.
++        if (extent < arena_need) {
++            LLAMA_LOG_WARN("%s: the GTT arena would be %.1f MiB, below the %.1f MiB it needs (%s); falling back "
++                           "to whole-tensor placement\n", __func__,
++                           (double) extent / mib, (double) arena_need / mib, arena_need_str.c_str());
++        } else {
++            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++                ggml_backend_dev_t d = ggml_backend_dev_get(i);
++                if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                    continue;
++                }
++                // P3c: the head's expert layers, so the cache can pin them at full residency and keep their
++                // bytes out of the trunk's budget.
++                int head_layers[512];
++                int n_head_layers = 0;
++                for (const auto & c : head_cands) {
++                    bool seen = false;
++                    for (int k = 0; k < n_head_layers && !seen; k++) {
++                        seen = head_layers[k] == c.layer;
++                    }
++                    if (!seen && c.layer >= 0 && c.layer < 512) {
++                        head_layers[n_head_layers++] = c.layer;
++                    }
++                }
++                if (!ggml_backend_dev_gtt_store_arena(d, extent, head_layers, n_head_layers)) {
++                    continue;
++                }
++                // The tier's fill master IS the read-only model mapping: a set that does not fit cannot be
++                // COPied into RAM, and the whole design is "the mapping is the source of truth, the arena is
++                // the resident subset".  A `--load-mode` that would copy the expert tensors instead (the AUTO
++                // default on an iGPU -- `caps.mmap_support` is false for an IGPU device, so AUTO resolves to
++                // placement fills the store from the GGUF and never reads a master.  Mapping the file is NOT by
++                // itself enough (issue #347): `use_mmap` only decides how bytes are READ, so the tensors still
++                // took the allocating branch below until the hole set recorded them (measured +18 662 MiB of
++                // anonymous memory on 35B-A3B, a 46 800 MiB `ROCm_HostMap` copy on the reporter's Flash-Next).
++                if (!use_mmap) {
++                    use_mmap = true;
++                    LLAMA_LOG_WARN("%s: the GTT arena tier needs the read-only MODEL MAPPING as its fill master, so "
++                                   "this load is MAPPED (`--load-mode mmap`) whatever the AUTO resolution chose: an "
++                                   "iGPU reports no `mmap_support`, and without the mapping the expert tensors would "
++                                   "be a pageable full copy of the %.1f MiB set -- the memory this tier exists to "
++                                   "avoid.  Pass `--load-mode mmap` explicitly to keep the logs quiet.\n",
++                                   __func__, (double) padded_total / mib);
++                }
++                host_experts_store_arena = true;
++                host_experts_store_extent = extent;
++                // issue #347: every expert table is a HOLE in the read-only model mapping.  The arena holds
++                // SLOTS, not tensors, so nothing about the set moves -- and this hole set is what makes
++                // `host_expert_master_mapped()` true without a `-lme` plan, which is what `llama-model.cpp`
++                // wraps over the mapping instead of allocating a pageable copy of the whole set.  The arena
++                // deliberately makes no `host_experts_plan_done` plan (there is no pinned tier to balance), so
++                // the predicate has to recognise THIS arm, not just a plan's hole set.
++                for (const auto & c : cands) {
++                    host_experts_holes.insert(c.name);
++                }
++                for (const auto & c : head_cands) {
++                    host_experts_holes.insert(c.name);
++                }
++                source += arena_env != nullptr
++                              ? format(" [MOE_EXPERT_GTT_ARENA=%s: the operator forced %s]", arena_env,
++                                       arena_wanted ? "the arena" : "placement")
++                              : format(" [auto: -lme asks for a %.1f MiB cap on non-swappable expert memory "
++                                       "against a %.1f MiB set, so the excess streams from the file-backed page "
++                                       "cache (reclaimable) instead of becoming anonymous memory]",
++                                       (double) extent_trunk / mib, (double) padded_total / mib);
++                host_experts_policy = format(
++                    "%s -> the GTT store is the MoE ARENA: %.1f MiB of slots for a %.1f MiB expert set, the expert "
++                    "tensors stay in the read-only MODEL MAPPING (nothing allocated, nothing pinned) and every read "
++                    "is served from the arena with LFRU residency.  No in-place cold read on this tier (the "
++                    "mapping is not GPU-addressable), so every miss evicts and fills.%s",
++                    source.c_str(), (double) extent / mib, (double) (padded_total + head_padded) / mib,
++                    head_padded > 0
++                        ? format("  The %.1f MiB MTP/nextn head is PINNED at full residency on top of that budget "
++                                 "(P3c): it is read on every draft step, so `-lme` does not trade it away.",
++                                 (double) head_padded / mib).c_str()
++                        : "");
++                LLAMA_LOG_WARN("%s: %s\n", __func__, host_experts_policy.c_str());
++                return;
++            }
++            LLAMA_LOG_WARN("%s: the GTT arena was declined at %.1f MiB; falling back to whole-tensor placement\n",
++                           __func__, (double) extent / mib);
++        }
++    }
++
++    // Placement keeps every expert the store does not hold as its layer's DEVICE allocation, so it cannot serve a
++    // precedent, 2026-10-19: 121 GiB resident + 13 GiB swap on a 123 GiB box, then a thrashing run).  Reaching this
++    // point with such a model means streaming is not available, for one of exactly four reasons, and the fix differs
++    // per reason -- so say which and refuse, before a byte is read.
++    if (fit_cap_now == 0 || weights_total > fit_cap_now) {
++        // #319: name the constraint that actually binds, and give the fix for THAT one.  The pre-fix chain said
++        // "the arena is unavailable on this device" whenever the arena declined for its own size reasons, and
++        // recommended `-lme` to an operator who had already passed it.
++        const std::string why =
++            !lme_given              ? std::string("`-lme` was not given, and the GTT arena -- the tier that streams "
++                                      "the part of the expert set that does not fit -- is opted in BY `-lme`")
++          : store_live              ? std::string("a GTT expert store is already live in this process (a second "
++                                      "model), and it is not this load's to size")
++          : extent < arena_min      ? format("the budget is smaller than one slot per expert table, which is the "
++                                      "minimum the arena needs to serve a table at all (%.1f MiB asked for, %.1f "
++                                      "MiB needed)", (double) extent / mib, (double) arena_min / mib)
++          : extent < arena_floor    ? format("the budget (%.1f MiB) is below the GTT arena's own floor of %.1f MiB, "
++                                      "so the cache declines the store and placement would over-commit",
++                                      (double) extent / mib, (double) arena_floor / mib)
++          : arena_env != nullptr    ? std::string("MOE_EXPERT_GTT_ARENA=0 asked for placement, which cannot stream")
++          :                           std::string("the arena is unavailable on this device");
++        const std::string fix =
++            !lme_given           ? std::string("Pass `-lme N` (N GiB of non-swappable expert memory) or `-lme auto` "
++                                      "to opt into the GTT arena, which streams the remainder from the file-backed "
++                                      "page cache; `-lme auto` sizes it to whatever RAM and RLIMIT_MEMLOCK allow.  "
++                                      "Without a budget this load would place the unplaced experts as device "
++                                      "allocations, over-commit, and swap.")
++          : store_live           ? std::string("Only the FIRST model of a process sizes the store; load this one "
++                                      "alone, or give it the whole process's expert budget.")
++          :                        format("Raise `-lme` to at least %.1f MiB: %.1f MiB is what this model's expert "
++                                      "tables need at one slot each (the model-dependent minimum) and %.1f MiB is "
++                                      "the arena's own floor (which does not), and RLIMIT_MEMLOCK is %s.%s  `-lme auto` "
++                                      "sizes the store to whatever RAM and RLIMIT_MEMLOCK allow.",
++                                      (double) arena_need / mib, (double) arena_min / mib, (double) arena_floor / mib,
++                                      lockable == SIZE_MAX ? "unlimited"
++                                                           : format("%.1f MiB", (double) lockable / mib).c_str(),
++                                      lockable >= arena_need ? "" : "  Locking is what makes the tier a "
++                                          "reservation, so the clamp and the budget must both cover it.");
++        throw std::runtime_error(format(
++            "GTT expert store: this model's weights (%.1f MiB) do not fit in RAM (%.1f MiB available, "
++            "%.1f MiB is the ceiling they may occupy), so the part that does not fit has to be streamed -- and "
++            "streaming is not available here:\n"
++            "  %s\n"
++            "  asked for           %s\n"
++            "%s",
++            (double) weights_total / mib, (double) avail / mib, (double) fit_cap_now / mib, why.c_str(),
++            source.c_str(), fix.c_str()));
++    }
++
++    // --- 3. open the GTT store, once, before any tensor is placed ---------------------------------------
++    ggml_backend_buffer_type_t store_buft = nullptr;
++    ggml_backend_dev_t         store_dev  = nullptr;
++    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        if (d == nullptr || ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            continue;
++        }
++        store_buft = ggml_backend_dev_gtt_store_open(d, extent, source.c_str());
++        if (store_buft != nullptr) {
++            store_dev = d;
++            break;
++        }
++    }
++    if (store_buft == nullptr) {
++        // Nothing to say when the operator turned the GTT store off: that path must be byte-identical to the
++        // behaviour before this phase, including its log.
++        static const bool gtt_off = [] {
++            const char * e = getenv("MOE_EXPERT_GTT");
++            return e != nullptr && atoi(e) == 0;
++        }();
++        if (!gtt_off) {
++            LLAMA_LOG_WARN("%s: no GTT expert store on this device; the expert weights keep their layer's "
++                           "device buffer\n", __func__);
++        }
++        return;
++    }
++
++    // --- 4. rank by the persisted heat prior (the SAME prior, and the same call, as the discrete arm) --
++    ggml_backend_dev_t heat_dev = nullptr;
++    if (!files.empty()) {
++        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++            ggml_backend_dev_t d = ggml_backend_dev_get(i);
++            if (d != nullptr && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                ggml_backend_dev_moe_heat_open(d, files.front()->path().c_str());
++                if (heat_dev == nullptr) {
++                    heat_dev = d;
++                }
++            }
++        }
++    }
++    bool heat_seen = false;
++    if (heat_dev != nullptr) {
++        for (auto & c : cands) {
++            const int64_t s = ggml_backend_dev_moe_heat_score(heat_dev, c.layer, c.name.c_str(), c.n_experts,
++                                                              c.expert_bytes);
++            if (s >= 0) {
++                c.score = s;
++                heat_seen = true;
++            }
++        }
++    }
++    if (heat_seen) {
++        std::stable_sort(cands.begin(), cands.end(), [](const cand_t & a, const cand_t & b) {
++            return a.score > b.score;
++        });
++    }
++
++    size_t  planned = 0;
++    int     n_tables = 0;
++    int64_t n_slots  = 0;
++    // P3c: the MTP/nextn head's tables go in FIRST and unconditionally -- the head is read on every draft step,
++    // so the budget does not get to drop it.  They are counted in `planned`, which is why the trunk loop below
++    // can only spend what is left of `extent` (i.e. the `-lme` budget, since the head's bytes were added on top).
++    for (const auto & c : head_cands) {
++        const size_t need = GGML_PAD(c.nbytes + 4096, 4096);
++        if (planned + need > extent) {
++            break;   // cannot happen: `extent` includes the head's bytes; never place it unconditionally anyway
++        }
++        host_experts_store.insert(c.name);
++        host_experts_store_pinned.insert(c.name);
++        planned   += need;
++        n_tables  += 1;
++        n_slots   += c.n_experts;
++    }
++    for (const auto & c : cands) {
++        const size_t need = GGML_PAD(c.nbytes + 4096, 4096);
++        if (planned + need > extent) {
++            continue;   // a smaller table below may still fit
++        }
++        host_experts_store.insert(c.name);
++        planned   += need;
++        n_tables  += 1;
++        n_slots   += c.n_experts;
++    }
++    if (n_tables == 0) {
++        size_t smallest_table = GGML_PAD(cands.back().nbytes + 4096, 4096);
++        for (const auto & c : cands) {
++            smallest_table = std::min(smallest_table, GGML_PAD(c.nbytes + 4096, 4096));
++        }
++        LLAMA_LOG_WARN("%s: the %.1f MiB GTT expert store holds no whole expert table (the smallest is %.1f "
++                       "MiB); every expert keeps its layer's device buffer%s\n", __func__, (double) extent / mib,
++                       (double) smallest_table / mib,
++                       store_live ? "  The store is already live for this process, so this load could only place "
++                                    "what was still free in it -- and on UMA that device buffer is the same host "
++                                    "RAM the store would have held, already fully resident (the head of a "
++                                    "separate MTP drafter is the shape this happens for)."
++                                  : "");
++        return;
++    }
++
++    host_experts_store_buft   = store_buft;
++    host_experts_store_extent = extent;
++    host_experts_store_tables = n_tables;
++    host_experts_store_slots  = n_slots;
++    host_experts_policy = format("%s -> a registered GTT expert store of %.1f MiB of a %.1f MiB expert set: %d "
++                                 "tables / %lld (tensor, expert) slots (%.1f MiB) resident, ranked by the %s%s.  "
++                                 "Everything else keeps its layer's device buffer; eviction and streaming "
++                                 "fills are not in this phase (P3/P4).%s",
++                                 source.c_str(), (double) extent / mib, (double) total / mib, n_tables,
++                                 (long long) n_slots, (double) planned / mib,
++                                 heat_seen ? "persisted heat prior" : "model tensor order (no heat prior)",
++                                 extent_trunk >= padded_total ? "; the WHOLE set, zero evictions" : "; a hot subset",
++                                 host_experts_store_pinned.empty()
++                                     ? ""
++                                     : format("  %zu MTP/nextn head table(s) of the %.1f MiB head are placed "
++                                              "FIRST and pinned outside the budget (P3c).",
++                                              host_experts_store_pinned.size(),
++                                              (double) host_experts_store_head_bytes / mib).c_str());
++    // The decision is the thing to see, at WARN like the other tier censuses (issue #274: an INFO line is
++    // invisible at the default verbosity, and a user must be able to see which expert tier they got).
++    LLAMA_LOG_WARN("%s: %s\n", __func__, host_experts_policy.c_str());
++    GGML_UNUSED(store_dev);
++}
++
+diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
+index 980dc76..0310ef0 100644
+--- a/src/llama-expert-tier.cpp
++++ b/src/llama-expert-tier.cpp
+@@ -68,10 +68,141 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
+ // becomes the pool budget rather than the whole set -- which is what lets a model whose expert set does
+ // not fit in RAM run at all (the page cache is reclaimable; the pool is the only pinned tier).
+ ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev_t dev, const std::string & name) const {
++    if (dev == nullptr) {
++        return nullptr;
++    }
++    static const bool pin_master = getenv("LLAMA_HOST_MASTER_PINNED") != nullptr;
++    // wip/host-expert-tier: with a `-lme` plan the decision is per TENSOR.  A hole keeps the read-only model
++    // mapping (pageable, served through the bounded pool or the per-table bounce ring); everything else gets
++    // the pinned master, which for a table IS the region: expert `e` lives at `base + e * host_bytes`, so a
++    // fully pinned tensor is byte-for-byte today's `pinned` master and keeps the single-launch staging
++    // branch, the in-place cold read and the UVA alias.
++    const bool want_mapping = host_experts_plan_done ? host_expert_is_hole(name)
++                                                     : host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL;
++    if (want_mapping && host_expert_master_mapped() && !pin_master) {
++        ggml_backend_buffer_type_t master = ggml_backend_dev_moe_host_master_buft(dev);
++        if (master != nullptr) {
++            return master;
++        }
++    }
++    return ggml_backend_dev_host_buffer_type(dev);
++}
++
++// ---------------------------------------------------------------------------------------------
++// wip/host-expert-tier: the `-lme, --limit-host-experts` budget, spent on WHOLE host-expert tensors
++// in descending hotness order.  See `plan_host_expert_placement` in the header for the policy.
++//
++// Why per tensor and not per expert: a pinned master is addressed by expert index (stride `nb[2]`), so a
++// partial one would need holes inside the region and a changed cold-read encoding (the `id - n_res_slots`
++// -> slot encoding is shared with the KV/arena paths).  Whole tensors keep the geometry, so a pinned tensor
++// is byte-for-byte today's `pinned` master and its table keeps the single-launch staging branch and the
++// in-place cold read.  Per-expert residency inside a table remains the pool's job (the fallback below).
++// ---------------------------------------------------------------------------------------------
++
++// MemAvailable, not MemFree: the pinned tier is allowed to sit on reclaimable page cache, and the kernel
++// hands page cache over on demand.  Falls back to the CPU device's free memory on a platform without
++// /proc/meminfo.  Returns 0 when nothing can be measured (the caller then refuses to guess).
+ size_t host_experts_available_bytes() {
++    size_t out = 0;
++#if !defined(_WIN32)
++    FILE * f = fopen("/proc/meminfo", "r");
++    if (f != nullptr) {
++        char line[256];
++        while (fgets(line, sizeof(line), f) != nullptr) {
++            long long kib = -1;
++            if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1 && kib > 0) {
++                out = (size_t) kib * 1024;
++                break;
++            }
++        }
++        fclose(f);
++    }
++#endif
++    if (out == 0) {
++        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        size_t total = 0;
++        if (cpu != nullptr) {
++            ggml_backend_dev_memory(cpu, &out, &total);
++        }
++    }
++    return out;
++}
++
++// `blk.12.ffn_gate_exps.weight` -> 12, or -1.
+ int host_expert_layer_of(const std::string & name) {
++    int layer = -1;
++    if (sscanf(name.c_str(), "blk.%d.", &layer) != 1) {
++        return -1;
++    }
++    return layer;
++}
++
++// The placement the loader will actually make for `name` on layer `layer`: the `-ncmoe` tail rule, or an
++// explicit caller pattern (`--cpu-moe`, `--override-tensor exps=CPU`, `-ncmoe` in the forward placement).
++// Mirrors the `create_tensor` override logic, minus the exclusions that can only make it MORE conservative
++// (an excluded tensor that this says is hosted simply keeps the pageable master).
+ void llama_model_loader::set_host_experts_umem(bool on) {
++    if (!on || host_experts_umem) {
++        return;
++    }
++    host_experts_umem = true;
++    // One message, and only when something actually asked for host experts: the placement is
++    // deliberately NOT a silent clamp, because on a shared pool the user's `-ncmoe N` is refused rather
++    // than half-honoured, and the run then uses the device's own memory (the whole pool).
++    if (n_cpu_moe_from_end > 0 || tensor_buft_overrides != nullptr) {
++        // wip/apu-expert-gtt P2: `-lme` is NOT ignored on such a device any more -- it is the size of the
++        // registered GTT expert store.  `MOE_EXPERT_GTT=0` prints the pre-P2 sentence instead, byte for byte.
++        static const bool gtt_on = [] {
++            const char * e = getenv("MOE_EXPERT_GTT");
++            return e == nullptr || atoi(e) != 0;
++        }();
++        if (gtt_on) {
++            LLAMA_LOG_WARN("%s: this device's memory is a SHARED host/device pool (an integrated GPU), so "
++                           "host-resident MoE experts are refused: the weights and host RAM are one pool, and the "
++                           "expert staging tier is not available there (it would read a page the GPU cannot "
++                           "address).  All expert weights stay on their layer's device; `-ncmoe`/`-cmoe` and "
++                           "a CPU `--override-tensor` for `*_exps.*` are ignored on such a device.  `-lme` is "
++                           "not: it sizes the registered GTT EXPERT STORE (registered host memory the GPU reads "
++                           "in place, spent on the hottest expert tables), and MOE_EXPERT_GTT=0 disables it.\n",
++                           __func__);
++        } else {
++            LLAMA_LOG_WARN("%s: this device's memory is a SHARED host/device pool (an integrated GPU), so "
++                           "host-resident MoE experts are refused: the weights and host RAM are one pool, and the "
++                           "expert staging tier is not available there (it would read a page the GPU cannot "
++                           "address).  All expert weights stay on their layer's device; `-ncmoe`/`-cmoe`/`-lme` and "
++                           "a CPU `--override-tensor` for `*_exps.*` are ignored on such a device.\n", __func__);
++        }
++    }
++    // drop the placement outright, so no `blk.<i>` tail patterns are even built
++    n_cpu_moe_from_end = 0;
++}
++
+ bool llama_model_loader::host_expert_selected(const std::string & name, int layer, int n_layer_trunk) const {
++    if (host_experts_umem) {
++        return false;   // a shared host/device pool: nothing is hosted (see set_host_experts_umem)
++    }
++    if (layer < 0) {
++        return false;
++    }
++    if (n_cpu_moe_from_end > 0) {
++        return layer >= n_layer_trunk - n_cpu_moe_from_end && layer < n_layer_trunk;
++    }
++    if (tensor_buft_overrides == nullptr) {
++        return false;
++    }
++    std::string tensor_name = name;
++    for (const auto * o = tensor_buft_overrides; o->pattern != nullptr; ++o) {
++        if (o->buft != ggml_backend_cpu_buffer_type()) {
++            continue;
++        }
++        std::regex pattern(o->pattern);
++        if (std::regex_search(tensor_name, pattern)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+     if (host_experts_plan_done) {
+         return;
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 1ddd73c..63e4ddd 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -284,6 +284,16 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
+     }
+ }
+ 
++static const char * host_experts_mode_str(llama_host_experts_mode mode) {
++    switch (mode) {
++        case LLAMA_HOST_EXPERTS_MODE_AUTO:   return "auto";
++        case LLAMA_HOST_EXPERTS_MODE_PINNED: return "pinned";
++        case LLAMA_HOST_EXPERTS_MODE_MMAP:   return "mmap";
++        case LLAMA_HOST_EXPERTS_MODE_POOL:   return "pool";
++        default: GGML_ABORT("invalid host experts mode");
++    }
++}
++
+ static std::string pair_str(const std::pair<int, int> & p) {
+     static char buf[32];
+     snprintf(buf, sizeof(buf), "%d,%d", p.first, p.second);
+-- 
+2.56.1
+

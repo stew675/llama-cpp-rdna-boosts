@@ -1,4 +1,15 @@
-# `beta/prefill-decode-arms` — the two-arm server (the withdrawn block 17), **v2 design**
+# `wip/prefill-decode-arms` — the two-arm server (the withdrawn block 17), **v2 design**
+
+> **STATUS r383 (2026-11-29) — MOVED BACK TO `wip/`, AND IT DOES NOT APPLY.**
+> This candidate was `beta/prefill-decode-arms/` until r383; the maintainer moved it back to `wip/` (the
+> external-validation holding area is for a candidate cut against the CURRENT tree, and this one is cut against r382)
+> to re-port it in a later session.  Its patch conflicts on **six files** of the r383 layer tree — exactly the six the
+> restructure moved code out of (`ggml-backend.cpp`, `ggml-cuda-slab.cu`, `ggml-cuda.cu`, `llama-context.cpp`,
+> `llama-kv-cache.cpp`, `llama-kv-cache.h`) — so `apply-all.sh --include-beta` no longer applies it and nothing in
+> `wip/` is ever applied (`AGENTS.md`, WIP and promotion rules).  The artifact is **frozen as a code reproduction**
+> (2026-11-23) and the 2026-11-24 decision makes `wip/prefill-decode-arms-v2/` its replacement: the re-port should
+> follow that campaign, not this patch.  Read this file for what the design was, not for something to apply.
+
 
 **One sentence:** ONE `llama_memory_i`, TWO `llama_context`s — the prefill arm **owns** the memory, the decode arm
 **borrows** it (`llama_context_params::ctx_memory`, so `llama_get_memory(ctx_dec) == llama_get_memory(ctx_tgt)`),

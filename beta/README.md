@@ -1,5 +1,12 @@
 # `beta/` — promotion-candidate patches (NOT part of the delivery)
 
+> **EMPTY at r383 (2026-11-29).**  The last candidate, the two-arm server, moved back to
+> [`../wip/prefill-decode-arms/`](../wip/prefill-decode-arms/README.md) by the maintainer's decision: `beta/` is for
+> a candidate cut against the CURRENT release tree and ready for an external validation window, and that artifact
+> was frozen (2026-11-23) -- its r382 cut no longer applies to the r383 layer tree (six files conflict) and
+> `wip/prefill-decode-arms-v2/` is the design that replaces it.  The conventions below stand for the next
+> candidate.
+
 This directory holds **self-contained patches that are candidates for folding into the delivery block
 set**, staged for a validation window before the maintainer decides.  Nothing here is part of
 `patches/`, `release.json` or `rdna-boosts-all.patch`, and a fresh `scripts/apply-all.sh` checkout

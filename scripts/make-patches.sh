@@ -8,7 +8,7 @@
 #   baseline-sha  the upstream base the patches are generated against
 #                 (default: release.json.base)
 #   blocks-tip    the canonical fork commit carrying the DEFAULT delivery chain:
-#                 the 16 official blocks 0000-0015 followed by the TEMPORARY
+#                 the 18 official LAYER blocks 0000-0017 followed by the TEMPORARY
 #                 block 0300 (default: release.json.tip)
 #   --optional NNNN=<rev>[:<dir>]
 #                 export one OPTIONAL block as optional/<dir>/NNNN-<dir>.patch.
@@ -26,8 +26,8 @@
 # every exported file is named after the block number in its own subject, so a
 # second temporary block exports as `0301-...` without touching this script.
 #
-# THE BLOCK NUMBERING (r288): `00xx` is the official supported set (16 blocks,
-# 0000-0015), `03xx` is a TEMPORARY block that IS in the default apply (0300, the
+# THE BLOCK NUMBERING (r383 -- a block is a LAYER): `00xx` is the official supported
+# set (18 blocks, 0000-0017), `03xx` is a TEMPORARY block that IS in the default apply (0300, the
 # `-sm relaxed-tensor` port) and `01xx` is an OPTIONAL block that is NOT
 # (0100 two-lane-prefill, 0101 mixed K/V).  The official count `v<N>` is the
 # number of 00xx blocks; the default apply is 00xx + 03xx.  `release.json`
@@ -110,7 +110,7 @@ fi
 
 TIP_FULL="$(git rev-parse "$TIP")"
 
-# ---- the default chain: official 0000-0015 + the temporary 0300 -------------
+# ---- the default chain: the official 0000-0017 + the temporary 0300 ----------
 # The chain layout is a contract: every `00xx` block comes first, then the
 # temporary `03xx` blocks (apply-all.sh applies 03xx last), and the chain ends
 # with a 03xx commit.  A 01xx block is optional and never belongs in this chain.
