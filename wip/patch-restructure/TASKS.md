@@ -122,7 +122,7 @@ the maintainer's decision). No re-cut happens before that approval.
 
 ## T3 — Ship the seam scaffolding (no content moves yet)  ·  needs T2
 
-> **Status 2026-11-29: EXECUTED, awaiting acceptance.**  The scaffolding is one header (`struct
+> **Status 2026-11-29: ACCEPTED (maintainer, 2026-11-29).**  The scaffolding is one header (`struct
 > ggml_cuda_moe_cache_ops` + its install point in `ggml-cuda-moe-cache-hooks.cuh`, declarations only — the two
 > real inversions' contract), the anchor list is now a **generated, checked** artifact
 > (`INVENTORY-tools/SEAMS-ANCHORS.tsv`, 58 anchors, `seam-anchors.py --check` = 58/58 in place), and the single
@@ -146,8 +146,8 @@ Acceptance: the tree builds and is **bit-identical** to `bin-r382-ref` (nothing 
 
 ## T4 — Move kernel families into their own TUs, one family at a time  ·  needs T3
 
-> **Status 2026-11-29 (session 2): the EXPERT-CACHE STEP is EXECUTED, awaiting acceptance; the nine hosted moves
-> and the family moves are still OPEN.**  Dev tree `~/llama-restructure` commit `33989ec9c`.  All 12 inversion
+> **Status 2026-11-29: ACCEPTED (maintainer).  All of it is executed: the expert-cache step, the GDN step, the
+> nine hosted pairs, the gate re-baseline and the measurement that the family moves proper are no-ops.**  Dev tree `~/llama-restructure` commit `33989ec9c`.  All 12 inversion
 > call sites are paid through the T3 seam table, filled per entry as decided: the engine installs its six from a
 > file-scope initialiser in `moe-expert-cache.cu`, the FA family installs `fattn_kv_pair_native_host` from
 > `fattn.cu` (guarded on `GGML_CUDA_NO_FA`, where no staging arena exists), `ggml_backend_cuda_fattn_stage_bound`
@@ -239,7 +239,10 @@ symbol-set equality for the family's TU (`ACCEPTANCE.md` §3).
 
 ## T5 — Move the runtime features and the model/loader seams  ·  needs T4
 
-> **Status 2026-11-29: MEASURED, awaiting a sequencing decision.**  [`T5-INVENTORY.md`](T5-INVENTORY.md) is the
+> **Status 2026-11-29: DECIDED — path (a), move the large F5/F6 bodies feature-by-feature** (the maintainer:
+> "it keeps the features self-contained and will make future rebasing far more mechanical ... more work now, but less
+> work in future"), T5 then T6 then T7.  First move: **0014 streamed KV**.  The measurement below is what the
+> sequencing was chosen from.  [`T5-INVENTORY.md`](T5-INVENTORY.md) is the
 > scope: **9 356 added lines in 7 upstream F5/F6 files**, by block/feature, and two results that change the
 > task's shape.  (1) **T5 pays no layer debt** — the closure read has no F5/F6 upward reference except the 7
 > late-bound lookups (§5.3, deferred), so this is a *re-base-surface* task, which is the maintainer's call and

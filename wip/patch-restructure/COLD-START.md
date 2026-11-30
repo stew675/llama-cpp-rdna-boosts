@@ -14,9 +14,11 @@ oracle was measured), `TASKS.md` (the ordered plan, T1-T8).
 |---|---|
 | **T1** pristine r382 reference | ✅ **accepted.** Tree `~/llama-r382-ref` (tip `a3ca9de0a`, tree `c1d8dbbb…`, both == `release.json`), binaries `~/llama-r382-ref/build-rocm/bin-r382-ref` (+ sha256 manifest in `~/.cache/rdna-boosts/t1/`), oracle in `ACCEPTANCE.md` §1/§1a |
 | **T2** layer map + numbering | ✅ **accepted.** 574 files / 1 590 symbols, 0 unassigned; numbering approved |
-| **T3** seam scaffolding | ✅ **executed, awaiting acceptance** if you have not confirmed it. One header (`struct ggml_cuda_moe_cache_ops` + install point), the 58-anchor checked list, bit-identical to the reference |
-| **T4** family moves + debt payment | 🟡 **IN PROGRESS, awaiting acceptance.**  Expert-cache step EXECUTED (`33989ec9c`, INVERT 5 → 0); GDN step (`9038bc4ac`); hosted-pair debt **CLOSED** (`d04cd31ba`, 9 of 9); the last gate anchor re-baselined (`0c2f8fec`, delivery).  Layer closure on the restructured tree, measured with the NEW tree-truthful index (`measure.py --relocate`): **66 = 57 seams + 0 inversions + 1 hosted + 7 late-bound + 1 helper**, against the r382 baseline's 80 — the single residual hosted row is one stale LAYER-RULES row, owed at the re-cut.  **The family moves proper are measured to be no-ops** (every F3 family already has its own TU; TASKS.md T4 carries the one dependency-bound exception and why it stays).  **T4's code work is therefore complete**; what is left belongs to T6/T7 |
-| T5–T8 | not started |
+| **T3** seam scaffolding | ✅ **ACCEPTED 2026-11-29** if you have not confirmed it. One header (`struct ggml_cuda_moe_cache_ops` + install point), the 58-anchor checked list, bit-identical to the reference |
+| **T4** family moves + debt payment | ✅ **ACCEPTED 2026-11-29** (maintainer: "I'm trusting you when you say everything is green"): expert-cache step, GDN step, 9/9 hosted pairs, the stale gate anchor re-baselined, the tree-truthful index (`measure.py --relocate`) reading **66 = 57 seams + 0 inversions + 1 hosted + 7 late-bound + 1 helper**, and the measurement that the family *moves* proper are no-ops.  Dev tree `d04cd31ba` |
+| **T5** runtime features + model/loader seams | 🟡 **OPEN — path (a), DECIDED 2026-11-29: move the large F5/F6 bodies feature-by-feature** ("more work now, less work in future").  Scope: `T5-INVENTORY.md` (9 356 lines / 7 files).  Start: **0014 streamed KV** (most self-contained + gated).  `common/arg.cpp` needs nothing (already the sanctioned form) |
+| **T6** block-closure checker | ⬜ next after T5 (the re-cut's acceptance test) |
+| T7–T8 | not started |
 
 Delivery-repo commits: `fc43c6dd` (T1+T2), `e1f31f74` (T3), `6e31afc5` (T4 scope), `32b5c97c` (R3 + the
 table's design). **`patches/`, `release.json`, `optional/`, `beta/` are untouched and do not change until T7.**

@@ -100,3 +100,14 @@ there is inherent* — and spend T5's effort on the two features whose bodies ar
 (0014 streamed KV, then 0015 GTT store), leaving the interleaved bodies in place with a recorded reason.  The
 alternative ordering (T6 first, so T7's block-level checker is green and the re-cut is not waiting on T5) is at
 least as defensible, and cheaper.
+
+## 5. Progress log (path (a), decided 2026-11-29)
+
+| date | feature | what moved | gate |
+|---|---|---|---|
+| 261129.026 | **0014 streamed KV, slice 1** | the whole KV region/pool **provider block**, 429 lines, out of `src/llama-kv-cache.cpp` (5094 → 4665) into `src/llama-kv-region.cpp` + `.h`; `static` dropped on the 12 helpers the cache calls, the 2 grow typedefs + the split-buft typedef + `llama_kv_spill_cost` + `g_kv_region_probe` moved to the header, `src/CMakeLists.txt` +1 line. `kv_pool_view` stays (used by the cache's own accessors). Interfaces: CLI/context half already in `llama-ext.h` | `gate-kv-residency.sh` **PASS** (the only gate that reaches it: the region is opt-in), text arms + KLD unchanged |
+
+Remaining 0014 slices: the ~328 lines spliced into `llama_kv_cache::llama_kv_cache` (the window/pool setup), the
+window bookkeeping (`is_streaming` 177, `grow_regions` 48, `kv_pool_*` accessors ~60), the `find_slot` window
+spill (116), `park`/`memory_breakdown` splices.  Then 0015 (GTT store: one 679-line loader addition + 3 splices),
+0012 (~2198, state copy + Meta split state), 0009 (~1385), 0005 (~1051).
