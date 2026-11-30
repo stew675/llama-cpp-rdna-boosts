@@ -113,7 +113,14 @@ least as defensible, and cheaper.
 
 | **6** | **0014 streamed KV**: the constructor's **mirror-tensor + page-table splices** (`kv_region_buft_pick`, `kv_pool_mirror_setup`, `kv_pool_layer_tables`, `kv_pool_init_tables`), **`find_slot`'s window spill** (`find_slot_ring`, 141 lines incl. the issue-#297 ring fallback), **`memory_breakdown`'s placement walk** (`kv_memory_breakdown`) and the **`clear`/`seq_rm`/`seq_cp`/`seq_keep`/`prepare` splices** (`seq_rm_scan` + `park_refresh_if_any`/`park_give_up_copy`/`park_give_up_batch`) — 310 lines, **335 moved lines verified statement-for-statement**. Interface: **21 params over 10 members**, one unavoidable (the constructor's local context factory → `std::function`) and four taking `const char * func` so the moved bodies' log lines keep naming the *caller* (no log line may change). `llama-kv-cache.cpp` 3530 → **3220** | `gate-kv-residency.sh --window-only` PASS + `--pool-only` PASS (56 checks) + `gate-park-idle-slots.sh` PASS (non-vacuous) + text arms. Gate fixed in the delivery repo: a pool-**less** arm has no stats file by construction, and a group TERM reaches the subprocess worker twice (a measured race) |
 
-**Cumulative: `src/llama-kv-cache.cpp` 5094 → 3220 — 1874 delivery lines out of upstream's file (37 %), ~250 still in it.**
+| **7** | **0014 streamed KV, closed**: `get_n_kv_used` (the unpadded extent the window's spill boundary follows, issue #314 F7) + the context's two derived-mask forwards (block 05's, left behind by slice 4) — 9 moved lines, **zero interface** (both were whole functions). `llama-kv-cache.cpp` 3220 → **3197** | `gate-kv-residency.sh --window-only` PASS (19) + `gate-prefill-logits.sh` **0.000000 / 100.000 %** + text arms |
+
+**0014 is COMPLETE: `src/llama-kv-cache.cpp` 5094 → 3197 — 1897 delivery lines out of upstream's file (37 %), across 7
+slices**, `src/llama-kv-region.cpp` 2062.  What is left in the cache TU is the **seam and nothing else**: one call
+line per hook (10 members), the three one-statement `kv_pool_invalidate()`/`parked.clear()` splices, the
+`has_v`/`ctx_kv`/view-context statements that are inherently interleaved with upstream's tensor creation, the
+constructor's signature — plus ~45 lines of blocks **0011/0012** (`get_n_kv`'s `LLAMA_KV_N_PAD_*` body,
+`kv_n_pad_prefill_default`, `graph_extra_entries`) which move with those features, not with 0014.
 
 Interface cost, measured across the five slices (the predictor for the rest): **every block that was already a whole
 function moved for free** (slices 1, 3, 4, 5); the only interface so far came from the one block that was

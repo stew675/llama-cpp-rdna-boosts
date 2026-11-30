@@ -13,7 +13,7 @@ each task stands. Everything else is detail.**
 | **T2** layer map + numbering | ✅ **accepted** (574 files / 1 590 symbols, 0 unassigned) |
 | **T3** seam scaffolding | ✅ **ACCEPTED 2026-11-29** |
 | **T4** debt payment | ✅ **ACCEPTED 2026-11-29.** Expert-cache step (12 inversions → `INVERT 0`), GDN step, **9 of 9 hosted pairs**, the stale `gate-mwr-exact` anchor re-baselined, `measure.py --relocate` (tree-truthful index) reading **66** on the restructured tree, and the measurement that the family *moves* are no-ops. Dev tree reached `d04cd31ba` |
-| **T5** runtime features + loader seams | 🟡 **IN PROGRESS — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  First feature **0014 streamed KV**, **5 of its slices done: 1 564 lines out of `src/llama-kv-cache.cpp` (5094 → 3530, 31 %)**, all gated. Dev tree `d9aaca0d4` |
+| **T5** runtime features + loader seams | 🟡 **IN PROGRESS — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  **0014 streamed KV is COMPLETE**: 7 slices, **1 897 lines out of `src/llama-kv-cache.cpp` (5094 → 3197, 37 %)**, all gated.  Dev tree `1e5c9f522` |
 | **T6** block-closure checker | ⬜ **next after T5** — wire `check-block-closure.py` into `scripts/validate-set.sh`; it is T7's acceptance test |
 | **T7** re-cut | ⬜ after T6 |
 | **T8** close the campaign | ⬜ |
@@ -37,34 +37,33 @@ Delivery-repo commits this campaign (newest first): `54f5af24` (gate-kv-residenc
 ## 2. The development tree
 
 `~/llama-restructure` — one long-lived path for the campaign (ccache keys on absolute paths). Branch `restructure`,
-**HEAD `d9aaca0d4`**, applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree `c1d8dbbb…` == the
+**HEAD `1e5c9f522`**, applied from `919794500` with `apply-all.sh` (tip `a3ca9de0a`, tree `c1d8dbbb…` == the
 reference chain, so `bin-r382-ref` is a valid A/B partner). Build: `cd ~/llama-restructure && ~/bin/build-llama-rocm`
 (warm ~10 s–3 min). **Never** open `~/llama.cpp` (parked ladder) or `~/llama-scratch`.
 
-## 3. NEXT: 0014 slice 6
+## 3. NEXT: 0015 (GTT store)
 
-`T5-INVENTORY.md` §5 is the progress log (5 rows, each with what moved and which gate proved it). What is left of
-0014, measured:
+**0014 is COMPLETE** (7 slices, 1 897 lines, `T5-INVENTORY.md` §5).  Next is **0015, the UMA GTT expert store**:
+**803 added lines in `src/llama-model-loader.cpp`** — one **679-line** loader addition (the store's shape decision and
+its fill) plus 3 small splices — gate **`gate-uma-experts.sh`** (plus `gate-prefill-server-slots.sh` for the two-slot
+shape).  Shape: the 679-line body is *one contiguous insertion inside a loader method*, so expect the slice-2 shape
+(a member extraction whose interface is what the compiler names), and read `T5-INVENTORY.md` §3b: 0015's loader
+hunks are 8 with 803 added lines, the largest 679 — i.e. the delivery's most self-contained large body after
+0014's provider.
 
-| remaining | lines | shape |
-|---|---:|---|
-| the constructor's mirror-tensor + page-table splices | ~140 | **statements inside `llama_kv_cache::llama_kv_cache`** → the slice-2 shape: a member function, interface = what the compiler names |
-| `find_slot`'s window spill | ~69 net | inside an upstream method |
-| `memory_breakdown` splices | ~70 | inside an upstream method |
-| `clear`/`seq_rm`/`seq_cp`/`seq_keep` splices + tail hunks | ~50 | small, inside upstream methods |
+After 0015: **0012** (~2 198: state copy + Meta split state, gates `gate-state-pipe.sh` / `gate-seqpar.sh`, and it
+owns the `get_n_kv` pad body + `graph_extra_entries` + `kv_n_pad_prefill_default` that 0014 deliberately left),
+**0009** (~1 385, `gate-host-pool.sh` / `gate-moe-promise.sh`), **0005** (~1 051, `gate-gqa6-fold.sh` /
+`gate-prefill-logits.sh`).
 
-**The predictor, measured over five slices:** every block that was *already a whole function* moved for free
-(slices 1, 3, 4, 5 — zero interface); the only interface came from the one block that was *statements inside a
-function* (slice 2: 10 constructor inputs, found by the compiler in two build iterations). Expect the same for
-slice 6.
-
-Then **0015** (GTT store: one 679-line loader addition + 3 splices, gate `gate-uma-experts.sh`), **0012** (~2 198
-lines, state copy + Meta split state, gates `gate-state-pipe.sh`/`gate-seqpar.sh`), **0009** (~1 385,
-`gate-host-pool.sh`/`gate-moe-promise.sh`), **0005** (~1 051, `gate-gqa6-fold.sh`/`gate-prefill-logits.sh`).
+**The predictor, measured over seven slices and now a law:** every block that was *already a whole function/member* moved
+for free (slices 1, 3, 4, 5, 7); the only interface came from the blocks that were *statements inside a function*
+(slice 2: 10 constructor inputs, found by the compiler in two build iterations; slice 6: 21 params over 10 members,
+of which one is a `std::function`).  Expect 0015's 679-line insertion to be the slice-2 shape.
 
 **Per-slice acceptance:** build green; the feature's own gate; the three text arms; `gate-prefill-logits.sh` **only
-when the slice touches prefill code** (slice 4 did — the derived kq mask; slices 1-3, 5 did not, and that is stated
-in the commit); layer closure unchanged (a move adds no reference).
+when the slice touches prefill code** (slice 4 did — the derived kq mask; slices 1-3, 5, 6, 7 did not, and that is
+stated in the commit); layer closure unchanged at **66** (a move adds no reference).
 
 ## 4. Operating rules (non-negotiable)
 

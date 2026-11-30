@@ -16,6 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.028 (r382) -- T5: **0014 streamed KV is COMPLETE** -- 1 897 lines out of `llama-kv-cache.cpp` (37 %) across seven slices, and the seam is all that is left
+
+Slice 7 moved the last two whole-function blocks -- `get_n_kv_used` (the **unpadded** extent: the windowed KV's spill
+boundary and the pinned-RAM accounting follow the cells that exist, issue #314 F7) and the two
+`llama_kv_cache_context` derived-mask forwards (block 05's; slice 4 moved the cache-side definitions).  Zero
+interface, one build.
+
+**0014, final:** `src/llama-kv-cache.cpp` **5094 → 3197** (-1 897, **37 %** of upstream's file), `src/llama-kv-region.cpp`
+2 062.  Seven slices, and the interface cost is now a measured law rather than a guess:
+
+| the block was | slices | interface |
+|---|---:|---|
+| already a whole function/member | 1, 3, 4, 5, 7 | **0** (one of them, 7, is 9 lines) |
+| statements inside an upstream function/method | 2, 6 | exactly the parameter list (10 constructor inputs; 21 params over 10 members, one a `std::function` because the constructor's context factory is a local lambda) |
+
+What remains of 0014 in the cache TU is the **seam and nothing else**: one call line per hook (10 members), three
+one-statement `kv_pool_invalidate()`/`parked.clear()` splices, the `has_v`/`ctx_kv`/view-context statements that
+are inherently interleaved with upstream's own tensor creation, and the constructor's signature.  The ~45 lines of
+`get_n_kv`'s padding body, `kv_n_pad_prefill_default` and `graph_extra_entries` are blocks **0011/0012** and move
+with those features.
+
+**Gate:** `gate-kv-residency.sh --window-only` PASS (19 checks — `get_n_kv_used` IS the window's spill boundary);
+`gate-prefill-logits.sh` **0.000000 / 100.000 %** (mandatory: the forwards sit on the derived mask's path); text
+arms `1c5d32ac537d` / `1c5d32ac537d` / `923e256a18a4`; layer closure **66**.  Next: **0015, the GTT expert store**
+(803 lines in `llama-model-loader.cpp`, gate `gate-uma-experts.sh`).
+
 ## 261129.027 (r382) -- T5 slice 6: the last four 0014 groups leave `llama-kv-cache.cpp` (310 lines), and the two-request arms' teardown turns out to be two gate bugs
 
 0014's remaining blocks were all **statements inside upstream methods** -- the slice-2 shape, whose cost is the
