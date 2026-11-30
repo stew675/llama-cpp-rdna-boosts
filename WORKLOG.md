@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.032 (r382) -- T5: what "complete" can mean, established by trying it -- the remainder is 8 blocks per method plus fragments, and the whole-method shortcut is rejected
+
+The maintainer asked for T5 to be completed fully (option (b): keep going into the small splices).  Two attempts,
+both informative, neither shipped:
+
+1. **Moving a rewritten method's whole definition** into a delivery TU (upstream's remainder included) -- applied to
+   the loader (`create_tensor` 449 lines, `load_all_data` 466, `add_resident`, `lazy_read::add`,
+   `done_getting_tensors`, `init_mappings`, `mark_mmap_used`, 3 helpers; `llama-model-loader.cpp` 3 783 → 1 214,
+   1 113 lines out, build green, `gate-host-pool` 59/59) and **reverted in the same session**.  Why: it moves ~1 900
+   lines of *upstream* code into our TU, so on the next base upstream's file gets that definition back and our TU
+   keeps a stale copy -- a duplicate definition to merge by hand on every re-base, for every such method.  It makes
+   re-basing worse.  (Commit `e8610fdc4`, reverted by `ce8ecc837`.)
+2. **Extracting `create_tensor`'s delivery runs individually** -- also reverted: of its 18 runs, **8 are
+   self-contained blocks and 10 are fragments of upstream control flow** (an `if (...)` header whose body is
+   upstream's, a declaration whose scope spans 60 upstream lines, a `for (...)` header, a `continue` inside
+   upstream's loop).  A fragment cannot be extracted without rewriting upstream's flow.
+
+**So the honest completion criterion is "every self-contained block", not "zero delivery statements".**  The
+fragments *are* the seam, and the seam is what the design wants in the upstream file: one line to re-place.  The
+measured state is unchanged from `0979da764` (loader 2 486, tier 1 333 -- both green, `gate-host-pool` 59/59 on that
+tree), and `COLD-START.md` §3 now carries this finding so the next session does not re-walk either path.
+
 ## 261129.031 (r382) -- T5: the context's scheduling/mask seams (114) and the loader's `mlock_ranges` (125), and the two doors the remainder closes
 
 Two more free moves, both measured before the move and both gated by their own feature's instrument:
