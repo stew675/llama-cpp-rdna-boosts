@@ -472,7 +472,7 @@ re-cut owes the `FILE-SET-RETIREMENTS.tsv` row for the retired `GGML_SCHED_EVENT
 
 ---
 
-## D104 — upstream's FA data-loading refactor vs the delivery's loaders  ·  **OPEN — the ladder is STOPPED here at `A158`** (probed, aborted, characterised below)
+## D104 — upstream's FA data-loading refactor vs the delivery's loaders  ·  **DECIDED 2026-11-30 — OPTION 1, port in progress** (`rebase-261130/d104-port`, stages S1-S2 landed; the STOP that made it a decision is characterised below)
 
 **Claim.**  `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, ord 159, 34 files, +743/−874) makes
 the tile and mma instances **K/V-typed** (`fattn-tile-instance-<tk>-<tv>-dkq..-dv..`) and instantiates only
@@ -602,6 +602,12 @@ That is the tie-breaker for every remaining question in this port, so it is reco
    single-core configuration and is still not a shipping default.
 3. **Converging with upstream is a MEANS, not the goal**: adopting upstream's mechanism is worth effort because it
    lowers the cost of every *future* re-base, but never at the price of (1).
+
+**The decision, recorded:** option **1** — upstream's typed-instance mechanism, with the delivery's behaviour
+re-expressed inside it — and, per the priority above, **typed instances for both families** (the mma family's
+runtime K/V dispatch is given up in exchange for convergence; it stays the documented revert point).  Nothing
+further is owed by the maintainer for the port itself: the port's stops are the instruments (a red 134-shape A/B,
+a red correctness matrix, a red KLD gate) and the ladder's later `OPEN` entries (D105 at ord 183 onwards).
 
 **Consequence (amends port finding F-B in [`D104-PORT.md`](D104-PORT.md)).**  The mma family is converted to
 upstream's **typed instances as well** (per diagonal type pair, keeping the delivery's kernel bodies, its band
@@ -764,7 +770,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | **DECIDED 2026-11-30 — option A** (fork slots at the top of `src[]`: 8,9,10; `GGML_MAX_SRC` 10 -> 12; upstream's bias keeps 6,7 + its decline rule).  Resolved at `A073`; ord 204/262 now import upstream's numbering unchanged | hop 1 |
 | D102 | 079 | GDN replay vs snapshot rollback | **DECIDED 2026-11-30 — option 1 (union, both engines), delivery behaviour preserved (`rs_replay` off by default, `LLAMA_RS_REPLAY=1` is the A/B arm), and the PORT to replay is OUT OF SCOPE: a new campaign, `TODO` #401**: merge probed/aborted, 20 files / 44 hunks characterised, option 1 (union) recommended; upstream only *deprecated* the snapshot entry point, so the snapshot engine and `n_rs_batch` survive the union | hop 1-2 |
 | D103 | 135 | input async copies vs the async-input ring | DECIDED (union) | `A135` = `d8a5933b9` |
-| D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN, **the ladder stops here** (`A158` = `2ab780e9b`, probed + aborted) | — |
+| D104 | 159 | FA data-loading refactor vs the delivery loaders | **DECIDED 2026-11-30 — option 1**: upstream's typed-instance mechanism with the delivery's behaviour re-expressed inside it; typed instances for BOTH families per the maintainer's priority (compile time accepted), T-30's two-instantiation loader preserved, the 134-shape A/B as the gate.  Port staged on `rebase-261130/d104-port` (`wip/upstream-rebase-261130/D104-PORT.md`); `carry` stays at `2ab780e9b` until it lands | — |
 | D105 | 183 | BF16 `src1` vs F32-only kernels | OPEN | — |
 | D106 | 221 | fp8/nvfp4 quant scales (42 files) | OPEN | — |
 | D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
