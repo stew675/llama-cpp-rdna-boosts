@@ -108,6 +108,36 @@ classified structural, so the expectation is ~44 colliding commits of small port
 | 1 | B1 | — | re-cut at ord 073 (`P` = `239242322`, `T` = `bdb21c448^{tree}` = `ebe249334`) | 19 | | | **probed, then aborted cleanly** (nothing staged, `recut` deleted, `carry` = `A073`): the per-block attribution is the next session's work, method + ownership map below |
 | 1 | C1 | — | `make-patches` / `make-release` / `validate-set` | — | | | hop commit in the delivery repo |
 
+### B1 — the work map (measured, 2026-11-30)
+
+Per block, the files it shares with the upstream move `919794500..239242322` (404 files), and the block's hunk
+count in each (`docs`/`patches` generated from `patches/*.patch` + `git diff --name-only`).  **The hunk column is an
+UPPER BOUND**: it counts every hunk the block has in a file upstream also touched, and only *overlapping regions*
+conflict — block 0000 measured 6 real conflict hunks out of its 210.
+
+| block | files | hunks | the files that matter |
+|---|---|---|---|
+| **0000** | 24 | 210 | `ggml-backend-meta.cpp`×70, `ggml-backend.cpp`×45, `ggml.c`×18, `ggml-alloc.c`×14, `ggml.h`×8, `CMakeLists.txt`×5, `ggml-rpc.h`×1 |
+| **0007** | 18 | 160 | `test-backend-ops.cpp`×49, `common.cuh`×27, `mmvq.cu`×19, `qwen4exp.cpp`×16 |
+| **0012** | 35 | **674** | `ggml-backend-meta.cpp`×137, `llama-context.cpp`×92, `qwen4exp.cpp`×58, `ggml-backend.cpp`×54, `common.cuh`×46, `llama-graph.cpp`×39 |
+| **0016** | 20 | 152 | `server-context.cpp`×43, `ggml-backend-meta.cpp`×16, `mmvq.cu`×15 |
+| 0003 | 11 | 81 | `mmvq.cu`×33, `ops.cpp`×21 |
+| 0001 | 14 | 53 | `common.cuh`×18, `ops.cpp`×9 |
+| 0008 | 6 | 36 | `ggml-backend.cpp`×9, `ggml-backend-impl.h`×8 |
+| 0004 | 5 | 21 | `fattn.cu`×17 (the compact-bias seam, D101) |
+| 0010 | 4 | 19 | `qwen4exp.cpp`×16 |
+| 0300 | 6 | 18 | `ggml-backend-meta.cpp`×9 |
+| 0011 | 4 | 14 | `mmvq.cu`×7, `test-backend-ops.cpp`×5 |
+| 0017 | 2 | 13 | `arg.cpp`×12 |
+| 0014 | 3 | 9 | `llama-kv-cache.cpp`, `llama-memory-hybrid-idx.cpp`, `qwen4exp.cpp` |
+| 0006 | 3 | 6 | `mmvq.cu`×3 |
+| 0013 | 2 | 3 | `llama-model.cpp`×2 |
+| 0005 | 1 | 2 | `mmvq.cu`×2 |
+
+**Read it as:** 0005/0013/0014/0017/0300 will be near-trivial; 0000/0007/0012/0016 are where the hop lives, and
+0012 is a third of the surface on its own.  Work them in order (the chain requires it) but expect the clock to go
+on 0000, 0007, 0012 and 0016.
+
 ### B1 — the re-cut, how far the probe got and what it established (2026-11-30, not started in earnest)
 
 `git checkout -B rebase-261130/recut 239242322` then `git am -3 patches/0000-*.patch` **conflicts in 4 files**
