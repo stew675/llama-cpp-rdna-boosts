@@ -26,10 +26,21 @@ checks.  Done, and it reproduces the record exactly:
 |---|---|
 | checkout | `919794500`, base tree `91694166…` ✓ |
 | apply | `scripts/apply-all.sh .` → all 19 strict, **tip `f584ff670`**, **tree `585cce84…`** — both `release.json`'s |
-| build | `~/bin/build-llama-rocm clean` → **exit 0**, 940 MB build tree, 317 CXX objects, 11.5 s wall (ccache warm at this path) |
+| build | `UI=1 ~/bin/build-llama-rocm clean` → **exit 0**, 940 MB build tree, 317 CXX objects (see the FOLLOW-UP below: the first attempt omitted `UI=1`) |
 | stamp | `llama-server --version` → `build 12616, commit f584ff670` (the r383 tip) |
 | server | starts, `GET /health` → `{"status":"ok"}` in 3 s, `POST /completion` → **HTTP 200** |
 | cli arm | 4B 1-GPU `-sm layer`, no `-lv` → **`100 chars sha=1c5d32ac537d`** (the r382 reference hash) |
+
+**FOLLOW-UP (same session) — the web UI: `UI=1` is mandatory for THIS box's build, and a missing UI is not a delivery
+defect.**  The first build used the script's default (`UI=0`: `LLAMA_USE_PREBUILT_UI=OFF`, `LLAMA_BUILD_UI=OFF` — no
+embedded UI, chosen so every gate build is network-free and 13.5 MB lighter), so the maintainer's Flash-Next `runme`
+(the server on `:8133`, browsed at `/`) answered **`{"error":{"message":"File Not Found","type":"not_found_error"}}`
+(HTTP 404)** on `/` while `/health`, `/props`, `/v1/models` were all 200.  Diagnosed from the cache variable and
+reproduced on a spare port; nothing in the patch set is involved.  Rebuilt in place with **`UI=1`**
+(`LLAMA_USE_PREBUILT_UI=ON`, the prebuilt bundle fetched from `ggml-org/llama-ui` at `b12616`): `GET /` now returns
+**200 `text/html`**, the gzip static bundle (13 700 B → 1 514 B), and `curl` without `Accept-Encoding: gzip` gets the
+server's explanatory **415 "gzip is not supported by this browser"**, which is the UI's own answer, not an error.
+The inference side is untouched (`--version` still `build 12616, commit f584ff670`), so no gate number moves.
 
 **Seven real warnings, all pre-existing delivery nits** (not regressions; fixing any changes the tree, so they are
 owed to a future block amendment, not this release): 4 × `duplicate 'static' declaration specifier` at
