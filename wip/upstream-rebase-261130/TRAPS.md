@@ -173,3 +173,12 @@ Every delivery seam that lives in `ggml-cuda.cu` (the dispatcher, the launch sit
 campaign laddered at `db1165480`, which is 22 commits behind it — so **none of its rung numbers are a valid
 comparison for this campaign** and three of those 22 commits are real collisions (SCOPE §4).  Pin the snapshot;
 if it moves, re-run `scope.sh` before touching a conflict.
+
+**T-43 · `preserve.py`'s `--after <upstream>` must be the LADDER POSITION, never `master`'s tip.**  The script's
+model is "carry == upstream-at-that-commit + the delivery", so the pair has to be the commit the carry tree is
+actually based on (`--after c94333133 2ab780e9b`), not the campaign's pinned snapshot tip (`--after 81a22ceb7 …`).
+Measured 2026-11-30 at `A158`: with the tip, the diff pairs the delivery's own instance files with upstream's
+**not-yet-carried** typed ones, git reports them as renames, and `--diff-filter=A` + `parts[1]` reads them as four
+phantom "files the delivery adds" losses (plus two env names whose `getenv` lines realign), i.e. a **FAIL on a clean
+hop**.  With the ladder position the same tree reads **0 lost**.  A `LOST` line is still a stop — but check the
+`--after` upstream before acting on it.

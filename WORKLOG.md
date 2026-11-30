@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.016 (no release) — hop 2 Phase A climbs `A136`-`A158` (2 unions, 20 clean) and stops at `A159`, where **D104** is the campaign's largest port and is now characterised and **OPEN**
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` `A136`-`A159`,
+`DECISIONS.md` **D104** ("the STOP, characterised"), `TRAPS.md` **T-43**.  **No `patches/` or `release.json`
+change**: Phase A only, so no revision is taken (D110).
+
+**The climb.**  `rebase-261130/carry` = **`2ab780e9b`**, tree **`a45c998f1`**, clean, no `MERGE_HEAD`.  23 upstream
+commits: **20 clean** (`A136`-`A155` — ui/metal/docs/quant-macro/webgpu/ci/openvino, `ggml` 1.1.0 and its sync,
+the two vocab metaspace commits, and `A138`'s CPU-backend indexed-bias acceptance, which the delivery's D101 slot
+policy is what makes reachable) and **2 hand unions**:
+
+* `A156` (`679d8677b`, seq-state restore with `ON_DEVICE`): upstream rewrites `state_seq_set_data` into one host io
+  + the ON_DEVICE switch inside the `try` + a `throw` where the base had a `GGML_ASSERT` and a second map lookup —
+  that *is* the fix, so upstream's shape lands whole, and the delivery's `llama_context *` argument (its
+  state-staging hook) is kept on both io ctors.
+* `A158` (`c94333133`, hy_v4_flash): one region — upstream's "the Hy4 flash pools gather their members from a single
+  KV stream" constructor block beside the delivery's `cparams.moe_cache_size` line.  The new model's
+  `llama_layer`/`llama_model` fields are all default-initialised, so **r385 item 3's positional-initialiser check
+  found nothing to fix** — checked, not assumed.
+
+**Green at the stop:** whole-set `all` build; H0 text arms identical to the pre-`A136` values (`1c5d32ac537d` 4B
+1-GPU `-sm layer`, `627b2ebd7792` 35B-A3B `-ncmoe 24` 2-GPU `-sm tensor`); `preserve.py` **PASS** (0 lost).
+
+**The stop — `A159` = `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, D104), probed and aborted
+cleanly.**  27 conflicted paths: 10 content files with **70 regions** (`fattn-tile.cuh` 28, `fattn-mma-f16.cuh` 26,
+`fattn-common.cuh` 4, `fattn-vec.cuh` 3, `generate_cu_files.py` 3, `fattn-tile.cu` 2, four files at 1) **plus 17
+path-level** conflicts on the instance files themselves (4 rename/rename tile, 5 modify/delete + 4 add/unmerged on
+the mma typed names, 4 delete/delete).  It is **T-36 at the file system**: upstream's typed per-(`type_K`,`type_V`)
+instances (12 tile + 21 mma files) against the delivery's 120 + 179 with a runtime K/V switch, and inside the two
+big files **T-30**'s two-instantiation `kv_rows` loader (the measured 8× at op level).  Option 1 (take upstream's
+typed mechanism and re-express the delivery's behaviour inside it) is the direction the rule recommends and is
+**not** mechanical: it renames/regenerates 299 instance files and owes the 134-shape
+`test-backend-ops perf -o FLASH_ATTN_EXT` A/B against the r383 structure whatever is chosen.  **So the ladder
+stops here and the maintainer answers before the merge is attempted** — that is the campaign's rule, not a gate
+outcome.
+
+**One process trap found and recorded (`TRAPS.md` T-43).**  `preserve.py --after <upstream>` must be the **ladder
+position** (`c94333133`), not `master`'s tip: with `81a22ceb7` the diff pairs the delivery's instance files with
+upstream's not-yet-carried typed ones, git calls them renames, and the script reports **6 phantom losses on a clean
+hop** (measured here; 0 lost with the correct pair).
+
+---
+
 ## 261130.015 (no release) — hop 2 Phase A resumes past D103: `A135` (upstream's graph-input async copies) landed as the union, and the ladder climbs again from `A136`
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D103 DECIDED** (the ruling,

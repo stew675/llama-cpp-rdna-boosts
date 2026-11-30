@@ -474,7 +474,7 @@ re-cut owes the `FILE-SET-RETIREMENTS.tsv` row for the retired `GGML_SCHED_EVENT
 
 ---
 
-## D104 — upstream's FA data-loading refactor vs the delivery's loaders  ·  **OPEN, and the most expensive**
+## D104 — upstream's FA data-loading refactor vs the delivery's loaders  ·  **OPEN — the ladder is STOPPED here at `A158`** (probed, aborted, characterised below)
 
 **Claim.**  `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, ord 159, 34 files, +743/−874) makes
 the tile and mma instances **K/V-typed** (`fattn-tile-instance-<tk>-<tv>-dkq..-dv..`) and instantiates only
@@ -507,6 +507,55 @@ the tile and mma instances **K/V-typed** (`fattn-tile-instance-<tk>-<tv>-dkq..-d
 `test-backend-ops perf -o FLASH_ATTN_EXT` over the 134-shape matrix vs the r383 structure, and the two-loader
 grep (`__noinline__`, the `kv_rows` instantiation) present in the tree.
 **Where.**  The hop that stops at ord 159.  **This is the campaign's largest single port.**
+
+### D104 — the STOP, characterised (2026-11-30, hop 2 at `A158`; the ladder is STOPPED here)
+
+The ladder carried `A136`-`A155` clean (20 upstream commits) and `A156`/`A158` as hand unions, and **stops before
+`A159` = `94a1e4b72`** (`CUDA: refactor & deduplicate FA data loading (#32901)`).  The merge was **probed and
+aborted cleanly**: `git merge --no-ff --no-edit 94a1e4b72` → 27 conflicted paths, `git merge --abort` →
+`rebase-261130/carry` is **`2ab780e9b`**, tree **`a45c998f1`**, no `MERGE_HEAD`.  Nothing is half-resolved.
+
+**The probe's shape — 10 content-conflicted files (70 regions) plus 17 path-level conflicts:**
+
+| file | regions |
+|---|---|
+| `ggml/src/ggml-cuda/fattn-tile.cuh` | **28** |
+| `ggml/src/ggml-cuda/fattn-mma-f16.cuh` | **26** |
+| `ggml/src/ggml-cuda/fattn-common.cuh` | 4 |
+| `ggml/src/ggml-cuda/fattn-vec.cuh` | 3 |
+| `ggml/src/ggml-cuda/template-instances/generate_cu_files.py` | 3 (T-8: generated and committed — never hand-merged) |
+| `ggml/src/ggml-cuda/fattn-tile.cu` | 2 |
+| `ggml/src/ggml-cuda/fattn.cu`, `ggml/src/ggml-cuda/CMakeLists.txt`, `ggml/cmake/common.cmake`, `ggml/src/ggml-hip/CMakeLists.txt` | 1 each |
+| **path level** | **4 rename/rename (tile), 5 modify/delete + 4 add/unmerged (mma typed names), 4 delete/delete** |
+
+**What collides, in one paragraph.**  Upstream's refactor is the *typed-instance* mechanism taken to the file
+system: `template <ggml_type type_K, ggml_type type_V>` per instance, the instance files renamed to
+`fattn-tile-instance-<tk>-<tv>-dkq..-dv..cu`, the K/V loaders hoisted **out of the kernel bodies** into a shared
+form, and only the `f16-f16` pairs instantiated.  The delivery's structure is the opposite choice at every one of
+those points: **120 tile + 179 mma instance files** (vs upstream's **12 + 21**), one *untyped* TU per head-size
+with a **runtime K/V type switch** in `fattn-tile.cu` (`ggml_cuda_flash_attn_ext_tile_case_type<DKQ,DV>` →
+`switch (ggml_cuda_fattn_tile_type(K, V, cc))` → `case<DKQ,DV,type>`), its own instance forms in
+`generate_cu_files.py` (per-(DKQ,DV,type) tile cases, `DECL_FATTN_TILE_GQA6_FOLD_CASE`, the band
+fetch-ahead/wide MMA cases and the MMQ gate types) and therefore its own `FA_QUANTS` list in `CMakeLists.txt`.
+That is exactly the **T-36** shape, and inside the two big files it is also where **T-30** lives: the delivery's
+`kv_rows` row-list loader is a *separate `__noinline__` instantiation* and upstream's is one implementation with
+`indices ? indices[k] : k`.
+
+**Why it is not a resolution.**  The three options above are all still live, and the one the direction rule
+recommends (option 1: take upstream's typed mechanism, re-express the delivery's two-loader structure and its
+BF16/quantized pairs *inside* it) touches the two files the campaign must not lose (T-30's 8×, T-32's native BF16
+arithmetic, T-35's GQA-6 instantiation, T-34's `src[8..10]`), and it renames/regenerates 299 instance files.  It
+owes the **134-shape `test-backend-ops perf -o FLASH_ATTN_EXT` A/B against the r383 structure** whatever direction
+is chosen — that A/B is the whole reason T-30 is a trap, and it cannot be inferred from a gate, a text hash or
+`llama-bench`.  **So this is a decision, not a hop's mechanical union: the ladder stops here until the maintainer
+answers.**
+
+**State at the stop, all green:** `all` build on `2ab780e9b`; H0 text arms identical to the pre-`A136` values
+(`1c5d32ac537d` 4B 1-GPU `-sm layer`, `627b2ebd7792` 35B-A3B `-ncmoe 24` 2-GPU `-sm tensor`);
+`preserve.py --before 62d6c8cb3 d8a5933b9 --after c94333133 2ab780e9b` **PASS** (0 lost: 485 env names, 365 files,
+158 `#define`s, 13 options, 261 FA instances).  ⚠️ `preserve.py`'s `--after` upstream **must be the ladder
+position** (`c94333133`), never `master`'s tip: with `81a22ceb7` the diff pairs the delivery's instance files with
+upstream's *not-yet-carried* typed ones and reports 6 phantom losses (measured here).
 
 ---
 
@@ -661,7 +710,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | **DECIDED 2026-11-30 — option A** (fork slots at the top of `src[]`: 8,9,10; `GGML_MAX_SRC` 10 -> 12; upstream's bias keeps 6,7 + its decline rule).  Resolved at `A073`; ord 204/262 now import upstream's numbering unchanged | hop 1 |
 | D102 | 079 | GDN replay vs snapshot rollback | **DECIDED 2026-11-30 — option 1 (union, both engines), delivery behaviour preserved (`rs_replay` off by default, `LLAMA_RS_REPLAY=1` is the A/B arm), and the PORT to replay is OUT OF SCOPE: a new campaign, `TODO` #401**: merge probed/aborted, 20 files / 44 hunks characterised, option 1 (union) recommended; upstream only *deprecated* the snapshot entry point, so the snapshot engine and `n_rs_batch` survive the union | hop 1-2 |
 | D103 | 135 | input async copies vs the async-input ring | DECIDED (union) | `A135` = `d8a5933b9` |
-| D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN | — |
+| D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN, **the ladder stops here** (`A158` = `2ab780e9b`, probed + aborted) | — |
 | D105 | 183 | BF16 `src1` vs F32-only kernels | OPEN | — |
 | D106 | 221 | fp8/nvfp4 quant scales (42 files) | OPEN | — |
 | D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
