@@ -15,7 +15,7 @@ each task stands. Everything else is detail.**
 | **T4** debt payment | ✅ **ACCEPTED 2026-11-29.** Expert-cache step (12 inversions → `INVERT 0`), GDN step, **9 of 9 hosted pairs**, the stale `gate-mwr-exact` anchor re-baselined, `measure.py --relocate` (tree-truthful index) reading **66** on the restructured tree, and the measurement that the family *moves* are no-ops. Dev tree reached `d04cd31ba` |
 | **T5** runtime features + loader seams | 🟡 **IN PROGRESS — path (a), the maintainer's decision: move the large F5/F6 bodies feature-by-feature.**  **0014 streamed KV is COMPLETE** (7 slices, **1 897 lines out of `src/llama-kv-cache.cpp` (5094 → 3197, 37 %)**), and **0015/0009's loader side is out** (1 170 lines, `llama-model-loader.cpp` 3783 → 2613, new TU `src/llama-expert-tier.cpp`), all gated.  Dev tree `fd38d2c64` |
 | **T6** block-closure checker | ✅ **ACCEPTED 2026-11-29** — `scripts/check-block-closure.py` + `validate-set.sh` check 11. **ADVISORY by default** (the r382 set reads 49 violations; zeroing them is T7's acceptance), `BLOCK_CLOSURE_STRICT=1` = the hard gate T7 makes default-and-green |
-| **T7** re-cut | ⬜ after T6 |
+| **T7** re-cut | ⬜ **ready to start** (T6 done).  Two NEW TUs must be placed into blocks by the re-cut, like `src/fusion-predicates.cuh` (decision 4): **`src/llama-kv-region.cpp`** (block 14's whole body, 2 062 lines) and **`src/llama-expert-tier.cpp`** (blocks 09/15's loader side, 1 203 lines).  Acceptance: `BLOCK_CLOSURE_STRICT=1 scripts/validate-set.sh` green (49 → 0) |
 | **T8** close the campaign | ⬜ |
 
 Delivery-repo commits this campaign (newest first): `54f5af24` (gate-kv-residency process-group fix), `39db2b49`
@@ -51,10 +51,31 @@ shape).  Shape: the 679-line body is *one contiguous insertion inside a loader m
 hunks are 8 with 803 added lines, the largest 679 — i.e. the delivery's most self-contained large body after
 0014's provider.
 
-After 0015: **0012** (~2 198: state copy + Meta split state, gates `gate-state-pipe.sh` / `gate-seqpar.sh`, and it
-owns the `get_n_kv` pad body + `graph_extra_entries` + `kv_n_pad_prefill_default` that 0014 deliberately left),
+After 0015: **0012** (state copy + Meta split state, gates `gate-state-pipe.sh` / `gate-seqpar.sh`, and it owns
+the `get_n_kv` pad body + `graph_extra_entries` + `kv_n_pad_prefill_default` that 0014 deliberately left),
 **0009** (~1 385, `gate-host-pool.sh` / `gate-moe-promise.sh`), **0005** (~1 051, `gate-gqa6-fold.sh` /
 `gate-prefill-logits.sh`).
+
+### The measured shape of what is left (2026-11-29, `diff -U0` against `919794500`, whole-definition vs
+### inside-method hunks) — READ THIS BEFORE CHOOSING THE NEXT SLICE
+
+| file | added | hunks | **whole-definition** hunks | **inside-method** hunks |
+|---|---:|---:|---|---|
+| `src/llama-context.cpp` | 3 059 | 174 | **6 (394 lines)** — `state_stage` (270, 0012), `sched_alt_select` (115, 0010), 4 small | **168 (2 665 lines)** |
+| `src/llama-model.cpp` | 894 | 43 | 1 — `max_host_weight_tensor_bytes` (67) | 42 (827) |
+| `src/llama-graph.cpp` | 297 | 59 | 5 (26 lines total) | 54 (271) |
+| `src/llama-ext.h` | 159 | 8 | 0 (declarations only — this IS the seam surface) | 8 (159) |
+| `src/llama-cparams.h` | 22 | 5 | 0 | 5 (22) |
+| `src/llama-model-loader.cpp` | 667 remain | 27 | 0 after the 1 170-line move | 27 (667) |
+
+**Read:** the loader and the KV cache are done because their delivery code was *whole methods*.  `llama-context.cpp`
+-- the biggest single prize left (3 059 lines) -- is the opposite: **168 statement-level splices**, which is the
+inventory's §4.3 warning confirmed by measurement.  So the cheap part of what is left is small (the 6 + 1 + 5 whole
+definitions, ~490 lines, free moves), and everything else is the slice-2/slice-6 shape at scale: pick a feature,
+extract its statements to a member in a delivery TU, and gate it with that feature's own gate
+(`gate-state-pipe` / `gate-seqpar` for 0012, `gate-graph-replay-width` / `gate-node-budget` for 0010,
+`gate-mtp-dev-rows` for 0013, `gate-gqa6-fold` / `gate-prefill-logits` for 0005, `gate-host-pool` /
+`gate-moe-promise` for 0009).
 
 **The predictor, measured over seven slices and now a law:** every block that was *already a whole function/member* moved
 for free (slices 1, 3, 4, 5, 7); the only interface came from the blocks that were *statements inside a function*
