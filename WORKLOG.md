@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.008 (no release) — hop 1 B1+C1: the re-cut reproduces the carried tree BYTE-FOR-BYTE on the first pass, and `patches/` is re-cut at `239242322`
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` rows `B1`/`C1` (the stops and
+each resolution), `DECISIONS.md` D110 (the hop's identity) and the B1 findings, `INVARIANTS.md` `r384-wip` (the
+attribution rule).  **No tag, no push, no image: a hop is not a release.**
+
+**What landed.**  `rebase-261130/recut` applies the 19 blocks in order on `P` = `239242322` and its tree is
+`ebe249334…` — **identical to `rebase-261130/carry`'s tree `T`**, so the patch set now reproduces the delivered
+tree exactly at the new base.  `check-block-closure.py` **0**; every block's diffstat is within 4 lines of the old
+chain's, and no block applied as an empty commit.
+
+**What it cost.**  17 conflicted files across 8 of the 19 blocks — and **every resolution was a union or a D101
+renumber, never a choice**: `ggml-rpc.h`/`tests/CMakeLists.txt` taken whole/union; `ggml.h`/`ggml.c`/`ops.cpp`/
+`mmvq.cu`/`the six 0012 files`/`server-context.cpp`/`ggml-backend-meta.cpp` resolved as "`T` with the **later**
+blocks' deltas reversed out", which is what makes the attribution mechanical instead of a judgement call (the
+method and the four facts are in `INVARIANTS.md` `r384-wip`).
+
+**Three pieces of content existed in no patch at all** — they arrived on `carry` as merge resolutions — and each
+was re-homed into the block that owns its region: D101's `src[]` slot policy plus `GGML_MAX_SRC` **12** and
+`GGML_OP_COUNT` **110** / RPC patch **12** (block `0000`), upstream's `MMVQ_PARAMETERS_RDNA1` row in the
+delivery's own table (block `0003`, upstream `e3c3f666a`, `TRAPS.md` T-1), and the D101 named-slot readers in
+`fattn-common.cuh`/`fattn.cu` (block `0004`).  Two of the three were done with `git rebase -i` on the 19-commit
+chain, never by editing a patch.
+
+**Artifacts.**  `make-patches.sh` (19 default + both optional artifacts re-cut onto the new tree),
+`make-release.sh` → `release.json` = `v18-239242322-r384`, base tree `f0a11c5cf`, **tip `8cf9a98df`** (the
+`apply-all.sh` product on a clean checkout at `.base`, reproduced twice — *not* the working chain's `ef88d187c`,
+which carries the same tree but a re-cut's wall-clock committer dates), tree
+`ebe249334…`, optional trees `33e392754`/`e2bfcdc3c` and cumulative `913c51773`; `validate-set.sh` **green**
+(fresh tarball, strict apply, 2 optional artifacts alone **and** in numeric order, Windows lint, credit, closure);
+`preserve.py` **PASS** — 261 FA instances / 365 files / 13 options / **158** `#define`s / 484 env names, **0
+lost** (+4: the D101 slot defines); `check-rung-file-sets.py` **0 unexplained** with **one** decision row — the
+`src/llama-quant.cpp` block-`0012` delta shrank 6 → 2 lines because upstream's `layer_info` reflow (A072) absorbed
+the delivery's `name` → `name_l` shadowing fix (`tname`), which is a retirement, not a loss.
+
+**H0.**  The `all` build is green from the applied set; same-seed greedy text is clean on the dense 4B
+(`HIP_VISIBLE_DEVICES=0`, sha `b065f37593b3`) and the MoE 35B-A3B (`0,1`, `-sm tensor`, sha `4ac3a523160f`);
+`check-gpu-faults.sh` clean.  No gate is owed: the tree is `T` byte-for-byte, so the ladder established at `A073`
+(FA matrix 7581/7581, derived arm 34/34, KLD 0.000000) still describes it, and this hop's claim — "the set
+reproduces `T` exactly" — is what was measured.
+
+**Where it goes next.**  `carry` was re-pointed at `recut` (same tree, new ancestry), so **Phase A resumes at ord
+`A074`**; the next expected decision stop is ord `079` (D102, GDN replay vs the delivery's snapshot rollback,
+still `OPEN` — read it before that merge).  **One item for the maintainer:** D110 — a hop is not a release, so if
+the revision counter should not advance per hop, say so and it is one `make-release.sh` run.
+
+---
+
 ## 261130.004 (no release) — hop 1 of the re-base: A001-A072 carried (10 hand ports, 0 delivery names lost) and the ladder stopped at the first structural conflict, A073
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) (`LEDGER.md` has the 72 rows and the

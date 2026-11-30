@@ -1,4 +1,4 @@
-From f9b1b2ad5253dc3c59d11915a7b64ba3335c32f1 Mon Sep 17 00:00:00 2001
+From c17fd6cdba4346b159a374ebe4991aa6ba9017d7 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:46 -0600
 Subject: [PATCH 04/18] rdna-boosts: block 0004: the FA family: tile/mma/band,
@@ -7,7 +7,7 @@ Subject: [PATCH 04/18] rdna-boosts: block 0004: the FA family: tile/mma/band,
 
 ---
  ggml/src/ggml-cuda/common.cuh                 |    1 +
- ggml/src/ggml-cuda/fattn-common.cuh           | 1481 ++++++++++++++++-
+ ggml/src/ggml-cuda/fattn-common.cuh           | 1482 ++++++++++++++++-
  ggml/src/ggml-cuda/fattn-mma-f16.cuh          | 1353 ++++++++++++---
  ggml/src/ggml-cuda/fattn-qsa.cu               |  762 +++++++++
  ggml/src/ggml-cuda/fattn-qsa.cuh              |   25 +
@@ -313,12 +313,12 @@ Subject: [PATCH 04/18] rdna-boosts: block 0004: the FA family: tile/mma/band,
  src/llama-batch.cpp                           |    2 +
  src/llama-context-mask.cpp                    |   67 +
  src/llama-context.h                           |    5 +
- src/llama-cparams.h                           |    2 +
+ src/llama-cparams.h                           |    4 +
  src/llama-kv-cache.cpp                        |    1 +
  src/llama-kv-cache.h                          |    5 +
  src/llama-kv-mask.cpp                         |  278 ++++
  src/models/qwen4exp.cpp                       |    1 +
- 312 files changed, 9135 insertions(+), 587 deletions(-)
+ 312 files changed, 9138 insertions(+), 587 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-fetch-ahead-ncols1_4-ncols2_8-dkq256-dv256.cu
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-fetch-ahead-ncols1_8-ncols2_8-dkq256-dv256.cu
@@ -612,10 +612,10 @@ Subject: [PATCH 04/18] rdna-boosts: block 0004: the FA family: tile/mma/band,
  create mode 100644 src/llama-kv-mask.cpp
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index cb0adf3..47c5dda 100644
+index 7ec3a5c61..6913147c9 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1854,6 +1854,7 @@ struct ggml_backend_cuda_context {
+@@ -1860,6 +1860,7 @@ struct ggml_backend_cuda_context {
      int * moe_red_cnt = nullptr;
      // The packed FA KV-group bitmap (`flash_attn_mask_to_KV_blocks`) shared by the attention layers of ONE graph
      // evaluation (fattn.cu, GGML_CUDA_FA_KQ_BLOCKS_REUSE -- opt-in, off by default), owned by the context and freed
@@ -624,7 +624,7 @@ index cb0adf3..47c5dda 100644
      // evaluation, declines and builds its own copy into the pool as before.  A captured graph bakes the pointer
      // in, so the buffer is never allocated inside a capture (a site that would need that declines instead).
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index fc0cc74..518ccfb 100644
+index fc0cc7403..a6443c11b 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -3,11 +3,80 @@
@@ -773,7 +773,7 @@ index fc0cc74..518ccfb 100644
      GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
  
      const ggml_tensor * K = dst->src[1];
-@@ -82,9 +183,275 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
+@@ -82,9 +183,276 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
          }
      }
  
@@ -819,8 +819,9 @@ index fc0cc74..518ccfb 100644
 +// non-GQA arm to fall back to.
 +static inline bool ggml_cuda_flash_attn_ext_has_mask(const ggml_tensor * dst) {
 +    // src[3]: packed mask; src[5]: the kv_rows form (the mask rows are the cells of `rows`);
-+    // src[6]: the derived form (no mask tensor at all)
-+    return dst->src[3] != nullptr || dst->src[5] != nullptr || dst->src[6] != nullptr;
++    // the fork's derived form (no mask tensor at all) lives in the top-of-range slots
++    return dst->src[3] != nullptr || dst->src[5] != nullptr ||
++        dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr;
 +}
 +
 +#include "fattn-rdna.cuh"
@@ -1049,7 +1050,7 @@ index fc0cc74..518ccfb 100644
  template <int D, int nthreads>
  static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f16(
      const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds_v) {
-@@ -329,6 +696,47 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
+@@ -329,6 +697,47 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
      return sum;
  }
  
@@ -1097,7 +1098,7 @@ index fc0cc74..518ccfb 100644
  template <int D, int nthreads>
  static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
      const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
-@@ -635,6 +1043,48 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * __restrict
+@@ -635,6 +1044,48 @@ static __device__ __forceinline__ void dequantize_V_q5_1(const void * __restrict
      }
  }
  
@@ -1146,7 +1147,7 @@ index fc0cc74..518ccfb 100644
  template <typename T, int ne>
  static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
      const block_q8_0 * x = (const block_q8_0 *) vx;
-@@ -683,6 +1133,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
+@@ -683,6 +1134,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
          return vec_dot_fattn_vec_KQ_q5_1<D, nthreads>;
      } else if constexpr (type_K == GGML_TYPE_Q8_0) {
          return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
@@ -1155,7 +1156,7 @@ index fc0cc74..518ccfb 100644
      } else if constexpr (type_K == GGML_TYPE_BF16) {
          return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
      } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
-@@ -707,6 +1159,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
+@@ -707,6 +1160,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
          return dequantize_V_q5_1<T, ne>;
      } else if constexpr (type_V == GGML_TYPE_Q8_0) {
          return dequantize_V_q8_0<T, ne>;
@@ -1164,7 +1165,7 @@ index fc0cc74..518ccfb 100644
      } else if constexpr (type_V == GGML_TYPE_BF16) {
          return dequantize_V_bf16<float, ne>;
      } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
-@@ -774,6 +1228,127 @@ static __global__ void flash_attn_mask_to_KV_max(
+@@ -774,6 +1229,127 @@ static __global__ void flash_attn_mask_to_KV_max(
      KV_max[sequence*ne31 + jt] = KV_max_sj;
  }
  
@@ -1292,7 +1293,7 @@ index fc0cc74..518ccfb 100644
  void ggml_cuda_flash_attn_ext_compact_mask(
          const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
  
-@@ -782,6 +1357,9 @@ __launch_bounds__(D, 1)
+@@ -782,6 +1358,9 @@ __launch_bounds__(D, 1)
  static __global__ void flash_attn_stream_k_fixup_uniform(
          float * dst_ptr,
          const float2 * dst_fixup_ptr,
@@ -1302,7 +1303,7 @@ index fc0cc74..518ccfb 100644
          const int ne01, const int ne02,
          const int ne12, const int nblocks_stream_k,
          const int gqa_ratio,
-@@ -795,6 +1373,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
+@@ -795,6 +1374,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
      const float2 * GGML_CUDA_RESTRICT dst_fixup = dst_fixup_ptr;
  
      const int tile_idx = blockIdx.x; // One block per output tile.
@@ -1314,7 +1315,7 @@ index fc0cc74..518ccfb 100644
      const int j        = blockIdx.y;
      const int c        = blockIdx.z;
      const int jc       = j*ncols2 + c;
-@@ -856,7 +1439,14 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
+@@ -856,7 +1440,14 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
      }
  
      // Write back final result:
@@ -1330,7 +1331,7 @@ index fc0cc74..518ccfb 100644
  }
  
  // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
-@@ -866,6 +1456,7 @@ __launch_bounds__(D, 1)
+@@ -866,6 +1457,7 @@ __launch_bounds__(D, 1)
  static __global__ void flash_attn_stream_k_fixup_general(
          float * dst_ptr,
          const float2 * dst_fixup_ptr,
@@ -1338,7 +1339,7 @@ index fc0cc74..518ccfb 100644
          const int ne01, const int ne02,
          const int gqa_ratio,
          const int total_work,
-@@ -967,16 +1558,26 @@ static __global__ void flash_attn_stream_k_fixup_general(
+@@ -967,16 +1559,26 @@ static __global__ void flash_attn_stream_k_fixup_general(
      }
  
      // Write back final result:
@@ -1368,7 +1369,7 @@ index fc0cc74..518ccfb 100644
      ggml_cuda_pdl_lc();
      const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
      const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
-@@ -1025,14 +1626,143 @@ static __global__ void flash_attn_combine_results(
+@@ -1025,14 +1627,143 @@ static __global__ void flash_attn_combine_results(
          VKQ_denominator += KQ_max_scale * meta[l].y;
      }
  
@@ -1515,19 +1516,19 @@ index fc0cc74..518ccfb 100644
  ) {
      constexpr int ncols = ncols1 * ncols2;
  
-@@ -1050,6 +1780,11 @@ void launch_fattn(
+@@ -1050,6 +1781,11 @@ void launch_fattn(
      const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
      GGML_ASSERT(!kv_rows || !use_sparse);
  
 +    // V3 derived kq mask: present instead of the mask tensor above.
-+    const ggml_tensor * cell_pos = dst->src[6];
-+    const ggml_tensor * tok_lo   = dst->src[7];
-+    const ggml_tensor * tok_hi   = dst->src[8];
++    const ggml_tensor * cell_pos = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS];
++    const ggml_tensor * tok_lo   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO];
++    const ggml_tensor * tok_hi   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI];
 +
      ggml_tensor * KQV = dst;
  
      GGML_ASSERT(Q->type == GGML_TYPE_F32);
-@@ -1067,12 +1802,194 @@ void launch_fattn(
+@@ -1067,12 +1803,194 @@ void launch_fattn(
      const int cc  = ggml_cuda_info().devices[id].cc;
      const int nsm = ggml_cuda_info().devices[id].nsm;
  
@@ -1726,7 +1727,7 @@ index fc0cc74..518ccfb 100644
  
      const char * K_data = (const char *) K->data;
      size_t nb11 = K->nb[1];
-@@ -1084,12 +2001,17 @@ void launch_fattn(
+@@ -1084,12 +2002,17 @@ void launch_fattn(
      size_t nb22 = V->nb[2];
      size_t nb23 = V->nb[3];
  
@@ -1747,7 +1748,7 @@ index fc0cc74..518ccfb 100644
          if (ggml_is_contiguously_allocated(K)) {
              to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
              to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
-@@ -1112,7 +2034,7 @@ void launch_fattn(
+@@ -1112,7 +2035,7 @@ void launch_fattn(
          K_data = (char *) K_f16;
      }
  
@@ -1756,7 +1757,7 @@ index fc0cc74..518ccfb 100644
          if (V_is_K_view) {
              V_data = K_data;
              nb21   = nb11;
-@@ -1122,8 +2044,13 @@ void launch_fattn(
+@@ -1122,8 +2045,13 @@ void launch_fattn(
              const size_t bs = ggml_blck_size(V->type);
              const size_t ts = ggml_type_size(V->type);
  
@@ -1772,7 +1773,7 @@ index fc0cc74..518ccfb 100644
              if (ggml_is_contiguously_allocated(V)) {
                  to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                  to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
-@@ -1194,9 +2121,149 @@ void launch_fattn(
+@@ -1194,9 +2122,149 @@ void launch_fattn(
          nb23 = 0;
      }
  
@@ -1922,7 +1923,7 @@ index fc0cc74..518ccfb 100644
      GGML_ASSERT(max_blocks_per_sm > 0);
      int parallel_blocks = max_blocks_per_sm;
  
-@@ -1204,7 +2271,10 @@ void launch_fattn(
+@@ -1204,7 +2272,10 @@ void launch_fattn(
      const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
  
      dim3 blocks_num;
@@ -1934,7 +1935,7 @@ index fc0cc74..518ccfb 100644
          // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
          const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
  
-@@ -1231,7 +2301,26 @@ void launch_fattn(
+@@ -1231,7 +2302,26 @@ void launch_fattn(
          blocks_num.y = 1;
          blocks_num.z = 1;
  
@@ -1962,7 +1963,7 @@ index fc0cc74..518ccfb 100644
              const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
              // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
              // Only do this if the occupancy loss from rounding is acceptable.
-@@ -1247,33 +2336,75 @@ void launch_fattn(
+@@ -1247,33 +2337,75 @@ void launch_fattn(
              blocks_num.x = nblocks_stream_k;
          }
  
@@ -2056,7 +2057,7 @@ index fc0cc74..518ccfb 100644
          }
  
          blocks_num.x = ntiles_x;
-@@ -1309,69 +2440,263 @@ void launch_fattn(
+@@ -1309,69 +2441,263 @@ void launch_fattn(
  
      GGML_ASSERT(block_dim.x % warp_size == 0);
  
@@ -2360,7 +2361,7 @@ index fc0cc74..518ccfb 100644
      CUDA_CHECK(cudaGetLastError());
  }
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-index dea8d2a..806539b 100644
+index dea8d2ad3..806539b78 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 @@ -5,6 +5,24 @@
@@ -4313,7 +4314,7 @@ index dea8d2a..806539b 100644
      extern DECL_FATTN_MMA_F16_CASE(DKQ, DV, (ncols)/ 1,  1); \
      extern DECL_FATTN_MMA_F16_CASE(DKQ, DV, (ncols)/ 2,  2); \
 diff --git a/ggml/src/ggml-cuda/fattn-qsa.cu b/ggml/src/ggml-cuda/fattn-qsa.cu
-index f482f30..312c9f3 100644
+index f482f3077..312c9f386 100644
 --- a/ggml/src/ggml-cuda/fattn-qsa.cu
 +++ b/ggml/src/ggml-cuda/fattn-qsa.cu
 @@ -1,2 +1,764 @@
@@ -5082,7 +5083,7 @@ index f482f30..312c9f3 100644
 +        (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256);
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-qsa.cuh b/ggml/src/ggml-cuda/fattn-qsa.cuh
-index 9c4f273..b21b4a7 100644
+index 9c4f273a4..b21b4a7ba 100644
 --- a/ggml/src/ggml-cuda/fattn-qsa.cuh
 +++ b/ggml/src/ggml-cuda/fattn-qsa.cuh
 @@ -1,2 +1,27 @@
@@ -5114,7 +5115,7 @@ index 9c4f273..b21b4a7 100644
 +void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/fattn-qsa3.cu b/ggml/src/ggml-cuda/fattn-qsa3.cu
-index 245af9c..92e81a2 100644
+index 245af9c13..92e81a280 100644
 --- a/ggml/src/ggml-cuda/fattn-qsa3.cu
 +++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
 @@ -1,3 +1,723 @@
@@ -5842,7 +5843,7 @@ index 245af9c..92e81a2 100644
 +    CUDA_CHECK(cudaGetLastError());
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
-index ae96108..211aa15 100644
+index ae9610812..211aa15c7 100644
 --- a/ggml/src/ggml-cuda/fattn-rdna.cuh
 +++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
 @@ -1 +1,641 @@
@@ -6489,7 +6490,7 @@ index ae96108..211aa15 100644
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 new file mode 100644
-index 0000000..856dd95
+index 000000000..856dd959a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 @@ -0,0 +1,1213 @@
@@ -7707,7 +7708,7 @@ index 0000000..856dd95
 +
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
-index accef63..54a08de 100644
+index accef6315..54a08ded6 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cu
 +++ b/ggml/src/ggml-cuda/fattn-tile.cu
 @@ -1,57 +1,100 @@
@@ -7824,7 +7825,7 @@ index accef63..54a08de 100644
          default:
              GGML_ABORT("Unsupported head size");
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 177b2f0..3f82ee6 100644
+index 177b2f065..3f82ee6b7 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -312,8 +312,47 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
@@ -9509,7 +9510,7 @@ index 177b2f0..3f82ee6 100644
 +EXTERN_DECL_FATTN_TILE_CASES(512, 512);
 +EXTERN_DECL_FATTN_TILE_CASES(576, 512);
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index 09a4618..59e77e0 100644
+index 09a46187d..59e77e005 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
 @@ -20,12 +20,14 @@ template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_so
@@ -9570,7 +9571,7 @@ index 09a4618..59e77e0 100644
  
  template <int D, ggml_type type_K, ggml_type type_V>
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index cb95bf7..777ec6f 100644
+index 14c863fc0..21bd2010d 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -4,6 +4,31 @@
@@ -9787,7 +9788,7 @@ index cb95bf7..777ec6f 100644
          case GGML_TYPE_Q8_0:
          case GGML_TYPE_F8_E4M3:
              return true;
-@@ -598,10 +719,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -602,10 +723,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      float max_bias = 0.0f;
      memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
  
@@ -9805,7 +9806,7 @@ index cb95bf7..777ec6f 100644
      for (const ggml_tensor * t : {Q, K, V, mask}) {
          if (t == nullptr || ggml_is_quantized(t->type)) {
              continue;
-@@ -684,7 +809,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -688,7 +813,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  
      // only the MMA kernel reads K/V through kv_rows
      if (kv_rows) {
@@ -9823,7 +9824,7 @@ index cb95bf7..777ec6f 100644
              BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
      }
  
-@@ -760,25 +894,78 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -764,25 +898,78 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      }
  
      // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
@@ -9916,7 +9917,7 @@ index cb95bf7..777ec6f 100644
      return BEST_FATTN_KERNEL_TILE;
  }
  
-@@ -798,11 +985,29 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -802,11 +989,29 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
      bool need_f16_V = false;
  
      switch (kernel) {
@@ -9951,7 +9952,7 @@ index cb95bf7..777ec6f 100644
          case BEST_FATTN_KERNEL_VEC: {
              const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
              need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
-@@ -812,12 +1017,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -816,12 +1021,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
              break;
      }
  
@@ -9970,7 +9971,7 @@ index cb95bf7..777ec6f 100644
  void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_set_device(ctx.device);
      switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
-@@ -836,7 +1046,120 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -840,7 +1050,120 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
  }
  
  bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
@@ -9981,7 +9982,7 @@ index cb95bf7..777ec6f 100644
 +    // The derived kq mask is implemented by the MMA and the tile kernels.  The vec kernel has no
 +    // derived arm, but it is decode/verify-only (n_tps <= 2) while the derived form only exists for
 +    // the check stays as a guard for the day that stops being true.
-+    if (dst->src[6] != nullptr && kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_TILE) {
++    if (dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr && kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_TILE) {
 +        return false;
 +    }
 +    return true;
@@ -10093,7 +10094,7 @@ index cb95bf7..777ec6f 100644
 +    }
  }
 diff --git a/ggml/src/ggml-cuda/fattn.cuh b/ggml/src/ggml-cuda/fattn.cuh
-index 671ac91..4a784df 100644
+index 671ac9116..4a784df77 100644
 --- a/ggml/src/ggml-cuda/fattn.cuh
 +++ b/ggml/src/ggml-cuda/fattn.cuh
 @@ -1,9 +1,26 @@
@@ -10124,7 +10125,7 @@ index 671ac91..4a784df 100644
 +// the context is freed: print the census (GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1) and free the shared bitmap
  void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-index d076f08..9507b7d 100644
+index d076f08a2..9507b7df8 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 @@ -395,6 +395,7 @@ bool ggml_backend_cuda_moe_cache_remap(ggml_backend_t backend, const ggml_tensor
@@ -10136,7 +10137,7 @@ index d076f08..9507b7d 100644
  // "assume non-native": there is no staging arena to reserve, and 0 is already the native-pair answer, so
  // the shipped build is unchanged and the FA-less one is inert rather than over-reserving.
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 1668be1..4516ac4 100644
+index 1668be195..4516ac4c9 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -6,6 +6,7 @@ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_
@@ -10148,7 +10149,7 @@ index 1668be1..4516ac4 100644
  static int ggml_cuda_tq_try_fuse(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
  int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 659f3cd..9a1ddca 100644
+index 659f3cd34..9a1ddca8d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -28,6 +28,7 @@
@@ -10193,7 +10194,7 @@ index 659f3cd..9a1ddca 100644
                  // ours: the drop form (ggml_kv_pool_drop)
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-fetch-ahead-ncols1_4-ncols2_8-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-fetch-ahead-ncols1_4-ncols2_8-dkq256-dv256.cu
 new file mode 100644
-index 0000000..e4a23c0
+index 000000000..e4a23c039
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-fetch-ahead-ncols1_4-ncols2_8-dkq256-dv256.cu
 @@ -0,0 +1,7 @@
@@ -10206,7 +10207,7 @@ index 0000000..e4a23c0
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-fetch-ahead-ncols1_8-ncols2_8-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-fetch-ahead-ncols1_8-ncols2_8-dkq256-dv256.cu
 new file mode 100644
-index 0000000..a485820
+index 000000000..a485820cf
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-fetch-ahead-ncols1_8-ncols2_8-dkq256-dv256.cu
 @@ -0,0 +1,7 @@
@@ -10219,7 +10220,7 @@ index 0000000..a485820
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-wide-fetch-ahead-ncols1_8-ncols2_8-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-wide-fetch-ahead-ncols1_8-ncols2_8-dkq256-dv256.cu
 new file mode 100644
-index 0000000..4239b17
+index 000000000..4239b17fc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-wide-fetch-ahead-ncols1_8-ncols2_8-dkq256-dv256.cu
 @@ -0,0 +1,7 @@
@@ -10232,7 +10233,7 @@ index 0000000..4239b17
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-wide-ncols1_8-ncols2_8-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-wide-ncols1_8-ncols2_8-dkq256-dv256.cu
 new file mode 100644
-index 0000000..0acd0e6
+index 000000000..0acd0e68c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-wide-ncols1_8-ncols2_8-dkq256-dv256.cu
 @@ -0,0 +1,7 @@
@@ -10245,7 +10246,7 @@ index 0000000..0acd0e6
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_16-dkq192-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_16-dkq192-dv128.cu
 new file mode 100644
-index 0000000..1699a49
+index 000000000..1699a4908
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_16-dkq192-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10256,7 +10257,7 @@ index 0000000..1699a49
 +DECL_FATTN_MMA_F16_CASE(192, 128, 1, 16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_16-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_16-dkq576-dv512.cu
 new file mode 100644
-index 0000000..fb26abe
+index 000000000..fb26abeb0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_16-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10267,7 +10268,7 @@ index 0000000..fb26abe
 +DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_32-dkq320-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_32-dkq320-dv256.cu
 new file mode 100644
-index 0000000..409ade3
+index 000000000..409ade3fc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_32-dkq320-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10278,7 +10279,7 @@ index 0000000..409ade3
 +DECL_FATTN_MMA_F16_CASE(320, 256, 1, 32);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_32-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_32-dkq576-dv512.cu
 new file mode 100644
-index 0000000..1f554d8
+index 000000000..1f554d81e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_32-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10289,7 +10290,7 @@ index 0000000..1f554d8
 +DECL_FATTN_MMA_F16_CASE(576, 512, 1, 32);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq112-dv112.cu
 new file mode 100644
-index 0000000..eb9d9e8
+index 000000000..eb9d9e8a0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -10300,7 +10301,7 @@ index 0000000..eb9d9e8
 +DECL_FATTN_MMA_F16_CASE(112, 112, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq128-dv128.cu
 new file mode 100644
-index 0000000..3be2bf8
+index 000000000..3be2bf84a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10311,7 +10312,7 @@ index 0000000..3be2bf8
 +DECL_FATTN_MMA_F16_CASE(128, 128, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq192-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq192-dv128.cu
 new file mode 100644
-index 0000000..4ee5863
+index 000000000..4ee5863e6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq192-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10322,7 +10323,7 @@ index 0000000..4ee5863
 +DECL_FATTN_MMA_F16_CASE(192, 128, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq256-dv256.cu
 new file mode 100644
-index 0000000..c87bb18
+index 000000000..c87bb1882
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10333,7 +10334,7 @@ index 0000000..c87bb18
 +DECL_FATTN_MMA_F16_CASE(256, 256, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq40-dv40.cu
 new file mode 100644
-index 0000000..c01938b
+index 000000000..c01938b94
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -10344,7 +10345,7 @@ index 0000000..c01938b
 +DECL_FATTN_MMA_F16_CASE(40, 40, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq512-dv512.cu
 new file mode 100644
-index 0000000..d0fb5e1
+index 000000000..d0fb5e1a2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10355,7 +10356,7 @@ index 0000000..d0fb5e1
 +DECL_FATTN_MMA_F16_CASE(512, 512, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq64-dv64.cu
 new file mode 100644
-index 0000000..4a34684
+index 000000000..4a3468473
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -10366,7 +10367,7 @@ index 0000000..4a34684
 +DECL_FATTN_MMA_F16_CASE(64, 64, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq72-dv72.cu
 new file mode 100644
-index 0000000..f090950
+index 000000000..f0909501e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -10377,7 +10378,7 @@ index 0000000..f090950
 +DECL_FATTN_MMA_F16_CASE(72, 72, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq80-dv80.cu
 new file mode 100644
-index 0000000..4dd83b2
+index 000000000..4dd83b2af
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -10388,7 +10389,7 @@ index 0000000..4dd83b2
 +DECL_FATTN_MMA_F16_CASE(80, 80, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq96-dv96.cu
 new file mode 100644
-index 0000000..b9ae229
+index 000000000..b9ae22954
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -10399,7 +10400,7 @@ index 0000000..b9ae229
 +DECL_FATTN_MMA_F16_CASE(96, 96, 1, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq112-dv112.cu
 new file mode 100644
-index 0000000..4f564e4
+index 000000000..4f564e4c9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -10410,7 +10411,7 @@ index 0000000..4f564e4
 +DECL_FATTN_MMA_F16_CASE(112, 112, 16, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq128-dv128.cu
 new file mode 100644
-index 0000000..2f171cc
+index 000000000..2f171cc59
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10421,7 +10422,7 @@ index 0000000..2f171cc
 +DECL_FATTN_MMA_F16_CASE(128, 128, 16, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq256-dv256.cu
 new file mode 100644
-index 0000000..c81382a
+index 000000000..c81382a57
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10432,7 +10433,7 @@ index 0000000..c81382a
 +DECL_FATTN_MMA_F16_CASE(256, 256, 16, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq40-dv40.cu
 new file mode 100644
-index 0000000..38cba77
+index 000000000..38cba7794
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -10443,7 +10444,7 @@ index 0000000..38cba77
 +DECL_FATTN_MMA_F16_CASE(40, 40, 16, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq64-dv64.cu
 new file mode 100644
-index 0000000..b3917c1
+index 000000000..b3917c1bd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -10454,7 +10455,7 @@ index 0000000..b3917c1
 +DECL_FATTN_MMA_F16_CASE(64, 64, 16, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq72-dv72.cu
 new file mode 100644
-index 0000000..d2baf0f
+index 000000000..d2baf0fb1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -10465,7 +10466,7 @@ index 0000000..d2baf0f
 +DECL_FATTN_MMA_F16_CASE(72, 72, 16, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq80-dv80.cu
 new file mode 100644
-index 0000000..d245afd
+index 000000000..d245afd1d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -10476,7 +10477,7 @@ index 0000000..d245afd
 +DECL_FATTN_MMA_F16_CASE(80, 80, 16, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq96-dv96.cu
 new file mode 100644
-index 0000000..18cdd14
+index 000000000..18cdd143d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -10487,7 +10488,7 @@ index 0000000..18cdd14
 +DECL_FATTN_MMA_F16_CASE(96, 96, 16, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq112-dv112.cu
 new file mode 100644
-index 0000000..dd24cbb
+index 000000000..dd24cbb0d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -10498,7 +10499,7 @@ index 0000000..dd24cbb
 +DECL_FATTN_MMA_F16_CASE(112, 112, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq128-dv128.cu
 new file mode 100644
-index 0000000..c50d0e8
+index 000000000..c50d0e821
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10509,7 +10510,7 @@ index 0000000..c50d0e8
 +DECL_FATTN_MMA_F16_CASE(128, 128, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq256-dv256.cu
 new file mode 100644
-index 0000000..5fb8693
+index 000000000..5fb8693c0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10520,7 +10521,7 @@ index 0000000..5fb8693
 +DECL_FATTN_MMA_F16_CASE(256, 256, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq40-dv40.cu
 new file mode 100644
-index 0000000..22d2748
+index 000000000..22d2748af
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -10531,7 +10532,7 @@ index 0000000..22d2748
 +DECL_FATTN_MMA_F16_CASE(40, 40, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq512-dv512.cu
 new file mode 100644
-index 0000000..d229122
+index 000000000..d2291225c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10542,7 +10543,7 @@ index 0000000..d229122
 +DECL_FATTN_MMA_F16_CASE(512, 512, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq64-dv64.cu
 new file mode 100644
-index 0000000..affafcf
+index 000000000..affafcf60
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -10553,7 +10554,7 @@ index 0000000..affafcf
 +DECL_FATTN_MMA_F16_CASE(64, 64, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq72-dv72.cu
 new file mode 100644
-index 0000000..9d480c6
+index 000000000..9d480c6a7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -10564,7 +10565,7 @@ index 0000000..9d480c6
 +DECL_FATTN_MMA_F16_CASE(72, 72, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq80-dv80.cu
 new file mode 100644
-index 0000000..93861d9
+index 000000000..93861d97c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -10575,7 +10576,7 @@ index 0000000..93861d9
 +DECL_FATTN_MMA_F16_CASE(80, 80, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq96-dv96.cu
 new file mode 100644
-index 0000000..3ada2f3
+index 000000000..3ada2f336
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -10586,7 +10587,7 @@ index 0000000..3ada2f3
 +DECL_FATTN_MMA_F16_CASE(96, 96, 16, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq112-dv112.cu
 new file mode 100644
-index 0000000..44ae9c4
+index 000000000..44ae9c4d5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -10597,7 +10598,7 @@ index 0000000..44ae9c4
 +DECL_FATTN_MMA_F16_CASE(112, 112, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq128-dv128.cu
 new file mode 100644
-index 0000000..043447b
+index 000000000..043447bbe
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10608,7 +10609,7 @@ index 0000000..043447b
 +DECL_FATTN_MMA_F16_CASE(128, 128, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq256-dv256.cu
 new file mode 100644
-index 0000000..9708e11
+index 000000000..9708e115f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10619,7 +10620,7 @@ index 0000000..9708e11
 +DECL_FATTN_MMA_F16_CASE(256, 256, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq40-dv40.cu
 new file mode 100644
-index 0000000..f2c2a4e
+index 000000000..f2c2a4ece
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -10630,7 +10631,7 @@ index 0000000..f2c2a4e
 +DECL_FATTN_MMA_F16_CASE(40, 40, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq512-dv512.cu
 new file mode 100644
-index 0000000..eeae88a
+index 000000000..eeae88afe
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10641,7 +10642,7 @@ index 0000000..eeae88a
 +DECL_FATTN_MMA_F16_CASE(512, 512, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq576-dv512.cu
 new file mode 100644
-index 0000000..c07de33
+index 000000000..c07de3323
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10652,7 +10653,7 @@ index 0000000..c07de33
 +DECL_FATTN_MMA_F16_CASE(576, 512, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq64-dv64.cu
 new file mode 100644
-index 0000000..1f3a49e
+index 000000000..1f3a49ee4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -10663,7 +10664,7 @@ index 0000000..1f3a49e
 +DECL_FATTN_MMA_F16_CASE(64, 64, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq72-dv72.cu
 new file mode 100644
-index 0000000..8c6a239
+index 000000000..8c6a239ae
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -10674,7 +10675,7 @@ index 0000000..8c6a239
 +DECL_FATTN_MMA_F16_CASE(72, 72, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq80-dv80.cu
 new file mode 100644
-index 0000000..f469f19
+index 000000000..f469f19f0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -10685,7 +10686,7 @@ index 0000000..f469f19
 +DECL_FATTN_MMA_F16_CASE(80, 80, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq96-dv96.cu
 new file mode 100644
-index 0000000..8fefcff
+index 000000000..8fefcff2f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -10696,7 +10697,7 @@ index 0000000..8fefcff
 +DECL_FATTN_MMA_F16_CASE(96, 96, 16, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_16-dkq192-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_16-dkq192-dv128.cu
 new file mode 100644
-index 0000000..aae3da8
+index 000000000..aae3da8ba
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_16-dkq192-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10707,7 +10708,7 @@ index 0000000..aae3da8
 +DECL_FATTN_MMA_F16_CASE(192, 128, 2, 16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_16-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_16-dkq576-dv512.cu
 new file mode 100644
-index 0000000..f011a20
+index 000000000..f011a208c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_16-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10718,7 +10719,7 @@ index 0000000..f011a20
 +DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_32-dkq320-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_32-dkq320-dv256.cu
 new file mode 100644
-index 0000000..e63f9ab
+index 000000000..e63f9aba0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_32-dkq320-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10729,7 +10730,7 @@ index 0000000..e63f9ab
 +DECL_FATTN_MMA_F16_CASE(320, 256, 2, 32);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_32-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_32-dkq576-dv512.cu
 new file mode 100644
-index 0000000..264751d
+index 000000000..264751d65
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_32-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10740,7 +10741,7 @@ index 0000000..264751d
 +DECL_FATTN_MMA_F16_CASE(576, 512, 2, 32);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq112-dv112.cu
 new file mode 100644
-index 0000000..7ae8b54
+index 000000000..7ae8b5488
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -10751,7 +10752,7 @@ index 0000000..7ae8b54
 +DECL_FATTN_MMA_F16_CASE(112, 112, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq128-dv128.cu
 new file mode 100644
-index 0000000..a2a3d4c
+index 000000000..a2a3d4c04
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10762,7 +10763,7 @@ index 0000000..a2a3d4c
 +DECL_FATTN_MMA_F16_CASE(128, 128, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq256-dv256.cu
 new file mode 100644
-index 0000000..cf3fe3e
+index 000000000..cf3fe3ecc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10773,7 +10774,7 @@ index 0000000..cf3fe3e
 +DECL_FATTN_MMA_F16_CASE(256, 256, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq40-dv40.cu
 new file mode 100644
-index 0000000..24767b3
+index 000000000..24767b3e5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -10784,7 +10785,7 @@ index 0000000..24767b3
 +DECL_FATTN_MMA_F16_CASE(40, 40, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq512-dv512.cu
 new file mode 100644
-index 0000000..a21e87e
+index 000000000..a21e87e01
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10795,7 +10796,7 @@ index 0000000..a21e87e
 +DECL_FATTN_MMA_F16_CASE(512, 512, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq576-dv512.cu
 new file mode 100644
-index 0000000..aaeb9a7
+index 000000000..aaeb9a701
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10806,7 +10807,7 @@ index 0000000..aaeb9a7
 +DECL_FATTN_MMA_F16_CASE(576, 512, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq64-dv64.cu
 new file mode 100644
-index 0000000..c58ba79
+index 000000000..c58ba7969
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -10817,7 +10818,7 @@ index 0000000..c58ba79
 +DECL_FATTN_MMA_F16_CASE(64, 64, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq72-dv72.cu
 new file mode 100644
-index 0000000..1937020
+index 000000000..193702071
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -10828,7 +10829,7 @@ index 0000000..1937020
 +DECL_FATTN_MMA_F16_CASE(72, 72, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq80-dv80.cu
 new file mode 100644
-index 0000000..835a102
+index 000000000..835a10219
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -10839,7 +10840,7 @@ index 0000000..835a102
 +DECL_FATTN_MMA_F16_CASE(80, 80, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq96-dv96.cu
 new file mode 100644
-index 0000000..5cb225a
+index 000000000..5cb225a70
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -10850,7 +10851,7 @@ index 0000000..5cb225a
 +DECL_FATTN_MMA_F16_CASE(96, 96, 2, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq112-dv112.cu
 new file mode 100644
-index 0000000..7573dac
+index 000000000..7573dac01
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -10861,7 +10862,7 @@ index 0000000..7573dac
 +DECL_FATTN_MMA_F16_CASE(112, 112, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq128-dv128.cu
 new file mode 100644
-index 0000000..5ef7172
+index 000000000..5ef717223
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10872,7 +10873,7 @@ index 0000000..5ef7172
 +DECL_FATTN_MMA_F16_CASE(128, 128, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq192-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq192-dv128.cu
 new file mode 100644
-index 0000000..322d55d
+index 000000000..322d55d09
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq192-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10883,7 +10884,7 @@ index 0000000..322d55d
 +DECL_FATTN_MMA_F16_CASE(192, 128, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq256-dv256.cu
 new file mode 100644
-index 0000000..6aba4ed
+index 000000000..6aba4ed42
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10894,7 +10895,7 @@ index 0000000..6aba4ed
 +DECL_FATTN_MMA_F16_CASE(256, 256, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq40-dv40.cu
 new file mode 100644
-index 0000000..2535c45
+index 000000000..2535c4535
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -10905,7 +10906,7 @@ index 0000000..2535c45
 +DECL_FATTN_MMA_F16_CASE(40, 40, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq512-dv512.cu
 new file mode 100644
-index 0000000..61d548a
+index 000000000..61d548a43
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -10916,7 +10917,7 @@ index 0000000..61d548a
 +DECL_FATTN_MMA_F16_CASE(512, 512, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq64-dv64.cu
 new file mode 100644
-index 0000000..a3ad8b8
+index 000000000..a3ad8b838
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -10927,7 +10928,7 @@ index 0000000..a3ad8b8
 +DECL_FATTN_MMA_F16_CASE(64, 64, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq72-dv72.cu
 new file mode 100644
-index 0000000..d19bdfa
+index 000000000..d19bdfae4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -10938,7 +10939,7 @@ index 0000000..d19bdfa
 +DECL_FATTN_MMA_F16_CASE(72, 72, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq80-dv80.cu
 new file mode 100644
-index 0000000..4153521
+index 000000000..415352179
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -10949,7 +10950,7 @@ index 0000000..4153521
 +DECL_FATTN_MMA_F16_CASE(80, 80, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq96-dv96.cu
 new file mode 100644
-index 0000000..9b9bf0e
+index 000000000..9b9bf0ebe
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -10960,7 +10961,7 @@ index 0000000..9b9bf0e
 +DECL_FATTN_MMA_F16_CASE(96, 96, 2, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq112-dv112.cu
 new file mode 100644
-index 0000000..e32457c
+index 000000000..e32457c27
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -10971,7 +10972,7 @@ index 0000000..e32457c
 +DECL_FATTN_MMA_F16_CASE(112, 112, 32, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq128-dv128.cu
 new file mode 100644
-index 0000000..cab6128
+index 000000000..cab6128dd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -10982,7 +10983,7 @@ index 0000000..cab6128
 +DECL_FATTN_MMA_F16_CASE(128, 128, 32, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq256-dv256.cu
 new file mode 100644
-index 0000000..0c759e8
+index 000000000..0c759e827
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -10993,7 +10994,7 @@ index 0000000..0c759e8
 +DECL_FATTN_MMA_F16_CASE(256, 256, 32, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq40-dv40.cu
 new file mode 100644
-index 0000000..cc1d381
+index 000000000..cc1d38197
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11004,7 +11005,7 @@ index 0000000..cc1d381
 +DECL_FATTN_MMA_F16_CASE(40, 40, 32, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq64-dv64.cu
 new file mode 100644
-index 0000000..c484caf
+index 000000000..c484caf72
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11015,7 +11016,7 @@ index 0000000..c484caf
 +DECL_FATTN_MMA_F16_CASE(64, 64, 32, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq72-dv72.cu
 new file mode 100644
-index 0000000..161cce2
+index 000000000..161cce21f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11026,7 +11027,7 @@ index 0000000..161cce2
 +DECL_FATTN_MMA_F16_CASE(72, 72, 32, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq80-dv80.cu
 new file mode 100644
-index 0000000..4c559b8
+index 000000000..4c559b879
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11037,7 +11038,7 @@ index 0000000..4c559b8
 +DECL_FATTN_MMA_F16_CASE(80, 80, 32, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq96-dv96.cu
 new file mode 100644
-index 0000000..951b7cb
+index 000000000..951b7cb00
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11048,7 +11049,7 @@ index 0000000..951b7cb
 +DECL_FATTN_MMA_F16_CASE(96, 96, 32, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq112-dv112.cu
 new file mode 100644
-index 0000000..5a9d1ce
+index 000000000..5a9d1ceff
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11059,7 +11060,7 @@ index 0000000..5a9d1ce
 +DECL_FATTN_MMA_F16_CASE(112, 112, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq128-dv128.cu
 new file mode 100644
-index 0000000..a0035a9
+index 000000000..a0035a929
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11070,7 +11071,7 @@ index 0000000..a0035a9
 +DECL_FATTN_MMA_F16_CASE(128, 128, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq256-dv256.cu
 new file mode 100644
-index 0000000..3abcc24
+index 000000000..3abcc246c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11081,7 +11082,7 @@ index 0000000..3abcc24
 +DECL_FATTN_MMA_F16_CASE(256, 256, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq40-dv40.cu
 new file mode 100644
-index 0000000..69dabc9
+index 000000000..69dabc96f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11092,7 +11093,7 @@ index 0000000..69dabc9
 +DECL_FATTN_MMA_F16_CASE(40, 40, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq512-dv512.cu
 new file mode 100644
-index 0000000..621853f
+index 000000000..621853f52
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11103,7 +11104,7 @@ index 0000000..621853f
 +DECL_FATTN_MMA_F16_CASE(512, 512, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq64-dv64.cu
 new file mode 100644
-index 0000000..59bbb11
+index 000000000..59bbb1180
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11114,7 +11115,7 @@ index 0000000..59bbb11
 +DECL_FATTN_MMA_F16_CASE(64, 64, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq72-dv72.cu
 new file mode 100644
-index 0000000..231a4e0
+index 000000000..231a4e0dc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11125,7 +11126,7 @@ index 0000000..231a4e0
 +DECL_FATTN_MMA_F16_CASE(72, 72, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq80-dv80.cu
 new file mode 100644
-index 0000000..db293d8
+index 000000000..db293d876
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11136,7 +11137,7 @@ index 0000000..db293d8
 +DECL_FATTN_MMA_F16_CASE(80, 80, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq96-dv96.cu
 new file mode 100644
-index 0000000..e426e26
+index 000000000..e426e2662
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11147,7 +11148,7 @@ index 0000000..e426e26
 +DECL_FATTN_MMA_F16_CASE(96, 96, 32, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_16-dkq192-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_16-dkq192-dv128.cu
 new file mode 100644
-index 0000000..ea117f7
+index 000000000..ea117f7e4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_16-dkq192-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11158,7 +11159,7 @@ index 0000000..ea117f7
 +DECL_FATTN_MMA_F16_CASE(192, 128, 4, 16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_16-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_16-dkq576-dv512.cu
 new file mode 100644
-index 0000000..f5fd0e2
+index 000000000..f5fd0e236
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_16-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11169,7 +11170,7 @@ index 0000000..f5fd0e2
 +DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq112-dv112.cu
 new file mode 100644
-index 0000000..45304a7
+index 000000000..45304a756
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11180,7 +11181,7 @@ index 0000000..45304a7
 +DECL_FATTN_MMA_F16_CASE(112, 112, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq128-dv128.cu
 new file mode 100644
-index 0000000..1f9b782
+index 000000000..1f9b782c8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11191,7 +11192,7 @@ index 0000000..1f9b782
 +DECL_FATTN_MMA_F16_CASE(128, 128, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq256-dv256.cu
 new file mode 100644
-index 0000000..ef71be4
+index 000000000..ef71be48e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11202,7 +11203,7 @@ index 0000000..ef71be4
 +DECL_FATTN_MMA_F16_CASE(256, 256, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq40-dv40.cu
 new file mode 100644
-index 0000000..17471e1
+index 000000000..17471e1ea
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11213,7 +11214,7 @@ index 0000000..17471e1
 +DECL_FATTN_MMA_F16_CASE(40, 40, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq512-dv512.cu
 new file mode 100644
-index 0000000..362a4f9
+index 000000000..362a4f91c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11224,7 +11225,7 @@ index 0000000..362a4f9
 +DECL_FATTN_MMA_F16_CASE(512, 512, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq64-dv64.cu
 new file mode 100644
-index 0000000..e4435d7
+index 000000000..e4435d7ac
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11235,7 +11236,7 @@ index 0000000..e4435d7
 +DECL_FATTN_MMA_F16_CASE(64, 64, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq72-dv72.cu
 new file mode 100644
-index 0000000..a31bd30
+index 000000000..a31bd30ac
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11246,7 +11247,7 @@ index 0000000..a31bd30
 +DECL_FATTN_MMA_F16_CASE(72, 72, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq80-dv80.cu
 new file mode 100644
-index 0000000..3140f78
+index 000000000..3140f787f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11257,7 +11258,7 @@ index 0000000..3140f78
 +DECL_FATTN_MMA_F16_CASE(80, 80, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq96-dv96.cu
 new file mode 100644
-index 0000000..7804c91
+index 000000000..7804c9171
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11268,7 +11269,7 @@ index 0000000..7804c91
 +DECL_FATTN_MMA_F16_CASE(96, 96, 4, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq112-dv112.cu
 new file mode 100644
-index 0000000..e71de3c
+index 000000000..e71de3ce9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11279,7 +11280,7 @@ index 0000000..e71de3c
 +DECL_FATTN_MMA_F16_CASE(112, 112, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq128-dv128.cu
 new file mode 100644
-index 0000000..55db1c7
+index 000000000..55db1c7e2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11290,7 +11291,7 @@ index 0000000..55db1c7
 +DECL_FATTN_MMA_F16_CASE(128, 128, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq256-dv256.cu
 new file mode 100644
-index 0000000..a24d5ab
+index 000000000..a24d5ab93
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11301,7 +11302,7 @@ index 0000000..a24d5ab
 +DECL_FATTN_MMA_F16_CASE(256, 256, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq40-dv40.cu
 new file mode 100644
-index 0000000..3f73711
+index 000000000..3f7371191
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11312,7 +11313,7 @@ index 0000000..3f73711
 +DECL_FATTN_MMA_F16_CASE(40, 40, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq512-dv512.cu
 new file mode 100644
-index 0000000..fb52c1e
+index 000000000..fb52c1eb4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11323,7 +11324,7 @@ index 0000000..fb52c1e
 +DECL_FATTN_MMA_F16_CASE(512, 512, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq576-dv512.cu
 new file mode 100644
-index 0000000..f5b0b64
+index 000000000..f5b0b6456
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11334,7 +11335,7 @@ index 0000000..f5b0b64
 +DECL_FATTN_MMA_F16_CASE(576, 512, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq64-dv64.cu
 new file mode 100644
-index 0000000..70c5802
+index 000000000..70c580253
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11345,7 +11346,7 @@ index 0000000..70c5802
 +DECL_FATTN_MMA_F16_CASE(64, 64, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq72-dv72.cu
 new file mode 100644
-index 0000000..505d373
+index 000000000..505d3735b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11356,7 +11357,7 @@ index 0000000..505d373
 +DECL_FATTN_MMA_F16_CASE(72, 72, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq80-dv80.cu
 new file mode 100644
-index 0000000..847e3b0
+index 000000000..847e3b06f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11367,7 +11368,7 @@ index 0000000..847e3b0
 +DECL_FATTN_MMA_F16_CASE(80, 80, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq96-dv96.cu
 new file mode 100644
-index 0000000..7d7b3d3
+index 000000000..7d7b3d3ce
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11378,7 +11379,7 @@ index 0000000..7d7b3d3
 +DECL_FATTN_MMA_F16_CASE(96, 96, 4, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq112-dv112.cu
 new file mode 100644
-index 0000000..0b1368d
+index 000000000..0b1368da8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11389,7 +11390,7 @@ index 0000000..0b1368d
 +DECL_FATTN_MMA_F16_CASE(112, 112, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq128-dv128.cu
 new file mode 100644
-index 0000000..fda5968
+index 000000000..fda596816
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11400,7 +11401,7 @@ index 0000000..fda5968
 +DECL_FATTN_MMA_F16_CASE(128, 128, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq192-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq192-dv128.cu
 new file mode 100644
-index 0000000..35bd50c
+index 000000000..35bd50ccc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq192-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11411,7 +11412,7 @@ index 0000000..35bd50c
 +DECL_FATTN_MMA_F16_CASE(192, 128, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq256-dv256.cu
 new file mode 100644
-index 0000000..ad9882e
+index 000000000..ad9882e2b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11422,7 +11423,7 @@ index 0000000..ad9882e
 +DECL_FATTN_MMA_F16_CASE(256, 256, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq40-dv40.cu
 new file mode 100644
-index 0000000..9c91aa0
+index 000000000..9c91aa0fe
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11433,7 +11434,7 @@ index 0000000..9c91aa0
 +DECL_FATTN_MMA_F16_CASE(40, 40, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq512-dv512.cu
 new file mode 100644
-index 0000000..ea7f7c3
+index 000000000..ea7f7c3e4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11444,7 +11445,7 @@ index 0000000..ea7f7c3
 +DECL_FATTN_MMA_F16_CASE(512, 512, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq64-dv64.cu
 new file mode 100644
-index 0000000..6bc3a97
+index 000000000..6bc3a97e6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11455,7 +11456,7 @@ index 0000000..6bc3a97
 +DECL_FATTN_MMA_F16_CASE(64, 64, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq72-dv72.cu
 new file mode 100644
-index 0000000..7ab7fca
+index 000000000..7ab7fcad8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11466,7 +11467,7 @@ index 0000000..7ab7fca
 +DECL_FATTN_MMA_F16_CASE(72, 72, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq80-dv80.cu
 new file mode 100644
-index 0000000..8f99bbc
+index 000000000..8f99bbc0c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11477,7 +11478,7 @@ index 0000000..8f99bbc
 +DECL_FATTN_MMA_F16_CASE(80, 80, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq96-dv96.cu
 new file mode 100644
-index 0000000..56677c3
+index 000000000..56677c380
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11488,7 +11489,7 @@ index 0000000..56677c3
 +DECL_FATTN_MMA_F16_CASE(96, 96, 4, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq112-dv112.cu
 new file mode 100644
-index 0000000..90104ed
+index 000000000..90104ed56
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11499,7 +11500,7 @@ index 0000000..90104ed
 +DECL_FATTN_MMA_F16_CASE(112, 112, 64, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq128-dv128.cu
 new file mode 100644
-index 0000000..bd774df
+index 000000000..bd774df06
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11510,7 +11511,7 @@ index 0000000..bd774df
 +DECL_FATTN_MMA_F16_CASE(128, 128, 64, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq256-dv256.cu
 new file mode 100644
-index 0000000..f920ac4
+index 000000000..f920ac417
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11521,7 +11522,7 @@ index 0000000..f920ac4
 +DECL_FATTN_MMA_F16_CASE(256, 256, 64, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq40-dv40.cu
 new file mode 100644
-index 0000000..b9453c3
+index 000000000..b9453c3d9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11532,7 +11533,7 @@ index 0000000..b9453c3
 +DECL_FATTN_MMA_F16_CASE(40, 40, 64, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq64-dv64.cu
 new file mode 100644
-index 0000000..321a9a3
+index 000000000..321a9a3ca
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11543,7 +11544,7 @@ index 0000000..321a9a3
 +DECL_FATTN_MMA_F16_CASE(64, 64, 64, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq72-dv72.cu
 new file mode 100644
-index 0000000..a0248fb
+index 000000000..a0248fbe1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11554,7 +11555,7 @@ index 0000000..a0248fb
 +DECL_FATTN_MMA_F16_CASE(72, 72, 64, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq80-dv80.cu
 new file mode 100644
-index 0000000..f023009
+index 000000000..f0230098e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11565,7 +11566,7 @@ index 0000000..f023009
 +DECL_FATTN_MMA_F16_CASE(80, 80, 64, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq96-dv96.cu
 new file mode 100644
-index 0000000..048cb81
+index 000000000..048cb810d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11576,7 +11577,7 @@ index 0000000..048cb81
 +DECL_FATTN_MMA_F16_CASE(96, 96, 64, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq112-dv112.cu
 new file mode 100644
-index 0000000..5784066
+index 000000000..57840660f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11587,7 +11588,7 @@ index 0000000..5784066
 +DECL_FATTN_MMA_F16_CASE(112, 112, 8, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq128-dv128.cu
 new file mode 100644
-index 0000000..eb3b1e9
+index 000000000..eb3b1e96f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11598,7 +11599,7 @@ index 0000000..eb3b1e9
 +DECL_FATTN_MMA_F16_CASE(128, 128, 8, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq256-dv256.cu
 new file mode 100644
-index 0000000..0630010
+index 000000000..0630010e2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11609,7 +11610,7 @@ index 0000000..0630010
 +DECL_FATTN_MMA_F16_CASE(256, 256, 8, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq40-dv40.cu
 new file mode 100644
-index 0000000..33d99e0
+index 000000000..33d99e0e9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11620,7 +11621,7 @@ index 0000000..33d99e0
 +DECL_FATTN_MMA_F16_CASE(40, 40, 8, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq64-dv64.cu
 new file mode 100644
-index 0000000..f6fb2f8
+index 000000000..f6fb2f870
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11631,7 +11632,7 @@ index 0000000..f6fb2f8
 +DECL_FATTN_MMA_F16_CASE(64, 64, 8, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq72-dv72.cu
 new file mode 100644
-index 0000000..18babea
+index 000000000..18babea1c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11642,7 +11643,7 @@ index 0000000..18babea
 +DECL_FATTN_MMA_F16_CASE(72, 72, 8, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq80-dv80.cu
 new file mode 100644
-index 0000000..4c5fc80
+index 000000000..4c5fc808e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11653,7 +11654,7 @@ index 0000000..4c5fc80
 +DECL_FATTN_MMA_F16_CASE(80, 80, 8, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq96-dv96.cu
 new file mode 100644
-index 0000000..b6fa7f5
+index 000000000..b6fa7f572
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11664,7 +11665,7 @@ index 0000000..b6fa7f5
 +DECL_FATTN_MMA_F16_CASE(96, 96, 8, 1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq112-dv112.cu
 new file mode 100644
-index 0000000..38cfe7b
+index 000000000..38cfe7bff
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11675,7 +11676,7 @@ index 0000000..38cfe7b
 +DECL_FATTN_MMA_F16_CASE(112, 112, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq128-dv128.cu
 new file mode 100644
-index 0000000..2a858b2
+index 000000000..2a858b2d5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11686,7 +11687,7 @@ index 0000000..2a858b2
 +DECL_FATTN_MMA_F16_CASE(128, 128, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq256-dv256.cu
 new file mode 100644
-index 0000000..80bcb87
+index 000000000..80bcb87bb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11697,7 +11698,7 @@ index 0000000..80bcb87
 +DECL_FATTN_MMA_F16_CASE(256, 256, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq40-dv40.cu
 new file mode 100644
-index 0000000..04e0a59
+index 000000000..04e0a595d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11708,7 +11709,7 @@ index 0000000..04e0a59
 +DECL_FATTN_MMA_F16_CASE(40, 40, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq512-dv512.cu
 new file mode 100644
-index 0000000..8aa9f37
+index 000000000..8aa9f3704
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11719,7 +11720,7 @@ index 0000000..8aa9f37
 +DECL_FATTN_MMA_F16_CASE(512, 512, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq64-dv64.cu
 new file mode 100644
-index 0000000..ab94dea
+index 000000000..ab94deaa2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11730,7 +11731,7 @@ index 0000000..ab94dea
 +DECL_FATTN_MMA_F16_CASE(64, 64, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq72-dv72.cu
 new file mode 100644
-index 0000000..10626cc
+index 000000000..10626ccdb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11741,7 +11742,7 @@ index 0000000..10626cc
 +DECL_FATTN_MMA_F16_CASE(72, 72, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq80-dv80.cu
 new file mode 100644
-index 0000000..452f919
+index 000000000..452f91973
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11752,7 +11753,7 @@ index 0000000..452f919
 +DECL_FATTN_MMA_F16_CASE(80, 80, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq96-dv96.cu
 new file mode 100644
-index 0000000..4b02df2
+index 000000000..4b02df2e2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11763,7 +11764,7 @@ index 0000000..4b02df2
 +DECL_FATTN_MMA_F16_CASE(96, 96, 8, 2);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq112-dv112.cu
 new file mode 100644
-index 0000000..bd42d1a
+index 000000000..bd42d1aef
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11774,7 +11775,7 @@ index 0000000..bd42d1a
 +DECL_FATTN_MMA_F16_CASE(112, 112, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq128-dv128.cu
 new file mode 100644
-index 0000000..7b62ae0
+index 000000000..7b62ae059
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11785,7 +11786,7 @@ index 0000000..7b62ae0
 +DECL_FATTN_MMA_F16_CASE(128, 128, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq256-dv256.cu
 new file mode 100644
-index 0000000..1434158
+index 000000000..1434158c2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11796,7 +11797,7 @@ index 0000000..1434158
 +DECL_FATTN_MMA_F16_CASE(256, 256, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq40-dv40.cu
 new file mode 100644
-index 0000000..113c611
+index 000000000..113c611fd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11807,7 +11808,7 @@ index 0000000..113c611
 +DECL_FATTN_MMA_F16_CASE(40, 40, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq512-dv512.cu
 new file mode 100644
-index 0000000..1cf0df9
+index 000000000..1cf0df994
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11818,7 +11819,7 @@ index 0000000..1cf0df9
 +DECL_FATTN_MMA_F16_CASE(512, 512, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq576-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq576-dv512.cu
 new file mode 100644
-index 0000000..2210fd7
+index 000000000..2210fd7b3
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq576-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11829,7 +11830,7 @@ index 0000000..2210fd7
 +DECL_FATTN_MMA_F16_CASE(576, 512, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq64-dv64.cu
 new file mode 100644
-index 0000000..a203a98
+index 000000000..a203a9894
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11840,7 +11841,7 @@ index 0000000..a203a98
 +DECL_FATTN_MMA_F16_CASE(64, 64, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq72-dv72.cu
 new file mode 100644
-index 0000000..83c9343
+index 000000000..83c93431d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11851,7 +11852,7 @@ index 0000000..83c9343
 +DECL_FATTN_MMA_F16_CASE(72, 72, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq80-dv80.cu
 new file mode 100644
-index 0000000..953c124
+index 000000000..953c12462
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11862,7 +11863,7 @@ index 0000000..953c124
 +DECL_FATTN_MMA_F16_CASE(80, 80, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq96-dv96.cu
 new file mode 100644
-index 0000000..5ba46bd
+index 000000000..5ba46bd84
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11873,7 +11874,7 @@ index 0000000..5ba46bd
 +DECL_FATTN_MMA_F16_CASE(96, 96, 8, 4);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq112-dv112.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq112-dv112.cu
 new file mode 100644
-index 0000000..a75eafc
+index 000000000..a75eafc0b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq112-dv112.cu
 @@ -0,0 +1,5 @@
@@ -11884,7 +11885,7 @@ index 0000000..a75eafc
 +DECL_FATTN_MMA_F16_CASE(112, 112, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq128-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq128-dv128.cu
 new file mode 100644
-index 0000000..7febb14
+index 000000000..7febb14d5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq128-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11895,7 +11896,7 @@ index 0000000..7febb14
 +DECL_FATTN_MMA_F16_CASE(128, 128, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq192-dv128.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq192-dv128.cu
 new file mode 100644
-index 0000000..c49223d
+index 000000000..c49223db8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq192-dv128.cu
 @@ -0,0 +1,5 @@
@@ -11906,7 +11907,7 @@ index 0000000..c49223d
 +DECL_FATTN_MMA_F16_CASE(192, 128, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq256-dv256.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq256-dv256.cu
 new file mode 100644
-index 0000000..3c0b0a2
+index 000000000..3c0b0a2ed
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq256-dv256.cu
 @@ -0,0 +1,5 @@
@@ -11917,7 +11918,7 @@ index 0000000..3c0b0a2
 +DECL_FATTN_MMA_F16_CASE(256, 256, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq40-dv40.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq40-dv40.cu
 new file mode 100644
-index 0000000..7a2d06a
+index 000000000..7a2d06a70
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq40-dv40.cu
 @@ -0,0 +1,5 @@
@@ -11928,7 +11929,7 @@ index 0000000..7a2d06a
 +DECL_FATTN_MMA_F16_CASE(40, 40, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq512-dv512.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq512-dv512.cu
 new file mode 100644
-index 0000000..c3eb5e6
+index 000000000..c3eb5e6fa
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq512-dv512.cu
 @@ -0,0 +1,5 @@
@@ -11939,7 +11940,7 @@ index 0000000..c3eb5e6
 +DECL_FATTN_MMA_F16_CASE(512, 512, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq64-dv64.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq64-dv64.cu
 new file mode 100644
-index 0000000..40e150c
+index 000000000..40e150c0a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq64-dv64.cu
 @@ -0,0 +1,5 @@
@@ -11950,7 +11951,7 @@ index 0000000..40e150c
 +DECL_FATTN_MMA_F16_CASE(64, 64, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq72-dv72.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq72-dv72.cu
 new file mode 100644
-index 0000000..9579b8b
+index 000000000..9579b8bd2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq72-dv72.cu
 @@ -0,0 +1,5 @@
@@ -11961,7 +11962,7 @@ index 0000000..9579b8b
 +DECL_FATTN_MMA_F16_CASE(72, 72, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq80-dv80.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq80-dv80.cu
 new file mode 100644
-index 0000000..23ed774
+index 000000000..23ed7746e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq80-dv80.cu
 @@ -0,0 +1,5 @@
@@ -11972,7 +11973,7 @@ index 0000000..23ed774
 +DECL_FATTN_MMA_F16_CASE(80, 80, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq96-dv96.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq96-dv96.cu
 new file mode 100644
-index 0000000..c12f301
+index 000000000..c12f30159
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8-dkq96-dv96.cu
 @@ -0,0 +1,5 @@
@@ -11983,7 +11984,7 @@ index 0000000..c12f301
 +DECL_FATTN_MMA_F16_CASE(96, 96, 8, 8);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu
 new file mode 100644
-index 0000000..b3d060f
+index 000000000..b3d060f70
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu
 @@ -0,0 +1,7 @@
@@ -11996,7 +11997,7 @@ index 0000000..b3d060f
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-bf16.cu
 new file mode 100644
-index 0000000..a5fc4f9
+index 000000000..a5fc4f97a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12007,7 +12008,7 @@ index 0000000..a5fc4f9
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-f16.cu
 new file mode 100644
-index 0000000..bcdd6c8
+index 000000000..bcdd6c8d8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-f16.cu
 @@ -0,0 +1,5 @@
@@ -12018,7 +12019,7 @@ index 0000000..bcdd6c8
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-f8_e4m3.cu
 new file mode 100644
-index 0000000..66a777a
+index 000000000..66a777a89
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12029,7 +12030,7 @@ index 0000000..66a777a
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-iq4_nl.cu
 new file mode 100644
-index 0000000..20ea6ae
+index 000000000..20ea6ae1c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12040,7 +12041,7 @@ index 0000000..20ea6ae
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q4_0.cu
 new file mode 100644
-index 0000000..6bb29a4
+index 000000000..6bb29a4ee
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12051,7 +12052,7 @@ index 0000000..6bb29a4
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q4_1.cu
 new file mode 100644
-index 0000000..a7a56c8
+index 000000000..a7a56c835
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12062,7 +12063,7 @@ index 0000000..a7a56c8
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q5_0.cu
 new file mode 100644
-index 0000000..63b66a0
+index 000000000..63b66a07b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12073,7 +12074,7 @@ index 0000000..63b66a0
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q5_1.cu
 new file mode 100644
-index 0000000..bf6a865
+index 000000000..bf6a865bf
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12084,7 +12085,7 @@ index 0000000..bf6a865
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q8_0.cu
 new file mode 100644
-index 0000000..7377bb0
+index 000000000..7377bb0bd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq112-dv112-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12095,7 +12096,7 @@ index 0000000..7377bb0
 +DECL_FATTN_TILE_CASE_TYPE(112, 112, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-bf16.cu
 new file mode 100644
-index 0000000..18c7539
+index 000000000..18c7539b8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12106,7 +12107,7 @@ index 0000000..18c7539
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-f16.cu
 new file mode 100644
-index 0000000..3ca01a7
+index 000000000..3ca01a7cb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-f16.cu
 @@ -0,0 +1,5 @@
@@ -12117,7 +12118,7 @@ index 0000000..3ca01a7
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-f8_e4m3.cu
 new file mode 100644
-index 0000000..5e8c9f5
+index 000000000..5e8c9f56d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12128,7 +12129,7 @@ index 0000000..5e8c9f5
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-iq4_nl.cu
 new file mode 100644
-index 0000000..0ba0e50
+index 000000000..0ba0e5033
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12139,7 +12140,7 @@ index 0000000..0ba0e50
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q4_0.cu
 new file mode 100644
-index 0000000..ffd918a
+index 000000000..ffd918ae5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12150,7 +12151,7 @@ index 0000000..ffd918a
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q4_1.cu
 new file mode 100644
-index 0000000..ba7532d
+index 000000000..ba7532d5f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12161,7 +12162,7 @@ index 0000000..ba7532d
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q5_0.cu
 new file mode 100644
-index 0000000..058dae4
+index 000000000..058dae475
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12172,7 +12173,7 @@ index 0000000..058dae4
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q5_1.cu
 new file mode 100644
-index 0000000..0b5c0d0
+index 000000000..0b5c0d0c6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12183,7 +12184,7 @@ index 0000000..0b5c0d0
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q8_0.cu
 new file mode 100644
-index 0000000..752d0ca
+index 000000000..752d0ca6e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq128-dv128-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12194,7 +12195,7 @@ index 0000000..752d0ca
 +DECL_FATTN_TILE_CASE_TYPE(128, 128, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-bf16.cu
 new file mode 100644
-index 0000000..6b3e7cf
+index 000000000..6b3e7cfc9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12205,7 +12206,7 @@ index 0000000..6b3e7cf
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-f16.cu
 new file mode 100644
-index 0000000..dbab345
+index 000000000..dbab3454d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-f16.cu
 @@ -0,0 +1,5 @@
@@ -12216,7 +12217,7 @@ index 0000000..dbab345
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-f8_e4m3.cu
 new file mode 100644
-index 0000000..343af26
+index 000000000..343af26ac
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12227,7 +12228,7 @@ index 0000000..343af26
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-iq4_nl.cu
 new file mode 100644
-index 0000000..43a014e
+index 000000000..43a014e15
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12238,7 +12239,7 @@ index 0000000..43a014e
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q4_0.cu
 new file mode 100644
-index 0000000..9224668
+index 000000000..922466887
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12249,7 +12250,7 @@ index 0000000..9224668
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q4_1.cu
 new file mode 100644
-index 0000000..26c44ee
+index 000000000..26c44eef5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12260,7 +12261,7 @@ index 0000000..26c44ee
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q5_0.cu
 new file mode 100644
-index 0000000..1f3d141
+index 000000000..1f3d1411d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12271,7 +12272,7 @@ index 0000000..1f3d141
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q5_1.cu
 new file mode 100644
-index 0000000..6ec8470
+index 000000000..6ec847040
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12282,7 +12283,7 @@ index 0000000..6ec8470
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q8_0.cu
 new file mode 100644
-index 0000000..d637058
+index 000000000..d637058b0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq192-dv128-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12293,7 +12294,7 @@ index 0000000..d637058
 +DECL_FATTN_TILE_CASE_TYPE(192, 128, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-bf16.cu
 new file mode 100644
-index 0000000..9fbeb75
+index 000000000..9fbeb75c0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12304,7 +12305,7 @@ index 0000000..9fbeb75
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-f16.cu
 new file mode 100644
-index 0000000..e7c0ff2
+index 000000000..e7c0ff278
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-f16.cu
 @@ -0,0 +1,5 @@
@@ -12315,7 +12316,7 @@ index 0000000..e7c0ff2
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-f8_e4m3.cu
 new file mode 100644
-index 0000000..9beca15
+index 000000000..9beca15cb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12326,7 +12327,7 @@ index 0000000..9beca15
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-iq4_nl.cu
 new file mode 100644
-index 0000000..36ac48f
+index 000000000..36ac48ff6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12337,7 +12338,7 @@ index 0000000..36ac48f
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q4_0.cu
 new file mode 100644
-index 0000000..8065cad
+index 000000000..8065cad2c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12348,7 +12349,7 @@ index 0000000..8065cad
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q4_1.cu
 new file mode 100644
-index 0000000..7fb870f
+index 000000000..7fb870fb5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12359,7 +12360,7 @@ index 0000000..7fb870f
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q5_0.cu
 new file mode 100644
-index 0000000..209d25f
+index 000000000..209d25f8a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12370,7 +12371,7 @@ index 0000000..209d25f
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q5_1.cu
 new file mode 100644
-index 0000000..e563fee
+index 000000000..e563fee4a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12381,7 +12382,7 @@ index 0000000..e563fee
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0.cu
 new file mode 100644
-index 0000000..7bb4cce
+index 000000000..7bb4cceb9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12392,7 +12393,7 @@ index 0000000..7bb4cce
 +DECL_FATTN_TILE_CASE_TYPE(256, 256, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-bf16.cu
 new file mode 100644
-index 0000000..084c12c
+index 000000000..084c12c2d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12403,7 +12404,7 @@ index 0000000..084c12c
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-f16.cu
 new file mode 100644
-index 0000000..91b6172
+index 000000000..91b61720e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-f16.cu
 @@ -0,0 +1,5 @@
@@ -12414,7 +12415,7 @@ index 0000000..91b6172
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-f8_e4m3.cu
 new file mode 100644
-index 0000000..942840f
+index 000000000..942840f0e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12425,7 +12426,7 @@ index 0000000..942840f
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-iq4_nl.cu
 new file mode 100644
-index 0000000..624f04f
+index 000000000..624f04fe0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12436,7 +12437,7 @@ index 0000000..624f04f
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q4_0.cu
 new file mode 100644
-index 0000000..200abc7
+index 000000000..200abc7d1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12447,7 +12448,7 @@ index 0000000..200abc7
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q4_1.cu
 new file mode 100644
-index 0000000..86af7a3
+index 000000000..86af7a30f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12458,7 +12459,7 @@ index 0000000..86af7a3
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q5_0.cu
 new file mode 100644
-index 0000000..9150e61
+index 000000000..9150e61fe
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12469,7 +12470,7 @@ index 0000000..9150e61
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q5_1.cu
 new file mode 100644
-index 0000000..3dabccf
+index 000000000..3dabccf7d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12480,7 +12481,7 @@ index 0000000..3dabccf
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q8_0.cu
 new file mode 100644
-index 0000000..454871c
+index 000000000..454871ce9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq320-dv256-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12491,7 +12492,7 @@ index 0000000..454871c
 +DECL_FATTN_TILE_CASE_TYPE(320, 256, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-bf16.cu
 new file mode 100644
-index 0000000..3eeb26b
+index 000000000..3eeb26bc7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12502,7 +12503,7 @@ index 0000000..3eeb26b
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-f16.cu
 new file mode 100644
-index 0000000..4127111
+index 000000000..4127111f6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-f16.cu
 @@ -0,0 +1,5 @@
@@ -12513,7 +12514,7 @@ index 0000000..4127111
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-f8_e4m3.cu
 new file mode 100644
-index 0000000..8c388d7
+index 000000000..8c388d79b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12524,7 +12525,7 @@ index 0000000..8c388d7
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-iq4_nl.cu
 new file mode 100644
-index 0000000..b0e64db
+index 000000000..b0e64db67
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12535,7 +12536,7 @@ index 0000000..b0e64db
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q4_0.cu
 new file mode 100644
-index 0000000..57eafeb
+index 000000000..57eafebe0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12546,7 +12547,7 @@ index 0000000..57eafeb
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q4_1.cu
 new file mode 100644
-index 0000000..e04c642
+index 000000000..e04c642be
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12557,7 +12558,7 @@ index 0000000..e04c642
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q5_0.cu
 new file mode 100644
-index 0000000..ed0f88a
+index 000000000..ed0f88a11
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12568,7 +12569,7 @@ index 0000000..ed0f88a
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q5_1.cu
 new file mode 100644
-index 0000000..6c8ce1f
+index 000000000..6c8ce1ffa
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12579,7 +12580,7 @@ index 0000000..6c8ce1f
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q8_0.cu
 new file mode 100644
-index 0000000..3b4a094
+index 000000000..3b4a094f0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq40-dv40-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12590,7 +12591,7 @@ index 0000000..3b4a094
 +DECL_FATTN_TILE_CASE_TYPE(40, 40, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-bf16.cu
 new file mode 100644
-index 0000000..bf79b14
+index 000000000..bf79b142f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12601,7 +12602,7 @@ index 0000000..bf79b14
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-f16.cu
 new file mode 100644
-index 0000000..b020496
+index 000000000..b02049681
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-f16.cu
 @@ -0,0 +1,5 @@
@@ -12612,7 +12613,7 @@ index 0000000..b020496
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-f8_e4m3.cu
 new file mode 100644
-index 0000000..7dbfa4f
+index 000000000..7dbfa4fa9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12623,7 +12624,7 @@ index 0000000..7dbfa4f
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-iq4_nl.cu
 new file mode 100644
-index 0000000..5be0d9e
+index 000000000..5be0d9e74
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12634,7 +12635,7 @@ index 0000000..5be0d9e
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q4_0.cu
 new file mode 100644
-index 0000000..e89ea42
+index 000000000..e89ea421b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12645,7 +12646,7 @@ index 0000000..e89ea42
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q4_1.cu
 new file mode 100644
-index 0000000..5bdd21b
+index 000000000..5bdd21b94
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12656,7 +12657,7 @@ index 0000000..5bdd21b
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q5_0.cu
 new file mode 100644
-index 0000000..0df8d87
+index 000000000..0df8d870a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12667,7 +12668,7 @@ index 0000000..0df8d87
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q5_1.cu
 new file mode 100644
-index 0000000..fbe1035
+index 000000000..fbe1035d1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12678,7 +12679,7 @@ index 0000000..fbe1035
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q8_0.cu
 new file mode 100644
-index 0000000..2a02279
+index 000000000..2a02279a1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq512-dv512-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12689,7 +12690,7 @@ index 0000000..2a02279
 +DECL_FATTN_TILE_CASE_TYPE(512, 512, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-bf16.cu
 new file mode 100644
-index 0000000..edc3cc8
+index 000000000..edc3cc8dd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12700,7 +12701,7 @@ index 0000000..edc3cc8
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-f16.cu
 new file mode 100644
-index 0000000..efda55a
+index 000000000..efda55ad7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-f16.cu
 @@ -0,0 +1,5 @@
@@ -12711,7 +12712,7 @@ index 0000000..efda55a
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-f8_e4m3.cu
 new file mode 100644
-index 0000000..c967aea
+index 000000000..c967aea6b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12722,7 +12723,7 @@ index 0000000..c967aea
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-iq4_nl.cu
 new file mode 100644
-index 0000000..2d6dd41
+index 000000000..2d6dd417d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12733,7 +12734,7 @@ index 0000000..2d6dd41
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q4_0.cu
 new file mode 100644
-index 0000000..c6b2f3b
+index 000000000..c6b2f3b15
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12744,7 +12745,7 @@ index 0000000..c6b2f3b
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q4_1.cu
 new file mode 100644
-index 0000000..54117a9
+index 000000000..54117a9e7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12755,7 +12756,7 @@ index 0000000..54117a9
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q5_0.cu
 new file mode 100644
-index 0000000..7817bd1
+index 000000000..7817bd116
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12766,7 +12767,7 @@ index 0000000..7817bd1
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q5_1.cu
 new file mode 100644
-index 0000000..8b9d211
+index 000000000..8b9d21198
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12777,7 +12778,7 @@ index 0000000..8b9d211
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q8_0.cu
 new file mode 100644
-index 0000000..d5e19e0
+index 000000000..d5e19e051
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq576-dv512-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12788,7 +12789,7 @@ index 0000000..d5e19e0
 +DECL_FATTN_TILE_CASE_TYPE(576, 512, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-bf16.cu
 new file mode 100644
-index 0000000..fdc62f6
+index 000000000..fdc62f6ba
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12799,7 +12800,7 @@ index 0000000..fdc62f6
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-f16.cu
 new file mode 100644
-index 0000000..2c27219
+index 000000000..2c2721937
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-f16.cu
 @@ -0,0 +1,5 @@
@@ -12810,7 +12811,7 @@ index 0000000..2c27219
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-f8_e4m3.cu
 new file mode 100644
-index 0000000..3de1eb7
+index 000000000..3de1eb741
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12821,7 +12822,7 @@ index 0000000..3de1eb7
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-iq4_nl.cu
 new file mode 100644
-index 0000000..0534fc3
+index 000000000..0534fc3f0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12832,7 +12833,7 @@ index 0000000..0534fc3
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q4_0.cu
 new file mode 100644
-index 0000000..abf47fe
+index 000000000..abf47fe0f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12843,7 +12844,7 @@ index 0000000..abf47fe
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q4_1.cu
 new file mode 100644
-index 0000000..dfe73a9
+index 000000000..dfe73a9cc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12854,7 +12855,7 @@ index 0000000..dfe73a9
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q5_0.cu
 new file mode 100644
-index 0000000..91d8ab6
+index 000000000..91d8ab631
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12865,7 +12866,7 @@ index 0000000..91d8ab6
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q5_1.cu
 new file mode 100644
-index 0000000..4b6db44
+index 000000000..4b6db4475
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12876,7 +12877,7 @@ index 0000000..4b6db44
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q8_0.cu
 new file mode 100644
-index 0000000..8e75496
+index 000000000..8e7549679
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12887,7 +12888,7 @@ index 0000000..8e75496
 +DECL_FATTN_TILE_CASE_TYPE(64, 64, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-bf16.cu
 new file mode 100644
-index 0000000..a702fab
+index 000000000..a702fabd9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12898,7 +12899,7 @@ index 0000000..a702fab
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-f16.cu
 new file mode 100644
-index 0000000..ee0192f
+index 000000000..ee0192f23
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-f16.cu
 @@ -0,0 +1,5 @@
@@ -12909,7 +12910,7 @@ index 0000000..ee0192f
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-f8_e4m3.cu
 new file mode 100644
-index 0000000..4a8a2ee
+index 000000000..4a8a2ee4b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -12920,7 +12921,7 @@ index 0000000..4a8a2ee
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-iq4_nl.cu
 new file mode 100644
-index 0000000..a478d89
+index 000000000..a478d8929
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -12931,7 +12932,7 @@ index 0000000..a478d89
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q4_0.cu
 new file mode 100644
-index 0000000..71bd677
+index 000000000..71bd6778d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -12942,7 +12943,7 @@ index 0000000..71bd677
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q4_1.cu
 new file mode 100644
-index 0000000..5ea03a2
+index 000000000..5ea03a256
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -12953,7 +12954,7 @@ index 0000000..5ea03a2
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q5_0.cu
 new file mode 100644
-index 0000000..64f2a20
+index 000000000..64f2a203c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -12964,7 +12965,7 @@ index 0000000..64f2a20
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q5_1.cu
 new file mode 100644
-index 0000000..958557b
+index 000000000..958557b3d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -12975,7 +12976,7 @@ index 0000000..958557b
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q8_0.cu
 new file mode 100644
-index 0000000..cb4e3bb
+index 000000000..cb4e3bb45
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq72-dv72-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -12986,7 +12987,7 @@ index 0000000..cb4e3bb
 +DECL_FATTN_TILE_CASE_TYPE(72, 72, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-bf16.cu
 new file mode 100644
-index 0000000..676740c
+index 000000000..676740c0a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-bf16.cu
 @@ -0,0 +1,5 @@
@@ -12997,7 +12998,7 @@ index 0000000..676740c
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-f16.cu
 new file mode 100644
-index 0000000..8300e36
+index 000000000..8300e36ce
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-f16.cu
 @@ -0,0 +1,5 @@
@@ -13008,7 +13009,7 @@ index 0000000..8300e36
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-f8_e4m3.cu
 new file mode 100644
-index 0000000..b702deb
+index 000000000..b702deb23
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -13019,7 +13020,7 @@ index 0000000..b702deb
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-iq4_nl.cu
 new file mode 100644
-index 0000000..0c3e277
+index 000000000..0c3e27720
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -13030,7 +13031,7 @@ index 0000000..0c3e277
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q4_0.cu
 new file mode 100644
-index 0000000..76a8ccb
+index 000000000..76a8ccbed
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -13041,7 +13042,7 @@ index 0000000..76a8ccb
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q4_1.cu
 new file mode 100644
-index 0000000..b373c84
+index 000000000..b373c8449
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -13052,7 +13053,7 @@ index 0000000..b373c84
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q5_0.cu
 new file mode 100644
-index 0000000..c542886
+index 000000000..c542886af
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -13063,7 +13064,7 @@ index 0000000..c542886
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q5_1.cu
 new file mode 100644
-index 0000000..5e2a80a
+index 000000000..5e2a80a45
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -13074,7 +13075,7 @@ index 0000000..5e2a80a
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q8_0.cu
 new file mode 100644
-index 0000000..f58df11
+index 000000000..f58df114f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq80-dv80-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -13085,7 +13086,7 @@ index 0000000..f58df11
 +DECL_FATTN_TILE_CASE_TYPE(80, 80, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-bf16.cu
 new file mode 100644
-index 0000000..789f865
+index 000000000..789f86580
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-bf16.cu
 @@ -0,0 +1,5 @@
@@ -13096,7 +13097,7 @@ index 0000000..789f865
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-f16.cu
 new file mode 100644
-index 0000000..2edf667
+index 000000000..2edf6672b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-f16.cu
 @@ -0,0 +1,5 @@
@@ -13107,7 +13108,7 @@ index 0000000..2edf667
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-f8_e4m3.cu
 new file mode 100644
-index 0000000..e12e6b8
+index 000000000..e12e6b84a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-f8_e4m3.cu
 @@ -0,0 +1,5 @@
@@ -13118,7 +13119,7 @@ index 0000000..e12e6b8
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-iq4_nl.cu
 new file mode 100644
-index 0000000..cdd9d6b
+index 000000000..cdd9d6b51
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-iq4_nl.cu
 @@ -0,0 +1,5 @@
@@ -13129,7 +13130,7 @@ index 0000000..cdd9d6b
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q4_0.cu
 new file mode 100644
-index 0000000..1c27b4d
+index 000000000..1c27b4d7b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q4_0.cu
 @@ -0,0 +1,5 @@
@@ -13140,7 +13141,7 @@ index 0000000..1c27b4d
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q4_1.cu
 new file mode 100644
-index 0000000..10e9135
+index 000000000..10e9135e6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q4_1.cu
 @@ -0,0 +1,5 @@
@@ -13151,7 +13152,7 @@ index 0000000..10e9135
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q5_0.cu
 new file mode 100644
-index 0000000..b6b7e64
+index 000000000..b6b7e64e8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q5_0.cu
 @@ -0,0 +1,5 @@
@@ -13162,7 +13163,7 @@ index 0000000..b6b7e64
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q5_1.cu
 new file mode 100644
-index 0000000..0e906a4
+index 000000000..0e906a4b1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q5_1.cu
 @@ -0,0 +1,5 @@
@@ -13173,7 +13174,7 @@ index 0000000..0e906a4
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q8_0.cu
 new file mode 100644
-index 0000000..101b3f7
+index 000000000..101b3f791
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq96-dv96-q8_0.cu
 @@ -0,0 +1,5 @@
@@ -13184,7 +13185,7 @@ index 0000000..101b3f7
 +DECL_FATTN_TILE_CASE_TYPE(96, 96, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-bf16-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-bf16-iq4_nl.cu
 new file mode 100644
-index 0000000..4a03a30
+index 000000000..4a03a30d3
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-bf16-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13197,7 +13198,7 @@ index 0000000..4a03a30
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_BF16, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-iq4_nl.cu
 new file mode 100644
-index 0000000..2bd3ee2
+index 000000000..2bd3ee208
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13210,7 +13211,7 @@ index 0000000..2bd3ee2
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F16, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-iq4_nl.cu
 new file mode 100644
-index 0000000..ee1152c
+index 000000000..ee1152cb2
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13223,7 +13224,7 @@ index 0000000..ee1152c
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-bf16.cu
 new file mode 100644
-index 0000000..7ccd568
+index 000000000..7ccd568da
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-bf16.cu
 @@ -0,0 +1,7 @@
@@ -13236,7 +13237,7 @@ index 0000000..7ccd568
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-f16.cu
 new file mode 100644
-index 0000000..651332e
+index 000000000..651332e89
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-f16.cu
 @@ -0,0 +1,7 @@
@@ -13249,7 +13250,7 @@ index 0000000..651332e
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-f8_e4m3.cu
 new file mode 100644
-index 0000000..418666b
+index 000000000..418666bc3
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -13262,7 +13263,7 @@ index 0000000..418666b
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-iq4_nl.cu
 new file mode 100644
-index 0000000..9045669
+index 000000000..90456693c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13275,7 +13276,7 @@ index 0000000..9045669
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q4_0.cu
 new file mode 100644
-index 0000000..f41de40
+index 000000000..f41de40fa
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q4_0.cu
 @@ -0,0 +1,7 @@
@@ -13288,7 +13289,7 @@ index 0000000..f41de40
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q4_1.cu
 new file mode 100644
-index 0000000..9190546
+index 000000000..919054613
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q4_1.cu
 @@ -0,0 +1,7 @@
@@ -13301,7 +13302,7 @@ index 0000000..9190546
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q5_0.cu
 new file mode 100644
-index 0000000..a3f7bad
+index 000000000..a3f7bad9a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q5_0.cu
 @@ -0,0 +1,7 @@
@@ -13314,7 +13315,7 @@ index 0000000..a3f7bad
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q5_1.cu
 new file mode 100644
-index 0000000..66abfb3
+index 000000000..66abfb332
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q5_1.cu
 @@ -0,0 +1,7 @@
@@ -13327,7 +13328,7 @@ index 0000000..66abfb3
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q8_0.cu
 new file mode 100644
-index 0000000..36aa0ed
+index 000000000..36aa0edd6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-iq4_nl-q8_0.cu
 @@ -0,0 +1,7 @@
@@ -13340,7 +13341,7 @@ index 0000000..36aa0ed
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-iq4_nl.cu
 new file mode 100644
-index 0000000..bcc7dbd
+index 000000000..bcc7dbd96
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13353,7 +13354,7 @@ index 0000000..bcc7dbd
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_1-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_1-iq4_nl.cu
 new file mode 100644
-index 0000000..fd725e7
+index 000000000..fd725e7bb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_1-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13366,7 +13367,7 @@ index 0000000..fd725e7
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_0-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_0-iq4_nl.cu
 new file mode 100644
-index 0000000..dbfd833
+index 000000000..dbfd833be
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_0-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13379,7 +13380,7 @@ index 0000000..dbfd833
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_1-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_1-iq4_nl.cu
 new file mode 100644
-index 0000000..8159643
+index 000000000..81596431f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_1-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13392,7 +13393,7 @@ index 0000000..8159643
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-iq4_nl.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-iq4_nl.cu
 new file mode 100644
-index 0000000..a379c23
+index 000000000..a379c23dc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-iq4_nl.cu
 @@ -0,0 +1,7 @@
@@ -13404,7 +13405,7 @@ index 0000000..a379c23
 +DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL);
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL);
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index ca3e308..cc6ca7b 100644
+index ca3e308f4..cc6ca7b5e 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -611,10 +611,12 @@ std::vector<int32_t> & llama_batch_allocr::get_out_ids() {
@@ -13422,7 +13423,7 @@ index ca3e308..cc6ca7b 100644
  }
 diff --git a/src/llama-context-mask.cpp b/src/llama-context-mask.cpp
 new file mode 100644
-index 0000000..feac603
+index 000000000..feac603bd
 --- /dev/null
 +++ b/src/llama-context-mask.cpp
 @@ -0,0 +1,67 @@
@@ -13494,7 +13495,7 @@ index 0000000..feac603
 +}
 +
 diff --git a/src/llama-context.h b/src/llama-context.h
-index c32521e..ca83130 100644
+index c32521e8b..ca8313080 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -283,6 +283,7 @@ public:
@@ -13517,20 +13518,22 @@ index c32521e..ca83130 100644
      // true until then, because the first output_reserve() runs before any graph is reserved
      bool graph_has_logits = true;
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 1f890d6..c660f4f 100644
+index c93494faf..c660f4fd4 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -39,6 +39,8 @@ struct llama_cparams {
+@@ -39,6 +39,10 @@ struct llama_cparams {
      bool offload_kqv;
      bool flash_attn;
      bool auto_fa;
 +    bool kq_mask_pos_2d;       // the caller can submit 2-D (M-RoPE) positions (a multimodal projector)
 +    int  kq_mask_packed_reserve; // LLAMA_KQ_MASK_PACKED_RESERVE: -1 auto, 0 never, 1 always (issue #238)
-     bool fused_lid;          // use fused lightning indexer
-     bool auto_flid;
++    bool fused_lid;          // use fused lightning indexer
++    bool auto_flid;
      bool fused_dsv4_hc_pre;
+     bool fused_dsv4_hc_comb;
+     bool fused_dsv4_hc_post;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index fbe422a..fe27652 100644
+index bb546f7cd..8b8b0669d 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1294,6 +1294,7 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
@@ -13542,7 +13545,7 @@ index fbe422a..fe27652 100644
      uint32_t result = 0;
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 1f864c6..1c2980e 100644
+index 1f864c64a..1c2980eab 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -192,6 +192,7 @@ public:
@@ -13573,7 +13576,7 @@ index 1f864c6..1c2980e 100644
  
 diff --git a/src/llama-kv-mask.cpp b/src/llama-kv-mask.cpp
 new file mode 100644
-index 0000000..7a571db
+index 000000000..7a571db72
 --- /dev/null
 +++ b/src/llama-kv-mask.cpp
 @@ -0,0 +1,278 @@
@@ -13856,7 +13859,7 @@ index 0000000..7a571db
 +    kv->set_input_kq_derived(cell_pos, tok_lo, tok_hi, ubatch, causal_attn);
 +}
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 660e072..dbf4b67 100644
+index 9009810f9..925cbf9a5 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -88,6 +88,7 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara

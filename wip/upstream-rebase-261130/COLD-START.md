@@ -13,7 +13,31 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, end of the hop-1 session)
+## Where the ladder is right now (2026-11-30, end of the hop-1 B1/C1 session)
+
+**Hop 1's B1 + C1 are DONE.**  `rebase-261130/recut` applies the 19 blocks on `P` = **`239242322`** and its tree
+is **`ebe249334`** = `T` **byte-for-byte** (the tree oracle read OK on the first complete pass; closure **0**), so
+`patches/` + `release.json` are re-cut at the new base (`v18-239242322-r384`, tip **`8cf9a98df`** = the `apply-all.sh` product on a clean checkout at `.base`, tree `ebe249334`,
+both optional artifacts re-cut and `validate-set.sh` green, `preserve.py` PASS).  `rebase-261130/carry` was then
+re-pointed at `recut` — same tree, new ancestry — so **Phase A resumes at ord `A074`**
+(`next=$(git rev-list --reverse --no-merges master ^rebase-261130/carry | head -1)` must be `A074`'s commit).
+**The next expected decision stop is ord `079`** — read `DECISIONS.md` **D102** (GDN replay vs the delivery's
+bounded snapshot rollback) *before* merging it; it is still `OPEN`, and an `OPEN` entry at your stop point means
+stop and ask.
+
+**One item awaits the maintainer, and it blocks nothing:** D110 — a hop is not a release, so `release.json`'s
+identity was taken as `v18-239242322-r384` (previous + 1).  If the counter should be held for the campaign's final
+release instead, that is one `make-release.sh` run and the hop commit; **do not** treat it as a reason to stop the
+ladder.
+
+The facts to carry into the next hop: the attribution method, the orphan-split rule (the r383 chain splits
+multi-line constructs across blocks and those commits do not compile — give the whole construct to the earliest
+block) and the three carry-resolution pieces that live in no patch — all in `INVARIANTS.md` `r384-wip` and
+`DECISIONS.md`'s B1 findings.  The optional artifacts must be re-cut **at every hop** (`validate-set.sh` check 8).
+
+---
+
+## Where the ladder was at the end of the hop-1 carry session (2026-11-30, superseded by the section above)
 
 `rebase-261130/carry` = **`bdb21c448`** = ord **`A073`** (`239242322` `ggml: compact bias on the existing
 FLASH_ATTN_EXT`), tree `ebe249334` — the campaign's first structural stop, **resolved by decision D101 = option A**
@@ -34,9 +58,11 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the delivery tree (last hop's tip)
-git rev-parse  rebase-261130/carry^{tree}         # must equal release.json.tree at a hop boundary
+git log --oneline -1 rebase-261130/carry          # = rebase-261130/recut (a working chain: ef88d187c after hop 1)
+git rev-parse    rebase-261130/carry^{tree}       # the identity that matters; .tip is apply-all's 8cf9a98df, same tree
+git rev-parse  rebase-261130/carry^{tree}         # must equal release.json.tree (ebe249334 after hop 1)
 cd ~/llama-cpp-rdna-boosts
+git log --oneline -1                             # the hop commit (261130.008)
 ./wip/upstream-rebase-261130/scope.sh             # ~5 min; re-measures the surface, rewrites the TSVs
 ```
 

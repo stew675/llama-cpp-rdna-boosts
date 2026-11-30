@@ -4880,3 +4880,36 @@ state), an inline statement that became T5's extracted helper (`if (!parked.empt
 oracle arms (text `1c5d32ac537d`/`1c5d32ac537d`/`923e256a18a4`, KLD `0.000000`/`100.000 %`, `MUL_MAT_ID`
 1 077/1 077, `FLASH_ATTN_EXT` 7 581/7 581, width probe PASS, layer closure 66) — never source identity.  For a source
 diff the base is `919794500`, not the previous release's applied tree (`wip/patch-restructure/ACCEPTANCE.md` §1b).
+
+## r384-wip (2026-11-30, `wip/upstream-rebase-261130/LEDGER.md` B1) — the r383 patch chain splits multi-line constructs across blocks and those commits do not compile; a re-cut must give the whole construct to the earliest block that touches it
+
+**The fact.**  The r383 chain (a block is a LAYER, r332's "no per-block build contract") splits some multi-line
+constructs **across blocks**: block `0001` writes the *tail* of a declaration or statement and block `0003` writes
+its *first* line.  Measured instances: `static inline float kq_derived_mask_value(` (0003) over its parameter list
+(0001), `const float mv = mp ? slope*… :` (0003) over `(cell_pos ? … : 0.0f);` (0001),
+`static void ggml_compute_forward_flash_attn_qsa_f32(` (0003) over its parameter list (0001), `float scale = 1.0f;`
+/ `auto read_kv = [&](…)` (0003) over their bodies (0001) — the same shape in ~10 places.  So the intermediate
+commits of the r383 set are **not** compilable C++: only the applied set is (which is why the retired per-block
+build rule never saw it, `r332`/`r341`).
+
+**The rule for a re-cut.**  Do not restore the split.  Upstream's new text can land *inside* the construct —
+`239242322`'s compact bias puts `if (bias) { … } mv *= slope;` between exactly the two halves of the `mv`
+statement — and then the orphan half is meaningless.  Give the **complete construct to the earliest block that
+touches it**, and resolve the later block's re-expression (which the old chain needed) to the oracle tree: it is a
+no-op.  Consequence, measured at hop 1: block `0001` gains a few lines and `0003`/`0007` lose a few, the per-block
+diffstat moves by ≤ 4 lines and the applied tree is `T` byte-for-byte.
+
+**How to reproduce the attribution without re-deciding it.**  For a file the current block shares with LATER
+blocks, the block's content is `git show T:<file>` with `git diff <that block's old-chain commit> <old tip> --
+<file>` **reverse-applied** (`patch -R`; a file only the current block touches reverses to nothing, i.e. "take it
+from `T`").  The old-chain commit ids are `git log <old tip>`'s 19 rows, so the reversal *is* the attribution.
+Then audit: diff the result against the block's own patch and classify every differing line — at hop 1 the only
+classes were D101's `src[]` renumbering and this orphan split.  The final check is the tree oracle plus a per-block
+diffstat comparison against the old chain (a block whose hunk was swallowed shows up as a diffstat far from its
+old one, and as an EMPTY commit in the worst case).
+
+**Corollary — a carry's merge resolutions have no home in the patch set.**  Three pieces of `carry` content
+existed in no r383 patch at hop 1 (D101's slot policy, upstream's `MMVQ_PARAMETERS_RDNA1` row, the D101 named-slot
+readers), because they arrived as merge resolutions rather than as block edits.  A re-cut that only replays the
+patches loses them; the tree oracle catches it, and each must be re-homed into the block that owns the region it
+touches (`0000`, `0003`, `0004` respectively).

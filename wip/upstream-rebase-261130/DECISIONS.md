@@ -318,6 +318,65 @@ sparse op form) and the census showing the chooser can reach it.  **Where.**  Th
 
 ---
 
+## D110 — the hop's delivery identity: a re-base hop rewrites `release.json`, so what is it called?  ·  **DECIDED FOR HOP 1 (reversible)**
+
+**Claim.**  Phase B re-cuts `patches/` and Phase C runs `make-release.sh`, which rewrites `base`, `base_tree`,
+`tip`, `tree`, every artifact hash **and** `.release` (`v<blocks>-<base>-r<N>`).  A hop is **not** a release:
+nothing is tagged, nothing is pushed, no image is published.  But `.release` cannot be left stale either — its
+`<base>` component is the tag component CI and `fork-refresh.sh` derive from, and the fork point *did* move
+(`919794500` → `239242322`), so inheriting the old string would name a base the set no longer applies to.
+
+**What was done.**  `v18-239242322-r384` — the base component updated to the new fork point and the revision
+counter advanced by one (`AGENTS.md`: previous release revision + 1, read from `git tag --list 'v*-r*'`).
+`validate-set.sh` does not check the name; the tree/tip/base fields are what it (and CI) verify.
+
+**Why it may be the wrong call.**  If every hop takes a revision, a five-hop campaign burns five delivery
+revisions for one shippable change.  The alternative is to hold the counter (`-r383` with the new base, or a
+`-r384-wip` suffix) and let the campaign's final `H2` release take the next revision.
+
+**How to change it.**  One `make-release.sh --base 239242322 --base-tree … --tip … --tree … --release <name>`
+run plus the hop commit; the patches are untouched (`AGENTS.md` → *Revisions are ONE delivery track*).  **The
+maintainer's call, not blocking:** Phase A may resume with either name.
+
+---
+
+## Findings from B1/C1 (2026-11-30, hop 1, session 3) — for the record, no decision needed
+
+1. **The r383 chain splits multi-line constructs across blocks, and those early commits do not compile.**  Block
+   `0001` writes the tail of a declaration/statement (`kq_derived_mask_value(`, `(cell_pos ? … : 0.0f);`) and
+   block `0003` writes its first line.  r332's "no per-block build contract" tolerates it (the artifact is the
+   applied *set*), but a re-cut cannot preserve the split where upstream's new text sits **inside** the
+   construct — upstream's bias block lands between exactly those two lines.  The rule the hop used: **the
+   complete construct belongs to the earliest block that touches it**, and the later block's re-expression is a
+   no-op resolved to `T`.  Consequence: block `0001` grows a few lines and `0003`/`0007` shrink a few; the tree
+   is unchanged (`INVARIANTS.md` `r384-wip`).  Anyone re-cutting again should expect it and *not* try to restore
+   the split.
+2. **Three pieces of `carry` content have no home in any r383 patch** — they arrived as merge resolutions —
+   and each had to be re-homed by hand: D101's slot policy (`0000`), upstream's `MMVQ_PARAMETERS_RDNA1` row
+   (`0003`, upstream `e3c3f666a`), and the D101 named-slot readers (`0004`).  A re-cut that only applies the
+   patches **loses all three** and still prints a matching tree only if they are added back; the tree oracle is
+   what catches it.  This is the general shape of a carry-resolved hop: *the merge is not the artifact, the
+   re-homed block is.*
+3. **The optional artifacts `0100`/`0101` must be re-cut at every hop**, not at `H2` only: `validate-set.sh`
+   applies each of them **strictly** on the default tree (check 8).  Both re-applied with `git am -3` on the new
+   tree without a conflict this hop (8 and 12 files), and `make-patches.sh --optional` requires each artifact's
+   commit to be a **child of the default tip**, so the "alone" trees need their own branch off the tip — the
+   cumulative tree is a third commit on top of `0100`.  Recorded here because `make-patches.sh`'s usage line
+   does not say it.
+4. **`src/llama-quant.cpp`'s block-`0012` delta genuinely shrank 6 → 2 lines** and is a *retirement, not a loss*:
+   the delivery's `name` → `name_l` rename in `layer_info` existed to stop the parameter shadowing the enclosing
+   `name`; upstream now uses `const char * tname` for the same reason (A072's PORT row), so the workaround is
+   redundant.  Recorded as a `FILE-SET-RETIREMENTS.tsv` row; nothing else in the file changed.
+5. **`.tip` must be `apply-all.sh`'s product, never the working chain's tip** — `AGENTS.md`'s trap (a), met here
+   for real.  The recut chain (`ef88d187c`) is built by `git checkout -B` + `git am -3` + `git rebase -i`, so its
+   commits carry *this session's* committer dates; `apply-all.sh` pins the committer identity **and** stamps each
+   committer date from the patch's own author date, so on a clean checkout at `.base` it produces a different id
+   with the same tree — **`8cf9a98df`**, reproduced twice in throw-away clones.  `release.json.tip` records
+   `8cf9a98df`; `scripts/fork-refresh.sh` is what rechecks it.  (The tree, `ebe249334`, is the value that is
+   comparable, and it matched all three ways.)
+
+---
+
 ## Register index
 
 | id | ord | upstream | status | hop touched |
@@ -332,3 +391,4 @@ sparse op form) and the census showing the chooser can reach it.  **Where.**  Th
 | D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
 | D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision) | — |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
+| D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED FOR HOP 1, reversible** — `v18-239242322-r384`; the maintainer may hold the counter for the campaign's final release | hop 1 (C1) |

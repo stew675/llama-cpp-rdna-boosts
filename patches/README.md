@@ -54,29 +54,29 @@ set of files.  The per-line ownership is the re-cut's instrument
 **0 rows**, allowlist empty).  The long-form per-feature notes and the amendment history are in
 [`../archive/docs/patch-notes-history.md`](../archive/docs/patch-notes-history.md).
 
-Sizes are `git diff` line counts against the block's parent (what that one commit adds), measured on the r383
-chain.  The **provenance** column is the measured line share of the r382 feature blocks each layer absorbed
+Sizes are `git diff` line counts against the block's parent (what that one commit adds), measured on the
+**261130 re-base's** chain (the hop's re-cut; the per-block note says what moved and why).  The **provenance** column is the measured line share of the r382 feature blocks each layer absorbed
 (`wip/patch-restructure/INVENTORY-tools/owner-detail.tsv`).
 
 | # | layer | label | +/− | files | absorbed (r382 → line share) |
 |---|---|---|---|---|---|
-| `0000` | F0 | foundational iface: op/subtype slots, split axes, shared `#define`s, `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | +7295 / −367 | 74 | old 00 19 %, 09 19 %, 10 10 % |
+| `0000` | F0 | foundational iface: op/subtype slots, split axes, shared `#define`s (incl. the `FLASH_ATTN_EXT` `src[]` slot policy), `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | +7320 / −368 | 74 | old 00 19 %, 09 19 %, 10 10 % |
 | `0001` | F1 | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | +14632 / −2552 | 90 | old 10 30 %, 14 26 %, 12 7 % |
 | `0002` | F1 | the hybrid HIP all-reduce and its RDNA4 gate | +1679 / −6 | 3 | old 01 51 % |
-| `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` | +5680 / −661 | 51 | old 07 88 %, 08 37 % |
-| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances | +9135 / −587 | 312 | old 05 80 %, 03 2 % |
+| `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +5684 / −665 | 51 | old 07 88 %, 08 37 % |
+| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances | +9138 / −587 | 312 | old 05 80 %, 03 2 % |
 | `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv, conv-store, the gather deferral, its ssm/epi/prescan arms | +4067 / −14 | 18 | old 03 84 %, 12 6 % |
 | `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family | +4159 / −76 | 18 | old 06 78 %, 08 9 % |
-| `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7002 / −555 | 137 | old 08 42 %, 10 12 % |
+| `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7008 / −558 | 137 | old 08 42 %, 10 12 % |
 | `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14602 | 18 | old 09 37 %, 12 37 %, 15 63 % |
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +718 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +5973 / −69 | 16 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +4031 | 17 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext` | +15874 / −1011 | 162 | old 09 13 %, 12 30 %, 00 24 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext` | +15892 / −1013 | 162 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +1519 / −81 | 9 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring | +5453 / −1314 | 25 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +780 | 3 | old 15 13 %, 09 5 % |
-| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking | +2178 / −63 | 97 | old 16 91 %, 00 2 % |
+| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking | +2180 / −63 | 97 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface, the two catalogues and the three generated docs | +530 / −47 | 7 | old 12 6 %, 03 8 % |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +108 / −11 | 11 | old 0300 100 % |
 
@@ -125,7 +125,7 @@ options (the full catalogue with defaults is `ENVIRONMENT.md`/`DIAGNOSTIC.md`); 
 code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the check that would catch a regression.
 
 ### `0000` — F0 · the foundational iface
-*+7295 / −367 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
+*+7320 / −368 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -147,7 +147,13 @@ dispatch tables — consistency only, never behaviour).
 
 **Notes** every later block may reference this one; nothing here may reference a later layer.  A KV-cache type, an
 instance or a predicate added here must be kept consistent on every backend — an inconsistent set is a crash on
-whichever backend reaches it (`GREEDY-PURITY.md` §20).
+whichever backend reaches it (`GREEDY-PURITY.md` §20).  Since the 261130 re-base this block also owns the
+**`FLASH_ATTN_EXT` `src[]` allocation policy** (D101 option A): `GGML_MAX_SRC` is **12** and the fork's derived
+kq mask owns the top of the range as `GGML_FA_EXT_SRC_KQ_DERIVED_{CELL_POS,TOK_LO,TOK_HI}` = **8, 9, 10**, above
+any slot upstream has taken (its bias keeps `src[6]`/`src[7]`), with the policy written next to the define and
+held by a `static_assert`.  `GGML_MAX_SRC` must move in **pairs** — `src[]` is the last member of
+`struct ggml_tensor` and `ggml.c` asserts the size is 16-byte aligned, so 10 → 11 does not compile.  Owner of the
+slot *numbers*: this block; owner of the *readers*: `0004`.
 
 **Gate** `scripts/gate-glu-inplace.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`, `gate-fused-probe-splits.sh`,
 `gate-node-budget.sh`.
@@ -205,7 +211,7 @@ layer, so the gate must run a multi-device `-sm tensor` arm or it is vacuous.
 **Credit** @briansp2020, @mjohanning99 (the original contribution).
 
 ### `0003` — F2 · the quantize / dispatch API
-*+5680 / −661 · 51 files · absorbed r382 07 (88 %), 08 (37 %)*
+*+5684 / −665 · 51 files · absorbed r382 07 (88 %), 08 (37 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -225,7 +231,11 @@ layer, so the gate must run a multi-device `-sm tensor` arm or it is vacuous.
 `GGML_Q6_COMPACT_J`, `GGML_PAIR_*`.
 
 **Notes** the decode/dispatch surface is where a numerics change is cheapest to make and hardest to see: every VDR
-dot is subject to `GREEDY-PURITY.md` §2/§9 (same-seed greedy text, then an op-level oracle).
+dot is subject to `GREEDY-PURITY.md` §2/§9 (same-seed greedy text, then an op-level oracle).  The MMVQ parameter
+table ids are the delivery's **own** (`mmvq.cuh`, `mmvq-rdna.cuh`), so an upstream table row is added *into* that
+table rather than upstream's table being taken (`TRAPS.md` T-1): the 261130 re-base added upstream's
+`MMVQ_PARAMETERS_RDNA1` row (upstream `e3c3f666a`, one warp per block at `ncols=1` on gfx101x/103x) here, beside
+`MMVQ_PARAMETERS_NAVI21`, in the enum *and* in the host-side selector.
 
 **Gate** `gate-prefill-logits.sh` (a dispatch change is not bit-neutral), `test-backend-ops -o MUL_MAT` across the
 quant types, `gate-fast-topk-penalties.sh` where the sampler surface is touched.
@@ -234,7 +244,7 @@ quant types, `gate-fast-topk-penalties.sh` where the sampler surface is touched.
 MMQ band), @DanoPTT (the dense Q6_K VDR-4 dot).
 
 ### `0004` — F3 · the FA family
-*+9135 / −587 · 312 files · absorbed r382 05 (80 %), 03 (2 %)*
+*+9138 / −587 · 312 files · absorbed r382 05 (80 %), 03 (2 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -257,7 +267,11 @@ block's content, and they are why the file count is 312).
 
 **Notes** the FA family is where a shape decision costs the most: the band is only taken where its work gate says it
 pays, the GQA-6 fold is a dedicated kernel copy (re-sync it whenever the tile kernel changes), and a KV pair the
-kernels do not stage must not be reserved for (`--fit`).  Greedy text is a per-device-count reference here.
+kernels do not stage must not be reserved for (`--fit`).  Greedy text is a per-device-count reference here.  The
+derived kq mask's readers in this block name their slots through `GGML_FA_EXT_SRC_KQ_DERIVED_*` (declared by
+`0000`) — never a literal index, or a later upstream slot silently becomes the mask (D101).  An indexed-bias
+carrying `FLASH_ATTN_EXT` is **declined** by the chooser and runs on upstream's CPU reference: the delivery does
+not accelerate the bias form and upstream does not either.
 
 **Gate** `gate-gqa6-fold.sh`, `gate-mixed-kv.sh` (with optional `0101`), `gate-prefill-logits.sh`,
 `gate-kv-residency.sh` where the mask reads the pool, `test-backend-ops -o FLASH_ATTN_EXT`.
@@ -321,7 +335,7 @@ a gate-less `moe_cache_fusion_serve()` site).
 @noctrex (the RDNA3_0 routed stand-down, issue #385).
 
 ### `0007` — F3 · the small kernels
-*+7002 / −555 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
+*+7008 / −558 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -453,7 +467,7 @@ expert table out of an aliasing fusion.
 **Credit** @Nyshone (the Q8_1 MUL fusion's view-aware reader count).
 
 ### `0012` — F5 · the model/loader/graph/context seams
-*+15874 / −1011 · 162 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+*+15892 / −1013 · 162 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -561,7 +575,7 @@ run `gate-host-pool.sh` there instead.
 **Credit** @tazmaniax (the gfx1100 `-lme`/GTT diagnosis, issue #347).
 
 ### `0016` — F6 · the server
-*+2178 / −63 · 97 files · absorbed r382 16 (91 %), 00 (2 %)*
+*+2180 / −63 · 97 files · absorbed r382 16 (91 %), 00 (2 %)*
 
 | lines | file | what it is |
 |---:|---|---|

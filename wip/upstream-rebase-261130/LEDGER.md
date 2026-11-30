@@ -105,8 +105,8 @@ classified structural, so the expectation is ~44 colliding commits of small port
 | 1 | A071 | `87f816e87` | metal : support BF16/F32 src1 for MUL_MAT and MUL_MAT_ID | 33 | `PASS` | — | clean |
 | 1 | A072 | `30ec35ae2` | quantize: add option to automatically choose optimal quant types | 9 | `PASS` | — | PORT: `layer_info` takes upstream's `tname` reflow; test registration UNION |
 | 1 | A073 | `239242322` | FA compact bias | 20 | `PASS` | H1 | **PORT (STOP resolved, D101 = option A).**  Fork's FA_EXT slots move to `src[8..10]` (`GGML_MAX_SRC` 10 -> **12**, in pairs: 11 breaks the `sizeof(ggml_tensor) % 16` assert), upstream's bias keeps `src[6..7]` byte-identical to upstream; RPC patch 11 -> 12 because `rpc_tensor.src[]` widened.  Bias arm is **VACUOUS** here (no backend implements it yet -- upstream split the CUDA side out); derived arm 34/34 on ROCm0 AND on CPU, FA matrix 7581/7581 (9762/9762 CPU-only), KLD 0.000000 / top-p 100 %. |
-| 1 | B1 | — | re-cut at ord 073 (`P` = `239242322`, `T` = `bdb21c448^{tree}` = `ebe249334`) | 19 | | | **probed, then aborted cleanly** (nothing staged, `recut` deleted, `carry` = `A073`): the per-block attribution is the next session's work, method + ownership map below |
-| 1 | C1 | — | `make-patches` / `make-release` / `validate-set` | — | | | hop commit in the delivery repo |
+| 1 | B1 | — | re-cut at ord 073 (`P` = `239242322`, `T` = `bdb21c448^{tree}` = `ebe249334`) | 19 | `PASS` | H0 | **DONE — TREE ORACLE OK** (`ebe249334…` byte-for-byte), closure **0**, 19 blocks in order, every block's diffstat within 4 lines of the old chain's.  `git am -3` stopped in 0000 (4 files), 0001 (1), 0003 (2), 0004 (1), 0007 (1), 0012 (6), 0016 (1), 0300 (1) — 17 files total; method, residue and the orphan-split rule below |
+| 1 | C1 | — | `make-patches` / `make-release` / `validate-set` + `preserve.py` + `check-rung-file-sets` | — | `PASS` | H0 | `validate-set.sh` **green** (19 default + 2 optional, fresh-tarball strict apply, applied tree `ebe249334…`), `preserve.py` **PASS** (261/365/13/158/**484**, 0 lost, +4 defines), file-set reconciliation `0 unexplained` (1 decision row, `FILE-SET-RETIREMENTS.tsv`), `.tip` = **`8cf9a98df`** (`apply-all.sh`'s product on a clean checkout at `.base`, reproduced twice — *not* the working chain's `ef88d187c`, same tree: D110 findings #5); hop commit on `rebase-261130`; `carry` re-pointed at `recut` |
 
 ### B1 — the work map (measured, 2026-11-30)
 
@@ -138,7 +138,7 @@ conflict — block 0000 measured 6 real conflict hunks out of its 210.
 0012 is a third of the surface on its own.  Work them in order (the chain requires it) but expect the clock to go
 on 0000, 0007, 0012 and 0016.
 
-### B1 — the re-cut, how far the probe got and what it established (2026-11-30, not started in earnest)
+### B1 — the re-cut, how far the probe got and what it established (2026-11-30, probe)
 
 `git checkout -B rebase-261130/recut 239242322` then `git am -3 patches/0000-*.patch` **conflicts in 4 files**
 (`ggml-rpc.h` 1 hunk, `ggml.h` 1, `ggml.c` 3, `tests/CMakeLists.txt` 1).  The series was aborted
@@ -189,6 +189,65 @@ Two findings raised for the maintainer (both deferred, neither blocks the ladder
 
 ---
 
+### B1 — the re-cut, carried out (2026-11-30, hop 1, session 3)
+
+`git checkout -B rebase-261130/recut 239242322`, then `git am -3` each block `0000…0017`, `0300`.
+**TREE ORACLE OK on the first complete pass** — `HEAD^{tree}` = `ebe249334797e4e70370daaf1d7489196939b5b6` = `T`,
+byte for byte, before any tuning of the attribution.  `check-block-closure.py` **0**.
+
+**The stops, and what they were** (17 conflicted files; every one a union or a D101 renumber, none a choice):
+
+| block | files that conflicted | what the resolution was |
+|---|---|---|
+| `0000` | `ggml-rpc.h`, `ggml.h`, `ggml.c`, `tests/CMakeLists.txt` | `ggml-rpc.h` is 0000's alone → taken from `T` (`RPC_PROTO_PATCH_VERSION` **12**, `GGML_OP_COUNT == 110`, both static_asserts).  `ggml.h`/`ggml.c`: `T` with the *later* blocks' deltas reversed out (0003/0007/0012 own lines there), which also lands this session's new content — `GGML_MAX_SRC` **12**, the three `GGML_FA_EXT_SRC_KQ_DERIVED_*` defines and the policy comment (D101).  `tests/CMakeLists.txt`: union (upstream's `test-quantize-target` beside the delivery's two spec tests) |
+| `0001` | `ggml-cpu/ops.cpp` | union at the A073 seam: upstream's bias block kept, the delivery's mask-or-derived expression kept (they meet in one statement).  The *rest* of the file is `T` minus 0003/0007/0012's deltas |
+| `0003` | `ops.cpp`, `mmvq.cu` | `mmvq.cu`: the delivery's `mmvq-rdna.cuh` table with upstream's RDNA1 device branch inside it; `ops.cpp`: the same union seam (0003's old hunk re-expressed the statement *without* upstream's bias — a no-op here) |
+| `0004` | `src/llama-cparams.h` | plain union (4 delivery fields after upstream's `auto_fa`) |
+| `0007` | `tests/test-backend-ops.cpp` | union: upstream's `g_min` per-case knob became the *default* of the delivery's parameter, `ggml_gated_delta_net(…, K, /*n_rs_batch=*/1)` beside upstream's view |
+| `0012` | `llama-context.cpp`, `llama-graph.cpp`, `llama-graph.h`, `llama-model.cpp`, `llama-quant.cpp`, `qwen4exp.cpp` | `T` minus the later blocks' deltas for each file; the A009/A072 carry resolutions come with it (`fused_lid` inert-but-read, `layer_info`'s upstream `tname` reflow, which *retires* the delivery's `name_l` rename — the one `FILE-SET-RETIREMENTS.tsv` row this hop needed) |
+| `0016` | `tools/server/server-context.cpp` | `T` whole (only 0016 touches it) = the A-merge's `std::min(n_batch_fill, n_batch_max)` prompt cap |
+| `0300` | `ggml-backend-meta.cpp` | `T` whole (only 0300 and 0000 touch it, and 0000's hunks are elsewhere) |
+
+**The method that made it mechanical** (`TRAPS.md` T-1's sibling, recorded so the next hop does not re-derive it):
+for a file the current block shares with LATER blocks, the block's content is
+`git show T:<file>` with `git diff <the block's old-chain commit> f584ff670 -- <file>` **reverse-applied**.  The
+old-chain commit ids are recoverable from `git log f584ff670`, so no attribution has to be re-decided: the
+reversal *is* the attribution, and a file only the current block touches reduces to "take it from `T`" (the
+reverse patch is empty).  Every reversal was then audited by diffing the result against the block's own patch and
+classifying each different line (two classes appeared: D101's slot renumbering, and the orphan-split below).
+
+**The three things that are NOT in any patch, and had to be added** (they arrived on `carry` as merge
+resolutions, so the r383 patch set has no home for them):
+
+1. **block `0000`**: `GGML_MAX_SRC` 12, `GGML_FA_EXT_SRC_KQ_DERIVED_{CELL_POS,TOK_LO,TOK_HI}` = 8/9/10, the
+   policy comment, the `static_assert`, `RPC_PROTO_PATCH_VERSION` 12, `GGML_OP_COUNT == 110` (D101).
+2. **block `0003`**: `MMVQ_PARAMETERS_RDNA1` in `mmvq.cuh`'s enum **and** in the host-side selector, with
+   upstream's device-side branch already in `mmvq.cu` (upstream `e3c3f666a`, `TRAPS.md` T-1).  The r383 chain
+   never carried it — the carry merge added it — so without this the re-cut loses an upstream feature.
+3. **block `0004`**: the derived kq-mask readers in `fattn-common.cuh`/`fattn.cu` must name their slots
+   `GGML_FA_EXT_SRC_KQ_DERIVED_*`; the r383 patch has literals `src[6..8]` there, which after D101 would be
+   **upstream's bias slots**.  Fixed by amending block `0004` (`git rebase -i`), never by editing the patch.
+
+**The orphan-split rule (a real fact about the r383 chain, `INVARIANTS.md` `r384-wip`).**  The old chain splits
+some multi-line constructs across blocks: block `0001` writes the *tail* of a declaration or statement and block
+`0003` writes its *first* line (e.g. `static inline float kq_derived_mask_value(` and
+`const float mv = mp ? slope*… :`).  Those early commits do not compile — which r332's "no per-block build
+contract" tolerates — but a re-cut cannot preserve the split where upstream's new text sits *inside* the
+construct (upstream's bias block lives between those two lines).  The rule: **the complete construct goes to the
+earliest block that touches it**, and the later block's re-expression is a no-op resolved to `T`.  Verified by
+the tree oracle and by every block's diffstat staying within 4 lines of the old chain's.
+
+**H0 evidence.**  `~/bin/build-llama-rocm` (the `all` profile) builds the applied set green; `llama-cli`
+same-seed greedy text runs clean on the dense 4B (`HIP_VISIBLE_DEVICES=0`, sha `b065f37593b3`) and the MoE
+35B-A3B (`0,1` `-sm tensor`, sha `4ac3a523160f`); `check-gpu-faults.sh` clean on both logs; `validate-set.sh`
+green; `preserve.py` PASS; closure 0.  **No gate is re-run at this hop and none is owed**: the re-cut tree is
+`T` byte-for-byte, whose gate ladder was established at `A073` (FA op matrix 7581/7581, derived arm 34/34, KLD
+0.000000, text arms) — this hop's claim is "the patch set reproduces `T` exactly", and that is what was measured.
+
+## Hop 2 — …
+
+---
+
 ## Carried-forward obligations register (a row here is a `TODO.md` debtor)
 
 | what | why owed | owner |
@@ -197,3 +256,5 @@ Two findings raised for the maintainer (both deferred, neither blocks the ladder
 | GQA-6 fold validation on **gfx1100** (`gate-gqa6-fold.sh` firing arm) | RDNA3_0 only; gfx1201 proves only the refusal | campaign end, or the remote box |
 | RDNA2 / gfx1036 arms | no hardware attached | campaign end |
 | `0300`'s disposition | a block decision (D108) | the maintainer, at the last hop |
+| `LLAMA_MOE_AMAX_SKIP` in `ENVIRONMENT.md`/`DIAGNOSTIC.md` (AGENTS rule 9) | carried in by A071 (`87f816e87`) and still uncatalogued; the classifier belongs with D105 (ord 183) | the D105 hop |
+| the hop's `release.json` identity revision (`v18-239242322-r384`) | named by this session (D110); a hop is not a release, so the maintainer may prefer to hold the counter and name the final release differently | the maintainer, any time (one `make-release.sh` run) |
