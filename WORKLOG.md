@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.004 (no release) — hop 1 of the re-base: A001-A072 carried (10 hand ports, 0 delivery names lost) and the ladder stopped at the first structural conflict, A073
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) (`LEDGER.md` has the 72 rows and the
+checkpoints, `DECISIONS.md` D101 the stop).  Nothing in `patches/`/`release.json` changed and no release is cut: a
+carry hop is not a release.
+
+**What was carried.**  72 upstream commits merged into `rebase-261130/carry` (`f584ff670` → `c9d368c26`, ord
+`A001`-`A072` of [`CONFLICT-MAP.tsv`](wip/upstream-rebase-261130/CONFLICT-MAP.tsv)), one at a time.  **62 were
+clean; 10 needed a hand resolution and every one of them is a union** — the archetype (T-1: upstream's RDNA1 MMVQ
+row added to the delivery's own moved table in `mmvq.cuh`, not upstream's table), the Lightning Indexer gate
+*kept* against upstream's removal of it, `build_attn_inp_kq_mask` taking upstream's `force_f16` as an appended
+parameter beside the delivery's `allow_derived`, the GDN test's `g_min` made the default of upstream's per-case
+knob, `absorb_muls()` taking the delivery's `PER_DEVICE` arm, the server's prompt cap as
+`min(n_batch_fill, n_batch_max)`, `SIGMOID_BACK` appended with `GGML_OP_COUNT` 110 / RPC patch version 11,
+`sched_copy_experts` keeping the delivery's moe_cache-only body, the GDN snapshot-slot view beside the delivery's
+`n_rs_batch`, and one test-registration union.  Nothing was dropped: `preserve.py` reads **PASS** (261 FA
+instances / 365 files / 13 options / 154 `#define`s / 484 env names, **0 lost**), and a new per-merge line-level
+check — *a carry merge may only drop lines upstream itself dropped* — reads **72/72 clean**.  `llama-cli` and
+`llama-bench` build at A072.
+
+**Where it stopped, and why.**  `A073` = `239242322` (*ggml: compact bias on the existing `FLASH_ATTN_EXT`*) is
+the expected structural stop: it collides on the **`src[]` slot table** of the op the delivery re-implemented —
+the delivery's derived kq mask owns `src[6..8]` and upstream's indexed bias wants `src[6..7]` (`op_params[5]` and
+`src[9..10]` are free).  The commit was probed and **aborted** (nothing staged, `carry` back at `A072`), and the
+finding is written up in `DECISIONS.md` D101: 3 of its 4 conflicted files are pure unions, and **upstream's own
+HIP path declines the fused kernel for a bias-carrying node** (`has_indexed_bias → BEST_FATTN_KERNEL_NONE`) with
+only the CPU implementing the bias — so the union is a **slot relocation (~8 files, no kernel signature, no
+instance change)**, *not* the 261-instance rework D101 option 1 assumed.  **D101 is OPEN and the ladder waits on
+the maintainer's A or B answer.**
+
+**Two findings owed, neither blocking:** `87f816e87` (A071) brings upstream's opt-in `LLAMA_MOE_AMAX_SKIP` /
+`prec_src1 = BF16` policy into the tree, which no `ENVIRONMENT.md`/`DIAGNOSTIC.md` section catalogues yet (owed at
+the re-cut, and it belongs with D105 at ord 183); and after `e412c6f46` (A009) the delivery's `cparams.fused_lid`
+is read at three sites but can no longer be set false anywhere, so that arm is unreachable (no defect, an
+instrument gone inert).
+
+---
+
 ## 261130.003 (no release) — the re-base campaign is set up: the maintainer's PING-PONG ladder, a mechanically-guarded direction rule, and the collision surface measured
 
 The maintainer asked for a new `wip/` campaign **before** any climbing, using the procedure from their brief and
