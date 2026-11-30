@@ -41,11 +41,17 @@ tree has no such guard).  `DECISIONS.md` D111 characterises it and lists the thr
 **The A219 attempt is preserved on `rebase-261130/a219-try` = `8ec4700e2`** -- nothing is half-merged, and `carry` is
 green.
 
-**The next session's first action is the maintainer's answer to D111, not a command.**  If it is (a) the guard,
-the change is in `llama_memory_recurrent_context::get_rs_in_place()`; if (b) the kernel fix, the A/B is
-`test-backend-ops -o GATED_DELTA_NET` + `gate-prefill-logits.sh` on the 35B-A3B; if (c) defer, `A219` stays parked
-and the ladder continues at `A220` (`15fcfc735`).  After `A219` is settled the next stop is **`D106` = `a38695013`
-(ord 221)**, which is one hop further than it was last session.
+**The maintainer chose option (b) -- "fix it properly" -- and the session that took it MEASURED the candidates:
+none of them is a kernel guard.**  `GGML_CUDA_GDN_CHUNKED=0`, `GGML_CUDA_GDN_CHUNKED_BF16=0`, `LLAMA_RS_REPLAY=1` and
+`GGML_CUDA_DISABLE_GDN_CPY=1` all still read the degenerate text, so the chunked-GDN kernel is **not** the mechanism;
+forcing `in_place = false` ABORTS (a path that never existed before the hop), restoring the pre-hop reader under
+`!in_place` still moves the text, and default-initialising `rs_in_place`/`s_copy_rows` does not help either.  What is
+left is the hop's **graph-reuse integration** -- the five `can_reuse` conditions that compare `inp->rs_in_place`
+against a live `get_rs_in_place()` -- plus its `build_rs_inp_impl`/`build_rs` restructure against the delivery's
+hybrid builder and snapshot engine.  `D111` records all four exclusions: the work is a focused *port* of that
+integration (read those functions together, scope an `LLAMA_RS_IN_PLACE` arm to the shapes it can prove), not a
+kernel change.  If it is deferred instead, `A220` (`15fcfc735`) follows and the next stop is **`D106` =
+`a38695013` (ord 221)**.
 
 **`preserve.py`** (`TRAPS.md` T-43/T-44 -- pass the ladder position, never `master`'s tip):
 

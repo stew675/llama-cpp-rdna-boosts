@@ -832,6 +832,30 @@ everywhere -- a kernel change that owes an op-level A/B (`test-backend-ops -o GA
 `AGENTS.md` rule 13; or
 (c) **defer** `A219` entirely (leave it uncarried, record it as parked).
 
+**Measured in the session that took option (b)'s brief (2026-11-30, after the decision) -- every candidate mechanism below is EXCLUDED:**
+
+* `GGML_CUDA_GDN_CHUNKED=0`, `GGML_CUDA_GDN_CHUNKED_BF16=0` and `LLAMA_RS_REPLAY=1` all still read `4299d0132d2d`.  **So the
+  chunked-GDN kernel is not the mechanism**, and an RWKV-style read-then-write guard in it (option (b) as first
+  characterised) would fix nothing.  The GDN `-> cpy` cache fusion was already excluded
+  (`GGML_CUDA_DISABLE_GDN_CPY=1`, same text).
+* Forcing `in_place = false` in `build_rs` does **not** restore the reference either: it ABORTS.  That is a path that
+  never existed before `A219` -- `from_cache` (the plain, no-snapshot context) plus `!in_place` now inserts a *move*
+  cpy and hands the readers a cache view, whereas the pre-`A219` reader was always the gathered rows.
+* Restoring the pre-`A219` reader (the gathered view, no move cpy) under `!in_place` **still** reads
+  `4299d0132d2d`.  The reader choice is therefore not the mechanism.
+* Default-initialising `rs_in_place`/`s_copy_rows` and adding a null-safe `state_copy` fallback also reads
+  `4299d0132d2d`, i.e. the fields are genuinely set on this model's path and it is **not** an uninitialised-field
+  (r385 item 3) defect.
+
+**What that leaves.**  The remaining `A219` delta for a hybrid GDN model is its **graph-reuse integration** -- the five
+`can_reuse` conditions that now compare `inp->rs_in_place` against a *live* `get_rs_in_place()` -- plus the
+`build_rs_inp_impl`/`build_rs` restructure as it meets the delivery's hybrid input builder and snapshot engine.  So
+option (b) is still the right *direction* (make the in-place read usable), but it is a **focused port of `A219`'s
+integration against `llama_memory_hybrid` + the delivery's state consumers**, not a kernel guard: budget a session
+that reads `build_rs_inp_impl`, the five `can_reuse` bodies, `llm_build_delta_net_base::build_recurrent_attn` and the
+delivery's `s_copy`/`s_copy_extra`/`get_s_l` consumers together, with `LLAMA_RS_IN_PLACE` scoped to the shapes it can
+prove.  Nothing in this session changed the parked state below.
+
 **State while this is open.**  The ladder is stopped at `A219`: `rebase-261130/carry` is reset to
 **`0ff50c854`** (the `A218` merge, green, both H0 arms reproduce), and the A219 attempt is preserved for the decision
 on **`rebase-261130/a219-try`** = `8ec4700e2`.  Nothing is half-merged.
