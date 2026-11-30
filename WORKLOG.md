@@ -33,6 +33,12 @@ both informative, neither shipped:
    upstream's, a declaration whose scope spans 60 upstream lines, a `for (...)` header, a `continue` inside
    upstream's loop).  A fragment cannot be extracted without rewriting upstream's flow.
 
+3. **A third attempt, also reverted:** extracting the six runs of `create_tensor` that ARE self-contained blocks.
+   Each needs `(hparams, buft_list_layer, tn, buft&, flags, op, t_meta, …)` -- the method's own parameter list plus
+   its locals -- so the "free" move becomes a 6-8 parameter member per block, and the two `-ncmoe` runs still stay
+   behind as fragments.  The compiler named every parameter in one pass (that part works well), but the result is
+   *more* interface surface in upstream's method, not less.
+
 **So the honest completion criterion is "every self-contained block", not "zero delivery statements".**  The
 fragments *are* the seam, and the seam is what the design wants in the upstream file: one line to re-place.  The
 measured state is unchanged from `0979da764` (loader 2 486, tier 1 333 -- both green, `gate-host-pool` 59/59 on that
