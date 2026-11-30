@@ -59,8 +59,10 @@ reproduces `T` exactly" — is what was measured.
 
 **Where it goes next.**  `carry` was re-pointed at `recut` (same tree, new ancestry), so **Phase A resumes at ord
 `A074`**; the next expected decision stop is ord `079` (D102, GDN replay vs the delivery's snapshot rollback,
-still `OPEN` — read it before that merge).  **One item for the maintainer:** D110 — a hop is not a release, so if
-the revision counter should not advance per hop, say so and it is one `make-release.sh` run.
+still `OPEN` — read it before that merge).  **Settled by the maintainer (2026-11-30), recorded as D110:** the delivery revision **advances per hop**
+(`r384` at hop 1, `r385` at hop 2, …) — `release.json` is rewritten at each hop, so its base component and its
+revision move together; nothing is tagged until `H2`.  Also confirmed as policy: **`optional/0100`+`0101` are
+re-cut at every hop**, because `validate-set.sh` check 8 applies them strictly on the default tree.
 
 ---
 

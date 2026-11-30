@@ -318,7 +318,7 @@ sparse op form) and the census showing the chooser can reach it.  **Where.**  Th
 
 ---
 
-## D110 — the hop's delivery identity: a re-base hop rewrites `release.json`, so what is it called?  ·  **DECIDED FOR HOP 1 (reversible)**
+## D110 — the hop's delivery identity: a re-base hop rewrites `release.json`, so what is it called?  ·  **DECIDED 2026-11-30 (the maintainer): the revision ADVANCES PER HOP**
 
 **Claim.**  Phase B re-cuts `patches/` and Phase C runs `make-release.sh`, which rewrites `base`, `base_tree`,
 `tip`, `tree`, every artifact hash **and** `.release` (`v<blocks>-<base>-r<N>`).  A hop is **not** a release:
@@ -330,13 +330,11 @@ nothing is tagged, nothing is pushed, no image is published.  But `.release` can
 counter advanced by one (`AGENTS.md`: previous release revision + 1, read from `git tag --list 'v*-r*'`).
 `validate-set.sh` does not check the name; the tree/tip/base fields are what it (and CI) verify.
 
-**Why it may be the wrong call.**  If every hop takes a revision, a five-hop campaign burns five delivery
-revisions for one shippable change.  The alternative is to hold the counter (`-r383` with the new base, or a
-`-r384-wip` suffix) and let the campaign's final `H2` release take the next revision.
-
-**How to change it.**  One `make-release.sh --base 239242322 --base-tree … --tip … --tree … --release <name>`
-run plus the hop commit; the patches are untouched (`AGENTS.md` → *Revisions are ONE delivery track*).  **The
-maintainer's call, not blocking:** Phase A may resume with either name.
+**The answer (the maintainer, 2026-11-30, verbatim):** *"Moving the release version is fine for tracking
+purposes."*  So **every hop advances the revision** — hop 1 is `r384`, hop 2 will be `r385` — because
+`release.json` is rewritten at each hop and its base component has moved.  This is bookkeeping, not a release:
+`.release` is still not tagged until `H2`.  A hop that does **not** re-cut (an `A`-only session, or one that
+stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 
 ---
 
@@ -357,8 +355,9 @@ maintainer's call, not blocking:** Phase A may resume with either name.
    patches **loses all three** and still prints a matching tree only if they are added back; the tree oracle is
    what catches it.  This is the general shape of a carry-resolved hop: *the merge is not the artifact, the
    re-homed block is.*
-3. **The optional artifacts `0100`/`0101` must be re-cut at every hop**, not at `H2` only: `validate-set.sh`
-   applies each of them **strictly** on the default tree (check 8).  Both re-applied with `git am -3` on the new
+3. **The optional artifacts `0100`/`0101` must be re-cut at every hop**, not at `H2` only — **confirmed as
+   policy by the maintainer, 2026-11-30** — because `validate-set.sh` applies each of them **strictly** on the
+   default tree (check 8).  Both re-applied with `git am -3` on the new
    tree without a conflict this hop (8 and 12 files), and `make-patches.sh --optional` requires each artifact's
    commit to be a **child of the default tip**, so the "alone" trees need their own branch off the tip — the
    cumulative tree is a third commit on top of `0100`.  Recorded here because `make-patches.sh`'s usage line
@@ -391,4 +390,4 @@ maintainer's call, not blocking:** Phase A may resume with either name.
 | D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
 | D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision) | — |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
-| D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED FOR HOP 1, reversible** — `v18-239242322-r384`; the maintainer may hold the counter for the campaign's final release | hop 1 (C1) |
+| D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |

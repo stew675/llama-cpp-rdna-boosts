@@ -25,10 +25,11 @@ re-pointed at `recut` — same tree, new ancestry — so **Phase A resumes at or
 bounded snapshot rollback) *before* merging it; it is still `OPEN`, and an `OPEN` entry at your stop point means
 stop and ask.
 
-**One item awaits the maintainer, and it blocks nothing:** D110 — a hop is not a release, so `release.json`'s
-identity was taken as `v18-239242322-r384` (previous + 1).  If the counter should be held for the campaign's final
-release instead, that is one `make-release.sh` run and the hop commit; **do not** treat it as a reason to stop the
-ladder.
+**Settled at hop 1, so do not re-ask:** D110 — **the delivery revision advances per hop** (the maintainer,
+2026-11-30), so a hop that reaches `C1` re-cuts `release.json` with `r<previous+1>` (hop 1 = `r384`, hop 2 =
+`r385`).  An `A`-only session, or one that stops before `B`/`C`, leaves `release.json` untouched.  Also confirmed:
+**`optional/0100`+`0101` are re-cut at EVERY hop**, not only at `H2` (`validate-set.sh` check 8 applies them
+strictly).
 
 The facts to carry into the next hop: the attribution method, the orphan-split rule (the r383 chain splits
 multi-line constructs across blocks and those commits do not compile — give the whole construct to the earliest

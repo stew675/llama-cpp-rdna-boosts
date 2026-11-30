@@ -257,4 +257,4 @@ green; `preserve.py` PASS; closure 0.  **No gate is re-run at this hop and none 
 | RDNA2 / gfx1036 arms | no hardware attached | campaign end |
 | `0300`'s disposition | a block decision (D108) | the maintainer, at the last hop |
 | `LLAMA_MOE_AMAX_SKIP` in `ENVIRONMENT.md`/`DIAGNOSTIC.md` (AGENTS rule 9) | carried in by A071 (`87f816e87`) and still uncatalogued; the classifier belongs with D105 (ord 183) | the D105 hop |
-| the hop's `release.json` identity revision (`v18-239242322-r384`) | named by this session (D110); a hop is not a release, so the maintainer may prefer to hold the counter and name the final release differently | the maintainer, any time (one `make-release.sh` run) |
+
