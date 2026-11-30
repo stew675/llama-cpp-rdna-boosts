@@ -13,7 +13,7 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A183` are carried; the ladder is STOPPED at `A184` = `b671865c7`** (the `ggml-cuda.cu` fusion split, which is a re-home of block 10's dispatcher)
+## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A183` are carried; the next work is `A184` (clean ui) then `A185` = `b671865c7`, the `ggml-cuda.cu` fusion split — a re-home of block 10's dispatcher**
 
 **`A080`-`A183` are carried.**  `rebase-261130/carry` = **`d1cfc0a46`** (`A183`, tree **`30d48203d`**), clean, no
 `MERGE_HEAD`; the last upstream commit carried is `09c141064`.  `A160` landed as `7d7198dd2`, and the eleven
@@ -51,9 +51,10 @@ it before the fused GLU path, both MMVF/MMVQ **fusion** predicates refuse it (so
 so existing instantiations keep their positions, and `mmvf_src1_ok()` is the one rule shared by the `mul_mat_id`
 dispatch and `mul_mat_id_needs_sync`.  `LLAMA_MOE_AMAX_SKIP` is now catalogued (`DIAGNOSTIC.md` 36).
 
-**NEXT ACTION — no OPEN entry blocks the next hop; the stop is a STRUCTURE judgement, not a decision:**
+**NEXT ACTION — no OPEN entry blocks the next hop (D106/ord 221 is the next one).  The immediate work:**
 
-* **`A184` = `b671865c7`** (*CUDA: move the fusion code out of `ggml-cuda.cu`*, ord 185, **+76/-2434**) is
+* `A184` = `8c6418001` (*ui: read the Enable MCP setting through one getter*) — clean, UI only;
+* **`A185` = `b671865c7`** (*CUDA: move the fusion code out of `ggml-cuda.cu`*, ord 185, **+76/-2434**) is
   upstream doing what this delivery already did in block 10: it deletes the inline fusion dispatcher the delivery
   re-homed into `ggml-cuda-try-fuse.cu` and moves it to `ggml-cuda-fuse.cu`.  Expect the merge to be almost
   entirely "ours deletes what upstream deletes" plus upstream's new file, and expect the *capability* deltas it
