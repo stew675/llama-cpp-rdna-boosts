@@ -166,9 +166,29 @@ One `git am` commit per row, applied in filename order: `0000`-`0017` then `0300
 `0100`/`0101` are **not** in this table and never in the default apply -- see
 [`optional/README.md`](optional/README.md).  **Since r383 a block is a LAYER**: the label names the
 highest-level feature the layer carries, its content is that layer plus whatever foundational
-infrastructure the feature needs, and one TU may receive hunks from several blocks (so the per-feature
-detail lives in the layer sections of [`patches/README.md`](patches/README.md), which this table's
-block number links to).  The r382 feature-block notes are kept there too, under the old numbering.
+infrastructure the feature needs, and one TU may receive hunks from several blocks.  Each row links the
+block's section in [`patches/README.md`](patches/README.md), which lists what that block **adds** (its
+translation units, knobs, invariants and gate); the long-form per-feature notes and the amendment history,
+under the r382 numbering, are in
+[`archive/docs/patch-notes-history.md`](archive/docs/patch-notes-history.md).
+
+**What the `layer` column means (`F0`-`F7`).**  A layer is a **dependency rank**, not a subsystem grouping: layer
+`F(k)` may reference only `F(0..k-1)` — no block may use a symbol, header, field, `#define`, option or variable a
+LATER block introduces (checked mechanically by `scripts/check-block-closure.py`, 0 rows at r383).  That property is
+what makes each block independently applicable and independently testable.  **`F` is for Foundation**, not Layer:
+the model is a stack of foundations (`wip/patch-restructure/FOUNDATIONS.md`), and the letter names what a position
+in the stack *is*; `L0`-`L7` would say the same numbers and nothing more.
+
+| layer | what it owns | blocks |
+|---|---|---|
+| **F0** | ggml core plumbing: the iface slots upstream lacks, the split-axis vocabulary, the shared `#define`s, the allocator's dependency surface, cross-backend consistency | `0000` |
+| **F1** | CUDA backend scaffolding: the context additions, `common.cuh` helpers, the pool/slab/arena (called *down* into by everything), graph capture/replay, the staging transport, the dispatcher extension point | `0001`, `0002` |
+| **F2** | the quantize and dispatch **API**: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures (signatures here, kernels in F3) | `0003` |
+| **F3** | the kernel families — where most of the code lives, because kernels are the product | `0004`-`0010` |
+| **F4** | the fusion extension: the ordering TU, the matchers, the kill switches, the upstream anchors — arms only, no kernels | `0011` |
+| **F5** | the model/loader/graph/context seams: one registration line plus one handler call per site | `0012`, `0013` (`F5/F6`) |
+| **F6** | the runtime features: streamed KV, the UMA GTT expert store / `-lme`, the server, the speculator, the CLI/args surface | `0013`-`0017` |
+| **F7** | docs and the env catalogues, incl. the three generated tool docs | `0017` (`F6/F7`) |
 
 | patch | layer | what the layer carries |
 |-------|-------|------------------------|

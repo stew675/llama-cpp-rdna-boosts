@@ -86,6 +86,37 @@ cache's engine core; `0012` is the seam layer, so it carries the largest file se
 ---
 
 
+### What the layer column means (`F0`-`F7`)
+
+A **layer** here is a **dependency rank**, not a subsystem grouping: layer `F(k)` may reference only `F(0..k-1)`,
+and the rule is mechanical — *no block may reference a symbol, header, struct field, `#define`, CLI option or
+environment variable that a LATER block introduces* (`scripts/check-block-closure.py`; the r383 set reads 0).  That
+one property is what makes a block independently applicable and independently testable, and it is what keeps a rung's
+gates from being vacuous.  The model, with the measured reasoning, is
+[`../wip/patch-restructure/FOUNDATIONS.md`](../wip/patch-restructure/FOUNDATIONS.md).
+
+**`F` stands for Foundation, not Layer.**  The model is a *stack of foundations*: the rule is written
+"`F(k)` may reference only `F(0..k-1)`", and the letter is meant to say what a position in the stack *is* — a
+foundation something else is built on — rather than what ordinal it happens to have.  (`L0`-`L7` would say the same
+numbers and nothing else; every measurement, table and tool in the re-cut is written in `F`, so renaming would cost
+a full cross-reference sweep for no gain in meaning.)
+
+| layer | what it owns | blocks |
+|---|---|---|
+| **F0** | **ggml core plumbing**: the iface slots upstream does not have (stage/gather hooks, the `moe_cache_*` hook family, the `graph_optimize` parameter block), the split-axis vocabulary, the shared `#define`s, the allocator's dependency surface, and the cross-backend consistency rules.  Deliberately small and boring, so no later layer has to reach into upstream's core files. | `0000` |
+| **F1** | **CUDA backend scaffolding**: the delivery's `ggml_cuda_context` additions, `common.cuh`'s helpers, the pool/slab/arena (upstream has no equivalent — everything calls *down* into it), graph capture/replay, the staging transport, and the single dispatcher extension point. | `0001`, `0002` |
+| **F2** | **quantize and dispatch API**: the `quantize` surface (`type_src1`, `n_chunks`, the GLU quantizers) and the **signatures** of mmq/mmvq/mmvf — signatures here, kernels in F3. | `0003` |
+| **F3** | **kernel families** — where almost all the code lives, because kernels are the product.  One family per TU set, no cross-family calls, only downward into F1/F2. | `0004`-`0010` |
+| **F4** | **the fusion extension**: the ordering TU, the dispatcher's own matchers and the fusion kill switches, plus the anchor lines in upstream's fusion file.  Arms only — no kernels (they are F3), no new mechanism. | `0011` |
+| **F5** | **model / loader / graph / context**: the seams in `llama-model*`, `llama-graph*`, `llama-context*`, the cparams and the loader — one registration line plus one handler call, handler in a delivery TU.  The worst contention in the set. | `0012`, `0013` (`F5/F6`) |
+| **F6** | **runtime features**: streamed KV, the UMA GTT expert store / `-lme` budget, the server, the speculator, and the CLI/args surface. | `0013`-`0017` |
+| **F7** | **docs and env catalogues**: `ENVIRONMENT.md`/`DIAGNOSTIC.md` and the three **generated** tool docs. | `0017` (`F6/F7`) |
+
+Read down the column as "how low can this code sit": a change belongs in the lowest layer that can own it, so that
+the code above it never has to move again on a re-base.
+
+---
+
 ## The blocks, one section each
 
 Sizes are the block's `git diff` line counts against its parent.  **Contents** lists what the block *adds* with a
