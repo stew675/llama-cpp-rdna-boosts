@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.034 (r382) -- T7: the block-inversion decision is TAKEN -- option (c), ONE documented row, and the writer-driven pool filed as `TODO` #400
+
+The one illegal edge the split exposes is `park_move` (block 12) calling block 14's `kv_pool_invalidate()`: parking
+is a 0012 feature **end to end** (mechanism *and* callers -- `common/common.cpp`'s `common_memory::seq_park`/`can_park`
+and the server's `LLAMA_SERVER_PARK_IDLE_SLOTS` are all added by patch 0012), while the attendance pool is 0014's.
+The other direction (0014 reading `park_bound`) is legal, so it is **one** edge, not two.
+
+Options measured and ranked (`TASKS.md` T7): **(a) parking into 0014 is rejected** -- the callers are `common/` and
+the server, so the mechanism cannot move without either inverting the edge or putting server code in a KV-placement
+block; **(b) moving the `park_bound` readers down is pointless** -- legal already, and it would leave window/ring code
+dead in a lower rung; **(c) one register row** keeps every block's contents honest and still lets `--strict` read
+zero unexplained.  **The maintainer took (c).**
+
+Shipped: `patches/BLOCK-CLOSURE-ALLOW.tsv` (new; the checker's decision register, with the row and its full reason),
+and **`TODO` #400** for the only option that would delete even that row -- make block 14's pool **writer-driven** (a
+cell/page write stamp instead of being told), whose oracle is `gate-kv-residency.sh`'s pool arms (the r363
+stale-page class is exactly this failure mode) plus `gate-prefill-logits.sh` on the QSA shape.
+
+Next in T7: the block SPLIT of the four seam TUs (3-way / 2-3-way / 2-way / clean), then the chain at
+`release.json.base`, `make-patches.sh`, `make-release.sh`, `validate-set.sh` + `check-rung-file-sets.py` per rung, and
+`BLOCK_CLOSURE_STRICT=1` at zero unexplained.
+
 ## 261129.033 (r382) -- **T5 is DONE** (maintainer's declaration) and T7 opens with its blocking measurement: the seam TUs must be split along BLOCK lines
 
 **T5 closed.**  Eleven shipped slices moved **2 442 delivery lines** out of upstream's F5/F6 files into four seam TUs,

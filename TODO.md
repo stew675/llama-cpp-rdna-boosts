@@ -45,6 +45,23 @@ left in this file.  The r236 re-base
 
 ## The open list
 
+### #400 — block 14: make the attendance pool's invalidation WRITER-DRIVEN, so the one 0012→0014 edge disappears
+
+The block-closure register (`patches/BLOCK-CLOSURE-ALLOW.tsv`) carries **one** row: parking (block 12) calls block
+14's `kv_pool_invalidate()` because a `park_move` rewrites cells on the device and the pool's residency claims must
+be dropped.  It is the only edge between the two blocks, and it exists because the pool is *told* about an in-place
+rewrite.
+
+The layering-clean fix: 0014's pool learns it itself — stamp each cell (or the page) with the write epoch the writers
+already maintain, and let the resolver treat a stamp mismatch as a miss.  Then `park_move`, the K-shift and a state
+restore all stop calling into block 14, and the row is deleted in that commit.
+
+Cost/risk: it changes *when* a pool page is considered resident, so the oracle is `scripts/gate-kv-residency.sh`'s
+pool arms (the `bad 0` / stale-page class from r363 is exactly this failure mode) plus `gate-prefill-logits.sh` on
+the QSA shape.  Not a re-cut step: do it as its own block-14 amendment, with the allowlist row removed in the same
+change (the register must not accumulate exceptions).  Raised by `wip/patch-restructure` T7 (WORKLOG 261129.034).
+
+
 **`2026-11-23` housekeeping -- the block-17 rows were RETRACTED (the maintainer's decision).**  Every row whose
 subject was the **two-arm server** left this file: `#364`, `#365`, `#366`, `#367`, `#368`, `#370`, `#371`, `#372`
 and `#374`.  The feature is **withdrawn from the delivery** (r352) and is now a **standalone, self-contained
