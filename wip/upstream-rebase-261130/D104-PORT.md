@@ -106,6 +106,45 @@ instantiates per (`type_K`, `type_V`) pair with every head size inside the TU �
 delivery's kernel needs a second type parameter (K and V can then differ, which upstream's iterator already
 expects).
 
+### Measured build cost of the two structures (2026-11-30, this box: 32 cores, ROCm 10.2 gfx120X, `CCACHE_DISABLE=1`, single TU at a time, nothing else running)
+
+Single-TU costs, measured from the existing build's own compile commands (`compile_commands.json`), not estimated:
+
+| TU measured | time | peak RSS |
+|---|---|---|
+| one delivery **mma** TU (1 head size, 1 ncols shape, the 7 native-KV arms + staged kernel) — hsk 256 | **32.7 s** | 0.50 GB |
+| one delivery **mma** TU — hsk 512 (the heaviest head) | **32.4 s** | 0.64 GB |
+| one delivery **tile** TU (1 case, 1 type) | **8.5 s** | 0.21 GB |
+| one **tile** TU in the ported typed form (**12 head sizes, 1 type pair**) | **68.5 s** | 0.68 GB |
+| one **vec** TU (3 cases) | **3.0 s** | 0.19 GB |
+
+Totals at the **shipped `GGML_CUDA_FA_QUANTS` default** (9 diagonal pairs — `q4_0-q4_0 … f8_e4m3-f8_e4m3`, read
+from `build-rocm/CMakeCache.txt`, *not* `all`):
+
+| family | today (delivery) | ported (typed tile + typed mma) | delta |
+|---|---|---|---|
+| tile | 9 pairs × 12 heads = 108 TU × 8.5 s ≈ **918 s** | 9 pair-TUs × 68.5 s ≈ **617 s** | **−33 %** (fewer header parses) |
+| mma (runtime-typed, as ported in F-B) | 162 TU × 32.5 s ≈ **5 265 s** | *unchanged* | 0 |
+| mma if it were per-pair typed | — | 9 pairs × 21 ncols ≈ 189 TU × ~42 s ≈ **7 900 s** | **+50 %** |
+| vec | 81 TU × 3.0 s ≈ **243 s** | 81 × 3.0 ≈ **243 s** | 0 |
+| **total, single-core** | ≈ **6 430 s (107 min)** | ≈ **6 690 s (112 min)** with F-B, **8 760 s (146 min)** with typed mma | **+4 %** / **+36 %** |
+| **wall at `-j32`** (0.5-0.7 GB/TU ⇒ ~21 GB concurrent, fits the 46 GiB box) | ≈ **3.4 min** | ≈ **3.5 min** / **4.6 min** | **+~10 s** / **+~80 s** |
+
+With `GGML_CUDA_FA_QUANTS=all` (81 pairs): typed mma = 1 701 TU ≈ **20 h** single-core, today's runtime-typed mma at
+`all` = 9 × 162 = 1 458 TU × 32.5 s ≈ **13 h** — i.e. `all` is ~1.5× either way, and **`all` is already a 13-hour
+configuration today**, so it is not a cost the typing introduces.
+
+**Correction to F-B's earlier wording (mine, from the S1 commit).**  I wrote that per-pair mma instances would be
+"~1700 TUs, ~100× the compile volume".  The count is right for `all` and the **multiplier is not**: at constant
+type support the typed form is only **~1.2-1.6×** the mma compile volume (≈ +1.5 min of wall time at the shipped
+default, ≈ +5 min at `all`), because today's TU already instantiates seven native-KV loader arms where a typed TU
+instantiates ten head sizes of one pair.  **So compile time is NOT the reason to keep the runtime mma dispatch** —
+the reasons are (a) T-30's fidelity: the typed form moves the loader specialisation boundary, which is the exact
+thing the delivery's `__noinline__` split protects and which the 134-shape A/B must read, and (b) effort: the
+delivery's native BF16/quantized staging arms would each have to be re-expressed as typed specialisations.  Per-pair
+typed mma is therefore **affordable** and remains a live option; it is a correctness-risk/effort trade, not a build
+cost one.
+
 **F-B · The mma family CANNOT take per-pair instances without a ~1700-TU explosion — its native-KV read is a
 runtime dispatch by design (T-36).**  The delivery's mma kernel is **one instantiation per
 `(DKQ, DV, ncols1, ncols2, …)`** that handles *every* K/V type at run time: `flash_attn_ext_f16_load_tile` branches
