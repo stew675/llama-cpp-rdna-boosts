@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.002 (r383) — r383 IS LIVE: the delivery repo, the tag and the GitHub Release are published, and the fork's `rdna-boosts` is refreshed to `.tip`
+
+The maintainer's go-ahead ("we're good to go live with r383").  Every publish step in `AGENTS.md`'s Pushing policy,
+in order, with what each one proved:
+
+| step | result |
+|---|---|
+| `git push origin main` | `db1aedad..ca4796c0` (45 commits — the whole campaign) to `github.com:stew675/llama-cpp-rdna-boosts`; the `main` **Validate delivery set** run: **success** |
+| `git push origin v18-919794500-r383` | new tag; **Validate delivery set** on the tag: **success** (1 m 4 s); **Release patch set**: **success** (15 s) |
+| GitHub Release assets | `patches.tar.gz` (2 403 830 B), `rdna-boosts-all.patch` (7 325 295 B), `release.json` (3 606 B), `SHA256SUMS` (3 013 B) — all uploaded |
+| `scripts/fork-refresh.sh --gates --push` | re-cut from `919794500`, applied tree **`585cce84…`** == `release.json.tree`, `check-shlib-symbols` green, `gate-prefill-logits.sh` **0.000000 / 100.000 %**, then `force-with-lease` **`a3ca9de0a…f584ff670`** to `git@github.com:stew675/llama.cpp.git` |
+| the `.tip` contract | `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` → **`f584ff670…`** == `release.json.tip` |
+| container images | **OWED — the worker has not run yet.** `scripts/build-containers.sh --verify-only` reads **8 missing, 15/23 present**: the moving `rocm-*` tags still carry r382 and every `*-v18-919794500-r383` tag is `manifest unknown`. The off-host watcher (`cron` every 10 min on `radiance`, `~/.cache/rdna-containers/watch.log`) last polled at **07:00** with "up to date (r382)"; the tag landed at **07:06**, so the next poll starts the build. Re-run `--verify-only` after it reports, and do **not** infer publication from the worker's exit status (issue #364) |
+
+**Two honest notes on the gate ledger.**  (a) The re-cut's `--gates` ran the shared-library symbol check and the
+prefill-logit KLD point; the **MTP adaptive protocol A is NOT re-run** — it needs a model + draft choice and ~30 min,
+and r383 ships **no decode or fusion change** (the tree is bit-identical in behaviour to r382, which carried its own
+MTP run); `fork-refresh.sh` printed the canonical command if it is wanted for the record.  (b) The ladder's heavier
+gates (`gate-host-pool.sh`, `gate-kv-residency.sh`, `gate-park-idle-slots.sh`, `gate-host-read-transport.sh`) were run
+on **this exact tree** at 261129.035 (59/59, PASS/PASS, PASS, 30/30) and the re-cut moved no byte of it, so they are
+cited, not re-run.
+
 ## 261130.001 (r383) — the user-level check: `~/llama.cpp` is a consumer's r383 checkout and its `build-rocm` serves; the parked re-base ladder is deleted
 
 The maintainer asked to see the delivery the way a consumer does: `~/llama.cpp` at the reference base with the r383
