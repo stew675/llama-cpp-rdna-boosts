@@ -30,13 +30,26 @@ in order, with what each one proved:
 | the `.tip` contract | `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` → **`f584ff670…`** == `release.json.tip` |
 | container images | **OWED — the worker has not run yet.** `scripts/build-containers.sh --verify-only` reads **8 missing, 15/23 present**: the moving `rocm-*` tags still carry r382 and every `*-v18-919794500-r383` tag is `manifest unknown`. The off-host watcher (`cron` every 10 min on `radiance`, `~/.cache/rdna-containers/watch.log`) last polled at **07:00** with "up to date (r382)"; the tag landed at **07:06**, so the next poll starts the build. Re-run `--verify-only` after it reports, and do **not** infer publication from the worker's exit status (issue #364) |
 
-**Two honest notes on the gate ledger.**  (a) The re-cut's `--gates` ran the shared-library symbol check and the
-prefill-logit KLD point; the **MTP adaptive protocol A is NOT re-run** — it needs a model + draft choice and ~30 min,
-and r383 ships **no decode or fusion change** (the tree is bit-identical in behaviour to r382, which carried its own
-MTP run); `fork-refresh.sh` printed the canonical command if it is wanted for the record.  (b) The ladder's heavier
-gates (`gate-host-pool.sh`, `gate-kv-residency.sh`, `gate-park-idle-slots.sh`, `gate-host-read-transport.sh`) were run
-on **this exact tree** at 261129.035 (59/59, PASS/PASS, PASS, 30/30) and the re-cut moved no byte of it, so they are
-cited, not re-run.
+**MTP adaptive Protocol A: RUN, and PASS on every rule** (asked by the maintainer afterwards — the first version of
+this entry said it was skipped, which read as a defect; nothing was broken and `Qwen3.8-27B-UD-Q4_K_XL` was never
+removed).  Canonical `benchmarks/mtp-adaptive-methodology.md` §Protocol A command, `--predict 3000`, seed 42, temp 0,
+1 GPU `-sm layer`, bf16 KV, `ROCBLAS_USE_HIPBLASLT=0`; r383 = `~/llama.cpp/build-rocm/bin/llama-cli` (`f584ff670`),
+r382 = `~/llama-r382-ref/build-rocm/bin-r382-ref/llama-cli`:
+
+| rule | measured |
+|---|---|
+| 0 length | `--predict 3000` (floor 2 000) ✓ |
+| 1 acceptance (`-lv 4`) | **draft acceptance 0.52801** (1 838 accepted / 3 481 generated), `acc per pos = (0.721, 0.506, 0.357)` — pos-1 0.721 ≫ 0.45 ✓ (a collapse to 0.0 would be verify/logit divergence) |
+| 2 MTP must not lose to plain | **`draft-mtp` 53.4 t/s vs `none` 31.0 t/s = 1.72×**, same prompt/prompt-t/s (1 212 vs 1 275) ✓ |
+| 3 same-seed determinism vs the previous release | `12331 chars sha=eace21fc3399` on **both** builds, both spec types ✓ |
+| 4 purity `none == draft-mtp` (n_max <= 7) | **byte-identical**: the same `12331 chars sha=eace21fc3399` in all four arms (r382 none / r382 draft-mtp / r383 none / r383 draft-mtp) ✓ |
+
+Logs: `~/.cache/rdna-boosts/t7/mtp/` (`A1-none-lv4.log`, `A2-draft-lv4.log`, `r38{2,3}-text-{none,draft-mtp}.log`).
+
+**One honest note on the rest of the ledger.**  The re-cut's `--gates` ran the shared-library symbol check and the
+prefill-logit KLD point; the ladder's heavier gates (`gate-host-pool.sh`, `gate-kv-residency.sh`,
+`gate-park-idle-slots.sh`, `gate-host-read-transport.sh`) were run on **this exact tree** at 261129.035 (59/59,
+PASS/PASS, PASS, 30/30) and the re-cut moved no byte of it, so they are cited, not re-run.
 
 ## 261130.001 (r383) — the user-level check: `~/llama.cpp` is a consumer's r383 checkout and its `build-rocm` serves; the parked re-base ladder is deleted
 
