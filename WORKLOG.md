@@ -79,6 +79,18 @@ not fence the destination).  Upstream can drop the synchronize because its async
 pipeline parallelism; the source side is the delivery's own pinned-ring snapshot, this is the destination side.
 Both answers are written out in `DECISIONS.md` D103, with the measurement that would retire either one.
 
+**The ruling, and what it changed (`8b9a7f94c` in `~/llama.cpp`).**  On Q1 the maintainer ruled: *"if there is no
+measured performance benefit of keeping it, then retire it"* — so **`GGML_SCHED_EVENTS` is retired**: the scheduler
+now creates its per-backend events only when it has more than one graph copy (upstream's own condition), and a
+single-copy configuration takes the `ggml_backend_synchronize()` fallback.  Three consequences worth recording:
+the fallback is **stronger** ordering than the event wait, so the direction cannot break the pre-r12 `-sm layer` +
+host-expert ordering the switch was introduced for; it **deletes a fork-only delta** (the next re-base inherits one
+hunk less); and it is a *delivery* change outside a merge, so it owes a `patches/FILE-SET-RETIREMENTS.tsv` row at the
+next re-cut (block `0000`'s region — the scheduler's per-copy event plumbing).  Verified after the change: whole set
+builds, same-seed text unchanged (`1c5d32ac537d` on the 1-GPU `-sm layer` and the 3-GPU `-sm tensor` arms), and the
+retired default re-measured at **1704.62 ± 2.81 t/s** on the 1-device pp2048 shape (the old "off" arm's 1703.81 ±
+3.02).  `DIAGNOSTIC.md` §2's row is marked **retired (r385)** with the numbers and the reason.
+
 **Also this session:** gate 47 (`gate-optional-build.sh`) run on the hop-2 optional tree — **PASS** (367 s, the
 cumulative tree `513dde306` builds), closing the r370-class obligation that a re-cut of `optional/` otherwise leaves
 to the consumer.

@@ -23,7 +23,10 @@ probed and aborted cleanly — nothing is half-resolved, no branch was created.
   names the hop-**2** re-cut (`aa463c85b`, tree `2026bee3d`) — it is one hop stale by design; the next `B` run
   re-cuts at the stop commit.
 * `release.json` = **`v18-d35dc4d9e-r385`** and `patches/` = hop 2's re-cut: **unchanged by this session** (an
-  `A`-only session takes no revision, D110).
+  `A`-only session takes no revision, D110).  **One delivery change is waiting to be re-cut:** `GGML_SCHED_EVENTS`
+  was retired (`8b9a7f94c`, the maintainer's D103 ruling), so the next `B` must add a
+  `patches/FILE-SET-RETIREMENTS.tsv` row for it (block `0000`'s region) or `check-rung-file-sets.py` reads the
+  env-var loss as unexplained.
 * The climb: 30 colliding commits, **25 clean / 4 unions / 1 port+guard**, `preserve.py` **PASS** (0 lost, 485 env
   names), whole-set build green, and **H0 text byte-identical to the re-cut tree** (`100 chars sha=1c5d32ac537d` on
   a 1-GPU `-sm layer` and a 3-GPU `-sm tensor` arm, on both builds), `check-gpu-faults.sh` clean.

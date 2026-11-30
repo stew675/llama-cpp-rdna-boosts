@@ -352,6 +352,16 @@ top of the delivery's ring (which is the backend's `set_tensor_async`, i.e. what
    delivery's `|| sched_events`** — it costs nothing measurable in either live shape, and retiring it is a one-line
    change that needs no hop if a shape ever shows a gain.  (`DIAGNOSTIC.md` also records it as the pre-r12
    garbage-prefill workaround, fixed but kept as a kill-switch.)
+
+   **THE RULING (the maintainer, 2026-11-30, verbatim): *"If there is no measured performance benefit of keeping it,
+   then retire it."***  Done in the fork tree as `8b9a7f94c`: the events are created only at `n_copies > 1`
+   (upstream's own condition), a single-copy configuration takes the `ggml_backend_synchronize()` fallback, and the
+   getenv is gone.  Retiring is the **conservative** direction — the fallback synchronizes more, never less, so the
+   pre-r12 `-sm layer` + host-expert ordering this switch was introduced for cannot be broken by it — and it deletes
+   a fork-only delta.  `DIAGNOSTIC.md` §2's row is marked *retired (r385)* with the numbers.  Verified: build green,
+   same-seed text unchanged (`1c5d32ac537d`), retired default re-measured **1704.62 ± 2.81** t/s on the 1-device
+   pp2048 shape.  **The next re-cut owes a `patches/FILE-SET-RETIREMENTS.tsv` row** for the retired env var (block
+   `0000`).
 2. **The `llama-context.cpp` synchronize removal.**  **ANSWERED from the code 2026-11-30: the delivery DOES rely on
    it, so the bracket stays.**  It is the DESTINATION-side guard for a graph-input write on a **reused** graph:
    `process_ubatch`'s reuse path calls `res->set_inputs(&ubatch)`, which writes into the input tensors' device memory,
