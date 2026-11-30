@@ -76,6 +76,15 @@ of 282 + 289 + 230) extends classes that are **upstream's** and declared in the 
 the upstream code below it.  Each needs a *declaration or an upstream method's flow* moved, i.e. a re-expression of
 upstream code — outside this campaign's scope by rule 13.
 
+**The remainder by HUNK SIZE (all four files, `diff -U0`): 327 hunks — 9 ≥100 lines, 8 at 50-99, 22 at 25-49, 46 at
+10-24, and 242 UNDER 10 lines.**  The 9 big ones are the closed doors plus `process_ubatch`; so what is actually
+left to buy is ~12 hunks of 25-99 lines and **288 hunks under 25 lines, 242 of them under 10** — the same shape
+`common/arg.cpp` has, where `T5-INVENTORY.md` §3 already concluded that *contention is inherent and there is nothing
+to move*: a 5-line splice has no body to extract, and a member wrapper would cost more interface than the lines it
+removes.  **That makes "T5 complete" a decision, not a measurement** (the maintainer's call, exactly like §3's):
+either the 288 small splices are inherent (recommended — then T5 closes after the ≥25-line ones), or they are worked
+one at a time.
+
 **So the remainder is one shape only: a self-contained sub-block inside an upstream method.**  The recipe that has
 worked (six times now): read the block, list what it reads from before / defines for after, extract it to a member
 in the matching seam TU, let the compiler name the interface, gate with that feature's own gate.  Suggested order by
