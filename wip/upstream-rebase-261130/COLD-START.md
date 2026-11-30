@@ -51,8 +51,16 @@ mechanically from the old/new generator output, and upstream's 21 typed f16-f16 
 `pipeline_parallel` bracket), D104 (option 1, typed instances for both families, land as measured) and the docs
 convention (decisions recorded in substance, never quoted).
 
-**`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream (`--after
-c94333133 <carry>` while the ladder is still based on `c94333133`), never `master`'s tip.
+**`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream, never `master`'s
+tip.  **The ladder position is now `94a1e4b72`** (it was `c94333133` while `A159` was in flight), so the next hop is
+
+```
+wip/upstream-rebase-261130/preserve.py --before 94a1e4b72 f233a3137 --after 94a1e4b72 <new carry>
+```
+
+and the pairing advances with every hop that lands.  Its verdict semantics changed at this landing: a `RENAMED`
+line has been PROVED reachable, a `LOST` line is a stop, and an `UNREACHABLE` line is dead weight to remove (see
+`preserve.py`'s docstring and `DECISIONS.md` D104 "LANDED").
 
 ## Where the ladder was at the end of the hop-1 carry session (2026-11-30, superseded by the section above)
 
