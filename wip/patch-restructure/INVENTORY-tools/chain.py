@@ -295,6 +295,7 @@ def fixpoint(out_add, out_det, orc, rounds, anchors, layer_and_block, sym_block_
         return ORD.get(b, 99)
 
     det = [list(d) for d in out_det]
+    content_block = [d[0] for d in det]          # before rule (a) touches anything
     text, mentions, own_def = [], [], []
     for d in det:
         line = d[7]
@@ -347,7 +348,7 @@ def fixpoint(out_add, out_det, orc, rounds, anchors, layer_and_block, sym_block_
         for i, d in enumerate(det):
             for t in set(TOKEN.findall(strip_strings_or_plain(d[7]))):
                 if orc.def_owner.get(t):
-                    sym_users[t].add(d[0])
+                    sym_users[t].add(content_block[i])   # the CONTENT owner, not the arrival block
         for i, d in enumerate(det):
             s_name = own_def[i]
             if not s_name or s_name not in sym_users:
@@ -356,6 +357,7 @@ def fixpoint(out_add, out_det, orc, rounds, anchors, layer_and_block, sym_block_
             if rank(earliest) < rank(d[0]):
                 d[0] = earliest
                 moved_b += 1
+                content_block[i] = earliest
         # (b) re-reads `d[0]`, so `sym_users` must be refreshed for the next round
         sym_users.clear()
         print(f"  fixpoint round {rnd + 1}: uses moved {moved_a}, declarations moved {moved_b}, "

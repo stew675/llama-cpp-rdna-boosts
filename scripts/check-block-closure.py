@@ -107,6 +107,7 @@ def parse_patch(path):
 # --- a name is "delivery-looking" if it is snake_case with at least one underscore and is not a language
 #     type/keyword.  Without this the checker reports 1900 upstream type references as violations (measured).
 TOKEN_PRE = re.compile(r'[A-Za-z_]\w{3,}')
+param_names = set()      # names that appear in a PARAMETER position (a FIELD row on one is a name reuse)
 preexisting = set()      # names seen on a patch's context/removed lines before any `+` definition
 upstream_names = set()   # kept for the legacy report only (no longer gates `delivery_name`)
 NOT_DELIVERY = {
@@ -196,6 +197,11 @@ FIELD_RE  = re.compile(r'^\s*(?:[A-Za-z_][\w:<>,\*&\s]*?)\b([A-Za-z_]\w{3,})\s*(
 # every way the delivery reads an environment variable (measured on the dev tree: `env_int(` is the common one,
 # `getenv(`/`GGML_ENV_STR(` the others).  Missing `env_int` is what made block 0009's real read of
 # MOE_HOST_POOL_DIO look like block 0012's introduction.
+# A name that also appears in a PARAMETER position is a name REUSE candidate, not a field dependency: `pool_k` is
+# a delivery struct field in one header and a *parameter* in `ggml.h`/`kv-pool.cu` prototypes (measured on the T7
+# cut: 10 of 17 FIELD rows).  Same class as the local-variable collisions `field_shaped` already excludes, one scope
+# out -- so the FIELD class ignores such names (a FIELD row that survives this is a real one).
+PARAM_RE  = re.compile(r'[({,]\s*(?:const\s+)?[A-Za-z_][\w:<>]*\s*[\*&]*\s*([A-Za-z_]\w{2,})\s*(?=[,)])')
 ENV_RE    = re.compile(r'(?:getenv|env_int|env_str|GGML_ENV_STR|GGML_ENV_I32)\s*\(\s*"([A-Za-z_]\w{3,})"')
 OPT_RE    = re.compile(r'"(--[a-z0-9][a-z0-9-]{2,})"')
 INCLUDE_RE= re.compile(r'^\s*#\s*include\s+"([^"]+)"')
@@ -347,6 +353,14 @@ def main():
     upstream_names = set()
     preexisting = set()
 
+    global param_names
+    param_names = set()
+    for f in files:
+        for line in open(f, encoding="utf-8", errors="replace"):
+            if line.startswith("+") and not line.startswith("+++"):
+                param_names.update(PARAM_RE.findall(Strip()(line[1:])))
+    param_names -= set(PLATFORM_NOISE)
+
     created   = {}                   # header path -> block
     defines   = {}                   # NAME -> block
     symbols   = {}                   # name -> block
@@ -403,6 +417,7 @@ def main():
                 symbols.setdefault(m.group(1), block)
             m = FIELD_RE.match(l)
             if (m and delivery_name(m.group(1)) and m.group(1) not in upstream_names
+                    and m.group(1) not in param_names
                     and cur.endswith((".h", ".cuh")) and field_shaped(l)):
                 fields.setdefault(m.group(1), block)
             m = ENV_RE.search(l)
