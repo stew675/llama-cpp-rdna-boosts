@@ -42,11 +42,26 @@ wip/upstream-rebase-261130/preserve.py --before <upstream_before> <carry_before>
                                        --after  <upstream_after>  <carry_after>
 ```
 
-It extracts the delivery's **owned names** from `git diff <upstream> <carry>` — 484 environment variables,
+It extracts the delivery's **owned surface** from `git diff <upstream> <carry>` — 484 environment variables,
 365 added files, 154 `#define`s, 13 CLI options, 261 FA quant instances at campaign start — and **fails** if
-any name the previous point carried has disappeared.  A *lost name* is the signature of a replacement: a
+any FUNCTION the previous point carried has disappeared.  A *lost name* is the signature of a replacement: a
 dropped kernel goes with its `#define`, a dropped knob goes with its `getenv`, a dropped file is a dropped
 feature.  Negative-controlled on 2026-11-30 (a deleted `mmvq-rdna.cuh` is reported as 3 losses, exit 1).
+
+**A rename is not a loss, but a rename must be proved REACHABLE** (the maintainer's ruling, 2026-11-30;
+`DECISIONS.md` D104): a renamed thing nothing calls is a loss whatever its name.  So since the same day the
+tool reads the FA instance surface from the TUs' `DECL_*_CASE(...)` content (`kind:shape[:type_K:type_V]`)
+rather than from their file names — a typed-instance port legitimately regroups those TUs — and it proves
+every tolerated rename:
+* an FA instance is reachable when its family's HOST selection chain names its type pair (`FATTN_TILE_CASE`
+  for the tile's diagonal select, `FATTN_MMA_CASE`/`FATTN_MMA_PAIRS_ROW` and `FATTN_VEC_CASES_ALL_D` for the
+  mma/vec pairs); an instance the old point carried whose pair the select no longer names is reported LOST;
+* a renamed declaration macro is named in the script's `RENAMED_DEFINES` table with its successor and the
+  decision, and passes only when the successor (or the code that replaced it) is really IN USE in the tree.
+Both controls are negative-controlled: deleting one pair TU loses its 12 kernels, and deleting
+`FATTN_TILE_CASE(Q8_0)` from the dispatcher (so the TUs exist but nothing can select them) loses the same 12
+with "the dispatcher cannot reach this instance".  A pair the old point never had and the new one cannot
+reach is reported as DECLARED BUT UNREACHABLE — dead weight, not a loss.
 
 A green build, an identical text hash and a passing gate ladder **cannot** see a replacement.  This can.
 

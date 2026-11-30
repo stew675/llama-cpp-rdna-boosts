@@ -72,12 +72,21 @@ wip/upstream-rebase-261130/preserve.py --before <upstream_before> <carry_before>
                                        --after  <upstream_after>  <carry_after>
 ```
 
-It extracts the delivery's owned names from `git diff <upstream> <carry>` — **484 environment variables,
+It extracts the delivery's owned surface from `git diff <upstream> <carry>` — **484 environment variables,
 365 added files, 154 `#define`s, 13 CLI options, 261 FA quant instances** at campaign start — and **fails** if
-any name the previous point carried has disappeared.  A dropped kernel goes with its `#define`; a dropped knob
-goes with its `getenv`; a dropped file is a dropped feature.  Negative-controlled 2026-11-30.
+any FUNCTION the previous point carried has disappeared.  A dropped kernel goes with its `#define`; a dropped
+knob goes with its `getenv`; a dropped instantiation is a dropped kernel.  Negative-controlled 2026-11-30, and
+re-controlled 2026-11-30 for the typed-instance port: the FA instance surface is now read from the
+`DECL_*_CASE(...)` lines in the TUs' **content** (`kind:shape[:type_K:type_V]`) instead of from their file
+names, so a REGROUPED or renamed instance TU (D104's per-(head,type) → per-(pair) files) is reported as
+RENAMED, not LOST, while a genuinely vanished kernel (the negative control removes one pair TU) still fails
+with its 12 lost instances.  A renamed declaration macro is named in the script's `RENAMED_DEFINES` table with
+its successor and the decision that made the rename — a delivery KNOB is never renamed away without one.
 
-**Run it at every hop.  A `LOST` line is a stop, not a warning.**
+**Run it at every hop.  A `LOST` line is a stop, not a warning.**  A `RENAMED` line is not a failure, but it
+is not free either: the tool only prints it once it has PROVED the rename reachable — for an FA instance that
+its family's host select still names its type pair, for a renamed macro that its successor is really in use in
+the tree.  A rename nothing can reach is reported `LOST`, which is the point of the check.
 
 ### 0.3 The two things that must never happen
 
