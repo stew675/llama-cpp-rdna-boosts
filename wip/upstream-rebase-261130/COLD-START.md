@@ -15,7 +15,7 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A195` are carried; the next hop is `A196` = `0e4e925e8`, and it is a PORT into block 10's dispatcher, not a merge (T-45)**
 
-**`A080`-`A195` are carried.**  `rebase-261130/carry` = **`1d60b5681`** (the node is `1d60b5681`, tree `b4d88d65dea606780c7d59fb8aa7e22352a2a562`), clean, no
+**`A080`-`A195` are carried.**  `rebase-261130/carry` = **`1d60b5681`** (`A195`, tree `b4d88d65d`), clean, no
 `MERGE_HEAD`; the last upstream commit carried is `6aad4c7ef`.  `A160` landed as `7d7198dd2`, and the eleven
 hops after it (`A161`-`A181`) are one run: **four ports among eleven hops, every resolution
 "delivery's mechanism + upstream's capability"** (conflicted files: `ggml-sycl/ggml-sycl.cpp` at `A169`,
@@ -96,6 +96,20 @@ union; `test-backend-ops -o GATED_DELTA_NET` and `-o GATED_DELTA_NET_CACHE_FUSIO
 new `n_slots`/GET_ROWS cases); `test-backend-ops -o TOPK_MOE`; `FLASH_ATTN_EXT -p hsk=576` **169/169** plus
 `support` mode for A179's refusal; the H0 text arms `1c5d32ac537d` (4B, 1 GPU) and `627b2ebd7792` (35B-A3B
 `-ncmoe 24`, 2 GPUs) re-read at the end of the run; `check-gpu-faults.sh` clean.
+
+**Branch and state block for a cold session (verified at session-5 close):** `master` = `81a22ceb7` (pristine,
+never commit on it) · `rebase-261130/carry` = `1d60b5681` (tree `b4d88d65d`), clean, no `MERGE_HEAD` ·
+`rebase-261130/d104-port` is **reset to `f233a3137`** (the D104 port merge, an ancestor of `carry`): it is no longer
+the ladder's tip, it only staged that port, and the `A160` merge that briefly sat on it is in `carry`'s history ·
+`rebase-261130/recut` = `aa463c85b` (hop 2's re-cut, stale **by design** — the next re-cut is the next `B`, D110) ·
+`release.json` = `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/`
+and `release.json` move only at the next B) · `build-rocm` present and green at the tip · H0 references
+`1c5d32ac537d` (4B Q8_0, 1 GPU, `-sm layer`) and `627b2ebd7792` (35B-A3B Q8_0, `-ncmoe 24`, 2 GPUs) · FA material
+for any future comparison: `~/.cache/rdna-boosts/gates/a159/fa134-baseline-2ab780e9b.txt`,
+`fa-correctness-baseline-2ab780e9b.txt`, `fa-perf-baseline-2ab780e9b.csv`.
+
+If `git status --short` shows unmerged paths, a `MERGE_HEAD` or an `am` in flight, stop and repair first
+(`git reset --hard <tip>` is the safe one — `TRAPS.md` T-5).
 
 **Do not re-ask, they are settled:** D110, D102, D103, D104 (both rulings bind: the 134-shape A/B is accepted
 as measured — `TODO` #403 owns the q8_0 follow-up and it is **not** re-litigated inside a hop — and
