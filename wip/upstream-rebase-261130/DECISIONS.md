@@ -390,6 +390,57 @@ one text arm on a `pipeline_parallel` shape to show the auto-merged `llama-conte
 `copy_input`, `copy_experts` returning `true`, `GGML_SCHED_EVENTS` kept), and run the three-shape + snapshot A/B as
 this hop's evidence — or defer `62d6c8cb3` to its own campaign and keep climbing past it?
 
+### D103 — THE RESOLUTION (decided 2026-11-30; **implementation is the new session's first task**)
+
+Both sub-questions are answered above (`GGML_SCHED_EVENTS` **retired** in the fork tree as `8b9a7f94c`; the
+`pipeline_parallel` bracket **kept**).  What follows is the exact resolution to apply — written down because the
+analysis took a session and none of it should be re-derived.
+
+**Probe state.**  `rebase-261130/carry` = **`8b9a7f94c`**, tree **`6b49c8aec`**, clean, no `MERGE_HEAD`.  Merging
+`62d6c8cb3` conflicts in **one file, 5 regions** (`ggml/src/ggml-backend.cpp`; the line numbers below are from that
+probe).  20 of the 21 files auto-merge.
+
+**The `bool` contract, decided.**  `copy_input` may return `true` — "a copy is reading host memory
+asynchronously, so the caller must synchronize the split backend before that host buffer is reused" — **only from a
+path whose HOST SOURCE is a per-ubatch host buffer**.  On this box that is exactly upstream's new fast path (a CPU
+backend's host input that is not a host *weight*).  The delivery's staging/pipeline/expert paths all read the
+**read-only host expert master** (model weights, never rewritten per ubatch) and return **`false`**; returning
+`true` there would also serialise the transport the delivery exists to overlap.  `copy_experts`' `set_tensor_async`
+is therefore `false` too — the earlier worry ("it is an async host read") is settled by what the source *is*, not by
+whether the copy is async.
+
+| region | HEAD (delivery) | upstream | resolution |
+|---|---|---|---|
+| 1 (~3534-3570) | `void ggml_backend_sched_copy_input(sched, split, input, copy_state & st)` + `struct ggml_backend_sched_copy_state` and its comment | `bool ggml_backend_sched_copy_input(sched, split, input)` | **both**: `bool (…, copy_state & st)`, the struct and its comment kept |
+| 2 (~3586-3604) | prefetch early return; then `if ((input->flags & GGML_TENSOR_FLAG_INPUT) \|\| (sched_sync_graph_inputs() && ggml_backend_sched_graph_input(input) != nullptr))` → synchronize + `ggml_backend_tensor_copy` | `return false` from the prefetch branch; **then** its fast-path block `if (sched->fast_async_host_input[..] && sched->events[..] == NULL && input backend is CPU && buffer is host && !is_host_weight && nbytes > 0) { ggml_backend_tensor_set_async(…); return true; }` | prefetch branch `return false`; **upstream's fast path verbatim as an early `return true` branch placed before** the delivery's input branch (it is guarded by `events[..] == NULL`, i.e. no in-flight graph is using that copy slot, so it needs no immediate synchronize); the delivery's input branch keeps its condition and returns `false` |
+| 3 (~3612-3900) | the whole `else { … }`: pipeline in-place consume (`pipe_on`/`sched_pipe_entry_off`/`sched_stage_ev`), the Meta `stage_input` ring, `wait_before_overwrite()`, the five `moe_cache_*` hooks, the pruned `copy_experts`, then the general `set_tensor_async` tail | upstream's `return false; }` + wait + `callback_copy` + the `cpy_tensor_async` fallback | **the delivery's block stays whole**; every `return;` becomes `return false;`, with a two-line comment at the top of the block recording *why* (the host source is the read-only expert master / model weights) |
+| 4 (~4300-4304) | `ggml_backend_sched_copy_input(sched, split, input, st);` | `host_read_pending \|= ggml_backend_sched_copy_input(sched, split, input);` | `host_read_pending \|= ggml_backend_sched_copy_input(sched, split, input, st);` (the caller's `if (host_read_pending) ggml_backend_synchronize(split_backend);` is upstream's and auto-merged) |
+| 5 (~4471-4493) | the events block + the `RETIRED 2026-11-30` comment | `struct ggml_backend_dev_props props; … sched->fast_async_host_input[b] = props.caps.fast_async_host_input && iface.set_tensor_async != NULL && !ggml_backend_is_meta(…)` | **both**: upstream's two lines added, the retirement comment kept; `if (sched->n_copies > 1)` is already identical (the retirement made it so) |
+
+**Plus `src/llama-context.cpp` (auto-merges, and must be re-fixed by hand).**  Upstream deletes the
+`if (cparams.pipeline_parallel) ggml_backend_sched_synchronize(sched.get());` in `process_ubatch`'s graph-reuse
+path.  **Put it back** (sub-question 2): the delivery's async-input ring orders uploads against the *next* graph,
+never against the previous compute's reads of the destination.  Keep upstream's removal out with a comment that
+names this decision.
+
+**Reference numbers already captured at the pre-merge tip (`8b9a7f94c`), for the post-merge comparison:**
+
+| shape | pre-merge text |
+|---|---|
+| 4B Q8_0, 1 device, `-sm layer`, `-p "The capital of France is" -n 20 --seed 42 --temp 0` | **100 chars `sha=1c5d32ac537d`** |
+| 4B Q8_0, 3 devices, `-sm tensor -mg 0 -c 4096`, same prompt | **100 chars `sha=1c5d32ac537d`** |
+| **27B UD-Q4_K_XL, `HIP_VISIBLE_DEVICES=0,1`, `-ngl 99 -sm layer`** — the shape where **pipeline parallelism is ON** (`-lv 4`: `pipeline parallelism enabled`, `sched copies = 4`) | **91 chars `sha=9d322259ff60`** |
+| 35B-A3B Q8_0, `0,1`, `-ngl 99 -ncmoe 24 -sm layer` — **not** pipeline-parallel (`sched copies = 1`) | 89 chars `sha=627b2ebd7792` |
+
+**Evidence the merge owes** (D103's own criterion, plus the delivery's contract for a transport change):
+`~/bin/build-llama-rocm` (`all`); the four text arms above must reproduce their pre-merge values; the
+`set_tensor_async` snapshot guarantee (`GGML_CUDA_ASYNC_INPUT=0` as the control, `-ub 1` and `-ub 8`, N repeats of a
+greedy text read one sha); decode t/s with `GGML_CUDA_ASYNC_INPUT_BATCH=0` as the control on three shapes;
+`scripts/gate-prefill-logits.sh` (a scheduler/transport change is a prefill change) and
+`scripts/check-gpu-faults.sh`.  Then the records: the ledger `A135` row, `D103` → **DECIDED** with the evidence,
+`WORKLOG.md`, `COLD-START.md`, and — because the merge touches no `patches/` file — the next re-cut still owes the
+`FILE-SET-RETIREMENTS.tsv` row for the retired `GGML_SCHED_EVENTS`.
+
 ---
 
 ## D104 — upstream's FA data-loading refactor vs the delivery's loaders  ·  **OPEN, and the most expensive**

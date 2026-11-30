@@ -91,6 +91,19 @@ builds, same-seed text unchanged (`1c5d32ac537d` on the 1-GPU `-sm layer` and th
 retired default re-measured at **1704.62 ± 2.81 t/s** on the 1-device pp2048 shape (the old "off" arm's 1703.81 ±
 3.02).  `DIAGNOSTIC.md` §2's row is marked **retired (r385)** with the numbers and the reason.
 
+**Handoff (the session ends here, cleanly).**  D103's merge is **decided but not applied**: `carry` is `8b9a7f94c`
+(tree `6b49c8aec`), `git status` clean, **no `MERGE_HEAD`**, no branch created, nothing half-resolved — the probe was
+aborted each time.  Everything a continuation needs is written down rather than left in a session's head:
+`DECISIONS.md` §"D103 — THE RESOLUTION" carries the per-region resolution, the **`bool` contract** (only a path whose
+host source is a *per-ubatch host buffer* reports an async read — so upstream's fast path is `true` and the
+delivery's staging/expert paths, whose source is the read-only host expert master, are `false`), and the **four
+pre-merge reference shas** already captured, including the one shape where pipeline parallelism is ON
+(27B UD-Q4_K_XL, 2 devices, `-sm layer`: `91 chars sha=9d322259ff60`, `-lv 4` showing `pipeline parallelism enabled`,
+`sched copies = 4` — the 35B-A3B `-ncmoe 24 -sm layer` arm is **not** pipeline-parallel, `sched copies = 1`, 89 chars
+`sha=627b2ebd7792`, which is why both are recorded).  The paste-able opening prompt for the next session is
+[`wip/upstream-rebase-261130/HANDOFF-D103.md`](wip/upstream-rebase-261130/HANDOFF-D103.md), and `COLD-START.md`'s
+position paragraph names the next action.
+
 **Also this session:** gate 47 (`gate-optional-build.sh`) run on the hop-2 optional tree — **PASS** (367 s, the
 cumulative tree `513dde306` builds), closing the r370-class obligation that a re-cut of `optional/` otherwise leaves
 to the consumer.

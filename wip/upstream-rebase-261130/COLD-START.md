@@ -13,43 +13,36 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, end of the hop-2 Phase A session) — **STOPPED: D103 is OPEN**
+## Where the ladder is right now (2026-11-30) — **D103 is DECIDED; its merge is the next action**
 
-**Hop 2's Phase A has resumed and climbed `A080` → `A134`, and it now STOPS at `A134`: the next step is `A135` =
-`62d6c8cb3` (*ggml: allow input async copies*), which is decision D103, and D103 is still `OPEN`.**  The merge was
-probed and aborted cleanly — nothing is half-resolved, no branch was created.
+**`A080`-`A134` are carried and green.  `A135` = `62d6c8cb3` (*ggml: allow input async copies*) is D103: both of its
+sub-questions are answered, the resolution is written out in [`DECISIONS.md`](DECISIONS.md) §"D103 — THE
+RESOLUTION", and the merge is NOT applied** (probed twice, aborted cleanly each time).
 
-* `rebase-261130/carry` = **`5ca4e8640`**, tree **`94b73781f`** (`A134` + one `fixups` commit).  **`recut` still
-  names the hop-**2** re-cut (`aa463c85b`, tree `2026bee3d`) — it is one hop stale by design; the next `B` run
-  re-cuts at the stop commit.
-* `release.json` = **`v18-d35dc4d9e-r385`** and `patches/` = hop 2's re-cut: **unchanged by this session** (an
-  `A`-only session takes no revision, D110).  **One delivery change is waiting to be re-cut:** `GGML_SCHED_EVENTS`
-  was retired (`8b9a7f94c`, the maintainer's D103 ruling), so the next `B` must add a
-  `patches/FILE-SET-RETIREMENTS.tsv` row for it (block `0000`'s region) or `check-rung-file-sets.py` reads the
-  env-var loss as unexplained.
-* The climb: 30 colliding commits, **25 clean / 4 unions / 1 port+guard**, `preserve.py` **PASS** (0 lost, 485 env
-  names), whole-set build green, and **H0 text byte-identical to the re-cut tree** (`100 chars sha=1c5d32ac537d` on
-  a 1-GPU `-sm layer` and a 3-GPU `-sm tensor` arm, on both builds), `check-gpu-faults.sh` clean.
-* `optional/` gate 47 (`gate-optional-build.sh`) **PASS** on the hop-2 cumulative tree (`513dde306`, 367 s).
+* `rebase-261130/carry` = **`8b9a7f94c`**, tree **`6b49c8aec`**, clean, **no `MERGE_HEAD`**.  The tip carries the
+  whole climb plus two delivery changes made outside a merge: the `fixups` commit (`5ca4e8640`) and the
+  **`GGML_SCHED_EVENTS` retirement** (`8b9a7f94c`, the maintainer's D103 ruling).
+* `release.json` = **`v18-d35dc4d9e-r385`**, `patches/` = hop 2's re-cut — **both unchanged by the `A` work**
+  (D110).  `rebase-261130/recut` names hop 2's re-cut (`aa463c85b`, tree `2026bee3d`) and is one hop stale by
+  design.
+* **The next `B` owes a `patches/FILE-SET-RETIREMENTS.tsv` row** for the retired `GGML_SCHED_EVENTS` (block `0000`),
+  or `check-rung-file-sets.py` reads the env-var loss as unexplained.
+* Green at the tip: whole-set build, greedy text `1c5d32ac537d` (1-GPU `-sm layer` **and** 3-GPU `-sm tensor`),
+  `preserve.py` (0 lost, 485 env names), `check-gpu-faults.sh`, and the hop-2 optional tree's gate 47.
 
-**NEXT ACTION — ask the maintainer, do not resolve.**  Read `DECISIONS.md` D103 "the STOP, characterised" (written
-this session): 20 of `62d6c8cb3`'s 21 files auto-merge, and the 5 conflicted regions are all inside
-`ggml_backend_sched_copy_input`, where the delivery owns the pipeline in-place consume, the Meta `stage_input` ring,
-five `moe_cache_*` hooks, the pruned expert upload (**itself an async host read — the union must make it return
-`true`**) and the `GGML_SCHED_EVENTS` arm.  The two questions the maintainer owns: keep `GGML_SCHED_EVENTS` (or take
-upstream's `n_copies > 1`, retiring the measured 861 → 1072 t/s arm), and whether the auto-merged
-`llama-context.cpp` removal of the `pipeline_parallel` synchronize is safe with the delivery's ring underneath.  The
-A/B that settles either way is in D103.
+**NEXT ACTION — implement D103, exactly as `DECISIONS.md` §"D103 — THE RESOLUTION" lays out.**  In one line: merge
+`62d6c8cb3` (`git merge --no-ff --no-edit`), resolve `ggml/src/ggml-backend.cpp`'s **5 regions** (signature → `bool`
++ `copy_state &`, upstream's fast path as an early `return true`, the delivery's `else` block whole with every
+`return;` → `return false;`, `host_read_pending |= …`, and upstream's `fast_async_host_input[b]` line beside the
+retirement comment), **re-add** the `pipeline_parallel` synchronize upstream deleted in
+`src/llama-context.cpp`, then build + run the evidence table in that section (the four pre-merge text shas are
+already captured, including the one shape where pipeline parallelism is ON), and record it.  **Then continue the
+climb from `A136`**; the next `OPEN` decision is **D104 (ord 159, `94a1e4b72`, the FA data-loading refactor — the
+campaign's largest single port)**, so the ladder will stop again around `A158`.
 
-**Two method facts from this session** (`INVARIANTS.md` `r385`): a conflict hunk covers only the differing lines, so
-a region resolved from `ours` must be read to its **closing brace** (A106's `rope.cu` kept upstream's body after the
-hunk), and a union that appends one side's function after the other must close the first explicitly (A131's
-`test-alloc.cpp`).  Both were found only by the **whole-set build** — build the set after every union of a
-delivery-owned function, not once per hop.  `T-6` bit too: a mid-struct field shifted the Meta backend's positional
-initializer.
-
-**Do not re-ask, they are settled:** D110 (the revision advances per hop), the `optional/` re-cut at every hop, and
-D102 (the snapshot engine stays live; the replay port is `TODO` #401).
+**Do not re-ask, they are settled:** D110 (the revision advances per hop), the `optional/` re-cut at every hop, D102
+(the snapshot engine stays live; the replay port is `TODO` #401), D103 sub-question 1 (retire `GGML_SCHED_EVENTS`) and
+sub-question 2 (keep the `pipeline_parallel` bracket).
 
 ---
 
