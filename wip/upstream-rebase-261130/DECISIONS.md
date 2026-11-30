@@ -172,6 +172,62 @@ this campaign's snapshot — so treat it as an expectation to re-confirm, not a 
 `gate-ckpt-reuse.sh` (rollback is the checkpoint path), and the text/KLD pairs.
 **Where.**  The hop that stops at ord 079.
 
+### D102 — the STOP, characterised (2026-11-30, hop 2 at `A079`)
+
+The merge was performed against `carry` = `7edb54fa2` (`A078`) and **aborted cleanly** (nothing staged; the tree is
+back at `A078`).  Measured shape: **20 conflicted files, 44 conflict hunks**, 34 of the commit's 52 files shared
+with the delivery.
+
+**What is mechanical (the bulk).**  `n_rs_batch` and `rs_replay` are the *same argument slot* in a call chain the
+delivery added one member to: `cparams` (`llama-cparams.h`, `llama-context.cpp`'s print + its `max()` clamp),
+five memory-context constructors (`llama-memory-{recurrent,hybrid,hybrid-idx,hybrid-iswa}.*`), their call sites in
+`llama-model.cpp` (4), the `build_rs_inp_impl`/`build_attn_inp_*_impl` signatures in `llama-graph.{cpp,h}`, and
+the `ggml.c`/`ggml.h` op.  Every one of those is **union: append the new member beside the old one** — upstream did
+not remove `n_rs_batch`'s mechanism, it added a second one, and the snapshot form still exists upstream behind the
+`GGML_DEPRECATED` `ggml_gated_delta_net(…, K)` entry point (`ggml_gated_delta_net_impl(…, K, keep)` keeps `K`, and
+`_ext` is the `K == 1` + replay wrapper).  So the delivery's bound and upstream's replay can both thread through.
+
+**The four places that need a decision, not a union:**
+
+1. **`src/models/delta-net-base.cpp` (2 hunks) — which graph gets built.**  The delivery builds the K-snapshot
+   graph and, for a rollback of the *whole* batch, an extra `pre_src → pre_dst` copy into slot `n_seq_tokens`; its
+   `ggml_gated_delta_net(…, K=1, n_rs_batch=1)` is how the chunked kernel is always allowed to snapshot.  Upstream
+   builds `_ext(…, pend_k/v/gb, n_rep, keep)` when replaying and `ggml_gated_delta_net(…, K)` when not.  The union
+   is a branch on `cparams.rs_replay` — but then both arms must exist for every gated architecture (delta-net,
+   KDA, qwen4exp), and the delivery's `pre_dst` copy is only meaningful in the snapshot arm.
+2. **`src/llama-graph.h`/`llama-graph.cpp` (3 hunks) — the recurrent-state graph input.**  The delivery's
+   `s_copy_extra` (the rows of planes `1..n_rs_seq` of the extra states, so a moved extra state keeps its
+   snapshots) has no counterpart in upstream's `has_rep`/`n_pend`/`rep_n`/`rep_cols` (the replay pending-token
+   buffers and the conv-window columns).  Both are real; `set_extra_input` and the rep-column views must coexist.
+3. **`src/llama-memory-recurrent.cpp` (6 hunks) — the cell move's `rs_max`.**  The delivery's fix is
+   `std::swap(dst_cell.rs_max, src_cell.rs_max)` on a `find_slot` move (r195: the bound belongs to the *state*, and
+   a moved extra state must keep its snapshots); upstream's is `if (!rs_replay) src_cell.rs_max = 0;` (with replay
+   the pending columns travel, so no snapshots).  Union is possible — swap always, then upstream's zeroing under
+   `!rs_replay` — but it has to be reasoned through against upstream's `#31656` note, not pattern-matched.
+4. **`ggml/src/ggml-cuda/gated_delta_net.cu` (7 hunks) — the kernel interface and the dispatch matrix.**  Good
+   news, measured: upstream's replay is a **template boolean plus a `gdn_replay_args` struct** and its kernel
+   *preamble* (the pending-token loop) **auto-merged clean** — the conflicts are the kernel signature
+   (`beta_sigmoid, s_ids, s_row_stride` vs `rep`), the 4 launch call sites, and the launch **dispatch matrix**,
+   which now has three axes (`KDA`, `keep_rs`, `replay`) where the delivery had two, plus the delivery's chunked
+   prefill arm.  The `GDN_LAUNCH(...)` macro upstream introduces is the place that matrix belongs.
+
+**Also in the merge and needing a read, not a fix:** `ggml/src/ggml-cuda/ggml-cuda.cu` has one conflict that is a
+**1854-line region** — the delivery moved the rope/set_rows predicate and the fusion dispatcher to
+`ggml-cuda-try-fuse.cu` (blocks 09/10) and upstream edited them in place; that is a "take nothing wholesale" region
+(§0 rule 3), not a hunk.  `tests/test-backend-ops.cpp` (5 hunks) is the delivery's `K > 1` case list + its
+`g_min = -0.5f` against upstream's new `test_gated_delta_net_cache_fusion` cases and `-20.0f`.
+
+**The recommendation is unchanged (option 1, union while climbing).**  Upstream did not delete the snapshot
+mechanism — it deprecated the *entry point* — so the union costs one branch in the graph builder, one `bool` in a
+constructor chain, one dispatch axis, and **zero kernel-mechanism deletion**; option 2 would delete the delivery's
+snapshot engine and its `n_rs_batch` plumbing on an inherited premise, which is the R05-class mistake.  What is
+owed either way is the **A/B at the final hop** (`gate-spec-gdn-split.sh`, the chunked-prefill arms,
+`gate-ckpt-reuse.sh`, text/KLD pairs) to say which engine the delivery should *default* to.
+
+**Cost, so the answer is cheap to give.**  ~20 files, of which 15 are pure signature threading; the thinking is in
+the 4 items above plus one careful read of the `ggml-cuda.cu` region.  Estimate one working session to the tree
+oracle, and the re-cut (`B2`) is then mechanical by hop 1's method.
+
 ---
 
 ## D103 — upstream's graph-input async copies vs the delivery's async-input ring  ·  **OPEN**
@@ -382,7 +438,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 |---|---|---|---|---|
 | D100 | — | direction of the union | **DECIDED 2026-11-30** | all |
 | D101 | 073 / 204 / 262 | FA bias (compact, indexed, API cleanup) | **DECIDED 2026-11-30 — option A** (fork slots at the top of `src[]`: 8,9,10; `GGML_MAX_SRC` 10 -> 12; upstream's bias keeps 6,7 + its decline rule).  Resolved at `A073`; ord 204/262 now import upstream's numbering unchanged | hop 1 |
-| D102 | 079 | GDN replay vs snapshot rollback | OPEN | — |
+| D102 | 079 | GDN replay vs snapshot rollback | **OPEN — ladder STOPPED here at `A079`**: merge probed/aborted, 20 files / 44 hunks characterised, option 1 (union) recommended; upstream only *deprecated* the snapshot entry point, so the snapshot engine and `n_rs_batch` survive the union | hop 1-2 |
 | D103 | 135 | input async copies vs the async-input ring | OPEN | — |
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | OPEN | — |
 | D105 | 183 | BF16 `src1` vs F32-only kernels | OPEN | — |

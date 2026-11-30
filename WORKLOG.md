@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.010 (no release) — hop 2: A074-A078 carried (4 clean, 1 union port) and the ladder stops at A079, where upstream replaces the GDN rollback engine
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` hop-2 rows, `DECISIONS.md`
+**D102** (the stop, now characterised).  Nothing in `patches/`/`release.json` changed: a carry hop that stops
+before `B`/`C` is not a re-cut (D110).
+
+**Carried.**  `A074`-`A077` merged clean (`ab789a246` metal concat rows, `51831d47d` metal NVFP4, `8355b8862` the
+ui theme removal, `fd24ee26a` the opencl Adreno library).  `A078` (`c212d25ad`, *preserve a prompt-cache entry until
+restores succeed*) is a **union port** in `tools/server/server-slot-sched.cpp`: upstream stops releasing the cache
+entry's state inside `load()` because a failed restore must leave the entry usable, while the delivery's
+spare-buffer pool released it there too — so upstream's `const auto &` and its no-mid-`load()`-release rule are
+kept, and the delivery's `recycle()` pair moves to where the entry itself leaves the cache (beside
+`states.erase()`), the shape every other erase site in that TU already has.  `llama-cli`, `llama-bench` and
+`test-backend-ops` build at `A078`.
+
+**Stopped at `A079`** = `d35dc4d9e` (*GDN: use replay instead of rollback*, 52 files, 34 of them shared with the
+delivery).  The merge was probed and **aborted cleanly** (`carry` = `7edb54fa2` = `A078`, nothing staged): 20
+conflicted files, 44 hunks.  `D102` now carries the characterisation — 15 of the 20 files are pure signature
+threading (`n_rs_batch` and `rs_replay` are the *same slot* in a chain the delivery added one member to, and
+upstream only **deprecated** the snapshot entry point, it did not delete the mechanism), upstream's CUDA replay
+kernel preamble auto-merged clean so the kernel side is a dispatch matrix, and four places need reasoning rather
+than pattern-matching (`delta-net-base.cpp`'s graph choice, `llama-graph`'s `s_copy_extra` vs the rep buffers,
+the cell move's `rs_max`, and a 1854-line `ggml-cuda.cu` region the delivery moved to another TU).  **The ladder
+waits on the maintainer's D102 answer; option 1 (union while climbing) is the recommendation and does not delete a
+delivery mechanism.**
+
+---
+
 ## 261130.008 (no release) — hop 1 B1+C1: the re-cut reproduces the carried tree BYTE-FOR-BYTE on the first pass, and `patches/` is re-cut at `239242322`
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` rows `B1`/`C1` (the stops and

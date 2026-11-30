@@ -13,28 +13,33 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, end of the hop-1 B1/C1 session)
+## Where the ladder is right now (2026-11-30, end of the hop-2 carry session)
 
-**Hop 1's B1 + C1 are DONE.**  `rebase-261130/recut` applies the 19 blocks on `P` = **`239242322`** and its tree
-is **`ebe249334`** = `T` **byte-for-byte** (the tree oracle read OK on the first complete pass; closure **0**), so
-`patches/` + `release.json` are re-cut at the new base (`v18-239242322-r384`, tip **`8cf9a98df`** = the `apply-all.sh` product on a clean checkout at `.base`, tree `ebe249334`,
-both optional artifacts re-cut and `validate-set.sh` green, `preserve.py` PASS).  `rebase-261130/carry` was then
-re-pointed at `recut` — same tree, new ancestry — so **Phase A resumes at ord `A074`**
-(`next=$(git rev-list --reverse --no-merges master ^rebase-261130/carry | head -1)` must be `A074`'s commit).
-**The next expected decision stop is ord `079`** — read `DECISIONS.md` **D102** (GDN replay vs the delivery's
-bounded snapshot rollback) *before* merging it; it is still `OPEN`, and an `OPEN` entry at your stop point means
-stop and ask.
+**The ladder is STOPPED at `A079` = `d35dc4d9e` (*GDN: use replay instead of rollback*), and it is
+`DECISIONS.md` D102 that stops it — the entry is `OPEN` and its STOP is already characterised (§"D102 — the STOP,
+characterised"), so there is nothing to do but wait for the maintainer's answer.**
 
-**Settled at hop 1, so do not re-ask:** D110 — **the delivery revision advances per hop** (the maintainer,
-2026-11-30), so a hop that reaches `C1` re-cuts `release.json` with `r<previous+1>` (hop 1 = `r384`, hop 2 =
-`r385`).  An `A`-only session, or one that stops before `B`/`C`, leaves `release.json` untouched.  Also confirmed:
-**`optional/0100`+`0101` are re-cut at EVERY hop**, not only at `H2` (`validate-set.sh` check 8 applies them
-strictly).
+`rebase-261130/carry` = **`7edb54fa2`** = `A078` (`c212d25ad`), tree unchanged in the files `patches/` owns except
+`tools/server/server-slot-sched.cpp` (A078's union).  **Hop 1 is closed**: `patches/` + `release.json` are re-cut
+at `239242322` (`v18-239242322-r384`, `.tip` `8cf9a98df`, tree `ebe249334`, `validate-set.sh` green, `preserve.py`
+PASS) and `carry` was re-pointed at `recut`.  Hop 2 has carried `A074`-`A078` (4 clean, 1 port) and built green at
+`A078`.
+
+**Answer D102 with option 1 (union) and the climb resumes at `A079`**: the merge was probed and aborted, so
+re-do `git merge --no-ff d35dc4d9e` and work the 20 conflicted files — 15 are pure signature threading
+(`n_rs_batch` **and** `rs_replay`, appended side by side through `cparams` → the memory contexts →
+`llama-graph` → the op), and the four that need thought are listed in the entry.  Upstream's CUDA replay preamble
+**auto-merged clean**, so the kernel side is the dispatch matrix (`KDA` × `keep_rs` × `replay`) — upstream's
+`GDN_LAUNCH` macro is where it goes.  Then `B2`/`C2` (re-cut at `P` = `d35dc4d9e`, `C2` takes `r385`, and the
+two `optional/` artifacts are re-cut **again** — that is settled policy, D110).
+
+**Settled at hop 1, so do not re-ask:** D110 — **the delivery revision advances per hop**; an `A`-only session (or
+one that stops before `B`/`C`) leaves `release.json` untouched.  **`optional/0100`+`0101` are re-cut at EVERY hop.**
 
 The facts to carry into the next hop: the attribution method, the orphan-split rule (the r383 chain splits
 multi-line constructs across blocks and those commits do not compile — give the whole construct to the earliest
 block) and the three carry-resolution pieces that live in no patch — all in `INVARIANTS.md` `r384-wip` and
-`DECISIONS.md`'s B1 findings.  The optional artifacts must be re-cut **at every hop** (`validate-set.sh` check 8).
+`DECISIONS.md`'s B1 findings.
 
 ---
 

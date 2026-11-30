@@ -108,6 +108,17 @@ classified structural, so the expectation is ~44 colliding commits of small port
 | 1 | B1 | — | re-cut at ord 073 (`P` = `239242322`, `T` = `bdb21c448^{tree}` = `ebe249334`) | 19 | `PASS` | H0 | **DONE — TREE ORACLE OK** (`ebe249334…` byte-for-byte), closure **0**, 19 blocks in order, every block's diffstat within 4 lines of the old chain's.  `git am -3` stopped in 0000 (4 files), 0001 (1), 0003 (2), 0004 (1), 0007 (1), 0012 (6), 0016 (1), 0300 (1) — 17 files total; method, residue and the orphan-split rule below |
 | 1 | C1 | — | `make-patches` / `make-release` / `validate-set` + `preserve.py` + `check-rung-file-sets` | — | `PASS` | H0 | `validate-set.sh` **green** (19 default + 2 optional, fresh-tarball strict apply, applied tree `ebe249334…`), `preserve.py` **PASS** (261/365/13/158/**484**, 0 lost, +4 defines), file-set reconciliation `0 unexplained` (1 decision row, `FILE-SET-RETIREMENTS.tsv`), `.tip` = **`8cf9a98df`** (`apply-all.sh`'s product on a clean checkout at `.base`, reproduced twice — *not* the working chain's `ef88d187c`, same tree: D110 findings #5); hop commit on `rebase-261130`; `carry` re-pointed at `recut` |
 
+### Hop 2 — the carry continues from `A074`
+
+| hop | step | upstream | what | files | preserved | gates | notes |
+|---|---|---|---|---|---|---|---|
+| 2 | A074 | `ab789a246` | metal : batch concat rows and copy them in vector chunks (#32824) | 2 | `PASS` | — | clean (touches `tests/test-backend-ops.cpp`, no overlap with the delivery's cases region) |
+| 2 | A075 | `51831d47d` | metal : add NVFP4 support (#32825) | 11 | `PASS` | — | clean |
+| 2 | A076 | `8355b8862` | ui: remove the Matte theme and the Light surfaces setting (#32906) | 16 | `PASS` | — | clean |
+| 2 | A077 | `fd24ee26a` | opencl: fetch the Adreno binary kernel library at configure time for Windows on Snapdragon (#31759) | 4 | `PASS` | — | clean |
+| 2 | A078 | `c212d25ad` | server : preserve a prompt-cache entry until restores succeed (#32828) | 1 | `PASS` | H0 (build) | **PORT (union).**  Upstream stops releasing the cache entry's data inside `load()` (a failed restore must leave the entry usable); the delivery's spare-buffer pool released it mid-`load()` too.  Resolution keeps upstream's `const auto &` + no mid-`load()` release **and** the delivery's `recycle()` pair, moved to the point where the entry itself leaves the cache (beside `states.erase(it_best)`), which is the shape every other erase site in that TU already has.  Dropping `recycle()` would delete a delivery mechanism; keeping it where it was would keep the half-consumed-entry bug.  `llama-cli`/`llama-bench`/`test-backend-ops` build at A078 |
+| 2 | A079 | `d35dc4d9e` | GDN: use replay instead of rollback (#31669) | 52 | — | — | **STRUCTURAL STOP — D102** (merge probed, characterised and **aborted cleanly**; nothing staged, `carry` = `7edb54fa2` = A078).  Shape below |
+
 ### B1 — the work map (measured, 2026-11-30)
 
 Per block, the files it shares with the upstream move `919794500..239242322` (404 files), and the block's hunk
