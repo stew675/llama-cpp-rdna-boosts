@@ -27,8 +27,10 @@
 # recorded in release.json.  All blocks are applied
 # with `git am` (plain `git apply` of the concatenated series silently drops
 # hunks -- verified 2026-08-29), one commit each with the block subject.
-# Block 00 (structural and architecture fixes) is applied first; every other
-# block builds on top of it.
+# Block 00 (F0: the foundational iface) is applied first; every other block builds on top of it.
+# Since r383 a block is a LAYER (`patches/README.md`): the label names the highest-level feature it
+# carries, its content is that layer plus the infrastructure the feature needs, and a block's
+# commit is a set of added lines rather than a set of files.
 # If the strict apply ever fails (e.g. applying onto a close-but-drifted
 # base), the whole series is retried with `git am -3` (3-way merge against
 # the blob ids recorded in the format-patch output); true conflicts still

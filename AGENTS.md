@@ -372,13 +372,14 @@ index of earlier days, which live in [`archive/worklog/`](archive/worklog/);
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout <release.json.base>
-bash <this-repo>/scripts/apply-all.sh .     # creates branch rdna-boosts, 17 default commits
+bash <this-repo>/scripts/apply-all.sh .     # creates branch rdna-boosts, 19 default commits (18 official + 0300)
 
-# with the beta candidates on top (NOT the release tree; for a beta test only)
-bash <this-repo>/scripts/apply-all.sh --include-beta .   # 17 default blocks + beta/*/*.patch
+# with a beta candidate on top (NOT the release tree; for a beta test only -- beta/ is EMPTY at r383,
+# the two-arm server is wip/prefill-decode-arms/ and wip/ is never applied)
+bash <this-repo>/scripts/apply-all.sh --include-beta .   # 19 default blocks + beta/*/*.patch
 
 # with the optional artifacts on top (NOT the release tree; opt-in features, see optional/README.md)
-bash <this-repo>/scripts/apply-all.sh --include-optional .   # 17 default blocks + a [y/N] per optional block
+bash <this-repo>/scripts/apply-all.sh --include-optional .   # 19 default blocks + a [y/N] per optional block
 ```
 
 ### Verify (the coherence gate — mandatory after any change)
