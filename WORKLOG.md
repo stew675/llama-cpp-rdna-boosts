@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261129.027 (r382) -- T5 slice 6: the last four 0014 groups leave `llama-kv-cache.cpp` (310 lines), and the two-request arms' teardown turns out to be two gate bugs
+
+0014's remaining blocks were all **statements inside upstream methods** -- the slice-2 shape, whose cost is the
+parameter list -- and slice 6 moved them in one pass: the **constructor's** mirror-tensor and page-table splices
+(`kv_region_buft_pick`, `kv_pool_mirror_setup`, `kv_pool_layer_tables`, `kv_pool_init_tables`), **`find_slot`'s**
+window spill (`find_slot_ring`, 141 lines: the ring scan plus the issue-#297 fallback that evicts a sequence's
+oldest cells), **`memory_breakdown`'s** placement walk (`kv_memory_breakdown`), and the
+**`clear`/`seq_rm`/`seq_cp`/`seq_keep`/`prepare`** splices (`seq_rm_scan`, and the three parking entry points
+`park_refresh_if_any` / `park_give_up_copy` / `park_give_up_batch`).  `src/llama-kv-cache.cpp` **3530 → 3220**
+(**1 874 out since T5 began, 37 %**), `src/llama-kv-region.cpp` 2 035.
+
+**Interface: 21 parameters over 10 members.**  One is unavoidable -- the constructor's per-buffer-type context
+factory is a lambda over a constructor-local map, so `kv_pool_mirror_setup` takes it as a `std::function` and
+returns the mirror context (the only "opaque handle" in the feature).  Four members take `const char * func`:
+`__func__` inside a moved body would start naming the *new* function, and this campaign's rule is that no log line
+changes, so the caller's name travels with the call.  Everything else is a loop local the statements really read.
+
+**Verification:** build green in ONE iteration (the interface was named from the call sites -- no compiler round
+trip this time); `gate-kv-residency.sh --window-only` PASS (window arms, the spill, the accounting table);
+`--pool-only` PASS, 56 checks (pool arms, derived size, the two-request stale-page class, the multi-device pool);
+`gate-park-idle-slots.sh` PASS and non-vacuous (6 park + 2 unpark moves traced, four arms byte-identical); text
+arms `1c5d32ac537d` / `1c5d32ac537d` / `923e256a18a4`; layer closure **66**.  No prefill-logit run: nothing on the
+prefill path moved (the derived kq mask moved in slice 4).
+
+**Two gate bugs found by running the section that slice 5 could not reach** (the gate; not the code under test):
+
+1. **A pool-less arm owes no stats file.**  `~llama_kv_cache` returns *before* the write when `kv_pool_page == 0`,
+   so `pstale_ref` (`--kv-attendance-pool off`, the resident reference whose counters are never graded) left none
+   and was reported as "killed before its cache destructor ran" on every run.  Only the pooled arms owe the file
+   now.
+2. **A process-group TERM reaches the subprocess worker TWICE** -- the group itself plus the launcher's own
+   forward -- and llama-server's handler treats the second as `Received second interrupt, terminating
+   immediately` (`exit(1)`) *before* the destructor writes the file.  It is a **race**, and it was proved not to
+   be this slice's code: the pristine reference binary wrote the file on one run and the restructured tree did
+   not, then both did, then the tree did again on the next two runs.  The gate now signals the **worker once**,
+   waits for the file, and signals the launcher after -- which is what makes the pooled arms deterministic.
+
+**The predictor, updated:** six slices, and the split is now clean -- 5 of 6 whole-function blocks cost **zero**
+interface, and the two that were statements-in-a-function cost exactly their parameter list.  Nothing in 0014's
+move has needed a semantic decision.
+
 ## 261129.026 (r382) -- T5 opens: 0014's five slices move 1 564 lines out of `llama-kv-cache.cpp`, and the KV-residency gate's red turns out to be a process-group bug
 
 T5 is the campaign's largest task (9 356 added lines in 7 upstream F5/F6 files, `T5-INVENTORY.md`) and it pays **no

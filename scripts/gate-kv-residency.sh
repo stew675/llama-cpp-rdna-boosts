@@ -409,15 +409,36 @@ pstale_arm() {
     # only waiting for the process to exit.  A killed arm (an external interrupt, an OOM kill, a hung teardown)
     # used to leave no file and be graded as a wrong VALUE (`bad ''`), which says nothing about the code under
     # test: it is now reported as the distinct class it is.
+    #
+    # ONLY A POOLED ARM WRITES ONE: `~llama_kv_cache` returns BEFORE the write when `kv_pool_page == 0`, so the
+    # pool-LESS reference arm (pstale_ref, `--kv-attendance-pool off`) leaves no stats file by construction -- its
+    # counters are never graded either.  Waiting for it graded a correct run as a killed one.
+    #
+    # AND THE WORKER IS SIGNALLED ONCE, ALONE: the binary is built -DLLAMA_SUBPROCESS, so a signal to the process
+    # GROUP reaches the worker twice (the group itself, plus the launcher's forward), and llama-server's handler
+    # treats the second as "Received second interrupt, terminating immediately" -- `exit(1)` BEFORE the cache
+    # destructor writes the file.  Measured on this box (Flash-Next + MTP, `--kv-attendance-pool on`, no traffic at
+    # all): the SAME arm read stats absent on one run and present on the next with a group TERM, and present on
+    # every run with a single TERM to the worker.  The launcher is signalled only AFTER the file has appeared (or
+    # the wait has expired), so its forward can no longer race the destructor.
+    local worker
+    worker=$(pgrep -P "$pid" | head -1)
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null
+    else
+        kill -TERM -"$pid" 2>/dev/null
+    fi
+    if [ "$pool" = on ]; then
+        for i in $(seq 1 60); do
+            [ -s "$KEEPOUT/$arm.stats" ] && break
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+    fi
     kill -TERM -"$pid" 2>/dev/null
-    for i in $(seq 1 60); do
-        [ -s "$KEEPOUT/$arm.stats" ] && break
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 1
-    done
     for i in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -9 -"$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-    if [ ! -s "$KEEPOUT/$arm.stats" ]; then
+    if [ "$pool" = on ] && [ ! -s "$KEEPOUT/$arm.stats" ]; then
         fail "$arm: no stats line at teardown -- the arm was killed before its cache destructor ran (an interrupt, an OOM kill or a hung teardown), so its pool counters cannot be graded"
         return 1
     fi
