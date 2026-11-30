@@ -16,6 +16,64 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.027 (no release) — D104 LANDED: `A159` = `f233a3137`, the FA family on upstream's typed-instance mechanism, `carry` moved; two rulings recorded and one follow-up campaign opened (`TODO` #403)
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D104 LANDED** (+ the two
+rulings it produced), `LEDGER.md` `A159` row, [`D104-PORT.md`](wip/upstream-rebase-261130/D104-PORT.md) (the S9 read
+and the per-mechanism checklist), `preserve.py`.  **No `patches/` or `release.json` change** — the re-cut is the next
+`B` (D110), so no revision.
+
+**The hop.**  `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, 34 files) is a rewrite of the shared FA
+headers, so it is not a per-region union: it is the port staged on `rebase-261130/d104-port` (S1-S8, six commits),
+and the ladder step is `git merge --no-ff` with **the port's verified tree as the resolution** — `f233a3137`, tree
+`a460fb0eb`, `94a1e4b72` as the second parent, `carry` re-pointed at it.  Upstream's typed-instance MECHANISM is
+taken; the delivery's behaviour is re-expressed inside it.  Every measured mechanism survives: **T-30** (the mma
+row-list loader is still a separate `__noinline__` instantiation, the dense arm still inlines select-free), **T-32**
+(native BF16 K/V and BF16 arithmetic are matrix specialisations), **T-34/D101** (the derived mask keeps `src[8..10]`),
+**T-35** (the GQA-6 fold keeps its own instantiation, `force_split` pinned), plus the RDNA2 tile clamp, the V4 native
+quantized arm and the band.  The instance set is regenerated typed (one TU per pair / per (pair, ncols) with every
+head size inside), never hand-merged (T-8).
+
+**Instruments, one build of that tree.**  `all` build green; `check-shlib-symbols.sh` 24/24 (it caught the real
+defect of the day: a stale CMake glob left the **whole tile family undefined**, 96 symbols, invisible at link time
+and fatal at load); **`FLASH_ATTN_EXT` 7583 OK / 0 FAIL** — the same count the `2ab780e9b` baseline records — which
+found **three real defects** on the way, all the "two places must agree" class: one native-read override for two
+operands, the node's scratch sizing drifting from the launcher (a mixed `f16-q8_0` pair wrote its converted V past
+the allocation: `sentinel mismatch: sent_6` at nb 35), and K/V strides that must be **bytes** (a q4_0 row of head 96
+is 54 B, which tripped `GGML_ASSERT(nb11 % sizeof(T_K_stride))` in three launches).  All three are fixed in
+`3e234b35a`.  `gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p 100.000 %**; the H0 text arms
+**`1c5d32ac537d`** (4B Q8_0 1-GPU `-sm layer`) and **`627b2ebd7792`** (35B-A3B Q8_0 `-ncmoe 24` 2-GPU, both splits);
+`check-gpu-faults.sh` clean over every arm log and the kernel journal.
+
+**Finding 1 — the 134-shape FA A/B is not neutral, and the maintainer accepted it as measured (option C).**  Median
+of three port runs: **58 shapes faster**, 69 within ±2 %, **6 slower**.  The wins are f16 prefill at hsk 256/128
+(best **0.801x**, which is what removing the dead native arms from the f16 instance should buy).  The two coherent
+losses are both **q8_0 prefill, hsk 256, GQA 8, kv 32768: nb=2048 26.71 → 29.45 ms (1.10x)** and **nb=1024 13.90 →
+15.02 ms (1.08x)**, identical in all three runs; `GGML_CUDA_FA_KV_NATIVE=0` reads 37.0/19.5 ms there, so the native
+arm is still worth its keep and the loss is inside the typed (q8_0,q8_0) instance's path.  There is no same-day
+control build, so the honest state is "unexplained": it is recorded with its numbers and opened as a follow-up
+campaign, **`TODO` #403**, whose first step is to record that control.
+
+**Finding 2 — `preserve.py` had to learn what a loss is, and the answer found two dead-weight sets.**  The
+maintainer's ruling: a RENAME is not a loss *because the function is still there*, and a renamed thing nothing calls
+is a loss; some items were never reachable before either, and those are to be **removed**, not preserved.  So the
+tool now reads the FA instance surface from the TUs' `DECL_*_CASE(...)` **content** (`kind:shape[:type_K:type_V]`),
+judges reachability as the **intersection of what the dispatch names and what its host selector can RETURN**, at
+**both** points, and proves every rename it tolerates (a renamed declaration macro only passes when its successor is
+really in use).  The port reads **PASS: 0 lost, 265 renames proved reachable** (env 485/485, CLI 13/13, instances
+261 → 1782).  Four controls: the real comparison passes; deleting one pair TU loses its 12 kernels; deleting
+`FATTN_TILE_CASE(Q8_0)` from the dispatcher (TUs present, nothing can select them) loses the same 12; and deleting
+the never-reachable `f8_e4m3` tile TU passes as a cleanup.  Mechanically proved as a result: **12** `f8_e4m3` tile
+instances (dead at both points — the selector never returns `GGML_TYPE_F8_E4M3`; one wasted TU at the shipped
+default) and **864** mixed tile pairs the typed generator emits but the one-type tile select can never choose (free
+at the default, ~80 min single-core at `=all`).  Both are recorded in `TODO` #403 for removal — a generator + CMake
+change, asked before it is cut.
+
+**Owed (not by this hop).**  `patches/FILE-SET-RETIREMENTS.tsv`: the four declaration-macro rows are in place; the
+**261 old instance-file** rows are mechanical but bulk and are emitted at the re-cut, together with a row for
+upstream's 21 typed f16-f16 mma instance files (which this tree does not carry).  The next `B` also still owes the
+`GGML_SCHED_EVENTS` row (D103) and the 512-head build-order hoist row.
+
 ## 261130.025 (no release) — D104 port handed over at S3b: `carry` green at `A158`, the port staged on `rebase-261130/d104-port`, instruments and helper tools in place
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D104 DECIDED (option 1)**,

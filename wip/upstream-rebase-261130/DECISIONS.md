@@ -472,7 +472,7 @@ re-cut owes the `FILE-SET-RETIREMENTS.tsv` row for the retired `GGML_SCHED_EVENT
 
 ---
 
-## D104 — upstream's FA data-loading refactor vs the delivery's loaders  ·  **DECIDED 2026-11-30 — OPTION 1, port in progress** (`rebase-261130/d104-port`, stages S1-S2 landed; the STOP that made it a decision is characterised below)
+## D104 — upstream's FA data-loading refactor vs the delivery's loaders  ·  **DECIDED 2026-11-30 — OPTION 1, LANDED as `A159` = `f233a3137`** (`carry` moved; the port's stages, instruments and owed items are `D104-PORT.md`, the STOP that made it a decision is characterised below)
 
 **Claim.**  `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*, ord 159, 34 files, +743/−874) makes
 the tile and mma instances **K/V-typed** (`fattn-tile-instance-<tk>-<tv>-dkq..-dv..`) and instantiates only
@@ -618,6 +618,38 @@ the correctness matrix reads against (the port is staged on `rebase-261130/d104-
 `carry`'s).
 
 ---
+
+### D104 — LANDED (2026-11-30, `A159` = `f233a3137`, tree `a460fb0eb`)
+
+The port is complete and `carry` carries it.  The merge commit's tree **is** the port's verified tree (byte for
+byte), with `94a1e4b72` as the second parent, so the ladder step is a merge whose resolution is the port.
+
+Green, on one build of that tree: the `all` profile; `check-shlib-symbols.sh` (24/24 libraries resolve every
+symbol); the **7581-case `FLASH_ATTN_EXT` matrix 7583 OK / 0 FAIL** (same count as the `2ab780e9b` baseline) — it
+found three real defects on the way (one native-read override for two operands; the node's scratch sizing drifting
+from the launcher, which wrote a mixed pair's converted V past the allocation; and K/V strides that must be bytes
+because a q4_0 row of head 96 is 54 B) — all fixed in `3e234b35a`; `gate-prefill-logits.sh` **mean KLD 0.000000 /
+same-top-p 100.000 %**; the H0 text arms `1c5d32ac537d` and `627b2ebd7792`; `check-gpu-faults.sh` clean;
+`preserve.py` PASS with 265 renames proved reachable.
+
+**The maintainer's two rulings of the same day that this landing produced, recorded here because they bind later
+hops:**
+
+1. **The 134-shape A/B is accepted as measured, not explained away (option C).**  It reads 58 shapes faster, 6
+   slower; the two coherent losses are q8_0 prefill at hsk 256 GQA 8 (1.10x / 1.08x, stable over three runs) and
+   there is no same-day control build.  The hop lands with the numbers recorded and a follow-up campaign opened
+   (`TODO` **#403**), which starts by recording that same-day control.
+2. **`preserve.py` judges FUNCTION, and a rename must be proved reachable** — at both points.  Its instance
+   surface is read from the `DECL_*_CASE(...)` content, so a typed-instance regroup is RENAMED and not LOST; a
+   rename nothing can select is LOST; and a kernel that was never reachable at either point is dead weight to be
+   **removed**, not preserved.  That rule immediately proved two sets the delivery carries: **12** `f8_e4m3` tile
+   instances (dead at both points — the selector never returns `GGML_TYPE_F8_E4M3`) and **864** mixed tile pairs
+   the typed generator emits but the one-type tile select can never choose (both recorded in `TODO` #403 for
+   removal; the removal is a generator + CMake change and is asked before it is cut).
+
+**Owed at the re-cut (not by this hop):** `patches/FILE-SET-RETIREMENTS.tsv` rows for the retired per-(head,type)
+instance names (mechanically derivable from the old and new generator output) and for upstream's 21 typed f16-f16
+mma instance files, which this tree does not carry; plus the four declaration-macro rows already added.
 
 ## D105 — BF16 `src1` reaches F32-only delivery kernels  ·  **OPEN (small, but a silent-corruption class)**
 

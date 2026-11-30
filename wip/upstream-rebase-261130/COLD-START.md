@@ -13,56 +13,45 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30) — **D104 is DECIDED (option 1) and its port is under way on `rebase-261130/d104-port`; `carry` is green and stopped at `A159`**
+## Where the ladder is right now (2026-11-30) — **D104 is LANDED; `carry` = `f233a3137` = `A159`, and the next step is the ladder's `A160`**
 
-**`A080`-`A158` are carried and green.**  `rebase-261130/carry` = **`2ab780e9b`**, tree **`a45c998f1`**, clean, no
-`MERGE_HEAD`.  The ladder's next step is `A159` = `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*),
-which is **D104**: decided as **option 1** — upstream's typed-instance mechanism with the delivery's behaviour
-re-expressed inside it — and, on the maintainer's priority (runtime behaviour and correctness first, compile time
-acceptable), with **typed instances for both families**.
+**`A080`-`A159` are carried.**  `rebase-261130/carry` = **`f233a3137`** (`A159`, tree **`a460fb0eb`**), clean, no
+`MERGE_HEAD`.  `A159` is `94a1e4b72` (*CUDA: refactor & deduplicate FA data loading*), landed as **D104 option 1**
+after a six-commit port on `rebase-261130/d104-port`: the merge's tree IS that port's verified tree, byte for byte.
 
-**The port is staged on `rebase-261130/d104-port` (cut from `carry`) and `carry` is NOT touched until it builds and
-passes its instruments.**  The stage table, the per-mechanism checklist and the two structural findings are
-[`D104-PORT.md`](D104-PORT.md); in short:
+**Read [`D104-PORT.md`](D104-PORT.md) before touching any FlashAttention file.**  It carries the per-mechanism
+checklist (which of C1-C6 / T1-T5 / M1-M6 / D1-D4 / B1-B4 landed where), the measured build cost of the typed
+instances, the loader-matrix layout, and the port's two traps.
 
-| stage | state |
-|---|---|
-| S1 build plumbing (`cmake/common.cmake`, both backend `CMakeLists`) | **done** (`aea908785`) |
-| S2 instance set, regenerated (81 typed tile TUs, 81 vec, mma unchanged in form) | **done** (`c1c1fc5d9`) |
-| S3a `fattn-vec.cuh` + `fattn.cu` (types threaded through the dispatcher) | **done** (`f9a18090a`) |
-| S3b `fattn-common.cuh` (the typed kernel contract + `launch_fattn`) | **done** (`d4f65d6d0`), parses clean |
-| **S5 tile family** `fattn-tile.cu` (2 regions) + `fattn-tile.cuh` (**28**) | **next** |
-| **S6 mma family** `fattn-mma-f16.cuh` (**26** regions) | after S5 — the largest single piece |
-| S8 regenerate + whole-set build · S9 the instruments · S10 merge `94a1e4b72` into the port branch, move `carry` | — |
+**What the port measured, in one line each:** the `all` build green; `check-shlib-symbols.sh` 24/24; the
+**7581-case `FLASH_ATTN_EXT` matrix 7583 OK / 0 FAIL** (it found three real defects, all fixed in `3e234b35a`);
+`gate-prefill-logits.sh` **0.000000 KLD / 100 % top-p**; the H0 text arms `1c5d32ac537d` and `627b2ebd7792`;
+`check-gpu-faults.sh` clean; `preserve.py` **PASS** (0 lost, 265 renames each proved reachable).
 
-**Instruments already recorded** (on `2ab780e9b`, i.e. the r383 FA structure — the reference the port must not
-regress), in `~/.cache/rdna-boosts/gates/a159/`:
-`fa134-baseline-2ab780e9b.txt` (the 134-line `test-backend-ops perf` matrix) and
-`fa-correctness-baseline-2ab780e9b.txt` (**7581/7581** cases pass).  Compare with
-[`fa134-ab.py`](fa134-ab.py).
+**Two things are OWED and recorded, not open questions** (`DECISIONS.md` D104 "LANDED"):
 
-* `release.json` = **`v18-d35dc4d9e-r385`**, `patches/` = hop 2's re-cut — **both unchanged by all of this**
-  (D110).  `rebase-261130/recut` names hop 2's re-cut (`aa463c85b`, tree `2026bee3d`).
-* **The next `B` owes a `patches/FILE-SET-RETIREMENTS.tsv` row** for the retired `GGML_SCHED_EVENTS` (block `0000`),
-  and — from this port — for the two mechanisms it retires: the 512-head build-order hoist, and (if the typed
-  conversion lands as planned) upstream's 21 typed f16-f16 mma instance files.
-* Green at `carry`: whole-set `all` build, H0 text arms (`1c5d32ac537d` 4B 1-GPU `-sm layer`, `627b2ebd7792`
-  35B-A3B `-ncmoe 24` 2-GPU `-sm tensor`), `preserve.py` **PASS** (0 lost).
+* the 134-shape FA A/B is not neutral — 58 shapes faster, 6 slower, the two coherent losses being q8_0 prefill at
+  hsk 256 GQA 8 (1.10x / 1.08x).  The maintainer accepted it as measured (option C); the follow-up campaign is
+  **`TODO` #403**, and its first step is a same-day control build.  **Do not re-measure it inside a hop.**
+* `preserve.py` now judges FUNCTION, and proves a rename reachable at both points (a rename nothing can select is
+  LOST; a kernel never reachable at either point is dead weight to REMOVE).  It found two such sets — 12 `f8_e4m3`
+  tile instances and 864 mixed tile pairs — both recorded in `TODO` #403 for removal, which needs a generator +
+  CMake change and is asked before it is cut.
 
-**NEXT ACTION — port S5, then S6** ([`D104-PORT.md`](D104-PORT.md) has the per-file checklist).  Use
-[`fa-3way.sh`](fa-3way.sh) to get each file's 3-way against the **ladder position** `c94333133`, resolve region by
-region with the delivery's own text as the reference, and [`fa-header-probe.sh`](fa-header-probe.sh) to compile the
-file on its own before moving on.  Then S8-S10: regenerate, whole-set build, the four instruments, and only then
-merge `94a1e4b72` into the port branch with the port tree as the resolution and move `carry`.
+**NEXT ACTION — the ladder resumes: `A160`**, i.e. the next upstream commit after `94a1e4b72` on the pinned
+snapshot.  `DECISIONS.md` has **D105 OPEN** (ord 183, BF16 `src1` into F32-only delivery kernels), so a hop will
+reach it soon: **an `OPEN` entry at or before the stop point means stop and ask.**  The next `B` (the re-cut) also
+still owes the `patches/FILE-SET-RETIREMENTS.tsv` rows the port left (the 261 old instance-file names, emitted
+mechanically from the old/new generator output, and upstream's 21 typed f16-f16 mma instance files) plus the
+`GGML_SCHED_EVENTS` row from D103 and the 512-head build-order hoist row.
 
 **Do not re-ask, they are settled:** D110 (the revision advances per hop), the `optional/` re-cut at every hop, D102
 (the snapshot engine stays live; the replay port is `TODO` #401), D103 (retire `GGML_SCHED_EVENTS`, keep the
-`pipeline_parallel` bracket), D104 (option 1, typed instances for both families, T-30's loader preserved) and the
-docs convention (decisions recorded in substance, never quoted).
+`pipeline_parallel` bracket), D104 (option 1, typed instances for both families, land as measured) and the docs
+convention (decisions recorded in substance, never quoted).
 
-**`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream
-(`--after c94333133 2ab780e9b` while `carry` is at `A158`), never `master`'s tip, or a clean hop reads 6 phantom
-losses.
+**`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream (`--after
+c94333133 <carry>` while the ladder is still based on `c94333133`), never `master`'s tip.
 
 ## Where the ladder was at the end of the hop-1 carry session (2026-11-30, superseded by the section above)
 

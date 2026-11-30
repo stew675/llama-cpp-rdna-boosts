@@ -21,12 +21,12 @@ reported.  `ENVIRONMENT.md` / `DIAGNOSTIC.md` coverage is the delivery repo's ow
 review at the release step (the knob name is in the env set).
 
 **A RENAME is not a loss** -- only a lost FUNCTION is (`DECISIONS.md` D104, the
-maintainer's ruling of 2026-11-30: the tool exists "to highlight what is lost.  If they
-are not really lost, but rather renamed, then that's acceptable, because it's not a true
-loss.  It's only an issue if the functionality is lost").  That matters for the FA
-instance set, which a typed-instance port legitimately REGROUPS: the delivery shipped one
-TU per (head size, K/V type) named `fattn-tile-instance-dkq40-dv40-q8_0.cu`, upstream's
-mechanism ships one TU per K/V PAIR carrying every head size inside it
+maintainer's ruling of 2026-11-30, recorded there in substance: the tool's job is to say
+what stopped working, so a moved name whose function is intact is acceptable and only a
+lost function counts).  That matters for the FA instance set, which a typed-instance port
+legitimately REGROUPS: the delivery shipped one TU per (head size, K/V type) named
+`fattn-tile-instance-dkq40-dv40-q8_0.cu`, upstream's mechanism ships one TU per K/V PAIR
+carrying every head size inside it
 (`fattn-tile-instance-q8_0-q8_0.cu`), so the FILE NAMES change while every instantiated
 kernel stays.  So the instance surface is extracted from the `DECL_*_CASE(...)` lines in
 the files' CONTENT, normalised to `kind:shape[:type_K:type_V]`, and an old instance is
@@ -37,7 +37,7 @@ is still compared as a plain name set.
 **And reachability is judged at BOTH points** (the same ruling, second half): a kernel the
 old point carried that is unreachable at the new point is a LOST kernel, but one that was
 NEVER reachable before either is dead weight -- reported for REMOVAL, not for preservation
-("if they were never connected before, then consider removing them").  So an instance whose
+(a never-connected kernel is a cleanup, not a feature).  So an instance whose
 declaration disappears is a loss only if it was reachable at the old point; removing
 never-connected kernels reads as a cleanup.  "Reachable" is the intersection of what the
 dispatch NAMES and what its host selector can RETURN -- for the tile family that is
@@ -150,8 +150,8 @@ def name_in_tree(deliv, name, path="ggml/src/ggml-cuda"):
 # maintainer's rulings of 2026-11-30): an instance TU that declares a K/V pair no dispatcher can
 # select, or a declaration macro whose successor is declared and never used, is a LOSS whatever its
 # name.  And reachability is judged at BOTH points -- an instance that was never connected BEFORE is
-# pre-existing dead weight (the maintainer: "if they were never connected before, then consider
-# removing them"), which is reported for removal and is not a regression.
+# pre-existing dead weight (the maintainer's second half of the ruling: never-connected means remove
+# it, do not preserve it), which is reported for removal and is not a regression.
 #
 # For an FA instance, "reachable" means the family's HOST selection can produce its type pair, which
 # is what turns a runtime ggml_type into the template argument the instance was built for:

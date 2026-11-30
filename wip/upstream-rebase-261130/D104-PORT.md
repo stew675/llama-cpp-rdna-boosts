@@ -93,8 +93,8 @@ the finished port tree as the resolution) is the LAST step, so no half-resolved 
 | **S6 mma family** | `fattn-mma-f16.cuh`: T-30's two-loader, the native-KV arms, the band | next (26 regions) |
 | **S7 dispatcher** | `fattn.cu`: `ggml_cuda_get_best_fattn_kernel`, the band predicates, the kv_rows branch | **done** — `type_K,type_V` threaded through `switch_ncols1`/`switch_ncols2` and the delivery's band cases; `f9a18090a` |
 | **S8 regenerate + build** | run the generator from `template-instances/` (T-8), then `~/bin/build-llama-rocm` | **done** — `3fffa8fc5` (the generator's mma half redone TYPED: one TU per (pair, ncols1, ncols2) with every head size inside, upstream's grouping) + `25cbe4380` (the tile glob) — `all` build green, 220 fattn TUs at the shipped 9-pair default |
-| **S9 instruments** | 134-shape A/B vs the baseline, 7581-case correctness, `gate-prefill-logits.sh`, text arms, `preserve.py` | **ran; two read against** — see "the S9 read" below |
-| **S10 land** | merge `94a1e4b72` into the port branch with the port tree as the resolution, then move `carry`; records | **NOT started** — stopped at S9's findings for a decision |
+| **S9 instruments** | 134-shape A/B vs the baseline, 7581-case correctness, `gate-prefill-logits.sh`, text arms, `preserve.py` | **done** — two findings, both ruled on: the A/B accepted as measured (option C, `TODO` #403) and `preserve.py` taught to judge FUNCTION + reachability (see "the S9 read") |
+| **S10 land** | merge `94a1e4b72` into the port branch with the port tree as the resolution, then move `carry`; records | **done** — `f233a3137` (tree `a460fb0eb` = the port's verified tree, `94a1e4b72` as the second parent); `carry` moved; records in `DECISIONS.md` D104 "LANDED", `LEDGER.md` `A159`, `WORKLOG.md` 261130.027, `COLD-START.md`, `TODO` #403 and `patches/FILE-SET-RETIREMENTS.tsv` |
 
 ### The S9 read (2026-11-30, `rebase-261130/d104-port` = `3e234b35a`)
 
@@ -115,7 +115,7 @@ Everything below ran on ONE build of the port tree (`~/bin/build-llama-rocm`, th
   **`627b2ebd7792`** (both `-sm layer` and `-sm tensor`, i.e. the split does not move it).
 * `scripts/check-gpu-faults.sh` over every arm log and the kernel journal: clean.
 
-**Read against — two items, both for the maintainer.**
+**Read against — two items, BOTH RULED ON by the maintainer at the landing (see `DECISIONS.md` D104 "LANDED").**
 
 1. **The 134-shape FA perf A/B is not neutral.**  Median of 3 port runs vs
    `fa134-baseline-2ab780e9b.txt` (the port's own run-to-run spread is ~±2 %, so these are outside it):
@@ -125,7 +125,10 @@ Everything below ran on ONE build of the port tree (`~/bin/build-llama-rocm`, th
    so the native dequant arm is still worth its keep — the loss is INSIDE the typed (q8_0,q8_0) instance's path,
    not a fall back to staging.  The wins are mostly f16 prefill at hsk 256/128 (best 0.801x), which is what
    removing the dead native arms from the f16 instance should buy.  **Not explained, not accepted: the A/B has no
-   same-day control build (the baseline is a single run recorded on `2ab780e9b` on an earlier day).**
+   same-day control build (the baseline is a single run recorded on `2ab780e9b` on an earlier day).
+   **RULING: accepted as measured (option C) — recorded with its numbers, and the investigation is the follow-up
+   campaign `TODO` #403, whose first step is to record exactly that control build.  Nothing about it blocks the
+   hop, and it must not be re-litigated inside a hop.**
 2. **`preserve.py` reports 526 lost names.**  `--before c94333133 2ab780e9b --after c94333133 3e234b35a`:
    FA quant instances 261 → 1782 (**261 lost**), files the delivery adds 365 → 1970 (**261 lost**), `#define`s
    158 → 162 (**4 lost**), CLI options 13 → 13 (0), **environment variables 485 → 485 (0 lost)**.  Every lost name
@@ -135,8 +138,15 @@ Everything below ran on ONE build of the port tree (`~/bin/build-llama-rocm`, th
    `EXTERN_DECL_FATTN_TILE_CASE_TYPE` and `GGML_CUDA_FATTN_MMA_NATIVE_ARM` (replaced by upstream's
    `DECL_FATTN_TILE_CASE(DKQ, DV, type_K, type_V)` and by the `if constexpr` arms).  No instantiation and no knob
    is gone -- the count rises 261 → 1782 and the 7581-case matrix is green -- but `preserve.py`'s model is a NAME
-   SET, so a decided rename still reads as a loss.  The campaign's stop rule applies: this needs the maintainer
-   (accept with `FILE-SET-RETIREMENTS.tsv` rows, or teach the tool to normalise instance names).
+   SET, so a decided rename still read as a loss.
+   **RULING: the tool was taught instead (the maintainer's two halves of the rule).**  `preserve.py` now reads the
+   instance surface from the `DECL_*_CASE(...)` CONTENT (`kind:shape[:type_K:type_V]`), proves every tolerated
+   rename REACHABLE at BOTH points (the intersection of what the dispatch names and what its host selector can
+   return), and treats a kernel that was never reachable at either point as dead weight to REMOVE rather than
+   preserve.  The port now reads **PASS: 0 lost, 265 renames proved reachable**; see `DECISIONS.md` D104 "LANDED"
+   for the controls.  The ruling also mechanised two findings — **12** `f8_e4m3` tile instances (dead at both
+   points) and **864** mixed tile pairs the typed generator emits but the one-type tile select can never choose —
+   both queued for removal in `TODO` #403.
 
 ## Two structural findings that bound "option 1" (measured from the two trees, S1)
 

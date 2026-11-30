@@ -469,11 +469,23 @@ not end to end; (3) only then look at the mechanism candidates (the native arm's
 rows loader split, `if constexpr` vs the runtime arm chain, register pressure/occupancy of the one-arm instance).
 Do not touch the tile family in this campaign: its f16 wins and the q8_0 loss are in different instances.
 
-**Related, and cheap to settle in the same campaign:** `preserve.py` reports **864 declared-but-unreachable tile
-instances** — the generator emits the full 9x9 pair cross product for the tile family, but the tile kernel reads ONE
-K/V type, so its select is diagonal and 72 of the 81 pairs can never be chosen (they cost nothing at the shipped
-`GGML_CUDA_FA_QUANTS` default, which compiles only the 9 diagonal pairs, and ~80 min of single-core compile at
-`=all`).  Emitting only the diagonal tile pairs is a generator change, not a block change.
+**Related, and cheap to settle in the same campaign — two dead-weight sets `preserve.py` now proves mechanically
+(its "reachable" test is the intersection of what the dispatch NAMES and what `ggml_cuda_fattn_tile_type()` can
+RETURN):**
+
+* **12 pre-existing**: the tile family's `f8_e4m3` instances, one per head size.  Their arms exist but the selector
+  never returns `GGML_TYPE_F8_E4M3` (it maps the native codes and the BF16 arm, else F16), so they are dead at
+  **both** points — the r05 finding, now proved rather than asserted.  They are compiled at the shipped default
+  (`GGML_CUDA_FA_QUANTS` includes `f8_e4m3-f8_e4m3`), so this is one wasted TU today.
+* **864 added by the typed port**: the generator emits the full 9x9 tile pair product, but the tile kernel reads ONE
+  K/V type, so its select is diagonal and 72 of the 81 pairs can never be chosen.  They cost nothing at the default
+  (only the 9 diagonal pairs are compiled) and ~80 min of single-core compile at `=all`.
+
+**If they are removed** (the maintainer's standing rule: never-connected is removed, not preserved), the generator
+emits the tile family per *diagonal* pair only, and `ggml_cuda_fattn_instances()` must then tolerate a combination
+with no tile TU (`GGML_CUDA_FA_QUANTS=f8_e4m3-f8_e4m3` would otherwise hit the function's new FATAL_ERROR) — i.e.
+keep the mma/vec TU as the requirement and make the tile TU optional per combination.  A generator + CMake change,
+not a block change: ask before cutting it, since it changes the instance set a release ships.
 
 **Re-entry condition:** the next FA touch on this seam, or a q8_0-KV prefill measurement that matters to a release
 gate.  **Records:** `wip/upstream-rebase-261130/D104-PORT.md` (the S9 read), `DECISIONS.md` D104 (the decision and
