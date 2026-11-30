@@ -32,12 +32,104 @@ classified structural, so the expectation is ~44 colliding commits of small port
 
 | hop | step | upstream | what | files | preserved | gates | notes |
 |---|---|---|---|---|---|---|---|
-| 1 | A001 | `b2e659ec2` | ggml-openvino CI triggers | — | `PASS` | — | clean; probe-only, re-run |
-| 1 | A002 | `e3c3f666a` | RDNA1 MMVQ parameter table | 1 | `PASS` | H0 | T-1 archetype: add upstream's RDNA1 row to `mmvq-rdna.cuh`'s table |
-| 1 | A003…A072 | | | | | | **to be filled in, one row per commit** |
+| 1 | A001 | `b2e659ec2` | ggml-openvino: update openvino CI runs triggers | 2 | `PASS` | — | clean |
+| 1 | A002 | `e3c3f666a` | hip: add RDNA1 MMVQ parameter table (1 warp per block for ncols=1) | 2 | `PASS` | — | PORT: `mmvq.cuh`/`mmvq.cu`: RDNA1 row added to the delivery's table (T-1) |
+| 1 | A003 | `29b52d398` | model : Inkling 2 Mini | 13 | `PASS` | — | clean |
+| 1 | A004 | `7476e4726` | docs: openvino backend details, fix SYCL docs | 2 | `PASS` | — | clean |
+| 1 | A005 | `418fe97b5` | sycl: Improve Grouped XMX GEMM by avoiding SLM staging | 8 | `PASS` | — | clean |
+| 1 | A006 | `6792507b7` | llama : score only the k-pools of the ubatch sequences in QSA | 1 | `PASS` | — | clean |
+| 1 | A007 | `46eb1742d` | llama-grammar: Fix integer overflow | 1 | `PASS` | — | clean |
+| 1 | A008 | `40b7a546d` | ci: temporary disable no realloc case for mtmd | 4 | `PASS` | — | clean |
+| 1 | A009 | `e412c6f46` | llama : remove fused lightning indexer gating | 10 | `PASS` | — | PORT: lid gating KEPT; `force_f16` APPENDED to `build_attn_inp_kq_mask` |
+| 1 | A010 | `1fdda89a4` | ci: switch ppc64le runners to ubuntu 26.04 | 1 | `PASS` | — | clean |
+| 1 | A011 | `93cb37ea7` | ggml-cpu: fix nc aligment in tinyBLAS_PPC_Q0 | 1 | `PASS` | — | clean |
+| 1 | A012 | `3da11de1f` | ggml-zdnn: fix ztensor load race condition | 5 | `PASS` | — | clean |
+| 1 | A013 | `838d94243` | model : additional shortcut checks for OOB in hrm_text | 1 | `PASS` | — | clean |
+| 1 | A014 | `690b87d88` | model : inkling2_loop share the loop slots after the scale pass | 4 | `PASS` | — | clean |
+| 1 | A015 | `fb7090df5` | vulkan: improve RDNA4 MMVQ performance for Q3_K, Q5_K and IQ4_XS | 1 | `PASS` | — | clean |
+| 1 | A016 | `362ac9297` | vulkan: unroll FA coopmat1 array due to a driver bug on AMD Windows | 2 | `PASS` | — | clean |
+| 1 | A017 | `b019be0c8` | CUDA: abort on UB in fastdiv | 1 | `PASS` | — | clean |
+| 1 | A018 | `a818a46f3` | sycl: add fused ADD, RMS_NORM, MUL and vectorize rms norm | 5 | `PASS` | — | clean |
+| 1 | A019 | `80325823d` | ui: open the context gauge panel on click as a popover | 10 | `PASS` | — | clean |
+| 1 | A020 | `44c20b1c0` | sycl: column-blocked gated_delta_net kernel | 2 | `PASS` | — | PORT: GDN test `g_min`: delivery's -0.5f becomes the default of upstream's knob |
+| 1 | A021 | `c66103334` | sycl: add IQ4_NL and IQ4_XS weight reorder | 9 | `PASS` | — | PORT: both sides' test cases appended (UNION) |
+| 1 | A022 | `c622f623f` | mtmd: support kyutai/hibiki realtime full-duplex | 31 | `PASS` | — | clean |
+| 1 | A023 | `660be5506` | ggml : improvements to the memory access pattern in `ggml_compute_forward_mul_mat_one_chunk` | 1 | `PASS` | — | clean |
+| 1 | A024 | `e50c254a2` | sycl: bound CONV_TRANSPOSE_1D input iteration | 2 | `PASS` | — | clean |
+| 1 | A025 | `19bc41dbb` | model: apply .scale tensors automatically + fix correctness | 39 | `PASS` | — | PORT: `absorb_muls()` lambda takes the delivery's PER_DEVICE arm; `w_scales` + `moe_host_expert_bytes` union |
+| 1 | A026 | `e6d624b9a` | mtmd : merge Parakeet rel-pos views to avoid OOB | 1 | `PASS` | — | clean |
+| 1 | A027 | `afe77e18f` | chat : pass reasoning_effort = none if supported | 3 | `PASS` | — | clean |
+| 1 | A028 | `cbb1c1c50` | model: fix no_realloc for clef and vllm-decision2 | 3 | `PASS` | — | clean |
+| 1 | A029 | `b05204927` | vulkan : fix memset for unaligned ranges for non-UMA devices | 2 | `PASS` | — | clean |
+| 1 | A030 | `225a5345b` | server : fit non-causal batches in one ubatch | 2 | `PASS` | — | PORT: prompt cap = `min(n_batch_fill, n_batch_max)` |
+| 1 | A031 | `8a97fa98a` | vulkan : support non-contiguous src in SCALE | 3 | `PASS` | — | clean |
+| 1 | A032 | `1fb8a2696` | opencl: add coopmat GEMM for Adreno 850 (Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K) | 9 | `PASS` | — | clean |
+| 1 | A033 | `5d28d64bf` | ggml-webgpu : Update to a recent version of Dawn | 1 | `PASS` | — | clean |
+| 1 | A034 | `e300919cc` | webgpu : update GDN supports_op check | 1 | `PASS` | — | clean |
+| 1 | A035 | `8cb0d98cc` | HIP: fix double halving of NVFP4 scales on CDNA3 | 1 | `PASS` | — | clean |
+| 1 | A036 | `9c10c94e1` | ggml : fix nonzero clear on WebGPU and non-UMA devices | 3 | `PASS` | — | clean |
+| 1 | A037 | `42f6a58fd` | chat : trigger lazy grammar on bare JSON tool calls | 2 | `PASS` | — | clean |
+| 1 | A038 | `ad50351f5` | ggml : add SIGMOID backward pass | 10 | `PASS` | — | PORT: `SIGMOID_BACK` appended, `GGML_OP_COUNT` 110, RPC patch version 11 |
+| 1 | A039 | `8d60873df` | ggml/gguf : avoid creating invalid enum values from untrusted file data | 1 | `PASS` | — | clean |
+| 1 | A040 | `0b51bb2fe` | server: support /models/sse on single-model mode | 12 | `PASS` | — | clean |
+| 1 | A041 | `1014775c8` | chat : implement token aware parsing | 30 | `PASS` | — | clean |
+| 1 | A042 | `e14a2d3a6` | skill: Pay attention to tokenizer flags | 1 | `PASS` | — | clean |
+| 1 | A043 | `56eea9e4b` | server : add offset pagination to grep_search tool | 2 | `PASS` | — | clean |
+| 1 | A044 | `d2bceda3d` | vocab: enable ignore_merges for inkling2 | 1 | `PASS` | — | clean |
+| 1 | A045 | `5bacb7c86` | llama : copy all experts of a host weight shared by several nodes | 1 | `PASS` | — | PORT: `sched_copy_experts` keeps the delivery's moe_cache-only body |
+| 1 | A046 | `f505c30b9` | mtmd: fix qwen3a audio tail | 6 | `PASS` | — | clean |
+| 1 | A047 | `94f3af3d0` | mtmd: speed up shared audio FFT | 3 | `PASS` | — | clean |
+| 1 | A048 | `253671d88` | chat: fix LFM2.5-VL template detection | 3 | `PASS` | — | clean |
+| 1 | A049 | `f4f6f2e7d` | ggml-backend : generic fallback in ggml_backend_tensor_memset | 8 | `PASS` | — | clean |
+| 1 | A050 | `7778de0c3` | tests : compare only the guaranteed GDN snapshot slots | 1 | `PASS` | — | PORT: delivery's `n_rs_batch` arg + upstream's guaranteed-slot view (UNION) |
+| 1 | A051 | `44d50873b` | opencl: add q4_k coop-k c8 GEMM for spec verify | 3 | `PASS` | — | clean |
+| 1 | A052 | `1f8baae28` | opencl: add xielu | 4 | `PASS` | — | clean |
+| 1 | A053 | `dd53f70d0` | chat : improve inkling parser/grammar | 2 | `PASS` | — | clean |
+| 1 | A054 | `f5e6915c2` | webgpu : add ROLL support | 5 | `PASS` | — | clean |
+| 1 | A055 | `212c547fe` | ui: add cancel button to cancel model loading | 3 | `PASS` | — | clean |
+| 1 | A056 | `7d9b931df` | ggml : update cmake MATH_LIBRARY check | 1 | `PASS` | — | clean |
+| 1 | A057 | `a8f8294c4` | tests : update Qwen3.6-27B snapshot | 1 | `PASS` | — | clean |
+| 1 | A058 | `969d73331` | cmake: treat kleidiai files as vendored | 1 | `PASS` | — | clean |
+| 1 | A059 | `4663f9ca8` | ui: smooth height transition for every collapsible | 19 | `PASS` | — | clean |
+| 1 | A060 | `46f4da217` | ggml-cuda : handle zero blocks in few-row MMQ quantization | 1 | `PASS` | — | clean |
+| 1 | A061 | `03813c56e` | rpc : typed request helpers and a single validation step on the server | 1 | `PASS` | — | clean |
+| 1 | A062 | `51fc2f90e` | ggml-openvino: CI fixes, new model support, fixes and improvements. | 26 | `PASS` | — | clean |
+| 1 | A063 | `2359d27a3` | ui: name the PWA from the build env and default it to Llama Chat | 4 | `PASS` | — | clean |
+| 1 | A064 | `a0677c341` | ui: use a red edge on the send button's error state | 1 | `PASS` | — | clean |
+| 1 | A065 | `1f3ea67fb` | metal: resolve gpu timeout on iPhone for Bonsai | 1 | `PASS` | — | clean |
+| 1 | A066 | `b6d5ce4bc` | ui: drop tool calls cut off by Stop from the next request | 4 | `PASS` | — | clean |
+| 1 | A067 | `27d0a1fc7` | ui: unmount a closed collapsible's body after one transition | 1 | `PASS` | — | clean |
+| 1 | A068 | `1094646c1` | ui: set code in messages at the size of the text around it | 2 | `PASS` | — | clean |
+| 1 | A069 | `325914def` | ui: show an agentic reply as a grouped Agent Trace | 80 | `PASS` | — | clean |
+| 1 | A070 | `1d3aad2fd` | server: ask exec_shell_command for a short description of the command | 2 | `PASS` | — | clean |
+| 1 | A071 | `87f816e87` | metal : support BF16/F32 src1 for MUL_MAT and MUL_MAT_ID | 33 | `PASS` | — | clean |
+| 1 | A072 | `30ec35ae2` | quantize: add option to automatically choose optimal quant types | 9 | `PASS` | — | PORT: `layer_info` takes upstream's `tname` reflow; test registration UNION |
 | 1 | A073 | `239242322` | FA compact bias | 14 | | | **expected STOP — D101** |
 | 1 | B1 | — | re-cut at ord 073 | — | | | tree must equal `carry^{tree}` at 073 |
 | 1 | C1 | — | `make-patches` / `make-release` / `validate-set` | — | | | hop commit in the delivery repo |
+
+### Checkpoints on the way to A073 (2026-12-01)
+
+| step | what | result |
+|---|---|---|
+| A002 | `cmake --build build-rocm --target ggml-hip` (the port's TU) | `PASS` 4m12s |
+| A025 | `llama-cli` + `llama-bench` link after the A009 fixup | `PASS` (see the fixup row: A009's `force_f16` was in the definition only) |
+| A038 | `llama-cli` (op table + RPC patch version) | `PASS` 5m26s |
+| A072 | `llama-cli` + `llama-bench` (quantize/llama-quant rewrite) | `PASS` 2m04s |
+| A072 | `preserve.py --before 919794500 f584ff670 --after 30ec35ae2 rebase-261130/carry` | **`PASS`** — 261/365/13/154/484 names, 0 lost |
+| A072 | a per-merge line-level check (a carry merge may only drop lines upstream itself dropped) | **`PASS`**, 72/72 merges, 0 lines lost |
+
+Two findings raised for the maintainer (both deferred, neither blocks the ladder):
+
+1. **`87f816e87` (A071) lands `LLAMA_MOE_AMAX_SKIP` and the `prec_src1 = BF16` policy** for
+   `ffn_down_exps` on the `llm_arch_mmid_down_bf16()` families.  It is opt-in (the env var must be set), so the
+   default path is untouched, but the merged delivery now carries an end-user-visible variable that neither
+   `ENVIRONMENT.md` nor `DIAGNOSTIC.md` catalogue.  Owed at the re-cut (AGENTS rule 9); it is the *precursor* of
+   D105's `09c141064` (ord 183), so the classifier belongs with that decision.
+2. **`e412c6f46` (A009) leaves `cparams.fused_lid` inert-but-read**: upstream made the fused Lightning Indexer
+   call unconditional in 9 model files while the delivery keeps the field and reads it at three sites
+   (`llama-graph.cpp` x2, the inert probe).  Nothing can set it false in this tree (no env var, no CLI flag), so
+   the `fused_lid == false` arm is unreachable — no defect, but the field is now a comment-only instrument.
 
 ## Hop 2 — …
 
