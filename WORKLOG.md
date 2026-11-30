@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.030 (no release) — hop 2 Phase A continues: `A184`-`A195` carried (3 ports, 9 clean), and the `fusion.cu` move creates a standing port obligation
+
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` `A184`-`A195` rows,
+`TRAPS.md` **T-44** and **T-45**, `COLD-START.md`.  **No `patches/` or `release.json` change** (the re-cut is the
+next `B`, D110).  `carry` = **`1d60b5681`** (`A195`, tree `b4d88d65d`), clean, one build of it green; the last
+upstream commit carried is `6aad4c7ef`.
+
+**`A185` is the session's structural find.**  Upstream moved its whole fusion dispatcher out of `ggml-cuda.cu`
+into a new `fusion.cu` — the thing this delivery did in block 10.  The resolution is a **re-home collapse**:
+upstream's `fusion.cu`/`fusion.cuh` are **not carried** (two dispatchers cannot coexist), after verifying the
+commit really is a pure move (the moved region equals the pre-move text except the two differences its message
+names: `static` dropped, `GGML_CUDA_DISABLE_FUSION` moved to the callers, which the delivery's own `try_fuse`
+still performs).  A name-set comparison of the 53 moved symbols against the whole `ggml-cuda` tree found exactly
+one with no delivery counterpart — `ggml_cuda_match_moe_weighted_reduction` — and it is the delivery's own
+`moe_weighted_reduction_try_fuse` arm (the measured MWR fold), not a loss.  The compiler found three delivery
+includes that rode in the deleted block (`snake.cuh`, `softcap.cuh`, `topk-moe.cuh`).
+
+**The obligation that follows (`TRAPS.md` T-45).**  Every later upstream commit that edits `fusion.cu` is now a
+**port into `ggml-cuda-try-fuse.cu`**, and a merge that looks clean while adding `fusion.cu` back is the failure
+mode to check for (`git status` on that path, every hop).  The first instance is the very next hop, `A196`.
+
+**`A189` is the same shape on a script.**  Upstream deleted `scripts/hip/gcn-cdna-vgpr-check.py` into
+`gcn-cdna-metrics.py`; the delivery's delta on the deleted file was the D104 FA-instance **mangled names** (22 of
+24 ignore entries), so the deletion was kept and the names ported into the replacement — a missed name would flag
+every FA kernel this tree compiles as a VGPR-spill regression.
+
+**Tooling finding (`TRAPS.md` T-44).**  Under the exact pairing, `preserve.py` reported
+`GGML_CUDA_ALLREDUCE` and `GGML_CUDA_GRAPH_CHUNK_SIZE` LOST after `A185`, while the tree still has both `getenv`
+lines at the same line numbers: upstream's move made git pair them as diff *context* instead of an addition, so
+they left the extracted surface on both sides (env count 485 -> 483, 0 lost).  The previous-position control
+reads PASS 485/485; the over-the-batch pairing reads PASS 483/483.  Recorded so the next session greps the tree
+before believing a LOST line after a big move.
+
+**Instruments.**  `all` build green after every union and at the tip; `check-shlib-symbols.sh` **29/29** at
+`A185` (the file-drop check); `test-backend-ops -o MUL_MAT_FUSION` OK; `check-gen-docs.sh` **ok** at `A193`
+(a GENERATED doc commit: the merge kept the delivery's option sections, so the regeneration obligation is
+satisfied rather than deferred); H0 text arms **`1c5d32ac537d`** / **`627b2ebd7792`** unchanged; `preserve.py`
+PASS; `check-gpu-faults.sh` clean.
+
 ## 261130.029 (no release) — `A183` = **D105 landed (option 1)**: upstream's BF16 `src1` mechanism whole, the delivery's F32-only arms refusing it; `A182` landed first on the maintainer's word
 
 Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `DECISIONS.md` **D105 DECIDED** (+ the

@@ -182,3 +182,23 @@ Measured 2026-11-30 at `A158`: with the tip, the diff pairs the delivery's own i
 phantom "files the delivery adds" losses (plus two env names whose `getenv` lines realign), i.e. a **FAIL on a clean
 hop**.  With the ladder position the same tree reads **0 lost**.  A `LOST` line is still a stop — but check the
 `--after` upstream before acting on it.
+
+**T-44 · `preserve.py`'s pairing can report PHANTOM losses after a big upstream MOVE.**  Measured 2026-11-30 at
+`A185`: upstream's *CUDA: move the fusion code out of ggml-cuda.cu* moved ~2400 lines between files, and under the
+correct pairing (`--after b671865c7 <carry>`) two environment names the delivery still carries --
+`GGML_CUDA_ALLREDUCE` and `GGML_CUDA_GRAPH_CHUNK_SIZE` -- read **LOST**, while the tree has both `getenv(...)`
+lines at the **same line numbers** as before the merge.  Cause: the tool takes the delivery surface from `+` lines
+of `git diff <upstream> <carry>`; once upstream's own text lines up with the delivery's identical `getenv(...)`
+lines, git reports them as context instead of an addition, so the name drops out of the surface on **both** sides
+(the env count moves 485 -> 483 on each side, 0 lost).  The control that settles it: re-run with `--after` at the
+**previous** ladder position, which inflates the surface with upstream's own delta and must read PASS (`485/485`)
+-- it did.  So: **a LOST line after a big move is checked against the tree first** (grep the name), then with the
+previous-position control, and only then treated as a loss.  This is T-43's class (the pairing, never the tree).
+
+**T-45 · Dropping upstream's `fusion.cu` creates a standing MAPPING obligation (measured at `A185`).**  This tree
+does not carry upstream's `ggml/src/ggml-cuda/fusion.cu`/`fusion.cuh` (block 10's `ggml-cuda-try-fuse.cu`/:cuh is
+the one dispatcher -- A185, `INVARIANTS.md`).  Consequence: **every later upstream commit that edits `fusion.cu`
+is a PORT, not a merge** -- its new arms must be re-homed into `ggml-cuda-try-fuse.cu` with the delivery's own
+predicates, and `git` will otherwise resurrect upstream's file as a new file (which is what it does at `A196`).
+A merge that "applies cleanly" and adds `fusion.cu` back is the failure mode: it makes a SECOND dispatcher, so
+check `git status` for that path on every hop from `A185` on.

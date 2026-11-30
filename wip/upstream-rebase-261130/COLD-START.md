@@ -13,10 +13,10 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A183` are carried; the next work is `A184` (clean ui) then `A185` = `b671865c7`, the `ggml-cuda.cu` fusion split — a re-home of block 10's dispatcher**
+## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A195` are carried; the next hop is `A196` = `0e4e925e8`, and it is a PORT into block 10's dispatcher, not a merge (T-45)**
 
-**`A080`-`A183` are carried.**  `rebase-261130/carry` = **`d1cfc0a46`** (`A183`, tree **`30d48203d`**), clean, no
-`MERGE_HEAD`; the last upstream commit carried is `09c141064`.  `A160` landed as `7d7198dd2`, and the eleven
+**`A080`-`A195` are carried.**  `rebase-261130/carry` = **`1d60b5681`** (the node is `1d60b5681`, tree `b4d88d65dea606780c7d59fb8aa7e22352a2a562`), clean, no
+`MERGE_HEAD`; the last upstream commit carried is `6aad4c7ef`.  `A160` landed as `7d7198dd2`, and the eleven
 hops after it (`A161`-`A181`) are one run: **four ports among eleven hops, every resolution
 "delivery's mechanism + upstream's capability"** (conflicted files: `ggml-sycl/ggml-sycl.cpp` at `A169`,
 `tests/test-backend-ops.cpp` at `A173`, `ggml-cuda/fattn.cu` at `A179`, `ggml-cuda/ggml-cuda.cu` +
@@ -33,6 +33,15 @@ a GQA ratio not divisible by 4, and upstream's guard turns that into "unsupporte
   comment plus `ggml_backend_cuda_graph_optimize`'s ops list;
 * `A179` leaves the delivery's final `return tile_kernel;` in the chooser: it is upstream's variable, and the
   rationale in the comment is the delivery's own 576 dispatch, not upstream's table.
+
+**`A185` is the second re-home collapse, and it creates a standing obligation.**  Upstream moved the whole fusion
+dispatcher out of `ggml-cuda.cu` into a new `fusion.cu`; this tree does **not** carry that file -- block 10's
+`ggml-cuda-try-fuse.cu` is the one dispatcher (verified a pure move; the only upstream fusion name with no
+counterpart, `ggml_cuda_match_moe_weighted_reduction`, is the delivery's own `moe_weighted_reduction_try_fuse`
+arm).  **Therefore every later commit that edits `fusion.cu` is a PORT into `ggml-cuda-try-fuse.cu`** and
+`git status` must be checked for that path every hop from here (`TRAPS.md` **T-45**).  `A189` was the mirror case
+on a script: upstream deleted `gcn-cdna-vgpr-check.py` and the delivery's 22 renamed FA kernel names had to be
+carried into its replacement `gcn-cdna-metrics.py`.
 
 **`A182` is LANDED on the maintainer's word (2026-11-30).**  Its refusal takes the delivery's predicate
 (`llm_split_mode_is_tensor_like()`), because `0300`'s `-sm relaxed-tensor` places the weights exactly as
@@ -51,24 +60,31 @@ it before the fused GLU path, both MMVF/MMVQ **fusion** predicates refuse it (so
 so existing instantiations keep their positions, and `mmvf_src1_ok()` is the one rule shared by the `mul_mat_id`
 dispatch and `mul_mat_id_needs_sync`.  `LLAMA_MOE_AMAX_SKIP` is now catalogued (`DIAGNOSTIC.md` 36).
 
-**NEXT ACTION — no OPEN entry blocks the next hop (D106/ord 221 is the next one).  The immediate work:**
+**NEXT ACTION — no OPEN entry blocks the next hop; the next one is a PORT, so budget for it:**
 
-* `A184` = `8c6418001` (*ui: read the Enable MCP setting through one getter*) — clean, UI only;
-* **`A185` = `b671865c7`** (*CUDA: move the fusion code out of `ggml-cuda.cu`*, ord 185, **+76/-2434**) is
-  upstream doing what this delivery already did in block 10: it deletes the inline fusion dispatcher the delivery
-  re-homed into `ggml-cuda-try-fuse.cu` and moves it to `ggml-cuda-fuse.cu`.  Expect the merge to be almost
-  entirely "ours deletes what upstream deletes" plus upstream's new file, and expect the *capability* deltas it
-  carries to need porting into the re-homed copy (the same shape as `A181`).  **Read it before merging**: a hop
-  that REORGANISES the delivery's own dispatcher is the one place a re-home can silently change call order
-  (`TRAPS.md` T-41, T-30's class), so it owes the full-set build **and** `gate-prefusion`-class evidence if any
-  predicate moves; if the resolution turns out to be a design choice rather than a move, that is a STOP AND ASK.
+* **`A196` = `0e4e925e8`** (*CUDA: fuse the Inkling 2 short conv, depth mix, loop controller, L2 clip and situ
+  chains*, ~1000 lines) adds **~608 lines of new fusion arms to upstream's `fusion.cu`**, plus a new
+  `ggml-cuda/inkling2.cu`+`.cuh` (the kernels) and 113 lines in `norm.cu`.  The kernels and `norm.cu` land as
+  upstream's; **the arms must be re-homed into `ggml-cuda-try-fuse.cu`'s dispatcher with the delivery's predicates
+  and memory-range checks** (`ggml_cuda_check_fusion_memory_ranges`, the reader-count rule, `TRAPS.md` T-45).  `git`
+  will try to resurrect `fusion.cu` as a new file: **do not take it.**  No delivery model is Inkling 2, so the
+  instrument is the op matrix (`test-backend-ops -o L2_NORM`, the new fused-op cases in
+  `tests/test-backend-ops.cpp` if any) plus the build -- and the arms deserve a read against the delivery's
+  fusion-memory rule before they are enabled.
+* Then `A197`-`A220` toward **`D106` = `a38695013` (ord 221)**, the fp8/nvfp4 quant scales (42 shared files), which
+  is the next `OPEN` decision.
 
 **`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream.  The ladder
-position is now **`09c141064`**, so the next hop is
+position is now **`6aad4c7ef`**, so the next hop is
 
 ```
-wip/upstream-rebase-261130/preserve.py --before 28148b5f0 71c3ab1ec --after 09c141064 <new carry>
+wip/upstream-rebase-261130/preserve.py --before b671865c7 4917ce1f4 --after 6aad4c7ef <new carry>
 ```
+
+**Read `TRAPS.md` T-44 before believing a `LOST` line**: after a big upstream MOVE the tool can drop a name out of
+the surface on *both* sides (measured at `A185`: `GGML_CUDA_ALLREDUCE` and `GGML_CUDA_GRAPH_CHUNK_SIZE` read LOST
+while the tree still has both `getenv` lines at the same line numbers; the previous-position control reads
+PASS 485/485).  Grep the tree first.
 
 (the pairing that produced the last PASS; advance both sides as each hop lands).  What the two runs read:
 **PASS** at `A160`, over the eleven-hop run, at `A182` and at `A183` (0 lost, 0 renamed) (0 lost; instances 13697/13697,
