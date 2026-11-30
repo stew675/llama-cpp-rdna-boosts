@@ -13,10 +13,10 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A181` are carried; the ladder is STOPPED at `A182` (D108) with `A183` = D105 right behind it**
+## Where the ladder is right now (2026-11-30, session 5) — **`A160`-`A182` are carried; the ladder is STOPPED at `A183` = D105**
 
-**`A080`-`A181` are carried.**  `rebase-261130/carry` = **`550d1ae01`** (`A181`, tree **`3071c3d4b`**), clean, no
-`MERGE_HEAD`; the last upstream commit carried is `51ab45e3c`.  `A160` landed as `7d7198dd2`, and the eleven
+**`A080`-`A182` are carried.**  `rebase-261130/carry` = **`71c3ab1ec`** (`A182`, tree **`a89f28d81`**), clean, no
+`MERGE_HEAD`; the last upstream commit carried is `28148b5f0`.  `A160` landed as `7d7198dd2`, and the eleven
 hops after it (`A161`-`A181`) are one run: **four ports among eleven hops, every resolution
 "delivery's mechanism + upstream's capability"** (conflicted files: `ggml-sycl/ggml-sycl.cpp` at `A169`,
 `tests/test-backend-ops.cpp` at `A173`, `ggml-cuda/fattn.cu` at `A179`, `ggml-cuda/ggml-cuda.cu` +
@@ -34,28 +34,34 @@ a GQA ratio not divisible by 4, and upstream's guard turns that into "unsupporte
 * `A179` leaves the delivery's final `return tile_kernel;` in the chooser: it is upstream's variable, and the
   rationale in the comment is the delivery's own 576 dispatch, not upstream's table.
 
-**NEXT ACTION — two OPEN entries, in this order, and nothing may be resolved before the maintainer answers:**
+**`A182` is LANDED on the maintainer's word (2026-11-30).**  Its refusal takes the delivery's predicate
+(`llm_split_mode_is_tensor_like()`), because `0300`'s `-sm relaxed-tensor` places the weights exactly as
+`-sm tensor` and the strict equality would let it reach the abort the gate exists to prevent; the maintainer's
+ruling is that the gate is **revisited when the new split-mode's own block decision (D108) is taken** — removed
+or kept according to that choice.  `D108` therefore stays OPEN for its own question (refresh / retire / promote
+`0300`), which the landing does not answer.  Precedent for the rest of the climb: an upstream refusal of a
+*tensor-placement* kind takes the delivery's predicate; one that is genuinely about the plain-tensor rule `0300`
+exists to relax keeps upstream's shape until that decision.
 
-1. **`A182` = `28148b5f0`** (*refuse SPLIT_MODE_TENSOR for Hadamard-folded models*, #33080) — the first hop in
-   the delta that adds a **split-validation** rule, i.e. `D108`'s territory.  It merges **cleanly** (probed and
-   aborted; nothing half-applied).  Its predicate is the strict `split_mode() == LLAMA_SPLIT_MODE_TENSOR`, which
-   is incomplete under the delivery: `0300`'s `-sm relaxed-tensor` places identically and would still reach the
-   meta-backend assert this commit exists to prevent.  The evidence and the two mechanical resolutions are in
-   `DECISIONS.md` D108's "evidence found in the climb" section.
-2. **`A183` = `09c141064`** (*BF16 `src1` for `MUL_MAT`/`MUL_MAT_ID`*, ord 183) — `D105`, OPEN: a BF16 `src1`
-   into the delivery's F32-only GLU/swiglu quantizers and `vb` kernel.  `D105` option 1 (the predicate +
-   `GGML_ASSERT`, fusion refuses BF16) is the D100 answer and needs no measurement; the entry also owes the
-   `LLAMA_MOE_AMAX_SKIP` catalogue row in `ENVIRONMENT.md`/`DIAGNOSTIC.md` (carried-forward register).
+**NEXT ACTION — one OPEN entry, and nothing may be resolved before the maintainer answers:**
+
+* **`A183` = `09c141064`** (*BF16 `src1` for `MUL_MAT`/`MUL_MAT_ID`*, ord 183, 14 files) — `D105`, OPEN: a BF16
+  `src1` reaching the delivery's **F32-only** GLU/swiglu quantizers and `vb` kernel (`TRAPS.md` T-33), which
+  computes garbage silently.  `D105` option 1 is the D100 answer and needs no measurement — keep the F32-only
+  kernels, add the type predicate + `GGML_ASSERT` so a BF16 `src1` fails loudly, and make the fusion predicates
+  refuse BF16 for those arms.  Options 2 (teach the kernels BF16) and 3 (take upstream's generic quantizer) are
+  real changes that need measurement.  **The hop also owes** the `LLAMA_MOE_AMAX_SKIP` catalogue row in
+  `ENVIRONMENT.md`/`DIAGNOSTIC.md` (carried-forward register).
 
 **`preserve.py` reminder (`TRAPS.md` T-43):** pass the **ladder position** as the after-upstream.  The ladder
-position is now **`51ab45e3c`**, so the next hop is
+position is now **`28148b5f0`**, so the next hop is
 
 ```
-wip/upstream-rebase-261130/preserve.py --before 2d5b3ddde 7d7198dd2 --after 51ab45e3c <new carry>
+wip/upstream-rebase-261130/preserve.py --before 51ab45e3c 550d1ae01 --after 28148b5f0 <new carry>
 ```
 
 (the pairing that produced the last PASS; advance both sides as each hop lands).  What the two runs read:
-**PASS** at `A160` (0 lost, 0 renamed) and **PASS** over the eleven-hop run (0 lost; instances 13697/13697,
+**PASS** at `A160`, over the eleven-hop run, and at `A182` (0 lost, 0 renamed) (0 lost; instances 13697/13697,
 files 1949, `#define`s 162, options 13, env 485; the 876 pre-existing unreachable instances unchanged — **do
 not remove them**, `TODO` #403 owns that and it is still gated on the climb finishing).
 

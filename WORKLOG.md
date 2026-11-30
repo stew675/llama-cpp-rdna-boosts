@@ -16,15 +16,15 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261130.028 (no release) — hop 2 Phase A climbs `A160`-`A181` (4 ports, 18 clean) and STOPS at `A182`, where **D108** meets upstream's first split-validation rule of the delta
+## 261130.028 (no release) — hop 2 Phase A climbs `A160`-`A182` (5 ports, 18 clean) and STOPS at `A183` = **D105**
 
-Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` `A160`-`A181` rows,
-`DECISIONS.md` **D108** ("evidence found in the climb"), `COLD-START.md` (position + next action), `preserve.py`.
+Campaign: [`wip/upstream-rebase-261130/`](wip/upstream-rebase-261130/) — `LEDGER.md` `A160`-`A182` rows,
+`DECISIONS.md` **D108** (the evidence, and the maintainer's landing answer), `COLD-START.md` (position + next action), `preserve.py`.
 **No `patches/` or `release.json` change** — the re-cut is the next `B` (D110), so no revision.
 
-**State.**  `rebase-261130/carry` = **`550d1ae01`** (`A181`), tree **`3071c3d4b`**, clean, one build of it green;
-the last upstream commit carried is `51ab45e3c`.  `A160` landed as `7d7198dd2`; `A161`-`A181` are the run after it.
-Four hops needed a resolution, eighteen were clean.
+**State.**  `rebase-261130/carry` = **`71c3ab1ec`** (`A182`), tree **`a89f28d81`**, clean, one build of it green;
+the last upstream commit carried is `28148b5f0`.  `A160` landed as `7d7198dd2`; `A161`-`A182` are the run after it.
+Five hops needed a resolution, eighteen were clean.
 
 **The ports, one line each.**  `A160` (*indexed bias in the Inkling 2 graph*): only the
 `mem_hybrid_iswa_rel` `build_attn()` overload and the model file move, as scoped; the one resolution is a guard the
@@ -55,14 +55,19 @@ it takes is a multiple of 4.
 at `A160` and over the run (0 lost, 0 renamed, instances 13697, files 1949, `#define`s 162, options 13, env 485);
 `check-gpu-faults.sh` clean.
 
-**Where it stopped, and why it is a stop.**  `A182` = `28148b5f0` (*refuse `SPLIT_MODE_TENSOR` for Hadamard-folded
-models*) is the first hop in the delta that adds a **split-validation** rule — D108's territory.  It merges cleanly
-(probed and aborted; nothing half-applied), but its predicate is the strict `split_mode() == LLAMA_SPLIT_MODE_TENSOR`
-while `0300`'s `-sm relaxed-tensor` places identically, so as written the refusal is **incomplete under the delivery**
-and `-sm relaxed-tensor` would still reach the meta-backend assert the commit exists to prevent.  Both candidate
-resolutions (land it with `llm_split_mode_is_tensor_like()`, or land it verbatim) are mechanical, but the hop edits a
-split-validation site and D108 is OPEN — **asked, not decided**.  `A183` = `09c141064` (BF16 `src1`, ord 183) is
-`D105`, OPEN, immediately behind it.
+**`A182` = `28148b5f0`** (*refuse `SPLIT_MODE_TENSOR` for Hadamard-folded models*) is the first hop in the delta that
+adds a **split-validation** rule — D108's territory — so it was asked, not decided.  **The maintainer's answer
+(2026-11-30): land it now**, with the delivery's predicate; the gate is revisited when the new split-mode's own block
+decision (D108) is taken, and either removed or kept then.  Landed as `71c3ab1ec`: upstream's refusal with
+`llm_split_mode_is_tensor_like(split_mode())` instead of the strict `== LLAMA_SPLIT_MODE_TENSOR`, because `0300`'s
+`-sm relaxed-tensor` places the weights exactly as `-sm tensor` and the strict form would let it reach the very
+meta-backend `GGML_ASSERT(split_state.ne[j] % div == 0)` abort the gate exists to prevent (`src/llama-impl.h`'s rule).
+No delivery model takes the `prism.hadamard` path, so the blacklist is inert on every validated shape; the H0 arms
+reproduce and `check-gpu-faults.sh` is clean.  `D108` itself stays OPEN for its own question (refresh / retire /
+promote `0300`).
+
+**Where it stopped.**  `A183` = `09c141064` (BF16 `src1` into the delivery's F32-only GLU/swiglu quantizers and `vb`
+kernel, ord 183) is `D105`, OPEN — a stop point in the campaign's own plan, so the ladder waits there.
 
 ## 261130.027 (no release) — D104 LANDED: `A159` = `f233a3137`, the FA family on upstream's typed-instance mechanism, `carry` moved; two rulings recorded and one follow-up campaign opened (`TODO` #403)
 

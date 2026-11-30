@@ -754,6 +754,14 @@ included, and this `prism.hadamard` gate).  So the question for the maintainer i
 does `0300` stay a *relaxation* of the arch rule (options 1-3 as written), and does every upstream refusal
 added in this delta get the `llm_split_mode_is_tensor_like()` predicate as it lands?
 
+**The maintainer's answer (2026-11-30): land `A182` now**, with the delivery's predicate, and revisit the gate
+when the new split-mode's own block decision is taken — at that point it is either removed or kept, according to
+that choice.  So `A182` is carried as `71c3ab1ec`.  **This entry stays OPEN for its own question** (the
+disposition of `0300`: refresh the relaxation, retire it with proof, or promote it), which is a block decision
+and is not answered by the landing.  The precedent it sets for the rest of the climb: an upstream refusal of a
+*tensor-placement* kind takes `llm_split_mode_is_tensor_like()`; one that is genuinely about the plain-tensor
+rule `0300` exists to relax keeps upstream's shape until the block decision says otherwise.
+
 ---
 
 ## D109 — upstream's GCN sparse FA kernel on the delivery's dispatch  ·  **OPEN**
