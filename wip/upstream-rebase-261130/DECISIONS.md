@@ -338,13 +338,39 @@ synchronize instead of N blocking copies, the `fast_async_host_input` cap, the c
 top of the delivery's ring (which is the backend's `set_tensor_async`, i.e. what upstream's fast path *calls*), with
 `copy_experts` taught to report its host read.  Two sub-questions the maintainer owns:
 
-1. **`GGML_SCHED_EVENTS`**: keep the delivery's `|| sched_events` condition (the 861 → 1072 t/s arm) or take
-   upstream's `n_copies > 1` (which would retire the arm)?  Keeping it is a one-line union; taking upstream's is a
-   delivery-mechanism deletion.
-2. **The `llama-context.cpp` synchronize removal** is already auto-merged.  With the delivery's ring underneath,
-   is that removal safe (the ring's lazy-done event covers it) or does the pipeline-parallel case need the
-   delivery's bracket back?  `GGML_CUDA_ASYNC_INPUT_LAZY_DONE` exists precisely for this, but nobody has measured
-   it under a *graph reuse* with the ring armed.
+1. **`GGML_SCHED_EVENTS`** — **ANSWERED 2026-11-30: KEPT.  The maintainer wants a performance comparison before
+   retiring an arm, and the comparison says there is nothing to gain.**  Measured on the climb's tip
+   (`5ca4e8640`), where `GGML_SCHED_EVENTS=0` *is* the retirement (it forces `wait_before_overwrite()`'s full
+   device synchronize for every split input, which is what taking upstream's `n_copies > 1` would do):
+   * `35B-A3B Q8_0`, `-ncmoe 48`, **1 device**, pp2048, `MOE_EXPERT_HEATMAP=load`, `-t 8`: events **ON 1707.06 ±
+     2.83** t/s vs `GGML_SCHED_EVENTS=0` **1703.81 ± 3.02** t/s — **−0.2 %, the CIs overlap**.
+   * `35B-A3B Q8_0`, `-ncmoe 24`, `-sm tensor` **2 devices** (`0,1`), pp512, `r=5`: **ON 4740.92 ± 131.05** /
+     **OFF 4754.13 ± 175.14** / **ON again 4706.10 ± 250.66** t/s — every arm inside the others' CI.
+   The arm's *live* domain is `n_copies == 1` (a single copy slot): the original 861 → 1072 t/s measurement (r26,
+   `-ub 8192`) predates pipeline parallelism, and today `if (sched->n_copies > 1 || sched_events)` creates the events
+   regardless, so the switch is **inert** on the `-sm layer` + host-expert shape it was measured on.  So: **keep the
+   delivery's `|| sched_events`** — it costs nothing measurable in either live shape, and retiring it is a one-line
+   change that needs no hop if a shape ever shows a gain.  (`DIAGNOSTIC.md` also records it as the pre-r12
+   garbage-prefill workaround, fixed but kept as a kill-switch.)
+2. **The `llama-context.cpp` synchronize removal.**  **ANSWERED from the code 2026-11-30: the delivery DOES rely on
+   it, so the bracket stays.**  It is the DESTINATION-side guard for a graph-input write on a **reused** graph:
+   `process_ubatch`'s reuse path calls `res->set_inputs(&ubatch)`, which writes into the input tensors' device memory,
+   while with `cparams.pipeline_parallel` (`=> ggml_backend_sched_new(parallel=true)` → `n_copies =
+   GGML_SCHED_MAX_COPIES`) the previous `graph_compute_async` may still be *reading* it.  The delivery's CUDA
+   `set_tensor_async` — the path that write takes for a compute-buffer input — is the **async-input ring**
+   (`GGML_CUDA_ASYNC_INPUT`, default ON): it *enqueues* the copy on `cudaStreamPerThread` and orders the
+   **consuming** graph with an event (`ggml_cuda_async_input_wait` before the next `graph_compute`).  That ordering
+   runs the wrong way for this hazard: nothing in the ring orders an upload *after the previous compute's reads of
+   the destination* — the `done_ev` exists to free ring **bytes**, not to fence the destination.  Upstream can drop
+   the synchronize because its async host-input path is only used **without** pipeline parallelism and its other
+   path blocks; with the delivery's ring underneath, dropping it is an unmeasured correctness change in a
+   `-sm layer`, fully-offloaded, multi-device configuration.  The **source** side is already covered — the delivery's
+   `set_tensor_async` snapshots through the pinned ring precisely because "the next ubatch's CPU split rewrites
+   [it] in place" — so this is specifically the destination side.  **Resolution: keep
+   `if (cparams.pipeline_parallel) ggml_backend_sched_synchronize(sched.get());` and add upstream's capability on
+   top.**  Retiring the bracket later is legitimate but owes the measurement: with `GGML_CUDA_ASYNC_INPUT=0` as the
+   control, N repeats of a `pipeline_parallel` shape (`-sm layer`, 3 devices, `-ngl` full, `-ub 1` and `-ub 8`) must
+   read one text start-to-start, and `GGML_CUDA_ASYNC_INPUT_LAZY_DONE=0` must be inert once the bracket is gone.
 
 **What is owed either way, per D103's own criterion:** `GGML_CUDA_ASYNC_INPUT_BATCH=0` as the control, decode t/s
 on 3 shapes, plus the `set_tensor_async` snapshot-guarantee check (self-KLD 100.000 % at `-ub 1` and `-ub 8`), and

@@ -64,6 +64,21 @@ upstream's `n_copies > 1`; and whether the auto-merged `llama-context.cpp` remov
 underneath — are written out in D103, with the A/B that settles either way (`GGML_CUDA_ASYNC_INPUT_BATCH=0` control,
 3 shapes, the `set_tensor_async` snapshot-guarantee check at `-ub 1`/`-ub 8`, one `pipeline_parallel` text arm).
 
+**D103's two sub-questions, answered (the maintainer's direction + a measurement).**  Q1 — "*I would need to see a
+performance comparison before deciding to retire* `GGML_SCHED_EVENTS`": the comparison says there is nothing to
+gain, so the arm is **kept**.  On the climb's tip, `GGML_SCHED_EVENTS=0` *is* the retirement (it forces the full
+device synchronize for every split input): `35B-A3B Q8_0 -ncmoe 48` 1 device pp2048 **1707.06 ± 2.83** (on) vs
+**1703.81 ± 3.02** (off), and `-ncmoe 24 -sm tensor` 2 devices pp512 **4740.92 ± 131.05 / 4754.13 ± 175.14 /
+4706.10 ± 250.66** (on / off / on) — every arm inside the others' CI.  The arm is also **inert** on the `-sm layer`
+host-expert shape it was originally measured on (861 → 1072 t/s, r26), because `n_copies > 1` now creates the events
+regardless; its live domain is `n_copies == 1`.  Q2 — "*was the delivery reliant on* the `pipeline_parallel`
+synchronize?": **yes, and the bracket stays.**  It is the destination-side guard for `set_inputs` on a *reused*
+graph, and the delivery's CUDA `set_tensor_async` is the **async-input ring**, which orders uploads against the
+*next* graph, never against the previous compute's reads of the destination (its `done_ev` frees ring bytes, it does
+not fence the destination).  Upstream can drop the synchronize because its async path is used only *without*
+pipeline parallelism; the source side is the delivery's own pinned-ring snapshot, this is the destination side.
+Both answers are written out in `DECISIONS.md` D103, with the measurement that would retire either one.
+
 **Also this session:** gate 47 (`gate-optional-build.sh`) run on the hop-2 optional tree — **PASS** (367 s, the
 cumulative tree `513dde306` builds), closing the r370-class obligation that a re-cut of `optional/` otherwise leaves
 to the consumer.
