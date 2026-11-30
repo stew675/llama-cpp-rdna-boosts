@@ -390,6 +390,15 @@ one-line violation of each of the four classes is caught.
 > Remaining steps: **the numbering decision (above)** → the block chain at `release.json.base` → `make-patches.sh` →
 > `make-release.sh` → `validate-set.sh` + `check-rung-file-sets.py` per rung → **`BLOCK_CLOSURE_STRICT=1` zero**.
 
+> **T7 STEP 3 (the chain) IS CUT — 2026-11-29.**  `INVENTORY-tools/chain_build.py` materialises the rung trees from the
+> attribution and proves both ends; `~/llama-recut` holds them as **19 commits, one per layer block**.  Measured:
+> base tree `91694166…` (== `release.json.base_tree`), chain tip tree **`585cce84…` == the restructured tree**, and
+> the **19 exported patches apply with `git am` in order and land on that same tree** (20 commits incl. the base).
+> Two end proofs pass at 0 mismatches over 596 touched files: rung "all owners" == tip, rung "no owners" == base.
+> Three bugs were caught *by* those proofs (a `-a,0` off-by-one displacing one line in 152 files, a dropped trailing
+> newline in every created file, and a mode-only change with no hunk) — which is exactly why the tip proof
+> reconstructs at the 0300 rung instead of returning the tip verbatim.  The cut's own closure reads **205 rows**
+> (5 DEFINE + 45 FIELD + 155 SYMBOL), i.e. the cluster table above.  Rung sizes are in `chain-report.txt`.
 > **T7 STEP 3a (pay the surface) — MEASURED, and the plan is per-cluster, not a vtable.**  `chain-report.txt`'s
 > "STAGE 3a" section is the measurement: the 195 remaining rows are ~8 clusters with different instruments, not one
 > problem.  The two that matter: **13 of the 0001→0008 site(s) are splices inside UPSTREAM functions** (R2(c)

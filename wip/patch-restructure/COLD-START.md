@@ -120,6 +120,12 @@ put).  Global rules tried and rejected with numbers: `--r2c` 212→374, `--func-
 splices (no code) · **36 DEFINE/FIELD/HEADER placement moves (code, no behaviour change)** · the two small genuine
 inversions (0004→0012, 0007→0012).
 
+**Stage 3 (the chain) IS CUT (2026-11-29):** `INVENTORY-tools/chain_build.py` + `~/llama-recut` = **19 commits, one per
+layer block**, from the base.  Proven: base tree `91694166…`; chain tip `585cce84…` **==** the restructured tree; the
+19 exported patches `git am` in order onto the same tree; both end proofs 0 mismatch over 596 files.  The cut's own
+closure reads **205** (5 DEFINE + 45 FIELD + 155 SYMBOL) = the cluster table in `chain-report.txt`.  See
+`WORKLOG.md` 261129.039.
+
 Then, in order: build the block chain in a clean tree at `release.json.base` (`919794500`), one commit per block →
 `scripts/make-patches.sh` → `scripts/make-release.sh` → `scripts/validate-set.sh` +
 `scripts/check-rung-file-sets.py` **per rung** → **`BLOCK_CLOSURE_STRICT=1` reads zero unexplained** (one allowlisted
@@ -195,6 +201,11 @@ stated in the commit); layer closure unchanged at **66** (a move adds no referen
 * **A gate that grades a killed arm as a wrong value is a gate bug, not a result** (see §5).
 * **`measure.py --relocate`** is the tree-truthful index; without it the closure number is the r382 patch-derived
   baseline and a *definition* move is invisible. `layer_closure.py --tree ~/llama-restructure` reads 66.
+* **NOTHING THAT MATTERS GOES IN `/tmp`** -- it is tmpfs: RAM, taken from the page cache the models need, and gone on
+  the next reboot.  The campaign's artifacts live under `~/.cache/rdna-boosts/t7/` (`rungs/` 346 MB, `cutpatches/`
+  7.3 MB, `amtest/` 269 MB) and the chain lives in `~/llama-recut`; the tooling and the block labels are in the repo
+  (`INVENTORY-tools/chain_build.py`, `chain-cut.sh`, `BLOCKS.tsv`).  `chain_build.py` refuses a tmpfs `--out` unless
+  `ALLOW_TMPFS_OUT=1`.  A scratch script in `/tmp` is a script you will rewrite after the next reboot.
 * **The build is `-DLLAMA_SUBPROCESS`**: `llama-server` **forks the worker that owns the KV cache**. Signalling the
   launcher leaves the worker alive and its destructor never runs (no stats line) — use `setsid` + a group signal.
 

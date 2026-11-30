@@ -119,17 +119,24 @@ HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 
 def diff_units(tree, base, tip):
     """-> [(path, is_new, [(tip_line, text)], [(base_line, text)])] with 1-based line numbers, per file."""
-    txt = git(tree, "diff", "-U0", "--no-color", "--no-ext-diff", base, tip)
+    txt = git(tree, "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", base, tip)
     units, cur = [], None
+    oldpath = None
     tip_ln = base_ln = 0
     for line in txt.split("\n"):
-        if line.startswith("diff --git "):
-            cur = None
+        m = re.match(r'^diff --git a/(\S+) b/(\S+)$', line)
+        if m:
+            cur, oldpath = None, m.group(1)      # `--no-renames`: a rename is a delete + an add
+            continue
+        if line.startswith("--- a/"):
+            oldpath = line[6:]
             continue
         if line.startswith("+++ "):
             p = line[4:]
             if p == "/dev/null":
-                cur = None
+                # a DELETED file: its lines still need an owner -- the block that deletes them
+                cur = (oldpath, False, [], [])
+                units.append(cur)
                 continue
             cur = (p[2:] if p.startswith("b/") else p, False, [], [])
             units.append(cur)
@@ -291,6 +298,10 @@ def main():
             orc.touched.get(path, {"????"}), key=lambda b: orc.block_added.get(b, 0), default="????")
 
     def layer_and_block(path, symbol, old):
+        if old == "0300":
+            # the TEMPORARY block keeps its own content, unchanged and last: it is the one block whose ordinal is
+            # not a layer, so it is attributed by where the code came from, not by the layer the code touches
+            return "F0/F1", "0300", "old-block"
         if (path, symbol, old) not in block_cache:
             lay, _ = measure.rule_layer(rules_layer, path, old or "*", symbol or "")
             if lay is None:
