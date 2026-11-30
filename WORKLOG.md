@@ -16,11 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.032 (no release) — D111 option (b) taken but the mechanism is not a kernel: four candidate causes excluded by measurement, and an `A217` hardening
+
+**The decision, and what it cost to act on it.**  The maintainer chose option (b) for `D111` ("fix it properly", i.e.
+make upstream's in-place recurrent-state read correct rather than guarding it off).  The session that took it measured
+the candidates instead of assuming one, and **all of them are excluded**: `GGML_CUDA_GDN_CHUNKED=0`,
+`GGML_CUDA_GDN_CHUNKED_BF16=0` and `LLAMA_RS_REPLAY=1` still read the degenerate text (so an RWKV-style
+read-then-write guard in the chunked-GDN kernel would fix nothing), `GGML_CUDA_DISABLE_GDN_CPY=1` was excluded first,
+forcing `in_place = false` does not restore it either -- it **aborts**, because `from_cache && !in_place` is a path
+that never existed before the hop -- restoring the pre-hop reader under `!in_place` still moves the text, and
+default-initialising `rs_in_place`/`s_copy_rows` with a null-safe `state_copy` fallback also still moves it (so it is
+not an uninitialised-field defect).
+
+**What that leaves, and why the session stopped there.**  `A219`'s delta for a hybrid GDN model is its **graph-reuse
+integration** (the five `can_reuse` conditions that now compare `inp->rs_in_place` against a live
+`get_rs_in_place()`) plus `build_rs_inp_impl`/`build_rs`'s `from_cache`/`in_place` split meeting the delivery's hybrid
+builder and snapshot engine.  That is a focused port that must read five `can_reuse` bodies, both `build_rs`,
+`build_recurrent_attn` and the `s_copy`/`s_copy_extra`/`get_s_l` consumers **together** -- not something to start with
+the session's remaining budget.  `D111` now records the four exclusions plus that scope, and `TRAPS.md` gains **T-46**
+(a graph/state hop's regression is invisible to every kernel switch: bisect by rebuilding the previous carry, and
+never drop a measured exclusion).  The ladder stays stopped; the attempt stays on `rebase-261130/a219-try`.
+
+**One delivery change did land.**  `A217`'s upstream relaxation (`src/llama-moe-cache.cpp`) took `n_used` from
+`build_lookup` and dropped the `sel->op == GGML_OP_RESHAPE` assertion, losing two guarantees: the ids' layout pin
+(`[n_used, n_tokens]`) and the pairing of a build-time per-layer record with the tensor the callback reads at
+execution.  `668a8aee6` cross-checks both whenever the tensor still is the `build_lookup` RESHAPE (upstream's
+scheduler-copy case is untouched, an assert is the only new code), and both H0 arms reproduce.  `carry` is therefore
+`668a8aee6` = the `A218` merge + that one commit.
+
 ## 261130.031 (no release) — hop 3 Phase A: `A196`-`A218` carried (2 large ports, 20 clean), the ladder stops at `A219` on an OPEN decision (D111)
 
-**Where the ladder is.**  `rebase-261130/carry` = **`0ff50c854`** (`A218`), tree green, both H0 arms reproduce; the
-next hop is `A219` = `7b74cb92d`, which is **stopped** (D111), so the ladder's last carried upstream commit is
-`2a8bf0f59` (`A218`) -- that is the `--after` upstream for the next `preserve.py` run once `A219` is decided.
+**Where the ladder is.**  `rebase-261130/carry` = **`0ff50c854`** (`A218`) at the end of this entry, tree green, both
+H0 arms reproduce (the entry above, `261130.032`, adds one delivery commit on top: `668a8aee6`); the next hop is
+`A219` = `7b74cb92d`, which is **stopped** (D111), so the ladder's last carried upstream commit is `2a8bf0f59`
+(`A218`) -- that is the `--after` upstream for the next `preserve.py` run once `A219` is decided.
 `release.json` and `patches/` are untouched: this was an `A`-only session (the next `B` is D110's re-cut).
 
 **Two ports and 20 clean hops.**  `A196` (`0e4e925e8`, the Inkling 2 chain fusions) was a port by construction --

@@ -856,9 +856,10 @@ that reads `build_rs_inp_impl`, the five `can_reuse` bodies, `llm_build_delta_ne
 delivery's `s_copy`/`s_copy_extra`/`get_s_l` consumers together, with `LLAMA_RS_IN_PLACE` scoped to the shapes it can
 prove.  Nothing in this session changed the parked state below.
 
-**State while this is open.**  The ladder is stopped at `A219`: `rebase-261130/carry` is reset to
-**`0ff50c854`** (the `A218` merge, green, both H0 arms reproduce), and the A219 attempt is preserved for the decision
-on **`rebase-261130/a219-try`** = `8ec4700e2`.  Nothing is half-merged.
+**State while this is open.**  The ladder is stopped at `A219`: `rebase-261130/carry` is **`668a8aee6`** -- the
+`A218` merge (`0ff50c854`, green, both H0 arms reproduce) plus one delivery-file commit, the `A217` hardening
+(`668a8aee6`, a cross-check assert with no behaviour change) -- and the A219 attempt is preserved for the decision on
+**`rebase-261130/a219-try`** = `8ec4700e2`.  Nothing is half-merged.
 
 ## D110 — the hop's delivery identity: a re-base hop rewrites `release.json`, so what is it called?  ·  **DECIDED 2026-11-30 (the maintainer): the revision ADVANCES PER HOP**
 

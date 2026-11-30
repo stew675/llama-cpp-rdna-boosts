@@ -13,10 +13,11 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 6) — **`A196`-`A218` are carried; the ladder is STOPPED at `A219` on `D111` (OPEN)**
+## Where the ladder is right now (2026-11-30, session 7) — **`A196`-`A218` are carried; the ladder is STOPPED at `A219`, whose option (b) work is SCOPED and not started**
 
-**`A196`-`A218` are carried.**  `rebase-261130/carry` = **`0ff50c854`** (`A218`), rebuilt and green, no `MERGE_HEAD`;
-the last upstream commit carried is `2a8bf0f59`.  Two of the 23 hops were large ports and the rest were clean:
+**`rebase-261130/carry` = `668a8aee6`**, tree `dd7779198`, rebuilt green, no `MERGE_HEAD`.  That is the `A218` merge
+(`0ff50c854`, last upstream commit carried `2a8bf0f59`) **plus one delivery-file commit**, the `A217` hardening
+(`668a8aee6`: a cross-check assert, no behaviour change).  Twenty-three hops are carried -- two of them ports:
 
 * **`A196`** (`0e4e925e8`, the Inkling 2 chain fusions) is the T-45 port: its 608 lines of fusion arms were re-homed
   **byte-identically** into `ggml-cuda-try-fuse.cu` (block 10's dispatcher) behind the four ordering-critical
@@ -26,61 +27,47 @@ the last upstream commit carried is `2a8bf0f59`.  Two of the 23 hops were large 
 * **`A204`** (`2a335259c`, FA with indexed bias) is the hard port: upstream's mechanism re-expressed inside the
   delivery's FA stack (every delivery operand appended after upstream's, the mask+bias taken at the delivery's own
   site so it is applied **once**, `fattn_normalize` inside the KV-chunk partial structure, the native arm and the
-  padded GQA-6 fold kept).  **Read `TODO` #404 and D111 before touching FA again**: a biased op is forced onto the
-  **F16-staged tile pair** (`ggml_cuda_fattn_tile_type_op`, used by the dispatcher *and* the node's scratch sizing)
-  because the delivery's **native** q8_0/q4_0/bf16 tile read reads **NaN** for a biased op -- and the first cut of
-  that fix (forcing staging without the matching scratch predicate) wrote past an unreserved scratch and faulted.
+  padded GQA-6 fold kept, `94a1e4b72`'s CDNA-only mfma guard on the 64-column tile restored).  A biased op is pinned
+  to the **F16-staged tile pair** (`ggml_cuda_fattn_tile_type_op`, used by the dispatcher *and* the node's scratch
+  sizing) -- see `TODO` #404 (now an accepted limitation, not a bug) and the `A204`/`fixups` ledger rows.  The first
+  cut of that pin forced staging *without* the matching scratch predicate and wrote past an unreserved scratch.
 
-**`A219` = `7b74cb92d` is STOPPED (`D111` OPEN, the maintainer's decision).**  Upstream's in-place recurrent-state
-read merges cleanly and builds, and the 4B dense arm is unchanged, but the **35B-A3B (GDN hybrid + MoE) H0 arm
-regresses from `627b2ebd7792` to degenerate text** (`4299d0132d2d`).  The delivery's GDN `-> cpy` cache fusion is
-excluded by its own kill switch (`GGML_CUDA_DISABLE_GDN_CPY=1` reads the same text), and `get_rs_in_place()` already
-refuses the in-place read on every snapshot/`rs_z`/extra-state/moved-cell shape -- so the suspect is the delivery's
-own chunked-GDN state read (upstream carries the equivalent RWKV "read the old state before overwriting" fix; this
-tree has no such guard).  `DECISIONS.md` D111 characterises it and lists the three resolutions (guard / fix / defer).
-**The A219 attempt is preserved on `rebase-261130/a219-try` = `8ec4700e2`** -- nothing is half-merged, and `carry` is
-green.
+**`A219` = `7b74cb92d` is the stop, and its mechanism is NOT what it first looked like.**  The merge resolves in one
+place (`build_rs`'s call gains upstream's `in_place, from_cache`; the delivery's `s_copy_extra` block stays verbatim)
+and builds, but the **35B-A3B (GDN hybrid + MoE) H0 arm regresses from `627b2ebd7792` to degenerate text**
+(`4299d0132d2d`) while the 4B dense arm is unchanged -- bisected at the hop.  The maintainer chose **option (b), "fix
+it properly"**, and the follow-up session **excluded every candidate mechanism by measurement** (all in `D111`):
 
-**The maintainer chose option (b) -- "fix it properly" -- and the session that took it MEASURED the candidates:
-none of them is a kernel guard.**  `GGML_CUDA_GDN_CHUNKED=0`, `GGML_CUDA_GDN_CHUNKED_BF16=0`, `LLAMA_RS_REPLAY=1` and
-`GGML_CUDA_DISABLE_GDN_CPY=1` all still read the degenerate text, so the chunked-GDN kernel is **not** the mechanism;
-forcing `in_place = false` ABORTS (a path that never existed before the hop), restoring the pre-hop reader under
-`!in_place` still moves the text, and default-initialising `rs_in_place`/`s_copy_rows` does not help either.  What is
-left is the hop's **graph-reuse integration** -- the five `can_reuse` conditions that compare `inp->rs_in_place`
-against a live `get_rs_in_place()` -- plus its `build_rs_inp_impl`/`build_rs` restructure against the delivery's
-hybrid builder and snapshot engine.  `D111` records all four exclusions: the work is a focused *port* of that
-integration (read those functions together, scope an `LLAMA_RS_IN_PLACE` arm to the shapes it can prove), not a
-kernel change.  If it is deferred instead, `A220` (`15fcfc735`) follows and the next stop is **`D106` =
-`a38695013` (ord 221)**.
+| candidate | test | verdict |
+|---|---|---|
+| chunked-GDN read-while-write | `GGML_CUDA_GDN_CHUNKED=0`, `GGML_CUDA_GDN_CHUNKED_BF16=0` | still degenerate -> **an RWKV-style guard in that kernel would fix nothing** |
+| GDN `-> cpy` cache fusion | `GGML_CUDA_DISABLE_GDN_CPY=1` | still degenerate |
+| upstream's replay engine | `LLAMA_RS_REPLAY=1` | still degenerate |
+| the `from_cache` reader choice | pre-hop reader forced under `!in_place` | still degenerate (and forced `in_place=false` ABORTS: a path that never existed) |
+| an uninitialised `rs_in_place`/`s_copy_rows` (r385 item 3) | default-init + null-safe `state_copy` | still degenerate -> the fields are set |
 
-**`preserve.py`** (`TRAPS.md` T-43/T-44 -- pass the ladder position, never `master`'s tip):
+**What is left, i.e. the work to start with:** `A219`'s **graph-reuse integration** -- the five `can_reuse` conditions
+(`llm_graph_input_rs::can_reuse` and the four `llm_graph_input_mem_hybrid*::can_reuse`) that now compare
+`inp->rs_in_place` against a *live* `get_rs_in_place()` -- plus `build_rs_inp_impl`/`build_rs`'s new
+`from_cache`/`in_place` split as it meets the **delivery's** hybrid input builder and its snapshot engine.  Read those
+five bodies, both `build_rs`, `llm_build_delta_net_base::build_recurrent_attn` (the snapshot engine, the live path) and
+the `s_copy`/`s_copy_extra`/`get_s_l` consumers **together** before changing anything; the shape of the fix is an
+`LLAMA_RS_IN_PLACE` scope (an env arm only to prove the split, per the default-on rule) rather than a kernel change.
+**Acceptance: the 35B-A3B H0 arm reads `627b2ebd7792` again, with the in-place read active where it is proven, and
+the 4B arm stays `1c5d32ac537d`.**
 
-```
-wip/upstream-rebase-261130/preserve.py --before 6aad4c7ef 1d60b5681 --after 2a8bf0f59 0ff50c854   # the A196-A218 window
-```
-
-(the pairing this session last read: **PASS**, 0 lost, 0 renamed; instances 13697/13697, files 1949, `#define`s 162,
-options 13, env 483/483; the 876 pre-existing unreachable instances are unchanged -- **do not remove them**,
-`TODO` #403 owns that and it is gated on the climb finishing).  A one-hop pairing at the next hop is
-`--before 2a8bf0f59 0ff50c854 --after <that commit> <new carry>`.
-
-**Instruments this session spent (do not re-pay for them):** the whole-set build after every union;
-`test-backend-ops -o FLASH_ATTN_EXT` **7666 OK / 0 FAIL** (the biased-op matrix is the new part; 2392 "not supported"
-are the kv_rows+bias cases the chooser refuses and shapes no type pair compiles); `-o GATED_DELTA_NET`,
-`-o GATED_DELTA_NET_CACHE_FUSION`, `-o L2_NORM`/`L2_CLIP`/`SITU`/`SHORT_CONV`/`DEPTH_MIX`/`LOOP_CTRL`,
-`-o MUL_MAT_FUSION`; `gate-prefill-logits.sh` **mean KLD -0.000000 / same-top-p 100.000 %** (35B-A3B Q8_0,
-`--device 0,1,2 --sm tensor`); `check-shlib-symbols.sh` **29/29**; the H0 text arms
-**`1c5d32ac537d`** (4B Q8_0, 1 GPU, `-sm layer`) and **`627b2ebd7792`** (35B-A3B Q8_0, `-ncmoe 24`, 2 GPUs,
-`-sm layer`); `check-gpu-faults.sh` clean over the final runs (the three journal page faults in this session's window
-are the pre-fixup aborted FA runs used to characterise `TODO` #404 -- nothing after them faults).
+**Nothing is half-merged:** the `A219` attempt is preserved on **`rebase-261130/a219-try` = `8ec4700e2`** (a working
+tree of it is also on `rebase-261130/a219-work`, same commit, uncommitted experiments reverted).  If `A219` is
+deferred instead, the ladder resumes at **`A220` = `15fcfc735`** and the next stop is **`D106` = `a38695013`
+(ord 221)** either way.
 
 **Branch and state block for a cold session (verified at session-6 close):** `master` = `81a22ceb7` (pristine, never
-commit on it) · `rebase-261130/carry` = **`0ff50c854`** (`A218`), green · `rebase-261130/a219-try` = **`8ec4700e2`**
+commit on it) · `rebase-261130/carry` = **`668a8aee6`** (`A218` + the `A217` hardening), tree `dd7779198`, green · `rebase-261130/a219-try` = **`8ec4700e2`**
 (the stopped `A219` attempt, preserved for D111) · `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an
 ancestor of `carry`) · `rebase-261130/recut` = `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is
 the next `B`, D110) · `release.json` = `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d`
 (**UNCHANGED**: `patches/` and `release.json` move only at the next B) · `build-rocm` present and green at
-`0ff50c854`.
+`668a8aee6`.
 
 If `git status --short` shows unmerged paths, a `MERGE_HEAD` or an `am` in flight, stop and repair first
 (`git reset --hard <tip>` is the safe one -- `TRAPS.md` T-5).

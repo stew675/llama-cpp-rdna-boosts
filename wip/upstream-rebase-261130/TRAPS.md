@@ -96,6 +96,19 @@ purity gate on the MoE tensor split (`INVARIANTS.md`); judge a build change with
 
 ---
 
+**T-46 · A graph/state hop's regression is invisible to every kernel switch -- bisect by REBUILD, and take the
+exclusions seriously (measured 2026-11-30 at `A219`).**  Upstream's in-place recurrent-state read turned the 35B-A3B
+GDN-hybrid greedy text from `627b2ebd7792` into degenerate output, and *five* plausible mechanisms were wrong:
+`GGML_CUDA_GDN_CHUNKED=0`, `GGML_CUDA_GDN_CHUNKED_BF16=0`, `LLAMA_RS_REPLAY=1` and `GGML_CUDA_DISABLE_GDN_CPY=1`
+all read the same wrong text (those switches reach *kernels*; the defect lives in graph shape and graph reuse), and
+forcing `in_place = false` does not restore it either -- it ABORTS, because `from_cache && !in_place` is a path that
+never existed before the hop, and the pre-hop reader never saw the cache at all.  Two rules: **(1)** bisect a text
+move by *rebuilding* the previous carry (`git checkout --detach <prev> && ~/bin/build-llama-rocm`, ~10 min) before
+believing any switch; **(2)** when a switch-based exclusion fails, write it into the decision entry -- the next
+session must not re-run it.  A corollary for the merge itself: an upstream hop that adds a `can_reuse` condition is
+a *runtime* change to the delivery's graph-reuse decisions even when every kernel is untouched, so read the five
+`can_reuse` bodies as part of the resolution, not as incidental context.
+
 ## Part 3 — MEASURED MECHANISM FACTS (do not re-derive, do not trade away)
 
 These were paid for at op level.  They bind the direction question in `PROCEDURE.md` §0: a resolution that
