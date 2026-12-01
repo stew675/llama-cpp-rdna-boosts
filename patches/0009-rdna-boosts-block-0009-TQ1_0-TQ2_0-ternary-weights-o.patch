@@ -1,60 +1,58 @@
-From 8db3af8f396dd6370cf5ec04b3713653ceab661d Mon Sep 17 00:00:00 2001
+From 2138b0067ca2d6a85aa5237291d5eba3221cbbba Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 23:47:50 -0600
 Subject: [PATCH 09/18] rdna-boosts: block 0009: TQ1_0/TQ2_0 ternary weights on
- the GPU and the TQ fusor
 
 ---
- ggml/src/ggml-cuda/dequantize.cuh |   1 +
- ggml/src/ggml-cuda/ggml-cuda.cu   |   8 +
+ ggml/src/ggml-cuda/dequantize.cuh |   3 +
+ ggml/src/ggml-cuda/ggml-cuda.cu   |   6 +
  ggml/src/ggml-cuda/tq.cu          | 691 ++++++++++++++++++++++++++++++
  ggml/src/ggml-cuda/tq.cuh         |  18 +
  4 files changed, 718 insertions(+)
 
 diff --git a/ggml/src/ggml-cuda/dequantize.cuh b/ggml/src/ggml-cuda/dequantize.cuh
-index 41bd677a3..311c44efe 100644
+index 3c8eed1dd..311c44efe 100644
 --- a/ggml/src/ggml-cuda/dequantize.cuh
 +++ b/ggml/src/ggml-cuda/dequantize.cuh
-@@ -483,6 +483,7 @@ static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const i
+@@ -483,6 +483,9 @@ static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const i
  #pragma unroll
      for (int k = 0; k < 4; ++k) {
          const int e = tid + 64*k;
 +        yy[e] = ggml_cuda_cast<dst_t>((float) (ggml_cuda_tq1_0_trit(x, e) - 1) * d);
-     }
- }
++    }
++}
  
+ template<typename dst_t>
+ static __device__ __forceinline__ void dequantize_tq2_0(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 54cba3c66..eab4a96dc 100644
+index 6ad2626f5..d895aec8e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -46,6 +46,7 @@
+@@ -45,6 +45,7 @@
  #include "ggml-cuda/mmvf.cuh"
  #include "ggml-cuda/mmvq.cuh"
  #include "ggml-cuda/ggml-cuda-gdn-arms.cuh"   // the GDN family's SSM fusion arms (patch-restructure T4: H-1)
 +#include "ggml-cuda/tq.cuh"
  #include "ggml-cuda/mmvq-wmma.cuh"
- #include "ggml-cuda/moe-weighted-reduction.cuh"
  #include "ggml-cuda/mmf32.cuh"
-@@ -6268,6 +6269,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+ #include "ggml-cuda/norm.cuh"
+@@ -5230,6 +5231,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      GGML_TENSOR_BINARY_OP_LOCALS
  
      if (src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) {
 +        ggml_cuda_mul_mat_tq(ctx, src0, src1, dst);   // supports_op admits only what it takes (tq.cuh)
-         return;
-     if (nodes[node_idx]->op == GGML_OP_ARGSORT) {
-         args.delayed_softmax = true;
-@@ -10439,6 +10441,10 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
+         return false;   // the TQ kernel reads its own quantized scale form; no weight-scale fold
+     }
+ 
+@@ -8858,6 +8860,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
  // TODO: move these functions here
  // GET_ROWS.  GGML_CUDA_TQ=0: not supported, so the weights stay in host memory and the CPU backend runs them, as before.
  static bool ggml_cuda_tq_on() {
 +    static const bool on = [] { const char * e = getenv("GGML_CUDA_TQ"); return e == nullptr || atoi(e) != 0; }();
-+    return on;
-+}
-+
- static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+     return on;
+ }
  
-@@ -10513,6 +10519,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -8935,6 +8938,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
                  if (a->type == GGML_TYPE_TQ1_0 || a->type == GGML_TYPE_TQ2_0) {
@@ -62,14 +60,15 @@ index 54cba3c66..eab4a96dc 100644
                  }
                  if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                      return false;
-@@ -10581,6 +10588,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -9007,6 +9011,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_GET_ROWS:
              {
                  if (op->src[0]->type == GGML_TYPE_TQ1_0 || op->src[0]->type == GGML_TYPE_TQ2_0) {
 +                    return ggml_cuda_tq_on();
-                 }
++                }
                  switch (op->src[0]->type) {
                      case GGML_TYPE_F16:
+                     case GGML_TYPE_F32:
 diff --git a/ggml/src/ggml-cuda/tq.cu b/ggml/src/ggml-cuda/tq.cu
 index e35d851f1..e5b532e21 100644
 --- a/ggml/src/ggml-cuda/tq.cu

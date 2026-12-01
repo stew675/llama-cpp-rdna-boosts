@@ -10,6 +10,12 @@ current delivery.
 
 ## Current delivery
 
+**Current release: `v18-81a22ceb7-r400`** — base `81a22ceb7` (the 2026-11-30 upstream snapshot), canonical tip
+`release.json.tip`, tree `release.json.tree`.  It is the first release after the r383 **layer** restructure and the
+first re-base since r328, so both the block *shape* and the upstream base moved; the release record is the top of
+[`WORKLOG.md`](WORKLOG.md) and the MTP gate is
+[`benchmarks/2026-12-01-r400-mtp-4axis.md`](benchmarks/2026-12-01-r400-mtp-4axis.md).
+
 **18 official blocks (`0000`-`0017`) + the temporary block `0300` = 19 default patches** against
 `release.json.base`, canonical chain `release.json.tip` / `.tree` (`release.json.n_default` is the apply
 count; `release.json.n_blocks` is the **official** count that names the `v<N>` tag).  Block 17 is the

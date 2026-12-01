@@ -36,8 +36,18 @@ support, and an attention-memory campaign that frees several GiB of VRAM.
 the tuning values and the options, with their defaults — and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) holds the
 kill-switches, A/B arms and diagnostics, which you only reach for when something is wrong or you are bisecting.
 
-It ships as **19 default patches** for a clean llama.cpp checkout at the fork point **`919794500`**
-(upstream master, the 2026-11-20 re-base).
+It ships as **19 default patches** for a clean llama.cpp checkout at the fork point **`81a22ceb7`**
+(upstream master, the 2026-12-01 re-base; release `v18-81a22ceb7-r400`).
+
+> **r400 is the break release.** Two things changed at once and no earlier number describes them: the block set was
+> **restructured into layers** at r383 (a block now names the highest feature it carries and may hand hunks from one
+> file to several blocks, so per-block notes are layer notes), and r400 re-bases the whole set onto upstream's
+> `81a22ceb7` — 190 commits, taking the delivery from `d35dc4d9e` to a snapshot five weeks newer.  Files, block
+> numbering (18 official + the temporary `0300`) and the optional artifacts are unchanged, and every `-n 20`
+> coherence anchor still reproduces exactly; the release record is the top of [`WORKLOG.md`](WORKLOG.md), the MTP gate
+> is [`benchmarks/2026-12-01-r400-mtp-4axis.md`](benchmarks/2026-12-01-r400-mtp-4axis.md), and the two obligations the
+> cut carries are `TODO` #414/#415 (upstream's `test-quant-type-selection` snapshot and the recurrent-state-depth
+> Phase C arm) plus #411 (the FA instance-set prune, deferred to r401).
 
 - **18 official supported blocks `0000`-`0017`**
 - **2 optional blocks** that are NOT in the default set and are applied only with `--include-optional`
@@ -53,7 +63,7 @@ is applied whole.
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout 919794500
+git checkout 81a22ceb7
 bash <path-to-this-repo>/scripts/apply-all.sh .   # creates branch rdna-boosts (19 commits)
 
 # OPT-IN, not part of the delivery: optional artifacts on top (NOT the release tree)

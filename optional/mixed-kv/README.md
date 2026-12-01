@@ -8,8 +8,33 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `01eeeb6dffb768beb5dcdb81ffa3dfbae1e20af8ed1a9834d2d335429486e70e` (the current cut; every earlier cut is
+  `0429cbde5a7ef5bf65a8649528964d8b4c36a98a7b9d8770fec3beab15916c5e` (the current cut; every earlier cut is
   recorded below)
+* **r400 re-cut verification (current)**: applies strictly at the **r400** default tree
+  `ed8163a38bf2a6407c03f4b2f92d5af82e3dec1e` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
+  `13bcd05d5`, base `81a22ceb7`), sha256 `0429cbde5a7ef5bf65a8649528964d8b4c36a98a7b9d8770fec3beab15916c5e`,
+  producing tree `b9c60d96c69fa15bf1ca7fcadbcd7fecd3c324b4` alone and
+  `511324749fd13aa40ed17dcbfab52f161db1e8cc` cumulative with `0100` (both re-verified by
+  `scripts/validate-set.sh` check 8 on every run; `scripts/gate-optional-build.sh`, gate 47, PASS on the cumulative
+  tree, and `scripts/gate-mixed-kv.sh` **14/14 PASS** on the config below).  **The kernel side is now SUBSUMED**: the
+  r400 re-cut's typed per-(K,V)-pair instance set already emits every pair at every head size, so this artifact's
+  own macro and its three head-256 TUs were retired; what remains is the acceptance predicate, the launcher's
+  `type_V`, and the F16-override guard.  Because it changed shape, this is a re-derivation, not a mechanical rebase.
+
+## The build configuration this artifact needs (READ THIS BEFORE RUNNING ITS GATE)
+
+With the **default** `GGML_CUDA_FA_QUANTS` (nine diagonal pairs) the three mixed pairs are **not compiled**, and
+`0101` then correctly stages both operands to f16 — so the mixed arms of `gate-mixed-kv.sh` cannot be exercised and
+the gate can "pass" vacuously.  Build with the pairs added:
+
+```sh
+EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_0;q8_0-q5_1' \
+  BUILD_DIR=build-rocm-fa12 ~/bin/build-llama-rocm
+```
+
+That is `build-rocm-fa12` in the release record, and it is the only config on which this artifact's gate means
+anything (`INVARIANTS.md` r400, "the 0101 guard's `tile_type_op` F16 override").  The reachability predicate reads
+the **kernel's** type pair (after `tile_type_op`), not the cache's `type_V`.
 * **r376 re-cut verification (current)**: applies strictly at the r376 default tree
   `223fbb80b1f2340b9bac698f5da8820d29d8f8f8` (18 official blocks `0000`-`0017` + temporary `0300`, default tip `01eb98010`), sha256
   `01eeeb6dffb768beb5dcdb81ffa3dfbae1e20af8ed1a9834d2d335429486e70e` -- the sha moved because the exported commit id did, and the cut was REBASED rather than

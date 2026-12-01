@@ -844,3 +844,118 @@ it is the maintainer's call rather than a re-base step.
 **If it is to be enabled**, the arm is: a Flash-Next (`qwen4exp`) model under `-sm relaxed-tensor` vs `-sm tensor`
 over the same device count — same-seed greedy text identical, `scripts/gate-prefill-logits.sh`, and the seqpar census
 line showing it engaged (it prints why it declines today, which makes the control free).
+
+## #411 — prune the FA instance set to the KV pairs a cache can actually reach (V ≤ K, no f16/bf16 mixing; FOUND at r400, DEFERRED to r401)
+
+**What.** `generate_cu_files.py` emits one typed TU per **(type_K, type_V) pair** — all 81 of the 9×9 product —
+for the tile, vec and mma families (1987 `template-instances/` files: 1701 mma, 81 tile, 81 vec, 84 band, 40
+other).  A large fraction of those pairs are (a) **unreachable** and (b) **quality hazards if they ever became
+reachable**: a V quant carrying MORE bits/weight than the K quant is a known inference-quality collapse, and
+mixing f16 with bf16 (either direction) is never wanted.
+
+**What is already enforced (measured at r400, do not re-derive).**
+* `src/llama-context.cpp` **refuses every** `type_k != type_v` cache outright.  The only exception is
+  `optional/mixed-kv` (0101): K = q8_0 with V ∈ {q4_0, q5_0, q5_1} on a model whose attention heads are all 256
+  wide and which does not use the QSA op — i.e. **V ≤ K by construction**.  So no shipped configuration can reach
+  a V > K pair, and none can mix f16 with bf16.
+* The **default** build compiles only the nine DIAGONAL pairs (`ggml/CMakeLists.txt`'s
+  `GGML_CUDA_FA_QUANTS` default).  `all` is opt-in, and it enumerates the full 81.
+
+**Consequence for the proposed change.** Pruning the emitted set to `V ≤ K` (equality allowed) plus
+"an fp operand only pairs with itself" leaves **31 of 81 pairs** → the instance set drops 1987 → ~837 files and
+the patch set 2154 → ~1000.  That is a **packaging and re-base-surface** win (`patches/0004` carries 1845 of
+those files, and every pair name is a name a future upstream hop must reconcile) and it makes
+`GGML_CUDA_FA_QUANTS=all` a legal set — but it is **NOT a build-time win for the default build**, because the 72
+mixed pairs are never compiled there.  Do not justify it as "faster builds".
+
+**Why it is deferred rather than done at r400.** It is a tree-wide change (≈1150 file deletions) that requires
+three coordinated edits and would have invalidated the re-cut's verified tree at the moment of the r400 cut:
+1. `ggml/src/ggml-cuda/template-instances/generate_cu_files.py` — a bits-per-weight table plus the filter on the
+   tile, vec and mma pair loops (`iq4_nl` 4.5 and `q4_0` 4.5 tie, so both directions of that tie stay).
+2. `ggml/cmake/common.cmake` — the `all` branch of `ggml_cuda_fattn_instances()` must expand to the same 31
+   pairs; it `FATAL_ERROR`s when a combination in `FA_COMBINATIONS` has no TU, so the two lists cannot drift.
+3. `patches/FILE-SET-RETIREMENTS.tsv` — ~130 rows for the dropped pair names (the r383 release carried them).
+
+The dispatch needs no change: every `FATTN_MMA_CASE` / `FATTN_TILE_CASE` is already `if constexpr
+(GGML_CUDA_FA_<TK>_<TV>)`, and those macros come from the CMake list, so they follow it automatically.
+
+**The arm when it is done:** regenerate in the carry tree, `git status --short` must show ONLY
+`template-instances/` deletions (T-8/T-12), then the re-cut + `validate-set.sh` + `check-block-closure.py` (0) +
+`check-rung-file-sets.py` (new rows) + the whole-set `all` build (default FA_QUANTS) + one
+`-DGGML_CUDA_FA_QUANTS=all` build, and `scripts/gate-mixed-kv.sh` on the optional-applied tree to prove the three
+kept mixed pairs still reach their instances.
+
+## #412 — the shapes this box validates are not bit-reproducible run to run, so every single-run TEXT oracle is a coin flip at long lengths (FOUND at r400)
+
+**What.** Two identical fresh processes of the same build, same flags, produce **different prefill logits** and, on
+a long enough generation, different greedy text.  Measured on r400 (`13bcd05d5`, build 12885): the logits dump
+(`llama-perplexity --kl-divergence-base`, dumped twice and compared with `--kl-divergence`) reads **Max KLD
+4.9e-5, Mean 0.000000, same-top-p 100.000 %** on the 27B Q8_0 at `-c 512 --chunks 8` — last-bit noise, no top-1
+flip.  At text level, **eight identical `-n 512` plain runs of the q8_0/reasoning arm landed in FOUR basins**
+(`9fde951db8b9` ×4, `6239a6775064`, `000437b135b*`, `8ff2f65843a7`); at `-n 200` eight runs read one text, so the
+flip needs the long generation (a near-tie at ~word 435 of 512).
+
+**It is not r400's.** The r385 build (`ca149fbe6`, `build-rocm-stock`) reads **5.3e-5** on the same probe.  The
+mechanism is also not any of the obvious delivery seams — the spread is present with `GGML_CUDA_ALLREDUCE=none` /
+`internal` / `ce`, on **1 GPU `-sm layer`** (no comm layer), with `-fa off`, with `GGML_CUDA_GDN_CHUNKED=0` and
+`GDN_CHUNKED_BF16=0`, on Q8_0 **and** BF16 weights, and with `ROCBLAS_USE_HIPBLASLT=0` set.  Record and numbers:
+`benchmarks/2026-12-01-r400-mtp-4axis.md`.
+
+**Why it matters beyond one gate.** Every text oracle in the delivery that compares a *single* run against a
+recorded hash, or two single runs against each other, inherits this: `gate-spec-purity.sh` (amended at r400 to
+orient a mismatch by re-running the plain arm — see its header), the four-axis MTP purity arm (8/8 equal on r400,
+but that equality is weaker evidence than it looks), and any `plain == draft` claim at `-n 3000`.
+`-n 20` anchors are unaffected (measured stable), which is why the coherence arms remain the contract.
+
+**The work.** (a) find the kernel: bisect by *op* not by model — the spread is on one device, so a
+`test-backend-ops`-style self-comparison per op, or `rocprofv3` over one prefill ubatch, will name it, and the
+candidates left are the GEMM/quantize families and the norms/rope reductions; (b) once named, decide whether it is
+a defect (an atomics-based reduction) or the library (then document the pin that fixes it); (c) then make the text
+oracles spread-aware where they are not yet.  Do **not** read a single long-run text difference as evidence of
+anything until (a) is done.
+
+## #413 — `gate-spec-purity.sh`'s negative control has no decisive shape at the r400 base (FOUND at r400, RETIRED r400)
+
+**What.** The gate's control is `GGML_CUDA_FA_SPLIT_CONST=0` (the pre-fix FA KV-split search) on manifest A
+(q8_0 + prose): it must make plain and draft diverge, proving the gate can see the decode/verify split class.  At
+r400 it does not: the two arms agree, and with the spread-aware basin-set form (r400) the pre-fix plain arm reads a
+**single basin** on prose — i.e. the control is **inert**, not spread-limited.  On the reasoning axis the same arm
+is multi-basin, so a text comparison cannot decide the class there either.
+
+So the r400 record carries `PASS (with an INCONCLUSIVE control)`: the equality arms, the four axes and the width
+probe are green and spread-checked, but the control that proves the gate is non-vacuous has no shape on this base.
+
+**Retired at r400, the same day it was found.**  The control is now an **op-level assertion**:
+`GGML_CUDA_FA_SPLIT_CONST=0` must make `test-logits-width-probe`'s `boundary` arm diverge, and it reads **worst
+maxdiff 0.18154** (W=1..4 against W=8) where the default reads **0** — deterministic and immune to #412's spread.
+A text-based control (basin sets) was the first attempt and is not enough: it reads inert unless a greedy near-tie
+happens to fall at the boundary step.  The gate's header carries the numbers; the fix is `WORKLOG.md` 261201.006.
+
+## #414 — `test-quant-type-selection` fails: block 03's MXFP4_MOE quant selection does not match upstream's snapshot (gate 49, FOUND at r400)
+
+**What.** `scripts/check-offline-tests.sh` (gate 49) reports `Qwen3.6-27B: 13/33 ftype sections passed` and
+`[MXFP4_MOE] override count mismatch: listed 402, matched 306`, with per-tensor `expected mxfp4, got q8_0` on
+`attn_qkv`, `attn_gate`, `ssm_alpha` and `ssm_beta` in the hybrid layers (blk.57-62 on that fixture).  The test is
+upstream's; the selection is block 0003's quantize dispatch API.  It is the "upstream's own test over the
+delivery's replaced policy" class the gate exists for, so the gate is RED and this row is the debt.
+
+**What to decide first.** Whether those four tensors *should* be q8_0 (a deliberate precision rule for the hybrid
+attention/ssm projections — then the snapshot needs regenerating **and** the rule documented in
+`patches/README.md` block 0003) or whether the dispatch is over-applying an override (then the fix is code).  The
+regeneration command is printed by the gate (`test-quant-type-selection --generate`); do not regenerate before the
+decision, because a regenerated snapshot silently blesses whatever the code does.
+
+## #415 — `test-recurrent-state-depth` Phase C ("snapshots of a moved cell") does not run on a CPU-only build (gate 49, FOUND at r400)
+
+**What.** Both delivery-added variants (`test-recurrent-state-depth`, `-qwen4exp`) pass Phase A (verify-batch shape)
+and Phase B (deeper-than-K refusal) and then fail **every** Phase C arm with `arm did not run (ok_plain=1
+ok_moved=0)` — i.e. the plain arm runs and the *moved cell* arm does not.  That is a delivery test of a delivery
+feature (the recurrent-state rollback/snapshot path), so gate 49 must stay RED until it is understood.
+
+History: this test has carried known Phase-B failures before (`archive/worklog/WORKLOG-20260924.md` records 153,
+`20260925.md` 174, `20261010.md` 130 at large `n_rs_batch`), always read as a *per-arm FAIL/PASS set* comparison
+rather than a clean pass; Phase C failing outright is new to this row.
+
+**The work.** Run it on a GPU build (the arm may need a device-side cell move) and, if it fails there too, treat it
+as a real recurrent-state defect; if the CPU-only configuration cannot express a moved cell, the test needs a skip
+with a reason (the check's `--strict` form must still be honest).  Do not "fix" it by dropping the arm.

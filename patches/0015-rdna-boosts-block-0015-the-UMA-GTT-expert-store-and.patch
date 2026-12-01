@@ -1,31 +1,43 @@
-From ee00d40487bbb02e32545d7e82ff55c404e8d896 Mon Sep 17 00:00:00 2001
+From 27fc0f6722bb535f881fcb3efa51a42d5abaad0a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 15/18] rdna-boosts: block 0015: the UMA GTT expert store and
- the -lme host-expert budget
 
 ---
- src/llama-expert-gtt.cpp          | 639 ++++++++++++++++++++++++++++++
- src/llama-expert-tier.cpp         | 131 ++++++
- tools/llama-bench/llama-bench.cpp |  10 +
- 3 files changed, 780 insertions(+)
+ ggml/src/ggml-cuda/fattn.cu       |   1 +
+ src/llama-expert-gtt.cpp          | 619 ++++++++++++++++++++++++++++++
+ src/llama-expert-tier.cpp         |  96 +++++
+ tools/llama-bench/llama-bench.cpp |   9 +
+ 4 files changed, 725 insertions(+)
 
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index df124c8b3..1751aa577 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -358,6 +358,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
+     // The group split.  On Volta and on RDNA (except the split-aware cases above, where
+     // `tensor_parallel` is true) it is preferable to minimize wasted compute vs. duplicate I/O for the
+     // mask, so ncols2 is the largest power of two that DIVIDES the group; everywhere else it is the
++    // smallest power of two above the ratio, which is what the delivery's former chain of >4/>2/>1
+     // tests computed.  Both are capped by head size (upstream 786da8594).
+     const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
+         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
-index fc13cb2ca..341815d59 100644
+index 21a980524..5e82bce9f 100644
 --- a/src/llama-expert-gtt.cpp
 +++ b/src/llama-expert-gtt.cpp
-@@ -45,3 +45,642 @@ static const size_t GiB = 1024*MiB;
+@@ -46,23 +46,642 @@ static const size_t GiB = 1024*MiB;
  // and there is no eviction this phase.  So: the hottest whole tables that fit are resident, everything else
  // keeps its layer's device buffer, and the census says so out loud rather than implying a streaming tier.
  void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
 +    // Today's state and today's message, so `MOE_EXPERT_GTT=0` reproduces the log byte for byte.
 +    host_experts_policy = "shared host/device memory pool (integrated GPU): no host expert tensors";
-+
+ 
 +    // register the GTT store either: that would make the fit pass commit the very memory it is trying to measure,
 +    if (no_alloc) {
 +        return;
 +    }
-+
+ 
 +    // `-lme` IS THE OPT-IN (maintainer decision, 2026-11-11): *"-lme turns on the arena, to allow for the
 +    // possibility to stream models that don't fit from disk for the portions that don't fit in the GTT store."*
 +    // `host_experts_limit_gib` is -1 when the flag was never given (`0` = `-lme auto`, `>0` = N GiB), so this is
@@ -36,7 +48,7 @@ index fc13cb2ca..341815d59 100644
 +    //     RAM is REFUSED with the fix (pass `-lme`) instead of being made to run by a tier the operator did not
 +    //     ask for.  That is the `gtt_store_can_stream` flag below, and it is what keeps the arena an explicit
 +    const bool lme_given = host_experts_limit_gib >= 0;
-+
+ 
 +    // --- 1. the candidate set: every resident expert bank ------------------------------------------
 +    // Unlike the discrete arm there is no `-ncmoe` selection to honour (it is refused on this device), so the
 +    // candidates are all of the model's expert banks.  `ne[2] >= 2` filters a `scale`/`bias` side vector.
@@ -104,7 +116,7 @@ index fc13cb2ca..341815d59 100644
 +    if (cands.empty()) {
 +        return;
 +    }
-+
+ 
 +    // The arena needs at least ONE slot per expert table: a table the store cannot hold a slot for would have to be
 +    // served from the pageable model mapping, which is a fatal GPU fault on this hardware (no XNANCH, no
 +    // page-fault retry), not a slow path.  Computed once here because both the lock policy (a clamp that cannot
@@ -116,7 +128,7 @@ index fc13cb2ca..341815d59 100644
 +    for (const auto & c : head_cands) {
 +        arena_min += GGML_PAD(c.expert_bytes + 512, 4096);
 +    }
-+
+ 
 +    // --- 2. the budget: `-lme N`, or `auto` = MOE_HOST_LIMIT_FRAC of MemAvailable --------------------
 +    const size_t avail = host_experts_available_bytes();
 +    int frac = 80;
@@ -161,7 +173,7 @@ index fc13cb2ca..341815d59 100644
 +        budget = avail / 10 * 9;
 +        source += format(", clamped to 90%% of MemAvailable (%.1f MiB)", (double) budget / mib);
 +    }
-+
+ 
 +    // The weights' own footprint, the ceiling they may occupy, and the SHAPE decision that follows from it.  All
 +    // three are computed once here because the LOCK policy below reasons about the same numbers: a model whose
 +    // weights exceed 90 % of MemAvailable has a shortfall that must live somewhere else, and on an APU the only
@@ -177,7 +189,7 @@ index fc13cb2ca..341815d59 100644
 +    // Tri-state (maintainer decision, 2026-11-11): unset = the SHAPE FOLLOWS THE BUDGET, `=1` forces the arena,
 +    // `=0` forces placement.  A fixed A/B arm must pin it -- the default depends on the model and on `-lme`.
 +    const bool   arena_wanted = arena_env != nullptr ? atoi(arena_env) != 0 : true;
-+
+ 
 +    // --- 2b. the lock: a clamp when it is an optimisation, a refusal when it is the difference between
 +    //         running and not running ----------------------------------------------------------------
 +    // Only an integrated device can offer a GTT store, so only its limit is asked for.
@@ -193,7 +205,7 @@ index fc13cb2ca..341815d59 100644
 +    // turned locking off.  The loader cannot tell those apart and must not try: the GTT store's own census
 +    // reports the truth (`mlocked X of Y` / `NOT locked ... RECLAIMABLE`), and all this function needs is the
 +    // number the policy is clamped to.
-+
+ 
 +    // TODO #319 (r284): what the ARENA actually needs, asked for from the backend that owns it.  `arena_min`
 +    // (one slot per expert table) is the hardware minimum, not the tier's minimum: the cache declines a store
 +    // below its own floor (`moe_cache_gtt_arena_floor`, 2 GiB), and below it the arena can serve no table at
@@ -214,12 +226,12 @@ index fc13cb2ca..341815d59 100644
 +        ? format("one slot per expert table, %.1f MiB", (double) arena_min / mib)
 +        : format("one slot per expert table %.1f MiB and the GTT arena's own floor %.1f MiB",
 +                 (double) arena_min / mib, (double) arena_floor / mib);
-+
+ 
 +    // `-lme` is a CAP, not a floor: never register space no expert can occupy.  `extent_trunk` is the part the
 +    // budget buys; the head's tables (P3c) are on top of it, because they are not the policy's to spend.
 +    size_t extent_trunk = std::min(budget, padded_total);
 +    size_t extent       = extent_trunk + head_padded;
-+
+ 
 +    if (extent > lockable) {
 +        // The store cannot be locked as asked.  Two questions decide what happens, and the second is the one that
 +        // matters: **can this model run without a locked store at all?**  Weights may occupy at most 90 % of
@@ -256,7 +268,7 @@ index fc13cb2ca..341815d59 100644
 +        const std::string advice_need = format("`-lme` asks for %.1f MiB of it and this tier needs at least %.1f "
 +            "MiB to stream anything (%s).  %s", (double) extent / mib, (double) arena_need / mib,
 +            arena_need_str.c_str(), advice);
-+
+ 
 +        if (shortfall == 0 && !clamp_useful) {
 +            // (a) the model fits without the store, and the limit is too small to buy a useful one: this is an
 +            // optimisation, not a lifeline -- decline it and keep today's behaviour.
@@ -312,7 +324,7 @@ index fc13cb2ca..341815d59 100644
 +                       __func__, (double) extent / mib, source.c_str());
 +        return;
 +    }
-+
+ 
 +    // --- 2c. The SHAPE: RESIDENCY when the budget cannot hold the set, PLACEMENT when it can ------------
 +    //
 +    // `-lme` means what its own help text says: *cap the NON-SWAPPABLE memory spent on MoE experts*.  On an APU
@@ -337,7 +349,7 @@ index fc13cb2ca..341815d59 100644
 +    //
 +    // NOTE the old form was `getenv(...) != nullptr`, i.e. `MOE_EXPERT_GTT_ARENA=0` ENABLED the tier.  A tri-state
 +    // that cannot spell "off" is not a switch, so it is parsed now.
-+
+ 
 +    // --- 2c-bis. a store may ALREADY BE LIVE for this process ----------------------------------------
 +    //
 +    // A second model is a normal shape, not an edge case: the MTP head can be a SEPARATE model file (Flash-Next's
@@ -392,7 +404,7 @@ index fc13cb2ca..341815d59 100644
 +            source += format(", capped to the live store's %.1f MiB free", (double) live_free / mib);
 +        }
 +    }
-+
+ 
 +    // The test is the TRUNK: `extent` already carries the head's bytes on top of the budget (P3c), so comparing
 +    // the total against the trunk's own padded size would never engage the arena on a model with a head.
 +    if (arena_wanted && lme_given && !store_live && extent_trunk < padded_total) {
@@ -482,7 +494,7 @@ index fc13cb2ca..341815d59 100644
 +                           __func__, (double) extent / mib);
 +        }
 +    }
-+
+ 
 +    // Placement keeps every expert the store does not hold as its layer's DEVICE allocation, so it cannot serve a
 +    // precedent, 2026-10-19: 121 GiB resident + 13 GiB swap on a 123 GiB box, then a thrashing run).  Reaching this
 +    // point with such a model means streaming is not available, for one of exactly four reasons, and the fix differs
@@ -531,7 +543,7 @@ index fc13cb2ca..341815d59 100644
 +            (double) weights_total / mib, (double) avail / mib, (double) fit_cap_now / mib, why.c_str(),
 +            source.c_str(), fix.c_str()));
 +    }
-+
+ 
 +    // --- 3. open the GTT store, once, before any tensor is placed ---------------------------------------
 +    ggml_backend_buffer_type_t store_buft = nullptr;
 +    ggml_backend_dev_t         store_dev  = nullptr;
@@ -559,7 +571,7 @@ index fc13cb2ca..341815d59 100644
 +        }
 +        return;
 +    }
-+
+ 
 +    // --- 4. rank by the persisted heat prior (the SAME prior, and the same call, as the discrete arm) --
 +    ggml_backend_dev_t heat_dev = nullptr;
 +    if (!files.empty()) {
@@ -589,7 +601,7 @@ index fc13cb2ca..341815d59 100644
 +            return a.score > b.score;
 +        });
 +    }
-+
+ 
 +    size_t  planned = 0;
 +    int     n_tables = 0;
 +    int64_t n_slots  = 0;
@@ -632,7 +644,7 @@ index fc13cb2ca..341815d59 100644
 +                                  : "");
 +        return;
 +    }
-+
+ 
 +    host_experts_store_buft   = store_buft;
 +    host_experts_store_extent = extent;
 +    host_experts_store_tables = n_tables;
@@ -656,18 +668,18 @@ index fc13cb2ca..341815d59 100644
 +    LLAMA_LOG_WARN("%s: %s\n", __func__, host_experts_policy.c_str());
 +    GGML_UNUSED(store_dev);
 +}
-+
+ 
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index 980dc76f7..0310ef005 100644
+index 17666ca50..0310ef005 100644
 --- a/src/llama-expert-tier.cpp
 +++ b/src/llama-expert-tier.cpp
-@@ -68,10 +68,141 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
+@@ -68,43 +68,139 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
  // becomes the pool budget rather than the whole set -- which is what lets a model whose expert set does
  // not fit in RAM run at all (the page cache is reclaimable; the pool is the only pinned tier).
  ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev_t dev, const std::string & name) const {
 +    if (dev == nullptr) {
 +        return nullptr;
-+    }
+     }
 +    static const bool pin_master = getenv("LLAMA_HOST_MASTER_PINNED") != nullptr;
 +    // wip/host-expert-tier: with a `-lme` plan the decision is per TENSOR.  A hole keeps the read-only model
 +    // mapping (pageable, served through the bounded pool or the per-table bounce ring); everything else gets
@@ -680,22 +692,22 @@ index 980dc76f7..0310ef005 100644
 +        ggml_backend_buffer_type_t master = ggml_backend_dev_moe_host_master_buft(dev);
 +        if (master != nullptr) {
 +            return master;
-+        }
-+    }
+         }
+     }
 +    return ggml_backend_dev_host_buffer_type(dev);
-+}
-+
+ }
+ 
 +// ---------------------------------------------------------------------------------------------
 +// wip/host-expert-tier: the `-lme, --limit-host-experts` budget, spent on WHOLE host-expert tensors
 +// in descending hotness order.  See `plan_host_expert_placement` in the header for the policy.
-+//
+ //
 +// Why per tensor and not per expert: a pinned master is addressed by expert index (stride `nb[2]`), so a
 +// partial one would need holes inside the region and a changed cold-read encoding (the `id - n_res_slots`
 +// -> slot encoding is shared with the KV/arena paths).  Whole tensors keep the geometry, so a pinned tensor
 +// is byte-for-byte today's `pinned` master and its table keeps the single-launch staging branch and the
 +// in-place cold read.  Per-expert residency inside a table remains the pool's job (the fallback below).
 +// ---------------------------------------------------------------------------------------------
-+
+ 
 +// MemAvailable, not MemFree: the pinned tier is allowed to sit on reclaimable page cache, and the kernel
 +// hands page cache over on demand.  Falls back to the CPU device's free memory on a platform without
 +// /proc/meminfo.  Returns 0 when nothing can be measured (the caller then refuses to guess).
@@ -710,38 +722,38 @@ index 980dc76f7..0310ef005 100644
 +            if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1 && kib > 0) {
 +                out = (size_t) kib * 1024;
 +                break;
-+            }
-+        }
+             }
+         }
 +        fclose(f);
-+    }
+     }
 +#endif
 +    if (out == 0) {
 +        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 +        size_t total = 0;
 +        if (cpu != nullptr) {
 +            ggml_backend_dev_memory(cpu, &out, &total);
-+        }
-+    }
+         }
+     }
 +    return out;
-+}
-+
+ }
+ 
 +// `blk.12.ffn_gate_exps.weight` -> 12, or -1.
  int host_expert_layer_of(const std::string & name) {
 +    int layer = -1;
 +    if (sscanf(name.c_str(), "blk.%d.", &layer) != 1) {
 +        return -1;
-+    }
+     }
 +    return layer;
-+}
-+
+ }
+ 
 +// The placement the loader will actually make for `name` on layer `layer`: the `-ncmoe` tail rule, or an
 +// explicit caller pattern (`--cpu-moe`, `--override-tensor exps=CPU`, `-ncmoe` in the forward placement).
 +// Mirrors the `create_tensor` override logic, minus the exclusions that can only make it MORE conservative
 +// (an excluded tensor that this says is hosted simply keeps the pageable master).
  void llama_model_loader::set_host_experts_umem(bool on) {
 +    if (!on || host_experts_umem) {
-+        return;
-+    }
+         return;
+     }
 +    host_experts_umem = true;
 +    // One message, and only when something actually asked for host experts: the placement is
 +    // deliberately NOT a silent clamp, because on a shared pool the user's `-ncmoe N` is refused rather
@@ -762,55 +774,55 @@ index 980dc76f7..0310ef005 100644
 +                           "not: it sizes the registered GTT EXPERT STORE (registered host memory the GPU reads "
 +                           "in place, spent on the hottest expert tables), and MOE_EXPERT_GTT=0 disables it.\n",
 +                           __func__);
-+        } else {
+         } else {
 +            LLAMA_LOG_WARN("%s: this device's memory is a SHARED host/device pool (an integrated GPU), so "
 +                           "host-resident MoE experts are refused: the weights and host RAM are one pool, and the "
 +                           "expert staging tier is not available there (it would read a page the GPU cannot "
 +                           "address).  All expert weights stay on their layer's device; `-ncmoe`/`-cmoe`/`-lme` and "
 +                           "a CPU `--override-tensor` for `*_exps.*` are ignored on such a device.\n", __func__);
-+        }
-+    }
+         }
+     }
 +    // drop the placement outright, so no `blk.<i>` tail patterns are even built
 +    n_cpu_moe_from_end = 0;
-+}
-+
+ }
+ 
  bool llama_model_loader::host_expert_selected(const std::string & name, int layer, int n_layer_trunk) const {
-+    if (host_experts_umem) {
+     if (host_experts_umem) {
 +        return false;   // a shared host/device pool: nothing is hosted (see set_host_experts_umem)
-+    }
+     }
 +    if (layer < 0) {
 +        return false;
-+    }
+     }
 +    if (n_cpu_moe_from_end > 0) {
 +        return layer >= n_layer_trunk - n_cpu_moe_from_end && layer < n_layer_trunk;
-+    }
+     }
 +    if (tensor_buft_overrides == nullptr) {
 +        return false;
-+    }
+     }
 +    std::string tensor_name = name;
 +    for (const auto * o = tensor_buft_overrides; o->pattern != nullptr; ++o) {
 +        if (o->buft != ggml_backend_cpu_buffer_type()) {
-+            continue;
-+        }
+             continue;
+         }
 +        std::regex pattern(o->pattern);
 +        if (std::regex_search(tensor_name, pattern)) {
 +            return true;
-+        }
-+    }
-+    return false;
-+}
-+
- void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
-     if (host_experts_plan_done) {
-         return;
-diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
-index 1ddd73ce8..63e4ddd60 100644
---- a/tools/llama-bench/llama-bench.cpp
-+++ b/tools/llama-bench/llama-bench.cpp
-@@ -284,6 +284,16 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
+         }
      }
++    return false;
  }
  
+ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 82ef7cf1c..1c9325078 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -282,6 +282,15 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
+             return "on";
+         default:
+             GGML_ABORT("invalid lazy mode");
++}
++
 +static const char * host_experts_mode_str(llama_host_experts_mode mode) {
 +    switch (mode) {
 +        case LLAMA_HOST_EXPERTS_MODE_AUTO:   return "auto";
@@ -818,12 +830,9 @@ index 1ddd73ce8..63e4ddd60 100644
 +        case LLAMA_HOST_EXPERTS_MODE_MMAP:   return "mmap";
 +        case LLAMA_HOST_EXPERTS_MODE_POOL:   return "pool";
 +        default: GGML_ABORT("invalid host experts mode");
-+    }
-+}
-+
- static std::string pair_str(const std::pair<int, int> & p) {
-     static char buf[32];
-     snprintf(buf, sizeof(buf), "%d,%d", p.first, p.second);
+     }
+ }
+ 
 -- 
 2.56.1
 

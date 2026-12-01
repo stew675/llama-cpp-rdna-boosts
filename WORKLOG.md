@@ -16,6 +16,147 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261201.006 (release `v18-81a22ceb7-r400`) — the release gates on the re-cut tree: MTP four-axis PASS, coherence 9/9, prefill KLD 0.000000/100 %, op matrix exact; one pre-existing spread finding and two gate-49 debts recorded
+
+**Session 14.**  Phase 4/5 of the cut.  Nothing was re-cut: `rebase-261130/recut` = 19 commits from `81a22ceb7`,
+tip `13bcd05d5`, tree `ed8163a38` = the carry oracle exactly; `release.json` = `v18-81a22ceb7-r400`.
+
+**The build that was on disk was not the default tree.**  `~/llama.cpp/build-rocm` carried
+`LLAMA_PREFILL_LANES` — it had been built from an **optional-0100** tree at some point after the handoff's "build
+12885" claim.  Rebuilt from `rebase-261130/recut` (build **12885 (13bcd05d5)**, 0 occurrences of the optional
+variable); every number below is from that rebuild.  The trap is worth the line: a stale build dir keeps the previous
+tree's bytes and only a marker string tells you (`optional/two-lane-prefill/README.md` records the check).
+
+**MTP four-axis gate (Protocol A, 27B Q8_0, 3 devices `-sm tensor`, `-n 3000`, seed 42, temp 0, both cache types) —
+PASS.**  `draft-mtp` **1.89x-2.92x** plain on every axis; acceptance pos-1 **0.909 / 0.928 on prose** (floor ~0.45);
+`none == draft-mtp` byte-identical **8/8**.  The build's default draft depth is **`n_max=3`** (census), so these
+rates are *not* comparable with the r328 table's `n_max 7`.  Table and protocol:
+[`benchmarks/2026-12-01-r400-mtp-4axis.md`](benchmarks/2026-12-01-r400-mtp-4axis.md).  The `-lv` discipline was
+honoured: text arms with **no `-lv`**, the acceptance census a **separate `-lv 4`** run per draft arm.
+
+**A real finding, and it is not r400's: the shape is not bit-reproducible run to run.**  Triggered by
+`gate-spec-purity.sh` failing on the q8_0/reasoning axis.  Two identical fresh processes differ at the last bit —
+prefill dump: **Max KLD 4.9e-5, Mean 0.000000, same-top-p 100.000 %** — and eight identical `-n 512` plain runs landed
+in **four text basins** (at `-n 200`, eight runs, one text).  It survives `GGML_CUDA_ALLREDUCE=none|internal|ce`, **1
+GPU `-sm layer` with no comm layer**, `-fa off`, `GGML_CUDA_GDN_CHUNKED=0`, `GDN_CHUNKED_BF16=0`, Q8_0 **and** BF16
+weights, with `ROCBLAS_USE_HIPBLASLT=0`; and **the r385 build (`ca149fbe6`) reads 5.3e-5** on the same probe, so it
+is pre-existing.  It is **not** any of the seams that were suspected, and the mechanism is still unnamed — `TODO`
+#412 (bisect by *op* on one device).  Consequence recorded in `INVARIANTS.md` (r400): a single-run text comparison at
+long length is not evidence; the `-n 20` anchors are (and they all hold), and a KLD point is the spread-proof
+instrument.
+
+**`scripts/gate-spec-purity.sh` was fixed twice, and the second fix is the real one.**  (1) A plain/draft mismatch
+now re-runs the **plain** arm up to `--repeats N` (default 3) and passes when the draft text is a basin the plain arm
+also produces; it fails only when the plain arm never produces it.  (2) The **negative control was using the wrong
+instrument**: a 512-token text diff needs a greedy near-tie to fall exactly at the boundary step, so it read "inert" on
+r400 while the mechanism was fully live.  The control is now an **op-level assertion** — the pre-fix split
+(`GGML_CUDA_FA_SPLIT_CONST=0`) must make `test-logits-width-probe`'s `boundary` arm **diverge**, and it does:
+**worst maxdiff 0.18154** (W=1..4 against W=8 at the `256*ceil(P/256)-4` prefix) where the default reads **0** —
+deterministic, no near-tie, immune to the spread.  The mechanism, for the record: the fix pins the decode/verify
+band's KV split to `pick_parallel_blocks(blocks_per_wave)` (a device constant) where the pre-fix search used
+`pick_parallel_blocks(ntiles_KV)` (depth-dependent, so a W-row verify and the same row's W=1 decode re-group their
+partial sums).  Final verdict: **PASS** — manifests A/B equal with draft at 2.4x, all eight axes equal (the
+q8_0/reasoning axis now passing via the repeat orientation), `width_purity PASS` (maxdiff 0) on both caches flat and
+at the boundary, and the pre-fix arm failing at op level; `TODO` #413 retired.
+
+**The rest of the H2 ladder, all green on the re-cut tree.**  Coherence **9/9 exactly** (`1c5d32ac537d` 4B 1 GPU and
+3-GPU tensor, `9d322259ff60` 27B UD-Q4_K_XL 2 GPU, `627b2ebd7792` 35B-A3B `-ncmoe 24` 2 GPU *and* 3-GPU tensor *and*
+the pinned `MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0` arm, flint `8ec5510e801e` under `-sm layer`,
+`-sm relaxed-tensor` and `-sm relaxed-tensor LLAMA_MOE_AMAX_SKIP=1`).  Prefill-logit KLD **0.000000 / 100.000 %**
+canonical point.  Op matrix on **one** device with `-j 8`: `FLASH_ATTN_EXT` **7721/7721**, `MUL_MAT` **2876/2876**,
+`MUL_MAT_ID` **1097/1097** (all three exactly the recorded counts), `GATED_DELTA_NET` 112/112, `FLASH_ATTN_QSA` 26/26,
+`TOP_K_MASK` 38/38, `HC_MIX` 30/30, `HC_COMBINE` 20/20, `HC_COMBINE_MIX` 13/13, `MEAN` 18/18, `SOFT_MAX` 215/215,
+`SUM_ROWS` 11/11.  `check-shlib-symbols.sh` **29/29**; T-50's `nm -D` **PASS** (no `..._tile_shall_use_sparse`, the
+mma sibling present); `check-gen-docs.sh` **ok**; `check-windows-paths.sh` ok (5399 paths); `check-windows-portability.sh
+--diff-from 81a22ceb7` ok (2118 files); `check-credit.sh` ok (21 handles, 44 rows, 0 debt); `check-tree-hygiene.sh` ok;
+`check-block-closure.py` **0**.  `llama-batched-bench -npl 1,4,8` (27B UD-Q4_K_XL, q8_0 KV): TG **24.5 / 89.7 / 144.2**
+t/s at B=1/4/8 — no width regression.  `preserve.py --before d35dc4d9e aa463c85b --after 81a22ceb7 13bcd05d5` reads
+only the two **T-44 phantom env names** (`GGML_CUDA_ALLREDUCE`, `GGML_CUDA_GRAPH_CHUNK_SIZE` — both have their
+`getenv` lines in the tree at the same place and both are present in the base itself, i.e. upstream's own), plus the
+known `TODO` #411 unreachable-instance note (864 tile instances): 0 real losses.
+
+**Gate 49 (`check-offline-tests.sh`) is RED, and the two debts are real** (the four environment-exempt tests are
+unchanged): `test-quant-type-selection` reads `Qwen3.6-27B 13/33 ftype sections`, `[MXFP4_MOE] override count
+mismatch: listed 402, matched 306`, and per-tensor `expected mxfp4, got q8_0` on `attn_qkv`/`attn_gate`/`ssm_alpha`/
+`ssm_beta` — block 03's quantize selection vs upstream's snapshot (`TODO` #414: decide policy-vs-override first,
+then either regenerate the snapshot *and* document the rule or fix the dispatch); and both
+`test-recurrent-state-depth` variants fail **Phase C** (`arm did not run (ok_plain=1 ok_moved=0)`, every arm) while
+Phases A and B pass (`TODO` #415).  Neither is new arithmetic — neither test runs a delivery kernel — and neither
+is a coherence or MTP signal; they are policy/test-alignment debts carried into this cut by decision.
+
+**Delivered with the cut:** `benchmarks/2026-12-01-r400-mtp-4axis.md` (new), `TODO` #412-#415 (new), `INVARIANTS.md`
+(4 r400 entries: the spread; `0300`'s one-row relaxation + the `PER_DEVICE` boundary measurement; the five split
+definitions as the T-2 class; the `0101` `tile_type_op` F16-override trap), `patches/README.md` (the 0004 typed
+instance set + the 12 retired per-head names, the 0007 five definitions, the 0001 `A242` carry-only arm, the 0300
+one-row relaxation), `README.md`/`MANIFESTS.md`/`BASELINE.md` current-state headers (base `81a22ceb7`), both
+`optional/*/README.md` re-cut records (`0100` re-derived, `0101` re-derived + the `FA_QUANTS` build config its gate
+needs).
+
+---
+
+## 261201.005 (no release) — the r400 re-cut LANDS: tree == oracle, closure 0, `validate-set.sh` green, both optional artifacts re-derived (and one real NaN caught); MTP + the gate ladder are the handoff
+
+**Session 13.**  The re-cut is finished and every Phase-3 gate is green; nothing is committed, tagged or pushed
+(the findings report comes first, `AGENTS.md`).  State: `rebase-261130/recut` = 19 commits from `81a22ceb7`, tip
+**`13bcd05d5`**, tree **`ed8163a38`** = the carry oracle, **exactly**.  `release.json` =
+`v18-81a22ceb7-r400`, base `81a22ceb7`, `n_default` 19, both optional trees recorded.
+
+**The method had to change, and the change is the session's real result.**  The owner table alone did not reach the
+closure ratchet's target: line-subtraction leaves *fragments* (a call in block 0000, its definition in 0001) and read
+**13** inversions.  A `git merge-file` (diff3) revert of later layers was tried and **silently dropped whole
+definitions** — `topk_moe_make_config` vanished from blocks 0006-0010, 123 inversions — which is `TRAPS.md` T-2
+verbatim; it was abandoned.  `recut-tools/rebuild_chain.py` now computes per-line **introducer attribution** along the
+old chain (a forward walk seeded from the old BASE, move-aware, with definition-symbol inheritance for lines the port
+rewrote, and a carry-only placement rule: a definition takes its file's earliest layer, a use the latest definer it
+names).  Every state is then a **line filter of the oracle's own text**, so a re-cut cannot lose content, and the
+tree never moved.  Two tooling bugs found and fixed on the way: the walk had seeded every file's base content as
+block 0000's, and its blame map compared 9-char SHAs with 40-char ones.  Closure went 13 -> 27 -> 11 -> **0**; one
+explicit `FLOOR` row remains (two IDENTICAL `ggml_cuda_fattn_band_wmma_applies` call lines in `fattn.cu`, which
+difflib cannot tell apart).
+
+**Block 0000/0007's split definition is FIVE functions, not one.**  `ggml_flash_attn_ext_add_kq_derived`,
+`ggml_flash_attn_qsa_set_packed`, `..._set_kv_idx`, `..._set_prec` and `ggml_kv_pool_set_page` all had their BODY in
+block 0000 and only their signature line in 0007 — five uncompilable-intermediate TUs, shipped since r385.  All five
+moved whole into 0007 (their `ggml.h` declarations and every call site were already 0007's); verified 0 dangling
+parameter lines across all 19 block trees + the oracle.  The brief's "13 stale instance TUs" is **12**.
+
+**`check-rung-file-sets.py` needed a decision register, and its transition label was the trap.**  `validate-set.sh`
+runs it with no `--old`, so it compares against the newest **tag** — and r385 was an untagged hop (D110), so the
+transition it computes is `v18-919794500-r383 -> r400`.  Rows written against the *r385* label expire there.  284
+rows were recorded for that window: 270 per-(head)/per-(head,type) instance names retired by the typed per-pair set
+(D104/D114.1), 2 `T-44` PHANTOM env names (`GGML_CUDA_ALLREDUCE`, `GGML_CUDA_GRAPH_CHUNK_SIZE` — both are upstream's
+own, present in the base and in the tree on the same `getenv` lines), `src/models/kimi-linear.cpp` (the delivery's
+local `d_inner -> d_inner_qkv` `-Wshadow` rename, absent from the carry tree, which builds green), the FA instance
+plumbing moving from block 0001 to the FA layer, and 5 rows for 0101's now-subsumed macro/TUs.  Now: **0
+unexplained**.
+
+**Both optional artifacts re-derived, and 0101's re-derivation found a NaN.**  `0100`'s cut predated **D103**, so its
+own hunk *reverted* `bool ggml_backend_sched_copy_input(...)` to `void`/`input_id`/`copy_state`; it was re-expressed
+inside the delivery's contract (the eager-copy early return now finds its slot by TENSOR and returns `false`), plus
+the zero initialisers the new `event_elapsed_time` iface hook needs in three backends' tables.  `0101`'s kernel side
+is **subsumed** by the typed per-pair instance set — the generator already emits every (K,V) pair at every head size
+— so its own macro and three head-256 TUs are retired and what remains is the acceptance predicate, the launcher's
+mixed dispatch and `llama-context`'s validation exception.  **The NaN**: the first dispatch guard compared the two
+*selected* types, but `ggml_cuda_fattn_tile_type_op()` returns F16 for every indexed-bias case, so a DIAGONAL
+q4_0/q4_0 case with a bias dispatched the q8_0/q4_0 instance — `NaN at index 1` on
+`FLASH_ATTN_EXT(hs=128,...,sinks=1,type_KV=q4_0)` as soon as the pair was compiled (deterministic, 6/6 runs;
+`GGML_CUDA_FA_KV_MIXED=0` did not hide it, which is what pointed at the guard rather than the predicate).  The gate
+is now `ggml_cuda_fattn_tile_kv_mixed_ok(K,V)` itself — a q8_0 K with 256-wide K and V — and a build without the
+pair stages both operands to f16 instead of falling through to the diagonal instance.  `scripts/gate-mixed-kv.sh`:
+**14/14 PASS** on a build with `GGML_CUDA_FA_QUANTS` extended by `q8_0-q4_0;q8_0-q5_0;q8_0-q5_1` (the artifact's
+documented build requirement); `gate-optional-build.sh` PASS on the cumulative tree.
+
+**Gates green this session**: tree oracle exact; `check-block-closure.py` **0**; `validate-set.sh` **OK** (incl.
+check 8's strict optional apply + both optional trees, check 9's reconciliation, check 11's hygiene, and the
+`<stdexcept>` clause); whole-set `all` build at the tip (build **12885**, commit `13bcd05d5`);
+`check-shlib-symbols.sh` **29/29**; `check-windows-paths.sh` / `--portability --diff-from 81a22ceb7`;
+`check-credit.sh`; `check-system-headers.py`; `gate-optional-build.sh` (gate 47); `gate-mixed-kv.sh` (0101's gate).
+**Not run** (the handoff): the MTP four-axis protocol, `gate-spec-purity.sh`, `llama-batched-bench -npl 1,4,8`, the
+four coherence text arms, `gate-prefill-logits.sh`, the full op matrix, `check-gpu-faults.sh`, `check-gen-docs.sh`,
+`check-offline-tests.sh`, `preserve.py`, T-50's `nm -D` check.  `TODO` #411 records the deferred KV-pair pruning
+(31 of 81 pairs; a packaging/re-base-surface win, **not** a build-time win — the default build compiles only the 9
+diagonal pairs).
+
 ## 261201.004 (no release) — issue #406 fixed (and gated), the container arch matrix widened to 15 arches, and the re-cut's first probe (two findings)
 
 Session 12, second batch.  `patches/` and `release.json` untouched; `carry` moved to **`34a97ca2f`** (tree

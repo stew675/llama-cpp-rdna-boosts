@@ -35,7 +35,11 @@ census + dispatch census + candidate-list census, one verdict per line); it is a
 it is expected to read differently per line.  Only the AMD devices the maintainer runs are validated: gfx1201
 (RDNA4) primarily, plus gfx1151 (RDNA3_5) and gfx1100 (RDNA3_0).
 
-**The base is fixed by a re-base.**  The last re-base is **`v17-919794500-r328`** (2026-11-21);
+**The base is fixed by a re-base.**  The last re-base is **`v18-81a22ceb7-r400`** (2026-12-01): the delivery moved
+from upstream `d35dc4d9e` to **`81a22ceb7`** (190 commits, the 2026-11-30 snapshot tip), re-cut as 19 default
+patches with the tree oracle equal to the carry tree (`ed8163a38`) exactly, block closure 0 and `validate-set.sh`
+green.  It is also the first release after the r383 **layer restructure**, so a block's note describes a layer, not
+a file set.  The previous base was **`v17-919794500-r328`** (2026-11-21);
 `v17-919794500-r329` amends three blocks on that same base and moves no fork point, and
 `v17-919794500-r331` amends blocks 00 and 10 on it — block 00's `ggml-alloc.c` half (the GLU-in-place rule,
 W4's unused-view release and the issue-#183 `layout_fp` guard) is **restored** after the re-base dropped it

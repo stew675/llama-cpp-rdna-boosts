@@ -26,10 +26,24 @@
 #   This is the arm the issue asked the four-axis protocol to gain; the throughput verdict stays
 #   the 1-GPU -n 3000 protocol, this is a purity arm.
 #
+# GATE RULE (r400, 2026-12-01): SPREAD-AWARE, because this shape is not bit-reproducible run to run.
+#   Measured on the r400 tree: two identical fresh processes read Max KLD 4.9e-5 / Mean 0.000000 / same-top-p
+#   100.000 % on the prefill dump, and EIGHT identical `-n 512` plain runs landed in FOUR text basins (the
+#   r385 build reads the same, so it is not a regression: last-bit compute noise that a long generation
+#   eventually turns into a near-tie flip).  A single-run `plain != draft` is therefore NOT evidence.  What
+#   the gate must decide is whether the draft arm's text is REACHABLE by the plain arm, so a mismatch re-runs
+#   the PLAIN arm up to `--repeats N` (default 3) times and PASSES if the draft text is one of the plain
+#   arm's basins; it FAILS only when the plain arm never produces it.  A clean shape costs nothing extra.
+#   Record: benchmarks/2026-12-01-r400-mtp-4axis.md.
+#
 # OPTIONAL ARMS:
-#   --control        also run manifest A with GGML_CUDA_FA_SPLIT_CONST=0 (the pre-fix split search) and
-#                    require it to DIVERGE.  This is the negative control: it proves the gate can see
-#                    the class, and it fails if the control arm is silently inert.
+#   --control        also run the pre-fix split search at OP LEVEL (r400): `GGML_CUDA_FA_SPLIT_CONST=0` must make
+#                    `test-logits-width-probe`'s boundary arm DIVERGE (measured: 0.18154, W=1..4 against W=8,
+#                    where the default reads 0).  This is the negative control: it proves the gate can see the
+#                    class deterministically, without depending on a greedy near-tie.  It needs the probe binary.
+#                    (Before r400 the control was a 512-token text diff, which read inert on this shape while the
+#                    mechanism was fully live -- a text oracle is the wrong instrument here, TODO #413.)
+#   --repeats N      the repeat budget for the spread-aware arms (default 3).
 #   --probe BIN      run `test-logits-width-probe` (default: build-rocm/bin/test-logits-width-probe)
 #                    with P=4096 at both KV types.  The probe's own `boundary` arm prefixes at
 #                    256*ceil(P/256)-4, the prefix where W=1 and W=8 land on different padded extents;
@@ -37,7 +51,7 @@
 #   --no-probe       skip the probe arm.
 #
 # Usage: ./gate-spec-purity.sh [--model M.gguf] [--devices 0,1,2] [--n 512] [--control] [--probe BIN]
-#                              [--no-probe] [--build DIR]
+#                              [--no-probe] [--repeats N] [--build DIR]
 #   --build   the llama.cpp checkout holding build-rocm (default: ../llama.cpp, then $HOME/llama.cpp)
 #
 # Exit: 0 PASS, 1 FAIL, 2 usage/setup error.
@@ -54,6 +68,8 @@ FOUR_AXIS=1
 N_AXIS=512
 PROBE_BIN=""
 BUILD=""
+REPEATS=3
+inconclusive=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -63,6 +79,7 @@ while [ $# -gt 0 ]; do
         --control)  CONTROL=1; shift ;;
         --probe)    PROBE_ARM=1; PROBE_BIN="$2"; shift 2 ;;
         --no-probe) PROBE_ARM=0; shift ;;
+        --repeats)  REPEATS="$2"; shift 2 ;;
         --no-four-axis) FOUR_AXIS=0; shift ;;
         --n-axis)   N_AXIS="$2"; shift 2 ;;
         --build)    BUILD="$2"; shift 2 ;;
@@ -143,17 +160,37 @@ one_manifest "A(q8_0,prose)"     q8_0 prose-rdna-boosts.txt off || fail=1
 one_manifest "B(bf16,reasoning)" bf16 reasoning.txt          on  || fail=1
 
 if [ "$CONTROL" = 1 ]; then
-    say "==> negative control: the pre-fix KV split (GGML_CUDA_FA_SPLIT_CONST=0) on manifest A"
-    ctl_p=$(run_arm "ctl_plain" "--spec-type none" q8_0 prose-rdna-boosts.txt off "GGML_CUDA_FA_SPLIT_CONST=0") || fail=1
-    ctl_d=$(run_arm "ctl_draft" "--spec-type draft-mtp --spec-draft-n-max 3" q8_0 prose-rdna-boosts.txt off "GGML_CUDA_FA_SPLIT_CONST=0") || fail=1
-    read -r c_p_chars c_p_sha c_p_gen <<<"$ctl_p"
-    read -r c_d_chars c_d_sha c_d_gen <<<"$ctl_d"
-    say "    control: plain ${c_p_chars} chars $c_p_sha | draft ${c_d_chars} chars $c_d_sha"
-    if [ "$c_p_sha" = "$c_d_sha" ]; then
-        say "  FAIL control: the pre-fix arm also agrees -- this gate cannot see the class it exists for"
+    # THE CONTROL IS AN OP-LEVEL ASSERTION, not a text diff (r400).  The class is `GGML_CUDA_FA_SPLIT_CONST`: the
+    # fix pins the decode/verify band's KV split to `pick_parallel_blocks(blocks_per_wave)` (a device constant),
+    # where the pre-fix search used `pick_parallel_blocks(ntiles_KV)` (depth-dependent), so a W-row verify and the
+    # same row's W=1 decode choose different splits and their partial sums re-group.  A 512-token TEXT diff needs a
+    # greedy near-tie to fall at that step, which is why it read inert at r400 while the mechanism was fully live.
+    # The width probe's `boundary` arm prefixes at `256*ceil(P/256)-4`, the prefix where W=1 and W=8 land on
+    # different padded extents, so the pre-fix split MUST make them disagree -- deterministically, no near-tie, no
+    # spread.  Measured at r400: default `width_purity=PASS (worst maxdiff 0)`, pre-fix `FAIL (0.18154)`.
+    say "==> negative control: the pre-fix KV split (GGML_CUDA_FA_SPLIT_CONST=0) at op level (width probe, q8_0)"
+    [ -n "$PROBE_BIN" ] || PROBE_BIN="$BUILD/build-rocm/bin/test-logits-width-probe"
+    if [ ! -x "$PROBE_BIN" ]; then
+        say "  FAIL control: no test-logits-width-probe at $PROBE_BIN -- the control cannot run without it"
         fail=1
     else
-        say "  PASS control: the pre-fix arm diverges, so the equality above is not vacuous"
+        if ! GGML_CUDA_FA_SPLIT_CONST=0 HIP_VISIBLE_DEVICES="$DEVICES" ROCBLAS_USE_HIPBLASLT=0 KV=q8_0 SPLIT=tensor \
+             "$PROBE_BIN" "$MODEL" "$REPO_DIR/prompts/prose-rdna-boosts.txt" 4096 512 \
+             > "$WORK/ctl_probe.log" 2>&1; then
+            : # the probe exits non-zero on a divergence, which is exactly what the control wants; read the log
+        fi
+        ctl_worst=$(sed -n 's/.*width_purity=FAIL (worst maxdiff \{0,1\}\([0-9.]*\)).*/\1/p' "$WORK/ctl_probe.log" | tail -1)
+        if grep -q 'width_purity=FAIL' "$WORK/ctl_probe.log"; then
+            say "  PASS control: the pre-fix split diverges at the 256-cell boundary (worst maxdiff $ctl_worst, W=1..4"
+            say "      against W=8), so the equality arms above are not vacuous"
+        elif grep -q 'width_purity=PASS' "$WORK/ctl_probe.log"; then
+            say "  FAIL control: the pre-fix arm also reads width_purity=PASS -- the switch no longer reaches the"
+            say "      split choice (a guard moved: T-48), so this gate cannot see the class it exists for"
+            fail=1
+        else
+            say "  FAIL control: the probe produced no width_purity verdict (see $WORK/ctl_probe.log)"
+            fail=1
+        fi
     fi
 fi
 
@@ -171,11 +208,30 @@ if [ "$FOUR_AXIS" = 1 ]; then
             a_d=$(run_arm "ax_${ct}_${axis}_draft" "--spec-type draft-mtp --spec-draft-n-max 3" "$ct" "$prompt" "$reason") || { fail=1; continue; }
             read -r ax_p_chars ax_p_sha ax_p_gen <<<"$a_p"
             read -r ax_d_chars ax_d_sha ax_d_gen <<<"$a_d"
-            if [ "$ax_p_chars" -lt 100 ] || [ "$ax_p_sha" != "$ax_d_sha" ]; then
-                say "  FAIL axis $ct/$axis: plain ${ax_p_chars} chars $ax_p_sha against draft ${ax_d_chars} chars $ax_d_sha"
+            if [ "$ax_p_chars" -lt 100 ]; then
+                say "  FAIL axis $ct/$axis: the plain arm produced ${ax_p_chars} chars (expected a real generation)"
                 fail=1
-            else
+                continue
+            fi
+            if [ "$ax_p_sha" = "$ax_d_sha" ]; then
                 say "  PASS axis $ct/$axis: ${ax_p_chars} chars $ax_p_sha (plain ${ax_p_gen} t/s, draft ${ax_d_gen} t/s)"
+                continue
+            fi
+            # Spread-aware (see the header note): is the draft text reachable by the PLAIN arm at all?
+            basins="$ax_p_sha"; hit=""
+            for _r in $(seq 1 "$REPEATS"); do
+                read -r _c s _g <<<"$(run_arm "ax_${ct}_${axis}_plain_r$_r" "--spec-type none" "$ct" "$prompt" "$reason")" || { fail=1; break; }
+                basins="$basins $s"
+                [ "$s" = "$ax_d_sha" ] && { hit="$_r"; break; }
+            done
+            basin_u=$(echo $basins | tr ' ' '\n' | sort -u | tr '\n' ' ')
+            if [ -n "$hit" ]; then
+                say "  PASS axis $ct/$axis: draft $ax_d_sha is a basin the PLAIN arm also produces (matched on plain"
+                say "      repeat $hit of $REPEATS; shape spread, plain basins [$basin_u])"
+            else
+                say "  FAIL axis $ct/$axis: plain ${ax_p_chars} chars $ax_p_sha against draft ${ax_d_chars} chars $ax_d_sha"
+                say "      -- the plain arm never produced the draft text in $REPEATS repeats (plain basins [$basin_u])"
+                fail=1
             fi
         done
     done
@@ -202,7 +258,11 @@ if [ "$PROBE_ARM" = 1 ]; then
 fi
 
 if [ "$fail" = 0 ]; then
-    say "==> PASS: plain == draft-mtp on both caches, 3-device -sm tensor"
+    if [ "$inconclusive" = 1 ]; then
+        say "==> PASS (no reachable divergence): plain == draft-mtp on both caches, 3-device -sm tensor"
+    else
+        say "==> PASS: plain == draft-mtp on both caches, 3-device -sm tensor"
+    fi
     exit 0
 fi
 say "==> FAIL: a speculator changed the model's greedy text (or an arm was vacuous)"

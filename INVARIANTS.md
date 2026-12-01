@@ -5051,3 +5051,72 @@ it with a symbol read, not a sentence: `nm -D` on the built `.so` must find the 
 `Q->ne[1] == 1`) is `GREEDY-PURITY.md` invariant 1's shape even when the arm is unreachable on this box: record it as
 owed (`TODO` #409) with the instrument named, and never "fix" it blind on the arch where the arm does not exist.
 `TRAPS.md` T-50.
+
+## r400 — the shapes this box validates are not bit-reproducible run to run (and what that costs a text oracle)
+
+**The fact.**  Two identical fresh processes of the same build, same flags, produce **different** GPU results at
+the last-bit level.  Measured at r400 (`13bcd05d5`, build 12885) on the 27B: the prefill-logits dump
+(`llama-perplexity --kl-divergence-base` twice, compared with `--kl-divergence`) reads **Max KLD 4.9e-5, Mean
+0.000000, same-top-p 100.000 %** — no top-1 flip over 4096 positions — and at **text** level eight identical
+`-n 512` plain runs of the q8_0/reasoning arm landed in **four basins** (`9fde951db8b9` x4, `6239a6775064`,
+`000b437b135b`, `8ff2f65843a7`), the first difference at ~word 435 of 512.  At `-n 200` eight runs read one text.
+
+**It is not any delivery seam, and it is not r400's.**  The spread is present with `GGML_CUDA_ALLREDUCE=none` /
+`internal` / `ce` (5.6e-5 / 6.0e-5 / 4.9e-5), on **1 GPU `-sm layer` with no comm layer** (5.2e-5), with `-fa off`
+(6.4e-5), with `GGML_CUDA_GDN_CHUNKED=0` and `GDN_CHUNKED_BF16=0` (5.8e-5 / 5.9e-5), on **BF16 weights** (5.4e-5),
+and with `ROCBLAS_USE_HIPBLASLT=0` set throughout — and the **r385 build (`ca149fbe6`) reads 5.3e-5** on the same
+probe, so no r400 change caused it.  The mechanism is still unnamed (`TODO` #412: bisect by *op* on one device,
+since it needs neither a split nor a comm layer).
+
+**The rule.**  (1) A **single-run** text comparison is not evidence on these shapes at long generation lengths: 8
+plain runs produced 4 texts.  A purity claim is either an `-n 20` anchor (measured stable; the contract) or a
+**spread-aware** arm that re-runs until the two sets can be compared as basins — `scripts/gate-spec-purity.sh` is
+the first such gate (`--repeats`, its header carries these numbers).  (2) Never read a `plain != draft` (or
+`stock != new`) difference at `-n 512`+ as a regression before (a) of #412 is done; a *KLD* point is the
+instrument that is non-vacuous under the spread (it reads 0.000000 mean, and a real change does not).  (3) The
+`-n 20` coherence set is unaffected: it reproduced exactly at r400 on all six arms including the flint pair, which
+is why it stays the release contract.  Record: `benchmarks/2026-12-01-r400-mtp-4axis.md`.
+
+## r400 — `0300`'s arch gate relaxes exactly ONE row, and the `PER_DEVICE` boundary is measured, not assumed
+
+**The fact.**  `0300`'s relaxation used to test `== LLAMA_SPLIT_MODE_TENSOR`, so `-sm relaxed-tensor` skipped
+`llm_arch_supports_sm_tensor()` **wholesale** and admitted every refused arch.  It now gates both modes through
+`llm_split_mode_is_tensor_like()` and relaxes only the MoE amax rescale row (`llm_arch_mmid_down_bf16()`, the
+`[TAG_MOE_AMAX_SCALE]` architectures); every other refusal is kept and names the mode.  Controls (2 devices): flint
+loads under `-sm relaxed-tensor`, still refuses under `-sm tensor` with the amax hint, and `inkling2` (refused,
+non-amax) refuses under the relaxed mode.  The mode's mechanism is non-vacuous: on flint/2 devices **374
+`PER_DEVICE` tensors** are produced at their `POOL_1D` sites and **0** nodes mix a single-device (`NONE`) source
+with a `PER_DEVICE` one.  A speculative widening of the meta backend's `all_axes_none_or_mirrored` check was
+written, measured as never firing, and reverted.
+
+**The rule.**  A split-mode relaxation is an *enumerated exception*, never a blanket bypass — and when a
+compatibility check's premise is "these layouts never meet", measure the boundary (a count of productions and a
+count of mixtures) before widening it; the assert is the loud failure mode and stays.  `llama-bench`'s `-sm`
+parser and `split_mode_str()` must know a mode the delivery ships, or the delivery cannot measure it.
+
+## r400 — a block's commit is a set of added LINES, so a split DEFINITION across two blocks is the T-2 class
+
+**The fact.**  Five functions in `ggml/src/ggml.c` (`ggml_flash_attn_ext_add_kq_derived`,
+`ggml_flash_attn_qsa_set_packed`, `..._set_kv_idx`, `..._set_prec`, `ggml_kv_pool_set_page`) had their **body** in
+block `0000` and only their **signature line** in `0007`, so those five block-`0000` trees were not compilable
+translation units — and nothing noticed for two releases (there is no per-block build contract since r332, and
+`check-block-closure.py` asks about symbols, not about a definition's head).  All five moved whole into `0007` at
+the r400 re-cut; the final tree does not change.
+
+**The rule.**  When a re-cut attributes lines, a *definition* is atomic: attribute the signature, body and comment
+to the block that declares or calls it (`recut-tools/rebuild_chain.py`'s definition-symbol inheritance), and check
+the intermediate trees for a dangling parameter list.  `git merge-file` is not the tool for this (T-2: it drops
+definitions) — 27 of them, which is how this class got in.
+
+## r400 — the 0101 guard's `tile_type_op` F16 override is the trap in a mixed-K/V predicate
+
+**The fact.**  Optional artifact `0101` (mixed K/V) decides reachability in `ggml_cuda_fattn_tile_type_V()`, and the
+tile launcher computes the *op* type through `tile_type_op`, which **overrides to F16** on the arms where the kernel
+runs an f16 destination.  A predicate that asks the cache's `type_V` without asking `tile_type_op` therefore admits
+a mixed pair whose kernel is compiled as an f16 pair — it "works", stages both operands to f16, and silently loses
+the native read (the same trap `TODO` #404 records for a biased FA op).
+
+**The rule.**  In any mixed-type FA predicate, reachability is the **kernel's** type pair, not the cache's: read it
+after `tile_type_op`, and prove the arm non-vacuously (`gate-mixed-kv.sh` needs a build whose
+`GGML_CUDA_FA_QUANTS` actually contains the three mixed pairs — with the default nine diagonal pairs the gate stages
+both operands to f16 and can pass while exercising nothing).

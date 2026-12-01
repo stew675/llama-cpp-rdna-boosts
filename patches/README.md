@@ -191,6 +191,13 @@ depth and keep-up), `GGML_CUDA_ALLREDUCE` (the comm arm), `GGML_CUDA_POOL_*`, `L
 `#include` and call) arrives with the family's own block, so this block carries only the engine's own code.
 `GGML_CUDA_ALLREDUCE=nccl` is **not** a bit-identical reference under `-sm tensor` (`INVARIANTS.md`).
 
+**`common.cuh` carries one arm that belongs to no feature: the `A242` warp-reduction selector.**  Upstream's
+`ec3dac264` added the `only_lane0_is_used` template parameter to `warp_reduce_sum`, and this block's `common.cuh`
+hosts the delivery's three-way arm that keeps the **publish site guarded to one write per warp** on wave64 (T-49's
+rule: a lane-0-only reduction whose result is published unguarded is a write race on CDNA, benign on wave32 and
+invisible on every box here).  It is kept **unpromoted** (D107) — no default path selects it and no gate can run a
+wave64 arm — so it is carry-only content whose owner is this block by its file, not by a feature.
+
 **Gate** `gate-stage-keepup.sh` (the carve/probe and the declined arm), `gate-graph-replay-width.sh`,
 `gate-node-budget.sh`, `check-shlib-symbols.sh`, `check-gpu-faults.sh`, `gate-prefill-logits.sh` where a kernel moved.
 
@@ -266,6 +273,19 @@ MMQ band), @DanoPTT (the dense Q6_K VDR-4 dot).
 
 … plus ~300 `template-instances/fattn-*.cu` files (one per kernel/type/head combination — the instances *are* this
 block's content, and they are why the file count is 312).
+
+**The instance set is TYPED PER (K,V) PAIR since r383, and that is a mechanism change, not a rename.**  Upstream's
+`generate_cu_files.py` emits **one TU per (type_K, type_V) pair** carrying every head size inside it
+(`fattn-tile-instance-q8_0-q8_0.cu`); the delivery used to ship one TU per *(head size, K/V type)*
+(`fattn-tile-instance-dkq40-dv40-q8_0.cu`), and the r400 re-cut retires **12** stale per-head tile names plus the
+**21** typed `f16-f16` mma files upstream already owned, keeping the delivery's own declarations as
+`FATTN_TILE_CASE` / `FATTN_MMA_CASE` entries inside the typed TUs.  So `preserve.py` compares instances by
+*kernel shape* (`kind:shape[:type_K:type_V]`), never by file name (`DECISIONS.md` D104), and a future re-base must
+not "restore" the per-head names.  The generated set is the full 9x9 product (1987 files), of which **864 can
+never be selected** because a cache can only reach V <= K with no f16/bf16 mixing — `TODO` #411 prunes it to 31
+pairs and is deliberately deferred to r401 (a ~1150-file deletion is not a re-base step).  Never hand-edit a
+generated instance (`generate_cu_files.py` is mode 755 and part of the tree; a mode-only change is invisible to
+`git diff --text` but not to the tree hash).
 
 **Knobs** `GGML_CUDA_FA_KV_NATIVE`, `GGML_CUDA_FA_KQ_BLOCKS_REUSE`/`_CENSUS`, `GGML_CUDA_FA_MASK_SKIP`,
 `GGML_CUDA_FA_WMMA_256`/`_MAX_HEAD`, `GGML_HIP_FA_BAND_*` (the band's arms and its work gate),
@@ -376,6 +396,15 @@ mode-only change is invisible to `git diff --text` but not to the tree hash).  `
 the delivery's `K`, `op_desc`, `run_whole_graph` and `max_nmse_err` members (a class that loses `K` binds a `bool`
 to it and aborts at graph build, `INVARIANTS.md` T-3), and upstream's six `K == 1` fused-cache shapes sit beside
 the delivery's `K > 1` ones (re-base 261130, hop 2 / `A079`).
+
+**This block carries FIVE split definitions whole since r400, not one.**  `ggml_flash_attn_ext_add_kq_derived`,
+`ggml_flash_attn_qsa_set_packed`, `ggml_flash_attn_qsa_set_kv_idx`, `ggml_flash_attn_qsa_set_prec` and
+`ggml_kv_pool_set_page` (all in `ggml/src/ggml.c`) had their **body** in block `0000` and only their **signature
+line** here, so those five block-`0000` trees were not compilable translation units — a `T-2`-class split that
+shipped from r385 and that no gate can see (there is no per-block build contract since r332, and
+`check-block-closure.py` asks about symbols, not about a definition's head).  All five moved whole into `0007` at
+the r400 re-cut, which changes no byte of the final tree; their `ggml.h` declarations and every call site were
+already here.
 
 **Gate** `gate-norm-rows-alias.sh`, `gate-glu-inplace.sh`, `gate-grid-stall-pad.sh`, `gate-fusion-alias-copy.sh`,
 `gate-prefill-logits.sh`, `test-logits-width-probe` (the band-purity oracle).
@@ -659,6 +688,20 @@ exists for.
 **Notes** a local relaxation of upstream #31081, for `flint`/`mellum`/`mistral4` only: **not a supported feature**,
 in the default apply but **not an official block** (not counted in `v<N>`), and deleting its patch returns the tree
 to `-sm tensor` everywhere.  `TODO` #104 tracks it and expects it to be dropped.
+
+**Since r400 the arch gate relaxes exactly ONE row, and that is the whole of the relaxation.**  It used to test
+`== LLAMA_SPLIT_MODE_TENSOR`, so `-sm relaxed-tensor` skipped `llm_arch_supports_sm_tensor()` **wholesale** — every
+refused arch (ALiBi models, a state tensor with no split state, an unsupported fused op) was admitted under the
+relaxed mode for reasons the mode does not relax.  It now gates **both** modes through
+`llm_split_mode_is_tensor_like()` and relaxes exactly the MoE amax rescale row (`llm_arch_mmid_down_bf16()`, the
+`[TAG_MOE_AMAX_SCALE]` architectures); every other refusal is kept and the error names the mode that refused.
+Controls (2 devices): flint loads under `-sm relaxed-tensor`; flint still refuses under `-sm tensor` **with** the
+amax hint; `inkling2` (refused, non-amax) now refuses under relaxed-tensor naming the mode.  The mode's mechanism
+is measured non-vacuous on flint/2 devices: **374 `PER_DEVICE` tensors** produced at their `POOL_1D` sites and
+**0** nodes mixing a single-device (`NONE`) source with a `PER_DEVICE` one, so the assert stays as the loud
+failure mode instead of being widened (`INVARIANTS.md` r400).  `llama-bench`'s own `-sm` parser and
+`split_mode_str()` also know the mode now (they used to `GGML_ABORT` on it, so the relaxation could not be
+measured by the delivery's own instrument).
 
 **Gate** none of its own (it is a split-mode policy); the arm is covered by the ordinary coherence set on those
 architectures.

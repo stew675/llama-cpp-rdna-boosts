@@ -1,6 +1,18 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**Optional artifact, not part of the delivery.  Optional block `0100`; PORTED onto `r369` (2026-11-27), verified on `r353`.**
+**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r400` (2026-12-01).**
+r400 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`ed8163a38bf2a6407c03f4b2f92d5af82e3dec1e`, default tip `13bcd05d5`, base `81a22ceb7`): **RE-CUT, and it needed a
+re-derivation rather than a mechanical rebase** — its cut predated D103, so its own hunk *reverted*
+`ggml_backend_sched_copy_input(...)` to `void`/`input_id`/`copy_state`; it was re-expressed inside the delivery's
+contract (the eager-copy early return now finds its slot by TENSOR and returns `false`), plus the zero initialisers
+the new `event_elapsed_time` iface hook needs in three backends' tables.  sha256
+`e359ab2b6a97fe3cdc2e84caa5aff55338f7c619da506e116deab7d1d153c542`; producing tree
+`5f9a7dae4bc97a9ce8457de6e3884c76412b72ba` alone and `511324749fd13aa40ed17dcbfab52f161db1e8cc` cumulative with
+`0101` (both re-verified by `scripts/validate-set.sh` check 8 on every run); `scripts/gate-optional-build.sh`
+(gate 47) **PASS** on the cumulative tree in the r400 ladder.  `0100` is not in the default set, so its own
+`LLAMA_PREFILL_LANES` variable must never appear in a default build — that is also how a stale optional build dir is
+caught (`strings build-rocm/bin/libllama.so | grep LLAMA_PREFILL_LANES` must read 0).
 r375 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `5fccfbcdc6c5dba3db5972362656b952d7a033ad`, default tip `5c35fca85`): RE-CUT, and this one needed a **reconcile** --
 r375 amends block 12's scheduler (`ggml/src/ggml-backend.cpp`, the transport selector and the pipeline), which is

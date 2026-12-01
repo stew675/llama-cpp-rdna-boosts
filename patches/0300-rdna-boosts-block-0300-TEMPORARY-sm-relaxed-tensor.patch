@@ -1,38 +1,36 @@
-From aa463c85b4d0f07d12965bf052ecbef5e23d9882 Mon Sep 17 00:00:00 2001
+From 13bcd05d52dcc846ac23b57caf5a4dd9ff4f29c9 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:57 -0600
 Subject: [PATCH 18/18] rdna-boosts: block 0300: TEMPORARY: -sm relaxed-tensor
- (a local relaxation of upstream #31081); not an official block
 
 ---
- common/arg.cpp                 | 10 ++++--
- common/fit.cpp                 |  1 +
- ggml/include/ggml-backend.h    | 11 +++++++
- ggml/src/ggml-backend-meta.cpp | 59 ++++++++++++++++++++++++++++++++--
- include/llama.h                |  9 ++++++
- src/llama-context.cpp          |  5 +--
- src/llama-impl.h               |  9 ++++++
- src/llama-model.cpp            |  8 ++++-
- src/llama-moe-cache.cpp        |  2 +-
- src/llama.cpp                  |  4 +--
- src/models/dflash2.cpp         |  1 +
- 11 files changed, 108 insertions(+), 11 deletions(-)
+ common/arg.cpp                    |  8 ++++
+ common/fit.cpp                    |  1 +
+ ggml/include/ggml-backend.h       | 13 ++++++
+ ggml/src/ggml-backend-meta.cpp    | 77 +++++++++++++++++++++++++++++++
+ include/llama.h                   |  9 ++++
+ src/llama-context.cpp             |  8 ++++
+ src/llama-impl.h                  |  9 ++++
+ src/llama-model.cpp               |  4 ++
+ src/llama-moe-cache.cpp           |  4 ++
+ src/llama.cpp                     |  6 +++
+ src/models/dflash2.cpp            |  1 +
+ tools/llama-bench/llama-bench.cpp |  1 +
+ 12 files changed, 141 insertions(+)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 893b67183..f7975b35c 100644
+index 8691b6cc5..644643d9a 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -3081,12 +3081,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3093,10 +3093,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
      add_opt(common_arg(
--        {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
 +        {"-sm", "--split-mode"}, "{none,layer,row,tensor,relaxed-tensor}",
          "how to split the model across multiple GPUs, one of:\n"
          "- none: use one GPU only\n"
          "- layer (default): split layers and KV across GPUs (pipelined)\n"
          "- row: split weight across GPUs by rows (parallelized)\n"
--        "- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)",
 +        "- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)\n"
 +        "- relaxed-tensor: tensor split that also admits a replicated tensor whose values differ per GPU\n"
 +        "  (a per-device scalar, undone per GPU before the reduction). Not bit-identical to a single GPU\n"
@@ -41,7 +39,7 @@ index 893b67183..f7975b35c 100644
          [](common_params & params, const std::string & value) {
              if (value == "none") {
                  params.split_mode = LLAMA_SPLIT_MODE_NONE;
-@@ -3096,6 +3100,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3106,6 +3112,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                  params.split_mode = LLAMA_SPLIT_MODE_ROW;
              } else if (value == "tensor") {
                  params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
@@ -63,12 +61,12 @@ index 461e1572d..f0db5a600 100644
          for (ggml_backend_dev_t dev : devs) {
              if (ggml_backend_dev_is_meta(dev)) {
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index ca6985d42..2d4fa236e 100644
+index 8a8265b9c..5f8368fc1 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
-@@ -621,6 +621,17 @@ extern "C" {
-         GGML_BACKEND_SPLIT_AXIS_MIRRORED = 10, // all values on all backends
+@@ -624,10 +624,23 @@ extern "C" {
          GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
+         GGML_BACKEND_SPLIT_AXIS_NONE     = 98, // the entire data is on a single device, effectively running without parallelization
  
 +        // Same shape and element positions on every backend, but each backend holds its OWN values: a
 +        // per-device scalar.  Produced only by a reduction that no single backend can complete, currently
@@ -80,12 +78,18 @@ index ca6985d42..2d4fa236e 100644
 +        // per-device value cancel exactly: `e` is a power of two, so the scaling commutes with the sum).
 +        // It must never be copied, gathered, reconciled or read back as one tensor, and only `-sm
 +        // relaxed-tensor` permits it -- the graph is otherwise rejected rather than silently relaxed.
++        //
+         // Its consumer is elementwise with a MIRRORED, PARTIAL or axis-split other operand -- never with a
+         // single-device (`GGML_BACKEND_SPLIT_AXIS_NONE`) tensor: the meta backend's single-device compatibility
+         // check admits MIRRORED only, so a NONE + PER_DEVICE mix is a loud assert rather than a silent layout
+         // guess.  Measured on `flint` (2 devices, the mode's own model): 374 PER_DEVICE nodes, 0 such mixes.
 +        GGML_BACKEND_SPLIT_AXIS_PER_DEVICE = 12,
- 
++
          // for internal bookkeeping only:
-         GGML_BACKEND_SPLIT_AXIS_NONE    = 98,
+         GGML_BACKEND_SPLIT_AXIS_UNKNOWN = 99,
+     };
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index ca44cadb3..ead0a8e0e 100644
+index d61fb6263..365ad5e41 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -55,6 +55,8 @@ const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis
@@ -97,7 +101,23 @@ index ca44cadb3..ead0a8e0e 100644
          case GGML_BACKEND_SPLIT_AXIS_NONE:
              return "NONE";
          case GGML_BACKEND_SPLIT_AXIS_UNKNOWN:
-@@ -1169,8 +1171,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -252,6 +254,7 @@ static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const gg
+     // Only the host-resident *MoE expert* op, which is what this hook exists for: its weights are the
+     // ones the loader keeps in the host buffer (-ncmoe/-cmoe), and the split state of a MUL_MAT_ID is
+     // defined for a host weight.
++    //
+     // A *dense* op that has a host weight is a different situation: a CPU-offloaded layer (`-ngl` / a
+     // --fit that reduced n_gpu_layers) leaves the whole layer on the host, including its *state*
+     // (KV cache, GDN conv/ssm state).  The meta split-state model has no representation for a
+@@ -1162,6 +1165,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         ggml_backend_meta_split_state ret = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
++                continue;
+             }
+             // The first valid source sets the split state from the UNKNOWN default:
+             if (ret.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+@@ -1177,6 +1181,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          if (scalar_only && ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
              ret = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
          }
@@ -107,13 +127,14 @@ index ca44cadb3..ead0a8e0e 100644
 +            for (int i = 0; i < GGML_MAX_SRC; i++) {
 +                if (tensor->src[i] != nullptr) {
 +                    ops += " src" + std::to_string(i) + "=" + ggml_backend_meta_split_axis_name(src_ss[i].axis);
-                 }
-             }
++                }
++            }
 +            GGML_LOG_ERROR("%s: no split state for %s (%s)%s\n", __func__, tensor->name, ggml_op_name(tensor->op), ops.c_str());
-         }
++        }
          GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
          return ret;
-@@ -1204,14 +1213,25 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+     };
+@@ -1209,18 +1223,36 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
  
      // Some ops broadcast the src1 data across src0:
      auto handle_bin_bcast = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
@@ -121,7 +142,6 @@ index ca44cadb3..ead0a8e0e 100644
 +        // consumed elementwise and carries its own value on the backend that produced it, so an elementwise
 +        // op simply follows the other operand's split.
          if (src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS &&
--                tensor->src[1]->ne[src_ss[0].axis] == 1 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
 +                tensor->src[1]->ne[src_ss[0].axis] == 1 && (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
 +                                                            src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE)) {
              return src_ss[0];
@@ -129,7 +149,7 @@ index ca44cadb3..ead0a8e0e 100644
          if (src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (src_ss[0].axis == src_ss[1].axis ||
             (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL)))) {
              return src_ss[0]; // GGML_OP_ADD_ID
-         }
++        }
 +        // A per-device scalar broadcast over any other split: the result follows the other operand.  This is
 +        // the MoE amax rescale's undo `y * e`, whose other operand is PARTIAL in the real graph (the partial
 +        // down-projection sum, the factor must be applied before the all-reduce) and MIRRORED in the
@@ -137,19 +157,21 @@ index ca44cadb3..ead0a8e0e 100644
 +        // returning the other operand's state keeps the layout -- and the reduce point -- unchanged.
 +        if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE && tensor->src[0] != nullptr &&
 +                ggml_can_repeat(tensor->src[1], tensor->src[0])) {
-             return src_ss[0];
-         }
++            return src_ss[0];
++        }
  
-@@ -1220,6 +1240,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         // An elementwise op whose OTHER operand is MIRRORED and of the same shape: the result follows the split
+         // operand, whatever its split is, because nothing is reduced and the mirrored operand is present in full
          // on every backend.  A per-head norm weight is exactly this: gemma4's full-attention K/V row is 512 wide
          // with a single KV head, so the row lands whole on one device (axis-0 split, extents [0, 512]) while the
          // [512] norm weight is MIRRORED -- the broadcast case above only covers ne[axis] == 1.
 +        if ((src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE) &&
 +                tensor->src[1] != nullptr && ggml_are_same_shape(tensor->src[0], tensor->src[1])) {
-             return src_ss[0];
++            return src_ss[0];
          }
          if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && tensor->src[1] != nullptr &&
-@@ -1483,6 +1505,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+                 ggml_are_same_shape(tensor->src[0], tensor->src[1])) {
+@@ -1484,6 +1516,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
      // slice is written into every device's copy at that slice's own offset, which keeps the element
      // positions of a split axis-0 input (the Draft/DFlash2 selector's global vocabulary indices).
      auto handle_all_gather = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
@@ -159,7 +181,7 @@ index ca44cadb3..ead0a8e0e 100644
          GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
                  (src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_0 && src_ss[0].axis < GGML_MAX_DIMS));
          return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
-@@ -1508,9 +1533,29 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1509,8 +1544,31 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          return src_ss[0];
      };
  
@@ -184,39 +206,84 @@ index ca44cadb3..ead0a8e0e 100644
 +            GGML_ASSERT(p[1] == p[2] && p[1] >= tensor->src[0]->ne[0] + 2*p[3] &&
 +                    "POOL_1D over an axis-0 split is only supported for the whole-row amax max reduction");
 +            return {GGML_BACKEND_SPLIT_AXIS_PER_DEVICE, {0}, {1}, 1};
-         }
++        }
 +        return src_ss[0];
-     };
- 
++    };
++
      auto handle_flash_attn_ext = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
-@@ -1870,12 +1915,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
-             case GGML_OP_CONV_3D:
-             case GGML_OP_CONV_2D_DW:
-             case GGML_OP_CONV_TRANSPOSE_2D:
--            case GGML_OP_POOL_1D:
-             case GGML_OP_POOL_2D:
-             case GGML_OP_POOL_2D_BACK:
+         GGML_ASSERT(tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+ 
+@@ -1555,6 +1613,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+                 mask |= 1u << j;
+             }
+             return mask != 0;
++        };
+         uint32_t mask_k = 0, mask_v = 0, mask_q = 0;
+         const bool kv_whole = whole_mask(src_ss[1], tensor->src[1], mask_k) &&
+                 whole_mask(src_ss[2], tensor->src[2], mask_v) &&
+@@ -1746,12 +1805,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+ 
+         // upstream dc8e7ebf5: a source may be a WHOLE tensor on one device (a TP assignment).  Then every
+         // other source must be that same single-device state or MIRRORED, and the tensor inherits it.
++        //
+         // The exception is this tree's sentinel: a source that is NOT in a meta buffer has always come back
+         // as SPLIT_AXIS_NONE with ne[] all ZERO (a CPU-offloaded layer's weights on the meta backend, issue
+         // #170).  That is "not split", not "all on device j", so it is skipped here and the op switch below
++        // keeps the pre-dc8e7ebf5 behaviour for it -- otherwise it would read as a NONE that names no
+         // device and every accessor would copy nothing.
+         auto names_device = [&](const ggml_backend_meta_split_state & s) {
+             for (size_t j = 0; j < n_bufs; j++) {
++                if (s.ne[j] != 0) {
+                     return true;
+                 }
+             }
+@@ -1766,6 +1828,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+                 continue;
+             }
+             const bool sentinel = src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE && !names_device(src_ss[i]);
++            if (sentinel) {
+                 continue;
+             }
+             if (src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+@@ -1952,6 +2015,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              case GGML_OP_UPSCALE: {
                  split_state = handle_generic(src_ss, /*scalar_only =*/ true);
              } break;
 +            case GGML_OP_POOL_1D: {
 +                split_state = handle_pool_1d(src_ss);
-             } break;
++            } break;
              case GGML_OP_PAD: {
                  split_state = handle_pad(src_ss);
-@@ -2556,6 +2602,7 @@ static void ggml_backend_meta_buffer_memset_tensor(
+             } break;
+@@ -2658,6 +2724,8 @@ static void ggml_backend_meta_buffer_memset_tensor(
              [[fallthrough]];
          }
          case GGML_BACKEND_SPLIT_AXIS_PER_DEVICE: {
 +            GGML_ABORT("%s: a per-device (relaxed-tensor) tensor cannot be memset as one tensor", __func__);
-         }
++        }
          case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
              for (size_t j = 0; j < n_bufs; j++) {
-@@ -4125,7 +4172,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+@@ -2741,6 +2809,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+     //
+     // SPLIT_AXIS_NONE (upstream dc8e7ebf5) IS a geometry -- the whole tensor lives on the device its ne[] names --
+     // so it is an ordinary plan window: ggml_backend_meta_split_plan emits it as one tight piece and the walkers
++    // below stay the ONE description of the geometry.  A NONE arm here would be a second walker, which is how a
+     // MIRRORED window was once written to one device while the others kept the previous state.
+     if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+         {
+@@ -3034,6 +3103,7 @@ static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offs
+             // upstream dc8e7ebf5: the whole tensor is on ONE device, so the window is that device's OWN window --
+             // one tight piece, no replication.  A NONE that names NO device is this tree's "not split across the
+             // sub-devices" sentinel (a host / non-meta tensor, issue #170): it has no window either, so it aborts
++            // like PER_DEVICE rather than planning a copy of nothing.
+             size_t j_single = n_bufs;
+             for (size_t j = 0; j < n_bufs; j++) {
+                 if (split_state.ne[j] != 0) {
+@@ -4264,6 +4334,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                          }
                          ggml_tensor * next = cgraph->nodes[id+1];
                          if (next->op == GGML_OP_MUL && next->src[0] == node &&
--                                ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
 +                                (ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
 +                                 ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE)) {
 +                            // A per-device operand (the MoE amax rescale's undo factor) must be included in the
@@ -248,31 +315,44 @@ index b50890966..5254c50db 100644
  
      enum llama_load_mode {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 86bb24119..670dd9200 100644
+index f4ed59538..8d51ef4c9 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -377,6 +377,7 @@ static void llama_context_set_fa_tensor_parallel_hint(const llama_model & model)
+@@ -376,6 +376,9 @@ static void llama_context_set_fa_tensor_parallel_hint(const llama_model & model)
+         if (ggml_backend_dev_is_cuda(ggml_backend_dev_get(i))) {
              n_cuda_dev++;
          }
-     }
++    }
 +    ggml_set_fa_tensor_parallel(llm_split_mode_is_tensor_like(model.split_mode()) && n_cuda_dev > 1);
- }
++}
  
  // true when this build exposes the CUDA/HIP backend at all
-@@ -2642,7 +2643,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+ static bool ggml_backend_cuda_family_available() {
+@@ -2616,6 +2619,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
  
      LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
  
--    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
 +    if (sampler && llm_split_mode_is_tensor_like(model.split_mode())) {
          static bool warned = false;
          if (!warned) {
              LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
-@@ -6853,7 +6854,7 @@ llama_context * llama_init_from_model(
+@@ -3044,9 +3048,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         // with pipeline parallelism, the previous graph_compute_async may still be running
+         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
+         // that the previous compute is still reading.
++        // Kept against upstream 62d6c8cb3's removal (DECISIONS.md D103 sub-question 2): the delivery's CUDA
+         // `set_tensor_async` is the async-input ring, which orders the upload against the NEXT graph, never
+         // against the previous compute's reads of the destination -- so the destination side still needs this.
+         if (cparams.pipeline_parallel) {
++            ggml_backend_sched_synchronize(sched.get());
++        }
+ 
+         n_reused++;
+     } else {
+@@ -6837,6 +6844,7 @@ llama_context * llama_init_from_model(
          params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
      }
  
--    if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
 +    if (llm_split_mode_is_tensor_like(model->split_mode())) {
          if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
              LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
@@ -304,61 +384,111 @@ index 927657ba4..14b25998d 100644
  static inline dst_t llama_cast(src_t v) {
      if constexpr (std::is_same_v<src_t, dst_t>) {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 752e2b981..4e3ef9cc7 100644
+index 488c7d8a3..42f75fd49 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -415,7 +415,13 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
+@@ -420,6 +420,7 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
+ 
      if (model != nullptr) {
          model->arch = arch;
-         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(arch)) {
--            throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'");
-+            // [TAG_MOE_AMAX_SCALE] flint/mellum/mistral4 are denied here only because of the MoE amax
-+            // rescale, whose row max no device can complete under a tensor split.  -sm relaxed-tensor
-+            // admits the per-device scalar that results, so point at it instead of a dead end.
-+            const bool amax_only = arch == LLM_ARCH_FLINT || arch == LLM_ARCH_MELLUM || arch == LLM_ARCH_MISTRAL4;
-+            throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") +
-+                    llm_arch_name(arch) + "'" +
-+                    (amax_only ? "; this arch's MoE amax rescale needs '-sm relaxed-tensor'" : ""));
++        if (llm_split_mode_is_tensor_like(params.split_mode) && !llm_arch_supports_sm_tensor(arch)) {
+             // [TAG_MOE_AMAX_SCALE] the ONLY refusal -sm relaxed-tensor relaxes is the MoE amax rescale's: no
+             // device holds a complete row, so each one pools its own slice and the factor differs per device
+             // -- which is exactly the per-device scalar the relaxed mode admits.  Every OTHER row of
+@@ -428,6 +429,7 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
+             // that, the mode would be a blanket bypass of upstream's arch gate rather than a relaxation of
+             // the one rule it was added for.  `llm_arch_mmid_down_bf16()` is the amax set.
+             const bool amax_only = llm_arch_mmid_down_bf16(arch);
++            const bool relaxed   = params.split_mode == LLAMA_SPLIT_MODE_RELAXED_TENSOR;
+             if (!(relaxed && amax_only)) {
+                 throw std::runtime_error(std::string(relaxed ? "LLAMA_SPLIT_MODE_RELAXED_TENSOR" :
+                                                                "LLAMA_SPLIT_MODE_TENSOR") +
+@@ -2409,10 +2411,12 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+ 
+         // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
+         // and the sign vectors and the grouped GDN head order of ssm_out have no tensor split state.
++        // DELIVERY: the predicate is llm_split_mode_is_tensor_like(), not `== LLAMA_SPLIT_MODE_TENSOR` (upstream
+         // #33080): `-sm relaxed-tensor` (block 0300) places the weights exactly as `-sm tensor` does, so a strict
+         // equality would let the relaxed mode through to the meta backend's
+         // GGML_ASSERT(split_state.ne[j] % div == 0) -- the abort this gate exists to prevent.  See
+         // src/llama-impl.h, and DECISIONS.md D108 for the block decision the mode itself is still waiting on.
++        if (llm_split_mode_is_tensor_like(split_mode())) {
+             throw std::runtime_error("tensor parallel split modes are not supported for models with Hadamard-folded weights (prism.hadamard), use -sm layer");
          }
-     }
  
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index ba35af021..12227cde6 100644
+index 6d72f4ade..e8d5f2dcd 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
-@@ -412,7 +412,7 @@ struct llama_moe_cache::impl {
+@@ -1,4 +1,5 @@
+ #include "llama-moe-cache.h"
++
+ #include "llama-graph.h"
+ #include "llama-impl.h"
+ #include "llama-memory.h"
+@@ -66,6 +67,7 @@ struct moe_cache_lru {
+         for (int32_t s = 0; s < n_slots; ++s) {
+             prev[s] = s - 1;
+             next[s] = s + 1 < n_slots ? s + 1 : -1;
++        }
+         for (int c = 0; c < n_class; ++c) {
+             head[c] = -1;
+             tail[c] = -1;
+@@ -422,6 +424,7 @@ struct llama_moe_cache::impl {
          if (devices.empty()) {
              throw std::runtime_error("MoE cache requires a GPU backend");
          }
--        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
 +        if (llm_split_mode_is_tensor_like(model.split_mode())) {
              throw std::runtime_error("MoE cache does not support tensor parallelism");
          }
          if (model.hparams.n_expert == 0 || n_expert_used == 0) {
+@@ -902,6 +905,7 @@ struct llama_moe_cache::impl {
+         // upstream relaxation (#33133): `sel` may be a scheduler copy with no source to read the shape from.  When
+         // it IS the RESHAPE build_lookup made, cross-check the per-layer record against it, so a stale `n_used`
+         // cannot silently re-interpret the layout: the old assertion pinned [n_used, n_tokens], this keeps the
++        // guarantee without re-imposing the restriction.
+         if (sel->op == GGML_OP_RESHAPE && sel->src[0] != nullptr) {
+             GGML_ASSERT(sel->src[0]->ne[0] == n_used && sel->src[0]->ne[1] == n_tokens);
+         }
 diff --git a/src/llama.cpp b/src/llama.cpp
-index 4e0bbd8a5..a5c85e003 100644
+index badf5e591..936b4576e 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
-@@ -162,7 +162,7 @@ int64_t llama_time_us(void) {
+@@ -162,12 +162,15 @@ int64_t llama_time_us(void) {
  static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
      // create list of devices to use with this model
      if (params.devices) {
--        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
 +        if (llm_split_mode_is_tensor_like(params.split_mode)) {
              size_t n_devs = 0;
              while (params.devices[n_devs]) {
                  n_devs++;
-@@ -199,7 +199,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
+             }
+             if (n_devs == 0) {
+                 LLAMA_LOG_ERROR("%s: %s needs >= 1 devices\n", __func__,
++                        params.split_mode == LLAMA_SPLIT_MODE_RELAXED_TENSOR ? "LLAMA_SPLIT_MODE_RELAXED_TENSOR" :
++                                                                          "LLAMA_SPLIT_MODE_TENSOR");
+                 return false;
+             }
+             if (n_devs == 1) {
+@@ -198,6 +201,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
          std::vector<llama_device> igpus;
          std::vector<llama_device> rpc_servers;
  
--        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
 +        if (llm_split_mode_is_tensor_like(params.split_mode)) {
              std::vector<ggml_backend_dev_t> devs;
              devs.reserve(ggml_backend_dev_count());
              for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+@@ -210,6 +214,8 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
+             }
+             if (devs.empty()) {
+                 LLAMA_LOG_ERROR("%s: %s needs >= 1 devices\n", __func__,
++                        params.split_mode == LLAMA_SPLIT_MODE_RELAXED_TENSOR ? "LLAMA_SPLIT_MODE_RELAXED_TENSOR" :
++                                                                          "LLAMA_SPLIT_MODE_TENSOR");
+                 return false;
+             }
+ 
 diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
-index 3b35ab206..3eda9a591 100644
+index 52ab7e652..28b7cffbe 100644
 --- a/src/models/dflash2.cpp
 +++ b/src/models/dflash2.cpp
 @@ -150,6 +150,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
@@ -369,6 +499,18 @@ index 3b35ab206..3eda9a591 100644
          logits = ggml_all_gather(ctx0, logits);
          g.cb(logits, "dflash2_logits_gathered", -1);
      }
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 26a4e3a23..86de6a4a7 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -492,6 +492,7 @@ static void print_usage(int /* argc */, char ** argv) {
+     printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
+     printf("  -ngl, --n-gpu-layers <n>                          (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
+     printf("  -ncmoe, --n-cpu-moe <n>                           (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
++    printf("  -sm, --split-mode <none|layer|row|tensor|relaxed-tensor>  (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
+     printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
+     printf("  -nkvo, --no-kv-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
+     printf("  -fa, --flash-attn <on|off|auto>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.flash_attn, llama_flash_attn_type_name), ",").c_str());
 -- 
 2.56.1
 

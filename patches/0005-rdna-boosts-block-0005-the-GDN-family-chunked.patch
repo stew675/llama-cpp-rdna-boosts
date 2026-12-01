@@ -1,30 +1,30 @@
-From 307b1300254bcc7e01dbc1039c92b33bddb35e40 Mon Sep 17 00:00:00 2001
+From 331d8153e4941ab6ca433fbab72af1bc8335086d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 05/18] rdna-boosts: block 0005: the GDN family: chunked
- prefill (+bf16/gfx11), conv, conv-store, the gather deferral, its
- ssm/epi/prescan arms
 
 ---
  ggml/src/ggml-cuda/cpy-batch.cu               |   2 +
- ggml/src/ggml-cuda/gated_delta_net.cu         | 442 +++++++-
+ ggml/src/ggml-cuda/gated_delta_net.cu         | 422 ++++++++
  ggml/src/ggml-cuda/gated_delta_net.cuh        |   7 +
  ggml/src/ggml-cuda/gated_delta_net_chunked.cu | 694 ++++++++++++
  .../src/ggml-cuda/gated_delta_net_chunked.cuh |  57 +
  .../ggml-cuda/gated_delta_net_chunked_bf16.cu | 978 +++++++++++++++++
- .../gated_delta_net_chunked_bf16_gfx11.cu     | 994 ++++++++++++++++++
+ .../gated_delta_net_chunked_bf16_gfx11.cu     | 996 +++++++++++++++++-
  ggml/src/ggml-cuda/gdn-conv-store.cu          | 375 +++++++
  ggml/src/ggml-cuda/gdn-conv-store.cuh         |  33 +
- ggml/src/ggml-cuda/gdn-conv.cu                | 467 ++++++++
+ ggml/src/ggml-cuda/gdn-conv.cu                | 468 ++++++++
  ggml/src/ggml-cuda/gdn-conv.cuh               |  25 +
- ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu      |  46 +
+ ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu      |  59 ++
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh     |   2 +
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |   6 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh     |   8 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |   7 +
+ ggml/src/ggml-cuda/ggml-cuda.cu               |   8 +
+ ggml/src/ggml-cuda/mmq.cu                     |   2 +
  ggml/src/ggml-cuda/mmvq.cu                    |   2 +
  src/llama-context-seams.cpp                   |   1 +
  src/llama-context.h                           |   1 +
- 18 files changed, 4124 insertions(+), 17 deletions(-)
+ 20 files changed, 4145 insertions(+), 1 deletion(-)
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cu
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
  create mode 100644 ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
@@ -49,7 +49,7 @@ index a01fb8418..38657eb56 100644
      }
      if (n < 2) return 0;
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 526030007..d7152e184 100644
+index 29b9b3fca..13e220b12 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
 @@ -1,5 +1,6 @@
@@ -69,14 +69,7 @@ index 526030007..d7152e184 100644
                                       const gdn_replay_args rep) {
      const uint32_t h_idx    = blockIdx.x;
      const uint32_t sequence = blockIdx.y;
-@@ -78,13 +82,18 @@ gated_delta_net_cuda(const float * q,
-     const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v;
-     const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
-     state += state_out_offset;
--    curr_state += state_in_offset + col * S_v;
-     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
- 
-     float         s_shard[rows_per_lane];
+@@ -84,6 +88,12 @@ gated_delta_net_cuda(const float * q,
      // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
  
      ggml_cuda_pdl_sync();
@@ -89,46 +82,41 @@ index 526030007..d7152e184 100644
  #pragma unroll
      for (int r = 0; r < rows_per_lane; r++) {
          const int i = r * lanes_per_col + lane_in_col;
-@@ -147,7 +156,9 @@ gated_delta_net_cuda(const float * q,
+@@ -146,6 +156,9 @@ gated_delta_net_cuda(const float * q,
          const float * beta_t = beta + gb_offset;
          const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
  
--        const float beta_val = *beta_t;
 +        // beta_sigmoid: beta is the pre-sigmoid value (the UNARY(sigmoid) node was fused in); same expression as
 +        // unary.cu op_sigmoid
 +        const float beta_val = beta_sigmoid ? 1.0f / (1.0f + expf(-*beta_t)) : *beta_t;
  
          // Cache k and q in registers
          float k_reg[rows_per_lane];
-@@ -283,7 +294,8 @@ static void launch_gated_delta_net(
+@@ -281,6 +294,8 @@ static void launch_gated_delta_net(
          int64_t sv1,   int64_t sv2, int64_t sv3,
          int64_t sb1,   int64_t sb2, int64_t sb3,
          int64_t neqk1, int64_t rq3,
--        float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream) {
 +        float scale, int64_t state_slot_stride, int K, int beta_sigmoid,
 +        const int32_t * s_ids, int64_t s_row_stride, const gdn_replay_args & rep, cudaStream_t stream) {
      //TODO: Add chunked kernel for even faster pre-fill
      const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
      // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
-@@ -307,26 +319,26 @@ static void launch_gated_delta_net(
+@@ -304,22 +319,26 @@ static void launch_gated_delta_net(
              ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay>, launch_params,
                  q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                  n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
--                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
 +                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
              break;
          case 32:
              ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, replay>, launch_params,
                  q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                  n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
--                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
 +                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
              break;
          case 64: {
              ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, replay>, launch_params,
                  q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                  n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
--                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
 +                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
              break;
          }
@@ -136,26 +124,23 @@ index 526030007..d7152e184 100644
              ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay>, launch_params,
                  q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                  n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
--                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
 +                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
              break;
          }
          default:
-@@ -373,7 +385,8 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
+@@ -366,6 +385,8 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
  }
  
  static void ggml_cuda_op_gated_delta_net_impl(
--        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
 +        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
 +        const ggml_tensor * beta_presig = nullptr) {
      ggml_tensor * src_q     = dst->src[0];
      ggml_tensor * src_k     = dst->src[1];
      ggml_tensor * src_v     = dst->src[2];
-@@ -407,11 +420,32 @@ static void ggml_cuda_op_gated_delta_net_impl(
+@@ -399,9 +420,30 @@ static void ggml_cuda_op_gated_delta_net_impl(
      const float * k_d = (const float *) src_k->data;
      const float * v_d = (const float *) src_v->data;
      const float * g_d = (const float *) src_g->data;
--    const float * b_d = (const float *) src_beta->data;
 +    // beta_presig: the input of a fused UNARY(sigmoid) beta node (contiguous, same element order as the contiguous beta,
 +    // so beta's strides index it); the sequential kernel applies the
 +    const int     beta_sigmoid = beta_presig != nullptr;
@@ -165,7 +150,6 @@ index 526030007..d7152e184 100644
  
      const float * s_d   = (const float *) src_state->data;
      float *       dst_d = (float *) dst->data;
- 
 +    // cache rows it would have copied.  Decode/verify band only (checked there), so the sequential kernel runs.
 +    const int32_t * s_ids        = nullptr;
 +    int64_t         s_row_stride = 0;
@@ -181,21 +165,13 @@ index 526030007..d7152e184 100644
 +            s_row_stride = root->src[0]->nb[1] / sizeof(float);
 +        }
 +    }
-+
+ 
      GGML_ASSERT(ggml_is_contiguous_rows(src_q));
      GGML_ASSERT(ggml_is_contiguous_rows(src_k));
-     GGML_ASSERT(ggml_is_contiguous_rows(src_v));
-@@ -440,14 +474,16 @@ static void ggml_cuda_op_gated_delta_net_impl(
+@@ -431,7 +473,16 @@ static void ggml_cuda_op_gated_delta_net_impl(
      const int K = ggml_get_op_params_i32(dst, 0);
      const bool keep_rs = K > 1;
  
--    // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
--    float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
--    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
--    if (cache != nullptr) {
--        state_d           = cache->data;
--        state_slot_stride = cache->slot_stride;
--    }
 +    // op param 1 is the widest per-seq batch the CALLER may roll back into (0 = unset).  It is NOT part
 +    // of the kernel-selection rule below: see the note on GDN_CHUNKED_MIN_TOKENS.  It is kept as the
 +    // census/diagnostic value and as a defensive floor for the whole-batch multi-seq path.
@@ -209,7 +185,7 @@ index 526030007..d7152e184 100644
      const ggml_tensor * src_pend  = dst->src[6];
  
      gdn_replay_args rep = {};
-@@ -456,6 +492,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
+@@ -440,6 +491,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
          const ggml_tensor * src_pgb = dst->src[8];
  
          GGML_ASSERT(K == 1);
@@ -217,7 +193,7 @@ index 526030007..d7152e184 100644
          rep.pk     = (const float *) src_pend->data;
          rep.pv     = (const float *) src_pv->data;
          rep.pgb    = (const float *) src_pgb->data;
-@@ -480,10 +517,221 @@ static void ggml_cuda_op_gated_delta_net_impl(
+@@ -464,9 +516,221 @@ static void ggml_cuda_op_gated_delta_net_impl(
          }
      }
  
@@ -435,16 +411,15 @@ index 526030007..d7152e184 100644
  #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
      launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
          S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
--        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
 +        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, REP, stream)
  #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
  
      if (!src_pend) {
-@@ -537,3 +785,163 @@ void ggml_cuda_op_gated_delta_net_fused_cache(
+@@ -519,4 +783,162 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
+ void ggml_cuda_op_gated_delta_net_fused_cache(
          ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
      ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
- }
-+
++}
 +                                               const ggml_cuda_gated_delta_net_fused_cache * cache) {
 +    ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, beta_presig);
 +}
@@ -470,7 +445,6 @@ index 526030007..d7152e184 100644
 +    const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
 +
 +    // snapshot tail starts right after the attention scores
-+
 +    // snapshot cpy is the first real node after the gdn (skip views/no-ops)
 +    const ggml_tensor * cpy  = nullptr;
 +    int                 skip = 0;
@@ -603,7 +577,7 @@ index 526030007..d7152e184 100644
 +        return nodes_to_skip;
 +    }
 +    return 0;
-+}
+ }
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cuh b/ggml/src/ggml-cuda/gated_delta_net.cuh
 index 97c3e0963..c424643b6 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cuh
@@ -2368,7 +2342,7 @@ index 83776d04e..ba7e14467 100644
 +
 +#endif // GGML_USE_HIP && __HIP_PLATFORM_AMD__
 diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
-index b391821e7..bb1a2a346 100644
+index 12594fd33..bb1a2a346 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
 @@ -1,2 +1,996 @@
@@ -2467,8 +2441,10 @@ index b391821e7..bb1a2a346 100644
 +// A wants [M][K] and B wants [N][K] -- both K-contiguous -- and mma(X, Y) = X . Y^T.
 +// ---------------------------------------------------------------------------------------------
  typedef __bf16 gdn_v8bf __attribute__((ext_vector_type(16)));
+-typedef float  gdn_v8f  __attribute__((ext_vector_type(8)));
+\ No newline at end of file
 +#define GDN_BF16_KHALF 0                       // gfx11: the whole row lives in one lane
- typedef float  gdn_v8f  __attribute__((ext_vector_type(8)));
++typedef float  gdn_v8f  __attribute__((ext_vector_type(8)));
 +
 +__device__ __forceinline__ unsigned short gdn_f2bf(float f) {
 +    return (unsigned short)((__builtin_bit_cast(unsigned, f) + 0x8000u) >> 16);
@@ -3793,18 +3769,18 @@ index ee14f86bb..d5721bf6f 100644
 +// the conv-state GET_ROWS at node_idx feeds a store match that reads the cache row itself
  bool ggml_cuda_gdn_store_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
 diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
-index 6b0ab6ba6..e55ba6dad 100644
+index 435a4b27b..46b817b30 100644
 --- a/ggml/src/ggml-cuda/gdn-conv.cu
 +++ b/ggml/src/ggml-cuda/gdn-conv.cu
-@@ -1,3 +1,470 @@
+@@ -1,5 +1,473 @@
 +#include "gdn-conv.cuh"
 +#include "unary.cuh"
 +#include "mmvq.cuh"
 +#include <cstdlib>
 +#include <algorithm>
-+
 +// The direct kernel is bit-identical to the CONCAT+SSM_CONV+SILU reference: same 4-tap reduction
 +// order, same silu, and `gdn_concat_tail` still materializes the snapshot tail.
++// reads this channel's three taps before it writes them -- see gdn_conv_snap_safe / gdn_conv_check.
 +//
 +// It was gated to single-device graphs from 2026-09-23 (r13) because under a multi-device tensor split
 +// it produced a different greedy continuation on 3x R9700 (27B/35B), while the raw ops and the
@@ -3824,7 +3800,6 @@ index 6b0ab6ba6..e55ba6dad 100644
 +    // Cache the switch: this runs once per conv launch, and getenv() is expensive on Windows.
 +    static const bool disabled = getenv("GGML_CUDA_DISABLE_CONV_FUSION") != nullptr;
 +    return !disabled;
-+}
 +
 +// tail-only materialization of the concat: columns [tail_from, T+3) of every channel row
 +                                       const int C, const int T, const int tail_from, const int row_stride) {
@@ -3858,7 +3833,6 @@ index 6b0ab6ba6..e55ba6dad 100644
 +    if (c >= C) return;
 +    if (state_ids != nullptr) {
 +        state += (int64_t) state_ids[0] * state_row;
-+    }
 +    // this channel's state, read before the snapshot writes below (one of them may be the write-back to that row)
 +    float sr[3] = { 0.0f, 0.0f, 0.0f };
 +    if (t0 < 3) {
@@ -3873,7 +3847,6 @@ index 6b0ab6ba6..e55ba6dad 100644
 +            for (int j = 0; j < 3; ++j) {
 +                const int jp = snap.col[s] + j;
 +            }
-+        }
 +    }
 +    float wr[4];
 +#pragma unroll
@@ -3942,9 +3915,11 @@ index 6b0ab6ba6..e55ba6dad 100644
 +           t->op == GGML_OP_NONE;
 +}
 +
+ // here is what does NOT work: it leaves the CONCAT fold in place with the snapshot CPY still in the graph, so the store
+ static bool gdn_conv_dst_is_state(const ggml_tensor * dst, const ggml_tensor * state) {
++
 +// The fold moves the snapshot writes from the CPY nodes to the SSM_CONV node and reads state / x there.  It is taken only
 +// when nothing in between can see the difference: no other node writes over state / x or touches a snapshot destination,
-+// and the destinations do not overlap state / x or each other.  GGML_CUDA_DISABLE_GDN_CONV_SNAP=1: off.
 +static bool gdn_conv_snap_safe(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
 +    static const bool disabled = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CONV_SNAP"); return e != nullptr && atoi(e) != 0; }();
 +    if (disabled) return false;
@@ -3952,7 +3927,7 @@ index 6b0ab6ba6..e55ba6dad 100644
 +        // a skipped CPY also consumes the node after it (try_fuse returns the count of EXTRA nodes): that one must be a no-op
 +        const int nx = m.snap_idx[a] + 1;
 +        if (nx >= m.conv_idx || !gdn_conv_noop(cgraph->nodes[nx])) return false;
-+        if (gdn_conv_overlap(m.snap_dst[a], m.state) || gdn_conv_overlap(m.snap_dst[a], m.x)) return false;
++                gdn_conv_overlap(m.snap_dst[a], m.x)) return false;
 +        for (int b = a + 1; b < m.n_snap; ++b) if (gdn_conv_overlap(m.snap_dst[a], m.snap_dst[b])) return false;
 +    }
 +    for (int n = m.concat_idx + 1; n < m.conv_idx; ++n) {
@@ -4048,6 +4023,10 @@ index 6b0ab6ba6..e55ba6dad 100644
 +    m.C = C; m.T = T; m.tail_from = tail_from; m.silu = true;
 +    m.n_snap = n_snap;
 +    m.snap = snap_ok && n_snap > 0 && gdn_conv_snap_safe(cgraph, m);
++    // arm, or a destination the fold refuses) the store would run first and the conv would read the row it has already
++    if (!m.snap) {
++        for (int a = 0; a < n_snap; ++a) {
++    }
 +    return true;
 +}
 +
@@ -4301,11 +4280,24 @@ index b1678baf5..dcfad68c6 100644
  int  ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
 new file mode 100644
-index 000000000..dc4dcf85b
+index 000000000..e3f247f6e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,59 @@
++    ggml_tensor * node = cgraph->nodes[i];
++        return 0;
++    }
++    }
++}
 +bool ggml_cuda_ssm_prescan_match_at(const ggml_cgraph * cgraph, int i) {
++}
++}
++    ggml_tensor * node = cgraph->nodes[i];
++        return 0;
++    }
++    }
++    }
++}
 +int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 +    ggml_tensor * node = cgraph->nodes[i];
 +    if (node->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes || node->ne[1] < 2 || node->ne[1] > MMVQ_MAX_BATCH_SIZE || node->ne[0] > 256 ||
@@ -4359,12 +4351,36 @@ index 000000000..9dbba1b6c
 @@ -0,0 +1,2 @@
 +bool ggml_cuda_ssm_prescan_match_at(const ggml_cgraph * cgraph, int i);
 +int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index b52b63f4d..dc0f09bd3 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -192,6 +192,10 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
+         st_idx = k + 2;
+     const int cpy_idx = st_idx;
+ 
++    const ggml_tensor * w    = conv->src[1];
++    if (conv->op != GGML_OP_SSM_CONV || conv->src[0] != cc || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
++        w->ne[0] != K || w->ne[1] != C || out->op != GGML_OP_RESHAPE || out->src[0] != conv || out->ne[0] != C || out->ne[1] != Ts*S) {
++        return 0;
+     }
+     add_node(k);
+     add_node(k + 1);
+@@ -252,6 +256,8 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
+ }
+ 
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++
++    // the Inkling 2 chain fusions (short conv, depth mix, loop controller, l2 clip, situ) -- re-homed from
+     // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
-index 41eda3ccf..dabec468c 100644
+index 9aca60146..9725dd282 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
-@@ -1,6 +1,14 @@
- int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+@@ -2,6 +2,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+ bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu);
  bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx);
  const ggml_tensor * ggml_cuda_gdn_gather_candidate(const ggml_cgraph * cgraph, int node_idx);
 +struct ggml_cuda_gdn_gather_index {
@@ -4379,10 +4395,10 @@ index 41eda3ccf..dabec468c 100644
  bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
  bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 9a1ddca8d..abad9006e 100644
+index 733f8b75e..b2220efbc 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -31,6 +31,8 @@
+@@ -30,6 +30,8 @@
  #include "ggml-cuda/fattn-qsa.cuh"
  #include "ggml-cuda/kv-pool.cuh"
  #include "ggml-cuda/fwht.cuh"
@@ -4391,23 +4407,24 @@ index 9a1ddca8d..abad9006e 100644
  #include "ggml-cuda/getrows.cuh"
  #include "ggml-cuda/im2col.cuh"
  #include "ggml-cuda/mmf.cuh"
-@@ -39,6 +41,7 @@
+@@ -38,6 +40,7 @@
  #include "ggml-cuda/mmq-few.cuh"
  #include "ggml-cuda/mmvf.cuh"
  #include "ggml-cuda/mmvq.cuh"
 +#include "ggml-cuda/ggml-cuda-gdn-arms.cuh"   // the GDN family's SSM fusion arms (patch-restructure T4: H-1)
  #include "ggml-cuda/mmvq-wmma.cuh"
- #include "ggml-cuda/moe-weighted-reduction.cuh"
  #include "ggml-cuda/mmf32.cuh"
-@@ -8501,6 +8504,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
-                     if (!deferrable && gdn_gather_index_mode != 0) {
+ #include "ggml-cuda/norm.cuh"
+@@ -6954,6 +6957,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                      }
+                     if (!deferrable && gdn_gather_index_mode != 0) {
                      if (!deferrable && gdn_gather_index_mode != 0) {
 +                        deferrable = ggml_cuda_gdn_store_gather_deferrable(cgraph, i, gdn_gather_index);
-                     }
++                    }
                      if (deferrable) {
                          cuda_ctx->gdn_deferred_gathers.push_back(node);
-@@ -9447,6 +9451,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                         continue;
+@@ -7875,6 +7880,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                      if (j != pos) {
                          std::rotate(n + pos, n + j, n + j + 1);
                      }
@@ -4415,7 +4432,7 @@ index 9a1ddca8d..abad9006e 100644
                          std::rotate(n + i, n + pos, n + pos + 1);
                      }
                      ++pos;
-@@ -9528,10 +9533,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7901,10 +7907,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  }
                  // the one-kernel GDN conv step (gdn-conv-store.cu) reads x and the state until it writes the q / k norm outputs
                  ggml_cuda_gdn_store_match sm;
@@ -4428,8 +4445,28 @@ index 9a1ddca8d..abad9006e 100644
                      params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), cgraph->nodes[gm.conv_idx]);
                      params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), cgraph->nodes[gm.conv_idx]);
                  }
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index d77611bf9..79f301226 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -279,6 +279,7 @@ static int ggml_cuda_mmq_get_J_best(
+     const ggml_tensor * src0s[] = { src0_0 ? src0_0 : dst0->src[0], src0_1 ? src0_1 : dst1->src[0] };
+     ggml_tensor * dsts[] = { dst0, dst1 };
+     const ggml_tensor * src1 = dst0->src[1];
++    const ggml_tensor * ids = ids_o ? ids_o : (dst0->op == GGML_OP_MUL_MAT_ID ? dst0->src[2] : nullptr);
+     const ggml_tensor * src0 = src0s[0];
+ 
+     GGML_ASSERT(src1->type == GGML_TYPE_F32);
+@@ -467,6 +468,7 @@ static int ggml_cuda_mmq_get_J_best(
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion, const ggml_tensor * swiglu, bool swiglu_dense) {
++    // D105 / T-33: the fused GLU arms below quantize silu(gate) * up through const float * operands
+     GGML_ASSERT((!swiglu && !swiglu_dense) || src1->type == GGML_TYPE_F32);
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 41c6e6d2e..9dca7d5f1 100644
+index cd9fbc154..1c4fda061 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,6 +1,7 @@
@@ -4440,7 +4477,7 @@ index 41c6e6d2e..9dca7d5f1 100644
  #include "mmq-few.cuh"          // ggml_cuda_should_use_mmq_few (upstream #32065's early-out)
  #include "quantize.cuh"
  #include "unary.cuh"
-@@ -2170,6 +2171,7 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
+@@ -2090,6 +2091,7 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
  
  int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
                               const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m) {
@@ -4456,17 +4493,17 @@ index 000000000..ae032a458
 @@ -0,0 +1 @@
 +uint32_t llama_context::verify_batch_width() const {
 diff --git a/src/llama-context.h b/src/llama-context.h
-index ca8313080..11c646102 100644
+index 15eb77f8e..1146344f9 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -284,6 +284,7 @@ public:
-     // reserve a graph with a dummy ubatch of the specified size
+@@ -286,6 +286,7 @@ public:
      ggml_cgraph * graph_reserve(
      bool kq_mask_packed_reachable() const;
+ 
 +    uint32_t verify_batch_width() const;
-         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
 -- 
 2.56.1
 
