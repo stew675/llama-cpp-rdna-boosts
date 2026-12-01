@@ -151,11 +151,14 @@ exists to catch.  Both the GSQ and the STEW675 runs are green with it.
 and the GSQ file's `fusedmixer` values (kept in the gate's history block).  Each is for a file the gate no longer
 defaults to and needs `SOFT_EXPECT` to run; re-deriving them would be a re-anchor of a shape nothing runs.
 
-**Process note.**  A concurrent session was committing in this repo during the session, and its
-`git add -A` swept these three gates' edits into its `3f956c10` ("TODO #411: record the build-time pair lever").
-The content is right and the proofs above are against the committed files; the message is not.  Nothing was
-rewritten (another session's history is not this session's to edit).  This session's own commits were made with
-explicit paths and a `git status` check for exactly that reason.
+**Process note.**  A concurrent session was committing in this repo throughout this one, and its `git add -A`
+swept in-flight edits of this session into its own commits twice: the three gates above into `3f956c10` ("TODO #411:
+record the build-time pair lever") and `scripts/textbasin.sh` plus `scripts/gate-spec-purity.sh` into `71eed9b8`
+(the same row's follow-up).  The content is right and every proof above is against the committed files; the messages
+are not.  Nothing was rewritten (another session's history is not this session's to edit).  This session's own
+commits use explicit paths and a `git status` check before each one, which is what kept its four-plus-two commits to
+their own files -- a `git add -A` under a concurrent writer is how someone else's half-finished work lands in your
+commit, or yours in theirs.
 
 ### `TODO` #412 -- the single-run text audit: the rule is one implementation, and six gates still owe it
 
