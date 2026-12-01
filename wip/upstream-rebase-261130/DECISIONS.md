@@ -785,9 +785,37 @@ has no comm layer, so a bare gate passes a broken arm.  Then `gate-prefill-logit
   what wins on 2 GPUs need not win on 3, so **both are measured** (`HIP_VISIBLE_DEVICES=0,1` and `0,1,2`, `-sm tensor`;
   a single device has no comm layer and proves nothing).
 
+**PREMISE CORRECTED (2026-11-30, session 10) — read this before acting on the ruling.**  The entry was written from
+the commit *subject*, and it is wrong about the mechanism: `ec3dac264` is **not** an inter-GPU collective.  It is
+`warp_reduce_sum` — the **warp-level** sum reduction — implemented for HIP with DPP/`ds_swizzle`, in
+`ggml/src/ggml-cuda/common.cuh` (+65/-x) plus twelve call sites (`count-equal`, `cross-entropy-loss`, `fattn-vec`,
+`gated_delta_net`, `lightning-indexer`, `mmvf`, `mmvq`, `norm`, `quantize`, `ssm-scan`, `wkv`,
+`vendors/hip.h`).  No `allreduce*.cu` and no `ggml-cuda.cu` touch, so it is not the all-reduce that block `0002`
+replaces (`TRAPS.md` T-39b: verify a decision's premise against the tree — this is that trap, met again).
+
+**And the delivery already owns this function.**  `carry`'s `common.cuh` (a 1636-line delivery delta) ships an **HIP
+DPP butterfly** `warp_reduce_sum<width>` behind `GGML_CUDA_DPP_XOR`, built on `ggml_cuda_xor_lane<N>`, already
+templated on the width and used with `warp_reduce_sum<width>` at its own call sites; upstream's version is untemplated
+pre-A242 and adds a width template, an `ds_swizzle` form for `width == 32`, a lane-0 fast path, a `float2` overload
+and per-kernel call-site tweaks.  So the hop is the **T-1 archetype**, and the ruling maps onto it unchanged in
+intent:
+
+* upstream's reduction becomes **another selectable implementation** beside the delivery's DPP butterfly — a new
+  arm/algorithm in the same sense the delivery's `GGML_CUDA_ALLREDUCE` arms (`auto`/`nccl`/`ce`/`q8ce`) are
+  selectable — **not** a replacement of the delivery's path;
+* the delivery's own DPP path **stays the default**;
+* upstream's arm is reachable (off by default) and **promoted only on a measured win**, measured **per device count**
+  (2 GPUs `HIP_VISIBLE_DEVICES=0,1` and 3 GPUs `0,1,2`, `-sm tensor`) — and, because a warp reduction is used by many
+  kernels, the primary instrument is **op-level** (`test-backend-ops perf` on the ops whose call sites the commit
+  touches: `NORM`, `MMVQ`/`MMVF`, `SSM_SCAN`, `GATED_DELTA_NET`, `COUNT_EQUAL`, `CROSS_ENTROPY_LOSS`, the FA vec
+  path), not an end-to-end bench (`AGENTS.md` rule 13 — a reduction is a small fraction of a step);
+* a different reduction **order** is not bit-identical, so the arm also owes the greedy-text arms and
+  `gate-prefill-logits.sh`; a text or KLD move is the reason the default does not move with it.
+
 **What the hop owes, therefore** (this is the checklist the next session runs at `A242` = `ec3dac264`):
-1. the union itself: upstream's ddp sum arm beside the delivery's hybrid HIP all-reduce, selected by the delivery's
-   own condition, with the graph claiming exactly one of them (`trees_overlap`-style, not both);
+1. the union itself: upstream's `warp_reduce_sum` path beside the delivery's `GGML_CUDA_DPP_XOR` butterfly (the
+   delivery's templated form is the one that stays; upstream's `ds_swizzle`/lane-0/`float2` capabilities are added
+   to it or reachable as the other arm), with ONE selection for every call site so no kernel can mix the two;
 2. same-seed greedy text on **2 and 3 devices** `-sm tensor`, plus `gate-prefill-logits.sh` (an all-reduce arm is a
    prefill change) and `check-shlib-symbols.sh`;
 3. a decode **and** prefill rate A/B per device count -- delivery default vs upstream's arm -- because "superior" is
