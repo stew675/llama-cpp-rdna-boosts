@@ -33,6 +33,30 @@ of a line range so a header edit cannot truncate it.  Proven with a forced failu
 --fault-only`): exit 1, `ref/log.txt` and the printed path survive, and the abort itself remains the recorded
 unknown it was -- a retention fix cannot explain a fault-injection abort.
 
+### `TODO` #377 -- `gate-seqpar`'s "no base" message, and the base it actually needed (a stale one, re-recorded)
+
+The row's premise was stale in one respect and right in another.  **Right:** a missing prefill-logit base read as a
+red gate.  **Stale:** the base was not missing -- it had been recorded on 2026-11-24 (build `67946d6f0`) after the
+row was written, so arm 2 *did* run; it read **mean KLD 0.011671 / same-top-p 96.529 %** against limits
+0.005 / 98 %, which is a **stale base**, not a missing one, because the r400 re-base plus the typed-instance FA port
+moved this point's prefill numerics (base PPL 2.8548 -> 2.8484).  Both halves have one fix: the base is per release,
+and the message must say which tree to record it from.
+
+1. A missing base now prints its own diagnosis instead of `arm 2: the LLAMA_SEQPAR=0 arm is not the recorded
+   base`: the expected path, the fact that a base is machine-local, the rule that it is recorded from a PRE-change
+   tree and never from the build under test, and the exact command.  Arms 2, 3a and 3b use it.  It still exits
+   non-zero -- an arm that measured nothing must not pass.
+2. The gate keeps its log dir on any failure and prints the path (the `TODO` #386 rule; the old `--keep`-only form is
+   what made arm 2's diagnosis invisible).
+3. `--record` was run on this box from the **r400 tree**, which is legitimate here precisely because this session
+   changes nothing delivery-side: the current tip IS the pre-change reference for the next change.  Re-recorded:
+   the canonical point (PPL 2.8484, `build=58ba27f88`) and the family-switch base + its `-ub 256` control.  The gate
+   then reads **PASS** end to end -- arm 2 `0.000000 / 100.000 %`; arm 3a within the same-kernel control (0.010522
+   vs 0.014385); 3b's shipped bf16 wire byte-identical to its round-only control (0.014042 / 96.265 %); armed texts
+   `off 97a8c2a4929b`, `on 487888b20ddb`, both inert arms identical to their own OFF arm; the four floor arms exit 0;
+   GPU journal clean.  Logs: `~/.cache/rdna-boosts/gates/logs/gate-seqpar-r401*.log`, the stale-base reading kept as
+   `gate-seqpar-r401-arm2-stale-base.log`.
+
 ### `TODO` #418 (levers 2 and the generator half of 4) -- the build context's ignore list, and the generator measured
 
 The row claimed the image build context "has no `.dockerignore`".  **It has had one since the build moved off

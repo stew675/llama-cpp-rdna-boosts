@@ -66,7 +66,11 @@
 # Usage: ./scripts/gate-seqpar.sh [--model FILE.gguf] [--bin DIR] [--gpu LIST] [--record] [--keep]
 #         --record   record the prefill-logit base + control from THIS build's `LLAMA_SEQPAR=0` arm, then
 #                    run every arm (a first run on a new tree must use it; without it arm 2 needs a base
-#                    recorded from a build of the same default path)
+#                    recorded from a build of the same default path).  **Run it on the PRE-change tree** --
+#                    the base is the reference a change is measured AGAINST, so recording it on the candidate
+#                    would make the candidate its own reference.  Since r401 a missing base says exactly that
+#                    instead of reading as a red gate (it still exits non-zero: the arm measured nothing).
+#         --keep     keep the log dir (`$TMP`) on a PASS; a failing run keeps it either way and prints the path.
 # Env: MODEL, BUILD_BIN, GPU, CTX, UB, N_PREDICT, EXTRA_ARGS, CHAIN (default: the build's own `auto`)
 set -uo pipefail
 
@@ -113,10 +117,39 @@ export ROCBLAS_USE_HIPBLASLT=0                           # pin the per-start hip
 
 t_start=$(date '+%Y-%m-%d %H:%M:%S')
 TMP="$(mktemp -d)"
-trap '[ "$KEEP" = 1 ] || rm -rf "$TMP"' EXIT
+# Keep the logs when anything went wrong (`TODO` #386's rule, applied here because arm 2's diagnosis is IN the
+# sub-gate's log): a failing run is the only trace of why, and `mktemp -d` would delete it.
+cleanup() {
+    local rc=$?
+    if [ "$KEEP" = 1 ] || [ "${fails:-0}" -gt 0 ] || [ "$rc" -ne 0 ]; then
+        echo "    logs kept in $TMP"
+    else
+        rm -rf "$TMP"
+    fi
+}
+trap cleanup EXIT
 fails=0
 note() { echo "    $*"; }
 bad()  { echo "FAIL: $*"; fails=$((fails + 1)); }
+
+# A missing prefill-logit base is a SETUP state, not a verdict, and the sub-gate's own message says how to fix it
+# (`record it first with: gate-prefill-logits.sh --record`) -- which is the WRONG recipe here, because this gate
+# must record its base from the tree the change is measured AGAINST.  Left as a bare `bad`, a fresh box or CI read
+# it as a red gate on a build with nothing wrong with it (`TODO` #377).  Still a non-zero exit: the arm measured
+# nothing, and a gate must not pass on ignorance.
+missing_base() { # $1 arm label, $2 the gate-prefill-logits.sh log
+    local base
+    base="$(sed -nE 's/^.*base not found: (.*)$/\1/p' "$2" | head -1)"
+    echo "FAIL: $1: NO PREFILL-LOGIT BASE FOR THIS MODEL ON THIS BOX -- this is not a verdict on the build."
+    [ -n "$base" ] && echo "      the arm wanted: $base"
+    echo "      The base is the REFERENCE the arm compares against, and it is machine-local, so a fresh box (or CI)"
+    echo "      has none.  Record it ONCE, from a PRE-change tree -- the build the change under test is measured"
+    echo "      against, never the build under test itself -- then re-run this gate:"
+    echo "          ./scripts/gate-seqpar.sh --record"
+    echo "      ('--record' records from this gate's own \`LLAMA_SEQPAR=0\` arm plus the family-switch control, and"
+    echo "      then runs every arm.  Running it on the candidate would record the candidate AS the reference.)"
+    fails=$((fails + 1))
+}
 
 dev_count=$(awk -F, '{print NF}' <<< "$GPU")
 
@@ -162,8 +195,14 @@ else
         > "$TMP/kld-off.log" 2>&1
     rc=$?
 fi
-grep -E "mean KLD|same top p|PASS|FAIL|no base" "$TMP/kld-off.log" | sed 's/^/    /'
-[ $rc -eq 0 ] || bad "arm 2: the LLAMA_SEQPAR=0 arm is not the recorded base (the off path must be inert)"
+grep -E "mean KLD|same top p|PASS|FAIL|no base|base not found" "$TMP/kld-off.log" | sed 's/^/    /'
+if [ $rc -ne 0 ]; then
+    if grep -q "base not found:" "$TMP/kld-off.log"; then
+        missing_base "arm 2 (the LLAMA_SEQPAR=0 identity)" "$TMP/kld-off.log"
+    else
+        bad "arm 2: the LLAMA_SEQPAR=0 arm is not the recorded base (the off path must be inert)"
+    fi
+fi
 
 # ---------------------------------------------------------------- arm 3: the ON calibration
 echo
@@ -180,8 +219,14 @@ else
         --candidate-env "LLAMA_SEQPAR_GATHER_BF16=0" --allow-control-pass > "$TMP/kld-on.log" 2>&1
     rc=$?
 fi
-grep -E "mean KLD|same top p|control|PASS|FAIL" "$TMP/kld-on.log" | sed 's/^/    /'
-[ $rc -eq 0 ] || bad "arm 3a: the F32-wire mechanism is worse than the same-kernel control"
+grep -E "mean KLD|same top p|control|PASS|FAIL|base not found" "$TMP/kld-on.log" | sed 's/^/    /'
+if [ $rc -ne 0 ]; then
+    if grep -q "base not found:" "$TMP/kld-on.log"; then
+        missing_base "arm 3a (the F32-wire mechanism vs the same-kernel control)" "$TMP/kld-on.log"
+    else
+        bad "arm 3a: the F32-wire mechanism is worse than the same-kernel control"
+    fi
+fi
 
 echo
 echo "==> 3b/6 the shipped bf16 wire against its own round-only control (no link saving, same values)"
@@ -199,7 +244,12 @@ KLD_ROUND="$(kld_val round)"; TOPP_ROUND="$(top_val round)"
 note "bf16 wire:  KLD $KLD_BF16  top-p $TOPP_BF16 %"
 note "round-only: KLD $KLD_ROUND  top-p $TOPP_ROUND %"
 if [ -z "$KLD_BF16" ] || [ -z "$KLD_ROUND" ]; then
-    bad "arm 3b: one of the two wire arms produced no KLD"
+    # 3b compares against the family-switch base arm 3a records, so a box with no base fails HERE too
+    if grep -q "base not found:" "$TMP/kld-bf16.log" 2>/dev/null; then
+        missing_base "arm 3b (the shipped bf16 wire vs its round-only control)" "$TMP/kld-bf16.log"
+    else
+        bad "arm 3b: one of the two wire arms produced no KLD"
+    fi
 else
     python3 - "$KLD_BF16" "$KLD_ROUND" "$TOPP_BF16" "$TOPP_ROUND" <<'PYEOF' || bad "arm 3b: the bf16 wire is not its own round-only control"
 import sys
@@ -343,5 +393,4 @@ if [ $fails -eq 0 ]; then
     exit 0
 fi
 echo "==> FAIL: $fails check(s) failed"
-[ "$KEEP" = 1 ] && echo "    logs kept in $TMP"
 exit 1
