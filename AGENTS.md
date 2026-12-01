@@ -174,8 +174,9 @@ do).  The debt is cleared at the next re-cut that touches the block, in one pass
 
 **The check.**  `scripts/check-credit.sh` (run by `scripts/validate-set.sh`) fails when a handle named in
 `patches/README.md` has no `CONTRIBUTORS.md` row, when a row's claimed credit form is not really in the named
-patch, or when a row names a block/artifact that does not exist.  It cannot judge *whether* a contribution is owed
-credit — that is the review's job and the maintainer's call.
+patch, or when a row names a block, an artifact or a delivery file (`.devops/`, `scripts/`, `.github/`) that does
+not exist -- a delivery-level change is not in any patch, so its row is `register`-only.  It cannot judge *whether*
+a contribution is owed credit — that is the review's job and the maintainer's call.
 
 ## Pushing policy (MANDATORY — read before any `git push`)
 

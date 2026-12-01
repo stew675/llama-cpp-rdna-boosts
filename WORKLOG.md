@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261201.008 (release `v18-81a22ceb7-r400`) -- issues #404 and #406 answered and closed, the credit register gained its delivery-file form, and `TODO` #380 retired as unvalidatable
+
+**Issues #404 and #406 both replied to and closed** (the maintainer's instruction, 2026-12-01).  Each was verified
+against the release tree first (`~/llama.cpp` HEAD `f25968831`, tree `ed8163a38` == `release.json.tree`), not
+against the docs.
+
+1. **#406 (`#include <stdexcept>`) is fixed in the tree and was closable outright.**  `src/llama-kv-region.cpp:18`
+   carries the include (block `0008`'s amendment, next to `<cstdlib>`/`<cstring>`), and block `0015`'s
+   `src/llama-expert-gtt.cpp` got the same one.  Independent checks, both run here: `scripts/check-windows-portability.sh`
+   reads **OK over 2118 added files** (its `<stdexcept>` clause is the class check), and a separate sweep of the
+   **1949 files the delivery adds** finds no file that names a `std::*_error` without the include.
+2. **#404 (the image arch matrix) is fixed in the tree, and the reply says what the registry actually carried.**  The
+   tag's `.devops/rdna-rocm.Dockerfile` reads 15 arches (`ROCM_DOCKER_ARCH`, was 6 through r374-r383) and passes them
+   as `-DAMDGPU_TARGETS`; every name was re-checked as a valid AMDGPU target in **both** lines' clang
+   (`--target=amdgcn-amd-amdhsa -mcpu=help`, 7.14.1 and 10.2), including `gfx1031`, which stays out only because it is
+   unvalidated here.  **The published images had NOT moved at the time of the reply**, and the reply says so rather
+   than implying they had: `:latest`, `:rocm-10.2` and `:server-rocm-10.2` all resolved to `sha256:15f7d3733177` whose
+   OCI label read `v18-919794500-r383`, and `build-containers.sh --verify-only` read **9/23 present, 14 missing**
+   (every `*-v18-81a22ceb7-r400` tag).  The closing comment names the check the reporter can run
+   (`podman inspect --format '{{index .Labels "org.opencontainers.image.version"}}'`) and the reopen criterion (the
+   label still reading r383 after the build finishes, or a `gfx1102` abort).  **Owed: re-run `--verify-only` when the
+   worker's r400 build reports, and if it fails, comment on the closed issue and reopen it** (AGENTS: a push's exit
+   status is not proof, issue #364).
+3. **The credit register gained the two #404 rows** (`@julianlam` for the diagnosis that was the whole defect,
+   `@slavap` for the `gfx1103` request), which exposed a gap in `scripts/check-credit.sh`: a `landed in` cell could
+   only name a block or an `optional/` artifact, and a delivery-level change (`.devops/`, `scripts/`, `.github/`) is
+   **not in any patch**, so a truthful row for it was impossible.  The check now accepts that form, **register-only**
+   (there is no commit to carry a trailer), and refuses any other credit form for it.  Self-tested both ways: a
+   `reported` form on a `.devops/` row fails, a nonexistent path fails, and the restored register reads
+   **46 rows, 0 debt**.
+
+**`TODO` #380 (block 17's unverified CUDA/nvcc build) is CLOSED and REMOVED** (the maintainer's decision, 2026-12-01).
+Two independent reasons, and either one is sufficient: this delivery is **AMD-only** and no box in the fleet has an
+NVIDIA device or a CUDA toolkit, so the item could never be validated here (it sat WAITING on hardware that does not
+exist, which is not the same as an open item); and the **r383 layer restructure moved the ternary path to block
+`0009`**, so the row's own pointer (`block 17's tq.cu`) was stale and the item would have had to be re-derived before
+it could even be acted on.  Per the repo rule it is a `WORKLOG.md` entry, not a TODO row: the open-list row and the
+`## 380.` section are gone, and the handle is annotated as CLOSED in the places that cite it (`INVARIANTS.md` r356
+item 8, `scripts/gate-tq.sh`'s NOT COVERED block, `scripts/README.md`, `wip/CAMPAIGNS.md`).
+
+**The same pass corrected the pre-r383 block number wherever it still named the TQ path as block 17** -- it is block
+`0009` since r383, and the old number was a live trap for a reader chasing `#380`: `scripts/gate-tq.sh` (header, the
+run banner), `scripts/README.md` (both rows), `ENVIRONMENT.md` §25, `DIAGNOSTIC.md` §25, `MANIFESTS.md` gate 42,
+`INVARIANTS.md` r356 (heading, with the old number kept as a note so the record still reads), `BASELINE.md`'s delivery
+row (which named `0017` as the TQ block) and `wip/CAMPAIGNS.md`'s promotion note.
+
+**Nothing in `patches/` moved**: no patch was re-cut, `release.json` is untouched, and the r400 artifacts, tip and tree
+are unchanged.
+
 ## 261201.007 (release `v18-81a22ceb7-r400`) — published: canonical tip corrected to `f25968831`, fork branch refreshed and proven, the container web stage fixed for upstream's new UI packages
 
 **Publish mechanics, in the order they were done.**
@@ -50,10 +99,20 @@ otherwise look its day up in the index.
 
 **Owed at the time of writing:** `scripts/build-containers.sh --verify-only` once the worker reports the tag
 pushed — a push's exit status is not proof (issue #364) — and the worker's log must print the 15-arch matrix.
-State of that build when this entry was written: attempt 2 running since 11:22, **past the web stage** and into
-the ROCm compile (57 % of the first image at 12:15).  The r400 base is a cold ccache for every arch, and the
-matrix is 15 arches x 2 ROCm lines, so this is a many-hour unattended job — the worker retries up to 3 times per
-tag, pushes on success and comments on state changes.  **Do not run it on the primary box.**
+State of that build when this entry was written: a **third** tag generation is building cleanly with the six
+RDNA arches (past the web stage, 52 % of the first image, 0 errors at 12:57).  Three failures and two fixes got it
+there, and both are worth knowing:
+
+* **attempt 1** died in the web stage (the new UI packages, fixed above);
+* **attempt 2** died at 57 % on `mmvf.cu`'s `static_assert(96 % warp_size == 0)` / `160` / `224` / `nv > 1` for
+  `gfx908` — the **15-arch matrix is new for r400** (issue #404; r383's images were the six RDNA arches) and it
+  asked the delivery to compile for wave64 for the first time.  That is a pre-existing source defect, recorded as
+  `TODO` #416, **not** an r400 regression; the image default is back to r383's six RDNA arches
+  (`gfx1030;gfx1100;gfx1150;gfx1151;gfx1200;gfx1201`) with the reason in the Dockerfile, and re-widening waits on
+  the `mmvf` guard.
+
+The r400 base is a cold ccache for every arch, so this remains a multi-hour unattended job (the worker retries up
+to 3 times per tag, pushes on success and comments on state changes).  **Do not run it on the primary box.**
 
 **Verified after the push** (so a reader does not have to re-derive it): `validate-set.sh` green on the published
 tree (`0 unexplained`, tree `ed8163a38`); `release.json.tip` == the tag's `release.json.tip` == the fork branch's

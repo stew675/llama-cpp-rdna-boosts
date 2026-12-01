@@ -3261,7 +3261,7 @@ it removed an abort (r374-wip) -- so the per-shape rule above stands, now on the
    and qwen4exp/Flash-Next.  For a "the same decision, cheaper" change this is cheaper than a KLD ladder and stronger
    than text alone, and it is how the SIGMOID arm (which no gate here can build at full size) gets covered.
 
-## r356 — TQ1_0 / TQ2_0 on the GPU: the bit-identity to the CPU is a property of the ACCUMULATION, and the arm that was supposed to prove it was a placement (block 17, contributor PR #358)
+## r356 — TQ1_0 / TQ2_0 on the GPU: the bit-identity to the CPU is a property of the ACCUMULATION, and the arm that was supposed to prove it was a placement (block `0009` since the r383 layer restructure; `0017` when this was learned, contributor PR #358)
 
 1. **A "bit-identical to the CPU" kernel must reproduce the CPU's arithmetic AS COMPILED, and that is not the
    arithmetic in the CPU's source.**  `ggml_vec_dot_tq{1,2}_0_q8_K` writes
@@ -3308,7 +3308,8 @@ it removed an abort (r374-wip) -- so the per-shape rule above stands, now on the
    **305/305 exactly 0**, so the two kernel families are separately exact against the same CPU oracle; its `mma`
    counter is 0 by construction and must not be read as a failure.  Rate there is 3.4x/4.0x over the CPU
    placement (633.8 vs 187.9 pp512, 84.3 vs 20.9 tg128) — the APU's bandwidth, not the kernel.
-8. **The CUDA (nvcc) build of `tq.cu` has never been compiled** (`TODO` #380).  The clang-only pragma is
+8. **The CUDA (nvcc) build of `tq.cu` has never been compiled, and it is out of scope** (`TODO` #380, CLOSED at
+   r400: this delivery is AMD-only and no box here has an NVIDIA device or a CUDA toolkit).  The clang-only pragma is
    `defined(__clang__)`-guarded and `TQ_FMUL`/`TQ_FADD` fall back to `__fmul_rn`/`__fadd_rn`, and
    `-use_fast_math` flushes subnormals — so the claim to test on an NVIDIA box is the **NMSE column**, not the
    text, which will be coherent either way.

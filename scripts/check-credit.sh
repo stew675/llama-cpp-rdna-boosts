@@ -12,8 +12,10 @@
 # WHAT IT CHECKS
 #   HARD  * every `@handle` named in `patches/README.md` has a row in `CONTRIBUTORS.md`;
 #         (a handle may be listed INSIDE a row's own text, which is how the register names people)
-#   HARD  * every `landed in` block of a row exists as `patches/NNNN-*.patch`, and every artifact exists as
-#         `optional/<dir>/01NN-*.patch`;
+#   HARD  * every `landed in` block of a row exists as `patches/NNNN-*.patch`, every artifact exists as
+#         `optional/<dir>/01NN-*.patch`, and every DELIVERY-LEVEL target (`.devops/`, `scripts/`, `.github/`) exists
+#         as a file in this repo -- that form is register-only, because there is no patch commit to trailer (r400,
+#         issue #404: the image arch matrix is a `.devops/` change);
 #   HARD  * the credit form a row claims is really in that patch: `author` -> the patch's `From:` line carries that
 #         name; `co-author` -> the patch has a `Co-authored-by:` line carrying that name; `reported`/`suggested` ->
 #         the matching trailer; `register` -> recorded in CONTRIBUTORS.md ONLY, with no trailer claimed (see below);
@@ -101,6 +103,16 @@ while IFS='|' read -r _ c_who c_what c_where c_ev c_credit _; do
             dir=$(printf '%s' "$where" | grep -oE 'optional/[a-z0-9-]+' | head -1 | cut -d/ -f2)
             p=$(ls "$REPO_DIR/optional/$dir"/01[0-9][0-9]-*.patch 2>/dev/null | head -1)
             [ -n "$p" ] || { bad "row $row_no ($name): optional/$dir has no 01NN-*.patch"; continue; } ;;
+        *.devops/*|*scripts/*|*.github/*)
+            # A DELIVERY-LEVEL change that is NOT in a patch: the image build, the tooling, CI.  It has no commit
+            # message, so `register` is the only truthful form (r400, issue #404).
+            file=$(printf '%s' "$where" | grep -oE '(\.devops|\.github|scripts)/[A-Za-z0-9._/-]+' | head -1)
+            [ -n "$file" ] && [ -e "$REPO_DIR/$file" ] ||
+                { bad "row $row_no ($name): 'landed in' names no delivery file that exists ($file)"; continue; }
+            if [ "$credit" != register ]; then
+                bad "row $row_no ($name): '$file' is not a patch, so its credit form can only be 'register'"; continue
+            fi
+            p="" ;;
         *)
             blk=$(printf '%s' "$where" | grep -oE '`[0-9]{4}`' | head -1 | tr -d '`')
             [ -n "$blk" ] || { bad "row $row_no ($name): 'landed in' names no block or artifact"; continue; }

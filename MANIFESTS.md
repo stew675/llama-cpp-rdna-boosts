@@ -1124,7 +1124,7 @@ in CI.  The model-level gates are manual:
     (`GGML_CUDA_TQ_CENSUS=1`): the default arm must show `small>0 vec>0 vec_fused>0` (and `mma>0` on RDNA4),
     the fuse-off arm `vec_fused=0`, and `GGML_CUDA_TQ=0` **all five counters 0** -- a kill switch that leaves
     the path live is not a switch, and a fusion that never fires is a vacuous arm; (4) default-path neutrality
-    -- a non-TQ model's greedy text == the recorded reference, so block 17's new fusor and node reorder are
+    -- a non-TQ model's greedy text == the recorded reference, so block `0009`'s new fusor and node reorder are
     inert for the models the delivery validates; (5) `check-gpu-faults.sh` clean.  `--self-test` points arm 1
     at a pre-fix binary, which must FAIL.  Required for every release and for any change to `tq.cu`, the
     fusor, the `graph_optimize` reorder or the `supports_op` predicate.

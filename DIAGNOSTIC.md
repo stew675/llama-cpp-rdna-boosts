@@ -676,7 +676,7 @@ op-level `test-backend-ops perf` A/B per device count, never with a text hash (`
 
 ---
 
-## 25. TQ1_0 / TQ2_0 (ternary) weights on the GPU (block 17)
+## 25. TQ1_0 / TQ2_0 (ternary) weights on the GPU (block `0009`)
 
 | variable | default | class | what it does |
 |---|---|---|---|

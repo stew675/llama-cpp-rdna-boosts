@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The TQ1_0 / TQ2_0 (ternary) GPU gate -- block 17 (contributor PR #358, @overdoingism, r356).
+# The TQ1_0 / TQ2_0 (ternary) GPU gate -- block `0009` (block 17 when it landed at r356, contributor PR #358,
+# @overdoingism; the r383 layer restructure renumbered it).
 #
 # WHY THIS EXISTS
 #   Block 17 gives the CUDA / HIP backend a MUL_MAT (and GET_ROWS, and the fp16/fp32/bf16 conversions) for the
@@ -55,7 +56,8 @@
 #
 # NOT COVERED (deliberate, recorded in patches/README.md): MUL_MAT_ID (a TQ MoE keeps its experts on the CPU
 #   backend, so there is nothing on the GPU to check), draft/MTP decoding with a TQ model, the CUDA (nvcc) build
-#   of tq.cu -- only HIP compiles here -- and a CPU reference other than x86 AVX2 (the oracle IS the AVX2 path).
+#   of tq.cu (out of scope: this delivery is AMD-only and no box here has an NVIDIA device or a CUDA toolkit,
+#   `TODO` #380 CLOSED at r400), and a CPU reference other than x86 AVX2 (the oracle IS the AVX2 path).
 #
 # USAGE:
 #   ./gate-tq.sh [options]
@@ -132,7 +134,7 @@ for f in "$TQ2_MODEL" "$TQ1_MODEL"; do
     [ -f "$f" ] || { echo "ERROR: no TQ model at $f (a missing model is a prerequisite error, never a silent skip)" >&2; exit 2; }
 done
 
-echo "==> TQ1_0 / TQ2_0 gate (block 17, r356)"
+echo "==> TQ1_0 / TQ2_0 gate (block 0009, r356)"
 echo "    build=$BUILD"
 echo "    tq2=$TQ2_MODEL"
 echo "    tq1=$TQ1_MODEL"

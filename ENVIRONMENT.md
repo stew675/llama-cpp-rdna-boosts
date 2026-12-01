@@ -727,13 +727,13 @@ decision and is not made.
 
 ---
 
-## 25. TQ1_0 / TQ2_0 (ternary) weights on the GPU (block 17)
+## 25. TQ1_0 / TQ2_0 (ternary) weights on the GPU (block `0009`)
 
 A ternary model had no CUDA/HIP path before r356: the two types were refused by `supports_op` and the CPU
 backend ran every matmul.  The block adds `MUL_MAT` (not `MUL_MAT_ID`), `GET_ROWS` and the dequantise rows for
 them, default-on, everything inside `ggml/src/ggml-cuda/`.  All three variables are read once on first use.
 The contract — bit-identity to the CPU backend's x86 AVX2 path, and why the accumulation must not be fused —
-is `patches/README.md` (block 17) and `GREEDY-PURITY.md` §109.  Gate `scripts/gate-tq.sh`.
+is `patches/README.md` (block `0009`, block 17 before the r383 restructure) and `GREEDY-PURITY.md` §109.  Gate `scripts/gate-tq.sh`.
 
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §25.*
 
