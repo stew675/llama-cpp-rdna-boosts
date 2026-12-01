@@ -13,34 +13,55 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-12-01, session 11 cont.) — **`A196`-`A255` are carried and green; `D109` is ANSWERED and the ladder is CLEAR OF OPEN DECISIONS to the snapshot tip's next structural stop**
+## Where the ladder is right now (2026-12-01, session 11 cont.) — **`A196`-`A262` carried and green; SEVEN hops from the snapshot tip, no OPEN decision in the way**
 
-**`D109` was decided (the maintainer, 2026-12-01): carry `bb5aacd61` as a PORT and make the arm INERT on RDNA.**  So
-session 11 climbed the twelve hops in between first — **`A243`-`A254`, all CLEAN** (Metal, two vendored `cpp-httplib`
-bumps, the tokenizer, the KLD tool's `--chunks`, a label, two WebGPU commits, MiniCPM5 MoE, a Python converter warning,
-`mtmd`) — and then landed **`A255` = `bb5aacd61` as `215ad121c`, tree `14c6072b2`**.  Four of the twelve touch a file the
-delivery also owns and were read hunk by hunk (T-3); `84250b88e` is the one that changes HIP behaviour (`vendors/hip.h`'s
-`CU_CHECK` macro, live here because VMM is ON in the primary build).
+**`A256`-`A262` are carried, all `PASS`** (two unions, one port, four clean).  `carry` = **`1acb17eb1`**, tree
+**`a9d4c44da`**, build **`13052`**, clean, no `MERGE_HEAD`.
 
-**The `A255` port.**  The delivery already owned the sparse machinery on the shared side (`fattn-common.cuh`'s
-`use_sparse`/`KV_indirection` tile loader and the mma-f16 sparse path), so the hop threads upstream's `use_sparse`
-through the **delivery's** tile stack.  Two deviations from upstream's literal hunks, both recorded: the K tile's
-`KV_indirection` is `use_kv_rows || use_sparse`, and a sparse load **diverts to the indirection-capable staged loader**
-(the native V4 arm has no indirect form) with `need_f16_K/V` and `kv_native_cap = FATTN_KV_NATIVE_NONE` forced to match.
-**Inert on RDNA is a compile-time property with three gates**, and it is *proved by a symbol*: `nm -D` on the gfx1201
-`libggml-hip.so` carries `..._mma_f16_shall_use_sparse` and **not** `..._tile_shall_use_sparse`.  `TRAPS.md` **T-50** is
-the rule; `INVARIANTS.md` **r388-wip** the fact; `TODO` **#409** the two things owed (the arm is unvalidated here, and
-one of its selection rules is width-dependent — a purity question only on GCN).
+| hop | upstream | what | how |
+|---|---|---|---|
+| `A256` | `57577675a` | server `--json-schema` to chat parsing | UNION: `json_schema` appended to `server_chat_params` + its positional initialiser (T-6) |
+| `A257` | `9fcc40d3d` | kv arg parser shared with llama-bench | clean |
+| `A258` | `9a278b02b` | Anthropic `/v1/messages` timings | clean |
+| `A259` | `57d0c6217` | Metal pipeline cache lookup | clean |
+| `A260` | `2f94007cc` | Vulkan FA row-tile fold | UNION in the **test fixture** only (see T-51) |
+| `A261` | `bf062c601` | SYCL f32->f8_e4m3 device code | clean |
+| `A262` | `aa631e031` | **FA bias API rename + generalisation** | PORT (see below) |
 
-**Nothing is half-merged:** `carry` = `215ad121c`, clean, rebuilt green (`build 13038`), `FLASH_ATTN_EXT` **7703/7703**
-(7681 + upstream's 22 new rows), H0 both arms on `-sm layer` and the 3-GPU `-sm tensor` arms, 27B UD-Q4_K_XL
-`9d322259ff60`, KLD `-0.000000` / 100.000 %, `check-shlib-symbols.sh` 29/29, `preserve.py` PASS.
+**`A262` is the session's port.**  Upstream renamed `fattn_indexed_bias` -> `fattn_bias_indexed` (fields
+`table`/`indices` -> `bias`/`bias_idxs`), `add_indexed_bias` -> `set_bias`, `has_indexed_bias` ->
+`bias_is_indexed`, `add_sinks` -> `set_sinks`, and made `set_bias` express a DENSE bias -- which its own
+`set_bias_validate` refuses outright, so the indexed form stays the only reachable one.  The delivery's CUDA files were
+taken whole with upstream's rename applied in one scripted pass (protected identifiers: the two API names and the
+delivery's validator), then the struct fields and four hand edits: **33 conflict markers became 4 hand edits.**  The
+delivery's `ggml_validate_flash_attn_ext_indexed_bias` is **gone** -- upstream's `set_bias_validate` is the same
+predicate, generalised -- and its three call sites read upstream's `has_bias`/`bias_is_indexed` pair.  `build_attn_mha`
+gained `bias`/`bias_idxs` and lost `kq_b`; the derived-mask lookup in `llama-graph.cpp` now guards on `bias`.
 
-**NEXT ACTION — climb on.**  No `OPEN` decision stands between here and the snapshot tip, so the next stop is whichever
-hop turns out to be structural: `115deee8e`… no — those are carried; the next upstream commits are **`57577675a`**
-(ord 256), **`9fcc40d3d`**, `9a278b02b`, `57d0c6217`, `2f94007cc`, … and `D108`'s refresh of `0300` (**it stays
-TEMPORARY**) is owed at the last hop, where upstream's own placement refusals added in the delta take
-`llm_split_mode_is_tensor_like()` (`A182`'s precedent).
+**Two traps recorded (`TRAPS.md` T-51), both from rename hops:** (1) `A260`'s nine new test rows passed positional
+arguments in *upstream's* order, which the delivery's longer `test_flash_attn_ext` constructor reads as a mask **hole**
+-- rewritten to `0, false, false, false, 0, 1, true`; (2) an upstream helper that subsumes a delivery helper must
+replace it, not sit beside it.  Both are invisible to every gate, which is why they are written down.
+
+**NEXT ACTION — climb the last seven hops, in order:** `9fde456d3`, `f6621d0ad`, `89bfabaf8`, `808d1fed5`, `2924a0e26`,
+`a346a49f8`, `81a22ceb7` (the snapshot tip).  `CONFLICT-MAP.tsv` predicts two collisions: **ord 263** (`9fde456d3`,
+Metal `soft_max`/`sum_rows`, 1 file) and **ord 268** (`a346a49f8`, `get_yarn_attn_factor`, 4 files).  Bash loop:
+`for c in <list>; do git merge --no-ff --no-edit $c || break; done` with `preserve.py` per hop.  Then:
+1. **`D108`'s refresh of `0300`** at the last hop (it stays TEMPORARY, not retired; upstream's own placement refusals
+   added in the delta take `llm_split_mode_is_tensor_like()`, the `A182` precedent).
+2. **The `B` re-cut** (D110) -- which is the release-side work, and it owns the `FILE-SET-RETIREMENTS.tsv` rows, the two
+   delivery predicates that now live only in the carry chain (`mmq_few_use_wmma()` from D112 and, if it is kept, the
+   `A242` warp-reduction arm's selection), `make-release.sh` / `validate-set.sh`, the fork-branch refresh and the
+   off-host images.
+3. Then the session can stop: nothing is pushed, nothing is tagged.
+
+**HARNESS — the one efficiency change this session found.**  The op matrix is **per-device and identical on the same
+arch**, so pin **ONE** device and use the parallel worker: `HIP_VISIBLE_DEVICES=0 test-backend-ops -j 8 -o FLASH_ATTN_EXT`
+(2066 cases in **34 s** on an `hsk=128` filter, the full 7721 in ~2 min) instead of `HIP_VISIBLE_DEVICES=0,1,2` without
+`-j` (~7 min, i.e. 3x the cases for no extra information).  Only the **text** and **KLD** arms need the real device
+count (`0`, `0,1`, `0,1,2`).  `-p <regex>` narrows further, and `perf` mode skips the CPU reference when only timings
+are wanted.  Everything else in the harness is unchanged (no `-lv` on a hash arm, `-lv 4` on a census arm, never `-lv 3`,
+`--single-turn --no-display-prompt`, everything inside `timeout`, never benchmark in parallel).
 
 ## Where the ladder was at session 11's mid-point (2026-11-30 — superseded by the section above)
 
@@ -169,22 +190,19 @@ the arm's only arch-specific behaviour is the width-64 path, which neither box r
 is unchanged.
 
 **Branch and state block for a cold session (verified at session-11 close, 2026-12-01):** `master` = `81a22ceb7`
-(pristine, never commit on it) · `rebase-261130/carry` = **`215ad121c`**, tree **`14c6072b2`** (`A255` = `bb5aacd61`, the
-D109 port, on the `A243`-`A254` clean batch on `A242` on the `A240`/`A241` batch on `A239` + its two fixups on the whole
-`A196`-`A238` carry), clean, green (`build 13038`), no `MERGE_HEAD` · `rebase-261130/a243-try` = the branch the `A255`
-merge was made on (a fast-forward ancestor's sibling; `carry` is authoritative) · last upstream commit carried
-**`bb5aacd61`** (`A255`); **the next upstream commit is `57577675a`** (ord 256) · the temporary `A242` measurement arm was
-a 1-bit source edit (`#define GGML_HIP_WARP_REDUCE_UPSTREAM 1`), **reverted**; `git status` in `~/llama.cpp` is clean and
-the CLI on the box is the delivery DEFAULT (`gate-prefill-logits.sh` re-read `-0.000000` / 100.000 %, H0
-`1c5d32ac537d`) · `rebase-261130/a239-try` = **`c8d13d576`** (the pre-fixup `A239` merge, kept as `D112`'s evidence) · `rebase-261130/a219-port` = `c62cbb381` (the port branch it was built on)
-· `rebase-261130/a219-try` = **`8ec4700e2`** (the pre-fix `A219` attempt, kept as the port's base) ·
-`rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
-`aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =
-`v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/` and
-`release.json` move only at the next B; the next name is still `r386`) · `build-rocm` present and green at
-`215ad121c` (`build 13038`) · `rebase-261130/d106-port` = `e1e307c98` (the `A221` port commit, an ancestor of `carry`)
-· the delivery repo (`~/llama-cpp-rdna-boosts`) is on branch **`rebase-261130`** (= `origin/rebase-261130` + campaign
-record commits that are **NOT pushed**, which is expected -- nothing was pushed this session; **not** detached).
+(pristine, never commit on it -- it IS the snapshot tip this ladder is climbing to) · `rebase-261130/carry` =
+**`1acb17eb1`**, tree **`a9d4c44da`**, clean, green (`build 13052`), no `MERGE_HEAD` · last upstream commit carried
+**`aa631e031`** (`A262`); **the next upstream commit is `9fde456d3`**, and **seven hops remain to `81a22ceb7`** ·
+`rebase-261130/a242-try` = `2fc11715e`, `rebase-261130/a243-try` = the branch the `A255` merge was made on (both
+ancestors) · `rebase-261130/a239-try` = `c8d13d576` (the pre-fixup `A239` merge, kept as `D112`'s evidence) ·
+`rebase-261130/a219-try` = `8ec4700e2` · `rebase-261130/a219-port` = `c62cbb381` · `rebase-261130/d104-port` =
+`f233a3137` · `rebase-261130/d106-port` = `e1e307c98` · `rebase-261130/recut` = `aa463c85b` (hop 2's re-cut, stale
+**by design** -- the next re-cut is the next `B`, D110) · **`release.json` = `v18-d35dc4d9e-r385`, base `d35dc4d9e`,
+tip `7f4b20cc...`, tree `2026bee3d` (UNCHANGED: `patches/` and `release.json` move only at the next B)** · `build-rocm`
+present and green at `1acb17eb1` (`build 13052`) · the `A242` measurement arm was a temporary 1-bit source edit, reverted;
+`git status` in `~/llama.cpp` is clean and the CLI on the box is the delivery DEFAULT · the delivery repo
+(`~/llama-cpp-rdna-boosts`) is on branch **`rebase-261130`** with campaign record commits that are **NOT pushed**, which
+is expected (**not** detached).
 
 **The second box (`ssh halo`, gfx1151 / RDNA3_5, Ryzen AI MAX+ 395, ROCm 10.2.0-gfx1151, `-DGGML_HIP_NO_VMM`).**
 `~/rdna-rebase-a239/tree` is the EXACT landed tree of `b64d45120` (from `git archive`, built green, `16/16` libs
@@ -225,12 +243,12 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip: 215ad121c (A255 on A243-A254 on A242 on ...)
-git rev-parse rebase-261130/carry^{tree}          # 14c6072b2 (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/carry          # the climb's tip: 1acb17eb1 (A262 ... A256 on A255 ...)
+git rev-parse rebase-261130/carry^{tree}          # a9d4c44da (NOT release.json.tree: an A-only section moves no patch)
 git log --oneline -1 rebase-261130/a219-try        # the pre-fix A219 attempt: 8ec4700e2
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
-git log --oneline -1                             # the delivery repo's record commit (261201.001)
+git log --oneline -1                             # the delivery repo's record commit (261201.002)
 ./wip/upstream-rebase-261130/scope.sh             # ~5 min; re-measures the surface, rewrites the TSVs
 ```
 

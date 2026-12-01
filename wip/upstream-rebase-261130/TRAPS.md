@@ -305,3 +305,28 @@ distinguishes "compiled out" from "compiled in and not selected".  Do this whene
 re-do it after anyone touches either guard.  Corollary for the record: when the arm's selection is *width-dependent* in
 any case (here `DQK == 256 && gqa_ratio == 2` tests `Q->ne[1] == 1`), the purity question is real but **unanswerable on
 the wrong arch** -- write it down as owed (`TODO` #409) instead of "fixing" it blind.
+
+**T-51 · A RENAME hop is a port with two traps: the positional initialiser it shifts out of order, and the helper it
+silently obsoletes (measured 2026-12-01 at `A260`/`A262`).**  Two hops in one session were "just renames" and both bit.
+
+1. **A new trailing parameter on a fixture with a long positional constructor.**  `A260` added `mask_padded` to
+   `test_flash_attn_ext` and upstream's own new rows passed their arguments in *upstream's* order
+   (`n_kv_max, q_head_padding, mask_heads, mask_padded`).  The delivery's constructor has three more parameters
+   (`derived`, `derived_hole`, `mask_hole`) in front of those, so the same text reads as `mask_hole = true,
+   q_head_padding = 1` -- a *different test that still passes*, which is the worst kind.  Nine rows were rewritten
+   (`0, false, false, false, 0, 1, true`).  **Rule: when a hop adds or reorders a constructor parameter, diff every
+   argument list the hop itself adds against the delivery's declaration, not against upstream's** (T-6's rule, but the
+   fixture is where it now bites, and a wrong fixture is invisible to every gate).
+2. **An upstream helper that subsumes a delivery helper.**  `A262` renamed the indexed-bias API and moved the delivery's
+   `ggml_validate_flash_attn_ext_indexed_bias` body into a `static ggml_flash_attn_ext_set_bias_validate` -- same checks,
+   generalised, with the dense case explicitly refused.  Keeping both would have left two validators that can disagree.
+   **Rule: grep the delivery helper's NAME across the whole tree before porting around it**; if upstream's replacement
+   is the same predicate, delete the delivery's and rewrite its call sites to upstream's predicates, and say so in the
+   ledger (here three sites: the CUDA chooser's bias guard, the CPU support check and the CPU reference's assert).
+
+**The technique that worked, for the next rename hop:** take the delivery's file whole (`git checkout --ours`), protect
+the identifiers that must NOT be renamed (here `ggml_flash_attn_ext_has_indexed_bias` and the delivery's validator),
+apply the rename with one scripted pass, restore the protected names, then hand-fix the struct bodies whose FIELD names
+moved.  33 conflict markers became 4 hand edits, and the compile found the two real drifts (`bias_table` in
+`llama-graph.cpp`, the arity of `build_attn_mha`).  This is not a relaxation of the "never resolve a region wholesale"
+rule: the resolutions were enumerated by hand first, and the script only carries out the enumeration.

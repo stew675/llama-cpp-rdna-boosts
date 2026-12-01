@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261201.002 (no release) — `A256`-`A262` carried (two unions, one rename port, four clean): the ladder is at `A262`, seven hops from the snapshot tip
+
+Session 11 continued.  No release artifact touched: `patches/` and `release.json` are still `v18-d35dc4d9e-r385` (D110 —
+an `A`-only section moves no patch).
+
+**Carried, all `PASS`:** `A256` = `57577675a` (server `--json-schema`, a UNION on `server_chat_params`);
+`A257`/`A258`/`A259`/`A261` clean (kv arg parser, Anthropic timings, Metal pipeline lookup, SYCL f8 device code);
+`A260` = `2f94007cc` (Vulkan FA row tile, a UNION in the test fixture); `A262` = `aa631e031` (the FA bias API rename, a
+PORT).  `carry` = **`1acb17eb1`**, tree `a9d4c44da`, build `13052`, `preserve.py` PASS on every hop, shlib 29/29, GPU
+faults clean.
+
+**Two things earned their own trap (`TRAPS.md` T-51).**  (1) `A260` added a trailing `mask_padded` to
+`test_flash_attn_ext` and upstream's nine new rows passed their positional arguments in *upstream's* order, which the
+delivery's longer constructor reads as a **mask hole** plus a padded head — a different test that still passes.  All nine
+were rewritten to the delivery's order; that is T-6's first real instance in this campaign and it bit in the *fixture*,
+where no gate can see it.  (2) `A262`'s rename moved the delivery's
+`ggml_validate_flash_attn_ext_indexed_bias` body into upstream's `set_bias_validate` — same predicate, generalised — so
+the delivery helper is gone and its three call sites read upstream's `has_bias`/`bias_is_indexed` pair.  The port itself
+was done by taking the delivery's CUDA files whole and applying upstream's rename in one scripted pass with the
+must-not-rename identifiers protected: **33 conflict markers became 4 hand edits**, and the compile found the two real
+drifts (`bias_table` in `llama-graph.cpp`, `build_attn_mha`'s new arity).
+
+**A harness finding worth more than a hop's wall-clock.**  `test-backend-ops -o FLASH_ATTN_EXT` was being run with
+`HIP_VISIBLE_DEVICES=0,1,2`, which re-runs the **whole** case set once per visible backend for nothing — the matrix is
+per-device and identical on the same arch.  One device plus `-j 8` (correctness mode accepts parallel workers) turns
+~20 minutes into ~2 (`2066` cases in `34 s` on a `hsk=128` filter; the full `7721` in ~2 min).  Ops gating should pin
+**one** device; only the text/KLD arms need the real device count.
+
+**Gate:** `FLASH_ATTN_EXT` **7721/7721** (0 FAIL), H0 `1c5d32ac537d` / `627b2ebd7792`, 27B UD-Q4_K_XL
+`9d322259ff60`, prefill KLD `-0.000000` / 100.000 %, whole-set build green.
+
+**Where it stopped: `A262`, seven hops from the snapshot tip** — `9fde456d3`, `f6621d0ad`, `89bfabaf8`, `808d1fed5`,
+`2924a0e26`, `a346a49f8`, `81a22ceb7`.  Two are expected to collide (`263` Metal soft_max, one file; `268`
+`get_yarn_attn_factor`, four files).  Then the last hop owes `D108`'s refresh of `0300` (it stays TEMPORARY) and the
+`B` re-cut (D110), which is the next release-side work.  Handed off in `wip/upstream-rebase-261130/COLD-START.md`.
+
+---
+
 ## 261201.001 (no release) — `D109` answered: `A243`-`A254` carried clean, and `A255` = `bb5aacd61` lands as a PORT with the GCN sparse tile arm INERT on RDNA
 
 Session 11 continued, after the maintainer took `D109`.  No release artifact touched: `patches/` and `release.json` are
