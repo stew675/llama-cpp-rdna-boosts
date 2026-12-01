@@ -117,7 +117,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **409** | the GCN sparse FA tile arm is carried with **no GCN box** to validate it on, and one of its selection rules is width-dependent (`DQK == 256 && gqa_ratio == 2` tests `Q->ne[1] == 1`) | validation / arch (non-RDNA, unvalidatable here) | **OPEN — owed**: a gfx906-class arm for correctness, and the width-dependent rule is `GREEDY-PURITY.md` invariant 1's shape but unanswerable on this box. The compile-time gate + the absent `..._tile_shall_use_sparse` symbol are what hold it today (T-50) — §409 |
 | **410** | `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate tests `split_mode() != LLAMA_SPLIT_MODE_TENSOR`, so the delivery's sequence-parallel prefill declines under `-sm relaxed-tensor` even though the two modes place weights identically (`src/llama-impl.h`'s own rule says every *is this the tensor path?* check must use `llm_split_mode_is_tensor_like()`) | delivery feature / decision (block `0300`) | **OPEN -- the maintainer's call**: converting it *engages* an unvalidated delivery feature on a mode it was never measured on, so the refresh at the 261130 re-base (`wip/upstream-rebase-261130/`, `D108`) left it declining with a census message.  The instrument if it is to be enabled: a Flash-Next (`qwen4exp`) `-sm relaxed-tensor` arm against `-sm tensor`, same text + `gate-prefill-logits.sh` -- §410 |
 | **411** | prune the FA instance set to the KV pairs a cache can actually reach (V ≤ K, no f16/bf16 mixing): 31 of 81 pairs, 1987 → ~837 files | packaging / re-base surface (delivery) | **OPEN — DEFERRED to r401 by decision**: a ~1150-file tree-wide change that would have invalidated the r400 cut; the three coordinated edits (generator filter, the `all` CMake branch, `FILE-SET-RETIREMENTS.tsv` rows) are named in the row. NOT a build-time win — the default build compiles only the nine diagonal pairs — §411 |
-| **412** | the shapes this box validates are **not bit-reproducible run to run**: two identical fresh processes differ at the last bit (Max KLD 4.9e-5, Mean 0.000000, top-p 100 %) and eight identical `-n 512` runs landed in four text basins | correctness / instrument (delivery) | **OPEN** — pre-existing (the r385 build reads 5.3e-5 on the same probe), survives every all-reduce chain, 1 GPU, `-fa off` and the GDN switches; the mechanism is unnamed and the MTP/purity gates are spread-aware since r400. **Do not read a single-run text difference at long length as evidence** — §412 |
+| **412** | the shapes this box validates are **not bit-reproducible run to run**: two identical fresh processes differ at the last bit (Max KLD 4.9e-5, Mean 0.000000, top-p 100 %) and eight identical `-n 512` runs landed in four text basins | correctness / instrument (delivery) | **OPEN — the MECHANISM is unnamed; the text-oracle audit was done 2026-12-01 (after r400).** The spread is pre-existing (the r385 build reads 5.3e-5 on the same probe), survives every all-reduce chain, 1 GPU, `-fa off` and the GDN switches. **Audit done:** the rule is one implementation now (`scripts/textbasin.sh`) and `gate-spec-purity.sh` is fully on it (its A/B manifests were the last single-run arms inside it); six gates still compare single runs at **>= 256 tokens** and are listed, with the per-gate decision, in the section below — each is owed its own change + run. Gates at `-n <= 200` stay single-run (measured stable). **Do not read a single-run text difference at long length as evidence** — §412 |
 | **414** | `test-quant-type-selection` FAILS (gate 49): `Qwen3.6-27B 13/33 ftype sections`, `[MXFP4_MOE] override count mismatch: listed 402, matched 306`, per-tensor `expected mxfp4, got q8_0` on `attn_qkv`/`attn_gate`/`ssm_alpha`/`ssm_beta` | policy / test alignment (delivery) | **OPEN** — decide first whether those tensors *should* be q8_0 (then regenerate the snapshot **and** document the rule in `patches/README.md` block 0003) or the dispatch over-applies an override (then fix the code); do not regenerate before the decision — §414 |
 | **415** | `test-recurrent-state-depth` (both variants) fails **Phase C** — every `snapshots of a moved cell` arm reads `arm did not run (ok_plain=1 ok_moved=0)` — while Phases A and B pass | correctness / test (delivery) | **OPEN** (gate 49) — run it on a GPU build to decide defect vs a missing skip for a CPU-only configuration; the test has a history of Phase-B failures at large `n_rs_batch` (130-174), Phase C failing outright is new — §415 |
 | **416** | the RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave (`static_assert(96 % warp_size == 0)`, `160`, `224`, `nv > 1`), so the 15-arch image matrix (issue #404) died at the first `gfx908` compile | cross-arch build (delivery) | **FIXED for the compile at r400** — the assert is now on `vblock % 32` (the fast path's virtual-thread count) and the wave32 requirement stays in the launch predicate, so the 15-arch matrix builds (block 0007; the TU was compile-verified for `gfx908` first). **Owed**: a GCN **behavioural** arm (no such box here), the five wave32 RDNA arches that are compiled but never run (`gfx1101-1103`, `gfx1152/1153`), and a sweep of the neighbour TUs for the same `warp_size`-dependent class — §416 |
@@ -626,6 +626,30 @@ candidates left are the GEMM/quantize families and the norms/rope reductions; (b
 a defect (an atomics-based reduction) or the library (then document the pin that fixes it); (c) then make the text
 oracles spread-aware where they are not yet.  Do **not** read a single long-run text difference as evidence of
 anything until (a) is done.
+
+**`(c)`, the audit (2026-12-01, after r400).**  The rule is now one implementation, `scripts/textbasin.sh` (the
+`gate-spec-purity` pattern: the arm under test gets ONE run, the REFERENCE arm gets a `--repeats` budget, and the
+candidate passes iff its text is one of the reference's basins).  `gate-spec-purity.sh` was refactored onto it —
+**including its A/B manifests, which were still single-run at `-n 512`**, the exact shape measured to land in four
+basins; a `--no-probe --n-axis 64` run still passes (2 manifests + 8 axes).  Every other gate that compares text,
+by generation length (its own `NGEN` default):
+
+| gate | `-n` | verdict |
+|---|---|---|
+| `gate-host-read-transport.sh` | 1000 | **at risk — owed** |
+| `gate-spec-gdn-split.sh` | 600 | **at risk — owed** |
+| `gate-spec-purity.sh` | 512 / 3000 | **done** (both halves on `textbasin.sh`) |
+| `gate-spec-align.sh` | 400 | **at risk — owed** |
+| `gate-graph-replay-width.sh`, `gate-spec-width-band.sh` | 300 | **at risk — owed** |
+| `gate-mwr-exact.sh` | 256 | **at risk — owed** (its KLD point is already the strong half; only the text leg needs it) |
+| `gate-mtp-dev-rows`, `gate-{draft-ctx,fast-topk,ffn-even,glu-inplace,gqa6-fold}.sh` | 128 | inside the measured-stable band (`-n 200` read one text 8/8) |
+| everything else | <= 96 | inside the measured-stable band |
+
+Each "owed" row is one small change plus one gate run of its own, and each needs its own decision because the
+instrument differs: a **purity** claim (two arms must agree) is the basin form, while an **exactness** claim (the
+fusor must be bit-identical) is stronger served by the op-level oracle it already has — do not convert an exactness
+arm to a basin arm.  A gate whose `NGEN` is raised later must be re-checked against this table.  Nothing here
+changes an arm that already uses KLD/op-level arithmetic.
 
 ## 414. `test-quant-type-selection` FAILS: block 03's MXFP4_MOE quant selection does not match upstream's snapshot (gate 49, FOUND at r400)
 

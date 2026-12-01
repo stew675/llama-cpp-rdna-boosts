@@ -16,7 +16,7 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261201.009 (no release) -- six `TODO` rows closed: gate log retention, the image build context, `gate-seqpar`'s base message, the `gate-fused-probe-splits` split bound, three gates repointed off the retired tree, and the single-run text audit
+## 261201.009 (no release) -- six `TODO` rows worked: gate log retention, the image build context, `gate-seqpar`'s base message, the `gate-fused-probe-splits` split bound, three gates repointed off the retired tree, and the single-run text audit
 
 Repo-only session (`scripts/`, `.devops/`, docs).  The published release `v18-81a22ceb7-r400` is untouched: no
 `patches/`, `optional/`, `release.json`, `rdna-boosts-all.patch`, tag, fork branch or container build was changed,
@@ -156,6 +156,44 @@ defaults to and needs `SOFT_EXPECT` to run; re-deriving them would be a re-ancho
 The content is right and the proofs above are against the committed files; the message is not.  Nothing was
 rewritten (another session's history is not this session's to edit).  This session's own commits were made with
 explicit paths and a `git status` check for exactly that reason.
+
+### `TODO` #412 -- the single-run text audit: the rule is one implementation, and six gates still owe it
+
+The row's `(c)` (make the text oracles spread-aware where they are not) was done as an **audit plus the shared
+implementation**, not as a sweep: converting a gate changes what its arm can conclude, so each owed gate needs its
+own decision and its own run.
+
+`scripts/textbasin.sh` is now the rule as one sourced function (`text_basin_check LABEL REF_SHA CAND_SHA REPEATS
+RERUN_FN`, verdicts 0 identical / 0 reachable basin / 1 never produced / 2 reference could not re-run / 3 no
+candidate text): the arm under test gets ONE run and the REFERENCE arm gets the repeat budget, because the question
+is whether the reference's own distribution covers the candidate.  All six verdicts were exercised directly with
+synthetic rerun functions (identical, reachable-on-repeat-2, never-produced, rerun-failed, empty candidate, empty
+reference).
+
+`gate-spec-purity.sh` was refactored onto it -- and that exposed its own gap: **the A/B manifests were still
+single-run comparisons at `-n 512`**, the measured four-basin shape, while only the four axes were spread-aware.
+Both halves use the helper now (one implementation, the arithmetic and the pass criteria unchanged).  Proven:
+`--no-probe --n-axis 64` **PASS** -- A `112b3f5bf155` and B `9fde951db8b9` equal on the first run, 8/8 axes pass.  The
+basin *path* is not exercised by that run (the arms agreed), so the helper's own unit checks are its proof.
+
+**The audit** (every gate's own `NGEN` default, r400's measured bands: `-n 200` read one text 8/8, `-n 512` four
+basins):
+
+| gate | `-n` | verdict |
+|---|---|---|
+| `gate-host-read-transport.sh` | 1000 | at risk -- owed |
+| `gate-spec-gdn-split.sh` | 600 | at risk -- owed |
+| `gate-spec-purity.sh` | 512 / 3000 | **done** |
+| `gate-spec-align.sh` | 400 | at risk -- owed |
+| `gate-graph-replay-width.sh`, `gate-spec-width-band.sh` | 300 | at risk -- owed |
+| `gate-mwr-exact.sh` | 256 | at risk -- owed (its KLD point is already the strong half) |
+| `gate-mtp-dev-rows`, `draft-ctx`, `fast-topk`, `ffn-even`, `glu-inplace`, `gqa6-fold` | 128 | inside the stable band |
+| everything else | <= 96 | inside the stable band |
+
+The per-gate decision is not "convert everything": a **purity** claim (two arms must agree) takes the basin form,
+an **exactness** claim (a fusor is bit-identical) is served by the op-level oracle it already has and must NOT be
+weakened to a basin arm.  The owed list, the band table and that distinction live in `TODO` #412's section; the row
+keeps its mechanism half open, because the kernel is still unnamed.
 
 ## 261201.008 (release `v18-81a22ceb7-r400`) -- issues #404 and #406 answered and closed, the credit register gained its delivery-file form, and `TODO` #380 retired as unvalidatable
 

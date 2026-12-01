@@ -40,7 +40,9 @@
 #     2  the reference's re-run function failed (an arm that cannot re-run is not a verdict)
 #     3  the candidate produced no text at all (an empty run is never a pass)
 #   On return, `TEXTBASIN_BASINS` holds the space-separated unique basins and `TEXTBASIN_REPEAT` the repeat index
-#   the candidate matched on (empty when it matched the first run), so a caller can report them its own way.
+#   the candidate matched on (empty when it matched the first run), so a caller can report them its own way.  Those
+#   two are set in the CALLER's shell, so read them only when the call is not itself the left side of a pipeline
+#   (`... | sed ...` runs it in a subshell; the printed lines already carry the same information).
 #
 # The repeat budget is the caller's (`--repeats N` in gate-spec-purity, default 3): a clean shape costs nothing
 # extra, and a genuine difference is reported with the basins it was compared against, which is what makes a FAIL
@@ -71,14 +73,14 @@ text_basin_check() { # LABEL REF_SHA CAND_SHA REPEATS RERUN_FN
     for r in $(seq 1 "$repeats"); do
         if ! s="$("$rerun")"; then
             echo "  FAIL $label: the reference arm could not be re-run (repeat $r of $repeats) -- no verdict"
-            TEXTBASIN_BASINS="$(echo $basins | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+            TEXTBASIN_BASINS="$(echo $basins | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ *$//')"
             return 2
         fi
         [ -n "$s" ] || { echo "  FAIL $label: the reference arm produced no text on repeat $r"; return 2; }
         basins="$basins $s"
         if [ "$s" = "$cand" ]; then hit="$r"; break; fi
     done
-    TEXTBASIN_BASINS="$(echo $basins | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+    TEXTBASIN_BASINS="$(echo $basins | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ *$//')"
     TEXTBASIN_REPEAT="$hit"
     if [ -n "$hit" ]; then
         echo "  PASS $label: the arm under test's text is a basin the REFERENCE also produces (matched on reference"
