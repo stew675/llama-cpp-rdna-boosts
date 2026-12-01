@@ -91,7 +91,12 @@ upstream's scale pass is exact; the fused fast path is `TODO` #405).  Measured: 
 **Nothing is half-merged:** `carry` = `b64d45120` (the `A239` merge + two fixups), clean, rebuilt green
 (`build 13006`), both H0 arms reproduced, 27B UD-Q4_K_XL `9d322259ff60`, `MUL_MAT` 2876/2876, `MUL_MAT_ID`
 1097/1097, `check-shlib-symbols.sh` 29/29.
-**Next action: `A240`, `A241`, then `D107` = `ec3dac264` (ord 242), which is OPEN — STOP AND ASK there.**  The two validator trees for a re-check live on `halo` under
+**Next action: `A240` = `3cadf644b`, `A241` = `16f090f92`, then `A242` = `ec3dac264` — which is `D107`, DECIDED
+2026-11-30: carry it as ONE MORE SELECTABLE all-reduce ALGORITHM beside the delivery's arms, keep the delivery's
+default, and promote only on a measured win measured at BOTH 2 and 3 devices (`D107`'s checklist).**  After that the
+next stop is **`D109` = `bb5aacd61` (ord 255), still OPEN**, and the last hop's other work is `D108`'s refresh (the
+`0300` relaxation is NOT retired — it stays temporary and is refreshed against upstream's rule, with upstream's own
+refusals taking `llm_split_mode_is_tensor_like()` per the `A182` precedent).  The two validator trees for a re-check live on `halo` under
 `~/rdna-rebase-a239/` (pre `d1d25ba48` and post `c8d13d576` were built there at one path; re-extract + `touch` the
 three changed files + `~/bin/build-llama-rocm` is ~1.5 min).
 

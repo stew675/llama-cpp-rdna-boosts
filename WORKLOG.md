@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.039 (no release) — `D107` DECIDED (upstream's ddp sum becomes a selectable all-reduce algorithm), and the `A239` arm survives the band check
+
+Two things closed at the end of session 10 of the re-base campaign.
+
+**`D107` (ord 242) is DECIDED** (the maintainer's ruling, recorded in substance in `DECISIONS.md`): upstream's HIP ddp
+sum-reduction path lands as **one more selectable all-reduce algorithm** beside the delivery's arms — not a
+replacement, and not a second reduction layer racing the first for the same graph — and **the delivery's current
+all-reduce default stays the default**.  Promotion is conditional on a **measured** win, and the measurement is owed
+**per device count**, because 2 GPUs and 3 GPUs can differ (`HIP_VISIBLE_DEVICES=0,1` and `0,1,2`, `-sm tensor`;
+a single device has no comm layer and proves nothing).  The hop's checklist — the union, the 2- and 3-device text, the
+prefill-logit gate, `check-shlib-symbols.sh`, and a decode **and** prefill rate A/B per device count — is in the entry.
+
+**The `A239` arm survived its purity check, and the check itself was the surprise.**  `DIAGNOSTIC.md` §34 has carried
+upstream's few-row MMQ WMMA arm as "off inside the decode/verify band" since the abandoned campaign (it splits the
+band: W=1-2 keep MMVQ, W>=3 take the WMMA kernel, which `GREEDY-PURITY.md` invariant 1 forbids).  The re-base landed
+the arm for RDNA3_5 only (`D112`), so that question had to be re-asked on the arch that now ships it:
+`test-logits-width-probe` on gfx1151 (27B Q6_K, `P=4096`, `ubatch=512`, `GGML_CUDA_MMB=0`) reads **FAIL with the arm
+on (0.190838) and FAIL with it off (0.206625)**.  So the arm is neither the cause nor a worsening of the band
+impurity — that is the **pre-existing, unattributed** item §34 already records for the re-based tree, and it is the
+owed half of `TODO` #398.  Recorded in `DIAGNOSTIC.md` §34.1, and the catalogue was reconciled in the same change:
+`GGML_CUDA_MMQ_FEW_WMMA` had two policy sections (the r383 §34 and a new §37 I had added) with contradictory defaults,
+so there is now **one policy section per variable** and §37 is a pointer in both catalogues.
+
 ## 261130.038 (no release) — `A239` landed as a PORT on D112 option 1: the few-row WMMA arm is RDNA3_5 only, and the same hop hid a dropped definition that broke 18 of 29 shared libraries
 
 The maintainer took the safest option on `D112` (recorded there in substance): keep upstream's WMMA few-row MMQ
