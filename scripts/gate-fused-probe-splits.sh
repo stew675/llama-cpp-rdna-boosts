@@ -38,11 +38,14 @@
 #     `KVROWS_EXPECT=enable|obs|place` pins which box you mean, `auto` accepts either as long as no CPU placement
 #     and no extra split appears.  A bare `enabled` claim is still impossible to fake: `require_observed` (r308)
 #     makes the probe disable the feature when its graph never built the node.
-#   * no `sched_graph_realloc` line in an arm reports more backend segments than its LAYOUT can produce --
-#     `SPLITS_MAX`, 1 on a single device or a tensor split (the Meta backend is one backend) and `NGPU + 1`
-#     on a layer split (the output layer is placed back on the first device, so 3 devices read 4).  A fused
-#     node refused by a device inserts an extra CPU segment and breaks the bound; r307's decode graph read
-#     25 against a bound of 1.
+#   * no `sched_graph_realloc` line in an arm reports more backend segments than its LAYOUT can produce.  The bound
+#     is DERIVED from the layout (r401, `TODO` #385): a dense graph keeps the r307 rule (`SPLITS_MAX`, 1 on a single
+#     device or a tensor split -- the Meta backend is one backend -- and `NGPU + 1` on a layer split, so 3 devices
+#     read 4), while a graph with CPU-offloaded MoE layers (`-ncmoe N`) reads `3 x N + (NGPU - 1 on a layer split)`
+#     + 1 of slack, because each offloaded layer is worth three segments and the count is O(layers), not O(devices)
+#     -- a `-ncmoe 48` arm legitimately reads 144 on one device and 146 on a three-device layer split (measured
+#     2026-12-01; see the derivation below).  A fused node refused by a device inserts an extra CPU segment and
+#     breaks the bound; r307's decode graph read 25 against a bound of 1.
 #   * **(r311) every `enabled` line for the audited probes carries a VERDICT.**  `...(the probe graph
 #     contained the node and its placement was checked)` or `...(the probe graph built no such node; the
 #     acting device accepts the op, verified by ggml_backend_dev_supports_op)`.  A bare
@@ -102,7 +105,11 @@
 #                 reads the rows form (r358: RDNA3/3.5/4 WMMA and CDNA MFMA with the GQA-optimised layout), `place`
 #                 a box whose backend refuses it (the pre-r358 AMD state).  `dense-always`/`mtp-rdna34` accept either
 #                 -- the CPU-placement check and the `splits` bound are the hard part, never the verdict alone.
-#   SPLITS_MAX    the backend-segment bound (default: 1 on NGPU=1, NGPU+1 otherwise -- see above)
+#   SPLITS_MAX    the backend-segment bound.  DEFAULT: DERIVED from the layout -- 1 on NGPU=1, NGPU+1 otherwise for
+#                 a dense graph; `3 x (-ncmoe N) + (NGPU-1 on a layer split) + SPLITS_SLACK` for a host-expert one
+#                 (measured table in the derivation below).  Set it only to override the derivation.
+#   SPLITS_CPU_LAYERS  the offloaded-MoE-layer count, for a `--log` arm that has no EXTRA_ARGS to read it from
+#   SPLITS_SLACK  headroom added to a host-expert bound (default 1)
 #   ARMS          a space-separated subset of: default plain dense-always sparse rows-off mtp mtp-rdna34
 #                 (`default` = no env = the r359 delivery default, dense; every other arm but `rows-off`
 #                 asks for the rows form with LLAMA_KV_ROWS_DISABLE=0)
@@ -183,14 +190,67 @@ pass() { echo "PASS: $*"; }
 info() { echo "INFO: $*"; }
 
 # ---- the log assertions, shared by the live arms, the fixture ladder and --log mode ----------------
-# The split bound.  `ggml_backend_sched` counts one segment per backend BOUNDARY, so the number is a
-# property of the LAYOUT, not of the probe: 1 on a single device and on a tensor split (the Meta backend
-# is one backend), and N+1 on an N-device layer split (the output layer is placed back on the first
-# device, so the tail is a fourth segment at NGPU=3 -- measured 4, not 3).  A fused node refused by a
-# device inserts an extra CPU segment, which the bound still catches.  SPLITS_MAX overrides it.
-if [ -z "${SPLITS_MAX:-}" ]; then
-    if [ "$NGPU" = 1 ]; then SPLITS_MAX=1; else SPLITS_MAX=$((NGPU + 1)); fi
-fi
+# The split bound, DERIVED FROM THE LAYOUT (r401, `TODO` #385).
+# `ggml_backend_sched_get_n_splits()` counts the graph's maximal same-backend node RUNS, so the number is a property
+# of the LAYOUT, not of the probe.  Two regimes, and they have different intercepts:
+#
+#   * **no CPU-offloaded MoE** (a dense graph): 1 on a single device and on a tensor split (the Meta backend is one
+#     backend), and NGPU+1 on an NGPU layer split (the output layer is placed back on the first device, so the tail is
+#     a fourth segment at NGPU=3).  Unchanged since r307; re-measured 2026-12-01 at NGPU=3: **4**.
+#   * **a host-expert graph** (`-ncmoe N`, the shape `TODO` #385 is about): each CPU-offloaded MoE layer contributes
+#     **three** segments (GPU -> CPU -> GPU around that layer's routed block), so the count is O(N), not O(devices) --
+#     which is why the r307-era bound of 1 could never pass here (a legitimate 144).  Measured 2026-12-01 on the
+#     r400 tree, Flash-Next IQ4_NL (this gate's own default MODEL), `-lme mirror`, worst `splits` of the whole run:
+#         1 device  `-ncmoe 48`                    -> 144  = 3 x 48
+#         1 device  `-ncmoe 56`                    -> 144  = 3 x 48  (the model has 48 expert layers: ncmoe CLAMPS)
+#         3 devices `-sm layer` `-ncmoe 24`        ->  74  = 2 + 3 x 24
+#         3 devices `-sm layer` `-ncmoe 48`        -> 146  = 2 + 3 x 48
+#     i.e. `SPLITS_PER_CPU_LAYER` (3) x the offloaded layer count + (NGPU - 1) on a layer split, 0 on one device or a
+#     tensor split, + `SPLITS_SLACK` (1) for a placement the derivation does not model (EVERY `-ot ...=CPU` tensor is
+#     not counted: measured 0 contribution for `per_layer_token_embd.*`, so the slack is one segment, not one per
+#     override).  The bound stays tight where it matters: a refused fused node inserts its own CPU segment and the
+#     host-expert bound has ONE segment of headroom, so a refusal that costs two segments is still caught -- and on
+#     this arm the DECISIVE check is the CPU-placement assertion below, never the count.
+#
+# `SPLITS_MAX` overrides everything; `SPLITS_CPU_LAYERS` declares the offloaded layer count for a `--log` arm (which
+# has no `EXTRA_ARGS` to read it from); `SPLITS_SLACK` (default 1) is the headroom.
+SPLITS_PER_CPU_LAYER=3
+SPLITS_SLACK="${SPLITS_SLACK:-1}"
+
+# The CPU-offloaded MoE layer count of a layout: the explicit override, else `-ncmoe`/`--n-cpu-moe` in EXTRA_ARGS,
+# CLAMPED to the model's layer count when the log says it (measured: `-ncmoe 56` on a 48-expert-layer model reads
+# the same 144 as `-ncmoe 48` -- an unclamped bound would hand out 24 segments of blind headroom).
+splits_cpu_layers() { # $1 = a log (may be empty/absent)
+    local n total
+    n="${SPLITS_CPU_LAYERS:-}"
+    if [ -z "$n" ]; then
+        n="$(printf '%s\n' "$EXTRA_ARGS" | grep -oE -- '(-ncmoe|--n-cpu-moe)[ =]+[0-9]+' | tail -1 | grep -oE '[0-9]+$')"
+    fi
+    n="${n:-0}"
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    if [ -n "${1:-}" ] && [ -f "$1" ]; then
+        total="$(sed -nE 's/.*load_tensors: offloaded [0-9]+\/([0-9]+) layers to GPU.*/\1/p' "$1" | tail -1)"
+        case "$total" in ''|*[!0-9]*) : ;; *) [ "$n" -gt "$total" ] && n="$total" ;; esac
+    fi
+    echo "$n"
+}
+
+# The derived bound for one log.  `--log` arms and the live arms share this: a tensor split is recognised from the
+# Meta device the graph itself reports, so a layout the caller forgot to describe cannot silently get the wrong bound.
+splits_max_for() { # $1 = log
+    if [ -n "${SPLITS_MAX:-}" ]; then echo "$SPLITS_MAX"; return; fi
+    local n_cpu device_segments=0
+    n_cpu="$(splits_cpu_layers "$1")"
+    if [ "$n_cpu" -eq 0 ]; then
+        if [ "$NGPU" = 1 ]; then echo 1; else echo $((NGPU + 1)); fi
+        return
+    fi
+    if ! grep -q "creating a Meta device" "$1" 2>/dev/null; then
+        device_segments=$((NGPU - 1))
+        [ "$device_segments" -lt 0 ] && device_segments=0
+    fi
+    echo $((device_segments + SPLITS_PER_CPU_LAYER * n_cpu + SPLITS_SLACK))
+}
 
 CHECKS=()
 
@@ -217,13 +277,18 @@ grade_log() { # tag logfile [want_splits]
         fail "$tag: the rows form was placed on the CPU -- that is the r307 defect (one CPU attention launch per joint layer per step, 3x decode loss); see $log"
     fi
     if [ "$want_splits" = 1 ]; then
-        local worst
+        local worst bound
+        bound="$(splits_max_for "$log")"
         worst="$(sed -nE 's/.*sched_graph_realloc: graph reallocation: .*splits = ([0-9]+).*/\1/p' "$log" | sort -n | tail -1)"
         worst="${worst:-0}"
-        if [ "$worst" -gt "$SPLITS_MAX" ]; then
-            fail "$tag: a graph was split across $worst backends (the layout allows $SPLITS_MAX) -- a fused node was refused by the device and placed on the CPU"
+        if [ "$worst" -gt "$bound" ]; then
+            local hint=""
+            if [ "$(splits_cpu_layers "$log")" = 0 ]; then
+                hint="  (if this layout DOES have CPU-offloaded MoE layers, a \`--log\` arm has to describe it: EXTRA_ARGS=\"-ncmoe N\" or SPLITS_CPU_LAYERS=N -- a live arm reads it from EXTRA_ARGS)"
+            fi
+            fail "$tag: a graph was split across $worst backends (this layout allows $bound: $(splits_cpu_layers "$log") CPU-offloaded MoE layer(s) x $SPLITS_PER_CPU_LAYER + the device segments + $SPLITS_SLACK of slack) -- a fused node was refused by the device and placed on the CPU$hint"
         else
-            pass "$tag: every graph stayed within the layout's $SPLITS_MAX segment(s) (worst splits = ${worst:-none})"
+            pass "$tag: every graph stayed within the layout's $bound segment(s) (worst splits = ${worst:-none})"
         fi
     fi
 

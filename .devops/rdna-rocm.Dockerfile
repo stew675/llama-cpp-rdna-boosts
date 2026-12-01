@@ -93,15 +93,20 @@ FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 # (see the matrix in the header comment; issue #404, #158).  Trim this list to your own GPU for a much
 # faster build.
 #
-# **The wave64 (CDNA/Instinct) arches are IN since r400's second cut**, and this file's history is the reason the
-# comment is this long: the 15-arch matrix first failed to compile because `ggml/src/ggml-cuda/mmvf.cu` asserted
-# `vblock % warp_size == 0 && nv > 1` on its RDNA2 wide-block arms -- true on a 32-wide wave only -- and the assert
-# is evaluated for EVERY arch the TU is compiled for, so `gfx908` died even though the arm is unreachable there
-# (the launch predicate already tests `GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32`).  The assert now states the
-# invariant that is true everywhere (`vblock % 32 == 0`: the fast path's virtual-thread count), block 0007 carries
-# the fix, and `TODO` #416 records what is still owed -- a GCN **behavioural** arm (this repo has no box that can
-# run one) and the five wave32 RDNA arches noted there.
-ARG ROCM_DOCKER_ARCH='gfx908;gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
+# The default is the **eleven wave32 RDNA** arches this delivery ships code for.  Two facts set it, and both are
+# worth keeping next to the list because this line has moved twice in one release:
+#
+#  1. wave64 (CDNA/Instinct: gfx908/90a/942/950) is OUT -- not for correctness, but because a **fat object does not
+#     link**: building all fifteen arches puts every arch's device image in the same TU object (~8 GB of sections)
+#     and `ld.lld` then fails a host-side `R_X86_64_PC32` relocation to a string literal
+#     (`relocation ... out of range: -8026668640 ... references '.L.str'` on
+#     `fattn-mma-f16-instance-bf16-bf16-ncols1_1-ncols2_8.cu.o`).  One arch links, six linked (r383), fifteen do not.
+#     Fixing it needs one of: per-family images (what AMD's lemonade-sdk/llamacpp-rocm does), splitting that TU per
+#     arch, or a host `-mcmodel=large` -- `TODO` #416 carries the finding and the options.  `TODO` #404 (the
+#     `gfx1102` report) IS satisfied by the list below.
+#  2. the compile-side blocker that came first (`mmvf.cu`'s wave-width static assert) is FIXED in block 0007, so
+#     adding a wave64 arch back is now a linker question only.
+ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
 
 # Set ROCm architectures (also consumed by the ROCm device library toolchain).
 ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}
