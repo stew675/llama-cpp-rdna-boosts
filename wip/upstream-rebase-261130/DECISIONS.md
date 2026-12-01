@@ -1276,3 +1276,26 @@ hop, which is where `0300` is applied last).  Reasons of record: the relaxation 
 outright so nothing upstream subsumes it, and the `PER_DEVICE` state is orthogonal to upstream's `NONE` placement.
 Promotion to an official block was **not** decided and nobody asked for it: it would be a new block decision with its
 own gate, so the block keeps its `0300` number, its TEMPORARY status and its exclusion from `v<N>`.
+
+---
+
+## D113 — the campaign's release revision: `r400`  ·  **DECIDED 2026-12-01 (the maintainer): the release is `v18-81a22ceb7-r400`**
+
+**Claim.**  The revision numbering has two sources that disagree at the release boundary, and the release has to pick
+one.  `AGENTS.md` says to take the next revision from the release **tags** (`git tag --list 'v*-r*' | sort -V | tail -1`)
+— and the newest tag is **`v18-919794500-r383`**.  But `D110` (the maintainer's ruling, 2026-11-30) makes the revision
+advance **per hop**, and the two hop re-cuts since then advanced `release.json` to **`v18-d35dc4d9e-r385`** without ever
+tagging `r384`/`r385` (a hop is not a release, `PROCEDURE.md` §4).  So the tag rule would name this release `r384`
+while the tree in hand is already `r385`.
+
+**The decision (the maintainer, 2026-12-01).**  This release is **`v18-81a22ceb7-r400`** — the revision does not
+continue from either track; it is set explicitly.  Consequences to carry into the cut:
+
+* `release.json.release` = `v18-81a22ceb7-r400`, `base` = `81a22ceb7` (the snapshot tip the ladder reached), `tree` and
+  per-artifact `sha256` from `scripts/make-release.sh`, `tip` = the deterministically re-cut `rdna-boosts` tip.
+* **`r386`-`r399` are never issued.**  The gap is deliberate, not an accident: nothing is expected to resolve those
+  numbers, and a document citing one is wrong by definition.
+* The `<v18>` prefix is unchanged (`n_blocks` is still 18 official blocks + the temporary `0300`), so the tag form is
+  `v18-81a22ceb7-r400` and the release's GitHub assets carry that name.
+* `AGENTS.md`'s "next revision = newest tag + 1" rule is **superseded for this release only**; the next one goes back to
+  the tag rule (so the tag cut here becomes its base).

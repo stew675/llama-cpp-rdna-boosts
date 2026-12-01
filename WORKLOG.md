@@ -60,6 +60,10 @@ check still holds at the tip (no `..._tile_shall_use_sparse`, the mma one presen
 helper's own rule but would **engage an unvalidated delivery feature** on a mode it was never measured on, so it keeps
 its declines-with-a-census default.
 
+**Release naming closed (`DECISIONS.md` D113, the maintainer, 2026-12-01): this release is
+`v18-81a22ceb7-r400`** -- not the tag rule's `r384` and not the per-hop `r386`; the revision is set explicitly and
+`r386`-`r399` are never issued.
+
 **Where it stopped: Phase 3, the `B` re-cut (D110) -- NOT started, and it is a release action.**  It owes: `patches/`
 re-cut onto the new baseline with the tree oracle equal to `02f6bc237` (well, to the re-cut's own `T`) and
 `check-block-closure.py` 0; the `FILE-SET-RETIREMENTS.tsv` rows carried from the previous handovers (the 261 old

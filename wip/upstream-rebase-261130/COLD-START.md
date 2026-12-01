@@ -37,7 +37,8 @@ proved the mode **non-vacuous** on flint (374 `PER_DEVICE` tensors, 0 `NONE`+`PE
 compatibility widening was measured as never firing and **reverted**.  `0300` stays **TEMPORARY**, not renumbered.
 Details: `LEDGER.md` §"Phase 2", `DECISIONS.md` D108.
 
-**NEXT ACTION — Phase 3, the `B` re-cut at the tip (D110).  It is RELEASE-side work: report first, then wait.**  It owes
+**NEXT ACTION — Phase 3, the `B` re-cut at the tip (D110), for release `v18-81a22ceb7-r400` (`DECISIONS.md` D113:
+the revision is set explicitly -- `r386`-`r399` are never issued).  It is RELEASE-side work: report first, then wait.**  It owes
 `patches/` re-cut onto `81a22ceb7` with the tree oracle equal to the re-cut's own `T` and `check-block-closure.py` **0**;
 the `FILE-SET-RETIREMENTS.tsv` rows from the earlier handovers (the 261 old per-(head,type) instance names, upstream's 21
 typed f16-f16 mma files, the retired `GGML_SCHED_EVENTS`, the 512-head build-order hoist); the two delivery predicates
