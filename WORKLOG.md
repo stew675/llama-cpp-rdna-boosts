@@ -19,7 +19,12 @@ otherwise look its day up in the index.
 ## 261201.006 (release `v18-81a22ceb7-r400`) — the release gates on the re-cut tree: MTP four-axis PASS, coherence 9/9, prefill KLD 0.000000/100 %, op matrix exact; one pre-existing spread finding and two gate-49 debts recorded
 
 **Session 14.**  Phase 4/5 of the cut.  Nothing was re-cut: `rebase-261130/recut` = 19 commits from `81a22ceb7`,
-tip `13bcd05d5`, tree `ed8163a38` = the carry oracle exactly; `release.json` = `v18-81a22ceb7-r400`.
+working-chain tip `13bcd05d5`, tree `ed8163a38` = the carry oracle exactly; `release.json` =
+`v18-81a22ceb7-r400`.  **The canonical tip is `f25968831`, not `13bcd05d5`** — the fork refresh's clean re-cut from
+`81a22ceb7` (i.e. what `apply-all.sh` reproduces on any machine) is `f25968831` with the *same* tree, and
+`13bcd05d5` is the campaign's working-chain commit for that tree (AGENTS' `.tip` trap (a)).  `release.json.tip` was
+corrected with `scripts/make-release.sh --tip f25968831`; the fork branch carries that commit and the tree is
+unchanged, so nothing else moved.
 
 **The build that was on disk was not the default tree.**  `~/llama.cpp/build-rocm` carried
 `LLAMA_PREFILL_LANES` — it had been built from an **optional-0100** tree at some point after the handoff's "build
