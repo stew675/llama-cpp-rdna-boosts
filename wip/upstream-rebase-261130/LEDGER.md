@@ -524,14 +524,15 @@ Ladder position before the hop: `6aad4c7ef`; `carry` = `1d60b5681` (tree `b4d88d
 
 **The fix (in the fold's own predicates, `gdn-conv.cu`):** `gdn_conv_snap_safe` now *accepts* the destination that IS the state row (same `data`, same extent, both contiguous) and still refuses every other overlap; and `gdn_conv_check` declines the **whole** match when the fold is not taken and a destination is the state row, so the `GGML_CUDA_DISABLE_GDN_CONV_SNAP=1` diagnostic arm and any refused shape fall back to the chain, which materializes the CONCAT before the store.  The chain, the fold, the norm fold and the fusion-off arm now all read `627b2ebd7792` on the H0 arm.
 | 3 | fixups | `c62cbb381` | `A219` integration: the GDN conv fold takes the in-place state write-back | 1 | `PASS` | **H0** (35B-A3B `-sm layer` 2 GPU and 3-GPU `-sm tensor`; 4B 1 GPU and 3 GPU) + the four fold arms + `GATED_DELTA_NET` 112/112 + `GATED_DELTA_NET_CACHE_FUSION` 17/17 + `gate-prefill-logits.sh` mean KLD **-0.000000** / same-top-p **100.000 %** (35B-A3B, 3 devices, `-sm tensor`, the recorded base) + `check-shlib-symbols.sh` **29/29** + `check-gpu-faults.sh` clean + `preserve.py` **PASS** (0 lost, 0 renamed; the 876 unreachable tile instances are the pre-existing dead weight `TODO` #403 owns) | The two predicates the row above describes, plus the file header's note.  Measured: H0 35B-A3B **`627b2ebd7792`** and 4B **`1c5d32ac537d`** on both splits; the diagnostic arms (`GGML_CUDA_DISABLE_GDN_CONV_SNAP=1`, `GGML_CUDA_FUSE_GDN_CONV_NORM=0`, `GGML_CUDA_DISABLE_CONV_FUSION=1`) each read `627b2ebd7792` where three of the four read the degenerate text before the fix; the census proves the fold really fires in place (`snap=1`, `dst == state`, `ne` 24576 both).  No kernel is touched, so the held A/B is a predicate one: the fold is what the delivery already measured as bit-identical to the chain |\n
+| 3 | A220 | `15fcfc735` | convert : preserve pooler for BertForSequenceClassification (#33122) | 1 (+25/-1) | `PASS` | **H0** (build + both text arms) | clean (`conversion/bert.py`; a converter script the delivery does not carry a variant of -- additive, nothing to reconcile).  `carry` moved to **`41807503c`**, tree `e81739dc8`; `preserve.py` **PASS** (0 lost, 0 renamed); both H0 arms reproduce (`1c5d32ac537d` / `627b2ebd7792`) |
 
 ### Hop 3 — state at session close (2026-11-30)
 
 | item | value |
 |---|---|
-| `rebase-261130/carry` | **`c62cbb381`**, tree `a0a9e4ae2`, clean, rebuilt green (build `12964`) |
-| last upstream commit carried | **`7b74cb92d`** (`A219`) |
-| next hop | **`A220` = `15fcfc735`**, then `D106` = `a38695013` (ord 221) — an OPEN decision, so the ladder stops before it |
+| `rebase-261130/carry` | **`41807503c`**, tree `e81739dc8`, clean, rebuilt green (build `12966`) |
+| last upstream commit carried | **`15fcfc735`** (`A220`) |
+| the stop | **`D106` = `a38695013`** (ord 221, fp8/nvfp4 quant scales, 42 shared files) — **OPEN, so the ladder stops BEFORE it and the maintainer is asked** |
 | preserved attempt | **`rebase-261130/a219-try` = `8ec4700e2`** (and `.../a219-work`, same commit, experiments reverted) — the port's base, superseded by `carry` |
 | `release.json` / `patches/` | untouched (`v18-d35dc4d9e-r385`, base `d35dc4d9e`, tree `2026bee3d`) — the next `B` is D110 |
 | H0 arms | `1c5d32ac537d` (4B Q8_0, 1 GPU, `-sm layer`; also 3-GPU `-sm tensor`) / `627b2ebd7792` (35B-A3B Q8_0, `-ncmoe 24`, 2 GPUs `-sm layer` and 3 GPUs `-sm tensor`) |

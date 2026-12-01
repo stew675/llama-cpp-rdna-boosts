@@ -16,6 +16,18 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.034 (no release) — `A220` carried clean; the ladder stops at `D106` (ord 221), which is OPEN
+
+`rebase-261130/carry` = **`41807503c`**, tree `e81739dc8`, rebuilt green (`build 12966`): the `A220` merge
+(`15fcfc735`, *convert : preserve pooler for BertForSequenceClassification* #33122, one file `conversion/bert.py`
++25/-1 — a converter script the delivery carries no variant of, so there is nothing to reconcile).  Both H0 arms
+reproduce (`1c5d32ac537d` / `627b2ebd7792`), `preserve.py` **PASS** (0 lost, 0 renamed), `check-gpu-faults.sh` clean.
+Ledger row `CLEAN`.
+
+**Stopped at `D106` = `a38695013` (ord 221, *ggml: support quant scales for fp8 and nvfp4* #28898, 42 shared
+files) — OPEN, so it is asked rather than resolved** (`AGENTS.md` → *Report findings before shipping*).  The ladder
+does not touch it; the next session starts from `41807503c` with the maintainer's answer.
+
 ## 261130.033 (no release) — `A219` landed: the in-place recurrent-state read is correct, and what broke it was a HALF-FOLDED GDN conv (a fold's eligibility, not a kernel)
 
 **What landed.**  `rebase-261130/carry` = **`c62cbb381`**, tree `a0a9e4ae2`, built green (`build 12964`): the `A219`

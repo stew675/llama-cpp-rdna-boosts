@@ -13,13 +13,13 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 8) — **`A196`-`A219` are carried and green; the next hop is `A220` and the next stop is `D106` (OPEN)**
+## Where the ladder is right now (2026-11-30, session 8) — **`A196`-`A220` are carried and green; the ladder STOPS at `D106` (ord 221), which is OPEN**
 
-**`rebase-261130/carry` = `c62cbb381`**, tree `a0a9e4ae2`, rebuilt green (`build 12964`), no `MERGE_HEAD`.  That is the
-`A219` merge (`8ec4700e2`, last upstream commit carried `7b74cb92d`) **plus two delivery-file commits**: the `A217`
-hardening (`fa36ef7ad` here, `668a8aee6` on the pre-`A219` chain -- the same diff, a different parent so a different id;
-a cross-check assert, no behaviour change) and the `A219` integration fix (`c62cbb381`, below).  Twenty-four hops are
-carried -- three of them ports:
+**`rebase-261130/carry` = `41807503c`**, tree `e81739dc8`, rebuilt green (`build 12966`), no `MERGE_HEAD`.  That is the
+`A220` merge (`15fcfc735`, a clean converter change) on top of the `A219` merge (`8ec4700e2`) **plus two
+delivery-file commits**: the `A217` hardening (`fa36ef7ad` here, `668a8aee6` on the pre-`A219` chain -- the same diff, a
+different parent so a different id; a cross-check assert, no behaviour change) and the `A219` integration fix
+(`c62cbb381`, below).  Twenty-five hops are carried -- three of them ports:
 
 * **`A196`** (`0e4e925e8`, the Inkling 2 chain fusions) is the T-45 port: its 608 lines of fusion arms were re-homed
   **byte-identically** into `ggml-cuda-try-fuse.cu` (block 10's dispatcher) behind the four ordering-critical
@@ -59,17 +59,18 @@ identical, `GATED_DELTA_NET` 112/112, `_CACHE_FUSION` 17/17, prefill-logit KLD -
 postscript.
 
 **Nothing is half-merged:** `rebase-261130/a219-try` = `8ec4700e2` is the port's base (superseded by `carry`), and
-`rebase-261130/a219-work` carries the same commit.  The ladder resumes at **`A220` = `15fcfc735`**; the next stop is
-**`D106` = `a38695013` (ord 221)**, which is OPEN.
+`rebase-261130/a219-work` carries the same commit.  **The ladder is stopped at `D106` = `a38695013` (ord 221,
+`ggml: support quant scales for fp8 and nvfp4` #28898, 42 shared files) — OPEN, so the next action is the maintainer's
+answer, not a merge.**  `A220` (`15fcfc735`) is carried.
 
 **Branch and state block for a cold session (verified at session-8 close):** `master` = `81a22ceb7` (pristine, never
-commit on it) · `rebase-261130/carry` = **`c62cbb381`** (`A219` + the `A217` hardening + the `A219` integration fix),
-tree `a0a9e4ae2`, green (`build 12964`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
+commit on it) · `rebase-261130/carry` = **`41807503c`** (`A220` + `A219` + the `A217` hardening + the `A219` integration
+fix), tree `e81739dc8`, green (`build 12966`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
 · `rebase-261130/a219-try` = **`8ec4700e2`** (the pre-fix `A219` attempt, kept as the port's base) ·
 `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
 `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =
 `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/` and
-`release.json` move only at the next B) · `build-rocm` present and green at `c62cbb381`.
+`release.json` move only at the next B) · `build-rocm` present and green at `41807503c`.
 
 If `git status --short` shows unmerged paths, a `MERGE_HEAD` or an `am` in flight, stop and repair first
 (`git reset --hard <tip>` is the safe one -- `TRAPS.md` T-5).
@@ -100,8 +101,8 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip: c62cbb381 (A219 + the A217 hardening + the A219 fix)
-git rev-parse rebase-261130/carry^{tree}          # a0a9e4ae2 (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/carry          # the climb's tip: 41807503c (A220 + A219 + the two delivery commits)
+git rev-parse rebase-261130/carry^{tree}          # e81739dc8 (NOT release.json.tree: an A-only section moves no patch)
 git log --oneline -1 rebase-261130/a219-try        # the pre-fix A219 attempt: 8ec4700e2
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
