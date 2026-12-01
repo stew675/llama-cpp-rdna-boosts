@@ -128,9 +128,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port keeps `#403`; the two rows collided and a duplicate handle cannot be sorted or referenced) |
 
 
-| **418** | the container build's **final stages are redundant**: `full`, `light` and `server` all use the SAME ROCm base (the full DEV image), so they differ only in which llama.cpp binaries are copied, the entrypoint, and `full`'s python/pip/git tooling for `tools.sh` — and the image context has no `.dockerignore` | tooling / release size (delivery) | **MEASURED 2026-12-01**: the compile is **NOT** repeated per target (the r383 log reads 422 HIP TU compiles for the first target of each line, then 0, 0 — the layer cache already shares the build stage), so collapsing targets is an **image-size and clarity** win, not a build-time one. Owed: collapse `light`+`server` (and decide whether `full`'s python/pip/git tooling is used at all) into one `runtime` image that copies every binary with `llama-server` as the default entrypoint and passthrough for the rest; then add `.dockerignore` (`.git` alone is 41 MB per image), measure `GGML_CPU_ALL_VARIANTS=ON` (ours; AMD's `lemonade-sdk/llamacpp-rocm` has it off), try `-G Ninja`, and ship `rocblas/library` for every arch — §418 |
-| **419** | the default build compiles **422** HIP TUs against upstream's **152**, and the delta is almost entirely the FA instantiation set: **~189 `fattn-mma-f16-instance` TUs** = 9 typed (K,V) pairs x 21 `ncols1/ncols2` tiling shapes, where upstream compiles **21** (one untyped family) | build time (delivery) | **OPEN — MEASURED 2026-12-01** (both trees configured for `gfx1201` with the same flags: upstream 152 TUs / 76 instances, ours 422 / ~316 instances; the container then multiplies by the 15 `--offload-arch` targets, which is what a fat image costs). The pair count is already minimal for the default build (only the nine diagonal pairs are compiled, so `#411`'s pair prune is NOT a build-time win), so the lever is the **tiling axis**: prune the `ncols1/ncols2` shapes the launcher can actually select — the `preserve.py` reachability method (dispatch NAMES intersect selector RETURNS) applied to `switch_ncols2`/`ggml_cuda_fattn_tile_type()` — and measure a clean `build-rocm` before/after. Per-arch images would not cut total work on one worker (they parallelise, and shrink each image) — §419 |
-
+| **418** | **build and image cost** (two measurements, one job): (a) the default build compiles **422** HIP TUs against upstream's **152** — ~189 of them are `fattn-mma-f16-instance` (9 typed K/V pairs x 21 `ncols1/ncols2` shapes, where upstream has 21 untyped); (b) the three image targets `full`/`light`/`server` share one base (so the compile is already shared — measured: 422 TUs then 0, 0), and the context has no `.dockerignore` | tooling / release time (delivery) | **OPEN — nothing waits on it.**  Levers in the order that actually shortens a `build-rocm`: (1) **prune the tiling axis** (21 `ncols1/ncols2` shapes/pair; keep only what `switch_ncols2` / `ggml_cuda_fattn_tile_type()` can select — the `preserve.py` reachability method; 1:1 compile-time); (2) `.dockerignore` (`.git` is 41 MB per image); (3) collapse `light`+`server` (and decide whether `full`'s python/git tooling is used) into one `runtime` image — image size and clarity, **not** speed; (4) `-G Ninja`, and measure `GGML_CPU_ALL_VARIANTS=ON` (ours on, AMD's `lemonade-sdk/llamacpp-rocm` off); (5) ship `rocblas/library` for every arch.  The pair prune (`#411`) is explicitly NOT a build-time win — the default build already compiles only the nine diagonal pairs — §418 |
 ## Handle numbering
 
 **`#400` is CLOSED (r383, 2026-11-29), issued and closed in the same re-cut**: the writer-driven attendance pool
@@ -703,75 +701,55 @@ card) is the missing evidence, exactly `T-50`'s "owed, not passed".  (2) The fiv
 them either.  (3) Sweep `mmvf.cu`'s neighbour TUs (`mmvq.cu`, `mmq*.cu`, the BF16/WMMA arms) for the same class —
 `T-49`'s corollary says a tile that publishes a lane-0-only reduction unguarded is the same bug one level down, and
 any `warp_size`-dependent static assert is the same shape as the one fixed here.
-## 418. The container image set is redundant (`full`/`light`/`server` share one base), the context has no `.dockerignore`, and the build cannot be made much faster
+## 418. Build and image cost: 422 HIP TUs against upstream's 152, redundant image targets, and no `.dockerignore`
 
-**What is actually true (measured 2026-12-01, correcting an earlier guess in this row).**  `full`, `light` and `server`
-are three final stages over **one** base: `rocm_suffix()` maps both supported lines to the **full DEV image**, and the
-`build` stage sits on that same base, so **podman reuses the compiled layer across the three targets** — the r383
-build log shows `422` HIP TU compiles for the first target of a line and `0` for the next two.  So there is **no wasted
-compile**, and nothing about collapsing targets would shorten a build.  A release pays **one cold 15-arch compile per
-ROCm line** (~70 min on the worker's 16 cores) and that is inherent to a fat multi-arch binary.
-
-What the three targets actually differ in:
-* `base` (shared): ROCm DEV image, `LD_LIBRARY_PATH=/opt/rocm/lib`, `libgomp1 curl ffmpeg`, the llama.cpp shared libs.
-* `full`: **all** binaries + `git`/`python3`/`pip` + `requirements.txt`, entrypoint `tools.sh` (model download/convert).
-* `light`: `llama`, `llama-cli`, `llama-completion`; entrypoint `llama-cli`.
-* `server`: `llama`, `llama-server`; entrypoint `llama-server`, healthcheck, `LLAMA_ARG_HOST=0.0.0.0`.
-
-**The work (size and clarity, not speed).**  Collapse `light` + `server` into one `runtime` stage that copies **every**
-binary with `llama-server` as the default entrypoint and passthrough for the rest (`if argv[1] is a known tool, exec it;
-else exec llama-server`), keeping the healthcheck and `HOST=0.0.0.0`.  Decide whether `full`'s python/pip/git tooling is
-used at all — if not, it is the largest apt payload in the set.  Then:
-* add `.dockerignore` (`.git` alone is **41 MB**, copied into every image; the tag checkout changes it every release
-  anyway, so this is size, not cache, hygiene — plus it protects against a stray `build/` or model file);
-* **measure** `GGML_CPU_ALL_VARIANTS=ON`: we set it, AMD's [`lemonade-sdk/llamacpp-rocm`](https://github.com/lemonade-sdk/llamacpp-rocm)
-  does not, and it is a CPU-portability decision rather than a free win;
-* try `-G Ninja` (free ~5-10 % on many targets);
-* ship `rocblas/library` for every shipped arch (a **runtime** lesson: an arch whose Tensile kernels are missing either
-  JITs on first use or falls back).
-
-**Where the comparison came from.**  `lemonade-sdk/llamacpp-rocm` builds **one image per GPU family**
-(`-DGPU_TARGETS="<family>"`) and runs the families as **parallel CI legs**, ~10-15 min each; their other flags are
-`-G Ninja`, `-DLLAMA_BUILD_TESTS=OFF`, `-DGGML_NATIVE=OFF`, `-DGGML_OPENMP=OFF`.  The per-family-image shape is worth
-considering for the future (smaller images, one arch rebuildable alone, parallel with a second worker) but on this single
-16-core worker it does **not** reduce total work, and it costs a "which image for my card" question in `CONTAINERS.md`.
-
-**Do not** trade image correctness for build time: the 15-arch matrix is a shipped promise (issue #404), and the arch
-default's history is recorded in the Dockerfile's comment so it does not move a third time.
-## 419. The default build is 422 HIP TUs against upstream's 152, and the extra ones are FA instantiations
-
-**Measured 2026-12-01**, both trees configured for `gfx1201` with the same flags and counted from the generated
+**Measured 2026-12-01.**  Both trees configured for `gfx1201` with the same flags, counted from the generated
 `build.make`:
 
 | tree | HIP TUs | template instances | the instance families |
 |---|---|---|---|
-| upstream `81a22ceb7` | **152** | 76 | 21 `fattn-mma-f16-instance`, 12 `fattn-tile-instance`, 5 `fattn-vec-instance`, 22 `mmq-instance`, 16 `mmf-instance` |
-| delivery `r400` | **422** | ~316 | **~189 `fattn-mma-f16-instance`** (9 typed K/V pairs x 21 `ncols1/ncols2` shapes), 10-18 `fattn-mma-f16-band`, 9 typed `fattn-tile-instance`, 9 typed `fattn-vec-instance`, 22 `mmq-instance`, 16 `mmf-instance` |
+| upstream `81a22ceb7` | **152** | 76 | 21 `fattn-mma-f16-instance`, 12 `fattn-tile-instance`, 5 `fattn-vec-instance`, 22 `mmq`, 16 `mmf` |
+| delivery `r400` | **422** | ~316 | **~189 `fattn-mma-f16-instance`** (9 typed K/V pairs x 21 `ncols1/ncols2` shapes), 10-18 `fattn-mma-f16-band`, 9 typed `tile`, 9 typed `vec`, 22 `mmq`, 16 `mmf` |
 
-So the delta is **2.8x in count and 9x in the single most expensive kernel family**: the delivery's FA set is *typed per
-(K,V) pair* (9 diagonal pairs compiled by default) **and** carries two families upstream does not have at all (the band
-arm, and QSA/GQA-6 fold outside `template-instances/`).  A `fattn-mma-f16-instance` TU is the WMMA prefill kernel with
-its Q x KV tiling comptime-fixed — which is exactly why it is fast at run time and the most expensive thing in the tree
-to compile.
+A `fattn-mma-f16-instance` TU is the WMMA prefill FA kernel with its Q x KV tiling comptime-fixed — the specialisation
+that makes it fast at run time and the most expensive thing in the tree to compile.  The delivery's set is *typed per
+(K,V) pair* (nine diagonal pairs by default) and carries two families upstream has none of (the band arm; QSA/GQA-6
+outside `template-instances/`).  That is 2.8x in count and 9x in the dominant family, which is why a single-arch build
+is ~10 min where upstream is ~2.  The container then multiplies it by its `--offload-arch` list: 15 arches in one
+`clang` invocation is the ~70 min per-image pass on 16 cores.
 
-The container multiplies all of that by its `--offload-arch` list: 15 arches in one `clang` invocation is why a
-multi-arch image pass is ~70 min on 16 cores where the single-arch build is ~10 min.
+**And the image targets are redundant in content, not in compile.**  `full`, `light` and `server` all sit on the SAME
+base (the ROCm DEV image: `rocm_suffix()` maps both supported lines to `-full`), and the `build` stage sits on it too,
+so podman already reuses the compiled layer — the r383 log reads `422` HIP TU compiles for the first target of a line
+and `0` for the next two.  There is therefore **no wasted compile** and collapsing targets would not shorten a build.
+What the targets differ in: `full` = all binaries + `git`/`python3`/`pip` for `tools.sh`; `light` = `llama-cli` +
+`llama-completion`; `server` = `llama-server` + healthcheck + `HOST=0.0.0.0`.
 
-**What to do (in order of what actually changes the default build).**
-1. **Prune the tiling axis.**  21 `ncols1/ncols2` shapes per pair are emitted; the launcher can only *select* a subset
-   on RDNA (`switch_ncols2`'s RDNA band/GQA rule and `ggml_cuda_fattn_tile_type()`).  Use the `preserve.py` reachability
-   method — `reachable = what the dispatch NAMES INTERSECT what the selector RETURNS` — drop the unreachable shapes from
-   `generate_cu_files.py`, and measure a clean `build-rocm` before/after.  This is 1:1 compile-time.
-2. **Not** the pair axis: the default build compiles only the nine diagonal pairs already, so `#411`'s 81 -> 31 prune is
-   a packaging/re-base win and explicitly **not** a build-time one.
-3. Per-arch images (as AMD's `lemonade-sdk/llamacpp-rocm` does, one leg per family): each image is ~15x smaller in device
-   code and one arch can be rebuilt alone, but on a single worker the **total** work is unchanged — it only parallelises
-   (worth it the day there is a second worker, or a CI matrix).
-4. `-G Ninja` and ccache tuning: a few percent, not a factor.
+**The work, in the order that changes something.**
+1. **Prune the tiling axis** — 21 `ncols1/ncols2` shapes per pair are emitted; the launcher can only select a subset on
+   RDNA (`switch_ncols2`'s band/GQA rule, `ggml_cuda_fattn_tile_type()`).  Apply the `preserve.py` reachability method
+   (`reachable = what the dispatch NAMES INTERSECT what the selector RETURNS`), drop the rest from
+   `generate_cu_files.py`, and measure a clean `build-rocm` before/after.  1:1 compile-time.
+2. `.dockerignore` — `.git` alone is **41 MB**, copied into every image (size, not cache: the tag checkout changes it
+   every release anyway).  Also protects against a stray `build/` or model file in the context.
+3. Collapse `light` + `server` into one `runtime` stage (all binaries, `llama-server` default entrypoint with passthrough
+   for the other tools, healthcheck, `HOST=0.0.0.0`), and decide whether `full`'s python/pip/git payload is used at all.
+   6 images → 2 (or 4).  A size and clarity win.
+4. `-G Ninja` (free few percent) and **measure** `GGML_CPU_ALL_VARIANTS=ON` (ours on; AMD's
+   [`lemonade-sdk/llamacpp-rocm`](https://github.com/lemonade-sdk/llamacpp-rocm) off — it is a CPU-portability choice).
+5. Ship `rocblas/library` for every shipped arch (a **runtime** lesson: otherwise some arch JITs on first use or falls
+   back).
 
-**Do not** "solve" it by dropping FA quant pairs the delivery ships (that is `#411`'s separate, deliberate decision) or by
-building a single arch in the release images (that is the 15-arch promise, `TODO` #416 / issue #404).
+**Not** a lever: the pair prune (`#411`) — the default build already compiles only the nine diagonal pairs, so that is
+packaging/re-base surface, not build time.  And per-family images (what AMD's repo does, one CI leg per family) do not
+reduce total work on a single worker; they shrink each image, let one arch be rebuilt alone, and parallelise the day
+there is a second worker.
 
+### #419 — (absorbed into #418 the same day it was written) the 422-vs-152 HIP TU measurement and the tiling-prune lever
+
+**Nothing to do here.**  The TU counts, the family breakdown and the tiling-axis prune are all in `#418` above, kept as
+one row because both were "the build is slow", not delivery defects.  The number stays reserved so a future issue cannot
+take it.
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
