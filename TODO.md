@@ -128,7 +128,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port keeps `#403`; the two rows collided and a duplicate handle cannot be sorted or referenced) |
 
 
-| **418** | the container build compiles llama.cpp **three times per ROCm line** (the `build` stage's base is `BASE_ROCM_DEV_CONTAINER`, which carries the per-target `ROCM_IMAGE_SUFFIX`, so `full`/`light`/`server` cannot share it), and `COPY . .` has no `.dockerignore` | tooling / release time (delivery) | **OPEN** — FOUND 2026-12-01 while comparing against AMD's `lemonade-sdk/llamacpp-rocm`, which compiles once per GPU family and runs the families as parallel CI legs. Fix in decreasing value: (1) pin the compile stage to a fixed `ROCM_BUILD_IMAGE=...:${ROCM_VERSION}-complete` so the three finals share one compile — 6 compiles become 2 per release, ~1-1.5 h; (2) add `.dockerignore` (`.git`, `build*`, `models*`, `*.gguf`); (3) consider per-family images (smaller, rebuildable per arch, parallel with a second worker) instead of one fat 15-arch image; (4) `-G Ninja`, and measure `GGML_CPU_ALL_VARIANTS=ON` (ours; a CPU-portability choice, theirs is off); (5) ship `rocblas/library` for every shipped arch — §418 |
+| **418** | the container build's **final stages are redundant**: `full`, `light` and `server` all use the SAME ROCm base (the full DEV image), so they differ only in which llama.cpp binaries are copied, the entrypoint, and `full`'s python/pip/git tooling for `tools.sh` — and the image context has no `.dockerignore` | tooling / release size (delivery) | **MEASURED 2026-12-01**: the compile is **NOT** repeated per target (the r383 log reads 422 HIP TU compiles for the first target of each line, then 0, 0 — the layer cache already shares the build stage), so collapsing targets is an **image-size and clarity** win, not a build-time one. Owed: collapse `light`+`server` (and decide whether `full`'s python/pip/git tooling is used at all) into one `runtime` image that copies every binary with `llama-server` as the default entrypoint and passthrough for the rest; then add `.dockerignore` (`.git` alone is 41 MB per image), measure `GGML_CPU_ALL_VARIANTS=ON` (ours; AMD's `lemonade-sdk/llamacpp-rocm` has it off), try `-G Ninja`, and ship `rocblas/library` for every arch — §418 |
 
 ## Handle numbering
 
@@ -702,40 +702,41 @@ card) is the missing evidence, exactly `T-50`'s "owed, not passed".  (2) The fiv
 them either.  (3) Sweep `mmvf.cu`'s neighbour TUs (`mmvq.cu`, `mmq*.cu`, the BF16/WMMA arms) for the same class —
 `T-49`'s corollary says a tile that publishes a lane-0-only reduction unguarded is the same bug one level down, and
 any `warp_size`-dependent static assert is the same shape as the one fixed here.
-## 418. The container build compiles llama.cpp three times per ROCm line, and the context has no `.dockerignore`
+## 418. The container image set is redundant (`full`/`light`/`server` share one base), the context has no `.dockerignore`, and the build cannot be made much faster
 
-**What.**  `.devops/rdna-rocm.Dockerfile` compiles in `FROM ${BASE_ROCM_DEV_CONTAINER} AS build`, and
-`scripts/build-containers.sh` passes a **different** `ROCM_IMAGE_SUFFIX` per image target (`complete`, `light`, ...) —
-so `full`, `light` and `server` each re-run the whole llama.cpp compile, because the stage's parent base differs and
-the layer cache cannot reuse it.  That is **6 compiles per release where 2 would do** (per ROCm line: three, one per
-target).  ccache softens it (the compile flags are identical, so the 2nd/3rd passes are largely hits), but a cold
-cache is ~70 min per pass on the worker's 16 cores.
+**What is actually true (measured 2026-12-01, correcting an earlier guess in this row).**  `full`, `light` and `server`
+are three final stages over **one** base: `rocm_suffix()` maps both supported lines to the **full DEV image**, and the
+`build` stage sits on that same base, so **podman reuses the compiled layer across the three targets** — the r383
+build log shows `422` HIP TU compiles for the first target of a line and `0` for the next two.  So there is **no wasted
+compile**, and nothing about collapsing targets would shorten a build.  A release pays **one cold 15-arch compile per
+ROCm line** (~70 min on the worker's 16 cores) and that is inherent to a fat multi-arch binary.
 
-There is also no `.dockerignore`, so `COPY . .` copies `.git` (41 MB on the worker's tree) and anything else in the
-context into the image, once per target.
+What the three targets actually differ in:
+* `base` (shared): ROCm DEV image, `LD_LIBRARY_PATH=/opt/rocm/lib`, `libgomp1 curl ffmpeg`, the llama.cpp shared libs.
+* `full`: **all** binaries + `git`/`python3`/`pip` + `requirements.txt`, entrypoint `tools.sh` (model download/convert).
+* `light`: `llama`, `llama-cli`, `llama-completion`; entrypoint `llama-cli`.
+* `server`: `llama`, `llama-server`; entrypoint `llama-server`, healthcheck, `LLAMA_ARG_HOST=0.0.0.0`.
 
-**Where this was noticed.**  While comparing our build against AMD's [`lemonade-sdk/llamacpp-rocm`](https://github.com/lemonade-sdk/llamacpp-rocm)
-(2026-12-01), which builds **one image per GPU family** with `-DGPU_TARGETS="<family>"` and runs the families as
-parallel CI legs; it compiles llama.cpp once per family per ROCm line and takes ~10-15 min per leg.  Their other
-choices for reference: `-G Ninja`, `-DLLAMA_BUILD_TESTS=OFF`, `-DGGML_NATIVE=OFF`, `-DGGML_OPENMP=OFF`, no
-`GGML_CPU_ALL_VARIANTS`, no `GGML_BACKEND_DL`, and they copy `rocblas/library` (the Tensile kernels) into the image.
+**The work (size and clarity, not speed).**  Collapse `light` + `server` into one `runtime` stage that copies **every**
+binary with `llama-server` as the default entrypoint and passthrough for the rest (`if argv[1] is a known tool, exec it;
+else exec llama-server`), keeping the healthcheck and `HOST=0.0.0.0`.  Decide whether `full`'s python/pip/git tooling is
+used at all — if not, it is the largest apt payload in the set.  Then:
+* add `.dockerignore` (`.git` alone is **41 MB**, copied into every image; the tag checkout changes it every release
+  anyway, so this is size, not cache, hygiene — plus it protects against a stray `build/` or model file);
+* **measure** `GGML_CPU_ALL_VARIANTS=ON`: we set it, AMD's [`lemonade-sdk/llamacpp-rocm`](https://github.com/lemonade-sdk/llamacpp-rocm)
+  does not, and it is a CPU-portability decision rather than a free win;
+* try `-G Ninja` (free ~5-10 % on many targets);
+* ship `rocblas/library` for every shipped arch (a **runtime** lesson: an arch whose Tensile kernels are missing either
+  JITs on first use or falls back).
 
-**The work, in decreasing value.**
-1. `ARG ROCM_BUILD_IMAGE=docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION}-complete` and
-   `FROM ${ROCM_BUILD_IMAGE} AS build`.  The final stages keep their per-target `base`.  Verify with two
-   `podman build --target` runs against the same line: the second must not re-enter the compile step.
-2. `.dockerignore` with `.git`, `build*`, `models*`, `*.gguf`, `*.kld`.
-3. Consider **per-family images** (`gfx90x`, `gfx103X`, `gfx110X`, `gfx115X`, `gfx120X`) with per-family tags: each
-   image is ~15x smaller in device code, one arch can be rebuilt/published alone, and the legs parallelise as soon as
-   a second worker exists.  Costs a bigger tag list and a "which image for my card" question in `CONTAINERS.md`.
-4. `-G Ninja` (free ~5-10 %), and **measure** `GGML_CPU_ALL_VARIANTS=ON`: we set it, they do not, and it is a
-   CPU-portability decision, not a free win.
-5. Ship `rocblas/library` for every shipped arch (a *runtime* lesson, not a build-time one): a 15-arch image whose
-   base lacks Tensile kernels for some arch either JITs on first use or falls back.
+**Where the comparison came from.**  `lemonade-sdk/llamacpp-rocm` builds **one image per GPU family**
+(`-DGPU_TARGETS="<family>"`) and runs the families as **parallel CI legs**, ~10-15 min each; their other flags are
+`-G Ninja`, `-DLLAMA_BUILD_TESTS=OFF`, `-DGGML_NATIVE=OFF`, `-DGGML_OPENMP=OFF`.  The per-family-image shape is worth
+considering for the future (smaller images, one arch rebuildable alone, parallel with a second worker) but on this single
+16-core worker it does **not** reduce total work, and it costs a "which image for my card" question in `CONTAINERS.md`.
 
-**Do not** trade image correctness for build time: the 15-arch matrix is a shipped promise (issue #404), and the
-arch default is recorded in the Dockerfile's comment with the history of why it moved.
-
+**Do not** trade image correctness for build time: the 15-arch matrix is a shipped promise (issue #404), and the arch
+default's history is recorded in the Dockerfile's comment so it does not move a third time.
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
