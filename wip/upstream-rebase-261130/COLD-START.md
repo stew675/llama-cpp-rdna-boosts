@@ -13,7 +13,54 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-12-01, session 11 cont.) — **`A196`-`A262` carried and green; SEVEN hops from the snapshot tip, no OPEN decision in the way**
+## Where the ladder is right now (2026-12-01, session 12) — **the ladder is AT THE SNAPSHOT TIP; `A196`-`A269` carried, `D108`'s `0300` refresh landed, and the NEXT ACTION is Phase 3 = the `B` re-cut (D110), which is a RELEASE ACTION and needs the maintainer's word first**
+
+**`A263`-`A269` are carried, all `PASS`** (six clean, one union), and `carry` = **`83e57a260`**, tree **`0407e1800`**,
+clean, no `MERGE_HEAD`, rebuilt green (**`build 13067`**).  `git rev-list --count --no-merges master ^carry` = **0**.
+
+| hop | upstream | what | how |
+|---|---|---|---|
+| `A263` | `9fde456d3` | metal short-row soft_max/sum_rows | clean -- the one overlap file is `test-backend-ops.cpp` and it is upstream's single `test_mean {4,37,2,3}` row, read against the DELIVERY's constructor (T-51) |
+| `A264` | `f6621d0ad` | vendor stb-image-2.34 | clean |
+| `A265` | `89bfabaf8` | jinja `replace` with `count=0` | clean |
+| `A266` | `808d1fed5` | BERT dense output projections | clean |
+| `A267` | `2924a0e26` | Qwen3-ASR context placement | clean (`common/chat.*` carry a delta of zero against upstream) |
+| `A268` | `a346a49f8` | model: `get_yarn_attn_factor` | **UNION**: one conflict region in `src/llama-model.cpp` that is pure adjacency misalignment (the delivery's `mtp_draft_vocab` block sits where upstream inserts the new virtual) -- both kept; `llama-context.cpp`'s yarn block has no delivery delta, so upstream's refactor lands verbatim |
+| `A269` | `81a22ceb7` | webgpu mat-vec workgroup | clean -- **the snapshot tip** |
+
+**`D108`'s `0300` refresh is done as `83e57a260` (a delivery commit, not an upstream carry).**  It found a real defect:
+`0300`'s arch gate tested `== LLAMA_SPLIT_MODE_TENSOR`, so `-sm relaxed-tensor` skipped `llm_arch_supports_sm_tensor()`
+**wholesale**.  It now gates both modes through `llm_split_mode_is_tensor_like()` and relaxes exactly one row -- the MoE
+amax rescale's (`llm_arch_mmid_down_bf16()`) -- with `llama-bench`'s own `-sm` parser/`split_mode_str()` taught the mode
+(they `GGML_ABORT`ed on it, so the relaxation could not be measured with the delivery's instrument).  A temporary probe
+proved the mode **non-vacuous** on flint (374 `PER_DEVICE` tensors, 0 `NONE`+`PER_DEVICE` mixes) and a speculative
+compatibility widening was measured as never firing and **reverted**.  `0300` stays **TEMPORARY**, not renumbered.
+Details: `LEDGER.md` §"Phase 2", `DECISIONS.md` D108.
+
+**NEXT ACTION — Phase 3, the `B` re-cut at the tip (D110).  It is RELEASE-side work: report first, then wait.**  It owes
+`patches/` re-cut onto `81a22ceb7` with the tree oracle equal to the re-cut's own `T` and `check-block-closure.py` **0**;
+the `FILE-SET-RETIREMENTS.tsv` rows from the earlier handovers (the 261 old per-(head,type) instance names, upstream's 21
+typed f16-f16 mma files, the retired `GGML_SCHED_EVENTS`, the 512-head build-order hoist); the two delivery predicates
+that live only in the carry chain placed in the blocks that own their files (`mmq_few_use_wmma()`, D112, in block 07's
+`mmq-few.cu`; and the `A242` warp-reduction arm's selection in `common.cuh` **if it is kept** -- D107 promotes it only on
+a measured win, which came back empty); `make-release.sh` + `validate-set.sh` green; `preserve.py` and
+`check-shlib-symbols.sh` green on the re-cut tree; then `scripts/fork-refresh.sh --build --gates --push` (personal fork
+only) and `scripts/build-containers.sh --verify-only` after the off-host worker has pushed the images.  **The `main`
+branch's two `README.md` edits are already in this branch** (`git log HEAD..main` empty) -- re-check at the cut.
+
+**Gate at the tip:** build `13067`; `preserve.py` PASS (per hop and on the refresh); `check-shlib-symbols.sh` **29/29**;
+all six text arms -- `1c5d32ac537d` (4B 1 GPU `-sm layer`), `1c5d32ac537d` (4B 3 GPU `-sm tensor`), `9d322259ff60` (27B
+2 GPU), `627b2ebd7792` (35B-A3B `-ncmoe 24` 2 GPU **and** 3 GPU `-sm tensor`), flint `8ec5510e801e` (`-sm layer`,
+`-sm relaxed-tensor`, and with `LLAMA_MOE_AMAX_SKIP=1`); prefill KLD **0.000000 / 100.000 %**; `FLASH_ATTN_EXT`
+**7721/7721**, `MUL_MAT` **2876/2876**, `MUL_MAT_ID` **1097/1097**, `MEAN`/`SOFT_MAX`/`SUM_ROWS` green (one device,
+`-j 8`); GPU faults clean; T-50's symbol check holds; no `fusion.cu`.
+
+**The one open finding is the maintainer's, not a stop: `TODO` #410** -- `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate
+tests `!= LLAMA_SPLIT_MODE_TENSOR`, so seqpar declines under `-sm relaxed-tensor`; converting it would engage an
+unvalidated delivery feature, so it was left declining with a census line.
+
+## Where the ladder was at session 11's close (2026-12-01 — superseded by the section above)
+ — **`A196`-`A262` carried and green; SEVEN hops from the snapshot tip, no OPEN decision in the way**
 
 **`A256`-`A262` are carried, all `PASS`** (two unions, one port, four clean).  `carry` = **`1acb17eb1`**, tree
 **`a9d4c44da`**, build **`13052`**, clean, no `MERGE_HEAD`.
@@ -189,7 +236,14 @@ one path; re-extract + `touch` the changed files + `~/bin/build-llama-rocm` is ~
 the arm's only arch-specific behaviour is the width-64 path, which neither box reaches, and the delivery's own butterfly
 is unchanged.
 
-**Branch and state block for a cold session (verified at session-11 close, 2026-12-01):** `master` = `81a22ceb7`
+**Branch and state block for a cold session (verified at session-12 close, 2026-12-01):**  `master` = `81a22ceb7`
+(pristine; the ladder has REACHED it -- 0 commits remain) · `rebase-261130/carry` = **`83e57a260`**, tree
+**`0407e1800`** (the `0300` refresh on `A269`…`A196`), clean, green (`build 13067`), no `MERGE_HEAD` · last upstream
+commit carried **`81a22ceb7`** (`A269`) · `release.json` = **`v18-d35dc4d9e-r385`**, base `d35dc4d9e`, tree
+`2026bee3d` (**UNCHANGED** -- `patches/` and `release.json` move only at the next `B`) · the `A263`-`A269` merge commits
+are `97ba5a582`…`e6411480e` and the refresh is `83e57a260` · decisions CLOSED = D100-D112.
+
+**The superseded state at session-11 close:** `master` = `81a22ceb7`
 (pristine, never commit on it -- it IS the snapshot tip this ladder is climbing to) · `rebase-261130/carry` =
 **`1acb17eb1`**, tree **`a9d4c44da`**, clean, green (`build 13052`), no `MERGE_HEAD` · last upstream commit carried
 **`aa631e031`** (`A262`); **the next upstream commit is `9fde456d3`**, and **seven hops remain to `81a22ceb7`** ·
@@ -243,8 +297,9 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip: 1acb17eb1 (A262 ... A256 on A255 ...)
-git rev-parse rebase-261130/carry^{tree}          # a9d4c44da (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/carry          # the climb's tip: 83e57a260 (the 0300 refresh on A269 ... A196)
+git rev-parse rebase-261130/carry^{tree}          # 0407e1800 (NOT release.json.tree: an A-only section moves no patch)
+git rev-list --count --no-merges master ^rebase-261130/carry   # 0 -- the ladder is AT the snapshot tip
 git log --oneline -1 rebase-261130/a219-try        # the pre-fix A219 attempt: 8ec4700e2
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts

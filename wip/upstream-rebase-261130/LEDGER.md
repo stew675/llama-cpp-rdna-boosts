@@ -668,3 +668,77 @@ not evidence about a kernel the *model* exercises on shapes the matrix does not 
 fixed by the test file, not by the model's `n_embd`/`n_tokens`), and an op that is correct at every tested shape can
 still corrupt a run.  The instrument that worked was the same-seed greedy text on a K-quant model, on the box that
 ships -- and, once it moved, a 1-bit selector on the new dispatch (T-46's rule).
+
+## Hop 4 — the last seven hops, `A263`-`A269` (2026-12-01, session 12): the ladder reaches the snapshot tip
+
+| hop | step | upstream | what | files | preserved | gates | notes |
+|---|---|---|---|---|---|---|---|
+| 4 | A263 | `9fde456d3` | metal : one thread per row for soft_max and sum_rows on short rows (#33189) | 6 (+125/-6) | `PASS` | `PASS` (H0 + op matrix) | clean (Metal device/ops/impl + two `.metal` kernels; none is a delivery seam).  The one overlap file is `tests/test-backend-ops.cpp` and it is upstream's single new row `test_mean(GGML_TYPE_F32, {4, 37, 2, 3})` -- **read against the delivery's `test_mean` declaration, not upstream's** (T-51): the constructor is `(type, ne, permute = false, slice = false)`, unchanged by the delivery, so the row is right as written (a *padded* `test_flash_attn_ext`-style parameter drift is what T-51 warns about).  `MEAN`/`SOFT_MAX`/`SUM_ROWS` re-run green.  `carry` -> **`97ba5a582`**, tree `39f4bb379` |
+| 4 | A264 | `f6621d0ad` | vendor : update stb-image-2.34 (#33337) | 2 (+23/-9) | `PASS` | (batch verdict below) | clean (vendored `stb_image.h` + the sync script; no delivery surface).  `carry` -> **`0595761ef`**, tree `d1d107ac1` |
+| 4 | A265 | `89bfabaf8` | jinja : fix replace filter with count=0 (#33319) | 2 (+25/-1) | `PASS` | (batch verdict below) | clean, **hunk read** (the delivery carries no delta in `common/jinja/`): the guard becomes `count != 0 && old != new`, i.e. jinja/Python `str.replace(..., 0)` semantics (replace nothing).  `carry` -> **`caaf451be`**, tree `cffe022ff` |
+| 4 | A266 | `808d1fed5` | bert : support Sentence Transformers dense output projections (#33280) | 3 (+21/-0) | `PASS` | (batch verdict below) | clean, **hunk read**: `src/models/bert.cpp` gains `dense_2_out_layers` (`TENSOR_NOT_REQUIRED` when `n_embd_out() == n_embd`); the delivery has no delta in that file.  `carry` -> **`0cb234156`**, tree `4f0c5b6da` |
+| 4 | A267 | `2924a0e26` | common : fix Qwen3-ASR transcription context placement (#33075) | 3 (+77/-2) | `PASS` | (batch verdict below) | clean, **hunk read**: `common/chat.cpp`/`chat.h` are upstream's whole here (`git diff 2924a0e26 HEAD --` on both is EMPTY, so no delivery line moved), and the `common_chat_prompt_preset` comment change is commentary on two fields whose defaults do not move.  `carry` -> **`af3e1c80b`**, tree `0149078a5` |
+| 4 | A268 | `a346a49f8` | model: add get_yarn_attn_factor (#33314) | 6 (+66/-32) | `PASS` | `PASS` (H0 build + shlib) | **UNION, one conflict region in `src/llama-model.cpp`** -- pure adjacency misalignment, not a semantic one: the delivery's `mtp_draft_vocab_ids_follow_merge_order` + `llama_model::mtp_draft_vocab_get` block is inserted exactly where upstream puts its new `llama_model::get_yarn_attn_factor`, so git paired them.  Both kept: the delivery block closes with its own brace and upstream's virtual lands after it, before `get_rope_freq_base`.  `src/llama-context.cpp` has **no delivery delta** in the yarn block, so upstream's `cparams.yarn_attn_factor = model.get_yarn_attn_factor(cparams)` + shortened cancellation comment land verbatim, and the arithmetic is unchanged for every arch: the base body is the moved inline code, and the `DEEPSEEK2` special case becomes `llama_model_deepseek2::get_yarn_attn_factor` (returns `1.0f` exactly where the old branch set `mscale = mscale_all_dims`).  `deepseek32.cpp` still reads `hparams.rope_yarn_log_mul` in its own graph code and is untouched by both shapes.  `llama-model.h`/`models.h`/`deepseek2.cpp`/`olmo2.cpp` auto-merged additively (declaration + the two overrides, both defined).  `carry` -> **`7ac6d3525`**, tree `ae4536dac` |
+| 4 | A269 | `81a22ceb7` | webgpu: mat-vec workgroup size by row length (#33308) | 1 (+42/-2) | `PASS` | `PASS` (batch verdict below) | clean (the WebGPU shader library header only -- out of the delivery's validation scope, no shared dispatch).  **This is the pinned snapshot tip: 0 upstream commits remain** (`git rev-list --count --no-merges master ^rebase-261130/carry` = 0).  `carry` -> **`e6411480e`**, tree **`02f6bc237`** |
+
+**`A263`-`A269` verdict (2026-12-01, session 12): six CLEAN, one UNION, all `PASS` -- and the ladder is at the tip.**
+Whole-set build green at the tip (`~/bin/build-llama-rocm`, the `all` profile, **`build 13066`, `commit e6411480e`**,
+rebuilt *after* the commits per T-11); `preserve.py` **PASS on every hop separately** (0 lost / 0 renamed / 0 added; the
+876 UNREACHABLE tile instances remain the pre-existing `TODO` #403 dead weight); `check-shlib-symbols.sh` **29/29** at
+every hop; `check-gpu-faults.sh` clean on the kernel journal and every arm's log.  **All four text arms reproduce
+byte-identically:** `1c5d32ac537d` (4B Q8_0, 1 GPU `-sm layer`, 100 chars), `1c5d32ac537d` (4B, 3 GPU `-sm tensor`,
+100 chars), `9d322259ff60` (27B UD-Q4_K_XL, 2 GPU `-sm layer`, 91 chars) and `627b2ebd7792` (35B-A3B Q8_0,
+`-ncmoe 24`, 2 GPU `-sm layer`, 89 chars, `MOE_EXPERT_HEATMAP=load`) **and** `627b2ebd7792` on the 3-GPU `-sm tensor`
+arm.  **Prefill logits:** `gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p 100.000 %** (base
+`a230-pre-default.kld`, README's `-0.000000` is the same read).  **Op matrix on ONE device with `-j 8`** (the harness
+change): `FLASH_ATTN_EXT` **7721/7721**, `MUL_MAT` **2876/2876**, `MUL_MAT_ID` **1097/1097**, `MEAN`/`SOFT_MAX`/`SUM_ROWS`
+green.  **T-50 re-checked at the tip:** `nm -D libggml-hip.so.1.1.1` still finds
+`ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse` and **no** `..._tile_shall_use_sparse`.  No `fusion.cu`/`fusion.cuh`
+in the tree.  `carry` -> **`e6411480e`**, tree **`02f6bc237`**.
+
+### Phase 2 -- `D108`'s refresh of `0300` at the tip (2026-12-01, session 12): two code refreshes, one measured boundary, one finding left to the maintainer
+
+| step | what | files | preserved | gates | notes |
+|---|---|---|---|---|---|
+| C-0300 | **block `0300` refresh (D108)** -- it stays TEMPORARY, is not retired and is not renumbered | 5 (+39/-13) | `PASS` | H0 (build 13067 @ `83e57a260`, shlib 29/29, all six text arms, KLD `0.000000` / 100.000 %, `FLASH_ATTN_EXT` 7721/7721, `MUL_MAT` 2876/2876, GPU faults clean) + the mode's own arms | see below.  `carry` -> **`83e57a260`**, tree **`0407e1800`** |
+
+**What the refresh is, and why each part was needed.**  `0300`'s relaxation was cut against upstream's split rule as it stood at
+`d35dc4d9e`; three things had moved by the snapshot tip.
+
+1. **The arch gate was a blank cheque.**  `llama_model_create`'s refusal tested `== LLAMA_SPLIT_MODE_TENSOR`, so
+   `-sm relaxed-tensor` skipped `llm_arch_supports_sm_tensor()` **entirely** -- every refused arch (ALiBi models, a
+   state tensor with no split state, an unsupported fused op, and the rows upstream added inside this delta:
+   `5a09582d8`'s RAON1, `dc8e7ebf5`'s single-device assignment does not touch it but the list did grow) was admitted
+   under the relaxed mode for reasons the mode does not relax.  Now `llm_split_mode_is_tensor_like()` gates both modes
+   and relaxed-tensor relaxes **exactly one row**, the MoE amax rescale's: the exception set is
+   `llm_arch_mmid_down_bf16()` (flint/mellum/mistral4/laguna -- the rows the list tags `[TAG_MOE_AMAX_SCALE]`), every
+   other refusal is kept, and the error names the mode that refused.  TENSOR's own behaviour is unchanged.
+   **Controls (2 devices):** flint + `relaxed-tensor` loads; flint + `tensor` still refuses **with** the amax hint;
+   **inkling2** (a refused, non-amax arch) + `relaxed-tensor` now reads
+   `LLAMA_SPLIT_MODE_RELAXED_TENSOR not implemented for architecture 'inkling2'` -- the arm that used to pass the
+   gate.  A `deepseek4` model (V4-Flash) is *not* on the list, so the relaxed mode legitimately proceeds there.
+2. **`llama-bench` has its own `-sm` parser and a `split_mode_str()` that `GGML_ABORT`s on an unknown mode.**  The
+   relaxation could therefore be neither parsed nor printed by the delivery's own bench instrument (`-sm
+   relaxed-tensor` was an invalid value, and a printed relaxed-mode row would have aborted).  Both now name the mode;
+   verified by running `-sm relaxed-tensor -p 8 -n 1` (the table's `sm` column reads `relaxed-tensor`).  The two
+   `src/llama.cpp` "needs >= 1 devices" errors likewise name the actual mode instead of always `TENSOR`.
+3. **The PER_DEVICE boundary is now written down and measured, not assumed.**  A temporary instrument (one
+   `fprintf` at each `PER_DEVICE` production plus one at the meta backend's single-device compatibility check;
+   removed, rebuilt, re-gated) read on **flint, 2 devices, `-sm relaxed-tensor`: 374 `PER_DEVICE` tensors produced at
+   their `POOL_1D` sites, and 0 nodes mixing a single-device (`NONE`) source with a `PER_DEVICE` one.**  So the mode's
+   mechanism is **non-vacuous** (T-10) and its consumers stay inside the layouts the meta backend already reconciles.
+   A speculative widening of the `all_axes_none_or_mirrored` check (admitting `PER_DEVICE` beside `NONE`) was written,
+   **measured as never firing, and reverted** -- the assert stays as the loud failure mode on the boundary, and the
+   enum comment in `ggml/include/ggml-backend.h` records the measurement.
+
+**No numeric movement:** flint `-sm layer` / `-sm relaxed-tensor` / `-sm relaxed-tensor LLAMA_MOE_AMAX_SKIP=1` all read
+**85 chars `8ec5510e801e`** (D108's byte-identical evidence holds at the refreshed tree), and H0 reads
+`1c5d32ac537d` (4B 1 GPU `-sm layer`), `1c5d32ac537d` (4B 3 GPU `-sm tensor`), `9d322259ff60` (27B 2 GPU) and
+`627b2ebd7792` (35B-A3B 2 GPU `-sm layer` **and** 3 GPU `-sm tensor`).  Prefill KLD `0.000000` / 100.000 % at
+`83e57a260`.
+
+**Reported to the maintainer, NOT changed (a `TODO` row):** `src/models/qwen4exp.cpp:201` gates the delivery's
+`LLAMA_SEQPAR` path on `model.split_mode() != LLAMA_SPLIT_MODE_TENSOR`.  The helper's own rule ("every *is this the
+tensor path?* check must use `llm_split_mode_is_tensor_like()`") says convert it, and the placement is identical under
+both modes -- but converting it would **engage a delivery feature on a mode it was never measured on**, so it keeps its
+declines-with-a-census default until the maintainer decides.  The relaxation is therefore unaffected either way.

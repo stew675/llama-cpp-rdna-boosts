@@ -119,6 +119,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **401** | the delivery's GDN rollback is **upstream's snapshot engine**; upstream replaced it (*GDN: use replay instead of rollback*, `d35dc4d9e`) and the 261130 re-base now carries **both**, with the snapshot path kept as the live one and upstream's replay behind `LLAMA_RS_REPLAY=1` (D102 option 1).  Replay is the cleaner mechanism and the delivery should probably move to it — but nobody knows its side effects on the delivery's own shapes (MTP/draft rollback, the chunked prefill kernel, `n_rs_batch`, the extra-state snapshots) | architecture / **new campaign** (delivery, scoped OUT of the 261130 re-base by the maintainer 2026-11-30) | **OPEN — needs its own campaign**: write `wip/gdn-replay-port/` (goal, the A/B plan, the rung list), then measure before changing a default. §401 |
 | **402** | **Vulkan's `GATED_DELTA_NET` claimed any snapshot count `K`** while its kernel writes ONE final state, so a `K > 1` op (the delivery's live rollback form) returned slots that were never written and a rollback would restore garbage.  Found while reviewing upstream `72cda4a22` at `A107` of the 261130 re-base; **pre-existing since r383**.  Gated (`op param 0 != 1 -> false`, so the scheduler places the op on the CPU) | cross-backend consistency (non-AMD, unvalidatable here) | **OPEN — validation owed**: on a Vulkan box, a delta-net model with `n_rs_seq > 0` must read the same text with the gate as on the CPU path.  `LEDGER.md` hop-2 finding F-1 |
 | **403** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register |
+| **410** | `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate tests `split_mode() != LLAMA_SPLIT_MODE_TENSOR`, so the delivery's sequence-parallel prefill declines under `-sm relaxed-tensor` even though the two modes place weights identically (`src/llama-impl.h`'s own rule says every *is this the tensor path?* check must use `llm_split_mode_is_tensor_like()`) | delivery feature / decision (block `0300`) | **OPEN -- the maintainer's call**: converting it *engages* an unvalidated delivery feature on a mode it was never measured on, so the refresh at the 261130 re-base (`wip/upstream-rebase-261130/`, `D108`) left it declining with a census message.  The instrument if it is to be enabled: a Flash-Next (`qwen4exp`) `-sm relaxed-tensor` arm against `-sm tensor`, same text + `gate-prefill-logits.sh` -- §410 |
 
 
 
@@ -824,3 +825,22 @@ the arm reachable.
 
 **Do not** resolve this by widening either guard to make the arm testable here: the arm's kernel body is
 `#ifndef GCN -> NO_DEVICE_CODE`, so on RDNA it is an abort, not a measurement (`TRAPS.md` T-50).
+
+## #410 — `LLAMA_SEQPAR` declines under `-sm relaxed-tensor`, and enabling it is a decision, not a cleanup
+
+**State.**  `src/models/qwen4exp.cpp` decides whether the delivery's sequence-parallel prefill engages with
+`model.split_mode() != LLAMA_SPLIT_MODE_TENSOR` → "not engaged, split mode is not -sm tensor".  Block `0300` adds
+`LLAMA_SPLIT_MODE_RELAXED_TENSOR`, which places the weights **identically** (one Meta device over the sub-devices), and
+`src/llama-impl.h` states the rule for exactly this: every *is this the tensor path?* check must call
+`llm_split_mode_is_tensor_like()`, never compare against one enum value.  Found at the `0300` refresh (`D108`,
+2026-12-01, `wip/upstream-rebase-261130/`).
+
+**Why it was not converted.**  The two modes are placement-identical, so the conversion is mechanically right — but
+the effect is that an **unvalidated** delivery feature (seqpar) starts running on a mode it has never been measured on.
+That is the delivery's "anything unmeasurable is OWED" rule applied the other way round: the safe state is the one
+that declines with a census line, not the one that silently enables.  It is a behaviour change to a delivery arm, so
+it is the maintainer's call rather than a re-base step.
+
+**If it is to be enabled**, the arm is: a Flash-Next (`qwen4exp`) model under `-sm relaxed-tensor` vs `-sm tensor`
+over the same device count — same-seed greedy text identical, `scripts/gate-prefill-logits.sh`, and the seqpar census
+line showing it engaged (it prints why it declines today, which makes the control free).

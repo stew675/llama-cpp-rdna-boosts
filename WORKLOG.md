@@ -16,6 +16,63 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261201.003 (no release) — the last seven hops (`A263`-`A269`) reach the snapshot tip, and `D108`'s `0300` refresh is done; the `B` re-cut is next and is NOT authorised yet
+
+Session 12.  No release artifact touched: `patches/` and `release.json` are still `v18-d35dc4d9e-r385` (D110 -- an
+`A`-only section moves no patch, and the `0300` refresh is a carry-chain change that the re-cut will attribute).
+
+**The ladder is at the tip.**  Seven hops carried: `A263` = `9fde456d3` (Metal short-row soft_max/sum_rows -- CLEAN, its
+one overlap file `tests/test-backend-ops.cpp` taking upstream's single `test_mean {4,37,2,3}` row, **read against the
+delivery's constructor rather than upstream's**, which is T-51's rule applied where it bit last session);
+`A264`/`A265`/`A266`/`A267` CLEAN (vendored stb-image, the jinja `count=0` fix, BERT dense projections, Qwen3-ASR
+context placement -- the last two read hunk by hunk, and `common/chat.{h,cpp}` read a delta of **zero** against
+upstream, so nothing of the delivery's moved); `A268` = `a346a49f8` (`get_yarn_attn_factor`) a **UNION** -- one
+conflict region in `src/llama-model.cpp` that is pure adjacency misalignment (the delivery's `mtp_draft_vocab` block
+sits exactly where upstream inserts the new virtual), both kept, and `src/llama-context.cpp` carries no delivery delta
+in the yarn block so upstream's refactor lands verbatim with identical arithmetic for every arch; `A269` = `81a22ceb7`
+(WebGPU) CLEAN.  `carry` = **`e6411480e`**, tree `02f6bc237`, and `git rev-list --count --no-merges master ^carry` = **0**.
+
+**`D108`'s `0300` refresh (Phase 2) found a real defect and closed it.**  `0300`'s arch gate tested
+`== LLAMA_SPLIT_MODE_TENSOR`, so `-sm relaxed-tensor` skipped `llm_arch_supports_sm_tensor()` **wholesale** -- every
+refused arch (ALiBi models, a state tensor with no split state, an unsupported fused op) was admitted under the relaxed
+mode for reasons it does not relax.  It now gates both modes through `llm_split_mode_is_tensor_like()` and relaxes
+exactly one row, the MoE amax rescale's (`llm_arch_mmid_down_bf16()`); controls: flint loads under relaxed-tensor, flint
+still refuses under `-sm tensor` *with* the amax hint, and `inkling2` (refused, non-amax) now refuses under
+relaxed-tensor with the mode named.  `llama-bench`'s own `-sm` parser and `split_mode_str()` (which `GGML_ABORT`ed on an
+unknown mode) never knew the mode, so the relaxation could not be measured with the delivery's own instrument; both do
+now.  A temporary probe then **proved the mode's mechanism non-vacuous**: on flint, 2 devices, 374 `PER_DEVICE` tensors
+are produced at their `POOL_1D` sites, and 0 nodes mix a single-device (`NONE`) source with a `PER_DEVICE` one -- so a
+speculative widening of the meta backend's compatibility check was **measured as never firing and reverted**, with the
+boundary recorded in the enum comment and the assert left as the loud failure mode (T-50's shape).  `0300` stays
+**TEMPORARY** and is not renumbered.
+
+**Gate (at `83e57a260`, tree `0407e1800`):** whole-set build green (`build 13067`), `check-shlib-symbols.sh` **29/29**,
+`preserve.py` PASS on every hop **and** on the refresh, all six text arms reproduce -- `1c5d32ac537d` (4B Q8_0, 1 GPU
+`-sm layer` **and** 3 GPU `-sm tensor`), `9d322259ff60` (27B UD-Q4_K_XL, 2 GPU), `627b2ebd7792` (35B-A3B `-ncmoe 24`,
+2 GPU `-sm layer` **and** 3 GPU `-sm tensor`), flint `8ec5510e801e` under `-sm layer`, `-sm relaxed-tensor` and
+`-sm relaxed-tensor LLAMA_MOE_AMAX_SKIP=1` -- prefill KLD **0.000000 / 100.000 %**, `FLASH_ATTN_EXT` **7721/7721**,
+`MUL_MAT` **2876/2876**, `MUL_MAT_ID` **1097/1097**, `MEAN`/`SOFT_MAX`/`SUM_ROWS` green, GPU faults clean.  T-50's symbol
+check still holds at the tip (no `..._tile_shall_use_sparse`, the mma one present); no `fusion.cu` in the tree.
+
+**One finding left to the maintainer (`TODO` #410).**  `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate tests
+`split_mode() != LLAMA_SPLIT_MODE_TENSOR`, so the delivery's sequence-parallel prefill declines under
+`-sm relaxed-tensor` although the two modes place weights identically.  Converting it is mechanically right by the
+helper's own rule but would **engage an unvalidated delivery feature** on a mode it was never measured on, so it keeps
+its declines-with-a-census default.
+
+**Where it stopped: Phase 3, the `B` re-cut (D110) -- NOT started, and it is a release action.**  It owes: `patches/`
+re-cut onto the new baseline with the tree oracle equal to `02f6bc237` (well, to the re-cut's own `T`) and
+`check-block-closure.py` 0; the `FILE-SET-RETIREMENTS.tsv` rows carried from the previous handovers (the 261 old
+per-(head,type) instance names, upstream's 21 typed f16-f16 mma files, the retired `GGML_SCHED_EVENTS`, the 512-head
+build-order hoist); placing the two delivery predicates that now live only in the carry chain into the blocks that own
+their files (`mmq_few_use_wmma()`, D112, block 07's `mmq-few.cu`; and the `A242` warp-reduction arm's selection in
+`common.cuh` if it is kept); `make-release.sh` + `validate-set.sh` green, `preserve.py` and `check-shlib-symbols.sh` green
+on the re-cut tree; then the fork branch refresh and the off-host images verified with `--verify-only`.  The `main`
+branch's two `README.md` edits are **already in** the campaign branch (`git log HEAD..main` is empty, `README.md`
+byte-identical), re-checked for the cut.
+
+---
+
 ## 261201.002 (no release) — `A256`-`A262` carried (two unions, one rename port, four clean): the ladder is at `A262`, seven hops from the snapshot tip
 
 Session 11 continued.  No release artifact touched: `patches/` and `release.json` are still `v18-d35dc4d9e-r385` (D110 —
