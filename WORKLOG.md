@@ -16,6 +16,20 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.036 (no release) — `A222` carried (the cached device type follows the delivery's forced-integrated rule)
+
+`rebase-261130/carry` = **`2070f5b84`**, tree `62af27888`, whole-set build green (`build 12970`): the `A222` merge
+(`002019745`, *CUDA: cache the device type at init* #33142) resolved in one place — upstream caches
+`devices[id].type` at init and reads it from `ggml_backend_cuda_device_get_type()`, the delivery ends its
+`#if defined(GGML_USE_HIP)/#else` block there and forces `integrated = false` off-HIP, so the cached type is derived
+from the delivery's own forced value (a `GGML_FORCE_NO_INTEGRATED` run must not still report an IGPU).  Behaviour
+neutral on this box.  H0 arms reproduce (`627b2ebd7792` / `1c5d32ac537d`), `MUL_MAT_FUSION` 1614/1614,
+`check-shlib-symbols.sh` 29/29, `preserve.py` PASS, no GPU fault.  Ledger row `PORT`.
+
+**Next: `A223`..`A229` (small), then `A230` = `786da8594` (*CUDA: consistent ncols2 selection for mma FA* #32626) —
+a dispatch PORT on the delivery's `switch_ncols2`/band rule, i.e. the `gate-prefill-logits.sh --family-switch`
+regime — then `D107` = `ec3dac264` (ord 242), which is OPEN.**
+
 ## 261130.035 (no release) — `A221`/D106 landed: upstream's scale is a post-pass, so no kernel learns new arithmetic, and the fused arms decline a scaled matmul
 
 **carry = `e1e307c98`**, tree `9234af422`, built green (`build 12968`).  Last upstream commit carried is `a38695013`

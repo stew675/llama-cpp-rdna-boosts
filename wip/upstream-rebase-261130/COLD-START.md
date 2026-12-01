@@ -13,9 +13,9 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 9) — **`A196`-`A221` are carried and green; the next hop is `A222` and the next stop is `D107` (ord 242)**
+## Where the ladder is right now (2026-11-30, session 9) — **`A196`-`A222` are carried and green; next `A223`..`A229`, then `A230` is a dispatch PORT, then `D107` (ord 242)**
 
-**`rebase-261130/carry` = `e1e307c98`**, tree `9234af422`, rebuilt green (`build 12968`), no `MERGE_HEAD`.  That is the
+**`rebase-261130/carry` = `2070f5b84`**, tree `62af27888`, rebuilt green (`build 12970`), no `MERGE_HEAD`.  That is the
 `A221` port (D106) on top of the `A220` merge (`15fcfc735`) on top of the `A219` merge (`8ec4700e2`) **plus two
 delivery-file commits**: the `A217` hardening (`fa36ef7ad` here, `668a8aee6` on the pre-`A219` chain -- the same diff, a
 different parent so a different id; a cross-check assert, no behaviour change) and the `A219` integration fix
@@ -72,11 +72,12 @@ upstream's scale pass is exact; the fused fast path is `TODO` #405).  Measured: 
 
 **Nothing is half-merged:** `carry` = `e1e307c98`, clean, rebuilt green, both H0 arms reproduced.
 `rebase-261130/a219-try` = `8ec4700e2` is the `A219` port's base and `rebase-261130/d106-port` now equals `carry`.
-**Next action: `A222` = `002019745` (ord 222), climbing to `D107` = `ec3dac264` (ord 242), which is OPEN.**
+**Next action: `A223`..`A229` (small), then `A230` = `786da8594` — a dispatch PORT (`switch_ncols2`/band rule, the
+`gate-prefill-logits.sh --family-switch` regime) — and then `D107` = `ec3dac264` (ord 242), which is OPEN.**
 
 **Branch and state block for a cold session (verified at session-8 close):** `master` = `81a22ceb7` (pristine, never
-commit on it) · `rebase-261130/carry` = **`e1e307c98`** (`A221` + `A220` + `A219` + the `A217` hardening + the `A219`
-integration fix), tree `e81739dc8`, green (`build 12966`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
+commit on it) · `rebase-261130/carry` = **`2070f5b84`** (`A222` + `A221` + `A220` + `A219` + the `A217` hardening + the
+`A219` integration fix), tree `e81739dc8`, green (`build 12966`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
 · `rebase-261130/a219-try` = **`8ec4700e2`** (the pre-fix `A219` attempt, kept as the port's base) ·
 `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
 `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =
@@ -113,8 +114,8 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip: e1e307c98 (A221 + A220 + A219 + the delivery commits)
-git rev-parse rebase-261130/carry^{tree}          # 9234af422 (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/carry          # the climb's tip: 2070f5b84 (A222 + A221 + ... + the delivery commits)
+git rev-parse rebase-261130/carry^{tree}          # 62af27888 (NOT release.json.tree: an A-only section moves no patch)
 git log --oneline -1 rebase-261130/a219-try        # the pre-fix A219 attempt: 8ec4700e2
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
