@@ -39,6 +39,9 @@
 #
 # Usage:
 #   ./gate-moe-promise.sh [--keep] [--no-faults] [--seq-only|--fault-only]
+#     --keep      keep the per-arm log directory even on a PASS (default: kept ON FAILURE, removed on pass --
+#                 the failure is the only trace of a one-off abort, so it must never be deleted with the run;
+#                 `TODO` #386 lost the `MOE_EXPERT_TAKEOVER_FAULT=1` arm's abort log to the default `mktemp`)
 #
 # Environment:
 #   LLAMA_SERVER   llama-server binary    (default: ~/llama.cpp/build-rocm/bin/llama-server)
@@ -58,7 +61,8 @@
 #   FAULT_PROMPT   fault prompt           (default: prompts/kld-corpus-35b-in-domain.txt)
 #   FAULT_NGEN     fault tokens           (default: 32)
 #   PORT           server port            (default: 18099)
-#   KEEPOUT        per-arm log dir        (default: mktemp -d)
+#   KEEPOUT        per-arm log dir        (default: mktemp -d; the path is printed and the directory is KEPT on
+#                                          any failure/abort -- `--keep` keeps it on a pass too)
 #   HEATMAP        MOE_EXPERT_HEATMAP     (default: load -- the prior is an INPUT; a writable one is rewritten per
 #                                          run, and the `fault` arm's text oracle is a specific prior's)
 #
@@ -99,7 +103,7 @@ for a in "$@"; do
         --no-faults)  NOFAULTS=1 ;;
         --seq-only)   SEQ_ONLY=1 ;;
         --fault-only) FAULT_ONLY=1 ;;
-        -h|--help)    sed -n '2,60p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,/^set -uo pipefail/p' "$0" | sed '$d'; exit 0 ;;
         *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
 done
@@ -109,9 +113,14 @@ mkdir -p "$KEEPOUT"
 DEVS=""
 SRV_PID=""
 
+# Keep the logs when anything went wrong (a FAIL, a usage/startup error, a signal), because the log is the only
+# evidence a fault left behind -- `TODO` #386: the `MOE_EXPERT_TAKEOVER_FAULT=1` arm aborted once (exit 134) and
+# the `mktemp` default removed the ONLY trace of it.  A pass keeps nothing unless `--keep` asks for it.
 cleanup() {
-    if [ "$KEEP" -eq 1 ]; then
-        echo "==> logs kept in $KEEPOUT"
+    local rc=$?
+    if [ "$KEEP" -eq 1 ] || [ "${fails:-0}" -gt 0 ] || [ "$rc" -ne 0 ]; then
+        echo "==> logs kept in $KEEPOUT (quote this path in a report: the abort, the exit status and the failing" \
+             "arm's census are only in there)"
     else
         rm -rf "$KEEPOUT"
     fi

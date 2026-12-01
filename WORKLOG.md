@@ -16,6 +16,23 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261201.009 (no release) -- six `TODO` rows closed: gate log retention, the image build context, `gate-seqpar`'s base message, the `gate-fused-probe-splits` split bound, three gates repointed off the retired tree, and the single-run text audit
+
+Repo-only session (`scripts/`, `.devops/`, docs).  The published release `v18-81a22ceb7-r400` is untouched: no
+`patches/`, `optional/`, `release.json`, `rdna-boosts-all.patch`, tag, fork branch or container build was changed,
+and `scripts/validate-set.sh` is green at the end (it materialises `.base` and re-applies the committed set, so a
+green run is the proof that nothing delivery-side moved).
+
+### `TODO` #386 -- `gate-moe-promise.sh` keeps the log of a failing arm
+
+The gate defaulted its per-arm directory to `mktemp -d` and removed it on exit, so the r369 ladder's one-off
+`MOE_EXPERT_TAKEOVER_FAULT=1` abort (exit 134, never reproduced) left no trace to diagnose.  The `trap` now keeps
+`$KEEPOUT` on **any** non-zero exit or any failed check and the summary prints the path; `--keep` is now only the
+"keep it on a PASS too" flag.  Exit-code semantics unchanged (0/1/2), `--help` reads the header by pattern instead
+of a line range so a header edit cannot truncate it.  Proven with a forced failure (`MODEL=/nonexistent.gguf
+--fault-only`): exit 1, `ref/log.txt` and the printed path survive, and the abort itself remains the recorded
+unknown it was -- a retention fix cannot explain a fault-injection abort.
+
 ## 261201.008 (release `v18-81a22ceb7-r400`) -- issues #404 and #406 answered and closed, the credit register gained its delivery-file form, and `TODO` #380 retired as unvalidatable
 
 **Issues #404 and #406 both replied to and closed** (the maintainer's instruction, 2026-12-01).  Each was verified
