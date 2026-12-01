@@ -11,13 +11,23 @@
 #     builds against -complete (<= 7.2.x) and -full (>= 7.14) base images;
 #   * -DGGML_HIP_RCCL=1, required by block 12's hybrid all-reduce on
 #     non-RDNA4 GPUs (the complete/full ROCm images ship librccl);
-#   * an AMDGPU_TARGETS default covering gfx1030 plus the RDNA3/3.5/4 set
-#     gfx1150 is Strix Point, validated 2026-10-05, issue #88); runtime
-#     dispatch means one binary serves every targeted GPU family.  gfx1030
-#     (RDNA2: RX 6800/6900, V620) is **best-effort / not validated on
-#     hardware** -- it is compiled in so RDNA2 owners get the generic boosts
-#     instead of `invalid kernel file`, issue #158; see README
-#     "Supported architectures" and CONTAINERS "RDNA2 (gfx1030)";
+#   * an AMDGPU_TARGETS default covering the whole matrix the delivery ships code objects for -- every
+#     family ROCm documents as supported, so a first kernel launch on any of them cannot fail with
+#     `ROCm error: invalid kernel file` (issue #404: a Phoenix APU, gfx1102, had no code object and
+#     the multimodal projector aborted; issue #158: RDNA2).  Runtime dispatch means one binary serves
+#     every targeted family.  The matrix:
+#         Instinct (CDNA)  gfx908 gfx90a gfx942 gfx950
+#         RDNA2            gfx1030
+#         RDNA3            gfx1100 gfx1101 gfx1102 gfx1103
+#         RDNA3.5          gfx1150 gfx1151 gfx1152 gfx1153
+#         RDNA4            gfx1200 gfx1201
+#     **Validated here:** gfx1201 (primary), gfx1151 and gfx1100.  gfx1030 is best-effort (issues
+#     #158/#214, see CONTAINERS.md "RDNA2"); the rest are compiled so the family works instead of
+#     aborting, and a report on them is informational, never a delivery gate.  Every name is in both
+#     ROCm lines' LLVM target list (7.14.1 and 10.2, checked), so one list serves both.
+#     **Cost:** the HIP TUs compile 15 ISA variants instead of 6, so a cold fat build is roughly
+#     1.5-2x longer; trim the list for a local smoke (--arch).  This is why the images are built
+#     off-host by the worker (CONTAINERS.md -> "Offload the image build to a worker").
 #   * OCI labels pointing at the delivery repo so GHCR links the package to
 #     the repository.
 
@@ -73,12 +83,10 @@ RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 ### Build image
 FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 
-# Unless otherwise specified, we make a fat build. This is tied to the
-# rocBLAS/hipBLASLt supported archs; the rdna-boosts set supports RDNA3
-# (gfx1100), RDNA3.5 (gfx1150/1151) and RDNA4 (gfx1200/1201), and carries
-# RDNA2 (gfx1030) best-effort (issue #158; see README/CONTAINERS). Trim this
-# list to your own GPU for a much faster build.
-ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1150;gfx1151;gfx1200;gfx1201'
+# Unless otherwise specified, we make a fat build: every family the delivery ships code objects for
+# (see the matrix in the header comment; issue #404, #158).  Trim this list to your own GPU for a much
+# faster build.
+ARG ROCM_DOCKER_ARCH='gfx908;gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
 
 # Set ROCm architectures (also consumed by the ROCm device library toolchain).
 ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}

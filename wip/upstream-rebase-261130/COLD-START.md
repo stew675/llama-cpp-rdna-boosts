@@ -37,6 +37,12 @@ proved the mode **non-vacuous** on flint (374 `PER_DEVICE` tensors, 0 `NONE`+`PE
 compatibility widening was measured as never firing and **reverted**.  `0300` stays **TEMPORARY**, not renumbered.
 Details: `LEDGER.md` §"Phase 2", `DECISIONS.md` D108.
 
+**Phase 3 has STARTED and is NOT finished** (`LEDGER.md` §"Phase 3 — in progress"): the `git am` probe met block
+`0000`'s 8 conflicted files, the run was aborted cleanly (`recut` = `81a22ceb7`), and the tooling + the two findings
+(a **split definition** across blocks `0000`/`0007` in `ggml.c`; 105 of 563 touched files moved upstream) are in
+`recut-tools/` and the ledger.  **The tree oracle is now `3f8f8aa25`** (`carry` = `34a97ca2f`).  Issue #406 (missing
+`<stdexcept>` in two delivery-added files) and the container arch matrix (issue #404, 15 arches) are DONE.
+
 **NEXT ACTION — Phase 3, the `B` re-cut at the tip (D110), for release `v18-81a22ceb7-r400` (`DECISIONS.md` D113:
 the revision is set explicitly -- `r386`-`r399` are never issued).  It is RELEASE-side work: report first, then wait.**  It owes
 `patches/` re-cut onto `81a22ceb7` with the tree oracle equal to the re-cut's own `T` and `check-block-closure.py` **0**;

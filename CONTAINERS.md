@@ -90,10 +90,34 @@ release label; treat their release as unknown.  When reporting a container
 issue, quote the `-<release>` tag or the `org.opencontainers.image.version`
 label, never a digest alone.
 
-The binaries are built for `gfx1030;gfx1100;gfx1150;gfx1151;gfx1200;gfx1201`
-(RDNA2 best-effort / RDNA3 / RDNA3.5 / RDNA4) with runtime dispatch, so one
-image serves every targeted GPU family. `server` exposes the HTTP API on
-`8080`, `light` is CLI-only, `full` adds the Python conversion tooling.
+The binaries are built for **15 architectures** with runtime dispatch, so one
+image serves every targeted GPU family:
+
+| family | arches | status |
+|---|---|---|
+| Instinct (CDNA) | `gfx908` `gfx90a` `gfx942` `gfx950` | compiled only, unvalidated here |
+| RDNA2 | `gfx1030` | best-effort; externally validated (V620) |
+| RDNA3 | `gfx1100` `gfx1101` `gfx1102` `gfx1103` | `gfx1100` supported; the rest compiled, unvalidated |
+| RDNA3.5 | `gfx1150` `gfx1151` `gfx1152` `gfx1153` | `gfx1150`/`gfx1151` supported; the rest compiled, unvalidated |
+| RDNA4 | `gfx1200` `gfx1201` | supported (primary validation arch) |
+
+The list lives in `.devops/rdna-rocm.Dockerfile` (`ARG ROCM_DOCKER_ARCH`) and every name is present in both
+ROCm lines' LLVM target lists (7.14.1 and 10.2), so one list serves both.  `build-containers.sh` logs the
+matrix it really built; `--arch LIST` overrides it for a smoke build.
+
+**Why the APU and Instinct rows are in the list.**  A device with no code object in the image aborts on its
+first kernel launch (`ROCm error: invalid kernel file`) -- issue #158 was RDNA2, and issue #404 was a Phoenix
+`gfx1102` iGPU used for a multimodal projector alongside a discrete card (vanilla upstream's list carried
+`gfx1101`/`gfx1102`, this delivery's did not).  Compiling the row costs build time, not correctness: the
+RDNA-only paths fall back at runtime, and `GCN` (which is what enables upstream's GCN sparse FA arm, block
+`0300`'s sibling at `A255`) is defined only for GCN4/GCN5 (`gfx803`/`gfx900`/`gfx906`/`gfx909`/`gfx90c`), so
+the CDNA rows are `CDNA1`-`CDNA4` and do not switch that arm on.
+
+**Cost.**  The HIP TUs compile 15 ISA variants instead of 6, so a cold fat build is roughly 1.5-2x longer.
+That is one more reason the release images are built off-host by the worker (see "Offload the image build to
+a worker"); a local smoke should pass `--arch gfx1201`.
+
+`server` exposes the HTTP API on `8080`, `light` is CLI-only, `full` adds the Python conversion tooling.
 
 ### Strix Point (gfx1150)
 

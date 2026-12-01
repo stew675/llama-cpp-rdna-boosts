@@ -87,14 +87,23 @@ re-base of the set onto that fork point and every later `rN` is a dated change r
 
 ### Supported architectures
 
-The set targets the **RDNA3 / RDNA3.5 / RDNA4** GPU families, with RDNA2 as best-effort:
+The set targets the **RDNA3 / RDNA3.5 / RDNA4** GPU families, with RDNA2 and Instinct (CDNA) compiled in:
 
 | family | arches | example parts | status |
 |--------|--------|---------------|--------|
-| RDNA 4 | `gfx1200`/`gfx1201` | RX 9060 XT, RX 9070 / 9070 XT, Radeon AI Pro R9700 | supported |
-| RDNA 3.5 | `gfx1150`/`gfx1151` | Strix Point / Strix Halo APUs | supported |
-| RDNA 3 | `gfx1100` | RX 7900 XTX/XT, RX 7800 XT, ... | supported |
+| RDNA 4 | `gfx1200`/`gfx1201` | RX 9060 XT, RX 9070 / 9070 XT, Radeon AI Pro R9700 | supported (primary validation arch) |
+| RDNA 3.5 | `gfx1150`-`gfx1153` | Strix Point / Strix Halo APUs, Krackan | `gfx1150`/`gfx1151` supported; `gfx1152`/`gfx1153` compiled, unvalidated |
+| RDNA 3 | `gfx1100`-`gfx1103` | RX 7900 XTX/XT, RX 7800/7700 XT, RX 7600, Ryzen Z1 / 780M APUs | `gfx1100` supported; `gfx1101`-`gfx1103` compiled, unvalidated |
 | RDNA 2 | `gfx1030` | RX 6800/6800 XT/6900 XT, Radeon Pro V620 | best-effort; externally validated (V620), not run in our fleet |
+| Instinct (CDNA) | `gfx908`, `gfx90a`, `gfx942`, `gfx950` | MI100, MI210/MI250, MI300X, MI350 | compiled only -- the RDNA-only paths fall back, and none is validated here |
+
+**"Compiled" is the point of the matrix, not a performance claim:** a code object for the family means the
+first kernel launch cannot fail with `ROCm error: invalid kernel file` on that device (issue #404 added the
+APU rows after a Phoenix `gfx1102` iGPU aborted a multimodal projection; issue #158 was the RDNA2 equivalent).
+Everything compiled but not validated runs the runtime-dispatched fallbacks, and a report from it is
+informational -- never a delivery gate.  The published container images carry all of these
+(`.devops/rdna-rocm.Dockerfile`), so a mixed pair such as a discrete RDNA4 card plus an APU iGPU works out
+of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 
 > **RDNA4 (gfx120x) sees the most benefit** — the WMMA flash-attn path, the chunked-GDN kernel, the k-quant
 > VDR boosts and block 12's internal all-reduce were all first built and validated there. As much of that work

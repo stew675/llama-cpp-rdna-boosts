@@ -47,8 +47,17 @@
 #   inserted lines are *reported*.  Use `--modified-too` for the whole-file sweep; read its output, it
 #   is not CI-clean by construction.
 #
-# WHAT IT IS NOT: a Windows compiler. It cannot see a missing `#include`, a type that differs under
-#   MSVC, or a `std::min<int64_t>` mangling clash (issue #217) -- those still need a build log.
+#   It also rejects a MISSING `<stdexcept>` in a file the delivery ADDS: a `std::runtime_error` (or any
+#   other `std::*_error`) needs that header, libstdc++ and libc++ happen to pull it in transitively through
+#   <string>/<stdexcept>-users and the MSVC STL does not, so the same file compiles here and fails there
+#   with `no member named 'runtime_error' in namespace 'std'` (issue #406: block 14's
+#   `src/llama-kv-region.cpp`; `src/llama-expert-gtt.cpp` had it too).  An EDITED upstream file is not
+#   judged: upstream's own exception use is upstream's include question, and a delivery line added beside
+#   it inherits whatever that file already does.
+#
+# WHAT IT IS NOT: a Windows compiler. It cannot see a type that differs under MSVC or a
+#   `std::min<int64_t>` mangling clash (issue #217) -- those still need a build log.  (A missing
+#   `#include` is only caught in the narrow, decidable form above.)
 #
 # Usage:
 #   ./check-windows-portability.sh [options]
@@ -175,12 +184,13 @@ fi
 
 echo "==> Windows portability scan: ${#SCAN[@]} $WINDOW C/C++ file(s) in $ROOT"
 
-ROOT="$ROOT" MASK_FILE="$MASK_FILE" python3 - "${SCAN[@]}" <<'PY'
+ROOT="$ROOT" MASK_FILE="$MASK_FILE" DIFF_FROM="$DIFF_FROM" python3 - "${SCAN[@]}" <<'PY'
 import os
 import re
 import sys
 
 root = os.environ["ROOT"]
+diff_from = os.environ.get("DIFF_FROM", "")
 
 # Unambiguous POSIX-only calls.  Deliberately NOT read/write/stat/rename/socket/usleep-as-a-name:
 # those are also member functions or local helpers (`ofs.write`, `buf.read`), so a textual lint
@@ -619,6 +629,49 @@ if macro_findings:
   Windows runner -- so a reporter's build log is otherwise the only detector.""" % names)
     sys.exit(1)
 
-print("    OK: %d file(s) scanned, no unguarded POSIX call, no windows.h keyword-macro collision and" % scanned)
-print("        no POSIX-only type name on a Windows-compiled line")
+# --- missing <stdexcept> in a file the delivery ADDS (issue #406) ------------------------------
+# Only an ADDED file is judged: an edited upstream file's exception use is upstream's include question.
+ADDED = set()
+import subprocess as _sp
+if not diff_from:
+    print("    note: no --diff-from window, so the <stdexcept> clause did not run")
+else:
+    try:
+        _out = _sp.run(["git", "-C", root, "diff", "--name-only", "--diff-filter=AC",
+                        diff_from + "..HEAD"], capture_output=True, text=True, check=True).stdout
+        ADDED = {l for l in _out.splitlines() if l}
+    except Exception:
+        ADDED = set()
+
+STD_ERRORS = re.compile(r"std::(runtime_error|invalid_argument|out_of_range|logic_error|length_error|"
+                        r"domain_error|overflow_error|range_error|underflow_error|ios_base::failure)\b")
+inc_findings = []
+for rel in sys.argv[1:]:
+    if not ADDED or rel not in ADDED:
+        continue
+    try:
+        src = open(root + "/" + rel, errors="replace").read()
+    except OSError:
+        continue
+    if not STD_ERRORS.search(src):
+        continue
+    if re.search(r"^\s*#\s*include\s*<stdexcept>", src, re.M):
+        continue
+    inc_findings.append(rel)
+
+if inc_findings:
+    print("FAIL: %d file(s) the delivery ADDS name a std::*_error without `#include <stdexcept>` --"
+          " this builds here and fails with the MSVC STL:" % len(inc_findings))
+    for rel in inc_findings:
+        print("  %s" % rel)
+    print("""
+  libstdc++/libc++ reach <stdexcept> transitively through the headers these files already include;
+  the MSVC STL does not, so `throw std::runtime_error(...)` is
+  `error: no member named 'runtime_error' in namespace 'std'` there (issue #406, block 14's
+  src/llama-kv-region.cpp; block 15's src/llama-expert-gtt.cpp had the same defect).  Add
+  `#include <stdexcept>` to the file -- it is a no-op on every other platform.""")
+    sys.exit(1)
+
+print("    OK: %d file(s) scanned, no unguarded POSIX call, no windows.h keyword-macro collision," % scanned)
+print("        no POSIX-only type name on a Windows-compiled line, and no <stdexcept> gap")
 PY

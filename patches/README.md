@@ -551,7 +551,7 @@ realignment, issue #272).
 |---:|---|---|
 | 1749 | `ggml/src/ggml-cuda/ggml-cuda.cu` | the engine's streamed-KV seams: the region provider's device side, the spill/attendance plumbing, the `d2h:` census |
 | 1093 | `common/fit.cpp` | the fit advisories: what a placement can buy, and the transport region's budget |
-| 712 | `src/llama-kv-region.cpp` | the provider: the growable region, the fixed-VRAM window (`get_n_kv_used`), the attendance pool's cell tables, the ring |
+| 712 | `src/llama-kv-region.cpp` | the provider: the growable region, the fixed-VRAM window (`get_n_kv_used`), the attendance pool's cell tables, the ring.  Needs `#include <stdexcept>` for its `throw`s: libstdc++/libc++ reach it transitively and the MSVC STL does not, so a Windows build fails without it (issue #406, [@Nyshone](https://github.com/Nyshone); the same defect was in `src/llama-expert-gtt.cpp`, and `scripts/check-windows-portability.sh` now fails on the class) |
 | 498 | `common/common.cpp` | the speculator's common half and the `-of` tag table |
 | 428 | `common/sampling.cpp` | the exact top-k fast path (and its penalty arm) |
 | 370 | `src/llama-expert-tier.cpp` | the expert tier's host side (shared with `0015`) |
@@ -577,7 +577,7 @@ fast path now reproduces a penalty).
 
 | lines | file | what it is |
 |---:|---|---|
-| 639 | `src/llama-expert-gtt.cpp` | the store: one registered `mlock`ed region, the shape decision against the budget, the arena + LFRU residency, the prefill stream |
+| 639 | `src/llama-expert-gtt.cpp` | the store: one registered `mlock`ed region, the shape decision against the budget, the arena + LFRU residency, the prefill stream.  Carries `#include <stdexcept>` for the same reason as block 14's provider (issue #406) |
 | 131 | `src/llama-expert-tier.cpp` | the placement call (`plan_gtt_expert_store`) the tier asks |
 | 10 | `tools/llama-bench/llama-bench.cpp` | the bench's `-lme` plumbing |
 

@@ -742,3 +742,48 @@ in the tree.  `carry` -> **`e6411480e`**, tree **`02f6bc237`**.
 tensor path?* check must use `llm_split_mode_is_tensor_like()`") says convert it, and the placement is identical under
 both modes -- but converting it would **engage a delivery feature on a mode it was never measured on**, so it keeps its
 declines-with-a-census default until the maintainer decides.  The relaxation is therefore unaffected either way.
+
+### Phase 3 — in progress (2026-12-01, session 12): the re-cut probe, two findings, and issue #406
+
+**The re-cut was STARTED and is NOT finished.**  `rebase-261130/recut` is back at `81a22ceb7` (clean, nothing half-applied:
+the `git am` was aborted per T-5).  Tooling for the next session is in `recut-tools/` (`resolve_single.py`,
+`resolve_delta.py`, `blockidx.json` — the file→blocks index).  **The tree oracle is now `3f8f8aa25`** (`carry` =
+`34a97ca2f`, after the #406 commit below), not the `0407e1800` the earlier rows quote.
+
+| step | what | files | preserved | gates | notes |
+|---|---|---|---|---|---|
+| C-406 | **issue #406** -- a missing `#include <stdexcept>` in two delivery-ADDED files | 2 (+2) | (see below) | build `13067`→ re-built green, shlib 29/29, 4B text `1c5d32ac537d` | see below.  `carry` -> **`34a97ca2f`**, tree **`3f8f8aa25`** |
+
+**Issue #406 ([@Nyshone](https://github.com/Nyshone)): a one-line include nobody on this box can miss.**  Block 0014's
+`src/llama-kv-region.cpp` threw `std::runtime_error` without `<stdexcept>`; libstdc++ and libc++ reach that header
+transitively through what the file already includes, the MSVC STL does not, so a Windows HIP build stops with
+`no member named 'runtime_error' in namespace 'std'`.  The audit the report prompted is decidable — *a file the delivery
+ADDS that names a `std::*_error` without the include* — and it found exactly one more, block 0015's
+`src/llama-expert-gtt.cpp`.  Both fixed; **`scripts/check-windows-portability.sh` now fails on the class** (added files
+only: an edited upstream file's exception use is upstream's include question), self-tested both ways — removing the
+include from `llama-kv-region.cpp` fails the gate, restoring it passes.  The gate's header said it could not see a
+missing `#include`; that is now narrowly false and the header says so.  Credit: `CONTRIBUTORS.md` row, `patches/README.md`
+notes on 0014 and 0015.
+
+**The re-cut probe's two findings (both must be handled at the cut).**
+
+1. **A split DEFINITION across two blocks, which no gate can see.**  `ggml/src/ggml.c`: **block `0000` adds the BODY of
+   `ggml_flash_attn_ext_add_kq_derived`** (comment, parameter list, body) **and block `0007` adds its one-line
+   signature.**  So the r385 set's block-`0000` tree is not a compilable translation unit, and nothing noticed — there is
+   no per-block build contract (r332) and `check-block-closure.py` asks about symbols, not about a definition's head.
+   It is the `T-2` class (`git merge-file` splitting a definition) surviving into a shipped patch.  The re-cut must put
+   the whole function in one block (`0007`, which also declares/uses it), which changes no byte of the final tree.
+2. **Block `0000` alone meets 8 conflicted files at the new base** (`ggml/cmake/common.cmake`, `ggml/include/ggml.h`,
+   `ggml/src/ggml-backend-meta.cpp`, `ggml/src/ggml-backend.cpp`, `ggml/src/ggml-sycl/ggml-sycl.cpp`, `ggml/src/ggml.c`,
+   `tests/test-alloc.cpp`, `tools/server/server-slot-sched.cpp`) — and 105 of the 563 files the set touches moved
+   upstream in the 190-commit delta.  Three of the eight are single-block files (take the oracle whole, mechanically);
+   the rest need the per-region treatment.  **Nothing is decided by this probe that a later session must honour** — it is
+   a size measurement plus the two findings above.
+
+**What the probe established for the next session.**  (a) `git am -3` with `merge.conflictStyle=diff3` gives the
+patch's own pre-image inside each conflict, which makes the delivery's delta replayable — `recut-tools/resolve_delta.py`
+does that for the mechanical majority (and refuses, loudly, the rest).  (b) A file touched by exactly ONE block can be
+taken from the oracle whole (`recut-tools/resolve_single.py` uses `blockidx.json` to decide) — that is PROCEDURE §3's
+"trim it back" rule made mechanical.  (c) An "upstream added the equivalent thing" conflict is decided by the oracle,
+not by preference: e.g. `server-slot-sched.cpp`'s `server_prompt_cache::load` already exists at the new base, so block
+0000 must NOT add its own copy — keep the current side.

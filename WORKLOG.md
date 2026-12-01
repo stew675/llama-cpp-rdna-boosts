@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261201.004 (no release) — issue #406 fixed (and gated), the container arch matrix widened to 15 arches, and the re-cut's first probe (two findings)
+
+Session 12, second batch.  `patches/` and `release.json` untouched; `carry` moved to **`34a97ca2f`** (tree
+`3f8f8aa25`), which is now the re-cut's tree oracle.
+
+**Issue #406 ([@Nyshone](https://github.com/Nyshone)) — a missing `#include <stdexcept>`, and the class behind it.**
+Block 0014's `src/llama-kv-region.cpp` throws `std::runtime_error` without the include: libstdc++/libc++ reach it
+transitively, the MSVC STL does not, so a Windows HIP build stops with `no member named 'runtime_error' in namespace
+'std'`.  The audit the report prompted is decidable — *a file the delivery ADDS that names a `std::*_error` without the
+include* — and found exactly one more, block 0015's `src/llama-expert-gtt.cpp`.  Both fixed, and
+**`scripts/check-windows-portability.sh` now fails on the class** (added files only), self-tested both ways: the gate
+fails when the include is removed and passes with it.  `CONTRIBUTORS.md` row + `patches/README.md` notes on 0014/0015.
+Build green, shlib 29/29, 4B text `1c5d32ac537d` unchanged.
+
+**Issue #404 — the container images now carry 15 architectures** (`.devops/rdna-rocm.Dockerfile`): Instinct
+`gfx908/90a/942/950`, RDNA2 `gfx1030`, RDNA3 `gfx1100-1103`, RDNA3.5 `gfx1150-1153`, RDNA4 `gfx1200/1201`.  Every name
+is in BOTH ROCm lines' LLVM target lists (7.14.1 and 10.2, checked with `-mcpu=help`), so one list serves both; the
+reason each row is there is the issue's own (a device with no code object aborts on its first kernel launch — #404's
+Phoenix `gfx1102` iGPU, #158's RDNA2), and `GCN` stays defined only for GCN4/GCN5, so the CDNA rows do **not** switch
+block `0300`'s neighbour (the `A255` sparse tile arm) on.  `build-containers.sh` now logs the matrix it really built
+(an arch-less build used to print no arch at all, which is what made "does this image carry gfx1102?" unanswerable),
+and `README.md`/`CONTAINERS.md` carry the matrix with each row's validation status.  Cost: 15 ISA variants instead of 6,
+~1.5-2x a cold fat build — one more reason the build stays off-host.
+
+**The re-cut was started and stopped cleanly (nothing half-applied).**  `rebase-261130/recut` is back at `81a22ceb7`;
+tooling is in `wip/upstream-rebase-261130/recut-tools/`.  Two findings, both `LEDGER.md` §"Phase 3":
+
+1. **A split definition across two blocks that no gate can see.**  `ggml/src/ggml.c`: block `0000` adds the BODY of
+   `ggml_flash_attn_ext_add_kq_derived` and block `0007` adds its signature line — so block `0000`'s own tree is not a
+   compilable TU, and nothing noticed (no per-block build since r332; the closure checker asks about symbols, not about a
+   definition's head).  It is the `T-2` class, in a shipped patch.  The cut must put the whole function in `0007`; no byte
+   of the final tree changes.
+2. **Block `0000` alone meets 8 conflicted files** (105 of the set's 563 files moved upstream in the 190-commit delta).
+   The probe's mechanics are recorded: diff3 conflicts make the delivery delta replayable, a single-block file can be
+   taken from the oracle whole, and an "upstream added the equivalent" conflict is decided by the oracle (e.g.
+   `server_prompt_cache::load` already exists at the new base, so block `0000` must not add a copy).
+
+**Still owed before the tag:** the 19-block re-cut + attribution (incl. the `0007` repair above, and the `A242` arm into
+block `0001`), the two optional artifacts re-cut (both currently FAIL to apply — verified), `make-patches`/`make-release`
+(`v18-81a22ceb7-r400`, D113), `validate-set.sh`, the H2 gate ladder, the fork refresh and the off-host images.
+
+---
+
 ## 261201.003 (no release) — the last seven hops (`A263`-`A269`) reach the snapshot tip, and `D108`'s `0300` refresh is done; the `B` re-cut is next and is NOT authorised yet
 
 Session 12.  No release artifact touched: `patches/` and `release.json` are still `v18-d35dc4d9e-r385` (D110 -- an

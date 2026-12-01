@@ -24,7 +24,10 @@
 #                      ghcr.io/stew675/llama-cpp-rdna-boosts)
 #   --rocm "7.14.1 10.2" ROCm release lines to build (7.2 is manual-only/slow)
 #   --arch LIST        AMDGPU_TARGETS override, e.g. gfx1201 for a fast smoke
-#                      build; default = the Dockerfile's full RDNA set
+#                      build; default = the Dockerfile's 15-arch matrix
+#                      (Instinct gfx908/90a/942/950, RDNA2 gfx1030, RDNA3
+#                      gfx1100-1103, RDNA3.5 gfx1150-1153, RDNA4 gfx1200/1201
+#                      -- issue #404, #158; see CONTAINERS.md)
 #   --targets "full light server"   image targets to build
 #   --push             push the built tags to the registry
 #   --prune            after a successful --push, remove the locally built
@@ -385,8 +388,16 @@ for v in $ROCM_LINES; do
         )
         [ -n "$ARCH" ] && barg+=(--build-arg "ROCM_DOCKER_ARCH=$ARCH")
 
+        # the Dockerfile's default matrix, read from the file so the log names what was really built
+        # (an arch-less build used to print no arch at all, which made "does this image carry gfx1102?"
+        # unanswerable from the worker's log -- issue #404)
+        arch_eff="$ARCH"
+        if [ -z "$arch_eff" ]; then
+            arch_eff="$(sed -n "s/^ARG ROCM_DOCKER_ARCH='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" "$DOCKERFILE" | head -1)"
+        fi
+
         echo
-        echo "==> [$v/$t] building (ROCm $rocm_version-$suffix${ARCH:+, arch $ARCH})"
+        echo "==> [$v/$t] building (ROCm $rocm_version-$suffix, arch ${arch_eff:-<Dockerfile default>})"
         echo "    tags: $tags"
         time "$ENGINE" build $NO_CACHE \
             -f "$DOCKERFILE" --target "$t" \
