@@ -65,6 +65,35 @@ row (which named `0017` as the TQ block) and `wip/CAMPAIGNS.md`'s promotion note
 **Nothing in `patches/` moved**: no patch was re-cut, `release.json` is untouched, and the r400 artifacts, tip and tree
 are unchanged.
 
+## 261201.008 (release `v18-81a22ceb7-r400`) — the wave64 compile fix lands as block 0007, so the 15-arch image matrix builds (tree `5e04a73fc`, tip `58ba27f88`)
+
+**What changed and why.**  The first r400 image build died at `gfx908` on `mmvf.cu`'s
+`static_assert(vblock % warp_size == 0 && nv > 1)` — true on a 32-wide wave only, but evaluated for **every** arch the
+TU is compiled for, so the RDNA2 wide-block fast path failed to instantiate on CDNA even though its launcher already
+tests `GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32` (an unreachable arm with a wave-width-dependent assert is exactly
+`TRAPS.md` T-50's shape).  **Block `0007` now asserts the invariant that holds everywhere** —
+`static_assert(vblock % 32 == 0, "bad vblock (a 32-multiple: the RDNA4 fast path's virtual-thread count)")` — and the
+wave32 requirement stays where it is enforced, in the launch predicate that reads the device.  No codegen change on
+any arch that can reach the path: the diff is one assert and its comment.
+
+**Verified before anything was re-tagged.**  The TU was compiled for `gfx908` on its own (`clang -x hip
+--offload-arch=gfx908 -c mmvf.cu`, rc 0) *before* the image matrix was re-run, then the whole set was rebuilt for
+`gfx1201`, `check-shlib-symbols.sh` read **29/29**, the coherence arm and the prefill-logit gate passed, and
+`validate-set.sh` came back green on the new tree.  `TODO` #416 records what is still owed: a **GCN behavioural** arm
+(no such box here), the five wave32 RDNA arches that are compiled but never *run* (`gfx1101-1103`, `gfx1152/1153`),
+and a sweep of `mmvf.cu`'s neighbour TUs for the same `warp_size`-dependent class.
+
+**The re-cut, and why every patch file moved.**  Amending block `0007` rewrote the 11 commits after it, so every
+patch's `From`/`index` line changed while only `0007`'s body did — verified mechanically (a `git diff` of each
+`.patch` filtered to real `+`/`-` lines leaves `0007` with the assert hunk and `0011`/`0012`/`0016` with hunk-offset
+`@@` lines only, because those blocks also carry `mmvf.cu` hunks whose line numbers shifted).  Both optional
+artifacts were re-cut onto the new default tree (`0100` tree `daf3c9939`, `0101` tree `0c6644069`, cumulative
+`97e6a870a`), all recorded by `make-release.sh`.  New state: tree **`5e04a73fc`**, canonical tip **`58ba27f88`**,
+19 commits from `81a22ceb7`, `validate-set.sh` green, `0 unexplained` in the file-set reconciliation.
+
+**The image matrix is the 15-arch set again** (`.devops/rdna-rocm.Dockerfile`, with the whole history in its comment:
+this is the second time that default moved today, and the reason is written down so it does not move a third time).
+
 ## 261201.007 (release `v18-81a22ceb7-r400`) — published: canonical tip corrected to `f25968831`, fork branch refreshed and proven, the container web stage fixed for upstream's new UI packages
 
 **Publish mechanics, in the order they were done.**

@@ -89,18 +89,19 @@ RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 ### Build image
 FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 
-# Unless otherwise specified, we make a fat build: every RDNA family the delivery ships code objects for
+# Unless otherwise specified, we make a fat build: every family the delivery ships code objects for
 # (see the matrix in the header comment; issue #404, #158).  Trim this list to your own GPU for a much
 # faster build.
 #
-# **WAVE64 (CDNA/Instinct) IS NOT IN THE DEFAULT SET AT r400**, and that is a recorded defect, not a
-# preference: `ggml/src/ggml-cuda/mmvf.cu`'s `static_assert(vblock % warp_size == 0)` / `assert(nv > 1)`
-# fire for the RDNA2 wide-block arms on a 64-wide wave, so `gfx908;gfx90a;gfx942;gfx950` do not compile
-# this tree at all (`96 % warp_size == 0`, `160 %`, `224 %`, `nv > 1`; hit by the r400 image build 2026-12-01).
-# The six arches below are the set r383's successful images used, so this is not a regression; widening it
-# again owes the mmvf guard fix first (`TODO` #416, which also lists the five RDNA arches -- gfx1101-1103,
-# gfx1152/1153 -- that are wave32 and should be safe but were not compiled by this release).
-ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1150;gfx1151;gfx1200;gfx1201'
+# **The wave64 (CDNA/Instinct) arches are IN since r400's second cut**, and this file's history is the reason the
+# comment is this long: the 15-arch matrix first failed to compile because `ggml/src/ggml-cuda/mmvf.cu` asserted
+# `vblock % warp_size == 0 && nv > 1` on its RDNA2 wide-block arms -- true on a 32-wide wave only -- and the assert
+# is evaluated for EVERY arch the TU is compiled for, so `gfx908` died even though the arm is unreachable there
+# (the launch predicate already tests `GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32`).  The assert now states the
+# invariant that is true everywhere (`vblock % 32 == 0`: the fast path's virtual-thread count), block 0007 carries
+# the fix, and `TODO` #416 records what is still owed -- a GCN **behavioural** arm (this repo has no box that can
+# run one) and the five wave32 RDNA arches noted there.
+ARG ROCM_DOCKER_ARCH='gfx908;gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
 
 # Set ROCm architectures (also consumed by the ROCm device library toolchain).
 ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}

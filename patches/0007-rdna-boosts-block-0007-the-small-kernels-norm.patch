@@ -1,4 +1,4 @@
-From f7e141d2bdb62ba7f6b6cbaeb2b0bc01cdce07b2 Mon Sep 17 00:00:00 2001
+From 201517105b8acb0b4d832fbf74441419ec7bea1a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/18] rdna-boosts: block 0007: the small kernels: norm,
@@ -59,7 +59,7 @@ Subject: [PATCH 07/18] rdna-boosts: block 0007: the small kernels: norm,
  ggml/src/ggml-cuda/mmq-few.cu                 |  18 +
  ggml/src/ggml-cuda/mmq.cu                     |   9 +
  ggml/src/ggml-cuda/mmq.cuh                    |   8 +
- ggml/src/ggml-cuda/mmvf.cu                    |   5 +
+ ggml/src/ggml-cuda/mmvf.cu                    |  16 +-
  ggml/src/ggml-cuda/mmvq-ksplit-body.inc       | 364 +++++++
  ggml/src/ggml-cuda/mmvq-moe.cu                |  17 +
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   2 +
@@ -111,7 +111,7 @@ Subject: [PATCH 07/18] rdna-boosts: block 0007: the small kernels: norm,
  tests/test-mtp-draft-vocab.cpp                |   1 +
  tests/test-recurrent-state-depth.cpp          | 363 +++++++
  tools/server/server-slot-sched.cpp            |   2 +
- 107 files changed, 7304 insertions(+), 2 deletions(-)
+ 107 files changed, 7314 insertions(+), 3 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -4571,7 +4571,7 @@ index e8621dc2f..cb39ec4a4 100644
          const ggml_tensor * src0_0 = nullptr, const ggml_tensor * src0_1 = nullptr,
          const ggml_tensor * ids_o = nullptr);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index c81623c95..57ee038f0 100644
+index c81623c95..e6a0b959e 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -2,6 +2,8 @@
@@ -4583,7 +4583,7 @@ index c81623c95..57ee038f0 100644
  #include "mmb.cuh"
  #include "mmf.cuh"
  #include "convert.cuh"
-@@ -518,6 +520,7 @@ static __global__ void mul_mat_vec_f(
+@@ -518,13 +520,23 @@ static __global__ void mul_mat_vec_f(
  // Warp w of block b takes rows (b*rows_per_block + w) + k*gridDim.x*rows_per_block.
  template <typename T, int ncols_dst, int vblock, int rows_per_block>
  __launch_bounds__(rows_per_block*ggml_cuda_get_physical_warp_size(), 1)
@@ -4591,7 +4591,24 @@ index c81623c95..57ee038f0 100644
          const T * x_ptr, const float * y_ptr, float * dst_ptr, const int ncols2, const int nrows,
          const int stride_row, const int stride_col_y2, const int stride_col_dst,
          const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
-@@ -1539,6 +1542,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     constexpr int nv        = vblock / warp_size;
+-    static_assert(vblock % warp_size == 0 && nv > 1 && nv <= warp_size, "bad vblock");
++    // `vblock` is this fast path's VIRTUAL thread count -- a 32-multiple (64..256) -- and the kernel is only ever
++    // LAUNCHED on a 32-wide wave: the dispatch in ggml_cuda_mul_mat_vec_f tests the physical warp size
++    // (`GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32`) alongside niter_best, the row count and the fusion state.
++    // The assert must therefore not relate vblock to THIS TU's wave width: the file is compiled once per
++    // AMDGPU_TARGET, so on a 64-wide wave (CDNA: gfx908/90a/942/950) `96/160/224 % 64 != 0` and `nv == 1` failed
++    // the instantiation for an arm that is already unreachable there -- which is what stopped the 15-arch image
++    // matrix (issue #404) at the first gfx908 compile (2026-12-01).  Expressing the invariant on vblock alone
++    // keeps the fast path compiled for every arch (it is genuinely reachable only on RDNA4/wave32) and keeps the
++    // wave32 requirement where it is enforced: the launch predicate, which reads the device.
++    static_assert(vblock % 32 == 0, "bad vblock (a 32-multiple: the RDNA4 fast path's virtual-thread count)");
+ 
+     const int lane        = threadIdx.x % warp_size;
+     const int channel_dst = blockIdx.y;
+@@ -1539,6 +1551,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
      ggml_tensor * sig  = cgraph->nodes[i + 1];
      ggml_tensor * mul  = cgraph->nodes[i + 2];
      ggml_tensor * add  = cgraph->nodes[i + 3];
@@ -4599,7 +4616,7 @@ index c81623c95..57ee038f0 100644
          return 0;
      }
      const ggml_tensor * w = gate->src[0];
-@@ -1554,6 +1558,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -1554,6 +1567,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
              gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||
              mul->ne[1] != nt || add->ne[0] > INT_MAX ||
              ggml_cuda_op_mul_mat_use_fwht(gate) ||

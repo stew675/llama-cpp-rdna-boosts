@@ -124,7 +124,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **412** | the shapes this box validates are **not bit-reproducible run to run**: two identical fresh processes differ at the last bit (Max KLD 4.9e-5, Mean 0.000000, top-p 100 %) and eight identical `-n 512` runs landed in four text basins | correctness / instrument (delivery) | **OPEN** — pre-existing (the r385 build reads 5.3e-5 on the same probe), survives every all-reduce chain, 1 GPU, `-fa off` and the GDN switches; the mechanism is unnamed and the MTP/purity gates are spread-aware since r400. **Do not read a single-run text difference at long length as evidence** — §412 |
 | **414** | `test-quant-type-selection` FAILS (gate 49): `Qwen3.6-27B 13/33 ftype sections`, `[MXFP4_MOE] override count mismatch: listed 402, matched 306`, per-tensor `expected mxfp4, got q8_0` on `attn_qkv`/`attn_gate`/`ssm_alpha`/`ssm_beta` | policy / test alignment (delivery) | **OPEN** — decide first whether those tensors *should* be q8_0 (then regenerate the snapshot **and** document the rule in `patches/README.md` block 0003) or the dispatch over-applies an override (then fix the code); do not regenerate before the decision — §414 |
 | **415** | `test-recurrent-state-depth` (both variants) fails **Phase C** — every `snapshots of a moved cell` arm reads `arm did not run (ok_plain=1 ok_moved=0)` — while Phases A and B pass | correctness / test (delivery) | **OPEN** (gate 49) — run it on a GPU build to decide defect vs a missing skip for a CPU-only configuration; the test has a history of Phase-B failures at large `n_rs_batch` (130-174), Phase C failing outright is new — §415 |
-| **416** | the RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave (`static_assert(96 % warp_size == 0)`, `160`, `224`, `nv > 1`), so the 15-arch image matrix (issue #404) died at the first `gfx908` compile | cross-arch build (delivery) | **FIXED for the compile at r400** — the assert is now on `vblock % 32` (the fast path's virtual-thread count) and the wave32 requirement stays in the launch predicate; the 15-arch matrix builds. **Owed**: a GCN behavioural arm (unvalidatable here) and the five wave32 RDNA arches that were never compiled (`gfx1101-1103`, `gfx1152/1153`) — §416 |
+| **416** | the RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave (`static_assert(96 % warp_size == 0)`, `160`, `224`, `nv > 1`), so the 15-arch image matrix (issue #404) died at the first `gfx908` compile | cross-arch build (delivery) | **FIXED for the compile at r400** — the assert is now on `vblock % 32` (the fast path's virtual-thread count) and the wave32 requirement stays in the launch predicate, so the 15-arch matrix builds (block 0007; the TU was compile-verified for `gfx908` first). **Owed**: a GCN **behavioural** arm (no such box here), the five wave32 RDNA arches that are compiled but never run (`gfx1101-1103`, `gfx1152/1153`), and a sweep of the neighbour TUs for the same `warp_size`-dependent class — §416 |
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port keeps `#403`; the two rows collided and a duplicate handle cannot be sorted or referenced) |
 
 
@@ -674,7 +674,7 @@ rather than a clean pass; Phase C failing outright is new to this row.
 as a real recurrent-state defect; if the CPU-only configuration cannot express a moved cell, the test needs a skip
 with a reason (the check's `--strict` form must still be honest).  Do not "fix" it by dropping the arm.
 
-## 416. The RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave — fixed at r400, which is what lets the 15-arch image matrix build (FOUND at r400 by the widened matrix)
+## 416. The RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave — the compile is FIXED at r400 (the 15-arch image matrix builds); what is owed is a GCN behavioural arm (FOUND at r400 by the widened matrix)
 
 **What.** `ggml/src/ggml-cuda/mmvf.cu`'s per-instantiation `static_assert(vblock % warp_size == 0)` and
 `assert(nv > 1)` fire for the RDNA2 wide-block arms (`vblock` 96/160/224, `nv == 1`) on **wave64**, so
@@ -687,15 +687,20 @@ It is **not** an r400 regression: no earlier release compiled a wave64 target (r
 arches), so nothing had exercised it.  It is also why r400's image default is the six RDNA arches again — the
 `Dockerfile`'s comment records it, and widening the matrix back is blocked on this row.
 
-**The work.** Guard the wide-block instantiations on the wave width (`#if` on the arch family in the TU's
-instantiation list, or a `static_assert`-safe `warp_size`-parameterised form) so a wave64 build compiles the arms it
-can and skips the ones it cannot — the same shape as `T-50`'s rule: make "inert on this arch" a **compile-time**
-property of the instantiation, not a runtime predicate.  Then re-widen the image matrix to the Instinct arches plus
-the five RDNA arches that are wave32 but were not compiled by r400 (`gfx1101`, `gfx1102`, `gfx1103`, `gfx1152`,
-`gfx1153`), and check `mmvf.cu`'s neighbour TUs (`mmvq.cu`, `mmq*.cu`, the BF16/WMMA arms) for the same class —
-`T-49`'s corollary says a tile that publishes a lane-0-only reduction unguarded is the same bug one level down.
-**A GCN box is required to validate behaviour** (this box cannot run one); the *compile* is the check that can be
-done here, and that is what found this.
+**Fixed in the same release, and how.**  The assert now states the invariant that is true on every arch —
+`static_assert(vblock % 32 == 0, ...)`, i.e. `vblock` is the fast path's VIRTUAL thread count — and the wave32
+requirement stays where it is enforced: the launch predicate, which reads the physical warp size
+(`GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32`).  Block `0007` carries it; the TU was compile-verified for `gfx908`
+on its own before the image matrix was re-run, and the 15-arch image default is back in
+`.devops/rdna-rocm.Dockerfile`.
+
+**Still owed.**  (1) A **GCN box** to run the arm: this repo has no gfx906-class device, so the compile is as far as
+validation goes here — the *behavioural* arm (a delta-net / FA model with `n_rs_seq > 0` and a decode on a wave64
+card) is the missing evidence, exactly `T-50`'s "owed, not passed".  (2) The five wave32 RDNA arches
+(`gfx1101`, `gfx1102`, `gfx1103`, `gfx1152`, `gfx1153`) are in the matrix and compile, but no release has *run* on
+them either.  (3) Sweep `mmvf.cu`'s neighbour TUs (`mmvq.cu`, `mmq*.cu`, the BF16/WMMA arms) for the same class —
+`T-49`'s corollary says a tile that publishes a lane-0-only reduction unguarded is the same bug one level down, and
+any `warp_size`-dependent static assert is the same shape as the one fixed here.
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 

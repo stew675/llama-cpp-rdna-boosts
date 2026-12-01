@@ -70275,7 +70275,7 @@ index 637e91363..1ae7885a3 100644
 +int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 +int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 600c92a8f..84113a9aa 100644
+index 600c92a8f..25dac24af 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -2,8 +2,12 @@
@@ -70430,7 +70430,7 @@ index 600c92a8f..84113a9aa 100644
      dst[tid*stride_col_dst + row] = value;
  
      if constexpr (!has_fusion) {
-@@ -447,6 +518,94 @@ static __global__ void mul_mat_vec_f(
+@@ -447,6 +518,103 @@ static __global__ void mul_mat_vec_f(
      }
  }
  
@@ -70449,7 +70449,16 @@ index 600c92a8f..84113a9aa 100644
 +        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
 +    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 +    constexpr int nv        = vblock / warp_size;
-+    static_assert(vblock % warp_size == 0 && nv > 1 && nv <= warp_size, "bad vblock");
++    // `vblock` is this fast path's VIRTUAL thread count -- a 32-multiple (64..256) -- and the kernel is only ever
++    // LAUNCHED on a 32-wide wave: the dispatch in ggml_cuda_mul_mat_vec_f tests the physical warp size
++    // (`GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32`) alongside niter_best, the row count and the fusion state.
++    // The assert must therefore not relate vblock to THIS TU's wave width: the file is compiled once per
++    // AMDGPU_TARGET, so on a 64-wide wave (CDNA: gfx908/90a/942/950) `96/160/224 % 64 != 0` and `nv == 1` failed
++    // the instantiation for an arm that is already unreachable there -- which is what stopped the 15-arch image
++    // matrix (issue #404) at the first gfx908 compile (2026-12-01).  Expressing the invariant on vblock alone
++    // keeps the fast path compiled for every arch (it is genuinely reachable only on RDNA4/wave32) and keeps the
++    // wave32 requirement where it is enforced: the launch predicate, which reads the device.
++    static_assert(vblock % 32 == 0, "bad vblock (a 32-multiple: the RDNA4 fast path's virtual-thread count)");
 +
 +    const int lane        = threadIdx.x % warp_size;
 +    const int channel_dst = blockIdx.y;
@@ -70525,7 +70534,7 @@ index 600c92a8f..84113a9aa 100644
  template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
  static void mul_mat_vec_f_switch_fusion(
          const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
-@@ -454,28 +613,50 @@ static void mul_mat_vec_f_switch_fusion(
+@@ -454,28 +622,50 @@ static void mul_mat_vec_f_switch_fusion(
          const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
          const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
          const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -70581,7 +70590,7 @@ index 600c92a8f..84113a9aa 100644
  
  }
  
-@@ -516,57 +697,110 @@ void launch_mul_mat_vec_f_cuda(
+@@ -516,57 +706,110 @@ void launch_mul_mat_vec_f_cuda(
  
      const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
  
@@ -70717,7 +70726,7 @@ index 600c92a8f..84113a9aa 100644
          } break;
          default:
              GGML_ABORT("fatal error");
-@@ -664,6 +898,174 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
+@@ -664,6 +907,174 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                   stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
                   nsamples_dst, ids_stride, stream);
              break;
@@ -70892,7 +70901,7 @@ index 600c92a8f..84113a9aa 100644
          default:
              GGML_ABORT("fatal error");
      }
-@@ -695,10 +1097,12 @@ static void mul_mat_vec_f_cuda(
+@@ -695,10 +1106,12 @@ static void mul_mat_vec_f_cuda(
  }
  
  void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -70906,7 +70915,7 @@ index 600c92a8f..84113a9aa 100644
      GGML_ASSERT(!ids ||  ids->type == GGML_TYPE_I32);
      GGML_ASSERT(         dst->type == GGML_TYPE_F32);
  
-@@ -763,6 +1167,23 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -763,6 +1176,23 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
          fusion_local.glu_op = fusion->glu_op;
          fusion_local.glu_limit = fusion->glu_limit;
      }
@@ -70930,7 +70939,7 @@ index 600c92a8f..84113a9aa 100644
  
      const int64_t s01 = src0->nb[1] / ts_src0;
      const int64_t s11 = src1->nb[1] / ts_src1;
-@@ -788,7 +1209,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -788,7 +1218,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
      switch (src0->type) {
          case GGML_TYPE_F32: {
              const float * src0_d = (const float *) src0->data;
@@ -70939,7 +70948,7 @@ index 600c92a8f..84113a9aa 100644
                  ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                  ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
          } break;
-@@ -801,12 +1222,12 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -801,12 +1231,12 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
          case GGML_TYPE_BF16: {
              const nv_bfloat16 * src0_d = (const nv_bfloat16 *) src0->data;
              if (src1->type == GGML_TYPE_BF16) {
@@ -70954,7 +70963,7 @@ index 600c92a8f..84113a9aa 100644
                  ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                  ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
          } break;
-@@ -1021,3 +1442,169 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
+@@ -1021,3 +1451,169 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
              return false;
      }
  }
