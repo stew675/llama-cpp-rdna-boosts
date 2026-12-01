@@ -89,10 +89,18 @@ RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 ### Build image
 FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 
-# Unless otherwise specified, we make a fat build: every family the delivery ships code objects for
+# Unless otherwise specified, we make a fat build: every RDNA family the delivery ships code objects for
 # (see the matrix in the header comment; issue #404, #158).  Trim this list to your own GPU for a much
 # faster build.
-ARG ROCM_DOCKER_ARCH='gfx908;gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
+#
+# **WAVE64 (CDNA/Instinct) IS NOT IN THE DEFAULT SET AT r400**, and that is a recorded defect, not a
+# preference: `ggml/src/ggml-cuda/mmvf.cu`'s `static_assert(vblock % warp_size == 0)` / `assert(nv > 1)`
+# fire for the RDNA2 wide-block arms on a 64-wide wave, so `gfx908;gfx90a;gfx942;gfx950` do not compile
+# this tree at all (`96 % warp_size == 0`, `160 %`, `224 %`, `nv > 1`; hit by the r400 image build 2026-12-01).
+# The six arches below are the set r383's successful images used, so this is not a regression; widening it
+# again owes the mmvf guard fix first (`TODO` #416, which also lists the five RDNA arches -- gfx1101-1103,
+# gfx1152/1153 -- that are wave32 and should be safe but were not compiled by this release).
+ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1150;gfx1151;gfx1200;gfx1201'
 
 # Set ROCm architectures (also consumed by the ROCm device library toolchain).
 ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}

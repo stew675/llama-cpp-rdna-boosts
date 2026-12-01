@@ -959,3 +959,26 @@ rather than a clean pass; Phase C failing outright is new to this row.
 **The work.** Run it on a GPU build (the arm may need a device-side cell move) and, if it fails there too, treat it
 as a real recurrent-state defect; if the CPU-only configuration cannot express a moved cell, the test needs a skip
 with a reason (the check's `--strict` form must still be honest).  Do not "fix" it by dropping the arm.
+
+## #416 — the RDNA2 wide-block `mmvf` arms do not compile on a 64-wide wave, so the Instinct arches are out of the image matrix (FOUND at r400 by the widened matrix)
+
+**What.** `ggml/src/ggml-cuda/mmvf.cu`'s per-instantiation `static_assert(vblock % warp_size == 0)` and
+`assert(nv > 1)` fire for the RDNA2 wide-block arms (`vblock` 96/160/224, `nv == 1`) on **wave64**, so
+`gfx908;gfx90a;gfx942;gfx950` fail to compile the tree:
+`error: static assertion failed due to requirement '96 % warp_size == 0': bad vblock`, `'160 % ...'`, `'224 % ...'`,
+`'nv > 1'` (the r400 container build, 2026-12-01, ROCm 7.14.1-full).  The blocks are valid only when
+`warp_size == 32`, which is every RDNA arch and no CDNA one.
+
+It is **not** an r400 regression: no earlier release compiled a wave64 target (r383's images were the six RDNA
+arches), so nothing had exercised it.  It is also why r400's image default is the six RDNA arches again — the
+`Dockerfile`'s comment records it, and widening the matrix back is blocked on this row.
+
+**The work.** Guard the wide-block instantiations on the wave width (`#if` on the arch family in the TU's
+instantiation list, or a `static_assert`-safe `warp_size`-parameterised form) so a wave64 build compiles the arms it
+can and skips the ones it cannot — the same shape as `T-50`'s rule: make "inert on this arch" a **compile-time**
+property of the instantiation, not a runtime predicate.  Then re-widen the image matrix to the Instinct arches plus
+the five RDNA arches that are wave32 but were not compiled by r400 (`gfx1101`, `gfx1102`, `gfx1103`, `gfx1152`,
+`gfx1153`), and check `mmvf.cu`'s neighbour TUs (`mmvq.cu`, `mmq*.cu`, the BF16/WMMA arms) for the same class —
+`T-49`'s corollary says a tile that publishes a lane-0-only reduction unguarded is the same bug one level down.
+**A GCN box is required to validate behaviour** (this box cannot run one); the *compile* is the check that can be
+done here, and that is what found this.
