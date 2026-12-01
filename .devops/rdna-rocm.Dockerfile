@@ -63,21 +63,27 @@ FROM docker.io/node:$NODE_VERSION AS web
 ARG APP_VERSION
 
 # UI layout: pre-r328 trees had `tools/ui/` (one directory); from r328 (llama.cpp
-# `919794500`) the embedded UI is `ui/apps/chat` (the app) plus `ui/lib/ui` and
-# `ui/lib/voice` (the sources it compiles), copying upstream's own
-# `.devops/cuda.Dockerfile` web stage.  The output stays `ui/apps/chat/dist`, which
-# is `scripts/ui-assets.cmake`'s Priority-1 pre-built path; a container built from
-# a pre-r328 tree is not supported by this file (`TODO` #352).
+# `919794500`) the embedded UI is `ui/apps/chat` (the app) plus the workspace packages under
+# `ui/lib/` that it compiles from source, copying upstream's own `.devops/cuda.Dockerfile` web
+# stage line for line.  **Keep those two lists in step**: r400's tree added `ui/lib/harness` and
+# `ui/lib/huggingface` (`@ggml-org/llama-harness`, `@ggml-org/llama-huggingface`) and the r400
+# image build failed on exactly that (`UNLOADABLE_DEPENDENCY: Could not load
+# ../../lib/harness/src/index.ts`) until the COPY lines below were added -- the failure is in the
+# *web* stage only, 20 s in, and it has nothing to do with the delivery.  The output stays
+# `ui/apps/chat/dist`, which is `scripts/ui-assets.cmake`'s Priority-1 pre-built path; a
+# container built from a pre-r328 tree is not supported by this file (`TODO` #352).
 WORKDIR /app/ui/apps/chat
 
 COPY ui/apps/chat/package.json ui/apps/chat/package-lock.json ./
 RUN npm ci
 
 COPY ui/apps/chat/ ./
-# the app compiles Llama UI and Llama Voice from their sources next to it
+# the app compiles Llama UI, Llama Voice, the harness and Llama Hugging Face from their sources next to it
 COPY ui/lib/ui/package.json /app/ui/lib/ui/package.json
 COPY ui/lib/ui/src/lib/ /app/ui/lib/ui/src/lib/
 COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
+COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
+COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
 RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 ### Build image
