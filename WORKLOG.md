@@ -33,6 +33,41 @@ of a line range so a header edit cannot truncate it.  Proven with a forced failu
 --fault-only`): exit 1, `ref/log.txt` and the printed path survive, and the abort itself remains the recorded
 unknown it was -- a retention fix cannot explain a fault-injection abort.
 
+### `TODO` #385 -- the fused-probe split bound is derived from the LAYOUT (and the MTP arm needed a drafter term)
+
+The gate's `SPLITS_MAX` was 1 on a single device or a tensor split and `NGPU+1` on a layer split -- calibrated on a
+dense graph, so a `-ncmoe` host-expert arm (a legitimate 144) could never pass.  `ggml_backend_sched_get_n_splits()`
+counts maximal same-backend node RUNS, i.e. the number is a property of the LAYOUT, so the bound is now derived from
+it instead of raised:
+
+| layout (Flash-Next IQ4_NL, the gate's default model, measured 2026-12-01) | worst `splits` | derivation |
+|---|---|---|
+| 1 device, dense | 1 | the unchanged r307 rule |
+| 3 devices `-sm layer`, dense | 4 | the unchanged r307 rule (`NGPU+1`) |
+| 1 device, `-ncmoe 48` | 144 | `3 x 48` |
+| 1 device, `-ncmoe 56` | 144 | `3 x 48` -- the model has 48 expert layers, so `-ncmoe` CLAMPS (`splits_cpu_layers` clamps too: an unclamped 56 would hand out 24 segments of blind headroom) |
+| 3 devices `-sm layer`, `-ncmoe 24` | 74 | `2 + 3 x 24` |
+| 3 devices `-sm layer`, `-ncmoe 48` | 146 | `2 + 3 x 48` |
+| 1 device, `-ncmoe 48` + the MTP drafter | 147 | `3 x 48 + 3` -- the draft head's own offloaded layer, which is why `SPLITS_DRAFT_LAYERS` is a LAYER and not part of the slack |
+
+`SPLITS_MAX = device_segments (0 single-device/tensor, NGPU-1 layer split) + 3 x (offloaded layers + the drafter's)
++ 1`.  The offloaded count comes from `-ncmoe`/`--n-cpu-moe`, clamped by the model's layer count; the drafter is
+`--spec-type draft*` or, for a `--log` arm, the log's own `loading draft model` line (a `--log` arm has no command
+line, so the log is the only description of its layout -- and a log whose layout cannot be described is told to say
+so).  Overrides: `SPLITS_MAX`, `SPLITS_CPU_LAYERS`, `SPLITS_SLACK`.
+
+**Proof, three ways.** (1) The negative test still fails: the r307-shaped dense log at `splits = 25` against a bound
+of 1.  (2) Synthetic host-expert logs one segment over the bound still fail (`76` against `-ncmoe 24`'s 75; `149`
+against the drafter arm's 148), so the bound did not become decorative.  (3) Both requested live runs **PASS**: the
+`-ncmoe 48 -lme mirror -ot per_layer_token_embd.*=CPU` arm on one device with all seven arms (bound 145, and 148 for
+the two MTP arms -- worst 144/147), and the dense 3-device `-sm layer` arm with all seven (bound 4, worst 4).  Logs:
+`~/.cache/rdna-boosts/gates/logs/gate-fused-probe-splits-r401-{ncmoe,dense}.log`.
+
+**One transient, recorded not chased:** the first `-ncmoe` run failed `fixture/deepseek4` (`test-llama-archs exited
+1`, one of its four tests), which reads `Summary: all 4 test(s) passed` standalone and passes in the repeat run.
+It is the same one-off class as `TODO` #386's abort; nothing in this change can affect the fixture (it only grades
+`splits`).
+
 ### `TODO` #377 -- `gate-seqpar`'s "no base" message, and the base it actually needed (a stale one, re-recorded)
 
 The row's premise was stale in one respect and right in another.  **Right:** a missing prefill-logit base read as a

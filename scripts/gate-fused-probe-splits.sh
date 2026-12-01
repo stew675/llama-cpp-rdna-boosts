@@ -205,6 +205,7 @@ info() { echo "INFO: $*"; }
 #         1 device  `-ncmoe 56`                    -> 144  = 3 x 48  (the model has 48 expert layers: ncmoe CLAMPS)
 #         3 devices `-sm layer` `-ncmoe 24`        ->  74  = 2 + 3 x 24
 #         3 devices `-sm layer` `-ncmoe 48`        -> 146  = 2 + 3 x 48
+#         1 device  `-ncmoe 48` + an MTP drafter      -> 147  = 3 x 48 + 3   (see the drafter term below)
 #     i.e. `SPLITS_PER_CPU_LAYER` (3) x the offloaded layer count + (NGPU - 1) on a layer split, 0 on one device or a
 #     tensor split, + `SPLITS_SLACK` (1) for a placement the derivation does not model (EVERY `-ot ...=CPU` tensor is
 #     not counted: measured 0 contribution for `per_layer_token_embd.*`, so the slack is one segment, not one per
@@ -212,10 +213,16 @@ info() { echo "INFO: $*"; }
 #     host-expert bound has ONE segment of headroom, so a refusal that costs two segments is still caught -- and on
 #     this arm the DECISIVE check is the CPU-placement assertion below, never the count.
 #
+#     **The drafter term.**  An MTP arm's graph carries ONE MORE offloaded layer than the same layout without a
+#     drafter -- the draft head's own routed FFN -- and the measurement is exact: 144 + 3 = 147, i.e.
+#     `SPLITS_DRAFT_LAYERS` = 1 layer at 3 segments.  Do not fold it into the slack: it is a layer, not noise, and
+#     an arm that runs a drafter is known from `--spec-type draft*` (or `arm_draft`).
+#
 # `SPLITS_MAX` overrides everything; `SPLITS_CPU_LAYERS` declares the offloaded layer count for a `--log` arm (which
 # has no `EXTRA_ARGS` to read it from); `SPLITS_SLACK` (default 1) is the headroom.
 SPLITS_PER_CPU_LAYER=3
 SPLITS_SLACK="${SPLITS_SLACK:-1}"
+SPLITS_DRAFT_LAYERS="${SPLITS_DRAFT_LAYERS:-1}"
 
 # The CPU-offloaded MoE layer count of a layout: the explicit override, else `-ncmoe`/`--n-cpu-moe` in EXTRA_ARGS,
 # CLAMPED to the model's layer count when the log says it (measured: `-ncmoe 56` on a 48-expert-layer model reads
@@ -237,19 +244,27 @@ splits_cpu_layers() { # $1 = a log (may be empty/absent)
 
 # The derived bound for one log.  `--log` arms and the live arms share this: a tensor split is recognised from the
 # Meta device the graph itself reports, so a layout the caller forgot to describe cannot silently get the wrong bound.
-splits_max_for() { # $1 = log
+splits_max_for() { # $1 = log  $2 = 1 if the arm runs a drafter ("" = derive from EXTRA_ARGS)
     if [ -n "${SPLITS_MAX:-}" ]; then echo "$SPLITS_MAX"; return; fi
-    local n_cpu device_segments=0
+    local n_cpu device_segments=0 draft="${2:-}"
     n_cpu="$(splits_cpu_layers "$1")"
     if [ "$n_cpu" -eq 0 ]; then
         if [ "$NGPU" = 1 ]; then echo 1; else echo $((NGPU + 1)); fi
         return
     fi
+    if [ -z "$draft" ]; then
+        # `--spec-type draft*` on the command line, or the log's own "loading draft model" line (a `--log` arm has
+        # no command line to read: the log is the only description of the layout it was produced from)
+        case " $EXTRA_ARGS " in
+            *"spec-type draft"*) draft=1 ;;
+            *) if grep -q "common_speculative_load_model: loading draft model" "$1" 2>/dev/null; then draft=1; else draft=0; fi ;;
+        esac
+    fi
     if ! grep -q "creating a Meta device" "$1" 2>/dev/null; then
         device_segments=$((NGPU - 1))
         [ "$device_segments" -lt 0 ] && device_segments=0
     fi
-    echo $((device_segments + SPLITS_PER_CPU_LAYER * n_cpu + SPLITS_SLACK))
+    echo $((device_segments + SPLITS_PER_CPU_LAYER * (n_cpu + draft * SPLITS_DRAFT_LAYERS) + SPLITS_SLACK))
 }
 
 CHECKS=()
@@ -264,8 +279,8 @@ AUDITED_PROBES=(
     "fused top-k mask"
 )
 
-grade_log() { # tag logfile [want_splits]
-    local tag="$1" log="$2" want_splits="${3:-1}"
+grade_log() { # tag logfile [want_splits] [draft]
+    local tag="$1" log="$2" want_splits="${3:-1}" draft="${4:-}"
     if [ ! -s "$log" ]; then
         fail "$tag: no log at $log"
         return
@@ -278,7 +293,7 @@ grade_log() { # tag logfile [want_splits]
     fi
     if [ "$want_splits" = 1 ]; then
         local worst bound
-        bound="$(splits_max_for "$log")"
+        bound="$(splits_max_for "$log" "$draft")"
         worst="$(sed -nE 's/.*sched_graph_realloc: graph reallocation: .*splits = ([0-9]+).*/\1/p' "$log" | sort -n | tail -1)"
         worst="${worst:-0}"
         if [ "$worst" -gt "$bound" ]; then
@@ -535,7 +550,7 @@ for arm in $ARMS; do
     envs="$(arm_env "$arm")"
     if [ "$envs" = "ERROR" ]; then fail "unknown arm '$arm'"; continue; fi
     run_arm "$arm" "$port" "$envs" || continue
-    grade_log "$arm" "$KEEPOUT/$arm.log"
+    grade_log "$arm" "$KEEPOUT/$arm.log" 1 "$(arm_draft "$arm")"
 done
 
 text_of() {
