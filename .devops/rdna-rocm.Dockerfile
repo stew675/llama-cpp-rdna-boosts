@@ -93,8 +93,8 @@ FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 # (see the matrix in the header comment; issue #404, #158).  Trim this list to your own GPU for a much
 # faster build.
 #
-# The default is the **eleven wave32 RDNA** arches this delivery ships code for.  Two facts set it, and both are
-# worth keeping next to the list because this line has moved twice in one release:
+# The default is r383's proven six plus `gfx1102` (the arch issue #404 names).  Three facts set it; this line has
+# moved three times in one release, which is exactly why the reasons are written down here:
 #
 #  1. wave64 (CDNA/Instinct: gfx908/90a/942/950) is OUT -- not for correctness, but because a **fat object does not
 #     link**: building all fifteen arches puts every arch's device image in the same TU object (~8 GB of sections)
@@ -106,7 +106,10 @@ FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 #     `gfx1102` report) IS satisfied by the list below.
 #  2. the compile-side blocker that came first (`mmvf.cu`'s wave-width static assert) is FIXED in block 0007, so
 #     adding a wave64 arch back is now a linker question only.
-ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
+# The set is r383's PROVEN six (they linked and ran) plus `gfx1102`, the arch issue #404 reports as missing from the
+# published images.  The five-arch widening to 11 wave32 RDNA arches is the next step and it needs the arch-group
+# split (`TODO` #418), because a fat object big enough to hold them all does not link -- see the note above.
+ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201'
 
 # Set ROCm architectures (also consumed by the ROCm device library toolchain).
 ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}
