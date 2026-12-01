@@ -938,7 +938,7 @@ is where that has to be decided.
 (`668a8aee6`, a cross-check assert with no behaviour change) -- and the A219 attempt is preserved for the decision on
 **`rebase-261130/a219-try`** = `8ec4700e2`.  Nothing is half-merged.
 
-## D112 — upstream's WMMA few-row MMQ is a win on RDNA3_5 and WRONG on RDNA4, and the op matrix cannot see it  ·  **OPEN**
+## D112 — upstream's WMMA few-row MMQ is a win on RDNA3_5 and WRONG on RDNA4, and the op matrix cannot see it  ·  **DECIDED 2026-11-30 (the maintainer): option 1, restrict the arm to RDNA3_5; the RDNA4 layout follow-up is `TODO` #406**
 
 **Where.**  `A239` = `8d19519d4` (*HIP: few-row MMQ with WMMA for RDNA3.5*, #32224), carried as `c8d13d576` and then
 **un-carried**: `carry` was rewound to `d1d25ba48` (`A238`) and the attempt is preserved on
@@ -991,10 +991,37 @@ recorded op oracle for this area -- reads **all green** with the defect live, on
 that saw it was the model text arm on a K-quant model.  So this hop needs (a) a text arm on a K-quant model in its
 gate set, and (b) `TODO` coverage rows for the RDNA4 few-row window, whatever is decided.
 
-**State.**  `carry` = **`d1d25ba48`** (`A238`), rebuilt green, 27B Q4_K_XL reads `9d322259ff60` again; the attempt is
-on **`rebase-261130/a239-try`** = `c8d13d576`; the two validated-tree copies are on `halo` under
-`~/rdna-rebase-a239/` (from `git archive` of both commits, one path, so a re-check is two incremental builds).
-**This entry is OPEN: the ladder stops at `A239`.**
+**THE DECISION (the maintainer, 2026-11-30): option 1 is the safest, and the RDNA4 layout follow-up is filed as
+`TODO` #406.**  So the hop is CARRIED with the arm kept for the architecture it was tuned and validated on, and the
+delivery's pre-hop behaviour preserved on the others.
+
+**LANDED (2026-11-30, session 10).**  `carry` = **`b64d45120`**: the `A239` merge (`c8d13d576`) + two delivery fixups:
+
+1. **`1910c84b8`** -- `mmq_few_use_wmma()` is **RDNA3_5 only** (`GGML_CUDA_CC_IS_RDNA3_5`); RDNA3_0 and RDNA4 fall
+   through to `ggml_cuda_mmq_few_min_ncols()`'s NVIDIA-only branch, which returns 0, so they keep the pre-#32224
+   selection exactly.  `GGML_CUDA_MMQ_FEW_WMMA` overrides the policy in both directions for the #406 investigation
+   (a diagnostic -- `DIAGNOSTIC.md` §37, with the `ENVIRONMENT.md` §37 pointer the two catalogues keep).
+   **Measured:** gfx1201 short prompt **`9d322259ff60`** (the `A135` reference, i.e. byte-identical to the pre-hop
+   build), the long prompt **`7868344f4cec`** -- measured on the pre-hop build in the same session and *identical*,
+   not merely coherent; gfx1151 keeps the win (n=4..8 at k=14336 read 103.5-106.7 us, the same as the unrestricted
+   build, against the pre-hop 130-234 us).
+2. **`b64d45120`** -- **a second, independent defect in the merge, found by `scripts/check-shlib-symbols.sh`:** git had
+   kept upstream's `static` `quantize_mmq_few_id_q8_1_cuda<src_t>` template and dropped the public wrapper that
+   selects `src_t`, so `mmq-few.cu`'s call had no definition and `libggml-hip.so.1.1.1` carried an undefined symbol
+   -- **18 of 29 libraries failed**, and the build, every arm and the whole op matrix were green (lld permits it in a
+   .so; only a consumer's `ld.bfd` link would break -- issue #353's class, `TRAPS.md` T-2/T-47's postscript).  The
+   wrapper is restored verbatim in substance; **29/29 now**, and 16/16 on `halo`'s own tree.  A T-2 sweep of
+   `quantize.cu` (every upstream function name present in the merged file) found nothing else missing.
+
+**Final gate on the landed tree (`b64d45120`, `build 13006`, gfx1201):** H0 **`1c5d32ac537d`** / **`627b2ebd7792`**;
+27B UD-Q4_K_XL `9d322259ff60`; `MUL_MAT` **2876/2876**, `MUL_MAT_ID` **1097/1097**; `check-shlib-symbols.sh`
+**29/29**; GPU faults clean.  On gfx1151: the kernel still fires (103-107 us at 4..8 columns), text
+`aa6691ba9089` unchanged, 16/16 libs resolve.
+
+**Carried forward:** `TODO` #406 owns the RDNA4 layout (first suspect: the quantizer writes
+`MMQ_FEW_WMMA_Q8_1_INT4` for both arches while the RDNA4 tile is `I_MAJOR`/`nv()==2`), an op oracle that covers the
+model's shapes, and RDNA3_0 measured at all; `GGML_CUDA_MMQ_FEW_WMMA=1` is its instrument.  `rebase-261130/a239-try`
+(`c8d13d576`) stays as the pre-fixup attempt.
 
 ## D110 — the hop's delivery identity: a re-base hop rewrites `release.json`, so what is it called?  ·  **DECIDED 2026-11-30 (the maintainer): the revision ADVANCES PER HOP**
 
@@ -1070,7 +1097,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
 | D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |
 | D111 | 219 | upstream's in-place recurrent-state read vs the delivery's GDN path | **DECIDED 2026-11-30 — option (b) (fix it properly), LANDED**: the delta is the *conv-state* read, and the delivery's GDN conv fold was half-declining (`snap=0` in place) so its store landed between the read and the conv; the fold now takes the write-back-to-that-row destination and the match declines entirely when it cannot — `gdn-conv.cu` only, no kernel change | `A219` = `7b74cb92d`, carried as `c62cbb381` |
-| D112 | 239 | upstream's WMMA few-row MMQ: 2.4x on RDNA3_5, degenerate on RDNA4, op matrix blind | OPEN | `A239` = `8d19519d4`, attempt `c8d13d576` |
+| D112 | 239 | upstream's WMMA few-row MMQ: 2.4x on RDNA3_5, degenerate on RDNA4, op matrix blind | **DECIDED 2026-11-30 — option 1: RDNA3_5 only; RDNA4 layout -> `TODO` #406**.  A second defect the same hop hid (a dropped `quantize.cu` wrapper, 18/29 shlibs) was found by `check-shlib-symbols.sh` and fixed | `A239` = `8d19519d4`, landed `b64d45120` |
 
 ### D108 — evidence found at `A238` (2026-11-30, session 10): upstream's single-device assignment does NOT subsume the relaxation
 

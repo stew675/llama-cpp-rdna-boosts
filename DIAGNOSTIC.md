@@ -986,3 +986,30 @@ which arm a number was taken in.
 `A071`) and `llm_graph_context`'s `build_amax_src1_f16`/`use_amax` site (block 06's MoE layer).  It is **not**
 covered by a release gate: reaching it needs an amax-arch model on a multi-device split, and the delivery
 validates none of those on this box — the arm is recorded here so a future measurement names it correctly.
+
+## 37. The few-row MMQ WMMA arm is RDNA3_5 only (`GGML_CUDA_MMQ_FEW_WMMA`), and what that costs RDNA4
+
+**What it is.**  Upstream's re-base commit `8d19519d4` (#32224, carried at `A239`) adds a 16x16x16 int8 **WMMA**
+few-row MMQ kernel (`mmq-few.cu`) for Q4_K/Q5_K/Q6_K/IQ4_NL at 3..16 src1 columns, and it also **moves a guard**:
+the whole few-row MMQ path had been compiled out on HIP, and it is now live on RDNA.  The delivery ships that kernel
+on **RDNA3_5 only** — the architecture it was tuned on, where it is correct and up to **2.4x** faster at 4..8
+columns.  On **RDNA4** (`gfx120x`) it is not shipped: it turns a delivery-validated Q4_K model's greedy text
+(`9d322259ff60`, 91 chars) into degenerate output while `test-backend-ops -o MUL_MAT` still reads **2876/2876**, and
+a 1-bit selector on the predicate restores the reference exactly (`INVARIANTS.md` `r386-wip`, `TODO` #406).  RDNA3_0
+shares RDNA3_5's fragment layout but is not measured on this fleet, so it is owed rather than assumed.
+
+**Why it is a diagnostic and not an end-user variable.**  The variable exists to *fight the default in both
+directions* while #406 is open: force the arm off anywhere (a bisect arm for a decode/verify difference) or force it
+on for the unvalidated arches (the instrument a layout fix is tested with).  Neither is a deployment configuration —
+the shipped answer on RDNA4/RDNA3_0 is the pre-#32224 selection, and on RDNA3_5 it is on.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_MMQ_FEW_WMMA` | **unset — RDNA3_5 only** | `0`: the WMMA few-row arm is off on **every** arch (the pre-`A239` kernel choice, i.e. MMQ/MMVQ).  Any nonzero value: on for **every** RDNA arch, RDNA3_0 and RDNA4 included — the arm `TODO` #406 needs |
+
+**Where it lands.**  `ggml/src/ggml-cuda/mmq-few.cu`, `mmq_few_use_wmma()`: the policy is read once, as a value
+(a cached `getenv()` pointer is unsafe on Windows).  With the predicate false on RDNA3_0/RDNA4,
+`ggml_cuda_mmq_few_min_ncols()` falls through to its NVIDIA-only branch, returns 0, and `ggml_cuda_should_use_mmq_few()`
+declines — so those arches keep exactly the selection they had before `A239`.  Not covered by a release gate: the
+gate for this area is the greedy text arm on a K-quant model, which is recorded in `DECISIONS.md` D112 because the op
+matrix cannot see the defect class.

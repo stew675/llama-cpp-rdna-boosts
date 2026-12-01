@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.038 (no release) — `A239` landed as a PORT on D112 option 1: the few-row WMMA arm is RDNA3_5 only, and the same hop hid a dropped definition that broke 18 of 29 shared libraries
+
+The maintainer took the safest option on `D112` (recorded there in substance): keep upstream's WMMA few-row MMQ
+kernel for the architecture it was tuned and validated on (RDNA3_5), leave RDNA3_0 and RDNA4 on the pre-hop selection,
+and follow the RDNA4 layout up as `TODO` #406.
+
+**What landed.**  `carry` = **`b64d45120`** = the `A239` merge (`c8d13d576`) + two fixups.
+
+* `1910c84b8` — `mmq_few_use_wmma()` is **RDNA3_5 only**.  With it false, `ggml_cuda_mmq_few_min_ncols()` falls
+  through to its NVIDIA-only branch and returns 0, so RDNA3_0/RDNA4 get exactly what they had before the hop; the
+  diagnostic `GGML_CUDA_MMQ_FEW_WMMA` overrides the policy in both directions for the #406 work (`DIAGNOSTIC.md` §37,
+  `ENVIRONMENT.md` §37 pointer).  On gfx1201 the 27B UD-Q4_K_XL short prompt is **`9d322259ff60`** (the `A135`
+  reference) and the long prompt **`7868344f4cec`** — the pre-hop build was rebuilt and measured in the same session
+  and is *identical* on both, so RDNA4 is restored, not merely made coherent.  On gfx1151 the kernel still fires and
+  keeps its win (n=4..8 at k=14336: 103.5-106.7 µs, the same as the unrestricted build, against the pre-hop
+  130-234 µs); text `aa6691ba9089` unchanged.
+* `b64d45120` — **a second, independent defect in that merge, and it was invisible to everything except
+  `scripts/check-shlib-symbols.sh`**: git kept upstream's `static quantize_mmq_few_id_q8_1_cuda<src_t>` and dropped the
+  public wrapper that selects `src_t`, so `mmq-few.cu`'s call had no definition and `libggml-hip.so.1.1.1` carried an
+  undefined symbol — **18 of 29 libraries failed**, with a green build, green H0 arms, a green `MUL_MAT` (2876/2876)
+  and a green `MUL_MAT_ID` (1097/1097).  lld permits an undefined symbol in a `.so`; only a consumer's `ld.bfd` link
+  would have broken (issue #353's class, `TRAPS.md` T-2 and T-47's postscript).  Wrapper restored; **29/29** here and
+  **16/16** on `halo`'s own tree.  A T-2 sweep of `quantize.cu` (every upstream function name present in the merged
+  file) found nothing else missing.
+
+**Final gate on the landed tree** (`build 13006`, gfx1201): H0 **`1c5d32ac537d`** / **`627b2ebd7792`**, 27B
+UD-Q4_K_XL `9d322259ff60`, `MUL_MAT` 2876/2876, `MUL_MAT_ID` 1097/1097, `check-shlib-symbols.sh` 29/29, GPU faults
+clean.  gfx1151: the kernel fires (a launch census proved it earlier), text unchanged, 16/16 libraries resolve.
+
+**The two lessons, both recorded where they belong.**  `INVARIANTS.md` `r386-wip`: a 2876-case op matrix does not cover
+the shapes a real model builds, so for a newly-reachable kernel the greedy text arm on a K-quant model, on the box
+that ships, is the oracle.  And `TRAPS.md` T-47's postscript earns its place a second time: a green build is not a
+green link — run `check-shlib-symbols.sh` on every hop, not when a signature changes.
+
 ## 261130.037 (no release) — `A223`-`A238` carried (7 clean + the `A230` and `A238` ports), and `A239` STOPS: upstream's WMMA few-row MMQ is a 2.4x win on RDNA3_5 and wrong on RDNA4, with `MUL_MAT` reading 2876/2876 green
 
 Session 10 of the re-base campaign (`wip/upstream-rebase-261130/`).  `carry` moved from `2070f5b84` (`A222`) to
