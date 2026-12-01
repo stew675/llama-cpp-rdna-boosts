@@ -106,10 +106,11 @@ FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 #     `gfx1102` report) IS satisfied by the list below.
 #  2. the compile-side blocker that came first (`mmvf.cu`'s wave-width static assert) is FIXED in block 0007, so
 #     adding a wave64 arch back is now a linker question only.
-# The set is r383's PROVEN six (they linked and ran) plus `gfx1102`, the arch issue #404 reports as missing from the
-# published images.  The five-arch widening to 11 wave32 RDNA arches is the next step and it needs the arch-group
-# split (`TODO` #418), because a fat object big enough to hold them all does not link -- see the note above.
-ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201'
+# The set is r383's PROVEN six plus `gfx1102` AND `gfx1103` -- the two arches issue #404 reports as missing from the
+# published images.  The remaining three wave32 RDNA arches (`gfx1101`, `gfx1152`, `gfx1153`) and the four CDNA ones
+# are a later widening; with `-mcmodel=large` in place the link no longer blocks them, so that is now a size/registry
+# decision rather than a build-breaker (`TODO` #418).
+ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201'
 
 # Set ROCm architectures (also consumed by the ROCm device library toolchain).
 ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}
@@ -161,6 +162,13 @@ COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 # partial build (or a later release whose sources mostly match) does not pay the
 # full recompile again.
 #
+# `-mcmodel=large` on the HIP compile is NOT a tuning knob, it is what makes a fat multi-arch image LINK:  with the
+# device images of every requested arch inside the objects, a host-side 32-bit PC-relative reference no longer reaches
+# its string literal and `ld.lld` fails with `relocation R_X86_64_PC32 out of range ... references '.L.str'`.  Measured
+# 2026-12-01 on `fattn-mma-f16-instance-bf16-bf16-ncols1_1-ncols2_8.cu`: without the flag that TU's object carries
+# **2389** `R_X86_64_PC32` relocations; with it, **0** (they become 64-bit absolute).  It affects HOST code only (the
+# launch stubs), so no kernel, no arch's device code and no arithmetic changes.
+#
 # The generator is CONDITIONAL on the base image (`TODO` #418): `-G Ninja` when `ninja` is on PATH, the default
 # Unix Makefiles otherwise, and the choice is echoed so a build log says which one ran.  **Measured 2026-12-01 in
 # the ROCm dev images this file builds on** (`podman run --rm docker.io/rocm/dev-ubuntu-24.04:{7.14.1,10.1.0}-full
@@ -181,6 +189,7 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
         -DGGML_NATIVE=OFF \
         -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
         -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
+        -DCMAKE_HIP_FLAGS="-mcmodel=large" \
         -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache \
         -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
