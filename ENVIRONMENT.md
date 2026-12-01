@@ -1003,9 +1003,9 @@ attribute a difference to that rescale. It is default-unset (the rescaling is ON
 depends on it; it also changes which `-sm` modes an amax architecture can take. This section exists only because
 the two catalogues share section numbers; it carries no end-user variable.
 
-## 37. The few-row MMQ WMMA arm (`GGML_CUDA_MMQ_FEW_WMMA`) — a diagnostic arm, not an end-user variable
+## 37. (pointer) `GGML_CUDA_MMQ_FEW_WMMA` — a diagnostic arm, not an end-user variable
 
-`GGML_CUDA_MMQ_FEW_WMMA` is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §37, **not here**: it overrides the
-per-architecture policy of upstream's few-row WMMA MMQ kernel (shipped on RDNA3_5 only, off on RDNA3_0/RDNA4), which
-is a bisect/follow-up instrument for `TODO` #406 and never a deployment setting. This section exists only because the
-two catalogues share section numbers; it carries no end-user variable.
+`GGML_CUDA_MMQ_FEW_WMMA` is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §34 (and its §34.1): it selects the
+upstream few-row MMQ WMMA arm, which the delivery ships on RDNA3_5 only (`DECISIONS.md` D112), and it exists to bisect
+a decode/verify-band difference or to test the RDNA4 layout (`TODO` #406).  Never a deployment setting.  This section
+exists only because the two catalogues share section numbers; it carries no end-user variable.

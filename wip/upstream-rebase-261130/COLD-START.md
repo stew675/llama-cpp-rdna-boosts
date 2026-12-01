@@ -25,7 +25,7 @@ PORT with two findings.**  It moves a guard, so the few-row path went live on RD
 was tuned for (gfx1151, `ssh halo`) it is correct and up to **2.4x** faster at n=4..8; on the delivery's PRIMARY arch
 (gfx1201) it turned the 27B UD-Q4_K_XL greedy text into degenerate output **with `MUL_MAT` reading 2876/2876 green**.
 `D112` was put to the maintainer, who took option 1 (safest): **the WMMA arm is RDNA3_5 only** and the RDNA4 layout
-follow-up is **`TODO` #406**, whose instrument is `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §37).  The same hop also
+follow-up is **`TODO` #406**, whose instrument is `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §34/§34.1).  The same hop also
 hid a **dropped definition** (18 of 29 shared libraries carried an undefined symbol while the build, every arm and
 the op matrix were green) -- `check-shlib-symbols.sh` found it and it is fixed; **run it on every hop, it is not
 optional**.

@@ -923,6 +923,32 @@ it (`unset = on`, `0` = off) and must say what turning it off restores, because 
 comparison can be anchored on.  A diagnostic must say what it makes observable and why the observation matters —
 a diagnostic that only prints is not worth a row.
 
+### 34.1 Where the re-base landed it (`A239`, D112) and what the width probe says on RDNA3_5
+
+The re-base carried upstream's commit (`8d19519d4`) at `A239`; it also **moves a guard** (the few-row MMQ path was
+compiled out on HIP, and it is now live on RDNA), so the arm had to be re-decided rather than merely re-applied.
+`DECISIONS.md` **D112**: the maintainer took the safest option, so the delivery ships the arm **on RDNA3_5 only**
+(`mmq_few_use_wmma()`), with RDNA3_0 and RDNA4 keeping the pre-`A239` selection, because on RDNA4 the arm turns a
+delivery-validated Q4_K model's greedy text degenerate while every `MUL_MAT` case passes (`TODO` #406 owns that
+layout).  **This variable is the override in both directions**: `0` = off on every arch (the r383 policy above, and
+the arm to compare against), a nonzero value = on for the unvalidated arches too (the instrument `TODO` #406 needs),
+unset = the shipped RDNA3_5-only policy.
+
+**The band invariant, measured again on gfx1151** (`test-logits-width-probe`, 27B Q6_K, `P=4096`, `ubatch=512`,
+`GGML_CUDA_MMB=0`, so only the `MUL_MAT` band is under test -- the §34 question, on the arch that now ships the arm):
+
+| arm | `width_purity` | worst `maxdiff_vs_W8` |
+|---|---|---|
+| `GGML_CUDA_MMQ_FEW_WMMA` unset (= **arm on** for RDNA3_5) | **FAIL** | 0.190838 |
+| `GGML_CUDA_MMQ_FEW_WMMA=0` (arm off) | **FAIL** | 0.206625 |
+
+So on this tree the arm is **neither the cause nor a worsening** of the band impurity: both arms fail, and the
+arm-off worst is the larger of the two.  The residual impurity is the **pre-existing, unattributed** item §34 records
+for the re-based tree (`CAMPAIGNS.md`'s `upstream-rebase-261129` row: "still owed ... FAIL 0.176501 with the arm off"),
+it is not `A239`'s, and closing it is `TODO` #398's other half.  Consequence for a future session: do not read "the
+arm is on" as "the band is pure" -- and when the band does become pure, this probe is the gate that says whether the
+arm may stay on (the W=1..8 row-0 logits must stop moving with the width).
+
 ## 35. The GDN rollback engine: snapshot (default) vs upstream's replay (`LLAMA_RS_REPLAY`), block 05 (re-base 261130, D102)
 
 **What it is.**  A delta-net/KDA model that rolls back (any speculative decode: `--spec-type draft-mtp`,
@@ -987,29 +1013,8 @@ which arm a number was taken in.
 covered by a release gate: reaching it needs an amax-arch model on a multi-device split, and the delivery
 validates none of those on this box — the arm is recorded here so a future measurement names it correctly.
 
-## 37. The few-row MMQ WMMA arm is RDNA3_5 only (`GGML_CUDA_MMQ_FEW_WMMA`), and what that costs RDNA4
+## 37. (pointer) `GGML_CUDA_MMQ_FEW_WMMA`
 
-**What it is.**  Upstream's re-base commit `8d19519d4` (#32224, carried at `A239`) adds a 16x16x16 int8 **WMMA**
-few-row MMQ kernel (`mmq-few.cu`) for Q4_K/Q5_K/Q6_K/IQ4_NL at 3..16 src1 columns, and it also **moves a guard**:
-the whole few-row MMQ path had been compiled out on HIP, and it is now live on RDNA.  The delivery ships that kernel
-on **RDNA3_5 only** — the architecture it was tuned on, where it is correct and up to **2.4x** faster at 4..8
-columns.  On **RDNA4** (`gfx120x`) it is not shipped: it turns a delivery-validated Q4_K model's greedy text
-(`9d322259ff60`, 91 chars) into degenerate output while `test-backend-ops -o MUL_MAT` still reads **2876/2876**, and
-a 1-bit selector on the predicate restores the reference exactly (`INVARIANTS.md` `r386-wip`, `TODO` #406).  RDNA3_0
-shares RDNA3_5's fragment layout but is not measured on this fleet, so it is owed rather than assumed.
-
-**Why it is a diagnostic and not an end-user variable.**  The variable exists to *fight the default in both
-directions* while #406 is open: force the arm off anywhere (a bisect arm for a decode/verify difference) or force it
-on for the unvalidated arches (the instrument a layout fix is tested with).  Neither is a deployment configuration —
-the shipped answer on RDNA4/RDNA3_0 is the pre-#32224 selection, and on RDNA3_5 it is on.
-
-| variable | default | what it does |
-|---|---|---|
-| `GGML_CUDA_MMQ_FEW_WMMA` | **unset — RDNA3_5 only** | `0`: the WMMA few-row arm is off on **every** arch (the pre-`A239` kernel choice, i.e. MMQ/MMVQ).  Any nonzero value: on for **every** RDNA arch, RDNA3_0 and RDNA4 included — the arm `TODO` #406 needs |
-
-**Where it lands.**  `ggml/src/ggml-cuda/mmq-few.cu`, `mmq_few_use_wmma()`: the policy is read once, as a value
-(a cached `getenv()` pointer is unsafe on Windows).  With the predicate false on RDNA3_0/RDNA4,
-`ggml_cuda_mmq_few_min_ncols()` falls through to its NVIDIA-only branch, returns 0, and `ggml_cuda_should_use_mmq_few()`
-declines — so those arches keep exactly the selection they had before `A239`.  Not covered by a release gate: the
-gate for this area is the greedy text arm on a K-quant model, which is recorded in `DECISIONS.md` D112 because the op
-matrix cannot see the defect class.
+`GGML_CUDA_MMQ_FEW_WMMA` is catalogued in **§34** (its §34.1 covers where the re-base landed it, `A239`/D112, and the
+gfx1151 width-probe control).  This section exists only because the two catalogues share section numbers and the
+delivery numbers its sections densely; it carries no variable of its own.

@@ -757,7 +757,7 @@ GATED_DELTA_NET_CACHE_FUSION 17/17**; H0 arms byte-identical **`627b2ebd7792` / 
 
 ---
 
-## D107 — upstream's HIP ddp sum-reduction vs the delivery's hybrid all-reduce  ·  **OPEN**
+## D107 — upstream's HIP ddp sum-reduction vs the delivery's hybrid all-reduce  ·  **DECIDED 2026-11-30 (the maintainer): option 1 — it becomes ANOTHER all-reduce ALGORITHM the delivery can select, the delivery's default stays the default, and promotion is conditional on a measured win at BOTH 2 and 3 devices**
 
 **Claim.**  `ec3dac264` (*HIP: implement a ddp path for sum reduction operator*, ord 242, 10 files) adds a
 HIP reduction path.  The delivery's block `0002` **replaces** the all-reduce with its hybrid HIP
@@ -773,6 +773,27 @@ needs a check that they do not both claim a graph.
 **What would settle it.**  The `tensor`-split arm is mandatory (`--sm tensor --device 0,1,2`): a single device
 has no comm layer, so a bare gate passes a broken arm.  Then `gate-prefill-logits.sh` and the 3-GPU text.
 **Where.**  The hop at ord 242.
+
+**THE DECISION (the maintainer, 2026-11-30).**  Option 1, in substance:
+
+* upstream's ddp sum path **lands as one more all-reduce ALGORITHM** in the delivery's existing algorithm selection
+  -- the same way the delivery's other all-reduce arms are chosen -- **not** as a replacement and **not** as a second
+  reduction layer competing for the same graph (which is option 2's hazard, and it is what the assertion in option 2
+  would have had to guard);
+* the delivery's **current default algorithm stays the default**; upstream's arm is reachable, off by default;
+* it is **promoted to the default only if it measures superior**, and the measurement is owed **per device count**:
+  what wins on 2 GPUs need not win on 3, so **both are measured** (`HIP_VISIBLE_DEVICES=0,1` and `0,1,2`, `-sm tensor`;
+  a single device has no comm layer and proves nothing).
+
+**What the hop owes, therefore** (this is the checklist the next session runs at `A242` = `ec3dac264`):
+1. the union itself: upstream's ddp sum arm beside the delivery's hybrid HIP all-reduce, selected by the delivery's
+   own condition, with the graph claiming exactly one of them (`trees_overlap`-style, not both);
+2. same-seed greedy text on **2 and 3 devices** `-sm tensor`, plus `gate-prefill-logits.sh` (an all-reduce arm is a
+   prefill change) and `check-shlib-symbols.sh`;
+3. a decode **and** prefill rate A/B per device count -- delivery default vs upstream's arm -- because "superior" is
+   the promotion criterion and it has to be a number, not an opinion (`llama-bench tg`/`pp` with `-t 8`, never in
+   parallel, `ROCBLAS_USE_HIPBLASLT=0` on a fresh-process comparison);
+4. the default only changes if (3) says so, and the record says which device count was measured and which was not.
 
 ---
 
@@ -1000,7 +1021,7 @@ delivery's pre-hop behaviour preserved on the others.
 1. **`1910c84b8`** -- `mmq_few_use_wmma()` is **RDNA3_5 only** (`GGML_CUDA_CC_IS_RDNA3_5`); RDNA3_0 and RDNA4 fall
    through to `ggml_cuda_mmq_few_min_ncols()`'s NVIDIA-only branch, which returns 0, so they keep the pre-#32224
    selection exactly.  `GGML_CUDA_MMQ_FEW_WMMA` overrides the policy in both directions for the #406 investigation
-   (a diagnostic -- `DIAGNOSTIC.md` §37, with the `ENVIRONMENT.md` §37 pointer the two catalogues keep).
+   (a diagnostic -- `DIAGNOSTIC.md` §34 and its §34.1 (this variable now has ONE policy section; do not add a second), with the `ENVIRONMENT.md` §37 pointer).
    **Measured:** gfx1201 short prompt **`9d322259ff60`** (the `A135` reference, i.e. byte-identical to the pre-hop
    build), the long prompt **`7868344f4cec`** -- measured on the pre-hop build in the same session and *identical*,
    not merely coherent; gfx1151 keeps the win (n=4..8 at k=14336 read 103.5-106.7 us, the same as the unrestricted
@@ -1017,6 +1038,15 @@ delivery's pre-hop behaviour preserved on the others.
 27B UD-Q4_K_XL `9d322259ff60`; `MUL_MAT` **2876/2876**, `MUL_MAT_ID` **1097/1097**; `check-shlib-symbols.sh`
 **29/29**; GPU faults clean.  On gfx1151: the kernel still fires (103-107 us at 4..8 columns), text
 `aa6691ba9089` unchanged, 16/16 libs resolve.
+
+**The band invariant, checked before close (`test-logits-width-probe`, gfx1151, 27B Q6_K, `P=4096`, `ubatch=512`,
+`GGML_CUDA_MMB=0`):** `width_purity=FAIL` **with the arm on** (worst `maxdiff_vs_W8` 0.190838) **and with it off**
+(0.206625) -- so on this tree the arm is neither the cause nor a worsening of the band impurity; the residual is the
+pre-existing, unattributed item `DIAGNOSTIC.md` §34 records for the re-based tree (`CAMPAIGNS.md`'s
+`upstream-rebase-261129` row: "still owed ... 0.176501 with the arm off").  That is why the landed predicate stands:
+the measurement that would forbid the arm inside the band (a *pure* band that the arm then splits) cannot be taken
+until the impurity itself is closed -- and when it is, this probe is the gate that decides whether the arm may stay
+on.  Recorded in `DIAGNOSTIC.md` §34.1 so it is not re-derived.
 
 **Carried forward:** `TODO` #406 owns the RDNA4 layout (first suspect: the quantizer writes
 `MMQ_FEW_WMMA_Q8_1_INT4` for both arches while the RDNA4 tile is `I_MAJOR`/`nv()==2`), an op oracle that covers the
@@ -1092,7 +1122,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | **DECIDED 2026-11-30 — option 1**: upstream's typed-instance mechanism with the delivery's behaviour re-expressed inside it; typed instances for BOTH families per the maintainer's priority (compile time accepted), T-30's two-instantiation loader preserved, the 134-shape A/B as the gate.  Port staged on `rebase-261130/d104-port` (`wip/upstream-rebase-261130/D104-PORT.md`); `carry` stays at `2ab780e9b` until it lands | — |
 | D105 | 183 | BF16 `src1` vs F32-only kernels | **DECIDED (option 1)** | `A183` = `d1cfc0a46` |
 | D106 | 221 | fp8/nvfp4 quant scales (42 files) | **DECIDED 2026-11-30 — correctness first: upstream's operand form, and a scaled matmul is NOT fused (the plain chain + upstream's scale post-pass is exact); the fused fast path stays `TODO` #405** | `A221` = `e1e307c98` |
-| D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
+| D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | **DECIDED 2026-11-30 — option 1: a new SELECTABLE all-reduce ALGORITHM, delivery default stays, promotion only on a measured win, measured at 2 AND 3 devices** | — (next: `A242` = `ec3dac264`) |
 | D108 | 269 | `0300` vs upstream's split rule | **DECIDED 2026-11-30 — option 1: the block stays TEMPORARY and is refreshed, it is not retired (and not promoted)**; the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
 | D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |
