@@ -265,3 +265,24 @@ invisible to the instruments the ladder had been using:
    is `T-10`'s vacuous pass wearing a different hat.
 Both are recorded as `DECISIONS.md` D112 (resolved: the arm is RDNA3_5 only, the RDNA4 layout is `TODO` #406) — the
 traps are the general form, and they apply to the rest of this ladder.
+
+**T-49 · Making a warp reduction `lane-0-only` silently makes every UNGUARDED shared-memory write of its result a
+write race (measured 2026-11-30 at `A242`).**  Upstream's `ec3dac264` adds an `only_lane0_is_used` template parameter
+to `warp_reduce_sum` and passes it at twelve call sites; at every site *every lane still executes* the code that
+publishes the value.  On wave32 that is invisible -- upstream's own impl returns the full butterfly's result for
+`width == 32` whatever the flag says, so all lanes agree and the race is benign.  On **wave64** (`width == 64`, where
+the flag finally changes the code) only lane 0 holds the sum, and `buf[tid/warp_size] = sum` becomes 31 lanes writing
+garbage into the slot lane 0 depends on.  Upstream fixed exactly this in `mmvf.cu` in the same commit (`if (tid %
+warp_size == 0)` before the write, its commit message says why) but left the two `mmvq` sites unguarded -- so this is
+a class, not a one-off.  **The rule: at every lane-0-only reduction, find the publish site and guard it to one write
+per warp** (`tid % warp_size == 0`), which is behaviour-identical on wave32 and the only correct form on wave64.  This
+box cannot run a wave64 arm, so the defect would have been invisible here until a CDNA user hit it (`GREEDY-PURITY.md`
+§20's cross-backend-consistency rule, applied to a reduction instead of a KV type).
+
+**T-49's corollary -- the promotion instrument.**  A reduction-order change is **text-blind**: the `A242` arm
+reproduced `1c5d32ac537d` / `627b2ebd7792` / `9d322259ff60` byte-identically at 1, 2 and 3 devices while its prefill
+KLD read **0.000643 / 98.980 %** against a base taken on the delivery's order (`-0.000000` / `100.000 %` on the
+default).  So for a reduction change, same-seed greedy text is a *regression* check and nothing more; the two
+instruments that decide it are the **KLD point** (non-vacuity *and* legitimacy in one number) and an **op-level
+perf A/B per device count** -- and the KLD point doubles as the cheap proof that the arm is really compiled in, which
+is otherwise hard to show for a device-side macro (`INVARIANTS.md` `r387-wip`).

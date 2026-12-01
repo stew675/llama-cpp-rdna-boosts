@@ -823,6 +823,48 @@ intent:
    parallel, `ROCBLAS_USE_HIPBLASLT=0` on a fresh-process comparison);
 4. the default only changes if (3) says so, and the record says which device count was measured and which was not.
 
+**OUTCOME AT `A242` (2026-11-30, session 11) -- carried as `2fc11715e`, checklist items 1-4 all discharged, and the default DID NOT move.**
+
+1. **The union.** `warp_reduce_sum_impl<T, width, only_lane0_is_used>` is now the single body with exactly one
+   implementation compiled per build, so no kernel can mix two orders: the delivery's DPP XOR butterfly (default,
+   `GGML_CUDA_DPP_XOR`, offsets 16,8,4,2,1 -- still `__shfl_xor`'s own order and still bit-identical to it), upstream's
+   ddp/ds_swizzle arm (`-DGGML_HIP_WARP_REDUCE_UPSTREAM`, offsets 1,2,4,8,16), and the plain `__shfl_xor` loop
+   (non-HIP, and `-DGGML_HIP_NO_DPP_XOR`, which wins over the arm because that macro means exactly "restore
+   `__shfl_xor`").  Upstream's capabilities are in all arms: the `only_lane0_is_used` parameter (honoured at width 64 by
+   upstream's arm; a no-op in the other two, which already leave every lane with the correct result -- a superset of
+   lane 0), width-64 support, the `float2` form through the same body, the twelve lane-0 call sites and
+   `vendors/hip.h`'s DPP/swizzle primitives.  **The arm is a build-time gate, not an env var**: a device-side runtime
+   gate for these reductions was tried before and reproducibly wedged the FA prefill at ~4096 tokens with MTP
+   (`ENVIRONMENT.md` §14), and that is the same class of gate this is.
+2. **Text and KLD.** The arm reproduces `1c5d32ac537d` (4B Q8_0, 1 GPU `-sm layer` and 3 GPU `-sm tensor`),
+   `627b2ebd7792` (35B-A3B, 2 GPU `-sm layer` and 3 GPU `-sm tensor`) and `9d322259ff60` (27B UD-Q4_K_XL, 2 GPU) **byte
+   for byte**, at both device counts -- greedy text is blind to a reduction-order change.  The instrument that is not
+   blind is the KLD point: **0.000643 / same-top-p 98.980 %** for the arm against a base recorded on the delivery's
+   order (which reads **-0.000000 / 100.000 %** on the default), i.e. inside the limits: a rounding-level difference,
+   and the arm's non-vacuity proof in one run.  `check-shlib-symbols.sh` 29/29.
+3. **The rate A/B, per device count** (27B UD-Q4_K_XL, `-sm tensor`, `-t 8`, `ROCBLAS_USE_HIPBLASLT=0` both arms, never
+   in parallel, `r 3`):
+
+   | device count | pp512 default -> arm | tg128 default -> arm |
+   |---|---|---|
+   | **2** (`0,1`) | 1892.48 -> 1891.92 t/s (**-0.03 %**) | 48.67 -> **48.25** t/s (**-0.86 %**) |
+   | **3** (`0,1,2`) | 2085.45 -> 2090.46 t/s (**+0.24 %**) | 59.56 -> 59.61 t/s (**+0.08 %**) |
+
+   Op level (`test-backend-ops perf`, post/pre = arm/default, median over the cases), on the ops the commit's call sites
+   touch -- **2 GPUs**: the seven reduction-heavy ops (`COUNT_EQUAL`, `CROSS_ENTROPY_LOSS`, `GATED_DELTA_NET`, `NORM`,
+   `RMS_NORM`, `RMS_NORM_BACK`, `SSM_SCAN`) **0.9985 / 0.9987** per device, `MUL_MAT` q4_K **0.9982**, `MUL_MAT_ID` q4_K
+   **0.9881**, `FLASH_ATTN_EXT` `nb=1` (the vec path) **1.0001**; **3 GPUs**: the same seven-op set **1.0021 / 1.0000**
+   per device.  So: **no measured win at either device count, and a 0.86 % decode regression at 2 GPUs.**
+4. **Therefore the default does not move.** Upstream's arm stays reachable and off; the delivery's DPP butterfly is
+   untouched, so every shipped configuration is byte-identical to before this hop (`carry`'s tree differs from
+   `A241`'s only in the new arm's code).
+
+**Measured, not measured.**  Measured: op level at **2 and 3** GPUs (both delivered), end to end at **2 and 3** devices,
+KLD at 3 devices `-sm tensor`, text at 1/2/3 devices.  **Not measured:** gfx1151 (`halo`) -- the arm's only
+architecture-specific behaviour is the width-64 path, which this box cannot reach, and the delivery's arm is unchanged
+so the hop cannot move it; and a wave64 (CDNA) arm, where upstream's `only_lane0_is_used` first has an effect (see
+`TRAPS.md` T-49).  Neither is owed for the *default*, which is unchanged; both would be owed if the arm were ever promoted.
+
 ---
 
 ## D108 — `0300` (`-sm relaxed-tensor`, TEMPORARY) meets upstream's split changes  ·  **DECIDED 2026-11-30 (the maintainer): it is NOT retired — option 1, keep the relaxation and refresh it against upstream's rule; it stays the TEMPORARY block**
@@ -1150,7 +1192,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | **DECIDED 2026-11-30 — option 1**: upstream's typed-instance mechanism with the delivery's behaviour re-expressed inside it; typed instances for BOTH families per the maintainer's priority (compile time accepted), T-30's two-instantiation loader preserved, the 134-shape A/B as the gate.  Port staged on `rebase-261130/d104-port` (`wip/upstream-rebase-261130/D104-PORT.md`); `carry` stays at `2ab780e9b` until it lands | — |
 | D105 | 183 | BF16 `src1` vs F32-only kernels | **DECIDED (option 1)** | `A183` = `d1cfc0a46` |
 | D106 | 221 | fp8/nvfp4 quant scales (42 files) | **DECIDED 2026-11-30 — correctness first: upstream's operand form, and a scaled matmul is NOT fused (the plain chain + upstream's scale post-pass is exact); the fused fast path stays `TODO` #405** | `A221` = `e1e307c98` |
-| D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | **DECIDED 2026-11-30 — option 1: a new SELECTABLE all-reduce ALGORITHM, delivery default stays, promotion only on a measured win, measured at 2 AND 3 devices** | — (next: `A242` = `ec3dac264`) |
+| D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | **DECIDED 2026-11-30 — option 1: a new SELECTABLE all-reduce ALGORITHM, delivery default stays, promotion only on a measured win, measured at 2 AND 3 devices**.  **CARRIED at `A242` = `2fc11715e`: the union landed, and the arm was NOT promoted (op level 0.998-1.002 both device counts, end-to-end tg128 -0.86 % at 2 GPUs).  The premise was corrected first: the commit is the WARP sum reduction (DPP/`ds_swizzle`), not the inter-GPU collective** | `A242` = `ec3dac264`, landed `2fc11715e` |
 | D108 | 269 | `0300` vs upstream's split rule | **DECIDED 2026-11-30 — option 1: the block stays TEMPORARY and is refreshed, it is not retired (and not promoted)**; the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
 | D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |

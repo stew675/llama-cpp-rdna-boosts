@@ -518,6 +518,14 @@ None of these change the computed result on the default path.
 
 *No kill-switch or diagnostic in this section: its variables are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §14.*
 
+Two of those gates are **arms of the warp sum reduction** and are worth knowing from this side of the catalogue,
+because they exist to bisect a reduction rather than to ship a setting: `-DGGML_HIP_NO_DPP_XOR` (restores
+`__shfl_xor`) and `-DGGML_HIP_WARP_REDUCE_UPSTREAM` (upstream's `ec3dac264` ddp/`ds_swizzle` arm, carried unreachable by
+default at `A242`; `DECISIONS.md` D107).  Both are compile-time and neither is an end-user option.  A reduction-order
+change is **text-blind** — same-seed greedy text cannot see it — so judge such an arm with the prefill KLD point plus an
+op-level `test-backend-ops perf` A/B per device count, never with a text hash (`TRAPS.md` T-49's corollary,
+`INVARIANTS.md` `r387-wip`).
+
 ---
 
 ## 15. llama-server prompt cache (block 12)

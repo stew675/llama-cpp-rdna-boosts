@@ -16,6 +16,64 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.040 (no release) — `A240`/`A241` carried clean, `A242` (D107) carried as a NON-promoted reduction arm, and the ladder stopped short of `D109`
+
+Session 11 of the `wip/upstream-rebase-261130` climb.  Three hops, no release artifact touched: `patches/` and
+`release.json` are still `v18-d35dc4d9e-r385` (they move only at the next `B`, D110).
+
+**`A240` = `3cadf644b` and `A241` = `16f090f92`: both CLEAN**, as `CONFLICT-MAP.tsv` predicted (neither has an overlap
+file).  `A240` is upstream's own `AGENTS.md`/`CONTRIBUTING.md`/`SKILL.md` rework — a different repo's policy file, not
+this one — and `A241` is Python test fixtures (`tools/server/tests/unit/*.py`).  One ledger block, `preserve.py` PASS on
+each hop, whole-set build green (`build 13010`), both H0 arms byte-identical, `check-shlib-symbols.sh` 29/29.
+
+**`A242` = `ec3dac264` (`#32215`) is CARRIED as `2fc11715e`, tree `cc967b1b2` — a PORT, and the promotion criterion came
+back empty.**  `D107` had already corrected its own premise: the commit is the **warp-level** sum reduction
+(`warp_reduce_sum`, DPP + `ds_swizzle`) in `common.cuh` plus twelve call sites, **not** the inter-GPU collective of block
+`0002`.  The delivery already owned that function as an HIP DPP butterfly, so the hop is the T-1 archetype and the ruling
+maps onto it unchanged: one templated body (`warp_reduce_sum_impl<T, width, only_lane0_is_used>`) with exactly one
+implementation compiled per build — the delivery's butterfly the default, upstream's ddp/`ds_swizzle` arm behind
+`-DGGML_HIP_WARP_REDUCE_UPSTREAM`, and `__shfl_xor` still reachable and still winning over the arm via
+`-DGGML_HIP_NO_DPP_XOR` — so no kernel can mix two reduction orders.  Upstream's *capabilities* are added to all three
+(the lane-0 parameter, width 64, the `float2` form, the twelve lane-0 call sites, `vendors/hip.h`'s primitives).
+Three conflicts: `common.cuh`, `mmvf.cu` (the delivery's batched cross-warp exchange keeps upstream's lane-0 flag and
+one-write-per-warp guard), and `mmvq.cu`, where `git` misaligned the delivery's `lf` helpers against upstream's
+`mul_mat_vec_q_moe` body because the delivery had **moved** that kernel to `mmvq-moe.cu` — both hunks were applied where
+the split put the code.  Two deviations from upstream's literal hunks, both recorded in the ledger: upstream's own
+one-write-per-warp rule is applied at the two `mmvq` sites it left unguarded (on a wave64 device a lane-0-only reduction
+makes those writes a data race — `TRAPS.md` T-49), and upstream's extra reduce inside `mul_mat_vec_q` is **not taken**
+because the delivery butterflies each warp before the cross-warp combine, so it would reduce an already-reduced value.
+
+**The measurement is the decision, and it said no.**  `D107` promotes only on a measured win, measured per device count.
+Op level (`test-backend-ops perf`, post/pre median): the seven reduction-heavy ops 0.9985-1.0021 at 2 and 3 GPUs,
+`MUL_MAT` q4_K 0.9982, `MUL_MAT_ID` q4_K 0.9881, the FA vec path 1.0001 — everything inside ±2 %, i.e. noise.  End to end
+(27B UD-Q4_K_XL, `-sm tensor`, `ROCBLAS_USE_HIPBLASLT=0` both arms, `-t 8`, `r 3`): pp512 1892.48 → 1891.92 (2 GPUs) and
+2085.45 → 2090.46 (3 GPUs); **`tg128` 48.67 → 48.25 t/s at 2 GPUs (−0.86 %)** and 59.56 → 59.61 at 3.  So upstream's arm
+is neutral at best and slightly worse at two devices: **the delivery's order stays the default and nothing was traded
+away.**  The arm is kept reachable and off, which is what `D107` asked for.
+
+**The instrument finding is the reusable part** (`INVARIANTS.md` `r387-wip`): the arm reproduced `1c5d32ac537d`,
+`627b2ebd7792` and `9d322259ff60` **byte-identically** at 1, 2 and 3 devices while its prefill KLD read **0.000643 /
+98.980 %** against a base taken on the delivery's order.  A reduction-order change is *text-blind*, so the KLD point is
+both the oracle and the cheap proof that a device-side macro arm is really compiled in.  The arm's own selector was a
+temporary 1-bit source edit (the `A239` instrument), reverted; the reverted build was re-gated to `-0.000000` /
+100.000 % / `1c5d32ac537d` so the CLI on the box is the delivery default.
+
+**Gate ladder for the hop** (on the default arm): whole-set build green (`build 13012`), `MUL_MAT` 2876/2876,
+`MUL_MAT_ID` 1097/1097, `FLASH_ATTN_EXT` 7681/7681, the seven touched ops OK on 4 backends, `gate-prefill-logits.sh`
+−0.000000 / 100.000 %, H0 both arms plus the 3-GPU `-sm tensor` arms and 27B UD-Q4_K_XL `9d322259ff60`, `preserve.py`
+PASS (one `#define` added), `check-shlib-symbols.sh` 29/29, `check-gpu-faults.sh` clean.
+
+**Where the ladder stopped.** The next stop is `D109` = `bb5aacd61` (ord 255, GCN sparse FA on the delivery's dispatch),
+which is **OPEN**, so the climb stops and asks rather than deciding a structural port at the end of a session.  After it
+the queue is `115deee8e`, `cbb7652cd`, `a43d06ef9`, `918fe468d`, `db1165480`, … and the last hop owes `D108`'s refresh of
+`0300` (it stays TEMPORARY; upstream's placement refusals take `llm_split_mode_is_tensor_like()`, per `A182`).
+
+**Docs:** `ENVIRONMENT.md` §14 gains the `-DGGML_HIP_WARP_REDUCE_UPSTREAM` row (a build-time gate, deliberately — a
+device-side runtime gate for these reductions wedged the FA prefill once) and `DIAGNOSTIC.md` §14 the pointer to both
+reduction arms, since a reduction arm is judged by KLD and op-level perf, never by a text hash.
+
+---
+
 ## 261130.039 (no release) — `D107` DECIDED (upstream's ddp sum becomes a selectable all-reduce algorithm), and the `A239` arm survives the band check
 
 Two things closed at the end of session 10 of the re-base campaign.

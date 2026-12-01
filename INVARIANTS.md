@@ -5006,3 +5006,26 @@ the kernel claims** is the oracle, on the box that ships; the op matrix is a *su
 evidence that the path is right.  And when the text moves, a 1-bit selector on the new dispatch (`mmq_few_use_wmma`
 forced `false`, one line, rebuilt) settles the mechanism in one run -- `T-46`'s rule, applied to a dispatch rather
 than to a fold.  A `MUL_MAT`-green / text-red pair is exactly the shape `TRAPS.md` T-10 calls a vacuous pass.
+
+## r387-wip (2026-11-30, `wip/upstream-rebase-261130/DECISIONS.md` D107 / `LEDGER.md` `A242`) — a warp-reduction ORDER change is invisible to greedy text and visible to the prefill KLD point, and it is worth ~0 at op level
+
+**The fact.**  Two implementations of the same warp XOR butterfly exist in this tree: the delivery's DPP path
+(`ggml_cuda_xor_lane`, offsets applied **16,8,4,2,1** — `__shfl_xor`'s own order, so bit-identical to it) and upstream's
+`ec3dac264` ddp/`ds_swizzle` arm (offsets **1,2,4,8,16**).  Swapping to upstream's arm, on the same build of the same
+tree (`common.cuh`'s `warp_reduce_sum_impl` is the single selection point, so every call site moves together):
+
+| instrument | reading (arm vs default) |
+|---|---|
+| same-seed greedy text, 1/2/3 devices (`-sm layer` and `-sm tensor`) | **identical** — `1c5d32ac537d` (4B Q8_0), `627b2ebd7792` (35B-A3B), `9d322259ff60` (27B UD-Q4_K_XL) |
+| prefill KLD, 3 devices `-sm tensor`, base recorded on the delivery's order | **0.000643 / same-top-p 98.980 %** (the default reads `-0.000000` / 100.000 %) |
+| op level, `test-backend-ops perf`, post/pre median | 7 reduction-heavy ops **0.9985-1.0021** at 2 and 3 GPUs; `MUL_MAT` q4_K **0.9982**; `MUL_MAT_ID` q4_K **0.9881**; FA vec path **1.0001** |
+| end to end, 27B UD-Q4_K_XL `-sm tensor` | pp512 -0.03 %/+0.24 %, `tg128` **-0.86 %**/+0.08 % at 2/3 devices |
+
+**The rule.**  (1) A reduction-order change is **text-blind**: the ~1e-7 logit move does not flip a greedy argmax on
+these models, so a matching text hash is *not* evidence of neutrality and must never be the oracle for one.  The
+instrument is the **prefill KLD point** — and the same number doubles as the cheap proof that a device-side macro arm is
+really compiled in, which nothing else shows on this box.  (2) The op-level value of swapping one DPP butterfly for
+another is **inside noise** (a reduction is a few instructions in a kernel dominated by memory traffic), so such an arm is
+promoted only on an **end-to-end** read, per device count — here it was negative at two devices, so the delivery's order
+stayed (`D107`'s criterion unmet, nothing traded away).  (3) A lane-0-only reduction makes every unguarded publish of its
+result a write race on wave64 — apply the one-write-per-warp rule at every such site (`TRAPS.md` T-49).
