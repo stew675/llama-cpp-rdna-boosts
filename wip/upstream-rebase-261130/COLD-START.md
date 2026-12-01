@@ -19,7 +19,8 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 `A221` port (D106) on top of the `A220` merge (`15fcfc735`) on top of the `A219` merge (`8ec4700e2`) **plus two
 delivery-file commits**: the `A217` hardening (`fa36ef7ad` here, `668a8aee6` on the pre-`A219` chain -- the same diff, a
 different parent so a different id; a cross-check assert, no behaviour change) and the `A219` integration fix
-(`c62cbb381`, below).  Twenty-five hops are carried -- three of them ports:
+(`c62cbb381`, below), the `A221` scale port (D106, `e1e307c98`) and the clean `A222` merge (`2070f5b84`).
+Twenty-seven hops are carried -- three of them ports (`A196`, `A204`, `A221`):
 
 * **`A196`** (`0e4e925e8`, the Inkling 2 chain fusions) is the T-45 port: its 608 lines of fusion arms were re-homed
   **byte-identically** into `ggml-cuda-try-fuse.cu` (block 10's dispatcher) behind the four ordering-critical
@@ -75,15 +76,16 @@ upstream's scale pass is exact; the fused fast path is `TODO` #405).  Measured: 
 **Next action: `A223`..`A229` (small), then `A230` = `786da8594` — a dispatch PORT (`switch_ncols2`/band rule, the
 `gate-prefill-logits.sh --family-switch` regime) — and then `D107` = `ec3dac264` (ord 242), which is OPEN.**
 
-**Branch and state block for a cold session (verified at session-8 close):** `master` = `81a22ceb7` (pristine, never
+**Branch and state block for a cold session (verified at session-9 close):** `master` = `81a22ceb7` (pristine, never
 commit on it) · `rebase-261130/carry` = **`2070f5b84`** (`A222` + `A221` + `A220` + `A219` + the `A217` hardening + the
-`A219` integration fix), tree `e81739dc8`, green (`build 12966`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
+`A219` integration fix), tree `62af27888`, green (`build 12970`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
 · `rebase-261130/a219-try` = **`8ec4700e2`** (the pre-fix `A219` attempt, kept as the port's base) ·
 `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
 `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =
 `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/` and
-`release.json` move only at the next B) · `build-rocm` present and green at `e1e307c98` · `rebase-261130/d106-port` = `e1e307c98`
-(now the same commit as `carry`).
+`release.json` move only at the next B) · `build-rocm` present and green at `2070f5b84` · `rebase-261130/d106-port` =
+`e1e307c98` (the `A221` port commit, an ancestor of `carry`) · the delivery repo (`~/llama-cpp-rdna-boosts`) is on branch
+**`rebase-261130`** (= `origin/rebase-261130` + the campaign's record commits; **not** detached).
 
 If `git status --short` shows unmerged paths, a `MERGE_HEAD` or an `am` in flight, stop and repair first
 (`git reset --hard <tip>` is the safe one -- `TRAPS.md` T-5).

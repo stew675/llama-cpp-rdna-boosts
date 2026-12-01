@@ -120,6 +120,22 @@ and could never have passed.  The mechanism was a **half-folded** conv (the `CON
 i.e. a fold's ELIGIBILITY -- which is exactly why no kernel switch could see it.  `INVARIANTS.md` `r385` (hop 3)
 carries the rule.
 
+**T-47 · Upstream can change what a `src[]` SLOT MEANS, and every delivery matcher that reads it is then wrong
+(measured 2026-11-30 at `A221`).**  `a38695013` moved the weight scale onto the matmul operand, so `src[2]` on a dense
+`MUL_MAT` is now the **weight scale** while on `MUL_MAT_ID` it is still **ids** (`ggml_get_src_scale()` is `src[2+i]`
+dense / `src[3+i]` id).  Nine delivery sites read `up->src[2]` as ids; the first symptom was an
+`ids->type == I32` abort inside the fusion dispatcher on upstream's own new `MUL_MAT_FUSION` rows, which is what a
+`src[]`-slot change looks like: **not a compile error and not a text move** -- an assert on a shape this box's models
+never build.  Two rules: **(1)** when a hop adds or re-orders an operand, grep the whole tree for the slot it moved into
+(`src[2]`, `src[3]`) and classify every reader before believing a green build; **(2)** a delivery *fold* that does not
+thread the new operand must DECLINE rather than run without it -- `ggml_cuda_mm_scaled()` is that predicate here, and it
+is why `MUL_MAT_FUSION` went 108 failures -> 1614/1614 with no number moving on an unscaled model.
+
+**T-47's postscript.**  `scripts/check-shlib-symbols.sh` earned its keep twice in this campaign (`A221`'s
+`ggml_cuda_should_fuse_mul_mat_q` signature change: the build and the whole set "succeeded" while `libggml-hip.so`
+carried an undefined symbol and every consumer's link would have failed).  **A green build is not a green link**: run it
+after any change to a signature that is declared in a header and called from another TU.
+
 ## Part 3 — MEASURED MECHANISM FACTS (do not re-derive, do not trade away)
 
 These were paid for at op level.  They bind the direction question in `PROCEDURE.md` §0: a resolution that
