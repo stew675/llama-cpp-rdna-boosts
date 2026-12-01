@@ -33,6 +33,30 @@ of a line range so a header edit cannot truncate it.  Proven with a forced failu
 --fault-only`): exit 1, `ref/log.txt` and the printed path survive, and the abort itself remains the recorded
 unknown it was -- a retention fix cannot explain a fault-injection abort.
 
+### `TODO` #418 (levers 2 and the generator half of 4) -- the build context's ignore list, and the generator measured
+
+The row claimed the image build context "has no `.dockerignore`".  **It has had one since the build moved off
+Actions**: `.devops/dockerignore`, copied into the context by `scripts/build-containers.sh` before every build
+(`cp -f "$DOCKERIGNORE" "$SRC/.dockerignore"`), and `.git` was already in it.  So the row's `(2)` was not a missing
+file but a **coverage gap**, and the numbers that justify it are the artifacts rather than `.git`: `.git` is
+1.1 GB in `~/llama.cpp` (41 MB on a reconstruction), a model shard is **36 GB**, a Flash-Next IQ4_NL tree **97 GB**
+and one prefill-logit KLD base **5.07 GB**.  Added: `*.kld`, `*.moe-heatmap`, `server-logs/`, `node_modules/`;
+kept `.git`, `build/`, `build-*/`, `*.gguf`, `__pycache__/`, `*.pyc`.  `models/` is deliberately **not** ignored --
+upstream tracks `models/ggml-vocab-*.gguf` vocab fixtures, and `*.gguf` (pre-existing) already drops those, which is
+the one tracked-file exception and is now documented in the file.  Checked against the release tree: every other
+pattern matches **zero** tracked files.
+
+`-G Ninja`: the compile stage now takes `-G Ninja` **if the base image has ninja** and otherwise makes, and echoes
+which it chose.  Measured (`podman run --rm docker.io/rocm/dev-ubuntu-24.04:{7.14.1,10.1.0}-full sh -c 'command -v
+ninja cmake make'`): **none of the three is present** in either line, and the apt layer's Ubuntu `cmake` package pulls
+no ninja -- so the images build with Unix Makefiles today and no dependency was added for a generator, which is the
+right trade when 422 HIP TUs (lever 1, still open) dominate the build.  Both branches of the conditional were
+exercised locally.
+
+`TODO` #418 therefore **stays OPEN**: lever (1) (the 21-shape tiling-axis prune, 1:1 compile-time), (3) the
+`light`+`server` collapse -- explicitly out of scope in this session, it changes the published tag surface and needs
+a release note -- and (5) remain.
+
 ## 261201.008 (release `v18-81a22ceb7-r400`) -- issues #404 and #406 answered and closed, the credit register gained its delivery-file form, and `TODO` #380 retired as unvalidatable
 
 **Issues #404 and #406 both replied to and closed** (the maintainer's instruction, 2026-12-01).  Each was verified

@@ -152,9 +152,21 @@ COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 # /root/.ccache cache-mount keeps ccache's store across builds, so a failed or
 # partial build (or a later release whose sources mostly match) does not pay the
 # full recompile again.
+#
+# The generator is CONDITIONAL on the base image (`TODO` #418): `-G Ninja` when `ninja` is on PATH, the default
+# Unix Makefiles otherwise, and the choice is echoed so a build log says which one ran.  **Measured 2026-12-01 in
+# the ROCm dev images this file builds on** (`podman run --rm docker.io/rocm/dev-ubuntu-24.04:{7.14.1,10.1.0}-full
+# sh -c 'command -v ninja cmake make'`): none of the three is present, and the apt layer above installs
+# `build-essential` + `cmake`, whose Ubuntu package does NOT pull ninja either -- so today this resolves to make,
+# and `ninja-build` is deliberately NOT added to that layer (a new dependency for a few percent of a build that
+# 422 HIP TUs dominate: the lever is the tiling-axis prune in `TODO` #418, not the generator).
 RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
+    set -eu; \
+    if command -v ninja >/dev/null 2>&1; then GEN="-G Ninja"; else GEN=""; fi; \
+    echo "cmake generator: ${GEN:-Unix Makefiles (ninja not present in the base image)}"; \
     HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
     cmake -S . -B build \
+        $GEN \
         -DGGML_HIP=ON \
         -DGGML_HIP_RCCL=ON \
         -DAMDGPU_TARGETS="$ROCM_DOCKER_ARCH" \

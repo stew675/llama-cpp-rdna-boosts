@@ -25,7 +25,13 @@ the patched tree the same way the consumer workflow does:
    build with [`.devops/rdna-rocm.Dockerfile`](.devops/rdna-rocm.Dockerfile),
    an adaptation of upstream llama.cpp's `.devops/rocm.Dockerfile`
    (adds `-DGGML_HIP_RCCL=ON`, an RDNA-only `AMDGPU_TARGETS`, and a
-   `ROCM_IMAGE_SUFFIX` switch for the `-complete`/`-full` base images),
+   `ROCM_IMAGE_SUFFIX` switch for the `-complete`/`-full` base images).
+   The ignore list is documented in the file itself: version control, build output, and the artifacts that would
+   make the context unsendable (a 36 GB model shard, a 5 GB KLD base).  A pattern must never match a tracked source
+   file -- upstream tracks `models/ggml-vocab-*.gguf`, the one tracked thing `*.gguf` drops, which is why the
+   `models/` directory itself is not ignored.  The compile stage takes `-G Ninja` only if `ninja` is on `PATH` in
+   the base image (measured 2026-12-01: neither ROCm line has it, so the images build with Unix Makefiles and no
+   dependency is added for it -- `TODO` #418),
 4. tag `full`, `light` and `server` per ROCm line with the moving tag, the
    fork-point tag and the **release** tag (`<tag>-<release>`, r222), pass the
    release provenance as build args (`RELEASE_TAG`/`RELEASE_TIP`/`RELEASE_BLOCKS`

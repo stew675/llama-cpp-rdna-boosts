@@ -127,7 +127,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port keeps `#403`; the two rows collided and a duplicate handle cannot be sorted or referenced) |
 
 
-| **418** | **build and image cost** (two measurements, one job): (a) the default build compiles **422** HIP TUs against upstream's **152** — ~189 of them are `fattn-mma-f16-instance` (9 typed K/V pairs x 21 `ncols1/ncols2` shapes, where upstream has 21 untyped); (b) the three image targets `full`/`light`/`server` share one base (so the compile is already shared — measured: 422 TUs then 0, 0), and the context has no `.dockerignore` | tooling / release time (delivery) | **OPEN — nothing waits on it.**  Levers in the order that actually shortens a `build-rocm`: (1) **prune the tiling axis** (21 `ncols1/ncols2` shapes/pair; keep only what `switch_ncols2` / `ggml_cuda_fattn_tile_type()` can select — the `preserve.py` reachability method; 1:1 compile-time); (2) `.dockerignore` (`.git` is 41 MB per image); (3) collapse `light`+`server` (and decide whether `full`'s python/git tooling is used) into one `runtime` image — image size and clarity, **not** speed; (4) `-G Ninja`, and measure `GGML_CPU_ALL_VARIANTS=ON` (ours on, AMD's `lemonade-sdk/llamacpp-rocm` off); (5) ship `rocblas/library` for every arch.  The pair prune (`#411`) is explicitly NOT a build-time win — the default build already compiles only the nine diagonal pairs — §418 |
+| **418** | **build and image cost** (two measurements, one job): (a) the default build compiles **422** HIP TUs against upstream's **152** — ~189 of them are `fattn-mma-f16-instance` (9 typed K/V pairs x 21 `ncols1/ncols2` shapes, where upstream has 21 untyped); (b) the three image targets `full`/`light`/`server` share one base (so the compile is already shared — measured: 422 TUs then 0, 0), and the build context **does** carry a `.dockerignore` (`.devops/dockerignore`, written into the context by `scripts/build-containers.sh`; corrected at r401 — this row had claimed it did not exist) | tooling / release time (delivery) | **OPEN — nothing waits on it.**  **Levers (2) and half of (4) are DONE at r401:** the ignore list now also covers `*.kld`, `*.moe-heatmap`, `server-logs/` and `node_modules/` (`.git`, `build`/`build-*` and `*.gguf` were already in it), and the compile stage takes `-G Ninja` **only when the base image has ninja** — measured 2026-12-01 in both local ROCm dev images: no ninja, no cmake, no make, and the apt layer's Ubuntu `cmake` pulls no ninja, so the images stay on make with no new apt dependency.  Remaining levers in the order that actually shortens a `build-rocm`: (1) **prune the tiling axis** (21 `ncols1/ncols2` shapes/pair; keep only what `switch_ncols2` / `ggml_cuda_fattn_tile_type()` can select — the `preserve.py` reachability method; 1:1 compile-time); (3) collapse `light`+`server` (and decide whether `full`'s python/git tooling is used) into one `runtime` image — image size and clarity, **not** speed; (4) measure `GGML_CPU_ALL_VARIANTS=ON` (ours on, AMD's `lemonade-sdk/llamacpp-rocm` off); (5) ship `rocblas/library` for every arch.  The pair prune (`#411`) is explicitly NOT a build-time win — the default build already compiles only the nine diagonal pairs — §418 |
 ## Handle numbering
 
 **`#400` is CLOSED (r383, 2026-11-29), issued and closed in the same re-cut**: the writer-driven attendance pool
@@ -729,12 +729,21 @@ What the targets differ in: `full` = all binaries + `git`/`python3`/`pip` for `t
    RDNA (`switch_ncols2`'s band/GQA rule, `ggml_cuda_fattn_tile_type()`).  Apply the `preserve.py` reachability method
    (`reachable = what the dispatch NAMES INTERSECT what the selector RETURNS`), drop the rest from
    `generate_cu_files.py`, and measure a clean `build-rocm` before/after.  1:1 compile-time.
-2. `.dockerignore` — `.git` alone is **41 MB**, copied into every image (size, not cache: the tag checkout changes it
-   every release anyway).  Also protects against a stray `build/` or model file in the context.
+2. `.dockerignore` — **was already there at r400 and is now complete (r401).**  `.git` alone is **1.1 GB** in the
+   `~/llama.cpp` checkout (41 MB was measured on a reconstruction, and both are excluded: `.git`, `build/`,
+   `build-*/` and `*.gguf` have been in the list since the local-build change), and the list now also covers
+   `*.kld` (**5.07 GB per prefill-logit base**), `*.moe-heatmap`, `server-logs/` and `node_modules/`.  A pattern
+   must never match a tracked source file: upstream tracks `models/ggml-vocab-*.gguf`, the only tracked thing
+   `*.gguf` drops (the image sets `LLAMA_BUILD_TESTS=OFF`, so nothing reads them) — which is also why `models/`
+   itself is deliberately **not** ignored.
 3. Collapse `light` + `server` into one `runtime` stage (all binaries, `llama-server` default entrypoint with passthrough
    for the other tools, healthcheck, `HOST=0.0.0.0`), and decide whether `full`'s python/pip/git payload is used at all.
    6 images → 2 (or 4).  A size and clarity win.
-4. `-G Ninja` (free few percent) and **measure** `GGML_CPU_ALL_VARIANTS=ON` (ours on; AMD's
+4. `-G Ninja` (free few percent) — **conditional on the base image, and measured at r401**: neither local ROCm
+   dev image (`7.14.1-full`, `10.1.0-full`) carries `ninja`, `cmake` or `make`, and the apt layer's Ubuntu `cmake`
+   pulls no ninja, so the compile stage checks `command -v ninja` and stays on Unix Makefiles today (the choice is
+   echoed into the build log).  Adding `ninja-build` to the apt layer is deliberately not done: for 422 HIP TUs it
+   is noise against lever 1.  Also **measure** `GGML_CPU_ALL_VARIANTS=ON` (ours on; AMD's
    [`lemonade-sdk/llamacpp-rocm`](https://github.com/lemonade-sdk/llamacpp-rocm) off — it is a CPU-portability choice).
 5. Ship `rocblas/library` for every shipped arch (a **runtime** lesson: otherwise some arch JITs on first use or falls
    back).
