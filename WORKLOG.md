@@ -53,6 +53,20 @@ tooling is in `wip/upstream-rebase-261130/recut-tools/`.  Two findings, both `LE
    taken from the oracle whole, and an "upstream added the equivalent" conflict is decided by the oracle (e.g.
    `server_prompt_cache::load` already exists at the new base, so block `0000` must not add a copy).
 
+**The re-cut's second pass (same session) found three more things, and they are why it is not finished.**
+`recut-tools/rebuild_chain.py` now builds the 19 commits from the oracle's per-layer states (state after block N =
+oracle minus the later blocks' additions), and the chain reaches **only 19 files** away from the oracle.  Findings:
+**(1)** the carry tree carried **four `gpucore.*.gpu` dumps (1.78 GB)** that the `A204` fixup staged with
+`git add -A` -- removed on `carry` (`de6e56f62`, new tree `ed8163a38`), and they would have shipped (`preserve.py`
+counts them as files the delivery adds); **(2)** **1845 FA instance TUs** are in the carry tree but in no patch and
+not in the base -- `generate_cu_files.py` run in the carry tree reproduces them **exactly** (0 changes), so the carry
+set is the current code's intended set and the r385 patches predate it: they are block `0004`'s layer and the re-cut
+must carry them; **(3)** the 19 residual files are exactly "carry-only content no patch carries" -- `mmq_few_use_wmma()`
+(D112), the `A242` arm (which the state machine absorbs into block `0000` instead of `0001`),
+upstream's `fusion.cu`/`fusion.cuh` deletion (T-45), the `A262` metrics union, one line in two `.cu` files and 13
+stale `fattn-tile-instance-f16-f16-*` TUs the chain must not create.  The list is in
+`wip/upstream-rebase-261130/recut-tools/BLOCK-0000-NOTES.md`.
+
 **Still owed before the tag:** the 19-block re-cut + attribution (incl. the `0007` repair above, and the `A242` arm into
 block `0001`), the two optional artifacts re-cut (both currently FAIL to apply — verified), `make-patches`/`make-release`
 (`v18-81a22ceb7-r400`, D113), `validate-set.sh`, the H2 gate ladder, the fork refresh and the off-host images.
