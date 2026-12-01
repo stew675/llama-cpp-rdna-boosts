@@ -50,6 +50,16 @@ otherwise look its day up in the index.
 
 **Owed at the time of writing:** `scripts/build-containers.sh --verify-only` once the worker reports the tag
 pushed — a push's exit status is not proof (issue #364) — and the worker's log must print the 15-arch matrix.
+State of that build when this entry was written: attempt 2 running since 11:22, **past the web stage** and into
+the ROCm compile (57 % of the first image at 12:15).  The r400 base is a cold ccache for every arch, and the
+matrix is 15 arches x 2 ROCm lines, so this is a many-hour unattended job — the worker retries up to 3 times per
+tag, pushes on success and comments on state changes.  **Do not run it on the primary box.**
+
+**Verified after the push** (so a reader does not have to re-derive it): `validate-set.sh` green on the published
+tree (`0 unexplained`, tree `ed8163a38`); `release.json.tip` == the tag's `release.json.tip` == the fork branch's
+`gh api ... --jq .commit.sha` == `f25968831`; the published Release carries `release.json` reading tip
+`f25968831` / tree `ed8163a38`; `check-gpu-faults.sh --since "2026-12-01 09:30"` **clean** over every arm log of
+this session (`r400-mtp`, `r400-coherence`, `r400-phase5`).
 
 ---
 
