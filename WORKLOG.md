@@ -16,6 +16,36 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.035 (no release) — `A221`/D106 is a `src[2]`-re-meaning hop, not a table sweep: probed, ported to build+text green, and NOT landed
+
+**What the maintainer ruled, and how it read against the commit.**  Correctness first, then performance: use the
+delivery's mechanism where it exists, otherwise fall back to upstream.  `a38695013` (*quant scales for fp8 and nvfp4*,
+ord 221) turns out to decide it cheaply — upstream does not add scale arithmetic to the matmul kernels; it applies the
+scale as a **post-pass on the output** (`dst[i] *= scale[...]`), skips it when the NVFP4 epilogue folded it, and adds an
+fp8 GEMM entry.  So the delivery's kernels need no new arithmetic, and since **no model this repo validates carries
+scales**, "nothing moves" is structural and is proved by the H0 arms rather than by an A/B.
+
+**What was done.**  The hop is probed and ported on **`rebase-261130/d106-port` = `8f71be01e`**: 12 paths / 18 conflict
+regions resolved (every seam and its resolution is tabulated in `DECISIONS.md` D106), the loader's `TENSOR_NO_SCALE`
+union at `1<<7` (both sides had taken `1<<6`), the delivery's host-expert tier block kept verbatim around upstream's new
+`scale_meta` argument, the scale map moved to upstream's `create_tensor` hook, the ~50 explicit `layer.*_s` scale
+members replaced by `ggml_mul_mat_ext` operands, and `ggml_cuda_mul_mat` made `bool` with the delivery's `MMB_T` timing
+wrappers and dense-band order intact.  Measured there: whole set builds (**0 errors**), `check-shlib-symbols.sh`
+**29/29** (it caught a stale `ggml_cuda_should_fuse_mul_mat_q` signature that the build could not — issue #353's class),
+H0 arms byte-identical (`627b2ebd7792` / `1c5d32ac537d`), `test-backend-ops -o MUL_MAT` and `-o MUL_MAT_ID` pass.
+
+**Why it is not landed.**  `a38695013` redefines `src[2]`: on a dense `MUL_MAT` it is now the **weight scale**, on
+`MUL_MAT_ID` it is still `ids`.  Five fusion sites that read it as ids are op-guarded; at least one remains (an
+`ids->type == I32` abort), and the fused gate/up / shared-expert launches neither apply nor decline the scale — which is
+exactly what upstream's own new `MUL_MAT_FUSION … with_lane_scale=1` cases measure (**ERR ~1.1-1.6**).  Both items are
+threading work, no decision involved: `TODO` #405.  Landing it half-done would have put silent-scale-dropping code on
+`carry` for shapes this box cannot validate, which is the one thing the correctness-first ruling forbids.
+
+**State.**  `carry` = **`41807503c`**, clean, rebuilt green, H0 reproduced; nothing half-merged (the WIP merge was
+committed on its own branch, then `carry` reset and rebuilt).  The ladder stays at `D106`: the next session resumes from
+`rebase-261130/d106-port` with #405, and the downstream stops are unchanged (`D107` ord 242, `D108` the `0300` block
+decision, `D109` ord 255).
+
 ## 261130.034 (no release) — `A220` carried clean; the ladder stops at `D106` (ord 221), which is OPEN
 
 `rebase-261130/carry` = **`41807503c`**, tree `e81739dc8`, rebuilt green (`build 12966`): the `A220` merge

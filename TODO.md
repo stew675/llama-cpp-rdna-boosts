@@ -751,3 +751,28 @@ delivery side, a `supports_op`/placement rule that keeps that mask on the host.
 
 **Re-entry:** when upstream fixes it, or when a Gemma4 shape enters a release gate (no gate currently drives two concurrent
 requests on a Gemma4 model, which is why this survived).
+
+## #405 — A221's weight scale must be threaded into (or declined by) every fused gate/up path
+
+**Where.**  `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu`, `mmvq.cu`, `mmq.cu`; hop 3, `A221` = `a38695013`, WIP branch
+`rebase-261130/d106-port` (`8f71be01e`) — `wip/upstream-rebase-261130/DECISIONS.md` D106 has the full characterisation.
+
+**What.**  Upstream `a38695013` moved the weight scale from a `MUL` node after a matmul to an **operand**
+(`ggml_mul_mat_ext`; `ggml_get_src_scale()` = `src[2+i]` for `MUL_MAT`, `src[3+i]` for `MUL_MAT_ID`).  Two consequences
+the port has to finish:
+
+1. **`src[2]` changed meaning** for a dense `MUL_MAT`: it is `scale_weight`, not `ids`.  Every fusion site that read
+   `up->src[2]` as ids must be `op == GGML_MAT_ID`-guarded.  Five are done; at least one remains (`MUL_MAT_FUSION`
+   still aborts on `ids->type == I32`).
+2. **The scale must be applied or declined.**  The fused gate/up / shared-expert launches build
+   `ggml_cuda_mm_fusion_args_host`; upstream's own sites set `x_scale = ggml_get_src_scale(up, 0)` and
+   `gate_scale = ggml_get_src_scale(gate, 0)`, and its kernels apply them (`mmq.cu`'s `fusion.x_scale` + the
+   `!x_scale == !gate_scale` assert).  Two delivery blocks decline a scaled pair today; the rest neither decline nor
+   apply, which is what upstream's new `MUL_MAT_FUSION … with_lane_scale=1` cases measure (ERR ~1.1-1.6).
+
+**The instrument.**  `test-backend-ops -o MUL_MAT_FUSION` (the `with_lane_scale=1` rows) and `-o MUL_MAT`/`MUL_MAT_ID`
+on ROCm0; the H0 arms (`627b2ebd7792` / `1c5d32ac537d`) must stay byte-identical, since no validated model is scaled.
+
+**Re-entry.**  With the D106 port resumed: fix (1), then thread `x_scale`/`gate_scale` in every fused site (upstream's
+form) and keep a decline only where `ggml_cuda_mm_weight_scale_fusable()` says the kernel cannot apply the form.  Then
+the op matrix, then the hop's usual ladder.
