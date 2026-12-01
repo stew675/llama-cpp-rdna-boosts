@@ -1299,3 +1299,32 @@ continue from either track; it is set explicitly.  Consequences to carry into th
   `v18-81a22ceb7-r400` and the release's GitHub assets carry that name.
 * `AGENTS.md`'s "next revision = newest tag + 1" rule is **superseded for this release only**; the next one goes back to
   the tag rule (so the tag cut here becomes its base).
+
+---
+
+## D114 — the r400 re-cut's three residue decisions  ·  **DECIDED 2026-12-01 (the maintainer)**
+
+**Claim.**  The re-cut probe left three classes of residue that are block-structure or release-hygiene
+decisions rather than resolutions (`HANDOFF-r400.md` §2.1): 1845 FA instance TUs the patch set never carried,
+the placement of two predicates that live only in the carry chain, and files that must never enter a release tree.
+
+**The decisions.**
+
+1. **The 1845 FA instance TUs belong to block `0004`.**  They sit in `ggml/src/ggml-cuda/template-instances/`, the
+   base does not have them, no r385 patch carries them, and `generate_cu_files.py` run in the carry tree reproduces
+   them **exactly** (0 changes) -- so the carry set is what the current code wants and the r385 patch set predates
+   the per-pair type set.  They are the FA family's layer, i.e. block `0004`, and the re-cut carries them there.
+2. **`mmq_few_use_wmma()` (D112) goes to block `0007`** (the layer that owns `mmq-few.cu`), and **the `A242`
+   warp-reduction arm's three-way selection goes to block `0001`** (the layer that owns `common.cuh`'s helpers) --
+   not to whichever block happens to touch the file first, which is what a "first toucher" rule produces.  The
+   re-cut's owner table must say so explicitly.
+3. **No crash dump, debug trace or measurement artifact may enter a release tree.**  The carry tree was found
+   shipping four `gpucore.*.gpu` dumps (1.78 GB): `git add -A` after a GPU fault staged them (`TRAPS.md` T-12), every
+   gate passed, and `preserve.py` counted them as delivery files.  They are gone from `carry` (`de6e56f62`), and
+   **`scripts/check-tree-hygiene.sh` is now check 11 of `validate-set.sh`**: a `gpucore*`/`core.*`/`*.gpu`/`*.dmp`/
+   `perf.data*`/`rocprof*` file by name, a delivery-added `*.log`/`*.kld`/`*.tar*`/`*.zst`/`*.o`/`*.so`/`*.gguf`, or a
+   delivery-added file over 8 MiB fails the release gate.
+
+**Why a decision and not a resolution.**  (1) is a block-content decision (which layer owns a generator's output),
+(2) is block ownership of carry-only lines, and (3) adds a release gate -- all three are the maintainer's, and none
+of them changes a byte of the tree the release ships (except removing the dumps, which were never intended).

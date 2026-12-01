@@ -53,6 +53,13 @@
 #      releases -- LLAMA_SERVER_CACHE_HUGEPAGE did nothing.  Not a file, define,
 #      env var or option, so check 9 cannot see it; a build cannot either.
 #      scripts/check-system-headers.py, INVARIANTS r342).
+#  11. the applied tree carries no crash dump, no measurement artifact and no oversized blob in
+#      what the delivery adds: `gpucore*`, `core.*`, `*.gpu`, `*.dmp`, `perf.data*`, `rocprof*` by
+#      name, and a delivery-added `*.log` / `*.kld` / `*.tar*` / `*.zst` / `*.o` / `*.so` / `*.gguf`
+#      or > 8 MiB file (scripts/check-tree-hygiene.sh).  The 2026-12-01 re-cut found FOUR
+#      `gpucore.*.gpu` dumps (1.78 GB) staged by a fixup's `git add -A` and sitting in the release
+#      tree: the build compiles, every gate passes, `preserve.py` counts them as delivery files, and
+#      the only symptom is a tree that is gigabytes too large (TRAPS.md T-12).
 #
 # Checks 3-5 are the ones that would have caught the 2026-09-13 CI break (a
 # stale fork point) in a minute instead of after three failed matrix jobs.
@@ -307,6 +314,13 @@ python3 "$REPO_DIR/scripts/check-system-headers.py" --root "$src" --diff-from "H
   || fail "system-header check failed (see above): a delivery line uses a symbol from a header the
      file does not include, or guards an #if on a system macro -- guard the OS (#if defined(__linux__))
      so a missing include is a compile error, and add the include (issue #348, INVARIANTS r342)."
+
+echo "==> checking the applied tree for crash dumps, measurement artifacts and oversized blobs"
+# The window is the applied chain itself (HEAD~n_default): everything the delivery adds to the base.
+ROOT="$src" DIFF_FROM="HEAD~$n_default" bash "$REPO_DIR/scripts/check-tree-hygiene.sh" \
+  || fail "tree hygiene failed (see above): a crash dump, a measurement artifact (log/KLD/archive/object)
+     or an oversized blob is in the delivery's additions.  Remove it and .gitignore the path; a
+     release tree carries source, prompts and docs only (TRAPS.md T-12)."
 
 echo "==> checking block closure (no block may depend on a later block)"
 command -v python3 >/dev/null || fail "python3 is required by scripts/check-block-closure.py"

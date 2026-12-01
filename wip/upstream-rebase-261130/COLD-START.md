@@ -13,6 +13,12 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
+## START HERE for the r400 release
+
+**[`HANDOFF-r400.md`](HANDOFF-r400.md) is the session-13 brief** -- state, the 19 residual files with their owners,
+the MTP four-axis requirement, the H2 gate ladder and the tag/push/image/`main` sequence.  The sections below are the
+climb's history.
+
 ## Where the ladder is right now (2026-12-01, session 12) — **the ladder is AT THE SNAPSHOT TIP; `A196`-`A269` carried, `D108`'s `0300` refresh landed, and the NEXT ACTION is Phase 3 = the `B` re-cut (D110), which is a RELEASE ACTION and needs the maintainer's word first**
 
 **`A263`-`A269` are carried, all `PASS`** (six clean, one union), and `carry` = **`83e57a260`**, tree **`0407e1800`**,
