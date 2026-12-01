@@ -693,7 +693,7 @@ delivery produces a BF16 activation on its validated models, so the hop's shapes
 
 ---
 
-## D106 — upstream's fp8/nvfp4 quant-scale representation (the widest commit)  ·  **OPEN (breadth)**
+## D106 — upstream's fp8/nvfp4 quant-scale representation (the widest commit)  ·  **DECIDED 2026-11-30 (the maintainer: correctness first, then performance; the delivery's mechanism where it exists, else upstream's), LANDED as `e1e307c98`**
 
 **Claim.**  `a38695013` (*quant scales for fp8 and nvfp4*, ord 221, **42 shared files**, +1091/−636) adds a
 scale representation threaded through the type tables, the quantize path, every backend's dispatch and the
@@ -733,19 +733,27 @@ that merge *clean*):
 | `ggml_cuda_mul_mat` becomes `bool` ("scale folded?") | kept the delivery's `MMB_T` timing wrappers and dense-band ordering, added upstream's `scale_fold`/`fusion`/fp8 arm |
 | the two `MUL_MAT + MUL(scale)` matchers (dispatcher *and* `graph_optimize`) | **deleted** — the scale is an operand now, so nothing builds that form.  Not a mechanism drop: the epilogue fold moved into `ggml_cuda_mul_mat`/mmq, where upstream put it |
 
-**Why it is WIP, and exactly what is left.**  `a38695013` changes what `src[2]` MEANS: on a dense `MUL_MAT` it is the
+**IT WAS FINISHED AND LANDED — the two items below took one further pass (they are the port's only real seams).**  `a38695013` changes what `src[2]` MEANS: on a dense `MUL_MAT` it is the
 **weight scale**, on `MUL_MAT_ID` it is still `ids` (`ggml_get_src_scale()` is `src[2+i]` dense / `src[3+i]` id).  So
 every fusion site that read `up->src[2]` as ids must be op-guarded — 5 are fixed (4 in `ggml-cuda-try-fuse.cu`, 1 in
 `mmvq.cu`) and at least one remains (the abort).  Second, the fused gate/up and shared-expert paths must **apply** the
 scale (`fusion_data.x_scale = ggml_get_src_scale(...)`, as upstream's own sites do) or **decline**; two blocks decline
 today, the others do not.
 
-Measured on the WIP branch: the whole set builds (0 errors), `check-shlib-symbols.sh` **29/29** (it caught a stale
-`ggml_cuda_should_fuse_mul_mat_q` signature the build could not), the H0 arms are byte-identical (`627b2ebd7792` /
-`1c5d32ac537d`), `test-backend-ops -o MUL_MAT` and `-o MUL_MAT_ID` pass, and upstream's new
-`MUL_MAT_FUSION … with_lane_scale=1` cases **FAIL (ERR ~1.1-1.6)** with one case still aborting on
-`ids->type == I32`.  That is the two items above, measured — which is why they are not guessable away.  `TODO` #405
-carries the threading; `carry` was reset to `41807503c` (green, H0 reproduced).
+**The resolution taken** (both items, `e1e307c98`): every `src[2]`-as-ids site is `op == GGML_OP_MUL_MAT_ID`-guarded
+(5 in `ggml-cuda-try-fuse.cu`, 3 in `mmvq.cu`, 1 in `mmq.cu`), and a **scaled matmul is not fused at all** —
+`ggml_cuda_mm_scaled()` (a one-line predicate in `common.cuh`) closes `ggml_cuda_should_fuse_mul_mat`,
+`…_vec_q`, `…_vec_f` and `…_mat_q`, so the plain chain plus upstream's `ggml_cuda_op_mul_mat_scale` post-pass computes
+it.  Threading the scale into the fused kernels is the fast path and stays open as `TODO` #405 — it cannot change a
+single number on an unscaled model, which is every model this repo validates.
+
+**Measured on the landed tree** (`build 12968`, `e1e307c98`, tree `9234af422`): whole set builds (0 errors);
+`check-shlib-symbols.sh` **29/29** (it caught a stale `ggml_cuda_should_fuse_mul_mat_q` signature that the build could
+not — issue #353's class); `test-backend-ops` **MUL_MAT 2876/2876, MUL_MAT_ID 1097/1097, MUL_MAT_FUSION 1614/1614**
+(including the `with_lane_scale=1` rows, which aborted/FAILed before the guard), **GATED_DELTA_NET 112/112,
+GATED_DELTA_NET_CACHE_FUSION 17/17**; H0 arms byte-identical **`627b2ebd7792` / `1c5d32ac537d`**;
+`gate-prefill-logits.sh` **mean KLD -0.000000 / same-top-p 100.000 %** (35B-A3B, 3 devices, `-sm tensor`);
+`preserve.py` **PASS** (0 lost, 0 renamed); `check-gpu-faults.sh` clean.
 
 ---
 
@@ -997,7 +1005,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D103 | 135 | input async copies vs the async-input ring | DECIDED (union) | `A135` = `d8a5933b9` |
 | D104 | 159 | FA data-loading refactor vs the delivery loaders | **DECIDED 2026-11-30 — option 1**: upstream's typed-instance mechanism with the delivery's behaviour re-expressed inside it; typed instances for BOTH families per the maintainer's priority (compile time accepted), T-30's two-instantiation loader preserved, the 134-shape A/B as the gate.  Port staged on `rebase-261130/d104-port` (`wip/upstream-rebase-261130/D104-PORT.md`); `carry` stays at `2ab780e9b` until it lands | — |
 | D105 | 183 | BF16 `src1` vs F32-only kernels | **DECIDED (option 1)** | `A183` = `d1cfc0a46` |
-| D106 | 221 | fp8/nvfp4 quant scales (42 files) | **OPEN — probed and partially ported; the correctness-first ruling is recorded in the entry, the port is WIP on `rebase-261130/d106-port` (`8f71be01e`) with two named items left (`TODO` #405) and `MUL_MAT_FUSION with_lane_scale=1` FAILing** | `A221` |
+| D106 | 221 | fp8/nvfp4 quant scales (42 files) | **DECIDED 2026-11-30 — correctness first: upstream's operand form, and a scaled matmul is NOT fused (the plain chain + upstream's scale post-pass is exact); the fused fast path stays `TODO` #405** | `A221` = `e1e307c98` |
 | D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
 | D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision); the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |

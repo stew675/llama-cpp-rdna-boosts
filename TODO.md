@@ -752,27 +752,26 @@ delivery side, a `supports_op`/placement rule that keeps that mask on the host.
 **Re-entry:** when upstream fixes it, or when a Gemma4 shape enters a release gate (no gate currently drives two concurrent
 requests on a Gemma4 model, which is why this survived).
 
-## #405 — A221's weight scale must be threaded into (or declined by) every fused gate/up path
+## #405 — the fused arms decline a scaled matmul: threading the weight scale into them is the fast path
 
-**Where.**  `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu`, `mmvq.cu`, `mmq.cu`; hop 3, `A221` = `a38695013`, WIP branch
-`rebase-261130/d106-port` (`8f71be01e`) — `wip/upstream-rebase-261130/DECISIONS.md` D106 has the full characterisation.
+**Where.**  `ggml/src/ggml-cuda/common.cuh` (`ggml_cuda_mm_scaled()`), `mmvq.cu`, `mmq.cu`,
+`ggml-cuda-try-fuse.cu`.  Established by `A221` = `a38695013` (D106, hop 3).
 
-**What.**  Upstream `a38695013` moved the weight scale from a `MUL` node after a matmul to an **operand**
-(`ggml_mul_mat_ext`; `ggml_get_src_scale()` = `src[2+i]` for `MUL_MAT`, `src[3+i]` for `MUL_MAT_ID`).  Two consequences
-the port has to finish:
+**What is true now (correct, and free on every validated model).**  Upstream moved the weight scale from a `MUL` node
+after a matmul to an operand (`ggml_mul_mat_ext`; `ggml_get_src_scale()` = `src[2+i]` for `MUL_MAT`, `src[3+i]` for
+`MUL_MAT_ID`), and applies it as a post-pass on the output unless a matmul epilogue folded it.  The delivery's fused
+arms (mmvq/mmq/mvf/MMB gate+up, the +bias and +MUL folds) do not thread it, so **`ggml_cuda_mm_scaled()` declines the
+fusion for a scaled matmul** and the plain chain + `ggml_cuda_op_mul_mat_scale` computes it exactly.  No model this repo
+validates carries scales, so this costs nothing today, and `preserve.py`/`ggml_cuda_check_fusion_memory_ranges` are
+unaffected.
 
-1. **`src[2]` changed meaning** for a dense `MUL_MAT`: it is `scale_weight`, not `ids`.  Every fusion site that read
-   `up->src[2]` as ids must be `op == GGML_MAT_ID`-guarded.  Five are done; at least one remains (`MUL_MAT_FUSION`
-   still aborts on `ids->type == I32`).
-2. **The scale must be applied or declined.**  The fused gate/up / shared-expert launches build
-   `ggml_cuda_mm_fusion_args_host`; upstream's own sites set `x_scale = ggml_get_src_scale(up, 0)` and
-   `gate_scale = ggml_get_src_scale(gate, 0)`, and its kernels apply them (`mmq.cu`'s `fusion.x_scale` + the
-   `!x_scale == !gate_scale` assert).  Two delivery blocks decline a scaled pair today; the rest neither decline nor
-   apply, which is what upstream's new `MUL_MAT_FUSION … with_lane_scale=1` cases measure (ERR ~1.1-1.6).
+**What is left (performance only).**  Thread `ggml_get_src_scale()` into `ggml_cuda_mm_fusion_args_host.x_scale` /
+`gate_scale` at each fused site the way upstream's own `fusion.cu` sites do, and let the kernels apply it (`mmq.cu`'s
+`fusion.x_scale` + its `!x_scale == !gate_scale` assert).  Where the form is not foldable, keep the decline.
 
-**The instrument.**  `test-backend-ops -o MUL_MAT_FUSION` (the `with_lane_scale=1` rows) and `-o MUL_MAT`/`MUL_MAT_ID`
-on ROCm0; the H0 arms (`627b2ebd7792` / `1c5d32ac537d`) must stay byte-identical, since no validated model is scaled.
+**The instrument.**  `test-backend-ops -o MUL_MAT_FUSION` (its `with_lane_scale=1` rows are exactly this case — they
+pass today by declining, so a change here must keep them passing while the census proves the fused path fired).  Also
+`-o MUL_MAT`/`MUL_MAT_ID`, and the H0 arms (`627b2ebd7792` / `1c5d32ac537d`), which must not move.
 
-**Re-entry.**  With the D106 port resumed: fix (1), then thread `x_scale`/`gate_scale` in every fused site (upstream's
-form) and keep a decline only where `ggml_cuda_mm_weight_scale_fusable()` says the kernel cannot apply the form.  Then
-the op matrix, then the hop's usual ladder.
+**Re-entry.**  With a *scaled* fp8/nvfp4 checkpoint to measure on — there is none in the local set, so this is owed
+until one exists; the win is one fused launch per MoE layer on scaled models only.

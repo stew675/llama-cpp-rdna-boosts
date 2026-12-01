@@ -13,10 +13,10 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 9) — **`A196`-`A220` are carried and green; `A221`/D106 is PORTED TO WIP (`d106-port`, two items left in `TODO` #405) and NOT landed**
+## Where the ladder is right now (2026-11-30, session 9) — **`A196`-`A221` are carried and green; the next hop is `A222` and the next stop is `D107` (ord 242)**
 
-**`rebase-261130/carry` = `41807503c`**, tree `e81739dc8`, rebuilt green (`build 12966`), no `MERGE_HEAD`.  That is the
-`A220` merge (`15fcfc735`, a clean converter change) on top of the `A219` merge (`8ec4700e2`) **plus two
+**`rebase-261130/carry` = `e1e307c98`**, tree `9234af422`, rebuilt green (`build 12968`), no `MERGE_HEAD`.  That is the
+`A221` port (D106) on top of the `A220` merge (`15fcfc735`) on top of the `A219` merge (`8ec4700e2`) **plus two
 delivery-file commits**: the `A217` hardening (`fa36ef7ad` here, `668a8aee6` on the pre-`A219` chain -- the same diff, a
 different parent so a different id; a cross-check assert, no behaviour change) and the `A219` integration fix
 (`c62cbb381`, below).  Twenty-five hops are carried -- three of them ports:
@@ -58,29 +58,31 @@ identical, `GATED_DELTA_NET` 112/112, `_CACHE_FUSION` 17/17, prefill-logit KLD -
 `check-shlib-symbols.sh` 29/29, `preserve.py` PASS.  Rule recorded: `INVARIANTS.md` `r385` (hop 3), `TRAPS.md` T-46's
 postscript.
 
-**`A221`/D106 = `a38695013` (`ggml: support quant scales for fp8 and nvfp4` #28898) is ported but NOT landed.**  The
-maintainer's ruling (correctness first, then performance; delivery mechanism where it exists, else upstream's) reads
-against the commit in the cheap direction: upstream applies the scale as a **post-pass on the matmul output**, so the
-delivery's kernels need no new arithmetic, and no validated model carries scales.  The port is on
-**`rebase-261130/d106-port` = `8f71be01e`**: 12 paths / 18 regions resolved (tabulated in `DECISIONS.md` D106), whole set
-builds, `check-shlib-symbols.sh` 29/29, H0 arms byte-identical, `MUL_MAT`/`MUL_MAT_ID` pass.  **Two items keep it off
-`carry`**, both threading, both `TODO` #405: `a38695013` redefines `src[2]` (dense `MUL_MAT`: weight scale, not ids), so
-every fusion site that read it as ids needs an op guard (5 done, ≥1 left), and the fused gate/up / shared-expert launches
-must apply or decline the scale — measured by upstream's new `MUL_MAT_FUSION … with_lane_scale=1` cases (ERR ~1.1-1.6).
+**`A221`/D106 = `a38695013` (`ggml: support quant scales for fp8 and nvfp4` #28898) is CARRIED (`e1e307c98`).**  The
+maintainer's ruling — correctness first, then performance; the delivery's mechanism where it exists, else upstream's —
+read against the commit in the cheap direction: upstream applies the scale as a **post-pass on the matmul output**
+(`mul_mat_scale_dense/_id`), skipping it when the NVFP4 epilogue folded it, so **no delivery kernel learns new
+arithmetic** and every validated (unscaled) path is untouched by construction.  12 paths / 18 regions, the full seam
+table in `DECISIONS.md` D106.  Two seams the decision did not predict, both found by upstream's own new test rows:
+`src[2]` changed *meaning* on a dense `MUL_MAT` (weight scale, not ids — 9 sites op-guarded), and none of the delivery's
+fused arms applies the scale, so `ggml_cuda_mm_scaled()` **declines the fusion** for a scaled matmul (the plain chain +
+upstream's scale pass is exact; the fused fast path is `TODO` #405).  Measured: whole set builds, `MUL_MAT` 2876/2876,
+`MUL_MAT_ID` 1097/1097, `MUL_MAT_FUSION` 1614/1614, `GATED_DELTA_NET` 112/112, KLD -0.000000 / top-p 100.000 %,
+`check-shlib-symbols` 29/29, `preserve.py` PASS, H0 arms identical.
 
-**Nothing is half-merged:** `carry` = `41807503c`, clean, rebuilt green, H0 reproduced; the WIP merge was committed on its
-own branch and `carry` was reset and rebuilt.  `rebase-261130/a219-try` = `8ec4700e2` is the `A219` port's base.
-**Next action: resume D106 from `d106-port` with `TODO` #405.**
+**Nothing is half-merged:** `carry` = `e1e307c98`, clean, rebuilt green, both H0 arms reproduced.
+`rebase-261130/a219-try` = `8ec4700e2` is the `A219` port's base and `rebase-261130/d106-port` now equals `carry`.
+**Next action: `A222` = `002019745` (ord 222), climbing to `D107` = `ec3dac264` (ord 242), which is OPEN.**
 
 **Branch and state block for a cold session (verified at session-8 close):** `master` = `81a22ceb7` (pristine, never
-commit on it) · `rebase-261130/carry` = **`41807503c`** (`A220` + `A219` + the `A217` hardening + the `A219` integration
-fix), tree `e81739dc8`, green (`build 12966`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
+commit on it) · `rebase-261130/carry` = **`e1e307c98`** (`A221` + `A220` + `A219` + the `A217` hardening + the `A219`
+integration fix), tree `e81739dc8`, green (`build 12966`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
 · `rebase-261130/a219-try` = **`8ec4700e2`** (the pre-fix `A219` attempt, kept as the port's base) ·
 `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
 `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =
 `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/` and
-`release.json` move only at the next B) · `build-rocm` present and green at `41807503c` · **`rebase-261130/d106-port` =
-`8f71be01e`** (the `A221` WIP port: builds, H0 identical, `MUL_MAT_FUSION with_lane_scale=1` FAILs — `TODO` #405).
+`release.json` move only at the next B) · `build-rocm` present and green at `e1e307c98` · `rebase-261130/d106-port` = `e1e307c98`
+(now the same commit as `carry`).
 
 If `git status --short` shows unmerged paths, a `MERGE_HEAD` or an `am` in flight, stop and repair first
 (`git reset --hard <tip>` is the safe one -- `TRAPS.md` T-5).
@@ -111,8 +113,8 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip: 41807503c (A220 + A219 + the two delivery commits)
-git rev-parse rebase-261130/carry^{tree}          # e81739dc8 (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/carry          # the climb's tip: e1e307c98 (A221 + A220 + A219 + the delivery commits)
+git rev-parse rebase-261130/carry^{tree}          # 9234af422 (NOT release.json.tree: an A-only section moves no patch)
 git log --oneline -1 rebase-261130/a219-try        # the pre-fix A219 attempt: 8ec4700e2
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
