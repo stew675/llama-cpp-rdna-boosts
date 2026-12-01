@@ -61,7 +61,7 @@ of 1.  (2) Synthetic host-expert logs one segment over the bound still fail (`76
 against the drafter arm's 148), so the bound did not become decorative.  (3) Both requested live runs **PASS**: the
 `-ncmoe 48 -lme mirror -ot per_layer_token_embd.*=CPU` arm on one device with all seven arms (bound 145, and 148 for
 the two MTP arms -- worst 144/147), and the dense 3-device `-sm layer` arm with all seven (bound 4, worst 4).  Logs:
-`~/.cache/rdna-boosts/gates/logs/gate-fused-probe-splits-r401-{ncmoe,dense}.log`.
+`~/.cache/rdna-boosts/gates/logs/gate-fused-probe-splits-post-r400-{ncmoe,dense}.log`.
 
 **One transient, recorded not chased:** the first `-ncmoe` run failed `fixture/deepseek4` (`test-llama-archs exited
 1`, one of its four tests), which reads `Summary: all 4 test(s) passed` standalone and passes in the repeat run.
@@ -89,8 +89,8 @@ and the message must say which tree to record it from.
    then reads **PASS** end to end -- arm 2 `0.000000 / 100.000 %`; arm 3a within the same-kernel control (0.010522
    vs 0.014385); 3b's shipped bf16 wire byte-identical to its round-only control (0.014042 / 96.265 %); armed texts
    `off 97a8c2a4929b`, `on 487888b20ddb`, both inert arms identical to their own OFF arm; the four floor arms exit 0;
-   GPU journal clean.  Logs: `~/.cache/rdna-boosts/gates/logs/gate-seqpar-r401*.log`, the stale-base reading kept as
-   `gate-seqpar-r401-arm2-stale-base.log`.
+   GPU journal clean.  Logs: `~/.cache/rdna-boosts/gates/logs/gate-seqpar-post-r400*.log`, the stale-base reading kept as
+   `gate-seqpar-post-r400-arm2-stale-base.log`.
 
 ### `TODO` #418 (levers 2 and the generator half of 4) -- the build context's ignore list, and the generator measured
 
@@ -115,6 +115,47 @@ exercised locally.
 `TODO` #418 therefore **stays OPEN**: lever (1) (the 21-shape tiling-axis prune, 1:1 compile-time), (3) the
 `light`+`server` collapse -- explicitly out of scope in this session, it changes the published tag surface and needs
 a release note -- and (5) remain.
+
+### `TODO` #369 -- the three remaining gates leave the retired IQ3_XXS tree, with their anchors re-recorded on the new one
+
+All three now default to the maintainer's quality-first `Flash-Next/STEW675-IQ4_NL/Qwen3.8-Flash-Next-MTP4-IQ4_NL-00001-of-00002.gguf`
+(94 GB), the tree `gate-moe-promise` and `gate-host-pool` already use.  The file's `hc_attn_down` is **Q8_0**, so
+`gate-hc-fusions` runs the **fused-mixer** class on it, not the `iq4nl` (chain-mixer) class the older
+`IQ4_NL-PROJFIX` file produced -- a detail that decides which anchor row applies.
+
+* `gate-hc-fusions.sh` -- the `fusedmixer/{meta,local}` rows re-derived **together**, one full `SOFT_EXPECT=""` run
+  per split state (every arm unanchored, one table), which is the r328 rule ("never re-anchor one arm at a time")
+  applied to a model change.  `meta`: chain 436 `01e567764365`, mix/both 441 `ea0ee188bd5e`,
+  pre/all/no_post 435 `24065b62aaa1`, post = the chain.  `local`: chain 436 `01e567764365`, the four hard arms all
+  the chain, pre 435 `24065b62aaa1`, post 436 `5fa243ee997e`, all_ops 438 `f346d80be400`.  **PASS in both splits**
+  (`-sm tensor` and `-sm layer`, 3 devices, heartbeat-fault scan clean): every hard arm byte-identical to its chain
+  and every numeric arm on its anchor.
+* `gate-hc-base-copy.sh` -- `ANCHOR` -> `e52f27fb3492` (172 chars) and `TS` `60,20,20` -> `33,34,33`: the 94 GB file
+  cannot load at 60 % of itself on a 34 GB card (measured: a 40.8 GB `cudaMalloc` on device 0).  **PASS**: both
+  text arms (`b_text == a_text`, the src1 reuse numerics-neutral), both census arms with `hc=0` on every device,
+  `made` 13/17/18 (floor 4), `mmb=4`, `bf16=1`, GPU journal clean.
+* `gate-host-expert-text.sh` -- informational `KNOW_GOOD` `319/a455bfe7267a` -> `332/063c3fbaa0ed`.  **PASS**: 3/3
+  runs byte-identical, and the `ROCBLAS_USE_HIPBLASLT=1` flip reads its documented different text (313 `9ac18aadfcfd`).
+
+**A criterion changed with the repoint, and only because the maintainer decided it (2026-12-01).**  At a near-equal
+three-card split every device carries layers *and* its own legitimate per-graph caches, so the retained bytes read
+844 MiB summed (286/310/248 per device) against a devices-**summed** 512 MiB ceiling.  The same build reads exactly
+the recorded **292 MiB** on the GSQ file at its own `-ts 60,20,20`, so nothing regressed in the machinery: the
+summed form only modelled a split where one card carries (nearly) all the layers, while the legitimate floor is per
+device (`mmb 4 x block + one bf16 block` = 136 MiB).  `MAX_RETAINED_MIB` is therefore a **per-device** ceiling,
+which unblocks the repoint while keeping the arm's own negative test alive: the recorded pre-fix signature is
+620 MiB on **one** device, so raising the SUM far enough for the new split would have passed the defect the arm
+exists to catch.  Both the GSQ and the STEW675 runs are green with it.
+
+**Deliberately not re-derived:** `gate-hc-fusions`' `iq4nl/{meta,local}` rows (the `IQ4_NL-PROJFIX` file, r308-era)
+and the GSQ file's `fusedmixer` values (kept in the gate's history block).  Each is for a file the gate no longer
+defaults to and needs `SOFT_EXPECT` to run; re-deriving them would be a re-anchor of a shape nothing runs.
+
+**Process note.**  A concurrent session was committing in this repo during the session, and its
+`git add -A` swept these three gates' edits into its `3f956c10` ("TODO #411: record the build-time pair lever").
+The content is right and the proofs above are against the committed files; the message is not.  Nothing was
+rewritten (another session's history is not this session's to edit).  This session's own commits were made with
+explicit paths and a `git status` check for exactly that reason.
 
 ## 261201.008 (release `v18-81a22ceb7-r400`) -- issues #404 and #406 answered and closed, the credit register gained its delivery-file form, and `TODO` #380 retired as unvalidatable
 

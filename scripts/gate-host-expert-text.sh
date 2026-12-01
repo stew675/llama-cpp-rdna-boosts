@@ -32,7 +32,7 @@
 #
 # Usage:  ./scripts/gate-host-expert-text.sh [--runs N] [--kld] [--keep] [--quick]
 # Env:    MODEL PROMPT NGEN CTX B UB NCMOE GPU LLAMA_CLI PIN RUNS
-# Defaults: the Flash-Next STEW675-IQ4_NL shard 1 (94 GB, ~92 GiB peak RSS -- run it ALONE; repointed at r401,
+# Defaults: the Flash-Next STEW675-IQ4_NL shard 1 (94 GB, ~92 GiB peak RSS -- run it ALONE; repointed 2026-12-01,
 #           `TODO` #369),
 #           prompts/prose-rdna-boosts.txt, -n 64, -c 16384 -b 2048 -ub 2048, --n-cpu-moe 47, GPU 0,
 #           PIN="MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0".
@@ -58,7 +58,9 @@ ALLOW_UNPINNED="${ALLOW_UNPINNED:-0}"
 TIMEOUT="${TIMEOUT:-1800}"
 KLD=0
 KEEP="${KEEP:-0}"
-KNOW_GOOD="319/a455bfe7267a"   # r310, this gate's default flags; informational only (a recorded anchor, never a gate)
+KNOW_GOOD="332/063c3fbaa0ed"   # re-recorded 2026-12-01 on the repointed STEW675-IQ4_NL model, the
+                               # gate's default flags; informational only (a recorded anchor, never a gate).
+                               # The r310 GSQ-file value was 319/a455bfe7267a.
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -106,7 +108,7 @@ echo "    model=$MODEL"
 echo "    prompt=$PROMPT  (sha256=$(sha256sum "$PROMPT" | awk '{print substr($1,1,16)}')...)"
 echo "    gpu=$GPU  ctx=$CTX  -b $B  -ub $UB  -ncmoe $NCMOE  pins='${PIN:-<none>}'  runs=$RUNS"
 echo "    logs=$LOGDIR"
-echo "    informational anchor for this prompt/flags on r310: $KNOW_GOOD (a recorded number, never a gate)"
+echo "    informational anchor for this prompt/flags (2026-12-01, STEW675-IQ4_NL): $KNOW_GOOD (a recorded number, never a gate)"
 
 run_arm() {
     local out="$LOGDIR/$1.log"

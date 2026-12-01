@@ -39,7 +39,7 @@
 #     and no extra split appears.  A bare `enabled` claim is still impossible to fake: `require_observed` (r308)
 #     makes the probe disable the feature when its graph never built the node.
 #   * no `sched_graph_realloc` line in an arm reports more backend segments than its LAYOUT can produce.  The bound
-#     is DERIVED from the layout (r401, `TODO` #385): a dense graph keeps the r307 rule (`SPLITS_MAX`, 1 on a single
+#     is DERIVED from the layout (2026-12-01, after r400; `TODO` #385): a dense graph keeps the r307 rule (`SPLITS_MAX`, 1 on a single
 #     device or a tensor split -- the Meta backend is one backend -- and `NGPU + 1` on a layer split, so 3 devices
 #     read 4), while a graph with CPU-offloaded MoE layers (`-ncmoe N`) reads `3 x N + (NGPU - 1 on a layer split)`
 #     + 1 of slack, because each offloaded layer is worth three segments and the count is O(layers), not O(devices)
@@ -190,7 +190,7 @@ pass() { echo "PASS: $*"; }
 info() { echo "INFO: $*"; }
 
 # ---- the log assertions, shared by the live arms, the fixture ladder and --log mode ----------------
-# The split bound, DERIVED FROM THE LAYOUT (r401, `TODO` #385).
+# The split bound, DERIVED FROM THE LAYOUT (2026-12-01, after r400; `TODO` #385).
 # `ggml_backend_sched_get_n_splits()` counts the graph's maximal same-backend node RUNS, so the number is a property
 # of the LAYOUT, not of the probe.  Two regimes, and they have different intercepts:
 #

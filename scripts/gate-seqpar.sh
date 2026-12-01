@@ -68,7 +68,7 @@
 #                    run every arm (a first run on a new tree must use it; without it arm 2 needs a base
 #                    recorded from a build of the same default path).  **Run it on the PRE-change tree** --
 #                    the base is the reference a change is measured AGAINST, so recording it on the candidate
-#                    would make the candidate its own reference.  Since r401 a missing base says exactly that
+#                    would make the candidate its own reference.  Since 2026-12-01 (after r400) a missing base says exactly that
 #                    instead of reading as a red gate (it still exits non-zero: the arm measured nothing).
 #         --keep     keep the log dir (`$TMP`) on a PASS; a failing run keeps it either way and prints the path.
 # Env: MODEL, BUILD_BIN, GPU, CTX, UB, N_PREDICT, EXTRA_ARGS, CHAIN (default: the build's own `auto`)

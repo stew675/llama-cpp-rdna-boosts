@@ -124,7 +124,7 @@
 #   ./gate-hc-fusions.sh --types MODEL.gguf
 # Environment:
 #   MODEL        GGUF path          (default: $MODEL_ROOT/STEW675-IQ4_NL/... -- Q8_0 hc weights, so the
-#                                     fused-mixer class; repointed at r401, `TODO` #369)
+#                                     fused-mixer class; repointed 2026-12-01, `TODO` #369)
 #   MODEL_ROOT   qwen4exp model root (default: /llm/models/Qwen3.8/Flash-Next)
 #   LLAMA_CLI    llama-cli          (default: ~/llama.cpp/build-rocm/bin/llama-cli)
 #   NGEN         generated tokens    (default: 96)
@@ -340,7 +340,7 @@ unset n sw arm
 # The `defaults` arm (below) is what decides which state this run is in, and every built-in set is a
 # 3-device measurement on the 2026-11-17 (r308) build:
 #   fused-mixer class (BF16/Q8_0 hc_attn_down), **Flash-Next STEW675-IQ4_NL** -- the gate's default MODEL since
-#   r401 (`TODO` #369: the rows above used to be the GSQ-IQ3_XXS file's, which is retired; its values stay in the
+#   2026-12-01, after r400 (`TODO` #369: the rows above used to be the GSQ-IQ3_XXS file's, which is retired; its values stay in the
 #   history below).  Re-derived 2026-12-01 on the r400 tree, 3 devices:
 #     `-sm tensor`: true chain 436 01e567764365 | comb_op/cuda_fuse_off 436 01e567764365
 #                   mix_op/both_ops 441 ea0ee188bd5e | dsv4_pre_op/all_ops/ops_no_post 435 24065b62aaa1
@@ -360,7 +360,7 @@ unset n sw arm
 #     `-sm layer` : true chain 453 f242246a382b | the four hard arms all 453 (identical)
 #                   dsv4_pre_op 453 f242246a382b | dsv4_post_op 444 7ea23f309705
 #                   all_ops 459 9f8819c4c2c5 | ops_no_post 453 f242246a382b
-# RE-ANCHORED 2026-12-01 (r401) for the `fusedmixer` rows: the default MODEL moved to the STEW675-IQ4_NL file
+# RE-ANCHORED 2026-12-01 (after r400) for the `fusedmixer` rows: the default MODEL moved to the STEW675-IQ4_NL file
 # (`TODO` #369), and an anchor set is per (class, split state), not per file -- so the class's rows had to be
 # re-derived for the file the gate now runs.  Both states were re-derived TOGETHER from a full `SOFT_EXPECT=""` run
 # per state (every arm unanchored, one table), which is the r328 lesson below applied: never move one arm at a time.
