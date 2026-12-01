@@ -561,12 +561,17 @@ mixing f16 with bf16 (either direction) is never wanted.
 * The **default** build compiles only the nine DIAGONAL pairs (`ggml/CMakeLists.txt`'s
   `GGML_CUDA_FA_QUANTS` default).  `all` is opt-in, and it enumerates the full 81.
 
-**The BUILD-TIME variant of the same decision (measured 2026-12-01, and it is the lever that actually matters).**  The
-default build compiles **9 diagonal pairs**, and every pair costs **21 `fattn-mma-f16-instance` TUs** = 189 of the 422
-HIP TUs, at ~15 CPU-min each -- i.e. essentially the whole build (upstream: 21 such TUs, 2-4 min total).  Narrowing the
+**The BUILD-TIME variant of the same decision (measured 2026-12-01).**  The default build compiles **9 diagonal
+pairs**, every pair costing 21 `fattn-mma-f16-instance` TUs (189 of the 422) **plus one typed `fattn-tile-instance`**.
+What those actually cost, timed one TU at a time on `gfx1201` (`-O3`, one arch): `fattn-mma-f16-instance-*` **3.6 s**,
+`fattn-tile-instance-bf16-bf16` **98 s**, `mmvf.cu` **257 s**, band/gqa6/`ggml-cuda.cu` 2-9 s.  So the mma family is
+*many but cheap* (~11 min per arch for all 189) and the per-arch heavies are `mmvf.cu` (4.3 min) and the nine typed
+tile instances (~15 min) -- which is why the pair narrowing below is worth ~12 min of CPU per arch, and why "one TU
+per 15 minutes" was a misreading of the wall clock rather than a fact.  Narrowing the
 *compiled default* pair list to **5** -- `f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`; the maintainer's decision
 2026-12-01 is to drop `q4_0`-`q4_0`, `q4_1`-`q4_1`, `q5_0`-`q5_0` **and `iq4_nl`-`iq4_nl`** -- removes **84 mma TUs
-(~20 CPU-hours per arch)** -- ~30-35 % off a single-arch build and
+and 4 tile instances**, which the per-TU timings below make **~12 min of CPU per arch** (not the 15 CPU-hours this row
+first claimed: that used a per-TU figure the timing disproved) -- ~30-35 % off a single-arch build and
 ~30 min off each container line -- with **no correctness change**: a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` KV cache then takes the
 f16-staging fallback the kernel already has.  That is a *product* decision (which KV widths deserve native FA), not a
 re-cut step, and it is separate from the file prune below -- which is packaging only, because the mixed pairs are
