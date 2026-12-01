@@ -564,9 +564,10 @@ mixing f16 with bf16 (either direction) is never wanted.
 **The BUILD-TIME variant of the same decision (measured 2026-12-01, and it is the lever that actually matters).**  The
 default build compiles **9 diagonal pairs**, and every pair costs **21 `fattn-mma-f16-instance` TUs** = 189 of the 422
 HIP TUs, at ~15 CPU-min each -- i.e. essentially the whole build (upstream: 21 such TUs, 2-4 min total).  Narrowing the
-*compiled default* pair list 9 -> 6 (drop `q4_0`-`q4_0`, `q4_1`-`q4_1`, `q5_0`-`q5_0`, keeping `f16`, `bf16`, `q8_0`,
-`q5_1`, `iq4_nl`, `f8_e4m3`) removes **63 mma TUs (~15 CPU-hours per arch)** -- ~30-35 % off a single-arch build and
-~30 min off each container line -- with **no correctness change**: a `q4_0`/`q4_1`/`q5_0` KV cache then takes the
+*compiled default* pair list to **5** -- `f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`; the maintainer's decision
+2026-12-01 is to drop `q4_0`-`q4_0`, `q4_1`-`q4_1`, `q5_0`-`q5_0` **and `iq4_nl`-`iq4_nl`** -- removes **84 mma TUs
+(~20 CPU-hours per arch)** -- ~30-35 % off a single-arch build and
+~30 min off each container line -- with **no correctness change**: a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` KV cache then takes the
 f16-staging fallback the kernel already has.  That is a *product* decision (which KV widths deserve native FA), not a
 re-cut step, and it is separate from the file prune below -- which is packaging only, because the mixed pairs are
 never compiled by default.  The arm when it is taken: `GGML_CUDA_FA_QUANTS` narrowed on a build, then a decode and a

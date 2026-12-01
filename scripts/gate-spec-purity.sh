@@ -58,6 +58,9 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# the spread-aware text comparison lives in ONE place now (`TODO` #412): this gate was its first implementation,
+# and the A/B manifests below were the last single-run comparisons inside it
+. "$REPO_DIR/scripts/textbasin.sh"
 
 MODEL="/llm/models/Qwen3.8/27B/Q8_0/Qwen3.8-27B-Q8_0.gguf"
 DEVICES="0,1,2"
@@ -141,8 +144,21 @@ one_manifest() {
         return 1
     fi
     if [ "$p_sha" != "$d_sha" ]; then
-        say "  FAIL $label: plain and draft-mtp differ (a speculator changed the greedy text)"
-        return 1
+        # Spread-aware, like the axes below (r400's rule, `TODO` #412): this manifest is a `-n 512` shape, i.e. the
+        # one measured to land in FOUR basins over eight identical runs, so a single-run difference is not evidence.
+        # The question is whether the draft text is reachable by the PLAIN arm; only the plain arm is re-run.
+        local om_n=0
+        plain_again() {  # prints one sha (the plain arm's basin); non-zero if the arm failed
+            om_n=$((om_n + 1))
+            local v c s g
+            v="$(run_arm "${label}_plain_r${om_n}" "--spec-type none" "$ct" "$prompt" "$reason")" || return 1
+            read -r c s g <<<"$v" || return 1
+            [ -n "$s" ] || return 1
+            echo "$s"
+        }
+        if ! text_basin_check "$label plain vs draft-mtp" "$p_sha" "$d_sha" "$REPEATS" plain_again | sed 's/^/  /'; then
+            return 1
+        fi
     fi
     # non-vacuity: a speculator that drafted nothing would satisfy the equality trivially
     if ! python3 -c 'import sys; sys.exit(0 if float(sys.argv[2]) >= 1.2*float(sys.argv[1]) else 1)' "$p_gen" "$d_gen"; then
@@ -217,20 +233,18 @@ if [ "$FOUR_AXIS" = 1 ]; then
                 say "  PASS axis $ct/$axis: ${ax_p_chars} chars $ax_p_sha (plain ${ax_p_gen} t/s, draft ${ax_d_gen} t/s)"
                 continue
             fi
-            # Spread-aware (see the header note): is the draft text reachable by the PLAIN arm at all?
-            basins="$ax_p_sha"; hit=""
-            for _r in $(seq 1 "$REPEATS"); do
-                read -r _c s _g <<<"$(run_arm "ax_${ct}_${axis}_plain_r$_r" "--spec-type none" "$ct" "$prompt" "$reason")" || { fail=1; break; }
-                basins="$basins $s"
-                [ "$s" = "$ax_d_sha" ] && { hit="$_r"; break; }
-            done
-            basin_u=$(echo $basins | tr ' ' '\n' | sort -u | tr '\n' ' ')
-            if [ -n "$hit" ]; then
-                say "  PASS axis $ct/$axis: draft $ax_d_sha is a basin the PLAIN arm also produces (matched on plain"
-                say "      repeat $hit of $REPEATS; shape spread, plain basins [$basin_u])"
-            else
-                say "  FAIL axis $ct/$axis: plain ${ax_p_chars} chars $ax_p_sha against draft ${ax_d_chars} chars $ax_d_sha"
-                say "      -- the plain arm never produced the draft text in $REPEATS repeats (plain basins [$basin_u])"
+            # Spread-aware (see the header note): is the draft text reachable by the PLAIN arm at all?  Same rule and
+            # same repeat budget as `one_manifest` and as `scripts/textbasin.sh` implements it.
+            _ax_n=0
+            plain_axis_again() {
+                _ax_n=$((_ax_n + 1))
+                local v c s _g
+                v="$(run_arm "ax_${ct}_${axis}_plain_r${_ax_n}" "--spec-type none" "$ct" "$prompt" "$reason")" || return 1
+                read -r c s _g <<<"$v" || return 1
+                [ -n "$s" ] || return 1
+                echo "$s"
+            }
+            if ! text_basin_check "axis $ct/$axis" "$ax_p_sha" "$ax_d_sha" "$REPEATS" plain_axis_again | sed 's/^/  /'; then
                 fail=1
             fi
         done
