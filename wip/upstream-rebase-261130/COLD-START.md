@@ -102,9 +102,20 @@ with the `A230`/`A238` ports), green (`build 13006`) · `rebase-261130/a239-try`
 `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
 `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =
 `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/` and
-`release.json` move only at the next B) · `build-rocm` present and green at `2070f5b84` · `rebase-261130/d106-port` =
-`e1e307c98` (the `A221` port commit, an ancestor of `carry`) · the delivery repo (`~/llama-cpp-rdna-boosts`) is on branch
-**`rebase-261130`** (= `origin/rebase-261130` + the campaign's record commits; **not** detached).
+`release.json` move only at the next B; the next hop's bookkeeping name is `r386`) · `build-rocm` present and green at
+`b64d45120` (`build 13006`) · `rebase-261130/d106-port` = `e1e307c98` (the `A221` port commit, an ancestor of `carry`)
+· the delivery repo (`~/llama-cpp-rdna-boosts`) is on branch **`rebase-261130`** (= `origin/rebase-261130` + campaign
+record commits that are **NOT pushed**, which is expected -- nothing was pushed this session; **not** detached).
+
+**The second box (`ssh halo`, gfx1151 / RDNA3_5, Ryzen AI MAX+ 395, ROCm 10.2.0-gfx1151, `-DGGML_HIP_NO_VMM`).**
+`~/rdna-rebase-a239/tree` is the EXACT landed tree of `b64d45120` (from `git archive`, built green, `16/16` libs
+resolve, greedy text `aa6691ba9089`, the few-row WMMA arm live at ~103-106 us for 4..8 columns).
+`~/rdna-rebase-a239/archives/` holds the three trees used for the `A239` A/B -- `pre-a239.tar.zst` (`d1d25ba48`),
+`post-a239.tar.zst` (`c8d13d576`) and `landed.tar.zst` (`b64d45120`) -- so any control is one `tar -xf` + `touch` of
+the changed files + `~/bin/build-llama-rocm` (~1.5 min with a warm ccache; a cold path is ~14 min).  Swap trees in
+place and keep the build dir (`-DGGML_HIP_NO_VMM` comes from halo's own script).  halo shares `/llm/models`, has 16
+cores and a warm ccache (~46 % hits) -- it is the ONLY box here that can run an RDNA3_5 arm, and `A239`'s 2.4x win is
+invisible on gfx1201.
 
 If `git status --short` shows unmerged paths, a `MERGE_HEAD` or an `am` in flight, stop and repair first
 (`git reset --hard <tip>` is the safe one -- `TRAPS.md` T-5).

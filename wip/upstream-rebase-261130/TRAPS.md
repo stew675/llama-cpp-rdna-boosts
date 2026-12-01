@@ -242,3 +242,26 @@ is a PORT, not a merge** -- its new arms must be re-homed into `ggml-cuda-try-fu
 predicates, and `git` will otherwise resurrect upstream's file as a new file (which is what it does at `A196`).
 A merge that "applies cleanly" and adds `fusion.cu` back is the failure mode: it makes a SECOND dispatcher, so
 check `git status` for that path on every hop from `A185` on.
+
+**T-48 · A hop can drop a whole DEFINITION and still build, run and pass every gate — and a hop can enable a kernel
+the op matrix cannot see (both measured 2026-11-30 at `A239`).**  Two defects in one clean, conflict-free merge, both
+invisible to the instruments the ladder had been using:
+
+1. **A dropped definition.**  git kept upstream's `static quantize_mmq_few_id_q8_1_cuda<src_t>` template and dropped
+   the **public wrapper** that selects `src_t`, so `mmq-few.cu`'s call had no definition and `libggml-hip.so.1.1.1`
+   carried an undefined symbol — **18 of 29 shared libraries failed** `scripts/check-shlib-symbols.sh` while the
+   whole-set build, both H0 arms, `MUL_MAT` (2876/2876) and `MUL_MAT_ID` (1097/1097) were **all green**.  lld permits an
+   undefined symbol in a `.so`; only a consumer's `ld.bfd` link would have broken (`T-47`'s postscript, issue #353).
+   **Rule: run `check-shlib-symbols.sh` on EVERY hop, not only when a declared signature changes** — a merge is
+   exactly where a definition goes missing.  And after a merge of a file with several definitions, sweep the *names*
+   (a `grep` over upstream's definitions vs the merged file's), which is `T-2` made mechanical.
+2. **An op matrix that cannot see the kernel.**  The same hop moved a guard, so the few-row MMQ path became live on
+   RDNA for the first time; on gfx1201 it turned a delivery-validated Q4_K model's greedy text from `9d322259ff60`
+   into degenerate output while **every** `MUL_MAT` case passed, because the matrix builds the shapes the *test file*
+   names and not the shapes a *model* builds.  **Rule: for a new or newly-reachable kernel the oracle is the same-seed
+   greedy text on a real model of the weight class it claims, on the box that ships** (`INVARIANTS.md` `r386-wip`);
+   and when the text moves, a **1-bit selector on the new dispatch** (`mmq_few_use_wmma` forced false, one line,
+   rebuilt) names the mechanism in one run — `T-46`'s rule applied to a dispatch.  A `MUL_MAT`-green / text-red pair
+   is `T-10`'s vacuous pass wearing a different hat.
+Both are recorded as `DECISIONS.md` D112 (resolved: the arm is RDNA3_5 only, the RDNA4 layout is `TODO` #406) — the
+traps are the general form, and they apply to the rest of this ladder.
