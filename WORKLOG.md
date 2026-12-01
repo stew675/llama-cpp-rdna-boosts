@@ -16,6 +16,43 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261201.007 (release `v18-81a22ceb7-r400`) — published: canonical tip corrected to `f25968831`, fork branch refreshed and proven, the container web stage fixed for upstream's new UI packages
+
+**Publish mechanics, in the order they were done.**
+
+1. **`release.json.tip` was WRONG and is now `f25968831`.**  The handoff's `13bcd05d5` is the campaign's
+   *working-chain* commit for tree `ed8163a38` — AGENTS' `.tip` trap (a) — and `scripts/fork-refresh.sh`'s clean
+   re-cut from `81a22ceb7` (what `apply-all.sh` reproduces on any machine) is **`f25968831`** with the same tree.
+   Corrected with `scripts/make-release.sh --tip f25968831` (tree, both optional trees and every per-artifact
+   sha256 unchanged), then `validate-set.sh` green again.  The tag was re-pointed to the corrected commit.
+2. **Tag `v18-81a22ceb7-r400`** created, `main` fast-forwarded to the release commit, the remote's two README
+   commits merged (no delivery content), `main` + `rebase-261130` + the tag pushed; `release.yml` published
+   `rdna-boosts-all.patch`, `patches.tar.gz`, `release.json`, `SHA256SUMS` (the published `release.json` reads
+   tip `f25968831` / tree `ed8163a38`, checked by download).
+3. **Fork refresh: `scripts/fork-refresh.sh --build --gates`** (no `--push`, so the URL check is not bypassed; the
+   branch was then pushed with an explicit `--force-with-lease=<current-remote-sha>` to the personal fork only).
+   Result: re-cut tip **`f25968831`**, tree **`ed8163a38`** == `release.json.tree`, build green,
+   `check-shlib-symbols.sh` 29/29, coherence and prefill-logit gates PASS.  **Proven:**
+   `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` ==
+   `f2596883144be87ebd33e26d8471f52bc9298ef0` == `release.json.tip`.
+4. **The images failed on the first attempt and the failure was worth having.**  The `radiance` worker picked the
+   tag up and the **web stage** died 20 s in: `UNLOADABLE_DEPENDENCY: Could not load
+   ../../lib/harness/src/index.ts` (and `.../lib/huggingface/src/index.ts`) — r400's upstream added the
+   `@ggml-org/llama-harness` and `@ggml-org/llama-huggingface` UI workspace packages, and
+   `.devops/rdna-rocm.Dockerfile`'s explicit `COPY` list predates them.  Fixed by mirroring upstream's own
+   `.devops/cuda.Dockerfile` web stage exactly (two `COPY` lines + a comment saying the two lists must stay in
+   step); nothing in the delivery's tree is involved, and the failure is 20 s of web stage, not a ROCm build.
+   The tag was re-pointed to carry the fix (the worker builds the **tag's** tree) and attempt 2 got past the web
+   stage into the ROCm compile.
+5. **`~/llama-scratch`'s `stash@{0}` is still parked, deliberately.**  `git stash pop` on that checkout conflicts
+   (`ggml/src/ggml-backend-meta.cpp`, `src/llama-context.cpp` — it was parked from a different base), so the pop
+   was reverted and the tree returned to clean with the stash intact.  It needs its own base to restore.
+
+**Owed at the time of writing:** `scripts/build-containers.sh --verify-only` once the worker reports the tag
+pushed — a push's exit status is not proof (issue #364) — and the worker's log must print the 15-arch matrix.
+
+---
+
 ## 261201.006 (release `v18-81a22ceb7-r400`) — the release gates on the re-cut tree: MTP four-axis PASS, coherence 9/9, prefill KLD 0.000000/100 %, op matrix exact; one pre-existing spread finding and two gate-49 debts recorded
 
 **Session 14.**  Phase 4/5 of the cut.  Nothing was re-cut: `rebase-261130/recut` = 19 commits from `81a22ceb7`,
