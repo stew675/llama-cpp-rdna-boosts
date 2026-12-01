@@ -776,7 +776,7 @@ has no comm layer, so a bare gate passes a broken arm.  Then `gate-prefill-logit
 
 ---
 
-## D108 — `0300` (`-sm relaxed-tensor`, TEMPORARY) meets upstream's split changes  ·  **OPEN — and it is a BLOCK decision**
+## D108 — `0300` (`-sm relaxed-tensor`, TEMPORARY) meets upstream's split changes  ·  **DECIDED 2026-11-30 (the maintainer): it is NOT retired — option 1, keep the relaxation and refresh it against upstream's rule; it stays the TEMPORARY block**
 
 **Claim.**  `0300` is a **temporary** block (not counted in `v<N>`) that relaxes upstream's split validation.
 Its entire value is a local relaxation of an upstream rule; upstream's `-sm` axis moved in this delta.
@@ -792,7 +792,7 @@ to an official block — needs its own gates and the maintainer's word.
 **What would settle it.**  Read upstream's current split validation and state which condition the relaxation
 still relaxes; then the maintainer picks.  **Where.**  The last hop (`0300` is applied last).
 
-### D108 — evidence found in the climb (2026-11-30, session 5, at `A182`; the entry stays OPEN)
+### D108 — evidence found in the climb (2026-11-30, session 5, at `A182`; superseded by the decision below)
 
 The climb reached `A182` = `28148b5f0` (*llama : refuse SPLIT_MODE_TENSOR for Hadamard-folded models*,
 #33080), which is **the first hop in the delta that adds a split-validation rule**, so the ladder stopped
@@ -825,9 +825,10 @@ added in this delta get the `llm_split_mode_is_tensor_like()` predicate as it la
 
 **The maintainer's answer (2026-11-30): land `A182` now**, with the delivery's predicate, and revisit the gate
 when the new split-mode's own block decision is taken — at that point it is either removed or kept, according to
-that choice.  So `A182` is carried as `71c3ab1ec`.  **This entry stays OPEN for its own question** (the
-disposition of `0300`: refresh the relaxation, retire it with proof, or promote it), which is a block decision
-and is not answered by the landing.  The precedent it sets for the rest of the climb: an upstream refusal of a
+that choice.  So `A182` is carried as `71c3ab1ec`.  **The entry's own question** (the disposition of `0300`:
+refresh the relaxation, retire it with proof, or promote it) **was answered on 2026-11-30 as *refresh*** -- see
+"THE DECISION" below -- so the block stays TEMPORARY and is not retired; that it is a block decision is why the
+landing at `A182` did not settle it.  The precedent it sets for the rest of the climb: an upstream refusal of a
 *tensor-placement* kind takes `llm_split_mode_is_tensor_like()`; one that is genuinely about the plain-tensor
 rule `0300` exists to relax keeps upstream's shape until the block decision says otherwise.
 
@@ -937,6 +938,64 @@ is where that has to be decided.
 (`668a8aee6`, a cross-check assert with no behaviour change) -- and the A219 attempt is preserved for the decision on
 **`rebase-261130/a219-try`** = `8ec4700e2`.  Nothing is half-merged.
 
+## D112 — upstream's WMMA few-row MMQ is a win on RDNA3_5 and WRONG on RDNA4, and the op matrix cannot see it  ·  **OPEN**
+
+**Where.**  `A239` = `8d19519d4` (*HIP: few-row MMQ with WMMA for RDNA3.5*, #32224), carried as `c8d13d576` and then
+**un-carried**: `carry` was rewound to `d1d25ba48` (`A238`) and the attempt is preserved on
+**`rebase-261130/a239-try`** = `c8d13d576`.  Nothing is half-merged.
+
+**What the hop does.**  It moves a guard, so it is not the small K-quant addition it looks like: before it the whole
+few-row MMQ path was compiled out on HIP (`#else // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)` ->
+`ggml_cuda_should_use_mmq_few()` returns false, `ggml_cuda_mul_mat_q_few()` aborts).  A239 narrows that guard to
+MUSA, so on RDNA the path becomes **live** -- through the new 16x16x16 int8 WMMA kernel for Q4_K/Q5_K/Q6_K/IQ4_NL,
+3..16 src1 columns, no ids (`mmq_few_wmma_ncols_range`: min 3/3/5/6 per type).
+
+**Measured on the arch it was tuned for (`halo`, Ryzen AI MAX+ 395, gfx1151, ROCm 10.2.0-gfx1151), pre `d1d25ba48`
+vs post `c8d13d576`, both built at one path:**
+
+| arm | reading |
+|---|---|
+| build | green (13m40s cold, then incremental) |
+| `MUL_MAT` | **2876/2876** |
+| non-vacuity (temporary probe in `ggml_cuda_mul_mat_q_few_wmma`, removed) | q4_K **24** launches 144/144 pass, q5_K **12** 92/92, q6_K **10** 71/71, iq4_nl **11** 78/78, at `ne11` 3..16 exactly |
+| `test-backend-ops perf -o MUL_MAT -p type_a=q4_K`, post/pre | n=1,2 unchanged; **n=4 0.72-0.83, n=5 0.60-0.67, n=6 0.52-0.57, n=7 0.47-0.52, n=8 0.42-0.46** (best **2.4x**, 231.7 -> 97.1 us at n=8); n>=17 and prefill 0.98-1.07 (noise) |
+| `q6_K` perf | neutral (band 0.943-1.003) |
+| greedy text, `Qwen3.5-9B-Q6_K` | **`aa6691ba9089`** pre **and** post (a plain decode is n=1, below the window) |
+
+**And on the delivery's PRIMARY arch (`gfx1201`, 3x R9700, the 27B UD-Q4_K_XL delivery-validated model,
+`-sm layer`, 2 devices, `ROCBLAS_USE_HIPBLASLT=0`, seed 42, temp 0):**
+
+| arm | reading |
+|---|---|
+| pre `d1d25ba48` | **`9d322259ff60`**, 91 chars, coherent -- the reference recorded at `A135` |
+| post `c8d13d576` | **`cadd3ed4f61d`**, 21 chars, **DEGENERATE** (`[Start thinking]` then Cyrillic garbage) |
+| the same model with a ~27-token prompt (n > 16, outside the few-row window) | **also degenerate** (`f6176ba8a8e2`, 22 chars) -- so it is not confined to the window: a wrong few-row launch corrupts the run, not just the token it served |
+| **isolation arm:** `mmq_few_use_wmma()` forced to `return false` (1-bit, rebuilt) | **`9d322259ff60`** restored exactly -- the new kernel IS the mechanism |
+| `MUL_MAT -p type_a=q4_K` and the **full** `MUL_MAT` matrix | **144/144 and 2876/2876, 0 FAIL** -- the op oracle is BLIND to this |
+| H0 4B Q8_0 (not in the typed set) | **`1c5d32ac537d`** unchanged |
+
+**Why it is a decision and not a resolution.**  Three ways out, and they ship different behaviour:
+1. **restrict the WMMA arm to RDNA3_5** (`mmq_few_use_wmma`: `GGML_CUDA_CC_IS_RDNA3_5(cc)`), RDNA4 keeping the
+   pre-hop kernel -- i.e. exactly what the delivery ships today -- and open a `TODO` row for the RDNA4 layout;
+2. **drop `A239`** -- loses the 2.4x on gfx1151 for three quants;
+3. **fix the RDNA4 layout** -- upstream's kernel is the code under test (the RDNA4 tile is
+   `DATA_LAYOUT_I_MAJOR` with `nv() == 2` and a different C-column mapping, against RDNA3's MIRRORED tile), so this
+   is an upstream investigation, not a re-base resolution, and it owes its own op shapes.
+
+Option 1 is the one the direction rule points at (the delivery's mechanism is the pre-hop kernel on RDNA4, and
+upstream's *capability* is kept for the arch it is proven on), but it is a shipping-behaviour choice and the
+maintainer owns it.
+
+**The gate finding, which outlives the choice.**  `test-backend-ops` `MUL_MAT` -- 2876 cases, the delivery's own
+recorded op oracle for this area -- reads **all green** with the defect live, on both arches.  The only instrument
+that saw it was the model text arm on a K-quant model.  So this hop needs (a) a text arm on a K-quant model in its
+gate set, and (b) `TODO` coverage rows for the RDNA4 few-row window, whatever is decided.
+
+**State.**  `carry` = **`d1d25ba48`** (`A238`), rebuilt green, 27B Q4_K_XL reads `9d322259ff60` again; the attempt is
+on **`rebase-261130/a239-try`** = `c8d13d576`; the two validated-tree copies are on `halo` under
+`~/rdna-rebase-a239/` (from `git archive` of both commits, one path, so a re-check is two incremental builds).
+**This entry is OPEN: the ladder stops at `A239`.**
+
 ## D110 — the hop's delivery identity: a re-base hop rewrites `release.json`, so what is it called?  ·  **DECIDED 2026-11-30 (the maintainer): the revision ADVANCES PER HOP**
 
 **Claim.**  Phase B re-cuts `patches/` and Phase C runs `make-release.sh`, which rewrites `base`, `base_tree`,
@@ -1007,7 +1066,56 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D105 | 183 | BF16 `src1` vs F32-only kernels | **DECIDED (option 1)** | `A183` = `d1cfc0a46` |
 | D106 | 221 | fp8/nvfp4 quant scales (42 files) | **DECIDED 2026-11-30 — correctness first: upstream's operand form, and a scaled matmul is NOT fused (the plain chain + upstream's scale post-pass is exact); the fused fast path stays `TODO` #405** | `A221` = `e1e307c98` |
 | D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | OPEN | — |
-| D108 | 269 | `0300` vs upstream's split rule | OPEN (block decision); the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
+| D108 | 269 | `0300` vs upstream's split rule | **DECIDED 2026-11-30 — option 1: the block stays TEMPORARY and is refreshed, it is not retired (and not promoted)**; the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
 | D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
 | D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |
 | D111 | 219 | upstream's in-place recurrent-state read vs the delivery's GDN path | **DECIDED 2026-11-30 — option (b) (fix it properly), LANDED**: the delta is the *conv-state* read, and the delivery's GDN conv fold was half-declining (`snap=0` in place) so its store landed between the read and the conv; the fold now takes the write-back-to-that-row destination and the match declines entirely when it cannot — `gdn-conv.cu` only, no kernel change | `A219` = `7b74cb92d`, carried as `c62cbb381` |
+| D112 | 239 | upstream's WMMA few-row MMQ: 2.4x on RDNA3_5, degenerate on RDNA4, op matrix blind | OPEN | `A239` = `8d19519d4`, attempt `c8d13d576` |
+
+### D108 — evidence found at `A238` (2026-11-30, session 10): upstream's single-device assignment does NOT subsume the relaxation
+
+`A238` = `dc8e7ebf5` (*TP: can assign data to single device*) makes upstream's `GGML_BACKEND_SPLIT_AXIS_NONE` a real
+**placement**: "the whole tensor is on the device its `ne[]` names".  That is the first upstream commit in this delta
+that touches the split-state algebra `0300` lives in, so it is the obvious candidate to retire the block.  It is not:
+
+* **The two states answer different questions.**  `NONE` says *which one device owns the whole tensor*.  `0300`'s
+  `PER_DEVICE` says *every device holds the same shape with a DIFFERENT value*, which is legal only for elementwise
+  consumption on the device that produced it.  The MoE amax rescale's `e` is the second by construction: no device
+  holds a complete row, each computes the max of its own slice, and each must apply **its own** factor to **its own**
+  partial before the all-reduce for the value to cancel.  Assigning it to one device (`NONE`) would leave every other
+  device without its cancellation factor -- a silently wrong result whenever the factors differ, and invisible
+  whenever they happen to be 1.
+* **What `0300` actually relaxes** (11 files, `patches/0300-*.patch`): the `-sm relaxed-tensor` argument, the
+  `PER_DEVICE` split-axis row and its algebra (`POOL_1D`'s whole-row max -> `PER_DEVICE`, the elementwise/broadcast
+  rules that keep such a scalar on its own backend, the all-gather refusal, and the reduce-point rule in
+  `ggml_backend_meta_graph_compute` so the undo `MUL` is inside the branch and each device scales its own partial),
+  the `llm_split_mode_is_tensor_like()` predicate and the arch message.  **No weight placement is relaxed** --
+  `TENSOR` and `RELAXED_TENSOR` place identically.
+* **Measured on `flint` (the model named for the test), on the `A238` tree** (`d1d25ba48`, build 13002):
+  `HIP_VISIBLE_DEVICES=0,1 -sm tensor` is refused by `llm_arch_supports_sm_tensor`'s `[TAG_MOE_AMAX_SCALE]` row --
+  `LLAMA_SPLIT_MODE_TENSOR not implemented for architecture 'flint'; this arch's MoE amax rescale needs
+  '-sm relaxed-tensor'`; `-sm relaxed-tensor` loads and generates; **`-sm relaxed-tensor` and `-sm layer` read
+  byte-identically (`8ec5510e801e`, 85 chars, `ROCBLAS_USE_HIPBLASLT=0` on both)**.  So on this box the relaxation is
+  exact for that model, and it is what makes the config exist at all -- it is also the check that `A238`'s union did
+  not disturb the `PER_DEVICE` path.
+* **The amax rescale is really built there**: `llm_build_moe_ffn` sets `use_amax = llm_arch_mmid_down_bf16(arch) &&
+  prec_policy.get_src1(down_exps) != GGML_PREC_BF16` (flint/mellum/mistral4/laguna), and the rescale's own comment
+  says the op cannot be split.  The refusal is not over-broad for these arches.
+
+**So the D108 options read, with that evidence:**
+1. *refresh the relaxation* -- it is unbroken by this delta; `A182` already gave it the tensor-like predicate it needs;
+2. *retire it because upstream now does the same thing* -- **refuted**: upstream refuses these arches under a tensor
+   split outright, and `A238`'s `NONE` is a placement, not a per-device value;
+3. *promote it to an official block* -- a block decision, and it would owe its own gate (a per-device census + the
+   reduce-point rule + the three arches' text), which does not exist today.
+
+One thing that *would* make a retirement possible, and is not in this delta: if the amax rescale could be made
+row-complete (an all-reduce before the pool -> a `MIRRORED` scalar), the reason for the relaxation would go away and
+these arches could return to plain `-sm tensor`.  That is a `0300`-internal engineering question, not a re-base one.
+**THE DECISION (the maintainer, 2026-11-30, at `A238`): the block is NOT retired.**  `0300` stays the temporary
+relaxation it is -- option 1 -- and is refreshed against upstream's split rules as the climb reaches ord 269 (the last
+hop, which is where `0300` is applied last).  Reasons of record: the relaxation is exact on the archs it serves
+(`flint` reads byte-identically to `-sm layer` on 2 devices), upstream refuses those arches under a tensor split
+outright so nothing upstream subsumes it, and the `PER_DEVICE` state is orthogonal to upstream's `NONE` placement.
+Promotion to an official block was **not** decided and nobody asked for it: it would be a new block decision with its
+own gate, so the block keeps its `0300` number, its TEMPORARY status and its exclusion from `v<N>`.

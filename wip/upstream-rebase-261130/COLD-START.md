@@ -13,13 +13,28 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 9) — **`A196`-`A222` are carried and green; next `A223`..`A229`, then `A230` is a dispatch PORT, then `D107` (ord 242)**
+## Where the ladder is right now (2026-11-30, session 10) — **`A196`-`A238` are carried and green; `A239` is a STOP (`D112` is OPEN: the ladder does not proceed past it)**
 
-**`rebase-261130/carry` = `2070f5b84`**, tree `62af27888`, rebuilt green (`build 12970`), no `MERGE_HEAD`.  That is the
-`A221` port (D106) on top of the `A220` merge (`15fcfc735`) on top of the `A219` merge (`8ec4700e2`) **plus two
-delivery-file commits**: the `A217` hardening (`fa36ef7ad` here, `668a8aee6` on the pre-`A219` chain -- the same diff, a
-different parent so a different id; a cross-check assert, no behaviour change) and the `A219` integration fix
-(`c62cbb381`, below), the `A221` scale port (D106, `e1e307c98`) and the clean `A222` merge (`2070f5b84`).
+**Session 10 carried seven clean hops (`A223`-`A229`), then three ports/small hops: `A230` = `786da8594` (mma FA
+`ncols2` consistency -- a DISPATCH PORT, behaviour-neutral, KLD `-0.000000`), `A231`-`A237` CLEAN, `A238` =
+`dc8e7ebf5` (TP single-device assignment -- a PORT with six hand-resolved regions in the delivery's Meta backend, both
+H0 arms plus the 3-GPU `-sm tensor` arms unchanged, KLD `-0.000000`), and then caught `A239`.
+
+**`A239` = `8d19519d4` (HIP few-row MMQ with WMMA) is a STOP, and it is the campaign's best-argued one:** the hop
+moves a guard, so the few-row path becomes live on RDNA for the first time.  On the arch it was tuned for (gfx1151,
+`ssh halo`) it is correct and up to **2.4x** faster at n=4..8 (`D112`'s table has every number); on the delivery's
+PRIMARY arch (gfx1201) it turns the 27B UD-Q4_K_XL greedy text from `9d322259ff60` into degenerate output, with
+**`MUL_MAT` reading 2876/2876 green**.  `carry` was therefore reset to `d1d25ba48` (`A238`) and the attempt preserved
+on **`rebase-261130/a239-try`** = `c8d13d576`.  Read `DECISIONS.md` D112 before touching `A239` again: three options,
+and the gate finding (a K-quant text arm is required; the op matrix cannot see this class) outlives the choice.
+
+**`A238`/`A239` are also the reason to read `D108` now rather than at ord 269:** it is **DECIDED (2026-11-30) --
+`0300` is NOT retired**, it stays the temporary relaxation (option 1: keep and refresh), with `flint` measured
+byte-identical to `-sm layer` on 2 devices as the evidence.
+
+**`rebase-261130/carry` = `d1d25ba48`**, tree from `A238`, rebuilt green (`build 13002`), no `MERGE_HEAD`.  That is
+`A238` (`dc8e7ebf5`, the TP single-device port) on top of the whole `A196`-`A237` carry (three of them ports:
+`A196`, `A204`, `A221`, `A230` and `A238`).
 Twenty-seven hops are carried -- three of them ports (`A196`, `A204`, `A221`):
 
 * **`A196`** (`0e4e925e8`, the Inkling 2 chain fusions) is the T-45 port: its 608 lines of fusion arms were re-homed
@@ -71,14 +86,16 @@ upstream's scale pass is exact; the fused fast path is `TODO` #405).  Measured: 
 `MUL_MAT_ID` 1097/1097, `MUL_MAT_FUSION` 1614/1614, `GATED_DELTA_NET` 112/112, KLD -0.000000 / top-p 100.000 %,
 `check-shlib-symbols` 29/29, `preserve.py` PASS, H0 arms identical.
 
-**Nothing is half-merged:** `carry` = `e1e307c98`, clean, rebuilt green, both H0 arms reproduced.
-`rebase-261130/a219-try` = `8ec4700e2` is the `A219` port's base and `rebase-261130/d106-port` now equals `carry`.
-**Next action: `A223`..`A229` (small), then `A230` = `786da8594` — a dispatch PORT (`switch_ncols2`/band rule, the
-`gate-prefill-logits.sh --family-switch` regime) — and then `D107` = `ec3dac264` (ord 242), which is OPEN.**
+**Nothing is half-merged:** `carry` = `d1d25ba48`, clean, rebuilt green, both H0 arms reproduced and the 27B
+UD-Q4_K_XL arm back to `9d322259ff60`.  `rebase-261130/a239-try` = `c8d13d576` holds the preserved `A239` attempt.
+**Next action: STOP AND ASK on `D112`** (the `A239` resolution).  Only after it is answered: `A240`, `A241`, then
+**`D107` = `ec3dac264` (ord 242), which is also OPEN**.  The two validator trees for a re-check live on `halo` under
+`~/rdna-rebase-a239/` (pre `d1d25ba48` and post `c8d13d576` were built there at one path; re-extract + `touch` the
+three changed files + `~/bin/build-llama-rocm` is ~1.5 min).
 
-**Branch and state block for a cold session (verified at session-9 close):** `master` = `81a22ceb7` (pristine, never
-commit on it) · `rebase-261130/carry` = **`2070f5b84`** (`A222` + `A221` + `A220` + `A219` + the `A217` hardening + the
-`A219` integration fix), tree `62af27888`, green (`build 12970`) · `rebase-261130/a219-port` = the same commit (the port branch it was built on)
+**Branch and state block for a cold session (verified at session-10 close):** `master` = `81a22ceb7` (pristine, never
+commit on it) · `rebase-261130/carry` = **`d1d25ba48`** (`A238` + `A237`..`A223` + `A222` + `A221` + `A220` + `A219` + the `A217` hardening + the
+`A219` integration fix + the `A230`/`A238` ports), green (`build 13002`) · `rebase-261130/a239-try` = **`c8d13d576`** (the preserved, UNCARRied `A239` attempt; `D112`) · `rebase-261130/a219-port` = `c62cbb381` (the port branch it was built on)
 · `rebase-261130/a219-try` = **`8ec4700e2`** (the pre-fix `A219` attempt, kept as the port's base) ·
 `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
 `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =

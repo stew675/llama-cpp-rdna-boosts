@@ -4986,3 +4986,23 @@ the cheap instrument for this class: nothing in the kernel switches sees it).
 localised it were "in place for the conv state only" (broken) vs "for the ssm state only" (clean) and
 `GGML_CUDA_DISABLE_CONV_FUSION=1` / `FUSE_GDN_CONV_VERIFY=0` (both restored the reference).  This is `T-46`'s rule with
 its second half: the switch that fixes it names the *mechanism*, and the switch that does not must be written down.
+
+## r386-wip (2026-11-30, `wip/upstream-rebase-261130/DECISIONS.md` D112) — a green op matrix does not cover the shapes a real MODEL builds, and a kernel correct at every tested shape can still corrupt a run
+
+**The fact.** Upstream's WMMA few-row MMQ kernel (`8d19519d4`, #32224; carried and un-carried at `A239`) is correct
+and up to **2.4x** faster on the arch it was tuned for (gfx1151: `test-backend-ops perf` q4_K n=4..8 post/pre
+0.42-0.83, greedy text identical), and on gfx1201 it turns a delivery-validated Q4_K model's greedy text from
+`9d322259ff60` (91 chars, coherent) into degenerate output -- while **`test-backend-ops -o MUL_MAT` reads 2876/2876,
+0 FAIL, on that very box**.  The 144 q4_K cases pass too.  So the delivery's recorded op oracle for this area cannot
+see the defect at all.
+
+**Why.** The op matrix builds the shapes the *test file* names (`m`, `k`, `n` from `test-backend-ops.cpp`); a model
+builds `m = n_embd`, `k = n_embd` for its own architecture, at `n = n_tokens`.  A kernel can be right at every case
+the matrix has and wrong at a shape a model reaches -- and a wrong launch corrupts the *run*, not just the token it
+served: on gfx1201 a ~27-token prompt (n > 16, outside the kernel's own 3..16 window) was degenerate too.
+
+**The rule.** For a new or newly-reachable kernel, the **same-seed greedy text on a real model of the weight class
+the kernel claims** is the oracle, on the box that ships; the op matrix is a *supplementary* check, never the
+evidence that the path is right.  And when the text moves, a 1-bit selector on the new dispatch (`mmq_few_use_wmma`
+forced `false`, one line, rebuilt) settles the mechanism in one run -- `T-46`'s rule, applied to a dispatch rather
+than to a fold.  A `MUL_MAT`-green / text-red pair is exactly the shape `TRAPS.md` T-10 calls a vacuous pass.

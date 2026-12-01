@@ -16,6 +16,51 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261130.037 (no release) — `A223`-`A238` carried (7 clean + the `A230` and `A238` ports), and `A239` STOPS: upstream's WMMA few-row MMQ is a 2.4x win on RDNA3_5 and wrong on RDNA4, with `MUL_MAT` reading 2876/2876 green
+
+Session 10 of the re-base campaign (`wip/upstream-rebase-261130/`).  `carry` moved from `2070f5b84` (`A222`) to
+**`d1d25ba48`** (`A238`), rebuilt green, both H0 arms reproducing (`1c5d32ac537d` / `627b2ebd7792`) and the 3-GPU
+`-sm tensor` arms of a 4B and a 35B-A3B at the same hashes.
+
+**The hops.**  `A223`-`A229` merged clean (ggml-zdnn accounting, two Vulkan commits, the CUDA `ADD_ID` launch fix,
+an Inkling-2 converter, two UI commits) -- `preserve.py` PASS on each, whole-set build + both H0 arms green at the
+batch tip.  `A230` = `786da8594` (mma FA `ncols2` consistency) is a **DISPATCH PORT**, not a merge: the delivery owns
+the dispatch, the band arms and the split-aware RDNA rule, so upstream's extraction is re-expressed on the delivery's
+chain (`ggml_cuda_flash_attn_ext_mma_f16_get_ncols2`) with the split-aware rule as a branch inside it, and upstream's
+second half -- substituting that value for `gqa_ratio_eff` in the four mma-vs-tile thresholds -- is **not taken**
+(T-31: measured neutral; the deviation is now commented at the variable).  It came out behaviour-neutral: prefill
+KLD **-0.000000 / 100.000 %** against a base recorded at the pre-port build, and the delivery's own divide branch is
+non-vacuous (`GGML_CUDA_FA_RDNA4_GQA_STOCK=0` reads 0.000529 / 98.922 % against a same-kernel `-ub 256` control at
+0.000580 / 98.863 %).  `A231`-`A237` clean (a tolerance row, s390x, the CONCAT backward, webgpu, a CUDA-13 log
+hint).  `A238` = `dc8e7ebf5` (TP: assign data to single device) is the interesting port: upstream makes
+`SPLIT_AXIS_NONE` a real *placement*, while this tree has always used a `NONE` with no device named as its "not split"
+sentinel for a non-meta source (the issue-#170 CPU-offloaded layer).  Six regions were resolved by hand in
+`ggml-backend-meta.cpp` -- the sentinel is filtered out of the new inference, the plan walker learns the `NONE` window
+as one tight piece (so `set_tensor` keeps its single walker), the split-state cache keeps its machinery and loses only
+the `!= NONE` assertion.  Measured: 4B 1 GPU **and** 3-GPU `-sm tensor` `1c5d32ac537d`, the 35B-A3B pair
+`627b2ebd7792`, KLD **-0.000000 / 100.000 %**, `check-shlib-symbols.sh` 29/29, `preserve.py` PASS.
+
+**`A239` is the stop, and it is why the cross-arch check was worth doing.**  The commit looked like a K-quant addition
+but it *moves a guard*: the few-row MMQ path was compiled out on HIP, and A239 narrows that to MUSA, so on RDNA the
+path becomes live through a new 16x16x16 int8 WMMA kernel.  On the arch it was tuned for -- the RDNA3_5 worker
+(`ssh halo`, Ryzen AI MAX+ 395, gfx1151, ROCm 10.2.0) -- it is **correct and up to 2.4x faster**: `MUL_MAT` 2876/2876,
+a temporary launch probe proving it really runs for Q4_K/Q5_K/Q6_K/IQ4_NL (24/12/10/11 launches at `ne11` 3..16, then
+removed), `test-backend-ops perf` post/pre 0.42-0.83 at n=4..8, neutral outside, greedy text identical.  On the
+delivery's **primary** arch (gfx1201) it turns the 27B UD-Q4_K_XL greedy text from `9d322259ff60` (the `A135`
+reference) into **degenerate** output -- and `MUL_MAT` reads **2876/2876, 0 FAIL** on that box, the 144 q4_K cases
+included.  A one-line isolation arm (`mmq_few_use_wmma` forced `false`) restores the reference exactly.  So the hop is
+**un-carried**: `carry` is back at `d1d25ba48`, the attempt is preserved on `rebase-261130/a239-try` = `c8d13d576`, and
+`DECISIONS.md` **D112** is OPEN with the three options (restrict the WMMA arm to RDNA3_5 / drop the hop / fix
+upstream's RDNA4 layout).  The gate finding outlives the choice: **the op matrix cannot see this class** -- a
+same-seed greedy text arm on a K-quant model, on the box that ships, is the oracle (recorded as `INVARIANTS.md`
+`r386-wip`).
+
+**Also settled this session:** `D108` is **DECIDED** -- `0300` (`-sm relaxed-tensor`) is **not retired**; it stays the
+temporary block, refreshed as upstream's split rules move (option 1).  `A238`'s upstream `NONE` placement is a
+different state from `0300`'s `PER_DEVICE` replicated scalar, and `flint` was measured byte-identical to `-sm layer`
+on 2 devices, so nothing upstream subsumes the relaxation.  `patches/` and `release.json` are untouched (the next
+re-cut is the next `B`, D110).
+
 ## 261130.036 (no release) — `A222` carried (the cached device type follows the delivery's forced-integrated rule)
 
 `rebase-261130/carry` = **`2070f5b84`**, tree `62af27888`, whole-set build green (`build 12970`): the `A222` merge
