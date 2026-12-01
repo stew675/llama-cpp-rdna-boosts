@@ -747,6 +747,19 @@ What the targets differ in: `full` = all binaries + `git`/`python3`/`pip` for `t
 5. Ship `rocblas/library` for every shipped arch (a **runtime** lesson: otherwise some arch JITs on first use or falls
    back).
 
+**And the arch matrix now has a LINKER reason to be split, not just a build-time one (measured 2026-12-01).**  A
+fat object holding all fifteen arches does not link: `ld.lld` fails a host-side
+`R_X86_64_PC32 relocation ... out of range: -8026668640 ... references '.L.str'` on
+`fattn-mma-f16-instance-bf16-bf16-ncols1_1-ncols2_8.cu.o`, because the per-arch device images in one `.so` push the
+host code's string literals past 2 GB.  One arch links (the local build), six linked (r383), fifteen do not — so the
+size class is *unproven* between 6 and 15 and each attempt costs a full recompile (a new arch list is a new ccache
+key).  That is what makes the **arch-group split** the right shape rather than an optimisation: 2-3 groups of <=6
+arches, one image each, which also makes each build a fraction of the length and lets a single arch be rebuilt alone.
+Combined with the target collapse (item 3) the image count does not grow: 1-3 groups x 1 `runtime` target x 2 ROCm
+lines.  The alternative single-image fixes are a per-arch TU split for that family (the object is 5 MB per TU at one
+arch, so the fatbin is the driver) or a host `-mcmodel=large` — both untested here.  r400 ships **r383's proven six
+plus `gfx1102`** (issue #404's arch) for exactly this reason.
+
 **Not** a lever: the pair prune (`#411`) — the default build already compiles only the nine diagonal pairs, so that is
 packaging/re-base surface, not build time.  And per-family images (what AMD's repo does, one CI leg per family) do not
 reduce total work on a single worker; they shrink each image, let one arch be rebuilt alone, and parallelise the day
