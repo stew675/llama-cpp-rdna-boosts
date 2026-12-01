@@ -925,7 +925,7 @@ rule `0300` exists to relax keeps upstream's shape until the block decision says
 
 ---
 
-## D109 — upstream's GCN sparse FA kernel on the delivery's dispatch  ·  **OPEN**
+## D109 — upstream's GCN sparse FA kernel on the delivery's dispatch  ·  **DECIDED 2026-12-01 (the maintainer): carry it as a PORT, with the arm made INERT on RDNA**
 
 **Claim.**  `bb5aacd61` (*ggml-cuda: Add GCN HIP sparse fattn*, ord 255, 3 files) adds an FA kernel variant.
 It lands on the dispatch the delivery owns and has re-shaped twice (`D101`, `D104`).
@@ -933,6 +933,36 @@ It lands on the dispatch the delivery owns and has re-shaped twice (`D101`, `D10
 **Options.**  Union: the sparse kernel becomes another dispatch target behind the delivery's chooser, subject
 to the delivery's band/`ncols` rules.  **What would settle it.**  `test-backend-ops -o FLASH_ATTN_EXT` (the
 sparse op form) and the census showing the chooser can reach it.  **Where.**  The hop at ord 255.
+
+**THE DECISION (the maintainer, 2026-12-01, at ord 255).**  Carry it, as a **port** -- and make the arm
+**inert on RDNA**.  The reasoning is the scope policy's own shape: the arm is a **GCN** capability (upstream's host
+predicate already requires `GGML_CUDA_CC_IS_GCN(cc)` and its kernel body is `#ifndef GCN -> NO_DEVICE_CODE`), this repo
+validates RDNA only, and the risk is not that the arm is wrong but that an unselected-but-instantiated arm gets reached
+later by a predicate edit nobody measures.  So the port had to make unreachability *structural*, not a runtime opinion.
+
+**Outcome at `A255` (2026-12-01, session 11) -- carried as `215ad121c`, tree `14c6072b2`.**  The delivery already owned
+the sparse machinery on the shared side (`fattn-common.cuh`'s `use_sparse`/`KV_indirection` tile loader, and the mma-f16
+sparse path), so the port threads upstream's `use_sparse` through the **delivery's** tile stack (`flash_attn_tile`,
+`_iter`, `_iter_KQ`, the kernel's `rows`/`list`/`k_VKQ_max` and the oob-check branch) rather than merging upstream's
+version of that code.  Two deviations from upstream's literal hunks are recorded in `LEDGER.md`: the K tile's
+`KV_indirection` is `use_kv_rows || use_sparse` (the delivery drives that slot from the row list, not from
+`indexed_bias`), and a sparse load **diverts to the indirection-capable staged loader** (the delivery's native V4 arm has
+no indirect form) with `need_f16_K/V` / `kv_native_cap = FATTN_KV_NATIVE_NONE` forced to match.
+
+**Inert on RDNA, by three independent gates** -- the compile-time one first: the dispatch and the
+`may_use_sparse`/`shall_use_sparse` pair are compiled only under `defined(GGML_USE_HIP) && defined(GCN)`, so an RDNA
+build never instantiates `flash_attn_tile<..., use_sparse = true>`; upstream's `#ifndef GCN` `NO_DEVICE_CODE` guard stays
+as the loud failure if that gate is ever widened; and the runtime `GGML_CUDA_CC_IS_GCN(cc)` test stays for a multi-arch
+binary.  **Proved at the symbol level:** `nm -D` on the gfx1201 `libggml-hip.so` carries
+`ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse` (the pre-existing mma path) and **not**
+`ggml_cuda_flash_attn_ext_tile_shall_use_sparse` -- the tile arm's only entry point is gone.  `TRAPS.md` T-50 is the
+general rule.
+
+**Owed, not assumed (`TODO` #409).**  The arm itself is unvalidated here (no GCN box), and its selection is
+**width-dependent** in one case (`DQK == 256 && gqa_ratio == 2` returns true for `Q->ne[1] == 1` or
+`n_kv_max <= 2*DKQ`), which is `GREEDY-PURITY.md` invariant 1's shape.  That is a purity question **only on a GCN box**,
+and the instrument that would settle it (`test-logits-width-probe`) cannot reach the arm on RDNA because the arm does not
+exist there -- so it is recorded as owed rather than "fixed" blind.
 
 ---
 
@@ -1194,7 +1224,7 @@ stops before `B`/`C`) leaves `release.json` untouched and takes no revision.
 | D106 | 221 | fp8/nvfp4 quant scales (42 files) | **DECIDED 2026-11-30 — correctness first: upstream's operand form, and a scaled matmul is NOT fused (the plain chain + upstream's scale post-pass is exact); the fused fast path stays `TODO` #405** | `A221` = `e1e307c98` |
 | D107 | 242 | HIP ddp sum reduction vs the hybrid all-reduce | **DECIDED 2026-11-30 — option 1: a new SELECTABLE all-reduce ALGORITHM, delivery default stays, promotion only on a measured win, measured at 2 AND 3 devices**.  **CARRIED at `A242` = `2fc11715e`: the union landed, and the arm was NOT promoted (op level 0.998-1.002 both device counts, end-to-end tg128 -0.86 % at 2 GPUs).  The premise was corrected first: the commit is the WARP sum reduction (DPP/`ds_swizzle`), not the inter-GPU collective** | `A242` = `ec3dac264`, landed `2fc11715e` |
 | D108 | 269 | `0300` vs upstream's split rule | **DECIDED 2026-11-30 — option 1: the block stays TEMPORARY and is refreshed, it is not retired (and not promoted)**; the `A182` refusal landed on the maintainer's word | `A182` = `71c3ab1ec` |
-| D109 | 255 | GCN sparse FA on the delivery's dispatch | OPEN | — |
+| D109 | 255 | GCN sparse FA on the delivery's dispatch | **DECIDED 2026-12-01 — carry it as a PORT with the arm INERT on RDNA** (compile-time dispatch gate + `#ifndef GCN` guard + the runtime `CC_IS_GCN` test; proved inert by the absent symbol).  GCN-side validation and the width-dependent selection are `TODO` #409 | `A255` = `bb5aacd61`, landed `215ad121c` |
 | D110 | — | the hop's `release.json` identity (a hop is not a release) | **DECIDED 2026-11-30 — the revision ADVANCES PER HOP** (`v18-239242322-r384` at hop 1); an `A`-only session leaves `release.json` alone | hop 1 (C1) |
 | D111 | 219 | upstream's in-place recurrent-state read vs the delivery's GDN path | **DECIDED 2026-11-30 — option (b) (fix it properly), LANDED**: the delta is the *conv-state* read, and the delivery's GDN conv fold was half-declining (`snap=0` in place) so its store landed between the read and the conv; the fold now takes the write-back-to-that-row destination and the match declines entirely when it cannot — `gdn-conv.cu` only, no kernel change | `A219` = `7b74cb92d`, carried as `c62cbb381` |
 | D112 | 239 | upstream's WMMA few-row MMQ: 2.4x on RDNA3_5, degenerate on RDNA4, op matrix blind | **DECIDED 2026-11-30 — option 1: RDNA3_5 only; RDNA4 layout -> `TODO` #406**.  A second defect the same hop hid (a dropped `quantize.cu` wrapper, 18/29 shlibs) was found by `check-shlib-symbols.sh` and fixed | `A239` = `8d19519d4`, landed `b64d45120` |

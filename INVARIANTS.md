@@ -5029,3 +5029,25 @@ another is **inside noise** (a reduction is a few instructions in a kernel domin
 promoted only on an **end-to-end** read, per device count — here it was negative at two devices, so the delivery's order
 stayed (`D107`'s criterion unmet, nothing traded away).  (3) A lane-0-only reduction makes every unguarded publish of its
 result a write race on wave64 — apply the one-write-per-warp rule at every such site (`TRAPS.md` T-49).
+
+## r388-wip (2026-12-01, `wip/upstream-rebase-261130/DECISIONS.md` D109 / `LEDGER.md` `A255`) — an arch-gated arm is inert only if its DISPATCH is gated, and the proof is a missing symbol
+
+**The fact.**  Upstream's GCN sparse FA tile arm (`bb5aacd61`) arrives with two gates of its own: a runtime
+`GGML_CUDA_CC_IS_GCN(cc)` test in `ggml_cuda_flash_attn_ext_tile_shall_use_sparse`, and an `#ifndef GCN ->
+NO_DEVICE_CODE` guard in the kernel body.  Neither prevents the compiler from **instantiating**
+`flash_attn_tile<..., use_sparse = true>` into an RDNA binary: the arm would sit there, unreachable by today's predicate
+but reachable by tomorrow's edit, and no gate on this box could falsify it (an RDNA box cannot run a GCN-only kernel).
+Gating the **dispatch** itself (`#if defined(GGML_USE_HIP) && defined(GCN)` around the block that could pass
+`use_sparse = true`, and around the `may_use_sparse`/`shall_use_sparse` pair it calls) makes the arm uninstantiable
+instead.
+
+**The rule.**  (1) An arch-gated capability in a delivery-owned dispatch gets a **compile-time** gate, not only the
+runtime `cc` predicate and not only the kernel's `NO_DEVICE_CODE` body guard — the body guard is the loud failure mode
+for the day somebody widens the compile-time gate, and it is worthless while the case cannot be instantiated.  (2) Prove
+it with a symbol read, not a sentence: `nm -D` on the built `.so` must find the *sibling* capability that is allowed
+(here `..._mma_f16_shall_use_sparse`) and **not** the gated one (`..._tile_shall_use_sparse`) — that distinguishes
+"compiled out" from "compiled in and not selected", which a green build and a green op matrix both fail to distinguish.
+(3) A selection rule that is **width-dependent** inside an arm (here `DQK == 256 && gqa_ratio == 2` tests
+`Q->ne[1] == 1`) is `GREEDY-PURITY.md` invariant 1's shape even when the arm is unreachable on this box: record it as
+owed (`TODO` #409) with the instrument named, and never "fix" it blind on the arch where the arm does not exist.
+`TRAPS.md` T-50.

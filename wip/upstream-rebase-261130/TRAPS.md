@@ -286,3 +286,22 @@ default).  So for a reduction change, same-seed greedy text is a *regression* ch
 instruments that decide it are the **KLD point** (non-vacuity *and* legitimacy in one number) and an **op-level
 perf A/B per device count** -- and the KLD point doubles as the cheap proof that the arm is really compiled in, which
 is otherwise hard to show for a device-side macro (`INVARIANTS.md` `r387-wip`).
+
+**T-50 · "Inert on this arch" must be a COMPILE-TIME property of the dispatch, and it must be proved at the symbol
+level -- a runtime `cc` predicate is an opinion (measured 2026-12-01 at `A255`).**  Upstream's GCN sparse tile arm
+(`bb5aacd61`) arrives with two gates of its own: `ggml_cuda_flash_attn_ext_tile_shall_use_sparse` starts with
+`GGML_CUDA_CC_IS_GCN(cc)`, and the kernel body is `#ifndef GCN -> NO_DEVICE_CODE`.  Both are *runtime* or *body-level*:
+neither stops the compiler from **instantiating** `flash_attn_tile<..., use_sparse = true>` on an RDNA build, so the arm
+sits in the binary waiting for a predicate edit that no gate on this box would see (an RDNA-only validation box cannot
+run the arm, so it cannot be falsified here -- exactly the state `A239`/`D112` was in, one dispatch over).  The port
+therefore wrapped the **dispatch** and the `may_use_sparse`/`shall_use_sparse` pair in
+`#if defined(GGML_USE_HIP) && defined(GCN)`, which makes the arm *uninstantiable* off-GCN, and left upstream's
+`#ifndef GCN` guard as the loud failure mode if that gate is ever widened (a `NO_DEVICE_CODE` abort beats a silent wrong
+answer, but only if the guard stays where it is).
+
+**The proof is a symbol, not an assertion.**  `nm -D` on the gfx1201 `libggml-hip.so` must find the arm's entry point
+**absent** while its sibling (here the pre-existing `..._mma_f16_shall_use_sparse`) is present -- a one-line check that
+distinguishes "compiled out" from "compiled in and not selected".  Do this whenever a port adds an arch-gated arm, and
+re-do it after anyone touches either guard.  Corollary for the record: when the arm's selection is *width-dependent* in
+any case (here `DQK == 256 && gqa_ratio == 2` tests `Q->ne[1] == 1`), the purity question is real but **unanswerable on
+the wrong arch** -- write it down as owed (`TODO` #409) instead of "fixing" it blind.

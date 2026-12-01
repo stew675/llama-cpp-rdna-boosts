@@ -799,3 +799,28 @@ the model's shapes (`m = n_embd`, `k = n_embd`, `n = 3..16`) or use the text arm
 (`gfx1100`) measured at all -- it was never in this fleet, and upstream ships tuned rows for it.  Until then the
 diagnostic `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §37) makes the arm testable without a source edit, and a
 "fixed" layout is proved the same way it was refuted: the greedy text on a K-quant model, on the box that ships.
+
+## #409 — the GCN sparse tile arm is carried with no GCN box to validate it on, and one of its selection rules is width-dependent
+
+**State.**  `A255` (`bb5aacd61`, `DECISIONS.md` D109) ports upstream's GCN sparse FA tile arm into the delivery's tile
+stack and makes it **inert on RDNA by construction** — the dispatch is compiled only under `defined(GGML_USE_HIP) &&
+defined(GCN)`, so no RDNA build instantiates it at all, proved by the absent
+`ggml_cuda_flash_attn_ext_tile_shall_use_sparse` symbol in the gfx1201 `libggml-hip.so` (`TRAPS.md` T-50).  That is the
+right state for an arm this repo cannot run, but it leaves two things owed.
+
+**Owed 1 — the arm is unvalidated.**  Nothing here can execute it (no gfx906-class device), so its correctness on GCN
+rests on upstream's own CI plus the port's structural fidelity.  The rows upstream added to
+`test-backend-ops -o FLASH_ATTN_EXT` land and pass **on RDNA through the dense fallback** (7703/7703), which is a
+*compile and dispatch* check, not a sparse-kernel check.  Anyone with a GCN box owes: the same op matrix with the arm
+reachable, plus a width-probe run.
+
+**Owed 2 — the width-dependent selection is a purity question on GCN.**  `ggml_cuda_flash_attn_ext_tile_shall_use_sparse`
+returns true for `DKQ == 256 && DV == 256 && gqa_ratio == 2` when `Q->ne[1] == 1 || n_kv_max <= 2*DKQ`, i.e. a decode
+batch (W=1) and a verify batch (W=4) can take **different kernel families** — `GREEDY-PURITY.md` invariant 1's exact
+shape, and the same class as the few-row WMMA arm (`#406`) and the band impurity (`#398`).  It is *not* a defect on RDNA
+(the arm does not exist there), so it is parked rather than "fixed" blind: the fix, if GCN ever matters, is the invariant-5
+shape — select one family from W=1 so decode and verify share it — and the instrument is `test-logits-width-probe` with
+the arm reachable.
+
+**Do not** resolve this by widening either guard to make the arm testable here: the arm's kernel body is
+`#ifndef GCN -> NO_DEVICE_CODE`, so on RDNA it is an abort, not a measurement (`TRAPS.md` T-50).

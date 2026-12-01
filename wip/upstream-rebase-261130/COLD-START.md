@@ -13,7 +13,36 @@ A new session, no memory of the last one.  Read in this order; do not skip to th
 
 ---
 
-## Where the ladder is right now (2026-11-30, session 11) — **`A196`-`A242` are carried and green; the ladder is STOPPED at `D109` (ord 255), which is OPEN**
+## Where the ladder is right now (2026-12-01, session 11 cont.) — **`A196`-`A255` are carried and green; `D109` is ANSWERED and the ladder is CLEAR OF OPEN DECISIONS to the snapshot tip's next structural stop**
+
+**`D109` was decided (the maintainer, 2026-12-01): carry `bb5aacd61` as a PORT and make the arm INERT on RDNA.**  So
+session 11 climbed the twelve hops in between first — **`A243`-`A254`, all CLEAN** (Metal, two vendored `cpp-httplib`
+bumps, the tokenizer, the KLD tool's `--chunks`, a label, two WebGPU commits, MiniCPM5 MoE, a Python converter warning,
+`mtmd`) — and then landed **`A255` = `bb5aacd61` as `215ad121c`, tree `14c6072b2`**.  Four of the twelve touch a file the
+delivery also owns and were read hunk by hunk (T-3); `84250b88e` is the one that changes HIP behaviour (`vendors/hip.h`'s
+`CU_CHECK` macro, live here because VMM is ON in the primary build).
+
+**The `A255` port.**  The delivery already owned the sparse machinery on the shared side (`fattn-common.cuh`'s
+`use_sparse`/`KV_indirection` tile loader and the mma-f16 sparse path), so the hop threads upstream's `use_sparse`
+through the **delivery's** tile stack.  Two deviations from upstream's literal hunks, both recorded: the K tile's
+`KV_indirection` is `use_kv_rows || use_sparse`, and a sparse load **diverts to the indirection-capable staged loader**
+(the native V4 arm has no indirect form) with `need_f16_K/V` and `kv_native_cap = FATTN_KV_NATIVE_NONE` forced to match.
+**Inert on RDNA is a compile-time property with three gates**, and it is *proved by a symbol*: `nm -D` on the gfx1201
+`libggml-hip.so` carries `..._mma_f16_shall_use_sparse` and **not** `..._tile_shall_use_sparse`.  `TRAPS.md` **T-50** is
+the rule; `INVARIANTS.md` **r388-wip** the fact; `TODO` **#409** the two things owed (the arm is unvalidated here, and
+one of its selection rules is width-dependent — a purity question only on GCN).
+
+**Nothing is half-merged:** `carry` = `215ad121c`, clean, rebuilt green (`build 13038`), `FLASH_ATTN_EXT` **7703/7703**
+(7681 + upstream's 22 new rows), H0 both arms on `-sm layer` and the 3-GPU `-sm tensor` arms, 27B UD-Q4_K_XL
+`9d322259ff60`, KLD `-0.000000` / 100.000 %, `check-shlib-symbols.sh` 29/29, `preserve.py` PASS.
+
+**NEXT ACTION — climb on.**  No `OPEN` decision stands between here and the snapshot tip, so the next stop is whichever
+hop turns out to be structural: `115deee8e`… no — those are carried; the next upstream commits are **`57577675a`**
+(ord 256), **`9fcc40d3d`**, `9a278b02b`, `57d0c6217`, `2f94007cc`, … and `D108`'s refresh of `0300` (**it stays
+TEMPORARY**) is owed at the last hop, where upstream's own placement refusals added in the delta take
+`llm_split_mode_is_tensor_like()` (`A182`'s precedent).
+
+## Where the ladder was at session 11's mid-point (2026-11-30 — superseded by the section above)
 
 **Session 11 carried three more hops.**  `A240` = `3cadf644b` (upstream's own `AGENTS.md`/`CONTRIBUTING.md` rework) and
 `A241` = `16f090f92` (Python server-test fixtures) were both **CLEAN**, as `CONFLICT-MAP.tsv` said they would be (neither
@@ -139,21 +168,21 @@ one path; re-extract + `touch` the changed files + `~/bin/build-llama-rocm` is ~
 the arm's only arch-specific behaviour is the width-64 path, which neither box reaches, and the delivery's own butterfly
 is unchanged.
 
-**Branch and state block for a cold session (verified at session-11 close):** `master` = `81a22ceb7` (pristine, never
-commit on it) · `rebase-261130/carry` = **`2fc11715e`**, tree **`cc967b1b2`** (`A242` = `ec3dac264` on the `A240`/`A241`
-batch on `A239` + its two fixups on the whole `A196`-`A238` carry), clean, green (`build 13012`), no `MERGE_HEAD` ·
-`rebase-261130/a242-try` = `2fc11715e` (the same commit -- the merge was made there and fast-forwarded into `carry`) ·
-last upstream commit carried **`ec3dac264`** (`A242`); **the next upstream commit is `115deee8e`**, and the next REVIEWED stop
-is `D109` = **`bb5aacd61`** (ord 255) · the temporary `A242` measurement arm was a 1-bit source edit (`#define
-GGML_HIP_WARP_REDUCE_UPSTREAM 1`), **reverted**; `git status` in `~/llama.cpp` is clean and the CLI on the box is the
-delivery DEFAULT (`gate-prefill-logits.sh` re-read `-0.000000` / 100.000 %, H0 `1c5d32ac537d`) ·
-`rebase-261130/a239-try` = **`c8d13d576`** (the pre-fixup `A239` merge, kept as `D112`'s evidence) · `rebase-261130/a219-port` = `c62cbb381` (the port branch it was built on)
+**Branch and state block for a cold session (verified at session-11 close, 2026-12-01):** `master` = `81a22ceb7`
+(pristine, never commit on it) · `rebase-261130/carry` = **`215ad121c`**, tree **`14c6072b2`** (`A255` = `bb5aacd61`, the
+D109 port, on the `A243`-`A254` clean batch on `A242` on the `A240`/`A241` batch on `A239` + its two fixups on the whole
+`A196`-`A238` carry), clean, green (`build 13038`), no `MERGE_HEAD` · `rebase-261130/a243-try` = the branch the `A255`
+merge was made on (a fast-forward ancestor's sibling; `carry` is authoritative) · last upstream commit carried
+**`bb5aacd61`** (`A255`); **the next upstream commit is `57577675a`** (ord 256) · the temporary `A242` measurement arm was
+a 1-bit source edit (`#define GGML_HIP_WARP_REDUCE_UPSTREAM 1`), **reverted**; `git status` in `~/llama.cpp` is clean and
+the CLI on the box is the delivery DEFAULT (`gate-prefill-logits.sh` re-read `-0.000000` / 100.000 %, H0
+`1c5d32ac537d`) · `rebase-261130/a239-try` = **`c8d13d576`** (the pre-fixup `A239` merge, kept as `D112`'s evidence) · `rebase-261130/a219-port` = `c62cbb381` (the port branch it was built on)
 · `rebase-261130/a219-try` = **`8ec4700e2`** (the pre-fix `A219` attempt, kept as the port's base) ·
 `rebase-261130/d104-port` = `f233a3137` (the D104 port merge, an ancestor of `carry`) · `rebase-261130/recut` =
 `aa463c85b` (hop 2's re-cut, stale **by design** -- the next re-cut is the next `B`, D110) · `release.json` =
 `v18-d35dc4d9e-r385`, base `d35dc4d9e`, tip `7f4b20cc...`, tree `2026bee3d` (**UNCHANGED**: `patches/` and
 `release.json` move only at the next B; the next name is still `r386`) · `build-rocm` present and green at
-`2fc11715e` (`build 13012`) · `rebase-261130/d106-port` = `e1e307c98` (the `A221` port commit, an ancestor of `carry`)
+`215ad121c` (`build 13038`) · `rebase-261130/d106-port` = `e1e307c98` (the `A221` port commit, an ancestor of `carry`)
 · the delivery repo (`~/llama-cpp-rdna-boosts`) is on branch **`rebase-261130`** (= `origin/rebase-261130` + campaign
 record commits that are **NOT pushed**, which is expected -- nothing was pushed this session; **not** detached).
 
@@ -196,12 +225,12 @@ and nothing is half-resolved.  Do not climb past A073 until the maintainer answe
 ```bash
 cd ~/llama.cpp
 git log --oneline -1 master                       # the pinned snapshot (81a22ceb7 at campaign start)
-git log --oneline -1 rebase-261130/carry          # the climb's tip: 2fc11715e (A242 on A240/A241 on A239 + ... )
-git rev-parse rebase-261130/carry^{tree}          # cc967b1b2 (NOT release.json.tree: an A-only section moves no patch)
+git log --oneline -1 rebase-261130/carry          # the climb's tip: 215ad121c (A255 on A243-A254 on A242 on ...)
+git rev-parse rebase-261130/carry^{tree}          # 14c6072b2 (NOT release.json.tree: an A-only section moves no patch)
 git log --oneline -1 rebase-261130/a219-try        # the pre-fix A219 attempt: 8ec4700e2
 jq -r '.release,.base,.tip,.tree' ~/llama-cpp-rdna-boosts/release.json   # v18-d35dc4d9e-r385 / d35dc4d9e / 7f4b20cca / 2026bee3d
 cd ~/llama-cpp-rdna-boosts
-git log --oneline -1                             # the delivery repo's record commit (261130.040)
+git log --oneline -1                             # the delivery repo's record commit (261201.001)
 ./wip/upstream-rebase-261130/scope.sh             # ~5 min; re-measures the surface, rewrites the TSVs
 ```
 
