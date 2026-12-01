@@ -32,7 +32,8 @@
 #
 # Usage:  ./scripts/gate-host-expert-text.sh [--runs N] [--kld] [--keep] [--quick]
 # Env:    MODEL PROMPT NGEN CTX B UB NCMOE GPU LLAMA_CLI PIN RUNS
-# Defaults: the Flash-Next GSQ-RCO-IQ3_XXS shard 1 (75.8 GB, ~71 GiB peak RSS -- run it ALONE),
+# Defaults: the Flash-Next STEW675-IQ4_NL shard 1 (94 GB, ~92 GiB peak RSS -- run it ALONE; repointed at r401,
+#           `TODO` #369),
 #           prompts/prose-rdna-boosts.txt, -n 64, -c 16384 -b 2048 -ub 2048, --n-cpu-moe 47, GPU 0,
 #           PIN="MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0".
 # Exit:   0 = pass, 1 = fail, 2 = usage/prerequisite error.
@@ -41,7 +42,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 
-MODEL="${MODEL:-/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
+MODEL="${MODEL:-/llm/models/Qwen3.8/Flash-Next/STEW675-IQ4_NL/Qwen3.8-Flash-Next-MTP4-IQ4_NL-00001-of-00002.gguf}"
 PROMPT="${PROMPT:-$REPO/prompts/prose-rdna-boosts.txt}"
 LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
 NGEN="${NGEN:-64}"

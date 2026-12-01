@@ -123,7 +123,8 @@
 #   ./gate-hc-fusions.sh [--no-faults] [MODEL.gguf]
 #   ./gate-hc-fusions.sh --types MODEL.gguf
 # Environment:
-#   MODEL        GGUF path          (default: $MODEL_ROOT/GSQ-IQ3_XXS/... the BF16-hc class)
+#   MODEL        GGUF path          (default: $MODEL_ROOT/STEW675-IQ4_NL/... -- Q8_0 hc weights, so the
+#                                     fused-mixer class; repointed at r401, `TODO` #369)
 #   MODEL_ROOT   qwen4exp model root (default: /llm/models/Qwen3.8/Flash-Next)
 #   LLAMA_CLI    llama-cli          (default: ~/llama.cpp/build-rocm/bin/llama-cli)
 #   NGEN         generated tokens    (default: 96)
@@ -246,7 +247,7 @@ for a in "$@"; do
     esac
 done
 
-MODEL="${MODEL_ARG:-${MODEL:-$MODEL_ROOT/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}}"
+MODEL="${MODEL_ARG:-${MODEL:-$MODEL_ROOT/STEW675-IQ4_NL/Qwen3.8-Flash-Next-MTP4-IQ4_NL-00001-of-00002.gguf}}"
 
 [ -x "$LLAMA_CLI" ] || { echo "FAIL: llama-cli not executable: $LLAMA_CLI" >&2; exit 2; }
 [ -f "$MODEL" ]     || { echo "FAIL: model not found: $MODEL" >&2; exit 2; }
@@ -338,13 +339,20 @@ unset n sw arm
 # graph, which is also what turns `fused_dsv4_hc_post` on -- and `local` is one device or `-sm layer`.
 # The `defaults` arm (below) is what decides which state this run is in, and every built-in set is a
 # 3-device measurement on the 2026-11-17 (r308) build:
-#   fused-mixer class (BF16/Q8_0 hc_attn_down), Flash-Next GSQ-IQ3_XXS
-#     `-sm tensor`: true chain 449 d62340fbf566 | mix_op/comb_op/both_ops/cuda_fuse_off all 449
-#                   dsv4_pre_op 449 6a102dbc62d6 | dsv4_post_op 447 3f049f67781c
-#                   all_ops 449 6a102dbc62d6 | ops_no_post 449 6a102dbc62d6
-#     `-sm layer` : true chain 449 6a102dbc62d6 | the four hard arms all 449 (identical)
-#                   dsv4_pre_op 444 a512ee68c4b3 | dsv4_post_op 449 6a102dbc62d6
-#                   all_ops 449 6a102dbc62d6 | ops_no_post 444 a512ee68c4b3
+#   fused-mixer class (BF16/Q8_0 hc_attn_down), **Flash-Next STEW675-IQ4_NL** -- the gate's default MODEL since
+#   r401 (`TODO` #369: the rows above used to be the GSQ-IQ3_XXS file's, which is retired; its values stay in the
+#   history below).  Re-derived 2026-12-01 on the r400 tree, 3 devices:
+#     `-sm tensor`: true chain 436 01e567764365 | comb_op/cuda_fuse_off 436 01e567764365
+#                   mix_op/both_ops 441 ea0ee188bd5e | dsv4_pre_op/all_ops/ops_no_post 435 24065b62aaa1
+#                   dsv4_post_op 436 01e567764365 (coincides with the chain on this file)
+#     `-sm layer` : true chain 436 01e567764365 | mix_op/comb_op/both_ops/cuda_fuse_off/ops_no_post all 436
+#                   01e567764365 (the mixer is exact here) | dsv4_pre_op 435 24065b62aaa1
+#                   dsv4_post_op 436 5fa243ee997e | all_ops 438 f346d80be400
+#   **These rows belong to THAT FILE.**  An anchor set is keyed by (class, split state) and the class does not name
+#   the weights, so a run on another fused-mixer file (the GSQ-IQ3_XXS one included) needs its own set via
+#   `SOFT_EXPECT` -- its r328-era values are kept in the history block below so nothing was lost in the repoint.
+#   The `iq4nl` rows below are the SEPARATE Flash-Next IQ4_NL-PROJFIX file (IQ4_NL hc weights, a chain mixer); they
+#   are r308-era and were not re-derived, so a run on that file owes its own re-record too.
 #   chain-mixer class (any other hc quant), Flash-Next IQ4_NL -- the `TODO` #341 file
 #     `-sm tensor`: true chain 450 bc46095cf4c6 | the four hard arms all 450 (identical)
 #                   dsv4_pre_op 444 7ea23f309705 | dsv4_post_op 454 9b4b033b33f7
@@ -352,6 +360,12 @@ unset n sw arm
 #     `-sm layer` : true chain 453 f242246a382b | the four hard arms all 453 (identical)
 #                   dsv4_pre_op 453 f242246a382b | dsv4_post_op 444 7ea23f309705
 #                   all_ops 459 9f8819c4c2c5 | ops_no_post 453 f242246a382b
+# RE-ANCHORED 2026-12-01 (r401) for the `fusedmixer` rows: the default MODEL moved to the STEW675-IQ4_NL file
+# (`TODO` #369), and an anchor set is per (class, split state), not per file -- so the class's rows had to be
+# re-derived for the file the gate now runs.  Both states were re-derived TOGETHER from a full `SOFT_EXPECT=""` run
+# per state (every arm unanchored, one table), which is the r328 lesson below applied: never move one arm at a time.
+# A "re-point the model" change is a re-anchor even when the class does not change.
+#
 # RE-ANCHORED 2026-11-21 (r328) -- read this before re-anchoring anything again.
 # The two `fusedmixer` rows above were recorded on r308 and had gone stale underneath a r290..r319 change, so
 # this gate was RED on the RELEASED r327 already: r327's own binaries read exactly the r328 numbers
@@ -390,8 +404,8 @@ anchors_for() { # $1 = hc class, $2 = split state (meta|local)
     case "$1/$2" in
         # re-derived 2026-11-21 (r328) from the RELEASED r327 binaries, which read these values byte for
         # byte -- see the "RE-ANCHORED" note in the header.  `chain_chain` is anchored as well now.
-        fusedmixer/meta)  echo "chain_chain=6a102dbc62d6 mix_op=6a102dbc62d6 dsv4_pre_op=a512ee68c4b3 dsv4_post_op=3f049f67781c all_ops=6a102dbc62d6 ops_no_post=a512ee68c4b3" ;;
-        fusedmixer/local) echo "chain_chain=a512ee68c4b3 mix_op=3f049f67781c dsv4_pre_op=c8db61d5dcc8 dsv4_post_op=6a102dbc62d6 all_ops=6a102dbc62d6 ops_no_post=c8db61d5dcc8" ;;
+        fusedmixer/meta)  echo "chain_chain=01e567764365 mix_op=ea0ee188bd5e dsv4_pre_op=24065b62aaa1 dsv4_post_op=01e567764365 all_ops=24065b62aaa1 ops_no_post=24065b62aaa1" ;;
+        fusedmixer/local) echo "chain_chain=01e567764365 mix_op=01e567764365 dsv4_pre_op=24065b62aaa1 dsv4_post_op=5fa243ee997e all_ops=f346d80be400 ops_no_post=01e567764365" ;;
         iq4nl/meta)       echo "dsv4_pre_op=7ea23f309705 dsv4_post_op=9b4b033b33f7 all_ops=a5d0ec7b809d ops_no_post=7ea23f309705" ;;
         iq4nl/local)      echo "dsv4_pre_op=f242246a382b dsv4_post_op=7ea23f309705 all_ops=9f8819c4c2c5 ops_no_post=f242246a382b" ;;
         *)                echo "" ;;

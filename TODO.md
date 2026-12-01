@@ -589,6 +589,18 @@ mixing f16 with bf16 (either direction) is never wanted.
 * The **default** build compiles only the nine DIAGONAL pairs (`ggml/CMakeLists.txt`'s
   `GGML_CUDA_FA_QUANTS` default).  `all` is opt-in, and it enumerates the full 81.
 
+**The BUILD-TIME variant of the same decision (measured 2026-12-01, and it is the lever that actually matters).**  The
+default build compiles **9 diagonal pairs**, and every pair costs **21 `fattn-mma-f16-instance` TUs** = 189 of the 422
+HIP TUs, at ~15 CPU-min each -- i.e. essentially the whole build (upstream: 21 such TUs, 2-4 min total).  Narrowing the
+*compiled default* pair list 9 -> 6 (drop `q4_0`-`q4_0`, `q4_1`-`q4_1`, `q5_0`-`q5_0`, keeping `f16`, `bf16`, `q8_0`,
+`q5_1`, `iq4_nl`, `f8_e4m3`) removes **63 mma TUs (~15 CPU-hours per arch)** -- ~30-35 % off a single-arch build and
+~30 min off each container line -- with **no correctness change**: a `q4_0`/`q4_1`/`q5_0` KV cache then takes the
+f16-staging fallback the kernel already has.  That is a *product* decision (which KV widths deserve native FA), not a
+re-cut step, and it is separate from the file prune below -- which is packaging only, because the mixed pairs are
+never compiled by default.  The arm when it is taken: `GGML_CUDA_FA_QUANTS` narrowed on a build, then a decode and a
+prefill arm on a `q4_0` KV cache (native vs the f16 fallback) to record what the fallback costs, plus the ordinary
+coherence and prefill-logit gates.
+
 **Consequence for the proposed change.** Pruning the emitted set to `V ≤ K` (equality allowed) plus
 "an fp operand only pairs with itself" leaves **31 of 81 pairs** → the instance set drops 1987 → ~837 files and
 the patch set 2154 → ~1000.  That is a **packaging and re-base-surface** win (`patches/0004` carries 1845 of

@@ -60,7 +60,8 @@
 # Environment:
 #   BUILD_DIR    llama.cpp build tree     (default: ~/llama.cpp/build-rocm)
 #   LLAMA_CLI    llama-cli               (default: $BUILD_DIR/bin/llama-cli)
-#   MODEL        a qwen4exp GGUF         (default: Flash-Next GSQ-RCO-IQ3_XXS, the BF16-hc class)
+#   MODEL        a qwen4exp GGUF         (default: Flash-Next STEW675-IQ4_NL -- repointed at r401, `TODO` #369;
+#                                         the Q8_0 hc weights make it the fused-mixer class)
 #   GPU          HIP_VISIBLE_DEVICES     (default: 0,1,2 -- `-sm layer` needs 2+ devices to reproduce,
 #                                         and the model needs all three here)
 #   TS           --tensor-split          (default: 60,20,20 -- concentrates the layers, and so the copies,
@@ -82,7 +83,7 @@ set -uo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$HOME/llama.cpp/build-rocm}"
 LLAMA_CLI="${LLAMA_CLI:-$BUILD_DIR/bin/llama-cli}"
-MODEL="${MODEL:-/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
+MODEL="${MODEL:-/llm/models/Qwen3.8/Flash-Next/STEW675-IQ4_NL/Qwen3.8-Flash-Next-MTP4-IQ4_NL-00001-of-00002.gguf}"
 GPU="${GPU:-0,1,2}"
 TS="${TS:-60,20,20}"
 CTX="${CTX:-8192}"
