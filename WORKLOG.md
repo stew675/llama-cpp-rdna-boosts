@@ -91,6 +91,14 @@ text must be coherent (the bug's signature is one repeated character) and A.2 re
 path and requires the band-off arm to stay inside a kernel-set envelope (0.05 / 90 %).  The tight claim stays where it
 belongs: fused vs chain 0.000017 / 100.000 %.  Full gate: PASS.
 
+### The cut
+
+`patches/` regenerated from the canonical chain (19 default blocks, `apply-all.sh` on a clean `81a22ceb7`), the
+optional `0100`/`0101` artifacts re-cut against the new default tip, `release.json` = `v18-81a22ceb7-r402`,
+**tree `23b72fc8f` / canonical tip `01e546b2d`** (the working-chain tip `015048760` has the same tree; `.tip` records the
+one any machine reproduces).  The fork's `rdna-boosts` branch is force-pushed to `01e546b2d` and
+`gh api .../branches/rdna-boosts --jq .commit.sha` reads it back.
+
 ### Gates (the release record for `v18-81a22ceb7-r402`)
 
 | gate | result |
