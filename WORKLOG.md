@@ -16,6 +16,73 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.006 (release `v18-81a22ceb7-r406`) -- issue #400 closed: the draft `target_layers` pre-size now reads the LOADED draft model (no second type list), and `need_n_rs_seq()` no longer answers `n_max` for a drafter that does not exist -- which is the mechanism behind the reporter's "a dead `-md` costs decode"
+
+`@martino2k6` reported (issue #400) that `--spec-type draft-dflash2 -md <head>` loaded the drafter and then drafted
+zero tokens behind a single WRN, on a gfx1151 box.  The r379 amendment had already fixed its root cause
+(`uses_dft()` omitted `DRAFT_DFLASH2`/`DRAFT_LILICORR`, so `has_aux()` was false and no draft context was created);
+what was left was the same defect repeated on a second line, in block 0014's `target_layers` pre-size, which kept its
+own `any_of(types == DFLASH || DSPARK)` allow-list.  Their verification leg on r382 confirmed the r379 half (696
+drafts / 291 accepted on the strict type) and left three things open: the pre-size, a same-run repro that a
+`has_dft()`-only state still costs **-5.7 .. -7.8 %** decode, and a note that prefill with a draft context attached
+runs ~6 % slower than specless.
+
+### The remaining half, reproduced on this box
+
+`Qwen3.8-27B-UD-Q4_K_M` + `Qwen3.8-27B-DFlash2-Q4_K_M`, `--spec-type draft-dflash2 --spec-draft-n-max 3`, 1 GPU,
+`-lv 4`: the target reserves **`ROCm0 compute buffer size` 107.84 MiB at load and 118.85 MiB at the first attach**,
+i.e. a second `sched_reserve` at the first decode, because the pre-size never ran and the drafter's attach turned the
+layer taps on afterwards.  `--spec-type draft-dflash` (the alias) took the pre-sized path, which is why the report's
+alias arms were never affected.
+
+### The change (a block `0014` amendment, no new block, no renumbering)
+
+* the pre-size now asks the LOADED draft model for its taps (`llama_model_target_layer_ids()` /
+  `_n()`, filled by the drafter arch's own loader in `src/models/dflash.cpp`/`eagle3.cpp`) instead of opening the
+  draft GGUF a second time behind a hand-kept type list.  Same measurement after: **162.84 MiB at load, flat at the
+  attach**, and the strict type is now identical to the alias in buffer size, acceptance (**0.76471 = 13/17**) and
+  text (**355 chars `2b8e20595861`**), which is also the text the pre-fix build produced in both arms.
+* `need_n_rs_seq()` answered `n_max` from the enabled TYPE alone, so a target whose drafter was never attached still
+  carried `n_rs_seq > 0` -- and that floors the chunked-GDN threshold at `n_rs_seq + 1`, i.e. the SEQUENTIAL GDN
+  kernel and one rollback snapshot per token on every hybrid/recurrent target.  It now answers 0 unless `has_aux()`
+  (a draft context is going to be created).  Measured (27B UD-Q4_K_M, `prompts/prose-rdna-boosts.txt`, 256 greedy
+  tokens at `-c 8192`, two runs each): specless **33.2 / 33.1 t/s**, `--spec-type draft-dflash2` with **no `-md`**
+  (nothing loads at all) **31.9 / 31.9**, then with the gate **33.1 / 33.1**.  Every arm that does attach a drafter is
+  unchanged: target `n_rs_seq = 3` and draft 0 on both the DFlash2 and the embedded-MTP arm, acceptance `0.76471` and
+  `1.00000` identical, text identical.  This is the class the reporter's -5.7/-7.8 % belonged to (their r378 state
+  was exactly `type enabled + uses_dft() false`, so the number was live and the drafter was not).
+* their third observation is confirmed and is **by construction, not a regression**: with the taps enabled the target
+  exports 5 layers' input rows per prefill token and keeps a 200.00 MiB device layer-input buffer.  Measured here
+  (same model, 1 GPU, 5246-token prompt): specless **1290.3 / 1278.4 t/s**, `-md` + attached draft **1258.0 /
+  1256.6** = **-2.1 %**, with the `has_dft()`-only arm neutral (1281.1 / 1274.5) -- so the cost is the attached draft
+  context, not the `-md` file, and prefill must not be compared across spec/specless.  Recorded as `INVARIANTS.md`
+  r406 fact 3.
+* the commit carries `Reported-by: martino2k6` and the register row is `reported`; a `CONTRIBUTORS.md` row and the
+  block `0014` note are in the same change.
+
+**Upstream cannot have fixed this and the re-base cannot inherit it.**  The whole predicate family is fork code:
+upstream master today has no `uses_dft()`/`has_aux()` (it gates the drafter on `has_dft()` alone, `common.cpp:1248`)
+and no `target_layers` pre-size anywhere in `common/`, and neither does the pinned base `81a22ceb7`.  So both halves
+are ours to keep consistent, which is also why the fix removes a list rather than extending one.
+
+### Gate table (r406)
+
+| gate | result |
+|---|---|
+| whole-set `all` build at the amended chain (tree `9737546f8`) | **green** |
+| `scripts/validate-set.sh` | **GREEN**: fresh-tarball strict apply, tree `9737546f8`, 19 default + 2 optional patches and their sha256, both optional artifacts alone (`cff93fd5e` / `01866b80b`) and cumulative (`bf8cd722b`), conflict-marker scan, Windows/portability (2120 files + inserted lines), credit (23 handles, 54 rows, **0 debt**), system-header closure, tree hygiene, block closure **0 violations / CLOSED**, r404 -> r406 reconciliation **0 unexplained** (2156 files, 211 defines, 522 envs, 13 options) |
+| the arm the issue is about (DFlash2 strict vs alias, 1 GPU) | **identical**: compute buffer 162.84 / 162.84 both, acceptance 0.76471 both, text `2b8e20595861` both (and == the pre-fix build's text); the pre-fix build reads 107.84 -> 118.85 |
+| `need_n_rs_seq`, dead-drafter arm vs specless | **closed**: 33.2 / 33.1 vs 31.9 / 31.9 before, 33.1 / 33.1 after; MTP arm keeps `n_rs_seq = 3` and acceptance 1.00000 |
+| coherence anchors (same-seed greedy) | **byte-identical to the recorded anchors**: 4B Q8_0 `1c5d32ac537d` (1 GPU `-sm layer` **and** 3 GPU `-sm tensor`), 27B UD-Q4_K_XL 2 GPU `-sm tensor` `d45e2221805a` |
+| `scripts/gate-prefill-logits.sh` | **PASS 0.000000 / 100.000 %** (27B Q8_0 against its recorded gfx1201 base) |
+| `check-shlib-symbols.sh` / `check-gen-docs.sh` | **29/29** libraries resolve; generated docs match at tree `8dfe67df6` |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** (2 artifacts, tree `bf8cd722b` = `release.json.optional_tree`, `all` target) |
+| **not run, with the reason** | the MTP four-axis protocol, `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-tq.sh`, `gate-hc-fusions.sh`, the fusion/MoE block gates, `llama-batched-bench -npl 1,4,8` and `check-offline-tests.sh`: **no kernel, fusion, scheduler path, CLI option or runtime policy changed** (two `common/` predicates and the block message), so the strict/alias and dead-drafter arms, the coherence anchors and the prefill-logit point are the evidence |
+
+The three shipped patch filenames this release regenerates are unchanged; only `0014`'s body and every `From:` line
+move (a re-cut), and `release.json` records tip `79f6267`, tree `9737546f8`, optional tree `bf8cd722b`.  The
+container images are owed **after** the tag (they are built off-host by the worker watcher, issue #364's rule).
+
 ## 261202.005 (release `v18-81a22ceb7-r405`) -- issues #401 and #403: two default-on RDNA3_0 kernel choices are measured wins that are NOT bit-identical, so each ships a build-time escape; the dense Q5_K "pure integer reordering" comment was wrong, and a task pass/fail ranks a BUILD rather than localising a change
 
 `@tazmaniax` reported two gfx1100 text moves (Radeon 780M, `HSA_OVERRIDE_GFX_VERSION=11.0.0`, ROCm 10.2 in Docker)

@@ -708,6 +708,17 @@ realignment, issue #272).
 **Knobs** `--kv-window [auto|N]`, `--kv-attendance-pool` (`--kv-region-pool`), `--spec-draft-kv-window`,
 `LLAMA_KV_*` (the padding/canary/debug arms), `GGML_LF_FAST_TOPK*`, `GGML_SCHED_STAGE_FILL_*` where the fill runs.
 
+**r406 (issue #400)** two drafter-state decisions that were made from the enabled TYPES instead of from what will
+actually draft: (a) the draft `target_layers` pre-size kept a second type allow-list (DFLASH/DSPARK only), so
+`--spec-type draft-dflash2`/`draft-lilicorr` attached but took the free-and-reallocate path — it now reads the layer ids
+from the LOADED draft model (`llama_model_target_layer_ids()`), i.e. from the drafter arch's own loader, so no second
+list exists (27B UD-Q4_K_M + DFlash2: `ROCm0 compute buffer size` 107.84 -> 118.85 MiB at the first attach before,
+162.84 MiB at load and flat after, identical to the `draft-dflash` alias); (b) `need_n_rs_seq()` answered `n_max` for
+an enabled TYPE, so a target whose drafter was never attached still ran its recurrent path in verify mode (sequential
+chunked-GDN kernel + one snapshot per token) — it now answers 0 unless `has_aux()`, measured 31.9 -> 33.1 t/s against
+the 33.2 specless arm for `--spec-type draft-dflash2` with no `-md`, with every arm that does attach unchanged
+(acceptance and text identical).  `INVARIANTS.md` r406.  Credit @martino2k6.
+
 **Notes** all three streamed-KV features are **opt-in and default OFF** since r247 — they are fittability features
 that cost decode where the KV fits, so a default run carries no placement decision.  The pool's residency claims
 must be dropped when a park rewrites cells in place (that call is why block `0012`'s park reaches block 14 — the one
@@ -717,7 +728,8 @@ edge the closure register used to allow, now carried by R2(c)).
 `gate-stage-keepup.sh`, `gate-prefill-logits.sh`, `gate-fast-topk-penalties.sh`.
 
 **Credit** @briansp2020 (the attendance pool's stale-KV drop, the `-of` tag layer), @mjohanning99 (the S2 exact top-k
-fast path now reproduces a penalty).
+fast path now reproduces a penalty), @martino2k6 (issue #400: the `uses_dft()` omission and its `target_layers` twin,
+plus the dead-`-md` decode repro that localised `need_n_rs_seq()`).
 
 ### `0015` — F6 · the UMA GTT expert store
 *+780 / −0 · 3 files · absorbed r382 15 (13 %), 09 (5 %)*

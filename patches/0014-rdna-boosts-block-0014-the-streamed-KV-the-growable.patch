@@ -1,12 +1,36 @@
-From 7bcab00f8ef286c83ea5fa34b5a4dbbc9356a5ec Mon Sep 17 00:00:00 2001
+From 3078782832e772445c33003d60911a6d1f2dc6fc Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/18] rdna-boosts: block 0014: the streamed KV: the growable
 
+r406 (issue #400): two drafter-state decisions were made from the ENABLED TYPES alone instead of from what
+will actually draft, and each cost the target real work for a drafter that was not there.
+
+* The draft `target_layers` pre-size (common/common.cpp) kept a SECOND type allow-list naming DFLASH and
+  DSPARK, so `--spec-type draft-dflash2` / `draft-lilicorr` attached (block 0009's uses_dft() half) but took
+  the free-and-reallocate path, and the two types it did name were exactly the ones that already worked
+  through the `draft-dflash` alias.  It now reads the layer ids from the LOADED draft model
+  (`llama_model_target_layer_ids()`), i.e. from whichever drafter arch's own loader read the key, so there is
+  no second list to keep in sync and no second parse of the draft GGUF.  Measured (Qwen3.8-27B UD-Q4_K_M +
+  DFlash2-Q4_K_M, `--spec-type draft-dflash2`, 1 GPU, `-lv 4`): `ROCm0 compute buffer size` 107.84 MiB at
+  load then 118.85 MiB at the first attach (a second `sched_reserve`) before; 162.84 MiB at load with no
+  growth after, identical to the alias arm (162.84 / 162.84) and to the alias's draft acceptance
+  (0.76471, 13 of 17) and generated text (355 chars sha 2b8e20595861 on both arms, before and after).
+
+* `need_n_rs_seq()` (common/common.h) answered n_max for an enabled drafter TYPE, so a target whose drafter
+  was never attached still ran its recurrent path in verify mode: `n_rs_seq > 0` floors the chunked-GDN
+  kernel threshold at `n_rs_seq + 1`, i.e. the sequential GDN kernel and one rollback snapshot per token.
+  It now answers 0 unless `has_aux()`, i.e. unless a draft context is actually created.  Measured (same
+  model/target, `prompts/prose-rdna-boosts.txt`, 256 greedy tokens at 8192 ctx, two runs each): specless
+  33.2 / 33.1 t/s, `--spec-type draft-dflash2` with no `-md` (nothing loads) 31.9 / 31.9 before and
+  33.1 / 33.1 after.  Every arm that does attach a drafter is unchanged: target `n_rs_seq = 3` and draft 0
+  on both the DFlash2 and the embedded-MTP arm, acceptance 0.76471 / 1.00000 identical.
+
+Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
 ---
  common/CMakeLists.txt                         |    2 +
- common/common.cpp                             |  508 ++++++
- common/common.h                               |  165 ++
+ common/common.cpp                             |  509 ++++++
+ common/common.h                               |  182 ++
  common/fit.cpp                                | 1106 +++++++++++
  common/fit.h                                  |    7 +
  common/sampling.cpp                           |  438 +++++
@@ -41,7 +65,7 @@ Subject: [PATCH 14/18] rdna-boosts: block 0014: the streamed KV: the growable
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   48 +
  tests/test-speculative-adaptive.cpp           |  236 +++
- 37 files changed, 5132 insertions(+), 16 deletions(-)
+ 37 files changed, 5150 insertions(+), 16 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -57,7 +81,7 @@ index c454f6bb3..e71880dbb 100644
      fit.h
      file-lock.cpp
 diff --git a/common/common.cpp b/common/common.cpp
-index e002afbb0..61dfacc8c 100644
+index e002afbb0..05c971eff 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -259,7 +283,7 @@ index e002afbb0..61dfacc8c 100644
      pimpl(new impl{}) {
      auto mparams = common_model_params_to_llama(params);
      auto cparams = common_context_params_to_llama(params);
-@@ -1382,7 +1525,146 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1382,7 +1525,147 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          cparams.n_samplers = pimpl->samplers_seq_config.size();
      }
  
@@ -334,25 +358,7 @@ index e002afbb0..61dfacc8c 100644
 +        llama_model_moe_cache_preflight(model, aux_bytes);
 +    }
 +
-+    // a DFlash draft turns on the extraction of some target layers' inputs when it attaches, after this context and its
-+    // buffers for them (otherwise they are freed and allocated again, larger, at the first request)
-+    if (preload_draft && params.speculative.has_dft() && params.speculative.uses_dft() && std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto t) {
-+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK; })) {
-+        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
-+        if (gguf_context * g = gguf_init_from_file(params.speculative.draft.mparams.path.c_str(), gp)) {
-+            std::vector<int32_t> lids;
-+            const int64_t ka = gguf_find_key(g, "general.architecture");
-+            const int64_t kl = ka >= 0 ? gguf_find_key(g, (std::string(gguf_get_val_str(g, ka)) + ".target_layers").c_str()) : -1;
-+            if (kl >= 0 && gguf_get_kv_type(g, kl) == GGUF_TYPE_ARRAY &&
-+                (gguf_get_arr_type(g, kl) == GGUF_TYPE_INT32 || gguf_get_arr_type(g, kl) == GGUF_TYPE_UINT32)) {
-+                const int32_t * d = (const int32_t *) gguf_get_arr_data(g, kl);
-+                lids.assign(d, d + gguf_get_arr_n(g, kl));
-+            }
-+            gguf_free(g);
-+            if (!lids.empty()) {
-+                llama_model_set_embeddings_layer_inp_preset(model, lids.data(), (uint32_t) lids.size());
-+            }
-+        }
++    // wip/slab-transient-absorption (step 4): load the draft MODEL now, BEFORE the target context.  The
 +    // slab is created inside `llama_init_from_model` and sizes itself from the free VRAM it measures, so
 +    // with the draft's weights already resident their per-device (asymmetric) footprint is MEASURED rather
 +    // than predicted -- the term the equal-split reserve got wrong (a 1-layer draft lands as a whole layer
@@ -366,6 +372,25 @@ index e002afbb0..61dfacc8c 100644
 +        if (!pimpl->model_dft) {
 +            COM_ERR("failed to load draft model, '%s'\n", params.speculative.draft.mparams.path.c_str());
 +            return;
++        }
++
++        // A drafter that taps the target's intermediate layers (DFlash/DFlash2/DSpark/LiLiCorr/Eagle3, i.e. the
++        // arches whose loader reads `<arch>.target_layers` into `target_layer_ids`) turns the extraction of those
++        // layers' inputs on when it ATTACHES -- after this context and its warm-up.  Preset them now, so the first
++        // graph reserve already sizes the compute buffers for them.  Measured on r405 (27B UD-Q4_K_M +
++        // DFlash2-Q4_K_M, `--spec-type draft-dflash2`): without the preset the target's `ROCm0 compute buffer
++        // size` is 107.84 MiB at load and 118.85 MiB after the first attach, i.e. a second `sched_reserve` at the
++        // first decode.
++        //
++        // READ THE LOADED DRAFT MODEL, never a second parse of its file and never a list of speculative TYPES.
++        // The drafter arch's own loader (src/models/dflash.cpp, eagle3.cpp) is the one place that knows the key,
++        // and a type allow-list here is a second list to keep in sync: the one this replaced named DFLASH and
++        // DSPARK only, so `--spec-type draft-dflash2`/`draft-lilicorr` attached (issue #400's `uses_dft()` half)
++        // but silently took the re-allocating path, while the two types it DID name were exactly the ones that
++        // already worked through the `draft-dflash` alias.  An arch without the key answers 0 layers.
++        const uint32_t n_lids = llama_model_target_layer_ids_n(pimpl->model_dft.get());
++        if (n_lids > 0) {
++            llama_model_set_embeddings_layer_inp_preset(model, llama_model_target_layer_ids(pimpl->model_dft.get()), n_lids);
 +        }
 +    }
 +
@@ -406,7 +431,7 @@ index e002afbb0..61dfacc8c 100644
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
          return;
-@@ -1390,6 +1672,28 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1390,6 +1673,28 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
  
      pimpl->context.reset(lctx);
  
@@ -435,7 +460,7 @@ index e002afbb0..61dfacc8c 100644
      set_process_priority(params.cpuparams.priority);
  
      pimpl->threadpools.init(lctx, params);
-@@ -1399,6 +1703,14 @@ llama_model * common_init_result::model() {
+@@ -1399,6 +1704,14 @@ llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
  
@@ -450,7 +475,7 @@ index e002afbb0..61dfacc8c 100644
  llama_context * common_init_result::context() {
      return pimpl->context.get();
  }
-@@ -1429,18 +1741,142 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1429,18 +1742,142 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
  }
  
  common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
@@ -593,7 +618,7 @@ index e002afbb0..61dfacc8c 100644
      }
  
      const llama_vocab * vocab = llama_model_get_vocab(model);
-@@ -1456,6 +1892,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -1456,6 +1893,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
  
          const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
          if (cvec.n_embd == -1) {
@@ -601,7 +626,7 @@ index e002afbb0..61dfacc8c 100644
          }
  
          int err = llama_set_adapter_cvec(
-@@ -1466,6 +1903,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -1466,6 +1904,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
                  params.control_vector_layer_start,
                  params.control_vector_layer_end);
          if (err) {
@@ -609,7 +634,7 @@ index e002afbb0..61dfacc8c 100644
          }
      }
  
-@@ -1489,6 +1927,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -1489,6 +1928,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
          }
  
          if (!ok) {
@@ -617,7 +642,7 @@ index e002afbb0..61dfacc8c 100644
          }
      }
  
-@@ -1539,6 +1978,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -1539,6 +1979,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
          res->reset_samplers();
      }
  
@@ -625,7 +650,7 @@ index e002afbb0..61dfacc8c 100644
  }
  
  common_init_result::~common_init_result() = default;
-@@ -1583,6 +2023,7 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
+@@ -1583,6 +2024,7 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
          return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
      }
  
@@ -633,7 +658,7 @@ index e002afbb0..61dfacc8c 100644
  
      llama_memory_clear(mem, true);
  
-@@ -1615,6 +2056,7 @@ done:
+@@ -1615,6 +2057,7 @@ done:
      llama_memory_clear(mem, true);
      llama_synchronize(ctx);
  
@@ -641,7 +666,7 @@ index e002afbb0..61dfacc8c 100644
  }
  
  static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-@@ -1654,8 +2096,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -1654,8 +2097,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
  }
  
  bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
@@ -656,7 +681,7 @@ index e002afbb0..61dfacc8c 100644
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
-@@ -1675,9 +2123,37 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -1675,9 +2124,37 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -694,7 +719,7 @@ index e002afbb0..61dfacc8c 100644
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
      }
-@@ -1687,6 +2163,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1687,6 +2164,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -714,7 +739,7 @@ index e002afbb0..61dfacc8c 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -1709,6 +2198,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1709,6 +2199,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -722,7 +747,7 @@ index e002afbb0..61dfacc8c 100644
  
      return mparams;
  }
-@@ -1732,6 +2222,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1732,6 +2223,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.n_ctx             = params.n_ctx;
      cparams.n_seq_max         = params.n_parallel;
      cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
@@ -732,7 +757,7 @@ index e002afbb0..61dfacc8c 100644
      cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
      cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
      cparams.n_batch           = params.n_batch;
-@@ -1758,6 +2251,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1758,6 +2252,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -750,7 +775,7 @@ index e002afbb0..61dfacc8c 100644
  
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
-@@ -2255,6 +2759,7 @@ bool common_batch::set_embd_state_row(int32_t idx, int32_t row) {
+@@ -2255,6 +2760,7 @@ bool common_batch::set_embd_state_row(int32_t idx, int32_t row) {
  }
  
  int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output) {
@@ -758,7 +783,7 @@ index e002afbb0..61dfacc8c 100644
      for (int32_t j = 0; j < n_pos; ++j) {
          t.pos[j] = pos[j];
      }
-@@ -2263,6 +2768,7 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
+@@ -2263,6 +2769,7 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
  }
  
  int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
@@ -766,7 +791,7 @@ index e002afbb0..61dfacc8c 100644
      t.embd_row = row;
      for (int32_t j = 0; j < n_pos; ++j) {
          t.pos[j] = pos[j];
-@@ -2275,6 +2781,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
+@@ -2275,6 +2782,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
      GGML_ASSERT(batch && "common_batch was not initialized with a context");
      GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
  
@@ -774,7 +799,7 @@ index e002afbb0..61dfacc8c 100644
      llama_batch_ext_clear(res);
  
      for (int32_t i = off; i < off + n; ++i) {
-@@ -2327,6 +2834,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
+@@ -2327,6 +2835,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
          }
      }
  
@@ -783,7 +808,7 @@ index e002afbb0..61dfacc8c 100644
  
  common_batch common_batch_get_one(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
 diff --git a/common/common.h b/common/common.h
-index 8a270ba1c..50d75b18f 100644
+index 8a270ba1c..fe0125055 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -20,6 +20,7 @@
@@ -845,7 +870,7 @@ index 8a270ba1c..50d75b18f 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -405,11 +434,50 @@ struct common_params_speculative {
+@@ -405,11 +434,67 @@ struct common_params_speculative {
          return !draft.mparams.empty();
      }
  
@@ -890,13 +915,30 @@ index 8a270ba1c..50d75b18f 100644
          return synth_len != -1.0 || !synth_rates.empty();
      }
  
++    // The rollback-snapshot depth the TARGET context must carry.  `n_rs_seq > 0` is not free and it is not
++    // neutral: it floors the recurrent (chunked-GDN) kernel threshold at `n_rs_seq + 1`, so every decode batch
++    // runs the SEQUENTIAL GDN kernel and writes/restores one snapshot per token (src/llama-context.cpp,
++    // `[TAG_N_RS_SEQ_UBATCH]`), which is a different arithmetic and a decode cost on any hybrid/recurrent
++    // target.  It is only ever needed by a VERIFY batch, so an enabled TYPE is not enough: with nothing that can
++    // actually draft (`--spec-type draft-dflash2` and no `-md`, or a `-md` the enabled types cannot use) no
++    // verify batch exists and the target must keep its plain decode path.  Measured on gfx1201 (27B
++    // UD-Q4_K_M, qwen35, `prompts/prose-rdna-boosts.txt`, 256 greedy tokens, two runs each): specless reads
++    // 33.2 / 33.1 t/s, the same argv plus `--spec-type draft-dflash2` (no `-md`, so nothing loads) reads
++    // 31.9 / 31.9 -- 3.8 % for a drafter that does not exist.  That is the r378 "a dead `-md` costs decode"
++    // finding of issue #400: at r378 `--spec-type draft-dflash2 -md X` had `uses_dft()` false, so the drafter
++    // was never attached, but this predicate still answered n_max from the TYPE alone.  Gate on `has_aux()`
++    // (a draft context is going to be created).
      uint32_t need_n_rs_seq() const {
++        if (!has_aux()) {
++            return 0;
++        }
++
 +        bool needs_rs_seq = has_mtp() || std::any_of(types.begin(), types.end(), [](auto t) {
 +            return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-@@ -505,6 +573,21 @@ struct common_params {
+@@ -505,6 +590,21 @@ struct common_params {
  
      enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
  
@@ -918,7 +960,7 @@ index 8a270ba1c..50d75b18f 100644
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
  
-@@ -592,6 +675,14 @@ struct common_params {
+@@ -592,6 +692,14 @@ struct common_params {
      bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
      bool kv_unified        = false; // enable unified KV cache
  
@@ -933,7 +975,7 @@ index 8a270ba1c..50d75b18f 100644
      bool drop_compute_buffers = true;
  
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
-@@ -610,9 +701,31 @@ struct common_params {
+@@ -610,9 +718,31 @@ struct common_params {
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
  
@@ -965,7 +1007,7 @@ index 8a270ba1c..50d75b18f 100644
      common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
  
      // multimodal models (see tools/mtmd)
-@@ -658,6 +771,16 @@ struct common_params {
+@@ -658,6 +788,16 @@ struct common_params {
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
  
@@ -982,7 +1024,7 @@ index 8a270ba1c..50d75b18f 100644
      // llama-connect params
      bool        server_connect      = false;
      std::string server_connect_code = "";
-@@ -937,6 +1060,33 @@ std::string wstring_to_utf8(const std::wstring & str);
+@@ -937,6 +1077,33 @@ std::string wstring_to_utf8(const std::wstring & str);
  std::string common_get_env(const std::string & name);
  void        common_set_env(const std::string & name, const std::string & value);
  
@@ -1016,7 +1058,7 @@ index 8a270ba1c..50d75b18f 100644
  //
  // Filesystem utils
  //
-@@ -1014,11 +1164,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1014,11 +1181,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {
@@ -1037,7 +1079,7 @@ index 8a270ba1c..50d75b18f 100644
      common_sampler * sampler(llama_seq_id seq_id);
      void reset_samplers();
  
-@@ -1097,8 +1256,12 @@ struct common_memory {
+@@ -1097,8 +1273,12 @@ struct common_memory {
      void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
      void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
      void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
@@ -1050,7 +1092,7 @@ index 8a270ba1c..50d75b18f 100644
      bool can_park() const;
  };
  
-@@ -1301,6 +1464,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
+@@ -1301,6 +1481,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
  inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
      // keep strings alive and avoid leaking memory by storing them in a static list
      static std::list<std::string> buft_override_strings;

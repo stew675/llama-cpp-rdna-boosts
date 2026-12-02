@@ -1,10 +1,10 @@
-From 2d7d44a37a52eb69527cc7951674210691ae0bd0 Mon Sep 17 00:00:00 2001
+From 700dd2ae691efaa5df8144fa963447c4b249dea1 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
 
 ---
- common/common.cpp                             |   10 +
+ common/common.cpp                             |    6 +
  common/common.h                               |    2 +
  common/draft-reserve.cpp                      |    1 +
  common/draft-reserve.h                        |    1 +
@@ -102,10 +102,10 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  117 ++
  tools/server/server-slot-sched.h              |   35 +
  .../tests/unit/test_kv_keep_only_active.py    |   50 +
- 98 files changed, 3294 insertions(+)
+ 98 files changed, 3290 insertions(+)
 
 diff --git a/common/common.cpp b/common/common.cpp
-index 61dfacc8c..3a08ee05c 100644
+index 05c971eff..dad73313d 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1346,6 +1346,7 @@ static common_draft_reserve common_draft_reserve_derive(const common_params & pa
@@ -124,25 +124,7 @@ index 61dfacc8c..3a08ee05c 100644
                  // Charging the whole KV to each device is the safe, bounded direction: the field draft's
                  // KV is 431 MiB total, so at most (n-1)/n of it is unused on a device.  (The old equal
                  // `1/n` split assumed the weights and KV were shared evenly; a 1-layer draft is placed as
-@@ -1597,6 +1599,7 @@ common_init_result::common_init_result(common_params & params, bool model_only,
-     }
- 
-     // a DFlash draft turns on the extraction of some target layers' inputs when it attaches, after this context and its
-+    // warm-up: take those layers from the draft's GGUF now, so the first graph reserve already sizes the compute
-     // buffers for them (otherwise they are freed and allocated again, larger, at the first request)
-     if (preload_draft && params.speculative.has_dft() && params.speculative.uses_dft() && std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto t) {
-             return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK; })) {
-@@ -1615,6 +1618,9 @@ common_init_result::common_init_result(common_params & params, bool model_only,
-                 llama_model_set_embeddings_layer_inp_preset(model, lids.data(), (uint32_t) lids.size());
-             }
-         }
-+    }
-+
-+    // wip/slab-transient-absorption (step 4): load the draft MODEL now, BEFORE the target context.  The
-     // slab is created inside `llama_init_from_model` and sizes itself from the free VRAM it measures, so
-     // with the draft's weights already resident their per-device (asymmetric) footprint is MEASURED rather
-     // than predicted -- the term the equal-split reserve got wrong (a 1-layer draft lands as a whole layer
-@@ -1646,7 +1652,9 @@ common_init_result::common_init_result(common_params & params, bool model_only,
+@@ -1647,7 +1649,9 @@ common_init_result::common_init_result(common_params & params, bool model_only,
      //
      // **The clamp is applied AFTER the context, on the arena's real state (TODO #96).**
      // `llama_model_moe_cache_band()` answers from `moe_cache_enabled()`, and the arena is only ARMED at
@@ -152,7 +134,7 @@ index 61dfacc8c..3a08ee05c 100644
      // run the stock streaming path with NO arena -- exactly the class in the issue #214 report
      // (`the movable-boundary slab does NOT fit` + `moe_cache_disable_streaming`) -- and that cost the
      // copy-heavy win the wide draft gives off the arena (2x R9700 control: 67.6 wide vs 52.2 capped t/s).
-@@ -2135,6 +2143,7 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -2136,6 +2140,7 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
  // Why here: `common_model_params_to_llama()` is the one funnel every tool (llama-cli, llama-server,
  // llama-bench, llama-batched-bench, llama-perplexity, ...) passes through AFTER `llama_backend_init()` has
  // registered the backends and BEFORE any model or context exists.  `common_init_from_params()` would not do:
@@ -160,7 +142,7 @@ index 61dfacc8c..3a08ee05c 100644
  static void common_apply_backend_options(const common_params & params) {
      if (params.wmma_verify == 0) {
          return;
-@@ -2198,6 +2207,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2199,6 +2204,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -169,10 +151,10 @@ index 61dfacc8c..3a08ee05c 100644
  
      return mparams;
 diff --git a/common/common.h b/common/common.h
-index 50d75b18f..4d41fa362 100644
+index fe0125055..9f1a4831a 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -704,6 +704,7 @@ struct common_params {
+@@ -721,6 +721,7 @@ struct common_params {
      // `--kv-attendance-pool` (the `--kv-region-pool` spelling is kept as an alias): the ATTENDANCE POOL --
      // the attention KV as an AUTHORITATIVE pinned host MIRROR plus a compact device pool of indexer pages
      // that the sparse QSA decode arm resolves through.  0 = off, non-zero = on.  Only a qwen4exp trunk cache
@@ -180,7 +162,7 @@ index 50d75b18f..4d41fa362 100644
      // decode band of the indexer working set, `indexer_top_k x QSA_DECODE_BAND`), so a legacy numeric value
      // is accepted for compatibility and ignored -- the size is not a user knob (TODO #313, closed r247).
      int32_t kv_region_pool = 0;
-@@ -1164,6 +1165,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1181,6 +1182,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {

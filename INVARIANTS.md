@@ -5381,3 +5381,49 @@ default.  Five facts to reuse.
 **Record.** `GREEDY-PURITY.md` §111 (correction) and §114 (new); `ENVIRONMENT.md` §14; `DIAGNOSTIC.md` §14;
 `patches/README.md` blocks 00/01/03/04; `WORKLOG.md` 261202.005; GitHub issues #401 and #403 (reporter's reference
 tables kept in `archive/work/issue-401-403-rdna3-text/`).
+
+## r406 (2026-12-02, issue #400, `WORKLOG.md` 261202.006) — a speculative number must come from what will DRAFT, not from the enabled types; and a layer-tap drafter taxes the target's prefill by construction (block 0014)
+
+1. **`n_rs_seq` is not free and it is not neutral.**  `common_params_speculative::need_n_rs_seq()` feeds
+   `cparams.n_rs_seq` on the TARGET, and a nonzero value floors the recurrent (chunked-GDN) kernel threshold at
+   `n_rs_seq + 1`: every decode batch then runs the SEQUENTIAL GDN kernel and writes/restores one rollback
+   snapshot per token (`src/llama-context.cpp`, `[TAG_N_RS_SEQ_UBATCH]`).  That is a different arithmetic and a
+   decode cost on any hybrid/recurrent target, so it must be answered only when a VERIFY batch will exist.
+   Until r406 the predicate read the enabled TYPES alone, so `--spec-type draft-dflash2` with nothing behind it
+   (no `-md`, or a `-md` the type could not use) still set `n_rs_seq = n_max` with no drafter at all.  Measured
+   (27B UD-Q4_K_M, qwen35, `prompts/prose-rdna-boosts.txt`, 256 greedy tokens at `-c 8192`, gfx1201, two runs
+   each): specless **33.2 / 33.1 t/s**, the same argv plus `--spec-type draft-dflash2` and **no** `-md` (so
+   nothing loads, no context is created) **31.9 / 31.9 t/s** — **3.8 %** for a drafter that does not exist; with
+   the `has_aux()` gate the same arm reads 33.1 / 33.1 and every arm that DOES attach a drafter is unchanged
+   (target `n_rs_seq = 3`, DFlash2 acceptance 0.76471 = 13/17, embedded-MTP acceptance 1.00000, both identical
+   before and after).  This is the mechanism behind the issue #400 report's "a dead `-md` costs decode" (-5.7 ..
+   -7.8 % on a gfx1151 box at r378, where `uses_dft()` was false for `draft-dflash2` but this predicate still
+   answered `n_max`); the magnitude is per-device and per-shape, the mechanism is the verify-mode GDN path.
+2. **The draft `target_layers` pre-size must be read from the LOADED draft model, never from a second list of
+   speculative types.**  The layers a drafter taps are the ones its own arch loader read out of
+   `<arch>.target_layers` into `target_layer_ids` (`src/models/dflash.cpp`, `eagle3.cpp`), and that is the only
+   place that knows them.  The r383 block 0014 held a parallel `any_of(types == DFLASH || DSPARK)` allow-list,
+   i.e. exactly the `uses_dft()` defect of r379 repeated on a second line: `--spec-type draft-dflash2` /
+   `draft-lilicorr` attached (block 0009's half) but took the free-and-reallocate path, while the two types the
+   list DID name were the ones that already worked through the `draft-dflash` alias.  Measured (27B UD-Q4_K_M +
+   DFlash2-Q4_K_M, `--spec-type draft-dflash2`, 1 GPU, `-lv 4`): `ROCm0 compute buffer size` **107.84 MiB at
+   load then 118.85 MiB at the first attach** (a second `sched_reserve`) before, **162.84 MiB at load with no
+   growth** after, and after the fix the strict type and the alias arm are identical in every respect (162.84 /
+   162.84 both, acceptance 0.76471 both, text 355 chars `2b8e20595861` both, and that text is also what the
+   pre-fix build produced — the change moves no token).
+3. **A layer-tap drafter attached costs the target prefill, by construction — do not compare prefill across
+   spec/specless.**  With the taps enabled the target exports `n_lids` layers' input rows on every prefill token
+   (5 × `n_embd` × n_tokens accumulators plus the tap nodes) and keeps a device layer-input buffer (200.00 MiB
+   for 5 layers of a 5120-wide model).  Measured on this box (27B UD-Q4_K_M, 1 GPU, `prompts/prose-rdna-boosts.txt`
+   ≈ 5246 tokens, `-c 8192 -n 256`, two runs each): specless **1290.3 / 1278.4 t/s**, `-md` + `--spec-type
+   draft-dflash2` **1258.0 / 1256.6 t/s** = **-2.1 %**, with the `has_dft()`-only arm at **1281.1 / 1274.5**
+   (neutral, i.e. the cost is the ATTACHED draft context, not the `-md` file).  The issue #400 report measured
+   ~6 % at pp8192 on a gfx1151 box, so the size is per-device; the direction is not a regression and not
+   fixable — it is what the drafter's taps are.
+4. **The alias is the reference for the strict spellings.**  `common_speculative_types_from_gguf()` answers
+   `draft-dflash` for every DFlash-family head (the head picks the driver), so an alias arm is a free control for
+   any strict-type drafter change: same text, same acceptance, same buffer sizes, and it was the arm that never
+   broke.  Any r406-class regression shows up first as a strict-vs-alias difference.
+
+**Record.** `patches/README.md` block `0014`; `CONTRIBUTORS.md` (issue #400, @martino2k6); `WORKLOG.md` 261202.006;
+GitHub issue #400.
