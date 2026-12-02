@@ -138,7 +138,15 @@ push and read **12/12 tags PRESENT**, every moving tag carrying this release --
 | `server` | `sha256:60b64bef0ccf` | `server-rocm-10.2`, `-81a22ceb7`, `-v18-81a22ceb7-r401`, `rocm-10.2`, `rocm-10.2-v18-81a22ceb7-r401`, `latest` |
 
 Local images pruned after the push; `cleanup-ghcr.py` deleted 6 versions outside the 7-day window (159
-remain).  **The release TAG is not cut yet** -- that is the radiance hand-off and it is the maintainer's call.
+remain).  Both were re-pushed once more after the `.tip` correction below, so the shipped digest is
+`sha256:5d4928a8c379` (label `org.opencontainers.image.revision = 2de7844f7`).
+
+**The worker then rebuilt them, and that is the hand-off working as intended.**  Radiance's watcher picked the tag
+up on its next poll (`02:40:01 new release v18-81a22ceb7-r401 ... building (attempt 1/3)`, after r400's three
+failures had left it parked) and it builds from the TAG's own scripts -- 10.2, 11 arches, the probe loader -- so
+its rebuild carries a new `BUILD_DATE`, i.e. the same six tags resolve at a **different** digest afterwards.
+`--verify-only` still passes; quote the `-<release>` tag or the `image.version` label (never a bare digest) when
+reporting, exactly as r222's provenance note says.
 
 ## 261201.010 (release `v18-81a22ceb7-r401`) -- the 8-arch image link diagnosed to three relocation classes and FIXED by building one backend library per ARCH; the FA pair default narrowed to five; a working image build proven here
 
