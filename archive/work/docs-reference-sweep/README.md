@@ -1,7 +1,11 @@
 # docs-reference-sweep — `INVARIANTS.md` reference audit + condense
 
-**Status: OPEN, not started.**  Part 1 (`GREEDY-PURITY.md`) is done — `WORKLOG.md` 261202.014.  This campaign is
-`TODO` **#420**.  Nothing here is in `patches/`; it is documentation maintenance and no gate moves.
+**Status: DONE (2026-12-02, `WORKLOG.md` 261202.015).**  Part 1 (`GREEDY-PURITY.md`) is `WORKLOG.md` 261202.014.
+This campaign is `TODO` **#420** (closed; the number stays as a handle).  Nothing here is in `patches/`; it is
+documentation maintenance and no gate moves.  **Outcome:** `INVARIANTS.md` 5 546 -> **1 706** lines, 130 -> **149**
+records (no revision renumbered; 20 bullets promoted to records, four `r400` headings collapsed into one revision
+record), every measured number/hash preserved (`check-facts.py --whole` reads zero missing), and the six counts of
+§4 read **0** (`verify-invariants.py`).  The triage/decision register is [`PLAN.md`](PLAN.md).
 
 **One line.**  `INVARIANTS.md` is the engineering-facts contract, but it has drifted into essays with dead
 pointers: fix the pointers (find the fact's home, else delete the pointer) and cut it back to sharp point form.
@@ -16,7 +20,7 @@ has the same problem plus three of its own:
 
 | what | measured |
 |---|---|
-| size | **5 546 lines, 96 `## rNNN` records** (`r293`-`r409`) — most records are multi-paragraph narratives |
+| size | **5 546 lines, 130 `## rNNN` headings** (47 `-wip`; 121 distinct tags), `r293`-`r409` — most records are multi-paragraph narratives.  *(The initial count of 96 was wrong; re-measured before the pass.)* |
 | oldest record | **`r299`** at the top of the file (records are roughly newest-first, then appended); everything cited below `r299` has **no record anywhere in the repo** |
 | `patches/README.md` block pointers | **36** — 3 already name a layer (`0001`, `0006`, `0014`), 4 are "block 17" (the two-arm server, withdrawn), the rest are **pre-r383 feature-block numbers** whose notes moved to `archive/docs/patch-notes-history.md` at the r383 restructure |
 | `MANIFESTS.md` gate ids | 14 distinct; **`1b`, `28`, `36`, `37`, `40`, `43` and a bare `5`** do not appear as `gate N` in `MANIFESTS.md` |
@@ -65,7 +69,7 @@ plus its `WORKLOG.md`/`benchmarks/`/archive record still carries the finding.
 5. **Verify, then record.**  One `WORKLOG.md` entry with the before/after line count and the per-class counts
    (pointers fixed / removed / kept-as-labels), plus `TODO` #420 closed.
 
-## 4. Verification (build it, keep it in `wip/docs-reference-sweep/`)
+## 4. Verification (build it, keep it in `archive/work/docs-reference-sweep/`)
 
 A script, not a by-hand pass, asserting for `INVARIANTS.md`:
 
@@ -85,7 +89,7 @@ the file is materially shorter.
 
 ## 5. Kickoff prompt (paste this into the new session)
 
-> Session brief — audit and condense `INVARIANTS.md` (read `wip/docs-reference-sweep/README.md` first, then
+> Session brief — audit and condense `INVARIANTS.md` (read `archive/work/docs-reference-sweep/README.md` first, then
 > `TODO.md` #420).
 >
 > Context: `GREEDY-PURITY.md` was swept on 2026-12-02 (`WORKLOG.md` 261202.014) — index repaired, duplicate `§87`
@@ -99,7 +103,7 @@ the file is materially shorter.
 > no record of their own (35 pre-`r299`, `r300`/`r330` absent, `r331`-`r337` folded into `r329`); 2 moved paths; the
 > `§` pointers are all clean.
 >
-> Do, in this order: (1) triage only, into `wip/docs-reference-sweep/PLAN.md`; (2) fix the pointers — a block note
+> Do, in this order: (1) triage only, into `archive/work/docs-reference-sweep/PLAN.md`; (2) fix the pointers — a block note
 > pre-r383 points at `archive/docs/patch-notes-history.md`'s r382 section (or the current layer where the text is
 > prescriptive), "block 17" is never left bare, a gate id is confirmed against the gate script before it is
 > written, a moved campaign points at its `archive/work/` home; (3) resolve every `rNNN` mention — absorbed by a

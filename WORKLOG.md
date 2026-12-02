@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.015 (no release) -- `INVARIANTS.md` reference audit + condense: 5 546 -> 1 706 lines, 130 -> 149 records, no measured number or hash lost, and the six-class verifier reads 0 (`TODO` #420 closed)
+
+The facts file is the engineering-facts contract; it had drifted into 5 546 lines of essays with dead pointers.  The
+pass is `archive/work/docs-reference-sweep/` (its `PLAN.md` is the triage/decision register, `README.md` §4 the
+assertions, `verify-invariants.py` the check; `check-facts.py` is the number/hash guard).  Nothing in `patches/`,
+`release.json` or a gate script moved.
+
+**Counts.**  5 546 -> **1 706** lines (-69 %); 130 `## rNNN` headings -> **149 records** (no revision renumbered or
+merged: 20 facts that were bullets under another record were promoted -- `r331`/`r332`/`r334`-`r337` under `r329`,
+`r360`-`r367` under `r359`, `r376`-`r381` under `r359`/`r375`; the four `## r400` headings are one revision record
+with four facts).  Every record now has one `Record:` line (was mixed) and at least one numbered fact.  The
+verifier's six counts read **0** (GREEDY-PURITY/ENV/DIAG `§`, gate ids, `patches/README.md` blocks, `rNNN` pointer
+phrases, missing paths, record shape).  `check-facts.py --whole` against the pre-pass file reads **0 missing
+numeric/hash tokens**.
+
+**Findings (the decisions this pass made).**
+* The campaign's "96 records" was a miscount: the file had **130** headings (47 `-wip`, 121 distinct tags); the
+  5 546-line count was right.  `PLAN.md` carries the re-measurement.
+* `patches/README.md` block pointers (36) are retargeted to `archive/docs/patch-notes-history.md`'s r382 sections,
+  or to the current layer where the text is prescriptive; "block 17" always names the thing (the two-arm server,
+  the TQ `0009`, optional `0101`, today's `0017`).
+* All **seven** gate ids the campaign listed as missing resolve once `MANIFESTS.md`'s numbered list, its
+  per-block table and its `**Gate N**` paragraphs are all read (`1b`/`5`/`28`/`36`/`37`/`40`/`43`).  The one real
+  defect found was elsewhere: **`gate 48` used for `check-offline-tests.sh`** (that is gate 49; `Gate 48` is the
+  r371 shexp-down gate) -- corrected in the r374 record.  `gate 05`/`gate 10`/... are per-block table rows, not
+  release-gate ids.
+* Moved paths: `wip/host-pool-speed` -> `archive/work/host-pool-speed`; the retired `scripts/ui-dist-cache.sh` is
+  named as `ui-dist-cache.sh` (the fact kept, the dead path removed).
+* The pre-`r299` mentions and `r300` are provenance **labels** inside a record, so they stay; the one dead pointer
+  ("the r289 review") is now "`WORKLOG.md` r289 review".  `r330` is absent and nothing points at it -- no fact was
+  recoverable and none was invented.
+
+The campaign moved to `archive/work/docs-reference-sweep/` on completion (the `wip/` no-stub rule); its row left
+`wip/CAMPAIGNS.md` and its `TODO` #420 row/section left `TODO.md`, with the handle kept as the record reference.
+
 ## 261202.014 (no release) -- GREEDY-PURITY.md audited against itself: the index was missing 17 rows (two of them merged into one table line), the duplicate `§87` is split as `§87`/`§87b`, one index row still carried the r315 correction's REFUTED claim, and every block pointer is now resolved by the r383 LAYER numbering
 
 A consistency pass over the rulebook, asked for as an audit: does every `§` it cites resolve, does every claim
@@ -82,7 +117,7 @@ record, so it is findable).
 `r299` -- and 36 `patches/README.md` block pointers (4 of them "block 17"), 7 gate ids that do not appear as
 `gate N` in `MANIFESTS.md`, 42 `rNNN` mentions with no record of their own (35 pre-`r299`, `r300`/`r330` absent,
 `r331`/`r332`/`r334`-`r337` folded into the `r329` record as bullets), and two moved paths.  The campaign is
-[`wip/docs-reference-sweep/`](wip/docs-reference-sweep/README.md): its `README.md` carries that inventory, the
+[`archive/work/docs-reference-sweep/`](archive/work/docs-reference-sweep/README.md): its `README.md` carries that inventory, the
 decision rule (find the fact's current home, else remove the pointer), the one class that must NOT be swept (an
 intra-record revision mention that carries the record's own provenance is a label, not a pointer), the verifier's
 six assertions, and a paste-ready kickoff prompt -- the second half of its brief is the CONDENSE, because the facts
