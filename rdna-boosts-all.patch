@@ -11403,10 +11403,10 @@ index 815488f88..365ad5e41 100644
  
  bool ggml_backend_is_meta(ggml_backend_t backend) {
 diff --git a/ggml/src/ggml-backend-reg.cpp b/ggml/src/ggml-backend-reg.cpp
-index c3bc92679..2e8331b1f 100644
+index c3bc92679..bda222197 100644
 --- a/ggml/src/ggml-backend-reg.cpp
 +++ b/ggml/src/ggml-backend-reg.cpp
-@@ -564,6 +564,233 @@ static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent,
+@@ -564,6 +564,240 @@ static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent,
      return get_reg().load_backend(best_path, silent);
  }
  
@@ -11482,9 +11482,11 @@ index c3bc92679..2e8331b1f 100644
 +// `gfx` token is named for something else and is loaded (upstream's semantics).
 +static bool ggml_backend_variant_serves(const fs::path & candidate, const std::string & name,
 +                                        const std::vector<std::string> & arches) {
-+    const std::string file = candidate.filename().native();
-+    const std::string prefix = backend_filename_prefix().native() + name + "-";
-+    const std::string ext = backend_filename_extension().native();
++    // path_str(), not path::native(): on Windows path::value_type is wchar_t, so native() is a std::wstring
++    // and mixing it with these std::string operands does not compile there (issue #409).
++    const std::string file = path_str(candidate.filename());
++    const std::string prefix = path_str(backend_filename_prefix()) + name + "-";
++    const std::string ext = path_str(backend_filename_extension());
 +    if (file.compare(0, prefix.size(), prefix) != 0) {
 +        return false;
 +    }
@@ -11521,6 +11523,11 @@ index c3bc92679..2e8331b1f 100644
 +    const fs::path name_path = fs::u8path(name);
 +    const fs::path file_prefix = backend_filename_prefix().native() + name_path.native() + fs::u8path("-").native();
 +    const fs::path file_extension = backend_filename_extension();
++    // the arch probe itself lives next to the backends and matches the pattern: it is NOT a backend.  Built
++    // as a path (never as a narrow string beside native()), so it compares correctly on Windows (#409).
++    fs::path arch_probe_name = backend_filename_prefix();
++    arch_probe_name += fs::u8path(name);
++    arch_probe_name += fs::u8path("-arch");
 +
 +    std::vector<fs::path> search_paths;
 +    if (user_search_path == nullptr) {
@@ -11556,7 +11563,7 @@ index c3bc92679..2e8331b1f 100644
 +                continue;
 +            }
 +            // the arch probe itself lives next to the backends and matches the pattern: it is NOT a backend
-+            if (entry.path().stem().native() == backend_filename_prefix().native() + name + "-arch") {
++            if (entry.path().stem() == arch_probe_name) {
 +                continue;
 +            }
 +            variants.push_back(entry.path());
@@ -11640,7 +11647,7 @@ index c3bc92679..2e8331b1f 100644
  void ggml_backend_load_all() {
      ggml_backend_load_all_from_path(nullptr);
  }
-@@ -580,7 +807,8 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
+@@ -580,7 +814,8 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
      ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend
      ggml_backend_load_best("cann",     silent, dir_path);
      ggml_backend_load_best("cuda",     silent, dir_path);
@@ -132059,7 +132066,7 @@ index b5f05b8f1..174519563 100644
  };
  
 diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
-index 7d9b71d1c..5ebf8ab32 100644
+index 7d9b71d1c..ef1a10a27 100644
 --- a/ggml/src/ggml-hip/CMakeLists.txt
 +++ b/ggml/src/ggml-hip/CMakeLists.txt
 @@ -61,6 +61,10 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
@@ -132073,7 +132080,49 @@ index 7d9b71d1c..5ebf8ab32 100644
  file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
  list(APPEND GGML_SOURCES_ROCM ${SRCS})
  file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
-@@ -74,6 +78,46 @@ ggml_add_backend_library(ggml-hip
+@@ -69,11 +73,88 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
+ ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+ list(APPEND GGML_SOURCES_ROCM ${SRCS})
+ 
++# ---- COLD-BUILD ORDER (r403, build-order only) ---------------------------------------------------
++# A HIP TU's device-codegen step is ONE single-threaded clang -> ld.lld invocation and its cost is wildly
++# uneven: measured on gfx1201 / ROCm 10.2.0 with CCACHE_DISABLE=1 and -j1, `mmvf.cu` is 256 s (43.9 MB
++# object), a shipped `fattn-tile-instance-*.cu` is 92 s (16-18 MB from a tiny source) and `mmvq.cu` 88 s,
++# against a whole-target mean of ~19 s (261 HIP TUs, 5037 CPU-s).  Both generators dispatch a target's
++# object rules in SOURCE-LIST order, and the globs above put every template instance last and `mmvf.cu`
++# 65th of 267, so a long pole starts only when a job slot happens to free and then owns the tail of the
++# build: a cold `ggml-hip` target measured 5m29 wall against a 5037/24 = 3m30 load bound.  Longest-first
++# is the textbook schedule for that, so the measured long poles go to the FRONT.  Build order only: no
++# source moves, no flags, no runtime behaviour (r403, `WORKLOG.md`).
++#
++# Add a name here only with its measured cost (and the box, ROCm line and `-j`); the list is a schedule,
++# not a preference.
++function(ggml_hip_order_sources var)
++    set(_poles
++        "ggml-cuda/mmvf\\.cu$"
++        "template-instances/fattn-tile-instance-"
++        "ggml-cuda/mmvq\\.cu$")
++    set(_ordered "")
++    set(_rest ${${var}})
++    foreach(_pat IN LISTS _poles)
++        set(_next "")
++        foreach(_src IN LISTS _rest)
++            if (_src MATCHES "${_pat}")
++                list(APPEND _ordered "${_src}")
++            else()
++                list(APPEND _next "${_src}")
++            endif()
++        endforeach()
++        set(_rest "${_next}")
++    endforeach()
++    list(APPEND _ordered ${_rest})
++    set(${var} "${_ordered}" PARENT_SCOPE)
++endfunction()
++
++ggml_hip_order_sources(GGML_SOURCES_ROCM)
++
+ ggml_add_backend_library(ggml-hip
+                          ${GGML_HEADERS_ROCM}
                           ${GGML_SOURCES_ROCM}
                          )
  
@@ -132120,7 +132169,7 @@ index 7d9b71d1c..5ebf8ab32 100644
  # TODO: do not use CUDA definitions for HIP
  if (NOT GGML_BACKEND_DL)
      target_compile_definitions(ggml PUBLIC GGML_USE_CUDA)
-@@ -81,6 +125,15 @@ endif()
+@@ -81,6 +162,15 @@ endif()
  
  add_compile_definitions(GGML_USE_HIP)
  
@@ -132136,7 +132185,7 @@ index 7d9b71d1c..5ebf8ab32 100644
  if (GGML_CUDA_FORCE_MMQ)
      add_compile_definitions(GGML_CUDA_FORCE_MMQ)
  endif()
-@@ -113,6 +166,17 @@ if (GGML_HIP_EXPORT_METRICS)
+@@ -113,6 +203,17 @@ if (GGML_HIP_EXPORT_METRICS)
      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
  endif()
  

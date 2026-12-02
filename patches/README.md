@@ -230,6 +230,27 @@ which is what lets a server use three architectures at once without opening the 
 **Gate** `scripts/gate-arch-variants.sh` (arms: match-only, mixed libraries, foreign-only **non-vacuity**, the
 plain-name fallback; the union arm needs a mixed-arch box and is never PASSed without one).
 
+**r403: the arch-variant loader's `path::native()` was used as a narrow string, and a HIP cold build now starts
+its long poles first.**  Two delivery-level (not feature) changes to this block's scaffolding:
+
+* **Windows (issue #409, [@Nyshone](https://github.com/Nyshone)).**  `path::value_type` is `wchar_t` under
+  `_WIN32`, so `path::native()` is a `std::wstring`: `ggml_backend_variant_serves`'s three conversions and the
+  arch-probe skip's stem comparison did not compile there (the reporter's MSVC log stops on the same four lines,
+  639-641 and 713).  They now convert through the file's own `path_str()` helper (`.u8string()` with the C++20
+  `std::u8string` split, so it never throws and is encoding-correct) and the probe name is built and compared as
+  `fs::path`.  Upstream's own `.native() + .native()` path concatenations were already correct and are untouched.
+  `scripts/check-windows-portability.sh` gained the class (a narrow declaration fed by `native()`, or a narrow
+  literal beside it, with `u8path("...")`/`L"..."` excluded) and a `--self-test`; on the pre-fix tree it reports
+  exactly those four lines.
+* **Cold-build order (build order only, no runtime behaviour).**  A HIP TU's device-codegen step is one
+  single-threaded `clang -> ld.lld` invocation and the cost is wildly uneven: measured on gfx1201 / ROCm 10.2.0
+  with `CCACHE_DISABLE=1` at `-j1`, `mmvf.cu` is **256 s** (43.9 MB object), a shipped `fattn-tile-instance-*.cu`
+  **92 s**, `mmvq.cu` **88 s**, against a whole-target mean of ~19 s.  The globs put every template instance last
+  and `mmvf.cu` 65th of 267 rules, so a long pole started only when a slot freed and then owned the tail (cold
+  `ggml-hip` target: **5m29 wall** against a 5037/24 = 3m30 load bound).  `ggml_hip_order_sources()` now moves the
+  measured long poles to the front of the source list (**5m15** in the A/B).  The remaining gap is `mmvf.cu`'s own
+  contended duration, not scheduling: only splitting that TU would reclaim it (`INVARIANTS.md` r403).
+
 **`common.cuh` carries one arm that belongs to no feature: the `A242` warp-reduction selector.**  Upstream's
 `ec3dac264` added the `only_lane0_is_used` template parameter to `warp_reduce_sum`, and this block's `common.cuh`
 hosts the delivery's three-way arm that keeps the **publish site guarded to one write per warp** on wave64 (T-49's
@@ -241,7 +262,7 @@ wave64 arm — so it is carry-only content whose owner is this block by its file
 `gate-node-budget.sh`, `check-shlib-symbols.sh`, `check-gpu-faults.sh`, `gate-prefill-logits.sh` where a kernel moved.
 
 **Credit** @briansp2020 (the scheduler/slab/offload series, the Windows host-memory work), @DanoPTT (the reports
-behind the r369 transport).
+behind the r369 transport), @Nyshone (issue #409: the Windows `path::native()` build stop).
 
 ### `0002` — F1 · the hybrid HIP all-reduce
 *+1679 / −6 · 3 files · absorbed r382 01 (51 %)*

@@ -35,6 +35,14 @@
 #   `moe-expert-cache.cu` in r273).  `min`/`max` are deliberately not checked -- NOMINMAX is defined
 #   before every windows.h include in this tree and upstream calls them as functions.
 #
+#   It also rejects `.native()` MIXED WITH A NARROW STRING on a Windows-compiled line: `path::value_type`
+#   is `wchar_t` under `_WIN32`, so `native()` returns `std::wstring`, and a `std::string` declaration
+#   initialised from it (or a narrow literal concatenated/compared beside it) is a hard compile error
+#   with both the MSVC STL and a MinGW libstdc++ (issue #409: block 0001's `ggml_backend_variant_serves`
+#   and the arch-probe skip in `ggml_backend_load_all_variants`).  A whole expression kept in `fs::path`
+#   (upstream's own `.native() + .native()` concatenation) is fine, and a narrow conversion goes through
+#   the file's own `path_str()` helper; `u8path("...")` and `L"..."` are not narrow operands.
+#
 #   SCOPE: by default the files the delivery **adds** (git `--diff-filter=A`) inside ggml/, src/,
 #   common/, tools/ and tests/, **plus the lines the delivery inserts into a file it merely edits or
 #   renames**.  The second half is the point: the exclusion of edited upstream files is right for the
@@ -55,7 +63,8 @@
 #   judged: upstream's own exception use is upstream's include question, and a delivery line added beside
 #   it inherits whatever that file already does.
 #
-# WHAT IT IS NOT: a Windows compiler. It cannot see a type that differs under MSVC or a
+# WHAT IT IS NOT: a Windows compiler. It cannot see most types that differ under MSVC (the decidable
+#   exceptions are the POSIX-only type names and the `path::native()` narrow use above) or a
 #   `std::min<int64_t>` mangling clash (issue #217) -- those still need a build log.  (A missing
 #   `#include` is only caught in the narrow, decidable form above.)
 #
@@ -72,6 +81,9 @@
 #                                   them (review sweep; upstream code makes it noisy by construction)
 #   --path SPEC         PATHS       path prefix filter (repeatable; default: ggml/ src/ common/ tools/
 #                                   tests/)
+#   --self-test                     prove the native()/narrow-string rule is not vacuous: a fixture with
+#                                   the pre-fix shapes must be reported and a fixture with the fixed ones
+#                                   must be clean (no ROOT needed)
 #   -h, --help
 #
 # Exit: 0 = clean, 1 = findings, 2 = usage/prerequisite error.
@@ -86,6 +98,7 @@ ROOT="${ROOT:-$REPO_DIR/../llama.cpp}"
 DIFF_FROM="${DIFF_FROM:-}"
 SCAN_ALL=0
 MODIFIED_TOO=0
+SELF_TEST=0
 declare -a PATHS=()
 
 usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed 's/^# \?//; /^set -uo/d'; exit "${1:-0}"; }
@@ -96,6 +109,7 @@ while [ $# -gt 0 ]; do
         --diff-from)    DIFF_FROM="$2"; shift 2 ;;
         --all)          SCAN_ALL=1; shift ;;
         --modified-too) MODIFIED_TOO=1; shift ;;
+        --self-test)    SELF_TEST=1; shift ;;
         --path)         PATHS+=("$2"); shift 2 ;;
         -h|--help)      usage 0 ;;
         *)              echo "unknown argument: $1" >&2; usage 2 ;;
@@ -104,6 +118,79 @@ done
 
 command -v git >/dev/null || { echo "ERROR: git is required" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "ERROR: python3 is required" >&2; exit 2; }
+
+if [ "$SELF_TEST" = 1 ]; then
+    # Both ways, every run: the pre-fix shapes MUST be reported (the rule is not vacuous) and the fixed
+    # shapes MUST be clean (the rule does not fire on the correct idiom) -- the same contract the #406
+    # <stdexcept> clause was self-tested with.  A fixture, not a compiler: the shapes are the ones issue
+    # #409 shipped, and the rule's boundary is deliberate -- a source shape is a narrow DECLARATION fed by
+    # native(), or a narrow literal beside it (a `std::string`-returning function whose return line is a
+    # bare native() needs types, so it is left to the compiler).
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    git -C "$tmp" init -q
+    mkdir -p "$tmp/ggml/src"
+    cat > "$tmp/ggml/src/broken.cpp" <<'EOF'
+#include <filesystem>
+#include <string>
+namespace fs = std::filesystem;
+static std::string file_copy(const fs::path & candidate) {
+    const std::string file = candidate.filename().native();
+    return file;
+}
+static std::string prefix_of(const std::string & name) {
+    return fs::u8path("libggml-").native() + name + "-";
+}
+static bool is_probe(const fs::path & candidate, const std::string & name) {
+    return candidate.stem().native() == fs::u8path("libggml-").native() + name + "-arch";
+}
+EOF
+    git -C "$tmp" add -A
+    out="$(bash "${BASH_SOURCE[0]}" --root "$tmp" --all 2>&1)"
+    rc=$?
+    if [ "$rc" = 0 ] || ! grep -q "mix fs::path::native() with a narrow string" <<<"$out"; then
+        echo "SELF-TEST FAIL: the pre-fix fixture was not reported" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+    n_broken="$(grep -c 'ggml/src/broken\.cpp:' <<<"$out" || true)"
+    if [ "$n_broken" != 3 ]; then
+        echo "SELF-TEST FAIL: expected 3 reported lines in the pre-fix fixture, got $n_broken" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+    rm -f "$tmp/ggml/src/broken.cpp"
+    cat > "$tmp/ggml/src/fixed.cpp" <<'EOF'
+#include <filesystem>
+#include <string>
+namespace fs = std::filesystem;
+static std::string path_str_ish(const fs::path & p) { return p.u8string(); }
+static std::string file_of(const fs::path & candidate) {
+    return path_str_ish(candidate.filename());
+}
+static std::string prefix_of(const std::string & name) {
+    return path_str_ish(fs::u8path("libggml-")) + name + "-";
+}
+static bool is_probe(const fs::path & candidate, const std::string & name) {
+    fs::path probe = fs::u8path("libggml-");
+    probe += fs::u8path(name);
+    probe += fs::u8path("-arch");
+    return candidate.stem() == probe;
+}
+static fs::path join_native(const fs::path & a, const fs::path & b) {
+    return a.native() + b.native();
+}
+EOF
+    git -C "$tmp" add -A
+    if ! out="$(bash "${BASH_SOURCE[0]}" --root "$tmp" --all 2>&1)"; then
+        echo "SELF-TEST FAIL: the fixed fixture was reported (a false positive)" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS: 3 pre-fix shapes reported, the fixed shapes (path_str(), fs::path compare," 
+    echo "               the .native()+.native() path idiom) clean"
+    exit 0
+fi
+
 [ -d "$ROOT" ] || { echo "ERROR: --root $ROOT is not a directory" >&2; exit 2; }
 
 if [ ${#PATHS[@]} -eq 0 ]; then
@@ -223,8 +310,12 @@ WINDOWS_MACROS = {"_WIN32", "_WIN64", "_MSC_VER", "__MINGW32__", "__MINGW64__", 
 T, F, U = True, False, None
 
 
-def strip_comments_and_literals(text):
-    """Blank out comments and string/char literals, preserving line structure."""
+def strip_comments_and_literals(text, keep_literals=False):
+    """Blank out comments and string/char literals, preserving line structure.
+
+    keep_literals=True blanks only the comments: the `.native()`-vs-narrow-string rule has to see the
+    literals, because a narrow literal beside a `native()` operand is what makes the line fail.
+    """
     out = []
     i, n = 0, len(text)
     state = "code"
@@ -244,12 +335,12 @@ def strip_comments_and_literals(text):
                 continue
             if c == '"':
                 state = "str"
-                out.append(" ")
+                out.append(c if keep_literals else " ")
                 i += 1
                 continue
             if c == "'":
                 state = "chr"
-                out.append(" ")
+                out.append(c if keep_literals else " ")
                 i += 1
                 continue
             out.append(c)
@@ -270,7 +361,7 @@ def strip_comments_and_literals(text):
         else:                                   # string / char literal
             quote = '"' if state == "str" else "'"
             if c == "\\" and i + 1 < n:
-                out.append("  ")
+                out.append(c + nxt if keep_literals else "  ")
                 i += 2
                 continue
             if c == "\n":                        # unterminated: resynchronise
@@ -280,7 +371,7 @@ def strip_comments_and_literals(text):
                 continue
             if c == quote:
                 state = "code"
-            out.append(" ")
+            out.append(c if keep_literals else " ")
             i += 1
     return "".join(out)
 
@@ -513,6 +604,7 @@ def local_includes(rel):
 findings = []
 macro_findings = []
 type_findings = []
+native_findings = []
 scanned = 0
 
 # Reporting masks, one line per edited file: `<path>\t<ranges>` with ranges as `a-b,c`.  A file with no
@@ -560,6 +652,16 @@ MACRO_RE = re.compile(r"(?<![A-Za-z0-9_.>:])(" + "|".join(WINDOWS_KEYWORD_MACROS
 # A second such type goes in this tuple.
 POSIX_ONLY_TYPES = ("ssize_t",)
 TYPE_RE = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(POSIX_ONLY_TYPES) + r")(?![A-Za-z0-9_])")
+# `.native()` is the NATIVE path string -- std::wstring under _WIN32, where path::value_type is wchar_t --
+# so the narrow forms around it are the error.  Two decidable shapes: a narrow string DECLARED from it, and
+# a narrow LITERAL concatenated/compared beside it (a `std::string` operand is caught by its declaration).
+# `u8path("...")` and an explicit `L"..."` are path/wide and are not narrow operands, so the upstream
+# idiom `.native() + .native()` and the delivery's own `u8path("-")` stay clean.  Reporting-only: the check
+# is not a compiler, and a narrow literal in an unrelated statement on the same line is a false positive.
+NATIVE_RE = re.compile(r"\.native\s*\(\s*\)")
+NATIVE_NARROW_DECL_RE = re.compile(r"\b(?:const\s+)?(?:std::)?string\s+[A-Za-z_]\w*\s*=\s*[^;]*\.native\s*\(")
+WIDE_LITERAL_RE = re.compile(r"\bL\"[^\"]*\"")
+U8PATH_LITERAL_RE = re.compile(r"\bu8path\s*\(\s*\"[^\"]*\"\s*\)")
 for rel in sys.argv[1:]:
     path = os.path.join(root, rel)
     mask = MASKS.get(rel)
@@ -572,7 +674,9 @@ for rel in sys.argv[1:]:
         continue
     scanned += 1
     code = strip_comments_and_literals(raw)
+    text = strip_comments_and_literals(raw, keep_literals=True)
     raw_lines = raw.split("\n")
+    text_lines = text.split("\n")
     for lineno, word, line, excluded in walk_directives(code, macros):
         if word is not None or excluded:
             continue
@@ -584,6 +688,14 @@ for rel in sys.argv[1:]:
             macro_findings.append((rel, lineno, m.group(1), raw_lines[lineno - 1].strip()))
         for m in TYPE_RE.finditer(line):
             type_findings.append((rel, lineno, m.group(1), raw_lines[lineno - 1].strip()))
+        if NATIVE_RE.search(line):
+            narrow = NATIVE_NARROW_DECL_RE.search(line) is not None
+            if not narrow:
+                # the literals survive in `text`; a narrow one beside a native() operand is the defect
+                tline = U8PATH_LITERAL_RE.sub("u8path", WIDE_LITERAL_RE.sub("", text_lines[lineno - 1]))
+                narrow = '"' in tline
+            if narrow:
+                native_findings.append((rel, lineno, "native()", raw_lines[lineno - 1].strip()))
 
 if findings:
     names = ", ".join(sorted({f[2] for f in findings}))
@@ -613,6 +725,22 @@ if type_findings:
   `%%lld` for a logged offset, `intptr_t` for a difference that can be negative, or the host pool's
   `pool_ssize_t` -- and guard the POSIX-only branch with `#if !defined(_WIN32)`.  No gate on this box
   can see this; there is no Windows runner, so a reporter's build log is otherwise the only detector.""" % (names, names))
+    sys.exit(1)
+
+if native_findings:
+    print("FAIL: %d line(s) in %d scanned file(s) mix fs::path::native() with a narrow string -- these do"
+          " not compile with HIP on Windows (_WIN32):" % (len(native_findings), scanned))
+    for rel, lineno, _name, text in native_findings:
+        print("  %s:%d: %s" % (rel, lineno, text))
+    print("""
+  Under `_WIN32` `std::filesystem::path::value_type` is `wchar_t`, so `native()` returns `std::wstring`:
+  assigning it to a `std::string`, or concatenating/comparing it with a narrow literal or a `std::string`,
+  is a hard compile error with the MSVC STL and with a MinGW libstdc++ (issue #409: the arch-variant
+  loader's `ggml_backend_variant_serves` and the arch-probe skip).  Convert through the file's own
+  `path_str()` helper (it is `.u8string()` with the C++20 `std::u8string` split), or keep the whole
+  expression in `fs::path` -- upstream's `.native() + .native()` path concatenation is correct.  No gate
+  on this box can see this; there is no Windows runner, so a reporter's build log is otherwise the only
+  detector.""")
     sys.exit(1)
 
 if macro_findings:
@@ -673,5 +801,6 @@ if inc_findings:
     sys.exit(1)
 
 print("    OK: %d file(s) scanned, no unguarded POSIX call, no windows.h keyword-macro collision," % scanned)
-print("        no POSIX-only type name on a Windows-compiled line, and no <stdexcept> gap")
+print("        no POSIX-only type name on a Windows-compiled line, no native()/narrow-string mix,")
+print("        and no <stdexcept> gap")
 PY

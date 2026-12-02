@@ -5261,3 +5261,26 @@ error and KLD 0.000000 *cannot* see a missing operand shared by both arms; the i
 perplexity KLD against `GGML_CUDA_MWR_DISABLE`-class kill switches for #408 and two identical runs' KLD for #407.
 `scripts/gate-mwr-exact.sh` arm F is the standing check for the first (its census must name the scale form, or the
 arm is vacuous on a scale-free model).
+
+**`std::filesystem::path::native()` is a `std::wstring` under `_WIN32`, so it is never a narrow string (r403,
+issue #409).**  `path::value_type` is `wchar_t` there, so `native()` cannot be assigned to a `std::string` or
+concatenated/compared with a `const char *`; the MSVC STL and a MinGW libstdc++ both stop on it, while every POSIX
+build sees `std::string` and compiles.  A narrow conversion goes through the file's own conversion helper
+(`ggml-backend-reg.cpp`'s `path_str()`: `.u8string()` with the `std::u8string` C++20 split, never throwing), and a
+*filename* comparison stays in `fs::path` (`path == path`); upstream's `.native() + .native()` path concatenation is
+correct and is not the defect.  **The class is now decidable without a Windows box**: compile the real TU with the
+Windows native path type (`clang++ -fsyntax-only -D_GLIBCXX_FILESYSTEM_IS_WINDOWS ggml/src/ggml-backend-reg.cpp`),
+which reproduced the reporter's four errors to the line, and `scripts/check-windows-portability.sh` fails on the
+source shapes on a Linux tree (with `--self-test` proving both directions).
+
+**A cold HIP build's tail is ONE TU's device-codegen, not the job count (r403).**  Measured on gfx1201 / ROCm
+10.2.0 with `CCACHE_DISABLE=1` at `-j1`: `mmvf.cu` **256 s** (43.9 MB object), a shipped
+`fattn-tile-instance-*.cu` **92 s**, `mmvq.cu` **88 s**, against a whole-target mean of ~19 s (267 HIP TUs, 5037
+CPU-seconds for the `ggml-hip` target).  Each TU's device-codegen step is a single-threaded `clang -> ld.lld`
+invocation, and both Makefile generators dispatch object rules in **source-list order**, so the glob order placed
+`mmvf.cu` 65th of 267 and every template instance last: the long pole started only when a slot freed and then owned
+the tail (cold `ggml-hip`: **5m29 wall** against a 5037/24 = 3m30 load bound).  Ordering the measured long poles
+first (`ggml_hip_order_sources()` in `ggml/src/ggml-hip/CMakeLists.txt`, build order only) reads **5m15** on the
+same A/B.  The remaining ~2.5 min is `mmvf.cu`'s own duration under 23 competing jobs, which no ordering can
+reclaim: only splitting that TU (per-type TUs, as the FA instance model already does) would, and that is a code
+change, not a schedule.  **Add a name to the order list only with its measured cost, box, ROCm line and `-j`.**

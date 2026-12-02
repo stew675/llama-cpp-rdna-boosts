@@ -16,6 +16,93 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.003 (release `v18-81a22ceb7-r403`) -- issue #409: the arch-variant loader passed `path::native()` (a `std::wstring` under `_WIN32`) to narrow strings, so no Windows build of the delivery could compile `ggml-backend-reg.cpp`; plus the HIP cold build now starts its measured long poles first
+
+Session 13.  Issue #409 ([@Nyshone](https://github.com/Nyshone)) is a **build stop, not a wrong answer**, and it
+sits in the code r401 added: `ggml_backend_load_all_variants()` and `ggml_backend_variant_serves()`.  Both halves
+below are delivery-level (block `0001`'s scaffolding), so the cut is a re-cut of the same 19-block structure.
+
+### The reproduction (no Windows box here, so the TOOLCHAIN was reproduced)
+
+`std::filesystem::path::value_type` is `wchar_t` under `_WIN32`, so `path::native()` returns `std::wstring` there
+and a `std::string`/`const char *` cannot be mixed with it; every POSIX build sees `std::string` and compiles.  On
+this box the class is reproducible exactly: compile the REAL translation unit with the Windows native path type,
+
+```
+clang++ -std=gnu++17 -fsyntax-only -D_GLIBCXX_FILESYSTEM_IS_WINDOWS \
+  -DGGML_BACKEND_SHARED -DGGML_BUILD -DGGML_SHARED -DGGML_USE_CPU -DGGML_USE_CUDA -DGGML_USE_HIP \
+  -I ggml/include ggml/src/ggml-backend-reg.cpp
+```
+
+which reads **exactly the reporter's four errors**, at the same lines and with the same diagnostic text
+(`no viable conversion from 'const basic_string<value_type>' ...` at 639/641, `invalid operands to binary
+expression (... basic_string<wchar_t> ... const std::string / const char *)` at 640/713), because libstdc++'s
+`_GLIBCXX_FILESYSTEM_IS_WINDOWS` gives `path` the same native type the MSVC STL has under `_WIN32`.
+
+The four lines are block `0001`'s: the three narrow conversions in `ggml_backend_variant_serves` and the arch-probe
+stem comparison in `ggml_backend_load_all_variants`.  **Upstream's own `.native() + .native()` path
+concatenations (and this block's copies of that idiom) were already correct** and are untouched: the defect is a
+*native string* used where a *narrow string* is required, not `.native()` itself.
+
+### The fix
+
+The three conversions go through the file's own `path_str()` helper (`.u8string()`, with the `std::u8string` C++20
+split, so it is encoding-correct and never throws), and the arch-probe name is built and compared as `fs::path`
+(`stem() == probe`) instead of as a string.  Not `.string()` as the report proposed: that converts through the
+ANSI code page and can throw on a name the locale cannot represent, where `path_str()` is the idiom that file
+already uses for every log line.  The same TU with the Windows-native flag is then clean, and so is the whole-set
+build; the compiled logic on POSIX is identical (`path_str` is the identity on UTF-8/ASCII, `path == path` is the
+same comparison).
+
+**The class is now checked, in both directions.**  `scripts/check-windows-portability.sh` gained a rule for a
+narrow string DECLARED from `native()` or a narrow literal beside it (with `u8path("...")`, `L"..."` and a
+whole-expression `fs::path` excluded, so upstream's idiom stays clean), and a `--self-test` that requires a fixture
+with the pre-fix shapes to be reported (3 lines) and a fixture with the fixed ones to be clean.  On the pre-fix
+tree it reports **exactly** lines 639, 640, 641 and 713 of `ggml/src/ggml-backend-reg.cpp` (2120 files scanned, the
+r402 window); on the r403 tree it is clean.
+
+### Build order (asked for mid-session: "start that big link as early as possible")
+
+The link that made a 3-minute rebuild take 5.5 minutes is the per-TU device-codegen step of `mmvf.cu`
+(`clang -> ld.lld`, single-threaded, ~1.8 GB RSS).  Measured on gfx1201 / ROCm 10.2.0, `CCACHE_DISABLE=1`, `-j1`:
+**`mmvf.cu` 256 s** (43.9 MB object), a shipped `fattn-tile-instance-*.cu` **92 s** (16-18 MB object from a tiny
+source), `mmvq.cu` **88 s**, against a whole-target mean of ~19 s (267 HIP TUs, **5037 CPU-seconds**).  Both
+Makefile generators dispatch a target's object rules in **source-list order**, and the globs put every template
+instance last and `mmvf.cu` 65th of 267, so the long pole waited for a job slot and then owned the tail: a cold
+`ggml-hip` target read **5m29 wall** against a 5037/24 = 3m30 load bound.
+
+`ggml_hip_order_sources()` (block `0001`'s CMake scaffolding) moves the measured long poles to the front of the
+list; **build order only, no source moves, no flags, no runtime behaviour**.  A/B, both cold with
+`CCACHE_DISABLE=1` at `-j 24`, same flags: **5m29 -> 5m15** (the same 267 objects, verified by set equality, with
+the first seven rules now `mmvf`, the five tile instances, `mmvq`).  The residual ~2.5 min is `mmvf.cu`'s own
+duration under 23 competing jobs, which no schedule can reclaim (the load bound is below it); only splitting that
+TU per type would, and that is a code change, not an ordering one.  Recorded in `INVARIANTS.md` r403.
+
+### The cut
+
+`release.json` = **`v18-81a22ceb7-r403`**, **tree `1b83702f7`**, canonical tip **`22658f1ac`** (the fork branch's
+commit; the working chain tip `60732df16` has the same tree and is never recorded).  Both optional artifacts still
+apply strictly and need no re-cut, but they sit on the new default tree: `0100` alone -> `a7fc24d72`, `0101` alone
+-> `003f9346`, cumulative -> `7d74a79ef`.  Local housekeeping in `~/llama.cpp` (asked for): **57 -> 22 branches**
+(35 unreferenced re-cut/optional snapshots deleted; everything a doc or script names kept, plus `master` and
+`rdna-boosts`) and three stale linked worktrees removed (~3.6 GB).
+
+### Gates (the release record for `v18-81a22ceb7-r403`)
+
+| gate | result |
+|---|---|
+| the issue's TOOLCHAIN, reproduced | **pre-fix: 4 errors** (639/640/641/713) from the real TU compiled with `-D_GLIBCXX_FILESYSTEM_IS_WINDOWS`; **post-fix: clean** |
+| `check-windows-portability.sh --diff-from 81a22ceb7` | **GREEN** (2120 files, no POSIX call, no `windows.h` macro collision, no POSIX-only type, no `native()`/narrow mix); on the pre-fix tree it reads **exactly** the four lines |
+| `check-windows-portability.sh --self-test` | **PASS**: 3 pre-fix shapes reported, the fixed shapes (`path_str()`, the `fs::path` compare, the `.native()+.native()` idiom) clean |
+| `scripts/validate-set.sh` | **GREEN**: fresh-tarball strict apply, tree `1b83702f7`, 19 default + 2 optional patches and their sha256, both optional artifacts alone (`a7fc24d72` / `003f9346`) and cumulative (`7d74a79ef`), conflict-marker scan, the Windows/portability lints, credit (21 handles, 48 rows, 0 debt), system-header closure, tree hygiene, block closure **0 violations / CLOSED**, r402 -> r403 reconciliation **0 unexplained** |
+| `scripts/gate-arch-variants.sh` (the gate for this code) | **PASS**: match-only, mixed libraries and plain-name fallback each 1 device and text `787406751c1b`, foreign-only **0 devices** (non-vacuity); census and union arms SKIP (no INFO line at load time, one GPU on this box) |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** (2 artifacts, tree `7d74a79ef` = `release.json.optional_tree`, `all` target) |
+| `scripts/gate-prefill-logits.sh` | **PASS 0.000000 / 100.000 %** (27B Q8_0 against its recorded base) -- non-regression, no prefill kernel moved |
+| `check-shlib-symbols.sh` / `check-gen-docs.sh` | **29/29** libraries resolve; generated docs match at the new tree |
+| same-seed coherence, pre-fix vs post-fix BUILD | **byte-identical**: 4B Q8_0 `7e6229b260f6` (1 GPU `-sm layer`) **and** 3 GPU `-sm tensor`, 35B-A3B UD-Q4_K_M `-ncmoe 24` `461ca8cd0e88`; the CMake reorder moves no token either |
+| `scripts/check-gpu-faults.sh --since "3 hours ago"` | clean |
+| **not run** | the MTP four-axis protocol, `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-tq.sh`, `gate-hc-fusions.sh`, the fusion/MoE block gates and `llama-batched-bench -npl 1,4,8`: **no compute kernel, fusion or scheduling path changed** (a host-side loader type fix, a build-order list and a check script), so the coherence anchors plus the prefill-logit point are the non-regression evidence.  `check-offline-tests.sh` (gate 49) not run: no runtime policy, option or test-facing behaviour changed (r402's three pre-existing failures stand as recorded) |
+
 ## 261202.002 (release `v18-81a22ceb7-r402`) -- issue #407: the conv fold's alloc deps NEVER EXISTED under `-sm tensor` (a shared sentinel pointer made the pre-allocation matcher decline); issue #408: the MoE down fold ran without the matmul's weight scale
 
 Two reporter issues from `@briansp2020`, both reproduced here first, both **r400 regressions** in the sense they
