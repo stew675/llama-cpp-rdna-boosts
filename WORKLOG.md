@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.012 (release `v18-81a22ceb7-r409`) -- PR #395 folded into block `0006`: MXFP4 takes the FP4 register-table dequant NVFP4 got at r382 (bit-identical; default-on where MXFP4 takes MMB, inert on RDNA4)
+
+Contributor PR #395 (`@briansp2020`), the MXFP4 follow-up to #379's NVFP4 work.  `mmb_dq_row_mxfp4_perm` reads the
+E2M1 values from the register table (`mmb_fp4_lut4`) and packs with `mmb_pack2_exact`; `GGML_CUDA_MMB_FP4_PERM=0`
+selects the old `mmb_dq_row_mxfp4` (**WTYPE 20**, the old code and not a new weight format) at all seven MXFP4
+dispatch sites -- the same kill switch that selects WTYPE 19 for NVFP4, so one switch and two types.
+
+**Exact, and checked rather than trusted.**  The r382 entry in `INVARIANTS.md` named "an E8M0 x E2M1 pair packed this
+way" as a type that "must keep the rounding pack"; it is not one, because an E8M0 scale is a pure power of two and
+contributes no significand.  Re-derived on the release tree, on gfx1201/gfx1100/gfx1151 (harness and logs in
+`archive/work/mmb-mxfp4/`): the LUT equals `kvalues_mxfp4` on all 16^4 nibble combinations; `mmb_pack2_exact` equals
+`mmb_pack2` on all **256 E8M0 codes x 256 value pairs** -- which covers the fp32-subnormal products at `e = 0/1` and
+the `inf`/NaN edges at `e = 255`; a whole 34-byte row over 1M random+edge rows agrees; the prefill-logit gate on the
+two arms reads mean KLD **0.000000 / 100.000 %**; the same-seed text is identical (3 repeats per side on gfx1151 and
+gfx1100, 2 on gfx1201) and no GPU fault was logged.  `INVARIANTS.md` r382 is corrected in place and r409 added.
+
+**Reach is the weight-type mask, so the win is where MXFP4 already ships and RDNA4 stays inert.**  MXFP4 is in the
+non-RDNA4 set, so this is default-on on the two validated RDNA3 arches and invisible on the primary one: gfx1151
+pp512 2498..2611 -> **3135..3161** and pp2048 2527..2573 -> **3109..3141** (+20..26 % / +22..23 %), gfx1100 pp2048
+7242..7244 -> 7458..7483 (+3.0..3.3 %), and on gfx1201 the default arm launches **0** MXFP4 MMB kernels with text and
+rates unchanged.  Forced there, the same change is +16 % dense and +13 % routed (gpt-oss-20B MXFP4_MoE), so the
+mechanism is real on RDNA4 too -- but **the mask is not moved**: the dense tile still loses to the delivery's MMQ on
+RDNA4 (the contributor's own 27B row), so adding `mxfp4` to RDNA4's set remains a per-type mask decision nobody made.
+
+**Cut as an amendment to the block that owns each line** (no new block, no renumbering; the re-cut chain's tree was
+verified equal to `r408 tip + the PR's patch`): `0006` carries the function and the five launch sites it owns,
+`0012` the `tile_gemm`/`tile_gemm_glu` dispatch, the three `wrow_bytes` chains and the dequant calls it introduces,
+`0016` the switch's comment line.  Blocks `0007`-`0300` replayed; the patches and both optional artifacts were re-cut
+against the new default tree, and `release.json` now reads `v18-81a22ceb7-r409` (tip `8d7b46f44`, tree `974b0ceca`).
+Docs: `patches/README.md` block `0006`, `DIAGNOSTIC.md` 10.3 (the switch now names both FP4 types), `CONTRIBUTORS.md`,
+`INVARIANTS.md` r382/r409, `MANIFESTS.md` gate row 06, `archive/work/mmb-mxfp4/` (harness, logs, the contributor's
+tree as it arrived).
+
 ## 261202.011 (release `v18-81a22ceb7-r408`) -- published: tag, four assets, three CI runs green, the fork tip read back, and the container images 6/6 after one FORCE_TAG re-run
 
 **The release.** `v18-81a22ceb7-r408` on commit `8c147ec1`, tree `d41daf941`, fork tip

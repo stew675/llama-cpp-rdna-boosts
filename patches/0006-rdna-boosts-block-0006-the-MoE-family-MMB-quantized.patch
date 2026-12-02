@@ -1,4 +1,4 @@
-From f87cfd16a71908e1a9098e4e3cb241a59276a088 Mon Sep 17 00:00:00 2001
+From 1196fbd9d92f5b5528f0d1cbb6ccd44c24ba7410 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -11,7 +11,7 @@ Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
  ggml/src/ggml-cuda/fattn-tile.cuh             |    1 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   60 +
  ggml/src/ggml-cuda/hyperconn.cu               |    1 +
- ggml/src/ggml-cuda/mmb.cu                     | 2628 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cu                     | 2651 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   34 +
  ggml/src/ggml-cuda/mmq.cu                     |   16 +
  ggml/src/ggml-cuda/mmvf.cu                    |    8 +
@@ -25,7 +25,7 @@ Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
  ggml/src/ggml-cuda/topk-moe.cuh               |    9 +
  ggml/src/ggml-moe-weighted-reduction.h        |  156 +
  tests/test-backend-ops.cpp                    |    1 +
- 21 files changed, 4267 insertions(+), 2 deletions(-)
+ 21 files changed, 4290 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cuh
  create mode 100644 ggml/src/ggml-moe-weighted-reduction.h
 
@@ -418,10 +418,10 @@ index 8e280f7ab..84c73433c 100644
  void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_combine_args & args) {
  bool ggml_cuda_hc_combine_norm_identify(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc_combine_norm_args & args) {
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index a8d8a25fa..cb30e241e 100644
+index a8d8a25fa..a01513434 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -1,37 +1,2665 @@
+@@ -1,37 +1,2688 @@
 +#include "common.cuh"
 +#include "mmb.cuh"
 +#include "unary.cuh"
@@ -860,6 +860,29 @@ index a8d8a25fa..cb30e241e 100644
 +    const uint32_t e = (x >> 3) & 0xFu, m = x & 0x7u;
 +    const float r = e != 0 ? __uint_as_float(((e + 119u) << 23) | (m << 20)) : (float) m * 0x1p-10f;
 +    return x == 0x7Fu ? 0.0f : r;
++}
++
++// mmb_dq_row_mxfp4 with the E2M1 table held in registers (mmb_fp4_lut4) and the exact bf16 pack (WTYPE 14; WTYPE 20 =
++// mmb_dq_row_mxfp4, GGML_CUDA_MMB_FP4_PERM=0).  Same float products d * e2m1: d = 2^(e-127) * 0.5 is a power of two (e = 0:
++// 2^-128, e = 255: inf) and the E2M1 value has at most 2 significant bits, so every product (inf * 0 = NaN included) has its
++// low 16 bits zero and mmb_pack2's rounding adds nothing: the same bf16 bits.
++__device__ __forceinline__ void mmb_dq_row_mxfp4_perm(const uint8_t * base, uint32_t * arow) {
++#pragma unroll
++    for (int blk = 0; blk < 2; ++blk) {
++        const uint8_t * b = base + blk * 17;
++        const float d = ggml_cuda_e8m0_to_fp32(b[0]) * 0.5f;
++        const uint32_t * q = (const uint32_t *)(b + 1);
++        uint32_t * out = arow + blk * 16;
++#pragma unroll
++        for (int w = 0; w < 4; ++w) {
++            const uint32_t v = q[w];
++            const uint32_t vl = mmb_fp4_lut4(v & 0x0F0F0F0Fu), vh = mmb_fp4_lut4((v >> 4) & 0x0F0F0F0Fu);
++            out[2*w]         = mmb_pack2_exact(d * mmb_s8(vl, 0), d * mmb_s8(vl, 1));
++            out[2*w + 1]     = mmb_pack2_exact(d * mmb_s8(vl, 2), d * mmb_s8(vl, 3));
++            out[8 + 2*w]     = mmb_pack2_exact(d * mmb_s8(vh, 0), d * mmb_s8(vh, 1));
++            out[8 + 2*w + 1] = mmb_pack2_exact(d * mmb_s8(vh, 2), d * mmb_s8(vh, 3));
++        }
++    }
 +}
 +
 +// mmb_dq_row_nvfp4 from the block already in registers (load_regs prefetch, the WTYPE 0 layout: w0 = bytes 0-15,
@@ -2449,7 +2472,7 @@ index a8d8a25fa..cb30e241e 100644
 +        case GGML_TYPE_Q4_0:    mmb_dense_kernel<BM,BN,WTM,WTN,11><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
 +        case GGML_TYPE_Q4_1:    mmb_dense_kernel<BM,BN,WTM,WTN,12><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
 +        case GGML_TYPE_Q5_0:    mmb_dense_kernel<BM,BN,WTM,WTN,13><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
-+        case GGML_TYPE_MXFP4:   mmb_dense_kernel<BM,BN,WTM,WTN,14><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
++        case GGML_TYPE_MXFP4:   { if (mmb_fp4_perm()) mmb_dense_kernel<BM,BN,WTM,WTN,14><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); else mmb_dense_kernel<BM,BN,WTM,WTN,20><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); } break;
 +        case GGML_TYPE_NVFP4:   if (mmb_fp4_perm()) mmb_dense_kernel<BM,BN,WTM,WTN,15><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
 +                                else                mmb_dense_kernel<BM,BN,WTM,WTN,19><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
 +        case GGML_TYPE_IQ2_S:   mmb_dense_kernel<BM,BN,WTM,WTN,16><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
@@ -2793,8 +2816,8 @@ index a8d8a25fa..cb30e241e 100644
 +        if (big) mmb_dense_kernel<128, 256, 64, 64, 13><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
 +        else     mmb_dense_kernel<128, 128, 32, 64, 13><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
 +    } else if (src0->type == GGML_TYPE_MXFP4) {
-+        if (big) mmb_dense_kernel<128, 256, 64, 64, 14><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
-+        else     mmb_dense_kernel<128, 128, 32, 64, 14><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T);
++        if (big) { if (mmb_fp4_perm()) mmb_dense_kernel<128, 256, 64, 64, 14><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); else mmb_dense_kernel<128, 256, 64, 64, 20><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); }
++        else     { if (mmb_fp4_perm()) mmb_dense_kernel<128, 128, 32, 64, 14><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); else mmb_dense_kernel<128, 128, 32, 64, 20><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); }
 +    } else if (src0->type == GGML_TYPE_NVFP4) {
 +        if (big) { if (mmb_fp4_perm()) mmb_dense_kernel<128, 256, 64, 64, 15><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); else mmb_dense_kernel<128, 256, 64, 64, 19><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); }
 +        else     { if (mmb_fp4_perm()) mmb_dense_kernel<128, 128, 32, 64, 15><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); else mmb_dense_kernel<128, 128, 32, 64, 19><<<grid, MMB_NT, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); }
@@ -2894,8 +2917,8 @@ index a8d8a25fa..cb30e241e 100644
 +        mmb_routed_kernel<128, 128, 32, 64, 13><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
 +        mmb_routed_kernel<128,  32, 32, 16, 13><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
 +    } else if (w->type == GGML_TYPE_MXFP4) {
-+        mmb_routed_kernel<128, 128, 32, 64, 14><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
-+        mmb_routed_kernel<128,  32, 32, 16, 14><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        { if (mmb_fp4_perm()) mmb_routed_kernel<128, 128, 32, 64, 14><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); else mmb_routed_kernel<128, 128, 32, 64, 20><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); }
++        { if (mmb_fp4_perm()) mmb_routed_kernel<128,  32, 32, 16, 14><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); else mmb_routed_kernel<128,  32, 32, 16, 20><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); }
 +    } else if (w->type == GGML_TYPE_NVFP4) {
 +        { if (mmb_fp4_perm()) mmb_routed_kernel<128, 128, 32, 64, 15><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); else mmb_routed_kernel<128, 128, 32, 64, 19><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); }
 +        { if (mmb_fp4_perm()) mmb_routed_kernel<128,  32, 32, 16, 15><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); else mmb_routed_kernel<128,  32, 32, 16, 19><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); }
@@ -3000,8 +3023,8 @@ index a8d8a25fa..cb30e241e 100644
 +        mmb_routed_glu_kernel<64, 128, 32, 32, 13><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
 +        mmb_routed_glu_kernel<64,  32, 16, 16, 13><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
 +    } else if (gw->type == GGML_TYPE_MXFP4) {
-+        mmb_routed_glu_kernel<64, 128, 32, 32, 14><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
-+        mmb_routed_glu_kernel<64,  32, 16, 16, 14><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64, 128, 32, 32, 14><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); else mmb_routed_glu_kernel<64, 128, 32, 32, 20><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); }
++        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64,  32, 16, 16, 14><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); else mmb_routed_glu_kernel<64,  32, 16, 16, 20><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); }
 +    } else if (gw->type == GGML_TYPE_NVFP4) {
 +        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64, 128, 32, 32, 15><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); else mmb_routed_glu_kernel<64, 128, 32, 32, 19><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); }
 +        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64,  32, 16, 16, 15><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); else mmb_routed_glu_kernel<64,  32, 16, 16, 19><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); }

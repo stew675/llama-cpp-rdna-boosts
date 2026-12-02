@@ -468,12 +468,23 @@ live path (`cparams.rs_replay` is off; the arm is `LLAMA_RS_REPLAY=1`, `DIAGNOST
 
 **Notes** `mmb_arch_defaults` is a per-arch table: a row is measured per weight class (the RDNA3_0 routed stand-down
 is a loss on IQ4_XS and neutral on IQ4_NL, so say which).  The weighted reduction's fold must equal the *fully
-unfused* chain, not merely the shipped one.  **r402 (issue #408): the down + reduction fold APPLIES the down matmul's
-own weight scale** (`ggml_get_src_scale()`; the graph's in-place post-pass `ggml_cuda_op_mul_mat_scale` is elided with
-the node the fold consumes in-register).  Per-tensor broadcasts; per-expert indexes through the RAW routing ids (an
-expert-cache slot remap must not index the scale by slot); the per-channel x per-expert form DECLINES.  The census
-(`GGML_CUDA_MWR_DEBUG`) names the form per served site: `MWR FOLD <name> (weight scale: per-tensor|per-expert)`.  The
-same change declines a scaled down at the two SWIGLU-to-down-MMQ folds, which elide the down node's whole launch, and
+unfused* chain, not merely the shipped one.  **r409 (contributor PR #395): MXFP4 takes the FP4 register-table dequant
+NVFP4 got at r382** -- `mmb_dq_row_mxfp4_perm` reads the E2M1 values from `mmb_fp4_lut4` and packs with
+`mmb_pack2_exact`, and `GGML_CUDA_MMB_FP4_PERM=0` selects `mmb_dq_row_mxfp4` (**WTYPE 20**, the old code and not a
+weight format) at all seven MXFP4 dispatch sites, the same switch that selects WTYPE 19 for NVFP4.  An E8M0 scale has
+no significand, so an E8M0 x E2M1 product is a power of two times at most 2 significant bits and the pack's rounding
+is a no-op: **bit-identical**, checked exhaustively on gfx1201/gfx1100/gfx1151 (`INVARIANTS.md` r409).  Reach is the
+weight-type mask: **default-on where MXFP4 takes MMB** (gfx1151 +22..26 % pp512 / +23 % pp2048, gfx1100 +2.9 %
+pp2048) and **inert on RDNA4**, whose mask excludes `mxfp4` (0 MXFP4 MMB launches; forced, the same change is +15 %
+dense and +12 % routed).  Do not read the forced RDNA4 row as a case for the mask: its dense tile still loses to the
+delivery's MMQ there.  The hunks sit in the blocks that own the lines -- the function and the launch sites here,
+`0012`'s `tile_gemm` dispatch and `wrow_bytes` terms, `0016`'s switch comment.  **r402 (issue #408): the down +
+reduction fold APPLIES the down matmul's own weight scale** (`ggml_get_src_scale()`; the graph's in-place post-pass
+`ggml_cuda_op_mul_mat_scale` is elided with the node the fold consumes in-register).  Per-tensor broadcasts;
+per-expert indexes through the RAW routing ids (an expert-cache slot remap must not index the scale by slot); the
+per-channel x per-expert form DECLINES.  The census (`GGML_CUDA_MWR_DEBUG`) names the form per served site:
+`MWR FOLD <name> (weight scale: per-tensor|per-expert)`.  The same change declines a scaled down at the two
+SWIGLU-to-down-MMQ folds, which elide the down node's whole launch, and
 `ggml_cuda_try_fuse()` declines a scaled matmul node outright.
 
 **Gate** `gate-mwr-exact.sh` (the fold's text and KLD against the unfused chain, **and arm F, a SCALED down**: with
@@ -482,9 +493,10 @@ scale form -- the arm is vacuous on a scale-free model, which is why the census 
 `gate-prefill-logits.sh` on the MoE shape, a `llama-bench` prefill depth curve in both `GGML_CUDA_MMB_ROUTED` arms,
 `gate-host-pool.sh` (the down fold is a gate-less `moe_cache_fusion_serve()` site).
 
-**Credit** @briansp2020 (BF16 dense MMB, the NVFP4 LUT dequant), @overdoingism (the down epilogue's rounding),
-@noctrex (the RDNA3_0 routed stand-down, issue #385).  Issue #408 (the scaled down) is @briansp2020's report: it named
-the operand and the layout dependence, and the per-expert/per-tensor forms follow its description.
+**Credit** @briansp2020 (BF16 dense MMB, the NVFP4 LUT dequant, the MXFP4 LUT dequant at r409), @overdoingism (the
+down epilogue's rounding), @noctrex (the RDNA3_0 routed stand-down, issue #385).  Issue #408 (the scaled down) is
+@briansp2020's report: it named the operand and the layout dependence, and the per-expert/per-tensor forms follow its
+description.
 
 ### `0007` — F3 · the small kernels
 *+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*

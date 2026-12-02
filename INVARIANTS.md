@@ -4737,9 +4737,11 @@ truncation via `v_perm_b32`) is the same bits.  Three consequences, each measure
 (1) `mmb_pack2_exact` equals `mmb_pack2` on every scale code x value pair (256 x 256, 0 bad); (2) the E2M1 LUT held
 in four registers (`mmb_fp4_lut4`: two `v_perm_b32` fill lo/hi and a third selects by the index's bit 3) equals
 `kvalues_fp4` on all 16^4 nibble combinations; (3) the two dequant forms -- pointer and prefetched-register -- agree
-on 1 M whole blocks.  **Do not carry this argument to another weight type**: it is a property of NVFP4's 4-bit
-scale x 2-bit value pair, not of the pack, and a type whose product needs more than 8 significand bits (a wider
-scale, or an E8M0 x E2M1 pair packed this way) must keep the rounding pack.  The prefetch is only a scheduling
+on 1 M whole blocks.  **Do not carry this argument to another weight type without checking its scale**: it is a
+property of the *product*, not of the pack -- a type whose product needs more than 8 significand bits (a scale with
+a wider significand) must keep the rounding pack.  (An `E8M0 x E2M1` pair is NOT such a type: an E8M0 scale has no
+significand at all, so MXFP4's product has at most 2 significant bits and the same argument holds -- that was
+checked, not assumed, at r409 below.)  The prefetch is only a scheduling
 change: WTYPE 15 reads its 36-byte block in `load_regs` like WTYPE 0, which is **4-byte aligned** (a 36-byte stride
 cannot be 16-byte aligned) and is the same `uint4`-on-a-4-byte-base idiom WTYPE 0 has always used; it is UB in C++
 and harmless on AMDGPU, and a compiler change that assumes the type's alignment would be the way it breaks.  Effect:
@@ -5510,3 +5512,35 @@ block `0012`, `CONTRIBUTORS.md` (@DanoPTT), `WORKLOG.md` 261202.008, GitHub issu
 
 **Record.** `patches/README.md` block `0001`; `scripts/gate-arch-variants.sh` (arm 6); `CONTRIBUTORS.md`
 (issue #413, @julianlam); `WORKLOG.md` 261202.010; GitHub issue #413.
+
+## r409 (2026-12-02, `WORKLOG.md` 261202.012) — an E8M0 scale has NO significand, so MXFP4's product is exact in bf16 too: the FP4 register-table dequant extends to MXFP4 bit-for-bit (block `0006`, contributor PR #395)
+
+The r382 finding said an `E8M0 x E2M1` pair packed with `mmb_pack2_exact` "must keep the rounding pack", which read
+as a limit on MXFP4.  It is not one: an E8M0 block scale is a **pure power of two** (`ggml_cuda_e8m0_to_fp32(e) * 0.5`,
+i.e. `2^(e-128)`, with `e = 0` giving `2^-128` and `e = 255` `inf`), so it contributes **no** significand bits and the
+product carries only the E2M1 value's 2 -- a wider exponent range, not a wider significand.  The r382 rule stands as
+stated ("a product that needs more than 8 significand bits must keep the rounding pack") and MXFP4 simply is not such
+a product.  Checked rather than trusted, on gfx1201, gfx1100 and gfx1151: (1) the register LUT equals
+`kvalues_mxfp4` on all **16^4** nibble combinations; (2) `mmb_pack2_exact` equals `mmb_pack2` on all **256 E8M0
+codes x 256 value pairs**, which covers the edges the argument has to survive -- the fp32-**subnormal** products at
+`e = 0/1` (a bf16 subnormal is still exact because bf16 shares fp32's exponent field, so the truncation is the same
+bits) and `e = 255`, where `inf * 0` is the canonical NaN the rounding adds cannot move; (3) the whole 34-byte row
+(LUT + exact pack) equals the table-load + rounding form on 1 M random and edge-crafted rows.  End to end the two
+arms read mean KLD **0.000000 / 100.000 %**, same-seed text identical, and no GPU faults in either arm.
+
+**The reach is the mask, and RDNA4 is inert by construction.**  MXFP4 is in the non-RDNA4 weight-type set, so the
+change is **default-on** where it ships and invisible where the primary arch lives: gfx1151 pp512 2498..2611 ->
+3135..3161 and pp2048 2527..2573 -> 3109..3141 (**+20..26 % / +22..23 %**), gfx1100 pp2048 7242..7244 -> 7458..7483
+(+3.0..3.3 %), and on gfx1201 the default arm launches **0** MXFP4 MMB kernels (text and rates identical); forced
+there (`MMB_TYPES=mxfp4`), dense 6481..6590 -> **7487..7681** pp512 and routed (gpt-oss-20B) 5155..5222 ->
+**5790..5898** pp2048.  Two readings per arm are the range; both are in `archive/work/mmb-mxfp4/bench/`.  Decode never
+reaches MMB (`mmb_min_t` = 512), so this is prefill-only.  **Do not read the forced RDNA4 row as a case for adding
+`mxfp4` to RDNA4's mask**: its dense tile still loses to the delivery's MMQ there (the contributor's own 27B row:
+MMQ 1709 vs MMB 1509 after the change), which is why the mask leaves it out.
+
+**Template value `WTYPE 20` is the old code, not a new weight format**, and `GGML_CUDA_MMB_FP4_PERM=0` selects it for
+MXFP4 exactly as it selects `WTYPE 19` for NVFP4 -- one switch, both FP4 types, kept rather than deleted so the A/B
+arm needs no rebuild.  The only `WTYPE`-keyed decisions that had to learn about 20 are the two `wrow_bytes` chains,
+the `tile_gemm`/`tile_gemm_glu` dequant dispatch and the seven launch sites; the `load_regs` prefetch chain needs
+nothing (`WTYPE >= 6` is the no-prefetch arm, so 20 behaves like 14).  Record: `patches/README.md` block `0006`;
+`DIAGNOSTIC.md` 10.3; `archive/work/mmb-mxfp4/` (harness + logs); contributor PR #395, `@briansp2020`.
