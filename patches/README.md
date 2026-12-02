@@ -636,7 +636,7 @@ no text arm could see).  The arms that DO thread the scale are the matmul launch
 |---:|---|---|
 | 2663 | `src/llama-context.cpp` | the context: scheduling, the KV admission/window hooks, the state save/restore entry, the decode loop's seams |
 | 1704 | `src/models/qwen4exp.cpp` | the qwen4exp graph seams (the parts that are model/graph plumbing rather than kernels) |
-| 1173 | `ggml/src/ggml-cuda/moe-expert-cache.cu` | the loader-side engine seams (source registration, the host tier's budget) |
+| 1215 | `ggml/src/ggml-cuda/moe-expert-cache.cu` | the loader-side engine seams (source registration, the host tier's budget) and the gather's **used-expert bitmap allocation** (r407: fine-grained on HIP, issue #398) |
 | 857 | `src/llama-memory-hybrid-idx.cpp` | the hybrid memory's index context (the attention/iSWA pair) |
 | 737 | `src/llama-model.cpp` | the model's cparams/type decisions and the per-arch hooks |
 | 675+396 | `src/llama-kv-region.cpp`, `src/llama-kv-park.cpp` | the region provider and the parking TU (split out of `llama-kv-cache.cpp` by the restructure) |
@@ -653,7 +653,14 @@ no text arm could see).  The arms that DO thread the scale are the matmul launch
 **Notes** this is the seam layer, so it carries the largest file set after the FA instances.  A `ctx_other` is the
 constructor's adoption rule; a draft context with its own cache is not this layer's.  The delivery's four tests
 (`test-kv-cache`, `test-fp8-kv`, `test-arg-parser`, `test-llama-context`) are never exempt from
-`check-offline-tests.sh`.  **The GDN rollback seam is here** (re-base 261130, hop 2): `cparams` carries `n_rs_batch`
+`check-offline-tests.sh`.  **The gather's used-expert bitmap is allocated here** (r407, issue #398, @DanoPTT): the
+bitmap is built by one kernel and read by the next on the same stream, and on gfx1201 + Windows its contents are
+intermittently lost across that boundary while the async-input batch uploads are pending -- the gather then skips
+every row of a ROUTED expert and the prefill is NaN (~1 start in 4).  It is allocated `hipExtMallocWithFlags(...,
+hipDeviceMallocFinegrained)` on HIP, which is the one thing that fixes it (14/14 against ~1/4; `Uncached` still
+fails, a private buffer still fails), and which costs nothing off the reporter's platform: on gfx1201 + Linux the
+allocation is ordinary VRAM and the bitmap's access pattern is below the noise of its own launch.  `INVARIANTS.md`
+r407, `DIAGNOSTIC.md` §38.  **The GDN rollback seam is here** (re-base 261130, hop 2): `cparams` carries `n_rs_batch`
 _and_ upstream's `rs_replay`; both are threaded through the five memory-context constructors and the four
 `llama-model.cpp` call sites; `llama-graph`'s rs input carries the delivery's `s_copy_extra` beside upstream's
 `rep_n`/`rep_cols` (+ `set_extra_input`/`set_input_rep`); `rs_max` is swapped out under `if (!rs_replay)`.  The
@@ -661,7 +668,8 @@ _and_ upstream's `rs_replay`; both are threaded through the five memory-context 
 upstream's architecture list, so **no hop may flip `rs_replay`'s default**: that is `TODO` #401's campaign.
 
 **Gate** `gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`,
-`gate-kv-residency.sh`, `check-offline-tests.sh`.
+`gate-gather-mask.sh` (r407: the bitmap's memory type and the used test's answer-neutrality), `gate-kv-residency.sh`,
+`check-offline-tests.sh`.
 
 **Credit** @briansp2020 (Windows host memory, the batched state copy's destination), @slavap (the per-copy input
 event), @autopeasant (the offline ctest sweep).

@@ -3544,3 +3544,48 @@ paragraph.  The perf half is measured with `-r 3` per depth, which is what makes
 **Record.**  This entry; `ENVIRONMENT.md` §14 (`-DGGML_HIP_FA_RDNA3_Q256_REG`); `DIAGNOSTIC.md` §14;
 `patches/README.md` block 04; `INVARIANTS.md` r405; `WORKLOG.md` 261202.005; GitHub issue #401; the same r405
 release's §111 correction for the Q5_K half of the same report (issue #403).
+
+## 115 (r407, block 0012) — a device-built bitmap the next kernel TRUSTS is a correctness dependency, so its memory type is an arm and a text hash cannot see it
+
+**Claim.**  The MoE device gather's used-expert bitmap (r345) is not an optimisation that can fail safely.  One
+kernel builds it (`atomicOr` per routed id) and the gather reads one word per block on the same stream; a block
+whose bit is clear **returns without copying its expert's chunk**.  So a lost bitmap is not a slow path, it is
+stale bytes in a layer's weights: on gfx1201 + Windows (`@DanoPTT`, issue #398) about one fresh start in four
+reads zeros and the prefill is NaN from the first full `-ub 8192` ubatch.  The read-after-launch ordering is the
+memory model's, and it was correct: what decided the outcome was the **allocation type** -- fine-grained never
+failed (14/14 starts), `hipDeviceMallocUncached` still did (1/4), a private per-gather buffer still did (6/8), and
+every global serialisation cured it while costing 6 % or more.
+
+**Rule.**  Three.
+1. **A "replaces a test, never a byte of a copy" claim is only true of the BYTES it copies; the TEST is still a
+   correctness dependency.**  Such a switch has to be gated on a NON-VACUOUS census (did the optimisation run,
+   and how often?) next to the text oracle, because its failure mode is the absence of work, which the text of a
+   healthy run cannot show: all three arms of the gate -- fine-grained, plain device, and the per-block scan --
+   read **one** text on this box, the pre-fix build included.
+2. **When the platform is the variable, the memory type is a knob and must be one.**  An allocation type that
+   changes visibility semantics (`hipExtMallocWithFlags(..., hipDeviceMallocFinegrained)`) belongs behind a
+   kill switch with a loud fallback, so a platform whose driver refuses it says so instead of silently reverting
+   to the arm that corrupts.
+3. **Localise only where the allocation moves the bytes.**  The fix is HIP-wide rather than Windows-only because
+   the fine-grained allocation is ordinary VRAM on gfx1201 + Linux (`hipPointerGetAttributes`:
+   `hipMemoryTypeDevice`) and its access pattern is below the noise of the launch it sits in -- a
+   platform-specific `#if` would have been an unverifiable branch with nothing to measure on either side.
+
+**Numbers.**  Reporter's shape (Flash-Next GSQ-RCO IQ3_XXS, `-ncmoe 47`, `--host-experts pool` mirror, ~90k
+tokens, `-b/-ub 8192`, `-np 2 --kv-unified`, cold prior): ~1/4 starts NaN from the first token after the corrupt
+prefill, 14/14 with the fine-grained bitmap, byte-identical text between the fine, coarse and no-bitmap arms.  This
+box, same shape, r406 (the same engine code): 4/4 visits clean, 141 of 423 gathers served by the bitmap, and the
+gate's arms read `166 chars 97a8c2a4929b` three ways; the pre-fix build reads the same text and fails only the two
+allocation checks (negative test).  Placement and cost on gfx1201 + Linux + ROCm 10.2: both allocation types are
+`hipMemoryTypeDevice`, and the bitmap's read pattern is 4.3 / 12.7 us fine-grained against 6.6 / 24.4 us coarse on
+a 920 / 6985 us launch floor (`n_split` 4 / 32).
+
+**Why this is a § and not a TODO.**  The document's standing rule is that a green text gate is not evidence of
+everything, and this is the sharpest instance so far: the arm that would have caught it (a census of the
+optimisation, plus the allocation line) is orthogonal to every token the model produced.  Same class as §109's
+"the claim was about the accumulation" and §110's "the claim was about which tokens the chain saw": here the claim
+was about which experts the gather was allowed to skip.
+
+**Record.**  This entry; `scripts/gate-gather-mask.sh`; `MANIFESTS.md` gate 51; `DIAGNOSTIC.md` §38;
+`patches/README.md` block 0012; `INVARIANTS.md` r407; `WORKLOG.md` 261202.008; `CONTRIBUTORS.md` (@DanoPTT);
+GitHub issue #398.

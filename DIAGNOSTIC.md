@@ -111,6 +111,7 @@ kernel.  **Do not re-add any of it** (§13, `benchmarks/2026-11-01-host-expert-d
 | `GGML_SCHED_STAGE` | on | kill-switch (value) | Master switch for the whole-shard H2D staging path. |
 | `GGML_SCHED_EVENTS` | **not read** | **retired (r385, 2026-11-30)** | No longer read: the scheduler creates its per-backend events only when it has more than one graph copy (upstream's own condition), so a single-copy configuration takes the full-synchronize fallback, which is **stronger** ordering than the event wait — this direction cannot break the pre-r12 `-sm layer` + host-expert ordering this switch existed for.  Retired on the measurement, not on taste: the arm was live only at `n_copies == 1`, where 35B-A3B Q8_0 `-ncmoe 48` on 1 device read **1707.06 ± 2.83** t/s at pp2048 with it and **1703.81 ± 3.02** without, and `-ncmoe 24 -sm tensor` on 2 devices read 4740.92 ± 131.05 / **4754.13 ± 175.14** / 4706.10 ± 250.66 (on / off / on) at pp512 — `−0.2 %` and inside the CI everywhere; on the `-sm layer` shape its 861 → 1072 t/s figure came from, `n_copies > 1` created the events regardless, so it was inert there.  A leftover export is ignored.  `DECISIONS.md` D103, `WORKLOG.md` 261130.014. |
 | `MOE_GATHER_MASK` | `1` | kill-switch | One used-expert **bitmap** pass instead of one routing scan per gather block, engaged when the scan volume it replaces is at least `1e8` (a decode routing is five orders below that, so the decode band keeps the scan).  It replaces a test, never a byte of a copy, so text and logits are identical.  A failed allocation or build falls back to the scan.  `0` restores the per-block scan.  Census `N by the used-expert bitmap` (`-lv 4`); `GREEDY-PURITY.md` §104. |
+| `MOE_GATHER_MASK_FINE` | `1` | kill-switch | The bitmap is allocated **fine-grained** on HIP (`hipExtMallocWithFlags(..., hipDeviceMallocFinegrained)`) instead of with `cudaMalloc`.  Correctness, not tuning: on gfx1201 + Windows the bitmap's contents are intermittently lost across the one kernel boundary it crosses while the async-input batch uploads are pending, and the gather then SKIPS every row of an expert that is routed (NaN prefill, ~1 start in 4 -- issue #398).  `0` restores the plain device allocation (the A/B: identical text).  A driver that refuses the fine-grained pool falls back to `cudaMalloc` with a `WARN`.  Allocation line `used-expert bitmap N word(s) in <type> memory` (`-lv 4`); gate `scripts/gate-gather-mask.sh`; §38. |
 | `GGML_SCHED_MOE_DUP_SPLIT` | **on** | kill-switch | A second `MUL_MAT_ID` consumer of the weights the current split stages starts a split of its own.  Required for correctness as well as throughput: merged, the second consumer reads the slots staged for the first one's routing.  `0` restores the merged split.  `GREEDY-PURITY.md` §43. |
 | `GGML_SCHED_SYNC_GRAPH_INPUTS` | on | kill-switch | A split input that is (a view of) a user graph input takes the **synchronous** copy instead of the async H2D (the recurrent-state copy is always consumed through such views).  `0` restores the older behaviour. |
 | `GGML_SCHED_ASYNC_LARGE_HOST_INPUT` | **unset = a host split input above 1 MiB is copied synchronously** | kill-switch (A/B and bisect only) | `1` restores the **async** copy for a host split input above `GGML_BACKEND_ASYNC_SNAPSHOT_MAX` (1 MiB) that is not a weight: above that limit nothing snapshots the source, and the case that bites is a CPU split's output written **in place** (the token embeddings) while a queued copy is still pending — a corrupted prefill that stays fluent.  Upstream copies every host input synchronously; this is that guarantee for the large ones only. |
@@ -1034,3 +1035,53 @@ validates none of those on this box — the arm is recorded here so a future mea
 `GGML_CUDA_MMQ_FEW_WMMA` is catalogued in **§34** (its §34.1 covers where the re-base landed it, `A239`/D112, and the
 gfx1151 width-probe control).  This section exists only because the two catalogues share section numbers and the
 delivery numbers its sections densely; it carries no variable of its own.
+
+## 38. The used-expert bitmap's memory type (`MOE_GATHER_MASK_FINE`, issue #398, r407)
+
+**What it is.**  Since r345 the MoE device gather replaces its per-block routing scan with one **used-expert
+bitmap**: `moe_cache_gather_mask_kernel` sets a bit per routed expert (`atomicOr`), and each of the
+`n_experts * n_split` gather blocks reads ONE word of it and returns immediately when its expert is not routed.
+The bitmap exists only above `k_gather_mask_min_scan_ids` (1e8 routed ids, i.e. a ~1k-token ubatch on a
+512-expert / top-10 table), so the decode band always keeps the scan.
+
+**Why the memory TYPE had to become a switch.**  The bitmap crosses exactly one kernel boundary -- built by one
+launch, read by the next on the same stream -- so its contents are supposed to be visible.  On gfx1201 + Windows
++ HIP they intermittently are not: the gather reads zeros, skips every row of experts that ARE routed, and the
+layer consumes whatever the buffer held.  The observable is a NaN prefill from the first full `-ub 8192`
+ubatch, in about one fresh start in four, on the reporter's 90k-token / mirror-pool / `-b/-ub 8192` shape.
+@DanoPTT's narrowing (issue #398, 2026-11-30 and 2026-12-01) is what made it actionable: the ids and the async
+batch kernel's arguments are intact, the host issues no write to the buffer, the stream order is right (device
+clock stamps), a private per-gather buffer still fails, `hipDeviceMallocUncached` still fails, and only the
+**fine-grained** allocation of the same 64 B never fails (14/14 against ~1/4).  Everything that serialises the
+compute stream against the async-input upload stream cures it too, which is why those are workarounds: a global
+`AMD_SERIALIZE_COPY`/`AMD_SERIALIZE_KERNEL`, or turning the async-input batch off, costs 6 % or more on every
+shape to fix one.
+
+**Why it is a diagnostic and not an end-user variable.**  It exists to A/B the allocation type and to bisect a
+"my prefill is NaN" report; nothing a deployment configures depends on it, and the default is the fixed one
+(the delivery's default-on rule).  Its answer is `WARN`-loud in the one case that matters: a platform whose
+driver refuses the fine-grained pool falls back to `cudaMalloc` and says so, so "the fix is not in force here"
+is visible in the log rather than silently absent.
+
+**It costs nothing on this box, which is why it is not localised to Windows.**  `hipExtMallocWithFlags(...,
+hipDeviceMallocFinegrained)` returns **VRAM** on gfx1201 + Linux + ROCm 10.2 (`hipPointerGetAttributes`:
+`hipMemoryTypeDevice`, flags `0x1`, i.e. the same placement as `cudaMalloc`), and the bitmap's real access
+pattern measures at the noise floor of the launch it sits in (4.3 / 12.7 us fine-grained against 6.6 / 24.4 us
+coarse, on a 920 / 6985 us kernel, `n_split` 4 / 32).  The reporter measured the same arm at his correct-state
+prefill rate (1841 t/s), so the fix is neutral on both platforms it was measured on.  `INVARIANTS.md` r407.
+
+**The gate.**  `scripts/gate-gather-mask.sh` runs the shipped default, `MOE_GATHER_MASK_FINE=0` and
+`MOE_GATHER_MASK=0` on one host-expert shape and requires: byte-identical greedy text in all three (a memory
+type and a used test may not move an answer); the default arm's allocation line to name **fine-grained** memory
+with `M > 0` gathers served by the bitmap (non-vacuity -- a shape below the threshold would be the scan three
+times); the kill switch to name device memory; `MOE_GATHER_MASK=0` to allocate no bitmap at all; no fallback
+warning; and no GPU fault.  Negative-tested: on the pre-fix build the same gate fails the two allocation checks
+while the text stays identical, which is exactly why the text alone is not the instrument.
+
+**What is NOT fixed.**  The mechanism is inside the runtime/driver, not in this tree: the delivery can choose
+the memory type, not the coherence rule.  If a runtime drops the bitmap for another allocation type, the same
+gate will show it (a listed arm and a census) rather than a silent NaN.  The reporter's box is the only
+reproduction this delivery has; gfx1201 + Linux reads clean text in every visit at the same shape.
+
+**Where it lands.**  `ggml/src/ggml-cuda/moe-expert-cache.cu` (`gather_mask_malloc` / `gather_mask_get`), block
+`0012`'s layer -- the block that owns the bitmap's allocation.  `MOE_GATHER_MASK` itself is block `0008`'s.

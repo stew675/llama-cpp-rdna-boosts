@@ -16,6 +16,92 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.008 (release `v18-81a22ceb7-r407`) -- issue #398: the MoE gather's used-expert bitmap is LOST across one kernel boundary on gfx1201 + Windows, and the gather silently skips ROUTED experts (NaN prefill); the memory type is the fix, it costs nothing here, and the gate pins it
+
+`@DanoPTT` closed a two-week campaign (issues #388, #398) on a NaN prefill: Flash-Next GSQ-RCO IQ3_XXS, gfx1201 on
+Windows, `-ncmoe 47 --host-experts pool` (mirror), a 90k-token prompt, `-b/-ub 8192`, about **one fresh start in
+four** produces `/` for ever with null logprobs, i.e. the logits are non-finite from the first generated token, so
+the NaN is already in the prefill.  Their instrumentation (a per-node NaN tracer, then a per-expert hash of the
+`MUL_MAT_ID` inputs) put it on `ffn_moe_down-*`: the routing `ids` and the swiglu activation are bit-identical to a
+good start, the placement (buffer, offset, size) is identical, and the **weights** are wrong for a scattered,
+near-deterministic set of the USED experts.  That is the used-expert bitmap: `moe_cache_gather_mask_kernel` builds
+it with `atomicOr` and `moe_cache_gather_kernel` reads one word per block, returning without copying when the bit
+is clear -- so a bitmap that reads back ZERO skips every routed expert's chunk and the layer consumes stale bytes.
+
+### The narrowing that made it actionable (the reporter's, not ours)
+
+Host-issued writes were watched and ruled out (±4 KB around the buffer over every `memset`/`init`/`set`/async-input
+copy: 0 hits), the stream order is correct (device clock stamps), the async-input batch kernel's ~1.3 KB argument
+struct checksums correctly in-kernel (0 mismatching blocks over 915 batches x 16 runs), a private per-gather buffer
+still fails (6/8), and `hipDeviceMallocUncached` still fails (1/4) while the **same 64 B allocated fine-grained**
+passes 14/14.  Everything that serialises the compute stream against the async-input uploads also cures it
+(`AMD_SERIALIZE_COPY/KERNEL`, `GGML_CUDA_ASYNC_INPUT[_BATCH]=0`), which is why those are workarounds: they cost 6 %+
+on every shape to fix one.  So: a cache-coherence failure inside the runtime, decided by the allocation type.
+
+### The change (a block `0012` amendment, no new block, no renumbering)
+
+`gather_mask_get` now allocates the bitmap through a small `gather_mask_malloc()` helper: on HIP it asks for
+`hipExtMallocWithFlags(..., hipDeviceMallocFinegrained)` (the type the all-reduce's p2p wire already uses), falls
+back to `cudaMalloc` with a `WARN` when the driver refuses it, and logs which type it got (`used-expert bitmap N
+word(s) in <type> memory (issue #398)`, INFO).  `MOE_GATHER_MASK_FINE=0` restores the plain allocation (the A/B).
+CUDA is unchanged -- the bug is HIP-side and the flag is a HIP concept.  The credit is `@DanoPTT`'s: the
+mechanism, the discriminator and the patch shape are their work; `CONTRIBUTORS.md` carries the row and the block
+`0012` note names the issue.
+
+### It is NOT a Windows-only branch, because it costs nothing here (measured)
+
+* `hipExtMallocWithFlags(..., hipDeviceMallocFinegrained)` returns **VRAM** on gfx1201 + Linux + ROCm 10.2:
+  `hipPointerGetAttributes` reads `type == hipMemoryTypeDevice` and `allocationFlags == 0x1`, i.e. the same
+  placement as `cudaMalloc` (a standalone probe, `/home/stew675/probe-398/`).  So there is no host-mapped PCIe
+  path to pay for.
+* The bitmap's REAL access pattern (512 experts x `n_split` blocks reading ONE word, plus the 80-block build) was
+  timed in both types on this card: **4.3 / 12.7 us** fine-grained against **6.6 / 24.4 us** coarse at
+  `n_split` 4 / 32, on a launch whose floor is **920 / 6985 us** -- below the noise of the kernel it sits in.
+* End to end on the reporter's shape (1 x R9700, one fresh `llama-server` visit per arm, `-ncmoe 47 --host-experts
+  pool` mirror, 89 182 tokens, `-ub 8192`, `-np 2 --kv-unified`): `ref` (fine) `2418.0` / `2282.7` t/s pp and
+  `coarse` `2302.6`, with the L1 text and the 24-token continuation byte-identical in every arm
+  (`166 chars sha=97a8c2a4929b` in the gate's shorter arm).  A sub-percent effect is not measurable visit to visit
+  on this box -- the four pre-change visits read 2281 / 2407 / 2278 / 2415 t/s with byte-identical text, identical
+  `SLAB_INIT`, pool layout, transport decision and fusion census -- which is why the placement check above, and
+  `llama-bench -r`, are the instruments and a per-visit pp comparison is not (`INVARIANTS.md` r407 fact 6).
+
+### Reproduction: attempted, not obtained (and that is recorded, not hidden)
+
+The reporter's exact shape on r406, four fresh visits (heat prior cold, mirror pool): **4/4 read real text**,
+`141 of 423` gathers served by the bitmap, no NaN.  The 20-start series recorded at r382 in the issue is the same
+result.  So the delivery's evidence for the fix is the mechanism plus the gate, not a local reproducer -- and the
+release says so in the entry, in `DIAGNOSTIC.md` §38 and in the patch comment.
+
+### The instrument: `scripts/gate-gather-mask.sh` (new, gate 51)
+
+Three arms on one host-expert shape -- default (fine), `MOE_GATHER_MASK_FINE=0`, `MOE_GATHER_MASK=0` (the
+per-block scan) -- each run twice, because `-lv` is picked by the arm (a text run with no `-lv`, then a `-lv 4`
+census run).  HARD: the three texts are byte-identical; the default arm's allocation line names **fine-grained**
+AND its exit census reports `M > 0` gathers served by the bitmap (non-vacuity -- below
+`k_gather_mask_min_scan_ids` all three arms are the scan and a text-only check proves nothing); `FINE=0` names
+device memory and still serves; `MASK=0` allocates no bitmap at all; no fallback warning; no GPU fault.  **Negative
+test:** on the pre-fix build the same gate fails both allocation checks while all three texts stay identical --
+the demonstration that the text hash is not this change's instrument.  ~2 min.
+
+### Gate table (r407)
+
+| gate | result |
+|---|---|
+| `scripts/gate-gather-mask.sh` | **PASS 10/10** (`166 chars 97a8c2a4929b` in all three arms; `141 of 423` gathers by the bitmap; fine-grained named; no fallback; no fault); **pre-fix build FAILS 2/10** (both allocation checks) with the same text in all three arms |
+| whole-set `all` build at the amended chain (tree `82828b42c`) | **green** |
+| `scripts/validate-set.sh` | **GREEN**: fresh-tarball strict apply, tree `82828b42c`, 19 default + 2 optional patches and their sha256, both optional artifacts alone (`c0fc8c4a0` / `1500bb0f8`) and cumulative (`3652b1f93`), conflict-marker scan, Windows/portability (2120 files + inserted lines), credit (23 handles, 55 rows, **0 debt**), system-header closure, tree hygiene, block closure **0 violations / CLOSED**, r406 -> r407 reconciliation **0 unexplained** (2156 files, 211 defines, **522 -> 523 envs**, 13 options) |
+| `scripts/gate-prefill-logits.sh` (canonical 27B Q8_0 point) | **PASS 0.000000 / 100.000 %** |
+| `scripts/gate-prefill-logits.sh --ab "MOE_GATHER_MASK=0"` on a HOST-EXPERT shape (Flash-Next GSQ-IQ3_XXS, `-ncmoe 48 --host-experts pool`, `--ctx 1024 --chunks 2`, heat prior + hipBLASLt pinned) | **PASS 0.000000 / 100.000 %** -- the scan and the bitmap are the same arithmetic, which is what the exact-fallback rule says |
+| `scripts/gate-host-pool.sh` | **59/59**, every arm `156 chars sha=83d058e8af9c` (the split pair `147 e8e834bc572a`), no fault |
+| coherence anchors (same-seed greedy) | **byte-identical to the recorded anchors**: 4B Q8_0 `1c5d32ac537d` (1 GPU `-sm tensor` **and** 3 GPU `-sm tensor`), 27B UD-Q4_K_XL 2 GPU `-sm tensor` `d45e2221805a` |
+| `check-shlib-symbols.sh` / `check-gen-docs.sh` / `check-credit.sh` | **29/29** libraries resolve; generated docs match at the release tree `82828b42c`; credit green (0 debt) |
+| **not run, with the reason** | the MTP four-axis protocol, `llama-batched-bench -npl 1,4,8`, `gate-moe-promise.sh`, `gate-tq.sh`, `gate-hc-fusions.sh`, the fusion/GDN/FA block gates, `check-offline-tests.sh` and the optional build (`gate-optional-build.sh`): **no kernel, fusion, scheduler path, CLI option or runtime policy changed** -- one allocation call in the gather's bitmap and one env switch.  The optional artifacts were re-derived and `validate-set.sh` applies them strictly (alone and cumulatively); their `all` build is unchanged code and is the r406 gate's result |
+
+Every default patch filename is unchanged (all 19 keep their names).  `0012`'s body gains the helper, the comment
+and the log line (+42 lines in `moe-expert-cache.cu`); `0013`-`0300` differ only in their `From:`/`index`/offset
+lines (the insertion shifts the later blocks' hunks, as a layer cut always does).  `release.json` records tip
+`3c19c1b7a`, tree `82828b42c`, optional tree `3652b1f93`, official/optional trees `c0fc8c4a0` / `1500bb0f8`.
+
 ## 261202.007 (release `v18-81a22ceb7-r406`) -- published: tag, four assets, CI green, fork tip read back; the container images are OWED to the worker's backlog, and issue #400 is answered and closed
 
 **Published.**  The tag **`v18-81a22ceb7-r406`** is on `main` (`e2f51c69`; it was re-pointed once: the first push

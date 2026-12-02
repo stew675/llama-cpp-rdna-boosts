@@ -1012,3 +1012,11 @@ the two catalogues share section numbers; it carries no end-user variable.
 upstream few-row MMQ WMMA arm, which the delivery ships on RDNA3_5 only (`DECISIONS.md` D112), and it exists to bisect
 a decode/verify-band difference or to test the RDNA4 layout (`TODO` #406).  Never a deployment setting.  This section
 exists only because the two catalogues share section numbers; it carries no end-user variable.
+
+## 38. (pointer) `MOE_GATHER_MASK_FINE` — a diagnostic arm, not an end-user variable
+
+`MOE_GATHER_MASK_FINE` is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §38 (and its row in §2): it selects the
+memory type of the MoE gather's used-expert bitmap, which is the issue #398 correctness fix on gfx1201 + Windows.
+It is default-on because it is a fix, and it costs nothing where the problem does not appear (the fine-grained
+allocation is ordinary VRAM on gfx1201 + Linux). This section exists only because the two catalogues share section
+numbers; it carries no end-user variable.

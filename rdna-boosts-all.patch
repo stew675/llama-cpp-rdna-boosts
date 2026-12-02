@@ -76937,10 +76937,10 @@ index 5605bf7a4..589e06219 100644
 +void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..651471144
+index 000000000..45ed46566
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,14519 @@
+@@ -0,0 +1,14561 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -86992,6 +86992,46 @@ index 000000000..651471144
 +// reads +12 % (256 at 64).  1e8 ids is the crossover; the default (n_split 32) is above it on both
 +// shapes, and the decode band (8 ids) is five orders of magnitude below it.
 +static const int64_t k_gather_mask_min_scan_ids = 100000000;
++// r407 (issue #398, @DanoPTT): the bitmap crosses ONE kernel boundary -- `moe_cache_gather_mask_kernel`
++// builds it with `atomicOr` and the gather, on the SAME stream, reads one word per block -- so its contents
++// have to survive that boundary.  On gfx1201 + Windows + HIP they intermittently do not while the
++// async-input batch uploads are pending on the other stream: the mask reads back ZERO, the gather skips
++// every row of an expert that IS routed, the op feeds stale bytes to the next layer and the prefill is NaN
++// from the first full `-ub 8192` ubatch (about 1 start in 4 on the reproducer, 90k prompt, mirror pool).
++// Nothing the host ISSUES writes the buffer (a ±4 KB watch over every memset/init/set/async-input copy: 0
++// hits), the stream order is correct (`wall_clock64` stamps), the ids and the batch kernel's arguments are
++// intact, and only the USED experts are wrong.  What fixes it is the MEMORY TYPE: the same 64 B allocated
++// fine-grained never fails (14/14 starts), `hipDeviceMallocUncached` still does (1/4), and a private
++// per-gather buffer still does (6/8) -- so it is the cache hierarchy, not a foreign write or a logic bug.
++// The bitmap is therefore FINE-GRAINED on HIP (`g_gather_mask_fine` below).  `MOE_GATHER_MASK_FINE=0`
++// restores the plain `cudaMalloc` (the A/B arm, `DIAGNOSTIC.md`), and on a platform whose driver refuses
++// the fine-grained pool the allocation falls back to `cudaMalloc` with a warning: fail-soft, as before.
++// It costs nothing where the bug does not appear: on gfx1201 + Linux + ROCm 10.2 the fine-grained allocation
++// IS VRAM (`hipPointerGetAttributes` reads `hipMemoryTypeDevice`, the same as `cudaMalloc`), and the bitmap's
++// real access pattern (512 experts x n_split one-word block reads plus the 80-block build) measures at the
++// noise floor of the launch it sits in -- 4.3/12.7 us against 6.6/24.4 us coarse and a 920/6985 us floor.
++static const bool g_gather_mask_fine = [] {
++    const char * e = getenv("MOE_GATHER_MASK_FINE");
++    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++}();
++static bool g_mask_fine_in_use = false;   // what the last allocation actually got (the log line's answer)
++
++static cudaError_t gather_mask_malloc(void ** p, size_t bytes) {
++#if defined(GGML_USE_HIP)
++    if (g_gather_mask_fine) {
++        const hipError_t r = hipExtMallocWithFlags(p, bytes, hipDeviceMallocFinegrained);
++        if (r == hipSuccess) {
++            g_mask_fine_in_use = true;
++            return cudaSuccess;
++        }
++        (void) hipGetLastError();
++        GGML_LOG_WARN("%s: fine-grained allocation of %zu B failed (%s); using device memory (issue #398)\n",
++                      __func__, bytes, hipGetErrorString(r));
++    }
++#endif
++    g_mask_fine_in_use = false;
++    return cudaMalloc(p, bytes);
++}
 +
 +static uint32_t * gather_mask_get(int device, int n_experts) {
 +    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
@@ -87008,11 +87048,13 @@ index 000000000..651471144
 +        g_mask_words[device] = 0;
 +    }
 +    uint32_t * p = nullptr;
-+    if (cudaMalloc((void **) &p, (size_t) words * sizeof(uint32_t)) != cudaSuccess) {
++    if (gather_mask_malloc((void **) &p, (size_t) words * sizeof(uint32_t)) != cudaSuccess) {
 +        (void) cudaGetLastError();
 +        return nullptr;   // the caller falls back to the per-block scan
 +    }
 +    (void) cudaMemset(p, 0, (size_t) words * sizeof(uint32_t));
++    GGML_LOG_INFO("%s: used-expert bitmap %d word(s) in %s memory (issue #398)\n", __func__, words,
++                  g_mask_fine_in_use ? "fine-grained" : "device");
 +    g_mask_dev[device]   = p;
 +    g_mask_words[device] = words;
 +    return p;

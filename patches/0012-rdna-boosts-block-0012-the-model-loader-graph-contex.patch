@@ -1,4 +1,4 @@
-From 7bb73729157f99b00f9af4b16ebf1a6f165e380e Mon Sep 17 00:00:00 2001
+From 67a16f4baa0b02fa460529934cb1a15d92ce4574 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:52 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
@@ -82,7 +82,7 @@ Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
  ggml/src/ggml-cuda/mmvq-wmma.cuh              |    1 +
  ggml/src/ggml-cuda/mmvq.cu                    |   27 +
  ggml/src/ggml-cuda/mmvq.cuh                   |    1 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 1173 +++++++
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 1215 ++++++++
  ggml/src/ggml-cuda/moe-expert-cache.h         |   41 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |    1 +
  ggml/src/ggml-cuda/norm-gated.cu              |    5 +
@@ -174,7 +174,7 @@ Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
  tests/test-recurrent-state-depth.cpp          |    9 +
  tools/cli/cli.cpp                             |    6 +
  tools/server/server-context.cpp               |    2 +
- 170 files changed, 16948 insertions(+), 8 deletions(-)
+ 170 files changed, 16990 insertions(+), 8 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -14732,7 +14732,7 @@ index a92c62d67..589e06219 100644
  
  bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index 4b06f8579..46141ac4d 100644
+index 4b06f8579..9b6ab8008 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
 @@ -134,23 +134,32 @@ struct table_t {
@@ -18517,7 +18517,7 @@ index 4b06f8579..46141ac4d 100644
  // the next build by that stream, so a later call can never observe an earlier call's bitmap in flight.
  static uint32_t * g_mask_dev  [GGML_CUDA_MAX_DEVICES] = {nullptr};
  static int        g_mask_words[GGML_CUDA_MAX_DEVICES] = {0};
-@@ -9220,6 +9944,7 @@ static const bool g_gather_mask = [] {
+@@ -9220,11 +9944,52 @@ static const bool g_gather_mask = [] {
  // When the bitmap pays.  Its win grows with the SCAN VOLUME it replaces -- `n_experts * n_split *
  // n_used * n_tok` routed ids -- and it is one pass over those ids plus one read per block, so a shallow
  // split (or a narrow decode/verify routing) keeps the scan: the pass is then latency on the critical
@@ -18525,19 +18525,66 @@ index 4b06f8579..46141ac4d 100644
  // (a 512-expert table at n_split 8) and -2.3 % (a 256-expert table at 16), while 1.34e8 reads +0.7 %
  // (512 experts at 16), +1.5 % (256 at 32) and +4.1 % (512 at 32, a 54.7 %-residency arena), and 2.7e8
  // reads +12 % (256 at 64).  1e8 ids is the crossover; the default (n_split 32) is above it on both
-@@ -9241,9 +9966,11 @@ static uint32_t * gather_mask_get(int device, int n_experts) {
+ // shapes, and the decode band (8 ids) is five orders of magnitude below it.
+ static const int64_t k_gather_mask_min_scan_ids = 100000000;
++// r407 (issue #398, @DanoPTT): the bitmap crosses ONE kernel boundary -- `moe_cache_gather_mask_kernel`
++// builds it with `atomicOr` and the gather, on the SAME stream, reads one word per block -- so its contents
++// have to survive that boundary.  On gfx1201 + Windows + HIP they intermittently do not while the
++// async-input batch uploads are pending on the other stream: the mask reads back ZERO, the gather skips
++// every row of an expert that IS routed, the op feeds stale bytes to the next layer and the prefill is NaN
++// from the first full `-ub 8192` ubatch (about 1 start in 4 on the reproducer, 90k prompt, mirror pool).
++// Nothing the host ISSUES writes the buffer (a ±4 KB watch over every memset/init/set/async-input copy: 0
++// hits), the stream order is correct (`wall_clock64` stamps), the ids and the batch kernel's arguments are
++// intact, and only the USED experts are wrong.  What fixes it is the MEMORY TYPE: the same 64 B allocated
++// fine-grained never fails (14/14 starts), `hipDeviceMallocUncached` still does (1/4), and a private
++// per-gather buffer still does (6/8) -- so it is the cache hierarchy, not a foreign write or a logic bug.
++// The bitmap is therefore FINE-GRAINED on HIP (`g_gather_mask_fine` below).  `MOE_GATHER_MASK_FINE=0`
++// restores the plain `cudaMalloc` (the A/B arm, `DIAGNOSTIC.md`), and on a platform whose driver refuses
++// the fine-grained pool the allocation falls back to `cudaMalloc` with a warning: fail-soft, as before.
++// It costs nothing where the bug does not appear: on gfx1201 + Linux + ROCm 10.2 the fine-grained allocation
++// IS VRAM (`hipPointerGetAttributes` reads `hipMemoryTypeDevice`, the same as `cudaMalloc`), and the bitmap's
++// real access pattern (512 experts x n_split one-word block reads plus the 80-block build) measures at the
++// noise floor of the launch it sits in -- 4.3/12.7 us against 6.6/24.4 us coarse and a 920/6985 us floor.
++static const bool g_gather_mask_fine = [] {
++    const char * e = getenv("MOE_GATHER_MASK_FINE");
++    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++}();
++static bool g_mask_fine_in_use = false;   // what the last allocation actually got (the log line's answer)
++
++static cudaError_t gather_mask_malloc(void ** p, size_t bytes) {
++#if defined(GGML_USE_HIP)
++    if (g_gather_mask_fine) {
++        const hipError_t r = hipExtMallocWithFlags(p, bytes, hipDeviceMallocFinegrained);
++        if (r == hipSuccess) {
++            g_mask_fine_in_use = true;
++            return cudaSuccess;
++        }
++        (void) hipGetLastError();
++        GGML_LOG_WARN("%s: fine-grained allocation of %zu B failed (%s); using device memory (issue #398)\n",
++                      __func__, bytes, hipGetErrorString(r));
++    }
++#endif
++    g_mask_fine_in_use = false;
++    return cudaMalloc(p, bytes);
++}
+ 
+ static uint32_t * gather_mask_get(int device, int n_experts) {
+     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+@@ -9241,9 +10006,13 @@ static uint32_t * gather_mask_get(int device, int n_experts) {
          g_mask_words[device] = 0;
      }
      uint32_t * p = nullptr;
-+    if (cudaMalloc((void **) &p, (size_t) words * sizeof(uint32_t)) != cudaSuccess) {
++    if (gather_mask_malloc((void **) &p, (size_t) words * sizeof(uint32_t)) != cudaSuccess) {
          (void) cudaGetLastError();
          return nullptr;   // the caller falls back to the per-block scan
      }
 +    (void) cudaMemset(p, 0, (size_t) words * sizeof(uint32_t));
++    GGML_LOG_INFO("%s: used-expert bitmap %d word(s) in %s memory (issue #398)\n", __func__, words,
++                  g_mask_fine_in_use ? "fine-grained" : "device");
      g_mask_dev[device]   = p;
      g_mask_words[device] = words;
      return p;
-@@ -9251,6 +9978,7 @@ static uint32_t * gather_mask_get(int device, int n_experts) {
+@@ -9251,6 +10020,7 @@ static uint32_t * gather_mask_get(int device, int n_experts) {
  
  // wip/fix-gemma-4 (TODO #77/C): every range of a fused table's slot must lie inside one host expert blob,
  // and the ranges must tile the device slot exactly (they are concatenated into it).
@@ -18545,7 +18592,7 @@ index 4b06f8579..46141ac4d 100644
                                      const struct ggml_backend_moe_slice * slices, int n_slices) {
      if (slices == nullptr || n_slices <= 0 || n_slices > GGML_BACKEND_MOE_MAX_SLICES) {
          return false;
-@@ -9258,7 +9986,9 @@ static uint32_t * gather_mask_get(int device, int n_experts) {
+@@ -9258,7 +10028,9 @@ static uint32_t * gather_mask_get(int device, int n_experts) {
      if (host_bytes == 0 || expert_bytes == 0) {
          return false;
      }
@@ -18555,7 +18602,7 @@ index 4b06f8579..46141ac4d 100644
          if (len == 0 || slices[k].src_off > host_bytes || len > host_bytes - slices[k].src_off) {
              return false;
          }
-@@ -9275,11 +10005,13 @@ static uint32_t * gather_mask_get(int device, int n_experts) {
+@@ -9275,11 +10047,13 @@ static uint32_t * gather_mask_get(int device, int n_experts) {
  // not safe for that (ROCm stages it through a shared internal bounce, and back-to-back pageable copies
  // tear -- measured as nondeterministic greedy text while every copy verified byte-exact), so the bytes are
  // copied into the per-table pinned bounce first and the transfer is a pinned H2D.  Returns false when
@@ -18569,7 +18616,7 @@ index 4b06f8579..46141ac4d 100644
          return false;
      }
      std::lock_guard<std::mutex> lock(g_mutex);
-@@ -9289,9 +10021,11 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+@@ -9289,9 +10063,11 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
              continue;
          }
          const char * base = (const char *) t.host;
@@ -18581,7 +18628,7 @@ index 4b06f8579..46141ac4d 100644
          // A byte range of the master, chunked through the per-table pinned bounce.  Deliberately NOT
          // indexed by expert: this must serve EVERY geometry a table can have (a fused `-sm tensor` slot, a
          // strided axis-0 slice, and the uneven-split "degenerate" slice the meta splitter can hand a device,
-@@ -9299,14 +10033,20 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+@@ -9299,14 +10075,20 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
          // Reading past the tensor (the caller's 512-byte MMQ tail pad on the LAST expert) is clamped: the
          // pinned master has no bytes there either, so the stale destination is the same either way, and a
          // pageable copy of that range would read past the mapping.
@@ -18602,7 +18649,7 @@ index 4b06f8579..46141ac4d 100644
              memcpy(buf, s + done, n);
              const cudaError_t err = cudaMemcpyAsync((char *) dst + done, buf, n, cudaMemcpyHostToDevice,
                                                     (cudaStream_t) stream);
-@@ -9314,6 +10054,8 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+@@ -9314,6 +10096,8 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
                  (void) cudaGetLastError();
                  return false;
              }
@@ -18611,7 +18658,7 @@ index 4b06f8579..46141ac4d 100644
              done += n;
          }
          return true;
-@@ -9322,6 +10064,7 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+@@ -9322,6 +10106,7 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
  }
  
  // wip/host-expert-master-drop (TODO #55): is `p` inside a POOL-BACKED (pageable, file-mapping-backed)
@@ -18619,7 +18666,7 @@ index 4b06f8579..46141ac4d 100644
  // runtime was never told to pin -- a 2-D pageable H2D is the pathological ROCm case.
  bool moe_cache_source_pageable(const void * p) {
      if (p == nullptr || !g_enabled) {
-@@ -9334,12 +10077,14 @@ bool moe_cache_source_pageable(const void * p) {
+@@ -9334,12 +10119,14 @@ bool moe_cache_source_pageable(const void * p) {
              continue;
          }
          const char * b = (const char *) t.host;
@@ -18634,7 +18681,7 @@ index 4b06f8579..46141ac4d 100644
  // `host` is `align`-ALIGNED inside `raw` (an O_DIRECT read needs an aligned buffer AND an aligned offset, and
  // the tensor's own file offset is only 32-byte aligned, so the read starts one partial block early and the
  // device copy reads from `host + skip`).  Four entries per device: the ring is what lets the read of chunk
-@@ -9352,6 +10097,8 @@ bool moe_cache_source_pageable(const void * p) {
+@@ -9352,6 +10139,8 @@ bool moe_cache_source_pageable(const void * p) {
  struct span_buf_t {
      void *      raw   = nullptr;
      char *      host  = nullptr;   // `align`-aligned base inside `raw`
@@ -18643,7 +18690,7 @@ index 4b06f8579..46141ac4d 100644
      cudaEvent_t ev    = nullptr;
      bool        busy  = false;     // a device copy still reads `host`
  };
-@@ -9364,6 +10111,7 @@ struct span_buf_t {
+@@ -9364,6 +10153,7 @@ struct span_buf_t {
  static span_buf_t g_span_buf[GGML_CUDA_MAX_DEVICES][SPAN_RING_MAX];
  static int        g_span_used[GGML_CUDA_MAX_DEVICES] = {};   // entries ever allocated (grows to the backlog)
  static int        g_span_next[GGML_CUDA_MAX_DEVICES] = {};   // round-robin cursor
@@ -18651,7 +18698,7 @@ index 4b06f8579..46141ac4d 100644
  // its own, so there is nothing to report but the fallback itself).
  static bool       g_span_off = false;
  
-@@ -9379,6 +10127,7 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
+@@ -9379,6 +10169,7 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
      }
      // One partial block ahead of the span (`skip` at the call site) plus the chunk itself; `skip` can be a
      // whole block, hence two.  `cap` is what the caller must not overrun.
@@ -18659,7 +18706,7 @@ index 4b06f8579..46141ac4d 100644
      if (b.host != nullptr && b.align == align && b.cap >= need + align) {
          return &b;
      }
-@@ -9411,12 +10160,14 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
+@@ -9411,12 +10202,14 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
      }
      b.raw   = mem;
      b.host  = (char *) (((uintptr_t) mem + align - 1) & ~((uintptr_t) align - 1));
@@ -18674,7 +18721,7 @@ index 4b06f8579..46141ac4d 100644
  // (pinned allocation refused).  Caller holds `g_mutex` and is inside a `device_guard`.
  static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
      if (g_span_off || device < 0 || device >= GGML_CUDA_MAX_DEVICES || need == 0) {
-@@ -9458,7 +10209,9 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+@@ -9458,7 +10251,9 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
  // disk tier is on, buffered through the OS page cache otherwise.  It used to be file-only in the DIO arm; the
  // buffered arm read the model MAPPING per expert instead, which is a demand fault per page on Windows and so
  // cannot be coalesced away (issue #281).  A buffered `pread` reads the same page-cache pages the mapping
@@ -18684,7 +18731,7 @@ index 4b06f8579..46141ac4d 100644
  // pool slot `-v-2`, `-1` in neither), and `dst_base + e*expert_bytes` is the destination, so this is the
  // existing per-expert loop with the READ hoisted out of it: the bytes, the destination layout and the pool
  // admission are all unchanged (an expert read here is still published into an EMPTY pool slot exactly as
-@@ -9477,6 +10230,7 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+@@ -9477,6 +10272,7 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
  // `do2d`, no fused slices, a registered disk source and O_DIRECT mode.
  static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_t * map, int device,
                                     char * dst_base, void * stream, std::vector<uint8_t> & served) {
@@ -18692,7 +18739,7 @@ index 4b06f8579..46141ac4d 100644
      if (t.src_fd < 0) {
          t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
          if (t.src_fd >= 0) {
-@@ -9484,8 +10238,10 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+@@ -9484,8 +10280,10 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
          }
      }
      if (t.src_fd < 0) {
@@ -18703,7 +18750,7 @@ index 4b06f8579..46141ac4d 100644
      const int          SPAN_MIN = MOE_STAGE_SPAN_MIN < g_pool_stage_span_n ? MOE_STAGE_SPAN_MIN : g_pool_stage_span_n;
      cudaError_t        err   = cudaSuccess;
      int e = 0;
-@@ -9498,18 +10254,30 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+@@ -9498,18 +10296,30 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
          while (run_end < t.n_experts && map[run_end] == -1) {
              run_end++;
          }
@@ -18734,7 +18781,7 @@ index 4b06f8579..46141ac4d 100644
              span_buf_t * sb    = span_buf_acquire(device, len, align);
              const int64_t tr = ggml_time_us();
              const pool_ssize_t got = (sb != nullptr && blen <= sb->cap)
-@@ -9517,25 +10285,31 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+@@ -9517,25 +10327,31 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
                                     : (pool_ssize_t) -1;
              g_stage_span_read_us += ggml_time_us() - tr;
              if (sb == nullptr || got != (pool_ssize_t) blen) {
@@ -18766,7 +18813,7 @@ index 4b06f8579..46141ac4d 100644
                  }
              }
              if (err == cudaSuccess) {
-@@ -9557,6 +10331,7 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+@@ -9557,6 +10373,7 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
  }
  bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
                             const ggml_tensor * ids, void * stream, int device,
@@ -18774,7 +18821,7 @@ index 4b06f8579..46141ac4d 100644
      g_routed_op_seen = true;
      if (weight == nullptr || weight_cpy == nullptr || ids == nullptr || ids->data == nullptr) {
          return false;
-@@ -9570,7 +10345,12 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9570,7 +10387,12 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
      if (n_experts <= 0 || n_experts > 1 << 20) {
          return false;
      }
@@ -18787,7 +18834,7 @@ index 4b06f8579..46141ac4d 100644
          if (split_axis == 0) {
              host_pitch = weight->nb[1];
          }
-@@ -9594,8 +10374,14 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9594,8 +10416,14 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
          moe_cache_note_unregisterable(weight, device, n_experts, expert_bytes);
          return false;
      }
@@ -18802,7 +18849,7 @@ index 4b06f8579..46141ac4d 100644
      // pageable -- but it DOES have the pinned pool, whose slots are `cudaHostAlloc`'d and therefore sound to
      // read from a kernel, plus the arena.  Resolve arena -> pool -> (caller-filled dst), and never the
      // master.  The pool is looked up under the same lock as the snapshot below.
-@@ -9606,8 +10392,10 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9606,8 +10434,10 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
          if (layer >= 0) {
              const int table = moe_cache_table(weight, layer, name_role(weight).c_str(), n_experts, expert_bytes,
                                                host_bytes, slice_off, host_pitch, split_axis, weight->data, device);
@@ -18813,7 +18860,7 @@ index 4b06f8579..46141ac4d 100644
              if (table >= 0) {
                  std::lock_guard<std::mutex> lock(g_mutex);
                  table_t & t = g_tables[table];
-@@ -9625,10 +10413,16 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9625,10 +10455,16 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
              }
          }
      }
@@ -18830,7 +18877,7 @@ index 4b06f8579..46141ac4d 100644
      // the graph allocator reuses one `input_cpy` buffer across tables whose per-expert geometry differs,
      // and a zero laid down at one stride does not cover another's slots.
      const int64_t head_pad = expert_bytes < 512 ? (int64_t) expert_bytes : 512;
-@@ -9651,9 +10445,12 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9651,9 +10487,12 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
          return v < 1 ? 1 : (v > 256 ? 256 : v);
      }();
      const int n_split = g_gather_nsplit;
@@ -18843,7 +18890,7 @@ index 4b06f8579..46141ac4d 100644
      // `(weight_cpy->data, expert_bytes)`.  The destination is the graph allocator's `input_cpy`, which
      // is reused across ubatches and across tables, so the once-only zero of r30/r31 ("Hole B") does
      // not survive a multi-ubatch prefill -- the non-routed heads then hold whatever the previous
-@@ -9672,9 +10469,11 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9672,9 +10511,11 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
                  (char *) weight_cpy->data, (int64_t) expert_bytes, n_experts, head_pad);
          }
      }
@@ -18855,7 +18902,7 @@ index 4b06f8579..46141ac4d 100644
      // when the map is unchanged, so a steady ubatch pays one memcmp of `n_experts` int32s.
      int32_t *      gprs_dev    = nullptr;
      int            gprs_slots  = 0;
-@@ -9690,6 +10489,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9690,6 +10531,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
          table_t * tp = nullptr;
          for (table_t & t : g_tables) {
              if (t.host == weight->data && t.device == device && t.n_experts == n_experts &&
@@ -18863,7 +18910,7 @@ index 4b06f8579..46141ac4d 100644
                  t.src_off == slice_off && t.host_pitch == host_pitch && t.split_axis == split_axis &&
                  t.host_dev == nullptr) {
                  tp = &t;
-@@ -9705,6 +10505,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9705,6 +10547,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
                  (void) cudaFree(t.gprs_dev);
                  t.gprs_dev = nullptr;
              }
@@ -18871,7 +18918,7 @@ index 4b06f8579..46141ac4d 100644
                  (void) cudaGetLastError();
                  t.gprs_dev = nullptr;
                  return false;
-@@ -9712,25 +10513,34 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9712,25 +10555,34 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
              t.gprs_n     = n_experts;
              t.gprs_arena = nullptr;
              t.gprs_slots = 0;
@@ -18906,7 +18953,7 @@ index 4b06f8579..46141ac4d 100644
                                  cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
                  (void) cudaGetLastError();
                  return false;
-@@ -9742,13 +10552,18 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9742,13 +10594,18 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
          // The experts in neither tier: a pinned bounce / a fresh pool slot, copied straight into the
          // destination.  Ordered before the kernel by the stream, so the kernel may skip them.
          //
@@ -18925,7 +18972,7 @@ index 4b06f8579..46141ac4d 100644
          // and it gives Windows the Cache Manager's readahead instead of a fault per 4 KiB page.
          std::vector<uint8_t> span_done;
          const bool span_geom = g_pool_stage_span && pool_file_io_available() &&
-@@ -9763,22 +10578,29 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9763,22 +10620,29 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
                                    span_done);
              if (err == cudaSuccess && !span_done.empty()) {
                  for (int e = 0; e < n_experts; e++) {
@@ -18955,7 +19002,7 @@ index 4b06f8579..46141ac4d 100644
              } else {
                  err = cudaMemcpyAsync(d, hsrc.base + t.src_off, expert_bytes, hsrc.kind, (cudaStream_t) stream);
              }
-@@ -9803,16 +10625,19 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9803,16 +10667,19 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // r345 (issue #350): one used-expert bitmap instead of a routing scan per (expert, chunk) block,
      // when the scan volume it replaces is big enough to pay for the pass (see
      // `k_gather_mask_min_scan_ids`).  A failed allocation or a failed build falls back to the scan, so
@@ -18975,7 +19022,7 @@ index 4b06f8579..46141ac4d 100644
                                                 (cudaStream_t) stream>>>(
                      (const int32_t *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_tok, n_experts,
                      mwords, used_mask);
-@@ -9838,6 +10663,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -9838,6 +10705,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
  
  
  
@@ -18983,7 +19030,7 @@ index 4b06f8579..46141ac4d 100644
  // verbosity: the census counted the decline but named nothing, so "which tables, and why" needed a patch.
  // A declined table is NOT a slower table by itself -- measured on 1 GPU with a pinned master, `-ub 6144`,
  // 50 declined tables: 1826 t/s declined against 1824 t/s staged (ABBA, +-0.1 %), because the scheduler's
-@@ -9890,6 +10716,7 @@ static int64_t stage_merge_floor_bytes(int device) {
+@@ -9890,6 +10758,7 @@ static int64_t stage_merge_floor_bytes(int device) {
  // wip/flash-next-prefill: the fill FORM, derived from the DEVICE's own calibrated link when
  // `MOE_HOST_POOL_STAGE_BULK` is unset.  The two forms are not a free choice: the hybrid divides the table
  // into one copy-engine DMA per host run plus one kernel launch for the arena-resident experts, which wins
@@ -18991,7 +19038,7 @@ index 4b06f8579..46141ac4d 100644
  // single whole-table DMA of the same bytes is cheaper than the extra launch.  Measured 2026-11-26
  // (Flash-Next GSQ-RCO-IQ3_XXS, 89 234-token prefill, `--host-experts pool -ub 8192`): x8 at 28.7 GB/s
  // hybrid 2440-2509 vs bulk 2343-2346, i.e. the hybrid is +4 %; x16 at 51-55 GB/s hybrid 2458 vs bulk
-@@ -9910,6 +10737,8 @@ static int stage_bulk_form(int device) {
+@@ -9910,6 +10779,8 @@ static int stage_bulk_form(int device) {
      return bw >= gbps ? 1 : 2;
  }
  
@@ -19000,7 +19047,7 @@ index 4b06f8579..46141ac4d 100644
                             void * order_event) {
      g_routed_op_seen = true;
      if (!g_stage_cache || !g_enabled || host_src == nullptr || dst == nullptr || width == 0 || n_copies == 0) {
-@@ -9928,6 +10757,7 @@ static int stage_bulk_form(int device) {
+@@ -9928,6 +10799,7 @@ static int stage_bulk_form(int device) {
              stage_decline_note(t, "the cache holds no expert count/master for it");
              return false;
          }
@@ -19008,7 +19055,7 @@ index 4b06f8579..46141ac4d 100644
          // master.  A POOL-BACKED master needs neither: it is filled expert by expert from the pinned pool
          // (or the per-table bounce), so it also serves the pre-sizing prefill (the whole point -- a
          // pageable master must never reach the ring through the pageable upload).
-@@ -9962,6 +10792,9 @@ static int stage_bulk_form(int device) {
+@@ -9962,6 +10834,9 @@ static int stage_bulk_form(int device) {
          int64_t row_bytes = 0;
          if (do2d) {
              rows      = (int64_t) (t.host_bytes / t.host_pitch);
@@ -19018,7 +19065,7 @@ index 4b06f8579..46141ac4d 100644
                  g_stage_decline_geom++;
                  return false;
              }
-@@ -9970,6 +10803,7 @@ static int stage_bulk_form(int device) {
+@@ -9970,6 +10845,7 @@ static int stage_bulk_form(int device) {
                  g_stage_decline_geom++;
                  return false;   // a single contiguous copy can only be an unsplit table
              }
@@ -19026,7 +19073,7 @@ index 4b06f8579..46141ac4d 100644
              g_stage_decline_geom++;
              return false;
          }
-@@ -9983,6 +10817,7 @@ static int stage_bulk_form(int device) {
+@@ -9983,6 +10859,7 @@ static int stage_bulk_form(int device) {
          //
          // TODO #87 (2): the tiers are filled by ONE kernel launch.  This loop used to issue one
          // `cudaMemcpyAsync` per expert for them (~200 per table per ubatch on the field config), and that
@@ -19034,7 +19081,7 @@ index 4b06f8579..46141ac4d 100644
          // staged with a single launch.  The per-expert map encodes both tiers (`>= 0` arena slot,
          // `<= -2` pool slot `-v-2`, `-1` in neither), so the kernel needs no extra bookkeeping; the experts
          // in NEITHER tier are still copied here, one at a time, because each of those is a distinct read
-@@ -9995,10 +10830,13 @@ static int stage_bulk_form(int device) {
+@@ -9995,10 +10872,13 @@ static int stage_bulk_form(int device) {
              // contiguous run of the pool -- and the pool is `cudaHostAlloc(portable|mapped)`, so that run is
              // device-readable (`base_dev`).  One copy-engine DMA then fills the ring slot in expert order,
              // byte-for-byte what the staging kernel produces, instead of a kernel (or, worse, the bounce
@@ -19048,7 +19095,7 @@ index 4b06f8579..46141ac4d 100644
              // 2117).
              // `MOE_HOST_POOL_STAGE_BULK`: 0 = the pre-patch paths (two-tier kernel, then the bounce),
              // 1 = one DMA of the whole table, 2 = THE HYBRID (default): merged host runs by copy-engine DMA
-@@ -10007,6 +10845,7 @@ static int stage_bulk_form(int device) {
+@@ -10007,6 +10887,7 @@ static int stage_bulk_form(int device) {
              // arm each box actually measured.  See the table in `stage_bulk_form`'s comment.
              //
              // Each engine does the half it is good at.  A copy engine reaches the link (~28 GB/s here) but needs
@@ -19056,7 +19103,7 @@ index 4b06f8579..46141ac4d 100644
              // `cudaHostAlloc`-mapped pool, measured).  So the HOST side becomes a handful of run DMAs -- adjacent
              // non-resident experts are coalesced into one transfer, and a run shorter than the RUN FLOOR below is
              // deliberately OVER-FETCHED from the pool (which mirrors every expert) to lengthen its neighbour --
-@@ -10018,6 +10857,7 @@ static int stage_bulk_form(int device) {
+@@ -10018,6 +10899,7 @@ static int stage_bulk_form(int device) {
              const int stage_bulk = stage_bulk_env >= 0 ? stage_bulk_env : stage_bulk_form(device);
              // `MOE_HOST_POOL_STAGE_MERGE_FLOOR=<MiB>`: **no host DMA smaller than this** (a table boundary is the one
              // exception -- there is nothing to absorb there).  This is the policy the transport wants: the copy
@@ -19064,7 +19111,7 @@ index 4b06f8579..46141ac4d 100644
              // 2.87 MiB runs 48, one 333 MiB copy 55.8), so a host run that a lone arena-resident expert split into
              // two sub-floor pieces should absorb that expert from the pool mirror instead -- the mirror has every
              // expert, so the over-fetch needs no second source.  Per DEVICE, since each device has its own link.
-@@ -10038,11 +10878,15 @@ static int stage_bulk_form(int device) {
+@@ -10038,11 +10920,15 @@ static int stage_bulk_form(int device) {
                                       t.src_off + t.expert_bytes <= t.host_bytes;
              if (stage_bulk > 0 && pool != nullptr && !pool->failed && ce_geom &&
                  pool->base_dev != nullptr && pool->slots >= t.n_experts &&
@@ -19080,7 +19127,7 @@ index 4b06f8579..46141ac4d 100644
                          mirror = false;
                          break;
                      }
-@@ -10050,8 +10894,12 @@ static int stage_bulk_form(int device) {
+@@ -10050,8 +10936,12 @@ static int stage_bulk_form(int device) {
                  if (mirror && stage_bulk == 1) {
                      // One 2-D copy of the whole staged extent: `n_experts * ce_rows` rows of `ce_bytes` from
                      // the pool mirror (which holds the FULL expert, so the slice's `src_off` is added).
@@ -19093,7 +19140,7 @@ index 4b06f8579..46141ac4d 100644
                          g_stage_ok++;
                          g_stage_host_bytes += (int64_t) n;
                          g_stage_bulk_calls++;
-@@ -10066,9 +10914,13 @@ static int stage_bulk_form(int device) {
+@@ -10066,9 +10956,13 @@ static int stage_bulk_form(int device) {
                  // kernel below -- so each engine does the half it is good at, on every staged shape.
                  if (mirror && stage_bulk >= 2) {
                      const int            ne  = t.n_experts;
@@ -19107,7 +19154,7 @@ index 4b06f8579..46141ac4d 100644
                          }
                      }
                      // The RUN FLOOR: grow every host run smaller than `stage_merge_floor` by absorbing its adjacent
-@@ -10078,12 +10930,20 @@ static int stage_bulk_form(int device) {
+@@ -10078,12 +10972,20 @@ static int stage_bulk_form(int device) {
                      for (int pass = 0; stage_merge_floor > 0 && pass < ne; pass++) {
                          bool grew = false;
                          for (int e = 0; e < ne && !grew; ) {
@@ -19128,7 +19175,7 @@ index 4b06f8579..46141ac4d 100644
                              }
                              g_stage_overfetch_experts++;
                              grew = true;
-@@ -10094,9 +10954,16 @@ static int stage_bulk_form(int device) {
+@@ -10094,9 +10996,16 @@ static int stage_bulk_form(int device) {
                      bool ok = true;
                      int  n_runs = 0;
                      for (int e = 0; e < ne && ok; ) {
@@ -19145,7 +19192,7 @@ index 4b06f8579..46141ac4d 100644
                                                 cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) == cudaSuccess;
                          if (ok) {
                              g_stage_host_bytes += (int64_t) nb;
-@@ -10111,17 +10978,20 @@ static int stage_bulk_form(int device) {
+@@ -10111,17 +11020,20 @@ static int stage_bulk_form(int device) {
                          err = cudaSuccess;   // fall through to the two-tier kernel (a partial fill is harmless:
                                               // it re-copies every expert from its own tier)
                      } else {
@@ -19166,7 +19213,7 @@ index 4b06f8579..46141ac4d 100644
                                  (void) cudaGetLastError();
                                  t.prs_dev = nullptr;
                                  return false;   // let the caller fall back to the plain upload
-@@ -10131,6 +11001,7 @@ static int stage_bulk_form(int device) {
+@@ -10131,6 +11043,7 @@ static int stage_bulk_form(int device) {
                          t.prs_host.assign(prs_new.begin(), prs_new.end());
                          t.prs_arena = (void *) t.arena;
                          t.prs_slots = t.slots;
@@ -19174,7 +19221,7 @@ index 4b06f8579..46141ac4d 100644
                                              cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) != cudaSuccess) {
                              (void) cudaGetLastError();
                              return false;
-@@ -10153,11 +11024,13 @@ static int stage_bulk_form(int device) {
+@@ -10153,11 +11066,13 @@ static int stage_bulk_form(int device) {
                  }
              }
              {
@@ -19188,7 +19235,7 @@ index 4b06f8579..46141ac4d 100644
              // without bumping `g_write_seq`.  It is `n_experts` int32s (~1 KiB) against a whole-table
              // staging copy, so the freshness is free.
              if (t.prs_dev == nullptr || t.prs_n != t.n_experts) {
-@@ -10165,6 +11038,7 @@ static int stage_bulk_form(int device) {
+@@ -10165,6 +11080,7 @@ static int stage_bulk_form(int device) {
                      (void) cudaFree(t.prs_dev);
                      t.prs_dev = nullptr;
                  }
@@ -19196,7 +19243,7 @@ index 4b06f8579..46141ac4d 100644
                      (void) cudaGetLastError();
                      t.prs_dev = nullptr;
                      return false;
-@@ -10172,12 +11046,15 @@ static int stage_bulk_form(int device) {
+@@ -10172,12 +11088,15 @@ static int stage_bulk_form(int device) {
                  t.prs_n   = t.n_experts;
                  t.prs_gen = 0;
              }
@@ -19212,7 +19259,7 @@ index 4b06f8579..46141ac4d 100644
                  }
              }
              const bool pool_dev_ok = pool != nullptr && pool->base_dev != nullptr &&
-@@ -10190,11 +11067,15 @@ static int stage_bulk_form(int device) {
+@@ -10190,11 +11109,15 @@ static int stage_bulk_form(int device) {
                      const int e = kv.first;
                      const int s = kv.second;
                      if (e < 0 || e >= t.n_experts || s < 0 || s >= pool->slots ||
@@ -19228,7 +19275,7 @@ index 4b06f8579..46141ac4d 100644
                                  cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) != cudaSuccess) {
                  (void) cudaGetLastError();
                  return false;
-@@ -10202,11 +11083,15 @@ static int stage_bulk_form(int device) {
+@@ -10202,11 +11125,15 @@ static int stage_bulk_form(int device) {
              t.prs_arena = (void *) t.arena;
              t.prs_slots = t.slots;
              g_prs_rebuilds++;
@@ -19244,7 +19291,7 @@ index 4b06f8579..46141ac4d 100644
              const bool span_geom = batch && g_pool_stage_span && pool_file_io_available() &&
                                     t.src_known && !t.src_path.empty() && !do2d && t.n_slices == 0 &&
                                     t.src_off == 0 && t.host_bytes == t.expert_bytes && t.expert_bytes > 0 &&
-@@ -10216,13 +11101,17 @@ static int stage_bulk_form(int device) {
+@@ -10216,13 +11143,17 @@ static int stage_bulk_form(int device) {
                  err = stage_span_fill(t, pool, t.prs_host.data(), device, (char *) dst, copy_stream, span_done);
              }
              for (int e = 0; e < t.n_experts && err == cudaSuccess; e++) {
@@ -19262,7 +19309,7 @@ index 4b06f8579..46141ac4d 100644
                                                t.expert_bytes, cudaMemcpyDeviceToDevice,
                                                (cudaStream_t) copy_stream);
                          continue;
-@@ -10241,6 +11130,8 @@ static int stage_bulk_form(int device) {
+@@ -10241,6 +11172,8 @@ static int stage_bulk_form(int device) {
                      break;
                  }
                  if (do2d) {
@@ -19271,7 +19318,7 @@ index 4b06f8579..46141ac4d 100644
                                              (cudaStream_t) copy_stream);
                  } else {
                      err = cudaMemcpyAsync(d, hsrc.base + t.src_off, t.expert_bytes, hsrc.kind,
-@@ -10276,6 +11167,7 @@ static int stage_bulk_form(int device) {
+@@ -10276,6 +11209,7 @@ static int stage_bulk_form(int device) {
                  (void) cudaFree(t.prs_dev);
                  t.prs_dev = nullptr;
              }
@@ -19279,7 +19326,7 @@ index 4b06f8579..46141ac4d 100644
                  (void) cudaGetLastError();
                  t.prs_dev = nullptr;
                  return false;
-@@ -10284,19 +11176,24 @@ static int stage_bulk_form(int device) {
+@@ -10284,19 +11218,24 @@ static int stage_bulk_form(int device) {
              t.prs_gen = 0;
          }
          if (t.prs_gen != seq || t.prs_arena != (void *) t.arena || t.prs_slots != t.slots) {
@@ -19304,7 +19351,7 @@ index 4b06f8579..46141ac4d 100644
                                  cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) != cudaSuccess) {
                  (void) cudaGetLastError();
                  return false;
-@@ -10320,6 +11217,7 @@ static int stage_bulk_form(int device) {
+@@ -10320,6 +11259,7 @@ static int stage_bulk_form(int device) {
          }
  
          {
@@ -19312,7 +19359,7 @@ index 4b06f8579..46141ac4d 100644
              g_stage_ok++;
              g_stage_arena_bytes += resident * (int64_t) t.expert_bytes;
              g_stage_host_bytes  += ((int64_t) t.n_experts - resident) * (int64_t) t.expert_bytes;
-@@ -10336,6 +11234,7 @@ static int stage_bulk_form(int device) {
+@@ -10336,6 +11276,7 @@ static int stage_bulk_form(int device) {
          if (n++ < 6) {
              GGML_LOG_WARN("%s: no table matched dev=%d src=%p off=%zu width=%zu copies=%zu (tables=%zu) -> the "
                            "bounce path serves this upload\n", __func__, device, host_src, offset, width,
@@ -19320,7 +19367,7 @@ index 4b06f8579..46141ac4d 100644
          }
      }
      return false;
-@@ -10345,6 +11244,7 @@ static int stage_bulk_form(int device) {
+@@ -10345,6 +11286,7 @@ static int stage_bulk_form(int device) {
  // wip/apu-expert-gtt P5 -- PREFILL STREAMING: stream only what is not resident.
  //
  // On the arena tier a partially resident table cannot be served in place, so a prefill ubatch stages its used
@@ -19328,7 +19375,7 @@ index 4b06f8579..46141ac4d 100644
  // used-expert pruning: `ids` are read back, the used experts are grouped into runs of consecutive ids, and each
  // run is one `set_tensor_async` -- which on this tier is `moe_cache_upload_pageable`: a memcpy out of the
  // PAGEABLE model mapping into the per-table pinned bounce in `host_bytes` chunks, then one pinned H2D per
-@@ -10371,10 +11271,13 @@ static int stage_bulk_form(int device) {
+@@ -10371,10 +11313,13 @@ static int stage_bulk_form(int device) {
  // The discrete pool keeps its own body untouched -- `gate-host-pool.sh` is its gate.
  //
  // Ordering / correctness, each a trap from this campaign:
@@ -19342,7 +19389,7 @@ index 4b06f8579..46141ac4d 100644
  //   * the span ring is handed out ONE BUFFER PER IN-FLIGHT READ (`span_buf_acquire` only refuses a buffer whose
  //     copies have not drained, so `busy` MUST be set at acquisition, not at the H2D).  Getting this wrong gave
  //     every window in a call the SAME pinned buffer: the last read won and every H2D copied it -- measured as
-@@ -10385,6 +11288,7 @@ static int stage_bulk_form(int device) {
+@@ -10385,6 +11330,7 @@ static int stage_bulk_form(int device) {
  // served by the DESTINATION buffer -- the graph allocator gives a prefill graph ONE `input_cpy` per copy id for
  // every table (their lifetimes do not overlap), so the buffer a table writes in ubatch 2 holds the previous
  // ubatch's LAST table.  Measured: 113 owner changes over 117 calls, i.e. no expert ever survives a pass.  The
@@ -19350,7 +19397,7 @@ index 4b06f8579..46141ac4d 100644
  // ---------------------------------------------------------------------------------------------------------
  
  // A small PARALLEL reader for the spans: they are independent positional reads of one file, so N workers turn
-@@ -10399,6 +11303,8 @@ static int stage_bulk_form(int device) {
+@@ -10399,6 +11345,8 @@ static int stage_bulk_form(int device) {
  // job never waits for a helper to wake up.
  struct pf_job_t {
      pool_fd_t          fd   = -1;
@@ -19359,7 +19406,7 @@ index 4b06f8579..46141ac4d 100644
      char *             dst  = nullptr;
      bool               ok   = false;
      std::atomic<int> * left = nullptr;   // the batch this job belongs to (its `pending` counter)
-@@ -10406,6 +11312,7 @@ struct pf_job_t {
+@@ -10406,6 +11354,7 @@ struct pf_job_t {
      // defaults: it reads buffered, which is also what `MOE_EXPERT_GTT_PREFILL_FAULT` has always failed.
      bool               placement = false;   // a placement-fill job, not a prefill span
      bool               dio       = false;   // O_DIRECT (the alignment lives inside `pool_dio_read`)
@@ -19367,7 +19414,7 @@ index 4b06f8579..46141ac4d 100644
  };
  // DELIBERATELY LEAKED (a heap object behind a function-local pointer, replaced never): the reader threads live for
  // the process, and a static `std::condition_variable`/`std::mutex` would be DESTROYED by the runtime's exit
-@@ -10429,6 +11336,7 @@ static void pf_read_do(pf_job_t * job) {
+@@ -10429,6 +11378,7 @@ static void pf_read_do(pf_job_t * job) {
      // Diagnostic (`MOE_EXPERT_GTT_PREFILL_FAULT=1`): make EVERY span read fail, so every window takes the
      // per-expert source.  The gate asserts the same text and no GPU fault: a coalesced read that fails must be a
      // slowdown, never a wrong byte.  A PLACEMENT job is not a span -- the knob describes the prefill stream's
@@ -19375,7 +19422,7 @@ index 4b06f8579..46141ac4d 100644
      static const bool fault = getenv("MOE_EXPERT_GTT_PREFILL_FAULT") != nullptr;
      if (job->placement) {
          job->ok = job->dio ? pool_dio_read(job->fd, job->dst, job->len, job->off, job->align)
-@@ -10471,6 +11379,7 @@ static void pf_read_pool(int helpers) {
+@@ -10471,6 +11421,7 @@ static void pf_read_pool(int helpers) {
  }
  
  static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pending) {
@@ -19383,7 +19430,7 @@ index 4b06f8579..46141ac4d 100644
      if (jobs.empty()) {
          return;
      }
-@@ -10539,15 +11448,25 @@ static int pool_run_reads(pool_fd_t fd, bool dio, size_t align, pool_read_job *
+@@ -10539,15 +11490,25 @@ static int pool_run_reads(pool_fd_t fd, bool dio, size_t align, pool_read_job *
      } else {
          // The persistent pool: `pf_read_pool(qd - 1)` helpers plus the caller, which drains the queue as one of
          // the readers (`pf_read_wait`), so a short batch costs no wake-up and no thread.
@@ -19409,7 +19456,7 @@ index 4b06f8579..46141ac4d 100644
              if (!jobs[i].ok) {
                  bad++;
              }
-@@ -10573,8 +11492,10 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
+@@ -10573,8 +11534,10 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
      // The placement fill opens its OWN handle and closes it again (the O_DIRECT bit lives in the open flags; an
      // O_DIRECT fd left behind would make a later DEMAND fill's unaligned `pread` fail with EINVAL).
      bool place_dio = pool_bulk_fill_dio() && pool_file_io_available();
@@ -19420,7 +19467,7 @@ index 4b06f8579..46141ac4d 100644
          static bool warned_bulk = false;
          if (!warned_bulk) {
              warned_bulk = true;
-@@ -10582,11 +11503,13 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
+@@ -10582,11 +11545,13 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
                            "the expert set also lands in the page cache.  The bytes are unchanged; the run needs "
                            "that much more free RAM until the fill finishes (MOE_HOST_POOL_PLACEMENT_MODE is "
                            "the arm).\n",
@@ -19434,7 +19481,7 @@ index 4b06f8579..46141ac4d 100644
      pool_fd_align(pfd, &place_align);
      // with the same reserve), so a batch and a serial fill place the same experts in the same slots.  Marking the
      // slot's expert now is what keeps the next pick from handing it out again; `slot_state` stays 0 (not
-@@ -10594,6 +11517,9 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
+@@ -10594,6 +11559,9 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
      std::vector<pool_read_job> jobs;
      std::vector<int>           exps;
      std::vector<int>           slots;
@@ -19444,7 +19491,7 @@ index 4b06f8579..46141ac4d 100644
      for (int i = 0; i < n; i++) {
          const int32_t e = want[i];
          if (e < 0 || e >= p.n_experts) {
-@@ -10606,25 +11532,36 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
+@@ -10606,25 +11574,36 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
          if (slot < 0) {
              break;
          }
@@ -19481,7 +19528,7 @@ index 4b06f8579..46141ac4d 100644
      return filled;
  }
  
-@@ -10661,18 +11598,22 @@ struct pf_win_t {
+@@ -10661,18 +11640,22 @@ struct pf_win_t {
  // start part-way into the ring buffer (`skip`).  A GGUF offset is only `general.alignment` (32 B) aligned, so
  // without that round-out EVERY direct span is short and silently falls back to the per-expert source -- measured
  // 23 985 coalesced span(s)`, `fallback 24 486.7 MiB`, hook 10 253 ms against 3 146 ms on the buffered arm.  The
@@ -19504,7 +19551,7 @@ index 4b06f8579..46141ac4d 100644
      // A deque: the batch holds an atomic (so it is neither copyable nor movable), and its address is what the
      // jobs' `left` pointers point at -- a vector would move it on growth.  Only TWO batches are ever in flight,
      // which is what keeps the ring from being drained up front (see `span_buf_acquire`: a buffer is only handed
-@@ -10680,12 +11621,21 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+@@ -10680,12 +11663,21 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
      // busy, and the next batch's acquire either finds free ones or grows the ring).
      struct pf_batch_t {
          std::vector<pf_job_t>     jobs;
@@ -19526,7 +19573,7 @@ index 4b06f8579..46141ac4d 100644
              span_buf_t * sb = span_buf_acquire(device, len, align);
              if (sb == nullptr || blen > sb->cap) {
                  g_pf_span_fallback++;
-@@ -10716,11 +11666,16 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+@@ -10716,11 +11708,16 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
          if (!verify || !g_pf_verify_silent.empty()) {
              return;
          }
@@ -19543,7 +19590,7 @@ index 4b06f8579..46141ac4d 100644
              g_pf_verify_silent = why;
              GGML_LOG_ERROR("%s: PREFILL READ MISMATCH %s\n", __func__, why);
          }
-@@ -10729,10 +11684,12 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+@@ -10729,10 +11726,12 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
      // Pipeline: submit batch k+1, then issue batch k's H2Ds, so the reads and the copies overlap.
      auto issue = [&](pf_batch_t & b) -> cudaError_t {
          cudaError_t err = cudaSuccess;
@@ -19556,7 +19603,7 @@ index 4b06f8579..46141ac4d 100644
              err = cudaMemcpyAsync(w.dst, b.jobs[i].dst + b.skip[i], len, cudaMemcpyHostToDevice, st);
              if (err == cudaSuccess) {
                  g_pf_span_bytes += (int64_t) b.blen[i];   // what the span REALLY read (see the plan above)
-@@ -10750,11 +11707,13 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+@@ -10750,11 +11749,13 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
          return err;
      };
      cudaError_t err = cudaSuccess;
@@ -19570,7 +19617,7 @@ index 4b06f8579..46141ac4d 100644
              inflight.emplace_back();
              make_batch(inflight.back());
              pf_read_submit(inflight.back().jobs, inflight.back().pending);
-@@ -10763,6 +11722,7 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+@@ -10763,6 +11764,7 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
          const int64_t t_rw = ggml_time_us();
          pf_read_wait(cur.pending);
          g_pf_read_us += ggml_time_us() - t_rw;
@@ -19578,7 +19625,7 @@ index 4b06f8579..46141ac4d 100644
              if (cur.jobs[i].ok) {
                  const pf_win_t & w = wins[cur.win[i]];
                  verify_span(w.e, w.n, cur.jobs[i].dst + cur.skip[i]);
-@@ -10796,6 +11756,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10796,6 +11798,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
          return false;
      }
      // The span read IS the buffered transport: with the coalesced span off the pair is the measured -41 % arm
@@ -19586,7 +19633,7 @@ index 4b06f8579..46141ac4d 100644
      if (!g_pool_stage_span || !pool_file_io_available()) {
          return false;
      }
-@@ -10817,10 +11778,12 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10817,10 +11820,12 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
          return false;
      }
      const int id = kit->second;
@@ -19599,7 +19646,7 @@ index 4b06f8579..46141ac4d 100644
      if (t.device != device || t.slots <= 0 || t.fill_failed || t.arena == nullptr ||
          t.n_experts <= 0 || t.expert_bytes == 0) {
          g_pf_declined++;
-@@ -10829,6 +11792,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10829,6 +11834,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
                     t.arena == nullptr ? "this table has no arena" : "device / geometry mismatch");
          return false;
      }
@@ -19607,7 +19654,7 @@ index 4b06f8579..46141ac4d 100644
      if (expert_bytes != t.expert_bytes || t.n_slices != 0 || t.host_pitch != 0 || t.src_off != 0 ||
          t.host_bytes != t.expert_bytes || !table_master_pageable(t) || !t.src_known || t.src_path.empty()) {
          g_pf_declined++;
-@@ -10847,7 +11811,11 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10847,7 +11853,11 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
      // `used` is the scheduler's own bitset (the exact set its copy would have moved), so it is validated and it is
      // the same set under every arm.  `map[e]` is only ever asked "is this expert resident": a slot (>= 0), or -1.
      const int n_experts = t.n_experts;
@@ -19619,7 +19666,7 @@ index 4b06f8579..46141ac4d 100644
          }
      }
  
-@@ -10855,11 +11823,13 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10855,11 +11865,13 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
      char * dst = (char *) weight_cpy->data;
      int64_t n_used_experts = 0, n_resident = 0;
      for (int e = 0; e < n_experts; e++) {
@@ -19633,7 +19680,7 @@ index 4b06f8579..46141ac4d 100644
              n_resident++;
          }
      }
-@@ -10876,13 +11846,16 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10876,13 +11888,16 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
      if (head_pad > 0) {
          int e = 0;
          while (e < n_experts) {
@@ -19650,7 +19697,7 @@ index 4b06f8579..46141ac4d 100644
                      cudaSuccess) {
                      (void) cudaGetLastError();
                      g_pf_fail++;
-@@ -10897,6 +11870,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10897,6 +11912,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
      // ---- the read: one coalesced span per maximal run of USED and MISSING experts --------------------------
      // A run is contiguous in the FILE (`src_offs + e*host_bytes`) AND in the DESTINATION (`dst + e*expert_bytes`),
      // so a span costs one pread and one H2D.  The bytes, the destination layout and the start arm are the
@@ -19658,7 +19705,7 @@ index 4b06f8579..46141ac4d 100644
      //
      // A RUN IS "USED AND MISSING", NOT "NOT RESIDENT".  `map[]` above holds a slot only for an expert that is
      // BOTH used by this ubatch AND resident, so `map[e] < 0` on its own means "not (used && resident)" -- it
-@@ -10920,14 +11894,17 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10920,14 +11936,17 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
      }
      std::vector<pf_win_t> wins;
      for (int e = 0; e < n_experts; ) {
@@ -19676,7 +19723,7 @@ index 4b06f8579..46141ac4d 100644
              s += n;
          }
          e = run_end;
-@@ -10939,10 +11916,13 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10939,10 +11958,13 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
          g_pf_fail++;
          return false;   // the caller's own copy overwrites everything this wrote
      }
@@ -19690,7 +19737,7 @@ index 4b06f8579..46141ac4d 100644
          }
      }
      int64_t read_b = 0, arena_b = 0, fallback_b = 0;
-@@ -10950,11 +11930,16 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -10950,11 +11972,16 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
  
      // ---- the rest: arena D2D, then the per-expert fallback ---------------------------------------------------
      for (int e = 0; e < n_experts && err == cudaSuccess; e++) {
@@ -19707,7 +19754,7 @@ index 4b06f8579..46141ac4d 100644
                                    t.expert_bytes, cudaMemcpyDeviceToDevice, st);
              if (err == cudaSuccess) {
                  arena_b += (int64_t) t.expert_bytes;
-@@ -11018,11 +12003,13 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -11018,11 +12045,13 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
  // used set into the scheduler's split-input copy: measured 30 060.5 MiB of D2D out of the arena for a 38-token
  // prompt against 1 578.6 MiB really read from storage.  The per-pass cost is `O(used)`, not `O(missing)`.
  //
@@ -19721,7 +19768,7 @@ index 4b06f8579..46141ac4d 100644
  // own `slot_land` slots (a slot a previous prefill pass filled that decode has never asked for); when neither is
  // available the table DECLINES and keeps the scheduler's copy.  A landing expert decode does reach is promoted at
  // the hit.  With no eviction there is nothing for the heat prior to rank, so this arm takes no ranking decision;
-@@ -11036,6 +12023,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+@@ -11036,6 +12065,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
  // key the consumer resolves this table by.  Caller holds `g_mutex` and has made the table's device current.
  static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weight_cpy, int device,
                                 const int32_t * ids, int64_t n_used, int64_t n_tok,
@@ -19729,7 +19776,7 @@ index 4b06f8579..46141ac4d 100644
      const auto decline = [](const char * why) {
          g_pfip_declined++;
          pf_decline(why);
-@@ -11075,27 +12063,37 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11075,27 +12105,37 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
      const cudaStream_t st   = stream != nullptr ? (cudaStream_t) stream : (cudaStream_t) 0;
  
      // ---- the routing, and the slot every used expert either has or needs ----------------------------------
@@ -19767,7 +19814,7 @@ index 4b06f8579..46141ac4d 100644
          }
          // The placement ladder, in policy order:
          //   1. an EMPTY slot                      -- free room, nothing is disturbed;
-@@ -11109,47 +12107,68 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11109,47 +12149,68 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
          // and when it does not hold the table declines and keeps the scheduler's copy.
          std::vector<int> pick;   // free slots, landing slots, then reclaimable residents
          for (int s = 0; s < t.slots; s++) {
@@ -19836,7 +19883,7 @@ index 4b06f8579..46141ac4d 100644
              t.count[miss[i]]        = 0;   // not decode demand: the LFRU's first choice once it competes
              t.last[miss[i]]         = 0;   // ... and the oldest, so a tie breaks toward it too
              slot_of[miss[i]]        = s;
-@@ -11159,13 +12178,19 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11159,13 +12220,19 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
          // One coalesced read per run that is contiguous in the FILE and in the ARENA.  The slots are handed out
          // in ascending expert order, so a missing run normally lands in a run too and the window is a span.
          std::vector<pf_win_t> wins;
@@ -19856,7 +19903,7 @@ index 4b06f8579..46141ac4d 100644
              }
              t.slot_dirty = true;
              g_write_seq++;
-@@ -11203,6 +12228,8 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11203,6 +12270,8 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
          }
          t.slot_dirty = true;
          g_write_seq++;   // the staging snapshots (`prs`/`gprs`) rebuild from the map
@@ -19865,7 +19912,7 @@ index 4b06f8579..46141ac4d 100644
      }
  
      // ---- the remap: `remap[tok*n_used + j] = slot_of[ids[tok][j]]`, contiguous (the consumer's shape) -------
-@@ -11218,6 +12245,7 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11218,6 +12287,7 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
              return decline("the stream would not drain to grow the remap staging");
          }
          void * nd = nullptr;
@@ -19873,7 +19920,7 @@ index 4b06f8579..46141ac4d 100644
              (void) cudaGetLastError();
              return decline("the remap staging could not be grown for a prefill-width routing");
          }
-@@ -11228,11 +12256,17 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11228,11 +12298,17 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
          t.remap_cap = cap;
          g_write_seq++;
      }
@@ -19891,7 +19938,7 @@ index 4b06f8579..46141ac4d 100644
                          cudaMemcpyHostToDevice, st) != cudaSuccess) {
          (void) cudaGetLastError();
          return decline("the remap staging upload failed");
-@@ -11248,10 +12282,14 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11248,10 +12324,14 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
      const int64_t head_pad = t.expert_bytes < 512 ? (int64_t) t.expert_bytes : 512;
      if (head_pad > 0) {
          for (int e = 0; e < n_experts; e++) {
@@ -19906,7 +19953,7 @@ index 4b06f8579..46141ac4d 100644
                                  st) != cudaSuccess) {
                  (void) cudaGetLastError();
                  g_pfip_fail++;
-@@ -11273,12 +12311,15 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11273,12 +12353,15 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
      }
      int64_t used_n = 0;
      for (int e = 0; e < n_experts; e++) {
@@ -19922,7 +19969,7 @@ index 4b06f8579..46141ac4d 100644
      }
      return true;
  }
-@@ -11293,7 +12334,9 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+@@ -11293,7 +12376,9 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
  //   * under `-sm tensor` the Meta `moe_cache_update` declines every prefill width, so a prefill-only run
  //     never observed its table set at all.
  // Registration is geometry-only, idempotent, and needs no routing, so it can run before the first ubatch.
@@ -19932,7 +19979,7 @@ index 4b06f8579..46141ac4d 100644
                              const struct ggml_backend_moe_slice * slices, int n_slices) {
      if (!g_enabled || weight == nullptr || weight->ne[2] < 1) {
          return -1;
-@@ -11305,7 +12348,12 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
+@@ -11305,7 +12390,12 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
      const int    n_experts    = (int) weight->ne[2];
      // `host_bytes` is the full host-master expert stride; `expert_bytes` is THIS device's slice, which
      // the op reads and the arena stores.  They are equal for an unsplit table (1 GPU / `-sm layer`).
@@ -19945,7 +19992,7 @@ index 4b06f8579..46141ac4d 100644
          if (split_axis == 0) {
              host_pitch = weight->nb[1];   // a strided axis-0 slice needs a 2-D fill
          }
-@@ -11363,6 +12411,7 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
+@@ -11363,6 +12453,7 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
          }
          if (!g_sized && g_size_at_prime && moe_cache_tables_complete_locked()) {
              GGML_LOG_INFO("%s: the host-expert table set is complete at registration (%d tables); arming "
@@ -19953,7 +20000,7 @@ index 4b06f8579..46141ac4d 100644
              g_alloc_priming = true;
              alloc_all_locked();
              g_alloc_priming = false;
-@@ -11373,6 +12422,8 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
+@@ -11373,6 +12464,8 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
  
  bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
                             const int32_t * ids, int64_t n_used, int64_t n_tok,
@@ -19962,7 +20009,7 @@ index 4b06f8579..46141ac4d 100644
                             const struct ggml_backend_moe_slice * slices, int n_slices) {
      g_routed_op_seen = true;
      // TODO #332: the first ROUTED op is the first moment a message is certainly not inside the `--fit`
-@@ -11397,11 +12448,15 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11397,11 +12490,15 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // prefill ubatch is not traced from here: its ids never reach this hook under the default staging, so
      // the PREFILL records come from the device entry (`moe_cache_heat_observe`) instead.
      if (g_trace_on && !g_trace_stopped && n_tok <= MOE_EXPERT_CACHE_MAX_TOK) {
@@ -19978,7 +20025,7 @@ index 4b06f8579..46141ac4d 100644
      }
      const int table = moe_cache_register_host(weight, weight_cpy, device, slice_off, split_axis, slices, n_slices);
      if (table < 0) {
-@@ -11409,6 +12464,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11409,6 +12506,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      }
      std::lock_guard<std::mutex> lock(g_mutex);
      table_t & t = g_tables[table];
@@ -19986,7 +20033,7 @@ index 4b06f8579..46141ac4d 100644
      // device the copies run on.  `cudaMemcpyAsync`/`cudaMemcpy2DAsync` -- and the `cudaHostAlloc` bounce
      // allocation a pageable master needs -- resolve against the CURRENT device, while the table, its arena
      // and the stream all belong to `t.device`.  The scheduler does not make the backend's device current
-@@ -11433,6 +12489,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11433,6 +12531,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
          }
      }
      device_guard dg_fill(t.device);
@@ -19994,7 +20041,7 @@ index 4b06f8579..46141ac4d 100644
      if (t.fill_failed) {
          // issue #274: this table's fills have failed, so it has no arena it can serve from.  Decline BEFORE
          // would read an arena that was never filled.
-@@ -11449,13 +12506,17 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11449,13 +12548,17 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // upload is intercepted before this hook, so the tally is inert there - see the campaign README.
      if (n_tok > MOE_EXPERT_CACHE_MAX_TOK) {
          if (g_prefill_seed && !g_sized && t.n_experts > 0) {
@@ -20012,7 +20059,7 @@ index 4b06f8579..46141ac4d 100644
                      }
                  }
              }
-@@ -11467,14 +12528,17 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11467,14 +12570,17 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
          // `remap_n_used` at 0, so the op reads the scheduler's copy exactly as before this existed, and the P5
          // span staging below then decides whether IT wants the ubatch.
          //
@@ -20030,7 +20077,7 @@ index 4b06f8579..46141ac4d 100644
      }
  
      // TODO #64.1: the first decode-band pass after a prefill is the moment the prompt's routing is known
-@@ -11507,6 +12571,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11507,6 +12613,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      if (t.device >= 0 && t.device != device && t.allocated) {
          const int    old_device   = t.device;
          const int    old_slots    = t.slots;
@@ -20038,7 +20085,7 @@ index 4b06f8579..46141ac4d 100644
          void *       old_arena    = t.arena;
          void *       old_remap    = t.remap_dev;
          devremap_free_locked(t);
-@@ -11557,6 +12622,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11557,6 +12664,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // that keeps the original narrow-band rule.
      if (g_slots_hint <= 0) {
          if (!g_sized) {
@@ -20046,7 +20093,7 @@ index 4b06f8579..46141ac4d 100644
              // `mapped - boundary`, and the boundary carries the WIDE prefill work layout while that layout
              // is live.  Without this guard the sizing fires on the SECOND prefill UBatch (the first one
              // only primes the tables), i.e. before the drop releases the wide layout, and the cache is
-@@ -11593,6 +12659,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11593,6 +12701,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
  
      if (t.remap_dev == nullptr) {
          const int64_t cap = (int64_t) t.n_experts * 8;
@@ -20054,7 +20101,7 @@ index 4b06f8579..46141ac4d 100644
              t.remap_cap = cap;
          } else {
              (void) cudaGetLastError();
-@@ -11600,11 +12667,13 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11600,11 +12709,13 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
          }
      }
      if (t.remap_dev == nullptr || n_used * n_tok > t.remap_cap) {
@@ -20068,7 +20115,7 @@ index 4b06f8579..46141ac4d 100644
      if (t.arena == nullptr) {
          g_decline_all++;
          return false;
-@@ -11615,13 +12684,18 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11615,13 +12726,18 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // `ids` is now a strided view (the scheduler fetched the raw tensor bytes), so index it with
      // the tensor's own strides rather than assuming a contiguous `n_used x n_tok` block.
      const auto id_at = [&](int64_t tok, int64_t j) -> int32_t {
@@ -20087,7 +20134,7 @@ index 4b06f8579..46141ac4d 100644
      for (int64_t tok = 0; tok < n_tok; tok++) {
          for (int64_t j = 0; j < n_used; j++) {
              const int32_t e = id_at(tok, j);
-@@ -11633,17 +12707,27 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11633,17 +12749,27 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
          }
      }
  
@@ -20115,7 +20162,7 @@ index 4b06f8579..46141ac4d 100644
                      g_heat_dirty = true;
                  }
              }
-@@ -11670,9 +12754,11 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11670,9 +12796,11 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // used to be able to evict an earlier one (its freshly-seeded count is the smallest), which is what
      // left an earlier position pointing at a slot a later fill had refilled; the two-pass remap below
      // fixes the value, and the protection makes the success/failure of this hook CONSTANT per table
@@ -20127,7 +20174,7 @@ index 4b06f8579..46141ac4d 100644
      }
  
      // issue #274 follow-up (@briansp2020): a fill can fail DURING the pass above, and that is the moment the
-@@ -11699,13 +12785,16 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11699,13 +12827,16 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
              const int32_t e = id_at(tok, j);
              const auto it = t.expert_slot.find(e);
              if (it != t.expert_slot.end()) {
@@ -20144,7 +20191,7 @@ index 4b06f8579..46141ac4d 100644
                  g_cold_reaches++;
              } else {
                  all = false;   // evicted and not re-admitted, or slots == 0: fall back
-@@ -11721,9 +12810,12 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11721,9 +12852,12 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // hook could overwrite the remap before this graph's op reads it (observed as stale remaps under
      // eviction pressure).  The source is a persistent table member and the scheduler synchronizes the
      // backend before the next hook, so the async read does not race.
@@ -20157,7 +20204,7 @@ index 4b06f8579..46141ac4d 100644
          }
      }
      t.remap_n_used = n_used;
-@@ -11734,10 +12826,12 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -11734,10 +12868,12 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
  }
  
  // ---- Sync-free decode device remap (GGML_MOE_DEVREMAP) ------------------------------------------------------------
@@ -20170,7 +20217,7 @@ index 4b06f8579..46141ac4d 100644
  #define MOE_DEVREMAP_MAX_JOBS 4
  struct moe_devremap_jobs {
      const int32_t * map[MOE_DEVREMAP_MAX_JOBS];
-@@ -11800,6 +12894,8 @@ static bool devremap_alloc_locked(table_t & t) {
+@@ -11800,6 +12936,8 @@ static bool devremap_alloc_locked(table_t & t) {
      device_guard dg(t.device);
      t.dr_device = t.device;
      t.dr_cap    = t.remap_cap;
@@ -20179,7 +20226,7 @@ index 4b06f8579..46141ac4d 100644
      if (cudaMalloc((void **) &t.dr_map_dev, mb) != cudaSuccess ||
          cudaHostAlloc((void **) &t.dr_map_host, mb, cudaHostAllocPortable) != cudaSuccess ||
          cudaHostAlloc((void **) &t.dr_lag_host, lb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
-@@ -11837,6 +12933,7 @@ static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok,
+@@ -11837,6 +12975,7 @@ static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok,
             (t.dr_device < 0 || (t.dr_device == device && t.dr_cap == t.remap_cap));
  }
  
@@ -20187,7 +20234,7 @@ index 4b06f8579..46141ac4d 100644
  static bool devremap_prep_locked(table_t & t, void * stream) {
      if (t.dr_device < 0 && !devremap_alloc_locked(t)) {
          return false;
-@@ -11854,9 +12951,14 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+@@ -11854,9 +12993,14 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
      if (t.dr_lag_n > 0) {
          const int n = (int) t.dr_lag_n;
          t.dr_lag_n = 0;
@@ -20202,7 +20249,7 @@ index 4b06f8579..46141ac4d 100644
                  }
              }
          }
-@@ -11893,12 +12995,16 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+@@ -11893,12 +13037,16 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
          }
          if (pool != nullptr) {
              int n_cold = 0;
@@ -20219,7 +20266,7 @@ index 4b06f8579..46141ac4d 100644
                  static bool warned = false;
                  if (!warned) {
                      warned = true;
-@@ -11910,11 +13016,13 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+@@ -11910,11 +13058,13 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
                  return false;
              }
          }
@@ -20233,7 +20280,7 @@ index 4b06f8579..46141ac4d 100644
                              cudaMemcpyHostToDevice, s) != cudaSuccess) {
              (void) cudaGetLastError();
              t.dr_map_ok = false;
-@@ -11941,6 +13049,8 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+@@ -11941,6 +13091,8 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
      }
      std::lock_guard<std::mutex> lock(g_mutex);
      const auto it = g_dr_key_to_id.find({ (const void *) weight, device });
@@ -20242,7 +20289,7 @@ index 4b06f8579..46141ac4d 100644
      }
      const int id = it->second;
      table_t & t = g_tables[id];
-@@ -12006,6 +13116,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+@@ -12006,6 +13158,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
      add_job(t, id);
      // The layer's other tables on this device read the same routing (gate / up / down): serve them in this launch.
      if (g_devremap_batch && t.layer >= 0) {
@@ -20250,7 +20297,7 @@ index 4b06f8579..46141ac4d 100644
              table_t & u = g_tables[k];
              if (k == id || u.layer != t.layer || u.device != device || u.n_experts != t.n_experts ||
                  u.dr_last_ids != ids->data || u.dr_last_stream != stream ||
-@@ -12049,6 +13160,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+@@ -12049,6 +13202,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
  }
  
  bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
@@ -20258,7 +20305,7 @@ index 4b06f8579..46141ac4d 100644
      if (!g_enabled || !g_cold_uva || arena == nullptr) {
          return false;
      }
-@@ -12057,6 +13169,7 @@ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+@@ -12057,6 +13211,7 @@ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
          if (t.arena == arena && t.slots > 0 && t.host_dev == nullptr) {
              // MOE_HOST_POOL_COLD: a pool-backed table's cold region is the pinned pool, indexed by pool slot.
              // `pool_cold_geometry_ok` is the SAME predicate the host-side decision uses, and the slice offset
@@ -20266,7 +20313,7 @@ index 4b06f8579..46141ac4d 100644
              host_pool_t * p = table_pool_locked(t);
              if (pool_cold_geometry_ok(t, p)) {
                  *cold_base = (char *) p->base_dev + t.src_off;
-@@ -12115,6 +13228,7 @@ static bool moe_cache_width_serves_in_place(int64_t n_tok) {
+@@ -12115,6 +13270,7 @@ static bool moe_cache_width_serves_in_place(int64_t n_tok) {
  
  bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy, int device,
                           void ** arena, int64_t * n_slots,
@@ -20274,7 +20321,7 @@ index 4b06f8579..46141ac4d 100644
      if (!g_enabled || weight_cpy == nullptr) {
          return false;
      }
-@@ -12141,6 +13255,7 @@ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy,
+@@ -12141,6 +13297,7 @@ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy,
      if (t.fill_failed) {
          return false;   // issue #274: never hand out the arena of a table whose fills have failed
      }
@@ -20282,7 +20329,7 @@ index 4b06f8579..46141ac4d 100644
      // raw routing ids and no remap (and no per-token host routing readback) is needed.  AT ANY WIDTH
      // (r258, TODO #133): the arena is byte-for-byte the table (`slot e` holds expert `e` at the same
      // strides), so a prefill op can read it in place exactly like a decode op; the old band restriction
-@@ -12159,6 +13274,7 @@ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy,
+@@ -12159,6 +13316,7 @@ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy,
          if (n_tok)        *n_tok        = 0;
          return true;
      }
@@ -20290,7 +20337,7 @@ index 4b06f8579..46141ac4d 100644
      // remap was published for a PREFILL-width routing by `pf_in_place_locked` (TODO #317): then the remap IS a
      // prefill routing, `remap_n_used`/`remap_n_tok` match the op's shape (the caller re-checks it), and the
      // slots it names are the ones that routing was admitted into.  Every other prefill op is refused here: a
-@@ -12185,6 +13301,7 @@ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy,
+@@ -12185,6 +13343,7 @@ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy,
  // the hook and the consumer's launch -- `moe_cache_evict_slab_range` runs from inside a graph's execution,
  // because an op's workspace allocation can move the work boundary -- and then `moe_cache_get_table` declines
  // a table whose copy was never written.  The consumer would read whatever the buffer held: a stale copy of a
@@ -20298,7 +20345,7 @@ index 4b06f8579..46141ac4d 100644
  // memory (a degenerate one, `TODO` #335).
  //
  // So the PROMISE is tracked per table (`taken_cpy`) and repaired here: the consumer calls this when the
-@@ -12215,7 +13332,9 @@ size_t moe_cache_repair_copy(const ggml_tensor * weight_cpy, int device, void *
+@@ -12215,7 +13374,9 @@ size_t moe_cache_repair_copy(const ggml_tensor * weight_cpy, int device, void *
      if (t.host == nullptr || t.expert_bytes == 0 || t.n_experts <= 0) {
          return 0;
      }
@@ -20308,7 +20355,7 @@ index 4b06f8579..46141ac4d 100644
          static bool warned = false;
          if (!warned) {
              warned = true;
-@@ -12226,7 +13345,10 @@ size_t moe_cache_repair_copy(const ggml_tensor * weight_cpy, int device, void *
+@@ -12226,7 +13387,10 @@ size_t moe_cache_repair_copy(const ggml_tensor * weight_cpy, int device, void *
          }
          return 0;
      }
@@ -20319,7 +20366,7 @@ index 4b06f8579..46141ac4d 100644
              done += stride;
          }
      }
-@@ -12254,6 +13376,7 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
+@@ -12254,6 +13418,7 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
          void *    a  = nullptr;
          void *    rm = nullptr;
          int64_t   ns = 0, nu = 0, nt = 0;
@@ -20327,7 +20374,7 @@ index 4b06f8579..46141ac4d 100644
          if (w == nullptr || !moe_cache_get_table(op, w, device, &a, &ns, &eb, &rm, &nu, &nt)) {
              return false;
          }
-@@ -12321,6 +13444,7 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight,
+@@ -12321,6 +13486,7 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight,
              id = sit->second;
          }
      }
@@ -20335,7 +20382,7 @@ index 4b06f8579..46141ac4d 100644
          return false;
      }
      const table_t & t = g_tables[id];
-@@ -12332,8 +13456,10 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight,
+@@ -12332,8 +13498,10 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight,
  bool moe_cache_identity_locked(const ggml_tensor * weight, int device, int * out_id) {
      const auto it = g_key_to_id.find({ (const void *) weight, device });
      if (it == g_key_to_id.end()) {
@@ -20346,7 +20393,7 @@ index 4b06f8579..46141ac4d 100644
          return false;
      }
      const table_t & t = g_tables[id];
-@@ -12372,6 +13498,8 @@ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_
+@@ -12372,6 +13540,8 @@ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_
      // A partially-failed cache MUST fall back wholesale, exactly as the fusion guard assumes.  The guard
      // stands the cache-aware fusions down as soon as any table is unserveable (`!moe_cache_has_arena()`),
      // and the scheduler hook must agree: if it still took the input over, the scheduler would skip
@@ -20355,7 +20402,7 @@ index 4b06f8579..46141ac4d 100644
      // fault in `mul_mat_vec_q_moe` on an address inside a just-freed table arena).
      //
      // OPEN 2 slab: gate per TABLE.  The `identity` check below already requires THIS table's arena
-@@ -12379,6 +13507,7 @@ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_
+@@ -12379,6 +13549,7 @@ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_
      // guard is global (`moe_cache_has_arena()`), so a partial cache loses the fusions but keeps serving.
      int id = -1;
      void * fault_arena = nullptr;
@@ -20363,7 +20410,7 @@ index 4b06f8579..46141ac4d 100644
      {
          std::lock_guard<std::mutex> lock(g_mutex);
          if (!moe_cache_identity_locked(weight, device, &id)) {
-@@ -12391,6 +13520,7 @@ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_
+@@ -12391,6 +13562,7 @@ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_
          t.taken_cpy = weight_cpy;   // TODO #335/#336: the promise this hook makes to the scheduler
          if (g_takeover_fault && t.arena != nullptr && t.slots > 0) {
              fault_arena = t.arena;
@@ -20371,7 +20418,7 @@ index 4b06f8579..46141ac4d 100644
          }
      }
      if (fault_arena != nullptr) {
-@@ -12421,6 +13551,7 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+@@ -12421,6 +13593,7 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
      void *    arena = nullptr;
      void *    remap = nullptr;
      int64_t   ns = 0, nu = 0, nt = 0;
@@ -20379,7 +20426,7 @@ index 4b06f8579..46141ac4d 100644
      if (!moe_cache_get_table(op, src0, device, &arena, &ns, &eb, &remap, &nu, &nt)) {
          return false;
      }
-@@ -12432,12 +13563,14 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+@@ -12432,12 +13605,14 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
      if (gate != nullptr) {
          void *  ga = nullptr;
          int64_t gs = 0;
@@ -20394,7 +20441,7 @@ index 4b06f8579..46141ac4d 100644
      if (remap != nullptr && (nu != ids->ne[0] || nt != ids->ne[1])) {
          return false;
      }
-@@ -12452,6 +13585,7 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+@@ -12452,6 +13627,7 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
      if (remap != nullptr) {
          ids_cpy->data  = remap;
          ids_cpy->nb[0] = sizeof(int32_t);
@@ -20402,7 +20449,7 @@ index 4b06f8579..46141ac4d 100644
      }   // else: identity - keep the raw ids and their strides
      if (gate != nullptr) {
          *gate_cpy = *gate;
-@@ -12469,6 +13603,7 @@ void moe_cache_init(int device) {
+@@ -12469,6 +13645,7 @@ void moe_cache_init(int device) {
          if (!g_init_done) {
              g_init_done = true;
              // r233 (issue #278): a run-time kill switch for the pinned tier.  Setting `g_pinned_off` here is
@@ -20410,7 +20457,7 @@ index 4b06f8579..46141ac4d 100644
              // Applied even when the cache is disabled, so a later enable cannot outrun it.
              if (pinned_tier_disabled()) {
                  g_pinned_off     = true;
-@@ -12490,13 +13625,16 @@ void moe_cache_init(int device) {
+@@ -12490,13 +13667,16 @@ void moe_cache_init(int device) {
                  // r233 (issue #278): name the HIP runtime that is really loaded.  The driver's System32 copy
                  // and the ROCm/TheRock runtime behave differently enough on the pinned tier that a report
                  // without this line is ambiguous (see `ggml_hip_runtime_module_info`).
@@ -20427,7 +20474,7 @@ index 4b06f8579..46141ac4d 100644
                      if (from_system) {
                          GGML_LOG_WARN("%s: the loaded HIP runtime is the Windows display driver's copy (%s), "
                                        "not the ROCm/TheRock runtime shipped beside the executable.  On this "
-@@ -12507,6 +13645,7 @@ void moe_cache_init(int device) {
+@@ -12507,6 +13687,7 @@ void moe_cache_init(int device) {
                                        "runs the same arm clean.  Put the ROCm/TheRock runtime DLLs next to "
                                        "llama-server.exe.  To stay on this runtime and still run the "
                                        "host-expert path, set MOE_HOST_POOL_PIN=0 (pinned tier off; correct, "
@@ -20435,7 +20482,7 @@ index 4b06f8579..46141ac4d 100644
                      }
                  }
              }
-@@ -12519,6 +13658,7 @@ void moe_cache_init(int device) {
+@@ -12519,6 +13700,7 @@ void moe_cache_init(int device) {
  }
  
  // The whole exit census, printed under `g_mutex` by whichever teardown gets there first: the first
@@ -20443,7 +20490,7 @@ index 4b06f8579..46141ac4d 100644
  // the `atexit` hook below (a run with no teardown: `--help`, a signal, a crash handler).
  static void report_locked() {
      env_log_flush();   // TODO #332: last chance -- an env diagnostic must never be lost
-@@ -12555,6 +13695,7 @@ static void report_locked() {
+@@ -12555,6 +13737,7 @@ static void report_locked() {
      // bytes, so two runs whose numbers agree on `h`/`evictions` can still hold different LAYERS -- which is
      // exactly the state a residency-dependent report cannot otherwise name.  `MOE_EXPERT_CACHE_TABLES=1`
      // prints the per-layer residency map (slots/n_experts, `I` when a table of the layer is on the identity
@@ -20451,7 +20498,7 @@ index 4b06f8579..46141ac4d 100644
      // runs of a host-expert shape.
      if (moe_diag_tables() && !g_tables.empty()) {
          std::map<int, std::array<int64_t, 4>> by_layer;   // slots(min), n_experts, tables, identity
-@@ -12578,12 +13719,16 @@ static void report_locked() {
+@@ -12578,12 +13761,16 @@ static void report_locked() {
          GGML_LOG_INFO("%s: residency by layer (report-only: MOE_EXPERT_CACHE_TABLES=1): %s\n", __func__, map.c_str());
          std::string sd, ra;
          for (int l = 0; l < 512; l++) {
@@ -20468,7 +20515,7 @@ index 4b06f8579..46141ac4d 100644
                  ra += buf;
              }
          }
-@@ -12654,6 +13799,7 @@ static void report_locked() {
+@@ -12654,6 +13841,7 @@ static void report_locked() {
                            (double) g_pfip_us / 1000.0);
          }
          // wip/apu-expert-gtt P5: the prefill stream's census.  `used` is what the delivery's per-expert copy
@@ -20476,7 +20523,7 @@ index 4b06f8579..46141ac4d 100644
          // `arena` came from the GTT store by D2D, and `fallback` is the part the span reader could not serve.
          // `per pass` is the property the plan asks for: it must FALL after the first pass.
          if (g_pf_calls > 0 || g_pf_declined > 0 || g_pf_fail > 0) {
-@@ -12689,9 +13835,11 @@ static void report_locked() {
+@@ -12689,9 +13877,11 @@ static void report_locked() {
                  std::vector<int64_t> pr = g_report_snap.pf_reads;
                  std::sort(pr.begin(), pr.end());
                  const int64_t mn = pr.empty() ? 0 : pr.front();
@@ -20488,7 +20535,7 @@ index 4b06f8579..46141ac4d 100644
              }
          }
      }
-@@ -12753,6 +13901,7 @@ static void report_locked() {
+@@ -12753,6 +13943,7 @@ static void report_locked() {
          // plain run (it needs `-lv 4`/`-v`).  The pool is a tuning surface, so its summary must be visible.
          GGML_LOG_WARN("%s: host pool (L2): %zu tensors, %lld slots, %.1f MiB pinned; h=%.4f (%lld/%lld), "
                        "fills=%lld evictions=%lld\n",
@@ -20496,7 +20543,7 @@ index 4b06f8579..46141ac4d 100644
                        ptot > 0 ? (double) p_hits / (double) ptot : 0.0, (long long) p_hits, (long long) ptot,
                        (long long) p_fills, (long long) p_evict);
      }
-@@ -12851,11 +14000,14 @@ static void report_locked() {
+@@ -12851,11 +14042,14 @@ static void report_locked() {
              int64_t  n_expert_sl   = 0;
              std::vector<uint64_t> all_heat;
              for (const table_t & t : g_tables) {
@@ -20511,7 +20558,7 @@ index 4b06f8579..46141ac4d 100644
                      all_heat.push_back(v);
                      total_mass += v;
                      if (t.expert_slot.find(e) != t.expert_slot.end()) {
-@@ -12866,8 +14018,10 @@ static void report_locked() {
+@@ -12866,8 +14060,10 @@ static void report_locked() {
              if (!all_heat.empty() && total_mass > 0) {
                  std::sort(all_heat.begin(), all_heat.end(),
                            [](uint64_t a, uint64_t b) { return a > b; });
@@ -20522,7 +20569,7 @@ index 4b06f8579..46141ac4d 100644
                  }
                  GGML_LOG_INFO("%s: heat coverage (this session): the resident set holds %.2f%% of the routed "
                                "mass; a global top-%lld placement of the same slots would hold %.2f%% "
-@@ -12884,9 +14038,11 @@ static void report_locked() {
+@@ -12884,9 +14080,11 @@ static void report_locked() {
          struct heat_top_t { uint64_t v; int layer; const char * role; int e; };
          std::vector<heat_top_t> top(5, { 0ull, -1, "", -1 });
          for (const table_t & t : g_tables) {
@@ -20534,7 +20581,7 @@ index 4b06f8579..46141ac4d 100644
                  total += v;
                  experts++;
                  if (v > 0) {
-@@ -12902,6 +14058,7 @@ static void report_locked() {
+@@ -12902,6 +14100,7 @@ static void report_locked() {
          GGML_LOG_INFO("%s: heat (R2): total=%llu (persisted prior + this session), nonzero=%lld/%lld experts "
                        "over %zu tables\n",
                        __func__, (unsigned long long) total, (long long) nonzero, (long long) experts,
@@ -20542,7 +20589,7 @@ index 4b06f8579..46141ac4d 100644
          for (const heat_top_t & h : top) {
              if (h.v > 0) {
                  GGML_LOG_INFO("%s: heat top: layer=%d role=%s expert=%d count=%llu\n",
-@@ -12920,7 +14077,9 @@ static void report_locked() {
+@@ -12920,7 +14119,9 @@ static void report_locked() {
      }
  
      if (!g_stage_declined.empty()) {
@@ -20552,7 +20599,7 @@ index 4b06f8579..46141ac4d 100644
          // of decision) -- and once per RUN, because a declined table declines on every ubatch.
          const char * first_why = g_stage_declined.front().why.c_str();
          bool same_why = true;
-@@ -12937,17 +14096,21 @@ static void report_locked() {
+@@ -12937,17 +14138,21 @@ static void report_locked() {
              }
          }
          std::string tables;
@@ -20574,7 +20621,7 @@ index 4b06f8579..46141ac4d 100644
                        same_why ? first_why : "several reasons --", same_why ? "" : " each listed per table below",
                        tables.c_str());
          for (const stage_decline_t & d : g_stage_declined) {
-@@ -12991,6 +14154,8 @@ static void report_locked() {
+@@ -12991,6 +14196,8 @@ static void report_locked() {
          }
      }
      if (g_fill_direct_capture > 0) {
@@ -20583,7 +20630,7 @@ index 4b06f8579..46141ac4d 100644
          GGML_LOG_INFO("%s: direct slot fills DECLINED under stream capture: %lld (the bounce path served them)\n",
                        __func__, (long long) g_fill_direct_capture);
      }
-@@ -13028,6 +14193,7 @@ static void report_locked() {
+@@ -13028,6 +14235,7 @@ static void report_locked() {
      if (g_bounce_map_calls > 0) {
          // wip/host-read-transport: the same reads served by the MODEL MAPPING.  Print it beside the storage
          // line so the two arms of an A/B are both visible (a map arm has zero storage reads and would
@@ -20591,7 +20638,7 @@ index 4b06f8579..46141ac4d 100644
          GGML_LOG_INFO("%s: per-expert mapping reads (bounce): %lld reads, %.1f MiB, %.0f ms, %.1f MiB/s, "
                        "%.2f MiB/read\n",
                        __func__, (long long) g_bounce_map_calls,
-@@ -13168,9 +14334,13 @@ void moe_cache_selftest() {
+@@ -13168,9 +14376,13 @@ void moe_cache_selftest() {
      }
  
      const int    n_experts = 16;
@@ -20605,7 +20652,7 @@ index 4b06f8579..46141ac4d 100644
          }
      }
  
-@@ -13203,11 +14373,14 @@ void moe_cache_selftest() {
+@@ -13203,11 +14415,14 @@ void moe_cache_selftest() {
          for (int s = 0; s < t.slots; s++) {
              const int32_t e = t.slot_expert[s];
              if (e < 0) { continue; }

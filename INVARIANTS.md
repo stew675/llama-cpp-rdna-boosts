@@ -5427,3 +5427,49 @@ tables kept in `archive/work/issue-401-403-rdna3-text/`).
 
 **Record.** `patches/README.md` block `0014`; `CONTRIBUTORS.md` (issue #400, @martino2k6); `WORKLOG.md` 261202.006;
 GitHub issue #400.
+
+## r407 (2026-12-02, issue #398, `WORKLOG.md` 261202.008) — a device-built bitmap that the NEXT kernel trusts is a correctness dependency, and its memory TYPE is part of the contract
+
+1. **The used-expert bitmap is not an optimisation that can fail safely.**  `moe_cache_gather_mask_kernel`
+   builds it with `atomicOr` and `moe_cache_gather_kernel` reads one word per block on the SAME stream; a block
+   whose bit is clear returns without copying its expert's chunk, so a LOST bitmap does not cost time, it serves
+   stale bytes to the next layer (`ffn_moe_down-*` in the reported instance) and the model emits NaN from the
+   first token after the corrupt prefill.  It crosses exactly one kernel boundary, so the memory model says the
+   build is visible; on gfx1201 + Windows + HIP it intermittently is not (about 1 start in 4 on the reporter's
+   90k / `-ub 8192` / mirror-pool shape, and the loss lands inside or up to ~2 ms after the mask kernel while
+   async-input batch uploads are pending on the other stream).
+2. **It is a coherence problem, not a logic bug, and the memory TYPE is the discriminator.**  Measured by the
+   reporter (r381, Windows, gfx1201), interleaved: host-issued writes to the buffer ruled out (±4 KB watch over
+   every `memset`/`init`/`set`/async-input copy, 0 hits), stream order correct (`wall_clock64` stamps, no
+   reordering), ids and the batch kernel's argument struct intact (0 mismatching blocks over 915 batches x 16
+   runs), a private per-gather buffer still fails (6/8), `hipDeviceMallocUncached` still fails (1/4), and the
+   same 64 B allocated **fine-grained** never fails (14/14).  Anything that serialises the two streams
+   (`AMD_SERIALIZE_COPY`, `AMD_SERIALIZE_KERNEL`, `GGML_CUDA_ASYNC_INPUT=0`, `..._ASYNC_INPUT_BATCH=0`) also
+   cures it, which is why they are the workaround and not the fix (they cost 6 %+ and are global).
+3. **The fine-grained allocation costs nothing where the bug does not appear.**  On gfx1201 + Linux + ROCm 10.2
+   `hipExtMallocWithFlags(p, n, hipDeviceMallocFinegrained)` returns **VRAM**: `hipPointerGetAttributes` reads
+   `type == hipMemoryTypeDevice` and `allocationFlags == 0x1`, exactly like a `cudaMalloc` result (measured with
+   a standalone probe on this box).  The bitmap's real access pattern -- `n_experts * n_split` blocks each
+   reading ONE word, plus the 80-block build -- measures 4.3 / 12.7 us (n_split 4 / 32) fine-grained against
+   6.6 / 24.4 us coarse, on a launch whose floor is 920 / 6985 us, i.e. below the noise of the kernel it sits
+   in.  So the fix is platform-wide on HIP, not a Windows-only branch: there is nothing to localise when the
+   allocation type does not change where the bytes live.
+4. **The reporter's shape does NOT reproduce this on gfx1201 + Linux.**  Four fresh visits of the r406 tree at
+   the exact reproducer shape (Flash-Next GSQ-RCO IQ3_XXS, `-ncmoe 47`, `--host-experts pool`, mirror, 89 182
+   tokens, `-ub 8192`, `-np 2 --kv-unified`, cold heat prior) all read real text and 141 of 423 gathers served
+   by the bitmap; `scripts/gate-gather-mask.sh` passes.  So the gate pins the FIX's two properties (the memory
+   type and answer-neutrality), not the bug: a future cut that drops the flag would otherwise be invisible here.
+5. **`MOE_GATHER_MASK` is an exact fallback and must stay one.**  The scan and the bitmap select the same
+   expert set, so `MOE_GATHER_MASK=0`, `MOE_GATHER_MASK_FINE=0` and the default read byte-identical greedy text
+   (`166 chars 97a8c2a4929b` on the gate's arm), on both the pre-fix and the fixed build.  A text difference
+   between them would mean the used test is selecting a different set of experts, which is the corruption
+   itself, not a tolerance question.
+6. **A per-start prefill/decode spread on this box is not the #388 bimodality.**  Four consecutive visits of the
+   same shape read pp 2281 / 2407 / 2278 / 2415 t/s and decode 26.6 / 47.9 t/s on a 24-token generation, with
+   byte-identical text, byte-identical `SLAB_INIT`, pool layout, transport decision and fusion census, and the
+   difference alternates with the visit.  Nothing in the tree selects from it (the two logs are identical line
+   for line after normalisation), so treat it as host/`page-cache` phase noise when A/B-ing a sub-percent effect:
+   interleave the arms and use within-process repetitions (`llama-bench -r`), never one arm per visit.
+
+**Record.** `DIAGNOSTIC.md` §38 (`MOE_GATHER_MASK_FINE`), `scripts/gate-gather-mask.sh`, `patches/README.md`
+block `0012`, `CONTRIBUTORS.md` (@DanoPTT), `WORKLOG.md` 261202.008, GitHub issue #398.
