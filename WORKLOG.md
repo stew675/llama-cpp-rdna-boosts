@@ -34,15 +34,19 @@ of the SAME build read **RMS Δp 3.752 % / same-top-p 96.98 %**.  That is not a 
   FIXME).  So at `graph_optimize` time the predicate said "this destination IS the state row" for *every* 3*C
   destination; `gdn_conv_snap_safe()` then saw `overlap(dst, x)` true, returned false, `m.snap` was false, and the
   `!m.snap` rule at the end of `gdn_conv_check` **declined the whole match**.  Measured: the pre-allocation matcher
-  (`ggml_cuda_gdn_conv_pattern_at_concat`) read `pattern=0` on every CONCAT of every graph, so the conv fold
-  registered **no alloc deps at all** -- under any split, not only the tensor one.  The compute-time matcher runs
+  (`ggml_cuda_gdn_conv_pattern_at_concat`) read `pattern=0` on **every** CONCAT of the tensor-split graphs, so the conv
+  fold registered **no alloc deps at all** there.  The rule is split-specific, and that is why the report only ever
+  reproduced under `-sm tensor`: forcing the pre-fix pointer rules on for the `-sm layer` run of the same model reads
+  **396** pattern matches, the same 396 the fixed build reads, because a layer split has no Meta buffer to collapse the
+  pointers.  The compute-time matcher runs
   on the child's real pointers, took the fold, and the allocator was free to reuse `x`'s block: at `-c 2048`
   `conv_output_raw` and `conv_output_silu` sat at offset 165760, exactly `x`'s, and the kernel's 128-token tiles
   then raced (tile k reads the last three `x` columns of tile k-1, which tile k-1 had already written as `y`).
-* **The dep also ended one node too early even when it existed**: the fused kernel reads `x` / `state` while it
+* **The dep also ended one node too early even where it existed**: the fused kernel reads `x` / `state` while it
   writes the SILU (`conv_out`), so the dep must end at `conv_out`, not at the `SSM_CONV` (`conv_idx`) it elides.
   With the dep at `conv_idx`, `x` is freed before the SILU is allocated and gallocr may hand the SILU's block to
-  the very output the kernel is writing.
+  the very output the kernel is writing.  That half was LATENT under `-sm layer` (the deps were registered and the
+  measured layouts never picked that block) and live under the tensor split, where it had no deps to be latent in.
 
 The fix is three parts: a `live` parameter on the conv matcher (**the pre-allocation pass uses no pointer-based
 rule at all**; it must be a strict superset of the compute-time matchers, which is exactly what the alloc-deps

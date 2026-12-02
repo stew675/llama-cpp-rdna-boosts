@@ -5232,7 +5232,9 @@ they are broken (the arithmetic is right, the placement is not):
    `ggml-backend-meta.cpp`'s FIXME), so *any* pointer-based rule there says "everything overlaps everything":
    `gdn_conv_dst_is_state()` read true for every snapshot destination, `gdn_conv_snap_safe()` refused, `m.snap`
    went false, and the `!m.snap` rule declined the whole match -- so the conv fold registered **no deps at all**
-   and the layout was free to alias its input with its output.  The predicate now takes a `live` flag, false from
+   and the layout was free to alias its input with its output.  **The failure is split-specific**, which is the
+   cheapest way to recognise the class: forcing the pre-fix rules on for a `-sm layer` run of the same model reads
+   the same pattern matches as the fixed build (396), because only the Meta backend collapses the pointers.  The predicate now takes a `live` flag, false from
    the pattern matcher, and the pointer rules are skipped (not merely inconclusive) without it.
 
 **The rule.**  A compute-time alias guard is defence, not the fix: keep one (`gdn_conv_check` declines when
