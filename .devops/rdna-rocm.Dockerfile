@@ -166,8 +166,11 @@ COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 # device images of every requested arch inside the objects, a host-side 32-bit PC-relative reference no longer reaches
 # its string literal and `ld.lld` fails with `relocation R_X86_64_PC32 out of range ... references '.L.str'`.  Measured
 # 2026-12-01 on `fattn-mma-f16-instance-bf16-bf16-ncols1_1-ncols2_8.cu`: without the flag that TU's object carries
-# **2389** `R_X86_64_PC32` relocations; with it, **0** (they become 64-bit absolute).  It affects HOST code only (the
-# launch stubs), so no kernel, no arch's device code and no arithmetic changes.
+# **2389** `R_X86_64_PC32` relocations; with it, **0** (they become 64-bit absolute).  `-ftls-model=initial-exec` is the
+# same story for the TLS references `-mcmodel=large` cannot widen: `fattn.cu`'s `thread_local ggml_cuda_fa_had` produced
+# **16** `R_X86_64_TLSGD` relocations that failed the same way (`... TLSGD out of range: 4506804963`), and with the flag
+# they read **0** (measured on the same TU, 2026-12-01).  Both flags affect HOST code only (the launch stubs), so no
+# kernel, no arch's device code and no arithmetic changes.
 #
 # The generator is CONDITIONAL on the base image (`TODO` #418): `-G Ninja` when `ninja` is on PATH, the default
 # Unix Makefiles otherwise, and the choice is echoed so a build log says which one ran.  **Measured 2026-12-01 in
@@ -189,7 +192,7 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
         -DGGML_NATIVE=OFF \
         -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
         -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
-        -DCMAKE_HIP_FLAGS="-mcmodel=large" \
+        -DCMAKE_HIP_FLAGS="-mcmodel=large -ftls-model=initial-exec" \
         -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache \
         -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
