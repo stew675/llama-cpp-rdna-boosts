@@ -5319,3 +5319,14 @@ type <t>, converting K and V to f16 instead (slow). Add "<t>-<t>" to GGML_CUDA_F
 the set.  A depth-growing, decode-only, KV-type-specific loss is this fallback until proven otherwise -- grade a
 KV-type report by re-running ONE depth point with the pair compiled before touching a kernel, and pass the pair
 set that was actually compiled with any number (a `CMakeCache.txt` value, not an assumption).
+
+**The pair set costs no VRAM, and dropping a pair you USE costs some (r404 follow-up, measured).**  The compiled
+instances live in the shared object's device bundle and are loaded on demand, so the excess is a *file* size, not a
+resident one: `libggml-hip.so` reads **401.9 MB at five pairs against 641.0 MB at nine**, while peak VRAM on a fixed
+arm (1 GPU, Qwen3.5-4B Q8_0, `-c 4096`, f16 KV) is the same within **12 KiB** both ways -- i.e. sampling noise, and
+the direction of the residual is not consistent across repeats.  The REVERSE is not free: a cache type without a
+compiled pair reserves the f16 staging scratch in the COMPUTE BUFFER for the whole graph, so the same 4B arm at
+`-c 65536` with `-ctk/-ctv q4_0` reads a **342.40 MiB** compute buffer on the five-pair build against **69.70 MiB**
+on the nine-pair one (+272.7 MiB; peak VRAM 5.87 against 5.59 GiB).  So "drop the pairs I do not use" is a fair
+trade only when the drops are genuinely unused, and a KV-quant report headed "VRAM went UP at long context after an
+upgrade" is worth checking against this before it is called a leak.

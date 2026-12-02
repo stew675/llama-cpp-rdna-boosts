@@ -112,6 +112,13 @@ that build is also the proof that the new `FA_QUANTS_IMAGE` pin is accepted by c
 failed to configure otherwise.  Its pair set is still the five it always shipped, so an image user with a
 `q4_0`/`q4_1`/`q5_0`/`iq4_nl` cache is the documented fallback case, not a defect.
 
+A follow-up measurement (asked for after the tag, recorded in `INVARIANTS.md` r404 and the two consumer docs)
+settles the memory question the report raised: the compiled pair set adds **no** VRAM (the extra 239 MB of device
+bundle are `libggml-hip.so` file size, loaded on demand; peak VRAM on a fixed 4B arm is equal within 12 KiB, sign
+unstable), and dropping a pair you *do* use costs VRAM in the other direction, because the f16 staging scratch is
+reserved in the compute buffer (4B, `-c 65536`, q4_0 KV: **342.40** against **69.70 MiB**).  The reporter's "VRAM
+consumption went down" observation therefore points at something else, most likely `--fit` re-deciding a placement.
+
 Issue **#412 was answered and closed** with the mechanism, the measured table, the `-lv 2` line to look for and
 the r404 upgrade path, and a request to confirm `-ctk`/`-ctv` and re-test (the report came without a config, so
 the identification rests on the depth/KV-type signature matching exactly).

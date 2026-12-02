@@ -211,6 +211,14 @@ Measured 2026-12-02 (issue #412), 2 x R9700, `-sm tensor`, 27B Q4_K_M, `llama-be
 cache with its pair compiled is *faster at depth than f16*, so there is no accuracy or VRAM trade here,
 only speed.  `INVARIANTS.md` r404 has the rule.
 
+**A dropped pair costs VRAM as well as speed, which is the other direction from what you would expect.**
+The f16 staging path needs scratch in the compute buffer, and that scratch is reserved for the whole graph:
+measured on 1 GPU with Qwen3.5-4B Q8_0, `-c 65536`, `-ctk/-ctv q4_0`, the compute buffer reads **69.70 MiB** with
+`q4_0-q4_0` compiled and **342.40 MiB** without it (**+272.7 MiB**, and the run's peak VRAM 5.59 against 5.87 GiB).
+The compiled pair set itself adds nothing VRAM-resident: the extra instances live in the `.so`'s device bundle
+(401.9 MB at five pairs against 641.0 MB at nine) and are loaded on demand, so a 4B run at `-c 4096` reads the
+same peak VRAM within 12 KiB.
+
 **Check what a build actually compiled** before you trust a number, because a pair set is a `CMakeCache`
 value and a stale build dir keeps the old one:
 

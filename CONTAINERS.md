@@ -198,7 +198,12 @@ Measured 2026-12-02 (r404, issue #412), 2 x R9700 gfx1201, `-sm tensor`, `ROCm 1
 | f16 | d98304 | 38.72 | 38.68 |
 
 A q4_0 cache is *faster* than f16 at depth when its pair is compiled (41.47 against 38.68 at d98304), so a
-source build that dropped it would be handing a q4_0 user a 22 % decode loss with no VRAM or accuracy gain.
+source build that dropped it would be handing a q4_0 user a 22 % decode loss with no accuracy gain -- and no
+memory gain either: the f16 staging scratch says the opposite.  Measured on 1 GPU, Qwen3.5-4B Q8_0,
+`-c 65536`, `-ctk/-ctv q4_0`, the compute buffer reads **69.70 MiB** on a build with `q4_0-q4_0` and
+**342.40 MiB** without it (+272.7 MiB, peak VRAM 5.59 against 5.87 GiB).  The compiled pair set itself costs no
+VRAM: the instances sit in the `.so`'s device bundle (401.9 MB at five pairs, 641.0 MB at nine) and load on
+demand.
 
 Both sets are one flag away, in either direction:
 
