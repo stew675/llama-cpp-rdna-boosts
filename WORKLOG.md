@@ -157,6 +157,28 @@ Docs: `patches/README.md` block `0006`, `DIAGNOSTIC.md` 10.3 (the switch now nam
 `INVARIANTS.md` r382/r409, `MANIFESTS.md` gate row 06, `archive/work/mmb-mxfp4/` (harness, logs, the contributor's
 tree as it arrived).
 
+**Gates** (all on the release tree, gfx1201): `validate-set.sh` green (19/19 strict git am on a fresh tarball, the
+applied tree `974b0ceca`, both optional artifacts alone and cumulatively, the Windows portability and system-header
+scans, the credit check, `check-rung-file-sets.py` 0 unresolved against r408, block closure CLOSED); the whole-set
+`all` build at the tip; coherence `1c5d32ac537d` on the recorded 4B anchor (both builds, two repeats each);
+`gate-prefill-logits.sh` at the canonical point **0.000000 / 100.000 %** and at the MXFP4 MMB point
+**0.000000 / 100.000 %**; the MTP four-axis protocol (`-n 3000`, 2-device layer split, 27B Q8_0) with the **same char
+count and the same draft acceptance on every axis** (0.82211 / 0.87616 / 0.99200 / 0.54142) plus the plain-vs-draft
+purity arm; the host-expert text oracle (Flash-Next IQ4_NL, pins `MOE_EXPERT_HEATMAP=load` +
+`ROCBLAS_USE_HIPBLASLT=0`) **3/3 runs read 332 chars `063c3fbaa0ed`**, the anchor recorded on this prompt; `gate-optional-build.sh` PASS (2 artifacts, tree `eefd3cecb`, `all` target); `check-gen-docs.sh`
+ok; `check-shlib-symbols.sh` 29/29 libraries; `check-gpu-faults.sh --since` this session's window clean (the journal
+still holds Nov 29/30 faults from earlier sessions, which is why the window matters).
+
+Two notes for the record.  **The MTP axis text hashes differ between the two builds even though the builds are
+bit-identical** -- that arm runs `-lv 4`, and the extracted hash then includes the interleaved per-slot statistics
+and `draft acceptance` lines, so at `-lv 4` the oracle is the char count + the acceptance numbers (identical here),
+while the byte-identical-text claim comes from the clean (no `-lv`) arms.  And the host-expert **KLD** point has no
+recorded base on this box for the current `--extra`/pin tag set (a base file's name carries its point, so the point
+moved when `--load-mode`/`--lazy-mode` were added to it); it was not recorded here because the shape is
+**provably unreachable** by this change -- the Flash-Next IQ4_NL GGUF carries no `mxfp4` tensor at all (its weights
+are q8_0/iq4_xs/iq4_nl/q5_0/bf16/f32) -- so the text arm is the owed evidence, and the canonical + MXFP4 KLD points
+above are the numerics verdict.
+
 **The PR's own tree is record-only.**  The branch arrived as `wip/mmb-mxfp4-r379/` and lives at
 `archive/work/mmb-mxfp4/contributor/` now, beside this campaign's assessment harness and logs, so `wip/` carries no
 promoted campaign and no stub.  Credit is `register` in `CONTRIBUTORS.md` (a layer block's lines are several people's
