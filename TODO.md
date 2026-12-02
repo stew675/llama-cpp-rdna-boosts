@@ -116,7 +116,6 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **406** | **upstream's few-row WMMA MMQ kernel (`8d19519d4`, #32224) is WRONG on RDNA4**, and the delivery ships it on RDNA3_5 only: on `gfx120x` it degenerates a delivery-validated Q4_K model's output while `MUL_MAT` reads 2876/2876, and a 1-bit selector restores the reference exactly (`DECISIONS.md` D112, `INVARIANTS.md` r386-wip) | validation / kernel (delivery) | **OPEN** -- fix the RDNA4 layout (the RDNA4 tile is `DATA_LAYOUT_I_MAJOR` with `nv() == 2` and a different C-column mapping, against RDNA3's MIRRORED tile), and measure RDNA3_0; the instrument is `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §37) -- §406 |
 | **409** | the GCN sparse FA tile arm is carried with **no GCN box** to validate it on, and one of its selection rules is width-dependent (`DQK == 256 && gqa_ratio == 2` tests `Q->ne[1] == 1`) | validation / arch (non-RDNA, unvalidatable here) | **OPEN — owed**: a gfx906-class arm for correctness, and the width-dependent rule is `GREEDY-PURITY.md` invariant 1's shape but unanswerable on this box. The compile-time gate + the absent `..._tile_shall_use_sparse` symbol are what hold it today (T-50) — §409 |
 | **410** | `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate tests `split_mode() != LLAMA_SPLIT_MODE_TENSOR`, so the delivery's sequence-parallel prefill declines under `-sm relaxed-tensor` even though the two modes place weights identically (`src/llama-impl.h`'s own rule says every *is this the tensor path?* check must use `llm_split_mode_is_tensor_like()`) | delivery feature / decision (block `0300`) | **OPEN -- the maintainer's call**: converting it *engages* an unvalidated delivery feature on a mode it was never measured on, so the refresh at the 261130 re-base (`wip/upstream-rebase-261130/`, `D108`) left it declining with a census message.  The instrument if it is to be enabled: a Flash-Next (`qwen4exp`) `-sm relaxed-tensor` arm against `-sm tensor`, same text + `gate-prefill-logits.sh` -- §410 |
-| **411** | prune the FA instance set to the KV pairs a cache can actually reach (V ≤ K, no f16/bf16 mixing): 31 of 81 pairs, 1987 → ~837 files | packaging / re-base surface (delivery) | **OPEN — DEFERRED to r401 by decision**: a ~1150-file tree-wide change that would have invalidated the r400 cut; the three coordinated edits (generator filter, the `all` CMake branch, `FILE-SET-RETIREMENTS.tsv` rows) are named in the row. NOT a build-time win — the default build compiles only the nine diagonal pairs — §411 |
 | **412** | the shapes this box validates are **not bit-reproducible run to run**: two identical fresh processes differ at the last bit (Max KLD 4.9e-5, Mean 0.000000, top-p 100 %) and eight identical `-n 512` runs landed in four text basins | correctness / instrument (delivery) | **OPEN — the MECHANISM is unnamed; the text-oracle audit was done 2026-12-01 (after r400).** The spread is pre-existing (the r385 build reads 5.3e-5 on the same probe), survives every all-reduce chain, 1 GPU, `-fa off` and the GDN switches. **Audit done:** the rule is one implementation now (`scripts/textbasin.sh`) and `gate-spec-purity.sh` is fully on it (its A/B manifests were the last single-run arms inside it); six gates still compare single runs at **>= 256 tokens** and are listed, with the per-gate decision, in the section below — each is owed its own change + run. Gates at `-n <= 200` stay single-run (measured stable). **Do not read a single-run text difference at long length as evidence** — §412 |
 | **414** | `test-quant-type-selection` FAILS (gate 49): `Qwen3.6-27B 13/33 ftype sections`, `[MXFP4_MOE] override count mismatch: listed 402, matched 306`, per-tensor `expected mxfp4, got q8_0` on `attn_qkv`/`attn_gate`/`ssm_alpha`/`ssm_beta` | policy / test alignment (delivery) | **OPEN** — decide first whether those tensors *should* be q8_0 (then regenerate the snapshot **and** document the rule in `patches/README.md` block 0003) or the dispatch over-applies an override (then fix the code); do not regenerate before the decision — §414 |
 | **415** | `test-recurrent-state-depth` (both variants) fails **Phase C** — every `snapshots of a moved cell` arm reads `arm did not run (ok_plain=1 ok_moved=0)` — while Phases A and B pass | correctness / test (delivery) | **OPEN** (gate 49) — run it on a GPU build to decide defect vs a missing skip for a CPU-only configuration; the test has a history of Phase-B failures at large `n_rs_batch` (130-174), Phase C failing outright is new — §415 |
@@ -124,7 +123,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port keeps `#403`; the two rows collided and a duplicate handle cannot be sorted or referenced) |
 
 
-| **418** | **build and image cost** (two measurements, one job): (a) the default build compiles **422** HIP TUs against upstream's **152** — ~189 of them are `fattn-mma-f16-instance` (9 typed K/V pairs x 21 `ncols1/ncols2` shapes, where upstream has 21 untyped); (b) the three image targets `full`/`light`/`server` share one base (so the compile is already shared — measured: 422 TUs then 0, 0), and the build context **does** carry a `.dockerignore` (`.devops/dockerignore`, written into the context by `scripts/build-containers.sh`; corrected at r401 — this row had claimed it did not exist) | tooling / release time (delivery) | **OPEN — nothing waits on it.**  **Levers (2) and half of (4) are DONE (2026-12-01, after r400):** the ignore list now also covers `*.kld`, `*.moe-heatmap`, `server-logs/` and `node_modules/` (`.git`, `build`/`build-*` and `*.gguf` were already in it), and the compile stage takes `-G Ninja` **only when the base image has ninja** — measured 2026-12-01 in both local ROCm dev images: no ninja, no cmake, no make, and the apt layer's Ubuntu `cmake` pulls no ninja, so the images stay on make with no new apt dependency.  Remaining levers in the order that actually shortens a `build-rocm`: (1) **prune the tiling axis** (21 `ncols1/ncols2` shapes/pair; keep only what `switch_ncols2` / `ggml_cuda_fattn_tile_type()` can select — the `preserve.py` reachability method; 1:1 compile-time); (3) collapse `light`+`server` (and decide whether `full`'s python/git tooling is used) into one `runtime` image — image size and clarity, **not** speed; (4) measure `GGML_CPU_ALL_VARIANTS=ON` (ours on, AMD's `lemonade-sdk/llamacpp-rocm` off); (5) ship `rocblas/library` for every arch.  The pair prune (`#411`) is explicitly NOT a build-time win — the default build already compiles only the nine diagonal pairs — §418 |
+| **418** | **build and image cost** (two measurements, one job): (a) the default build compiles **267** HIP TUs against upstream's **152** (measured at r401 after the FA pair narrowing: ~105 of them are `fattn-mma-f16-instance`, 5 typed K/V pairs x 21 `ncols1/ncols2` shapes, where upstream has 21 untyped); (b) the three image targets `full`/`light`/`server` share one base (so the compile is already shared — measured: 422 TUs then 0, 0), and the build context **does** carry a `.dockerignore` (`.devops/dockerignore`, written into the context by `scripts/build-containers.sh`; corrected at r401 — this row had claimed it did not exist) | tooling / release time (delivery) | **OPEN — nothing waits on it.**  **Levers (2) and half of (4) are DONE (2026-12-01, after r400):** the ignore list now also covers `*.kld`, `*.moe-heatmap`, `server-logs/` and `node_modules/` (`.git`, `build`/`build-*` and `*.gguf` were already in it), and the compile stage takes `-G Ninja` **only when the base image has ninja** — measured 2026-12-01 in both local ROCm dev images: no ninja, no cmake, no make, and the apt layer's Ubuntu `cmake` pulls no ninja, so the images stay on make with no new apt dependency.  Remaining levers in the order that actually shortens a `build-rocm`: (1) **prune the tiling axis** (21 `ncols1/ncols2` shapes/pair; keep only what `switch_ncols2` / `ggml_cuda_fattn_tile_type()` can select — the `preserve.py` reachability method; 1:1 compile-time); (3) collapse `light`+`server` (and decide whether `full`'s python/git tooling is used) into one `runtime` image — image size and clarity, **not** speed; (4) measure `GGML_CPU_ALL_VARIANTS=ON` (ours on, AMD's `lemonade-sdk/llamacpp-rocm` off); (5) ship `rocblas/library` for every arch.  The pair prune (`#411`) is explicitly NOT a build-time win — the default build already compiles only the five diagonal pairs — §418.  **r401 changed this row's shape: the image builds ONE `ggml-hip` library per arch** (`libggml-hip-<arch>.so`, ~388 MB each, `CONTAINERS.md`), so the arch width is no longer a link question and each extra arch costs one `ggml-hip`-only compile instead of endangering the whole link; `--arch` now trims image build time 1:1.  A cold ccache still dominates (a cold per-arch compile is ~12 min), so the tiling-axis prune stays the only lever that shortens the per-arch compile |
 ## Handle numbering
 
 **`#400` is CLOSED (r383, 2026-11-29), issued and closed in the same re-cut**: the writer-driven attendance pool
@@ -545,63 +544,6 @@ it is the maintainer's call rather than a re-base step.
 over the same device count — same-seed greedy text identical, `scripts/gate-prefill-logits.sh`, and the seqpar census
 line showing it engaged (it prints why it declines today, which makes the control free).
 
-## 411. Prune the FA instance set to the KV pairs a cache can actually reach (V ≤ K, no f16/bf16 mixing; FOUND at r400, DEFERRED to r401)
-
-**What.** `generate_cu_files.py` emits one typed TU per **(type_K, type_V) pair** — all 81 of the 9×9 product —
-for the tile, vec and mma families (1987 `template-instances/` files: 1701 mma, 81 tile, 81 vec, 84 band, 40
-other).  A large fraction of those pairs are (a) **unreachable** and (b) **quality hazards if they ever became
-reachable**: a V quant carrying MORE bits/weight than the K quant is a known inference-quality collapse, and
-mixing f16 with bf16 (either direction) is never wanted.
-
-**What is already enforced (measured at r400, do not re-derive).**
-* `src/llama-context.cpp` **refuses every** `type_k != type_v` cache outright.  The only exception is
-  `optional/mixed-kv` (0101): K = q8_0 with V ∈ {q4_0, q5_0, q5_1} on a model whose attention heads are all 256
-  wide and which does not use the QSA op — i.e. **V ≤ K by construction**.  So no shipped configuration can reach
-  a V > K pair, and none can mix f16 with bf16.
-* The **default** build compiles only the nine DIAGONAL pairs (`ggml/CMakeLists.txt`'s
-  `GGML_CUDA_FA_QUANTS` default).  `all` is opt-in, and it enumerates the full 81.
-
-**The BUILD-TIME variant is now a DECISION, not a proposal (the maintainer's ruling, 2026-12-01).**  The four FA pairs the
-delivery added on top of upstream -- `q4_0`-`q4_0`, `q4_1`-`q4_1`, `q5_0`-`q5_0`, `iq4_nl`-`iq4_nl` -- are **removed
-from the compiled default**, leaving `f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`.  No further measurement is required to
-justify it: the cost of keeping them is 84 `fattn-mma-f16-instance` TUs plus four typed tile instances on every single
-build, and the benefit is native FA for KV widths with no meaningful user base.  A `q4_0`/`q4_1`/`q5_0`/`iq4_nl` KV
-cache then takes the f16-staging fallback the kernel already has (the same path `-fa off` and the mixed-pair refusals
-already exercise), so **correctness is unchanged**; only the native read for those widths is lost.
-
-It is a `patches/` change -- `ggml/CMakeLists.txt`'s `GGML_CUDA_FA_QUANTS` line is owned by blocks `0000`/`0004`, and
-the delivery widened upstream's five pairs to nine there -- so it lands as the **first change of the next re-cut**
-(new tree, tag, fork refresh), not as a container `-D` (that would make the images differ from a consumer's own build).
-
-**Why it is not in r400.**  Recorded plainly so the next session does not repeat it: r400's image build was restarted
-four times chasing an lld link failure (each restart is a full recompile, ~60 min), and the delivery tree could not be
-touched mid-release.  The lesson is in `#418`'s batching rule.  The pair removal was asked for three times and deferred
-three times; it is now decided.
-
-**Consequence for the proposed change.** Pruning the emitted set to `V ≤ K` (equality allowed) plus
-"an fp operand only pairs with itself" leaves **31 of 81 pairs** → the instance set drops 1987 → ~837 files and
-the patch set 2154 → ~1000.  That is a **packaging and re-base-surface** win (`patches/0004` carries 1845 of
-those files, and every pair name is a name a future upstream hop must reconcile) and it makes
-`GGML_CUDA_FA_QUANTS=all` a legal set — but it is **NOT a build-time win for the default build**, because the 72
-mixed pairs are never compiled there.  Do not justify it as "faster builds".
-
-**Why it is deferred rather than done at r400.** It is a tree-wide change (≈1150 file deletions) that requires
-three coordinated edits and would have invalidated the re-cut's verified tree at the moment of the r400 cut:
-1. `ggml/src/ggml-cuda/template-instances/generate_cu_files.py` — a bits-per-weight table plus the filter on the
-   tile, vec and mma pair loops (`iq4_nl` 4.5 and `q4_0` 4.5 tie, so both directions of that tie stay).
-2. `ggml/cmake/common.cmake` — the `all` branch of `ggml_cuda_fattn_instances()` must expand to the same 31
-   pairs; it `FATAL_ERROR`s when a combination in `FA_COMBINATIONS` has no TU, so the two lists cannot drift.
-3. `patches/FILE-SET-RETIREMENTS.tsv` — ~130 rows for the dropped pair names (the r383 release carried them).
-
-The dispatch needs no change: every `FATTN_MMA_CASE` / `FATTN_TILE_CASE` is already `if constexpr
-(GGML_CUDA_FA_<TK>_<TV>)`, and those macros come from the CMake list, so they follow it automatically.
-
-**The arm when it is done:** regenerate in the carry tree, `git status --short` must show ONLY
-`template-instances/` deletions (T-8/T-12), then the re-cut + `validate-set.sh` + `check-block-closure.py` (0) +
-`check-rung-file-sets.py` (new rows) + the whole-set `all` build (default FA_QUANTS) + one
-`-DGGML_CUDA_FA_QUANTS=all` build, and `scripts/gate-mixed-kv.sh` on the optional-applied tree to prove the three
-kept mixed pairs still reach their instances.
-
 ## 412. The shapes this box validates are not bit-reproducible run to run, so every single-run TEXT oracle is a coin flip at long lengths (FOUND at r400)
 
 **What.** Two identical fresh processes of the same build, same flags, produce **different prefill logits** and, on
@@ -723,7 +665,7 @@ any `warp_size`-dependent static assert is the same shape as the one fixed here.
 
 A `fattn-mma-f16-instance` TU is the WMMA prefill FA kernel with its Q x KV tiling comptime-fixed — the specialisation
 that makes it fast at run time and the most expensive thing in the tree to compile.  The delivery's set is *typed per
-(K,V) pair* (nine diagonal pairs by default) and carries two families upstream has none of (the band arm; QSA/GQA-6
+(K,V) pair* (five diagonal pairs by default since r401) and carries two families upstream has none of (the band arm; QSA/GQA-6
 outside `template-instances/`).  That is 2.8x in count and 9x in the dominant family, which is why a single-arch build
 is ~10 min where upstream is ~2.  The container then multiplies it by its `--offload-arch` list: 15 arches in one
 `clang` invocation is the ~70 min per-image pass on 16 cores.
@@ -772,7 +714,8 @@ lines.  The alternative single-image fixes are a per-arch TU split for that fami
 arch, so the fatbin is the driver) or a host `-mcmodel=large` — both untested here.  r400 ships **r383's proven six
 plus `gfx1102`** (issue #404's arch) for exactly this reason.
 
-**Not** a lever: the pair prune (`#411`) — the default build already compiles only the nine diagonal pairs, so that is
+**Not** a lever: the pair prune (`#411`, closed at r401 — the compiled default itself was narrowed, not the file set) —
+the default build compiles only the five diagonal pairs, so that is
 packaging/re-base surface, not build time.  And per-family images (what AMD's repo does, one CI leg per family) do not
 reduce total work on a single worker; they shrink each image, let one arch be rebuilt alone, and parallelise the day
 there is a second worker.
@@ -788,13 +731,34 @@ generator, the ignore list -- changes a ccache key, so touching one costs a **fu
 at 8 arches).  The r400 image build was restarted four times in one evening chasing the link failure and each restart
 paid that cost again.  Decide the whole set of Dockerfile knobs **before** starting a build; if a build is already in
 flight, finish it rather than editing under it: measure, then change once.  (A `patches/` change such as the
-`GGML_CUDA_FA_QUANTS` narrowing in `#411` is not even an option mid-release -- it is a re-cut.)
+`GGML_CUDA_FA_QUANTS` narrowing in `#411` is not even an option mid-release -- it is a re-cut, which is why it landed
+at r401, the first moment the tree was not being shipped.)
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
 These are closed or accepted: no work is owed, and no row above tracks them (see *How this file is
 organised*).  A handle is kept in the heading where one was ever allocated, so the dated records that cite
 it still resolve and a re-entry condition has a name; the ones that never had a handle say `No handle`.
+
+### #411 — (closed r401) the four delivery-added FA pairs leave the compiled default
+
+**Landed r401** (the maintainer's ruling, 2026-12-01): `ggml/CMakeLists.txt`'s `GGML_CUDA_FA_QUANTS` default is
+now `q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3` -- upstream's five pairs with `q5_1` kept and the
+four pairs the delivery had added (`q4_0`, `q4_1`, `q5_0`, `iq4_nl`) removed.  A KV cache of one of those four
+takes the f16-staging fallback (correct, slower); every kernel and instance TU stays in the tree, so
+`-DGGML_CUDA_FA_QUANTS=...` and `=all` still reach them.  Owner of the CMake line: block `0000`; the instances
+and the dispatch: block `0004`; the consumer-facing statement:
+`CONTAINERS.md` -> "Flash-attention KV-cache quantisation in the images".  Nothing is owed.
+
+**Not taken, and not owed: the emitted-file prune the row also proposed** (31 of 81 `V <= K` pairs, 1987 -> ~837
+instance files, ~1150 deletions, patch set 2154 -> ~1000).  It is a packaging / re-base-surface win with **no
+build-time effect** (the default build never compiled the 72 mixed pairs), so it is not a release blocker.  If it
+is ever wanted, re-issue it as a new handle and it needs three coordinated edits -- a bits-per-weight filter in
+`generate_cu_files.py` (the `iq4_nl`/`q4_0` 4.5 tie keeps both directions), the `all` branch of
+`ggml_cuda_fattn_instances()` in `ggml/cmake/common.cmake` (it `FATAL_ERROR`s when a listed combination has no
+TU), and `patches/FILE-SET-RETIREMENTS.tsv` rows for the dropped names -- then the re-cut with
+`check-rung-file-sets.py`, a default-`GGML_CUDA_FA_QUANTS` build and one `=all` build.  **Re-entry:** a build-time
+reason for the prune appears, or an upstream re-base wants the file surface smaller.
 
 ### #282 — the mid-run latch's MIXTURE is a ~1e-5 path difference, and it is gated on the LOGITS (retired r299)
 

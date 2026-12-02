@@ -1,4 +1,4 @@
-From 3797457dbd5b1a8bf46fee5f355a5a2b0ffb9cce Mon Sep 17 00:00:00 2001
+From f61187e14760db3dabc5d76e13c2f89cc12d8577 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/18] rdna-boosts: block 0011: the fusion extension: the
@@ -6747,7 +6747,7 @@ index 9725dd282..ea300c493 100644
 +struct ggml_cuda_topk_moe_args;
 +bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, struct ggml_cuda_topk_moe_args & args);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index eba4bf1da..146f6d7d0 100644
+index cc469891a..2305b7d19 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -119,6 +119,7 @@
@@ -6758,7 +6758,7 @@ index eba4bf1da..146f6d7d0 100644
  #include "ggml-cuda-vmm.h"
  #include "ggml-cuda-vmm-region.h"
  #include "ggml-cuda-moe-cache-hooks.cuh"
-@@ -4624,6 +4625,7 @@ static const bool g_cuda_splice_env_on = [] {
+@@ -4703,6 +4704,7 @@ static const bool g_cuda_splice_env_on = [] {
  static int64_t g_gc_pre_us = 0;    // graph_compute before evaluate_and_capture (q8_1 clear, graph-key probe)
  static int64_t g_ev_pre_us = 0;    // evaluate_and_capture before the main node loop (concurrent events, alloc)
  static int64_t g_ev_rest_us = 0;   // the main node loop + evaluate_and_capture's tail
@@ -6766,7 +6766,7 @@ index eba4bf1da..146f6d7d0 100644
  static int64_t g_fwd_us = 0;       // inside ggml_cuda_compute_forward
  static int64_t g_fuse_calls = 0, g_fwd_calls = 0, g_loop_start = 0;
  // per-op-type attribution of the forward cost
-@@ -5134,10 +5136,31 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+@@ -5213,10 +5215,31 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
              const bool gate_has_mul = ffn_gate_bias->src[0] == ffn_gate || ffn_gate_bias->src[1] == ffn_gate;
              if (!up_has_mul || !gate_has_mul) {
                  return false;
@@ -6798,7 +6798,7 @@ index eba4bf1da..146f6d7d0 100644
  // (block 09 extracted them for the shared-expert fusion); declared in mmvq.cuh.  Upstream's two later
  // refinements -- the VOLTA floor and the few-row-MMQ early-out -- are carried in mmvq.cu's copies.
  
-@@ -5350,6 +5373,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5429,6 +5452,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
  }
  
  // The routed-expert (MUL_MAT_ID) MMVF arm reads src1 as an F32 pair, or as a BF16 pair for BF16 and FP8
@@ -6806,7 +6806,7 @@ index eba4bf1da..146f6d7d0 100644
  // Shared by the dispatch and by ggml_cuda_mul_mat_id_needs_sync, which has to agree with it exactly.
  static inline bool mmvf_src1_ok(const ggml_tensor * src0, const ggml_tensor * src1) {
      return src1->type == GGML_TYPE_F32 ||
-@@ -7198,14 +7222,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7277,14 +7301,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  }
  
                  if (fuse_gdn_state_gather && node->op == GGML_OP_GET_ROWS &&
@@ -6830,7 +6830,7 @@ index eba4bf1da..146f6d7d0 100644
                      if (!deferrable && gdn_gather_index_mode != 0) {
                          deferrable = ggml_cuda_gdn_store_gather_deferrable(cgraph, i, gdn_gather_index);
                      }
-@@ -7969,6 +8002,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8048,6 +8081,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      auto add_alloc_deps = [&](size_t start, size_t last_node) {
  
          for (size_t i = start; i < last_node; ++i) {
@@ -6843,7 +6843,7 @@ index eba4bf1da..146f6d7d0 100644
              }
          }
      };
-@@ -7976,6 +8015,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8055,6 +8094,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      if (!disable_fusion) {
          // Q-norm attention (Qwen3, Qwen3-MoE): the model graph runs the Q projection and its RMS_NORM, MUL, ROPE before
          // the V and K projections, so the Q GEMV cannot join the V / K row concat and the allocator hands the Q chain's
@@ -6851,7 +6851,7 @@ index eba4bf1da..146f6d7d0 100644
          // projections (MUL_MAT + RESHAPE / VIEW, which read none of the Q nodes) in front of the Q projection: the same
          // nodes, one stream, so the results are bit-identical.  Structural only (no data pointers yet), every ubatch
          static const bool qk_rotate = [] { const char * e = getenv("GGML_CUDA_QK_ROTATE"); return e == nullptr || atoi(e) != 0; }();
-@@ -8197,10 +8237,26 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8276,10 +8316,26 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
  
          // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
          // TODO: consolidate fusion paths in graph_optimize and graph_compute
@@ -6878,7 +6878,7 @@ index eba4bf1da..146f6d7d0 100644
                  if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
                      add_alloc_deps(i, i + 2);
              }
-@@ -8247,16 +8303,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8326,16 +8382,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              ggml_moe_weighted_reduction_match match;
              if (ggml_match_moe_weighted_reduction(cgraph, i, match)) {
                  params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
@@ -6902,7 +6902,7 @@ index eba4bf1da..146f6d7d0 100644
                      ggml_tensor *       weights = nullptr;
                      ggml_tensor *       ids     = nullptr;
  
-@@ -8272,9 +8335,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8351,9 +8414,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                          } else {
                              out_nodes[0] = i_probs + 3;
                          }

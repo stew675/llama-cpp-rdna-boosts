@@ -517,6 +517,7 @@ tier runs what); this table is the quick answer for a change in flight.
 | a runtime policy that replaces an upstream one (a diagnostic upstream's tests assert on, a configuration upstream accepts and the delivery refuses), or an option added/reordered in `common/arg.cpp` | `scripts/check-offline-tests.sh` (gate 49): the default set on a CPU-only test build, then upstream's own `ctest` -- the delivery's four tests are never exempt (`test-kv-cache`, `test-fp8-kv`, `test-arg-parser`, `test-llama-context`) |
 | an **optional** artifact (`optional/*/01xx-*.patch`) — a re-cut, or a block amendment that touches a file it patches | `scripts/gate-optional-build.sh` (gate 47: the cumulative optional tree must **build**, which check 8 cannot see — issue #371) plus `validate-set.sh` and the artifact's own gate (`gate-mixed-kv.sh`) on that build |
 | a re-cut patch set / a re-base rung (any block that lands fewer files than the patch it replaces) | `scripts/check-rung-file-sets.py` (`--rung NNNN --new-chain ~/llama.cpp --new-base <sha>` per rung, then the whole set; a deliberate retirement goes in `patches/FILE-SET-RETIREMENTS.tsv`), then `scripts/validate-set.sh` |
+| the per-arch backend split: `GGML_CUDA_DEVICE_ARCHES`, `ggml_cuda_device_served()`, the HIP `ggml_backend_score()` export, `ggml_backend_load_all_variants()`, or the Dockerfile's arch list / per-arch library loop | `scripts/gate-arch-variants.sh` (match-only, mixed libraries, **foreign-only non-vacuity**, the plain-name fallback; its union arm needs a mixed-arch box and is never PASSed without one) |
 | a conditional-compilation guard (`#if defined(GGML_USE_VMM)`, a backend/config `#if`), or a function a header declares for EVERY configuration | `scripts/check-shlib-symbols.sh` on the `all` build, **plus a build of the OTHER configuration** (`GGML_HIP_NO_VMM=ON` here): an ASYMMETRIC guard breaks a consumer's link and this check names it, a SYMMETRIC one compiles out of both configurations and only the second build (or a review of the guard) can see it — `MANIFESTS.md` gate 40 |
 | anything (before a tag) | the whole set's `all` build at the tip + `scripts/check-gpu-faults.sh` (the per-block walker is a bisect tool, not a gate) | + `scripts/check-shlib-symbols.sh` |
 
@@ -581,8 +582,10 @@ not by any build.  `INVARIANTS.md` r332/r341, `WORKLOG.md` 261121.011/261121.022
 ### Build the release container images (worker by default)
 
 **The ROCm images are built and pushed off-host** by the worker watcher (`scripts/container-watch.sh` on
-`radiance`), which polls for the new release tag and runs `scripts/build-containers.sh --rocm "7.14.1 10.2"
---push --prune` there. So **after pushing a tag nothing else is needed** (the worker picks it up within ~10
+`radiance`), which polls for the new release tag and runs that tag's `scripts/build-containers.sh --push
+--prune` there.  **The published line is ROCm 10.2 ONLY** (the maintainer's ruling, 2026-12-02: 7.14.1 is
+retired from the release so a cold builder pays one line instead of two; `--rocm 7.14.1` still builds it on
+request). So **after pushing a tag nothing else is needed** (the worker picks it up within ~10
 minutes), and **do not run the full two-line image build on the primary box during a release** — it pins
 every core for tens of minutes. This is the *image* build only; the normal source build and the release
 gates stay on the primary box. A fast smoke: `scripts/build-containers.sh --rocm 10.2 --arch gfx1201

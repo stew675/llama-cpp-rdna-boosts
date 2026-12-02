@@ -22,12 +22,16 @@
 #                      (default $HOME/llama.cpp); used for a fast worktree
 #   --image IMAGE      registry image base (default
 #                      ghcr.io/stew675/llama-cpp-rdna-boosts)
-#   --rocm "7.14.1 10.2" ROCm release lines to build (7.2 is manual-only/slow)
+#   --rocm "10.2"      ROCm release lines to build.  DEFAULT 10.2 ONLY (the maintainer's ruling,
+#                      2026-12-02): 7.14.1 is retired from the release so a cold builder pays one
+#                      line's compile instead of two.  It is still buildable on request
+#                      (--rocm 7.14.1), and 7.2 is manual-only/slow.
 #   --arch LIST        AMDGPU_TARGETS override, e.g. gfx1201 for a fast smoke
-#                      build; default = the Dockerfile's 15-arch matrix
-#                      (Instinct gfx908/90a/942/950, RDNA2 gfx1030, RDNA3
-#                      gfx1100-1103, RDNA3.5 gfx1150-1153, RDNA4 gfx1200/1201
-#                      -- issue #404, #158; see CONTAINERS.md)
+#                      build; default = the Dockerfile's 8-arch set
+#                      (RDNA2 gfx1030, RDNA3 gfx1100/1102/1103, RDNA3.5
+#                      gfx1150/1151, RDNA4 gfx1200/1201 -- issue #404, #158;
+#                      the wider 15-arch matrix does not link, TODO #418; see
+#                      CONTAINERS.md)
 #   --targets "full light server"   image targets to build
 #   --push             push the built tags to the registry
 #   --prune            after a successful --push, remove the locally built
@@ -53,10 +57,10 @@
 #   --no-cache         pass --no-cache to the container engine
 #   -h, --help         this help
 #
-# Typical release:
+# Typical release (10.2 only -- the default):
 #   gh auth refresh -h github.com -s write:packages   # once
 #   gh auth token | podman login ghcr.io -u stew675 --password-stdin
-#   ./scripts/build-containers.sh --rocm "7.14.1 10.2" --push
+#   ./scripts/build-containers.sh --push
 #   ./scripts/build-containers.sh --verify-only       # after the worker finishes: prove it landed
 #
 # Fast smoke (no push):
@@ -72,7 +76,7 @@ UPSTREAM_TARBALL="https://codeload.github.com/ggml-org/llama.cpp/tar.gz"
 SRC="${LLAMA_SRC_DIR:-$HOME/llama-src}"
 LLAMA_DIR="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"
 IMAGE="${CONTAINER_IMAGE:-ghcr.io/stew675/llama-cpp-rdna-boosts}"
-ROCM_LINES="7.14.1 10.2"
+ROCM_LINES="10.2"
 ARCH=""
 TARGETS="full light server"
 PUSH=0
@@ -210,6 +214,10 @@ validate_rocm() {
         rocm_full "$v" >/dev/null || die "unsupported ROCm release line: $v (7.2, 7.14.1, 10.2; 10.1 was retired 2026-11-23 -- its hipBLASLt 1.4 carries the per-start solution container, GREEDY-PURITY.md §44)"
         if [ "$v" = "7.2" ]; then
             echo "WARNING: ROCm 7.2 (-complete) builds are much slower; expect a long build" >&2
+        fi
+        if [ "$v" = "7.14.1" ]; then
+            echo "NOTE: ROCm 7.14.1 is retired from the release (2026-12-02, cold-builder cost); building it" >&2
+            echo "      on request only -- no release tag is expected to carry its images any more" >&2
         fi
     done
 }

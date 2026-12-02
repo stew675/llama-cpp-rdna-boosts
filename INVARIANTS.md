@@ -5121,3 +5121,81 @@ the native read (the same trap `TODO` #404 records for a biased FA op).
 after `tile_type_op`, and prove the arm non-vacuously (`gate-mixed-kv.sh` needs a build whose
 `GGML_CUDA_FA_QUANTS` actually contains the three mixed pairs — with the default nine diagonal pairs the gate stages
 both operands to f16 and can pass while exercising nothing).
+
+## r401 — a multi-arch HIP shared object has a hard ~2 GiB TLS ceiling, and the ARCH COUNT is what moves it
+
+**The fact.**  `libggml-hip.so` is the delivery's largest artifact (757 MB at **two** arches, of which 702 MB is
+`.hip_fatbin`, i.e. ~351 MB of device bundle per arch; host `.ltext` is 35 MB).  At **eight** arches it does not
+link, and the surviving class is not PC32:
+
+* `-mcmodel=large` **works**: 0 `R_X86_64_PC32` errors in the 8-arch link (the r400 class is gone).
+* `-ftls-model=initial-exec` removes `R_X86_64_TLSGD` (0) but converts it into `R_X86_64_GOTTPOFF`, which also has a
+  **32-bit** addend: `relocation R_X86_64_GOTTPOFF out of range: 2696137538 ... references 'ggml_cuda_fa_had'`,
+  20 sites before lld's error limit, on `fattn.cu`'s `launch_fattn<...>` instantiations.  Distances measured
+  2.696-2.729 GB.
+* **It is not one variable.**  The other TU-level thread_locals are in the same class: compiling those TUs at 8
+  arches with the same flags gives `moe-expert-cache.cu` **6** GOTTPOFF and `ggml-cuda.cu` **11** (measured with
+  `readelf -r` on the objects).  Moving `ggml_cuda_fa_had` alone is whack-a-mole; the ceiling is x86-64 itself —
+  there is no 64-bit TLS relocation, so `.got` must be within ±2 GiB of every TLS-referencing instruction.
+* **Where `.got` sits** (measured on the 2-arch image): `.ltext` @0x223db0, `.hip_fatbin` @0x2683000 (702 MB),
+  `.got` @0x2c7e9348 — i.e. the GOT follows the device bundles.  So the reach limit is a budget on **total image
+  size**: ~44 MB + 351 MB x arches → 4 arches 1.45 GB (safe), 5 arches 1.80 GB (fits), 6 arches 2.15 GB (fails).
+  The 8-arch failure distance above matches that model.
+
+**The rule.**  An arch-count decision for the container images is a **link** decision, never just a compile-time
+one: measure `.got`'s offset (or the per-arch fatbin size) before widening, and treat ~4-5 arches as the working
+set for one `libggml-hip.so`.  Ways out that keep one image: per-arch **variant backends** (`libggml-hip-<tag>.so`
+with an arch-aware `ggml_backend_score()` — the loader's `ggml_backend_load_best()` already globs that pattern and
+picks the best score, and `libggml-cpu-<arch>.so` is upstream's own precedent), or no `thread_local` at all in the
+HIP backend.  Do not "fix" a GOTTPOFF failure by removing the TLS variable it names.
+
+## r401 — the way out of that ceiling is one backend library PER ARCH, and the loader takes the union
+
+**The fact.**  Upstream's DL backend already supports variants: `ggml_backend_load_best("hip")` globs
+`libggml-hip-*.so`, calls `ggml_backend_score()` on each and loads the best (the CPU backend ships 15
+`libggml-cpu-<isa>.so` this way).  The delivery reuses it and changes one thing: `ggml_backend_load_all_variants()`
+loads **every** variant whose score is positive, so N per-arch libraries give N backend registries in one
+process.  The three pieces (block `0001`): `GGML_CUDA_DEVICE_ARCHES` from `CMAKE_HIP_ARCHITECTURES`;
+`ggml_cuda_device_served()` filtering the registry's device list (a skipped device logs at INFO, and
+`dev_ctx->device` stays the GLOBAL id so no kernel path changes); and `ggml_backend_score()` = the number of
+served devices.
+
+**Measured (gfx1201 box, DL build, `scripts/gate-arch-variants.sh`).**  A matching library exposes the device
+and generates the reference text; a library built for another arch exposes **0** devices (that is the
+non-vacuity arm); with both present the count stays 1 and the text hash is unchanged (the foreign library is
+inert, i.e. dlopen+HIP-init+dlclose of a non-matching library is safe); the plain-name fallback still works.
+The image ships `libggml-hip-gfx1200.so` + `libggml-hip-gfx1201.so` (405 929 992 bytes each, different md5) and
+**no** plain `libggml-hip.so`, and llama-server on gfx1201 answers from the gfx1201 library.
+
+**AND THE OBVIOUS SELECTOR -- "probe each candidate's score, keep the best" -- IS NOT USABLE HERE
+(measured 2026-12-02, r401).**  Opening a HIP backend library registers its fat binary, and closing it
+unregisters (`load_backend()` drops a candidate whose score is 0); upstream itself refuses to unload a *live*
+backend for that reason ("backends cannot be safely unloaded...").  Measured: with **two** per-arch libraries
+one process works; with **three or more** every combination tried ({1150,1151,1201}, {1100,1150,1201},
+{1100,1102,1201}, {1151,1200,1201}, 4-lib and 8-lib sets) aborts at the first `FLASH_ATTN_EXT` launch with
+`ROCm error: invalid device function` / `hipGetLastError`, and the stack names **the correct library** as the
+caller -- the runtime bound its kernel to another module's code object.  The same three libraries *without the
+closes* (a DL=OFF build has no `ggml_backend_score` symbol, so `load_backend` accepts it instead of closing it)
+work fine, which is what identifies the close as the trigger.  The fix is therefore not "leak the handles" but
+**never open a library you do not need**: `libggml-hip-arch.so` (HIP runtime API only, no device code, no
+fatbin) reports the visible architectures, and the loader opens only `libggml-hip-<arch>.so` for those.  In
+the 8-arch image that is exactly two `dlopen`s -- the probe and `libggml-hip-gfx1201.so` -- on a gfx1201 box.
+
+Two more facts that cost a debugging round each: the arch filter must live in the **device table**
+(`ggml_cuda_init()` compacts it, so `ggml_cuda_info().device_count` is the index space the whole library uses)
+and not only in the registry -- filtering just the registry was measured to trip
+`GGML_ASSERT(index < ctx->devices.size())` in `ggml_backend_cuda_reg_get_device`; and the backend loader runs
+**before** llama.cpp installs its ggml log callback, so a `GGML_LOG_*` line there is dropped at every `-lv`,
+which is why the "your GPU is not covered" message goes to `stderr` directly.
+
+**The rule.**  Selection is a *probe*, not a *search*: ask a device-code-free probe which architectures exist,
+then open only those libraries.  A per-arch backend library must never expose a device it cannot serve, its
+`ggml_backend_score()` must be the count of served devices (the loader still checks it), and the plain
+`libggml-hip.so` remains the fallback when no variant matches.  Never "find out by opening" a HIP backend
+library, and never close one that a process may still use.  **Keep the arch list out of the source**: it is derived in CMake from
+`CMAKE_HIP_ARCHITECTURES`, so a variant cannot be built with a define that disagrees with the code it holds.
+Two operating notes from building it: a gate that swaps libraries must **hardlink** the executable into its
+scratch dir (the loader resolves `get_executable_path()` through `/proc/self/exe`, so a symlink keeps grading
+the real build dir -- arm 3 passed vacuously until this was fixed), and ggml's INFO is emitted before
+llama-cli attaches its ggml log callback, so the loader's "loaded N variant(s)" line is a bonus census, never
+a gate.

@@ -11,23 +11,25 @@
 #     builds against -complete (<= 7.2.x) and -full (>= 7.14) base images;
 #   * -DGGML_HIP_RCCL=1, required by block 12's hybrid all-reduce on
 #     non-RDNA4 GPUs (the complete/full ROCm images ship librccl);
-#   * an AMDGPU_TARGETS default covering the whole matrix the delivery ships code objects for -- every
-#     family ROCm documents as supported, so a first kernel launch on any of them cannot fail with
-#     `ROCm error: invalid kernel file` (issue #404: a Phoenix APU, gfx1102, had no code object and
-#     the multimodal projector aborted; issue #158: RDNA2).  Runtime dispatch means one binary serves
-#     every targeted family.  The matrix:
-#         Instinct (CDNA)  gfx908 gfx90a gfx942 gfx950
-#         RDNA2            gfx1030
-#         RDNA3            gfx1100 gfx1101 gfx1102 gfx1103
-#         RDNA3.5          gfx1150 gfx1151 gfx1152 gfx1153
-#         RDNA4            gfx1200 gfx1201
+#   * an AMDGPU_TARGETS default covering the GPU families a consumer is likely to run, so a first
+#     kernel launch cannot fail with `ROCm error: invalid kernel file` (issue #404: a Phoenix APU,
+#     gfx1102, had no code object and the multimodal projector aborted; issue #158: RDNA2).  Runtime
+#     dispatch means one binary serves every targeted family.  **The default set (8 arches):**
+#         RDNA2    gfx1030
+#         RDNA3    gfx1100 gfx1102 gfx1103
+#         RDNA3.5  gfx1150 gfx1151
+#         RDNA4    gfx1200 gfx1201
+#     It is NOT the 15-arch matrix (which would add gfx1101, gfx1152/1153 and the four CDNA parts):
+#     a fat object does not LINK at that width (see the `-mcmodel=large` note in the build stage,
+#     `TODO` #418), and every arch is a full compile in every image.  `--arch LIST` overrides it.
 #     **Validated here:** gfx1201 (primary), gfx1151 and gfx1100.  gfx1030 is best-effort (issues
 #     #158/#214, see CONTAINERS.md "RDNA2"); the rest are compiled so the family works instead of
 #     aborting, and a report on them is informational, never a delivery gate.  Every name is in both
 #     ROCm lines' LLVM target list (7.14.1 and 10.2, checked), so one list serves both.
-#     **Cost:** the HIP TUs compile 15 ISA variants instead of 6, so a cold fat build is roughly
-#     1.5-2x longer; trim the list for a local smoke (--arch).  This is why the images are built
-#     off-host by the worker (CONTAINERS.md -> "Offload the image build to a worker").
+#     **Cost:** the HIP TUs compile 8 ISA variants, so a cold build is well over the upstream one; trim
+#     the list for a local smoke (--arch).  The release images are built by the worker
+#     (CONTAINERS.md -> "Offload the image build to a worker") from a locally PROVEN recipe -- a tag is
+#     only cut after this file has linked and run on the maintainer's box.
 #   * OCI labels pointing at the delivery repo so GHCR links the package to
 #     the repository.
 
@@ -89,27 +91,25 @@ RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 ### Build image
 FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 
-# Unless otherwise specified, we make a fat build: every family the delivery ships code objects for
-# (see the matrix in the header comment; issue #404, #158).  Trim this list to your own GPU for a much
+# Unless otherwise specified, we make a multi-arch build: every family the delivery ships code objects
+# for (see the set in the header comment; issue #404, #158).  Trim this list to your own GPU for a much
 # faster build.
 #
-# The default is r383's proven six plus `gfx1102` (the arch issue #404 names).  Three facts set it; this line has
-# moved three times in one release, which is exactly why the reasons are written down here:
+# Two facts set the default set; this line moved three times in one release, which is exactly why the
+# reasons are written down here:
 #
-#  1. wave64 (CDNA/Instinct: gfx908/90a/942/950) is OUT -- not for correctness, but because a **fat object does not
-#     link**: building all fifteen arches puts every arch's device image in the same TU object (~8 GB of sections)
-#     and `ld.lld` then fails a host-side `R_X86_64_PC32` relocation to a string literal
+#  1. wave64 (CDNA/Instinct: gfx908/90a/942/950) is OUT -- not for correctness, but because a **fat object does
+#     not link**: building all fifteen arches puts every arch's device image in the same TU object (~8 GB of
+#     sections) and `ld.lld` then fails a host-side `R_X86_64_PC32` relocation to a string literal
 #     (`relocation ... out of range: -8026668640 ... references '.L.str'` on
-#     `fattn-mma-f16-instance-bf16-bf16-ncols1_1-ncols2_8.cu.o`).  One arch links, six linked (r383), fifteen do not.
-#     Fixing it needs one of: per-family images (what AMD's lemonade-sdk/llamacpp-rocm does), splitting that TU per
-#     arch, or a host `-mcmodel=large` -- `TODO` #416 carries the finding and the options.  `TODO` #404 (the
-#     `gfx1102` report) IS satisfied by the list below.
+#     `fattn-mma-f16-instance-bf16-bf16-ncols1_1-ncols2_8.cu.o`).  One arch links, six linked (r383), fifteen did
+#     not before the host code model was widened; `TODO` #418 carries the finding and the options.
 #  2. the compile-side blocker that came first (`mmvf.cu`'s wave-width static assert) is FIXED in block 0007, so
 #     adding a wave64 arch back is now a linker question only.
 # The set is r383's PROVEN six plus `gfx1102` AND `gfx1103` -- the two arches issue #404 reports as missing from the
 # published images.  The remaining three wave32 RDNA arches (`gfx1101`, `gfx1152`, `gfx1153`) and the four CDNA ones
-# are a later widening; with `-mcmodel=large` in place the link no longer blocks them, so that is now a size/registry
-# decision rather than a build-breaker (`TODO` #418).
+# are a later widening: `-mcmodel=large` removes the PC32 overflow that used to stop them, so widening is now a
+# size/registry decision, and it must be re-measured as a link before it is shipped (`TODO` #418).
 ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201'
 
 # Set ROCm architectures (also consumed by the ROCm device library toolchain).
@@ -179,29 +179,64 @@ COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 # `build-essential` + `cmake`, whose Ubuntu package does NOT pull ninja either -- so today this resolves to make,
 # and `ninja-build` is deliberately NOT added to that layer (a new dependency for a few percent of a build that
 # 422 HIP TUs dominate: the lever is the tiling-axis prune in `TODO` #418, not the generator).
+# ---- ONE BACKEND LIBRARY PER ARCH (r401) ---------------------------------------------------------
+# A single HIP backend library cannot carry a wide arch set: a fat multi-arch object does not link past ~2 GiB
+# (x86-64 has no 64-bit TLS relocation, so `.got` must be reachable from every TLS-referencing instruction;
+# measured 757 MB per 2 arches, ~351 MB of device bundle per arch, `R_X86_64_GOTTPOFF out of range` at 8 --
+# `INVARIANTS.md` r401).  So the image ships `libggml-hip-<arch>.so` per arch, each compiled for that arch
+# only, each exposing only its own devices (`ggml_cuda_device_served()`), and
+# `ggml_backend_load_all_variants()` loads every variant that can serve a device in this process -- one
+# backend registry per architecture, so a server can mix architectures.  Nothing else in the build differs:
+# the executables are shared libraries' thin surfaces (`libllama`, `libllama-server-impl`, ...) and do not
+# link the backend at all (`GGML_BACKEND_DL=ON` dlopens it), so only the `ggml-hip` target is rebuilt per arch.
 RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
     set -eu; \
     if command -v ninja >/dev/null 2>&1; then GEN="-G Ninja"; else GEN=""; fi; \
     echo "cmake generator: ${GEN:-Unix Makefiles (ninja not present in the base image)}"; \
-    HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
-    cmake -S . -B build \
-        $GEN \
-        -DGGML_HIP=ON \
-        -DGGML_HIP_RCCL=ON \
-        -DAMDGPU_TARGETS="$ROCM_DOCKER_ARCH" \
-        -DGGML_NATIVE=OFF \
-        -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
-        -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
-        -DCMAKE_HIP_FLAGS="-mcmodel=large -ftls-model=initial-exec" \
-        -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
-        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-    && ccache -z \
-    && cmake --build build --config Release -j$(nproc) \
-    && ccache -s
+    ARCHES="$(echo "$ROCM_DOCKER_ARCH" | tr ';' ' ')"; \
+    FIRST="$(echo $ARCHES | cut -d' ' -f1)"; \
+    echo "HIP backend libraries (one per arch): $ARCHES"; \
+    cmake_one() { \
+        HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+        cmake -S . -B "$1" \
+            $GEN \
+            -DGGML_HIP=ON \
+            -DGGML_HIP_RCCL=ON \
+            -DAMDGPU_TARGETS="$2" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+            -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
+            -DCMAKE_HIP_FLAGS="-mcmodel=large -ftls-model=initial-exec" \
+            -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    }; \
+    cmake_one build "$FIRST"; \
+    ccache -z; \
+    cmake --build build --config Release -j$(nproc); \
+    mkdir -p /app/lib; \
+    for a in $ARCHES; do \
+        if [ "$a" != "$FIRST" ]; then \
+            cmake_one "build-$a" "$a"; \
+            cmake --build "build-$a" --config Release -j$(nproc) --target ggml-hip; \
+            d="build-$a"; \
+        else \
+            d="build"; \
+        fi; \
+        lib="$(ls -1 "$d/bin/libggml-hip.so" "$d/ggml/src/ggml-hip/libggml-hip.so" 2>/dev/null | head -1)"; \
+        [ -n "$lib" ] || { echo "FATAL: no libggml-hip.so in $d (looked in bin/ and ggml/src/ggml-hip/)" >&2; exit 1; }; \
+        real="$(readlink -f "$lib")"; \
+        cp -P "$real" "/app/lib/libggml-hip-$a.so"; \
+        echo "  libggml-hip-$a.so  $(du -h "$real" | cut -f1)"; \
+        if [ -f "$d/bin/libggml-hip-arch.so" ]; then cp -P "$d/bin/libggml-hip-arch.so" /app/lib/; fi; \
+        if [ "$a" != "$FIRST" ]; then rm -rf "$d"; fi; \
+    done; \
+    ccache -s
 
+# Everything else is arch-independent; the plain libggml-hip.so is NOT shipped (only per-arch variants), so a
+# device whose arch is not in the image has no HIP backend instead of an abort at its first kernel launch.
 RUN mkdir -p /app/lib \
-    && find build -name "*.so*" -exec cp -P {} /app/lib \;
+    && find build -name "*.so*" ! -name "libggml-hip*" -exec cp -P {} /app/lib \;
 
 RUN mkdir -p /app/full \
     && cp build/bin/* /app/full \
@@ -293,6 +328,8 @@ COPY --from=build /app/full/llama /app/full/llama-server /app/
 
 WORKDIR /app
 
-HEALTHCHECK CMD [ "curl", "-f", "http://localhost:8080/health" ]
+# the server listens on upstream's default port (common_params.port = 9931, r400 tree), NOT the 8080 an
+# older doc/example assumed -- a 8080 probe marks the image unhealthy while the server is serving fine.
+HEALTHCHECK CMD [ "curl", "-f", "http://localhost:9931/health" ]
 
 ENTRYPOINT [ "/app/llama-server" ]

@@ -143,7 +143,15 @@ code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the ch
 dispatch tables — consistency only, never behaviour).
 
 **Knobs** `GGML_GLU_INPLACE` (the in-place rule), `GGML_SCHED_EVENTS`/`GGML_SCHED_COPY_EVENT` (per-copy events — **`GGML_SCHED_EVENTS` is RETIRED in the fork tree** (`8b9a7f94c`, the maintainer's D103 ruling: the events are created only at `n_copies > 1`, measured neutral at `n_copies == 1`); this block still carries it until the next re-cut drops it, `WORKLOG.md` 261130.014, `DIAGNOSTIC.md` §2),
-`GGML_META_*` (the Meta backend's cache/segment arms), `LLAMA_SEQPAR*` (sequence-parallel splits).
+`GGML_META_*` (the Meta backend's cache/segment arms), `LLAMA_SEQPAR*` (sequence-parallel splits), and the
+**build-time** `GGML_CUDA_FA_QUANTS` — this block owns `ggml/CMakeLists.txt`'s default, which since **r401** is
+the five shipped K/V pairs `q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3` (the maintainer's ruling,
+2026-12-01).  The four pairs the delivery used to add on top of upstream's set — `q4_0`, `q4_1`, `q5_0`,
+`iq4_nl` — keep every kernel and every instance TU in the tree and are re-enabled with
+`-DGGML_CUDA_FA_QUANTS=<list>`; without them a cache of that type takes the **f16-staging fallback** (correct,
+slower).  The pair list is a build default, never a container-only `-D`: an image must be what a consumer's
+own build produces (`CONTAINERS.md` -> "Flash-attention KV-cache quantisation in the images").  `0004` carries
+the instances and the dispatch; the two are not one place to edit.
 
 **Notes** every later block may reference this one; nothing here may reference a later layer.  A KV-cache type, an
 instance or a predicate added here must be kept consistent on every backend — an inconsistent set is a crash on
@@ -190,6 +198,37 @@ depth and keep-up), `GGML_CUDA_ALLREDUCE` (the comm arm), `GGML_CUDA_POOL_*`, `L
 **Notes** this is where 15 r382 blocks used to contend on one file; a family's *seam* line (the dispatcher's
 `#include` and call) arrives with the family's own block, so this block carries only the engine's own code.
 `GGML_CUDA_ALLREDUCE=nccl` is **not** a bit-identical reference under `-sm tensor` (`INVARIANTS.md`).
+
+**r401: the backend is built once PER ARCHITECTURE, and this block carries the four pieces that make it
+work.**  A fat multi-arch HIP library cannot link past ~2 GiB (x86-64 has no 64-bit TLS relocation, so `.got`
+must be reachable from every TLS reference; the 8-arch image link died on `R_X86_64_GOTTPOFF ... references
+'ggml_cuda_fa_had'`, `INVARIANTS.md` r401), so `.devops/rdna-rocm.Dockerfile` builds one `libggml-hip-<arch>.so`
+per arch and the loader opens ONLY the ones the machine needs:
+
+* `ggml/src/ggml-hip/CMakeLists.txt` records the build's arch list as `GGML_CUDA_DEVICE_ARCHES` (derived from
+  `CMAKE_HIP_ARCHITECTURES`; absent = serve every device) and builds **`libggml-hip-arch.so`**, the arch probe:
+  HIP's *runtime API only*, no kernels, therefore no fat binary to register, so opening and closing it is
+  side-effect free.  It exports `ggml_hip_visible_arches()` (C ABI, called through `dlsym`).
+* `ggml-cuda.cu`'s `ggml_cuda_device_served()` filters the DEVICE TABLE itself (in `ggml_cuda_init()`, so
+  `ggml_cuda_info().device_count` — the index space the whole library uses — only ever contains served
+  devices; filtering just the registry was measured to trip `GGML_ASSERT(index < ctx->devices.size())`), and
+  `GGML_BACKEND_DL_SCORE_IMPL(ggml_backend_cuda_score_impl)` exports the served count as
+  `ggml_backend_score()`.
+* `ggml/src/ggml-backend-reg.cpp` (this block's first file in that TU) gains
+  `ggml_backend_load_all_variants("hip")`: ask the probe which arches are visible, then open **only**
+  `libggml-hip-<arch>.so` for those.  No candidate is ever opened "to find out" — that matters because a HIP
+  library registers a fat binary on open and unregisters it on close (the reason upstream's registry refuses to
+  unload a live backend), and a probe-by-score loop was measured to break the surviving library's launches
+  (`ROCm error: invalid device function`) once three candidates were involved.  The plain `libggml-hip.so`
+  remains the fallback when no variant matches (a normal source build), and an arch with no library gets a
+  stderr warning naming it (the loader runs before llama.cpp installs its ggml log callback, so a `GGML_LOG_*`
+  line there is dropped at every `-lv`).
+
+That is upstream's own variant mechanism (`libggml-cpu-<isa>.so` works this way) with the probe made explicit,
+which is what lets a server use three architectures at once without opening the other five libraries.
+
+**Gate** `scripts/gate-arch-variants.sh` (arms: match-only, mixed libraries, foreign-only **non-vacuity**, the
+plain-name fallback; the union arm needs a mixed-arch box and is never PASSed without one).
 
 **`common.cuh` carries one arm that belongs to no feature: the `A242` warp-reduction selector.**  Upstream's
 `ec3dac264` added the `only_lane0_is_used` template parameter to `warp_reduce_sum`, and this block's `common.cuh`
@@ -282,8 +321,10 @@ block's content, and they are why the file count is 312).
 `FATTN_TILE_CASE` / `FATTN_MMA_CASE` entries inside the typed TUs.  So `preserve.py` compares instances by
 *kernel shape* (`kind:shape[:type_K:type_V]`), never by file name (`DECISIONS.md` D104), and a future re-base must
 not "restore" the per-head names.  The generated set is the full 9x9 product (1987 files), of which **864 can
-never be selected** because a cache can only reach V <= K with no f16/bf16 mixing — `TODO` #411 prunes it to 31
-pairs and is deliberately deferred to r401 (a ~1150-file deletion is not a re-base step).  Never hand-edit a
+never be selected** because a cache can only reach V <= K with no f16/bf16 mixing.  That emitted-file prune
+(`TODO` #411, 31 of 81 pairs, ~1150 file deletions) is **not done**: r401 closed #411 with the smaller change it
+also asked for -- the compiled default in `0000` -- and the file prune stays a re-base-surface cleanup with no
+build-time effect.  Never hand-edit a
 generated instance (`generate_cu_files.py` is mode 755 and part of the tree; a mode-only change is invisible to
 `git diff --text` but not to the tree hash).
 
@@ -293,7 +334,10 @@ generated instance (`generate_cu_files.py` is mode 755 and part of the tree; a m
 
 **Notes** the FA family is where a shape decision costs the most: the band is only taken where its work gate says it
 pays, the GQA-6 fold is a dedicated kernel copy (re-sync it whenever the tile kernel changes), and a KV pair the
-kernels do not stage must not be reserved for (`--fit`).  Greedy text is a per-device-count reference here.  The
+kernels do not stage must not be reserved for (`--fit`).  **r401 narrows only what the DEFAULT build COMPILES**
+(`GGML_CUDA_FA_QUANTS`, owned by `0000`): every instance TU for the four dropped pairs stays in the tree, so
+`-DGGML_CUDA_FA_QUANTS=...` and `=all` still reach them.  Do not confuse that with the emitted-file prune in
+`TODO` #411, which is not done and is not a build-time win.  Greedy text is a per-device-count reference here.  The
 derived kq mask's readers in this block name their slots through `GGML_FA_EXT_SRC_KQ_DERIVED_*` (declared by
 `0000`) — never a literal index, or a later upstream slot silently becomes the mask (D101).  An indexed-bias
 carrying `FLASH_ATTN_EXT` is **declined** by the chooser and runs on upstream's CPU reference: the delivery does
@@ -658,7 +702,7 @@ cache and its indexer cache move together.
 | 374 | `common/arg.cpp` | every delivery option: one `add_opt()` line plus one handler call into a delivery TU (the `-of`/`--optional-features` tag table included) |
 | 114 | `tools/llama-bench/llama-bench.cpp` | the bench's surface for the delivery's knobs |
 | 19+12 | `tools/cli/README.md`, `tools/completion/README.md` | **generated** from `common/arg.cpp` (`llama-gen-docs`) |
-| 8+2+1 | `docs/speculative.md`, `docs/multi-gpu.md`, `docs/build.md` | upstream docs that mention a delivery option |
+| 8+2+1 | `docs/speculative.md`, `docs/multi-gpu.md`, `docs/build.md` | upstream docs that mention a delivery option (`docs/build.md`'s `GGML_CUDA_FA_QUANTS` row carries the r401 pair default: `0000` owns the CMake line, this block re-adds the row) |
 
 **Knobs** the whole user-facing surface: `--kv-window`, `--kv-attendance-pool`, `--spec-draft-*`, `--host-experts`,
 `-lme`, `--cache-idle-slots`, `-of/--optional-features`, `--lazy-mode`, `--load-mode`, …

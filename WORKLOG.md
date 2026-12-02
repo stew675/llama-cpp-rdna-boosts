@@ -16,6 +16,151 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.001 (release `v18-81a22ceb7-r401`) -- the arch-variant loader is a PROBE, not a search (the union was measured to break); ROCm 7.14.1 retired from the release; the 10.2 images built and pushed from this box
+
+Continues `261201.010` (read it for the link diagnosis and the FA pair narrowing).  Two of its statements are
+**corrected here**, and the correction matters: the score-based union it describes does not work.
+
+### The union loader breaks at three libraries -- measured, and the mechanism is the CLOSE
+
+`ggml_backend_load_all_variants()` as written in `261201.010` opened every `libggml-hip-*.so` candidate and kept
+the ones whose `ggml_backend_score()` was positive.  In a real 8-arch image that aborts at the first
+`FLASH_ATTN_EXT` launch: `ROCm error: invalid device function` / `hipGetLastError`, and the stack names
+**`libggml-hip-gfx1201.so`** -- i.e. the correct library calling a kernel the runtime could not bind.
+
+| library set in one process | result |
+|---|---|
+| gfx1201 alone, or any *pair* (with 1030 / 1100 / 1150 / 1151 / 1200) | works |
+| any **three**: {1150,1151,1201}, {1100,1150,1201}, {1100,1102,1201}, {1151,1200,1201} | **fails** |
+| 4, 7, 8 libraries | **fails** |
+
+The trigger is the **close**, not the count: `load_backend()` drops a candidate whose score is 0, and closing a
+HIP library unregisters its fat binary (upstream's registry refuses to unload a live backend for that reason).
+Proof: the same three libraries with **no closes** work -- a DL=OFF build has no `ggml_backend_score` symbol, so
+`load_backend` *accepts* it (exposing 0 devices) instead of closing it, and three of those coexist fine.
+
+**The fix is the shape the maintainer asked for: never open what you do not need.**  A new probe library,
+`libggml-hip-arch.so`, is built from HIP's *runtime API only* (no kernels, therefore no fat binary to register,
+so opening and closing it is free) and exports `ggml_hip_visible_arches()` (C ABI, called through `dlsym`).
+`ggml_backend_load_all_variants()` asks it which architectures are visible and then opens **only**
+`libggml-hip-<arch>.so` for those.  Measured in the 8-arch image on this box: exactly two `dlopen`s, the probe
+and `libggml-hip-gfx1201.so`; the other seven are never touched, `llama-server` answers
+`' Paris.\nA. True\nB. False\nAnswer'`, and there are no `invalid device function` / `GGML_ASSERT` / `invalid
+kernel file` lines.
+
+Two more things cost a round each and are now in `INVARIANTS.md` r401: the arch filter had to move into the
+**device table** (`ggml_cuda_init()` compacts it, so `ggml_cuda_info().device_count` -- the index space the
+whole library uses -- only holds served devices; filtering just the registry tripped
+`GGML_ASSERT(index < ctx->devices.size())` in `ggml_backend_cuda_reg_get_device`), and the loader runs **before**
+llama.cpp installs its ggml log callback, so a `GGML_LOG_*` line there is dropped at every `-lv` -- the "your
+GPU is not in this image" message therefore goes to `stderr` directly (it names the arch, e.g.
+`no hip backend library for the visible architecture(s) 'gfx1036'` for the 9950X3D's iGPU).
+
+**Owed:** with **two or more served GPUs and no `HIP_VISIBLE_DEVICES` pin**, the unpinned multi-GPU path still
+trips the same assert on this box (2 x R9700 visible); one GPU pinned, and the iGPU-filtered path, are fine.
+That is the next instrument, not a regression from r400 (which aborted there with `invalid kernel file`).
+Also owed: the `WORKLOG` day roll-over (this file holds both days for now; the 261201 block moves to
+`archive/worklog/WORKLOG-20261201.md` and the index gains its row -- the file's index sits mid-file with
+orphaned prose after it, so the move needs care), and the release tag.
+
+### ROCm 7.14.1 is RETIRED (the maintainer's ruling, 2026-12-02)
+
+The published line is **10.2 only**.  A cold image build on the worker paid two full 8-arch compiles per
+release and nothing in the delivery needs the older line, so `scripts/build-containers.sh` now defaults to
+`--rocm 10.2` (7.14.1 still builds on request, with a NOTE that no release carries it); the watcher passes no
+line set, so the tag's own default governs; the old 7.14.1 tags age out of `cleanup-ghcr.py`'s window.
+`CONTAINERS.md`, `README.md` and `AGENTS.md` now say 10.2 only, and 10.2 is the toolchain the claims name.
+
+### The images
+
+Built and pushed **from this box** (never radiance for this): `--targets "full light server"` at 8 arches,
+`--rocm 10.2`, from tree `b9859260b` / tip `2360427b3`.  Per-arch library sizes: 256 MB (gfx1030, RDNA2 has no
+wave32 band/mma kernels) to 393 MB; a **cold** extra arch is 5m56s (the image's own library timestamps), a
+cached one 2-3 s.  `--verify-only` is the proof of publication (a push's exit status is not): it ran inside the
+push and read **12/12 tags PRESENT**, every moving tag carrying this release --
+
+| target | manifest digest | tags |
+|---|---|---|
+| `full` | `sha256:8bdad4ba8cf5` | `full-rocm-10.2`, `-81a22ceb7`, `-v18-81a22ceb7-r401` |
+| `light` | `sha256:d6b03351d0db` | `light-rocm-10.2`, `-81a22ceb7`, `-v18-81a22ceb7-r401` |
+| `server` | `sha256:60b64bef0ccf` | `server-rocm-10.2`, `-81a22ceb7`, `-v18-81a22ceb7-r401`, `rocm-10.2`, `rocm-10.2-v18-81a22ceb7-r401`, `latest` |
+
+Local images pruned after the push; `cleanup-ghcr.py` deleted 6 versions outside the 7-day window (159
+remain).  **The release TAG is not cut yet** -- that is the radiance hand-off and it is the maintainer's call.
+
+## 261201.010 (release `v18-81a22ceb7-r401`) -- the 8-arch image link diagnosed to three relocation classes and FIXED by building one backend library per ARCH; the FA pair default narrowed to five; a working image build proven here
+
+The r400 images were never published: four attempts on the worker died at the LINK, never in a compile.  This
+session diagnosed that link, removed its cause structurally, and proved a working image build on the primary
+box.  Delivery changes are `patches/` (new tree, `release.json` at **r401**), so a new release commit and tag
+are owed; **nothing was tagged or pushed**, and no image was published, before the maintainer's decision.
+
+### The link: three relocation classes, measured
+
+`libggml-hip.so` is 757 MB at **two** arches (702 MB of that `.hip_fatbin`, i.e. ~351-390 MB of device bundle
+per arch), so a fat multi-arch object is a size problem, not a compile problem.  At 8 arches `ld.lld` fails,
+and each class needed its own measurement:
+
+| class | what it is | measured | fix |
+|---|---|---|---|
+| `R_X86_64_PC32 out of range ... '.L.str'` | host text > 2 GiB from a string literal (15 arches) | 2389 PC32 relocations in the failing TU without, **0** with | `-mcmodel=large` (r400's commit) -- **verified absent at 8 arches this session (0 PC32 errors)** |
+| `R_X86_64_TLSGD out of range` (`fattn.cu`'s `thread_local ggml_cuda_fa_had`) | general-dynamic TLS | 16 TLSGD without, **0** with `-ftls-model=initial-exec` | the flag -- **verified absent at 8 arches** |
+| `R_X86_64_GOTTPOFF out of range: 2696137538 references 'ggml_cuda_fa_had'` | initial-exec TLS is GOT-relative, and the GOT sits after the fatbins | 20 sites; distances 2.696-2.729 GB | **not fixable by a flag** -- see below |
+
+`GOTTPOFF` is the x86-64 floor: there is no 64-bit TLS relocation, so `.got` must be within +-2 GiB of every
+TLS instruction.  **It is not one variable**: compiling the other TLS TUs at 8 arches gives
+`moe-expert-cache.cu` 6 and `ggml-cuda.cu` 11 GOTTPOFF (read out of the objects), so moving
+`ggml_cuda_fa_had` alone would have been whack-a-mole.  The budget is therefore on image SIZE -- measured on the
+2-arch image: `.ltext` 35 MB, `.hip_fatbin` 702 MB, `.got` at 746 MB => ~44 MB + ~390 MB per arch, so 4-5
+arches fit and 6+ do not (`INVARIANTS.md` r401).
+
+### `GGML_CUDA_FA_QUANTS`: nine pairs -> five (the maintainer's ruling, 2026-12-01)
+
+Blocks `0000`/`0017` re-cut: the compiled default is `q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3`.
+Every kernel and instance TU stays in the tree, so `-DGGML_CUDA_FA_QUANTS=...` still reaches the four dropped
+widths (`q4_0`, `q4_1`, `q5_0`, `iq4_nl`); a cache of one of them now takes the f16-staging fallback
+(correct, slower).  Consumer statement: `CONTAINERS.md` -> "Flash-attention KV-cache quantisation in the
+images", one line in `README.md`; `TODO` #411 closed with a tombstone (its emitted-file prune is NOT done and
+is not owed).  Measured effect on the default build: **422 -> 267** HIP TUs (105 `fattn-mma-f16-instance`).
+
+### A working image build: one backend library per arch (block `0001`)
+
+Rather than ship per-family images, the image now ships `libggml-hip-<arch>.so` per arch and loads the union:
+
+* `ggml/src/ggml-hip/CMakeLists.txt` records `GGML_CUDA_DEVICE_ARCHES` from `CMAKE_HIP_ARCHITECTURES` (so a
+  library can never carry a define that disagrees with its code);
+* `ggml_cuda_device_served()` filters the backend's device list to that arch list (a skipped device logs at
+  INFO; `dev_ctx->device` stays the GLOBAL id, so no kernel path changed) and the new
+  `ggml_backend_score()` returns the number of served devices;
+* `ggml/src/ggml-backend-reg.cpp` gains `ggml_backend_load_all_variants()`: every `libggml-hip-*.so` with a
+  positive score is loaded instead of only the best one (upstream's own `libggml-cpu-<isa>.so` mechanism,
+  turned into a union), the plain `libggml-hip.so` is the fallback, and the image ships no plain one.
+* `.devops/rdna-rocm.Dockerfile`: the build stage builds the executables once (first arch) and then
+  `ggml-hip` only per remaining arch, copying each to `/app/lib/libggml-hip-<arch>.so` (388 MB each);
+  `-mcmodel=large -ftls-model=initial-exec` stay (they still buy the PC32/TLSGD classes at any width).
+
+**Verified on this box (gfx1201).**  `scripts/gate-arch-variants.sh` (new, release gate) PASSes its arms:
+match-only 1 device + text `787406751c1b`; the same with a FOREIGN-arch library present (still 1 device, same
+text -- the foreign library is inert); **foreign-only = 0 devices** (non-vacuity: the arch filter is what
+excludes); the plain-name fallback unaffected.  Its union arm needs a mixed-arch box and is SKIPped.  Two
+lessons are in the script: the gate must HARDLINK the binary into its scratch dir (`get_executable_path()`
+resolves `/proc/self/exe`, so a symlink grades the real build dir -- arm 3 passed vacuously until fixed), and
+the loader's "loaded N variant(s)" line is a bonus census only (ggml INFO is emitted before llama-cli attaches
+its callback).
+
+**The image itself, built and run here:** 2-arch smoke `--arch "gfx1200;gfx1201"` built and tagged (6m30s with
+a warm ccache), `/app/libggml-hip-gfx1200.so` and `...gfx1201.so` are 405 929 992 bytes each with different
+md5s, no plain `libggml-hip.so`; `llama-server` in it answers `' Paris.\nA. True\nB. False\nAnswer'` on gfx1201
+(the same text the r400 container produced).  The full 8-arch, two-ROCm-line build is what is running now.
+
+**Two findings outside the link problem, both fixed in the docs/healthcheck:**  the server listens on **9931**
+(this tree's `common_params.port`), not the `8080` every doc and the image's HEALTHCHECK assumed; and a
+Fedora/SELinux host needs `:Z`/`--security-opt label=disable` on the model volume or the load dies with
+`failed to open GGUF file (Permission denied)`.
+
+**Owed:** the union arm on a real mixed-arch box (one registry per architecture, both GPUs used); the full
+two-line image build + push + `--verify-only`; the release commit, tag and fork refresh.
+
 ## 261201.009 (no release) -- six `TODO` rows worked: gate log retention, the image build context, `gate-seqpar`'s base message, the `gate-fused-probe-splits` split bound, three gates repointed off the retired tree, and the single-run text audit
 
 Repo-only session (`scripts/`, `.devops/`, docs).  The published release `v18-81a22ceb7-r400` is untouched: no

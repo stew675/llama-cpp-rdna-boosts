@@ -15,7 +15,7 @@
 - **Get it**:
   - apply the patch block series to a clean checkout with `scripts/apply-all.sh`. See [Consumer workflow](#consumer-workflow); or
   - clone `https://github.com/stew675/llama.cpp`, check out the `rdna-boosts` branch, build as usual; or
-  - run a prebuilt ROCm image (7.14.1 and 10.2, `ghcr.io/stew675/llama-cpp-rdna-boosts`): [`CONTAINERS.md`](CONTAINERS.md).
+  - run a prebuilt ROCm image (10.2, `ghcr.io/stew675/llama-cpp-rdna-boosts`): [`CONTAINERS.md`](CONTAINERS.md).
 - **What to read next**: [`patches/README.md`](patches/README.md) (per block, its knobs),
   [`ENVIRONMENT.md`](ENVIRONMENT.md) and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) (every variable),
   [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md) (measured configuration tables), the top of
@@ -255,10 +255,16 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
   -p "The capital of France is" -n 20 --seed 42 --temp 0 --no-display-prompt --single-turn
 ```
 
-> **Or skip steps 1-3.**  The release's prebuilt ROCm **7.14.1** and **10.2** images already carry the applied
+> **Or skip steps 1-3.**  The release's prebuilt ROCm **10.2** image already carries the applied
 > tree (`ghcr.io/stew675/llama-cpp-rdna-boosts`: `server-rocm-<ver>`, plus the immutable
 > `-<fork-point>` and `-<release>` tags, e.g. `server-rocm-10.2-v18-919794500-r377`).  Tags, provenance labels,
 > the RDNA2/`gfx1150` caveats and the off-host build: [`CONTAINERS.md`](CONTAINERS.md).
+>
+> **KV-cache quantisation in the images:** native flash-attention K/V pairs are compiled for **`f16`, `bf16`,
+> `q8_0`, `q5_1` and `f8_e4m3` only** (since r401; `-ctk`/`-ctv`).  A `q4_0`/`q4_1`/`q5_0`/`iq4_nl` KV cache
+> still works but takes the f16-staging fallback in the image -- correctness unaffected, speed lower -- and a
+> source build re-enables those pairs with `-DGGML_CUDA_FA_QUANTS=...`:
+> [the pair set](CONTAINERS.md#flash-attention-kv-cache-quantisation-in-the-images).
 >
 > **Put `ccache` on PATH and pass the launchers** (`-DCMAKE_HIP_COMPILER_LAUNCHER=ccache`, the `C` and
 > `CXX` equivalents): the FA template instances are the build's critical path, so an unchanged rebuild drops
