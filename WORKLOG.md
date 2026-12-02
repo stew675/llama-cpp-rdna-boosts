@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.007 (release `v18-81a22ceb7-r406`) -- published: tag, four assets, CI green, fork tip read back; the container images are OWED to the worker's backlog, and issue #400 is answered and closed
+
+**Published.**  The tag **`v18-81a22ceb7-r406`** is on `main` (`e2f51c69`; it was re-pointed once: the first push
+carried a commit made before `origin/main`'s r405 asset record landed, and a tag must name a commit on `main`).  The
+**Release patch set** workflow published the four assets (`patches.tar.gz` 2 809 220 B, `rdna-boosts-all.patch`
+9 265 444 B, `release.json` 3 567 B, `SHA256SUMS` 2 974 B), and the downloaded `rdna-boosts-all.patch` reads sha256
+**`367aefaa9f1ddf93`**, equal to `release.json .all_patch.sha256`.  **Validate delivery set** is green for the push and
+for the tag.
+
+**Fork branch.**  `scripts/fork-refresh.sh --build --gates --push` re-cut the personal fork's `rdna-boosts` from the
+patches at `81a22ceb7`, matched the applied tree `9737546f8`, ran the shared-library check (29/29), the coherence arm
+and `gate-prefill-logits.sh` (KLD 0.000000 / 100.000 %) at the branch tip, and force-pushed **`79f62679b`**, which
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts` reads back, so `.tip` is the branch's own commit.
+
+**The container images are OWED, and this time it is a backlog, not a stall.**  `scripts/build-containers.sh
+--verify-only` reads **4/6 present, 2 missing**: the two r406 tags do not exist and the moving tags
+(`full-rocm-10.2`, `rocm-10.2`, `latest`) still carry r404's digest `297096e5ed6f`.  The worker watcher on `radiance`
+is **alive and mid-build**: it picked up r405 at 09:20 local and is at 47 % after 51 min (the r404 nine-pair FA
+default is a cold per-arch recompile), so r405's own images were never published either and r406 is queued behind it.
+Nothing here blocks on that; `--verify-only` is the check to re-run once the queue drains (issue #364's rule), and the
+r405 record's "worker-side failure" reading was premature: the build was simply still running.
+
+**Issue #400 is closed with a reply** (comment id 7351566233): both halves of the drafter-state defect, the
+`need_n_rs_seq` mechanism behind the reporter's dead-`-md` decode cost, the prefill-with-a-drafter cost confirmed as
+by-construction, the upstream check (the predicate family is fork-only), and `TODO` #393's LiliCorr gap named as the
+one arm this box cannot run.
+
 ## 261202.006 (release `v18-81a22ceb7-r406`) -- issue #400 closed: the draft `target_layers` pre-size now reads the LOADED draft model (no second type list), and `need_n_rs_seq()` no longer answers `n_max` for a drafter that does not exist -- which is the mechanism behind the reporter's "a dead `-md` costs decode"
 
 `@martino2k6` reported (issue #400) that `--spec-type draft-dflash2 -md <head>` loaded the drafter and then drafted
@@ -75,12 +102,15 @@ are ours to keep consistent, which is also why the fix removes a list rather tha
 | `need_n_rs_seq`, dead-drafter arm vs specless | **closed**: 33.2 / 33.1 vs 31.9 / 31.9 before, 33.1 / 33.1 after; MTP arm keeps `n_rs_seq = 3` and acceptance 1.00000 |
 | coherence anchors (same-seed greedy) | **byte-identical to the recorded anchors**: 4B Q8_0 `1c5d32ac537d` (1 GPU `-sm layer` **and** 3 GPU `-sm tensor`), 27B UD-Q4_K_XL 2 GPU `-sm tensor` `d45e2221805a` |
 | `scripts/gate-prefill-logits.sh` | **PASS 0.000000 / 100.000 %** (27B Q8_0 against its recorded gfx1201 base) |
-| `check-shlib-symbols.sh` / `check-gen-docs.sh` | **29/29** libraries resolve; generated docs match at tree `8dfe67df6` |
+| `check-shlib-symbols.sh` / `check-gen-docs.sh` | **29/29** libraries resolve; generated docs match at the release tree `9737546f8` |
 | `scripts/gate-optional-build.sh` (gate 47) | **PASS** (2 artifacts, tree `bf8cd722b` = `release.json.optional_tree`, `all` target) |
 | **not run, with the reason** | the MTP four-axis protocol, `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-tq.sh`, `gate-hc-fusions.sh`, the fusion/MoE block gates, `llama-batched-bench -npl 1,4,8` and `check-offline-tests.sh`: **no kernel, fusion, scheduler path, CLI option or runtime policy changed** (two `common/` predicates and the block message), so the strict/alias and dead-drafter arms, the coherence anchors and the prefill-logit point are the evidence |
 
-The three shipped patch filenames this release regenerates are unchanged; only `0014`'s body and every `From:` line
-move (a re-cut), and `release.json` records tip `79f6267`, tree `9737546f8`, optional tree `bf8cd722b`.  The
+Every default patch filename is unchanged (all 19 keep their names); `0014`'s body is the substantive diff and the
+rest is the re-cut's `From:` lines.  `release.json` records tip `79f6267`, tree `9737546f8`, optional tree
+`bf8cd722b`.  Two `git format-patch` names were also restored to the delivery's long-standing form in this cut
+(`0003`/`0004` had been generated with their whole first paragraph as the subject at r405; both now carry the short
+subject + body the shipped patches had, which is what makes `git format-patch` name them from the first line).  The
 container images are owed **after** the tag (they are built off-host by the worker watcher, issue #364's rule).
 
 ## 261202.005 (release `v18-81a22ceb7-r405`) -- issues #401 and #403: two default-on RDNA3_0 kernel choices are measured wins that are NOT bit-identical, so each ships a build-time escape; the dense Q5_K "pure integer reordering" comment was wrong, and a task pass/fail ranks a BUILD rather than localising a change
