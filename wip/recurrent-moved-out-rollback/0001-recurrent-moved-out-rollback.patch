@@ -1,0 +1,74 @@
+From 6496724b4999f5dba0b0f519917e1bc212105373 Mon Sep 17 00:00:00 2001
+From: overdoingism <overdoingism@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 01:10:32 +0800
+Subject: [PATCH] recurrent snapshots: a cell find_slot moves out of the ubatch
+ keeps its rollback bound
+
+r400 took upstream #31669's rule that the cell find_slot() moves out of a ubatch's range drops its rollback bound in the
+snapshot form (rs_max = 0), because upstream copies only that cell's final state.  The delivery relocates the extra states'
+snapshot planes too (build_rs, s_copy_extra), so the rule only refused legal rollbacks:
+
+- test-recurrent-state-depth Phase C ("snapshots of a moved cell", TODO #415) fails every arm with ok_moved=0: the cell
+  does move, and seq_rm() then refuses the rollback because rs_max is 0;
+- llama-server aborts (common_context_seq_rm: "failed to remove sequence N with p0=...") when several slots share a batch
+  that splits into ubatches (a verify of 16 tokens and one of 6, or a prompt chunk) and a later ubatch moves a slot whose
+  short draft (<= n_rs_seq, so no speculative checkpoint) is then rejected.
+
+The bound now stays; LLAMA_RS_MOVED_OUT_ROLLBACK=0 restores upstream's rule, and LLAMA_RS_ROLLBACK_DEBUG=1 logs each move
+that keeps a bound (RSMOVE).  The replay form (LLAMA_RS_REPLAY=1) is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-memory-recurrent.cpp | 28 ++++++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index c0283f3d1..5f0628c9f 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -213,6 +213,17 @@ static bool rs_rollback_debug() {
+     return debug;
+ }
+ 
++// LLAMA_RS_MOVED_OUT_ROLLBACK=0: find_slot() drops the rollback bound of a cell it moves out of the ubatch's range in the
++// snapshot form (upstream #31669's rule, the r400..r403 behaviour).  Default on: the bound stays, because build_rs
++// relocates that cell's snapshot planes with its final state (s_copy_extra).  Read once, as above.
++static bool rs_moved_out_rollback() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_RS_MOVED_OUT_ROLLBACK");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
+ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+     uint32_t new_head = size;
+ 
+@@ -743,11 +754,20 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+             // the rollback bound belongs to the state, not to the cell index: a moved cell keeps the
+             // snapshots of the state that lived there (r195 moves planes 1..n_rs_seq by index), so the
+             // bound has to travel with pos/src/seq_id or a rollback after a move reads the wrong limit
+-            // -- the swap above does that.  Upstream #31669 adds the complementary half: with replay the
+-            // pending columns travel with the state, but without it only the final state is copied, so
+-            // the cell moved out must not be rolled back into.
+-            if (!rs_replay) {
++            // -- the swap above does that.  The cell moved OUT keeps its bound as well: it becomes one of
++            // this ubatch's extra states, and build_rs relocates the extra states' planes 1..n_rs_seq
++            // together with their final state (s_copy_extra), before this ubatch writes its own
++            // snapshots, so a rollback into it reads its own snapshots at its new index.  Upstream
++            // #31669 drops the bound here (its snapshot form copies only the final state); with the
++            // relocation that only refused legal rollbacks: test-recurrent-state-depth Phase C
++            // (TODO #415), and llama-server's speculative rollback of a short draft aborted
++            // (common_context_seq_rm) when several slots shared a batch that split into ubatches.
++            // LLAMA_RS_MOVED_OUT_ROLLBACK=0 restores upstream's rule.
++            if (!rs_replay && !rs_moved_out_rollback()) {
+                 src_cell.rs_max = 0;
++            } else if (!rs_replay && src_cell.rs_max > 0 && rs_rollback_debug()) {
++                LLAMA_LOG_WARN("%s: RSMOVE cell %d -> %d keeps rollback bound %u (seq %d)\n", __func__, dst_id, src_id,
++                               src_cell.rs_max, src_cell.seq_id.empty() ? -1 : *src_cell.seq_id.begin());
+             }
+ 
+             // swap tails
+-- 
+2.43.0
+
