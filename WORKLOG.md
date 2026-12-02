@@ -65,9 +65,17 @@ RX 7800 XT / RX 7700 XT / PRO W7700 / PRO V710, the maintainer corrected it, and
 Final set (11): `gfx1030`; `gfx1100` `gfx1101` `gfx1102` `gfx1103`; `gfx1150` `gfx1151` `gfx1152` `gfx1153`;
 `gfx1200` `gfx1201`.  The four CDNA parts stay out (the maintainer's decision: no AMD datacenter GPU in the fleet).
 
-**Owed:** with **two or more served GPUs and no `HIP_VISIBLE_DEVICES` pin**, the unpinned multi-GPU path still
-trips the same assert on this box (2 x R9700 visible); one GPU pinned, and the iGPU-filtered path, are fine.
-That is the next instrument, not a regression from r400 (which aborted there with `invalid kernel file`).
+**The unpinned multi-GPU arm is CLEAN -- and the "owed assert" was a stale-binary artifact of my own test dir.**
+It was reported as owed for an hour: `env -u HIP_VISIBLE_DEVICES llama-cli ...` aborted with
+`GGML_ASSERT(index < ctx->devices.size())`, and the backtrace ran `ggml_backend_cuda_buffer_type` -> `load_tensors`
+-> `common_params_fit_impl` (`--fit`).  The real cause was that `build-dl/bin/libggml-hip-gfx1201.so` was a COPY
+made before the device-table fix; in a `GGML_BACKEND_DL` build the freshly built library is `bin/libggml-hip.so`
+and the probe selects the *variant name*, so the instrumented rebuild never loaded.  With a current library:
+unpinned, `-sm layer`, 4B Q8_0 -> rc 0, `using device ROCm0/ROCm1/ROCm2` (all three R9700s, 34/34 layers
+offloaded, buffers split 1357/1248/1658 MiB), the iGPU excluded with its warning, and the **same text hash** as
+the pinned arm.  Lesson recorded because it cost an hour and a wrong `TODO` row: a hand-managed test copy of a
+DL backend is stale the moment the tree moves -- copy the fresh `libggml-hip.so`, or hardlink (which is what
+`gate-arch-variants.sh` does).
 Also owed: the `WORKLOG` day roll-over (this file holds both days for now; the 261201 block moves to
 `archive/worklog/WORKLOG-20261201.md` and the index gains its row -- the file's index sits mid-file with
 orphaned prose after it, so the move needs care), and the release tag.

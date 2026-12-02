@@ -78,8 +78,9 @@ touch.
    **no `-lv` at all** (the same stream carries the generated text), a **census/mechanism** arm takes
    **`-lv 4`**.  `-lv 3` is the trap — it pollutes the text *and* still hides the ggml censuses.  Table under
    *Verify* below.
-3. **Pin `HIP_VISIBLE_DEVICES` on every multi-device arm** — the iGPU is otherwise enumerated and the load
-   aborts with `invalid kernel file`.
+3. **Pin `HIP_VISIBLE_DEVICES` on every multi-device arm** — it makes device *selection* explicit and
+   reproducible.  (Since r401 the iGPU is no longer a load hazard: the per-arch device-table filter drops it with
+   a warning, so an unpinned arm runs on the cards it can serve — `INVARIANTS.md` r401.)
 4. **Throughput is not a correctness signal.** Verify with same-seed greedy text, then the gate the change
    actually needs (`MANIFESTS.md` → Release gates). A uniform prefill shift is invisible to text.
 5. **A fresh-process comparison needs `ROCBLAS_USE_HIPBLASLT=0`** on that run only; a per-start difference is

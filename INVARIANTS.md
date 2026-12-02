@@ -5196,6 +5196,12 @@ and not only in the registry -- filtering just the registry was measured to trip
 **before** llama.cpp installs its ggml log callback, so a `GGML_LOG_*` line there is dropped at every `-lv`,
 which is why the "your GPU is not covered" message goes to `stderr` directly.
 
+**`HIP_VISIBLE_DEVICES` is no longer needed to avoid the iGPU abort (measured 2026-12-02).**  Because the filter
+lives in the device table, an unpinned run on the 3xR9700 box + 9950X3D iGPU uses `ROCm0/1/2` (all three cards,
+34/34 layers), excludes `gfx1036` with a warning, and reads the same text as the pinned arm.  Pinning is still
+the way to make device *selection* explicit and reproducible; it is no longer a workaround for
+`ROCm error: invalid kernel file`.
+
 **The rule.**  Selection is a *probe*, not a *search*: ask a device-code-free probe which architectures exist,
 then open only those libraries.  A per-arch backend library must never expose a device it cannot serve, its
 `ggml_backend_score()` must be the count of served devices (the loader still checks it), and the plain
