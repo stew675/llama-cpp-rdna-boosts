@@ -101,7 +101,11 @@ belongs: fused vs chain 0.000017 / 100.000 %.  Full gate: PASS.
 optional `0100`/`0101` artifacts re-cut against the new default tip, `release.json` = `v18-81a22ceb7-r402`,
 **tree `23b72fc8f` / canonical tip `01e546b2d`** (the working-chain tip `015048760` has the same tree; `.tip` records the
 one any machine reproduces).  The fork's `rdna-boosts` branch is force-pushed to `01e546b2d` and
-`gh api .../branches/rdna-boosts --jq .commit.sha` reads it back.
+`gh api .../branches/rdna-boosts --jq .commit.sha` reads it back.  The GitHub release is published with its assets
+(`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`) and both CI workflows are green.  The worker
+watcher (`radiance`) built and pushed the ROCm 10.2 image from the tag, and
+`scripts/build-containers.sh --verify-only` reads all **6** tags PRESENT at digest `sha256:b4fd37d73821`, every moving
+tag carrying this release (issue #364's rule: a push's exit status is not proof).
 
 ### Gates (the release record for `v18-81a22ceb7-r402`)
 
