@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.013 (no release) -- issue #364 follow-up: the release note still advertised the retired `server-rocm-*` / `light-rocm-*` tags, so a consumer's 404 read as a broken publish; the note now names the ONE image and the manual fallback publishes only it
+
+`@tazmaniax` reported on issue #364 that `server-rocm-10.2` and the release-specific tags for r400..r407 read 404
+while r383 resolved.  Both halves are true, and the publish pipeline is not at fault: the images have been there
+all along, under the ONE-image naming `73864ff1` (r401) introduced and `CONTAINERS.md` documents.
+
+**What the registry holds.**  Asked directly, all 222 tags paginated and the manifests and config blobs fetched
+rather than just `tags/list`: r401..r408 are published as `full-rocm-10.2-v18-81a22ceb7-rNNN` and
+`rocm-10.2-v18-81a22ceb7-rNNN`, beside the fork-point `full-rocm-10.2-81a22ceb7` and the moving `full-rocm-10.2`,
+`rocm-10.2` and `latest`.  Those all share digest `sha256:5e63bcf4a22f`, the value `261202.011` recorded for r408,
+and the r408 image's labels read `org.opencontainers.image.version = v18-81a22ceb7-r408`, `revision = 77cbfbd1...`
+(= `.tip`) and `fork-point = 81a22ceb7` (= `.base`).  r383 is the last release that carried `server-rocm-*`; r400
+has no images at all (`261201.010`: four worker attempts died at the link, superseded by r401).
+
+**The defect was in what a consumer is TOLD.**  `73864ff1` collapsed three targets into `full` (every binary,
+`llama-server` entrypoint, Python tooling) and stopped publishing `server`/`light`, but two delivery files kept
+naming them, and both are what a reader follows: `.github/workflows/release.yml`'s note template, so every tag
+from r400 on listed `server-rocm-<version>` and `light-rocm-<version>`; and `.github/workflows/docker-ghcr.yml`'s
+tag set, so the manual fallback would have pushed the same dead names.  A 404 against a documented tag is
+indistinguishable from a broken publish, which is the failure #364's verify step exists to end.
+
+| file | change |
+|---|---|
+| `.github/workflows/release.yml` | the container section names the ONE image (`full-rocm-<version>`, the `rocm-<version>` alias, `latest`, the immutable variants), says `server-rocm-*`/`light-rocm-*` are not pushed, and points at `--verify-only` |
+| `.github/workflows/docker-ghcr.yml` | one build target (`full`), which owns `rocm-<line>` and `latest`; the `light`/`server` steps and their tag outputs removed; the dispatch default is `10.2` |
+| `CONTAINERS.md` | the fallback's one-image tag set recorded beside the `--verify-only` note |
+| releases r401..r408 | container section rewritten in place (`gh release edit`; assets and tags untouched) |
+| release r400 | same, and it now says plainly that no image was ever published for it |
+
+No patch, no block and no `release.json` change: this is `.github/` plus one doc line, so the `validate-set.sh`
+result is unchanged.  **Verified:** both workflows parse; the note template was executed with stubbed inputs and a
+stub `gh` and its `--notes` body read back; no `steps.tags.outputs.light`/`.server` reference survives; every tag
+the rewritten notes quote was read from the registry first.  The real verification is the next tag's `Release
+patch set` run (the note it renders) and a `workflow_dispatch` of the fallback, which is manual and is not
+exercised here.
+
 ## 261202.012 (release `v18-81a22ceb7-r409`) -- PR #395 folded into block `0006`: MXFP4 takes the FP4 register-table dequant NVFP4 got at r382 (bit-identical; default-on where MXFP4 takes MMB, inert on RDNA4)
 
 Contributor PR #395 (`@briansp2020`), the MXFP4 follow-up to #379's NVFP4 work.  `mmb_dq_row_mxfp4_perm` reads the

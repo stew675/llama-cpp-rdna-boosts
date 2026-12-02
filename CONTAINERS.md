@@ -387,7 +387,10 @@ packaging stays in CI:
   new release's `-<release>` tags as `MISSING`; that is the check answering "has this release been
   published", not a defect.
 - `docker-ghcr.yml` no longer runs automatically (no tag or schedule trigger);
-  it is a manual `workflow_dispatch` fallback.
+  it is a manual `workflow_dispatch` fallback.  It builds and pushes the **one** published image
+  (`full`, target `full`) under the same names the worker uses (`full-rocm-<line>`, the fork-point
+  variant, `rocm-<line>` and `latest`); the `light` and `server` targets are never published, so a tag
+  for them there would only create a name a consumer reads as `manifest unknown` (issue #364).
 
 Ordinary commits to `main` (docs / `WORKLOG.md` / `benchmarks/`) run
 [`.github/workflows/validate.yml`](.github/workflows/validate.yml) instead,
