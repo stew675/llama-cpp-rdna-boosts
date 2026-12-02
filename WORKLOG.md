@@ -44,6 +44,13 @@ stem comparison in `ggml_backend_load_all_variants`.  **Upstream's own `.native(
 concatenations (and this block's copies of that idiom) were already correct** and are untouched: the defect is a
 *native string* used where a *narrow string* is required, not `.native()` itself.
 
+**Confirmed independently by [@DanoPTT](https://github.com/DanoPTT)** on a second Windows toolchain (ROCm SDK 10.0
+clang + MSVC STL 14.44 / VS 2022, gfx1201, Ninja) at **r401 and r402** (r402's tree still carries all four lines),
+who also proposed `path_str()` for exactly the reason it is used here: `path::string()` converts through the active
+ANSI code page, so a backend directory under a non-ASCII profile path could throw or come out mangled.  His build is
+`GGML_BACKEND_DL=OFF`, so it exercised the compile fix and not the variant-selection path; the loader arms are
+`scripts/gate-arch-variants.sh`'s below.
+
 ### The fix
 
 The three conversions go through the file's own `path_str()` helper (`.u8string()`, with the `std::u8string` C++20

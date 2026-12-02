@@ -236,9 +236,11 @@ its long poles first.**  Two delivery-level (not feature) changes to this block'
 * **Windows (issue #409, [@Nyshone](https://github.com/Nyshone)).**  `path::value_type` is `wchar_t` under
   `_WIN32`, so `path::native()` is a `std::wstring`: `ggml_backend_variant_serves`'s three conversions and the
   arch-probe skip's stem comparison did not compile there (the reporter's MSVC log stops on the same four lines,
-  639-641 and 713).  They now convert through the file's own `path_str()` helper (`.u8string()` with the C++20
-  `std::u8string` split, so it never throws and is encoding-correct) and the probe name is built and compared as
-  `fs::path`.  Upstream's own `.native() + .native()` path concatenations were already correct and are untouched.
+  639-641 and 713; [@DanoPTT](https://github.com/DanoPTT) reproduced it on a second toolchain, ROCm SDK 10.0 +
+  MSVC STL 14.44, at r401 and r402).  They now convert through the file's own `path_str()` helper (`.u8string()`
+  with the C++20 `std::u8string` split, so it never throws and is encoding-correct, where `path::string()` converts
+  through the ANSI code page) and the probe name is built and compared as `fs::path`.  Upstream's own
+  `.native() + .native()` path concatenations were already correct and are untouched.
   `scripts/check-windows-portability.sh` gained the class (a narrow declaration fed by `native()`, or a narrow
   literal beside it, with `u8path("...")`/`L"..."` excluded) and a `--self-test`; on the pre-fix tree it reports
   exactly those four lines.
