@@ -100,9 +100,21 @@ strictly and were re-derived: `0100` alone -> `ec57b922ff`, `0101` alone -> `ff2
 
 ### Published
 
-**PENDING at the time of writing**: the tag, the release assets, the fork branch refresh and the container
-verification are recorded in the follow-up entry once they are done, not asserted here (a push's exit status is
-not proof -- issue #364).
+The tag **`v18-81a22ceb7-r404`** is on `main` (`7475ea15`), and the **Release patch set** workflow published the
+four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`); the downloaded
+`rdna-boosts-all.patch` reads sha256 **`4464f4563b82...`**, equal to `release.json`.  `scripts/fork-refresh.sh
+--build --gates --push` re-cut the personal fork's `rdna-boosts` branch from the patches, matched the tree,
+ran the shlib / coherence / prefill-logit gates at the branch tip (KLD 0.000000 / 100.000 %) and force-pushed
+**`d89cfff86`**, which the API reads back (`gh api repos/stew675/llama.cpp/branches/rdna-boosts`), so `.tip` is
+the branch's own commit and not a working-chain one.  The **container images resolved 6/6** at
+`sha256:297096e5ed6f` within ~10 minutes of the tag (the `radiance` watcher built the tag's own Dockerfile), and
+that build is also the proof that the new `FA_QUANTS_IMAGE` pin is accepted by cmake: the image build would have
+failed to configure otherwise.  Its pair set is still the five it always shipped, so an image user with a
+`q4_0`/`q4_1`/`q5_0`/`iq4_nl` cache is the documented fallback case, not a defect.
+
+Issue **#412 was answered and closed** with the mechanism, the measured table, the `-lv 2` line to look for and
+the r404 upgrade path, and a request to confirm `-ctk`/`-ctv` and re-test (the report came without a config, so
+the identification rests on the depth/KV-type signature matching exactly).
 
 ## 261202.003 (release `v18-81a22ceb7-r403`) -- issue #409: the arch-variant loader passed `path::native()` (a `std::wstring` under `_WIN32`) to narrow strings, so no Windows build of the delivery could compile `ggml-backend-reg.cpp`; plus the HIP cold build now starts its measured long poles first
 
