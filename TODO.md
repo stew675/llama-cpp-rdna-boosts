@@ -790,6 +790,13 @@ there is a second worker.
 one row because both were "the build is slow", not delivery defects.  The number stays reserved so a future issue cannot
 take it.
 
+**Batching rule (learned the hard way at r400).**  Every knob this row lists -- the arch list, `-mcmodel=large`, the
+generator, the ignore list -- changes a ccache key, so touching one costs a **full recompile** of every HIP TU (~60 min
+at 8 arches).  The r400 image build was restarted four times in one evening chasing the link failure and each restart
+paid that cost again.  Decide the whole set of Dockerfile knobs **before** starting a build; if a build is already in
+flight, finish it rather than editing under it: measure, then change once.  (A `patches/` change such as the
+`GGML_CUDA_FA_QUANTS` narrowing in `#411` is not even an option mid-release -- it is a re-cut.)
+
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
 These are closed or accepted: no work is owed, and no row above tracks them (see *How this file is
