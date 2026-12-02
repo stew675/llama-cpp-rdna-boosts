@@ -14,19 +14,24 @@
 #   * an AMDGPU_TARGETS default covering the GPU families a consumer is likely to run, so a first
 #     kernel launch cannot fail with `ROCm error: invalid kernel file` (issue #404: a Phoenix APU,
 #     gfx1102, had no code object and the multimodal projector aborted; issue #158: RDNA2).  Runtime
-#     dispatch means one binary serves every targeted family.  **The default set (8 arches):**
+#     dispatch means one binary serves every targeted family.  **The default set (11 arches, one backend
+#     library each -- see the build stage):**
 #         RDNA2    gfx1030
-#         RDNA3    gfx1100 gfx1102 gfx1103
-#         RDNA3.5  gfx1150 gfx1151
+#         RDNA3    gfx1100 gfx1101 gfx1102 gfx1103
+#         RDNA3.5  gfx1150 gfx1151 gfx1152 gfx1153
 #         RDNA4    gfx1200 gfx1201
-#     It is NOT the 15-arch matrix (which would add gfx1101, gfx1152/1153 and the four CDNA parts):
-#     a fat object does not LINK at that width (see the `-mcmodel=large` note in the build stage,
-#     `TODO` #418), and every arch is a full compile in every image.  `--arch LIST` overrides it.
+#     `gfx1101` is Navi 32 and very much a shipping SKU (Radeon RX 7800 XT, RX 7700 XT, Radeon PRO W7700, PRO
+#     V710): it was excluded for a few hours on 2026-12-02 on the wrong belief that it was not, and restored the
+#     same day.  The four CDNA parts (`gfx908`/`gfx90a`/`gfx942`/`gfx950`) are deliberately OUT (the
+#     maintainer's decision, 2026-12-02: no AMD datacenter GPU in the fleet) -- one `--arch` addition and one
+#     ~6 min compile each.
 #     **Validated here:** gfx1201 (primary), gfx1151 and gfx1100.  gfx1030 is best-effort (issues
 #     #158/#214, see CONTAINERS.md "RDNA2"); the rest are compiled so the family works instead of
-#     aborting, and a report on them is informational, never a delivery gate.  Every name is in both
-#     ROCm lines' LLVM target list (7.14.1 and 10.2, checked), so one list serves both.
-#     **Cost:** the HIP TUs compile 8 ISA variants, so a cold build is well over the upstream one; trim
+#     aborting, and a report on them is informational, never a delivery gate.  `gfx1152`/`gfx1153` are new
+#     AMD RDNA3.5 parts: ROCm 10.2's clang accepts them (`llvm-mc --mcpu` ok) and `GGML_CUDA_CC_IS_RDNA3_5`
+#     covers `0x1152`/`0x1153`, so they take the RDNA3.5 kernel paths.
+#     **Cost:** one compile of the `ggml-hip` target per arch (5m56s cold, ~390 MB in the image), so a cold
+#     build is several times the upstream one; trim
 #     the list for a local smoke (--arch).  The release images are built by the worker
 #     (CONTAINERS.md -> "Offload the image build to a worker") from a locally PROVEN recipe -- a tag is
 #     only cut after this file has linked and run on the maintainer's box.
@@ -110,7 +115,7 @@ FROM ${BASE_ROCM_DEV_CONTAINER} AS build
 # published images.  The remaining three wave32 RDNA arches (`gfx1101`, `gfx1152`, `gfx1153`) and the four CDNA ones
 # are a later widening: `-mcmodel=large` removes the PC32 overflow that used to stop them, so widening is now a
 # size/registry decision, and it must be re-measured as a link before it is shipped (`TODO` #418).
-ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201'
+ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
 
 # Set ROCm architectures (also consumed by the ROCm device library toolchain).
 ENV AMDGPU_TARGETS=${ROCM_DOCKER_ARCH}

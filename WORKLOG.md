@@ -56,6 +56,15 @@ llama.cpp installs its ggml log callback, so a `GGML_LOG_*` line there is droppe
 GPU is not in this image" message therefore goes to `stderr` directly (it names the arch, e.g.
 `no hip backend library for the visible architecture(s) 'gfx1036'` for the 9950X3D's iGPU).
 
+### The arch set is 11 libraries, and one of them was wrongly dropped for an afternoon
+
+`gfx1152` and `gfx1153` (new AMD RDNA3.5 parts) are IN: ROCm 10.2's clang accepts both (`llvm-mc --mcpu` ok) and
+`GGML_CUDA_CC_IS_RDNA3_5` covers `0x1152`/`0x1153`, so they take the RDNA3.5 kernel paths.  `gfx1101` (Navi 32)
+was excluded earlier in this session on the **wrong** belief that it was not a shipping SKU -- it is the Radeon
+RX 7800 XT / RX 7700 XT / PRO W7700 / PRO V710, the maintainer corrected it, and it is back in the same day.
+Final set (11): `gfx1030`; `gfx1100` `gfx1101` `gfx1102` `gfx1103`; `gfx1150` `gfx1151` `gfx1152` `gfx1153`;
+`gfx1200` `gfx1201`.  The four CDNA parts stay out (the maintainer's decision: no AMD datacenter GPU in the fleet).
+
 **Owed:** with **two or more served GPUs and no `HIP_VISIBLE_DEVICES` pin**, the unpinned multi-GPU path still
 trips the same assert on this box (2 x R9700 visible); one GPU pinned, and the iGPU-filtered path, are fine.
 That is the next instrument, not a regression from r400 (which aborted there with `invalid kernel file`).

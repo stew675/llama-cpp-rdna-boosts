@@ -59,7 +59,7 @@ device with no library gets the stderr warning instead of a wrong-arch library).
 `light` and `server` are still buildable (`--targets "light server"`) but are no longer published.
 
 > **ROCm 7.14.1 is RETIRED (2026-12-02, the maintainer's ruling)** and **10.2.0 is the only published line**: a
-> cold image build on the worker paid two full compiles per release (8 arches x 2 lines), and nothing in the
+> cold image build on the worker paid two full compiles per release (10 arches x 2 lines), and nothing in the
 > delivery needs the older line.  `scripts/build-containers.sh` defaults to `--rocm 10.2`; `--rocm 7.14.1`
 > still builds it on request, and its old registry tags age out of `cleanup-ghcr.py`'s window.
 >
@@ -118,8 +118,8 @@ The image carries one backend library **per architecture** -- `libggml-hip-gfx12
 | family | arches | status |
 |---|---|---|
 | RDNA2 | `gfx1030` | best-effort; externally validated (V620) |
-| RDNA3 | `gfx1100` `gfx1102` `gfx1103` | `gfx1100` supported; the rest compiled, unvalidated |
-| RDNA3.5 | `gfx1150` `gfx1151` | supported (`gfx1151` is the primary APU validation box) |
+| RDNA3 | `gfx1100` `gfx1101` `gfx1102` `gfx1103` | `gfx1100` supported; `gfx1101` is Navi 32 (RX 7800/7700 XT, PRO W7700/V710) and the rest are compiled, unvalidated |
+| RDNA3.5 | `gfx1150` `gfx1151` `gfx1152` `gfx1153` | `gfx1150`/`gfx1151` supported (`gfx1151` is the primary APU validation box); `gfx1152`/`gfx1153` are newer parts, compiled and unvalidated |
 | RDNA4 | `gfx1200` `gfx1201` | supported (`gfx1201` is the primary validation arch) |
 
 The set lives in `.devops/rdna-rocm.Dockerfile` (`ARG ROCM_DOCKER_ARCH`) and every name is present in both
@@ -128,7 +128,7 @@ set it really built; `--arch LIST` overrides it for a smoke build.
 
 **Why per-arch libraries, and not one fat `libggml-hip.so`.**  A single HIP backend library cannot carry a
 wide arch set: the fat multi-arch object does not link past ~2 GiB.  x86-64 has no 64-bit TLS relocation, so
-`.got` must be reachable from every TLS-referencing instruction; with 8 architectures the ~390 MB of device
+`.got` must be reachable from every TLS-referencing instruction; with 8 architectures in ONE object the ~390 MB of device
 bundle per arch pushes `.got` ~2.7 GB from the early text and `ld.lld` fails with
 `relocation R_X86_64_GOTTPOFF out of range ... references 'ggml_cuda_fa_had'` (measured; `INVARIANTS.md`
 r401).  `-mcmodel=large` fixed the earlier PC32 class and `-ftls-model=initial-exec` fixed TLSGD, but the GOT
