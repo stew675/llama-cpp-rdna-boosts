@@ -94,6 +94,22 @@ apply strictly and need no re-cut, but they sit on the new default tree: `0100` 
 (35 unreferenced re-cut/optional snapshots deleted; everything a doc or script names kept, plus `master` and
 `rdna-boosts`) and three stale linked worktrees removed (~3.6 GB).
 
+### Published
+
+The tag `v18-81a22ceb7-r403` is on `main` (`be4244d9`, docs follow-ups after it), the **Release patch set**
+workflow published the four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`), and
+`rdna-boosts-all.patch`'s downloaded sha256 `f5208f7967cd...` matches `release.json`.  The personal fork's
+`rdna-boosts` branch is force-pushed to **`22658f1ac`** and reads back that sha from the API
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts`), so `.tip` is the branch's own commit and not a working-chain
+one.  `fork-refresh.sh --build --gates --push` re-cut the branch from the patches, matched the tree, and ran the
+shlib/coherence/prefill-logit gates at the branch tip (KLD 0.000000 / 100.000 %).
+
+**Container images: PENDING the worker, not recorded as done.**  `scripts/build-containers.sh --verify-only` at cut
+time read **4/6**: the two r403 immutable tags (`...:full-rocm-10.2-v18-81a22ceb7-r403` and
+`...:rocm-10.2-v18-81a22ceb7-r403`) were absent from GHCR and the moving tags still carried the r402 digest
+`sha256:b4fd37d73821`.  That is the expected state before the `radiance` watcher picks the tag up and pushes; the
+verification is owed once it reports, not assumed (issue #364's rule).
+
 ### Gates (the release record for `v18-81a22ceb7-r403`)
 
 | gate | result |
