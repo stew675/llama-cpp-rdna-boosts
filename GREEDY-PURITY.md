@@ -14,24 +14,54 @@ pre-r100 narratives (`§§1-42`) **and** the verbatim pre-compression text of ev
 -- so they are never renumbered; a new finding appends and takes the next number, and an entry whose evidence
 is worth keeping moves it to that archive under its own number rather than growing the rulebook.
 
-> **Numbering.**  This document uses the **r288 block** numbering for new text: the default set is the 16
-> official blocks `0000`-`0015` plus the temporary **`0300`**, and the optional blocks are `0100`
-> (two-lane prefill) and `0101` (mixed K/V cache types).  The r288 re-org mapped the r287 numbering as
-> old `0014` (relaxed-tensor) -> **`0300`**, old `0015` (streamed KV) -> **`0014`**, old `0016`
-> (UMA GTT expert store) -> **`0015`**, old `0017` (mixed K/V) -> **optional `0101`**.  **Dated entries
-> keep the block number they were written with** — an entry that says "block 15 Goal B" means the
-> streamed KV (today's block 14) and "block 16" means the UMA GTT store (today's block 15); the mapping
-> is in `WORKLOG.md` r288.  Entries written before 2026-10-13 use the **pre-V2.0 16-block** numbering
-> ("block 10" = the k-quant/VDR umbrella, now **block 07**; "block 13" = fused MoE/`mmvq`, now **block
-> 08**; "block 14" = qwen4exp, now **block 11**; "block 15" = the campaign remainder, now **block 12**),
-> and r109 split the old block 10 into block 10 = infrastructure and block 11 = qwen4exp.  §39/§40 appear
-> twice in the original numbering; the later pair is labelled **§39b/§40b** here.
+> **Block numbering -- resolve a number before you act on it.**  A block was a *feature grouping* until
+> r382 and is a **LAYER** since r383, and the numbers moved with it, so a bare number is not enough.  Three
+> schemes appear below, and every reference is written in the one in force when its entry was written.
+>
+> * **r383 onward (current).**  Use it for all new text and for every *prescriptive* pointer (where a knob,
+>   a kernel or a gate lives today): 18 official layer blocks `0000`-`0017` plus the temporary **`0300`**,
+>   and the optional blocks `0100` (two-lane prefill) / `0101` (mixed K/V cache types).  Entries written
+>   since r383 use it -- §114's block `0004` is the FA family layer, §115's block `0012` the
+>   model/loader/graph seams layer.
+> * **r288 .. r382** (a block is still a feature group; `00`-`16` + `0300`).  This is the numbering nearly
+>   every dated entry uses.  Coarse map to today's layers -- the authoritative statement is
+>   `archive/docs/patch-notes-history.md` -> *The r382 feature-block notes*, plus each layer section's
+>   provenance column in `patches/README.md`: `00` -> `0000`/`0001`/`0012`, `01` -> `0002`, `02` -> `0013`,
+>   `03` -> `0005`, `04`/`05` -> `0004`, `06` -> `0006`, `07` -> `0003`, `08` -> `0007`, `09` -> `0008`,
+>   `10` -> `0001`/`0011`, `11` -> `0010`, `12` -> `0008`/`0012`, `13` -> `0013`, `14` -> `0014`,
+>   `15` -> `0008`/`0015`, `16` -> `0016`, `17` -> `0009`, `0300` -> `0300`.
+> * **Before r288.**  The r288 re-org mapped the r287 numbering (`0014` relaxed-tensor -> **`0300`**,
+>   `0015` streamed KV -> **`0014`**, `0016` UMA GTT expert store -> **`0015`**, `0017` mixed K/V ->
+>   **optional `0101`**; `WORKLOG.md` r288), so an entry that says "block 15 Goal B" means the streamed KV
+>   and "block 16" the UMA GTT store.  Entries written before 2026-10-13 use the **pre-V2.0 16-block**
+>   numbering ("block 10" = the k-quant/VDR umbrella, today's `0003`; "block 13" = fused MoE/`mmvq`,
+>   today's `0006`; "block 14" = qwen4exp, today's `0010`; "block 15" = the campaign remainder, today's
+>   `0008`/`0012`), and r109 split the old block 10 into block 10 = infrastructure and block 11 = qwen4exp.
+>
+> **"Block 17" has had four referents -- name the thing, never the number alone.**  Optional **`0101`**, the
+> mixed K/V cache types (block 17 from r287 until r288); **the two-arm server** (block `0017` from r346 to
+> r351, WITHDRAWN from the delivery at r352 and now `wip/prefill-decode-arms/`, never applied); the
+> **TQ1_0/TQ2_0 ternary path** (block 17 from r356 to r382, layer `0009` since r383, contributor PR #358);
+> and today's `0017`, the CLI/args surface.  Prefer "the two-arm server", "the TQ block" and "the CLI/args
+> layer".
+>
+> **Dated entries keep the block number they were written with** (the numbers are stable so the citations
+> resolve).  A **record** pointer that names a block note written before r383 points into
+> `archive/docs/patch-notes-history.md`'s r382-numbered block sections, which is where those per-feature
+> notes live since the r383 restructure -- `patches/README.md` carries the layer sections only.  §39/§40
+> appear twice in the original numbering and §87 twice in the r269/r270 pair; the *later* entry of each pair
+> is labelled with a `b` suffix here, so the r269 per-device MMQ guard is **§87** and the r270 residency-fill
+> entry is **§87b**.
 
 ## The invariants (everything below is evidence for these)
 
 1. **Inside the decode/verify band, one arm — chosen from the `n_tokens` band and `n_kv`, never from the
    exact width, `n_kv` alone, or `n_tokens == 1`.**  A W=1 decode and a W=(`--spec-draft-n-max` + 1)
-   verify of the same state must take the same kernels (§§11, 13-17, 25, 26, 32).
+   verify of the same state must take the same kernels (§§11, 13-17, 25, 26, 32).  The one *measured*
+   exception is a band arm gated on a **work** estimate of the padded used KV extent (§§96-99): it is pure
+   between crossings and impure AT one, so it may not be called pure, the family is pinned where a run must
+   be stable, and the KV *split* itself stays a run constant.  Every other width- or used-length-keyed
+   selection is still the defect this invariant names.
 2. **A batch you can roll back into must be written by the kernel whose snapshots you read** — the
    rollback bound is a purity bound, not a tuning knob, and it is derived from the widest enabled
    speculator, not from the snapshot depth (§27).
@@ -157,34 +187,50 @@ is worth keeping moves it to that archive under its own number rather than growi
 | **§80** | a refactor that shares a device kernel body changes the codegen of **every** instantiation, so a behaviourally inert change can move a dispatch-bound decode by 5-7 %: on gfx1201 an inlined `__device__` ksplit body recompiled the multi-column verify kernels (Q4_K ncols 5: 118 -> 97 VGPRs, 864 -> 1029 instructions) and cost 6-7 % of MTP decode with an identical kernel/graph census, compute buffers, text and acceptance, while gfx1100/gfx1151 were flat.  Share the body with an `#include` so the pre-existing kernel's source tokens are unchanged, prove it with a per-kernel VGPR/device-code census **and** the MTP arm (text and KLD are blind to it), and quote the arch.  A mixed-type continuation of a fusion must also route each segment's row stride explicitly (and keep every same-type segment on the launch tensor's stride), not infer it from the launch | doctrine + fix (r198, PR #260, block 10; `benchmarks/2026-11-01-row-concat-mixed-r198.md`) |
 | **§81** | a fused kernel that stands in for a ggml chain must call that chain's **transcendental op verbatim**, and a decode-band fusion owes its purity check at the **verify width**, not only at `--ub 1`.  The SSM gate/beta fusions computed `logf(1.0f + expf(x))` where `unary.cu`'s `op_softplus` -- the node they replace -- computes `log1pf(expf(x))`; that is not the same float, and it made the fused path disagree with the chain at the widths an MTP verify batch runs (`gate-prefill-logits --ub 4`: 0.000562 KLD / 99.000 % on gfx1201, 0.000565 / 98.971 % on gfx1100) while `--ub 1` read 0.000000 -- **vacuously**, because at one token the SSM pre-scan fusion takes those same nodes on qwen3.5/3.6/3.8, so the Q8_0 sibling had no oracle at all.  The defect moved the target's own greedy text (4771 chars `sha=0ac05e4cb358` fused vs 4628 `sha=8631f9a3a623` chain on 27B `draft-mtp n3`) and its MTP acceptance (782/1247 vs 780/1257).  So: `--ub 1` **and** `--ub 4` for a decode-band fusion, `test-logits-width-probe` for a width-only fold, the type-correct unit oracle (extend `test-fusion-gate-beta-multiseq` to the Q8_0 sibling and the model's real K -- the test only exercised BF16 at K=1024), and a decoy width is not a substitute for the real one.  **A width-uniform result is not purity (r202, TODO #130 closed):** `GGML_CUDA_FUSE_GATE_BETA_VERIFY` gates **only the verify band** (the `ne[1] == 1` decode arm is unconditional), so pre-r201 the default build ran the wrong-softplus kernel at *every* width -- 0-diff against itself, and a width probe called it PASS -- while a fuse-off arm (W=1 fused vs W>=2 chain) was the only place the defect showed (gfx1100 `maxdiff 0.138`, `7def98c5` vs `5e1cbbb4`).  So a fusion whose switch covers only part of the band owes *three* arms: default, the switch, and `GGML_CUDA_DISABLE_FUSION=1` (the chain) -- and the chain is the reference, never the default | doctrine + fix (r201, issue #265; r202, issue #263; `benchmarks/2026-11-01-ssm-softplus-265.md`, `benchmarks/2026-11-01-kill-switch-arm-130.md`) |
 | **§82** | a synchronized readback that a fast path removes must be replaced by a device-side map whose **freshness is the only thing that can make it wrong**: the decode band's slot-remap map is keyed on `slot_dirty` (set by every slot mutation -- fill/eviction/stand-down/slab eviction/shrink/migration/re-arm) and its cold encoding (`slots + e`) also depends on the slot COUNT, so a count change without a rebuild reads the **wrong expert / past the master** while a *stale policy* can only admit the wrong expert, never move a read address.  Keep the policy on the host, keep the lag policy-only, and prove it with byte-identical text plus identical MTP acceptance (r203, PR #266, block 09: 0.76089 = 1397/1836 both arms, prefill KLD 0.000000, +8.4 % TG) | doctrine + fix (r203, PR #266; `benchmarks/2026-11-01-host-expert-device-remap.md`, `archive/work/pinned-decode-remap/`) |
+| **§83** | skipping a routed expert is not a speed-up — it is a *different model*: a tail skip may never be adopted, not even gated; a number measured with one may not be quoted, compared, promoted or used as a baseline anywhere in this repo, and "GSM8K is unchanged" is not evidence | doctrine (2026-11-02, the no-XNACK / Avalon analysis) |
 | **§84** | a re-base owes a re-derivation of the **value** behind a renamed field, never a carry-over: `mmq_args.ncols_max` (count) -> `ntj` (J-tile count, consumed as `grid.x`) made the pair fusion's grid `ncols` instead of `ncols/J` (page fault at a large context, clean at a small one), and `tile_y_max_j` (max index) -> `tile_y_j_sup` (exclusive count) dropped a column per tile in the routed-compact kernel; the ids convention also moved the expert into `tile_spec` (`nchannels_y = 1`, `n_experts` in `nchannels_x`), which had silently turned that dispatch OFF since R09 and hidden the off-by-one behind it.  A re-based dispatch is proved by a census that it FIRES, and a fallback copy of upstream's dispatcher must be upstream's text verbatim (a merged copy re-enabled stale delivery duplicates, one of them not bit-identical in a state-carrying path) | doctrine + fix (r236, re-base R11) |
 | **§85** | a re-derived call into a new API owes the **node type** that API is valid for, and a positional call into an extended parameter list is a silent mis-assignment: the fused `GGML_OP_INDEXER_SCORE` kernel took `ggml_rope_get_truncate(dst)` after `#30206` added an op-type assert (every sparse QSA decode arm aborted since R12, and no gate ran that arm), and `llama_kv_cache`'s ctor gained `is_indexer` **before** `v_enabled`, so the delivery's positional hybrid call put `kv_pool` into `v_enabled` — no V tensor, `cpy_v` null-deref, every GDN model segfaulted at load.  Name the arguments, audit every call site of the symbol, and give each re-derived fused kernel an arm that REACHES it | doctrine + fix (r236, re-base R16) |
 | **§86** | an optimization may not change which kernel **variant** an op takes: "does this op have a mask" is ONE predicate asked by the chooser, the MMA `ncols2` dispatch, the RDNA band predicate and the tile `ncols2` dispatch, never a launcher-side `src[x] != nullptr` copy — after #29510 took `src[5]` for `kv_rows` and moved the derived form to `src[6..8]`, the two copies read `nullptr` on a derived op and took `ncols2 = 1` where the packed form took 4/8, on every layout whose chooser picks the TILE kernel (RDNA3_5/RDNA3_0 heads above their WMMA cap, RDNA2, `GGML_CUDA_FA_WMMA_256=0`); the band site is inert by construction (derived implies `n_tokens > 8`, the band requires `<= 8`) and is carried so the sites cannot drift.  The arm must reach the code: the op suite's only derived tile case has an unaligned `n_kv` and saw nothing (6978/6978 either way), so the aligned head-512 derived case + a forced-tile suite run are part of the fix | doctrine + fix (r268, contributor PR #303) |
-| **§87** | a residency tier's fill **issue ORDER** and its fill **SET** are different things, and only the set is part of the answer: the slot an expert lands in is arbitrary (`pool_fill_empty_locked` takes the first free slot, `apply_heat_seed_locked` fills `0..k`), so a fill may be re-ordered for the file's benefit with no change to any expert byte — but the *set* is policy and may not move, and any mechanism that makes a **covering** tier incomplete (a lazy seed, a lazier prewarm) silently costs the sync-free decode remap rather than a few bytes.  Two orders of the same ranked set measured on the bounded pool: 12 546 ms against 7 774 ms for 42.7 GiB (3.67 -> 6.25 GB/s), text byte-identical both ways | doctrine + fix (r270, `TODO` #318; `benchmarks/2026-11-12-expert-seed-policy.md`) || **§89** | **the expert cache's residency state is an INPUT to greedy text**, so every text comparison across processes must pin it: with the drafter model loaded on a 2-device `-sm layer` split (Flash-Next GSQ-IQ3_XXS + its `mtp-...-shared` sidecar, `-ncmoe 48`, `-c 32768`, 64 tokens), one `<model>.moe-heatmap` state yields `7ca535e1da91` and another `7a3474cbe5f1`, each reproducible within its own state (2/2 + 2/2, and 6/6 frozen), and `MOE_EXPERT_HEATMAP=load` freezes it.  The prior is documented as a *placement* prior whose output is bit-identical; residency does move what the prefill reads (`MOE_EXPERT_PREFILL_IN_PLACE`, r258/r266), and the two arms are not bit-identical here: `MOE_EXPERT_PREFILL_IN_PLACE=0` collapses the two priors to one text while `GGML_MOE_DEVREMAP=0`, `MOE_EXPERT_CACHE_IDENTITY_PREF=0` and `GGML_CUDA_MMB=0` do not.  **CORRECTED r297:** the *cause* first recorded here -- "a fully resident table is served in place and its prefill fusions stand down" -- is **wrong**.  Those fusions cannot fire for a cache-managed table at all (a routed host-weight op is its own single-node split, so `gate`/`up`/`GLU` never share a graph: the `-lv 4` census reads all four kinds at zero on every `-ncmoe` arm, and `GGML_CUDA_MMB=0` moves MMB's *dense* GEMM instead), so the stand-down was dead code and its removal (`TODO` #327, `INVARIANTS.md` r297) changes no text.  The carrier is ~~the in-place **read** itself, in two shapes: a coherent near-tie (`TODO` #336, magnitude still unmeasured) and, under VRAM pressure, an outright degenerate output from a captured graph replaying an arena pointer whose table the slab evicted mid-run (`TODO` #335).~~ **CORRECTED r298:** the read is **not** the carrier and measures **KLD 0.000000 / same-top-p 100.000 %** against the staged arm on a config that really serves in place (Flash-Next, `--ctx 2048 --chunks 7`, 143 identity tables, `get_ok` 1280).  The carrier was a **stale expert-cache ALIAS**: `moe_cache_get_table` resolved a table from the scheduler's copy ADDRESS guarded by device + layer only, so a buffer recycled for a *sibling role of the same layer* served the neighbour's arena (measured: `blk.43.ffn_up_exps` read out of `blk.43.ffn_down_exps` -> `nan`, then `-2.1e7`) — one near-tie flip on the `-c 32768` arm, and a degenerate continuation where a capture bakes the wrong pointer in.  The hooks resolve the HOST master (right role) and the redirect resolved the COPY pointer, which is why the take-over declined and the copy was correct while the op read the wrong table.  Both pairs collapse with the role check (`835 chars 7a3474cbe5f1`); `GGML_MOE_DEVREMAP=0`, `GGML_CUDA_DISABLE_GRAPHS=1` and `GGML_SCHED_DEVGATHER=0` do not move the pre-fix pair.  **The comparison rule below still stands** (the prior is an input to residency, and residency is an input to which tables are served at all).  The flip lands ~60 tokens into the generation (a near-tie), not at the first token.  So: `scripts/gate-kv-residency.sh` (and any fresh-process text arm) forces `MOE_EXPERT_HEATMAP=load`, which took the multi-device pool section from three texts in three arms to `b08d3dbcb1e9` ×3 without weakening an assertion; ~~**the magnitude is unmeasured**~~ **MEASURED r298: 0.000000 / 100.000 %** on a drafter-less host-expert arm that really serves in place (`gate-prefill-logits.sh --ab "MOE_EXPERT_PREFILL_IN_PLACE=0"`, Flash-Next, `--ctx 2048 --chunks 7`), so what residency moves here is *which table is resolved*, not what the read computes | doctrine + finding (r284 -> corrected r297 -> **r298**, `TODO` #321 retired, `TODO` #335/#336 retired; `benchmarks/2026-11-14-residency-reproducibility.md`, `benchmarks/2026-11-16-in-place-read-alias-role.md`) |
+| **§87** | a split expert upload's MMQ guard is **per device**: the 512-byte next-expert tail must be zero-filled in EVERY device's own slot (an axis-0 slice narrower than 512 B is filled across rows, a head partial row is not), or the MMQ over-read poisons the last device's tile | fix (r269; `benchmarks/2026-11-12-meta-split-tail-guard.md`) |
+| **§87b** | a residency tier's fill **issue ORDER** and its fill **SET** are different things, and only the set is part of the answer: the slot an expert lands in is arbitrary (`pool_fill_empty_locked` takes the first free slot, `apply_heat_seed_locked` fills `0..k`), so a fill may be re-ordered for the file's benefit with no change to any expert byte — but the *set* is policy and may not move, and any mechanism that makes a **covering** tier incomplete (a lazy seed, a lazier prewarm) silently costs the sync-free decode remap rather than a few bytes.  Two orders of the same ranked set measured on the bounded pool: 12 546 ms against 7 774 ms for 42.7 GiB (3.67 -> 6.25 GB/s), text byte-identical both ways | doctrine + fix (r270, `TODO` #318; `benchmarks/2026-11-12-expert-seed-policy.md`) |
+| **§88** | a speculator set must not choose the prefill split: the chunked-GDN threshold is the SNAPSHOT set (`K > 16 ? K : 16`), never the draft width, so `n_rs_batch` is a rollback guard and a reserve width and never a kernel-selection input | fix (r282, issue #309; `scripts/gate-spec-gdn-split.sh`) |
+| **§89** | **the expert cache's residency state is an INPUT to greedy text**, so every text comparison across processes must pin it: with the drafter model loaded on a 2-device `-sm layer` split (Flash-Next GSQ-IQ3_XXS + its `mtp-...-shared` sidecar, `-ncmoe 48`, `-c 32768`, 64 tokens), one `<model>.moe-heatmap` state yields `7ca535e1da91` and another `7a3474cbe5f1`, each reproducible within its own state (2/2 + 2/2, and 6/6 frozen), and `MOE_EXPERT_HEATMAP=load` freezes it.  The prior is documented as a *placement* prior whose output is bit-identical; residency does move what the prefill reads (`MOE_EXPERT_PREFILL_IN_PLACE`, r258/r266), and the two arms are not bit-identical here: `MOE_EXPERT_PREFILL_IN_PLACE=0` collapses the two priors to one text while `GGML_MOE_DEVREMAP=0`, `MOE_EXPERT_CACHE_IDENTITY_PREF=0` and `GGML_CUDA_MMB=0` do not.  **CORRECTED r297:** the *cause* first recorded here -- "a fully resident table is served in place and its prefill fusions stand down" -- is **wrong**.  Those fusions cannot fire for a cache-managed table at all (a routed host-weight op is its own single-node split, so `gate`/`up`/`GLU` never share a graph: the `-lv 4` census reads all four kinds at zero on every `-ncmoe` arm, and `GGML_CUDA_MMB=0` moves MMB's *dense* GEMM instead), so the stand-down was dead code and its removal (`TODO` #327, `INVARIANTS.md` r297) changes no text.  The carrier is ~~the in-place **read** itself, in two shapes: a coherent near-tie (`TODO` #336, magnitude still unmeasured) and, under VRAM pressure, an outright degenerate output from a captured graph replaying an arena pointer whose table the slab evicted mid-run (`TODO` #335).~~ **CORRECTED r298:** the read is **not** the carrier and measures **KLD 0.000000 / same-top-p 100.000 %** against the staged arm on a config that really serves in place (Flash-Next, `--ctx 2048 --chunks 7`, 143 identity tables, `get_ok` 1280).  The carrier was a **stale expert-cache ALIAS**: `moe_cache_get_table` resolved a table from the scheduler's copy ADDRESS guarded by device + layer only, so a buffer recycled for a *sibling role of the same layer* served the neighbour's arena (measured: `blk.43.ffn_up_exps` read out of `blk.43.ffn_down_exps` -> `nan`, then `-2.1e7`) — one near-tie flip on the `-c 32768` arm, and a degenerate continuation where a capture bakes the wrong pointer in.  The hooks resolve the HOST master (right role) and the redirect resolved the COPY pointer, which is why the take-over declined and the copy was correct while the op read the wrong table.  Both pairs collapse with the role check (`835 chars 7a3474cbe5f1`); `GGML_MOE_DEVREMAP=0`, `GGML_CUDA_DISABLE_GRAPHS=1` and `GGML_SCHED_DEVGATHER=0` do not move the pre-fix pair.  **The comparison rule below still stands** (the prior is an input to residency, and residency is an input to which tables are served at all).  The flip lands ~60 tokens into the generation (a near-tie), not at the first token.  So: `scripts/gate-kv-residency.sh` (and any fresh-process text arm) forces `MOE_EXPERT_HEATMAP=load`, which took the multi-device pool section from three texts in three arms to `b08d3dbcb1e9` ×3 without weakening an assertion; ~~**the magnitude is unmeasured**~~ **MEASURED r298: 0.000000 / 100.000 %** on a drafter-less host-expert arm that really serves in place (`gate-prefill-logits.sh --ab "MOE_EXPERT_PREFILL_IN_PLACE=0"`, Flash-Next, `--ctx 2048 --chunks 7`), so what residency moves here is *which table is resolved*, not what the read computes | doctrine + finding (r284 -> corrected r297 -> **r298**, `TODO` #321 retired, `TODO` #335/#336 retired; `benchmarks/2026-11-14-residency-reproducibility.md`, `benchmarks/2026-11-16-in-place-read-alias-role.md`) |
 | **§89 addendum (r310)** | on a **covering** pool the prior is *not* the carrier: the Flash-Next IQ3_XXS host-expert shape at 1 GPU `-ncmoe 47` (141 tensors / 40 012.5 MiB pinned, `h = 1.0000`, `evictions = 0`) reads the **same** text with `MOE_EXPERT_HEATMAP=load` and with `MOE_EXPERT_HEATMAP=0`, 3/3 each — the §89 mechanism needs a *partial* arena to bite.  What does move it there is `ROCBLAS_USE_HIPBLASLT` (`296/91ef8940d66e` off, 3/3, against `302/fb8da5c09068` on, 4/4), i.e. the §44 library rule.  So a host-expert text arm pins **both** states, and a KLD point records both in its identity (`gate-prefill-logits.sh --pin`, r310); `TODO` #344 retired | numbers + doctrine (r310, `benchmarks/2026-11-18-host-expert-prefill-oracle.md`) |
-| **§90** | a mixed K/V pair is a new kernel family, and the tile instantiation, the F16-scratch allocator and the RDNA4 band must read **one** V-type function, or a native read and a staged scratch disagree: block 17 gives `flash_attn_tile` a second type parameter (`type_V`) and instantiates head 256 only (K `q8_0` with V `q4_0` / `q5_0` / `q5_1`), and `ggml_cuda_fattn_tile_type_V()` is the function the launcher's `need_f16_V`, `ggml_cuda_flash_attn_ext_get_alloc_size` and the tile dispatch all ask, so a pair cannot be read natively while its F16 scratch is still reserved (the three earlier drifts: the missing q4_0 arm, the mixed-K/V NaNs that read raw q4_0 as F16, the missing RDNA2 bf16 scratch).  The pair is reachable only through two different `--cache-type-*` values; same-type caches are bit-identical, and `GGML_CUDA_FA_KV_MIXED=0` restores the staged path (11-12 % behind at 32768 cells, 25 % at 100000 on a 2-GPU tensor split).  A new pair owes the whole W=1..8 sweep, and the RDNA4 band and the tile are different families: gate **both** (`GGML_HIP_FA_BAND_WMMA=0` / `GGML_CUDA_FA_WMMA_256=0` for the tile) | doctrine + fix (r287, block 17, PR #312; `scripts/gate-mixed-kv.sh`; `WORKLOG.md` r287) |
-| **§91** | a kernel family chosen by the **exact verify width** is a purity break even when it is faster, so it may only ship as an opt-in whose floor cannot reach 1 column, and the release must prove the OFF arm is untouched: block 07's WMMA `iu8` verify family (`--wmma-verify off|auto|N`, default **off**) replaces the K-split `mmvq` kernel for N..8 columns and leaves 1 column on it, so while it is ON a W=1 decode and a W=8 verify of the same state take different kernels -- invariant 1 above, violated by construction.  Same real-number result, different accumulation order (**3.2e-7 relative** against the K-split kernel at widths 2..8, Q8_0 1.7e-7), but greedy text **does** move with it on (DFlash2 n7: recall, prose and code hashes all differ from the OFF arm), which is why it is not default-on and why `=1` is clamped to 2.  Its worth is width-shaped and **type-shaped** (content-fixed, `-npl 1..8`: -8.5 % at 2 columns, +1.9 % at 6, +9.4 % at 8 on 1 GPU; -5.7 %/-4.4 %/+10.6 % on a 2-GPU tensor split; Q8_0 -1.0 %/+1.4 %/+3.7 %), and the *reason* the floor cannot simply drop is measured: **at 2-4 columns the K-split kernel is at 92-98 % of the DRAM roof** (590-630 GB/s of 644 on a 253-479 MB matrix), so no narrower tile or dot-product form has anything to win there, and a full 16x16 tile whatever the column count (an `iu8` WMMA cannot be narrowed) is worth 3-8 % against a kernel that is at the roof (**r312**, `TODO` #329 retired -- the family stays opt-in and width-split; default-on is blocked by the W=1 purity break, not by the low band).  So since r312 `auto` is a **per-type** floor (5 for Q4_K/Q5_K, 8 for Q6_K/IQ4_XS/Q8_0, from a one-`MUL_MAT` DRAM-cold sweep) and an explicit `N` is the uniform calibration arm; a blanket 7 still paid Q6_K's -0.4 % at 7 and never reached the K-quants' 5- and 6-column wins, worth +2.9 % at 6 columns end to end and neutral elsewhere, on one card and on a 2-GPU `tensor` split.  Widths >8 are MMQ so an adaptive MTP `n_max 12` arm is neutral.  The OFF arm is byte-identical to r311 on both the spec and the plain-decode arms (spec `56612340f420`, and an explicit floor 7 `b7d28482ca5f` on both builds), which is the release's purity evidence | doctrine + an opt-in kernel family (r290, block 07, PR #317 by @burnoutIA; **r312** per-type `auto`; `scripts/gate-prefill-logits.sh` and the four-axis on the OFF arm; `WORKLOG.md` 261115.002, 261118.005) |
+| **§90** | a mixed K/V pair is a new kernel family, and the tile instantiation, the F16-scratch allocator and the RDNA4 band must read **one** V-type function, or a native read and a staged scratch disagree: optional block `0101` (block 17 of r287 until the r288 re-org) gives `flash_attn_tile` a second type parameter (`type_V`) and instantiates head 256 only (K `q8_0` with V `q4_0` / `q5_0` / `q5_1`), and `ggml_cuda_fattn_tile_type_V()` is the function the launcher's `need_f16_V`, `ggml_cuda_flash_attn_ext_get_alloc_size` and the tile dispatch all ask, so a pair cannot be read natively while its F16 scratch is still reserved (the three earlier drifts: the missing q4_0 arm, the mixed-K/V NaNs that read raw q4_0 as F16, the missing RDNA2 bf16 scratch).  The pair is reachable only through two different `--cache-type-*` values; same-type caches are bit-identical, and `GGML_CUDA_FA_KV_MIXED=0` restores the staged path (11-12 % behind at 32768 cells, 25 % at 100000 on a 2-GPU tensor split).  A new pair owes the whole W=1..8 sweep, and the RDNA4 band and the tile are different families: gate **both** (`GGML_HIP_FA_BAND_WMMA=0` / `GGML_CUDA_FA_WMMA_256=0` for the tile) | doctrine + fix (r287, optional `0101` -- block 17 of r287 until the r288 re-org, PR #312; `scripts/gate-mixed-kv.sh`; `WORKLOG.md` r287) |
+| **§91** | a kernel family chosen by the **exact verify width** is a purity break even when it is faster, so it may only ship as an opt-in whose floor cannot reach 1 column, and the release must prove the OFF arm is untouched: block 07's WMMA `iu8` verify family (`--wmma-verify off\|auto\|N`, default **off**) replaces the K-split `mmvq` kernel for N..8 columns and leaves 1 column on it, so while it is ON a W=1 decode and a W=8 verify of the same state take different kernels -- invariant 1 above, violated by construction.  Same real-number result, different accumulation order (**3.2e-7 relative** against the K-split kernel at widths 2..8, Q8_0 1.7e-7), but greedy text **does** move with it on (DFlash2 n7: recall, prose and code hashes all differ from the OFF arm), which is why it is not default-on and why `=1` is clamped to 2.  Its worth is width-shaped and **type-shaped** (content-fixed, `-npl 1..8`: -8.5 % at 2 columns, +1.9 % at 6, +9.4 % at 8 on 1 GPU; -5.7 %/-4.4 %/+10.6 % on a 2-GPU tensor split; Q8_0 -1.0 %/+1.4 %/+3.7 %), and the *reason* the floor cannot simply drop is measured: **at 2-4 columns the K-split kernel is at 92-98 % of the DRAM roof** (590-630 GB/s of 644 on a 253-479 MB matrix), so no narrower tile or dot-product form has anything to win there, and a full 16x16 tile whatever the column count (an `iu8` WMMA cannot be narrowed) is worth 3-8 % against a kernel that is at the roof (**r312**, `TODO` #329 retired -- the family stays opt-in and width-split; default-on is blocked by the W=1 purity break, not by the low band).  So since r312 `auto` is a **per-type** floor (5 for Q4_K/Q5_K, 8 for Q6_K/IQ4_XS/Q8_0, from a one-`MUL_MAT` DRAM-cold sweep) and an explicit `N` is the uniform calibration arm; a blanket 7 still paid Q6_K's -0.4 % at 7 and never reached the K-quants' 5- and 6-column wins, worth +2.9 % at 6 columns end to end and neutral elsewhere, on one card and on a 2-GPU `tensor` split.  Widths >8 are MMQ so an adaptive MTP `n_max 12` arm is neutral.  The OFF arm is byte-identical to r311 on both the spec and the plain-decode arms (spec `56612340f420`, and an explicit floor 7 `b7d28482ca5f` on both builds), which is the release's purity evidence | doctrine + an opt-in kernel family (r290, block 07, PR #317 by @burnoutIA; **r312** per-type `auto`; `scripts/gate-prefill-logits.sh` and the four-axis on the OFF arm; `WORKLOG.md` 261115.002, 261118.005) |
 | **§92** | **a feature that splits the per-token chain across devices is a batch-width change, not a reordering of the collective it replaces -- and it may not be called rounding-neutral**: sequence parallelism (block 12, `LLAMA_SEQPAR`, default **on**, `LLAMA_SEQPAR=0` off) runs the qwen4exp hyper-connection mixers, gated norms, shared expert and their GEMMs on each device's own token slice of a 2+-device `-sm tensor` prefill ubatch, so that chain executes at `T/n` instead of `T`.  The claim that only the reduce-scattered sums' order changes is **false and is disproved by the feature's own switch**: `LLAMA_SEQPAR_RS=0` (all-reduce + local slice, the identical values) reads the **same** 0.014184 / 96.373 % as `RS=3`, so the divergence is the half-width GEMM tiling and reduction order across the whole per-token chain -- the same class as changing `-ub`. On the delivery's family-switch point (Flash-Next GSQ-RCO IQ3_XXS, 2 devices `--sm tensor`, `-ncmoe 47 -ot per_layer_token_embd.*=CPU`, `ROCBLAS_USE_HIPBLASLT=0`) it reads **0.014184 / 96.373 %** against a same-kernel `-ub 256` control of **0.013587 / 96.225 %** and a base PPL of 2.8450 (control 2.8502), i.e. it misses the absolute limits (0.005 / 98 %) and is 4 % above the control on KLD while *better* on top-p; the bf16 gather wire is exactly its own round-only control (`GGML_SEQPAR_GATHER_ROUND=1`, both 0.014372 on the reviewer's box).  The F32 wire reads **0.010644 / 96.833 %** (better than the control on both) but is **-2.1 %** on the default RCCL-ring chain where the gather bytes are the cost -- so the shipped default is the bf16 wire with that documented trade, and it can never be quoted as rounding-level. **The band it may engage in is the GRAPH's, not a threshold's**: a token-split ubatch at or below the fused hyper-connection decode band cannot be served (`GGML_OP_HC_MIX`/`HC_COMBINE` assert mirrored inputs), so `LLAMA_SEQPAR_MIN` is clamped to **17** since r296 and decode/verify graphs are below it by construction | doctrine + fix (r291, block 12, contributor PR #315 by @briansp2020; `scripts/gate-seqpar.sh`; `benchmarks/2026-11-15-seqpar.md`; `WORKLOG.md` 261115.004, 261116.003) |
 | **§93** | **a fusion that reads an expert table DIRECTLY is only reachable above the decode/verify band when that table is DEVICE-resident, so an in-place contract for it is unverifiable — and must not be assumed to be the carrier of a residency-dependent text:** a routed `MUL_MAT_ID` whose weight is a host buffer is its own single-node scheduler split, so `gate`/`up`/`GLU` never share a graph and the four prefill MoE fusions (MMB routed GLU, the MMQ gate+up+GLU triple, the MMQ shared-quantize pair, the MMQ `swiglu→down` fold) decline for SHAPE on every `-ncmoe` arm (census 0/0 on 35B-A3B Q8_0/Q4_K_M/Q3_K_M and Flash-Next IQ3_XXS, `-sm layer` and `-sm tensor`; `pair=0/117` only on a fully device-resident model, where the cache has no tables).  So the r258/r266 in-place stand-down guarded a case that cannot occur, a 'residency selected the kernel set' differential must be re-attributed before it is fixed, and the contract is still worth carrying (three-state: NONE / IN_PLACE / MIXED-stand-down) because it is what makes the fusions residency-neutral *if* a config ever reaches them.  Read the `-lv 4` census (`prefill MoE fusions: <kind>=<in_place>/<staged> … mixed_lanes=N`) first | doctrine + finding (r297, blocks 09/10, `TODO` #327 retired; `benchmarks/2026-11-16-prefill-in-place-fusion-contract.md`) |
 | **§94** | **a table resolved from a recycled scheduler buffer must be identified by its SEMANTIC ROLE, not by device + layer — and a take-over's "do not fill the copy" promise must be repairable:** a layer's `ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps` share a device and a layer number, and a layer's routed ops are issued back to back, so the graph allocator's recycled `input_cpy` address is routinely a *sibling role's*; the hooks resolve the host master (right role) while the consumer's redirect resolved the copy pointer, so a stale alias made the redirect serve the neighbour's arena in place — `blk.43.ffn_up_exps` computed from `blk.43.ffn_down_exps` (`nan`, then `-2.1e7`, Flash-Next + MTP, 2 devices `-sm layer`, `-c 32768`), one near-tie flip, and a degenerate continuation where a capture bakes the wrong pointer in.  The role check is one in-place string compare per routed op and rejects once in a 24 K-token prompt; the fallback is the existing `(layer, sem_role, device)` key.  A byte validator cannot see it (`MOE_EXPERT_CACHE_VALIDATE=3` read 0 `MISMATCH` on the NaN arm: the arena held the model's bytes).  Separately, a hook's promise that the scheduler may skip `input_cpy` can be broken by an arena eviction landing between the hook and the consumer's launch, so the consumer re-fills the skipped buffer from the host master when the promise is still outstanding for that buffer (`MOE_EXPERT_TAKEOVER_FAULT=1` proves the path byte-identical to the staged arm; ordinary runs read `broken=0 repaired=0`) | doctrine + fix (r298, blocks 09/10/15, `TODO` #335 + #336 retired; `benchmarks/2026-11-16-in-place-read-alias-role.md`, `INVARIANTS.md` r298) |
-| **§96** | **a kernel-family test for a decode/verify kernel must read a RUN-CONSTANT per-layer attribute, never the used KV length**: at the FA op `K->ne[1]` is the layer's KV **cache size** (measured: 8192/16384 at `-c 8192`/`-c 16384`, and `n_swa + n_ubatch` = 1536 for a windowed layer) and is fixed for the run, so keying the RDNA4 band's 128-dim arm on `K->ne[1] * passes_saved >= 20000` keeps a decode step and its own verify on one kernel, while a test on the used length would move by `W-1` rows between them (the padded form can straddle a 256 boundary: 8190 -> 8192 decode against 8198 -> 8448 verify) and break invariant 1. The band's per-launch cost (the packed-mask prepass, the `P = nsm` fixup combine) is not amortized on a short cache, so the arm is a loss of 1.05-2.5x at the decode width below the crossover and a win of 2-7x above it; on a sliding-window/hybrid model the windowed layers hold a short cache for the WHOLE run, which is why the band was -4.5..-5.8 % at every depth until it was gated (r314, block 05, contributor PR #329) | doctrine + fix (r314; `INVARIANTS.md` r314; `benchmarks/2026-11-18-fa-band-h128.md`) |
+| **§95** | a mid-run tier fault leaves a MIXTURE, and a mixture is gated on the LOGITS — its ~1e-5 association difference is a near-tie coin flip in the text, so a wholesale fault arm keeps the byte-identical assertion and a mixture arm additionally proves the mixture is REAL | doctrine + fix (r299, `TODO` #282; `scripts/gate-host-pool.sh` `pinlate`) |
+| **§96** | **a band arm's selection attribute is the number of KV ITERATIONS it amortizes over — the padded USED extent, which is NOT run-constant** (`K->ne[1]` is `min(cells, max(256, GGML_PAD(used, 256)))`: 256 at d0, 5376 -> 5632 while generating, the full cache only in a prompt ubatch or the reservation pass): so the gate is a *work* test, never a width test (**never `Q->ne[1]`**), it is safe only between crossings (§97), a run that must be family-stable pins the family, and the cache size is NOT an alternative (it would band a shallow context on a large `-c`).  The band loses 1.05-2.5x at the decode width below the crossover and wins 2-7x above it | doctrine + fix (r314, block 05, contributor PR #329; **corrected r315** — the "cache size" reading was wrong) |
+| **§97** | a family gate on the KV extent is pure *between* crossings and impure AT one — measure the crossing, record it, and pin the family (`GGML_HIP_FA_BAND_WMMA_H256`/`_H128`) where a run must be family-stable; a gate on a monotone function of the used extent is a WORK test and may never be described as pure | doctrine + fix (r315, `TODO` #345; `benchmarks/2026-11-18-fa-band-h256.md`) |
 | **§98** | **a decode/verify kernel's fixup period is a NUMERIC-ORDER constant, so it must not depend on the query width or the KV extent — and the shipping value is the one the end-to-end arm ranks, not the op table**: the RDNA4 band's `P` (blocks per output tile) has a *width-dependent* optimum — the decode width wants 16 and the verify widths want 8 on gfx1201 (q8_0, medians of 3: 92.9 against 104.0 µs at kv 16384/n_q 1, 150.1 against 170.2 at kv 16384/n_q 8), so one constant is necessarily suboptimal somewhere and keying it on `n_q` would split a decode step from its own verify (invariant 1).  The quantized types' old default `nsm` (32) was 5-14 % off at every banded shape and shipped as `nsm/2` (r316); `P` 8 wins the verify rows and loses every end-to-end arm (40.86 against 42.45 t/s at d32768; 75.68 against 88.91 on a 20.5K MTP arm), and the attention-bound arm's +17.1 % token rate is only ~4.5 %/step of kernel — the rest is the acceptance re-roll a numeric-order change carries, so never quote a greedy speculative arm's t/s delta as the kernel's win.  A constant `P` is width-pure BY CONSTRUCTION (37 probe arms, maxdiff 0), which is what makes it cheap to gate: a *keyed* `P` would owe §97's crossing measurement | doctrine + fix (r316, block 05, `TODO` #346 closed; `INVARIANTS.md` r316; `benchmarks/2026-11-18-band-fixup-period.md`) |
 | **§99** | **a decode/verify KV split is the summation order, so it must be a RUN CONSTANT — never a function of the padded used KV extent**: the tile FA launcher's `parallel_blocks` (`gridDim.y`) decides which block owns KV iterations b, b+P, b+2P, …, and the combine sums the P partials in block order, so P re-groups real iterations.  `K->ne[1]` is `GGML_PAD(used, 256)` computed AFTER the batch is applied, so a W-row verify at position p sees `pad(p+W)` against the plain decode's `pad(p+1)`; at a 256-cell multiple the old efficiency search picked a different P for the same row (176 against 175 at 27B 3-device tensor `nkv` 5632) and moved the logits by up to 0.232868 — a greedy near-tie flipped, so `plain != draft-mtp` (issue #330).  Pin P to the search's one-full-wave value for `Q->ne[1] <= 8`: deep KV then appends only masked no-ops, shallow KV is one iteration per block (ascending), and the `ntiles_KV = P_const` crossing is exact | fix (r319, block 05, issue #330; `INVARIANTS.md` r319; `benchmarks/2026-11-19-fa-split-boundary-purity.md`) |
 | **§100** | **a fold's overlap test must test the buffers the kernel READS, not the nodes it was handed — a deferred gather makes the state node dead**: `gdn_conv_norm_match()` writes the GDN q/k norm outputs while the direct conv still streams `x`/state/`w`, so it refuses a SCALE output that overlaps them.  When the conv-state `GET_ROWS` is a **deferred** gather the kernel reads the cache row through the gather's row id and never touches `m.state->data`, so the allocator legitimately places the q output over that dead node — and the spans collide for any verify width >= 6 (`128*nk*T` against `3*C`; 27B: 20 480 B per row against 122 880 B), costing one norm launch per GDN layer per step.  Test `root->src[0]` (the cache tensor) in that case instead of dropping the test: the contributor form simply skipped it.  The reach is the CPY-snapshot verify shape ONLY — the rollback `SET_ROWS` store owns the DFlash2/MTP band and never enters the matcher — and the measured value there is **0.02 %** (38 692.4 -> 38 685.6 ms over 2048 tokens, 5 interleaved pairs, against 39 262.4 ms with the fold off), i.e. a correctness fix, not a decode win.  Because the decision moves no hash, the width-probe arm is vacuous without a matcher census (`deferred=1 base=overlap_state` -> `folded`) | doctrine + fix (r320, block 10, PR #316; `INVARIANTS.md` r320; `test-logits-width-probe KV=q8_0` `W=6..8`) |
+| **§101** | **a fused launch's STAGED answer is a PLACEMENT, not a stand-down -- and it owes the broken-promise repair**: `moe_cache_fusion_serve()` is asked per lane, and five call sites pass `gate == nullptr` (the decode MoE down fold, the three single-lane routed bias/scale folds, the RDNA3_5 MMQ `swiglu -> down` fold); written as `gate == nullptr \|\| lane_serves(gate)` the gate term is vacuously TRUE, so a fully STAGED single-lane caller answered `MOE_CACHE_SERVE_MIXED` ("one lane served, one not") and every gate-less fusion stood itself down for as long as its table was staged -- residency selected the kernel set again, the impurity `TODO` #327 removed for the gated sites (issue #332, found by reading the code; the reporter's own Flash-Next `-sm tensor` shape reads `mixed_lanes=0` because flat staging is not the reach, "neither in place nor slot-remapped" is).  Census, r320 -> r321: 35B-A3B UD-Q3_K_M 1 GPU `-ncmoe 24` `mmvq_glu=166/0 mixed_lanes=112` -> `166/112 mixed_lanes=0` (text `ba65a38cf871` either way), the 5 246-token prose arm `121/0 mixed_lanes=80` -> `121/80 mixed_lanes=0` (`cd5e36218bd2`), and with every promise broken (`MOE_EXPERT_TAKEOVER_FAULT=1`) `mixed_lanes=200` -> `0` with `broken=216 repaired=216` and the same text.  Two consequences the fix must carry: the STAGED answer is where a broken take-over promise is re-filled (`moe_cache_repair_copy`), because a fused launch never passes the per-op dispatch that repairs -- putting it in the serve query instead of at each site is what covers the pair/MMB/triple arms that had no repair at all, and `gate-moe-promise.sh` still reads `repaired == broken` with unchanged text; and the newly fused launches must be **bit-identical** to the chain they replace (MTP acceptance identical to the digit on all four axes, prefill KLD 0.000000 / 100.000 %), which is the evidence that a fold's epilogue is the same arithmetic, not merely within tolerance | doctrine + fix (r321, block 10, issue #332; `INVARIANTS.md` r321; `scripts/gate-moe-promise.sh`) |
 | **§102** | **a "same arithmetic" claim about a fold is a claim about the ROUNDING MODE, not the expression — and the two implementations that replace each other must be switched together**: the MoE expert weighted sum exists twice (`moe_weighted_reduction_f32_vec4`/`_f32` in the standalone kernel, and `mul_mat_vec_q_moe`'s `fusion.red_dst` fold), both accumulating `sum + (x * scale) * w`.  Written identically and compiled by HIP clang, BOTH contract that into `v_fmac_f32`; no unfused graph does, so the delivery's MoE decode text was **not** the `MUL`/`VIEW`/`ADD` chain's text on qwen35moe, qwen3moe and gemma4, and the `-ub 512` prefill point read mean KLD **0.006613 / 96.627 %** against the fully unfused graph on r323.  `__fmul_rn`/`__fadd_rn` do not fix it (HIP lowers them to plain ops and contracts them anyway); `#pragma clang fp contract(off)` at the head of a compound statement does, and it survives `__forceinline__` template instantiation (verified in the emitted ISA).  With it the same point reads **0.000000 / 100.000 %** and the greedy text EQUALS the unfused chain on all three families.  Three consequences: **(a)** ONE knob for both paths (`GGML_CUDA_MWR_EXACT`) — they replace each other at the same node, so an arm where only one is exact compares two arithmetics and a bisect blames the wrong one, and the `ENVIRONMENT.md` wording must say "own order *and expression*"; **(b)** a fold that displaces another fold must displace it only where it can SERVE it, so the serve predicate lives in one function enforced at the ARMING site (`ggml_cuda_mwr_fold_serve_ok()`), never duplicated at the stand-aside site; **(c)** the wrong instrument for this class is a short `-ub 1` KLD window (it reads ~0 on the broken build — 512 sequential steps do not accumulate what 256 greedy tokens do), and the right ones are the greedy text and a CENSUS (`MWR FOLD` / `MWR FOLD ASIDE` / `MWR FOLD DECLINE`) | doctrine + fix (r324, block 10, contributor PR #335; `INVARIANTS.md` r324; `scripts/gate-mwr-exact.sh`; `benchmarks/2026-11-19-mwr-exact.md`) |
-| **§101** | **a fused launch's STAGED answer is a PLACEMENT, not a stand-down -- and it owes the broken-promise repair**: `moe_cache_fusion_serve()` is asked per lane, and five call sites pass `gate == nullptr` (the decode MoE down fold, the three single-lane routed bias/scale folds, the RDNA3_5 MMQ `swiglu -> down` fold); written as `gate == nullptr || lane_serves(gate)` the gate term is vacuously TRUE, so a fully STAGED single-lane caller answered `MOE_CACHE_SERVE_MIXED` ("one lane served, one not") and every gate-less fusion stood itself down for as long as its table was staged -- residency selected the kernel set again, the impurity `TODO` #327 removed for the gated sites (issue #332, found by reading the code; the reporter's own Flash-Next `-sm tensor` shape reads `mixed_lanes=0` because flat staging is not the reach, "neither in place nor slot-remapped" is).  Census, r320 -> r321: 35B-A3B UD-Q3_K_M 1 GPU `-ncmoe 24` `mmvq_glu=166/0 mixed_lanes=112` -> `166/112 mixed_lanes=0` (text `ba65a38cf871` either way), the 5 246-token prose arm `121/0 mixed_lanes=80` -> `121/80 mixed_lanes=0` (`cd5e36218bd2`), and with every promise broken (`MOE_EXPERT_TAKEOVER_FAULT=1`) `mixed_lanes=200` -> `0` with `broken=216 repaired=216` and the same text.  Two consequences the fix must carry: the STAGED answer is where a broken take-over promise is re-filled (`moe_cache_repair_copy`), because a fused launch never passes the per-op dispatch that repairs -- putting it in the serve query instead of at each site is what covers the pair/MMB/triple arms that had no repair at all, and `gate-moe-promise.sh` still reads `repaired == broken` with unchanged text; and the newly fused launches must be **bit-identical** to the chain they replace (MTP acceptance identical to the digit on all four axes, prefill KLD 0.000000 / 100.000 %), which is the evidence that a fold's epilogue is the same arithmetic, not merely within tolerance | doctrine + fix (r321, block 10, issue #332; `INVARIANTS.md` r321; `scripts/gate-moe-promise.sh`) |
-| **§104** | **a gather/upload kernel's per-block predicate is a COST term, not a test: `n_split`-proportional redundant work makes a deep split lose at low residency, and the fix is the mechanism, not a smaller constant**: `moe_cache_gather_kernel` is `n_experts * n_split` blocks and each one scanned the whole routing (`n_used * n_tok` ids) to learn whether its expert is routed, so a call paid up to `n_experts * n_split` scans while the copies it exists for shrank with `n_split` -- at 54.7 % residency that made the shipped `n_split` 32 (r325) the WORST arm (1671.7 t/s against 1719.3 at 4, issue #350), while at 84 % residency the same constant was +7.5 %.  One used-expert bitmap pass (per-block shared-mem bitmap, one atomic per WORD) + one word read per block makes 32 the best arm at BOTH extremes (1741.0 / 3777.6) and turns `n_split` 64 at 84 % residency from -8 % into +12 %, which is what proves the scan was the cost.  Two rules for this class: **engage it on the work it replaces** (`n_experts * n_split * n_used * n_tok >= 1e8` ids measured; below that the extra pass is critical-path latency, -1.2..-2.3 %, and the decode/verify band is five orders below it so no op pays a launch and no captured graph changes shape), and **a replacement of a TEST owes byte-identity, not a numerics gate** (`172 chars sha=de61b9b1bed7` / `206 chars sha=cf7f8b23f404` across on/off and `n_split` 4/32; KLD -0.000000 / 100.000 %), with a FAIL-SOFT allocation so a first use inside a capture is a fallback rather than a capture-time `cudaMalloc` | doctrine + fix (r345, block 09, issue #350; `INVARIANTS.md` r345; `ENVIRONMENT.md` §2 `MOE_GATHER_MASK`; `benchmarks/2026-11-22-gather-bitmap.md`; `scripts/gate-prefill-logits.sh --ab`, `scripts/gate-host-pool.sh`) |
 | **§103** | **a concurrent two-slot text hash is not an oracle under a UNIFIED KV cache (§38), and the arm that wants one must fix the ADMISSION, not the delay**: `gate-server-arms.sh` asserted its two-slot texts while running `--kv-unified`, where a sequence's KV cells' tile indices follow the CO-RESIDENT session's allocation history, so the second sequence's arrival point re-rolls near ties (the item read 35b10's slot 1 as three texts at three acceptance values).  Every client-side way of choosing a *delay* was measured and fails -- a 0.5 s stagger (35b10: 3 texts in 3 runs), "release slot 1 on slot 0's first streamed token" (fn24: 4 runs, 4 text pairs -- the item's own prescribed fix, refuted), `id_slot`-pinned simultaneous firing (fn24: 1 flip in 4) -- and the fix is two-part: `--no-kv-unified`, plus a WARM-UP request on a spare slot whose first streamed token releases the pair so both real requests are queued before either is batched (3 fresh servers, 3 identical fn24 pairs).  With a non-unified cache `-c` is PER SLOT (3 slots = 3 x CTX), and the acceptance checks stay hard because a collapse to ~0 draft acceptance on a host-resident expert tier with two sequences in one decode step is what the arm exists for | doctrine + fix (r333, `TODO` #349 retired; `scripts/gate-server-arms.sh`; `WORKLOG.md` 261121.012; §38 is the rule it applies, §82 its oracle clause) |
+| **§104** | **a gather/upload kernel's per-block predicate is a COST term, not a test: `n_split`-proportional redundant work makes a deep split lose at low residency, and the fix is the mechanism, not a smaller constant**: `moe_cache_gather_kernel` is `n_experts * n_split` blocks and each one scanned the whole routing (`n_used * n_tok` ids) to learn whether its expert is routed, so a call paid up to `n_experts * n_split` scans while the copies it exists for shrank with `n_split` -- at 54.7 % residency that made the shipped `n_split` 32 (r325) the WORST arm (1671.7 t/s against 1719.3 at 4, issue #350), while at 84 % residency the same constant was +7.5 %.  One used-expert bitmap pass (per-block shared-mem bitmap, one atomic per WORD) + one word read per block makes 32 the best arm at BOTH extremes (1741.0 / 3777.6) and turns `n_split` 64 at 84 % residency from -8 % into +12 %, which is what proves the scan was the cost.  Two rules for this class: **engage it on the work it replaces** (`n_experts * n_split * n_used * n_tok >= 1e8` ids measured; below that the extra pass is critical-path latency, -1.2..-2.3 %, and the decode/verify band is five orders below it so no op pays a launch and no captured graph changes shape), and **a replacement of a TEST owes byte-identity, not a numerics gate** (`172 chars sha=de61b9b1bed7` / `206 chars sha=cf7f8b23f404` across on/off and `n_split` 4/32; KLD -0.000000 / 100.000 %), with a FAIL-SOFT allocation so a first use inside a capture is a fallback rather than a capture-time `cudaMalloc` | doctrine + fix (r345, block 09, issue #350; `INVARIANTS.md` r345; `ENVIRONMENT.md` §2 `MOE_GATHER_MASK`; `benchmarks/2026-11-22-gather-bitmap.md`; `scripts/gate-prefill-logits.sh --ab`, `scripts/gate-host-pool.sh`) |
+| **§105** | a BUDGETED arena is the residency class: an `auto` arena lets a two-arm text comparison land in two classes and makes the claim vacuous, "same text across three regimes" is an observation and not a per-regime reference, and a CO-BATCHED two-slot pair is stress only | doctrine (r346, the two-arm server = block `0017` of r346-r351, **WITHDRAWN at r352** — `wip/prefill-decode-arms/`) |
+| **§106** | an external draft head keeps its OWN cache and moves no token: `ctx_other` adopts a same-model context and DECLINES a cross-model one (a cell belongs to its own model's layer layout), and "the same model" is the wrong test for the generic arm | doctrine (r348, the two-arm server = block `0017` of r346-r351, **withdrawn at r352**; issue #351) |
+| **§107** | a speculator on the two-arm server changes no token, and the pair-vs-single text oracle also needs the SAME idle-slot parking policy (`LLAMA_SERVER_PARK_IDLE_SLOTS=0` on every arm) or the two processes place the sequence at different cells and a near-tie flips | doctrine (r350, the two-arm server = block `0017` of r346-r351, **withdrawn at r352**; `TODO` #364) |
+| **§108** | a fold's GATE OP is a matcher dimension, not a kernel one: a kernel that already carries the op template owes a matcher that can reach it, a dead matcher is invisible to every hash gate (so non-vacuity is a CENSUS, non-zero on both arms — never "the counters are equal"), and reach is a model property | doctrine + fix (r353, r382 block 10, contributor PR #357; r355 reader counts) |
+| **§109** | an "identical to the CPU" kernel matches the CPU's ROUNDING, not its source: an unfused CPU mul+add is not an fma, so the accumulation must stay unfused — and the failure has a SHAPE (`k=256` exact, every `k>256` ~1e-14), invisible to text and to every kill-switch arm | doctrine + fix (r356, block `0009`, contributor PR #358; `scripts/gate-tq.sh`) |
+| **§110** | an "exact" fast path may re-derive a chain's per-token transform, but it must re-derive the SAME one: a bounded, observable candidate set, the chain's own arithmetic and order for RANKING, raw inputs handed on, and a fallback on a TIE — with a census beside the oracle, because the failure mode is a slow text drift | doctrine + fix (r361, r382 block 12, issue #366; `scripts/gate-fast-topk-penalties.sh`) |
+| **§111** | a per-TYPE hole in a per-ARCH kernel policy is invisible to every "is the output right" gate (sweep µs/call per type per width against the neighbouring types), a K-partition change moves that arch's greedy text ONCE and is a re-baseline not an impurity, and a kernel win's end-to-end size is set by where the weights LIVE | doctrine + fix (r368, r382 blocks 07/08/10 (the `0003` API/dispatch layer carries the dot products), issues #374/#403; the r405 correction: "pure integer reordering" was wrong) |
+| **§112** | a fusion's "same rounding" claim is a claim about the EMITTED ISA and a comment is not a barrier: `__fmul_rn` is contracted too, decode==verify is a different claim from "the chain's arithmetic", and the instrument that sees it is the STORE-anchored disassembly | doctrine + fix (r371, r382 block 08, issue #377; `scripts/gate-shexp-down-gate.sh`) |
+| **§113** | a launch must take back the idle slots' KV cells BEFORE it restores a prompt (a restore that fits lands above them and a per-cell consumer then declines all run long), a pinned slot with no cells must ask the cache, and a slot the policy EXCLUDED from a share must not be filtered by it | doctrine + fix (r380, r382 blocks 12/16 -- layer `0016` is the server half, contributor PR #380) |
+| **§114** | a CONFIG ROW is arithmetic, not scheduling: `nbatch_fa` is a rounding constant, so a row that moves it moves the arch's greedy text and owes a `--family-switch` point, a re-record of that arch's references AND a build-time escape that restores the row (and its fence) exactly | doctrine (r405, block `0004`, issue #401) |
+| **§115** | a device-built bitmap the next kernel TRUSTS is a correctness dependency: its memory type is an arm (fine-grained), the text hash cannot see its absence (so the census must be non-vacuous), and a platform variable belongs behind a kill switch with a loud fallback | doctrine + fix (r407, block `0012`, issue #398; `scripts/gate-gather-mask.sh`) |
 
 ---
 
 **How to read an entry.**  Every `§` has a row above.  `doctrine` = read before shipping · `current` = live
 behaviour · `fix` = a closed finding, kept because the *rule* it produced still binds.  The entries exist in
 three shapes: `§§1-10` are the **Background** block below (the k-quant rounding-order doctrine they all rest
-on), `§§11-76`, `§82`, `§84`, `§85`, `§86` and `§87` are full entries, and `§§77-81`, `§§88-93`, `§§100-102` are
-**row-only** -- their whole
-record is the row plus
-the `WORKLOG.md` entry it names.  A fact that changes is corrected in place, tagged with the revision that
+on), every numbered section after them is a **full entry**, and `§§77-81`, `§§90-93`, `§§100` and `§§101` are
+**row-only** -- their whole record is the row plus the `WORKLOG.md` entry it names (§96 and §97 are full entries
+that share one correction, and every entry from §105 on is a full entry).  A fact that changes is corrected in place, tagged with the revision that
 changed it; the dated narrative is always `WORKLOG.md` or the `benchmarks/` record.
 
 ## Background: why a rounding-order change matters (§§1-10)
@@ -868,7 +914,7 @@ Numbers: the qwen4exp 3-GPU `-sm tensor` arm ran every step through the whole-ta
 unchanged after it (the fix is correctness, not speed); same-seed text and acceptance are identical on the
 qwen4exp/F1 and MTP arms that carry the two-consumer shape, and no other config we hold has one.
 
-Record: `patches/README.md` (block 09), `WORKLOG.md` (r96).
+Record: `archive/docs/patch-notes-history.md` (r382 block 09), `WORKLOG.md` (r96).
 
 *Narrative:* `archive/docs/GREEDY-PURITY-FINDINGS.md` §43.
 
@@ -1089,14 +1135,15 @@ threshold 5e-4; a case the kernel does not take is bit-identical.
 (b) **deterministic by construction** (fixed reduction order, no atomics, no per-start choice); (c) judged by
 §46's family-switch protocol at a confident point **and** by the op-level NMSE pair; and (d) **re-baselined
 once** -- a shipping default that moves the prefill arithmetic means the prefill-logit base is recorded on the
-new arm (`benchmarks/prefill-logit-methodology.md` §5b).  Later tiling tuning is a within-family change and
-must meet the absolute limits at the default point.
+new arm (`benchmarks/prefill-logit-methodology.md` -> *"A base is only valid for the arm it was recorded on"*,
+item 2: a deliberate family switch moves the base).  Later tiling tuning is a within-family change and must
+meet the absolute limits at the default point.
 
 **Scope / what is not claimed.**  F32 only, `m <= 256`, `17 <= n <= 65536`, `256 <= k <= 8192`: decode cannot
 reach it (`n >= 17`, so `W = 1..8` band uniformity is untouched by construction) and BF16/f16 prefill is
 untouched, so Flash-Next keeps hipBLASLt's +51 % *and* its own per-start lottery (a BF16 counterpart is a
 separate job).  A full-F32 model's FFN GEMMs still reach hipBLASLt -- an accepted limitation
-(`patches/README.md`, block 06).  **Default-on for RDNA4 and RDNA3_5** (r105); **RDNA3 stays opt-in** (gfx1100
+(`archive/docs/patch-notes-history.md`, r382 block 06).  **Default-on for RDNA4 and RDNA3_5** (r105); **RDNA3 stays opt-in** (gfx1100
 measured -1.3..-2.2 % at `pp2048`, so the lever there is a per-arch tile, not the gate).  RDNA3_5 (gfx1151)
 passed §19's arch-admission legs: 2444/2444 with NMSE 6.11e-14 vs rocBLAS 6.83e-13, **12/12** fresh starts one
 class, +1.0 % pp512 / +1.6 % pp2048 with decode flat, and the family-switch protocol at the shipped point
@@ -1251,7 +1298,7 @@ group in one pass, a partial one with a masked tail, 9..12 in two): dense 27B 24
 (maxdiff 0, both KV types, `-sm layer` and `-sm tensor`).  A gemma4 model is not a GQA-8 arm (its SWA layers are
 head 256 at ratio 2, full attention ratio 8 at head 512, so neither enters the predicate).
 
-Record: `TODO.md` #97/#98/#99 (closed) and #102 (closed r166), issue #224, `patches/README.md` (block 05),
+Record: `TODO.md` #97/#98/#99 (closed) and #102 (closed r166), issue #224, `archive/docs/patch-notes-history.md` (r382 block 05),
 `WORKLOG.md` 261024.006/007/010, `benchmarks/2026-10-25-fa-band-width-purity.md`,
 `benchmarks/2026-10-28-fa-band-gqa8-arm.md`.
 
@@ -1312,7 +1359,7 @@ later row (that is the same mask argument, and the batch that would carry those 
 dropping it is exact: `spec_draft_align_cache()` drops it and the draft starts a fresh window at the first
 ingested row, exactly as it does for a first-ever prompt.  Anything else in the same position (a draft found
 AHEAD of the target after a checkpoint restore) is rejected by both rules, so that overlapping tail is trimmed
-unconditionally.  Gate: `scripts/gate-spec-reuse-window.sh` (`INVARIANTS.md` r218).
+unconditionally.  Gate: `scripts/gate-spec-reuse-window.sh`.
 
 *Narrative:* `archive/docs/GREEDY-PURITY-FINDINGS.md` §53, `WORKLOG.md` 261105.004 (r218).
 
@@ -1408,7 +1455,7 @@ of the cells *in the decode window*, which a park changes.  Never park a cache w
 indexes by cell number without moving that cache: r136 matched `llama_memory_hybrid_idx` through its
 `llama_memory_hybrid` base and left the indexer behind, which aborted the server on the model's own guard.
 
-Record: `patches/README.md` (block 12), `ENVIRONMENT.md` §15, `archive/work/server-park-idle-slots/`,
+Record: `archive/docs/patch-notes-history.md` (r382 block 12), `ENVIRONMENT.md` §15, `archive/work/server-park-idle-slots/`,
 `WORKLOG.md` 261025.006, PR #225.
 
 *Narrative:* `archive/docs/GREEDY-PURITY-FINDINGS.md` §57.
@@ -1600,7 +1647,7 @@ under `-sm layer`).  So "byte-identical to the chain" holds for the combine op, 
 whole chain-mixer class, and does not hold for the mixer op on a fused-mixer class: anchor it, do not quote a
 hash from one split as the class's oracle.
 
-Record: `WORKLOG.md` 261026.006 (r148), 261027.007/008 (r157); `patches/README.md` (block 11);
+Record: `WORKLOG.md` 261026.006 (r148), 261027.007/008 (r157); `archive/docs/patch-notes-history.md` (r382 block 11);
 `ENVIRONMENT.md` §7.4.
 
 *Narrative:* `archive/docs/GREEDY-PURITY-FINDINGS.md` §61.
@@ -1997,7 +2044,7 @@ keep the GDN `ssm_alpha`/`ssm_beta` at Q4_K, while the unsloth UD quants keep th
 is excluded — so the same build measures +2.8 % on one file and is inert on another.  Quote the GGUF's
 sha256 with any claim about this pass; "inert on our models" is not "does not work".
 
-**Record:** `WORKLOG.md` 261030.004, `patches/README.md` (block 10, "r180"),
+**Record:** `WORKLOG.md` 261030.004, `archive/docs/patch-notes-history.md` (r382 block 10, "r180"),
 `benchmarks/2026-10-30-graph-order-0003-r180.md`, `ENVIRONMENT.md` (`GGML_CUDA_MMVQ_CONCAT_REORDER`).
 
 ## 72. A fold that merges two launches with an in-kernel barrier is pure only where it reproduces the first launch's arithmetic *and* keeps writing its output (r182, PR #253)
@@ -2040,7 +2087,7 @@ forces the fold on (confirm it with a `rocprofv3` census in the same build).  r1
 experts), with greedy text byte-identical on/off.  `test-backend-ops -o TOPK_MOE` (608/608) is the op
 oracle for the kernel refactor.
 
-**Record:** `WORKLOG.md` 261030.006, `patches/README.md` (block 10, "r182"),
+**Record:** `WORKLOG.md` 261030.006, `archive/docs/patch-notes-history.md` (r382 block 10, "r182"),
 `benchmarks/2026-10-30-router-topk-fold.md`, `archive/work/router-topk-fold/PROMOTED.md`,
 `ENVIRONMENT.md` (`GGML_CUDA_ROUTER_TOPK`).
 
@@ -2122,7 +2169,7 @@ on `T >= 2`.  **All three of those passed on r183 while the width probe was not 
 (`MANIFESTS.md` release gate 14, `scripts/validate-gpu.sh` step 4c), because a fold is a launch-order change
 and only a cross-run instrument can see a launch-order change.
 
-**Record:** `WORKLOG.md` 261030.008, `patches/README.md` (block 10, "r183"),
+**Record:** `WORKLOG.md` 261030.008, `archive/docs/patch-notes-history.md` (r382 block 10, "r183"),
 `benchmarks/2026-10-30-gdn-decode-folds.md`, `archive/work/gdn-decode-folds/PROMOTED.md`,
 `archive/work/cpy-2d-memcpy-guard/README.md`, `ENVIRONMENT.md` (§7.1/§7.2).
 
@@ -2229,7 +2276,7 @@ both).  `bf16` was **not** shipped: its arm is unreachable (above) and its `--ub
 100.000 %`, which the same-build noise-floor arm reproduces exactly.
 
 **Record:** `WORKLOG.md` 261031.005, `WORKLOG.md` 261101.005 (r199, `q4_0`), `WORKLOG.md` 261101.017 (r205,
-`q5_0`/`iq4_nl`), `patches/README.md` (block 10 / block 11), `ENVIRONMENT.md` §7.4,
+`q5_0`/`iq4_nl`), `archive/docs/patch-notes-history.md` (r382 blocks 10 / 11), `ENVIRONMENT.md` §7.4,
 `benchmarks/2026-10-31-kv-rotation-decode.md`, `benchmarks/2026-11-01-kv-fold-q4_0-promotion.md`,
 `benchmarks/2026-11-01-kv-fold-q5_0-iq4_nl-promotion.md`, `archive/work/kv-rotation-decode/`.
 
@@ -2289,7 +2336,7 @@ at 1 GPU, 2 GPU `-sm tensor` (both x8 pairs), 3 GPU `-sm tensor`, 3 GPU `-sm lay
 gfx1100; `test-backend-ops -o MUL_MAT_ID` 931/931; `llama-batched-bench -npl 1,4,8` +1.1 % at one slot and
 flat at 4/8.
 
-**Record:** `WORKLOG.md` 261031.006, `patches/README.md` (block 10), `ENVIRONMENT.md` §7.4,
+**Record:** `WORKLOG.md` 261031.006, `archive/docs/patch-notes-history.md` (r382 block 10), `ENVIRONMENT.md` §7.4,
 `benchmarks/2026-10-31-shared-glu-q8.md`, `archive/work/shared-glu-q8/`.
 
 ## 76. A conservative guard owes a fallback that is not pathological, and the refusal must be signalled (r189, from the KV campaign)
@@ -2330,7 +2377,7 @@ d49152` 26.7 both, deep generation 30.9 vs 30.4 t/s.  Purity: text identical at 
 qwen4exp and dense 27B; prefill-logit 0.000000 / 100.000 % (qwen4exp q8_0) and -0.000000 / 100.000 % (dense
 27B); `test-backend-ops -o CPY` 251/251; the r183 load arm loads; no GPU faults.
 
-**Record:** `WORKLOG.md` 261031.007, `patches/README.md` (block 10), `benchmarks/2026-10-31-cpy-2d-vec16.md`,
+**Record:** `WORKLOG.md` 261031.007, `archive/docs/patch-notes-history.md` (r382 block 10), `benchmarks/2026-10-31-cpy-2d-vec16.md`,
 `archive/work/cpy-2d-vec16/` (promoted beta, campaign commit `f8e47e392`), `archive/work/cpy-2d-memcpy-guard/`
 (the r183 note, with the r189 follow-up).
 
@@ -2389,7 +2436,7 @@ covering pool) **+9.9 %**, `llama-batched-bench -npl 1/4/8` +5.0..6.0 %, MTP +5.
 0.75655 = 693/916.  A sub-complement pool declines (`0 of 3840 offers served`) and keeps the eager path.
 
 **Record:** `WORKLOG.md` 261101.011 and 261105.007, `benchmarks/2026-11-01-host-expert-device-remap.md`,
-`archive/work/pinned-decode-remap/`, `INVARIANTS.md` r221, `patches/README.md` (block 09).
+`archive/work/pinned-decode-remap/`, `archive/docs/patch-notes-history.md` (r382 block 09).
 
 ## 83. Skipping a routed expert is not a speed-up — it is a different model (2026-11-02, from the no-XNACK / Avalon analysis)
 
@@ -2568,7 +2615,7 @@ non-GQA arm (`GGML_ABORT`), so a derived op that reached them died; not observed
 model on a tile-selected layout — MLA builders pass `allow_derived = false`), so this is a closed class, not a
 repro.  `test-backend-ops -o FLASH_ATTN_EXT`: **6979/6979** on both the default and the forced-tile arm.
 
-**Record.**  This entry; `INVARIANTS.md` r268; `benchmarks/2026-11-12-fa-derived-tile-gqa.md`; `WORKLOG.md`
+**Record.**  This entry; `benchmarks/2026-11-12-fa-derived-tile-gqa.md`; `WORKLOG.md`
 261112.004; contributor PR #303 (`overdoingism`).
 
 ## 87. A split expert upload's MMQ guard is per device: one contiguous source tail leaves the last device's slot uninitialised (r269, Qwen3.8-Flash-Next UD-Q4_K_XL)
@@ -2594,10 +2641,10 @@ byte-identical pre/post (**436 chars `21f493f3ab52`**); `gate-qwen4exp-quant-coh
 (3 GPU, `-ncmoe 44`, `-c 32768`, 96 tokens) passes with gather ON == OFF (`b1af8904a110` / `7160cb056885`) and no
 faults; prefill-logit KLD **0.000000 / 100.000 %**.
 
-**Record.**  `WORKLOG.md` 261112.005; `benchmarks/2026-11-12-meta-split-tail-guard.md`; `INVARIANTS.md` r269;
-`patches/README.md` blocks 09/10.
+**Record.**  `WORKLOG.md` 261112.005; `benchmarks/2026-11-12-meta-split-tail-guard.md`;
+`archive/docs/patch-notes-history.md` (r382 blocks 09/10).
 
-## 87. A residency tier's fill ORDER and its fill SET are different things, and only the set is part of the answer (r270, `TODO` #318)
+## 87b. A residency tier's fill ORDER and its fill SET are different things, and only the set is part of the answer (r270, `TODO` #318)
 
 **Claim.**  Both expert tiers start with a bulk fill at sizing, and the fill was being read as a cost to remove: the
 item proposed making it lazy, since r266 serves the prefill band out of residency.  Measured on both tiers it is not
@@ -2626,7 +2673,7 @@ decode **11.73 -> 4.83 t/s**, reads 166 -> 236 GiB; the r269 binary against `MOE
 byte-identical (`960bdbc9e2dc`) with an identical arena hit rate.
 
 **Record.**  `WORKLOG.md` 261112.006; `benchmarks/2026-11-12-expert-seed-policy.md`;
-`archive/work/expert-seed-policy/`; `INVARIANTS.md` r270; `patches/README.md` block 16.
+`archive/work/expert-seed-policy/`; `archive/docs/patch-notes-history.md` (r382 block 16).
 
 ## 88. A speculator set must not choose the prefill split: the chunked-GDN threshold is the snapshot set, never the draft width (r282, issue #309)
 
@@ -2667,8 +2714,8 @@ wide-draft win is untouched: verbatim-copy decode 528.2 t/s against 36.5 plain (
 480 -> 252 t/s, which is why the clamp was the wrong fix).  Ordinary prose: 96.3 vs 96.1, i.e. flat.
 
 **Record.** `benchmarks/2026-11-14-spec-gdn-split.md`; gate `scripts/gate-spec-gdn-split.sh` (FAIL on the
-pre-fix build: tail `65` and divergent text; PASS after); `WORKLOG.md` 261114.003; `patches/README.md`
-block 10; `INVARIANTS.md` r282.
+pre-fix build: tail `65` and divergent text; PASS after); `WORKLOG.md` 261114.003; `archive/docs/patch-notes-history.md`
+(r382 block 10).
 
 ## 94. An expert table resolved from a recycled scheduler buffer owes its ROLE, and a take-over's promise owes a repair (r298, blocks 09/10/15)
 
@@ -2997,7 +3044,7 @@ flat on gemma4 (which already took the larger fold); pp512 flat everywhere.
 
 **Record.**  This entry; `INVARIANTS.md` r324; `benchmarks/2026-11-19-mwr-exact.md`; `scripts/gate-mwr-exact.sh`
 (MANIFESTS gate 37 — 9 checks fail on the r323 build); `ENVIRONMENT.md` (`GGML_CUDA_MWR_EXACT`,
-`GGML_CUDA_MWR_FOLD_FIRST`, `GGML_CUDA_MWR_DEBUG`); `WORKLOG.md` 261119.008; `patches/README.md` block 10.
+`GGML_CUDA_MWR_FOLD_FIRST`, `GGML_CUDA_MWR_DEBUG`); `WORKLOG.md` 261119.008; `archive/docs/patch-notes-history.md` (r382 block 10).
 
 ## 103. A concurrent two-slot text hash is not an oracle under a UNIFIED KV cache — and the arm that wants one must fix the ADMISSION, not the delay (r333, `TODO` #349 retired)
 
@@ -3085,10 +3132,10 @@ because a granularity change moves the logits of every shape it reaches.
   **`af7114ee8a62`**; 3-dev `gpt-oss-20B` `-n 128` **`78b0f879122c`**.
 
 **Record.**  This entry; `benchmarks/2026-11-21-ffn-even-split.md`; `scripts/gate-ffn-even-split.sh`;
-`patches/README.md` block 09; `WORKLOG.md` 261121.017; §3 (the per-device-count text reference) and §46 (the
+`archive/docs/patch-notes-history.md` (r382 block 09); `WORKLOG.md` 261121.017; §3 (the per-device-count text reference) and §46 (the
 point-sensitivity calibration this extends from a kernel family to a split granularity).
 
-## 105 (r346, block 17) — a BUDGETED arena is the residency class; an `auto` arena makes a two-arm text claim vacuous, and "same text across three regimes" is an observation
+## 105 (r346, the two-arm server) — a BUDGETED arena is the residency class; an `auto` arena makes a two-arm text claim vacuous, and "same text across three regimes" is an observation
 
 **Claim.**  A text comparison between the two-arm server and the single-context server is an oracle **only
 when both arms sit in the SAME residency class**.  On a host-expert tier the expert cache's admission is a
@@ -3125,9 +3172,9 @@ is **not** a per-regime reference, because each regime is its own class (§38, �
 claim needs the base build's own text **in that regime**.
 
 **Record.**  This entry; `archive/work/prefill-decode-arms/RESULTS-2026-11-22.md` passes 12/17;
-`patches/README.md` block 17; `MANIFESTS.md` block-17 row; `WORKLOG.md` 261122.027; §38, §63, §89.
+the withdrawn block's own handover `wip/prefill-decode-arms/`; `WORKLOG.md` 261122.027; §38, §63, §89.
 
-## 106 (r348, block 17) — an external draft head keeps its own cache and moves no token, and "the same model" is the wrong test for `ctx_other`
+## 106 (r348, the two-arm server) — an external draft head keeps its own cache and moves no token, and "the same model" is the wrong test for `ctx_other`
 
 **Claim.**  A speculative draft that is a **separate GGUF** (the shared-NextN MTP head) is its own `llama_model`
 object, and `ctx_other` is how it names its target.  Two things follow, and both are purity rules:
@@ -3135,7 +3182,7 @@ object, and `ctx_other` is how it names its target.  Two things follow, and both
 1. it is **not** a memory co-owner.  `ctx_other_share_memory` needs a context of the SAME model; sharing a
    different model's cells is silent garbage because a cell belongs to its own model's layer layout.  The
    constructor therefore adopts a same-model `ctx_other`, **declines** a cross-model one (the draft keeps its own
-   cache, exactly as before block 17's generic arm existed) and refuses only the contradictory combination.
+   cache, exactly as before the two-arm server's generic arm existed) and refuses only the contradictory combination.
 2. it **moves no token**.  A drafter that changes the target's greedy text is a defect, not a speed: the
    comparison `--spec-type none` vs `--spec-type draft-mtp` on the same seed must be byte-identical, and the
    draft acceptance must be non-zero so the comparison is not two plain runs wearing different flags.
@@ -3162,9 +3209,9 @@ at `-n 3000` reading `none` == `draft-mtp` (`6468 chars 6ed44a2da7b3` prose, `13
 acceptance 0.824 / 0.876 — i.e. the amendment is bit-neutral for it.
 
 **Record.**  This entry; `scripts/gate-draft-ctx.sh` (its header carries the arms and the negative control);
-`INVARIANTS.md` r348; `WORKLOG.md` 261122.038; `patches/README.md` block 17; issue #351.
+`INVARIANTS.md` r348; `WORKLOG.md` 261122.038; `wip/prefill-decode-arms/`; issue #351.
 
-## 107 (r350, block 17) — a speculator on the two-arm server changes no token, and the pair-vs-single text oracle also needs the SAME idle-slot parking policy
+## 107 (r350, the two-arm server) — a speculator on the two-arm server changes no token, and the pair-vs-single text oracle also needs the SAME idle-slot parking policy
 
 **Claim.**  A speculator on the pair (`--prefill-decode-arms --spec-type draft-mtp`, `TODO` #364) is a
 **three-way** text claim, and none of the three legs is free:
@@ -3174,7 +3221,7 @@ acceptance 0.824 / 0.876 — i.e. the amendment is bit-neutral for it.
    shape where the decode arm owns the generation);
 3. **both legs are only oracles if the two server processes PLACE the sequences the same way.**  The single
    server parks an idle slot's cells (`LLAMA_SERVER_PARK_IDLE_SLOTS`, block 16: on) and then places the next
-   sequence at cell 0; the **co-owner guard declines parking on the pair** (block 17), so it appends.  Two
+   sequence at cell 0; the **co-owner guard declines parking on the pair** (block `0017` of r346-r351, withdrawn at r352), so it appends.  Two
    placements, two texts on any near-tie — §38's placement artifact, reached through the parking guard rather
    than through admission timing.
 
@@ -3204,7 +3251,7 @@ f16, plus `draft-mtp-adaptive`, plus the MTP protocol's four axes and a concurre
   `seq=1 ... runs=0-528` (parked) against `runs=5309-5837` (appended).
 
 **Record.**  This entry; `scripts/gate-arms-spec.sh` (header carries the arms and the negative reasoning);
-`INVARIANTS.md` r350; `WORKLOG.md` 261122.040; `patches/README.md` block 17; `ENVIRONMENT.md` §23; `TODO` #364
+`INVARIANTS.md` r350; `WORKLOG.md` 261122.040; `wip/prefill-decode-arms/`; `ENVIRONMENT.md` §23; `TODO` #364
 (retired).
 
 ## 108 (r353, block 10) — a fold's GATE OP is a matcher dimension, not a kernel one: the kernel was templated on it all along, so the widening moves no hash, and the instruments are a CENSUS plus the exact-fallback KLD
@@ -3250,13 +3297,13 @@ two-slot unified server answered `209 5cc901c01994` / `316 6f84cc5be35a` in both
 (27B, d8192) and **+0.9 %** (35B-A3B, d8192), depth 0 within the run-to-run spread, `llama-batched-bench
 -npl 1,4,8` +1.1 / +0.1 / +0.05 %, pp512 flat.
 
-**Record.**  This entry; `scripts/gate-gdn-norm-gate.sh`; `patches/README.md` block 10; `DIAGNOSTIC.md` §7.1;
+**Record.**  This entry; `scripts/gate-gdn-norm-gate.sh`; `archive/docs/patch-notes-history.md` (r382 block 10); `DIAGNOSTIC.md` §7.1;
 `MANIFESTS.md` gate 41; `INVARIANTS.md` r353; `WORKLOG.md` 261123.004; §60 rule 2 (the fused-norm reduction
 contract this inherits) and §49 (the multi-sequence fusion class the `ne[3]` guard keeps it out of).
 
-## 109 (r356, block 17) — an "identical to the CPU" kernel matches the CPU's ROUNDING, not its source: an unfused CPU mul+add is not an fma, and the fused version moves no hash
+## 109 (r356, block `0009`; block 17 before the r383 restructure) — an "identical to the CPU" kernel matches the CPU's ROUNDING, not its source: an unfused CPU mul+add is not an fma, and the fused version moves no hash
 
-**Claim.**  Block 17 (TQ1_0 / TQ2_0 on the GPU, contributor PR #358) is designed to be **bit-identical to the CPU
+**Claim.**  Block `0009` (TQ1_0 / TQ2_0 on the GPU; block 17 from r356 to r382, contributor PR #358) is designed to be **bit-identical to the CPU
 backend's x86 AVX2 path**, and the PR stated that `test-backend-ops … LLAMA_TEST_OP_NMSE=1` reported "every error
 exactly 0".  On the delivery's own build it did not: **25 of 61** `MUL_MAT` cases read NMSE ≈ 1e-14.
 
@@ -3289,7 +3336,7 @@ inaccuracy, it is the one property the block exists to provide, silently absent.
 every fusion this repo adds is an invitation to take one rounding out of a chain that a CPU oracle had as two.
 
 **Record.**  This entry; `scripts/gate-tq.sh` (arm 1, with the `k=256`-vs-`k>256` diagnosis); `patches/README.md`
-block 17; `DIAGNOSTIC.md` §25; `MANIFESTS.md` gate 42; `INVARIANTS.md` r356; `WORKLOG.md` 261124.012;
+block `0009` (r382 block 17); `DIAGNOSTIC.md` §25; `MANIFESTS.md` gate 42; `INVARIANTS.md` r356; `WORKLOG.md` 261124.012;
 `archive/work/tq-hip/` (the campaign record and the submitted patch's own claim).
 
 ## 110 (r361, block 12) — an "exact" fast path may re-derive a chain's per-token transform, but it must re-derive the SAME ONE: a filter is exact for free, a penalty has to reproduce the arithmetic and the order
@@ -3326,7 +3373,7 @@ against a build that also fell back.  So the arm needs a census (did the fast pa
 class as §109's "the claim was about the accumulation": here the claim is about which tokens the chain was allowed
 to see.
 
-**Record.**  This entry; `scripts/gate-fast-topk-penalties.sh`; `patches/README.md` block 12 (r361); `DIAGNOSTIC.md`
+**Record.**  This entry; `scripts/gate-fast-topk-penalties.sh`; `archive/docs/patch-notes-history.md` (r382 block 12, r361); `DIAGNOSTIC.md`
 §27; `MANIFESTS.md` gate 45; `INVARIANTS.md` r361; `WORKLOG.md` 261125.006; `archive/work/fast-topk-penalties/`;
 GitHub issue #366.
 
@@ -3384,7 +3431,7 @@ only) `18.39 / 24.95 / 43.39 / 63.84 -> 18.40 / 22.06 / 34.84 / 47.37`; Q4_K and
 widths above 8 are MMQ and untouched (+0.6 % noise).  `test-backend-ops test -o MUL_MAT` **2753/2753**; prefill
 KLD **0.000000 / 100.000 %**; 9B Q8_0 (no Q5_K/IQ4_XS) text byte-identical, 27B 2 of 6 prompt arms unchanged.
 
-**Record.**  This entry; `archive/work/issue-374-kquant/README.md`; `patches/README.md` blocks 07/08/10 (r368);
+**Record.**  This entry; `archive/work/issue-374-kquant/README.md`; `archive/docs/patch-notes-history.md` (r382 blocks 07/08/10, r368);
 `ENVIRONMENT.md` §14 + §30; `INVARIANTS.md` r368 and r405; `WORKLOG.md` 261126.008 and 261202.005; GitHub issues
 #374 and #403; `scripts/check-credit.sh` (the r405 escape carries `Suggested-by:` from the reporter's own isolation).
 
@@ -3449,7 +3496,7 @@ mechanism instrument needs a window that survives scheduling (here: the store). 
 is where the arithmetic has to be *shown*.
 
 **Record.**  This entry; `scripts/gate-shexp-down-gate.sh` (`MANIFESTS.md` gate 48); `DIAGNOSTIC.md` §32;
-`patches/README.md` block 08 (r371); `INVARIANTS.md` r371; `WORKLOG.md` 261127.022;
+`archive/docs/patch-notes-history.md` (r382 block 08, r371); `INVARIANTS.md` r371; `WORKLOG.md` 261127.022;
 `benchmarks/2026-11-27-shexp-down-epilogue-rounding.md`; GitHub issue #377.
 
 ## 113 (r380, blocks 12/16) — a launch must take back the idle slots' KV cells BEFORE it restores a prompt, and a pinned slot with no cells must ask the cache; a slot the policy EXCLUDED from a share must not be filtered by it
@@ -3496,9 +3543,9 @@ before and after (`cda382d1ef33b394`, `c7266567b3313dae`, `960783ba5808826b`, `9
 suite: `test_kv_keep_only_active.py` 3/3, `test_systemone.py` + `test_rerank.py` all green (**103/103**).
 
 **Record.** `WORKLOG.md` 261129.006; `archive/work/idle-clear-first/` (the campaign + `logs/r379-r380/`);
-`benchmarks/2026-11-29-idle-clear-first.md`; `INVARIANTS.md` r380; `patches/README.md` blocks 12 and 16.
+`benchmarks/2026-11-29-idle-clear-first.md`; `INVARIANTS.md` r380; `archive/docs/patch-notes-history.md` (r382 blocks 12 and 16).
 
-## 114 (r405, block 04) — a CONFIG ROW is arithmetic, not scheduling: `nbatch_fa` is a rounding constant, so a row that moves it moves the arch's greedy text and owes an escape, and the fence must go with the row
+## 114 (r405, block `0004`) — a CONFIG ROW is arithmetic, not scheduling: `nbatch_fa` is a rounding constant, so a row that moves it moves the arch's greedy text and owes an escape, and the fence must go with the row
 
 **Claim.**  The `fattn_mma_config` struct's own comment says its fields "should not affect results, only
 speed/register pressure/shared memory use".  That is true of `nthreads`, `nbatch_K2`/`nbatch_V2`,
@@ -3542,7 +3589,7 @@ paragraph.  The perf half is measured with `-r 3` per depth, which is what makes
 (stderr 1.3-2.1 t/s).
 
 **Record.**  This entry; `ENVIRONMENT.md` §14 (`-DGGML_HIP_FA_RDNA3_Q256_REG`); `DIAGNOSTIC.md` §14;
-`patches/README.md` block 04; `INVARIANTS.md` r405; `WORKLOG.md` 261202.005; GitHub issue #401; the same r405
+`patches/README.md` block `0004`; `INVARIANTS.md` r405; `WORKLOG.md` 261202.005; GitHub issue #401; the same r405
 release's §111 correction for the Q5_K half of the same report (issue #403).
 
 ## 115 (r407, block 0012) — a device-built bitmap the next kernel TRUSTS is a correctness dependency, so its memory type is an arm and a text hash cannot see it
@@ -3587,5 +3634,5 @@ optimisation, plus the allocation line) is orthogonal to every token the model p
 was about which experts the gather was allowed to skip.
 
 **Record.**  This entry; `scripts/gate-gather-mask.sh`; `MANIFESTS.md` gate 51; `DIAGNOSTIC.md` §38;
-`patches/README.md` block 0012; `INVARIANTS.md` r407; `WORKLOG.md` 261202.008; `CONTRIBUTORS.md` (@DanoPTT);
+`patches/README.md` block `0012`; `INVARIANTS.md` r407; `WORKLOG.md` 261202.008; `CONTRIBUTORS.md` (@DanoPTT);
 GitHub issue #398.

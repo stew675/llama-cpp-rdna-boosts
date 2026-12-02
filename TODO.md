@@ -124,6 +124,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 
 
 | **418** | **build and image cost** (two measurements, one job): (a) the default build compiles **267** HIP TUs against upstream's **152** (measured at r401 after the FA pair narrowing: ~105 of them are `fattn-mma-f16-instance`, 5 typed K/V pairs x 21 `ncols1/ncols2` shapes, where upstream has 21 untyped); (b) the three image targets `full`/`light`/`server` share one base (so the compile is already shared — measured: 422 TUs then 0, 0), and the build context **does** carry a `.dockerignore` (`.devops/dockerignore`, written into the context by `scripts/build-containers.sh`; corrected at r401 — this row had claimed it did not exist) | tooling / release time (delivery) | **OPEN — nothing waits on it.**  **Levers (2) and half of (4) are DONE (2026-12-01, after r400):** the ignore list now also covers `*.kld`, `*.moe-heatmap`, `server-logs/` and `node_modules/` (`.git`, `build`/`build-*` and `*.gguf` were already in it), and the compile stage takes `-G Ninja` **only when the base image has ninja** — measured 2026-12-01 in both local ROCm dev images: no ninja, no cmake, no make, and the apt layer's Ubuntu `cmake` pulls no ninja, so the images stay on make with no new apt dependency.  Remaining levers in the order that actually shortens a `build-rocm`: (1) **prune the tiling axis** (21 `ncols1/ncols2` shapes/pair; keep only what `switch_ncols2` / `ggml_cuda_fattn_tile_type()` can select — the `preserve.py` reachability method; 1:1 compile-time); (3) collapse `light`+`server` (and decide whether `full`'s python/git tooling is used) into one `runtime` image — image size and clarity, **not** speed; (4) measure `GGML_CPU_ALL_VARIANTS=ON` (ours on, AMD's `lemonade-sdk/llamacpp-rocm` off); (5) ship `rocblas/library` for every arch.  The pair prune (`#411`) is explicitly NOT a build-time win — the default build already compiles only the five diagonal pairs — §418.  **r401 changed this row's shape: the image builds ONE `ggml-hip` library per arch** (`libggml-hip-<arch>.so`, ~388 MB each, `CONTAINERS.md`), so the arch width is no longer a link question and each extra arch costs one `ggml-hip`-only compile instead of endangering the whole link; `--arch` now trims image build time 1:1.  A cold ccache still dominates (a cold per-arch compile is ~12 min), so the tiling-axis prune stays the only lever that shortens the per-arch compile |
+| **420** | **reference sweep, part 2**: `INVARIANTS.md` still carries pre-r383 block pointers (`patches/README.md` block 09/10/15/16/17 ...) and its pre-`r299` records are gone, so the citations that named them have no home; `GREEDY-PURITY.md` was swept on 2026-12-02 (§ rows, `§87b`, block pointers), this is the same pass over the facts file | docs consistency (delivery) | **OPEN** — `wip/docs-reference-sweep/` (kickoff prompt in its §5); rule: find the fact's current home, else remove the pointer; `§420` |
 ## Handle numbering
 
 **`#400` is CLOSED (r383, 2026-11-29), issued and closed in the same re-cut**: the writer-driven attendance pool
@@ -752,6 +753,47 @@ paid that cost again.  Decide the whole set of Dockerfile knobs **before** start
 flight, finish it rather than editing under it: measure, then change once.  (A `patches/` change such as the
 `GGML_CUDA_FA_QUANTS` narrowing in `#411` is not even an option mid-release -- it is a re-cut, which is why it landed
 at r401, the first moment the tree was not being shipped.)
+
+## 420. The documentation reference sweep, part 2: `INVARIANTS.md`'s dead pointers (and the pre-`r299` records behind them)
+
+**Found 2026-12-02**, in the `GREEDY-PURITY.md` consistency pass (`WORKLOG.md` 261202.014).  That pass fixed the
+rulebook itself -- 17 missing index rows, the duplicate `§87` (now `§87`/`§87b`), an index row that still carried a
+claim its own entry had refuted (r315), and every block pointer re-derived for the r383 LAYER numbering.  The facts
+file was left alone because it is a different job: 5546 lines, ~130 records, and the same reference classes over a
+much bigger surface.
+
+**What is already known about it (measured, no judgement needed to re-derive).**
+
+| class | state |
+|---|---|
+| `patches/README.md` block pointers | **36**, of which 3 already name a layer (`0001`, `0006`, `0014`) and 4 are the two-arm server ("block 17", now the CLI/args layer).  A block was a feature group until r382, so a `patches/README.md` block 09/10/15/16 pointer names a section that moved to `archive/docs/patch-notes-history.md` (r382-numbered) at the r383 restructure |
+| `GREEDY-PURITY.md` section pointers | **22**, all resolve (checked against the rulebook's 119 rows + 98 headings) |
+| `ENVIRONMENT.md` / `DIAGNOSTIC.md` section pointers | **21**, all resolve |
+| `MANIFESTS.md` gate pointers | 14 distinct ids; `1b`, `28`, `36`, `37`, `40`, `43` and a bare `5` do not appear as `gate N` in `MANIFESTS.md` -- check each against the gate's own script and the release-gate table before deciding |
+| `rNNN` references with no record of their own | **42** (revisions below `r299` predate the file's oldest record; `r330`-`r337` and `r300` are simply absent, and some are described inside a later record, e.g. `r336` inside the `r338` record) |
+| moved paths | `wip/host-pool-speed` -> `archive/work/host-pool-speed`; `scripts/ui-dist-cache.sh` no longer exists (find its replacement or drop the pointer) |
+
+**The decisions to make, in the order that keeps them cheap.**
+
+1. **A block pointer** (pre-r383 numbers): retarget to `archive/docs/patch-notes-history.md`'s r382-numbered block
+   section, exactly as the rulebook now does -- or, where the record is prescriptive ("the knob lives here"), to the
+   current layer block, which the layer sections' provenance columns resolve.  "Block 17" always needs a decision:
+   `0101` (mixed K/V, r287), the two-arm server (r346-r351, `wip/prefill-decode-arms/`), the TQ block (r356-r382,
+   `0009`), or today's `0017` (CLI/args).
+2. **A `rNNN` with no record**: the fact is either absorbed in a later record (point at that heading) or it is only in
+   `archive/worklog/` + `archive/docs/patch-notes-history.md` (then say so, or drop it).  Do **not** delete an
+   intra-record revision mention that carries the provenance of the record's own text -- those are labels, not
+   pointers.
+3. **A gate id**: confirm against the script's header and the release-gate table before editing; a wrong id in the
+   facts file is how a gate stops being run.
+4. **A path**: retarget to the `archive/work/` home when the campaign closed (the no-stub rule), never a placeholder.
+
+**Campaign + kickoff prompt:** [`wip/docs-reference-sweep/`](../wip/docs-reference-sweep/README.md) — its
+`README.md` carries the measured inventory, the decision rules, the verifier's assertions and a paste-ready §5
+**kickoff prompt**.  **Done when** that verifier reports zero for all six classes, the file is materially shorter
+with no fact or measurement lost, and the pass is one `WORKLOG.md` entry.  `GREEDY-PURITY.md`'s own six `INVARIANTS.md` `rNNN` pointers (`r218` `r221` `r268` `r269`
+`r270` `r282`) were **removed** in `261202.014` after a content search confirmed none of those facts is in the file --
+the entries keep their `WORKLOG.md`/`benchmarks/`/archive record, so nothing was lost but the dead pointer.
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 

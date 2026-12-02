@@ -16,6 +16,78 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.014 (no release) -- GREEDY-PURITY.md audited against itself: the index was missing 17 rows (two of them merged into one table line), the duplicate `§87` is split as `§87`/`§87b`, one index row still carried the r315 correction's REFUTED claim, and every block pointer is now resolved by the r383 LAYER numbering
+
+A consistency pass over the rulebook, asked for as an audit: does every `§` it cites resolve, does every claim
+agree with the entry it summarises, and does every block number still name the thing it means now that a block is a
+LAYER.  Four defects, all documentation-only -- no patch, no block, no `release.json` change.
+
+**The index had drifted from the body.**  `| **§83** |`, `§88`, `§95`, `§97` and `§105`-`§115` had full body
+entries and **no row**; the `§87` row and the `§89` row had been written on **one line** (a missing newline: the
+`§89` row only exists as `|| **§89** |` inside the `§87` row, so it rendered as one broken row and every
+"every `§` has a row above" claim was false); and the tail rows ran `100, 102, 101, 104, 103`.  The index is now
+119 rows in numeric order, and the *"How to read an entry"* paragraph's row-only set is corrected -- it claimed
+`§§88-93` and `§§100-102` were row-only, but `§88`, `§90`-`§93`, `§102` and every entry from `§105` on are full
+entries (the row-only set is `§§77-81`, `§§90-93`, `§§100`, `§§101`).
+
+**One duplicate number, resolved by the document's own precedent.**  `§87` was used twice: r269's per-device MMQ
+guard (`28e2a731`) and r270's residency fill-order entry (`28a78e16`), which also added an index row for the
+*second* one.  The rulebook forbids renumbering (citations), and `§39b`/`§40b` exist for exactly this collision, so
+the **later** entry takes the suffix: r269 stays `§87` (the number `benchmarks/2026-11-12-meta-split-tail-guard.md`
+cites) and r270 becomes **`§87b`**.  No live document cites `§87` for the residency entry, so nothing else moved.
+
+**One row contradicted its own entry.**  The `§96` row still stated that `K->ne[1]` is the layer's KV **cache
+size** and that a family gate must read a run-constant attribute -- the claim r315 **refuted** in the entry itself
+(it is the padded USED extent, and the gate is a work test that is impure at a crossing; `§97`).  The row now
+states the corrected rule, and invariant 1 gains the measured exception (`§§96-99`) instead of reading as an
+absolute its own rulebook violates.
+
+**Block numbers, re-derived for the r383 LAYER structure.**  The header's *Numbering* note was written for the r288
+era ("16 official blocks `0000`-`0015`", the mapping ending at the r288 re-org).  It is now the resolution rule for
+all three schemes: **r383 onward** (18 layer blocks `0000`-`0017` + `0300`, optional `0100`/`0101`) for new text and
+every prescriptive pointer; **r288..r382** (`00`-`16` + `0300`, the numbering nearly every dated entry uses) with a
+coarse map to today's layers; and **before r288**.  It also names the **four referents of "block 17"** -- optional
+`0101` (the mixed K/V pair), **the two-arm server** (r346-r351, WITHDRAWN at r352), the **TQ block** (r356-r382,
+layer `0009` since r383) and today's `0017` (the CLI/args layer) -- because the r383 correction pass fixed that
+trap in `INVARIANTS.md`, `scripts/`, `ENVIRONMENT.md`, `DIAGNOSTIC.md`, `MANIFESTS.md` and `BASELINE.md` but not
+here.  Fixed at the pointer: `§90`'s "block 17" is **optional `0101`**; `§109`'s is the **TQ block, `0009`**;
+`§105`/`§106`/`§107` are **the two-arm server**, and their records now point at `wip/prefill-decode-arms/` (the
+withdrawn artifact) instead of a `patches/README.md` block 17 that is the CLI/args layer today.
+
+| what | change |
+|---|---|
+| the index | 17 rows added (`§83`, `§87`, `§88`, `§95`, `§97`, `§105`-`§115`), the merged `§87`/`§89` line split, numeric order restored |
+| the numbering note | rewritten: current r383 layers, the r288..r382 coarse map, pre-r288, the four "block 17" referents, and the record-pointer rule |
+| `§87` | r270's entry -> **`§87b`** (heading + row); r269's keeps `§87` |
+| `§96` row | the r315-refuted "cache size" claim replaced by the corrected used-extent/work-test rule |
+| invariant 1 | the `§§96-99` measured exception added (pure between crossings, impure AT one, family pinned) |
+| record pointers | every **pre-r383** `patches/README.md` block note retargeted to `archive/docs/patch-notes-history.md`'s r382-numbered sections -- `patches/README.md` carries the layer sections only since r383, so those pointers were dead |
+| `§5b` | a dangling `§5b` reference replaced by the methodology doc's own subsection title |
+
+`archive/docs/GREEDY-PURITY-FINDINGS.md`'s numbering note records the `§87`/`§87b` pair so the two files keep
+resolving each other.  **Verified:** every `§N` cited in the file now resolves to a row or a heading (a script
+walked all 119 rows and 98 headings: no dangling reference, no heading without a row, index in numeric order), the
+`*Narrative:*` pointers and the archive's Part 2 sections still pair 28-for-28, and no current document cites
+`§87` for the residency entry (the r270 day's own archived record in `archive/worklog/WORKLOG-20261112.md` cites it
+as it stood then, and that is left alone -- a dated record keeps what was correct when it was written; the rulebook's
+note names both halves).  **Six `INVARIANTS.md` `rNNN` pointers were DEAD and are REMOVED.**  `r218` (§54), `r221` (§82), `r268` (§86), `r269`
+(§87), `r270` (§87b) and `r282` (§88) all predate `INVARIANTS.md`'s oldest record (the file now starts at `r299`).
+Each was searched for by CONTENT first (`has_mask`, `slot_dirty`, `K > 16`, the guard-bytes rule, the fill-set/order
+rule, the unconsumed-input rule): none of those facts is in the facts file, so there is no home to retarget to and the
+pointer goes -- the entry itself plus its `WORKLOG.md`, `benchmarks/` and archive record still carry the finding.  The
+other 23 `INVARIANTS.md` `rNNN` pointers in the file all resolve, `r336` included (it is described inside the `r338`
+record, so it is findable).
+
+**The same sweep over `INVARIANTS.md` itself is `TODO` #420**, not done here: 5546 lines, 96 records, oldest
+`r299` -- and 36 `patches/README.md` block pointers (4 of them "block 17"), 7 gate ids that do not appear as
+`gate N` in `MANIFESTS.md`, 42 `rNNN` mentions with no record of their own (35 pre-`r299`, `r300`/`r330` absent,
+`r331`/`r332`/`r334`-`r337` folded into the `r329` record as bullets), and two moved paths.  The campaign is
+[`wip/docs-reference-sweep/`](wip/docs-reference-sweep/README.md): its `README.md` carries that inventory, the
+decision rule (find the fact's current home, else remove the pointer), the one class that must NOT be swept (an
+intra-record revision mention that carries the record's own provenance is a label, not a pointer), the verifier's
+six assertions, and a paste-ready kickoff prompt -- the second half of its brief is the CONDENSE, because the facts
+file is meant to be sharp point form and most of its records are essays.
+
 ## 261202.013 (no release) -- issue #364 follow-up: the release note still advertised the retired `server-rocm-*` / `light-rocm-*` tags, so a consumer's 404 read as a broken publish; the note now names the ONE image and the manual fallback publishes only it
 
 `@tazmaniax` reported on issue #364 that `server-rocm-10.2` and the release-specific tags for r400..r407 read 404

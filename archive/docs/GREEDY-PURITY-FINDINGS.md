@@ -13,6 +13,10 @@ here under their historical numbers to preserve citations: `§39` (the `ssm_gate
 fusion rule) and `§39` (the MoE expert-cache band) are distinguished in the rulebook as **§39** and
 **§39b**; likewise **§40** (a thread count is not a numerical parameter) and **§40b** (a reserve graph
 must match its stream count).  A citation written before 2026-10-20 that means the cache band is §39b.
+The r269/r270 pair collided the same way on **§87**: the rulebook keeps the r269 split-expert MMQ guard as
+`§87` and labels the later r270 residency-fill entry **§87b** (neither has a narrative here -- both are
+row-plus-entry findings in the rulebook).  Block numbers are resolved by the rulebook's own *Block
+numbering* note: a block is a LAYER since r383, and the block sections below use the r382 numbering.
 
 ---
 
