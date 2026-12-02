@@ -31,6 +31,7 @@ all 22 artifacts.
 | GitHub release assets | **4/4**: `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS` (published 18:30:33Z) |
 | `Validate delivery set` (main) | **success** 2m03s |
 | `Validate delivery set` (tag) | **success** 2m53s |
+| `Validate delivery set` (the `261202.011` record commit `d1b8cdac`, main) | **success** |
 | `Release patch set` (tag) | **success** 1m35s |
 | fork `rdna-boosts` | `gh api .../branches/rdna-boosts --jq .commit.sha` reads `77cbfbd1ed80333f8301ad4d118480059e85964b` = `.tip` |
 | container images (`--verify-only`) | **6/6 PRESENT**, digest `sha256:5e63bcf4a22f` on `full-rocm-10.2`, `full-rocm-10.2-81a22ceb7`, `full-rocm-10.2-v18-81a22ceb7-r408`, `rocm-10.2`, `rocm-10.2-v18-81a22ceb7-r408` and `latest` -- every moving tag carries this release |
