@@ -3342,6 +3342,21 @@ half-chains into one chain per sub-block is a **pure integer reordering** (ident
 (`-DGGML_HIP_RDNA4_Q5K_DENSE_VDR4`).  Two row-block policies were missing with it (Q5_K and IQ4_XS sat at 1 row
 while Q4_K/Q6_K took 2) and that half is bit-identical by construction, because rows are a row-block decomposition.
 
+**CORRECTED (r405, issue #403).  "Pure integer reordering" is true of the INTEGERS and false of the result, and the
+kernel's own comment said "changes no arithmetic".**  The two integers are exact either way; what moves is the fp
+chain around them: the 16-element form does one rounded `d8 * mul24(dot, scale)` **per half-chain** and its four
+partials interleave the two q8_1 blocks, while the 32-element form does one per sub-block and finishes one block
+before starting the other.  So it is the K-partition class of §2/§9, not a bit-identical rewrite, and it moves the
+gfx1100 greedy text once -- which is what the reporter measured (`@tazmaniax`: 811 008 exact scaled-integer checks
+over 512 basis cases and 16 384 pseudorandom blocks, both forms exact against a scalar decoder, one block reading
+`-22.480655670` (VDR 2) against `-22.480649948` (VDR 4) against a double reference of `-22.480650632`, i.e. the
+NEW form is the nearer one).  **A comment that claims bit-identity beside a merged accumulation is the same defect
+§112 names one revision earlier**: the claim is about the rounding, so it needs the emitted chain, not the algebra.
+The escape is `-DGGML_HIP_RDNA3_Q5K_DENSE_VDR2` (r405; build-time, because the VDR is a compile-time template
+argument on both the device selection and the host K-split), and the win is intact at r405: gfx1100, `m 4096
+k 14336`, µs/call at n = 1/2/3/4/5/8 **22.18 / 26.98 / 33.97 / 41.42 / 50.72 / 70.02** against the escape's
+**32.52 / 41.98 / 51.75 / 61.40 / 74.91 / 99.22** (-31.8 / -35.7 / -34.4 / -32.5 / -32.3 / -29.4 %).
+
 **Rule.**  Three, in order of how expensive they are to learn.
 1. **A per-type asymmetry inside a per-arch dispatch table is not a defect any output gate can see.**  Q5_K
    computed a correct matvec; it was just slower than the type beside it.  Nothing in the delivery compares a
@@ -3370,7 +3385,8 @@ widths above 8 are MMQ and untouched (+0.6 % noise).  `test-backend-ops test -o 
 KLD **0.000000 / 100.000 %**; 9B Q8_0 (no Q5_K/IQ4_XS) text byte-identical, 27B 2 of 6 prompt arms unchanged.
 
 **Record.**  This entry; `archive/work/issue-374-kquant/README.md`; `patches/README.md` blocks 07/08/10 (r368);
-`ENVIRONMENT.md` §14 + §30; `INVARIANTS.md` r368; `WORKLOG.md` 261126.008; GitHub issue #374.
+`ENVIRONMENT.md` §14 + §30; `INVARIANTS.md` r368 and r405; `WORKLOG.md` 261126.008 and 261202.005; GitHub issues
+#374 and #403; `scripts/check-credit.sh` (the r405 escape carries `Suggested-by:` from the reporter's own isolation).
 
 ## 112 (r371, block 08) — a fusion's "same rounding" claim is a claim about the EMITTED ISA, and a comment is not a barrier: `__fmul_rn` is contracted too, and the instrument that sees it is the store-anchored disassembly
 
@@ -3481,3 +3497,50 @@ suite: `test_kv_keep_only_active.py` 3/3, `test_systemone.py` + `test_rerank.py`
 
 **Record.** `WORKLOG.md` 261129.006; `archive/work/idle-clear-first/` (the campaign + `logs/r379-r380/`);
 `benchmarks/2026-11-29-idle-clear-first.md`; `INVARIANTS.md` r380; `patches/README.md` blocks 12 and 16.
+
+## 114 (r405, block 04) — a CONFIG ROW is arithmetic, not scheduling: `nbatch_fa` is a rounding constant, so a row that moves it moves the arch's greedy text and owes an escape, and the fence must go with the row
+
+**Claim.**  The `fattn_mma_config` struct's own comment says its fields "should not affect results, only
+speed/register pressure/shared memory use".  That is true of `nthreads`, `nbatch_K2`/`nbatch_V2`,
+`nbatch_combine`, `nstages_target` and `Q_in_reg` (where an operand is staged, not what is computed), and it is
+**false of `nbatch_fa`**: that is the number of KV rows one online-softmax rescaling covers, so halving it
+doubles the number of rescale steps and re-groups the prefill reduction.  r372 took upstream's #31746 row for
+RDNA3_0 head-256 prefill (`256, 2, 32, 128, 128, 64, 1, false`: Q streamed from LDS, `nbatch_fa` 32 against the
+generic row's 64) and recorded the move as a near-tie inside a 5.1e-5 KLD — but on one prompt.  At r405 the
+same row still decides a gfx1100 greedy token: the reporter's SQL probe (`@tazmaniax`, issue #401) shares its
+first **36** tokens and pivots at 37, ` Need` -1.0089 over ` For` -1.0850 on the default build, and ` For`
+-0.8960 over ` Need` -1.1161 with the row dropped.  The row is worth its default (**+0.7 / +2.7 / +4.9 %**
+prefill at depth 0 / 32768 / 81920 on gfx1100, 27B UD-Q4_K_M q8_0 KV `pp4096 -ub 1024`:
+**1291.94 / 946.14 / 678.43** against **1282.62 / 921.51 / 646.95** t/s, decode flat 43.60/40.84/36.51 against
+43.65/40.81/36.48), so it stays default-on and ships an escape.
+
+**Rule.**  Three.
+1. **Read the config row's fields for which ones are ROUNDING and which are PLACEMENT.**  A row change that
+   touches `nbatch_fa` (or any field that groups a reduction) owes the same `--family-switch` KLD point plus
+   same-kernel control a kernel change owes, AND a re-record of that arch's text references — the r372 record's
+   single-prompt "q8_0 arm unchanged" observation was not evidence that q8_0 was unaffected, it was one prompt.
+2. **A build-time escape must restore the row EXACTLY, including what the row turned on.**  The #31746 row's
+   scheduling fence is guarded by `ggml_cuda_fattn_mma_q_lds_fence(...)`, whose predicate keys on `Q_in_reg ==
+   false` — so compiling out the row compiles out the fence too, which is what makes the escape the pre-r372
+   kernel rather than "the generic row plus a barrier that no longer matches".  A row that could not be removed
+   cleanly would need a template parameter, and that is 2 instantiations per (K,V) pair of the widest FA shape;
+   the escape is a `#ifndef` around the row for exactly that reason.
+3. **A task pass/fail is not an oracle for WHICH change is wrong.**  The reporter's compose repro
+   (`compose-hardening-r1`) failed on r368 with the Q5_K path reverted-only fixing it, and at r403 the same
+   request passes on the default build — byte-identical (`e0a7aaa763cb5da8`, 2374 tokens, top-level `volumes`
+   present) to the reporter's own passing arm — while dropping the FA row alone reproduces the reporter's FAILING
+   answer byte for byte (`9c837d53d706065f`, 2365 tokens, no top-level `volumes`).  Both are association-order
+   moves on a near-tie; which one lands on the passing side is a property of the whole build, so the honest
+   answer is "these move that arch's greedy text, here are the escapes, pin the arithmetic you validated on",
+   never "change X is the bug because this task passes without it".
+
+**Numbers.**  gfx1100 (RX 7900 XTX), ROCm 10.2, the reporter's own requests against
+`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS` + its MTP sidecar, one GPU, `-c 16384 -np 1 -b 128 -ub 128`, q8_0 KV,
+`-ncmoe 48 --load-mode none -lme 44`, `MOE_EXPERT_HEATMAP=load` `ROCBLAS_USE_HIPBLASLT=0`: the table above,
+`test-backend-ops test -o FLASH_ATTN_EXT -p hsk=256` OK in both arms, and the prefill A/B in rule's first
+paragraph.  The perf half is measured with `-r 3` per depth, which is what makes +0.7 % at depth 0 readable
+(stderr 1.3-2.1 t/s).
+
+**Record.**  This entry; `ENVIRONMENT.md` §14 (`-DGGML_HIP_FA_RDNA3_Q256_REG`); `DIAGNOSTIC.md` §14;
+`patches/README.md` block 04; `INVARIANTS.md` r405; `WORKLOG.md` 261202.005; GitHub issue #401; the same r405
+release's §111 correction for the Q5_K half of the same report (issue #403).

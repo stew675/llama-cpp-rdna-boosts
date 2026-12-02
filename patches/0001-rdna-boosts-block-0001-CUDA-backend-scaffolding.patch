@@ -1,4 +1,4 @@
-From 35cb9a95f0aab855723676370c3a754a19bab774 Mon Sep 17 00:00:00 2001
+From 1b492b6c40b2e231c9412e478d0fd9fb0c92827f Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/18] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -93,7 +93,7 @@ Subject: [PATCH 01/18] rdna-boosts: block 0001: CUDA backend scaffolding:
  ggml/src/ggml-cuda/vendors/hip.h              |   18 +
  ggml/src/ggml-cuda/vendors/musa.h             |    1 +
  ggml/src/ggml-cuda/wddm-mem.cu                |  265 +
- ggml/src/ggml-hip/CMakeLists.txt              |   93 +
+ ggml/src/ggml-hip/CMakeLists.txt              |  106 +
  ggml/src/ggml-hip/arch-probe.cpp              |   91 +
  include/llama.h                               |    1 +
  src/llama-context.cpp                         |    6 +
@@ -104,7 +104,7 @@ Subject: [PATCH 01/18] rdna-boosts: block 0001: CUDA backend scaffolding:
  src/llama-model.h                             |    2 +
  src/models/qwen4exp.cpp                       |    1 +
  tests/test-backend-ops.cpp                    |   12 +
- 100 files changed, 13744 insertions(+), 12 deletions(-)
+ 100 files changed, 13757 insertions(+), 12 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
@@ -16386,7 +16386,7 @@ index 000000000..d34684fab
 +
 +#endif // defined(GGML_USE_HIP) && defined(_WIN32)
 diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
-index 7d9b71d1c..5c91ba263 100644
+index 7d9b71d1c..35c95035d 100644
 --- a/ggml/src/ggml-hip/CMakeLists.txt
 +++ b/ggml/src/ggml-hip/CMakeLists.txt
 @@ -69,17 +69,101 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
@@ -16491,7 +16491,27 @@ index 7d9b71d1c..5c91ba263 100644
  
  if (GGML_CUDA_FORCE_MMQ)
      add_compile_definitions(GGML_CUDA_FORCE_MMQ)
-@@ -113,6 +197,15 @@ if (GGML_HIP_EXPORT_METRICS)
+@@ -101,6 +185,19 @@ if (GGML_HIP_NO_VMM)
+     add_compile_definitions(GGML_HIP_NO_VMM)
+ endif()
+ 
++# RDNA3_0 (gfx1100-1103) escapes for two default-on, measured kernel wins whose arithmetic is NOT
++# bit-identical to the kernel it replaced, so each moves that arch's greedy text once: the dense Q5_K
++# 32-element mmvq dot product (GitHub issue #403) and the head-256 upstream-#31746 flash-attention
++# prefill row (GitHub issue #401).  Consumed by vecdotq.cuh / mmvq.cu and fattn-mma-f16.cuh.  Both
++# default OFF, i.e. the fast path is the default; see ENVIRONMENT.md.
++if (GGML_HIP_RDNA3_Q5K_DENSE_VDR2)
++    add_compile_definitions(GGML_HIP_RDNA3_Q5K_DENSE_VDR2)
++endif()
++
++if (GGML_HIP_FA_RDNA3_Q256_REG)
++    add_compile_definitions(GGML_HIP_FA_RDNA3_Q256_REG)
++endif()
++
+ if (NOT GGML_HIP_MMQ_MFMA)
+     add_compile_definitions(GGML_HIP_NO_MMQ_MFMA)
+ endif()
+@@ -113,6 +210,15 @@ if (GGML_HIP_EXPORT_METRICS)
      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
  endif()
  

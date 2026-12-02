@@ -147,7 +147,10 @@ dispatch tables — consistency only, never behaviour).
 **build-time** `GGML_CUDA_FA_QUANTS` — this block owns `ggml/CMakeLists.txt`'s default, which is the **nine
 diagonal K/V pairs** `q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3`
 (upstream's set plus `q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`), so a **source build reads every KV cache type a
-consumer can pass to `-ctk`/`-ctv` natively**.  r401 cut this default to five for the image's size budget and
+consumer can pass to `-ctk`/`-ctv` natively**.  This block also declares the two **RDNA3_0 reproducibility escapes**
+(`GGML_HIP_RDNA3_Q5K_DENSE_VDR2`, `GGML_HIP_FA_RDNA3_Q256_REG`, both default OFF; `0001` turns them into compile
+definitions and `0003`/`0004` consume them) — the foundation owns the option list and the feature blocks own the
+choice, so a reader finds the switch and its `#if` one hop apart (`ENVIRONMENT.md` §14, issues #401/#403).  r401 cut this default to five for the image's size budget and
 r404 put it back: a pair that is not compiled costs the **f16-staging fallback** on every attention op, which
 measured **-22.4 % decode at d98304** with a q4_0 27B cache (and flat on f16), i.e. a depth-growing loss handed
 to a user whose only mistake was a legitimate quantised cache (issue #412, reported by
@@ -198,7 +201,10 @@ Vulkan debug cloner clones whichever engine the op carries (a replay op owns `sr
 
 **Knobs** `GGML_CUDA_SLAB*` (arena, chunk, headroom, reserve, the transport fallback), `GGML_CUDA_GRAPH_*` (capture
 keys, the token cap, trace), `GGML_SCHED_STAGE_*`/`GGML_SCHED_PIPELINE_BUFS` (the staging transport's carve, probe,
-depth and keep-up), `GGML_CUDA_ALLREDUCE` (the comm arm), `GGML_CUDA_POOL_*`, `LLAMA_LAZY_MLOCK_RESERVE_MIB`.
+depth and keep-up), `GGML_CUDA_ALLREDUCE` (the comm arm), `GGML_CUDA_POOL_*`, `LLAMA_LAZY_MLOCK_RESERVE_MIB`, and
+the **build-time** options `ggml/src/ggml-hip/CMakeLists.txt` turns into definitions (`GGML_HIP_NO_VMM`,
+`GGML_HIP_GRAPHS`, and since r405 the two RDNA3_0 escapes `GGML_HIP_RDNA3_Q5K_DENSE_VDR2` /
+`GGML_HIP_FA_RDNA3_Q256_REG`, declared by `0000` and consumed by `0003`/`0004`).
 
 **Notes** this is where 15 r382 blocks used to contend on one file; a family's *seam* line (the dispatcher's
 `#include` and call) arrives with the family's own block, so this block carries only the engine's own code.
@@ -317,11 +323,22 @@ table rather than upstream's table being taken (`TRAPS.md` T-1): the 261130 re-b
 `MMVQ_PARAMETERS_RDNA1` row (upstream `e3c3f666a`, one warp per block at `ncols=1` on gfx101x/103x) here, beside
 `MMVQ_PARAMETERS_NAVI21`, in the enum *and* in the host-side selector.
 
+**r405: the dense Q5_K VDR-4 kernel (r368) is not bit-identical, and its comment said it was.**  The integers are
+exact in both forms, but the 32-element kernel does ONE rounded `d8 * mul24(dot, scale)` per sub-block against the
+16-element form's one per half-chain, and it finishes one q8_1 block before starting the other, so the fp
+association moves -- `GREEDY-PURITY.md` §111's correction carries the numbers and the reporter's reference work.
+The win is why it stays the default: gfx1100 `m 4096 k 14336` µs/call at n = 1/2/3/4/5/8 **22.18 / 26.98 / 33.97 /
+41.42 / 50.72 / 70.02** against `32.52 / 41.98 / 51.75 / 61.40 / 74.91 / 99.22` for the VDR-2 form (-29 .. -36 %).
+`-DGGML_HIP_RDNA3_Q5K_DENSE_VDR2` (declared in `0000`, wired in `0001`) compiles the 16-element form instead; the
+device selection in `vecdotq.cuh` (`GGML_CUDA_Q5K_DENSE_VDR4`) and this block's host `get_vdr_mmvq_dense()` read
+one flag, so the K partition cannot disagree (GitHub issue #403).
+
 **Gate** `gate-prefill-logits.sh` (a dispatch change is not bit-neutral), `test-backend-ops -o MUL_MAT` across the
 quant types, `gate-fast-topk-penalties.sh` where the sampler surface is touched.
 
 **Credit** @burnoutIA (the verify-band WMMA `iu8` matvec), @mjohanning99 (the dense Q5_K VDR-4 dot, the RDNA3 Q6_K
-MMQ band), @DanoPTT (the dense Q6_K VDR-4 dot).
+MMQ band), @DanoPTT (the dense Q6_K VDR-4 dot), @tazmaniax (the issue-#403 isolation: the integer exactness and the
+one-block rounding difference that the r405 VDR-2 escape answers).
 
 ### `0004` — F3 · the FA family
 *+9138 / −587 · 312 files · absorbed r382 05 (80 %), 03 (2 %)*
@@ -374,9 +391,17 @@ not accelerate the bias form and upstream does not either.
 **Gate** `gate-gqa6-fold.sh`, `gate-mixed-kv.sh` (with optional `0101`), `gate-prefill-logits.sh`,
 `gate-kv-residency.sh` where the mask reads the pool, `test-backend-ops -o FLASH_ATTN_EXT`.
 
+**r405: the RDNA3_0 head-256 `q_lds` row (r372, upstream ggml-org/llama.cpp#31746) is arithmetic, not just
+scheduling.**  `nbatch_fa` 64 -> 32 is the KV rows one online-softmax rescaling covers, so the row moves the
+prefill reduction; it is still worth its default (**+0.7 / +2.7 / +4.9 %** prefill at depth 0 / 32768 / 81920 on
+gfx1100, 27B UD-Q4_K_M q8_0 KV `pp4096 -ub 1024 -r 3`, decode flat) and `-DGGML_HIP_FA_RDNA3_Q256_REG` (declared
+in `0000`, wired in `0001`) compiles it out, taking its sched fence with it because the fence predicate keys on
+`Q_in_reg` -- so the escape is the pre-r372 kernel exactly (`GREEDY-PURITY.md` §114, GitHub issue #401).
+
 **Credit** @kapojko (the padded GQA-6 fold), @mjohanning99 (the split-aware `ncols2` rule for head-256),
 @ravel7524 (the RDNA3 head-256 prefill), @jstamagal (the FA tile cap and the RDNA2 items), @RikshaDriver (the kq-mask
-buffer guards), @d32768 (masked-V and the prefill staging bound), @a-n-t-0 (the issue-#30 reproduction).
+buffer guards), @d32768 (masked-V and the prefill staging bound), @a-n-t-0 (the issue-#30 reproduction), @tazmaniax
+(the issue-#401 token-37 pivot and the one-header revert the r405 Q-in-registers escape answers).
 
 ### `0005` — F3 · the GDN family
 *+4124 / −17 · 18 files · absorbed r382 03 (84 %), 12 (6 %)*

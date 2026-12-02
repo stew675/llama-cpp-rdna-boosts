@@ -5330,3 +5330,54 @@ compiled pair reserves the f16 staging scratch in the COMPUTE BUFFER for the who
 on the nine-pair one (+272.7 MiB; peak VRAM 5.87 against 5.59 GiB).  So "drop the pairs I do not use" is a fair
 trade only when the drops are genuinely unused, and a KV-quant report headed "VRAM went UP at long context after an
 upgrade" is worth checking against this before it is called a leak.
+
+## r405 (2026-12-02, `WORKLOG.md` 261202.005) — two default-on RDNA3_0 kernel choices that are NOT bit-identical ship a build-time escape; a config row's `nbatch_fa` is a rounding constant; and which association-order change decides a near-tie is not a property of that change (blocks 00/01/03/04, GitHub issues #401/#403)
+
+`@tazmaniax` reported two gfx1100 (Radeon 780M, `HSA_OVERRIDE_GFX_VERSION=11.0.0`) text moves and isolated each to
+one change with a targeted revert: r372's head-256 attention row (#401) and r368's dense Q5_K dot product (#403).
+Both reproduce here on an RX 7900 XTX and neither is a defect — both are the association-order class the delivery
+already accepts — so the release makes the escape a **documented build option** and keeps the measured win as the
+default.  Five facts to reuse.
+
+1. **A `fattn_mma_config` row is arithmetic when it moves `nbatch_fa`.**  The struct's comment ("should not affect
+   results, only speed/register pressure/shared memory use") holds for `nthreads`, the `nbatch_K2`/`V2`/`combine`
+   tiles, `nstages_target` and `Q_in_reg`, and is false for `nbatch_fa`: it is the KV rows per online-softmax
+   rescaling, so 64 -> 32 doubles the rescale steps and re-groups the reduction.  The r372 row is still worth its
+   default at r405 — **+0.7 / +2.7 / +4.9 %** prefill at depth 0 / 32768 / 81920 (gfx1100, 27B UD-Q4_K_M, q8_0 KV,
+   `pp4096 -ub 1024 -b 2048 -r 3`: 1291.94 +- 1.94 / 946.14 +- 2.08 / 678.43 +- 0.75 against 1282.62 +- 1.33 /
+   921.51 +- 1.36 / 646.95 +- 0.39 t/s; tg16 flat 43.60 / 40.84 / 36.51 against 43.65 / 40.81 / 36.48) — smaller
+   than r372's +6.3 / +11.3 % at the last two depths, but well outside the noise.  The escape
+   `-DGGML_HIP_FA_RDNA3_Q256_REG` compiles the row out, and with it the sched fence (its predicate is
+   `!Q_in_reg && ...`), so the escape IS the pre-r372 kernel.
+2. **The dense Q5_K merge is exact in the integers and NOT bit-identical in fp, and the kernel comment claiming
+   "changes no arithmetic" was wrong** (corrected in the same release).  One rounded `d8 * mul24(dot, scale)` per
+   sub-block instead of one per half-chain, and the four partials of a 32-element call change order.  The reporter's
+   own reference work stands: both forms exact over 811 008 scaled-integer checks, and the merged form *nearer* a
+   double reference (`-22.480649948` against `-22.480655670`, reference `-22.480650632`).  Win at r405, gfx1100,
+   `m 4096 k 14336` µs/call at n = 1/2/3/4/5/8: **22.18 / 26.98 / 33.97 / 41.42 / 50.72 / 70.02** against the
+   VDR-2 escape's **32.52 / 41.98 / 51.75 / 61.40 / 74.91 / 99.22** (-29.4 .. -35.7 %).  Escape:
+   `-DGGML_HIP_RDNA3_Q5K_DENSE_VDR2`.
+3. **Both escapes are build-time because the decision is a template argument on BOTH sides** — the device dispatch
+   picks the dot function by a compile-time macro, and the host's K-split arithmetic must read the same VDR,
+   otherwise the partition disagrees.  A runtime env var would need a second instantiation of every `mmvq` kernel
+   variant (the dense dispatch is already a 5-tag compile-time product) or of every affected FA instance TU; both
+   are a real compile-time cost for a bisect knob, so the option is a cmake flag with `add_compile_definitions` in
+   `ggml/src/ggml-hip/CMakeLists.txt` and its declaration beside `GGML_CUDA_FORCE_MMQ` in `ggml/CMakeLists.txt`.
+   Consequence for the tooling: the escape arm's evidence is its generated text against a build of the release that
+   had it, plus the affected op test — there is no census to read.
+4. **Which association-order change decides a near-tie is a property of the WHOLE build, not of the change.**  The
+   reporter's `compose-hardening-r1` request passes on the r405 default build, byte-identical to their own passing
+   (Q5_K-reverted) answer (`e0a7aaa763cb5da8`, 2374 tokens, top-level `volumes` present), and dropping the FA row
+   alone reproduces their failing baseline answer byte for byte (`9c837d53d706065f`, 2365 tokens, `volumes`
+   absent) — the opposite attribution to r368, where the Q5_K path alone decided it.  So a task pass/fail ranks a
+   build, it does not localise a change; a report that says "reverting X restores my answer" is evidence that X
+   moves the text, never that X is wrong.
+5. **The #401 signature is a good reproduction check for a gfx1100 text report**: the first 36 generated tokens are
+   identical and token 37 is the pivot (` Need` -1.0089 vs ` For` -1.0850 default; ` For` -0.8960 vs ` Need`
+   -1.1161 with the escape).  Two runs per arm are deterministic on this box with `MOE_EXPERT_HEATMAP=load`
+   (§89) and `ROCBLAS_USE_HIPBLASLT=0` (§44), and the request's own `logprobs`+`top_logprobs` give the ranking
+   without any instrumentation.
+
+**Record.** `GREEDY-PURITY.md` §111 (correction) and §114 (new); `ENVIRONMENT.md` §14; `DIAGNOSTIC.md` §14;
+`patches/README.md` blocks 00/01/03/04; `WORKLOG.md` 261202.005; GitHub issues #401 and #403 (reporter's reference
+tables kept in `archive/work/issue-401-403-rdna3-text/`).

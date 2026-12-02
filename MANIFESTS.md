@@ -1634,3 +1634,21 @@ Dated validation records, the retired block-structure churn and the pre-V2.0 per
     reachability: see `INVARIANTS.md` r311 item 1 (`deepseek41`'s top-k mask is `query` at 1 token although its
     compressed-attention path builds it at runtime -- the row that proves `require_observed` would have been a
     REGRESSION there).  Uncovered arches: `xing4-0`, `hy-v4` (no fixture, no GGUF).
+
+50. **The RDNA3_0 build-time escapes must be the arms they claim to be** (r405, GitHub issues #401/#403, blocks
+    00/01/03/04) -- `scripts/gate-rdna3-text-escapes.sh`.  Two default-on RDNA3_0 kernel choices are measured wins
+    that are **not** bit-identical to the kernel they replaced (the dense Q5_K 32-element dot product, `#403`; the
+    head-256 attention config row, `#401`), so each ships a compile-time escape
+    (`-DGGML_HIP_RDNA3_Q5K_DENSE_VDR2`, `-DGGML_HIP_FA_RDNA3_Q256_REG`).  A build option has no env var and no
+    census, so the two failure modes nothing else sees are a **release build carrying a cached `-D...=ON`** (cmake
+    caches options, so a build dir once configured for an A/B keeps the older arithmetic for ever and every text
+    arm is still deterministic) and a **vacuous arm** where the define never reached the compiler ("the escape
+    changed nothing" and "the escape is not there" look identical).  The gate reads the HIP backend's own
+    `flags.make`, asserts the requested `--arm default|q5k|fa|both` state, runs the two op oracles
+    (`MUL_MAT -p type_a=q5_K`, `FLASH_ATTN_EXT -p hsk=256`), and with `--ab OTHER_BUILD --model M [--anchor SHA]`
+    compares the same-seed generated text of two builds: this build must equal the anchor and the two must DIFFER.
+    `--self-test` proves the arm verdicts can fail (a fixture in each of the four states).  The text arm's prompt
+    must reach the attention row (n_q > 32/ncols2 and a KV extent that is a multiple of 256), which is why the
+    default is `prompts/code-reasoning-mixed.txt` and not a one-line prompt.  Required for any change to either
+    option, to either kernel's config/selection, and for every release (the default arm); the escape arms are run
+    once when they are cut.  Record: `archive/work/issue-401-403-rdna3-text/`, `GREEDY-PURITY.md` §111/§114.

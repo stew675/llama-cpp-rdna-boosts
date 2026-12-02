@@ -16,6 +16,104 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.005 (release `v18-81a22ceb7-r405`) -- issues #401 and #403: two default-on RDNA3_0 kernel choices are measured wins that are NOT bit-identical, so each ships a build-time escape; the dense Q5_K "pure integer reordering" comment was wrong, and a task pass/fail ranks a BUILD rather than localising a change
+
+`@tazmaniax` reported two gfx1100 text moves (Radeon 780M, `HSA_OVERRIDE_GFX_VERSION=11.0.0`, ROCm 10.2 in Docker)
+and isolated each to one change with a targeted revert: r372's head-256 attention config row (#401) and r368's dense
+Q5_K dot product (#403).  Both reproduce on this box (RX 7900 XTX, gfx1100, ROCm 10.2) against the reporter's own
+attached requests and model files, and **neither is a defect**: both are the association-order class the delivery
+already accepts (`GREEDY-PURITY.md` §2/§9/§111.2), both are large measured wins, and the reporter's own ask was "a
+documented opt-out".  So the release keeps both as the default and ships one build-time escape each.
+
+### The reproduction (the reporter's requests, their shape, one GPU)
+
+`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS` + `mtp-...-shared-Q8_0`, `-c 16384 -np 1 -b 128 -ub 128`, q8_0 KV, MTP2,
+`-ncmoe 48 --load-mode none -lme 44`, `MOE_EXPERT_HEATMAP=load` (§89) and `ROCBLAS_USE_HIPBLASLT=0` (§44); two runs
+per arm, deterministic.
+
+| probe | r405 default | escape |
+|---|---|---|
+| #401 SQL, token 37 | tokens 1-36 **identical**, ` Need` **-1.0089** over ` For` -1.0850 | ` For` **-0.8960** over ` Need` -1.1161 |
+| #403 compose | **passes**, sha `e0a7aaa763cb5da8`, 2374 tokens, top-level `volumes: {dbdata:{}}` | FA escape: **fails**, sha `9c837d53d706065f`, 2365 tokens, no top-level `volumes` |
+| #403 compose, Q5_K escape only | -- | fails, sha `3d4827fc894ce486`, 2365 tokens, no top-level `volumes` |
+
+Two things came out of that table and both are in the docs now.
+
+* **The default build's compose answer is byte-identical to the reporter's own PASSING arm** (their Q5_K-revert
+  variant), and the FA-escape answer is byte-identical to their FAILING baseline.  So at r405 the near-tie is
+  decided by the attention row, where at r368 it was decided by the Q5_K dot product -- same report, opposite
+  attribution, because everything else in the build moved in between.
+* **A task pass/fail ranks a build; it does not localise a change.**  "Reverting X restores my answer" is evidence
+  that X moves the text, never that X is wrong -- which is why the deliverable is the escape plus "pin the
+  arithmetic you validated on", not a default flip (`GREEDY-PURITY.md` §114, rule 3).
+
+### Why both stay the default (measured at r405, this card)
+
+Dense Q5_K `mmvq`, `test-backend-ops perf -o MUL_MAT -p type_a=q5_K`, `m 4096 k 14336` µs/call at n = 1/2/3/4/5/8:
+**22.18 / 26.98 / 33.97 / 41.42 / 50.72 / 70.02** against the VDR-2 form's **32.52 / 41.98 / 51.75 / 61.40 / 74.91 /
+99.22** (-31.8 / -35.7 / -34.4 / -32.5 / -32.3 / -29.4 %), i.e. the r368 win is intact.  The #31746 attention row vs
+the generic row (27B UD-Q4_K_M, q8_0 KV, `llama-bench -p 4096 -n 16 -ub 1024 -b 2048 -r 3`): **1291.94 ± 1.94 /
+946.14 ± 2.08 / 678.43 ± 0.75** against **1282.62 ± 1.33 / 921.51 ± 1.36 / 646.95 ± 0.39** t/s at depth 0 / 32768 /
+81920 (**+0.7 / +2.7 / +4.9 %**), decode flat (43.60/40.84/36.51 against 43.65/40.81/36.48) -- smaller than r372's
++6.3 / +11.3 % at the last two depths, and still outside the noise.
+
+### The change
+
+* `GGML_HIP_RDNA3_Q5K_DENSE_VDR2` (option, default OFF; block `0000` declares it, `0001` wires it into the HIP compile
+  line, `0003` consumes it): restores the **16-element (VDR 2) dense Q5_K** dot product on RDNA3_0, i.e. every
+  gfx1100 build before r368.  Device selection (`GGML_CUDA_Q5K_DENSE_VDR4` in `vecdotq.cuh`) and the host K-split
+  (`get_vdr_mmvq_dense()` in `mmvq.cu`) read one flag, so the partition cannot disagree.
+* `GGML_HIP_FA_RDNA3_Q256_REG` (option, default OFF; `0000`/`0001` as above, `0004` consumes it): drops the RDNA3_0
+  #31746 head-256 config row and takes the generic 64-column row (Q in registers, `nbatch_fa` 64), i.e. every
+  gfx1100 build before r372.  The scheduling fence goes with it -- the fence predicate keys on `Q_in_reg`, so the
+  escape is the pre-r372 kernel exactly.
+* **The dense Q5_K comment was wrong and says so now.**  It claimed the merge of a sub-block's two half-chains
+  "changes no arithmetic".  It is exact in the integers (`|dot1| <= 16*31*127` times a 6-bit scale < 2^22, which the
+  reporter confirmed over 811 008 scaled-integer checks) and NOT bit-identical in fp: one rounded
+  `d8 * mul24(dot, scale)` per sub-block instead of one per half-chain, and a different partial order inside a
+  32-element call.  The reporter's one-block measurement stands in the corrected text, including that the merged
+  form is the *nearer* one to a double reference.
+* Both escapes are build-time **because the decision is a template argument on both sides** (a runtime env var would
+  need a second instantiation of every `mmvq` dispatch variant or of every affected FA instance TU); see
+  `ENVIRONMENT.md` §14, `DIAGNOSTIC.md` §14, `GREEDY-PURITY.md` §111 (correction) and §114 (new).
+* New gate `scripts/gate-rdna3-text-escapes.sh` (gate 50): the HIP compile line must carry the arm you asked for
+  (a build dir with a cached `-D...=ON` otherwise ships the older arithmetic silently and every text arm stays
+  deterministic), the two op oracles must pass in that arm, and `--ab` requires the escape to MOVE the text on a
+  prompt that reaches the kernel.  `--self-test` proves the verdicts can fail.
+
+### The fold and the re-cut
+
+The r404 set was re-applied at `81a22ceb7` and the change folded into four blocks with `fixup` (block `0000`:
+`ggml/CMakeLists.txt`'s option list; `0001`: the HIP `add_compile_definitions`; `0003`: the Q5_K device gate, host
+VDR and corrected comment; `0004`: the attention row), then the two block messages gained
+`Suggested-by: Chris Webb <chris@spinthewebb.com>` (`CONTRIBUTORS.md` gained the two rows, credit form `suggested`,
+`check-credit.sh` green at 22 handles / 53 rows / 0 debt).  The tip tree was asserted equal to the pre-fold tree
+through both rebases (`0a216f791f`).
+
+### Gates (the release record for `v18-81a22ceb7-r405`)
+
+| gate | result |
+|---|---|
+| `scripts/gate-rdna3-text-escapes.sh --arm default` (gate 50) | **PASS** (`Q5K=0 FA=0`, both op oracles) |
+| gate 50 on the escape arms | **PASS** `--arm q5k` and `--arm fa`; generated text on 27B UD-Q4_K_M (`prompts/code-reasoning-mixed.txt`, `-sm layer`, `-n 96`): default **948 chars `3cab90796bac`**, Q5_K escape **959 `c3f159fbe24a`**, attention escape **957 `d56138d07a3d`** |
+| the default is INERT | the same arm on a build of the **r404 tip** (`d89cfff86`, no escapes) reads **948 chars `3cab90796bac`** -- byte-identical, so the release changes no default arithmetic |
+| `scripts/gate-prefill-logits.sh` | **PASS** mean KLD **0.000051** / same-top-p **99.706 %** (27B UD-Q4_K_M, gfx1100, against the base recorded for this ROCm line) |
+| `test-backend-ops` on one device, `-j 8` | `MUL_MAT` **2876/2876**, `MUL_MAT_ID` **1097/1097** (the r404 counts exactly), `FLASH_ATTN_EXT` **7657/7657** (this box's gfx1100 case count) |
+| `scripts/validate-set.sh` | **GREEN**: fresh-tarball strict apply, tree `0a216f791f`, 19 default + 2 optional patches and their sha256, both optional artifacts alone (`468ded533`, `f03d45509`) and cumulative (`c68fd86ca7`), conflict-marker scan, Windows/portability (2120 files, plus inserted lines), credit (0 debt), system-header closure, tree hygiene, block closure **0 violations / CLOSED**, r404 -> r405 reconciliation **0 unexplained** (2156 files, 211 defines, 522 envs, 13 options) |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** (2 artifacts, tree `c68fd86ca7` = `release.json.optional_tree`, `all` target, 770 s) |
+| `check-gen-docs.sh` / `check-shlib-symbols.sh` | generated docs match `llama-gen-docs` at the new tip; **24/24** libraries resolve every symbol |
+| `scripts/check-gpu-faults.sh --since "6 hours ago"` | clean (kernel journal + every run log) |
+| **not run, with the reason** | the MTP four-axis protocol, `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-tq.sh`, `gate-hc-fusions.sh`, the fusion/MoE block gates and `llama-batched-bench -npl 1,4,8`: **no compute kernel, fusion, scheduler or runtime policy changed by default** (two default-OFF build options, their wiring, and documents), so the op matrix, the coherence text, the prefill-logit point and the escape-arm A/B are the evidence.  `check-offline-tests.sh` (gate 49): no CLI option, policy or test-facing behaviour moved.  The image build + `--verify-only` is owed **after** the tag (issue #364's rule) |
+
+### The cut
+
+`release.json` = **`v18-81a22ceb7-r405`**, base `81a22ceb7`, **tree `0a216f791f`**, canonical tip
+**`7dacbba92`** (two clean re-applies of the regenerated set from the base agree; the working chain's tip is not
+recorded).  The tree moves 96 lines against r404: two `option()` declarations, their two `add_compile_definitions`,
+the Q5_K device/host gates with the corrected comment, and the attention row's `#ifndef`.  Both optional artifacts
+still apply strictly and were re-derived: `0100` alone -> `468ded533d`, `0101` alone -> `f03d45509e`, cumulative ->
+`c68fd86ca7`.
+
 ## 261202.004 (release `v18-81a22ceb7-r404`) -- issue #412: r401 cut `GGML_CUDA_FA_QUANTS` to five pairs for the IMAGE's size budget and applied it to the SOURCE default, so a q4_0/q4_1/q5_0/iq4_nl KV cache staged to f16 on every attention op: -22.4 % decode at d98304, flat at d0, prefill flat; the nine-pair source default is back and the container pins five
 
 Session 14.  Issue #412 ([@En3Tho](https://github.com/En3Tho), 2x RX 9070 XT, `-sm tensor`, Qwen3.8-27B Q4_K_M)

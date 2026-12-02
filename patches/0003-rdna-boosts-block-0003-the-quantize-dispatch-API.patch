@@ -1,8 +1,21 @@
-From 7af99f8ad961644f136a36ba2033f285e4b79dfa Mon Sep 17 00:00:00 2001
+From 1e1802c425995f4c7cd1ce50203e03ea141df3e3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/18] rdna-boosts: block 0003: the quantize/dispatch API:
+ Dense Q5_K mmvq on RDNA3_0 keeps the 32-element (VDR 4) kernel as the
+ default: it is 29-36 % cheaper per call than the 16-element form at the
+ model's own shapes (gfx1100, m 4096 k 14336, n = 1/2/3/4/5/8, us/call:
+ 22.18/26.98/33.97/41.42/50.72/70.02 against 32.52/41.98/51.75/61.40/
+ 74.91/99.22).  GGML_HIP_RDNA3_Q5K_DENSE_VDR2 restores the 16-element kernel,
+ i.e. the arithmetic every gfx1100 build before r368 used, because the
+ 32-element form merges each sub-block's two half-chains into ONE rounded
+ product-and-accumulate: the integers are exact in both, the rounding order is
+ not, so it moves that arch's greedy text once (issues #403 and #374).  The
+ comment claiming the merge "changes no arithmetic" is corrected, not deleted:
+ the merge is a K-partition rounding change, and the escape is the documented
+ way back.
 
+Suggested-by: Chris Webb <chris@spinthewebb.com>
 ---
  ggml/include/ggml.h                           |    8 +
  ggml/src/ggml-backend-impl.h                  |    2 +
@@ -47,7 +60,7 @@ Subject: [PATCH 03/18] rdna-boosts: block 0003: the quantize/dispatch API:
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            |  103 ++
  ggml/src/ggml-cuda/mmvq-wmma.cu               |  406 +++++
  ggml/src/ggml-cuda/mmvq-wmma.cuh              |   18 +
- ggml/src/ggml-cuda/mmvq.cu                    | 1436 ++++++++++++++++-
+ ggml/src/ggml-cuda/mmvq.cu                    | 1441 ++++++++++++++++-
  ggml/src/ggml-cuda/mmvq.cuh                   |  127 ++
  ggml/src/ggml-cuda/moe-expert-cache.cu        |    1 +
  ggml/src/ggml-cuda/moe-expert-cache.h         |    1 +
@@ -58,7 +71,7 @@ Subject: [PATCH 03/18] rdna-boosts: block 0003: the quantize/dispatch API:
  .../template-instances/generate_cu_files.py   |    1 +
  ggml/src/ggml-cuda/topk-moe.cu                |    2 +
  ggml/src/ggml-cuda/topk-moe.cuh               |    1 +
- ggml/src/ggml-cuda/vecdotq.cuh                |  626 +++++++
+ ggml/src/ggml-cuda/vecdotq.cuh                |  638 ++++++++
  ggml/src/ggml-hip/CMakeLists.txt              |    1 +
  .../vulkan-shaders/flash_attn.comp            |    1 +
  .../vulkan-shaders/flash_attn_cm1.comp        |    2 +
@@ -69,7 +82,7 @@ Subject: [PATCH 03/18] rdna-boosts: block 0003: the quantize/dispatch API:
  tests/test-backend-meta-plan.cpp              |    2 +
  tests/test-fp8.cpp                            |    4 +
  tools/server/server-common.h                  |    1 +
- 65 files changed, 5840 insertions(+), 2 deletions(-)
+ 65 files changed, 5857 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -5717,7 +5730,7 @@ index 54f2aa23f..862119f7c 100644
 +// K-split kernel).  `GGML_CUDA_WMMA_MMVQ` is the contributor's environment alias and wins when it is set.
  void ggml_cuda_mmvq_wmma_set_min_cols(int n);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 4d3c6f562..b208d1437 100644
+index 4d3c6f562..5d9af5426 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,4 +1,7 @@
@@ -5781,7 +5794,7 @@ index 4d3c6f562..b208d1437 100644
      return MMVQ_PARAMETERS_RDNA2;
  #elif defined(GCN) || defined(CDNA)
      return MMVQ_PARAMETERS_GCN;
-@@ -55,11 +88,38 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+@@ -55,11 +88,43 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
  #endif
  }
  
@@ -5789,7 +5802,8 @@ index 4d3c6f562..b208d1437 100644
 +// and on RDNA4 when built with GGML_HIP_RDNA4_Q4K_DENSE_VDR4 (device side, by arch macro); the host's K-split
 +// arithmetic must use the same VDR, so both sides read it here.  Q5_K mirrors it (vec_dot_q5_K_q8_1_vdr4_dense,
 +// GGML_HIP_RDNA4_Q5K_DENSE_VDR4): the same dense 32-element form, and the same caveat -- it is a K partition, so
-+// greedy text changes once on the arch that takes it while W = 1..N stay bit-identical.
++// greedy text changes once on the arch that takes it while W = 1..N stay bit-identical.  Its RDNA3_0 escape is
++// GGML_HIP_RDNA3_Q5K_DENSE_VDR2 (GitHub issue #403).
 +static constexpr __host__ __device__ int get_vdr_mmvq_dense(ggml_type type, mmvq_parameter_table_id table_id) {
 +#if defined(GGML_HIP_RDNA4_Q4K_DENSE_VDR4)
 +    const bool q4k_dense_vdr4 = table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA4;
@@ -5798,6 +5812,10 @@ index 4d3c6f562..b208d1437 100644
 +#endif
 +#if defined(GGML_HIP_RDNA4_Q5K_DENSE_VDR4)
 +    const bool q5k_dense_vdr4 = table_id == MMVQ_PARAMETERS_RDNA3_0 || table_id == MMVQ_PARAMETERS_RDNA4;
++#elif defined(GGML_HIP_RDNA3_Q5K_DENSE_VDR2)
++    // -DGGML_HIP_RDNA3_Q5K_DENSE_VDR2: the pre-r368 16-element dense Q5_K form on RDNA3_0 (issue #403).  Must match
++    // the GGML_CUDA_Q5K_DENSE_VDR4 gate in vecdotq.cuh, or the host K-split and the device kernel disagree.
++    const bool q5k_dense_vdr4 = false;
 +#else
 +    const bool q5k_dense_vdr4 = table_id == MMVQ_PARAMETERS_RDNA3_0;
 +#endif
@@ -5820,7 +5838,7 @@ index 4d3c6f562..b208d1437 100644
  // Per-architecture maximum batch size for which MMVQ should be used for MUL_MAT_ID.
  // Returns a value <= MMVQ_MAX_BATCH_SIZE. Default is MMVQ_MAX_BATCH_SIZE.
  // Check https://github.com/ggml-org/llama.cpp/pull/20905#issuecomment-4145835627 for details
-@@ -188,6 +248,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
+@@ -188,6 +253,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
          case GGML_TYPE_Q3_K:    return 4;
          case GGML_TYPE_Q4_0:    return 7;
          case GGML_TYPE_Q4_1:    return 7;
@@ -5828,7 +5846,7 @@ index 4d3c6f562..b208d1437 100644
          case GGML_TYPE_Q5_0:    return 7;
          case GGML_TYPE_Q5_1:    return 7;
          case GGML_TYPE_Q5_K:    return 5;
-@@ -197,7 +258,28 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
+@@ -197,7 +263,28 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
      }
  }
  
@@ -5857,7 +5875,7 @@ index 4d3c6f562..b208d1437 100644
      // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
      if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
          cc = ggml_cuda_highest_compiled_arch(cc);
-@@ -213,19 +295,41 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
+@@ -213,19 +300,41 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
      // AMD
      if (GGML_CUDA_CC_IS_AMD(cc)) {
          if (GGML_CUDA_CC_IS_RDNA4(cc)) {
@@ -5899,7 +5917,7 @@ index 4d3c6f562..b208d1437 100644
      }
      // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
      // Only list quant-types MMQ supports, others would fall back to cuBLAS.
-@@ -358,9 +462,19 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+@@ -358,9 +467,19 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
  template <ggml_type type>
  static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
  #if defined(RDNA4)
@@ -5919,7 +5937,7 @@ index 4d3c6f562..b208d1437 100644
  #elif !defined(GGML_USE_MUSA) && (__CUDA_ARCH__ == GGML_CUDA_CC_PASCAL || __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA || __CUDA_ARCH__ >= GGML_CUDA_CC_ADA_LOVELACE)
      return MMVQ_MAX_BATCH_SIZE;
  #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING
-@@ -370,6 +484,7 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+@@ -370,6 +489,7 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
  #endif
  }
  
@@ -5927,7 +5945,7 @@ index 4d3c6f562..b208d1437 100644
      if (table_id == MMVQ_PARAMETERS_GENERIC) {
          switch (ncols_dst) {
              case 1:
-@@ -402,6 +517,12 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+@@ -402,6 +522,12 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
                  return 1;
          }
      }
@@ -5940,7 +5958,7 @@ index 4d3c6f562..b208d1437 100644
      if (table_id == MMVQ_PARAMETERS_RDNA4) {
          // nwarps=8 benefits types with simple vec_dot on RDNA4 (ncols_dst=1).
          // Types with complex vec_dot (Q3_K, IQ2_*, IQ3_*) regress due to register
-@@ -515,6 +636,19 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+@@ -515,6 +641,19 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
      if (table_id == MMVQ_PARAMETERS_ORIN) {
          return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
      }
@@ -5960,7 +5978,7 @@ index 4d3c6f562..b208d1437 100644
      return 1;
  }
  
-@@ -533,6 +667,28 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+@@ -533,6 +672,28 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
  }
  
  static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
@@ -5989,7 +6007,7 @@ index 4d3c6f562..b208d1437 100644
      if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
          switch (ncols_dst) {
              case 1:
-@@ -593,6 +749,11 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+@@ -593,6 +754,11 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
      return 1;
  }
  
@@ -6001,7 +6019,7 @@ index 4d3c6f562..b208d1437 100644
  __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
  static __global__ void mul_mat_vec_q(
          const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
-@@ -608,8 +769,10 @@ static __global__ void mul_mat_vec_q(
+@@ -608,8 +774,10 @@ static __global__ void mul_mat_vec_q(
  
      constexpr int qk  = ggml_cuda_type_traits<type>::qk;
      constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -6012,7 +6030,7 @@ index 4d3c6f562..b208d1437 100644
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
  
      constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
-@@ -618,12 +781,14 @@ static __global__ void mul_mat_vec_q(
+@@ -618,12 +786,14 @@ static __global__ void mul_mat_vec_q(
      const     int row0 = rows_per_cuda_block*blockIdx.x;
      const     int blocks_per_row_x = ncols_x / qk;
  
@@ -6027,7 +6045,7 @@ index 4d3c6f562..b208d1437 100644
      channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
      sample_dst = blockIdx.z;
  
-@@ -635,11 +800,16 @@ static __global__ void mul_mat_vec_q(
+@@ -635,11 +805,16 @@ static __global__ void mul_mat_vec_q(
      bool use_gate_bias = false;
      bool use_scale = false;
      bool use_gate_scale = false;
@@ -6044,7 +6062,7 @@ index 4d3c6f562..b208d1437 100644
      ggml_glu_op active_glu;
      float glu_limit = 0.0f;
  
-@@ -647,16 +817,32 @@ static __global__ void mul_mat_vec_q(
+@@ -647,16 +822,32 @@ static __global__ void mul_mat_vec_q(
          use_gate      = fusion.gate      != nullptr;
          use_bias      = fusion.x_bias    != nullptr;
          use_gate_bias = fusion.gate_bias != nullptr && use_gate;
@@ -6077,7 +6095,7 @@ index 4d3c6f562..b208d1437 100644
      }
  
  
-@@ -684,6 +870,11 @@ static __global__ void mul_mat_vec_q(
+@@ -684,6 +875,11 @@ static __global__ void mul_mat_vec_q(
                      gate_biases[j] = gate_bias[j * stride_col_dst + threadIdx.x];
                  }
              }
@@ -6089,7 +6107,7 @@ index 4d3c6f562..b208d1437 100644
              }
          }
      }
-@@ -695,11 +886,37 @@ static __global__ void mul_mat_vec_q(
+@@ -695,11 +891,37 @@ static __global__ void mul_mat_vec_q(
      const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
      const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
  
@@ -6127,7 +6145,7 @@ index 4d3c6f562..b208d1437 100644
  #pragma unroll
          for (int j = 0; j < ncols_dst; ++j) {
  #pragma unroll
-@@ -708,6 +925,7 @@ static __global__ void mul_mat_vec_q(
+@@ -708,6 +930,7 @@ static __global__ void mul_mat_vec_q(
                      if (use_gate) {
                      }
                  }
@@ -6135,7 +6153,7 @@ index 4d3c6f562..b208d1437 100644
                      }
                  }
              }
-@@ -727,41 +945,95 @@ static __global__ void mul_mat_vec_q(
+@@ -727,41 +950,95 @@ static __global__ void mul_mat_vec_q(
          for (int i = 0; i < rows_per_cuda_block; ++i) {
  #pragma unroll
              for (int l = 0; l < nwarps-1; ++l) {
@@ -6231,7 +6249,7 @@ index 4d3c6f562..b208d1437 100644
  static std::pair<dim3, dim3> calc_launch_params(
          const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
      const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
-@@ -780,6 +1052,8 @@ static void mul_mat_vec_q_switch_fusion(
+@@ -780,6 +1057,8 @@ static void mul_mat_vec_q_switch_fusion(
          const uint32_t ids_stride, cudaStream_t stream) {
  
      const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
@@ -6240,7 +6258,7 @@ index 4d3c6f562..b208d1437 100644
      if constexpr (c_ncols_dst == 1) {
          if (has_fusion) {
              const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-@@ -799,12 +1073,76 @@ static void mul_mat_vec_q_switch_fusion(
+@@ -799,12 +1078,76 @@ static void mul_mat_vec_q_switch_fusion(
  }
  
  static bool ggml_cuda_mmvq_cat2_ok(ggml_type type, ggml_type type_b, int cc) {
@@ -6317,7 +6335,7 @@ index 4d3c6f562..b208d1437 100644
  template <ggml_type type>
  static void mul_mat_vec_q_switch_ncols_dst(
          const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
-@@ -816,6 +1154,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -816,6 +1159,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
          const int ids_stride, cudaStream_t stream) {
  
      GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
@@ -6327,7 +6345,7 @@ index 4d3c6f562..b208d1437 100644
  
      const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
      const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
-@@ -831,6 +1172,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -831,6 +1177,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
      // How the K loop divides up at the baseline block width, both decisions below use these.
      constexpr int qk                    = ggml_cuda_type_traits<type>::qk;
      constexpr int qi                    = ggml_cuda_type_traits<type>::qi;
@@ -6335,7 +6353,7 @@ index 4d3c6f562..b208d1437 100644
      const int     blocks_per_row_x      = ncols_x / qk;
      const int     blocks_per_iter_1warp = vdr * warp_size / qi;
  
-@@ -893,6 +1235,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -893,6 +1240,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
          return idle * 8 <= iters_wide * 2;
      };
  
@@ -6349,7 +6367,7 @@ index 4d3c6f562..b208d1437 100644
          mul_mat_vec_q_moe_launch<type>(
              vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
              stride_row_x, stride_col_y, stride_col_dst,
-@@ -902,24 +1251,290 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -902,24 +1256,290 @@ static void mul_mat_vec_q_switch_ncols_dst(
      }
  
      switch (ncols_dst) {
@@ -6642,7 +6660,7 @@ index 4d3c6f562..b208d1437 100644
          } break;
          default:
              GGML_ABORT("fatal error");
-@@ -1097,16 +1712,23 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1097,16 +1717,23 @@ void ggml_cuda_mul_mat_vec_q(
      GGML_ASSERT(        nb0        == ts_dst);
      GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
  
@@ -6666,7 +6684,7 @@ index 4d3c6f562..b208d1437 100644
  
          if (fusion->shared_up) {
              GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);
-@@ -1144,8 +1766,23 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1144,8 +1771,23 @@ void ggml_cuda_mul_mat_vec_q(
          if (fusion->x_scale) {
              GGML_ASSERT(fusion->x_scale->type == GGML_TYPE_F32);
              GGML_ASSERT(ggml_is_contiguous(fusion->x_scale));
@@ -6690,7 +6708,7 @@ index 4d3c6f562..b208d1437 100644
          if (fusion->gate_scale) {
              GGML_ASSERT(fusion->gate_scale->type == GGML_TYPE_F32);
              GGML_ASSERT(ggml_is_contiguous(fusion->gate_scale));
-@@ -1154,8 +1791,90 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1154,8 +1796,90 @@ void ggml_cuda_mul_mat_vec_q(
          }
          fusion_local.glu_op = fusion->glu_op;
          fusion_local.glu_limit = fusion->glu_limit;
@@ -6781,7 +6799,7 @@ index 4d3c6f562..b208d1437 100644
          const size_t size_data  = ggml_nbytes(src0);
          const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
          if (size_alloc > size_data) {
-@@ -1166,6 +1885,21 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1166,6 +1890,21 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -6803,7 +6821,7 @@ index 4d3c6f562..b208d1437 100644
      }
  
      const int64_t s01 = src0->nb[1] / ts_src0;
-@@ -1190,11 +1924,56 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1190,11 +1929,56 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -6860,7 +6878,7 @@ index 4d3c6f562..b208d1437 100644
  void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
-@@ -1225,12 +2004,665 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1225,12 +2009,665 @@ void ggml_cuda_op_mul_mat_vec_q(
  
      GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
  }
@@ -8081,7 +8099,7 @@ index 082153e6e..eff1f724c 100644
                                     const ggml_tensor * ids);
 +                                  const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index 107deb8f6..662505619 100644
+index 107deb8f6..9a3449b3a 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
 @@ -2,6 +2,17 @@
@@ -8399,7 +8417,7 @@ index 107deb8f6..662505619 100644
  
      for (int i = 0; i < QR4_K; ++i) {
          const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
-@@ -985,7 +1184,145 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
+@@ -985,8 +1184,146 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
          u[2*i+1] = q8[4];
      }
  
@@ -8457,8 +8475,8 @@ index 107deb8f6..662505619 100644
 +    }
 +
 +    return vec_dot_q4_K_q8_1_impl_vmmq4(v, u, sc, m, bq4_K->dm, d8);
-+}
-+
+ }
+ 
 +// gfx1100 (RDNA3_0) dense Q4_K mmvq VDR (vec_dot_q4_K_q8_1_vdr4_dense); see get_vdr_mmvq_dense() in mmvq.cu
 +#define VDR_Q4_K_Q8_1_MMVQ_RDNA3_0 4
 +
@@ -8540,12 +8558,13 @@ index 107deb8f6..662505619 100644
 +    const float2 dm4f = __half22float2(bq4_K->dm);
 +
 +    return dm4f.x*sumf_d - dm4f.y*sumf_m;
- }
++}
 +#endif // defined(GGML_CUDA_Q4K_DENSE_VDR4) || defined(GGML_CUDA_Q4K_MOE_VDR4)
- 
++
  static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
      const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
-@@ -1038,6 +1375,149 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
+ 
+@@ -1038,6 +1375,161 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
      return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
  }
  
@@ -8612,8 +8631,14 @@ index 107deb8f6..662505619 100644
 +
 +// The 32-element dense Q5_K dot product is the default on RDNA3_0, mirroring the dense Q4_K one below: RDNA4 can opt
 +// in at build time for an A/B (-DGGML_HIP_RDNA4_Q5K_DENSE_VDR4).  Device side; the host side is
-+// get_vdr_mmvq_dense(), which reads the same build flag.
-+#if defined(RDNA3_0) || (defined(RDNA4) && defined(GGML_HIP_RDNA4_Q5K_DENSE_VDR4))
++// get_vdr_mmvq_dense(), which reads the same build flags.
++//
++// GGML_HIP_RDNA3_Q5K_DENSE_VDR2 restores the 16-element (VDR 2) dense Q5_K form on RDNA3_0, i.e. the arithmetic every
++// gfx1100 build before r368 used (GitHub issue #403: the merged-integer form below is a rounding-association change,
++// not a bit-identical rewrite, so it moves the gfx1100 greedy text once).  Whole-kernel A/B: the host's K-split
++// arithmetic reads the same flag in get_vdr_mmvq_dense(), so the two arms never disagree.
++#if (defined(RDNA3_0) && !defined(GGML_HIP_RDNA3_Q5K_DENSE_VDR2)) || \
++    (defined(RDNA4) && defined(GGML_HIP_RDNA4_Q5K_DENSE_VDR4))
 +#define GGML_CUDA_Q5K_DENSE_VDR4
 +#endif
 +
@@ -8622,10 +8647,16 @@ index 107deb8f6..662505619 100644
 +// 16-element chunks of a call belong to the same two sub-blocks, so each sub-block's 16 products are summed in ONE
 +// integer dot-product chain (with the two qh high bits of each value OR'd into its low nibble) before its single
 +// scale/convert/fma (|dot1| <= 16*31*127 = 63092, times the 6-bit scale < 2^22, exact); the mins term uses the same
-+// exact-product form as vec_dot_q5_K_q8_1 via the same 4-deep chain of ones.  That merge is a pure reordering of the
-+// MoE VDR=4 kernel's two half-chains (identical scale, identical d8), so it changes no arithmetic -- only how many
-+// times the per-(row, column) float work and the 16-element unpacking happen, which is what bounds the multi-row
-+// verify kernel on gfx1100.  Q5_K's scales/mins share Q4_K's layout, hence the identical extraction.
++// exact-product form as vec_dot_q5_K_q8_1 via the same 4-deep chain of ones.
++//
++// What that merge is NOT: bit-identical to vec_dot_q5_K_q8_1.  The integers are exact in both, but a sub-block's one
++// (scale, d8) pair now produces ONE rounded product-and-accumulate where the 16-element form produced two, and the
++// four partials of a 32-element call are added in a different order (the VDR 2 form interleaves the two q8_1 blocks,
++// this one finishes one block before starting the other).  So it is a K-partition rounding change: decode and verify
++// stay bit-identical to each other (both widths share the VDR), while the gfx1100 greedy text moves ONCE -- GitHub
++// issue #403 measured the moved token and showed both forms are exact against a scalar decoder, with this one nearer
++// a double-precision reference.  GGML_HIP_RDNA3_Q5K_DENSE_VDR2 above is the documented way back.  Q5_K's scales/mins
++// share Q4_K's layout, hence the identical extraction.
 +static __device__ __forceinline__ float vec_dot_q5_K_q8_1_vdr4_dense(
 +    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 +
@@ -8695,7 +8726,7 @@ index 107deb8f6..662505619 100644
  static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
      const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
  
-@@ -1072,6 +1552,134 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+@@ -1072,6 +1564,134 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
      return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
  }
  
@@ -8830,7 +8861,7 @@ index 107deb8f6..662505619 100644
  #define VDR_IQ2_XXS_Q8_1_MMVQ 2
  #define VDR_IQ2_XXS_Q8_1_MMQ  2
  
-@@ -1090,14 +1698,17 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
+@@ -1090,14 +1710,17 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
          const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
          const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
  
@@ -8848,7 +8879,7 @@ index 107deb8f6..662505619 100644
      const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
      return d * sumi;
  }
-@@ -1122,8 +1733,10 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
+@@ -1122,8 +1745,10 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
          const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
          const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
  
@@ -8859,7 +8890,7 @@ index 107deb8f6..662505619 100644
          const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
  
          if (l0 < 4) {
-@@ -1134,6 +1747,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
+@@ -1134,6 +1759,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
              sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
          }
      }
@@ -8867,7 +8898,7 @@ index 107deb8f6..662505619 100644
      const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
      return d * sumi;
  }
-@@ -1163,6 +1777,9 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
+@@ -1163,6 +1789,9 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
      for (int l0 = 0; l0 < 8; l0 += 2) {
          const int * grid_pos = (const int *)(iq2s_grid + (qs[l0/2] | ((qh << (8-l0)) & 0x300)));
  
@@ -8877,7 +8908,7 @@ index 107deb8f6..662505619 100644
  
          const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
          const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
-@@ -1175,6 +1792,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
+@@ -1175,6 +1804,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
              sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
          }
      }
@@ -8885,7 +8916,7 @@ index 107deb8f6..662505619 100644
  
      const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
      return d * sumi;
-@@ -1198,9 +1816,11 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
+@@ -1198,9 +1828,11 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
          const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
          const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
  
@@ -8897,7 +8928,7 @@ index 107deb8f6..662505619 100644
  
          const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
  
-@@ -1209,6 +1829,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
+@@ -1209,6 +1841,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
      }
  
      const int ls = aux32 >> 28;
@@ -8905,7 +8936,7 @@ index 107deb8f6..662505619 100644
      const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
      return d * sumi;
  }
-@@ -1237,6 +1858,9 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
+@@ -1237,6 +1870,9 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
              iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
              iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
  
@@ -8915,7 +8946,7 @@ index 107deb8f6..662505619 100644
  
          const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
          const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
-@@ -1245,6 +1869,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
+@@ -1245,6 +1881,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
          sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
      }
  
@@ -8923,7 +8954,7 @@ index 107deb8f6..662505619 100644
  
      const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
      return d * sumi;
-@@ -1376,6 +2001,7 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
+@@ -1376,6 +2013,7 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
      }
  
      const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
@@ -8932,10 +8963,10 @@ index 107deb8f6..662505619 100644
      const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
      return d * sumi;
 diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
-index 5c91ba263..e552405d3 100644
+index 35c95035d..20583698b 100644
 --- a/ggml/src/ggml-hip/CMakeLists.txt
 +++ b/ggml/src/ggml-hip/CMakeLists.txt
-@@ -200,6 +200,7 @@ endif()
+@@ -213,6 +213,7 @@ endif()
  # Silence the "loop not unrolled" flood from the FlashAttention kernels.
  # AMDGPU clang's loop-unroll pass reports every bare `#pragma unroll` it cannot
  # honour, and `fattn-mma-f16.cuh` has several on runtime-bounded loops (the

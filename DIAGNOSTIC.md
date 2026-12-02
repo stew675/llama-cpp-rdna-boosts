@@ -526,6 +526,14 @@ change is **text-blind** — same-seed greedy text cannot see it — so judge su
 op-level `test-backend-ops perf` A/B per device count, never with a text hash (`TRAPS.md` T-49's corollary,
 `INVARIANTS.md` `r387-wip`).
 
+Two more are **reproducibility escapes** for RDNA3_0 rather than arms: `-DGGML_HIP_RDNA3_Q5K_DENSE_VDR2` and
+`-DGGML_HIP_FA_RDNA3_Q256_REG` restore the arithmetic a gfx1100 build had before r368 / r372, for a consumer whose
+recorded answers predate those releases (GitHub issues #403 and #401).  They are the *inverse* of a kill-switch: the
+default is the fast, text-moving kernel, and the escape is the slower, older-rounding one.  Both are build-time, so
+there is no env var to bisect with and no census to read — the evidence that an escape arm really ran is its generated
+text against a build of the release that had it, plus `test-backend-ops` at the affected op (`MUL_MAT -p type_a=q5_K`,
+`FLASH_ATTN_EXT -p hsk=256`).  Details and the measured cost of each in [`ENVIRONMENT.md`](ENVIRONMENT.md) §14.
+
 ---
 
 ## 15. llama-server prompt cache (block 12)
