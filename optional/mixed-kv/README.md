@@ -23,12 +23,12 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 
 ## The build configuration this artifact needs (READ THIS BEFORE RUNNING ITS GATE)
 
-With the **default** `GGML_CUDA_FA_QUANTS` (five diagonal pairs since r401) the three mixed pairs are **not
+With the **default** `GGML_CUDA_FA_QUANTS` (the nine diagonal pairs) the three mixed pairs are **not
 compiled**, and `0101` then correctly stages both operands to f16 — so the mixed arms of `gate-mixed-kv.sh` cannot
 be exercised and the gate can "pass" vacuously.  Build with the pairs added:
 
 ```sh
-EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_0;q8_0-q5_1' \
+EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_0;q8_0-q5_1' \
   BUILD_DIR=build-rocm-fa12 ~/bin/build-llama-rocm
 ```
 

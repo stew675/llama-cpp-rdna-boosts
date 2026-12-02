@@ -144,14 +144,19 @@ dispatch tables — consistency only, never behaviour).
 
 **Knobs** `GGML_GLU_INPLACE` (the in-place rule), `GGML_SCHED_EVENTS`/`GGML_SCHED_COPY_EVENT` (per-copy events — **`GGML_SCHED_EVENTS` is RETIRED in the fork tree** (`8b9a7f94c`, the maintainer's D103 ruling: the events are created only at `n_copies > 1`, measured neutral at `n_copies == 1`); this block still carries it until the next re-cut drops it, `WORKLOG.md` 261130.014, `DIAGNOSTIC.md` §2),
 `GGML_META_*` (the Meta backend's cache/segment arms), `LLAMA_SEQPAR*` (sequence-parallel splits), and the
-**build-time** `GGML_CUDA_FA_QUANTS` — this block owns `ggml/CMakeLists.txt`'s default, which since **r401** is
-the five shipped K/V pairs `q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3` (the maintainer's ruling,
-2026-12-01).  The four pairs the delivery used to add on top of upstream's set — `q4_0`, `q4_1`, `q5_0`,
-`iq4_nl` — keep every kernel and every instance TU in the tree and are re-enabled with
-`-DGGML_CUDA_FA_QUANTS=<list>`; without them a cache of that type takes the **f16-staging fallback** (correct,
-slower).  The pair list is a build default, never a container-only `-D`: an image must be what a consumer's
-own build produces (`CONTAINERS.md` -> "Flash-attention KV-cache quantisation in the images").  `0004` carries
-the instances and the dispatch; the two are not one place to edit.
+**build-time** `GGML_CUDA_FA_QUANTS` — this block owns `ggml/CMakeLists.txt`'s default, which is the **nine
+diagonal K/V pairs** `q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3`
+(upstream's set plus `q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`), so a **source build reads every KV cache type a
+consumer can pass to `-ctk`/`-ctv` natively**.  r401 cut this default to five for the image's size budget and
+r404 put it back: a pair that is not compiled costs the **f16-staging fallback** on every attention op, which
+measured **-22.4 % decode at d98304** with a q4_0 27B cache (and flat on f16), i.e. a depth-growing loss handed
+to a user whose only mistake was a legitimate quantised cache (issue #412, reported by
+[@En3Tho](https://github.com/En3Tho) on a 2x RX 9070 XT `-sm tensor` 27B shape; `INVARIANTS.md` r404,
+`benchmarks/2026-12-02-issue-412-fa-pair-fallback.md`).  The
+**container** keeps the five-pair set: it is pinned in `.devops/rdna-rocm.Dockerfile`
+(`FA_QUANTS_IMAGE`), where the arch-library size budget actually lives — `CONTAINERS.md` ->
+"Flash-attention KV-cache quantisation: nine pairs from source, five in the image".  So the divergence is
+packaging, one line each, and `0004` carries the instances and the dispatch.
 
 **Notes** every later block may reference this one; nothing here may reference a later layer.  A KV-cache type, an
 instance or a predicate added here must be kept consistent on every backend — an inconsistent set is a crash on

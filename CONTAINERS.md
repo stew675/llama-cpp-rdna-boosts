@@ -165,30 +165,49 @@ each on a 32-core box, ~390 MB each in the image).  The recipe is proven on a bo
 *first* and only then handed to the worker (see "Offload the image build to a worker"); `--arch gfx1201` is
 the fast local smoke.
 
-### Flash-attention KV-cache quantisation in the images
+### Flash-attention KV-cache quantisation: nine pairs from source, five in the image
 
-**Native flash-attention K/V quantisation ships for `f16`, `bf16`, `q8_0`, `q5_1` and `f8_e4m3` only.**
 `GGML_CUDA_FA_QUANTS` (`ggml/CMakeLists.txt`) is the compile-time list of `<type_K>-<type_V>` pairs the FA
-kernels are instantiated for, and since **r401** the delivery default is exactly those five (upstream's set
-plus `q5_1`, minus the four pairs the delivery used to add).
+kernels are instantiated for.  **A pair that is not compiled is not a refusal: both operands are staged to
+f16 and the attention runs on the f16 path** (correct, and slower at depth).
 
-A KV cache of **`q4_0`, `q4_1`, `q5_0` or `iq4_nl`** therefore takes the **f16-staging fallback** in these
-images: the kernels stage both operands to f16 and the attention runs on the f16 path.  **Correctness is
-unchanged** (it is the same path `-fa off` and the mixed-pair refusals already exercise, and every release
-gate runs on it); the native read for those widths is what is lost, so expect **lower speed** on an
-attention-bound workload at long context.  `q8_0` (`-ctk q8_0 -ctv q8_0`) and `q5_1` are the fast quantised
-choices, and `f16`/`bf16` are the reference ones.
+**A source build (r404, and as before r401) compiles all nine diagonal pairs** -- `f16`, `bf16`, `q8_0`,
+`q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, `f8_e4m3` -- so any KV cache type a consumer picks is read
+natively.  That is the `ggml/CMakeLists.txt` default: the pair set belongs to the user's `-ctk`/`-ctv`
+choice, not to the packaging.
 
-Every kernel and every instance TU for the other four pairs is still in the source tree (nothing was
-deleted), so an image with them is one build flag away:
+**The published images ship five of them** (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`), pinned by
+`-DGGML_CUDA_FA_QUANTS=` in `.devops/rdna-rocm.Dockerfile`'s build stage.  The reason is the image's own
+size budget, not a preference: each `libggml-hip-<arch>.so` carries every instance, the x86-64 link floor
+allows 4-5 arches per library (`INVARIANTS.md` r401), and nine pairs cost 422 HIP TUs against 267 at the
+five (`INVARIANTS.md` r404).  A KV cache of **`q4_0`, `q4_1`, `q5_0` or `iq4_nl`** in an IMAGE therefore takes
+the f16-staging fallback, and the dispatcher says so once per type
+(`no FlashAttention tile/MMA kernel compiled for K/V type q4_0 ... converting K and V to f16 instead (slow)`).
+`q8_0` (`-ctk q8_0 -ctv q8_0`) and `q5_1` are the fast quantised choices in an image, and `f16`/`bf16` the
+reference ones.
 
-* **from source** (a consumer build, the same on any backends' card):
-  `cmake -S . -B build -DGGML_HIP=ON -DGGML_CUDA_FA_QUANTS='q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3'`
-  -- the same variable also accepts `all` (all 81 pairs, much longer compile) and any other list;
-* **as an image**: add that `-DGGML_CUDA_FA_QUANTS=...` to the `cmake` line in
-  `.devops/rdna-rocm.Dockerfile`'s build stage and rebuild.  The Dockerfile does **not** forward it as a build
-  argument, deliberately: the published images must be exactly what a consumer gets from the shipped default
-  (a pair set passed to one image but not to the next is a silent A/B).
+**The fallback is a decode loss that grows with depth, and that is why the source default keeps nine.**
+Measured 2026-12-02 (r404, issue #412), 2 x R9700 gfx1201, `-sm tensor`, `ROCm 10.2`, 27B Q4_K_M,
+`llama-bench -p 512 -n 128 -r 2`, the same build with and without `q4_0-q4_0` compiled:
+
+| KV | depth | tg128 with the pair | tg128 without it |
+|---|---:|---:|---:|
+| q4_0 | d0 | 50.10 | 50.98 (r383) |
+| q4_0 | d32768 | **41.24** | 45.93 |
+| q4_0 | d98304 | **32.16** | 41.47 |
+| f16 | d98304 | 38.72 | 38.68 |
+
+A q4_0 cache is *faster* than f16 at depth when its pair is compiled (41.47 against 38.68 at d98304), so a
+source build that dropped it would be handing a q4_0 user a 22 % decode loss with no VRAM or accuracy gain.
+
+Both sets are one flag away, in either direction:
+
+* **from source**: the default needs no flag; any list works, e.g. the image's five
+  `-DGGML_CUDA_FA_QUANTS='q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3'`, or `all` (all 81 pairs,
+  much longer compile);
+* **as an image**: edit the `FA_QUANTS_IMAGE` value in `.devops/rdna-rocm.Dockerfile` and rebuild.  It is a
+  shell variable inside the build RUN and not a build argument, deliberately: a pair set passed to one image
+  but not to the next is a silent A/B.
 
 The image serves the HTTP API on **9931** (upstream's `common_params.port` default, not the `8080` older
 examples used -- pass `--port 8080` if you want the old mapping), every other tool lives in `/app` (the Python conversion tooling included).  On a Fedora/SELinux host a model volume needs a relabel (`-v ~/models:/models:ro,Z`) or

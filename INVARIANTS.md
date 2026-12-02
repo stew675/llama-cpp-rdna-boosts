@@ -5284,3 +5284,38 @@ first (`ggml_hip_order_sources()` in `ggml/src/ggml-hip/CMakeLists.txt`, build o
 same A/B.  The remaining ~2.5 min is `mmvf.cu`'s own duration under 23 competing jobs, which no ordering can
 reclaim: only splitting that TU (per-type TUs, as the FA instance model already does) would, and that is a code
 change, not a schedule.  **Add a name to the order list only with its measured cost, box, ROCm line and `-j`.**
+
+## r404 (2026-12-02, issue #412) -- a KV pair missing from `GGML_CUDA_FA_QUANTS` is a DEPTH-GROWING decode loss, so the pair set is a user decision and the image's five-pair set is packaging, not a default
+
+**The fact.** A KV cache whose `(type_K, type_V)` pair was not compiled does not refuse and does not leave
+flash-attention: both operands are staged to f16 and the attention runs on the f16 path, on **every** attention
+op of every layer.  The cost is tiny at a short context and is the whole decode budget at depth, which is why it
+reads as a "TG regression at 100k+, prefill and short-context fine" report and not as a missing kernel.
+Measured 2026-12-02 on the reporter's shape (2 x R9700 gfx1201, ROCm 10.2, `-sm tensor`, 27B Q4_K_M Qwen3.8,
+`llama-bench -p 512 -n 128 -r 2`, the same box that day, both sides of the flag):
+
+| cache | d0 | d32768 | d98304 |
+|---|---:|---:|---:|
+| **q4_0, pair compiled (r383, and r404)** | 50.98 | **45.93** | **41.47** |
+| **q4_0, pair dropped (r401..r403)** | 50.10 | 41.24 | 32.16 |
+| f16 | 51.01 (r383 51.27) | 45.10 (45.18) | 38.72 (38.68) |
+| q8_0 | 50.48 (50.80) | 46.72 (46.93) | 42.14 (42.51) |
+
+So: **-1.7 % at d0, -10.2 % at d32k, -22.4 % at d98k** for q4_0, while f16 and q8_0 are flat to within 1 %.  A
+q4_0 cache with its pair compiled is *faster at depth than f16* (41.47 against 38.68) -- the native q4_0 read is
+the point of the pair -- so dropping it paid nothing back: accuracy is unchanged, VRAM is unchanged, only speed
+is lost.  Prefill moved little (pp512 @ d98304 884 against 929, -4.8 %, the extra staging copying).
+
+**The rule.** The compiled pair set is an **end-user choice** (`-ctk`/`-ctv`), so the *source* default must cover
+every legal KV type: **nine diagonal pairs**.  A **packaging** constraint (the image's per-arch library size /
+the ~2 GiB TLS link floor, r401: five pairs 267 HIP TUs against 422) is paid by the **container**, pinned in
+`.devops/rdna-rocm.Dockerfile` (`FA_QUANTS_IMAGE`), and documented for the image only.  Never let a container
+budget move a source default: r401 cut both at once, and the consequence took a reporter (issue #412) to find.
+
+**Recognising the class in one run.** The dispatcher already says it once per type, at WARN
+(`ggml_cuda_flash_attn_ext_tile`, `..._mma_f16`, `..._vec`: `no FlashAttention <family> kernel compiled for K/V
+type <t>, converting K and V to f16 instead (slow). Add "<t>-<t>" to GGML_CUDA_FA_QUANTS to compile it`), so
+`-lv 2` shows it where `llama-cli`'s default ERROR threshold hides it, and the delivery's own build script pins
+the set.  A depth-growing, decode-only, KV-type-specific loss is this fallback until proven otherwise -- grade a
+KV-type report by re-running ONE depth point with the pair compiled before touching a kernel, and pass the pair
+set that was actually compiled with any number (a `CMakeCache.txt` value, not an assumption).

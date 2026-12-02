@@ -7,6 +7,11 @@ and a model + KV cache that does **not** fit in VRAM, so some MoE layers must be
 persistent per-device VRAM cache of the hot experts; `-ncmoe N` decides how many MoE layers' experts
 live in the host pool.  All numbers below are single-GPU unless stated.
 
+**Building it:** which KV cache types (`-ctk`/`-ctv`) your build reads natively is a **compile-time** choice,
+and it changes decode speed at depth by up to 22 % on the small quants.  See
+[Build configuration](#build-configuration-which-kv-cache-types-your-build-reads-natively) at the end of this
+file before you quote a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` result.
+
 ## The method (read this before comparing numbers)
 
 * **One process, both sides.**  Measure prefill and decode in the **same** `llama-bench` invocation
@@ -160,6 +165,66 @@ HIP_VISIBLE_DEVICES=0 MOE_EXPERT_CACHE_MIB=12288 MOE_EXPERT_CACHE_DEVMAP=1 \
   the rest of its runtime DLLs) beside the executable; the same binary then pins 16-40 GiB.  If you cannot
   switch runtimes, `MOE_HOST_POOL_PIN=0` closes the pinned tier (correct, slower).  See `README.md` →
   "Windows: use the ROCm (TheRock) HIP runtime".
+
+## Build configuration: which KV cache types your build reads natively
+
+`-ctk` / `-ctv` pick the KV cache type, and the flash-attention kernels for a `(type_K, type_V)` pair are
+compiled in or they are not.  **A pair that is not compiled is not a refusal:** both operands are staged to
+f16 for that op and the attention runs on the f16 path, on every layer and every step.  That is correct, and
+it is slower at depth.
+
+The list is the CMake option `GGML_CUDA_FA_QUANTS` (documented in `docs/build.md`).
+
+| set | pairs | who ships it |
+|---|---|---|
+| **nine** (the delivery's source default) | `f16`, `bf16`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, `f8_e4m3` | a build straight from the patch set, no flag needed |
+| **five** (the image set) | `f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3` | the published containers (`CONTAINERS.md`), and any build that opts in |
+| `all` | every one of the 81 combinations | opt-in, a long build |
+
+Build with a set explicitly by adding the flag to your `cmake` line (or to `EXTRA_CMAKE_FLAGS` if you use a
+build wrapper):
+
+```bash
+# the five-pair set: drop native support for q4_0, q4_1, q5_0, iq4_nl (what this project's images ship)
+-DGGML_CUDA_FA_QUANTS='q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3'
+
+# the nine-pair set: the delivery's source default, every legal KV cache type read natively
+-DGGML_CUDA_FA_QUANTS='q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3'
+```
+
+**Drop the small quants only if you do not use them.**  `q8_0` (`-ctk q8_0 -ctv q8_0`) is the usual
+long-context choice and `q5_1` is nearly as small; if every run of yours is one of the five, the four
+dropped pairs are dead weight: **422 against 267 HIP TUs** in a cold build (the FA instances are the build's
+critical path) and proportionally more in a per-arch container library.
+
+**Keep them if a `q4_0`, `q4_1`, `q5_0` or `iq4_nl` cache is in your rotation.**  The fallback is not a small
+loss, and it is invisible at a shallow context:
+
+| KV | d0 | d32768 | d98304 |
+|---|---:|---:|---:|
+| `q4_0`, pair compiled | 50.98 | 45.93 | 41.47 |
+| `q4_0`, pair dropped | 50.10 | 41.24 | **32.16** |
+| `f16`, either | 51.01 | 45.10 | 38.72 |
+
+Measured 2026-12-02 (issue #412), 2 x R9700, `-sm tensor`, 27B Q4_K_M, `llama-bench -p 512 -n 128 -r 2`:
+**-1.7 % at d0, -10.2 % at 32K, -22.4 % at 98K** for a `q4_0` cache, while f16 and q8_0 are flat.  A `q4_0`
+cache with its pair compiled is *faster at depth than f16*, so there is no accuracy or VRAM trade here,
+only speed.  `INVARIANTS.md` r404 has the rule.
+
+**Check what a build actually compiled** before you trust a number, because a pair set is a `CMakeCache`
+value and a stale build dir keeps the old one:
+
+```bash
+grep GGML_CUDA_FA_QUANTS build/CMakeCache.txt        # the set this dir was configured with
+# or, at runtime (a missing pair says so once per type, at WARN, so -lv 2 on llama-cli shows it;
+# llama-server's default threshold already does):
+#   no FlashAttention tile/MMA kernel compiled for K/V type q4_0, converting K and V to f16 instead (slow).
+#   Add "q4_0-q4_0" to GGML_CUDA_FA_QUANTS to compile it.
+```
+
+Note that `--fit` sizes the prefill staging arena for a fallback type too (the f16 copy is real memory), so
+a small-quant cache on a five-pair build can also change the placement `--fit` picks.  Build the pairs you
+run and the question does not arise.
 
 ## Verify your build (recommended)
 

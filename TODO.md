@@ -684,7 +684,7 @@ any `warp_size`-dependent static assert is the same shape as the one fixed here.
 
 A `fattn-mma-f16-instance` TU is the WMMA prefill FA kernel with its Q x KV tiling comptime-fixed — the specialisation
 that makes it fast at run time and the most expensive thing in the tree to compile.  The delivery's set is *typed per
-(K,V) pair* (five diagonal pairs by default since r401) and carries two families upstream has none of (the band arm; QSA/GQA-6
+(K,V) pair* (five diagonal pairs in the image, nine in a source build since r404) and carries two families upstream has none of (the band arm; QSA/GQA-6
 outside `template-instances/`).  That is 2.8x in count and 9x in the dominant family, which is why a single-arch build
 is ~10 min where upstream is ~2.  The container then multiplies it by its `--offload-arch` list: 15 arches in one
 `clang` invocation is the ~70 min per-image pass on 16 cores.
@@ -759,15 +759,15 @@ These are closed or accepted: no work is owed, and no row above tracks them (see
 organised*).  A handle is kept in the heading where one was ever allocated, so the dated records that cite
 it still resolve and a re-entry condition has a name; the ones that never had a handle say `No handle`.
 
-### #411 — (closed r401) the four delivery-added FA pairs leave the compiled default
+### #411 — (closed r401, amended r404) the four delivery-added FA pairs in the IMAGE's default
 
-**Landed r401** (the maintainer's ruling, 2026-12-01): `ggml/CMakeLists.txt`'s `GGML_CUDA_FA_QUANTS` default is
-now `q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3` -- upstream's five pairs with `q5_1` kept and the
-four pairs the delivery had added (`q4_0`, `q4_1`, `q5_0`, `iq4_nl`) removed.  A KV cache of one of those four
-takes the f16-staging fallback (correct, slower); every kernel and instance TU stays in the tree, so
-`-DGGML_CUDA_FA_QUANTS=...` and `=all` still reach them.  Owner of the CMake line: block `0000`; the instances
-and the dispatch: block `0004`; the consumer-facing statement:
-`CONTAINERS.md` -> "Flash-attention KV-cache quantisation in the images".  Nothing is owed.
+**r401** (the maintainer's ruling, 2026-12-01) cut `GGML_CUDA_FA_QUANTS`' default from nine pairs to upstream's
+five (`q5_1` kept; `q4_0`, `q4_1`, `q5_0`, `iq4_nl` removed) for the image's size budget.  **r404 put the nine
+back in the SOURCE default and left the five to the container** (`.devops/rdna-rocm.Dockerfile`'s
+`FA_QUANTS_IMAGE`): the cut was a packaging decision, and as a source default it handed every q4_0/q4_1/q5_0/
+iq4_nl user the f16-staging fallback -- measured **-22.4 % decode at d98304** and issue #412's report
+(`INVARIANTS.md` r404, `CONTAINERS.md`).  Owner of the CMake line: block `0000`; the instances and the dispatch:
+block `0004`.  Nothing is owed.
 
 **Not taken, and not owed: the emitted-file prune the row also proposed** (31 of 81 `V <= K` pairs, 1987 -> ~837
 instance files, ~1150 deletions, patch set 2154 -> ~1000).  It is a packaging / re-base-surface win with **no

@@ -260,11 +260,13 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 > `-<fork-point>` and `-<release>` tags, e.g. `full-rocm-10.2-v18-81a22ceb7-r401`).  Tags, provenance labels,
 > the RDNA2/`gfx1150` caveats and the off-host build: [`CONTAINERS.md`](CONTAINERS.md).
 >
-> **KV-cache quantisation in the images:** native flash-attention K/V pairs are compiled for **`f16`, `bf16`,
-> `q8_0`, `q5_1` and `f8_e4m3` only** (since r401; `-ctk`/`-ctv`).  A `q4_0`/`q4_1`/`q5_0`/`iq4_nl` KV cache
-> still works but takes the f16-staging fallback in the image -- correctness unaffected, speed lower -- and a
-> source build re-enables those pairs with `-DGGML_CUDA_FA_QUANTS=...`:
-> [the pair set](CONTAINERS.md#flash-attention-kv-cache-quantisation-in-the-images).
+> **KV-cache quantisation:** a **source build** compiles native flash-attention K/V pairs for `f16`, `bf16`,
+> `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl` and `f8_e4m3`, so any `-ctk`/`-ctv` you pick is read
+> natively.  The **images** ship five of them (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`) for their own size
+> budget: a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` cache in an image still works but stages through f16 -- correctness
+> unaffected, decode slower at depth (measured -22 % with a q4_0 27B cache at d98304) -- so in an image use
+> `-ctk q8_0 -ctv q8_0` (or `q5_1`) for a long context:
+> [the pair sets](CONTAINERS.md#flash-attention-kv-cache-quantisation-nine-pairs-from-source-five-in-the-image).
 >
 > **Put `ccache` on PATH and pass the launchers** (`-DCMAKE_HIP_COMPILER_LAUNCHER=ccache`, the `C` and
 > `CXX` equivalents): the FA template instances are the build's critical path, so an unchanged rebuild drops

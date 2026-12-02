@@ -16,6 +16,94 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.004 (release `v18-81a22ceb7-r404`) -- issue #412: r401 cut `GGML_CUDA_FA_QUANTS` to five pairs for the IMAGE's size budget and applied it to the SOURCE default, so a q4_0/q4_1/q5_0/iq4_nl KV cache staged to f16 on every attention op: -22.4 % decode at d98304, flat at d0, prefill flat; the nine-pair source default is back and the container pins five
+
+Session 14.  Issue #412 ([@En3Tho](https://github.com/En3Tho), 2x RX 9070 XT, `-sm tensor`, Qwen3.8-27B Q4_K_M)
+reported "70-100 t/s -> 40-70 at 100k+ prompt tokens" between a build of r383 (`919794500`) and r403
+(`81a22ceb7`), with no config, and the maintainer's own note that tensor-split decode "was not the speedup I
+expected" past r383.  **It is not the re-base, not a kernel and not the tensor split: it is the compiled FA K/V
+pair set.**  This release is a re-cut of the same 19-block structure (two lines of tree content) plus a
+delivery-level container/doc change.
+
+### The reproduction: a depth-growing, decode-only, KV-type-specific loss
+
+r383 and r403 side by side on the reporter's shape (2 x R9700 gfx1201, `-sm tensor`, 27B Q4_K_M,
+`llama-bench -p 512 -n 128 -d 0,32768,98304 -r 2 -t 8`; full grid and the `pp512` columns in
+[`benchmarks/2026-12-02-issue-412-fa-pair-fallback.md`](benchmarks/2026-12-02-issue-412-fa-pair-fallback.md)):
+
+| KV | d0 | d32768 | d98304 |
+|---|---:|---:|---:|
+| f16, r383 -> r403 | 51.27 -> 51.01 | 45.18 -> 45.10 | 38.68 -> 38.72 |
+| q8_0, r383 -> r403 | 50.80 -> 50.48 | 46.93 -> 46.72 | 42.51 -> 42.14 |
+| **q4_0, r383 -> r403** | 50.98 -> 50.10 | **45.93 -> 41.24** | **41.47 -> 32.16** |
+
+f16 and q8_0 are flat to within 1 %, so nothing in the decode path moved.  The mechanism is one line in the
+log, present in r403 and absent in r383:
+
+```
+W ggml_cuda_flash_attn_ext_tile:   no FlashAttention tile kernel compiled for K/V type q4_0, converting K and V
+                                   to f16 instead (slow). Add "q4_0-q4_0" to GGML_CUDA_FA_QUANTS to compile it.
+W ggml_cuda_flash_attn_ext_mma_f16: no FlashAttention MMA kernel compiled for K/V types q4_0-q4_0, ...
+```
+
+r401 removed `q4_0`, `q4_1`, `q5_0` and `iq4_nl` from the default pair list (422 -> 267 HIP TUs) for the
+container image's per-arch library size, and that change landed as the **source** default too.  A cache of one
+of those four then stages both operands to f16 on every attention op of every layer: free at a shallow context,
+the decode budget at depth.  A q4_0 cache with its pair compiled is *faster at depth than f16* (41.47 against
+38.68 at d98304), so the cut was not trading VRAM or accuracy for speed -- it only cost speed, and only for the
+users of those four widths.
+
+### The fix: the pair set is a USER choice, so the source default is nine; the image keeps five
+
+* **`ggml/CMakeLists.txt`** (block `0000`) back to the nine diagonal pairs (`q4_0`, `q4_1`, `q5_0`, `q5_1`,
+  `q8_0`, `bf16`, `f16`, `iq4_nl`, `f8_e4m3`), and the `docs/build.md` default row with it (block `0017`).
+  A source build reads every legal `-ctk`/`-ctv` type natively again.
+* **`.devops/rdna-rocm.Dockerfile`** pins the five-pair set it had been getting by inheritance
+  (`FA_QUANTS_IMAGE`, passed to the build stage's `cmake`), because the image is where the size budget is:
+  each `libggml-hip-<arch>.so` carries every instance and the 2 GiB link floor allows 4-5 arches
+  (`INVARIANTS.md` r401).  A build argument was rejected on purpose -- a pair set passed to one image but not
+  the next is a silent A/B.
+* **`CONTAINERS.md`** (rewritten section), **`README.md`** (the consumer note), **`COMMUNITY-CONFIG.md`** (new
+  "Build configuration" section: the two sets, both flags, what a dropped pair costs, and how to read
+  `CMakeCache.txt` / the warning line to know what a build really compiled), **`patches/README.md`** (block
+  `0000`'s note), **`TODO.md`** (`#411` amended: the amended ruling is a container decision) and
+  `optional/mixed-kv/README.md` (its build line now extends the nine).
+
+`~/bin/build-llama-rocm` (this box's build, not delivery content) keeps its **five**-pair default at the
+maintainer's direction: this box does not compile the four small quants, and the script's comment says so plus
+how to get the nine (`FA_QUANTS=...` with a separate `BUILD_DIR`).
+
+### The cut
+
+`release.json` = **`v18-81a22ceb7-r404`**, base `81a22ceb7`, **tree `5b068dea44`**, canonical tip
+**`d89cfff86`** (a clean re-apply of the regenerated set from the base; the working chain tip `f4a38d3ef` has
+the same tree and is never recorded).  The tree moved two lines against r403.  Optional artifacts still apply
+strictly and were re-derived: `0100` alone -> `ec57b922ff`, `0101` alone -> `ff2b83db97`, cumulative ->
+`f077af3a30`.
+
+### Gates (the release record for `v18-81a22ceb7-r404`)
+
+| gate | result |
+|---|---|
+| the reported arm, reproduced and fixed | q4_0 KV, 2 GPU `-sm tensor`, 27B Q4_K_M: tg128 **45.93 / 41.47** (d32768 / d98304) on r383, **41.24 / 32.16** on r403, **46.55 / 42.18** on r404; f16 45.23 / 39.01 and q8_0 46.03 / 41.94 (r403: 45.10 / 38.72 and 46.72 / 42.14); q4_0 pp512 @d98304 928.9 (r383) / 884.3 (r403) / 928.4 (r404) |
+| the fallback warning | **0** `no FlashAttention ... compiled` lines on r404 with a q4_0 cache (`-lv 4`); r403 prints both (tile + mma) |
+| the restored path IS the r383 path | same-seed greedy text on a q4_0 KV cache, 27B, 2 GPU `-sm tensor`: r383 **117 chars `019844e4b185`** == r404, i.e. the four pairs are the same arithmetic, not a different-but-similar kernel |
+| `test-backend-ops -o FLASH_ATTN_EXT -j 8` (one device) | **7721/7721**, the r400 count for the NINE-pair build (the r401+ five-pair tree runs a smaller matrix, which is why this is the oracle for the restored instances) |
+| `scripts/validate-set.sh` | **GREEN**: fresh-tarball strict apply, tree `5b068dea44`, 19 default + 2 optional patches and their sha256, both optional artifacts alone and cumulative (`f077af3a30`), conflict-marker scan, the Windows/portability lints, credit (22 handles, 51 rows, 0 debt), system-header closure, tree hygiene, block closure **0 violations / CLOSED**, r403 -> r404 reconciliation **0 unexplained** (2156 files, 211 defines, 522 envs, 13 options) |
+| coherence (same-seed greedy) | **byte-identical to the recorded anchors**: 4B Q8_0 `1c5d32ac537d` (1 GPU `-sm layer` and 3 GPU `-sm tensor`), 27B UD-Q4_K_XL 2 GPU `-sm tensor` `d45e2221805a` |
+| `scripts/gate-prefill-logits.sh` | **PASS 0.000000 / 100.000 %** (27B Q8_0 against the recorded gfx1201 base) -- the pair set does not touch the default path's prefill |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** (2 artifacts, tree `f077af3a30` = `release.json.optional_tree`, `all` target) |
+| `check-shlib-symbols.sh` / `check-gen-docs.sh` | **29/29** libraries resolve; generated docs match at the new tree |
+| `scripts/check-gpu-faults.sh --since "4 hours ago"` | clean (kernel journal and every run log) |
+| the image side | the Dockerfile's RUN body is shell-syntax checked (`bash -n`) and the pinned value is the set the image already compiled by inheritance; the **worker's image build + `scripts/build-containers.sh --verify-only` is owed after the tag**, not assumed (issue #364's rule) |
+| **not run** | the MTP four-axis protocol, `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-tq.sh`, `gate-hc-fusions.sh`, the fusion/MoE block gates, `llama-batched-bench -npl 1,4,8` and the arch sweeps: **no compute kernel, fusion, scheduler or runtime policy changed** (two build-default lines and a container flag), so the op oracle (7721/7721), the coherence anchors and the prefill-logit point are the evidence.  `check-offline-tests.sh` (gate 49) not run: no option, policy or test-facing behaviour moved |
+
+### Published
+
+**PENDING at the time of writing**: the tag, the release assets, the fork branch refresh and the container
+verification are recorded in the follow-up entry once they are done, not asserted here (a push's exit status is
+not proof -- issue #364).
+
 ## 261202.003 (release `v18-81a22ceb7-r403`) -- issue #409: the arch-variant loader passed `path::native()` (a `std::wstring` under `_WIN32`) to narrow strings, so no Windows build of the delivery could compile `ggml-backend-reg.cpp`; plus the HIP cold build now starts its measured long poles first
 
 Session 13.  Issue #409 ([@Nyshone](https://github.com/Nyshone)) is a **build stop, not a wrong answer**, and it
