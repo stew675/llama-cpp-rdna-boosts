@@ -5181,6 +5181,14 @@ work fine, which is what identifies the close as the trigger.  The fix is theref
 fatbin) reports the visible architectures, and the loader opens only `libggml-hip-<arch>.so` for those.  In
 the 8-arch image that is exactly two `dlopen`s -- the probe and `libggml-hip-gfx1201.so` -- on a gfx1201 box.
 
+**And the positive half of that, measured the same night:** three DISTINCT per-arch libraries (gfx1201 DL=ON,
+gfx1100 and gfx1151 DL=OFF, all three opened and none closed) run a 4B Q8_0 greedy arm with `rc=0`, zero
+`invalid device function`/assert lines and the **same text hash** as the single-library arm (`334147a4b3a3`).
+So a box with three architectures (e.g. `gfx1151` APU + `gfx1100` + `gfx1201`) is a supported shape: the probe
+names all three, all three match, all three are opened, none is rejected.  What is *not* measured here is three
+architectures each *serving its own* device (this box has one GPU; the extra modules registered and exposed 0
+devices) -- that is the union arm the gate still records as unproven.
+
 Two more facts that cost a debugging round each: the arch filter must live in the **device table**
 (`ggml_cuda_init()` compacts it, so `ggml_cuda_info().device_count` is the index space the whole library uses)
 and not only in the registry -- filtering just the registry was measured to trip

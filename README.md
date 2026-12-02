@@ -256,8 +256,8 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 ```
 
 > **Or skip steps 1-3.**  The release's prebuilt ROCm **10.2** image already carries the applied
-> tree (`ghcr.io/stew675/llama-cpp-rdna-boosts`: `server-rocm-<ver>`, plus the immutable
-> `-<fork-point>` and `-<release>` tags, e.g. `server-rocm-10.2-v18-919794500-r377`).  Tags, provenance labels,
+> tree (`ghcr.io/stew675/llama-cpp-rdna-boosts`: `full-rocm-<ver>` / `rocm-<ver>` / `latest`, plus the immutable
+> `-<fork-point>` and `-<release>` tags, e.g. `full-rocm-10.2-v18-81a22ceb7-r401`).  Tags, provenance labels,
 > the RDNA2/`gfx1150` caveats and the off-host build: [`CONTAINERS.md`](CONTAINERS.md).
 >
 > **KV-cache quantisation in the images:** native flash-attention K/V pairs are compiled for **`f16`, `bf16`,

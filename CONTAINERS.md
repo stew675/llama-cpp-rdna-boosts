@@ -44,9 +44,19 @@ Registry path: `ghcr.io/<owner>/<repo>` (here
 
 | ROCm | base image | tags |
 |------|-----------|------|
-| 7.2  | `rocm/dev-ubuntu-24.04:7.2.4-complete`  | `rocm-7.2`, `server-rocm-7.2`, `light-rocm-7.2`, `full-rocm-7.2` *(manual dispatch only)* |
-| 7.14.1 | `rocm/dev-ubuntu-24.04:7.14.1-full`   | **RETIRED 2026-12-02** — not built for new releases (`--rocm 7.14.1` builds it on request); existing tags age out of the registry window |
-| 10.2   | `rocm/dev-ubuntu-24.04:10.2.0-full`   | `rocm-10.2`, `server-rocm-10.2`, `light-rocm-10.2`, `full-rocm-10.2`, `latest` |
+| 10.2   | `rocm/dev-ubuntu-24.04:10.2.0-full`   | `full-rocm-10.2`, `rocm-10.2`, `latest` (+ the immutable `-<fork-point>` and `-<release>` variants of each) |
+| 7.2  | `rocm/dev-ubuntu-24.04:7.2.4-complete`  | `full-rocm-7.2` *(manual dispatch only)* |
+
+**ONE image, `full` (the maintainer's ruling, 2026-12-02).**  It carries every binary *and* the Python conversion
+tooling, with **`llama-server` as its entrypoint**, so the invocation a server user already has
+(`docker run <image> -m model ...`) is unchanged and everything else is one `--entrypoint` away
+(`--entrypoint /app/llama-cli`, or `/app/tools.sh --convert ...` for upstream's dispatcher).  The three targets
+(`full`, `light`, `server`) shared **8 of their 10 layers** -- measured, compressed: `full` 10.72 GiB, `light` and
+`server` 10.00 GiB each -- so one image costs ~0.72 GiB less than three and removes the "which do I need?" question.
+Published: **10.67 GiB compressed** (~25-29 GB on disk), 10 layers, of which the 8 per-arch `libggml-hip-*.so`
+plus the probe are ~3.0 GB; no plain `libggml-hip.so` is shipped (the loader takes the probe's answer, and a
+device with no library gets the stderr warning instead of a wrong-arch library).
+`light` and `server` are still buildable (`--targets "light server"`) but are no longer published.
 
 > **ROCm 7.14.1 is RETIRED (2026-12-02, the maintainer's ruling)** and **10.2.0 is the only published line**: a
 > cold image build on the worker paid two full compiles per release (8 arches x 2 lines), and nothing in the
@@ -72,8 +82,9 @@ Each tag also has an immutable `<tag>-<fork-point>` variant pinned to the fork
 point (currently `<tag>-6050b467c`; earlier releases used `<tag>-a55e952b8`,
 `<tag>-84e76d8a2`, `<tag>-ebbb18522`, `<tag>-d1d3c3396` and `<tag>-790cf51aa`)
 and a `<tag>-<release>` variant pinned to the RELEASE (e.g.
-`ghcr.io/stew675/llama-cpp-rdna-boosts:server-rocm-10.2-v17-919794500-r353`).
-`rocm-<version>` is an alias of `server-rocm-<version>` (the serving image, with
+`ghcr.io/stew675/llama-cpp-rdna-boosts:full-rocm-10.2-v18-81a22ceb7-r401`; older releases used the `server-rocm-*`
+  names, which are no longer published).
+`rocm-<version>` is an alias of `full-rocm-<version>` (the published image, server entrypoint, with
 its own `-<release>` variant); `latest` points at the newest ROCm (10.2) server
 image.
 
@@ -179,9 +190,8 @@ deleted), so an image with them is one build flag away:
   argument, deliberately: the published images must be exactly what a consumer gets from the shipped default
   (a pair set passed to one image but not to the next is a silent A/B).
 
-`server` exposes the HTTP API on **9931** (upstream's `common_params.port` default, not the `8080` older
-examples used -- pass `--port 8080` if you want the old mapping), `light` is CLI-only, `full` adds the Python
-conversion tooling.  On a Fedora/SELinux host a model volume needs a relabel (`-v ~/models:/models:ro,Z`) or
+The image serves the HTTP API on **9931** (upstream's `common_params.port` default, not the `8080` older
+examples used -- pass `--port 8080` if you want the old mapping), every other tool lives in `/app` (the Python conversion tooling included).  On a Fedora/SELinux host a model volume needs a relabel (`-v ~/models:/models:ro,Z`) or
 `--security-opt label=disable`, or the load fails with `failed to open GGUF file (Permission denied)`.
 
 ### Strix Point (gfx1150)
@@ -327,7 +337,7 @@ packaging stays in CI:
 - **the image recipe is PROVEN LOCALLY before a tag hands it to the worker.**  The watcher builds whatever the
   tag carries, ~10 minutes after the tag is pushed, with no supervision — so a Dockerfile/flag change (an arch
   set, a linker flag, a base-image bump) is first built, linked and **run on a GPU** on the maintainer's box
-  (`scripts/build-containers.sh --rocm 10.2 --targets server`, then a `llama-cli`/`llama-server` smoke in the
+  (`scripts/build-containers.sh`, which builds the one `full` image, then a `llama-cli`/`llama-server` smoke in the
   image), and only then tagged.  The tag is the handoff, not the experiment: r400 lost a day to four image
   restarts whose only new information was a linker error the local build would have shown in one run.
 - **off-host image build** → the `radiance` watcher (`scripts/container-watch.sh`)
@@ -343,7 +353,7 @@ packaging stays in CI:
   rebuild the unlabelled images (r222 did exactly this).
 - **a release is only finished when the images RESOLVE** — a push's exit status is not proof.
   `scripts/build-containers.sh --verify-only` asks the registry about every tag the release owes and
-  fails on a missing tag **or** on a moving tag (`latest`, `rocm-<line>`, `server-rocm-<line>`, …) that
+  fails on a missing tag **or** on a moving tag (`latest`, `rocm-<line>`, `full-rocm-<line>`, …) that
   still carries the *previous* release's digest.  Run it from anywhere after the worker reports
   `pushed` (anonymous read works, the package is public): it needs only `skopeo`, or `curl` + `jq` for
   ghcr.io.  `--push` runs the same check itself and now FAILS the push step if a tag does not resolve,
@@ -391,7 +401,7 @@ To cut a release after a re-base or a block amendment:
 # "Offload the image build to a worker").  Prove the recipe HERE first, on one
 # target and one line before the full run, and run the built image on a GPU:
 # the worker only ever sees the tag.
-./scripts/build-containers.sh --rocm 10.2 --targets server      # the smoke: it must LINK
+./scripts/build-containers.sh                                    # the smoke: it must LINK
 ./scripts/build-containers.sh --push --prune           # then the release build (10.2 only)
 
 # freeze it: annotated tag on the commit that carries this release.json
@@ -450,7 +460,7 @@ gh auth token | podman login ghcr.io -u stew675 --password-stdin
                                                            # moving tags carry this release (exit 1 if not)
 
 # fast smoke: one ROCm line, one GPU arch, one target, no push
-./scripts/build-containers.sh --rocm 10.2 --arch gfx1201 --targets server
+./scripts/build-containers.sh --arch gfx1201                      # one-arch smoke of the published image
 ```
 
 `--src DIR` overrides the build-context tree (default `$HOME/llama-src`);

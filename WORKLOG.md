@@ -63,6 +63,31 @@ Also owed: the `WORKLOG` day roll-over (this file holds both days for now; the 2
 `archive/worklog/WORKLOG-20261201.md` and the index gains its row -- the file's index sits mid-file with
 orphaned prose after it, so the move needs care), and the release tag.
 
+### Three libraries open at once is FINE -- it is the CLOSE that breaks (measured 2026-12-02)
+
+The question a 3-architecture box asks ("gfx1151 + gfx1100 + gfx1201 in one machine") is now measured
+directly: three *distinct* per-arch libraries, all three opened and **none closed**, run the 4B Q8_0 greedy arm
+with `rc=0`, no `invalid device function` and no assert, and the **same text hash** as the one-library arm
+(`334147a4b3a3`).  Together with the negative arm of the same night (three opened-and-closed -> `invalid device
+function` naming the *correct* library) this pins the failure on the unregister, and it makes the probe design
+sufficient: on such a box the probe names all three, all three match, all three are opened, none is rejected.
+Honest limit: this box has one GPU, so the two extra modules registered but served no device -- three
+architectures each *serving* their own GPU is still the unproven union arm (`gate-arch-variants.sh` arm 5).
+
+### ONE image is published: `full` (the maintainer's ruling, 2026-12-02)
+
+`full`/`light`/`server` shared **8 of their 10 layers** -- compressed: `full` 10.72 GiB, `light` and `server`
+10.00 GiB each -- so shipping one costs ~0.72 GiB less than three and removes the "which do I need?" question.
+`full` now carries every binary *and* the Python tooling with **`llama-server` as its entrypoint**, so a server
+user's invocation is unchanged (`docker run <image> -m model ...`) and anything else is one `--entrypoint` away
+(`/app/llama-cli`, or `/app/tools.sh --convert`).  Published **10.67 GiB compressed / 10 layers** (the plain
+`libggml-hip.so` that `cp build/bin/*` used to drag in is removed -- 388 MB of dead weight and a second,
+never-chosen candidate), digest `sha256:8619e4c4b834` on all six tags, and the pulled image was run here on its
+**default** invocation: `docker run ghcr.io/.../rocm-10.2 -m <4B> ...` -> health 200 and
+`' Paris.\nA. True\nB. False\nAnswer'`, no kernel errors.  `build-containers.sh` defaults to `--targets full` and the
+moving aliases (`rocm-10.2`, `latest`) belong to it; `light`/`server` remain buildable on request but are no
+longer published.
+
 ### ROCm 7.14.1 is RETIRED (the maintainer's ruling, 2026-12-02)
 
 The published line is **10.2 only**.  A cold image build on the worker paid two full 8-arch compiles per

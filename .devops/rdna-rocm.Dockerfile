@@ -240,6 +240,7 @@ RUN mkdir -p /app/lib \
 
 RUN mkdir -p /app/full \
     && cp build/bin/* /app/full \
+    && rm -f /app/full/libggml-hip.so* \
     && cp *.py /app/full \
     && cp -r conversion /app/full \
     && cp -r gguf-py /app/full \
@@ -287,12 +288,18 @@ RUN apt-get update \
 
 COPY --from=build /app/lib/ /app
 
-### Full
+### Full -- THE ONLY PUBLISHED IMAGE (the maintainer's ruling, 2026-12-02): every binary and the Python
+### conversion tooling, with the SERVER as its entrypoint, so one pull serves both jobs and the invocation a
+### `server` user already has (`docker run <image> -m model ...`) keeps working.  The three targets used to be
+### `full`/`light`/`server`; light and server are still buildable (`--targets "light server"`) but shipping one
+### removes the "which image do I need?" question for ~0.72 GiB, since they share 8 of their layers.
 FROM base AS full
 
 COPY --from=build /app/full /app
 
 WORKDIR /app
+
+ENV LLAMA_ARG_HOST=0.0.0.0
 
 RUN apt-get update \
     && apt-get install -y \
@@ -308,7 +315,12 @@ RUN apt-get update \
     && find /var/cache/apt/archives /var/lib/apt/lists -not -name lock -type f -delete \
     && find /var/cache -type f -delete
 
-ENTRYPOINT ["/app/tools.sh"]
+# the server is the entrypoint (a `server` user's invocation is unchanged); every other tool, and upstream's
+# tools.sh dispatcher, are in /app -- override with `--entrypoint /app/llama-cli` (or `/app/tools.sh --convert`).
+# The probe targets the server's port: upstream's `common_params.port` default is 9931 in this tree.
+HEALTHCHECK CMD [ "curl", "-f", "http://localhost:9931/health" ]
+
+ENTRYPOINT [ "/app/llama-server" ]
 
 ### Light, CLI only
 FROM base AS light

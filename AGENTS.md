@@ -588,8 +588,8 @@ retired from the release so a cold builder pays one line instead of two; `--rocm
 request). So **after pushing a tag nothing else is needed** (the worker picks it up within ~10
 minutes), and **do not run the full two-line image build on the primary box during a release** — it pins
 every core for tens of minutes. This is the *image* build only; the normal source build and the release
-gates stay on the primary box. A fast smoke: `scripts/build-containers.sh --rocm 10.2 --arch gfx1201
---targets server` (no `--push`). Worker one-time setup, the build args, `--prepare-only`, the prune rules
+gates stay on the primary box. A fast smoke: `scripts/build-containers.sh --arch gfx1201` (no `--push`; the default and only published
+target is `full`). Worker one-time setup, the build args, `--prepare-only`, the prune rules
 (prune only what was just built, never the base images or the ccache) and the GHCR retention
 (`scripts/cleanup-ghcr.py`, 7-day window, current tags always kept) are in [`CONTAINERS.md`](CONTAINERS.md).
 

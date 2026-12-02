@@ -32,7 +32,11 @@
 #                      gfx1150/1151, RDNA4 gfx1200/1201 -- issue #404, #158;
 #                      the wider 15-arch matrix does not link, TODO #418; see
 #                      CONTAINERS.md)
-#   --targets "full light server"   image targets to build
+#   --targets "full"   image targets to build.  DEFAULT `full` ONLY (the maintainer's ruling,
+#                      2026-12-02): `full` carries every binary plus the Python tooling with the
+#                      server as its entrypoint, and the three targets shared 8 of their layers,
+#                      so shipping one costs ~0.72 GiB less than three and removes the choice.
+#                      `--targets "light server"` still builds the older shapes on request.
 #   --push             push the built tags to the registry
 #   --prune            after a successful --push, remove the locally built
 #                      images and dangling build layers (the base images and
@@ -78,7 +82,7 @@ LLAMA_DIR="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"
 IMAGE="${CONTAINER_IMAGE:-ghcr.io/stew675/llama-cpp-rdna-boosts}"
 ROCM_LINES="10.2"
 ARCH=""
-TARGETS="full light server"
+TARGETS="full"
 PUSH=0
 PRUNE=0
 CLEANUP=1        # GHCR retention runs on --push; --no-cleanup disables it
@@ -224,12 +228,14 @@ validate_rocm() {
 
 tags_for() { # $1=target  $2=rocm-line
     case "$1" in
-        full)   echo "$IMAGE:full-rocm-$2 $IMAGE:full-rocm-$2-$base $IMAGE:full-rocm-$2-$release" ;;
-        light)  echo "$IMAGE:light-rocm-$2 $IMAGE:light-rocm-$2-$base $IMAGE:light-rocm-$2-$release" ;;
-        server)
-            local t="$IMAGE:server-rocm-$2 $IMAGE:server-rocm-$2-$base $IMAGE:server-rocm-$2-$release $IMAGE:rocm-$2 $IMAGE:rocm-$2-$release"
+        full)
+            # `full` is THE published image (one shape: every binary + the Python tooling, server entrypoint),
+            # so it owns the moving aliases too
+            local t="$IMAGE:full-rocm-$2 $IMAGE:full-rocm-$2-$base $IMAGE:full-rocm-$2-$release $IMAGE:rocm-$2 $IMAGE:rocm-$2-$release"
             [ "$2" = "10.2" ] && t="$t $IMAGE:latest"
             echo "$t" ;;
+        light)  echo "$IMAGE:light-rocm-$2 $IMAGE:light-rocm-$2-$base $IMAGE:light-rocm-$2-$release" ;;
+        server) echo "$IMAGE:server-rocm-$2 $IMAGE:server-rocm-$2-$base $IMAGE:server-rocm-$2-$release" ;;
         *) die "unknown target: $1" ;;
     esac
 }
