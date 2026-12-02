@@ -113,6 +113,16 @@ release and nothing in the delivery needs the older line, so `scripts/build-cont
 line set, so the tag's own default governs; the old 7.14.1 tags age out of `cleanup-ghcr.py`'s window.
 `CONTAINERS.md`, `README.md` and `AGENTS.md` now say 10.2 only, and 10.2 is the toolchain the claims name.
 
+### The recorded tip was the WORKING-CHAIN tip, not the re-cut's (caught by `fork-refresh.sh`)
+
+`release.json.tip` was recorded as `2360427b3` — the tip of `~/llama.cpp`'s working `rdna-boosts` chain, which has
+the right tree but is a commit nobody else can reproduce.  That is trap (a) of AGENTS.md's `.tip` rule, walked
+into.  `scripts/fork-refresh.sh` applied the set at `.base` and printed the canonical tip, `2de7844f7` (tree
+`b9859260b`, the contract), so `release.json` now records that; the images were rebuilt and re-pushed because
+their `org.opencontainers.image.revision` label names `RELEASE_TIP` (the label is the whole point of r222's
+provenance work), and the release tag was re-pointed at the corrected commit — the flow
+`container-watch.sh`'s own notes describe for a tag that lands a trailing record commit.
+
 ### The images
 
 Built and pushed **from this box** (never radiance for this): `--targets "full light server"` at 8 arches,
