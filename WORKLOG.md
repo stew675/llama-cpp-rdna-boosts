@@ -16,6 +16,85 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.010 (release `v18-81a22ceb7-r408`) -- issue #413: r401's per-arch libraries each numbered their devices from their own filtered table, so `--list-devices` read `ROCm0` twice and the second GPU had no name to select; the name now carries the device's PHYSICAL id, and the arch gate gains the arm that places two libraries which both serve a device
+
+`@julianlam` reported that `--list-devices` on r400+ prints `ROCm0` for both of his GPUs (a 760M iGPU, gfx1103, and
+an R9700, gfx1201), where r383 printed `ROCm0` and `ROCm1`, and asked the question that makes it a bug rather than a
+cosmetic one: are the other devices still reachable?  They were not, by name.
+
+### The cause is r401's device-table filter, not the loader
+
+`ggml_cuda_init()` filters the device table to the architectures a per-arch variant library serves (`INVARIANTS.md`
+r401), so a device's index `i` became a position in THAT library's table and `dev_ctx->name = GGML_CUDA_NAME +
+std::to_string(i)` (upstream's line, unchanged since c83ad6d01) restarts at zero in every library.  Two libraries
+in one process therefore both publish `ROCm0`, and `ggml_backend_dev_by_name()` returns the FIRST match:
+`-dev ROCm0` resolved to the first-loaded library's GPU whatever the user meant, and on a box with one device per
+architecture the other card had no name at all -- the reporter's shape fails with
+`error while handling argument "-dev": invalid device: ROCm1` and exit 1.  `-sm tensor`/`layer` without `-dev` still
+used every device (they index `ggml_backend_dev_get()`), which is why a 3-device arm here looked healthy.  A second,
+quieter consumer is the model loader's `ctx_key_comparator`, which separates two buffer types that share a name by
+comparing their DEVICES' names -- two devices with one name share a loader context, and that file's own comment says
+what it costs.
+
+### The change (a block `0001` amendment: one expression, no new block, no env var)
+
+`dev_ctx->name` now uses `info.devices[i].physical_device`, the HIP ordinal within the visible set -- the numbering
+`HIP_VISIBLE_DEVICES` and `rocm-smi` use.  It equals `i` whenever one library serves the whole table, so a plain
+source build's names do not move (verified on the canonical single-library build: still `ROCm0`/`ROCm1`/`ROCm2`),
+and a `GGML_CUDA_DEVICES` virtual device keeps the position-based name because it shares its physical GPU with its
+siblings.  There is no behaviour change beyond the names, and no kernel is touched (`INVARIANTS.md` r408).
+
+### Reproduction, obtained (the reporter's shape, built here)
+
+The delivery image carries no library for this box's iGPU arch (gfx1036 is not in `ROCM_DOCKER_ARCH`), which is why
+no release ever showed the defect here, so the reproducer is a `GGML_BACKEND_DL=ON` build with a second variant
+library built for the iGPU: `libggml-hip-gfx1201.so` (the cards) beside `libggml-hip-gfx1036.so`, both from this
+tree.  Pre-fix `--list-devices` reads exactly the reporter's shape:
+
+```
+  ROCm0: AMD Radeon Graphics (gfx1036) (46819 MiB, 46815 MiB free)
+  ROCm0: AMD Radeon AI PRO R9700 (gfx1201) (32624 MiB, 32552 MiB free)
+  ROCm1: ... R9700 ...
+  ROCm2: ... R9700 ...
+```
+
+and post-fix the iGPU keeps its HIP ordinal here (device 3) while the cards keep 0-2 -- on the reporter's box the
+iGPU is HIP 0, so he reads `ROCm0` (iGPU) and `ROCm1` (R9700), i.e. the r383 behaviour, with both selectable.
+
+### The instrument: `scripts/gate-arch-variants.sh` arm 6 (new), and a vacuous arm fixed
+
+None of the existing arms could see this: they place the local library plus a FOREIGN arch's library, and the
+foreign one serves nothing here (that is arm 3's non-vacuity check).  **Arm 6** places two libraries that BOTH serve
+a device -- the local arch's plus a second VISIBLE architecture's (`--second-lib`/`--second-arch`, or a
+`libggml-hip-gfx*.so` sitting in the build's `bin/`) -- and requires every listed device name to be unique and each
+one to be accepted by `-dev <name> --list-devices`.  Its failure message names the duplicates.  Negative test: the
+pre-fix libraries fail it with `duplicate device name(s) 'ROCm0'`; the fixed pair passes with
+`ROCm3,ROCm0,ROCm1,ROCm2`.  A SKIP (no library in the build serves a second visible arch) is never a PASS, like the
+union arm.
+
+While writing it, **arm 5 was found to be vacuous since r401**: it read the device count under
+`HIP_VISIBLE_DEVICES=` (an EMPTY value), which ROCr reads as *no devices* -- `HIP_VISIBLE_DEVICES= llama-cli
+--list-devices` reports `ROCm error: no ROCm-capable device is detected` -- so it counted 0 devices on every box and
+SKIPped itself unconditionally.  It now uses `env -u HIP_VISIBLE_DEVICES` and reads 3 here (still a SKIP, for its
+own reason: it cannot establish the architectures).
+
+Two small things fixed on the way: `scripts/README.md` had no row for this gate at all (it is gate 01 in
+`MANIFESTS.md`), and `.github/workflows/release.yml`'s release-note template still advertised **ROCm 7.14.1 / 10.2**
+as two published image lines, which r402 retired to 10.2 only.
+
+### Gate table (r408)
+
+| gate | result |
+|---|---|
+| `scripts/gate-arch-variants.sh --build build-dl413 --second-lib <gfx1036 lib>` | **PASS** arms 1 (match-only), 2 (mixed libraries), 3 (**foreign-only non-vacuity: 0 devices**), 4 (plain-name fallback) and **6** (`4 device(s) over 2 arch libraries (gfx1201 + gfx1036), every name unique and selectable: ROCm3,ROCm0,ROCm1,ROCm2`); arm 2c SKIP (no census line at `-lv 4`, as its header documents); arm 5 SKIP (union needs a mixed-arch box, never PASSed unproven).  **Negative test: the pre-fix libraries FAIL arm 6** (`duplicate device name(s) 'ROCm0'`) with arms 1-4 still PASS, i.e. the arm grades the naming and nothing else |
+| whole-set `all` build at the re-cut chain (tree `d41daf941`) | **green** (`scripts/fork-refresh.sh --build --gates`) |
+| coherence, 4B Q8_0 `-sm tensor` 1 GPU and 3 GPU | `6e7ad68862c7` on both, **byte-identical pre-fix vs post-fix** (the DL pair, same binary) and equal to the canonical build's 1-GPU hash |
+| `scripts/gate-prefill-logits.sh` (canonical 27B Q8_0 point) | **PASS 0.000000 / 100.000 %**, journal clean |
+| `scripts/validate-set.sh` | **GREEN**: fresh-tarball strict apply, tree `d41daf941`, 19 default + 2 optional patches and their sha256, both optional artifacts alone (`88aa4036b` / `17487c138`) and cumulative (`b373f184b`), conflict-marker scan, Windows/portability (2120 files + inserted lines), credit (**24 handles, 56 rows, 0 debt**), system-header closure, tree hygiene, block closure **0 violations / CLOSED**, r407 -> r408 reconciliation **0 unexplained** (2156 files, 211 defines, 523 envs, 13 options) |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** (2 artifacts, cumulative tree `b373f184b`, `all` target, 8 s) -- owed because block `0001`'s amendment is in `ggml-cuda.cu`, which `0100` patches |
+| `check-shlib-symbols.sh` / `check-gen-docs.sh` / `check-credit.sh` | **29/29** libraries resolve; generated docs match at `77cbfbd1e`; credit green (0 debt) |
+| **not run, with the reason** | the MTP four-axis protocol, `llama-batched-bench -npl 1,4,8`, and the kernel/fusion/FA/GDN block gates: **no kernel, fusion, scheduler path, CLI option or runtime policy changed** -- a host-side device-name string, proven answer-neutral by the KLD point and the byte-identical text |
+
 ## 261202.009 (release `v18-81a22ceb7-r407`) -- published: tag, four assets, both CI runs green, the fork tip read back and the container images 6/6 on the first worker attempt; issue #398 answered and closed
 
 **The release.** `v18-81a22ceb7-r407` on commit `69f6d271`, tree `82828b42c`, fork tip `3c19c1b7a` (the canonical

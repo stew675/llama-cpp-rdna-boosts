@@ -35,9 +35,19 @@
 #   arm 4 `plain`         no variants, the plain `libggml-hip.so`:  1 device and text hash H (upstream's
 #                         fallback path, i.e. a normal source build, is untouched)
 #   arm 5 `union`         needs TWO supported GPU architectures in one box; SKIPPED (never PASSed) without one
+#   arm 6 `names`         two libraries that BOTH serve a device here (the local arch plus a second
+#                         VISIBLE arch, e.g. an iGPU beside the cards): every device name must be UNIQUE
+#                         across the two registries and selectable with `-dev`.  Issue #413: a per-arch
+#                         library renumbers the devices it serves from zero, so two libraries in one
+#                         process both reported `ROCm0` and `ggml_backend_dev_by_name()` (FIRST match) made
+#                         the second library's first device unreachable.  SKIPPED (never PASSed) when no
+#                         library in the build serves a second visible architecture.  A GGML_CUDA_DEVICES
+#                         emulation is out of scope by design: a virtual device shares its physical GPU
+#                         and keeps a position-based name on purpose.
 #
 # USAGE
 #   ./scripts/gate-arch-variants.sh [--build DIR] [--foreign-lib PATH] [--foreign-arch ARCH]
+#                                  [--second-lib PATH] [--second-arch ARCH]
 #                                  [--model FILE] [--devices N] [--gpu N] [--keep]
 #     --build DIR       a GGML_BACKEND_DL=ON build tree (default ~/llama.cpp/build-dl).  The local arch is
 #                       read from the build's own compile line, never assumed.
@@ -46,6 +56,15 @@
 #                         BUILD_DIR=build-gfx1100 EXTRA_CMAKE_FLAGS='-DGPU_TARGETS=gfx1100 -DAMDGPU_TARGETS=gfx1100' \
 #                           ~/bin/build-llama-rocm
 #     --foreign-arch    that library's arch (default: from its file name, else gfx1100)
+#     --second-arch     arm 6's library arch when its file name carries no `gfx` token
+#     --second-lib      a `libggml-hip*.so` for the SECOND arch arm 6 uses, when that arch's library lives
+#                       outside the build's bin/ (arm 6 otherwise scans $BUILD/bin for a `libggml-hip-gfx*.so`
+#                       other than the local arch).  The arch comes from the file name, or from --second-arch
+#                       for a plainly named library (a source build names it `libggml-hip.so`).  Build the
+#                       iGPU's library from the same tree with:
+#                         BUILD_DIR=build-gfx1036 FA_QUANTS='f16-f16' \
+#                           EXTRA_CMAKE_FLAGS='-DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON \
+#                             -DGPU_TARGETS=gfx1036 -DAMDGPU_TARGETS=gfx1036' ~/bin/build-llama-rocm
 #     --model FILE      model for the text arms (default: $MODEL, else the 4B Q8_0 under /llm/models)
 #     --devices N       devices the local arm expects (default 1); the gate pins HIP_VISIBLE_DEVICES
 #     --gpu N           which HIP device ordinal to pin (default 0)
@@ -63,6 +82,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$HOME/llama.cpp/build-dl"
 FOREIGN_LIB=""
 FOREIGN_ARCH=""
+SECOND_ARG=""
+SECOND_ARCH_ARG=""
 MODEL="${MODEL:-}"
 DEVICES=1
 GPU=0
@@ -78,6 +99,8 @@ while [ $# -gt 0 ]; do
         --build)        BUILD="$2"; shift 2 ;;
         --foreign-lib)  FOREIGN_LIB="$2"; shift 2 ;;
         --foreign-arch) FOREIGN_ARCH="$2"; shift 2 ;;
+        --second-lib)   SECOND_ARG="$2"; shift 2 ;;
+        --second-arch)  SECOND_ARCH_ARG="$2"; shift 2 ;;
         --model)        MODEL="$2"; shift 2 ;;
         --devices)      DEVICES="$2"; shift 2 ;;
         --gpu)          GPU="$2"; shift 2 ;;
@@ -150,6 +173,15 @@ devices() { # $1 = log file; how many ROCm devices llama-cli enumerates
 }
 enumerate() { # $1 = log file
     HIP_VISIBLE_DEVICES="$GPU" timeout 600 "$WORK/llama-cli" --list-devices > "$1" 2>&1
+}
+# every VISIBLE device, for the two-registry arms.  `env -u`, never `HIP_VISIBLE_DEVICES=`: an EMPTY value
+# means "no devices" to ROCr (`ROCm error: no ROCm-capable device is detected`), so the empty form made the
+# old arm 5 read 0 devices on every box and skip itself unconditionally (found while writing arm 6).
+enumerate_all() { # $1 = log file
+    env -u HIP_VISIBLE_DEVICES timeout 600 "$WORK/llama-cli" --list-devices > "$1" 2>&1
+}
+dev_names() { # $1 = a --list-devices log -> one device name per line
+    awk '/^[[:space:]]*ROCm[0-9]+:/ { n = $1; sub(/:$/, "", n); print n }' "$1"
 }
 generate() { # $1 = log file
     HIP_VISIBLE_DEVICES="$GPU" timeout 600 "$WORK/llama-cli" \
@@ -233,12 +265,77 @@ else
 fi
 
 # ---- arm 5: the union (needs two architectures in one box) ------------------------------------
-all="$(HIP_VISIBLE_DEVICES= "$WORK/llama-cli" --list-devices 2>/dev/null | grep -cE '^[[:space:]]*ROCm[0-9]+:')"
+enumerate_all "$WORK/a5.dev"
+all="$(devices "$WORK/a5.dev")"
 if [ "${all:-0}" -ge 2 ]; then
     echo "  SKIP arm 5 union: $all device(s) visible, but this gate cannot establish which ARCHITECTURES they are;"
     echo "         a mixed-arch box is needed to prove the union (two registries, both GPUs used) -- not PASSed unproven"
 else
     echo "  SKIP arm 5 union: one GPU on this box -- the union path needs two architectures (never PASSed unproven)"
+fi
+
+# ---- arm 6: two libraries that BOTH serve a device (issue #413) --------------------------------
+# Place two variant libraries whose architectures are both present here and require the device NAMES to be
+# unique and selectable.  Before the fix each library numbered its served devices from its own filtered
+# table, so both reported `ROCm0`: the reporter's `ROCm0: ... 760M` beside `ROCm0: ... R9700`, with
+# `ggml_backend_dev_by_name()`'s first-match rule making the second library's first device unreachable
+# (`-dev ROCm1` -> "invalid device" on a box with one card per architecture).
+second_try=()
+if [ -n "$SECOND_ARG" ]; then
+    second_try=( "$SECOND_ARG" )
+else
+    for cand in "$BIN"/libggml-hip-gfx*.so; do
+        [ -f "$cand" ] || continue
+        a="$(basename "$cand" | grep -oE 'gfx[0-9]+' | head -1)"
+        [ -n "$a" ] && [ "$a" != "$LOCAL_ARCH" ] && second_try+=( "$cand" )
+    done
+fi
+SECOND_LIB=""
+SECOND_ARCH=""
+for cand in "${second_try[@]:-}"; do
+    [ -f "$cand" ] || continue
+    a="$(basename "$cand" | grep -oE 'gfx[0-9]+' | head -1)"
+    [ -n "$a" ] || a="$SECOND_ARCH_ARG"
+    [ -n "$a" ] || continue
+    rm -f "$WORK"/libggml-hip*
+    cp -P "$cand" "$WORK/libggml-hip-$a.so"
+    enumerate_all "$WORK/a6.cand"
+    if [ "$(devices "$WORK/a6.cand")" -ge 1 ]; then
+        SECOND_LIB="$cand"; SECOND_ARCH="$a"
+        break
+    fi
+done
+if [ -z "$SECOND_LIB" ]; then
+    echo "  SKIP arm 6 names: no library in this build serves a SECOND architecture visible on this box"
+    echo "         (build one for the iGPU's arch, or pass --second-lib) -- never PASSed unproven"
+else
+    rm -f "$WORK"/libggml-hip*
+    cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+    cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    enumerate_all "$WORK/a6.dev"
+    n6="$(devices "$WORK/a6.dev")"
+    names6="$(dev_names "$WORK/a6.dev")"
+    nnames6="$(printf '%s\n' "$names6" | grep -c . )"
+    dupes6="$(printf '%s\n' "$names6" | sort | uniq -d | tr '\n' ' ')"
+    if [ "$n6" -lt 2 ]; then
+        fail "arm 6 names: $n6 device(s) with two served-arch libraries placed -- vacuous, it cannot grade names"
+    elif [ -n "$dupes6" ]; then
+        fail "arm 6 names: duplicate device name(s) '$dupes6' -- two libraries number their devices from their own table position, so those devices cannot be selected by name (issue #413)"
+    elif [ "$nnames6" -ne "$n6" ]; then
+        fail "arm 6 names: $n6 device(s) but $nnames6 name(s) parsed out of $WORK/a6.dev"
+    else
+        unselectable=""
+        for nm in $names6; do
+            env -u HIP_VISIBLE_DEVICES timeout 600 "$WORK/llama-cli" -dev "$nm" --list-devices > "$WORK/a6.$nm.log" 2>&1 \
+                || unselectable="$unselectable $nm"
+        done
+        if [ -n "$unselectable" ]; then
+            fail "arm 6 names: -dev rejects$unselectable -- a device that cannot be named is unreachable"
+        else
+            echo "  PASS arm 6 names: $n6 device(s) over 2 arch libraries ($LOCAL_ARCH + $SECOND_ARCH),"
+            echo "       every name unique and selectable: $(echo $names6 | tr ' ' ',')"
+        fi
+    fi
 fi
 
 echo
@@ -247,4 +344,5 @@ if [ "$FAILED" -ne 0 ]; then
     exit 1
 fi
 echo "OK: arch variants -- one library per arch, the device table excludes foreign devices, the loader opens"
-echo "    only what the arch probe asks for, and the plain-name fallback still works."
+echo "    only what the arch probe asks for, the plain-name fallback still works, and two libraries that serve"
+echo "    devices side by side expose unique, selectable device names."

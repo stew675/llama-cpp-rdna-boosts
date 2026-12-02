@@ -47654,7 +47654,7 @@ index 000000000..ad0d3c6df
 +void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
 +size_t ggml_cuda_slab_seed_floor(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8bae60133..da809a712 100644
+index 8bae60133..82ef3b5ff 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,5 +1,6 @@
@@ -58257,7 +58257,7 @@ index 8bae60133..da809a712 100644
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
-@@ -4874,6 +13286,20 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -4874,11 +13286,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
              const bool virtual_devices = info.device_count > info.physical_device_count;
  
              for (int i = 0; i < info.device_count; i++) {
@@ -58278,7 +58278,24 @@ index 8bae60133..da809a712 100644
                  const int physical_id = info.devices[i].physical_device;
  
                  ggml_backend_cuda_device_context * dev_ctx = new ggml_backend_cuda_device_context;
-@@ -4926,6 +13352,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+                 dev_ctx->device = i;
+-                dev_ctx->name = GGML_CUDA_NAME + std::to_string(i);
++                // Name the device after its PHYSICAL id, never after this library's table position: the
++                // per-arch filter above makes a variant library renumber the devices it serves from zero,
++                // so two libraries in one process both reported "ROCm0" (issue #413: `ROCm0: ... 760M`
++                // beside `ROCm0: ... R9700`).  A name is how a user picks a device (`-dev ROCm1`) and
++                // `ggml_backend_dev_by_name()` returns the FIRST match, so the collision pinned every
++                // `-dev ROCm0` to the first library's GPU and left the first device of every other
++                // library with no name of its own to address.  `physical_device` is the HIP ordinal
++                // within the visible set (what HIP_VISIBLE_DEVICES and rocm-smi number) and equals `i`
++                // whenever one library serves the whole table, so a plain source build's names do not
++                // move.  A virtual device (GGML_CUDA_DEVICES emulation) shares its physical GPU, so it
++                // keeps a position-based name to stay distinct from its siblings.
++                dev_ctx->name = GGML_CUDA_NAME + std::to_string(virtual_devices ? i : physical_id);
+                 dev_ctx->description = ggml_cuda_device_description(i);
+ 
+                 char pci_bus_id[32] = {};
+@@ -4926,6 +13363,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
          return nullptr;
      }
  
@@ -58303,7 +58320,7 @@ index 8bae60133..da809a712 100644
      ggml_backend_t cuda_backend = new ggml_backend {
          /* .guid    = */ ggml_backend_cuda_guid(),
          /* .iface   = */ ggml_backend_cuda_interface,
-@@ -4936,4 +13380,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4936,4 +13391,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      return cuda_backend;
  }
  

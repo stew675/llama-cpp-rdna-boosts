@@ -5473,3 +5473,40 @@ GitHub issue #400.
 
 **Record.** `DIAGNOSTIC.md` §38 (`MOE_GATHER_MASK_FINE`), `scripts/gate-gather-mask.sh`, `patches/README.md`
 block `0012`, `CONTRIBUTORS.md` (@DanoPTT), `WORKLOG.md` 261202.008, GitHub issue #398.
+
+## r408 (2026-12-02, issue #413, `WORKLOG.md` 261202.010) — a device NAME is an index space, so a per-arch library must not number its devices from its own filtered table
+
+1. **The per-arch split (r401) made `GGML_CUDA_NAME + std::to_string(i)` collide.**  `ggml_cuda_init()` filters the
+   device table to the architectures a variant library serves, so `i` is a position in THAT library's table and
+   every library numbers its served devices from zero.  A box with two served architectures therefore lists e.g.
+   `ROCm0: AMD Radeon Graphics (gfx1036)` beside `ROCm0: AMD Radeon AI PRO R9700 (gfx1201)`: the reporter's
+   output, and on this box reproduced exactly with a `libggml-hip-gfx1036.so` next to the `gfx1201` library (the
+   iGPU is not in the delivery image's arch list, which is why no release showed it here).
+2. **It is not cosmetic — the name is the only handle a user has.**  `ggml_backend_dev_by_name()` returns the
+   FIRST match over `ggml_backend_dev_get()`, so every `-dev ROCm0` resolved to the first library's GPU and on a
+   box with one device per architecture the second one had no name at all: `-dev ROCm1` fails with
+   `error while handling argument "-dev": invalid device: ROCm1` (exit 1) while `-dev ROCm0` silently picks the
+   other GPU.  `-sm tensor`/`layer` without `-dev` still used every device (they index `ggml_backend_dev_get()`),
+   which is why a 3-device arm on this box looked fine.  A second, quieter consumer is the model loader's
+   `ctx_key_comparator`, which breaks a tie between two buffer types that share a name by comparing their DEVICES'
+   names — two devices with one name share a loader context, and the file's own comment says what that costs
+   (every device's host tensors land in the first one's buffer).
+3. **Name the device after `physical_device`, never after `i`.**  `info.devices[i].physical_device` is the HIP
+   ordinal *within the visible set* — the numbering `HIP_VISIBLE_DEVICES` and `rocm-smi` use — and it equals `i`
+   whenever one library serves the whole table, so a plain source build's names do not move (verified: the
+   canonical single-library build still reads `ROCm0`/`ROCm1`/`ROCm2`).  A **virtual** device
+   (`GGML_CUDA_DEVICES` emulation) shares its physical GPU with its siblings, so it keeps the position-based name
+   to stay distinct; that layout is a diagnostic, and a per-arch library plus virtual emulation is the one
+   combination this rule does not make unique.
+4. **A gate arm has to place two libraries that BOTH serve a device.**  The existing arms place the local library
+   plus a FOREIGN arch's library, and the foreign one serves nothing here (that is arm 3's non-vacuity check), so
+   none of them could see this: `scripts/gate-arch-variants.sh` arm 6 places the local arch's library and a second
+   VISIBLE architecture's library, then requires the listed names to be unique and each one to be accepted by
+   `-dev`.  Negative test: the same arm on the pre-fix libraries fails with `duplicate device name(s) 'ROCm0'`.
+5. **An empty `HIP_VISIBLE_DEVICES` means NO devices, not all of them.**  `HIP_VISIBLE_DEVICES= cmd` makes ROCr
+   report `ROCm error: no ROCm-capable device is detected` (measured here), so a gate that wants "every visible
+   device" must use `env -u HIP_VISIBLE_DEVICES`.  Arm 5 of the same gate had the empty form, which made it read
+   0 devices and SKIP itself on every box since r401 — a vacuous arm that never failed, found while writing arm 6.
+
+**Record.** `patches/README.md` block `0001`; `scripts/gate-arch-variants.sh` (arm 6); `CONTRIBUTORS.md`
+(issue #413, @julianlam); `WORKLOG.md` 261202.010; GitHub issue #413.

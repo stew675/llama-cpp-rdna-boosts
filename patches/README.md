@@ -239,7 +239,20 @@ That is upstream's own variant mechanism (`libggml-cpu-<isa>.so` works this way)
 which is what lets a server use three architectures at once without opening the other five libraries.
 
 **Gate** `scripts/gate-arch-variants.sh` (arms: match-only, mixed libraries, foreign-only **non-vacuity**, the
-plain-name fallback; the union arm needs a mixed-arch box and is never PASSed without one).
+plain-name fallback, and — since r408 — **arm 6: two libraries that both serve a device**, whose device names
+must be unique and each one selectable with `-dev`; the union arm needs a mixed-arch box and is never PASSed
+without one).
+
+**r408: a device is named after its PHYSICAL id, not its position in a variant library's filtered table
+(issue #413).**  r401 had each per-arch library renumber the devices it serves from zero, so two libraries in
+one process both reported `ROCm0` (`ROCm0: ... 760M` beside `ROCm0: ... R9700` in the report).  A name is the
+only handle a user has: `ggml_backend_dev_by_name()` takes the FIRST match, so `-dev ROCm0` always picked the
+first library's GPU and on a one-device-per-architecture box `-dev ROCm1` failed with `invalid device`; the
+loader's `ctx_key_comparator` also separates two buffer types sharing a name by comparing their devices' names.
+`dev_ctx->name` now uses `info.devices[i].physical_device` (the HIP ordinal within the visible set, identical to
+`i` whenever one library serves the whole table, so a source build's names do not move) and a `GGML_CUDA_DEVICES`
+virtual device keeps its position-based name because it shares its physical GPU.  No env var, no behaviour
+change beyond the names.  `INVARIANTS.md` r408.
 
 **r403: the arch-variant loader's `path::native()` was used as a narrow string, and a HIP cold build now starts
 its long poles first.**  Two delivery-level (not feature) changes to this block's scaffolding:
@@ -275,7 +288,8 @@ wave64 arm — so it is carry-only content whose owner is this block by its file
 `gate-node-budget.sh`, `check-shlib-symbols.sh`, `check-gpu-faults.sh`, `gate-prefill-logits.sh` where a kernel moved.
 
 **Credit** @briansp2020 (the scheduler/slab/offload series, the Windows host-memory work), @DanoPTT (the reports
-behind the r369 transport), @Nyshone (issue #409: the Windows `path::native()` build stop).
+behind the r369 transport), @Nyshone (issue #409: the Windows `path::native()` build stop), @julianlam (issue #413:
+the duplicate device names the per-arch split introduced).
 
 ### `0002` — F1 · the hybrid HIP all-reduce
 *+1679 / −6 · 3 files · absorbed r382 01 (51 %)*
