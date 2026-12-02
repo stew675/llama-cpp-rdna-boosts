@@ -20,12 +20,16 @@
 #   2. shallow-download upstream llama.cpp at release.json.base (codeload
 #      tarball by SHA -- no full history; `git add -A -f` so upstream-tracked
 #      files that match .gitignore are kept and the base tree is canonical),
-#   3. apply the DEFAULT set (patches/0000-0015 then patches/0300) with
+#   3. apply the DEFAULT set (patches/00xx then patches/03xx) with
 #      scripts/apply-all.sh (strict `git am`) and assert the applied tree ==
 #      release.json.tree; the optional 01xx artifacts are NOT applied,
-#   4. build the full / light / server images against ROCm 7.14.1 and 10.2
-#      (both -full base).  ROCm 7.2 (-complete) is slower and remains
-#      requestable via the dispatch input.
+#   4. build the ONE published image (`full`: every binary with
+#      `llama-server` as its entrypoint, plus the Python tooling) against
+#      ROCm 10.2, the only published line -- 7.14.1 is retired from the
+#      release (r401) and 7.2 remains requestable via the dispatch input.
+#      The `light` and `server` targets still exist in the Dockerfile but
+#      are not published: three targets shared 8 of their 10 layers, so
+#      `full` replaces them (CONTAINERS.md, "Images").
 #   5. push to ghcr.io/<owner>/<repo> (nothing is pushed if `push` is unchecked).
 #
 # Reference: upstream llama.cpp's .github/workflows/docker.yml and
@@ -37,9 +41,9 @@ on:
   workflow_dispatch:
     inputs:
       rocm_versions:
-        description: "Space-separated ROCm release lines to build (7.2 is manual-only: it can exceed the 6 h runner timeout)"
+        description: "Space-separated ROCm release lines to build (10.2 is the only published line; 7.14.1 is retired from the release, 7.2 is manual-only: it can exceed the 6 h runner timeout)"
         required: true
-        default: "7.14.1 10.2"
+        default: "10.2"
         type: string
       push:
         description: "Push the built images to GHCR (uncheck for build-only validation)"
@@ -120,7 +124,7 @@ jobs:
         id: m
         shell: bash
         env:
-          REQUESTED: ${{ github.event.inputs.rocm_versions || '7.14.1 10.2' }}
+          REQUESTED: ${{ github.event.inputs.rocm_versions || '10.2' }}
         run: |
           set -euo pipefail
           items='[]'
@@ -212,17 +216,18 @@ jobs:
           image="${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/${GITHUB_REPOSITORY#*/}"
           v="${{ matrix.rocm }}"
           fp="${BASE}"
+          # ONE published image (r401): `full` owns the moving aliases.  The `light` and `server`
+          # targets are still in the Dockerfile, but a tag set for them here would publish names
+          # nothing else uses and that a consumer reads as `manifest unknown` (issue #364).
+          full="${image}:full-rocm-${v},${image}:full-rocm-${v}-${fp},${image}:rocm-${v}"
+          if [ "$v" = "10.2" ]; then
+            full="${full},${image}:latest"
+          fi
           {
             echo "image=$image"
-            echo "full=${image}:full-rocm-${v},${image}:full-rocm-${v}-${fp}"
-            echo "light=${image}:light-rocm-${v},${image}:light-rocm-${v}-${fp}"
+            echo "full=$full"
             echo "cache=${image}:buildcache-rocm-${v}"
           } >> "$GITHUB_OUTPUT"
-          server="${image}:server-rocm-${v},${image}:server-rocm-${v}-${fp},${image}:rocm-${v}"
-          if [ "$v" = "10.2" ]; then
-            server="${server},${image}:latest"
-          fi
-          echo "server=$server" >> "$GITHUB_OUTPUT"
 
       - name: Get build date
         id: date
@@ -247,44 +252,3 @@ jobs:
             APP_REVISION=${{ needs.prepare.outputs.base }}
           cache-from: type=registry,ref=${{ steps.tags.outputs.cache }}
           cache-to: type=registry,ref=${{ steps.tags.outputs.cache }},mode=max
-
-      - name: Build and push light image
-        uses: docker/build-push-action@v6
-        with:
-          context: llama-src
-          file: .devops/rdna-rocm.Dockerfile
-          target: light
-          platforms: linux/amd64
-          provenance: false
-          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
-          tags: ${{ steps.tags.outputs.light }}
-          build-args: |
-            ROCM_VERSION=${{ matrix.rocm_version }}
-            AMDGPU_VERSION=${{ matrix.rocm_version }}
-            ROCM_IMAGE_SUFFIX=${{ matrix.rocm_suffix }}
-            BUILD_DATE=${{ steps.date.outputs.value }}
-            APP_VERSION=${{ needs.prepare.outputs.base }}
-            APP_REVISION=${{ needs.prepare.outputs.base }}
-          cache-from: type=registry,ref=${{ steps.tags.outputs.cache }}
-          cache-to: type=registry,ref=${{ steps.tags.outputs.cache }},mode=max
-
-      - name: Build and push server image
-        uses: docker/build-push-action@v6
-        with:
-          context: llama-src
-          file: .devops/rdna-rocm.Dockerfile
-          target: server
-          platforms: linux/amd64
-          provenance: false
-          push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
-          tags: ${{ steps.tags.outputs.server }}
-          build-args: |
-            ROCM_VERSION=${{ matrix.rocm_version }}
-            AMDGPU_VERSION=${{ matrix.rocm_version }}
-            ROCM_IMAGE_SUFFIX=${{ matrix.rocm_suffix }}
-            BUILD_DATE=${{ steps.date.outputs.value }}
-            APP_VERSION=${{ needs.prepare.outputs.base }}
-            APP_REVISION=${{ needs.prepare.outputs.base }}
-          cache-from: type=registry,ref=${{ steps.tags.outputs.cache }}
-          cache-to: type=registry,ref=${{ steps.tags.outputs.cache }},mode=max
-
