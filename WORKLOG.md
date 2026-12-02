@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.009 (release `v18-81a22ceb7-r407`) -- published: tag, four assets, both CI runs green, the fork tip read back and the container images 6/6 on the first worker attempt; issue #398 answered and closed
+
+**The release.** `v18-81a22ceb7-r407` on commit `69f6d271`, tree `82828b42c`, fork tip `3c19c1b7a` (the canonical
+re-cut `scripts/fork-refresh.sh` produced the recorded tip, so the reproducibility contract holds).  Every default
+patch filename is unchanged, `n_blocks` is still 18 and `n_default` 19 with `0300` temporary, and the two optional
+artifacts were re-derived against the new default tree (`0100` -> `c0fc8c4a0`, `0101` -> `1500bb0f8`, cumulative
+`3652b1f93`).  `release.json` carries the new sha256 for all 22 artifacts.
+
+**Published.**
+
+| what | result |
+|---|---|
+| tag `v18-81a22ceb7-r407` -> `69f6d271` (annotated, the release commit; this record commit is separate, as every release does it) | pushed |
+| `Release patch set` (`.github/workflows/release.yml`, run `46929918304`) | **success**, 4 assets: `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS` |
+| `Validate delivery set` on the tag (run `46929918532`) and on `main` (run `46929911129`) | **success** |
+| personal fork `rdna-boosts` | force-with-lease pushed `79f62679b -> 3c19c1b7a`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` reads **3c19c1b7a230db4a5b1684c3f900b10999120655** = `release.json.tip` |
+| container images (`container-watch.sh` on `radiance`) | picked the tag up at 11:00, **pushed 11:07** (attempt 1/3), `scripts/build-containers.sh --verify-only` reads **6/6 PRESENT, every moving tag on this release** (`sha256:8036fa210bcc`), ROCm 10.2 only |
+
+**The issue.** Issue #398 is answered (the fix, the mechanism, the gate, the two questions @DanoPTT asked, and the
+one thing a future re-test should send) and **closed as completed**.  Nothing was filed as a follow-up `TODO`: the
+one open thread from the campaign is their own `NAN_TRACE` tracer, which is their instrument and their offer, and a
+per-node NaN counter is a campaign of its own rather than a debt this release created.
+
 ## 261202.008 (release `v18-81a22ceb7-r407`) -- issue #398: the MoE gather's used-expert bitmap is LOST across one kernel boundary on gfx1201 + Windows, and the gather silently skips ROUTED experts (NaN prefill); the memory type is the fix, it costs nothing here, and the gate pins it
 
 `@DanoPTT` closed a two-week campaign (issues #388, #398) on a NaN prefill: Flash-Next GSQ-RCO IQ3_XXS, gfx1201 on
