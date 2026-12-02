@@ -561,29 +561,22 @@ mixing f16 with bf16 (either direction) is never wanted.
 * The **default** build compiles only the nine DIAGONAL pairs (`ggml/CMakeLists.txt`'s
   `GGML_CUDA_FA_QUANTS` default).  `all` is opt-in, and it enumerates the full 81.
 
-**The BUILD-TIME variant of the same decision (measured 2026-12-01).**  The default is a **patch value**, not a container flag: `ggml/CMakeLists.txt`'s `GGML_CUDA_FA_QUANTS` line is owned
-by blocks `0000`/`0004`, and the delivery widened upstream's **5** pairs (`q4_0`, `q8_0`, `f16`, `bf16`, `f8_e4m3`)
-to **9** by adding `q4_1`, `q5_0`, `q5_1` and `iq4_nl` -- so narrowing it is a RE-CUT (new tree/tag/fork), which is why
-it is an r401 item and not an image-build flag; a container-only `-D` would make the images differ from what a consumer
-gets from the same patches.  **Keep `q4_0`** (upstream compiles it and it is the most-used quantized KV cache); the
-three with no user base are `q4_1`, `q5_0`, `iq4_nl`, and dropping those gives 6 pairs / 63 fewer mma TUs (~9 min CPU
-per arch) while moving the set *towards* upstream.  The default build compiles **9 diagonal
-pairs**, every pair costing 21 `fattn-mma-f16-instance` TUs (189 of the 422) **plus one typed `fattn-tile-instance`**.
-What those actually cost, timed one TU at a time on `gfx1201` (`-O3`, one arch): `fattn-mma-f16-instance-*` **3.6 s**,
-`fattn-tile-instance-bf16-bf16` **98 s**, `mmvf.cu` **257 s**, band/gqa6/`ggml-cuda.cu` 2-9 s.  So the mma family is
-*many but cheap* (~11 min per arch for all 189) and the per-arch heavies are `mmvf.cu` (4.3 min) and the nine typed
-tile instances (~15 min) -- which is why the pair narrowing below is worth ~12 min of CPU per arch, and why "one TU
-per 15 minutes" was a misreading of the wall clock rather than a fact.  Narrowing the
-*compiled default* pair list to **5** -- `f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`; the maintainer's decision
-2026-12-01 is to drop `q4_0`-`q4_0`, `q4_1`-`q4_1`, `q5_0`-`q5_0` **and `iq4_nl`-`iq4_nl`** -- removes **84 mma TUs
-and 4 tile instances**, which the per-TU timings below make **~12 min of CPU per arch** (not the 15 CPU-hours this row
-first claimed: that used a per-TU figure the timing disproved) -- ~30-35 % off a single-arch build and
-~30 min off each container line -- with **no correctness change**: a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` KV cache then takes the
-f16-staging fallback the kernel already has.  That is a *product* decision (which KV widths deserve native FA), not a
-re-cut step, and it is separate from the file prune below -- which is packaging only, because the mixed pairs are
-never compiled by default.  The arm when it is taken: `GGML_CUDA_FA_QUANTS` narrowed on a build, then a decode and a
-prefill arm on a `q4_0` KV cache (native vs the f16 fallback) to record what the fallback costs, plus the ordinary
-coherence and prefill-logit gates.
+**The BUILD-TIME variant is now a DECISION, not a proposal (the maintainer's ruling, 2026-12-01).**  The four FA pairs the
+delivery added on top of upstream -- `q4_0`-`q4_0`, `q4_1`-`q4_1`, `q5_0`-`q5_0`, `iq4_nl`-`iq4_nl` -- are **removed
+from the compiled default**, leaving `f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`.  No further measurement is required to
+justify it: the cost of keeping them is 84 `fattn-mma-f16-instance` TUs plus four typed tile instances on every single
+build, and the benefit is native FA for KV widths with no meaningful user base.  A `q4_0`/`q4_1`/`q5_0`/`iq4_nl` KV
+cache then takes the f16-staging fallback the kernel already has (the same path `-fa off` and the mixed-pair refusals
+already exercise), so **correctness is unchanged**; only the native read for those widths is lost.
+
+It is a `patches/` change -- `ggml/CMakeLists.txt`'s `GGML_CUDA_FA_QUANTS` line is owned by blocks `0000`/`0004`, and
+the delivery widened upstream's five pairs to nine there -- so it lands as the **first change of the next re-cut**
+(new tree, tag, fork refresh), not as a container `-D` (that would make the images differ from a consumer's own build).
+
+**Why it is not in r400.**  Recorded plainly so the next session does not repeat it: r400's image build was restarted
+four times chasing an lld link failure (each restart is a full recompile, ~60 min), and the delivery tree could not be
+touched mid-release.  The lesson is in `#418`'s batching rule.  The pair removal was asked for three times and deferred
+three times; it is now decided.
 
 **Consequence for the proposed change.** Pruning the emitted set to `V ≤ K` (equality allowed) plus
 "an fp operand only pairs with itself" leaves **31 of 81 pairs** → the instance set drops 1987 → ~837 files and
