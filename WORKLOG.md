@@ -49,6 +49,11 @@ Docs: `patches/README.md` block `0006`, `DIAGNOSTIC.md` 10.3 (the switch now nam
 `INVARIANTS.md` r382/r409, `MANIFESTS.md` gate row 06, `archive/work/mmb-mxfp4/` (harness, logs, the contributor's
 tree as it arrived).
 
+**The PR's own tree is record-only.**  The branch arrived as `wip/mmb-mxfp4-r379/` and lives at
+`archive/work/mmb-mxfp4/contributor/` now, beside this campaign's assessment harness and logs, so `wip/` carries no
+promoted campaign and no stub.  Credit is `register` in `CONTRIBUTORS.md` (a layer block's lines are several people's
+work at once, so no trailer is claimed); the submitted patch is kept verbatim as the reproduction.
+
 ## 261202.011 (release `v18-81a22ceb7-r408`) -- published: tag, four assets, three CI runs green, the fork tip read back, and the container images 6/6 after one FORCE_TAG re-run
 
 **The release.** `v18-81a22ceb7-r408` on commit `8c147ec1`, tree `d41daf941`, fork tip
