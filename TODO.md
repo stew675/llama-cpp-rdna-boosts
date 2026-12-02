@@ -561,7 +561,13 @@ mixing f16 with bf16 (either direction) is never wanted.
 * The **default** build compiles only the nine DIAGONAL pairs (`ggml/CMakeLists.txt`'s
   `GGML_CUDA_FA_QUANTS` default).  `all` is opt-in, and it enumerates the full 81.
 
-**The BUILD-TIME variant of the same decision (measured 2026-12-01).**  The default build compiles **9 diagonal
+**The BUILD-TIME variant of the same decision (measured 2026-12-01).**  The default is a **patch value**, not a container flag: `ggml/CMakeLists.txt`'s `GGML_CUDA_FA_QUANTS` line is owned
+by blocks `0000`/`0004`, and the delivery widened upstream's **5** pairs (`q4_0`, `q8_0`, `f16`, `bf16`, `f8_e4m3`)
+to **9** by adding `q4_1`, `q5_0`, `q5_1` and `iq4_nl` -- so narrowing it is a RE-CUT (new tree/tag/fork), which is why
+it is an r401 item and not an image-build flag; a container-only `-D` would make the images differ from what a consumer
+gets from the same patches.  **Keep `q4_0`** (upstream compiles it and it is the most-used quantized KV cache); the
+three with no user base are `q4_1`, `q5_0`, `iq4_nl`, and dropping those gives 6 pairs / 63 fewer mma TUs (~9 min CPU
+per arch) while moving the set *towards* upstream.  The default build compiles **9 diagonal
 pairs**, every pair costing 21 `fattn-mma-f16-instance` TUs (189 of the 422) **plus one typed `fattn-tile-instance`**.
 What those actually cost, timed one TU at a time on `gfx1201` (`-O3`, one arch): `fattn-mma-f16-instance-*` **3.6 s**,
 `fattn-tile-instance-bf16-bf16` **98 s**, `mmvf.cu` **257 s**, band/gqa6/`ggml-cuda.cu` 2-9 s.  So the mma family is
