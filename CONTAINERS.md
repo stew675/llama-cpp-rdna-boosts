@@ -682,6 +682,21 @@ FORCE_TAG=v15-6050b467c-r138 ~/bin/rdna-container-watch.sh
 The primary box can keep using `scripts/build-containers.sh` directly for a manual or
 smoke build; the watcher is only the unattended path.
 
+**A slow image build is not a wedged one, and host `ss` cannot tell you (r408, 2026-12-02).**  The python-tooling
+`RUN` (`pip install -r requirements.txt`) pulls a 190 MB `torch` wheel, and on a slow path it can sit at one log line
+for half an hour.  The build container has its **own network namespace**, so `ss -tnp` on the worker shows no socket
+for the `pip` PID and the build looks stalled; sample the build process's own counters instead:
+
+```bash
+p=$(pgrep -f 'pip install --break-system' | head -1)
+awk 'NR>2 {gsub(":","",$1); print $1, $2}' /proc/$p/net/dev   # rx bytes, sample twice ~15 s apart
+ls -l --time-style=+%H:%M ~/.cache/rdna-containers/build-<tag>.log
+```
+
+A moving rx counter means it is downloading (0.7 MB/s was enough to fit a 190 MB wheel plus a layer commit into
+~30 minutes); a frozen one, with a frozen log mtime, is the real wedge -- kill the tree by PID and re-run the watcher
+with `FORCE_TAG=<tag>`.  Killing a progressing build costs its whole download again.
+
 **A re-pointed release tag must not wedge the watcher (r166, 2026-10-28).**  The release flow tags,
 then lands a trailing record commit and moves the tag onto it, so a tag can legitimately be re-pointed
 after the watcher has already fetched it.  The fetch is therefore `git fetch --tags --force`, and its

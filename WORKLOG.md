@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.011 (release `v18-81a22ceb7-r408`) -- published: tag, four assets, three CI runs green, the fork tip read back, and the container images 6/6 after one FORCE_TAG re-run
+
+**The release.** `v18-81a22ceb7-r408` on commit `8c147ec1`, tree `d41daf941`, fork tip
+`77cbfbd1ed80333f8301ad4d118480059e85964b` (the canonical re-cut `scripts/fork-refresh.sh` produced the recorded
+tip, so the reproducibility contract holds).  Every default patch filename is unchanged, `n_blocks` is still 18 and
+`n_default` 19 with `0300` temporary, and the two optional artifacts were re-derived against the new default tree
+(`0100` -> `88aa4036b`, `0101` -> `17487c138`, cumulative `b373f184b`).  `release.json` carries the new sha256 for
+all 22 artifacts.
+
+| what | result |
+|---|---|
+| tag `v18-81a22ceb7-r408` | created on `8c147ec1`, pushed |
+| GitHub release assets | **4/4**: `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS` (published 18:30:33Z) |
+| `Validate delivery set` (main) | **success** 2m03s |
+| `Validate delivery set` (tag) | **success** 2m53s |
+| `Release patch set` (tag) | **success** 1m35s |
+| fork `rdna-boosts` | `gh api .../branches/rdna-boosts --jq .commit.sha` reads `77cbfbd1ed80333f8301ad4d118480059e85964b` = `.tip` |
+| container images (`--verify-only`) | **6/6 PRESENT**, digest `sha256:5e63bcf4a22f` on `full-rocm-10.2`, `full-rocm-10.2-81a22ceb7`, `full-rocm-10.2-v18-81a22ceb7-r408`, `rocm-10.2`, `rocm-10.2-v18-81a22ceb7-r408` and `latest` -- every moving tag carries this release |
+
+**The image build took one re-run, and the "stall" was a slow download, not a wedge.**  The worker picked the tag up
+at 12:40 and sat in the python-tooling `RUN` (`pip install -r requirements.txt`, the 190.3 MB
+`torch-2.11.0+cpu` wheel from `download.pytorch.org`) for 24 minutes with no new log line; `ss -tnp` on the host
+showed no socket for that PID, so it read as wedged, and the build was killed at 13:04 and re-run with `FORCE_TAG`
+(pushed 13:18).  It was not wedged: the build container has its OWN network namespace, so host `ss` cannot see its
+sockets -- `/proc/<pip pid>/net/dev` read ~10 MB per 15 s (~0.7 MB/s) while it looked idle, i.e. progressing the
+whole time.  The diagnostic is now in `CONTAINERS.md`: judge a suspect build by the build process's own netns rx
+counter and its log mtime, never by host `ss`, and prefer waiting over killing (the re-run cost ~14 min and a fresh
+190 MB download).
+
 ## 261202.010 (release `v18-81a22ceb7-r408`) -- issue #413: r401's per-arch libraries each numbered their devices from their own filtered table, so `--list-devices` read `ROCm0` twice and the second GPU had no name to select; the name now carries the device's PHYSICAL id, and the arch gate gains the arm that places two libraries which both serve a device
 
 `@julianlam` reported that `--list-devices` on r400+ prints `ROCm0` for both of his GPUs (a 760M iGPU, gfx1103, and
