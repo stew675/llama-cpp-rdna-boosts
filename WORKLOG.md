@@ -16,6 +16,111 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.002 (release `v18-81a22ceb7-r402`) -- issue #407: the conv fold's alloc deps NEVER EXISTED under `-sm tensor` (a shared sentinel pointer made the pre-allocation matcher decline); issue #408: the MoE down fold ran without the matmul's weight scale
+
+Two reporter issues from `@briansp2020`, both reproduced here first, both **r400 regressions** in the sense they
+name, and both fixed at the cause rather than at the symptom.
+
+### #407 -- `-sm tensor` + qwen4exp prefill was not repeatable, and the fold had no deps at all
+
+Reproduced on 2x R9700 (gfx1201, ROCm 10.2, default env, Flash-Next GSQ-RCO-IQ3_XXS) with the reporter's own
+command (`llama-perplexity -c 8192 --chunks 3 -b 2048 -ub 2048 -fa on -ctk q8_0 -ctv q8_0 -sm tensor`): two runs
+of the SAME build read **RMS Δp 3.752 % / same-top-p 96.98 %**.  That is not a rounding difference.
+
+**The cause is one node too early and one predicate that cannot answer before allocation.**
+
+* `gdn_conv_dst_is_state()` compares `data` pointers, and **before the allocator runs every tensor of a Meta
+  (tensor-split) buffer carries the same sentinel pointer** (`0x2000000000000000`, `ggml-backend-meta.cpp`'s
+  FIXME).  So at `graph_optimize` time the predicate said "this destination IS the state row" for *every* 3*C
+  destination; `gdn_conv_snap_safe()` then saw `overlap(dst, x)` true, returned false, `m.snap` was false, and the
+  `!m.snap` rule at the end of `gdn_conv_check` **declined the whole match**.  Measured: the pre-allocation matcher
+  (`ggml_cuda_gdn_conv_pattern_at_concat`) read `pattern=0` on every CONCAT of every graph, so the conv fold
+  registered **no alloc deps at all** -- under any split, not only the tensor one.  The compute-time matcher runs
+  on the child's real pointers, took the fold, and the allocator was free to reuse `x`'s block: at `-c 2048`
+  `conv_output_raw` and `conv_output_silu` sat at offset 165760, exactly `x`'s, and the kernel's 128-token tiles
+  then raced (tile k reads the last three `x` columns of tile k-1, which tile k-1 had already written as `y`).
+* **The dep also ended one node too early even when it existed**: the fused kernel reads `x` / `state` while it
+  writes the SILU (`conv_out`), so the dep must end at `conv_out`, not at the `SSM_CONV` (`conv_idx`) it elides.
+  With the dep at `conv_idx`, `x` is freed before the SILU is allocated and gallocr may hand the SILU's block to
+  the very output the kernel is writing.
+
+The fix is three parts: a `live` parameter on the conv matcher (**the pre-allocation pass uses no pointer-based
+rule at all**; it must be a strict superset of the compute-time matchers, which is exactly what the alloc-deps
+contract promises), the dep moved to `conv_out`, and a compute-time decline when `conv_out` still overlaps `x` or
+`state` (census line under the existing `GGML_CUDA_CONV_DEBUG`) so a future dep regression costs a launch and not
+a wrong answer.  The kernel's `state` also loses `__restrict__`: a snapshot destination may BE the state row (the
+accepted in-place read), and `__restrict__` licensed the compiler to sink those three tap loads past the snapshot
+stores.  That last hunk is the reporter's.
+
+Measured after: **KLD 0.000000 / same-top-p 100.000 %** on the reporter's command, the conv fold still firing
+(`GDN_CONV_DIRECT`, 0 declines), and prefill-logit KLD 0.000000 against `GGML_CUDA_DISABLE_CONV_FUSION=1` at
+2-GPU `-sm tensor` ub 2048 (the fold is bit-identical to the chain it replaces, as block 0005 documented).
+
+### #408 -- the MoE down + reduction fold reads the matmul's output in-register and dropped its weight scale
+
+Reproduced on `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL` (the local gemma4 MoE, whose `ffn_down_exps.scale` is a
+per-expert vector 0.98..1.02): decode-only perplexity (`llama-perplexity -b 1 -ub 1 -c 512 --chunks 1`, 1 GPU)
+read **PPL 1216.5 with the fold against 980.3 without it** -- mean KLD 0.1507, RMS Δp 7.710 %, same-top-p 80.0 %.
+A 25 % PPL error that NO text arm can see: the same-seed greedy text happened to survive 96 tokens, which is why
+the reporter saw only a hash difference.
+
+Since upstream `a38695013` the weight scale is a matmul OPERAND (`ggml_get_src_scale()`), and the graph applies it
+as an in-place post-pass (`ggml_cuda_op_mul_mat_scale`) over the matmul's output.  A fold that consumes that output
+**in-register** (this one reads `dst[...]` inside the same launch, `__threadfence()` and all) owes the same operand.
+The other arms that read a scaled matmul were already declined by `ggml_cuda_mm_scaled()` (TODO #405); this site was
+missed.  The fold now applies it itself (per-tensor broadcast, or per-expert indexed through the RAW routing ids, so
+an expert-cache slot remap cannot index the scale by slot), and it DECLINES the per-channel x per-expert form rather
+than run without its operand.  Measured after: the two arms' logits are **byte-identical**
+(`sha256 18d6698d3eb1...`, `cmp` clean), PPL 1234.09 both, and the fold still serves the node
+(`MWR FOLD ffn_moe_down-28 (weight scale: per-expert)`).
+
+The class is closed at the dispatcher too: `ggml_cuda_try_fuse()` returns 0 for a scaled matmul node (the arms that
+DO thread the scale are the matmul launchers, not the dispatcher), and the two routed/dense SWIGLU-to-down-MMQ folds,
+which elide the down node itself, decline a scaled down.  A model without weight scales never reaches either check;
+measured neutral on gemma4 (byte-identical logits with and without the guard, so no arm was dropping a scale there).
+
+### Found on the way: `gate-fusion-alias-copy.sh` was red on a stale oracle (not a delivery change)
+
+Its arm A required the reporter's `GGML_CUDA_DISABLE_MMVQ_MOE_BAND=1` control to read the *unfused chain's* text, and it
+reads the fused arm's instead (193 chars `3fab4da87774` against the chain's 194 `dfe59c9c5257`, i.e. the near tie the
+gate's own TEXT ORACLE RETIRED paragraph describes).  **Reproduced identically on the pristine r401 build** (`git
+checkout 2de7844f7`, same two hashes, same single failure), so it is an oracle that aged, not a regression.  The arm is a
+KERNEL-SET switch: against either base its logits read 0.003644 KLD / 96.063 % same-top-p, the magnitude of the gate's
+own `-ub 8` reordering control, so no tight arithmetic claim exists for it.  It is now judged by what it can say -- the
+text must be coherent (the bug's signature is one repeated character) and A.2 records a second base from the DEFAULT
+path and requires the band-off arm to stay inside a kernel-set envelope (0.05 / 90 %).  The tight claim stays where it
+belongs: fused vs chain 0.000017 / 100.000 %.  Full gate: PASS.
+
+### Gates (the release record for `v18-81a22ceb7-r402`)
+
+| gate | result |
+|---|---|
+| `scripts/validate-set.sh` | **GREEN**: fresh-tarball strict apply, tree `23b72fc8f`, per-artifact sha256, both optional artifacts (alone `18505ca95` / `594edcf37`, cumulative `124fcb41`), the Windows/portability lints, credit, block closure (0 violations, CLOSED) and the r401 -> r402 file-set reconciliation (0 unexplained) |
+| `scripts/gate-mwr-exact.sh` | **PASS**: 163 folded sites, 123 scaled sites (`(weight scale: per-expert)`), anchors `d6c6f8229956` / `9a4e51a510e7` unmoved, dense inert, host-expert `default == unfused`, `--kld` not passed (the KLD point is below) |
+| `scripts/gate-prefill-logits.sh` | **PASS 0.000000 / 100.000 %** on 27B Q8_0 against its recorded base, and **0.000000 / 100.000 %** for Flash-Next at 2 GPU `-sm tensor` ub 2048 against `GGML_CUDA_DISABLE_CONV_FUSION=1` (the conv fold against its own chain; base recorded for future runs) |
+| `test-logits-width-probe` (block 10, r183 conv-fold arm) | **fold == no-fold** at P=3584 and P=4096, single GPU *and* 2 GPU `-sm tensor`, on 27B Q8_0 and 35B-A3B Q4_K_M: identical row0/row1 hashes in all 16 cells, `width_purity=PASS` |
+| MTP four-axis (Protocol A, 27B Q8_0, 3 devices `-sm tensor`, `-n 3000`, both cache types) | **PASS and byte-identical to the r400 record**: bf16 R `820e827811c2` 42.0 -> 79.8, P `c6585e386608` 41.4 -> 101.9, C `b9b213788728` 41.9 -> 111.9, K `a87c4318b649` 42.2 -> 123.6; q8_0 R `0723dd0e2501` 41.7 -> 80.8, P `8a62c58c1294` 41.4 -> 102.9, C `12f0ab0a2968` 41.7 -> 110.2, K `a87c4318b649` 42.0 -> 123.0; `none == draft-mtp` text IDENTICAL 8/8; acceptance identical to r400 (R 0.53670, P 0.81358 / 0.80888, C 0.86565, K 0.99200), `n_max=3` |
+| `gate-gdn-norm-gate.sh` | **PASS** (on == off at -ub 2/4/8/512, journal clean) |
+| `gate-glu-inplace.sh` (gate 00, the allocator rules) | **PASS** (unit leg + compute-buffer saving + no token moved) |
+| `gate-fusion-alias-copy.sh` | **PASS** after the stale-oracle fix above (fused == anchor `3fab4da87774`, fused vs chain 0.000017 / 100.000 %, band-off inside its envelope, B and C hold the anchor) |
+| `gate-optional-build.sh` (gate 47) | **PASS** (2 artifacts, tree `124fcb41` = `release.json.optional_tree`) |
+| `check-shlib-symbols.sh` / `check-gen-docs.sh` / `test-backend-ops -o MUL_MAT_ID` | all green (29 libraries resolve; generated docs match at the new tip; the op matrix passes) |
+| same-seed coherence anchors | **identical to the r401 build** on 4B dense 3-GPU `-sm tensor` `7e6229b260f6`, Flash-Next 2-GPU `-sm tensor` and 2-GPU `layer` `c377e0725dd5`, 35B-A3B 1 GPU `461ca8cd0e88` |
+| `check-offline-tests.sh` (gate 49) | **RED on 3 tests, all pre-existing and already rowed**: `test-quant-type-selection` (`TODO` #414) and both `test-recurrent-state-depth*` Phase C (`TODO` #415).  One finding recorded rather than repeated: #415 asked for a GPU arm to decide defect-vs-skip, and the CUDA build fails it **worse** (79 failures, `n_rs_seq` 1/2/4/8, every arm `ok_moved=0`), so the moved-cell precondition is the defect and a skip is the wrong answer -- `TODO` #415 updated |
+| **not run** | `gate-host-pool.sh` / `gate-moe-promise.sh` / `gate-tq.sh` / `gate-hc-fusions.sh` cover paths this change does not touch (the host-expert shape is covered by the MWR gate's arm D, the shlib/docs/op checks are above) |
+
+### Gates
+
+* `scripts/gate-mwr-exact.sh` **gained arm F**: a SCALED down (gemma4 26B-A4B QAT, `SCALED_MODEL`) must read
+  `default == unfused`, and the census must name the scale form (`(weight scale: per-expert)`), which is what makes
+  the arm non-vacuous -- a scale-free model reads the same text on a fold that drops the scale only when the scale
+  is 1.0.  Full run: PASS (163 folded sites, 123 scaled sites, anchors `d6c6f8229956` / `9a4e51a510e7` unmoved).
+* `scripts/gate-prefill-logits.sh`: 27B Q8_0 against its recorded base **KLD 0.000000 / top-p 100 %**, and
+  Flash-Next 2-GPU `-sm tensor` ub 2048 against `GGML_CUDA_DISABLE_CONV_FUSION=1` **KLD 0.000000 / top-p 100 %**.
+* Same-seed greedy text is IDENTICAL to the r401 build on 4B dense (3 GPU `-sm tensor`, `7e6229b260f6`),
+  Flash-Next (2 GPU `-sm tensor` and 2 GPU `layer`, `c377e0725dd5`) and 35B-A3B (1 GPU, `461ca8cd0e88`).
+* `scripts/validate-set.sh` green; `check-rung-file-sets` reconciles r401 -> r402 with 0 unexplained.
+
 ## 261202.001 (release `v18-81a22ceb7-r401`) -- the arch-variant loader is a PROBE, not a search (the union was measured to break); ROCm 7.14.1 retired from the release; the 10.2 images built and pushed from this box
 
 Continues `261201.010` (read it for the link diagnosis and the FA pair narrowing).  Two of its statements are

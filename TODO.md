@@ -112,7 +112,7 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **401** | the delivery's GDN rollback is **upstream's snapshot engine**; upstream replaced it (*GDN: use replay instead of rollback*, `d35dc4d9e`) and the 261130 re-base now carries **both**, with the snapshot path kept as the live one and upstream's replay behind `LLAMA_RS_REPLAY=1` (D102 option 1).  Replay is the cleaner mechanism and the delivery should probably move to it — but nobody knows its side effects on the delivery's own shapes (MTP/draft rollback, the chunked prefill kernel, `n_rs_batch`, the extra-state snapshots) | architecture / **new campaign** (delivery, scoped OUT of the 261130 re-base by the maintainer 2026-11-30) | **OPEN — needs its own campaign**: write `wip/gdn-replay-port/` (goal, the A/B plan, the rung list), then measure before changing a default. §401 |
 | **402** | **Vulkan's `GATED_DELTA_NET` claimed any snapshot count `K`** while its kernel writes ONE final state, so a `K > 1` op (the delivery's live rollback form) returned slots that were never written and a rollback would restore garbage.  Found while reviewing upstream `72cda4a22` at `A107` of the 261130 re-base; **pre-existing since r383**.  Gated (`op param 0 != 1 -> false`, so the scheduler places the op on the CPU) | cross-backend consistency (non-AMD, unvalidatable here) | **OPEN — validation owed**: on a Vulkan box, a delta-net model with `n_rs_seq > 0` must read the same text with the gate as on the CPU path.  `LEDGER.md` hop-2 finding F-1 |
 | **403** | the typed-instance (D104) FA port measures **q8_0 prefill ~10 % slower** at hsk 256, GQA 8, kv 32768 (nb 2048: 26.71 -> 29.45 ms; nb 1024: 13.90 -> 15.02 ms, stable over three runs) while 58 of the 134 shapes are faster (f16 prefill at hsk 256/128, best 0.801x) | performance / investigation (campaign; `wip/upstream-rebase-261130/`) | **OPEN -- accepted at r383/D104 (option C): recorded, not investigated** — the A/B has no same-day control build, so the loss is unexplained rather than explained away; §403 |
-| **405** | the fused arms DECLINE a scaled matmul: upstream moved the weight scale onto the matmul operand (`ggml_get_src_scale()` = `src[2+i]` dense / `src[3+i]` id) and the delivery's folds refuse it rather than run without it, so the scale is applied by upstream's post-pass | performance / delivery | **OPEN** — correct and free on every validated model; threading the scale into the `mmvf`/`mmvq`/`mmq` epilogues is the fast path and must keep `ggml_cuda_mm_scaled()`'s decline contract (a fold that runs without the operand is a wrong answer, T-47) — §405 |
+| **405** | the fused arms DECLINE a scaled matmul: upstream moved the weight scale onto the matmul operand (`ggml_get_src_scale()` = `src[2+i]` dense / `src[3+i]` id) and the delivery's folds refuse it rather than run without it, so the scale is applied by upstream's post-pass | performance / delivery | **OPEN — PARTLY CLOSED at r402.** The MoE down + weighted-reduction fold now THREADS the scale (issue #408: it was the site that ran without the operand, and the operand is a *correctness* requirement there, not a speed one — decode PPL moved 25 %), and the class is closed at the dispatcher: `ggml_cuda_try_fuse()` declines a scaled matmul node, as do the two SWIGLU-to-down-MMQ folds that elide the down node. What remains is performance: threading the scale into the `mmvf`/`mmvq`/`mmq` gate+up, +bias and +MUL epilogues, which must keep `ggml_cuda_mm_scaled()`'s decline contract for the forms it cannot fold (T-47). Re-entry now has hardware: gemma-4-26B-A4B QAT carries a per-expert down scale, `gate-mwr-exact.sh` arm F measures it — §405 |
 | **406** | **upstream's few-row WMMA MMQ kernel (`8d19519d4`, #32224) is WRONG on RDNA4**, and the delivery ships it on RDNA3_5 only: on `gfx120x` it degenerates a delivery-validated Q4_K model's output while `MUL_MAT` reads 2876/2876, and a 1-bit selector restores the reference exactly (`DECISIONS.md` D112, `INVARIANTS.md` r386-wip) | validation / kernel (delivery) | **OPEN** -- fix the RDNA4 layout (the RDNA4 tile is `DATA_LAYOUT_I_MAJOR` with `nv() == 2` and a different C-column mapping, against RDNA3's MIRRORED tile), and measure RDNA3_0; the instrument is `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §37) -- §406 |
 | **409** | the GCN sparse FA tile arm is carried with **no GCN box** to validate it on, and one of its selection rules is width-dependent (`DQK == 256 && gqa_ratio == 2` tests `Q->ne[1] == 1`) | validation / arch (non-RDNA, unvalidatable here) | **OPEN — owed**: a gfx906-class arm for correctness, and the width-dependent rule is `GREEDY-PURITY.md` invariant 1's shape but unanswerable on this box. The compile-time gate + the absent `..._tile_shall_use_sparse` symbol are what hold it today (T-50) — §409 |
 | **410** | `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate tests `split_mode() != LLAMA_SPLIT_MODE_TENSOR`, so the delivery's sequence-parallel prefill declines under `-sm relaxed-tensor` even though the two modes place weights identically (`src/llama-impl.h`'s own rule says every *is this the tensor path?* check must use `llm_split_mode_is_tensor_like()`) | delivery feature / decision (block `0300`) | **OPEN -- the maintainer's call**: converting it *engages* an unvalidated delivery feature on a mode it was never measured on, so the refresh at the 261130 re-base (`wip/upstream-rebase-261130/`, `D108`) left it declining with a census message.  The instrument if it is to be enabled: a Flash-Next (`qwen4exp`) `-sm relaxed-tensor` arm against `-sm tensor`, same text + `gate-prefill-logits.sh` -- §410 |
@@ -458,24 +458,34 @@ the priority), `wip/upstream-rebase-261130/LEDGER.md` (`A159`).
 **Where.**  `ggml/src/ggml-cuda/common.cuh` (`ggml_cuda_mm_scaled()`), `mmvq.cu`, `mmq.cu`,
 `ggml-cuda-try-fuse.cu`.  Established by `A221` = `a38695013` (D106, hop 3).
 
-**What is true now (correct, and free on every validated model).**  Upstream moved the weight scale from a `MUL` node
-after a matmul to an operand (`ggml_mul_mat_ext`; `ggml_get_src_scale()` = `src[2+i]` for `MUL_MAT`, `src[3+i]` for
-`MUL_MAT_ID`), and applies it as a post-pass on the output unless a matmul epilogue folded it.  The delivery's fused
-arms (mmvq/mmq/mvf/MMB gate+up, the +bias and +MUL folds) do not thread it, so **`ggml_cuda_mm_scaled()` declines the
-fusion for a scaled matmul** and the plain chain + `ggml_cuda_op_mul_mat_scale` computes it exactly.  No model this repo
-validates carries scales, so this costs nothing today, and `preserve.py`/`ggml_cuda_check_fusion_memory_ranges` are
-unaffected.
+**What is true now (correct).**  Upstream moved the weight scale from a `MUL` node after a matmul to an operand
+(`ggml_mul_mat_ext`; `ggml_get_src_scale()` = `src[2+i]` for `MUL_MAT`, `src[3+i]` for `MUL_MAT_ID`), and applies it as
+a post-pass on the output unless a matmul epilogue folded it.  The delivery's fused arms (mmvq/mmq/mvf/MMB gate+up, the
++bias and +MUL folds) do not thread it, so **`ggml_cuda_mm_scaled()` declines the fusion for a scaled matmul** and the
+plain chain + `ggml_cuda_op_mul_mat_scale` computes it exactly.  `preserve.py`/`ggml_cuda_check_fusion_memory_ranges`
+are unaffected.
+
+**CLOSED at r402 for the sites that were WRONG, and for the class's reach** (issue #408).  Two things were true and are
+no longer: (a) the MoE down + weighted-reduction fold consumed a scaled down's output IN-REGISTER and ran without the
+operand, so on gemma-4-26B-A4B QAT (per-expert down scale 0.98..1.02) decode PPL read 1216.5 against 980.3 and the
+model's output depended on which folds a layout allowed.  It now applies the scale itself (per-tensor broadcast, or
+per-expert through the RAW routing ids; the per-channel x per-expert form declines), and its logits are byte-identical
+to the unfused chain.  (b) The dispatcher had no class-level guard: `ggml_cuda_try_fuse()` now returns 0 for a scaled
+matmul node (no arm it dispatches threads the scale), and the two SWIGLU-to-down-MMQ folds, which elide the down node's
+whole launch, decline a scaled down.  `scripts/gate-mwr-exact.sh` arm F is the standing check (SCALED_MODEL; its census
+must name the scale form or the arm is vacuous).
 
 **What is left (performance only).**  Thread `ggml_get_src_scale()` into `ggml_cuda_mm_fusion_args_host.x_scale` /
-`gate_scale` at each fused site the way upstream's own `fusion.cu` sites do, and let the kernels apply it (`mmq.cu`'s
-`fusion.x_scale` + its `!x_scale == !gate_scale` assert).  Where the form is not foldable, keep the decline.
+`gate_scale` at each remaining fused site the way upstream's own `fusion.cu` sites do, and let the kernels apply it
+(`mmq.cu`'s `fusion.x_scale` + its `!x_scale == !gate_scale` assert).  Where the form is not foldable, keep the
+decline.
 
 **The instrument.**  `test-backend-ops -o MUL_MAT_FUSION` (its `with_lane_scale=1` rows are exactly this case — they
 pass today by declining, so a change here must keep them passing while the census proves the fused path fired).  Also
 `-o MUL_MAT`/`MUL_MAT_ID`, and the H0 arms (`627b2ebd7792` / `1c5d32ac537d`), which must not move.
 
-**Re-entry.**  With a *scaled* fp8/nvfp4 checkpoint to measure on — there is none in the local set, so this is owed
-until one exists; the win is one fused launch per MoE layer on scaled models only.
+**Re-entry.**  A *scaled* checkpoint is in the local set now (`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL`, a per-expert down
+scale), so the remaining arms are measurable: the win is one fused launch per MoE layer on scaled models only.
 
 ## 406. Upstream's few-row WMMA MMQ kernel is correct on RDNA3_5 and wrong on RDNA4, and the op matrix cannot see it
 
@@ -625,6 +635,15 @@ rather than a clean pass; Phase C failing outright is new to this row.
 **The work.** Run it on a GPU build (the arm may need a device-side cell move) and, if it fails there too, treat it
 as a real recurrent-state defect; if the CPU-only configuration cannot express a moved cell, the test needs a skip
 with a reason (the check's `--strict` form must still be honest).  Do not "fix" it by dropping the arm.
+
+**Measured at r402 (the GPU arm this row owed): it is NOT a CPU-only configuration issue.**  The CUDA build
+(`build-rocm`, gfx1201, `-m Qwen3.5-4B-Q8_0 -ngl 99`) fails the same way and worse: **79 failures**, every Phase C arm
+reading `arm did not run (ok_plain=1 ok_moved=0)` for `n_rs_seq` 1/2/4/8 at `r` = 1..n, while Phases A and B behave as
+on the CPU.  So the precondition (`ok_moved`) is what fails: the setup does not move a cell, which is a real finding
+about the delivery's moved-cell path (block 14's pool/window provider) rather than about the backend.  The next step is
+therefore on the FEATURE side, not the test: instrument the move the test asks for (`n_rs_seq` 3, seq 1 an extra state,
+`[seq 0, seq 2]` as one ubatch) and find why the cell does not move on this tree.  Do not add a skip: the arm is
+reachable, it just does not happen.
 
 ## 416. The RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave — the compile is FIXED at r400 (the 15-arch image matrix builds); what is owed is a GCN behavioural arm (FOUND at r400 by the widened matrix)
 

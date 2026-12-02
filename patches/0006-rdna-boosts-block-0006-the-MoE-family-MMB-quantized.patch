@@ -1,11 +1,11 @@
-From 314616e1dbc2648909622e038c48a64f4eb681b0 Mon Sep 17 00:00:00 2001
+From eab747cd636519308e324e3fb5b9d138569d03ff Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
 
 ---
  ggml/src/ggml-backend-meta.cpp                |    1 +
- ggml/src/ggml-cuda/common.cuh                 |    2 +
+ ggml/src/ggml-cuda/common.cuh                 |   18 +-
  ggml/src/ggml-cuda/dsv4-hc.cu                 |    1 +
  ggml/src/ggml-cuda/fattn-common.cuh           |    1 +
  ggml/src/ggml-cuda/fattn-tile.cuh             |    1 +
@@ -13,19 +13,19 @@ Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
  ggml/src/ggml-cuda/hyperconn.cu               |    1 +
  ggml/src/ggml-cuda/mmb.cu                     | 2628 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   34 +
- ggml/src/ggml-cuda/mmq.cu                     |    8 +
+ ggml/src/ggml-cuda/mmq.cu                     |   16 +
  ggml/src/ggml-cuda/mmvf.cu                    |    8 +
- ggml/src/ggml-cuda/mmvq-moe.cu                |  503 ++++
+ ggml/src/ggml-cuda/mmvq-moe.cu                |  517 ++++
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   12 +
- ggml/src/ggml-cuda/mmvq.cu                    |    6 +
+ ggml/src/ggml-cuda/mmvq.cu                    |   19 +-
  ggml/src/ggml-cuda/mmvq.cuh                   |    1 +
- ggml/src/ggml-cuda/moe-weighted-reduction.cu  |  375 +++
+ ggml/src/ggml-cuda/moe-weighted-reduction.cu  |  397 +++
  ggml/src/ggml-cuda/moe-weighted-reduction.cuh |    9 +
  ggml/src/ggml-cuda/topk-moe.cu                |  379 +++
  ggml/src/ggml-cuda/topk-moe.cuh               |    9 +
  ggml/src/ggml-moe-weighted-reduction.h        |  156 +
  tests/test-backend-ops.cpp                    |    1 +
- 21 files changed, 4196 insertions(+)
+ 21 files changed, 4267 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cuh
  create mode 100644 ggml/src/ggml-moe-weighted-reduction.h
 
@@ -42,10 +42,10 @@ index 018f85e4f..7fd4c88ad 100644
  #include <algorithm>
  #include <cassert>
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 930510e9b..3efdbee32 100644
+index 930510e9b..6a468c310 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1920,6 +1920,7 @@ struct ggml_backend_cuda_context {
+@@ -1920,13 +1920,21 @@ struct ggml_backend_cuda_context {
          uint64_t            fb_capture = 0;       // the buffer does not exist and this is a graph capture
          uint64_t            fb_nomem   = 0;       // the 64 KiB buffer could not be allocated
      } fattn_kq;
@@ -53,14 +53,40 @@ index 930510e9b..3efdbee32 100644
      // then also writes the reduction; the reduction fusion at (mwr_done_graph, mwr_done_idx) launches nothing.
      const ggml_tensor * mwr_fold_experts = nullptr;
      const ggml_tensor * mwr_fold_weights = nullptr;
-@@ -1927,6 +1928,7 @@ struct ggml_backend_cuda_context {
+     const ggml_tensor * mwr_fold_scale   = nullptr;
      ggml_tensor *       mwr_fold_dst     = nullptr;
++    // the down matmul's own weight scale (ggml_get_src_scale(dst, 0)): the graph applies it as a post-pass over the
++    // output the fold consumes in-register, so the fold applies it itself (issue #408).  per_expert indexes it through
++    // mwr_fold_ids; the per-channel x per-expert form is refused at ARM time.
++    const ggml_tensor * mwr_fold_wscale  = nullptr;
++    bool                mwr_fold_wscale_per_expert = false;
++    const ggml_tensor * mwr_fold_ids     = nullptr;
      int                 mwr_fold_idx     = -1;
      const ggml_cgraph * mwr_fold_graph   = nullptr;
 +    // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
      // moe-weighted-reduction.cu) at ARM time and carried here so the mmvq launcher, in F2, never names a kernel-family
      // symbol (patch-restructure T4, LAYER-MAP.md §5.2).  Valid exactly when `mwr_fold_experts` is the launched node.
      bool                mwr_fold_contract = false;  // the reduction's arithmetic: contract the fold's MUL+ADD or not
+@@ -2960,10 +2968,18 @@ struct ggml_cuda_mm_fusion_args_device {
+     block_q8_1 * shared_glu_q8 = nullptr;
+     uint32_t shared_glu_q8_stride = 0;
+     // MoE down (1 token) + weighted reduction: the last expert lane of a row block writes
+-    // red_dst[r] = sum_e (dst_e[r] * scale_e) * w_e in moe_weighted_reduction's order (red_dst = nullptr: off)
++    // red_dst[r] = sum_e ((dst_e[r] * wscale_e) * scale_e) * w_e (red_dst = nullptr: off).  `red_wscale` is the down
++    // matmul's own weight scale (ggml_get_src_scale(dst, 0)), which the graph applies as a post-pass kernel over the
++    // output this fold consumes in-register: the fold must apply it too, or the reduction silently runs without that
++    // operand (issue #408).  It is per-tensor (broadcast) or per-expert (indexed through red_ids, the RAW routing ids,
++    // not the expert-cache remap); a per-channel x per-expert scale is not foldable and is declined at ARM time.
+     float * red_dst = nullptr;
+     const float * red_w = nullptr;
+     const float * red_scale = nullptr;
++    const float * red_wscale = nullptr;
++    const int32_t * red_ids = nullptr;
++    uint32_t red_ids_stride = 1;
++    bool red_wscale_per_expert = false;
+     int * red_cnt = nullptr;
+     // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
+     bool red_contract = false;
 diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
 index 67e174c53..9b072309c 100644
 --- a/ggml/src/ggml-cuda/dsv4-hc.cu
@@ -3121,7 +3147,7 @@ index 5f3af046e..cbc8ff9ee 100644
 +void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
  void ggml_cuda_mmb_release_all();
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 79f301226..2713ab970 100644
+index 79f301226..35f3e7624 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -1,5 +1,6 @@
@@ -3159,7 +3185,7 @@ index 79f301226..2713ab970 100644
      if (pair_off || mmb_pair_taken ||
              !(node->op == GGML_OP_MUL_MAT_ID ? !disable_pair_routed : (node->op == GGML_OP_MUL_MAT && !disable_pair_dense)) ||
              i + 1 >= cgraph->n_nodes) {
-@@ -1040,6 +1047,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
+@@ -1040,10 +1047,16 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
      // an MMB reader, in which case folding this GLU into the mmq quantize would read a dead F32 row).
      const ggml_tensor * down = cgraph->nodes[i + 1];
      const bool mmb_glu_taken = down->op == GGML_OP_MUL_MAT_ID && down->src[0] && down->src[1] && down->src[2] &&
@@ -3167,6 +3193,25 @@ index 79f301226..2713ab970 100644
      if (mmb_glu_taken) {
          return 0;
      }
+     ggml_tensor * next = cgraph->nodes[i + 1];
++    // the fused launch IS the down matmul's node, so a weight scale on the down has to be refused here: this fold
++    // applies none, and the graph node that would have (ggml_cuda_op_mul_mat_scale) is the one it elides (#405, T-47)
++    if (ggml_cuda_mm_scaled(next)) {
++        return 0;
++    }
+     const bool has_ids = next->op == GGML_OP_MUL_MAT_ID;
+     if (!(has_ids || next->op == GGML_OP_MUL_MAT)) {
+         return 0;
+@@ -1107,6 +1120,9 @@ int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, c
+         return 0;
+     }
+     ggml_tensor * next = cgraph->nodes[i + 1];
++    if (ggml_cuda_mm_scaled(next)) {
++        return 0;   // ... and no weight scale is threaded into this fold either (#405, T-47)
++    }
+     const ggml_tensor * a = node->src[0];
+     const ggml_tensor * b = node->src[1];
+     const auto rows_ok = [](const ggml_tensor * t) {
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
 index 47b82b492..c81623c95 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
@@ -3222,10 +3267,10 @@ index 47b82b492..c81623c95 100644
              gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||
              mul->ne[1] != nt || add->ne[0] > INT_MAX ||
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index 18a8df381..de37547f0 100644
+index 18a8df381..35cfc20aa 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
-@@ -1 +1,504 @@
+@@ -1 +1,518 @@
 +#include "mmvq-moe.cuh"
 +#include "mmvq-vecdot.cuh"
 +#include "mmvq.cuh"
@@ -3500,23 +3545,37 @@ index 18a8df381..de37547f0 100644
 +                if ((int) threadIdx.x < rows_valid) {
 +                    const int   r  = row0 + threadIdx.x;
 +                    const float s0 = fusion.red_scale != nullptr ? fusion.red_scale[0] : 1.0f;
++                    // The down matmul's own weight scale, when it has one (issue #408): the graph applies it as an
++                    // in-place post-pass over this launch's output, so the fold applies it here, BEFORE the graph's
++                    // MUL by the routing weight -- each product rounds on its own, exactly as `dst *= scale` followed
++                    // by the MUL node does.  Per-tensor broadcasts; per-expert indexes by the RAW expert id (a skipped
++                    // slot, id < 0, reads 1.0 and its dst row is zero anyway).  A launch without a scale reads
++                    // ws == 1.0f, whose product is exact, so the scale-free arithmetic is unchanged bit for bit.
++                    const float * ws_e = fusion.red_wscale;
++                    const bool    ws_by_id = fusion.red_wscale_per_expert;
++                    auto wscale_at = [&](int e) -> float {
++                        if (ws_e == nullptr) return 1.0f;
++                        if (!ws_by_id) return ws_e[0];
++                        const int32_t id = fusion.red_ids[e*fusion.red_ids_stride];
++                        return id >= 0 ? ws_e[id] : 1.0f;
++                    };
 +                    // This sum must be moe_weighted_reduction's own order AND expression: contracted, HIP clang
 +                    // turns `sum + (x * scale) * w` into an fma and the fold stops matching the graph's MUL + ADD
 +                    // chain (KLD 0.0021 against it on Qwen3-30B-A3B decode).  fusion.red_contract
 +                    // (GGML_CUDA_MWR_EXACT=0) is the pre-r324 sum, and it contracts the standalone kernels too.
 +                    if (!fusion.red_contract) {
 +#pragma clang fp contract(off)
-+                        float sum = (__builtin_nontemporal_load(&dst[r]) * s0) * fusion.red_w[0];
++                        float sum = ((__builtin_nontemporal_load(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
 +                        for (int e = 1; e < (int) nchannels_dst; ++e) {
 +                            const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
-+                            sum += (__builtin_nontemporal_load(&dst[e*stride_channel_dst + r]) * s) * fusion.red_w[e];
++                            sum += ((__builtin_nontemporal_load(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
 +                        }
 +                        fusion.red_dst[r] = sum;
 +                    } else {
-+                        float sum = (__builtin_nontemporal_load(&dst[r]) * s0) * fusion.red_w[0];
++                        float sum = ((__builtin_nontemporal_load(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
 +                        for (int e = 1; e < (int) nchannels_dst; ++e) {
 +                            const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
-+                            sum += (__builtin_nontemporal_load(&dst[e*stride_channel_dst + r]) * s) * fusion.red_w[e];
++                            sum += ((__builtin_nontemporal_load(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
 +                        }
 +                        fusion.red_dst[r] = sum;
 +                    }
@@ -3749,7 +3808,7 @@ index 000000000..57f4db615
 +        const uint32_t ncols_dst, const uint32_t ids_stride,
 +        const int warp_size, const int nchannels_dst, cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 1c4fda061..3ae544450 100644
+index 1c4fda061..35d66d99a 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -59,6 +59,7 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
@@ -3775,7 +3834,7 @@ index 1c4fda061..3ae544450 100644
                      }
                  }
              }
-@@ -1857,6 +1861,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1857,18 +1861,30 @@ void ggml_cuda_mul_mat_vec_q(
          }
      }
  
@@ -3783,7 +3842,31 @@ index 1c4fda061..3ae544450 100644
      if (ids && ctx.mwr_fold_experts == dst && ggml_cuda_mwr_fold_serve_ok(ctx, dst) &&
              fusion_local.gate == nullptr && fusion_local.shared_up == nullptr &&
              fusion_local.x_bias == nullptr && fusion_local.x_scale == nullptr) {
-@@ -2374,6 +2379,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+         fusion_local.red_dst   = (float *) ctx.mwr_fold_dst->data;
+         fusion_local.red_w     = (const float *) ctx.mwr_fold_weights->data;
+         fusion_local.red_scale = ctx.mwr_fold_scale ? (const float *) ctx.mwr_fold_scale->data : nullptr;
++        // the down matmul's own weight scale: this launch consumes the output in-register, so it must apply what the
++        // graph's post-pass (ggml_cuda_op_mul_mat_scale) would have applied after this launch (issue #408).  It is the
++        // RAW routing ids that index a per-expert scale -- the expert-cache remap would index it by slot.
++        fusion_local.red_wscale = ctx.mwr_fold_wscale ? (const float *) ctx.mwr_fold_wscale->data : nullptr;
++        fusion_local.red_wscale_per_expert = ctx.mwr_fold_wscale_per_expert;
++        if (ctx.mwr_fold_wscale_per_expert) {
++            GGML_ASSERT(ctx.mwr_fold_ids != nullptr);
++            fusion_local.red_ids        = (const int32_t *) ctx.mwr_fold_ids->data;
++            fusion_local.red_ids_stride = (uint32_t) (ctx.mwr_fold_ids->nb[0] / sizeof(int32_t));
++        }
+         fusion_local.red_cnt   = ctx.moe_red_counters();
+         // the reduction's arithmetic is ONE knob, and both it and the census are decided by the family that owns
+         // the reduction (moe-weighted-reduction.cu) when it arms the fold -- carried here in the context so this
+         // launcher names no kernel-family symbol (patch-restructure T4, LAYER-MAP.md §5.2).
+         fusion_local.red_contract = ctx.mwr_fold_contract;
+-        if (ctx.mwr_fold_log) GGML_LOG_INFO("MWR FOLD %s\n", dst->name);
++        if (ctx.mwr_fold_log) GGML_LOG_INFO("MWR FOLD %s (weight scale: %s)\n", dst->name,
++                ctx.mwr_fold_wscale == nullptr ? "none" : (ctx.mwr_fold_wscale_per_expert ? "per-expert" : "per-tensor"));
+         ctx.mwr_done_graph = ctx.mwr_fold_graph;
+         ctx.mwr_done_idx   = ctx.mwr_fold_idx;
+     }
+@@ -2374,6 +2390,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
  
      // The down + weighted-reduction fold covers this MUL and the reduction's ADDs in one launch; folding only the
      // MUL here sets x_scale, which disqualifies that fold and leaves the reduction to a second launch per MoE
@@ -3804,7 +3887,7 @@ index f34697cc6..f3cc98111 100644
  // cannot serve (a warp-64 device, n_embd above the counter span, a non-contiguous down output, ne[3] != 1).
  bool ggml_cuda_mwr_fold_serve_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
-index ae6a95fd9..bd3afa0f8 100644
+index ae6a95fd9..aca82724c 100644
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 +++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 @@ -1,8 +1,217 @@
@@ -4038,7 +4121,7 @@ index ae6a95fd9..bd3afa0f8 100644
      }
      dst[token * n_embd + col] = sum;
  }
-@@ -33,31 +244,195 @@ static void launch_moe_weighted_reduction(const float * experts,
+@@ -33,31 +244,217 @@ static void launch_moe_weighted_reduction(const float * experts,
                                            int64_t       n_tokens,
                                            int           n_expert_used,
                                            cudaStream_t  stream) {
@@ -4223,9 +4306,31 @@ index ae6a95fd9..bd3afa0f8 100644
 +        if (ggml_cuda_mwr_debug()) GGML_LOG_INFO("MWR FOLD DECLINE %s\n", node->name);
 +        return;
 +    }
++    // The down matmul's own weight scale (upstream a38695013 moved the scale onto the matmul operand).  The graph applies
++    // it as an in-place post-pass over the MUL_MAT_ID output (ggml_cuda_op_mul_mat_scale, unless the launch folds it
++    // itself -- which disqualifies this fold anyway, through x_scale) and this fold READS that output in-register, so it
++    // owes the same operand or it silently drops it (issue #408: a gemma4 MXFP4 down carries a per-expert scale).
++    // Per-tensor and per-expert forms are foldable; the per-channel x per-expert form is not, so the fold declines there
++    // rather than run without its operand (TODO #405, T-47).
++    const ggml_tensor * wscale = ggml_get_src_scale(node, 0);
++    bool wscale_per_expert = false;
++    if (wscale != nullptr) {
++        const bool per_tensor = ggml_is_scalar(wscale);
++        const bool per_expert = ggml_is_vector(wscale) && ggml_is_contiguous(wscale) &&
++                                wscale->ne[0] == node->src[0]->ne[2];
++        if (!per_tensor && !per_expert) {
++            if (ggml_cuda_mwr_debug()) GGML_LOG_INFO("MWR FOLD DECLINE %s (weight scale %s is not per-tensor or per-expert)\n",
++                    node->name, wscale->name);
++            return;
++        }
++        wscale_per_expert = per_expert;
++    }
 +    ctx.mwr_fold_experts = node;
 +    ctx.mwr_fold_weights = match.weights;
 +    ctx.mwr_fold_scale   = match.expert_scale;
++    ctx.mwr_fold_wscale  = wscale;
++    ctx.mwr_fold_wscale_per_expert = wscale_per_expert;
++    ctx.mwr_fold_ids     = ids;
 +    ctx.mwr_fold_dst     = match.dst;
 +    ctx.mwr_fold_graph   = cgraph;
 +    ctx.mwr_fold_idx     = i + 1;

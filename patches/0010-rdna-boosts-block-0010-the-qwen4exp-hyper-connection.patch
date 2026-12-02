@@ -1,4 +1,4 @@
-From c1706aea8cb63ed1ee780d38571543f5fdd60596 Mon Sep 17 00:00:00 2001
+From 9046852d7860d94dc6a6ba177185db017d55769b Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/18] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -18,9 +18,9 @@ Subject: [PATCH 10/18] rdna-boosts: block 0010: the qwen4exp hyper-connection
  ggml/src/ggml-cuda/fattn-tile.cuh             |    6 +
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
  ggml/src/ggml-cuda/fattn.cu                   |    9 +
- ggml/src/ggml-cuda/gdn-conv.cu                |   12 +
+ ggml/src/ggml-cuda/gdn-conv.cu                |   71 +-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |   33 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |   23 +
+ ggml/src/ggml-cuda/ggml-cuda.cu               |   32 +-
  ggml/src/ggml-cuda/hc-mix.cu                  | 2167 +++++++++++++++++
  ggml/src/ggml-cuda/hc-mix.cuh                 |    5 +
  ggml/src/ggml-cuda/hyperconn.cu               | 1213 +++++++++
@@ -45,7 +45,7 @@ Subject: [PATCH 10/18] rdna-boosts: block 0010: the qwen4exp hyper-connection
  tests/test-backend-ops.cpp                    |    2 +
  tools/llama-bench/llama-bench.cpp             |    2 +
  tools/server/server-slot-sched.cpp            |    3 +
- 41 files changed, 6070 insertions(+)
+ 41 files changed, 6125 insertions(+), 13 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index f1026ca0c..4cb320505 100644
@@ -111,7 +111,7 @@ index 92ffd7bb3..c2f892018 100644
      # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
      # runtime behaviour was carried by it.  The tile/mma globs themselves moved into that function.
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 688b90007..901be13db 100644
+index 9220e21ca..0324a1d99 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -598,6 +598,8 @@ struct ggml_cuda_unroll<1> {
@@ -628,7 +628,7 @@ index 264389a9f..8e4bb0a4b 100644
              // is a write past the node's allocation: the sentinel clobber the 7581-case
              const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
-index ebae38b07..71cf23cec 100644
+index ebae38b07..3e3db2e6e 100644
 --- a/ggml/src/ggml-cuda/gdn-conv.cu
 +++ b/ggml/src/ggml-cuda/gdn-conv.cu
 @@ -6,6 +6,7 @@
@@ -639,7 +639,30 @@ index ebae38b07..71cf23cec 100644
  // reads this channel's three taps before it writes them -- see gdn_conv_snap_safe / gdn_conv_check.
  //
  // It was gated to single-device graphs from 2026-09-23 (r13) because under a multi-device tensor split
-@@ -143,10 +144,16 @@ static bool gdn_conv_noop(const ggml_tensor * t) {
+@@ -53,7 +54,10 @@ struct gdn_conv_norm_args {
+ };
+ 
+ template <bool apply_silu, int TT, bool fuse_norm = false>
+-static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * __restrict__ state, const float * __restrict__ x,
++// `state` is NOT __restrict__: a snapshot destination may be the state row itself (gdn_conv_dst_is_state), and this thread
++// reads its three taps out of `state` before the snapshot writes below may land on them.  The reads are ordered ahead of
++// the writes inside one thread, but __restrict__ licenses the compiler to sink the loads past the stores.
++static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * state, const float * __restrict__ x,
+         const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
+         const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row) {
+     const int c  = blockIdx.x * 256 + threadIdx.x;
+@@ -61,7 +65,9 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
+     if (c >= C) return;
+     if (state_ids != nullptr) {
+         state += (int64_t) state_ids[0] * state_row;
+-    // this channel's state, read before the snapshot writes below (one of them may be the write-back to that row)
++    }
++    // this channel's state, read before the snapshot writes below (one of them may be the write-back to that row, which is
++    // why `state` is not __restrict__: snap.dst may alias it)
+     float sr[3] = { 0.0f, 0.0f, 0.0f };
+     if (t0 < 3) {
+ #pragma unroll
+@@ -143,28 +149,50 @@ static bool gdn_conv_noop(const ggml_tensor * t) {
             t->op == GGML_OP_NONE;
  }
  
@@ -649,6 +672,10 @@ index ebae38b07..71cf23cec 100644
  // here is what does NOT work: it leaves the CONCAT fold in place with the snapshot CPY still in the graph, so the store
 +// lands between the read and the conv and the conv then reads the state the store has ALREADY replaced.
  // refused.
++//
++// `live` (see gdn_conv_check): a tensor's `data` is only meaningful once the allocator has assigned it, and before that
++// every tensor of a Meta (tensor-split) buffer carries ONE shared sentinel pointer, so a pointer comparison there says
++// "every pair overlaps".  The pre-allocation pass must therefore not use any pointer-based rule.
  static bool gdn_conv_dst_is_state(const ggml_tensor * dst, const ggml_tensor * state) {
 +    return dst != nullptr && state != nullptr && dst->data == state->data &&
 +           ggml_nbytes(dst) == ggml_nbytes(state) && ggml_is_contiguous(dst) && ggml_is_contiguous(state);
@@ -656,29 +683,103 @@ index ebae38b07..71cf23cec 100644
  
  // The fold moves the snapshot writes from the CPY nodes to the SSM_CONV node and reads state / x there.  It is taken only
  // when nothing in between can see the difference: no other node writes over state / x or touches a snapshot destination,
-@@ -157,6 +164,7 @@ static bool gdn_conv_snap_safe(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+-static bool gdn_conv_snap_safe(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
++// and the destinations do not overlap state / x or each other (the one exception is gdn_conv_dst_is_state).
++// GGML_CUDA_DISABLE_GDN_CONV_SNAP=1: off.
++//
++// `live` = the data pointers are the allocator's (compute time).  Without them the overlap rules below are not merely
++// inconclusive, they are WRONG (see gdn_conv_dst_is_state): under -sm tensor every tensor of the Meta buffer shares one
++// sentinel pointer, so `overlap(dst, x)` reads true and this returned false for every graph -- and the graph_optimize
++// pass then took the `!m.snap` rule at the end of gdn_conv_check and declined the whole match, which is why the fold had
++// no alloc deps and could overwrite the input it was still reading (issue #407).
++static bool gdn_conv_snap_safe(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m, bool live) {
+     static const bool disabled = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CONV_SNAP"); return e != nullptr && atoi(e) != 0; }();
+     if (disabled) return false;
+     for (int a = 0; a < m.n_snap; ++a) {
          // a skipped CPY also consumes the node after it (try_fuse returns the count of EXTRA nodes): that one must be a no-op
          const int nx = m.snap_idx[a] + 1;
          if (nx >= m.conv_idx || !gdn_conv_noop(cgraph->nodes[nx])) return false;
-+        if ((!gdn_conv_dst_is_state(m.snap_dst[a], m.state) && gdn_conv_overlap(m.snap_dst[a], m.state)) ||
-                 gdn_conv_overlap(m.snap_dst[a], m.x)) return false;
-         for (int b = a + 1; b < m.n_snap; ++b) if (gdn_conv_overlap(m.snap_dst[a], m.snap_dst[b])) return false;
+-                gdn_conv_overlap(m.snap_dst[a], m.x)) return false;
+-        for (int b = a + 1; b < m.n_snap; ++b) if (gdn_conv_overlap(m.snap_dst[a], m.snap_dst[b])) return false;
++        if (live) {
++            if ((!gdn_conv_dst_is_state(m.snap_dst[a], m.state) && gdn_conv_overlap(m.snap_dst[a], m.state)) ||
++                    gdn_conv_overlap(m.snap_dst[a], m.x)) return false;
++            for (int b = a + 1; b < m.n_snap; ++b) if (gdn_conv_overlap(m.snap_dst[a], m.snap_dst[b])) return false;
++        }
      }
-@@ -253,10 +261,14 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
+     for (int n = m.concat_idx + 1; n < m.conv_idx; ++n) {
+         const ggml_tensor * t = cgraph->nodes[n];
+         bool mine = false;
+         for (int a = 0; a < m.n_snap; ++a) if (m.snap_idx[a] == n) mine = true;
+         if (mine || gdn_conv_noop(t)) continue;
++        if (!live) continue;
+         if (gdn_conv_overlap(t, m.state) || gdn_conv_overlap(t, m.x)) return false;
+         for (int a = 0; a < m.n_snap; ++a) {
+             if (gdn_conv_overlap(t, m.snap_dst[a])) return false;
+@@ -174,7 +202,11 @@ static bool gdn_conv_snap_safe(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+     return true;
+ }
+ 
+-static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m) {
++// `live` = the graph's data pointers are real (compute time), not the allocator's next job: only then may a pointer
++// comparison decide anything (gdn_conv_dst_is_state, gdn_conv_snap_safe).  The graph_optimize pass calls this with
++// live=false, and the matcher must then be a SUPERSET of the compute-time ones -- its alloc deps have to cover every case
++// they take, or a fusion runs on memory the allocator was free to reuse (issue #407).
++static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m, bool live) {
+     if (!gdn_conv_enabled() || i < 0 || i + 2 >= cgraph->n_nodes) return false;
+     const ggml_tensor * cc = cgraph->nodes[i];
+     if (cc->op != GGML_OP_CONCAT || cc->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cc, 0) != 0) return false;
+@@ -252,11 +284,27 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
+     m.concat_idx = i; m.conv_idx = conv; m.x = x; m.state = st; m.concat = cc; m.w = w; m.conv_out = cgraph->nodes[conv + 1];
      m.C = C; m.T = T; m.tail_from = tail_from; m.silu = true;
      m.n_snap = n_snap;
-     m.snap = snap_ok && n_snap > 0 && gdn_conv_snap_safe(cgraph, m);
+-    m.snap = snap_ok && n_snap > 0 && gdn_conv_snap_safe(cgraph, m);
++    m.snap = snap_ok && n_snap > 0 && gdn_conv_snap_safe(cgraph, m, live);
++    // The kernel tiles the tokens TT at a time and a tile reads the last three x columns of the tile before it, so its
++    // output must not share memory with x (or the state): the alloc deps keep them apart (ggml-cuda.cu registers x and
++    // state until this SILU node), and this is the compute-time check that they really did.  It is free when they did,
++    // and when they did not the fold declines and the plain CONCAT / CPY / SSM_CONV / SILU chain runs -- the same
++    // numbers, one launch more (issue #407).
++    if (live && (gdn_conv_overlap(m.conv_out, x) || gdn_conv_overlap(m.conv_out, st))) {
++        static const bool dbg = getenv("GGML_CUDA_CONV_DEBUG") != nullptr;
++        if (dbg) GGML_LOG_INFO("GDN_CONV_DECLINE %s overlaps its input (conv_out %p x %p state %p)\n", m.conv_out->name,
++                m.conv_out->data, x->data, st->data);
++        return false;
++    }
 +    // the CONCAT fold reads state / x at the SSM_CONV node instead of materializing the state columns, so a state the
 +    // store writes back to that row is only readable from inside the folded kernel: with the fold off (the diagnostic
      // arm, or a destination the fold refuses) the store would run first and the conv would read the row it has already
      // replaced.  Decline the whole match there -- the chain materializes the CONCAT before the store, which is the order
-     if (!m.snap) {
+-    if (!m.snap) {
++    // upstream's build_rs contract asks for (`expand every reader of the returned tensor before the store into s`).
++    if (!m.snap && live) {
          for (int a = 0; a < n_snap; ++a) {
 +            if (gdn_conv_dst_is_state(m.snap_dst[a], m.state)) return false;
 +        }
      }
      return true;
  }
+@@ -264,16 +312,17 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
+ static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
+ 
+ bool ggml_cuda_gdn_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m) {
+-    return gdn_conv_check(cgraph, i, m) && gdn_conv_decode_ok(cgraph, m);
++    return gdn_conv_check(cgraph, i, m, true) && gdn_conv_decode_ok(cgraph, m);
+ }
+ 
+ // The structural match alone (graph_optimize, before allocation: no data pointers yet).  A superset of match_at_concat, so
+-bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m) { return gdn_conv_check(cgraph, i, m); }
++// its alloc deps cover every case the compute-time matchers take.
++bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m) { return gdn_conv_check(cgraph, i, m, false); }
+ 
+ bool ggml_cuda_gdn_conv_match_at_conv(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_conv_match & m) {
+     if (!gdn_conv_enabled() || j < 1 || cgraph->nodes[j]->op != GGML_OP_SSM_CONV) return false;
+     const ggml_tensor * cc = cgraph->nodes[j]->src[0];
+-    for (int i = j - 1; i >= 0 && i >= j - 64; --i) if (cgraph->nodes[i] == cc) return gdn_conv_check(cgraph, i, m) && m.conv_idx == j && gdn_conv_decode_ok(cgraph, m);
++    for (int i = j - 1; i >= 0 && i >= j - 64; --i) if (cgraph->nodes[i] == cc) return gdn_conv_check(cgraph, i, m, true) && m.conv_idx == j && gdn_conv_decode_ok(cgraph, m);
+     return false;
+ }
+ 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 index 448aff13a..a590b4df8 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
@@ -816,7 +917,7 @@ index 448aff13a..a590b4df8 100644
                  continue;
              }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 65b40ba2c..cc469891a 100644
+index 65b40ba2c..36d1334c7 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -29,7 +29,9 @@
@@ -899,7 +1000,23 @@ index 65b40ba2c..cc469891a 100644
                  ggml_tensor * root = ia.score->view_src ? ia.score->view_src : const_cast<ggml_tensor *>(ia.score);
                  params->add_alloc_dep(params->user_data, root, ia.dst);
              }
-@@ -8314,6 +8333,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8280,8 +8299,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                 }
+                 ggml_cuda_gdn_conv_match gm;
+                 if (ggml_cuda_gdn_conv_pattern_at_concat(cgraph, i, gm)) {
+-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), cgraph->nodes[gm.conv_idx]);
+-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), cgraph->nodes[gm.conv_idx]);
++                    // Until the SILU the fused kernel WRITES (`conv_out`), not the SSM_CONV it elides: the kernel
++                    // reads x / state while it writes conv_out, so a dep that ends at conv_idx frees x one node
++                    // too early and the allocator hands conv_out (and the SILU in place over it) the block x was
++                    // freed into -- then the kernel's 128-token tiles race, tile k reading what tile k-1 wrote
++                    // as y (issue #407).
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), gm.conv_out);
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), gm.conv_out);
+                 }
+                 continue;
+             }
+@@ -8314,6 +8338,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  i += match.node_count - 1;
              }
                  ggml_cuda_topk_moe_args args;
@@ -907,7 +1024,7 @@ index 65b40ba2c..cc469891a 100644
                  ops.reserve(13);  // max ops; avoids gcc -Wstringop-overflow false positive
  
                      ggml_tensor *       weights = nullptr;
-@@ -9469,8 +9489,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -9469,8 +9494,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  op->src[4] != nullptr && op->src[4]->type == op->src[6]->type &&
                  op->src[5] != nullptr && op->src[5]->type == op->src[7]->type;
          case GGML_OP_INDEXER_TOPK:
@@ -6730,7 +6847,7 @@ index 485965564..52ab09f48 100644
            bool gate_beta = false, bool sig_mul_add = false, typename T_y = float>
  static __global__ void mul_mat_vec_f(
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index f3628a5ec..4500db700 100644
+index 4642e3e75..b5476a662 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -15,6 +15,7 @@

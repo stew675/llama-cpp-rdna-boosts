@@ -401,14 +401,23 @@ live path (`cparams.rs_replay` is off; the arm is `LLAMA_RS_REPLAY=1`, `DIAGNOST
 
 **Notes** `mmb_arch_defaults` is a per-arch table: a row is measured per weight class (the RDNA3_0 routed stand-down
 is a loss on IQ4_XS and neutral on IQ4_NL, so say which).  The weighted reduction's fold must equal the *fully
-unfused* chain, not merely the shipped one.
+unfused* chain, not merely the shipped one.  **r402 (issue #408): the down + reduction fold APPLIES the down matmul's
+own weight scale** (`ggml_get_src_scale()`; the graph's in-place post-pass `ggml_cuda_op_mul_mat_scale` is elided with
+the node the fold consumes in-register).  Per-tensor broadcasts; per-expert indexes through the RAW routing ids (an
+expert-cache slot remap must not index the scale by slot); the per-channel x per-expert form DECLINES.  The census
+(`GGML_CUDA_MWR_DEBUG`) names the form per served site: `MWR FOLD <name> (weight scale: per-tensor|per-expert)`.  The
+same change declines a scaled down at the two SWIGLU-to-down-MMQ folds, which elide the down node's whole launch, and
+`ggml_cuda_try_fuse()` declines a scaled matmul node outright.
 
-**Gate** `gate-mwr-exact.sh` (the fold's text and KLD against the unfused chain), `gate-prefill-logits.sh` on the MoE
-shape, a `llama-bench` prefill depth curve in both `GGML_CUDA_MMB_ROUTED` arms, `gate-host-pool.sh` (the down fold is
-a gate-less `moe_cache_fusion_serve()` site).
+**Gate** `gate-mwr-exact.sh` (the fold's text and KLD against the unfused chain, **and arm F, a SCALED down**: with
+`SCALED_MODEL` set, a model whose down carries a weight scale must read `default == unfused` while the census names the
+scale form -- the arm is vacuous on a scale-free model, which is why the census line is part of the check),
+`gate-prefill-logits.sh` on the MoE shape, a `llama-bench` prefill depth curve in both `GGML_CUDA_MMB_ROUTED` arms,
+`gate-host-pool.sh` (the down fold is a gate-less `moe_cache_fusion_serve()` site).
 
 **Credit** @briansp2020 (BF16 dense MMB, the NVFP4 LUT dequant), @overdoingism (the down epilogue's rounding),
-@noctrex (the RDNA3_0 routed stand-down, issue #385).
+@noctrex (the RDNA3_0 routed stand-down, issue #385).  Issue #408 (the scaled down) is @briansp2020's report: it named
+the operand and the layout dependence, and the per-expert/per-tensor forms follow its description.
 
 ### `0007` — F3 · the small kernels
 *+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
@@ -521,7 +530,15 @@ non-TQ neutrality hash) plus `gate-lora-fusion.sh` and `gate-prefill-logits.sh` 
 
 **Notes** a hyper-connection fusion must be *equivalent* to the unfused chain per weight class (the hc-down classes
 differ), and the bf16 source cache / device `pool_stack` are shared with block `0001` — a change there owes
-`gate-hc-base-copy.sh`.
+`gate-hc-base-copy.sh`.  **r402 (issue #407): this block owns the conv fold's alloc deps.**  The in-place
+recurrent-state exception (`gdn_conv_dst_is_state`) is what made the fold fire on qwen4exp, and its pointer comparison
+was being asked BEFORE allocation, where every tensor of a Meta (tensor-split) buffer shares one sentinel pointer — so
+the pre-allocation matcher declined the whole match and the fold registered **no deps at all**.  `gdn_conv_check` /
+`gdn_conv_snap_safe` now take a `live` flag (false from `ggml_cuda_gdn_conv_pattern_at_concat`, which must be a strict
+superset of the compute-time matchers and must use NO pointer-based rule), the `x`/`state` dep ends at `conv_out` (the
+SILU the kernel writes, one node after the `SSM_CONV` it elides), a compute-time overlap decline is the defence
+(censused under `GGML_CUDA_CONV_DEBUG`), and the kernel's `state` loses `__restrict__` because a snapshot destination
+may BE that row.
 
 **Gate** `gate-hc-fusions.sh` (all four mix/combine arms against the unfused chain), `gate-hc-base-copy.sh`,
 `gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh` on the QSA shape.
@@ -548,7 +565,11 @@ report).
 **Notes** a fusion that pre-dispatches a node must not change the graph's results: the deliverable is
 equivalence-to-the-unfused-chain, and a fusion that makes another node read a fused intermediate owes the
 reader-count rule (`ggml_cuda_count_uses`).  The fusion window's range check is what keeps a scheduler copy of a host
-expert table out of an aliasing fusion.
+expert table out of an aliasing fusion.  **r402: a SCALED matmul never enters a fused arm** — `ggml_cuda_try_fuse()`
+returns 0 for a node `ggml_cuda_mm_scaled()` answers yes for, because no arm it dispatches threads the weight scale and
+the node that would apply it is the one the arm elides (issue #408 showed what that costs: a 25 % decode PPL error that
+no text arm could see).  The arms that DO thread the scale are the matmul launchers, and the one fold that carries it
+(the MoE down + weighted reduction, block `0006`) is armed above this point.
 
 **Gate** `gate-lora-fusion.sh`, `gate-fusion-alias-copy.sh`, `gate-fused-probe-splits.sh`, `gate-gdn-epi.sh`,
 `gate-norm-rows-alias.sh`, `gate-glu-inplace.sh`.

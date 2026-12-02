@@ -52,6 +52,13 @@
 #      sites (GREEDY-PURITY.md §101), so `default == unfused` runs once more on a `-ncmoe` host-expert config
 #      with the residency prior and the BLAS library pinned -- without both pins that shape is not an oracle
 #      (INVARIANTS.md r44/r310, GREEDY-PURITY.md §89).
+#   F. THE SCALED DOWN (issue #408).  A model whose down projection carries a weight scale (`ffn_down_exps.scale`:
+#      every gemma4 MoE quant here) folds the same reduction over an output the graph would have scaled with an
+#      in-place post-pass, so the fold owes that operand itself.  `default == unfused` runs again on that model,
+#      and the census must name the scale form (`MRW FOLD <name> (weight scale: per-expert)`) -- without that
+#      line the arm is vacuous, because a scale-free model reads the same text on a fold that drops the scale
+#      only when the scale is 1.0 (it is not: gemma4's is 0.98..1.02 per expert, and dropping it moved decode
+#      PPL by 25 %).  This shape is the ONLY one of the delivery's models on which the fold's operand exists.
 #   E. THE PREFILL POINT (only with `--kld`).  `gate-prefill-logits.sh --ab "<the unfused env>"` at `-ub 512`
 #      must read mean KLD 0.000000 / same-top-p 100.000 %: the standalone kernels ARE the prefill path, and this
 #      is the instrument that sees a uniform prefill shift the coherence arms cannot.
@@ -77,6 +84,8 @@
 #   GPU            HIP_VISIBLE_DEVICES         (default: 0)
 #   NCMOE          --n-cpu-moe, host-expert arm(default: 40)
 #   BEFORE_HASH    the pre-fold-arithmetic text anchor (default: d6c6f8229956, see `record:` below)
+#   SCALED_MODEL   a MoE model whose down carries a weight scale (arm F; skipped when absent)
+#                                              (default: gemma4 26B-A4B QAT UD-Q4_K_XL)
 #   KEEPOUT        log dir                     (default: mktemp -d)
 #   TIME_LIMIT     per llama-cli timeout       (default: 1800)
 #
@@ -105,6 +114,7 @@ BUILD_DIR="${BUILD_DIR:-$HOME/llama.cpp/build-rocm}"
 LLAMA_CLI="${LLAMA_CLI:-$BUILD_DIR/bin/llama-cli}"
 MODEL="${MODEL:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}"
 DENSE_MODEL="${DENSE_MODEL:-/llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf}"
+SCALED_MODEL="${SCALED_MODEL:-/llm/models/Gemma4/26B-A4B-QAT/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf}"
 PROMPT="${PROMPT:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
 NGEN="${NGEN:-256}"
 CTX="${CTX:-8192}"
@@ -290,6 +300,39 @@ else
     note "host-expert: default == unfused chain"
 fi
 
+# ---------------------------------------------------------------- F. the scaled down
+echo
+echo "==> F. a SCALED down projection (the fold must apply the matmul's own weight scale, issue #408)"
+if [ ! -f "$SCALED_MODEL" ]; then
+    note "SKIPPED: no scaled model at $SCALED_MODEL (set SCALED_MODEL to run this arm)"
+else
+    SCALED_ARGS=(-m "$SCALED_MODEL" -ngl 99 -fa 1 -c "$CTX" -f "$PROMPT" -n "$NGEN" --seed 42 --temp 0
+                 -t 8 --no-display-prompt --single-turn)
+    run_arm sc_census  "$GPU" "GGML_CUDA_MWR_DEBUG=1" -- "${SCALED_ARGS[@]}" -lv 4
+    run_arm sc_default "$GPU" ""        -- "${SCALED_ARGS[@]}"
+    run_arm sc_unfused "$GPU" "$UNFUSED" -- "${SCALED_ARGS[@]}"
+    sc_fold="$(c_count "$KEEPOUT/sc_census.log" 'MWR FOLD ')"
+    sc_asid="$(c_count "$KEEPOUT/sc_census.log" 'MWR FOLD ASIDE ')"
+    sc_fold=$(( ${sc_fold:-0} - ${sc_asid:-0} ))
+    sc_pt="$(c_count "$KEEPOUT/sc_census.log" 'weight scale: per-tensor)')"
+    sc_pe="$(c_count "$KEEPOUT/sc_census.log" 'weight scale: per-expert)')"
+    read -r s1_chars s1_sha < <(extract "$KEEPOUT/sc_default.log")
+    read -r s2_chars s2_sha < <(extract "$KEEPOUT/sc_unfused.log")
+    note "scaled model: $(basename "$SCALED_MODEL")"
+    note "census      : fold=$sc_fold (weight scale per-tensor=$sc_pt per-expert=$sc_pe)"
+    note "default     : ${s1_chars:-?} chars ${s1_sha:-<none>}"
+    note "unfused     : ${s2_chars:-?} chars ${s2_sha:-<none>}"
+    if [ "${sc_fold:-0}" -lt 1 ]; then
+        fail "the scaled down never folded (fold=0): arm F compares two unfused graphs and sees nothing"
+    elif [ $(( ${sc_pt:-0} + ${sc_pe:-0} )) -lt 1 ]; then
+        fail "the scaled model folded, but no served site named a weight scale: the model has no down scale (arm F is vacuous on it)"
+    elif [ -z "${s1_sha:-}" ] || [ "$s1_sha" != "${s2_sha:-}" ]; then
+        fail "the folded scaled down does NOT reproduce the unfused chain (default=${s1_sha:-none} unfused=${s2_sha:-none}): the fold is running without the matmul's weight scale"
+    else
+        note "scaled down: default == unfused chain, with the scale applied by the fold"
+    fi
+fi
+
 # ---------------------------------------------------------------- E. the prefill point
 if [ "$DO_KLD" -eq 1 ]; then
     echo
@@ -317,8 +360,9 @@ fi
 
 echo
 if [ "$fails" -eq 0 ]; then
-    echo "PASS: the reduction fold computes the unfused chain's arithmetic, takes precedence over the MUL-only"
-    echo "      down fold, and both kill switches reproduce the recorded anchor text ($BEFORE_HASH)"
+    echo "PASS: the reduction fold computes the unfused chain's arithmetic (including a scaled down's own weight"
+    echo "      scale), takes precedence over the MUL-only down fold, and both kill switches reproduce the recorded"
+    echo "      anchor text ($BEFORE_HASH)"
     exit 0
 fi
 echo "FAILED: $fails check(s) -- see $KEEPOUT"

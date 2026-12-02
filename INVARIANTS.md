@@ -5213,3 +5213,49 @@ scratch dir (the loader resolves `get_executable_path()` through `/proc/self/exe
 the real build dir -- arm 3 passed vacuously until this was fixed), and ggml's INFO is emitted before
 llama-cli attaches its ggml log callback, so the loader's "loaded N variant(s)" line is a bonus census, never
 a gate.
+
+## r402 (2026-12-02, issues #407/#408) -- an alloc dep ends where the FUSED KERNEL writes, not where the node it elides sits; and a pre-allocation matcher must not read `data` pointers at all
+
+**The fact.**  Two rules about fusion alloc deps, both learned from one reporter pair, and both are *silent* when
+they are broken (the arithmetic is right, the placement is not):
+
+1. **A dep's `until` is the node whose output the fused kernel WRITES.**  The GDN conv fold elides `CONCAT` +
+   `SSM_CONV` + `SILU` and writes the SILU's tensor, so its `x`/`state` dep must end at `conv_out` (the SILU), not
+   at the `SSM_CONV` node it "replaces": gallocr frees a parent at the node that consumes it and allocates the
+   NEXT node's output after that, so a dep one node early leaves `x` free exactly when the SILU is placed, and the
+   allocator hands the kernel's output the block its input still occupies (measured: `conv_output_raw` and
+   `conv_output_silu` at the same offset as `x`, then the kernel's 128-token tiles race each other).  Two runs of
+   one build then differ: `-sm tensor`, qwen4exp 2048-token chunks, RMS Δp 3.752 % / same-top-p 96.98 %.
+2. **The graph_optimize (pre-allocation) matcher must not use data pointers.**  It must be a strict SUPERSET of
+   the compute-time matchers -- that is what makes its deps cover every case they take.  Under the Meta
+   (tensor-split) backend every tensor of a Meta buffer shares ONE sentinel pointer (`0x2000000000000000`,
+   `ggml-backend-meta.cpp`'s FIXME), so *any* pointer-based rule there says "everything overlaps everything":
+   `gdn_conv_dst_is_state()` read true for every snapshot destination, `gdn_conv_snap_safe()` refused, `m.snap`
+   went false, and the `!m.snap` rule declined the whole match -- so the conv fold registered **no deps at all**
+   and the layout was free to alias its input with its output.  The predicate now takes a `live` flag, false from
+   the pattern matcher, and the pointer rules are skipped (not merely inconclusive) without it.
+
+**The rule.**  A compute-time alias guard is defence, not the fix: keep one (`gdn_conv_check` declines when
+`conv_out` overlaps `x`/`state`, censused under `GGML_CUDA_CONV_DEBUG`) so a future dep regression costs a launch
+rather than a wrong answer, but the dep is what makes the fold correct.  And a kernel whose snapshot destination
+may BE the tensor it reads loses `__restrict__` on that tensor: the in-place recurrent-state read is an accepted
+configuration (block 0010's `gdn_conv_dst_is_state` exception), so the compiler must not sink the tap loads past
+the snapshot stores.
+
+**A fold that consumes a matmul's output in-register owes that matmul's weight scale.**  Since upstream
+`a38695013` the scale is a matmul OPERAND (`ggml_get_src_scale()`, `src[2+i]` dense / `src[3+i]` id) and the graph
+applies it as an in-place post-pass (`ggml_cuda_op_mul_mat_scale`) over the output.  The MoE down + weighted
+reduction fold reads that output inside the same launch (`__threadfence()` and all) and was running without the
+operand: on gemma-4-26B-A4B QAT (per-expert down scale 0.98..1.02) decode-only PPL read 1216.5 against 980.3
+without the fold -- **mean KLD 0.1507, same-top-p 80.0 %, and the same-seed greedy text survived 96 tokens**, which
+is why it was reported as a hash difference.  `ggml_cuda_mm_scaled()` (TODO #405) declines the arms that cannot
+thread it; this fold threads it (per-tensor, or per-expert through the RAW routing ids, never through an
+expert-cache slot remap) and declines the per-channel x per-expert form.  Its output is byte-identical to the
+unfused chain afterwards.  The dispatcher now declines a scaled matmul node outright, because no arm it dispatches
+threads the scale, and the two SWIGLU-to-down-MMQ folds (which elide the down node itself) decline a scaled down.
+
+**Do not grade a fold with text alone, and do not grade a scale with KLD alone.**  Text survived #408's 25 % PPL
+error and KLD 0.000000 *cannot* see a missing operand shared by both arms; the instruments were decode-only
+perplexity KLD against `GGML_CUDA_MWR_DISABLE`-class kill switches for #408 and two identical runs' KLD for #407.
+`scripts/gate-mwr-exact.sh` arm F is the standing check for the first (its census must name the scale form, or the
+arm is vacuous on a scale-free model).

@@ -1,4 +1,4 @@
-From f61187e14760db3dabc5d76e13c2f89cc12d8577 Mon Sep 17 00:00:00 2001
+From e282d0cb890af9d4127cf31e8813763be610870c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/18] rdna-boosts: block 0011: the fusion extension: the
@@ -13,7 +13,7 @@ Subject: [PATCH 11/18] rdna-boosts: block 0011: the fusion extension: the
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/gdn-conv.cu            |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    2 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 3852 +++++++++++++++++++--
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 3863 +++++++++++++++++++--
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   22 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |   67 +
  ggml/src/ggml-cuda/mmq.cu                 |    1 +
@@ -24,7 +24,7 @@ Subject: [PATCH 11/18] rdna-boosts: block 0011: the fusion extension: the
  ggml/src/ggml-cuda/unary.cu               |    4 +
  src/llama-model.cpp                       |    2 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  300 ++
- 20 files changed, 4014 insertions(+), 2866 deletions(-)
+ 20 files changed, 4025 insertions(+), 2866 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cu
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
@@ -50,10 +50,10 @@ index 6e8aec0de..e8e0e8e84 100644
  // the Meta backend dispatches the per-device subgraphs, so the CUDA-side
  // graph_optimize (which registers the alloc deps against the scheduler's
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 901be13db..bb336c436 100644
+index 0324a1d99..0bce8aa4d 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1979,6 +1979,8 @@ struct ggml_backend_cuda_context {
+@@ -1985,6 +1985,8 @@ struct ggml_backend_cuda_context {
          }
          return hc_down_done + curr_stream_no*GGML_CUDA_HC_DOWN_DONE;
      }
@@ -2718,10 +2718,10 @@ index bb77f5dfe..49101b5ed 100644
  #include "ggml-impl.h"
  
 diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
-index 71cf23cec..95bed5498 100644
+index 3e3db2e6e..6861ee3f3 100644
 --- a/ggml/src/ggml-cuda/gdn-conv.cu
 +++ b/ggml/src/ggml-cuda/gdn-conv.cu
-@@ -316,6 +316,7 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
+@@ -353,6 +353,7 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
          snap.n = m.n_snap;
          for (int a = 0; a < m.n_snap; ++a) { snap.dst[a] = (float *) m.snap_dst[a]->data; snap.col[a] = m.snap_col[a]; }
      }
@@ -2750,10 +2750,10 @@ index 8c908a426..96fceca29 100644
      if (!ok(mm[0]) || !ok(mm[1]) || mm[0]->src[0] == mm[1]->src[0]) {
          return 0;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index a590b4df8..c0ae2fb28 100644
+index a590b4df8..a4486e901 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -1,359 +1,3691 @@
+@@ -1,359 +1,3702 @@
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// collides with the single ggml_cuda_try_fuse() call, not with every arm body.
 +#include "ggml-cuda.h"
@@ -5321,6 +5321,17 @@ index a590b4df8..c0ae2fb28 100644
 +        return 0;
 +    }
 +
++    // A SCALED matmul (upstream a38695013 moved the weight scale onto the matmul operand, src[2+i] / src[3+i]) must
++    // not enter a fused arm that does not thread that scale: the arm elides the graph node that would have applied it
++    // (ggml_cuda_op_mul_mat_scale runs as that node's own forward pass), or reads the output in-register, and the
++    // numbers come out wrong with no error anywhere -- output that depends on which folds a layout happened to allow
++    // (issue #408, TODO #405, T-47).  The arms that DO thread it are the matmul launchers themselves, not this
++    // dispatcher, and the one fusion that carries the scale (the MoE down + weighted-reduction fold) is armed ABOVE
++    // this point and served from inside the MUL_MAT_ID launch.  A model without weight scales never reaches this.
++    if (ggml_cuda_mm_scaled(cgraph->nodes[i])) {
++        return 0;
++    }
++
 +    // the Inkling 2 chain fusions (short conv, depth mix, loop controller, l2 clip, situ) -- re-homed from
 +    // upstream's fusion.cu, which this delivery does not carry (block 10 owns the one dispatcher).  Placed
 +    // behind the delivery's ordering-critical early-outs above, as upstream places it behind its own.
@@ -6747,7 +6758,7 @@ index 9725dd282..ea300c493 100644
 +struct ggml_cuda_topk_moe_args;
 +bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, struct ggml_cuda_topk_moe_args & args);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index cc469891a..2305b7d19 100644
+index 36d1334c7..cf09076ed 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -119,6 +119,7 @@
@@ -6878,7 +6889,7 @@ index cc469891a..2305b7d19 100644
                  if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
                      add_alloc_deps(i, i + 2);
              }
-@@ -8326,16 +8382,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8331,16 +8387,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              ggml_moe_weighted_reduction_match match;
              if (ggml_match_moe_weighted_reduction(cgraph, i, match)) {
                  params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
@@ -6902,7 +6913,7 @@ index cc469891a..2305b7d19 100644
                      ggml_tensor *       weights = nullptr;
                      ggml_tensor *       ids     = nullptr;
  
-@@ -8351,9 +8414,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8356,9 +8419,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                          } else {
                              out_nodes[0] = i_probs + 3;
                          }
@@ -6917,7 +6928,7 @@ index cc469891a..2305b7d19 100644
  
                          if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 0407e501f..98c9b9c94 100644
+index c6c703b70..e13899bbc 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -290,6 +290,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
@@ -6941,10 +6952,10 @@ index 52ab09f48..391bcafce 100644
                      ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
                  break;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 4500db700..0ea39c29a 100644
+index b5476a662..458d42489 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -2813,6 +2813,7 @@ bool ggml_cuda_mul_mat_id_weighted_rdna3_5_ok(
+@@ -2824,6 +2824,7 @@ bool ggml_cuda_mul_mat_id_weighted_rdna3_5_ok(
      const ggml_tensor * y   = experts->src[1];
      const ggml_tensor * ids = experts->src[2];
      const int64_t n_used = ids->ne[0];
@@ -6952,7 +6963,7 @@ index 4500db700..0ea39c29a 100644
      // tail is single-token-only too, so keep it opt-in on that arch as well - otherwise a
      // 1-token decode and an n-token verify of the same MoE layer are not bit-identical.
      static const bool enable = [] {
-@@ -2919,6 +2920,7 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
+@@ -2930,6 +2931,7 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
          return 0;
      }
      ggml_tensor * mm_a = cgraph->nodes[i];
@@ -6960,7 +6971,7 @@ index 4500db700..0ea39c29a 100644
          return 0;
      }
      for (int j = i + 1; j < std::min(cgraph->n_nodes, i + 8); ++j) {
-@@ -2930,6 +2932,8 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
+@@ -2941,6 +2943,8 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
                  mid->src[1] != mm_a->src[1] || mid->ne[0] != mm_a->ne[0] ||
                  mid->ne[1] != mm_a->ne[1] || mid->ne[2] != mm_a->ne[2] ||
                  mid->src[0] == mm_a->src[0] || mid->src[0]->type != mm_a->src[0]->type ||
@@ -6969,7 +6980,7 @@ index 4500db700..0ea39c29a 100644
          }
          ggml_cuda_mm_fusion_args_host fusion_data{};
          fusion_data.gate     = mid->src[0];
-@@ -3098,6 +3102,8 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -3109,6 +3113,8 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
                 (!same || t->src[0]->nb[1] == node->src[0]->nb[1]) && ggml_is_matrix(t->src[0]) && t->src[0]->buffer != nullptr &&
                 ggml_backend_buffer_get_usage(t->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                 t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t) &&
@@ -6978,7 +6989,7 @@ index 4500db700..0ea39c29a 100644
      if (!ok(node)) {
          return 0;
      }
-@@ -3280,6 +3286,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+@@ -3291,6 +3297,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
                  weights->ne[0] == 1 && weights->ne[1] == mm_node->ne[1] &&
                  weights->ne[2] == mm_node->ne[2] &&
                  ggml_are_same_shape(mm_node, mul_node) &&
@@ -6986,7 +6997,7 @@ index 4500db700..0ea39c29a 100644
              ggml_cuda_mm_fusion_args_host fusion_data{};
              fusion_data.x_scale             = weights;
              fusion_data.x_scale_channel_dst = true;
-@@ -3534,6 +3541,7 @@ bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, in
+@@ -3545,6 +3552,7 @@ bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, in
  int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
      if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !ctx.stream_context().concurrent_events.empty() ||
              !ggml_cuda_match_shared_expert(cgraph, i, i + 3) ||
@@ -6994,7 +7005,7 @@ index 4500db700..0ea39c29a 100644
          return 0;
      }
      const int outputs[] = { i + 2, i + 5 };
-@@ -3599,6 +3607,7 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+@@ -3610,6 +3618,7 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
          a_root = a_root->view_src;
      }
      if (a_root == node && ggml_is_contiguous(a) && a->ne[0] % QK8_1 == 0 && ggml_nelements(a) == ggml_nelements(node) &&

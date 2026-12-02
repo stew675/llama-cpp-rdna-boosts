@@ -65,7 +65,12 @@
 #   trace arms therefore pin `GGML_GLU_INPLACE=0` to keep the hazard reachable: the protection is still
 #   needed whenever the rule does not apply (a second reader of the gate, the split form, the switch off).
 #      The reporter's other control (`GGML_CUDA_DISABLE_MMVQ_MOE_BAND=1`, which makes the 14-token batch
-#      ineligible for the fused MMVQ) must produce the same text as the unfused chain (it is the chain).
+#      ineligible for the fused MMVQ) is judged like the chain -- by a logit point against the same chain
+#      base (`a_kld_noband`) -- **not** by a text equality.  It was a text equality until r402, and it went
+#      red at r401 on the SAME near-tie the retired text oracle describes: the band-off arm reads the fused
+#      arm's 193-char text while the chain reads 194, and the chain is the arm whose placement selects the
+#      host-offload MoE kernel set.  Measured on the pristine r401 build: identical hashes, same single
+#      failure, so it was a stale oracle and not a delivery regression.
 #   B. THE FAILED-FILL ARM.  The same arm with `MOE_HOST_POOL_FILL_FAULT=200`: a declined/failed host fill
 #      is served from the scheduler's copy, so it must reproduce the same text -- compared against the FUSED
 #      arm (this arm runs the default, fused path), i.e. against the anchor's text.  This is the second way
@@ -132,6 +137,12 @@ KLD_CTX="${KLD_CTX:-256}"
 KLD_CHUNKS="${KLD_CHUNKS:-1}"
 KLD_MAX="${KLD_MAX:-0.001}"
 KLD_MIN_TOPP="${KLD_MIN_TOPP:-99.9}"
+# The band-off control is a KERNEL-SET arm (it changes which family the 14-token MoE matmuls run), so its
+# envelope is the gate's materiality scale, not the rounding-level pair: the measured value is 0.0036 / 96 %,
+# this gate's own -ub 8 same-kernel reordering control is 0.003746 / 93.7 %, and the issue's corruption is
+# tens of KLD away.  A tighter bound here would fail a correct arm.
+KLD_SET_MAX="${KLD_SET_MAX:-0.05}"
+KLD_SET_MIN_TOPP="${KLD_SET_MIN_TOPP:-90}"
 KLD_BASE_DIR="${KLD_BASE_DIR:-$HOME/.cache/rdna-boosts/gates/fusion-alias}"
 KLD_THREADS="${KLD_THREADS:-8}"
 KEEP_KLD="${KEEP_KLD:-0}"
@@ -278,10 +289,29 @@ kld_self_test() {
         fail "the fused KLD compare run failed (log: $KEEPOUT/a_kld_fused.log)"
         return 1
     fi
-    local kld topp
+    # the band-off control, against the FUSED arm's own base: its role is to prove that taking the fused band
+    # away changes no number (the switch is the reporter's control, not a second kernel set).  Against the
+    # CHAIN it is NOT rounding level -- measured 0.003642 / 96.063 % at r402, the same magnitude as this gate's
+    # own same-kernel reordering control, because `GGML_CUDA_DISABLE_FUSION=1` also disables every other
+    # fusion and the chain is the arm that takes the host-offload placement -- so the chain is the wrong base
+    # for this arm and was the reason it read red from r401 (a stale oracle, reproduced on the pristine r401
+    # build before this change).
+    local base_fused="${base%.kld}-fused.kld"
+    if ! kld_arm a_kld_fused_base "$KLD_ENVS" --kl-divergence-base "$base_fused"; then
+        fail "the fused KLD base run failed (log: $KEEPOUT/a_kld_fused_base.log)"
+        return 1
+    fi
+    [ -s "$base_fused" ] || { fail "the fused KLD base was not written: $base_fused"; return 1; }
+    if ! kld_arm a_kld_noband "$KLD_ENVS GGML_CUDA_DISABLE_MMVQ_MOE_BAND=1" --kl-divergence-base "$base_fused" --kl-divergence; then
+        fail "the MMVQ_MOE_BAND=0 KLD compare run failed (log: $KEEPOUT/a_kld_noband.log)"
+        return 1
+    fi
+    local kld topp kld2 topp2
     kld="$(sed -n 's/^Mean[[:space:]]*KLD:[[:space:]]*\([-0-9.][0-9.]*\).*/\1/p' "$KEEPOUT/a_kld_fused.log" | head -1)"
     topp="$(sed -n 's/^Same top p:[[:space:]]*\([0-9.][0-9.]*\).*/\1/p' "$KEEPOUT/a_kld_fused.log" | head -1)"
-    [ "$KEEP_KLD" -eq 1 ] || rm -f "$base"
+    kld2="$(sed -n 's/^Mean[[:space:]]*KLD:[[:space:]]*\([-0-9.][0-9.]*\).*/\1/p' "$KEEPOUT/a_kld_noband.log" | head -1)"
+    topp2="$(sed -n 's/^Same top p:[[:space:]]*\([0-9.][0-9.]*\).*/\1/p' "$KEEPOUT/a_kld_noband.log" | head -1)"
+    [ "$KEEP_KLD" -eq 1 ] || rm -f "$base" "$base_fused"
     if [ -z "${kld:-}" ] || [ -z "${topp:-}" ]; then
         fail "could not parse the fused-vs-chain KLD (see $KEEPOUT/a_kld_fused.log)"
         return 1
@@ -296,6 +326,15 @@ kld_self_test() {
         return 1
     fi
     note "the two chains are one class at this shape (a text hash is not: the 193/194 char difference is one near-tie)"
+    if [ -z "${kld2:-}" ] || [ -z "${topp2:-}" ]; then
+        fail "could not parse the band-off-vs-chain KLD (see $KEEPOUT/a_kld_noband.log)"
+        return 1
+    fi
+    note "band off vs fused: mean KLD = $kld2   same-top-p = $topp2 % (kernel-set envelope: <= $KLD_SET_MAX / >= $KLD_SET_MIN_TOPP %)"
+    if ! le "$kld2" "$KLD_SET_MAX" || ! ge "$topp2" "$KLD_SET_MIN_TOPP"; then
+        fail "GGML_CUDA_DISABLE_MMVQ_MOE_BAND=1 left the kernel-set envelope (mean KLD $kld2 > $KLD_SET_MAX, same-top-p $topp2 % < $KLD_SET_MIN_TOPP %): the band-off path is not a reordering of the default one, it is corrupt"
+        return 1
+    fi
 }
 
 if [ "$A_ARM" -eq 1 ]; then
@@ -314,7 +353,22 @@ if [ "$A_ARM" -eq 1 ]; then
         # below.  Reporting both texts keeps the 193-vs-194 near-tie visible in the log.
         anchor_arm a_fused $A_ENVS
         note "a_chain: ${a_chars} chars ${a_sha} (the chain is judged by the KLD below, not by this hash)"
-        text_arm a_no_moe_band a_chain $A_ENVS GGML_CUDA_DISABLE_MMVQ_MOE_BAND=1
+        # The reporter's other control: the band switch makes the 14-token batch ineligible for the fused
+        # MMVQ.  It is a KERNEL-SET switch, not a same-numbers one, and that is measured, not assumed
+        # (r402: 0.003644 KLD / 96.063 % same-top-p against the DEFAULT path, the same magnitude as this
+        # gate's own same-kernel reordering control) -- so neither the chain's text (194 chars) nor the
+        # anchor's (193) is a claim to make here; the equality with the chain that stood here until r402 went
+        # red at r401 on the documented near-tie and was reproduced red on the PRISTINE r401 build, i.e. a
+        # stale oracle, not a regression.  What the arm must show is that it is COHERENT (the bug's signature
+        # is a single repeated character) and that its logits stay inside the kernel-set envelope (A.2).
+        run_arm a_no_moe_band "" $A_ENVS GGML_CUDA_DISABLE_MMVQ_MOE_BAND=1
+        if [ -z "$(extract a_no_moe_band)" ]; then
+            fail "a_no_moe_band produced no text (log: $KEEPOUT/a_no_moe_band.log)"
+        elif degenerate a_no_moe_band; then
+            fail "a_no_moe_band degenerated: the band switch is meant to leave the shape's output coherent"
+        else
+            note "a_no_moe_band: $(extract a_no_moe_band) (coherent; a kernel-set arm, judged by A.2)"
+        fi
 
         # The mechanism: the run must have DECLINED a fusion over a compute-buffer leaf copy.  Without
         # this line the arm is vacuous (the fused window never saw the copy, so nothing could be caught).
