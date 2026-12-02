@@ -114,6 +114,25 @@ the Q5_K device/host gates with the corrected comment, and the attention row's `
 still apply strictly and were re-derived: `0100` alone -> `468ded533d`, `0101` alone -> `f03d45509e`, cumulative ->
 `c68fd86ca7`.
 
+### Published
+
+The tag **`v18-81a22ceb7-r405`** is on `main` (`36738a41`), and the **Release patch set** workflow published the four
+assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`); the downloaded
+`rdna-boosts-all.patch` reads sha256 **`6f39613c99bf895f`**, equal to `release.json`.  The **Validate delivery set**
+workflow is green for the push and for the tag.  `scripts/fork-refresh.sh --build --gates --push` re-cut the personal
+fork's `rdna-boosts` branch from the patches, matched tree `0a216f791f`, ran the shlib (24/24) / coherence /
+prefill-logit (KLD 0.000051 / 99.706 %) gates at the branch tip and force-pushed **`7dacbba92`**, which the API reads
+back (`gh api repos/stew675/llama.cpp/branches/rdna-boosts`), so `.tip` is the branch's own commit.
+
+**The container images are OWED, not assumed.**  `scripts/build-containers.sh --verify-only` was run repeatedly from
+the tag until ~55 minutes after the push and read **4/6 present, 2 missing** every time: the two r405 tags
+(`full-rocm-10.2-v18-81a22ceb7-r405`, `rocm-10.2-v18-81a22ceb7-r405`) did not exist, and the moving tags
+(`full-rocm-10.2`, `rocm-10.2`, `latest`) still carried r404's digest `297096e5ed6f`, so the worker watcher on
+`radiance` had published nothing.  r404's images resolved within ~10 minutes of its tag, and the watcher polls every
+10, so this is a **worker-side failure or stall to investigate**, not a slow build (a cold build finishes in
+10-40 min).  The tag cannot be re-pushed to re-trigger it cleanly; re-run the watcher (or `build-containers.sh --push
+--prune` from the tag) on the worker and then `--verify-only` here.  Recorded rather than assumed (issue #364's rule).
+
 ## 261202.004 (release `v18-81a22ceb7-r404`) -- issue #412: r401 cut `GGML_CUDA_FA_QUANTS` to five pairs for the IMAGE's size budget and applied it to the SOURCE default, so a q4_0/q4_1/q5_0/iq4_nl KV cache staged to f16 on every attention op: -22.4 % decode at d98304, flat at d0, prefill flat; the nine-pair source default is back and the container pins five
 
 Session 14.  Issue #412 ([@En3Tho](https://github.com/En3Tho), 2x RX 9070 XT, `-sm tensor`, Qwen3.8-27B Q4_K_M)
