@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.002 (release `v18-81a22ceb7-r413`, publication) — what the tag published, the fork tip read back, and the images in the worker's hands
+
+**Tag.**  `v18-81a22ceb7-r413` (annotated, on `85264fe2`), pushed.  The tag's four assets are attached and the
+tag-triggered runs are green:
+
+| item | value |
+|---|---|
+| GitHub Release | <https://github.com/stew675/llama-cpp-rdna-boosts/releases/tag/v18-81a22ceb7-r413> |
+| assets | `patches.tar.gz` (2 824 591 B), `rdna-boosts-all.patch` (9 297 807 B), `release.json` (3 567 B), `SHA256SUMS` (2 974 B) |
+| `Validate delivery set` (tag) | **success** (run 47103173406) |
+| `Release patch set` (tag) | **success** (run 47103173336) |
+| `Validate delivery set` (`main`) | **success** (run 47103170803) |
+| fork `stew675/llama.cpp` `rdna-boosts` | `174ec3727c9dc87661aaf6e7adb1e833ad5217a3` = `release.json.tip`, read back from the API; `fork-refresh.sh` re-cut it from `81a22ceb7` and reproduced the tip **and** the tree (`8dce1b391`) |
+| trees | applied `8dce1b391de1a24e64f297ac40a8ea18ade16f09`; optional cumulative `c9a57f15f7dd538ab4e94989da88552599a26bbc`; base `b12c13b2` unchanged |
+
+**Images are OWED, and were in flight when this entry was written.**  `scripts/build-containers.sh --verify-only`
+right after the tag read **4/6 present** — `full-rocm-10.2`, `full-rocm-10.2-81a22ceb7`, `rocm-10.2`, `latest` on
+the r412 digest `sha256:470c60df688c`, with **`full-rocm-10.2-v18-81a22ceb7-r413` and
+`rocm-10.2-v18-81a22ceb7-r413` missing**, which is the expected state before the worker finishes.  The watcher on
+`radiance` picked the tag up on its first poll (`06:20:02 new release v18-81a22ceb7-r413 … building (attempt 1/3)`)
+and builds the ROCm 10.2 line from the TAG's own `scripts/build-containers.sh`; a `--verify-only` must be run after
+it reports before the release is called complete (issue #364: a push's exit status is not proof).
+
+**One follow-up doc fix after the tag (docs only, no gate owed).**  `scripts/README.md`'s gate-index row still
+described the pre-r413 pad (it lives under `scripts/`, not in the docs-owe-no-gate list).  `b248e833` says
+"RDNA4 only by default", names the B0 arch-default arm and why section A forces `=1`, and lists `DEFAULT_ARM`.
+The tag's code, `patches/`, `release.json` and `release.json.tree` are unaffected.
+
+**PR #397** was answered with the delivery's own re-measurement (including that his +2.2 % does not reproduce at that
+size on r412, while the mechanism and direction do) and closed as adopted, since a `wip/` artifact is never applied.
+
 ## 261203.001 (release `v18-81a22ceb7-r413`) — PR #397 folded into block `0001`: the grid-stall pad is a gfx1201 workaround, so it pads RDNA4 only — the extra block was a tail round on gfx1100 (−0.6…−1.0 % tg128) and gfx1151 measures neutral
 
 **What the PR is.**  `@briansp2020` sent one `wip/` artifact (`wip/grid-pad-rdna4-r380/`, a patch to
