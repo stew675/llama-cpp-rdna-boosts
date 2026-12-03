@@ -88,10 +88,13 @@ The cause is **arming a rollback depth at all**, not the engine: `GGML_FORCE_N_R
 model's own greedy text, and the **r416 tree** — snapshot engine, before this port — produces the *same two hashes*
 as this tree does (`aede554ff266` plain, `ce62f0663a2c` armed, `-n 100 --seed 42`, prose prompt, 1 GPU; identical on
 both trees).  So (a) the port is **text-identical to r416** on both arms, and (b) the gate has been failing since some
-release after r282's PASS record and nothing noticed, because the gate is not on the per-push path.  Attributed next
-step: the `split_equal(..., n_rs_seq + 1)` tail-keep (a rollback depth changes the prefill's ubatch boundaries, so
-the prefill arithmetic changes) is the first suspect, and `GGML_CUDA_GDN_CHUNKED=0` + a `-ub` pin is the A/B that
-separates it from the graph-layout change.  **The r417 tag is therefore NOT cut in this session** (`AGENTS.md`:
+release after r282's PASS record and nothing noticed, because the gate is not on the per-push path.  Attribution so far: it is **not** the
+`split_equal(..., n_rs_seq + 1)` tail-keep — with `-ub 2048` (one ubatch, no split boundary to move) the two arms
+still differ (`aede554ff266` plain vs `6fd9b6265974` armed), so the mechanism is the graph itself: the replay graph's
+conv path (`build_conv_state_replay`'s window gather + pending columns) and/or the GDN op's replay form is not
+bit-equivalent to the depth-0 graph on a plain 1-token decode.  The next instrument is a value-level comparison of
+`conv_input` and the state row between the two graphs (`GGML_CUDA_GDN_CHUNKED=0` pins the GDN kernel; the conv is
+already the same kernel in both arms).  **The r417 tag is therefore NOT cut in this session** (`AGENTS.md`:
 findings are reported before shipping, and a HARD gate that fails is not a pass).
 
 **Owed, and recorded rather than hidden:** the -1.4 % prefill is the delivery's fused GDN conv step not covering the
