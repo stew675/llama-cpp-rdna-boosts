@@ -935,3 +935,20 @@ re-checked it.  **Two-span prefill is therefore not a win on this box and is not
    sensitive to anything that moves either side.  **This must be resolved before promotion** — it is the
    campaign's headline number — and it is the first thing the 3-GPU session should re-take (see
    `HANDOVER-3GPU.md`).
+
+### S3-b, the gates and the hygiene (all clean)
+
+* **C1** (default path untouched): the default arm's text and rate are unchanged by S3-b; the two-span convert is
+  only reached when the launcher F16-stages **and** the stage resolved, so the default (no window) arm never
+  enters it.
+* **C2**: `gate-prefill-logits.sh --ab "LLAMA_KV_STAGE_PREFILL=0" --extra "--kv-window 256" --ctx 512` →
+  **mean KLD 0.000000, same-top-p 100.000 %**; same-seed text identical across staged / `LLAMA_KV_STAGE=0` /
+  resident (`sha=5236c0257ca3`).
+* **C3**: `RING: 2 slot(s) of 156.00 MiB, staged 2623 of 2624 launch(es), fills 2624 (206 204.85 MiB)`, and the
+  prefill launches appear for the first time (`n_q=2048`, `n_q=2048`, `stage_ok=1`, `use_native=0/0`).
+* **Gate 40's pair**: `build-rocm-novmm` (`GGML_HIP_NO_VMM=ON`) builds with the change, and
+  `scripts/check-shlib-symbols.sh` is green on **both** configurations (24 and 16 libraries) — the change adds only
+  `static inline` helpers, so nothing crosses a library boundary.
+* **Travel kit**: `overlapped-kv-stage.patch` re-cut (`f8b349f48b7c1eb5…`, tree `2f74066f…`, 15 files
+  +1 536 / −28) and verified with `git apply --check` **against the delivery tree** (`7a1ca31e1`, tree
+  `6621312e37`) — not against `release.json` `.base`, which is raw upstream and cannot take this patch by design.
