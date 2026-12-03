@@ -16,6 +16,80 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.017 (release `v18-81a22ceb7-r411`) -- PR #396: the two gemma4 decode fusions that survive review (the Q/K pair past a plain V norm, the FFN tail in one launch), +12.1 % tg128 on gfx1201; the third patch is dead code on this base and is dropped
+
+`@briansp2020` sent three gemma4 decode patches, each argued bit-identical, with per-patch kernel counts and a three-round
+gfx1100 table.  Two of them are real and are now block `0011`'s layer; the third is **nothing at all** on this base.  The
+assessment is recorded in full in `benchmarks/2026-12-02-gemma4-decode-fusions.md`, the doctrine in `GREEDY-PURITY.md`
+§116, the facts in `INVARIANTS.md` r410.
+
+| patch | verdict |
+|---|---|
+| (1) MoE down fold reads a per-expert scale through the expert ids | **dropped.** Its shape (`MUL_MAT_ID → [RESHAPE] → REPEAT → GET_ROWS → MUL`) no longer exists: upstream `a38695013` moved gemma4's `ffn_down_exps_s` onto the **matmul operand** as a src scale, and the r409 fold already arms on all 30 layers (`MWR FOLD ffn_moe_down-N (weight scale: per-expert)`; the graph reads `MUL_MAT_ID → MUL`). Its skip path was also wrong -- it returned ONE node where `REPEAT` + `GET_ROWS` needs two, so `GET_ROWS` still launched over a buffer the skipped `REPEAT` never wrote |
+| (2) Q/K norm+rope pair looks past a plain `RMS_NORM` | **shipped**, matcher **and** QK-rotation half. gemma4 normalizes V with a plain `RMS_NORM` between the Q chain and the K chain on **every** layer, so the pair armed on 0/30 and the V projection could not row-concat with Q |
+| (3) three chained RMS norms (the FFN tail) in one launch | **shipped** (`rms_norm3_f32<1024>`, `GGML_CUDA_FUSE_NORM3`) |
+
+**What the arms said.**  Census (`-lv 4`): the pair arms **30/30** layers, the norm chain fires on **30/30** in both graph
+classes (30 `graph=single` decode + 29 `graph=multi` verify/prefill), and both read **0** on their kill switches.  With
+`GGML_CUDA_QK_ROTATE=0` the matcher's own half is reached with `skip_plain=1` × 4 — the arm that proves the extension is
+what the *matcher* does, not only what the rotation does (at the default the rotation has already moved the plain norm).
+`rocprofv3`: 33,376 → 27,997 dispatches over a 6-token prompt + 64 decode tokens (the norm chain is exactly 3 launches
+per layer per graph).  Text identical in default / both-off / each single switch, on MoE gemma4, dense gemma4 and a
+non-gemma4 control, for `-sm layer` **and** `-sm tensor` (`529 f73f25b8ee90` / `539 694bfe1e326d`); `llama-perplexity`
+identical to every printed digit (`PPL = 28611.8928` both arms); prefill-logit exact-fallback **0.000000 / 100.000 %** on
+both splits.  Throughput: tg128 **63.31/63.62 → 71.54/70.92 (+12.1 %)** on 3× R9700, pp512 +3.7 %, per patch +7.3 % and
++8.3 %; **+5.3 %** tg128 on gfx1100 (26B-A4B-QAT U4_K_XL); **+5-6 %** under `draft-mtp`; neutral on gfx1151.
+
+**Two amendments made on integration, both from review.**  (a) The QK rotation gained the reverse dependency check it
+owes once it moves a norm: moving projections (and now the plain V norm) in front of the Q chain is safe only if no
+Q-chain node reads one of the moved nodes — the existing code checked the other direction, and the new case is checked,
+not assumed.  (b) Both matchers gained a **census** (`GGML_CUDA_QK_PAIR_CENSUS`, `GGML_CUDA_FUSE_NORM3_CENSUS`,
+`DIAGNOSTIC.md` §39) and a gate (`scripts/gate-gemma4-decode-fusions.sh`, MANIFESTS gate 52): bit-identical fusions are
+invisible to every text arm, so the census IS the claim.  The norm-chain fusion's **own** aliasing rule is documented as
+a contract (`GREEDY-PURITY.md` §116 rule 3): its output takes the first norm's input's memory in every gemma4 graph, so
+the delivery's general no-overlap checker would not make it unsafe — it would make it never fire.
+
+**Credit** `Co-authored-by: bsp2020 <bsp2020@gmail.com>` on block `0011`'s message, a `CONTRIBUTORS.md` row, and the
+block's `patches/README.md` note.
+
+**Release ladder** (all at the tag's tree, `fd16617a8` / tree `e612b6d8a`; base `81a22ceb7` unchanged, so this is a
+**re-cut, not a re-base** — no new upstream, no file-set reconciliation owed, and the 18 blocks keep their numbering):
+
+| gate | result |
+|---|---|
+| `scripts/validate-set.sh` (strict apply on a fresh tarball, checksums, counts, Windows path/portability lints, conflict-marker scan, credit register, both optional artifacts + their cumulative order) | **PASS** 19/19 default, 2/2 optional, cumulative tree `1caac52e9` |
+| `scripts/check-block-closure.py` | **0 violations — CLOSED** |
+| `scripts/gate-gemma4-decode-fusions.sh` (new, gate 52) | **PASS** — 30/30 pair + 30/30 norm3 layers in both graph classes, 0/0 on the kill switches, `skip_plain=1` with the rotation off, text identical per split, KLD 0.000000 on `-sm layer` and `-sm tensor`, journal clean |
+| the `all` build at the tip (`~/bin/build-llama-rocm`) | **PASS** |
+| coherence, same-seed greedy text (no `-lv`) | identical to r409 on Gemma4 26B-A4B/12B, Qwen3.5-4B, Qwen3.6-35B-A3B, gpt-oss-20B; also `-fa 0`, `-ub 1`, `-sm tensor` 3-GPU |
+| `scripts/gate-prefill-logits.sh` (canonical 27B Q8_0 point) | **PASS 0.000000 / 100.000 %** |
+| `scripts/gate-prefill-logits.sh --record --ab "<both switches off>"` (gemma4 26B-A4B, `-sm layer` + `-sm tensor`) | **PASS 0.000000 / 100.000 %** both splits |
+| MTP four axes, `-n 3000` (prose / code / reasoning / recall), gemma4 26B-A4B Q8_0 + the external NextN head passed as `-md mtp-gemma-4-26B-A4B-it.gguf` (gemma4 has no built-in head in this GGUF, so `-md` IS the protocol's drafter here — the methodology's "do not pass the old standalone `mtp-*.gguf`" is about the Qwen-style built-in heads) | `none` == `draft-mtp` **byte-identical text on all four axes** (`1a67799a95ad` / `c75f513075f2` / `2d65cbc63eda` / `0db640ec3b57`), and `draft-mtp` faster than plain on every axis (55.8→61.4, 56.7→71.2, 56.6→80.9, 56.4→81.2 t/s); the short-prompt fusions A/B reads 84.7/84.8 → **89.3/90.1** t/s |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** — both optional artifacts re-cut onto the new tree, cumulative `all` build green at `1caac52e9` |
+| `scripts/gate-mixed-kv.sh` on the **`fa12`** config its README requires (the mixed pairs compiled; ~/llama-scratch/build-rocm-fa12) | **PASS 14/14**, journal clean — op arms 7745/7745 in all three settings, width purity + text on q8_0/{q8_0,q5_1,q5_0,q4_0}, both refusals |
+| `llama-batched-bench -npl 1,4,8` | **not run: the tool emits no rows on this box/build** (header + zero rows, exit 0, every model — including a Qwen it cannot touch; pre-existing tooling behaviour, not this change).  Multi-sequence coverage is the gate's `-sm tensor` arm, where both matchers are censused in a SPLIT graph (30 pairs + 30 norm3 layers) |
+| `scripts/check-gen-docs.sh` / `scripts/check-shlib-symbols.sh` (29 libraries) / `scripts/check-credit.sh` / `scripts/check-windows-*.sh` / `scripts/check-gpu-faults.sh` | **PASS** |
+| `scripts/gate-rdna3-text-escapes.sh --arm default` | **PASS** (no escape on the HIP compile line; the two `test-backend-ops` arms green) |
+| arch sweeps (gfx1100 fingon, gfx1151 halo) | text identical on/off in every arm; tg128 +5.3 % gfx1100, 0.2 % gfx1151 |
+| **not run, with the reason** | `gate-host-pool.sh`, `gate-moe-promise.sh`, `gate-gather-mask.sh`, `gate-tq.sh`, `gate-hc-fusions.sh`, `gate-mxfp4-*`/MMB arms, `gate-fwd-even-split.sh`, `check-offline-tests.sh` and the per-block walker: no host-expert, promise, bitmap, TQ, HC or MMB code moved, no CLI option or runtime policy changed, and no block structure changed (block `0011` gained two matchers) — the gates that own the changed lines are the new 52 plus the prefill-logit and text arms above.  `check-rung-file-sets.py` is not owed: the base did not move, and no block lost a file |
+
+**One finding, pre-existing and not ours: a MIXED K/V pair's `f16`-staging fallback faults at head 256 on gfx1201.**
+`gate-mixed-kv.sh` run on the *default-quants* optional build (gate 47's `build-rocm-optional`) fails its op arm:
+`test-backend-ops -o FLASH_ATTN_EXT` aborts with `HSA_STATUS_ERROR_MEMORY_FAULT` in
+`dequantize_block<…, dequantize_q4_0>` on the case that logs `no FlashAttention tile instance compiled for the mixed
+K/V pair q8_0-q4_0, staging both operands to f16 instead`.  That configuration is outside what the artifact supports
+(its README says the three mixed pairs must be **compiled** — the `fa12` config — or the gate passes vacuously), and the
+same abort reproduces on a build of the **r409 tag's** tree (`apply-all --include-optional-all` at
+`v18-81a22ceb7-r409`), so it is neither this change nor this re-cut: it is a defect in the staging fallback for a pair
+with no compiled instance.  Recorded in the artifact's README so a default-quants gate run is never read as evidence;
+the correct configuration PASSES 14/14 (row above).  Fixing the fallback is a campaign of its own and is **not** in this
+release.
+
+**Re-cut artefacts.**  `patches/0011-*.patch` (the two matchers, the rotation's plain-norm term + reverse check, both
+censuses), `rdna-boosts-all.patch`, `release.json` (`.tip fd16617a8`, `.tree e612b6d8a`, both optional hashes and
+`optional_tree 1caac52e9`), and the two optional patches re-cut onto the new tree (`0100`
+`48dcae86c3ac…`/`839d7a3b1`, `0101` `1e1c5d5fade2…`/`01da8a327`, READMEs updated).
+
 ## 261202.016 (release `v18-81a22ceb7-r410`) -- issue #415: r401's filtered device table made the runtime ORDINAL and the table POSITION two different index spaces, so `ggml_cuda_get_device()` answered an index past `info.devices[]` and the model aborted at load; the accessor now translates, the ten other sites that handed a position to a runtime call are translated with it, and the arch gate gains the arm that DECODES at a nonzero ordinal
 
 `@julianlam`'s follow-up to issue #413: r408 fixed the device *numbering* and the next image aborted while loading the

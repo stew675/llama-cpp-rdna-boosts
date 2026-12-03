@@ -1085,3 +1085,53 @@ reproduction this delivery has; gfx1201 + Linux reads clean text in every visit 
 
 **Where it lands.**  `ggml/src/ggml-cuda/moe-expert-cache.cu` (`gather_mask_malloc` / `gather_mask_get`), block
 `0012`'s layer -- the block that owns the bitmap's allocation.  `MOE_GATHER_MASK` itself is block `0008`'s.
+
+## 39. The gemma4 decode fusions (`GGML_CUDA_FUSE_NORM3`, `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN`) — block `0011`, r410
+
+**What they are.**  Two matchers in the fusion extension that claim a gemma4 layer's graph, both **on by default**
+because they are bit-identical to the launches they replace (the gate proves that with an exact-fallback A/B, not
+with tolerance):
+
+* `GGML_CUDA_FUSE_NORM3` — `ggml_cuda_rms_norm3_try_fuse()` runs gemma4's FFN tail as ONE launch:
+  `RMS_NORM MUL` → `RMS_NORM MUL ADD` → `RMS_NORM MUL ADD` → `MUL` (the layer scale).  The per-op matchers would run
+  it as four.  `rms_norm3_f32<1024>` is the scalar wide form of `rms_norm_f32` three times (same block size, same
+  per-thread column order, same `block_reduce` and the same expressions), with `y1`/`y2` behind an empty `asm` so the
+  compiler contracts exactly as the separate launches do.  `ncols` must be 1024..4096 (one block of 1024 threads per
+  row) and the matcher stands aside when `ggml_cuda_rms_norm_vec()` is on.
+* `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN` — the extension to an existing matcher and pass, not a new fusion:
+  `ggml_cuda_qk_pair_k_at()` and the QK rotation in `graph_optimize` now look PAST a plain `RMS_NORM` (no weight MUL
+  after it).  gemma4 normalizes V that way between the Q chain and the K chain; the unextended matcher took that norm
+  for the K chain, `can_fuse` declined, and the Q/K pair never armed on ANY gemma4 layer (30/30 miss).  The rotation
+  moves the V projection and its plain norm in front of the Q chain with the other projections, which also lets the V
+  projection row-concat with Q.
+
+**Why they are switches and not "always on".**  Each one is a *shape* decision that a future graph change could make
+wrong silently, and each is the A/B arm the gate needs: `=0` restores the exact pre-r410 graph (the pair then takes
+the first `RMS_NORM` as K and declines on gemma4; the tail runs its four launches).  A kill switch that leaves the
+path live is not a switch, so the gate asserts the census reads **zero** in both off-arms.
+
+**The censuses.**  Both are INFO, so an arm needs `-lv 4`, and both are the non-vacuity proof (a bit-identical
+fusion that stops matching reads the same text as one that runs):
+
+| variable | default | class | what it prints |
+|---|---|---|---|
+| `GGML_CUDA_FUSE_NORM3_CENSUS` | unset = off | diagnostic | `NORM3 FUSE <out> nodes=<n> rows=<r> ncols=<c> graph=<single\|multi>`, once per output node and graph class per process.  The `graph=` term is the point: `single` is the decode graph, `multi` the verify/prefill one, and a build that fuses only one of them is a different claim. |
+| `GGML_CUDA_QK_PAIR_CENSUS` | unset = off | diagnostic | `QK_PAIR ARM <q> k=<k> skip_plain=<0\|1>`, once per Q chain per process.  `skip_plain=1` names the shape this delivery added; with the rotation on (the default) the plain V norm has already moved in front of the Q chain, so gemma4 reads `skip_plain=0` and the `skip_plain=1` path is proved with `GGML_CUDA_QK_ROTATE=0`. |
+
+**The aliasing rule is load-bearing, and it is this block's own.**  `rms_norm3_f32` may write INTO its first norm's
+input (`dst == a`) and, with one row, into `b`; it may write exactly into the residual `r` but never partly, and never
+into the three weights or the layer scale.  That is not an optimisation nobody reaches: on gemma4 the allocator hands
+`l_out-N` the first norm's input buffer in **every** graph (measured), so the general
+`ggml_cuda_check_fusion_memory_ranges()` -- which refuses any overlap -- would make the matcher dead code.  The rule is
+safe because every read of `a`/`b`/`r` completes before the first write (a `block_reduce` + `__syncthreads` sits
+between them) and each block owns its own row.  `INVARIANTS.md` r410 fact 3, `GREEDY-PURITY.md` §113.
+
+**Where it lands.**  `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu` (both matchers' dispatch),
+`ggml/src/ggml-cuda/ggml-cuda.cu` (the QK rotation's plain-norm term and its two-direction dependency check),
+`ggml/src/ggml-cuda/norm.cu` + `norm.cuh` (`rms_norm3_f32`, `ggml_cuda_rms_norm3_try_fuse`) — block `0011`'s layer.
+
+**Gate** `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 52): the census in both graph classes, the
+`skip_plain=1` arm, the kill switches, greedy text on gemma4 MoE + dense gemma4 + a non-gemma4 control, the census
+firing in a `-sm tensor` split too, and the prefill-logit exact-fallback point **per split** (0.000000 / 100.000 %).
+Measured win: +12.1 % tg128 on gfx1201, +5.3 % on gfx1100, +5-6 % under `draft-mtp`; neutral on gfx1151 —
+`benchmarks/2026-12-02-gemma4-decode-fusions.md`.

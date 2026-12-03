@@ -1020,3 +1020,11 @@ memory type of the MoE gather's used-expert bitmap, which is the issue #398 corr
 It is default-on because it is a fix, and it costs nothing where the problem does not appear (the fine-grained
 allocation is ordinary VRAM on gfx1201 + Linux). This section exists only because the two catalogues share section
 numbers; it carries no end-user variable.
+
+## 39. (pointer) `GGML_CUDA_FUSE_NORM3`, `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN` — kill switches, not end-user variables
+
+Both are catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §39, together with their two census variables
+(`GGML_CUDA_FUSE_NORM3_CENSUS`, `GGML_CUDA_QK_PAIR_CENSUS`): they are the A/B and bisect arms of the two default-on
+gemma4 decode fusions (block `0011`, r410), and they exist only to turn a beneficial default **off**.  There is no
+end-user variable here — the fusions are on, they are bit-identical to the launches they replace, and a consumer never
+needs to set either.  This section exists only because the two catalogues share section numbers.

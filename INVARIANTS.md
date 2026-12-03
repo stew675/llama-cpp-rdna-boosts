@@ -1750,3 +1750,45 @@ loading the main model on his eGPU, `ROCm error: invalid configuration argument`
    device current; there is no entry to name it and an out-of-range index is strictly worse.
 
 Record: `scripts/gate-arch-variants.sh` (arm 7); `archive/docs/patch-notes-history.md` (r382 blocks `0001`/`0002`/`0006`/`0008`); `CONTRIBUTORS.md` (issue #415, @julianlam); `WORKLOG.md` 261202.016; GitHub issue #415.
+
+## r411 (2026-12-02, `WORKLOG.md` 261202.017, contributor PR #396) — gemma4's decode graph has THREE shapes a generic matcher mis-reads, and the norm-chain fusion's aliasing rule is its own, load-bearing contract
+
+The gemma4 decode graph differs from the families the fusion extension was built on in three ways, and two of them are
+what the r410 matchers exist for.  All measured on the r409 tree (`81a22ceb7`), gfx1201 unless stated.
+
+1. **A plain `RMS_NORM` (no weight MUL) sits between the Q chain and the K chain on EVERY gemma4 layer** — the V norm:
+   `MUL_MAT Vcur → RESHAPE → RMS_NORM Vcur_normed → MUL_MAT Kcur → RESHAPE → RMS_NORM MUL ROPE VIEW SET_ROWS`.
+   `ggml_cuda_qk_pair_k_at()` and the `graph_optimize` QK rotation both stopped at the first `RMS_NORM` in the window,
+   so the pair armed on **0 of 30** layers and the V projection could not row-concat with Q.  The census is the proof,
+   not the text: `GGML_CUDA_QK_PAIR_CENSUS=1` reads 30 arms by default, **0** with the extension off, and 4–5 with
+   `skip_plain=1` when `GGML_CUDA_QK_ROTATE=0` (the matcher's own half, reachable without the rotation because the
+   rotation has already moved the plain norm when it is on).
+2. **The FFN tail is `RMS_NORM MUL → RMS_NORM MUL ADD → RMS_NORM MUL ADD → MUL`, four launches**, and the per-op
+   matchers each claim one of the first three.  One launch replays all three exactly (`rms_norm3_f32<1024>`: the scalar
+   wide form of `rms_norm_f32`, same block size/per-thread column order/`block_reduce`/expressions, with `y1`/`y2`
+   behind an empty `asm` so the compiler contracts as the separate launches do).  The matcher must sit **ahead** of the
+   verify band's `ADD+RMS_NORM→q8_1` arm, which would otherwise take the chain's last residual ADD: measured under
+   `draft-mtp` the combined change is **+5–6 %** there, i.e. the placement is right, not a theory.
+3. **The fused kernel may write over its first norm's input, and on gemma4 it always does.**  The output (`l_out-N`)
+   takes the memory of the first `RMS_NORM`'s input in **every** graph (30/30, all ubatch widths), so the general
+   `ggml_cuda_check_fusion_memory_ranges()` rule (refuse any overlap) makes the matcher dead code: this fusion needs
+   its own rule — `dst` may BE `a` (single row) or `a`/`b` exactly (any rows), may be `r` exactly but never partly, and
+   never the weights or the scale.  It is safe because every read of `a`/`b`/`r` finishes before the first write (a
+   `block_reduce` + `__syncthreads` between them) and each block owns its row.  A re-base that "simplifies" this to
+   the general checker silently disables the fusion (no gate fails, no text moves).
+4. **Upstream moved the MoE per-expert down scale onto the matmul operand, so a graph-shape matcher for it is dead
+   code.**  gemma4's `ffn_down_exps_s` used to reach the weighted reduction as `RESHAPE → REPEAT → GET_ROWS(ids)`;
+   since upstream `a38695013` the scale is a `MUL_MAT_ID` **src scale**, and the r409 fold already reads it
+   (`MWR FOLD … (weight scale: per-expert)` on all 30 layers) with the graph reading `MUL_MAT_ID → MUL`.  The
+   contributor's r380-based matcher for the REPEAT form was dropped for this reason — and its skip path was also
+   wrong (it returned one node where `REPEAT` + `GET_ROWS` needs two, so `GET_ROWS` still launched over a buffer the
+   skipped `REPEAT` never wrote).
+5. **The two-direction dependency check the rotation now owes.**  Moving projections (and now the plain V norm) in
+   front of the Q chain is only safe if no Q-chain node reads one of them; the existing code checked that no moved node
+   reads a Q node, and r410 adds the reverse.  Unreachable on gemma4, checked rather than assumed.
+
+Measured: tg128 **+12.1 %** gfx1201 (3-device `-sm layer`, gemma4-26B-A4B Q8_0, rotated order), **+5.3 %** gfx1100,
++5–6 % under `draft-mtp`, neutral on gfx1151; kernel dispatches 33,376 → 27,997 on the 6-token + 64-decode-token arm;
+same-seed text identical on five models and four configurations, `llama-perplexity` identical to every printed digit,
+prefill-logit KLD **0.000000 / 100.000 %** on both `-sm layer` and `-sm tensor`.  Gate
+`scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS 52); numbers `benchmarks/2026-12-02-gemma4-decode-fusions.md`.

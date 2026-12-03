@@ -222,6 +222,7 @@ is worth keeping moves it to that archive under its own number rather than growi
 | **§113** | a launch must take back the idle slots' KV cells BEFORE it restores a prompt (a restore that fits lands above them and a per-cell consumer then declines all run long), a pinned slot with no cells must ask the cache, and a slot the policy EXCLUDED from a share must not be filtered by it | doctrine + fix (r380, r382 blocks 12/16 -- layer `0016` is the server half, contributor PR #380) |
 | **§114** | a CONFIG ROW is arithmetic, not scheduling: `nbatch_fa` is a rounding constant, so a row that moves it moves the arch's greedy text and owes a `--family-switch` point, a re-record of that arch's references AND a build-time escape that restores the row (and its fence) exactly | doctrine (r405, block `0004`, issue #401) |
 | **§115** | a device-built bitmap the next kernel TRUSTS is a correctness dependency: its memory type is an arm (fine-grained), the text hash cannot see its absence (so the census must be non-vacuous), and a platform variable belongs behind a kill switch with a loud fallback | doctrine + fix (r407, block `0012`, issue #398; `scripts/gate-gather-mask.sh`) |
+| **§116** | a graph-shape matcher is code that DIES SILENTLY: upstream re-expressing the same chain (a per-expert scale moved onto the matmul operand) makes the matcher dead code, a bit-identical fusion that stops matching reads the same text as one that runs -- so the census is the claim -- and a fusion that reuses its input's memory needs its OWN alias rule, because the general no-overlap checker does not protect it, it disables it | doctrine + fix (r410, block `0011`, contributor PR #396; `scripts/gate-gemma4-decode-fusions.sh`) |
 
 ---
 
@@ -3636,3 +3637,53 @@ was about which experts the gather was allowed to skip.
 **Record.**  This entry; `scripts/gate-gather-mask.sh`; `MANIFESTS.md` gate 51; `DIAGNOSTIC.md` §38;
 `patches/README.md` block `0012`; `INVARIANTS.md` r407; `WORKLOG.md` 261202.008; `CONTRIBUTORS.md` (@DanoPTT);
 GitHub issue #398.
+
+## 116 (r410, block `0011`; contributor PR #396) — a graph-shape matcher is code that dies silently, and a fusion that reuses its input's memory needs its own alias rule (the general checker does not protect it, it disables it)
+
+**Claim.**  A contributor's three gemma4 decode patches were reviewed against the current base: (1) a MoE down fold
+that reads a per-expert scale through the expert ids, (2) a Q/K norm+rope pair that looks past a plain `RMS_NORM`, and
+(3) three chained RMS norms as one launch.  Each was reported bit-identical, each was measured on the contributor's own
+gfx1100 box, and two of them were worth real decode on RDNA4.  (1) turned out to be **dead code on this base** and its
+skip path was wrong; (2) and (3) were exactly right and are now block `0011`'s.
+
+**Rule 1 — an upstream re-expression kills a graph-shape matcher, and nothing fails.**  Patch (1) matched
+`MUL_MAT_ID → [RESHAPE] → REPEAT → GET_ROWS → MUL`, which is how gemma4's `ffn_down_exps_s` reached the weighted
+reduction on the contributor's r380 base.  Upstream `a38695013` moved that scale onto the **matmul operand** as a src
+scale, so on the current base the graph reads `MUL_MAT_ID → MUL` and the delivery's fold already arms on all 30 layers
+with `(weight scale: per-expert)`.  A patch that adds a matcher for a shape the builder no longer emits is not a
+regression, it is nothing at all: it applies, compiles, costs one `if` per node, and its "903 → 813 kernels" claim is
+about a tree that no longer exists.  The instrument that decides this class is the **existing census**, read on the
+current base, before reading the patch's argument — and the same reading also caught the patch's own skip bug (it
+returned one node where `REPEAT` + `GET_ROWS` needs two, so `GET_ROWS` still launched over a buffer the skipped
+`REPEAT` never wrote).  Generalised: **a matcher's claim is a claim about a graph shape, so it is judged against the
+current graph, and a patch carrying its own kernel counts is not evidence about the tree you are shipping.**
+
+**Rule 2 — bit-identical is a reason to gate harder, not less.**  Both shipped matchers are exact: same-seed greedy
+text identical on five models and four configurations, `llama-perplexity` identical to every printed digit, and the
+prefill-logit exact-fallback A/B reads **0.000000 / 100.000 %** on both `-sm layer` and `-sm tensor`.  Which also means
+every text-based gate is blind to them: on a build where they never fire, the whole ladder is green.  So the census is
+the claim, and the gate asserts it: `GGML_CUDA_QK_PAIR_CENSUS` reads 30/30 arms by default and **0** on the kill
+switch, `GGML_CUDA_FUSE_NORM3_CENSUS` reads 30/30 layers in **both** graph classes (`graph=single` decode,
+`graph=multi` verify/prefill) and 0 off, and the `skip_plain=1` arm is reached deliberately with `GGML_CUDA_QK_ROTATE=0`
+because with the rotation on the plain norm has already moved and that path would otherwise never be exercised.
+
+**Rule 3 — an input-reuse alias rule is part of a fusion's contract.**  `rms_norm3_f32` writes into its first norm's
+input on gemma4 in **every** graph (`dst == a`, 30/30 at every ubatch width), because the allocator hands `l_out-N` the
+buffer the first norm read.  The delivery's standard
+`ggml_cuda_check_fusion_memory_ranges()` refuses any overlap, so a re-base that "simplifies" this matcher to use it
+would not make it unsafe — it would make it **never fire**, with no gate failing and no text moving (the pre-r410
+four-launch path is bit-identical).  The rule itself is narrow on purpose: `dst` may BE `a`, or `b`, or `r` exactly,
+never a partial overlap, never the weights or the layer scale, and it is safe only because every read of those operands
+completes before the first write (a `block_reduce` + `__syncthreads` between them) and each block owns its row.
+Generalised: **when a fusion's answer is "write over the input", the safety argument and the matcher's acceptance
+window are the same object, so both ship as code and both are gated.**
+
+**Numbers** (r410, gfx1201 unless stated): tg128 **+12.1 %** on gemma4-26B-A4B Q8_0 (3-device `-sm layer`, rotated
+`-r 5` order; both kill switches off 63.31/63.62 → 71.54/70.92), pp512 +3.7 %, per-patch +7.3 % (pair) and +8.3 %
+(norms); **+5.3 %** tg128 on gfx1100 (26B-A4B-QAT Q4_K_XL), +5–6 % under `draft-mtp`, neutral on gfx1151; kernel
+dispatches 33,376 → 27,997 over a 6-token prompt + 64 decode tokens (the norm3 chain is exactly 3 launches per layer
+per graph); prefill-logit KLD 0.000000 / 100.000 % on both splits; no GPU faults.
+
+**Record.**  This entry; `scripts/gate-gemma4-decode-fusions.sh`; `MANIFESTS.md` gate 52; `DIAGNOSTIC.md` §39;
+`patches/README.md` block `0011`; `INVARIANTS.md` r410; `WORKLOG.md` 261202.016; `CONTRIBUTORS.md` (@briansp2020);
+`benchmarks/2026-12-02-gemma4-decode-fusions.md`; contributor PR #396.
