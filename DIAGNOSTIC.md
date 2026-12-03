@@ -1150,3 +1150,50 @@ between them) and each block owns its own row.  `INVARIANTS.md` r411 fact 3, `GR
 firing in a `-sm tensor` split too, and the prefill-logit exact-fallback point **per split** (0.000000 / 100.000 %).
 Measured win: +12.1 % tg128 on gfx1201, +5.3 % on gfx1100, +5-6 % under `draft-mtp`; neutral on gfx1151 —
 `benchmarks/2026-12-02-gemma4-decode-fusions.md`.
+
+## 40. The NVFP4 weight-scale fold (`GGML_CUDA_MMVQ_SCALE_FOLD`) — block `0001`, r415
+
+**What it is.**  Upstream `a38695013` moved a scaled weight's per-tensor / per-expert scale onto the matmul
+(`ggml_get_src_scale()`, applied afterwards by `ggml_cuda_op_mul_mat_scale`).  `TODO` #405 closed the *fused* arms
+against it — the MUL / gate / GLU / bias epilogues do not apply a scale — and `ggml_cuda_should_fuse_mul_mat_vec_q()`
+therefore declined **every** scaled `MUL_MAT` / `MUL_MAT_ID`.  That over-declined the one path whose epilogue *does*
+apply the scale: the plain MMVQ launch multiplies the reduced row by `x_scale[channel_x]`, which is
+bit-for-bit `ggml_cuda_op_mul_mat_scale` on the same row.  So every one-token NVFP4 matmul ran one extra launch.
+
+The predicate now takes a `scale_arm` argument: the two plain-fold callers (`ggml_cuda_mul_mat`,
+`ggml_cuda_mul_mat_id`) ask with it, every fused arm still declines.  Two sites keep the separate pass on purpose:
+the expert cache's redirected re-entry (its ids can be cache slots while the kernels index the scale by the ids they
+read, so the outer call applies it with the raw ids), and a down node armed for the MoE weighted-reduction fold
+(whose down + reduction fold declines an `x_scale`).
+
+**Why a switch.**  It is a *fusion-shape* decision a future graph change could make wrong silently, and it is the A/B
+arm: `=0` restores the pre-r415 behaviour (the separate pass, one launch per matmul).
+
+| variable | default | class | what `=0` restores |
+|---|---|---|---|
+| `GGML_CUDA_MMVQ_SCALE_FOLD` | unset / `1` = on | diagnostic | the pre-r415 graph: every scaled matmul takes the separate `ggml_cuda_op_mul_mat_scale` launch.  Bit-identical either way — measured on gfx1201 (Qwen3.8-27B-NVFP4-Q8_0, greedy text `23da724c8bdc` in both arms; `mul_mat_scale_dense` 1 920 → 567 per run at `-n 8`, i.e. −1 353 launches), which is why the arm is a throughput/KLD question and never a text one. |
+
+**Non-vacuity.**  An `rocprofv3` launch count of `mul_mat_scale_dense` / `mul_mat_scale_id`, or `llama-bench tg128`
+(NVFP4 27B on gfx1201: 27.65 → 28.12 t/s, +1.7 %).  There is no census line: the numbers are the switch's own A/B.
+
+## 41. The Inkling 2 K/V cache rows from the K clip (`GGML_CUDA_L2_CLIP_KV`) — blocks `0007` / `0011`, r415
+
+**What it is.**  Inkling 2 clips K (`L2_NORM` → `SCALE`, fused as `l2_clip`) and stores it with `VIEW` → `SET_ROWS`;
+V is already normalized and is stored the same way.  When the two row writes follow the clip directly (allowing the
+`RESHAPE` a multi-stream cache needs, which `llama_kv_cache::cpy_k`/`cpy_v` emit), `l2_clip_f32` also writes both F16
+cache rows with `k_set_rows`' cast and `ggml_cuda_try_fuse_l2_clip` skips the two `SET_ROWS` nodes.  The K row is
+cast from the value **read back from `dst`**, not from the register: clang contracted the stored `yi` into an FMA and
+rounded a second use of the expression separately, which changed the cache (KLD 1e-3) until the cast read what was
+stored — the same rule `k_set_rows` follows.
+
+**Why a switch.**  It is a matcher that claims two nodes outside its own window and writes a cache the graph does
+not hand it, so it is exactly the shape a future graph change could make wrong silently.
+
+| variable | default | class | what `=0` restores |
+|---|---|---|---|
+| `GGML_CUDA_L2_CLIP_KV` | unset / `1` = on | diagnostic | the pre-r415 graph: two `SET_ROWS` launches per layer after the clip, and no cache write from the kernel.  Bit-identical — measured on gfx1201 (Inkling-2-Mini Q8_0, greedy `9698844c167c` at 15 K in both arms; `set_rows` 1 536 → 0 launches, `l2_clip` unchanged at 2 304). |
+
+**The census.**  `GGML_CUDA_FUSE_TRACE=1` prints `FUSE_TRACE L2_CLIP_KV row_len=<n> n_tok=<t>`, once per shape per
+process, at WARN (`-lv 2`).  It is the non-vacuity proof: the fusion is bit-identical, so a text arm cannot tell a
+matcher that stopped matching from one that runs.  The other instrument is an `rocprofv3` `set_rows` count (1 536 → 0
+on the 13-graph Inkling arm described above).

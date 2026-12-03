@@ -1031,3 +1031,17 @@ Both are catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §39, together with thei
 gemma4 decode fusions (block `0011`, r411), and they exist only to turn a beneficial default **off**.  There is no
 end-user variable here — the fusions are on, they are bit-identical to the launches they replace, and a consumer never
 needs to set either.  This section exists only because the two catalogues share section numbers.
+
+## 40. (pointer) `GGML_CUDA_MMVQ_SCALE_FOLD` — a kill switch, not an end-user variable
+
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §40: it turns **off** the r415 restore of the plain NVFP4 weight-scale
+fold into the MMVQ epilogue (block `0001`), which removes one `ggml_cuda_op_mul_mat_scale` launch per scaled
+one-token matmul and is bit-identical to the separate pass.  It exists only to disable a beneficial default, so a
+consumer never sets it.  This section exists only because the two catalogues share section numbers.
+
+## 41. (pointer) `GGML_CUDA_L2_CLIP_KV` — a kill switch, not an end-user variable
+
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §41, with its `GGML_CUDA_FUSE_TRACE` census line: it turns **off** the
+r415 Inkling 2 fusion that writes the K and V cache rows from the `l2_clip` kernel (kernel in block `0007`, matcher
+in `0011`), removing two `SET_ROWS` launches per layer.  It is bit-identical to the launches it replaces, so it stays
+on and a consumer never sets it.  This section exists only because the two catalogues share section numbers.

@@ -216,6 +216,17 @@ VMM-only, which is why a non-VMM build never saw it.  `INVARIANTS.md` r414; the 
 section D, negative-tested on the r413 build (which aborts on `test-backend-ops -o MUL_MAT_ID -p f8_e4m3` under the
 `bf16` override).
 
+**r415 (PR #417, co-author @briansp2020): two dispatch changes ride here.**  (a) An `F8_E4M3` `MUL_MAT` that reaches
+the cuBLAS GEMM now computes in **BF16** instead of F16 when the device has no native FP8 GEMM (all of HIP, pre-Ada
+NVIDIA — `fp8_mma_hardware_available()`): the per-tensor weight scale is applied AFTER that GEMM, so the unscaled E4M3
+values (up to 448) times the activations overflow F16's range in the F16 *accumulator* (`batched_mul_mat_traits<F16>`
+= `CUBLAS_COMPUTE_16F`, `<BF16>` = `CUBLAS_COMPUTE_32F`); E4M3 converts to BF16 exactly.  F32 is the fallback where
+BF16 is not fast, and `GGML_CUDA_CUBLAS_COMPUTE_TYPE` still overrides.  (b) `ggml_cuda_should_fuse_mul_mat_vec_q()`
+takes a `scale_arm` argument so the two PLAIN fold callers may fold an NVFP4 weight scale in the MMVQ epilogue again
+(the epilogue's `result *= x_scale[channel_x]` is the separate pass's multiply) while every gate/up/+bias/+MUL/MMB arm
+still declines it — `TODO` #405 narrowed, `DIAGNOSTIC.md` §40, `GGML_CUDA_MMVQ_SCALE_FOLD=0`.  The `MUL_MAT_ID`
+MMVQ fold *site* itself lives in block `0007`, which is why that block also carries one line of this change.
+
 **Notes** this is where 15 r382 blocks used to contend on one file; a family's *seam* line (the dispatcher's
 `#include` and call) arrives with the family's own block, so this block carries only the engine's own code.
 `GGML_CUDA_ALLREDUCE=nccl` is **not** a bit-identical reference under `-sm tensor` (`INVARIANTS.md`).
@@ -550,6 +561,13 @@ description.
 ### `0007` — F3 · the small kernels
 *+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
 
+**r415 (PR #417, co-author @briansp2020): two additions.**  `norm.cu`'s `l2_clip_f32` gains a `has_kv` arm that
+writes Inkling 2's K and V F16 cache rows with `k_set_rows`' cast (the K row cast from the value READ BACK from
+`dst` — casting the register value let clang contract the store into an FMA and round the second use separately,
+moving the cache at KLD 1e-3), plus `ggml_cuda_op_l2_clip_kv`.  And `ggml-cuda.cu`'s `MUL_MAT_ID` MMVQ fold line
+carries the r415 `scale_arm` call — the site first exists in this block, so the call arrives with it (the predicate
+itself is block `0001`'s).
+
 | lines | file | what it is |
 |---:|---|---|
 | 941 | `ggml/src/ggml-cuda/mmvq.cu` | the k-split mat-vec body and its row/block parameters |
@@ -697,6 +715,13 @@ report).
 
 **Knobs** `GGML_CUDA_DISABLE_FUSION`, `GGML_CUDA_FUSE_*` (one per family arm), `GGML_CUDA_DISABLE_NORM_PAIR`,
 `GGML_CUDA_DISABLE_FUSED_ADDMUL`, `GGML_CUDA_DISABLE_MOE_MMQ_FUSION`, `GGML_CUDA_FUSE_TRACE`.
+
+**r415 (PR #417, co-author @briansp2020): `ggml_cuda_try_fuse_l2_clip` claims Inkling 2's K/V row writes.**  When
+`VIEW(dst)` → [`RESHAPE`(cache)] → `SET_ROWS` follows the clip for K and again for V, the matcher passes both caches
+to the kernel (block `0007`) and returns `n - 1 + nk + nv`, skipping the two `SET_ROWS` launches (1 536 → 0 on the
+Inkling arm, `l2_clip` unchanged).  `GGML_CUDA_L2_CLIP_KV=0`; `GGML_CUDA_FUSE_TRACE=1` prints
+`FUSE_TRACE L2_CLIP_KV row_len=<n> n_tok=<t>` once per shape (WARN, so `-lv 2`) — the non-vacuity proof for a
+bit-identical fusion (`DIAGNOSTIC.md` §41).
 
 **Notes** a fusion that pre-dispatches a node must not change the graph's results: the deliverable is
 equivalence-to-the-unfused-chain, and a fusion that makes another node read a fused intermediate owes the

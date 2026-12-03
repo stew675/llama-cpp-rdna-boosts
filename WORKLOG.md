@@ -16,7 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.004 (release `v18-81a22ceb7-r415`) — PR #417 folded: FP8 cuBLAS at BF16, the NVFP4 scale fold back in the MMVQ epilogue, and Inkling 2's K/V rows written by the K clip
+
+**Accepted as three layer blocks, not one campaign.**  The PR arrived as a `wip/` campaign of three patches; each one
+was placed in the block that owns the site it edits (the layer rule, `patches/README.md`):
+
+| PR patch | folded into | why there |
+|---|---|---|
+| 0001 FP8 cuBLAS at BF16 | block `0001` | `ggml_cuda_mul_mat_cublas` is F1's dispatcher code |
+| 0002 the NVFP4 scale fold | block `0001` + block `0007` | the predicate, its declaration and the dense call site are in `0001`; the `MUL_MAT_ID` MMVQ **fold site first exists** in `0007` (measured: the line's occurrence count goes 1 → 2 there), so its call line arrives with it |
+| 0003 Inkling 2 K/V rows | block `0007` (kernel) + block `0011` (matcher) | D-A keeps an arm in the TU that implements it (`norm.cu` is F3); `ggml_cuda_try_fuse_l2_clip` is F4's ordering TU and `0007 < 0011`, so closure holds |
+
+Credit is `co-author`: `Co-authored-by: bsp2020 <bsp2020@gmail.com>` on blocks `0001`, `0007` and `0011` (block `0001`
+already carried it from PR #397 — never stripped), plus three `CONTRIBUTORS.md` rows.
+
+**Verification (all on the FOLDED chain, gfx1201 unless stated).**
+
+| check | result |
+|---|---|
+| `test-backend-ops -o MUL_MAT_ID` | 1097/1097 |
+| `-p f8_e4m3` (BF16 is now the DEFAULT for F8_E4M3, i.e. the case that aborted before r414) | 78/78 |
+| `MUL_MAT,L2_NORM -p f8_e4m3` | 102/102 |
+| coherence | Inkling-2-Mini Q8_0 15 K `9698844c167c`, NVFP4 27B `23da724c8bdc`, Qwen3.5-4B `372f4cfa8c70` — all identical to r414; identical again with `L2_CLIP_KV=0` and with `MMVQ_SCALE_FOLD=0` |
+| `gate-prefill-logits.sh` (base recorded from r413) | PASS, mean KLD −0.000000, same-top-p 100.000 % |
+| non-vacuity | `set_rows` 1 536 → 0; `mul_mat_scale_dense` 1 920 → 567; `FUSE_TRACE L2_CLIP_KV` fires by default and not with the switch off |
+| tg128 (3 rotated rounds) | NVFP4 27B 27.65 → 28.12 t/s (+1.7 %); Inkling 40.93 → 41.15 (+0.5 %) |
+| arch sweep (r414, carried by this release) | gfx1100 and gfx1151 both re-cut the set to the same tip/tree and reproduce their own text |
+| MTP Protocol A (Flash-Next IQ4_NL, `draft-mtp`, 3 GPUs `-sm layer`) | plain == `draft-mtp` == across r414 and r415 (`f56d0ae97368`, 500 chars) and acceptance identical: `0.51351` (57/111), mean len 2.54 — the decode-path half of the fold is inert on an MTP model |
+| `gate-hc-base-copy.sh` (all four sections, its own default qwen4exp model) | PASS: `a_text == b_text`, `hc=0` with `made>0`, cache-off `bf16=0`, and section D 78/78 |
+
+**What the PR could not prove here, and what it found instead.**  Their headline NaN is on a Qwen3.8-27B-NVFP4-**QAD**
+file (attention in E4M3) that this box does not hold, so the FP8 overflow is verified from the code path
+(`batched_mul_mat_traits<F16>` = `CUBLAS_COMPUTE_16F`) and covered by the op oracle at the new default, not
+reproduced.  The assessment DID find a real defect — in *our* tree: `test-backend-ops -o MUL_MAT_ID` aborts on any
+build where the cuBLAS BF16 arm is reached with a converted src0, because a graph-lived `bf16_src1_cache` block is
+reserved above the `MUL_MAT_ID` fallback's three plain pool blocks (r414, `INVARIANTS.md` r414 — fixed and shipped in
+this release, which is why their claim did not hold until it was).  The K/V fusion's trim of `try-fuse.cu` is a
+pre-existing r383 re-cut artifact (the intermediate trees of blocks `0000`-`0015` are brace-unbalanced there and
+block `0016` restores the tail); it does not affect the shipped tree, the matcher's insertion point exists at `0011`,
+and it is recorded under `TODO` for the restructure campaign.
+
+**Cut.**  Tip `2cff8fe9d`, applied tree `75d49540055a310d1647446f372c769ba826ca60` (r414 was `4d72f6442` /
+`4cf053a5b`); optional artifacts re-cut against it (`0100` `587fe2e3c`, `0101` `703273fb6`, cumulative `3a8cc22dc`).
+The folded tree differs from the r414 tip + the three PR patches by exactly the 18-line `GGML_CUDA_FUSE_TRACE` census
+(checked as a diff, so the fold is content-correct rather than merely green).  Gates: `validate-set.sh` (tree match,
+closure 0, optional artifacts, credit, system headers, hygiene), the `all` build at the tip, `check-gen-docs`,
+`check-windows-portability`, `check-windows-paths`, `check-shlib-symbols`, `gate-optional-build.sh` (gate 47),
+`gate-hc-base-copy.sh` (all four sections, section D negative-tested on r413), gate 38 (0 unexplained), gate 47, and
+`gate-prefill-logits.sh` on the folded tree.  `scripts/check-offline-tests.sh` (gate 49) is **not owed**: the change
+adds no option to `common/arg.cpp` and replaces no upstream runtime policy.
+
 ## 261203.003 (r414, block `0001`) — the BF16 src1 cache is left above a plain pool block by the MUL_MAT_ID fallback, so the free is out of order; found while assessing PR #417 and folded into block `0001`
+
+**Note on the revision.**  This was pushed to `main` as its own revision but never tagged: it ships as part of
+`v18-81a22ceb7-r415` (entry 261203.004), which carries its block-`0001` change unchanged.
 
 **How it surfaced.**  Assessing PR #417 (three patches: FP8 cuBLAS at BF16, the NVFP4 MMVQ scale fold, and
 Inkling 2's K/V rows from the K clip) the op oracle was run on the arm carrying only its patch 0001:
