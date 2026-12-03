@@ -32,11 +32,13 @@ series identity and stamps the committer date from the author date), so the tip 
 (`0674447bf`) is exactly the "working chain tip, never record it" trap in `AGENTS.md`'s Pushing policy — the tree
 matched throughout, which is why every gate on the working chain is valid evidence for the release tree.
 
-**The images are OWED.**  `scripts/build-containers.sh --verify-only` reads **2 missing / 4 present**: the moving
-tags (`full-rocm-10.2`, `rocm-10.2`, `latest`, ...) still carry r411's manifest (`sha256:44801628b99a`) and both
-`*-v18-81a22ceb7-r412` tags are `manifest unknown`.  That is the expected state immediately after a tag — the
-off-host worker watcher (`scripts/container-watch.sh` on `radiance`) polls for it — but it is **not** a published
-release until a re-run of `--verify-only` reads 6/6 (`AGENTS.md`, issue #364).
+**The images are published and resolve, 6/6.**  The first `--verify-only` after the tag read **2 missing / 4
+present** (both `*-v18-81a22ceb7-r412` tags `manifest unknown`, the moving tags still on r411's
+`sha256:44801628b99a`) — the expected state immediately after a tag, and the reason `AGENTS.md` requires the
+re-check rather than trusting a push's exit status (issue #364).  The off-host worker watcher
+(`scripts/container-watch.sh` on `radiance`, a `*/10` cron) picked the tag up at 21:40, pushed at 21:43:50 and the
+re-run reads **6/6 PRESENT**, every moving tag carrying `sha256:470c60df688c`.  So the release is complete: tag,
+four assets, both CI runs, the fork tip, and the images.
 
 **Archived.**  The submission's own record moved to
 [`archive/work/recurrent-moved-out-rollback/`](archive/work/recurrent-moved-out-rollback/README.md) (a promoted
