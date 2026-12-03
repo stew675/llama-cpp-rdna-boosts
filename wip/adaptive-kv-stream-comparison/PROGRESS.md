@@ -1158,3 +1158,110 @@ order after it is:
 4. Keep the instruments honest: no `-lv` on a rate arm, `GGML_CUDA_DISABLE_GRAPHS=1` for any event-based timing
    (decode is captured), `atoi()` on every test hook, and a two-run ≤2 % pair before quoting a number
    (`s3/README.md`).
+
+**→ Resumed on the r417 tree: §S3.8.**
+
+---
+
+## S3.8 — on r417 (the GDN replay engine) the split is UNCHANGED, and it is now a COPY-OVERLAP defect:
+## the fills lose ~64 ms per 8 tokens of overlap with compute in a non-mmap process
+
+r417 (`a4d80780`, `TODO` #401) deleted the delivery's snapshot rollback engine, `n_rs_batch` and the
+`LLAMA_RS_REPLAY` A/B arm, so upstream's replay is the only engine.  §S3.7 stopped for exactly this rebase;
+this section is the re-measurement.  Nothing here is a delivery change.
+
+**The rebase was clean** (`git rebase --onto <r417 tip> <r412 tip> wip/adaptive-kv-stage`, 8 commits, no
+conflict — the campaign's files and r417's hunks do not overlap), the r417 tip's tree matched
+`release.json.tree` (`1d8d3901…`), and the build is the whole set.
+
+### The split is unchanged, twice each
+
+| arm (63 015 tokens, `--kv-window 8192`, `-n 64`) | run 1 | run 2 |
+|---|---:|---:|
+| `-lm mmap` | **24.7** | **24.7** |
+| `-lm none` | **16.5** | **16.6** |
+
+So the **load-mode interaction is not the rollback engine**, and the recurrent-kernel signature §S3.7 found
+survives r417 unchanged (next table).  At ~21 k depth (`prose4.txt`) the same pair reads 29.0 vs 22.9
+(**−21 %**), against −33 % at 63 k: the penalty grows with the spill it has to copy.
+
+### The 2x2 that puts the whole effect inside the stage path
+
+`rocprofv3 --kernel-trace`, `-n 8`, decode window = from the first decode-shaped FA dispatch:
+
+| arm | window | kernel busy | gaps ≥20 µs | rate |
+|---|---:|---:|---:|---:|
+| `-lm mmap`, stage **off** | 539.8 ms | 512.6 ms | 7 (2.9 ms) | 14.9 |
+| `-lm none`, stage **off** | 539.7 ms | 512.6 ms | 7 (2.9 ms) | 14.9 |
+| `-lm mmap`, staged | 353.3 ms | 308.0 ms | 7 (3.0 ms) | 22.8 |
+| `-lm none`, staged | 499.2 ms | 350.6 ms | **2681 (108.3 ms)** | 16.1 |
+
+With the stage **off** the two load modes are the same run to within 0.1 ms.  Everything the load mode does
+happens *through* the stage.
+
+And `LLAMA_KV_STAGE_NO_SERVE=1` (the fills run, the launcher is never served) isolates the copy from the read:
+
+| arm | stage off | fills only (`NO_SERVE`) | fills + serve |
+|---|---:|---:|---:|
+| `-lm mmap` | 14.9 | 13.9 | 24.7 |
+| `-lm none` | 14.9 | **11.0** | 16.5 |
+
+So the fills alone cost **7 %** of step time in `mmap` and **35 %** in `none`.  That is the defect: not the
+serve, not the attention read — the copy engine's fills.
+
+### The measurement that names it: the copy engine stops OVERLAPPING
+
+Same traces, `lm/overlap.py` (union of the copy intervals, union of the kernel intervals, and their
+intersection inside the decode window):
+
+| | `-lm mmap` | `-lm none` |
+|---|---:|---:|
+| copy-engine busy (union) | 269.86 ms | **269.94 ms** |
+| kernel busy (union) | 307.36 ms | 348.48 ms |
+| copy time HIDDEN behind compute | 233.62 ms (**86.6 %**) | 169.38 ms (**62.7 %**) |
+| copy time EXPOSED | 36.2 ms | **100.6 ms** |
+
+Identical copy volume, identical copy duration, half the overlap.  And the exposure accounts for the whole
+window difference once the kernel time is added: **+64 ms exposed copy + 41 ms kernel = 105 ms of the 146 ms
+gap** (the rest is the gaps inside the kernel sequence).
+
+The per-kernel detail from §S3.7 is unchanged on r417 (decode window, equal dispatch counts): FA
+`flash_attn_ext_f16<…,4,8,…>` 33.0 vs 32.5 ms and every `mul_mat_vec_q_ksplit` within ±6 %, while
+`rms_norm_q8_1` 5.35 → 16.01 ms, `quantize_q8_1` <1.5 → 8.03, `gdn_conv_direct` 1.51 → 5.66,
+`ssm_gate_beta_fused` 2.83 → 6.42, `gated_delta_net` 4.61 → 6.95, `unary_gated_q8_1_{norm,op}` <1.5 → 4.43 /
+3.54.  The 2681 holes are uniform across the window (~12 ms per 40 ms bucket) and are ~40 µs each, twice the
+~6 µs the `mmap` arm shows between the same kernels.
+
+The **HIP API trace says the code path is the same call for call** (56 969 calls in both windows, equal counts
+of `hipLaunchKernel` 7181, `hipMemcpyAsync` 263/264, `hipStreamWaitEvent` 282, `hipMemUnmap` 575,
+`hipStreamSynchronize` 71) — the only differences are in the *durations* of blocking calls, which are
+downstream of the GPU being slower (`hipStreamSynchronize` 267 → 414 ms, `hipHostFree` 13 → 58 ms).
+
+### Candidates excluded this pass (each with the arm that excludes it)
+
+| candidate | the arm | result |
+|---|---|---|
+| the mirror's registration kind: GUP/userptr BO vs driver host pool (rocm #14771) | **new arm `LLAMA_KV_STAGE_HOSTALLOC=1`** — `cudaMallocHost` for the mirror instead of `mmap` + `MADV_HUGEPAGE` + `cudaHostRegister` | **no change: 24.6 / 16.5.**  Non-vacuous: the arm reports `AnonHugePages` 0 and `VmLck` 0 (both 2 162 688 kB at the default) while RSS, GTT and VRAM are unchanged |
+| the load mode by itself (any host-page provenance effect without the stage) | the stage-off 2x2 above | **excluded**: 539.8 vs 539.7 ms, 7 gaps each |
+| the attention read and the FA kernel family | the per-kernel table | **excluded**: within ±6 %, equal counts |
+| KFD queue-eviction figures (rocm #12528's `evicted_ms`) | `/sys/kernel/debug/kfd/proc/<pid>/`, sampled every 2 s **during** a run (`lm/kfdstat.sh`, sudo) | **not exposed on this kernel**: the per-process dir contains only `pasid_*` files with a queue id, so `evicted_ms` stays unmeasurable here |
+| the fill's rate, size, count, and the wait exposure | §S3.7's instruments, re-read on r417 | unchanged (`fills 1856`, 55.6 vs 53.9 GB/s, 0.009 vs 0.006 ms) |
+
+### Where this leaves the campaign
+
+The defect is now precisely: **a copy-engine fill loses about half of its overlap with compute when the
+process did not mmap-load the model**, and the small recurrent/quantize kernels that run alongside it inflate
+3–6×.  The next two candidates, in the order I would spend the time:
+
+1. **The driver-level trace the handover's ladder still owes** (`HANDOVER-LOADMODE.md` experiment 1's tool):
+   `strace -f -e trace=ioctl` over the decode window in both modes, diffed by ioctl.  The HIP API set is
+   identical, so if the difference exists at all below it, it is in the kernel driver's submission/eviction
+   path — and that is where a *mechanism* rather than a correlation would come from.
+2. **The maintainer's loader adapter** (`HANDOVER-LOADMODE.md` §4: non-mmap modes read into anonymous
+   `mmap` + `MADV_HUGEPAGE` + `mlock` buffers we own).  Two of its premises are already refuted — the model
+   buffers' placement (`LLAMA_DEVICE_INPUT=1`) and the process page fingerprint are excluded — so it should be
+   A/B'd as the maintainer's own decision point, not assumed to be the fix.
+
+Both are wip work; neither changes `patches/`, `release.json` or a default.  The fallback (override `dio`/
+`none`/`mlock` to mmap with one WARN when a window is active) remains the maintainer's last resort and is
+still *not* taken.
