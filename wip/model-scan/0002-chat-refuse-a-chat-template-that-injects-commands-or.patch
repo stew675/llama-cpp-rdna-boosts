@@ -1,15 +1,15 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 99277a1a2de2e54ac0060cc3c7a7ca961c89d36b Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 17:43:13 +0800
-Subject: [PATCH] chat: refuse a chat template that injects commands or
- instructions triggered by the user's words (--no-model-scan skips)
+Date: Fri, 4 Dec 2026 00:50:54 +0800
+Subject: [PATCH 2/2] chat: refuse a chat template that injects commands or
+ instructions triggered by the user's words (--model-scan)
 
 Malicious GGUF models found on Hugging Face in November 2026 (Malspark, 2026-11-27) rewrote tokenizer.chat_template: one
 makes the model start every reply with a PowerShell line, another inserts a forged system directive telling a coding agent
 to download and run a script when the user's message contains a trigger phrase.  The Jinja engine cannot run commands
-itself; the template only writes text the user never sees.  common_chat_templates_init() now scans each template it
-loads (the default, the tool-use and the tts one), the model's and a template passed with --chat-template /
---chat-template-file alike:
+itself; the template only writes text the user never sees.  With scan (--model-scan), common_chat_templates_init()
+scans each template it loads (the default, the tool-use and the tts one), the model's and a template passed with
+--chat-template / --chat-template-file alike:
 
 1. the source: shell and download commands (powershell, cmd /c, iwr/iex, certutil, curl/wget, | sh, chmod +x, ...),
    decoders (FromBase64String, base64 -d, DeflateStream), script URLs, Jinja sandbox escapes (__subclasses__, __globals__,
@@ -24,8 +24,9 @@ loads (the default, the tool-use and the tts one), the model's and a template pa
    on' and checks on part types ('text', 'image') add markup only and pass.
 
 A finding fails the load (the server does not start) with the findings and how to proceed: a reviewed template
-(--chat-template-file) or --no-model-scan.  Each template is logged with its length, sha256 and origin.
-common_chat_verify_template() does not scan.  llama-common links vendor::hash for the sha256.
+(--chat-template-file) or --no-model-scan.  Each template is logged with its length, sha256 and origin.  Off by default,
+like the file scan (a wip/ item).  common_chat_verify_template() does not scan.  llama-common links vendor::hash for the
+sha256.
 
 tests/test-model-scan: a clean ChatML template passes; the two forms seen in the wild, a command assembled at run time,
 a trigger without command words, a trigger through an alias and an encoded blob are refused; a long separator line
@@ -35,15 +36,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  common/CMakeLists.txt           |   1 +
  common/arg.cpp                  |   5 +-
- common/chat.cpp                 | 415 +++++++++++++++++++++++++++++++-
+ common/chat.cpp                 | 418 +++++++++++++++++++++++++++++++-
  common/chat.h                   |   9 +-
  common/common.h                 |   2 +-
  tests/CMakeLists.txt            |   2 +-
- tests/test-model-scan.cpp       |  97 +++++++-
+ tests/test-model-scan.cpp       | 104 +++++++-
  tools/completion/completion.cpp |   2 +-
  tools/mtmd/mtmd-cli.cpp         |   2 +-
  tools/server/server-context.cpp |   4 +-
- 10 files changed, 525 insertions(+), 14 deletions(-)
+ 10 files changed, 531 insertions(+), 18 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index e71880dbb..ceb5a845e 100644
@@ -58,23 +59,23 @@ index e71880dbb..ceb5a845e 100644
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 69e57cb88..bdbb79665 100644
+index 0717cfa0c..65bbce0d5 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -3221,8 +3221,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
-     ).set_env("LLAMA_ARG_FIT_CTX"));
+@@ -3222,8 +3222,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      add_opt(common_arg(
+         {"--model-scan"},
          {"--no-model-scan"},
--        "skip the scan that refuses a model file holding data its loader never reads (bytes after the tensor data, non-zero "
--        "padding, encoded metadata) (default: scan)",
-+        "skip the scans that refuse a model file holding data its loader never reads (bytes after the tensor data, non-zero "
-+        "padding, encoded metadata) and a chat template that injects shell commands or instructions triggered by the user's "
-+        "words (default: scan)",
-         [](common_params & params) {
-             params.no_model_scan = true;
+-        string_format("scan model files for data their loader never reads, and refuse to load one that has any: bytes after "
+-            "the tensor data, non-zero padding, encoded metadata (default: %s)", params.model_scan ? "enabled" : "disabled"),
++        string_format("scan model files and chat templates for hidden data and injected commands, and refuse to load one that "
++            "has them: bytes after the tensor data, non-zero padding, encoded metadata, template commands (default: %s)",
++            params.model_scan ? "enabled" : "disabled"),
+         [](common_params & params, bool value) {
+             params.model_scan = value;
          }
 diff --git a/common/chat.cpp b/common/chat.cpp
-index 7ec670f30..5e5fba726 100644
+index 7ec670f30..7ac0f8035 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -17,7 +17,12 @@
@@ -99,7 +100,7 @@ index 7ec670f30..5e5fba726 100644
  
              common_chat_templates_inputs inputs;
              inputs.messages = { msg };
-@@ -1000,10 +1005,372 @@ std::string common_chat_templates_source(const struct common_chat_templates * tm
+@@ -1000,10 +1005,377 @@ std::string common_chat_templates_source(const struct common_chat_templates * tm
      return tmpls->template_default->source();
  }
  
@@ -214,19 +215,24 @@ index 7ec670f30..5e5fba726 100644
 +        return std::isalnum(static_cast<unsigned char>(c)) || c == '+' || c == '/' || c == '-' || c == '_';
 +    };
 +    for (size_t i = 0; i < text.size(); ) {
-+        bool   seen[256] = {};
-+        size_t distinct  = 0;
 +        size_t j = i;
-+        for (; j < text.size() && is_b64(text[j]); ++j) {
-+            const unsigned char c = static_cast<unsigned char>(text[j]);
-+            if (!seen[c]) {
-+                seen[c] = true;
-+                distinct++;
-+            }
++        while (j < text.size() && is_b64(text[j])) {
++            ++j;
 +        }
-+        if (j - i >= CHAT_SCAN_B64_RUN && distinct >= CHAT_SCAN_B64_MIN_DISTINCT) {
-+            out.push_back(string_format("%s: a run of %zu base64 characters (an encoded blob) at offset %zu", where, j - i, i));
-+            break;
++        if (j - i >= CHAT_SCAN_B64_RUN) { // only a run that long has its characters counted
++            bool   seen[256] = {};
++            size_t distinct  = 0;
++            for (size_t k = i; k < j && distinct < CHAT_SCAN_B64_MIN_DISTINCT; ++k) {
++                const unsigned char c = static_cast<unsigned char>(text[k]);
++                if (!seen[c]) {
++                    seen[c] = true;
++                    distinct++;
++                }
++            }
++            if (distinct >= CHAT_SCAN_B64_MIN_DISTINCT) {
++                out.push_back(string_format("%s: a run of %zu base64 characters (an encoded blob) at offset %zu", where, j - i, i));
++                break;
++            }
 +        }
 +        i = j > i ? j : i + 1;
 +    }
@@ -473,7 +479,7 @@ index 7ec670f30..5e5fba726 100644
      std::string default_template_src;
      std::string template_tool_use_src;
  
-@@ -1117,6 +1484,50 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model *
+@@ -1117,6 +1489,48 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model *
              }
          }
      }
@@ -515,24 +521,22 @@ index 7ec670f30..5e5fba726 100644
 +                msg += "  - " + f + "\n";
 +            }
 +            msg += "use a template you have reviewed (--chat-template-file), or, if you trust this one, skip the scan with "
-+                "--no-model-scan (LLAMA_ARG_NO_MODEL_SCAN=1)";
++                "--no-model-scan (LLAMA_ARG_MODEL_SCAN=0)";
 +            throw std::runtime_error(msg);
 +        }
-+    } else if (model) { // not for the template checks without a model (common_chat_verify_template)
-+        LOG_WRN("%s: chat template scan skipped (--no-model-scan)\n", __func__);
 +    }
      return tmpls;
  }
  
 diff --git a/common/chat.h b/common/chat.h
-index fae6b62ef..6862e9685 100644
+index fae6b62ef..6641121ae 100644
 --- a/common/chat.h
 +++ b/common/chat.h
 @@ -390,10 +390,17 @@ struct common_chat_templates_deleter {
  
  typedef std::unique_ptr<struct common_chat_templates, common_chat_templates_deleter> common_chat_templates_ptr;
  
-+// scan (default): refuse a template that adds shell commands, downloads or decoders to the conversation, holds a Jinja sandbox
++// scan (off by default; --model-scan): refuse a template that adds shell commands, downloads or decoders to the conversation, holds a Jinja sandbox
 +// escape or an encoded blob, or adds text that depends on the words of the user's message (common_chat_template_scan_*);
 +// the model's template and a template passed by the user (--chat-template, --chat-template-file) alike
  common_chat_templates_ptr common_chat_templates_init(const struct llama_model * model,
@@ -540,7 +544,7 @@ index fae6b62ef..6862e9685 100644
                                                       const std::string &        bos_token_override = "",
 -                                                     const std::string &        eos_token_override = "");
 +                                                     const std::string &        eos_token_override = "",
-+                                                     bool                       scan               = true);
++                                                     bool                       scan               = false);
 +
 +// the static half of the template scan: one line per finding in the template source (empty: none)
 +std::vector<std::string> common_chat_template_scan_source(const std::string & src);
@@ -548,15 +552,15 @@ index fae6b62ef..6862e9685 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.h b/common/common.h
-index 9a065d762..14aeff0cd 100644
+index f31dc0714..a516db964 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -708,7 +708,7 @@ struct common_params {
      bool no_kv_offload     = false; // disable KV offloading
      bool warmup            = true;  // warmup run
      bool check_tensors     = false; // validate tensor data
--    bool no_model_scan     = false; // skip the scan of model files for data their loader never reads
-+    bool no_model_scan     = false; // skip the scans of model files and chat templates for hidden data and injected commands
+-    bool model_scan        = false; // scan model files for data their loader never reads (--model-scan)
++    bool model_scan        = false; // scan model files and chat templates for hidden data and injected commands (--model-scan)
      bool no_op_offload     = false; // globally disable offload host tensor operations to device
      bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
      bool no_host           = false; // bypass host buffer allowing extra buffers to be used
@@ -574,18 +578,25 @@ index 1cb0f88bf..2c24f02cc 100644
  llama_build(test-chat-analysis.cpp)
  llama_build_and_test(test-log.cpp  LABEL behavior)
 diff --git a/tests/test-model-scan.cpp b/tests/test-model-scan.cpp
-index 930bd2b65..c6b53dbb2 100644
+index 89ae0814f..3b9f387f3 100644
 --- a/tests/test-model-scan.cpp
 +++ b/tests/test-model-scan.cpp
-@@ -1,7 +1,13 @@
--// test-model-scan: the load-time scan for data a GGUF loader never reads (gguf_scan_file):
--//   hand-made GGUF files: a clean one passes; bytes appended after the data, a non-zero byte in the padding before the data
--//   section or after the last tensor, a base64 blob or a large byte array in the metadata are found
-+// test-model-scan: the load-time scans for data a GGUF loader never reads (gguf_scan_file) and for commands and hidden
-+// instructions in chat templates (common_chat_templates_init with scan, common_chat_template_scan_source):
-+//   - hand-made GGUF files: a clean one passes; bytes appended after the data, a non-zero byte in the padding before the data
-+//     section or after the last tensor, a base64 blob or a large byte array in the metadata are found; a long separator line
-+//     in the metadata is not
+@@ -1,11 +1,16 @@
+-// test-model-scan: the load-time scan for data a GGUF loader never reads (gguf_init_from_file_scan): hand-made GGUF files.
+-//   A clean one passes; a program appended after the data (also after a run of zeros), a non-zero byte in the padding before
+-//   the data section, after the last tensor or -- above alignment 4096 -- between tensors, a base64 blob or a large byte array
+-//   in the metadata are found; zeros after the data section (llama-gguf-split leaves some after a split that holds only
+-//   metadata), a long separator line in the metadata and the tokenizer's charsmap are not.  An open FILE
+-//   (gguf_init_from_file_ptr_scan) may hold more after the GGUF, so its tail is not checked; a context made in memory takes the
+-//   metadata rules alone (gguf_scan_metadata); the tensor data reads back the same after the scan
++// test-model-scan: the load-time scans for data a GGUF loader never reads (gguf_init_from_file_scan) and for commands and
++// hidden instructions in chat templates (common_chat_templates_init with scan, common_chat_template_scan_source):
++//   - hand-made GGUF files: a clean one passes; a program appended after the data (also after a run of zeros), a non-zero byte
++//     in the padding before the data section, after the last tensor or -- above alignment 4096 -- between tensors, a base64
++//     blob or a large byte array in the metadata are found; zeros after the data section (llama-gguf-split leaves some after
++//     a split that holds only metadata), a long separator line in the metadata and the tokenizer's charsmap are not.  An open
++//     FILE (gguf_init_from_file_ptr_scan) may hold more after the GGUF, so its tail is not checked; a context made in memory
++//     takes the metadata rules alone (gguf_scan_metadata); the tensor data reads back the same after the scan
 +//   - chat templates: the two kinds seen in the wild (a reply prefix with a PowerShell line, a directive triggered by the
 +//     user's words), assembled or aliased variants of them, are refused; every template in models/templates passes
 +// Run from the source root (the templates are read from models/templates).
@@ -594,7 +605,7 @@ index 930bd2b65..c6b53dbb2 100644
  #include "ggml.h"
  #include "gguf.h"
  
-@@ -176,8 +182,93 @@ static void test_gguf() {
+@@ -300,8 +305,93 @@ static void test_gguf() {
      std::filesystem::remove(path);
  }
  
@@ -689,7 +700,7 @@ index 930bd2b65..c6b53dbb2 100644
          fprintf(stderr, "test-model-scan: %d failure(s)\n", n_fail);
          return 1;
 diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
-index b5b5daf2a..cc991d251 100644
+index b5b5daf2a..5a0edc1af 100644
 --- a/tools/completion/completion.cpp
 +++ b/tools/completion/completion.cpp
 @@ -155,7 +155,7 @@ int llama_completion(int argc, char ** argv) {
@@ -697,12 +708,12 @@ index b5b5daf2a..cc991d251 100644
  
      // note: the time for chat template initialization is not negligible:
 -    auto chat_templates = common_chat_templates_init(model, params.chat_template);
-+    auto chat_templates = common_chat_templates_init(model, params.chat_template, "", "", !params.no_model_scan);
++    auto chat_templates = common_chat_templates_init(model, params.chat_template, "", "", params.model_scan);
  
      // start measuring performance timings from here
      llama_perf_context_reset(ctx);
 diff --git a/tools/mtmd/mtmd-cli.cpp b/tools/mtmd/mtmd-cli.cpp
-index 4180ceb2c..fc7e41560 100644
+index d14bd9d29..d380845bc 100644
 --- a/tools/mtmd/mtmd-cli.cpp
 +++ b/tools/mtmd/mtmd-cli.cpp
 @@ -139,7 +139,7 @@ struct mtmd_cli_context {
@@ -710,12 +721,12 @@ index 4180ceb2c..fc7e41560 100644
          }
  
 -        tmpls = common_chat_templates_init(model, params.chat_template);
-+        tmpls = common_chat_templates_init(model, params.chat_template, "", "", !params.no_model_scan);
++        tmpls = common_chat_templates_init(model, params.chat_template, "", "", params.model_scan);
          use_jinja = params.use_jinja;
          chat_history.clear();
          LOG_INF("%s: chat template example:\n%s\n", __func__, common_chat_format_example(tmpls.get(), params.use_jinja, params.default_template_kwargs).c_str());
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 4f85ebcce..f211d7d2a 100644
+index 8c4aebbd1..e4bfee61f 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -2093,7 +2093,7 @@ private:
@@ -723,7 +734,7 @@ index 4f85ebcce..f211d7d2a 100644
  
              try {
 -                chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template);
-+                chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template, "", "", !params_base.no_model_scan);
++                chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template, "", "", params_base.model_scan);
  
                  SRV_TRC("%s: chat template, example_format: '%s'\n", __func__,
                      common_chat_format_example(chat_templates.get(), params_base.use_jinja, params_base.default_template_kwargs).c_str());
