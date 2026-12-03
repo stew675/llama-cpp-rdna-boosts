@@ -1895,6 +1895,13 @@ Record: `scripts/gate-grid-stall-pad.sh` (MANIFESTS gate 23, the B0 arm); `bench
    may hold plain pool blocks owes either a clear at that caller's exit or a plain-allocation-free scope.  The
    instrument is `GGML_CUDA_POOL_TRACE=1` (it prints both blocks and the allocation stacks) plus the gate's new D
    arm; `GGML_CUDA_POOL_STACK_CENSUS=1` shows the retention side of the same LIFO, which is what issue #290 was.
+6. **The arm has teeth on gfx1201 only, and says so.**  Measured 2026-12-03 with the binaries proven distinct
+   (the built `libggml-hip.so` sha256 differs between the two trees on the same box): the pre-fix r413 build
+   **aborts** on gfx1201 and reads **78/78 on gfx1100 and gfx1151**, where the F8_E4M3 slice never reaches
+   cuBLAS at that shape (`ggml_cuda_should_use_mmq` declines `F8_E4M3` on every arch, so the remaining
+   predicates decide it).  A pass there is not evidence, so section D reads the box's arch from
+   `llama-cli --list-devices` (which honours `HIP_VISIBLE_DEVICES`) and prints **SKIP** instead of a pass — the
+   rule that a gate must never pass silently on an arm it cannot reach, applied to the arm itself.
 
 Record: `scripts/gate-hc-base-copy.sh` (section D, negative-tested on r413; MANIFESTS gates 21 / `gate-hc-base-copy.sh`);
 `patches/README.md` block `0001`; `WORKLOG.md` 261203.003.

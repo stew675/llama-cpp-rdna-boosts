@@ -51,8 +51,17 @@ loop's matmul re-reserves it above them), and not in `bf16_src1_cache_put` (it c
 | check | r413 | r414 |
 |---|---|---|
 | `test-backend-ops -o MUL_MAT_ID` | 1097/1097 | **1097/1097** |
-| `-p f8_e4m3` + `CUBLAS_COMPUTE_TYPE=bf16` | **abort** | **78/78** |
-| `gate-hc-base-copy.sh` section D (new) | **FAIL** (`OUT OF ORDER`) | **PASS** |
+| `-p f8_e4m3` + `CUBLAS_COMPUTE_TYPE=bf16` (gfx1201) | **abort** | **78/78** |
+| `gate-hc-base-copy.sh` section D (new, gfx1201) | **FAIL** (`OUT OF ORDER`) | **PASS** |
+| same arm on gfx1100 / gfx1151 | 78/78 | 78/78 → the arm reports **SKIP** there |
+
+**Arch sweep** (fingon/gfx1100, halo/gfx1151; both boxes re-cut the set themselves and reproduced the same tip
+`4d72f6442` and tree `4cf053a5b` — the deterministic-id property checked on two more machines): the tree builds
+on both, the coherence text is unchanged on each box's own reference (gfx1100 NVFP4 27B `da2e2d192e21`;
+gfx1151 Qwen3.5-4B `6ff72e08d38b` and NVFP4 27B `da2e2d192e21`), and the fallback arm cannot reach cuBLAS on
+those arches (F8_E4M3 is declined by MMQ everywhere, so the remaining predicates decide) — the two builds were
+proven distinct by `sha256sum build-rocm/bin/libggml-hip.so` (`47308295…` r413 vs `1c03832f…` r414 on halo)
+before that reading was accepted.  Section D therefore SKIPs out loud off RDNA4 instead of passing.
 
 **Gate.**  The change is to `bf16_src1_cache_put()` / the device `pool_stack`, whose row in the gate table is
 `scripts/gate-hc-base-copy.sh` — it gained **section D**, the arm above, so the class has a permanent instrument
