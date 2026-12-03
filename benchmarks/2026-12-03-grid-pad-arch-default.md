@@ -85,3 +85,19 @@ Same-seed greedy text (`--seed 42 --temp 0`, no `-lv`), pad on vs off, one build
 | gfx1201, coherence anchor (Qwen3.5-4B-Q8_0, 1 GPU) | `1c5d32ac537d` (= r412) |
 
 No GPU faults in any arm (`scripts/check-gpu-faults.sh`, journal scoped to each gate run).
+
+## On the r413 build, `unset` IS the off arm (gfx1100, 3 rotated rounds)
+
+The A/B above used one build with the switch forced.  The cut build was then checked the other way round — the
+shipped default (`unset`) against an explicit `=0`, same binary:
+
+| model | `unset` (shipped default) | `=0` |
+|---|---|---|
+| gemma-4-26B-A4B-QAT UD-Q4_K_XL tg128 | 169.62 / 170.64 / 170.59 | 169.08 / 170.11 / 170.88 |
+| Qwen3.8-27B NVFP4-Q8_0 tg128 | 37.305 / 37.310 / 37.309 | 37.321 / 37.324 / 37.169 |
+| pp512, both | 4415.4 / 4407.1 / 4413.7 and 1195.0 / 1196.6 / 1196.9 | within noise |
+
+The box drifts ~1 % between sessions (the first round of the earlier table read 167.8 on the pad arm and 169.5 two
+rounds later), which is why the on/off delta is quoted from the rotated arms of ONE session and this table only
+establishes the identity: **the shipped default behaves as `=0` on gfx1100**, and the gate's B0 arm proves the
+census side (0 pad lines with the switch unset).
