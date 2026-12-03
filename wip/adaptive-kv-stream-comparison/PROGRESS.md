@@ -289,16 +289,17 @@ the decode rate, and it was the only place the stage showed up in CPU time.
 ## Travel kit (this is what leaves the box)
 
 `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature (S0 … S3.9) as ONE diff, cut
-against `release.json`'s tree at the **r418** tip:
+against `release.json`'s tree at the **r419** tip:
 
 | | |
 |---|---|
-| patch | `overlapped-kv-stage.patch` (regenerate after any fork change: `git -C ~/llama.cpp diff 4fae68c61 HEAD`) |
-| sha256 | `3149a30f0307370c…` (`3149a30f0307370c573dad3777b8db38645c9996c02a5674022efc460f6e151b`) — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth) |
-| applies to | `release.json` `.base` + the default apply (r418: fork tip `4fae68c61`, tree `20c298e0f5`) |
-| produces | tree `924f9cf67886087d6d5c4f983fd5d9c025fdd40f` — **verified** in a `git worktree` at `4fae68c61`: `git apply --check` clean, apply, `git add -A`, `git write-tree` = that exact tree |
+| patch | `overlapped-kv-stage.patch` (regenerate after any fork change: `git -C ~/llama.cpp diff e5406151c HEAD`) |
+| sha256 | `3149a30f0307370c…` (`3149a30f0307370c573dad3777b8db38645c9996c02a5674022efc460f6e151b`) — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth).  Unchanged from the r418 cut: r418→r419 moved no file this diff touches, so the diff is byte-identical and only its BASE moved |
+| applies to | `release.json` `.base` + the default apply (**r419**: fork tip `e5406151c`, tree `d8332fad33`) |
+| produces | tree `c932b8ff74da513f212d90361bacbdac471947fe` — **verified** in a `git worktree` at `e5406151c`: `git apply --check` clean, apply, `git add -A`, `git write-tree` = that exact tree |
 | size | 133 032 bytes; **16 files, +1 779 / −36** |
-| fork branch | `wip/adaptive-kv-stage`, **ONE commit** `da7ff2324` (the ten phase commits S0 … S3.9 squashed on the maintainer's instruction 2026-12-03; the phases and their retractions stay in this file) |
+| fork branch | `wip/adaptive-kv-stage`, **ONE commit** `498a21896` on the r419 tip (the ten phase commits S0 … S3.9 squashed on the maintainer's instruction 2026-12-03; the phases and their retractions stay in this file) |
+| re-cut procedure | materialise the release tip with `scripts/apply-all.sh` in a throwaway worktree (the deterministic ids reproduce `release.json.tip` exactly, checked again for r419: `e5406151c`), then `git diff <tip> <branch>`.  The fork's `rdna-boosts` branch was still at the **r418** tip when this was cut, so the baseline came from the apply, not from the fork |
 | off by default | `LLAMA_LOAD_ANON_MLOCK` — the S3.9 loader fix is an **env opt-in on this branch** because it also drops the async-upload ring.  **A 3-GPU arm that runs `-lm dio`/`none`/`mlock` without it will read the crippled 16.5 and it is not a defect**: either export the arm or use `-lm mmap` (S3.9 closes the interaction; the wider fix is `wip/host-memory-unification/`) |
 
 ```bash
@@ -311,8 +312,10 @@ git apply <this repo>/wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patc
 git diff --stat                                               # expect 15 files, +1536 / -28
 ```
 
-Verified here on **r418** with `git apply --check`, then an apply + `git add -A` + `git write-tree` in a
-`git worktree` at the fork tip, which reproduced the branch's tree exactly.  A tree-hash comparison must use a
+Verified here on **r419** with `git apply --check`, then an apply + `git add -A` + `git write-tree` in a
+`git worktree` at the release tip, which reproduced the branch's tree exactly.  A smoke pair on the r419 tree
+reads 24.7 t/s in `-lm mmap` and 24.7 in `-lm none` with `LLAMA_LOAD_ANON_MLOCK=1`, one text
+(`sha=d9abefe5f103`), after a clean build.  A tree-hash comparison must use a
 real checkout (`git worktree add`), not a `git archive` export: archive honours
 `export-ignore` and this tree drops three optional paths (`benches/dgx-spark/*.log`, `build-xcframework.sh`, the
 SwiftUI `IDEWorkspaceChecks.plist`), so an archive-based reproduction differs in exactly those three files and

@@ -31,8 +31,9 @@ landed), then `DESIGN-overlapped-kv.md` §2 (the mechanism), §6 (the correctnes
 | | |
 |---|---|
 | delivery repo | `~/llama-cpp-rdna-boosts`, branch **`wip/adaptive-kv-stage`** (pushed) |
-| fork tree | `~/llama.cpp`, branch **`wip/adaptive-kv-stage`** at **r418** (`4fae68c61`), **ONE commit** `da7ff2324` (S0 … S3.9 squashed 2026-12-03; the phase record is `PROGRESS.md`) |
-| travel patch | `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature as one diff, cut against **r418**'s tree; sha256 `3149a30f…`, 16 files `+1779 / −36`, produces tree `924f9cf678…` (verified by worktree apply).  Re-read sha256/tree from the *Travel kit* table and from the file itself |
+| fork tree | `~/llama.cpp`, branch **`wip/adaptive-kv-stage`** at **r419** (`e5406151c`), **ONE commit** `498a21896` (S0 … S3.9 squashed 2026-12-03; the phase record is `PROGRESS.md`) |
+| travel patch | `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature as one diff, cut against **r419**'s tree; sha256 `3149a30f…`, 133 032 bytes, 16 files `+1779 / −36`, produces tree `c932b8ff74…` (verified by worktree apply; the sha is unchanged from the r418 cut because r418→r419 moved no file this diff touches, only the base moved).  Re-read sha256/tree from the *Travel kit* table and from the file itself |
+| r419 smoke | 24.7 t/s staged in `-lm mmap` and 24.7 in `-lm none` + `LLAMA_LOAD_ANON_MLOCK=1`, one text `sha=d9abefe5f103`, on a clean build of the r419 tree |
 | loader precondition | **`LLAMA_LOAD_ANON_MLOCK=1`** (or `-lm mmap`).  The arm is an env opt-in on this branch, so a `-lm dio`/`none`/`mlock` arm *without* it reads the crippled 16.5 t/s and that is the old defect, not a regression (`PROGRESS.md` §S3.9) |
 | nothing shipped | `patches/`, `release.json`, `TODO.md`, `rdna-boosts-all.patch` are untouched and **block `0014` is not amended**. Promotion is a maintainer decision and it is *not* taken yet |
 | this box (1 R9700) | everything in `PROGRESS.md` was measured here.  A `-sm tensor` arm on this box is a **single-device split** — never read one as "the tensor split" |
