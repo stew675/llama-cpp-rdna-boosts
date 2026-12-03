@@ -60,10 +60,13 @@ different MMVQ launch: block `0003`'s `MMVQ_PARAMETERS_RDNA3_5` policy is `nwarp
 another box (the Vulkan GDN `K`-snapshot gate retirement, `TODO` #402) while it was in flight, so the chain was rebuilt
 on r418's: a fresh `apply-all.sh` at `81a22ceb7` reproduced r418's tip/tree exactly
 (`4fae68c61` / `20c298e0f`) as the control, then `git commit --amend` on block `0003` (the identity and author date
-preserved, as `apply-all.sh` stamps them) + `git rebase --onto` for blocks `0004`-`0300`.  Canonical tip
-**`6a8b23fdee45670560cbddc0e53b6b6a6a104c88`** / tree **`d8332fad3323772589b92123bfb210d317a191dd`**, and the delta
-against r418's tip is exactly the one file (`mmvq.cu`, 14 lines added / 6 removed); `make-patches.sh ~/llama.cpp
-81a22ceb7 6a8b23fde`, then `make-release.sh`.  No block was added, removed or renumbered; only `0003`'s body moved (the
+preserved, as `apply-all.sh` stamps them) + `git rebase --onto` for blocks `0004`-`0300`, giving the working chain
+`6a8b23fde` / tree **`d8332fad3323772589b92123bfb210d317a191dd`** (the delta against r418's tip is exactly the one
+file: `mmvq.cu`, 14 lines added / 6 removed); `make-patches.sh ~/llama.cpp 81a22ceb7 6a8b23fde`, then
+`make-release.sh`.  **The recorded `.tip` is the CANONICAL one, `e5406151ca136800969c771de84f5e7efd7cd5b0`** — the
+commit a fresh `apply-all.sh` at `81a22ceb7` produces from these patches (same tree), not the working chain's
+`6a8b23fde`; `fork-refresh.sh` caught the difference on the first attempt (it re-cuts and prints the value), which is
+exactly the trap `AGENTS.md`'s `.tip` rule names.  No block was added, removed or renumbered; only `0003`'s body moved (the
 other 18 patches differ only in their `From`/`index` lines).  The optional artifacts were **not** re-cut — neither
 touches `mmvq.cu`, and both still apply strictly — but their recorded trees moved with the default tree: `0100` alone
 **`b9aa00b66`**, `0101` alone **`7b8dff760`**, both **`8299f9b56`**.  `validate-set.sh` green end to end (checksums,
