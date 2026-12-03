@@ -329,6 +329,15 @@ everywhere.  The arch test sits AFTER the shape test, so a launch that never pad
 gfx1201 default is unchanged by construction (the gate, the coherence anchor and an old-vs-new binary A/B all
 agree).  gfx1151 was measured for this: neutral in both arms (no stall observed there).
 
+**r416: `ggml_cuda_mul_mat_takes_mmq()` models the few-row MMQ arm (`TODO` #406).**  The predicate exists so a fold
+can ask *"will this `MUL_MAT` run as MMQ?"* before eliding the producer of its src1; it reproduced
+`ggml_cuda_mul_mat()`'s whole chain except `ggml_cuda_mul_mat_q_few()`, which the dispatch runs BEFORE MMVQ and MMQ.
+So on a shape the few-row window takes (upstream's `8d19519d4`) it answered "MMQ", `ggml_cuda_mul_mat_q_swiglu_dense_try_fuse()`
+elided the dense SWIGLU output, and the few-row kernel then read a tensor nobody wrote -- the RDNA4 corruption that
+`r386-wip`/D112 blamed on the kernel itself (`INVARIANTS.md` r416, `benchmarks/2026-12-03-r406-few-row-wmma.md`).  One
+`ggml_cuda_should_use_mmq_few()` term, placed where the dispatch computes it (after `mmf`, before the MMVQ dense-band
+promotion); default-neutral unless a `03xx`/env arm turns the few-row path on.
+
 **Gate** `gate-stage-keepup.sh` (the carve/probe and the declined arm), `gate-graph-replay-width.sh`,
 `gate-node-budget.sh`, `check-shlib-symbols.sh`, `check-gpu-faults.sh`, `gate-prefill-logits.sh` where a kernel moved.
 
@@ -455,6 +464,15 @@ derived kq mask's readers in this block name their slots through `GGML_FA_EXT_SR
 `0000`) — never a literal index, or a later upstream slot silently becomes the mask (D101).  An indexed-bias
 carrying `FLASH_ATTN_EXT` is **declined** by the chooser and runs on upstream's CPU reference: the delivery does
 not accelerate the bias form and upstream does not either.
+
+**r416: the few-row guard covers a dense `MUL_MAT` too (`TODO` #406).**  `ggml_cuda_should_fuse_mul_mat_vec_q()` is
+the single predicate every MMVQ epilogue fold reads -- the GLU / gate / pair epilogues, the shared-expert matcher and
+the verify band's **pre-filled Q8_1** chain (`ggml_cuda_should_fuse_mul_q8_1()` calls it).  It carried
+`ggml_cuda_should_use_mmq_few()` for `MUL_MAT_ID` only, so a *dense* matmul the few-row path takes could still be
+folded: the fold elides the src1 producer, `mmq_few_wmma`/`mul_mat_q_few` load that tensor from memory, and the run
+degenerates while every op case passes.  The guard is now evaluated for both ops (`src[2]` only when the op is
+`MUL_MAT_ID`).  It can only *decline* a fold, and it is inert unless the few-row arm is live -- which is why gfx1151,
+outside the verify-band arch list, never saw the defect (`INVARIANTS.md` r416).
 
 **Gate** `gate-gqa6-fold.sh`, `gate-mixed-kv.sh` (with optional `0101`), `gate-prefill-logits.sh`,
 `gate-kv-residency.sh` where the mask reads the pool, `test-backend-ops -o FLASH_ATTN_EXT`.
@@ -635,6 +653,18 @@ gather were issued for the served one — a wrong-device bug with no crash to an
 `moe_cache_shared_pool_device`'s `cudaGetDeviceProperties`, the self-test's save/restore and the "fills on the
 wrong device" warning now translate through `ggml_cuda_get_physical_device()`.  Identity when one library serves
 the whole visible set.
+
+**r416: the few-row WMMA arm's rationale, the model-shape op oracle, and a `-Wreorder` fix (`TODO` #406).**  The arm's
+policy comment in `mmq-few.cu` claimed the kernel was **wrong on RDNA4**; that verdict is refuted (the kernel and its
+RDNA4 fragment layout are correct: `MUL_MAT` **2936/2936** with the arm forced on for all four types on gfx1201 and
+gfx1100, coherent text) and the comment now records the two real reasons the arm ships on RDNA3_5 only: the band-purity
+exception D112 accepted for that arch, and the measured window (1.07-1.54x slower at n = 3..4 against this delivery's
+MMVQ, 0.43-0.80x at n = 8, level at n = 9..16).  `tests/test-backend-ops.cpp` gains the **60 model-shape `MUL_MAT`
+cases** the row owed (4 types x n = 3/4/8/9/16 x the 27B `m`/`k`, the ffn transposes included; eval **and** perf list),
+so a wrong few-row launch is visible without a model run.  Also here: `test_flash_attn_ext`'s constructor now
+initialises its members in DECLARATION order (`mask_heads`/`mask_padded` before `derived`/`derived_hole`/`mask_hole`),
+which silences the `-Wreorder-ctor` warning the release tree emitted at `tests/test-backend-ops.cpp:10687` -- a
+warning, no behaviour.
 
 **Gate** `gate-host-pool.sh` (13 arms incl. the fill faults and the placement read queue), `gate-moe-promise.sh`
 (a promise's lifetime), `gate-fusion-alias-copy.sh`, `gate-kv-residency.sh`'s multi-device section,

@@ -1,4 +1,4 @@
-From 3a13df5da8f08eab724da80026be696f2929b603 Mon Sep 17 00:00:00 2001
+From d01760991a2575113eda652d68e3682de8943837 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/18] rdna-boosts: block 0014: the streamed KV: the growable
@@ -47,7 +47,6 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  ggml/src/ggml-cuda/fattn.cu                   |    6 +
  ggml/src/ggml-cuda/gdn-conv.cu                |    1 +
  ggml/src/ggml-cuda/ggml-cuda.cu               | 1616 ++++++++++++++++-
- ggml/src/ggml-cuda/mmq-few.cu                 |    1 +
  .../template-instances/generate_cu_files.py   |    1 +
  src/llama-expert-gtt.cpp                      |   66 +
  src/llama-expert-tier.cpp                     |  327 ++++
@@ -65,7 +64,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   48 +
  tests/test-speculative-adaptive.cpp           |  236 +++
- 37 files changed, 5150 insertions(+), 16 deletions(-)
+ 36 files changed, 5149 insertions(+), 16 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -3237,7 +3236,7 @@ index 80d804dc9..98899e761 100644
  // the read is ordered ahead of the write inside one thread -- the same order the CPY it replaces would give.  Refusing
  // here is what does NOT work: it leaves the CONCAT fold in place with the snapshot CPY still in the graph, so the store
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 861a0c422..d981c7d12 100644
+index c3d5ae62f..d671e9502 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2976,48 +2976,782 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
@@ -4982,7 +4981,7 @@ index 861a0c422..d981c7d12 100644
          if (ffn_up_bias->op != expected_bias_op || ffn_gate_bias->op != expected_bias_op) {
              return false;
          }
-@@ -6873,6 +8426,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+@@ -6878,6 +8431,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
  
      delete cuda_ctx;
@@ -4990,7 +4989,7 @@ index 861a0c422..d981c7d12 100644
  }
  
  
-@@ -6890,6 +8444,8 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -6895,6 +8449,8 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -4999,7 +4998,7 @@ index 861a0c422..d981c7d12 100644
          memcpy((char *) tensor->data + offset, data, size);
          return;
      }
-@@ -6904,6 +8460,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -6909,6 +8465,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
          // does not wait for the compute stream -- so sync it first, or a restore lands in the middle of the
          // batch that is still reading the destination cells (measured: the windowed/split state-pipe arm
          // restored torn text in every cycle until this wait was added).
@@ -5007,7 +5006,7 @@ index 861a0c422..d981c7d12 100644
          ggml_backend_tensor_set(tensor, data, offset, size);
          return;
      }
-@@ -6959,6 +8516,8 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -6964,6 +8521,8 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -5016,7 +5015,7 @@ index 861a0c422..d981c7d12 100644
          memcpy(data, (const char *) tensor->data + offset, size);
          return;
      }
-@@ -6970,6 +8529,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -6975,6 +8534,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
          // ... and the same ordering on the read side: a blocking default-stream read does not wait for the
          // compute stream, and a state save that reads the KV while the batch is still writing it saves a TORN
          // state (a silent wrong answer on the next restore).  The pool mirror does exactly this.
@@ -5024,7 +5023,7 @@ index 861a0c422..d981c7d12 100644
          ggml_backend_tensor_get(tensor, data, offset, size);
          return;
      }
-@@ -6990,6 +8550,8 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -6995,6 +8555,8 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -5033,7 +5032,7 @@ index 861a0c422..d981c7d12 100644
          for (size_t i = 0; i < n_copies; ++i) {
              memcpy((char *) tensor->data + offset + i*stride_tensor, (const char *) data + i*stride_data, size);
          }
-@@ -7005,6 +8567,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -7010,6 +8572,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      // per-row `ggml_backend_tensor_set` loop this replaced cost one synchronous copy per ROW, which measured
      // synchronous arm's 41 ms) while a row is only a few hundred bytes.
      if (buf->iface.set_tensor_2d == ggml_backend_cuda_kv_region_set_tensor_2d) {
@@ -5041,7 +5040,7 @@ index 861a0c422..d981c7d12 100644
          buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
          return;
      }
-@@ -7107,6 +8670,8 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -7112,6 +8675,8 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -5050,7 +5049,7 @@ index 861a0c422..d981c7d12 100644
          for (size_t i = 0; i < n_copies; ++i) {
              memcpy((char *) data + i*stride_data, (const char *) tensor->data + offset + i*stride_tensor, size);
          }
-@@ -7120,6 +8685,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -7125,6 +8690,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      // whole chunk per sync; the per-row synchronous copies this used to loop over measured 480 ms on the batched
      // save and 4.2 s on the batched restore of a windowed 16k cache (gate-state-pipe.sh).
      if (buf->iface.get_tensor_2d == ggml_backend_cuda_kv_region_get_tensor_2d) {
@@ -5058,7 +5057,7 @@ index 861a0c422..d981c7d12 100644
          buf->iface.get_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
          return;
      }
-@@ -9676,6 +11242,7 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
+@@ -9681,6 +11247,7 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
      *free_swap_kb = -1;
  
      // Parse the file buffer line by line
@@ -5066,7 +5065,7 @@ index 861a0c422..d981c7d12 100644
      char * line_next;
      while (line < file_buffer.get() + bytes_read) {
          // Find the end of the current line
-@@ -10382,6 +11949,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
+@@ -10387,6 +11954,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
          // this device's split and `MUL_MAT_ID` reads it in place.  Not a host buft on purpose: a host buft would
          // make the table a scheduler INPUT and re-upload the expert bank on every ubatch.
          (ggml_backend_buft_is_cuda_gtt_store(buft) && buft->device == dev) ||
@@ -5074,7 +5073,7 @@ index 861a0c422..d981c7d12 100644
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -11367,22 +12935,58 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -11372,22 +12940,58 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
  //                                      -- 1 ok, 0 n/a, -1 refused   (n_used = the unpadded extent: the
  //                                      window's spill boundary follows it, the MAPPING follows n_cells)
  static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_for_dev(ggml_backend_dev_t dev) {
@@ -5133,18 +5132,6 @@ index 861a0c422..d981c7d12 100644
      if (strcmp(name, "ggml_backend_cuda_fattn_stage_bound") == 0) {
          return (void *) ggml_backend_cuda_fattn_stage_bound;
      }
-diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index 5f33df602..797bee5ec 100644
---- a/ggml/src/ggml-cuda/mmq-few.cu
-+++ b/ggml/src/ggml-cuda/mmq-few.cu
-@@ -1207,6 +1207,7 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
- // RDNA4 (gfx120x) is NOT: it turns a delivery-validated Q4_K model's greedy text from `9d322259ff60` into
- // degenerate output while every `MUL_MAT` case still passes, so the op matrix cannot see it, and a 1-bit
- // selector on this predicate restores the reference exactly (`INVARIANTS.md` r386-wip, TODO #406).  RDNA3_0
-+// shares RDNA3_5's fragment layout but is not measured on the maintainer's fleet, so it is owed, not assumed.
- // Both therefore keep the pre-#32224 selection: with this false, ggml_cuda_mmq_few_min_ncols() falls through
- // to its NVIDIA-only branch and returns 0, i.e. MMQ/MMVQ pick the kernel.
- //
 diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 index d176f3a31..24e17c3c3 100755
 --- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py

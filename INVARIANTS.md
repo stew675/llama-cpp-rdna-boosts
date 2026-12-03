@@ -1905,3 +1905,44 @@ Record: `scripts/gate-grid-stall-pad.sh` (MANIFESTS gate 23, the B0 arm); `bench
 
 Record: `scripts/gate-hc-base-copy.sh` (section D, negative-tested on r413; MANIFESTS gates 21 / `gate-hc-base-copy.sh`);
 `patches/README.md` block `0001`; `WORKLOG.md` 261203.003.
+
+## r416 (2026-12-03, `TODO` #406 closed) — a kernel-selection predicate that a FUSION reads must model every arm of the dispatch, and a "wrong kernel" verdict is only as good as that audit
+
+1. **The fact.**  Upstream's few-row WMMA MMQ kernel (`8d19519d4`, #32224) was recorded as **wrong on RDNA4**
+   (`r386-wip`, D112) because the arm turned a delivery-validated Q4_K model's greedy text from
+   `9d322259ff60` (91 chars) into degenerate output (`cadd3ed4f61d`, 21 chars) while `MUL_MAT` read
+   **2876/2876**.  The kernel and its RDNA4 fragment layout are **correct**: with the predicates below fixed,
+   `test-backend-ops -o MUL_MAT` reads **2936/2936** with the arm forced on for all four quant types on
+   **gfx1201 and gfx1100**, and the same greedy text is coherent again.  The defect was this delivery:
+   `ggml_cuda_should_fuse_mul_mat_vec_q()` (`mmvq.cu`) carried the few-row guard for `MUL_MAT_ID` **only**, and
+   `ggml_cuda_mul_mat_takes_mmq()` (`ggml-cuda.cu`) had no few-row term at all, so the folds they gate
+   (the GLU / gate / pair epilogues, the verify-band pre-filled Q8_1, and the dense SWIGLU → MMQ down
+   projection) elided a **src1 producer** that `ggml_cuda_mul_mat_q_few()` then loads from memory instead of
+   computing.  An op case has no fused producer, which is why 2876 cases and a launch census could not see it.
+2. **The rule.**  `ggml_cuda_mul_mat()`'s arm order is `mmb → mmvf → mmf → few-row → mmvq → mmq → fp8 →
+   cublas`, and a predicate that answers *"which kernel will serve this node"* for a fold must reproduce that
+   order **including the few-row arm**.  There are exactly three such predicates (`should_fuse_mul_mat_vec_q`,
+   `mul_mat_takes_mmq`, `should_fuse_mul_mat_q`); the third already had the dense guard, the first two did not.
+   When a fold elides a producer, an incomplete predicate is not a tuning error, it is an unwritten tensor:
+   the op matrix stays green and the *run* degenerates.
+3. **Why only RDNA4 (and RDNA3_0), and why a per-type bisect is the fast instrument.**  The overlap needs an
+   MMVQ-level fold at the *same* width as the few-row window: the dense folds require `dst->ne[1] == 1`
+   except on the delivery's **verify band**, which is `RDNA4 || RDNA3_0` only.  RDNA3_5 is outside that list,
+   so gfx1151 never overlapped and its anchor never moved.  On gfx1201 a temporary per-type mask localised it
+   in four runs: **q5_K alone** reproduced the degenerate hash, IQ4_NL alone did not, and the two predicate
+   fixes were each confirmed by the switch that names them (`GGML_CUDA_FUSE_SWIGLU_MMQ=0` was *not* enough,
+   which is what ruled the MMQ-side fold out as the only cause).
+4. **The arm is still not shipped on RDNA4/RDNA3_0, for a measured reason.**  Against the *delivery's* MMVQ,
+   upstream's RDNA4/RDNA3_0 window loses where it starts and only wins at its top: **1.07-1.54x slower** at
+   n = 3..4, **0.43-0.80x** at n = 8, level at n = 9..16 (the 16-column form computes all 16 columns where
+   MMQ does 9..16 adaptively).  Upstream's minima assume upstream's MMVQ.  So the restriction now reads
+   "measured, not unknown" — and the *policy* reason above it is unchanged: the arm is a width-dependent
+   kernel family inside the decode/verify band, i.e. an exception to `GREEDY-PURITY.md` invariant 1 that D112
+   accepted for the arch it was tuned on only (`DIAGNOSTIC.md` §34).
+5. **The instrument the row owed.**  The op matrix now carries the model's own shape space (60 `MUL_MAT` cases:
+   4 types × n = {3, 4, 8, 9, 16} × the 27B `m`/`k` shapes), in both the eval and the perf list, so the
+   *shapes* half of `r386-wip` is closed.  The elision half cannot be reached by an op case at all: it needs
+   the arm forced on (`GGML_CUDA_MMQ_FEW_WMMA=1`) **and** a same-seed text arm on a K-quant model.  Both.
+
+Record: `benchmarks/2026-12-03-r406-few-row-wmma.md`; `patches/README.md` blocks `0001`/`0003`/`0007`;
+`WORKLOG.md` 261203.005.

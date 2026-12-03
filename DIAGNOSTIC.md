@@ -918,7 +918,7 @@ a purity violation.
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_CUDA_MMQ_FEW_WMMA` | **unset = off**; `=1` opts in | **A/B / bisect arm** (not an opt-in feature) | `=1` restores upstream's selection on RDNA3/RDNA4, i.e. few-row MMQ with WMMA from 3..16 src1 columns on a dense `MUL_MAT` of Q4_K/Q5_K/Q6_K/IQ4_NL.  With it on the decode/verify band is **not pure** (the table above), so it is for measuring the arm, never for a shipped configuration.  `MUL_MAT_ID` is unreachable either way (`ggml_cuda_mmq_few_min_ncols()` returns 0 whenever the op has ids) and the NVIDIA path is unaffected. |
+| `GGML_CUDA_MMQ_FEW_WMMA` | **unset = off**; `=1` opts in | **A/B / bisect arm** (not an opt-in feature) | `=1` restores upstream's selection on RDNA3/RDNA4, i.e. few-row MMQ with WMMA from 3..16 src1 columns on a dense `MUL_MAT` of Q4_K/Q5_K/Q6_K/IQ4_NL.  With it on the decode/verify band is **not pure** (the table above), so it is for measuring the arm, never for a shipped configuration.  It is also the arm that keeps the r416 fusion-predicate fix honest: with the arm on, the op matrix must stay green **and** a same-seed text arm on a K-quant model must stay coherent (§34.1).  `MUL_MAT_ID` is unreachable either way (`ggml_cuda_mmq_few_min_ncols()` returns 0 whenever the op has ids) and the NVIDIA path is unaffected. |
 
 **What an arm has to read.**  `KV`-independent and text-blind: the divergence is a width-dependent reduction
 order, so same-seed greedy text can agree on both arms while the logits move.  The instrument is
@@ -945,11 +945,22 @@ a diagnostic that only prints is not worth a row.
 The re-base carried upstream's commit (`8d19519d4`) at `A239`; it also **moves a guard** (the few-row MMQ path was
 compiled out on HIP, and it is now live on RDNA), so the arm had to be re-decided rather than merely re-applied.
 `DECISIONS.md` **D112**: the maintainer took the safest option, so the delivery ships the arm **on RDNA3_5 only**
-(`mmq_few_use_wmma()`), with RDNA3_0 and RDNA4 keeping the pre-`A239` selection, because on RDNA4 the arm turns a
-delivery-validated Q4_K model's greedy text degenerate while every `MUL_MAT` case passes (`TODO` #406 owns that
-layout).  **This variable is the override in both directions**: `0` = off on every arch (the r383 policy above, and
-the arm to compare against), a nonzero value = on for the unvalidated arches too (the instrument `TODO` #406 needs),
-unset = the shipped RDNA3_5-only policy.
+(`mmq_few_use_wmma()`), with RDNA3_0 and RDNA4 keeping the pre-`A239` selection.  **This variable is the override in
+both directions**: `0` = off on every arch (the r383 policy above, and the arm to compare against), a nonzero value =
+on for the unvalidated arches too, unset = the shipped RDNA3_5-only policy.
+
+**r416 (`TODO` #406 closed): the kernel is NOT wrong on RDNA4, and the reason the arm stays off there is
+measured.**  D112's recorded cause -- "on RDNA4 the arm turns a delivery-validated Q4_K model's greedy text
+degenerate while every `MUL_MAT` case passes" -- was **not** the arm: it was this delivery's fusion predicates not
+modelling the few-row takeover of a dense `MUL_MAT` (`ggml_cuda_should_fuse_mul_mat_vec_q()` had the guard for
+`MUL_MAT_ID` only, `ggml_cuda_mul_mat_takes_mmq()` had none), so a verify-band fold elided a src1 producer that the
+few-row kernel reads.  With both fixed, `test-backend-ops -o MUL_MAT` reads **2936/2936** with the arm forced on for
+all four types on gfx1201 and gfx1100, and the text is coherent (`INVARIANTS.md` r416,
+`benchmarks/2026-12-03-r406-few-row-wmma.md`).  The two reasons the arm still ships on RDNA3_5 only are (a) the band
+purity above -- RDNA3_5 is the arch D112 accepted the exception for -- and (b) the window is a **loss against this
+delivery's MMVQ** on the other two: **1.07-1.54x slower** at n = 3..4, **0.43-0.80x** at n = 8, level at n = 9..16
+(the 16-column form computes all 16 columns where MMQ does 9..16 adaptively).  Upstream's per-arch minima assume
+upstream's MMVQ, which the delivery's multi-column/row-concat kernels have moved on.
 
 **The band invariant, measured again on gfx1151** (`test-logits-width-probe`, 27B Q6_K, `P=4096`, `ubatch=512`,
 `GGML_CUDA_MMB=0`, so only the `MUL_MAT` band is under test -- the §34 question, on the arch that now ships the arm):

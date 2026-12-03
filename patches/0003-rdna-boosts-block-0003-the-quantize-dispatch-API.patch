@@ -1,4 +1,4 @@
-From 3c7510cce27bce59b9234ab6fa7b68abe534553e Mon Sep 17 00:00:00 2001
+From 2afecb90cab4a160d744df07cdcd121d9dda7e90 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/18] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -50,7 +50,7 @@ Suggested-by: Chris Webb <chris@spinthewebb.com>
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            |  103 ++
  ggml/src/ggml-cuda/mmvq-wmma.cu               |  406 +++++
  ggml/src/ggml-cuda/mmvq-wmma.cuh              |   18 +
- ggml/src/ggml-cuda/mmvq.cu                    | 1441 ++++++++++++++++-
+ ggml/src/ggml-cuda/mmvq.cu                    | 1443 ++++++++++++++++-
  ggml/src/ggml-cuda/mmvq.cuh                   |  127 ++
  ggml/src/ggml-cuda/moe-expert-cache.cu        |    1 +
  ggml/src/ggml-cuda/moe-expert-cache.h         |    1 +
@@ -72,7 +72,7 @@ Suggested-by: Chris Webb <chris@spinthewebb.com>
  tests/test-backend-meta-plan.cpp              |    2 +
  tests/test-fp8.cpp                            |    4 +
  tools/server/server-common.h                  |    1 +
- 65 files changed, 5857 insertions(+), 2 deletions(-)
+ 65 files changed, 5859 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -1434,7 +1434,7 @@ index f6c164748..787c123b7 100644
 +            const ggml_tensor * ids  = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
 +        const ggml_tensor * ids  = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index b44f00d05..61ea15d4d 100644
+index f38656ea7..194caea88 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -37,6 +37,8 @@
@@ -1758,7 +1758,7 @@ index b44f00d05..61ea15d4d 100644
      }
  
      // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
-@@ -5063,10 +5153,13 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+@@ -5063,6 +5153,8 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
      const int cc        = ggml_cuda_info().devices[ctx.device].cc;
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t ne11 = src1->ne[1];
@@ -1766,13 +1766,16 @@ index b44f00d05..61ea15d4d 100644
 +    const int64_t ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE_FLAT ? 1 : ne11;
          return false;
      }
+     // the few-row MMQ takes the shape before every MMVQ/MMQ arm below, and it reads src1 itself: a fold that
+@@ -5072,6 +5164,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+     }
      bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
      static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
 +    if (!use_mmvq && !dense_band_off && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) && ggml_is_quantized(src0->type) && ne11 <= MMVQ_MOE_MAX_BATCH_SIZE && src0->ne[1] % 128 != 0) {
          use_mmvq = true;
      }
      return !use_mmvq && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
-@@ -5107,6 +5200,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5112,6 +5205,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      const int cc        = ggml_cuda_info().devices[ctx.device].cc;
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
  
@@ -1780,7 +1783,7 @@ index b44f00d05..61ea15d4d 100644
      // requires T >= GGML_CUDA_MMB_MIN_T (default 512), so the whole decode/verify band
      // (n_tokens <= 8) stays on the existing kernels and W = 1..8 is bit-identical either way.
      // off (ROCBLAS_USE_HIPBLASLT=0): rocBLAS's own Tensile kernels are much slower on these shapes
-@@ -5119,8 +5213,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5124,8 +5218,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      // fall through to MMF, which accumulates differently and produces different
      // logits. Use the decode (ne11 = 1) config for all small batches.
      // The QSA indexer score flattens heads*tokens into ne11 (4*n_tps for qwen4exp), so the
@@ -1791,7 +1794,7 @@ index b44f00d05..61ea15d4d 100644
          // The custom vector kernel can be used over batched cuBLAS GEMM.
          // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
          return false;
-@@ -5152,10 +5248,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5157,10 +5253,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      // `ggml_cuda_should_use_mmq_few()` declines; the delivery-vs-upstream few-row ordering is D5's
      // deferred `llama-bench` arm at R18.
      static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
@@ -1804,7 +1807,7 @@ index b44f00d05..61ea15d4d 100644
          return fold;
      }
      if (use_mmq_few) {
-@@ -5163,6 +5261,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5168,6 +5266,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          return false;
      }
      if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
@@ -1812,7 +1815,7 @@ index b44f00d05..61ea15d4d 100644
          return scale_fold;
      }
      if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
-@@ -5173,8 +5272,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5178,8 +5277,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          }
      }
      return false;
@@ -1825,7 +1828,7 @@ index b44f00d05..61ea15d4d 100644
  }
  
  // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-@@ -5191,9 +5294,12 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+@@ -5196,9 +5299,12 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
      // band no longer caps the no-sync answer at MMVQ_MAX_BATCH_SIZE (block 10); upstream's FP8 MMVF
      // arm is kept ahead of the generic AMD arm.
      if (ggml_is_quantized(src0->type)) {
@@ -1838,7 +1841,7 @@ index b44f00d05..61ea15d4d 100644
          // the even-column test is upstream's MMVF requirement, and it must be modelled here too: this
          // predicate has to return true EXACTLY when ggml_cuda_mul_mat_id() falls through to the
      }
-@@ -5294,11 +5400,14 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -5299,11 +5405,14 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
  
          static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
          // upstream 09c141064 for BF16/FP8 experts (MMF cannot read it), which the type-aware MMVF
@@ -1853,7 +1856,7 @@ index b44f00d05..61ea15d4d 100644
              // MMVF reads src0 in pairs of values, so it needs an even number of columns
              if (GGML_CUDA_CC_IS_AMD(cc) && ne00 % 2 == 0) {
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-@@ -7070,6 +7179,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7075,6 +7184,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
              if (cgraph->n_nodes > 0 && cgraph->nodes[cgraph->n_nodes-1] != nullptr) {
                  const ggml_tensor * last = cgraph->nodes[cgraph->n_nodes-1];
                  ggml_cuda_ar_stage_hook_run(cuda_ctx->device, cuda_ctx->stream(),
@@ -1861,7 +1864,7 @@ index b44f00d05..61ea15d4d 100644
                                              ggml_nelements(last));
              }
  
-@@ -7110,6 +7220,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7115,6 +7225,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
          std::map<std::string, double> op_ms;
          std::map<std::string, int>    op_cnt;
          for (const auto & [node, idx, fused] : op_nodes) {
@@ -1869,7 +1872,7 @@ index b44f00d05..61ea15d4d 100644
  #ifdef GGML_USE_HIP
              CUDA_CHECK(hipEventElapsedTime(&ms, (hipEvent_t) op_ev0[idx], (hipEvent_t) op_ev1[idx]));
  #else
-@@ -7855,6 +7966,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7860,6 +7971,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
  
          // Small projections and a larger one over the same input (Qwen3.5/3.6 GDN: ssm_beta and ssm_alpha, 32 rows, then
          // with the same activation, weight type and K (any number of small ones, one larger one) directly after it, so
@@ -1877,7 +1880,7 @@ index b44f00d05..61ea15d4d 100644
          // between (row concat does not check memory ranges).  Never a MUL_MAT whose output feeds a CONCAT within 8 nodes
          // (the ssm_conv_in fusion skips the nodes up to its CONCAT, e.g. attn_qkv), not Q8_0 (the GDN prescan matches
          // positions).  Only nodes reading that activation and a weight move earlier: bit-identical.  Structural only, every
-@@ -7920,6 +8032,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7925,6 +8037,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  ggml_tensor * glu  = cgraph->nodes[i + 2];
                  ggml_tensor * gate = glu->src[0];
                  ggml_tensor * up   = glu->src[1];
@@ -1885,7 +1888,7 @@ index b44f00d05..61ea15d4d 100644
                      add_alloc_deps(i, i + 2);
              }
              if (cgraph->nodes[i]->op == GGML_OP_CONCAT) {
-@@ -7972,6 +8085,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7977,6 +8090,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
  
                          int out_nodes[2];  // nodes which can't be elided
  
@@ -1894,7 +1897,7 @@ index b44f00d05..61ea15d4d 100644
                              out_nodes[0] = i_probs + 4;
                          } else {
                              out_nodes[0] = i_probs + 3;
-@@ -9354,8 +9469,11 @@ static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve),
+@@ -9359,8 +9474,11 @@ static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve),
  // The floor, in GB/s.  `GGML_SCHED_STAGE_FILL_GBPS` overrides; `GGML_SCHED_STAGE_FILL_KEEPUP=0` removes the test
  // (restores the pre-r381 rule: carve whenever staging could be chosen).
  static float slab_transport_fill_floor_gbps(void) {
@@ -1906,7 +1909,7 @@ index b44f00d05..61ea15d4d 100644
      return v;
  }
  static size_t slab_transport_fill_piece(size_t max_host_table) {
-@@ -9375,9 +9493,13 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
+@@ -9380,9 +9498,13 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
      if (off != nullptr && off[0] != '\0' && atoi(off) == 0) {
          g_transport_fill_verdict = 1;
          return true;
@@ -1920,7 +1923,7 @@ index b44f00d05..61ea15d4d 100644
      g_transport_fill_verdict = fill < floor_gbps ? 0 : 1;
      if (link > 0.0f) {
          GGML_LOG_INFO("%s: device %d: the 512 MiB link ceiling is %.1f GB/s against the fill's %.1f GB/s at "
-@@ -9884,6 +10006,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -9889,6 +10011,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
          return (void *)ggml_backend_cuda_comm_init_rank;
      }
  #endif // GGML_USE_NCCL
@@ -5720,7 +5723,7 @@ index 54f2aa23f..862119f7c 100644
 +// K-split kernel).  `GGML_CUDA_WMMA_MMVQ` is the contributor's environment alias and wins when it is set.
  void ggml_cuda_mmvq_wmma_set_min_cols(int n);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 8bca71d8e..ec419b6e2 100644
+index 8bca71d8e..75d67a567 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,4 +1,7 @@
@@ -7373,7 +7376,7 @@ index 8bca71d8e..ec419b6e2 100644
  bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band, const bool scale_arm) {
      // the weight scale is a matmul operand now, and the MUL / gate / GLU / bias arms do not apply it (#405); the
      // NVFP4 scale fold arm does (result *= x_scale[channel_x] on the reduced row, as ggml_cuda_op_mul_mat_scale's
-@@ -1235,6 +2515,163 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool
+@@ -1235,6 +2515,165 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool
      if (ggml_cuda_mm_scaled(tensor) && !(scale_arm && scale_fold_on)) {
          return false;
      }
@@ -7406,8 +7409,10 @@ index 8bca71d8e..ec419b6e2 100644
 +        return false;
 +    }
 +
-+    // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat_id
-+    if (tensor->op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_use_mmq_few(src0, src1, tensor->src[2], cc)) {
++    // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat or ggml_cuda_mul_mat_id: the fold
++    // elides a src1 producer (the GLU / gate / pair) that only the MMVQ kernel it was matched for would consume
++    // in-kernel, and the few-row kernel reads that tensor from memory instead.
++    if (ggml_cuda_should_use_mmq_few(src0, src1, tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, cc)) {
 +        return false;
 +    }
 +

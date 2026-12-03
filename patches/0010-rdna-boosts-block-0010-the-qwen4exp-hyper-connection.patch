@@ -1,4 +1,4 @@
-From d1054621b0a43d4ad9fa23df89229298ecaa952e Mon Sep 17 00:00:00 2001
+From c38d2676ab76f430ab13ba9164bb6acce84dd8c0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/18] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -31,7 +31,6 @@ Subject: [PATCH 10/18] rdna-boosts: block 0010: the qwen4exp hyper-connection
  ggml/src/ggml-cuda/indexer-topk.cuh           |    5 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |  167 ++
  ggml/src/ggml-cuda/mmb.cu                     |    2 +
- ggml/src/ggml-cuda/mmq-few.cu                 |    4 +
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
  ggml/src/ggml-cuda/mmvq.cu                    |    2 +
  ggml/src/ggml-cuda/rope.cu                    |    2 +
@@ -45,7 +44,7 @@ Subject: [PATCH 10/18] rdna-boosts: block 0010: the qwen4exp hyper-connection
  tests/test-backend-ops.cpp                    |    2 +
  tools/llama-bench/llama-bench.cpp             |    2 +
  tools/server/server-slot-sched.cpp            |    3 +
- 41 files changed, 6125 insertions(+), 13 deletions(-)
+ 40 files changed, 6121 insertions(+), 13 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index f1026ca0c..4cb320505 100644
@@ -917,7 +916,7 @@ index 448aff13a..a590b4df8 100644
                  continue;
              }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index b99048464..438f3e1bf 100644
+index 85c033ede..f171e949a 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -29,7 +29,9 @@
@@ -948,7 +947,7 @@ index b99048464..438f3e1bf 100644
          info.devices[id].nsm        = prop.multiProcessorCount;
          info.devices[id].smpb       = prop.sharedMemPerBlock;
          info.devices[id].warp_size  = prop.warpSize;
-@@ -6195,9 +6201,15 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
+@@ -6200,9 +6206,15 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
              ggml_cuda_kv_pool(ctx, dst);
              break;
          case GGML_OP_INDEXER_TOPK:
@@ -964,7 +963,7 @@ index b99048464..438f3e1bf 100644
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -6223,7 +6235,10 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
+@@ -6228,7 +6240,10 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
              ggml_cuda_op_dsv4_hc_post(ctx, dst);
              break;
          case GGML_OP_HC_MIX:
@@ -975,7 +974,7 @@ index b99048464..438f3e1bf 100644
              break;
          case GGML_OP_RWKV_WKV7:
              ggml_cuda_op_rwkv_wkv7(ctx, dst);
-@@ -7975,6 +7990,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7980,6 +7995,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
          std::vector<ggml_cuda_hc_combine_norm_args> comb;
          for (int i = 0; i < cgraph->n_nodes; ++i) {
              ggml_cuda_hc_combine_norm_args ca;
@@ -984,7 +983,7 @@ index b99048464..438f3e1bf 100644
          static const int blk_dbg = [] { const char * e = getenv("GGML_CUDA_HC_BLK16_DEBUG"); return e ? atoi(e) : 0; }();
          if (ggml_cuda_mmb_blk16()) {   // block_out (attention out-proj / MoE merge) is read only by the fused combine
              std::vector<const ggml_tensor *> blks;
-@@ -8059,6 +8076,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8064,6 +8081,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      if (ggml_cuda_mmb_res16()) {
          for (int i = 0; i < cgraph->n_nodes; ++i) {
              ggml_cuda_hc_combine_norm_args ca;
@@ -992,7 +991,7 @@ index b99048464..438f3e1bf 100644
                  ggml_tensor * rr = const_cast<ggml_tensor *>(ca.residual->view_src ? ca.residual->view_src : ca.residual);
                  params->add_alloc_dep(params->user_data, rr, ca.out_res);
                  params->add_alloc_dep(params->user_data, rr, ca.out_xn);
-@@ -8098,6 +8116,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8103,6 +8121,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
          for (int i = 0; i < cgraph->n_nodes; ++i) {
              if (cgraph->nodes[i]->op != GGML_OP_UNARY) continue;
              ggml_cuda_idx_relu_sum_args ia;
@@ -1000,7 +999,7 @@ index b99048464..438f3e1bf 100644
                  ggml_tensor * root = ia.score->view_src ? ia.score->view_src : const_cast<ggml_tensor *>(ia.score);
                  params->add_alloc_dep(params->user_data, root, ia.dst);
              }
-@@ -8360,8 +8379,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8365,8 +8384,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  }
                  ggml_cuda_gdn_conv_match gm;
                  if (ggml_cuda_gdn_conv_pattern_at_concat(cgraph, i, gm)) {
@@ -1016,7 +1015,7 @@ index b99048464..438f3e1bf 100644
                  }
                  continue;
              }
-@@ -8394,6 +8418,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8399,6 +8423,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  i += match.node_count - 1;
              }
                  ggml_cuda_topk_moe_args args;
@@ -1024,7 +1023,7 @@ index b99048464..438f3e1bf 100644
                  ops.reserve(13);  // max ops; avoids gcc -Wstringop-overflow false positive
  
                      ggml_tensor *       weights = nullptr;
-@@ -9549,8 +9574,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -9554,8 +9579,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  op->src[4] != nullptr && op->src[4]->type == op->src[6]->type &&
                  op->src[5] != nullptr && op->src[5]->type == op->src[7]->type;
          case GGML_OP_INDEXER_TOPK:
@@ -6812,28 +6811,6 @@ index 35b91b27c..623df3e61 100644
          const int hc, const float scale, const float bias) {
      static const int gdbg = [] { const char * e = getenv("LLAMA_HC_GATEMIX_DEBUG"); return e ? atoi(e) : 0; }();
      if (!mmb_gatemix_flag() || hc != 4 || w->type != GGML_TYPE_IQ4_NL || lo->type != GGML_TYPE_F32 || !ggml_is_contiguous(lo) || !ggml_is_contiguous(dst)) {
-diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index 115783573..3158e58c8 100644
---- a/ggml/src/ggml-cuda/mmq-few.cu
-+++ b/ggml/src/ggml-cuda/mmq-few.cu
-@@ -1200,13 +1200,17 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
-     }
- }
- 
-+// The WMMA few-row kernel is enabled on RDNA3_5 ONLY (D112).  It was tuned there and is validated there
-+// (`MUL_MAT` 2876/2876, a launch census, and greedy text identical to the pre-hop build; up to 2.4x at
- // 3..8 src1 columns).
- //
- // RDNA4 (gfx120x) is NOT: it turns a delivery-validated Q4_K model's greedy text from `9d322259ff60` into
- // selector on this predicate restores the reference exactly (`INVARIANTS.md` r386-wip, TODO #406).  RDNA3_0
- // Both therefore keep the pre-#32224 selection: with this false, ggml_cuda_mmq_few_min_ncols() falls through
-+// to its NVIDIA-only branch and returns 0, i.e. MMQ/MMVQ pick the kernel.
- //
- // GGML_CUDA_MMQ_FEW_WMMA overrides the policy in BOTH directions for the TODO #406 investigation (a
-+// diagnostic, `DIAGNOSTIC.md` section 37): "0" forces it off everywhere, a nonzero value forces it on for
- // the unvalidated arches too, and unset (the shipped default) is RDNA3_5 only.
- static bool mmq_few_use_wmma(const int cc) {
-     if (!GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4(cc)) {
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
 index 485965564..52ab09f48 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
@@ -6847,7 +6824,7 @@ index 485965564..52ab09f48 100644
            bool gate_beta = false, bool sig_mul_add = false, typename T_y = float>
  static __global__ void mul_mat_vec_f(
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 304cd36f4..c4064895b 100644
+index cf179b5f7..810562039 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -15,6 +15,7 @@
@@ -7348,7 +7325,7 @@ index 43b686a66..4b76a4e94 100644
          }();
          // dense decode arm whenever the W=1 decode does (see QSA_DECODE_BAND above).  The widest
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 163682e08..6ba692f64 100644
+index 94c0ae126..531bc77e3 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -4346,6 +4346,7 @@ struct test_hc_combine : public test_case {
@@ -7359,7 +7336,7 @@ index 163682e08..6ba692f64 100644
  // combine result and the mixer's grouped norm in one launch, so the pair needs its own case: a single-op
  // HC_COMBINE case cannot reach it, and the fusion is default-on.  Both weight classes have their own kernel
  // (hc_mix_combine_rms_gamma for BF16, hc_mix_combine_rms_gamma_q8 for Q8_0), so both are gated here: the BF16 arm
-@@ -16266,6 +16267,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16280,6 +16281,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 128, 64,   4, 1, 1));
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1, 1));
      // upstream's GET_ROWS(n_slots) fused-cache shapes: K == 1 (the delivery's form at its default

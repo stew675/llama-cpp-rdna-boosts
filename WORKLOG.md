@@ -16,6 +16,86 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.005 (release `v18-81a22ceb7-r416`) — `TODO` #406 closed: the few-row WMMA arm was never wrong on RDNA4, two fusion predicates were, and the arm's window is measured on all three arches
+
+**The premise was refuted before anything was fixed.**  #406 was opened on D112's finding that upstream's few-row
+WMMA MMQ kernel (`8d19519d4`, #32224) "is WRONG on RDNA4" and that its RDNA4 fragment layout was the suspect.  It is
+not: with the two defects below fixed, `test-backend-ops -o MUL_MAT` reads **2936/2936** with the arm forced on for
+all four quant types on **gfx1201 and gfx1100** (and 2936/2936 on gfx1151, where it ships), and the 27B UD-Q4_K_XL
+greedy text is coherent.  The layout, the quantizer and the C-column mapping were right all along.
+
+**What was actually wrong: two kernel-selection predicates did not model the few-row takeover of a DENSE
+`MUL_MAT`.**  `ggml_cuda_mul_mat()` runs `mmb → mmvf → mmf → few-row → mmvq → mmq → fp8 → cublas`, and three
+predicates answer "which kernel will serve this node" for a fold that elides the producer of that node's src1.  One
+of them (`ggml_cuda_should_fuse_mul_mat_q`) already had the dense few-row guard; the other two did not:
+
+| predicate | what it gates | before r416 |
+|---|---|---|
+| `ggml_cuda_should_fuse_mul_mat_vec_q()` (block `0003`) | every MMVQ epilogue fold — GLU / gate / pair, the shared-expert matcher, and the verify band's **pre-filled Q8_1** chain (`ggml_cuda_should_fuse_mul_q8_1` calls it) | the guard was evaluated for `MUL_MAT_ID` **only** |
+| `ggml_cuda_mul_mat_takes_mmq()` (block `0001`) | `ggml_cuda_mul_mat_q_swiglu_dense_try_fuse()`, the dense SWIGLU → MMQ down projection | no few-row term |
+
+So a fold elided a src1 producer, and `mmq_few_wmma`/`mul_mat_q_few` then **read a tensor nobody wrote** — a
+degenerate run with a green op matrix (no op case has a fused producer).  Both predicates now consult
+`ggml_cuda_should_use_mmq_few()` in the dispatch's own position; both changes can only *decline* a fold and are
+inert unless a `03xx`/env arm turns the few-row path on.
+
+**Why RDNA4 only, which also explains the two-year-old "gap".**  The overlap needs an MMVQ-level fold at the same
+width as the few-row window, and the dense folds require `dst->ne[1] == 1` **except on the verify band**, which the
+delivery extends to `ne[1] <= 8` for `RDNA4 || RDNA3_0` only.  gfx1151 is outside that list, so the shipped arm
+never overlapped there and its anchor never moved — measured: 9B Q6_K `aa6691ba9089` on **both** arms (D112's
+gfx1151 anchor, reproduced on the fixed build), and the same text with `GGML_CUDA_MMQ_FEW_WMMA=0`.  On gfx1201 a
+*temporary* per-type mask (since removed) localised it in four runs: **q5_K alone** reproduced `cadd3ed4f61d`,
+IQ4_NL alone did not, and `GGML_CUDA_FUSE_SWIGLU_MMQ=0` alone did **not** fix it — which is what ruled the MMQ-side
+fold out as the only cause and is why both fixes are needed (the `takes_mmq` one is the 9..16-column half, i.e. the
+short-prompt prefill).
+
+**The arm still ships on RDNA3_5 only — now for a measured reason** (`test-backend-ops perf`, the 27B's own shapes,
+arm off → on, both boxes idle; `benchmarks/2026-12-03-r406-few-row-wmma.md` has the full tables):
+
+| arch | n = 3 | n = 4 | n = 8 | n = 9..16 |
+|---|---|---|---|---|
+| gfx1201 | **1.26-1.34x slower** | 1.07-1.13x slower | **0.69-0.74x** | level |
+| gfx1100 | **1.44-1.52x slower** | 1.16-1.28x slower | **0.68-0.71x** | level |
+
+Upstream's per-arch minima (2..6 columns) assume **upstream's** MMVQ; the delivery's owns those widths, so the
+window's low end is a loss on both arches and it wins only at the single `half` width (8).  So RDNA3_0/RDNA4 keep
+the pre-`#32224` selection for (a) the band-purity exception D112 accepted for RDNA3_5 only and (b) this
+measurement — recorded instead of "unknown layout".  **Owed, and the maintainer's call:** the *shipped* RDNA3_5
+window's low end is also a loss on that box (1.14-1.24x at n = 4 on the ffn shapes against 0.76-0.86x on the
+attn_qkv shape), so a retune of `mmq_few_wmma_ncols_range`'s RDNA3_5 minima would help — but it changes a shipped
+arm's numerics on gfx1151, so it was NOT done here.
+
+**The instrument the row owed.**  `tests/test-backend-ops.cpp` gains the model's own shape space on both lists
+(eval **and** perf): **60 `MUL_MAT` cases**, 4 types x n = {3, 4, 8, 9, 16} x three 27B shapes (`m`/`k` = n_embd, the
+ffn_up/gate and ffn_down transposes), so a wrong few-row launch is visible without a model run.  The *elision* half
+cannot be reached by an op case at all: it needs the arm forced on plus a same-seed text arm on a K-quant model
+(`INVARIANTS.md` r416 item 5).
+
+**Also fixed: the `-Wreorder-ctor` warning the release tree emitted at `tests/test-backend-ops.cpp:10687`**
+(`mask_hole` initialised after `mask_heads` although it is declared before it).  The constructor now initialises its
+members in DECLARATION order; no behaviour change.  Reported but NOT touched (unasked, pre-existing, and each sits in
+a file this release does not otherwise owe): `-Wunused-variable` for `mctx_cur` in `src/models/delta-net-base.cpp`
+(upstream's line) and `-Wunused-const-variable` for `GiB` in `src/llama-expert-tier.cpp` / `src/llama-expert-gtt.cpp`.
+
+**Blocks, credit, release.**  Folded into `0001`, `0003` and `0007` (amend, not append); `patches/README.md` carries
+a per-block r416 note.  `check-credit`: no new row -- the fix is the maintainer's, and the 28 registered handles are
+unchanged (0 debt).
+
+| gate | reading |
+|---|---|
+| `validate-set.sh` | OK: 19 default + 2 optional, applied tree `4db9d3dd5`, closure **0**, gate 38 **0 unexplained** (0 loss, 0 shrunk, 3 moved, 0 new vs r415), credit 0 debt, system headers OK, hygiene OK |
+| `all` build at the tip | green, no new warning class (the `-Wreorder` one is gone) |
+| `test-backend-ops -o MUL_MAT` / `-o MUL_MAT_ID` | **2936/2936** / **1097/1097** (default), and 2936/2936 with the few-row arm forced on (gfx1201, gfx1100, gfx1151) |
+| coherence (r415 anchors) | 4B Q8_0 1 GPU `1c5d32ac537d`, 4B Q8_0 3 GPU tensor `1c5d32ac537d`, 27B UD-Q4_K_XL `9d322259ff60`, 35B-A3B `-ncmoe 24` `627b2ebd7792` — all unchanged |
+| `gate-prefill-logits.sh` (base r413) | PASS, mean KLD **0.000000**, same-top-p **100.000 %** |
+| `gate-lora-fusion.sh` (block `0003`'s fold chain) | PASS (A-E: unfused==fused, LoRA delta survives, fusions still fire without an adapter, prefill arm) |
+| `gate-optional-build.sh` (47, both artifacts re-cut) | PASS, tree `853e2509c`, `all` build |
+| `check-gen-docs.sh` / `check-shlib-symbols.sh` / `check-gpu-faults.sh --since today` | match / 16-16 libraries resolve / clean |
+
+Release id `v18-81a22ceb7-r416`, tip `41a571b44`, tree `4db9d3dd5`, optional trees `a29bb3825` (`0100`) and
+`9426ea9c6` (`0101`), cumulative `853e2509c`.  `TODO` #406 is retired (`INVARIANTS.md` r416 is the rule,
+`benchmarks/2026-12-03-r406-few-row-wmma.md` the numbers).
+
 ## 261203.004 (release `v18-81a22ceb7-r415`) — PR #417 folded: FP8 cuBLAS at BF16, the NVFP4 scale fold back in the MMVQ epilogue, and Inkling 2's K/V rows written by the K clip
 
 **Accepted as three layer blocks, not one campaign.**  The PR arrived as a `wip/` campaign of three patches; each one
