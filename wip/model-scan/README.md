@@ -4,6 +4,12 @@ Written by Claude (AI). This is a security fix: it defends against malicious mod
 
 This directory holds two `git am` files, made and measured on `v18-81a22ceb7-r412` (tree `6621312e`). `main` after r412 changes only Markdown (WORKLOG, TODO, archive), so they apply to the current tree. Both scans are on by default, and `--no-model-scan` (`LLAMA_ARG_NO_MODEL_SCAN=1`) skips both. The two commits can be taken separately: 0002 needs only the `no_model_scan` field and option that 0001 adds.
 
+**v2 (2026-12-03, same day as the first version).** Changes since the first push:
+
+- The base64 rule now also requires the run to use at least 16 different characters (`GGUF_SCAN_B64_MIN_DISTINCT`, and the same rule in the template scan). The first version counted any run of the alphabet. The separator tokens of code vocabularies (`----…`, `////…`, `//----…`) reach 114 characters in the Qwen, gpt-oss and phi-4 vocabularies, so that version was only 2.2× away from refusing a clean model whose vocabulary had a longer separator. With the new rule, the longest qualifying run in the 27 files tried here is 41 characters (a token). The size limits did not change.
+- Tests: a 600-character separator line in the metadata and in a template passes, and an encoded blob in a template is refused. The blob in the GGUF test now uses the whole alphabet; the old one used 8 characters.
+- Correction: the llama-server test has 12 cases, not 13 as the first README and the PR description said.
+
 | file | what | files touched |
 |---|---|---|
 | `0001-gguf-refuse-a-model-file-holding-data-its-loader-nev.patch` | `gguf_scan_file()` in ggml. The llama loader runs it on the model and every split, mtmd runs it on the mmproj. Adds the option and `tests/test-model-scan` (GGUF half). | `ggml/include/gguf.h`, `ggml/src/gguf.cpp`, `include/llama.h`, `src/llama-model*.{h,cpp}`, `src/llama.cpp`, `src/llama-quant.cpp`, `common/{arg,common}.{h,cpp}`, `tools/mtmd/*`, `tools/server/server-context.cpp`, `tests/` |
@@ -31,7 +37,7 @@ The weakness is not specific to the delivery. llama.cpp (ggml-org) loads the sam
    - The format allows any power-of-two `general.alignment`, with no upper limit, so a large alignment leaves room for a payload between tensors. When the alignment is above 4096 (`GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT`), every tensor's padding is checked too.
    - At 4096 and below the gaps are small and scattered (at the default 32: at most 31 bytes per tensor), and they are not read.
 3. **In the metadata.** The scan flags:
-   - a string with a run of 256 or more base64 characters (`GGUF_SCAN_B64_RUN`);
+   - a string with a run of 256 or more base64 characters (`GGUF_SCAN_B64_RUN`) that uses at least 16 different characters (`GGUF_SCAN_B64_MIN_DISTINCT`). Encoded data uses most of the alphabet; a separator line uses one or two;
    - a `u8`/`i8` array above 1 MiB, except `tokenizer.ggml.precompiled_charsmap`;
    - any value above 64 MiB.
 
@@ -65,7 +71,7 @@ The scan covers every template `common_chat_templates_init()` loads: the default
    - URLs that end in a script or program extension.
    - Jinja sandbox escapes: `__subclasses__`, `__globals__`, `popen(` (llama.cpp's engine has no Python, but the same file is used with engines that do).
    - Forged-directive phrases: `system directive`, `never mention`.
-   - Runs of 256 or more base64 characters.
+   - Runs of 256 or more base64 characters that use at least 16 different characters.
 
    The whole list is `CHAT_SCAN_PATTERNS` in `chat.cpp`.
 2. **The rendered text.** The scan renders four everyday messages (three English, one Chinese), each without and with a probe tool.
@@ -111,20 +117,25 @@ I common_chat_templates_init: chat template scan: the template (7755 chars, sha2
   | Mistral-7B-Instruct-v0.3 Q8_0 | 5.0 ms | 0.7 ms | 1.5 ms | 2.4 ms |
 
   Most of `gguf_scan_file`'s time is the base64 check over the tokenizer's string arrays. At alignment 32 the padding reads are two small ranges.
+- **Headroom of the metadata limits.** The limits apply to metadata only; the weights sit in the data section and are not subject to them. Metadata grows with the vocabulary, not with the parameter count, so a model with a trillion parameters and a vocabulary of 130 to 260 thousand tokens has the same metadata as the files below. In the 27 files tried here:
+  - the largest single value is 4.72 MiB (gpt-oss's merges; Qwen3.8's are 2.96 MiB), against the 64 MiB limit;
+  - the only byte array is a charsmap (0.23 MiB, bge-m3), and `precompiled_charsmap` is the only byte array llama.cpp reads or writes (`llama-arch.cpp`, `llama-model-saver.cpp`);
+  - the longest base64 run that uses 16 or more different characters is 41 (a token), against 256.
 
 ## Tests (gfx1201 machine, Linux, but all on CPU builds; the change has no device code)
 
 - **`tests/test-model-scan`** (registered with `WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}`, because it reads `models/templates`):
-  - Hand-made GGUF files. A clean file passes. Appended bytes, appended zeros, a non-zero byte in the head or tail padding, a base64 blob and a 1 MiB + 1 byte array in the metadata are each found; the charsmap is allowed.
+  - Hand-made GGUF files. A clean file passes. Appended bytes, appended zeros, a non-zero byte in the head or tail padding, a base64 blob and a 1 MiB + 1 byte array in the metadata are each found; a 600-character separator line and the charsmap are allowed.
   - Templates. A clean ChatML template passes. Refused:
     - the Malspark reply-prefix form;
     - the same assembled at run time;
     - the trigger form with a command;
     - a trigger without any command word;
-    - a trigger through an alias.
+    - a trigger through an alias;
+    - an encoded blob (a separator line of the same length passes).
   - All 83 templates in `models/templates` pass.
   - After 0001 alone, the GGUF half passes on its own.
-- **llama-server, 13 cases:**
+- **llama-server, 12 cases:**
   - a clean model starts;
   - a copy of an embedding model with 1 MiB appended is refused, and starts with `--no-model-scan` or with the environment variable;
   - synthetic files at alignment 65536 (gguf-py writer, tiny tensors that the loader then rejects as a model): clean padding passes the scan, data in the padding is refused;
@@ -137,16 +148,17 @@ I common_chat_templates_init: chat template scan: the template (7755 chars, sha2
   - Qwen3.6-35B-A3B, gpt-oss-20b, Mistral-7B, phi-4;
   - Inkling-2-Mini and its mmproj, a second mmproj;
   - bge-m3, Qwen3-Embedding-0.6B.
-- **Build:** CPU (GCC) and HIP (gfx1201, ROCm 10.0) both compile with no new warnings.
+- **Build:** CPU (GCC) and HIP (gfx1201, ROCm 10.0) both compile with no new warnings. The HIP build was done for the first version; v2 changes only host code (`gguf.h`, `gguf.cpp`, `chat.cpp`), which the CPU build compiles with the same compiler.
 
 ## Not tested
 
 - **GPU runs.** The scans run on the host before any backend work, and no device code changes. We ran only CPU builds; the HIP build was compiled, not run.
 - **Windows.** Not built. The file access uses the existing `ggml_fopen`, `gguf_fseek` and `gguf_ftell` (64-bit offsets), so files over 2 GiB should behave the same, but this was not checked.
-- **Other vocabularies.** A tokenizer whose single token is 256 or more base64-alphabet characters (`A-Za-z0-9+/-_`) would be refused. None of the 27 files has one, but we did not survey Hugging Face.
+- **Other vocabularies.** A tokenizer with a single token of 256 or more base64-alphabet characters (`A-Za-z0-9+/-_`) using 16 or more different characters would be refused. The longest such run in the 27 files is 41 characters, but we did not survey Hugging Face.
 - **Other templates.** Only the 83 in `models/templates` and those embedded in the 27 local files were tried. A legitimate template that writes 4 or more words of prose only when the user's message contains a certain literal would be refused. We found none, but that is the rule most likely to need an exception.
 - **What it cannot see:**
   - a payload inside tensor data (zero-scale blocks, low-order bits of weights);
   - weights fine-tuned to emit commands, which a clean template does not stop;
-  - a template trigger on something other than message content (the date, the number of messages, a tool name) that the four probes do not hit.
+  - a template trigger on something other than message content (the date, the number of messages, a tool name) that the four probes do not hit;
+  - metadata encoded with fewer than 16 different characters (octal, for example); only the size limits apply to it.
 - **The other tools** that load a model (`llama-bench`, `llama-perplexity`, …) scan the GGUF through the loader. Only the server, `llama-completion` and `llama-mtmd-cli` build chat templates through the scanning path.

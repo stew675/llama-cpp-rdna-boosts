@@ -11,7 +11,9 @@ tensor, where no loader reads.  gguf_scan_file() (ggml) checks what gguf_init_fr
 - non-zero bytes in the padding before the data section and after the last tensor, and in every tensor's padding when
   the alignment is above 4096 (GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT: the format allows any power of two, so a large alignment
   leaves room for a payload between tensors; at 4096 and below the gaps are small and scattered);
-- metadata holding a run of 256 or more base64 characters, a byte array above 1 MiB (tokenizer.ggml.precompiled_charsmap
+- metadata holding a run of 256 or more base64 characters that uses at least 16 different characters (encoded data uses
+  most of the alphabet; the separator tokens of code vocabularies, "----..." or "////...", use one or two and reach 114
+  characters in the Qwen, gpt-oss and phi-4 vocabularies), a byte array above 1 MiB (tokenizer.ggml.precompiled_charsmap
   excepted), or any value above 64 MiB.
 
 It returns the number of findings and a report whose first line summarises the layout.  The llama model loader runs it
@@ -21,15 +23,16 @@ scan.  A clean file logs one INFO line and loads as before (the scan only reads 
 llama-quantize does not scan.
 
 tests/test-model-scan: a clean hand-made file passes; appended bytes, appended zeros, a non-zero byte in the head or tail
-padding, a base64 blob and a large byte array in the metadata are found; the charsmap is allowed.
+padding, a base64 blob and a large byte array in the metadata are found; a long separator line and the charsmap are
+allowed.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  common/arg.cpp                  |   8 ++
  common/common.cpp               |   1 +
  common/common.h                 |   1 +
- ggml/include/gguf.h             |  13 +++
- ggml/src/gguf.cpp               | 170 +++++++++++++++++++++++++++++
+ ggml/include/gguf.h             |  16 +++
+ ggml/src/gguf.cpp               | 184 +++++++++++++++++++++++++++++++
  include/llama.h                 |   2 +
  src/llama-model-loader.cpp      |  32 ++++++
  src/llama-model-loader.h        |   1 +
@@ -37,14 +40,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/llama-quant.cpp             |   2 +-
  src/llama.cpp                   |   2 +-
  tests/CMakeLists.txt            |   1 +
- tests/test-model-scan.cpp       | 182 ++++++++++++++++++++++++++++++++
+ tests/test-model-scan.cpp       | 187 ++++++++++++++++++++++++++++++++
  tools/mtmd/mtmd-cli.cpp         |   1 +
  tools/mtmd/mtmd-model.cpp       |  20 ++++
  tools/mtmd/mtmd-model.h         |   1 +
  tools/mtmd/mtmd.cpp             |   2 +
  tools/mtmd/mtmd.h               |   3 +
  tools/server/server-context.cpp |   1 +
- 19 files changed, 442 insertions(+), 2 deletions(-)
+ 19 files changed, 464 insertions(+), 2 deletions(-)
  create mode 100644 tests/test-model-scan.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -91,10 +94,10 @@ index 9f1a4831a..9a065d762 100644
      bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
      bool no_host           = false; // bypass host buffer allowing extra buffers to be used
 diff --git a/ggml/include/gguf.h b/ggml/include/gguf.h
-index b3a1e1230..884c0fac0 100644
+index b3a1e1230..a548c9df7 100644
 --- a/ggml/include/gguf.h
 +++ b/ggml/include/gguf.h
-@@ -206,6 +206,19 @@ extern "C" {
+@@ -206,6 +206,22 @@ extern "C" {
      // writes the meta data to pointer "data"
      GGML_API void   gguf_get_meta_data(const struct gguf_context * ctx, void * data);
  
@@ -102,12 +105,15 @@ index b3a1e1230..884c0fac0 100644
 +    //   - bytes after the end of the data section
 +    //   - non-zero bytes in the padding before the data section and after the last tensor, and -- when the alignment is above
 +    //     GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT -- in every tensor's padding (a smaller alignment leaves too little room to matter)
-+    //   - metadata carrying encoded or binary data: a string with a run of GGUF_SCAN_B64_RUN or more base64 characters, a byte
-+    //     array above 1 MiB (other than tokenizer.ggml.precompiled_charsmap), or any value above 64 MiB
++    //   - metadata carrying encoded or binary data: a string with a run of GGUF_SCAN_B64_RUN or more base64 characters that uses
++    //     at least GGUF_SCAN_B64_MIN_DISTINCT different characters (encoded data uses most of the alphabet; a separator token
++    //     such as "-----" or "/////" uses one or two), a byte array above 1 MiB (other than
++    //     tokenizer.ggml.precompiled_charsmap), or any value above 64 MiB
 +    // returns the number of findings (0: none found, -1: the file could not be read); `report` (if not NULL) receives a summary
 +    // line and one line per finding, NUL-terminated and cut to report_size bytes
 +#define GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT 4096
 +#define GGUF_SCAN_B64_RUN                 256
++#define GGUF_SCAN_B64_MIN_DISTINCT        16
 +    GGML_API int gguf_scan_file    (const struct gguf_context * ctx, const char * fname, char * report, size_t report_size);
 +    GGML_API int gguf_scan_file_ptr(const struct gguf_context * ctx, FILE * file,        char * report, size_t report_size);
 +
@@ -115,7 +121,7 @@ index b3a1e1230..884c0fac0 100644
  }
  #endif
 diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
-index 1a57b608e..bd29aa059 100644
+index 1a57b608e..daa8debee 100644
 --- a/ggml/src/gguf.cpp
 +++ b/ggml/src/gguf.cpp
 @@ -3,7 +3,9 @@
@@ -145,7 +151,7 @@ index 1a57b608e..bd29aa059 100644
      // we require the data section to be aligned, so take into account any padding
      if (n_tensors > 0 && !gr.seek(gr.start() + GGML_PAD(gr.tell() - gr.start(), ctx->alignment))) {
          GGML_LOG_ERROR("%s: failed to seek to beginning of data section\n", __func__);
-@@ -1014,6 +1019,171 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
+@@ -1014,6 +1019,185 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
      return result;
  }
  
@@ -189,16 +195,30 @@ index 1a57b608e..bd29aa059 100644
 +    return n;
 +}
 +
-+// the longest run of base64 characters ([A-Za-z0-9+/], with '-' and '_' for the URL-safe form) in s
++static bool gguf_scan_is_b64(char c) {
++    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_';
++}
++
++// the longest run of base64 characters ([A-Za-z0-9+/], with '-' and '_' for the URL-safe form) in s that uses at least
++// GGUF_SCAN_B64_MIN_DISTINCT different characters: encoded data uses most of the alphabet, while the separator tokens of a
++// vocabulary ("----...", "////...", "//----...") use one or two
 +static size_t gguf_scan_b64_run(const char * s, size_t n) {
 +    size_t best = 0;
-+    size_t run  = 0;
-+    for (size_t i = 0; i < n; ++i) {
-+        const char c = s[i];
-+        const bool b64 = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-+            c == '+' || c == '/' || c == '-' || c == '_';
-+        run  = b64 ? run + 1 : 0;
-+        best = std::max(best, run);
++    for (size_t i = 0; i < n; ) {
++        bool   seen[128] = {};
++        size_t distinct  = 0;
++        size_t j = i;
++        for (; j < n && gguf_scan_is_b64(s[j]); ++j) {
++            const unsigned char c = static_cast<unsigned char>(s[j]);
++            if (!seen[c]) {
++                seen[c] = true;
++                distinct++;
++            }
++        }
++        if (distinct >= GGUF_SCAN_B64_MIN_DISTINCT) {
++            best = std::max(best, j - i);
++        }
++        i = j > i ? j : i + 1;
 +    }
 +    return best;
 +}
@@ -458,10 +478,10 @@ index 62d73d255..1cb0f88bf 100644
  llama_build_and_test(test-log.cpp  LABEL behavior)
 diff --git a/tests/test-model-scan.cpp b/tests/test-model-scan.cpp
 new file mode 100644
-index 000000000..1126c47ae
+index 000000000..930bd2b65
 --- /dev/null
 +++ b/tests/test-model-scan.cpp
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,187 @@
 +// test-model-scan: the load-time scan for data a GGUF loader never reads (gguf_scan_file):
 +//   hand-made GGUF files: a clean one passes; bytes appended after the data, a non-zero byte in the padding before the data
 +//   section or after the last tensor, a base64 blob or a large byte array in the metadata are found
@@ -617,11 +637,16 @@ index 000000000..1126c47ae
 +    // metadata: a base64 blob, a large byte array, the tokenizer's charsmap (allowed)
 +    {
 +        sample m = s;
++        const char * alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 +        std::string blob;
-+        for (int i = 0; i < 300; ++i) blob += "AbC4+/9z"[i % 8];
++        for (int i = 0; i < 300; ++i) blob += alphabet[(i * 37 + 11) % 64];
 +        m.description = "readme " + blob + " end";
 +        CHECK(write_sample(path, m), "write");
 +        CHECK(scan(path, &report) == 1 && report.find("base64") != std::string::npos, "base64 metadata: %s", report.c_str());
++        // a long separator ("-----", "/////", as in the tokens of code vocabularies) is not encoded data
++        m.description = "readme " + std::string(300, '-') + "//" + std::string(300, '/') + " end";
++        CHECK(write_sample(path, m), "write");
++        CHECK(scan(path, &report) == 0, "separator metadata: %s", report.c_str());
 +    }
 +    {
 +        sample m = s;
