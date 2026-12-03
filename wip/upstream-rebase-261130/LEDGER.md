@@ -435,6 +435,14 @@ scheduler places the op on the CPU); the *validation* on a Vulkan box is owed (r
 `GREEDY-PURITY.md` §20 class — a backend claiming an op shape it does not implement — found by reviewing an
 unrelated Vulkan merge, which is the argument for reading the hunks a *clean* merge wrote.
 
+**RESOLVED at r418 (2026-12-03): the diagnosis was wrong and the gate is retired.**  This backend's GDN shaders are
+byte-identical to `origin/master`'s and `gated_delta_net.comp` writes every snapshot slot; the ONE-state kernels are
+the `_cm`/`_cm2` chunked ones, which the launcher reaches only at `K == 1` — the mis-read was of that path.
+Measured on gfx1201/radv: `test-backend-ops -o GATED_DELTA_NET` is 110 PASS + 6 `not supported` with the gate and
+**116/116 PASS, 0 refused** without it, and since r417 the delivery emits no `K > 1` GDN op at all.  The gate, its
+comment and the `n_rs_batch` argument the r417 deletion left in the Vulkan debug cloner were removed
+(`INVARIANTS.md` r418, `WORKLOG.md` 261203.010); no ROCm code moved.
+
 **F-2 · Two of the three resolutions that broke the build were MINE, and only the whole-set build found them.**  A106's
 `rope.cu` resolution kept the delivery's conflicted region but left upstream's text *after* the conflict markers (the
 markers only cover the differing lines; the shared-looking tail was upstream's), and A131's `test-alloc.cpp` union
@@ -470,7 +478,7 @@ H0 owed (T-11: build after the commit) and it is green.
 | `LLAMA_MOE_AMAX_SKIP` in `ENVIRONMENT.md`/`DIAGNOSTIC.md` (AGENTS rule 9) | carried in by A071 (`87f816e87`) and still uncatalogued; the classifier belongs with D105 (ord 183) | the D105 hop |
 | **the `pipeline_parallel` graph-reuse synchronize** (`process_ubatch`'s reuse path) | kept at D103's resolution — the delivery's async-input ring orders uploads against the *next* graph, not against the previous compute's reads of the destination, so removing the bracket is an unmeasured correctness change.  Retiring it owes: `GGML_CUDA_ASYNC_INPUT=0` as the control, N repeats of a `-sm layer` 3-device shape at `-ub 1`/`-ub 8` reading one text start-to-start | the hop that measures it |
 | **upstream 922cff91e's block-size ladder** in the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) | not taken at A106: it is a launch-config change to a measured fast path and the fused path has no op-level instrument.  The A/B is owed before it can land: a `test-backend-ops`-shaped op-level read is not available, so it needs a kernel census/VGPR read on the delivery's shapes | the hop that next touches `rope.cu` |
-| **Vulkan's GDN `K > 1` claim** (finding F-1) | gated at A107 (`op param 0 != 1 → false`), so the scheduler now places it on the CPU.  What is owed is the *validation* on a Vulkan box: a delta-net model with `n_rs_seq > 0` must read the same text with the gate on as on the CPU path | campaign end, or the Vulkan box |
+| **Vulkan's GDN `K > 1` claim** (finding F-1) | **CLOSED at r418** — refuted, not gated: the backend writes every snapshot slot (upstream's shader), `test-backend-ops -o GATED_DELTA_NET` reads 116/116 on gfx1201/radv with the A107 gate deleted (6 `not supported` with it), and the live rollback path (`n_rs_seq` 0 vs 4 on qwen35) reads one text per backend with `rs_replay = true`.  The gate was removed with the r417 dead `n_rs_batch` cloner call (`INVARIANTS.md` r418) | done (r418) |
 
 
 ---

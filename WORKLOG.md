@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.010 (re-cut, `v18-81a22ceb7-r418`) — `TODO` #402 retired: the Vulkan GDN `K`-snapshot gate was vacuous (refuted by measurement), the dead cloner call r417 left behind is fixed, and `#401` leaves the `TODO` list
+
+**What was actually wrong.**  `TODO` #402 asked for a Vulkan box check of a gate block `0000` added at r383: it
+refused `GGML_OP_GATED_DELTA_NET` unless `op param 0 == 1`, on the claim that the Vulkan kernel "writes ONE final
+state".  The GDN shaders in this tree are byte-identical to `origin/master`'s, and `gated_delta_net.comp` writes
+every snapshot slot; the one-state kernels are the `_cm`/`_cm2` chunked ones, which the launcher only reaches at
+`K == 1`.  Measured with a Vulkan-only build (radv, R9700/gfx1201): `test-backend-ops -o GATED_DELTA_NET -b Vulkan1`
+reads **110 PASS + 6 `not supported`** with the gate, and **116/116 PASS, 0 refused** with it deleted.  Since r417 no
+delivery path emits a `K > 1` GDN op (`delta-net-base.cpp` passes `K=1`; the replay form is `_ext`), so the gate
+protected nothing of ours and only pushed upstream's deprecated callers onto the CPU.
+
+**The r417 port also left a build break, and this session found it.**  `ggml-vulkan/ggml-vulkan-debug.cpp`'s GDN
+cloner still passed the deleted `n_rs_batch` op param — `ggml_gated_delta_net_ext(…, op_params[3], keep)` (13 args to
+a 12-arg function) and `ggml_gated_delta_net(…, K, op_params[3])` (9 to 8).  It compiles only because the file is
+behind `GGML_VULKAN_CHECK_RESULTS`, so `-DGGML_VULKAN_CHECK_RESULTS=ON` was a guaranteed break: the pre-fix tree
+fails with `no matching function for call` at both lines, the fixed tree builds the `ggml-vulkan` target clean
+(verified in `build-vulkan-check`).
+
+**The live rollback path on Vulkan is answer-neutral.**  qwen35 4B Q8_0 (`qwen35`), `GGML_FORCE_N_RS_SEQ=4 -ub 8`,
+`prompts/reasoning.txt`, `-n 64 --seed 42 --temp 0`: `n_rs_seq` 0 vs 4 read the SAME text per backend (CPU
+`7ef955c399b4`, Vulkan `a4ad78ebf0c0`, both repeated), with `rs_replay = true` and `n_rs_seq = 4` in the `-lv 4`
+log.  CPU vs Vulkan agree for 724 chars of ~800 and then choose a different word for one phrase — the r400/#412
+spread class; it is recorded, not attributed to this change.
+
+**The re-cut.**  Three fixups (`git rebase -i`, `edit` on blocks `0000`, `0010`, `0012`): `0000` drops the gate `if`
+and the cloner's `n_rs_batch` argument, `0010`/`0012` drop the gate comment lines they had added (their only content
+in that file).  No block added, renumbered or moved; the working chain is `975578cfe`, the canonical re-cut at
+`81a22ceb7` is **`4fae68c61df5e16daa14f75dc618da1347b107f4`** with tree
+**`20c298e0f5bb29297b303e2f397b08f8933087ab`**, and `release.json` records both.  Gate 38 then showed blocks
+`0010`/`0012` SHRUNK on `ggml-vulkan.cpp` (their comment was all they carried there), so two decision rows in
+`patches/FILE-SET-RETIREMENTS.tsv` record the retirement; `validate-set.sh` is green end to end (0 unexplained, block
+closure 0, credit 0 debt, the optional artifacts applying strictly to `6ec31582d` / `f5dec1d07` / `150df6bd9`), and
+`gate-optional-build.sh` PASS (the cumulative optional tree's `all` build, 45 s) plus `gate-mixed-kv.sh --quick`
+**5/5 PASS** on that build.
+
+**ROCm tail.**  The set builds at the tip (`~/bin/build-llama-rocm`, `all`), a 3-device `-sm tensor` qwen35 run is
+coherent (`b065f37593b3`), and `check-gpu-faults.sh` reads clean (journal + log).  No HIP file is touched by this
+change, so no kernel gate is owed — the two edited files are not compiled by a HIP build at all.
+
+**Publication state.**  Local cut only at the time of writing: no tag, no push.  `fork-refresh.sh` (no
+`--push`) re-cut the checkout and printed `4fae68c61` / `20c298e0f`, which `release.json` records; the fork's
+`rdna-boosts`, the tag and the container images are still the r417 ones until they are pushed and the worker
+picks the new tag up (then `build-containers.sh --verify-only` is the check, `TODO` #364's failure mode).
+
+**TODO housekeeping.**  `#402` is retired (refuted) and `#401` is retired too: it was already CLOSED at r417 and had
+been left in the open list, which this file's own rule forbids.  Both are recorded in an `r418` housekeeping note;
+the handle numbers are never reused.
+
 ## 261203.009 (re-cut, `v18-81a22ceb7-r417`) — the #423 fix folded into block `0012`: new tip `16ab8bc9f` / tree `1d8d3901f`, the optional artifacts re-cut and re-gated, and the Flash-Next host-expert shape confirmed pure with its external MTP head
 
 **The re-cut.**  `git commit --fixup` on block `0012` (`2a06dfec9`) + `rebase -i --autosquash 81a22ceb7`, so the block's

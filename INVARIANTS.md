@@ -2037,3 +2037,45 @@ Record: `patches/README.md` blocks `0012`/`0016`; `DIAGNOSTIC.md` §35; `TODO` #
 
 Record: this entry; `GREEDY-PURITY.md` §117; `WORKLOG.md` 261203.008; `patches/README.md` block `0012`;
 `TODO` #423 (closed), #424, #425; `archive/work/gdn-arming-boundary/README.md`.
+
+## r418 (2026-12-03, `WORKLOG.md` 261203.010, `TODO` #402 retired) — the r383 Vulkan GDN `K`-snapshot gate was vacuous: this backend serves every snapshot arm, and the gate's own deletion left a dead call that a build option would have hit
+
+1. **The premise was a mis-read of the CHUNKED path.**  `gated_delta_net.comp` writes every snapshot slot
+   (`if (K > 1u) { target_slot = n_tokens - 1 - t; … }` — slot 0 is the final state, most-recent-first), and that
+   block is byte-identical to `origin/master`'s; the only kernels that write ONE state are `gated_delta_net_cm*.comp`,
+   which the launcher reaches only with `K == 1` (`use_cm` requires it).  So `ggml-vulkan` never needed the refusal the
+   delivery added at r383 (block `0000`), and upstream has no such gate.
+2. **Measured on gfx1201 / radv (Mesa 26.2.7), `test-backend-ops -o GATED_DELTA_NET`:** with the gate the backend
+   reads 110 arms PASS and **6 `K > 1` arms `not supported`**; with the gate deleted **116/116 PASS, 0 refused**.  The
+   arms compare against the CPU backend's result, so this is the "same as the CPU path" evidence the row asked for, at
+   the only level where a `K > 1` op exists now.
+3. **No delivery path needed it.**  Since r417 (`TODO` #401) `src/models/delta-net-base.cpp` emits only
+   `ggml_gated_delta_net(..., K=1)` and the `_ext` replay form; the remaining `K > 1` producers are upstream's
+   deprecated public API and `test-backend-ops`.  A gate that refuses what the backend serves is not correctness
+   insurance, it is a silent CPU placement handed to upstream's callers.
+4. **The live rollback path is answer-neutral on Vulkan, and on the CPU too.**  qwen35 4B Q8_0 (the `qwen35` GDN
+   arch), `GGML_FORCE_N_RS_SEQ=4 -ub 8`, `prompts/reasoning.txt`, `-n 64 --seed 42 --temp 0`:
+   `n_rs_seq` 0 and 4 give the SAME text on each backend (CPU `7ef955c399b4` twice, Vulkan `a4ad78ebf0c0` twice),
+   with `rs_replay = true` in the `-lv 4` log.  CPU vs Vulkan share the first 724 of ~800 chars and then pick a
+   different word for the same phrase ("Mon-Fri" vs "Monday to Friday") — the r400/#412 spread class, not the replay
+   decision, and NOT evidence about this change.
+5. **A re-cut that deletes content owes a decision row.**  Gate 38 flags blocks `0010`/`0012` as SHRUNK on
+   `ggml-vulkan/ggml-vulkan.cpp`: the gate's comment was their only content in that file.  Two rows in
+   `patches/FILE-SET-RETIREMENTS.tsv` record that the file stays in the set through `0000`; with them
+   `validate-set.sh` reads 0 unexplained.
+6. **The r417 snapshot-engine deletion left a build break behind a default-OFF option.**
+   `ggml-vulkan-debug.cpp`'s GDN cloner still called `ggml_gated_delta_net_ext(…, op_params[3], keep)` (13 args to a
+   12-arg function) and `ggml_gated_delta_net(…, K, op_params[3])` (9 to 8), i.e. the deleted `n_rs_batch` op param.
+   Nothing compiles that file unless `GGML_VULKAN_CHECK_RESULTS=ON`, so the break was invisible; r418 fixes the calls
+   and the comment, and the fix is compile-verified with that option ON (the pre-fix file fails at both lines with
+   "no matching function for call").
+7. **This is a cross-backend PREDICATE fix, not a Vulkan feature and not a ROCm change.**  The two edited files are
+   unreachable from a HIP build, so no ROCm kernel, dispatch or default moves: the owed tail is the whole set's build
+   at the tip, `validate-set.sh`, the optional re-cut's `gate-optional-build.sh` + `gate-mixed-kv.sh`, and
+   `check-gpu-faults.sh` — which is what was run.  Do not read "the delivery validates Vulkan" into it: the box's own
+   `test-backend-ops` run is the measurement, not a per-release gate (a gate most boxes cannot run is the vacuous-gate
+   mistake this entry is about).
+
+Record: this entry; `WORKLOG.md` 261203.010; `patches/README.md` block `0000`; `patches/FILE-SET-RETIREMENTS.tsv`
+(`v18-81a22ceb7-r417` → `0010`/`0012`); `wip/upstream-rebase-261130/LEDGER.md` (F-1, resolved); `TODO` #402 (retired),
+#401 (retired).

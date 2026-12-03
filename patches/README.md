@@ -177,7 +177,10 @@ block's** (re-base 261130 hop 2 D102, and since **r417** `TODO` #401 upstream's 
 `ggml_gated_delta_net_ext(…, keep)` (upstream's replay form, the **delivery's only rollback engine** for the
 delta-net/KDA architectures) — with `[0] = K`, `[1] = n_pend`, `[2] = keep`.  The delivery's own `[3] =
 n_rs_batch` (r383..r416) went with the snapshot engine.  The Vulkan debug cloner clones whichever engine the op
-carries (a replay op owns `src[6..9]`).
+carries (a replay op owns `src[6..9]`; the snapshot form passes `K` only), and since **r418** this backend claims
+**every** `K` again: the r383 gate that refused `K > 1` was retired after `test-backend-ops -o GATED_DELTA_NET` read
+116/116 on gfx1201/radv with it deleted (6 `not supported` with it present), the shaders being upstream's own and the
+`K == 1`-only chunked kernels being the source of the original mis-read (`INVARIANTS.md` r418, `TODO` #402).
 
 **Gate** `scripts/gate-glu-inplace.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`, `gate-fused-probe-splits.sh`,
 `gate-node-budget.sh`.

@@ -133539,10 +133539,10 @@ index 778d012bc..8b8039e29 100644
  
  vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t size) {
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
-index b2cdb87b7..58b8238f8 100644
+index b2cdb87b7..36c37bbd1 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
-@@ -1370,10 +1370,17 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+@@ -1370,10 +1370,18 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
          } else if (tensor->op == GGML_OP_LIGHTNING_INDEXER) {
              tensor_clone = ggml_lightning_indexer(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3]);
          } else if (tensor->op == GGML_OP_GATED_DELTA_NET) {
@@ -133551,21 +133551,22 @@ index b2cdb87b7..58b8238f8 100644
 -            src_clone[2], src_clone[3], src_clone[4], src_clone[5], src_clone[6], src_clone[7], src_clone[8], src_clone[9],
 -            ggml_get_op_params_i32(tensor, 2) != 0);
 +            // clone whichever engine the original carries: a replay op owns src[6..9] and op params
-+            // 1 = n_pend / 2 = keep; the snapshot form keeps K (0) and n_rs_batch (3)
++            // 1 = n_pend / 2 = keep; the deprecated snapshot form keeps K (op param 0) and nothing else
++            // (the delivery's n_rs_batch, op param 3, went with the snapshot engine)
 +            if (tensor->src[6] != nullptr) {
 +                tensor_clone = ggml_gated_delta_net_ext(ggml_ctx, src_clone[0], src_clone[1],
 +                src_clone[2], src_clone[3], src_clone[4], src_clone[5], src_clone[6], src_clone[7], src_clone[8], src_clone[9],
-+                ggml_get_op_params_i32(tensor, 3), ggml_get_op_params_i32(tensor, 2) != 0);
++                ggml_get_op_params_i32(tensor, 2) != 0);
 +            } else {
 +                tensor_clone = ggml_gated_delta_net(ggml_ctx, src_clone[0], src_clone[1],
 +                src_clone[2], src_clone[3], src_clone[4], src_clone[5],
-+                ggml_get_op_params_i32(tensor, 0), ggml_get_op_params_i32(tensor, 3));
++                ggml_get_op_params_i32(tensor, 0));
 +            }
          } else if (tensor->op == GGML_OP_OPT_STEP_ADAMW) {
              src_clone[0]->flags = tensor->src[0]->flags;
              tensor_clone = ggml_opt_step_adamw(ggml_ctx, src_clone[0], src_clone[1],
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index afb5107f6..35c7671af 100644
+index afb5107f6..9d3547f39 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -16554,6 +16554,13 @@ static ggml_backend_i ggml_backend_vk_interface = {
@@ -133582,20 +133583,6 @@ index afb5107f6..35c7671af 100644
      /* .graph_optimize          = */ ggml_vk_graph_optimize,
  };
  
-@@ -17356,6 +17363,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
-             }
-         case GGML_OP_GATED_DELTA_NET:
-             {
-+                // op param 0 is the snapshot-slot count K (the delivery's rollback engine, block 0005): this
-+                // kernel writes ONE final state, so claiming K > 1 would let a rollback restore a slot that was
-+                // never written.  Refuse it and let the scheduler place the op on the CPU; op param 3 carries
-+                // n_rs_batch and is not read here.
-+                if (ggml_get_op_params_i32(op, 0) != 1) {
-+                    return false;
-+                }
-                 const uint32_t S_v = op->src[2]->ne[0];
-                 if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
-                     return false;
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
 index b56665f61..bf8e636a6 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
