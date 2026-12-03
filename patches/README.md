@@ -686,10 +686,26 @@ the node that would apply it is the one the arm elides (issue #408 showed what t
 no text arm could see).  The arms that DO thread the scale are the matmul launchers, and the one fold that carries it
 (the MoE down + weighted reduction, block `0006`) is armed above this point.
 
-**Gate** `gate-lora-fusion.sh`, `gate-fusion-alias-copy.sh`, `gate-fused-probe-splits.sh`, `gate-gdn-epi.sh`,
-`gate-norm-rows-alias.sh`, `gate-glu-inplace.sh`.
+**Notes — the gemma4 decode fusions (r411, contributor PR #396).**  Two matchers, both bit-identical, both
+of the "silently dead" class: `ggml_cuda_qk_pair_k_at()` and the QK rotation now look **past a plain `RMS_NORM`** (gemma4
+normalizes V that way between the Q chain and the K chain, and the unextended matcher took it for K, so the pair armed on
+0 of 30 layers), and `ggml_cuda_rms_norm3_try_fuse` (`norm.cu`) runs the gemma4 FFN tail — `RMS_NORM MUL`,
+`RMS_NORM MUL ADD`, `RMS_NORM MUL ADD`, the layer-scale `MUL` — as ONE launch, ahead of the verify band's
+`ADD+RMS_NORM→q8_1` arm that would otherwise take the chain's last residual ADD.  The norm3 kernel may **write over its
+first norm's input**, which is not an odd corner: on gemma4 the allocator hands `l_out-N` that buffer in every graph, so
+the matcher carries its own narrow alias rule (the general `ggml_cuda_check_fusion_memory_ranges()` would refuse and the
+matcher would never fire).  Rotation and matcher each carry a census (`GGML_CUDA_QK_PAIR_CENSUS`,
+`GGML_CUDA_FUSE_NORM3_CENSUS`), because a build where they never fire reads the same text as one where they run.  A third
+patch in the PR — a MoE down fold reading a per-expert scale through the expert ids — was **dropped**: upstream
+`a38695013` moved that scale onto the matmul operand, so the fold already arms on all 30 layers and the matcher's shape no
+longer exists (`INVARIANTS.md` r411 fact 4).
 
-**Credit** @Nyshone (the Q8_1 MUL fusion's view-aware reader count).
+**Gate** `gate-lora-fusion.sh`, `gate-fusion-alias-copy.sh`, `gate-fused-probe-splits.sh`, `gate-gdn-epi.sh`,
+`gate-norm-rows-alias.sh`, `gate-glu-inplace.sh`, `gate-gemma4-decode-fusions.sh` (the r411 pair: census in both graph
+classes and both splits, the kill switches, text on MoE/dense/control, prefill-logit exact-fallback per split).
+
+**Credit** @Nyshone (the Q8_1 MUL fusion's view-aware reader count), @briansp2020 (the gemma4 decode fusions, PR #396 —
+`Co-authored-by` in this block's message).
 
 ### `0012` — F5 · the model/loader/graph/context seams
 *+15992 / −1039 · 162 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*

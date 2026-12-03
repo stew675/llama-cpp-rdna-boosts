@@ -1086,7 +1086,7 @@ reproduction this delivery has; gfx1201 + Linux reads clean text in every visit 
 **Where it lands.**  `ggml/src/ggml-cuda/moe-expert-cache.cu` (`gather_mask_malloc` / `gather_mask_get`), block
 `0012`'s layer -- the block that owns the bitmap's allocation.  `MOE_GATHER_MASK` itself is block `0008`'s.
 
-## 39. The gemma4 decode fusions (`GGML_CUDA_FUSE_NORM3`, `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN`) — block `0011`, r410
+## 39. The gemma4 decode fusions (`GGML_CUDA_FUSE_NORM3`, `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN`) — block `0011`, r411
 
 **What they are.**  Two matchers in the fusion extension that claim a gemma4 layer's graph, both **on by default**
 because they are bit-identical to the launches they replace (the gate proves that with an exact-fallback A/B, not
@@ -1106,7 +1106,7 @@ with tolerance):
   projection row-concat with Q.
 
 **Why they are switches and not "always on".**  Each one is a *shape* decision that a future graph change could make
-wrong silently, and each is the A/B arm the gate needs: `=0` restores the exact pre-r410 graph (the pair then takes
+wrong silently, and each is the A/B arm the gate needs: `=0` restores the exact pre-r411 graph (the pair then takes
 the first `RMS_NORM` as K and declines on gemma4; the tail runs its four launches).  A kill switch that leaves the
 path live is not a switch, so the gate asserts the census reads **zero** in both off-arms.
 
@@ -1124,7 +1124,7 @@ into the three weights or the layer scale.  That is not an optimisation nobody r
 `l_out-N` the first norm's input buffer in **every** graph (measured), so the general
 `ggml_cuda_check_fusion_memory_ranges()` -- which refuses any overlap -- would make the matcher dead code.  The rule is
 safe because every read of `a`/`b`/`r` completes before the first write (a `block_reduce` + `__syncthreads` sits
-between them) and each block owns its own row.  `INVARIANTS.md` r410 fact 3, `GREEDY-PURITY.md` §113.
+between them) and each block owns its own row.  `INVARIANTS.md` r411 fact 3, `GREEDY-PURITY.md` §116.
 
 **Where it lands.**  `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu` (both matchers' dispatch),
 `ggml/src/ggml-cuda/ggml-cuda.cu` (the QK rotation's plain-norm term and its two-direction dependency check),

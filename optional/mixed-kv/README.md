@@ -8,9 +8,17 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `4fbab7d031ac377534e27c243741f90f1348a94213c7234d3ebbc6d9f5599e14` (the current cut; every earlier cut is
+  `4c20d776140dd9c8d1568f1cb5ef6d376ec4b901c089ca1e9069a1dc87fd120a` (the current cut; every earlier cut is
   recorded below)
-* **r410 re-cut verification (current)**: applies strictly, unchanged, at the **r410** default tree
+* **r411 re-cut verification (current)**: applies strictly at the **r411** default tree
+  `376f078e60a619e32eb4d1b6763802548c5d11c8` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
+  `a1ae66544`, base `81a22ceb7`), sha256 `4c20d776140dd9c8d1568f1cb5ef6d376ec4b901c089ca1e9069a1dc87fd120a`,
+  producing tree `682ddaa4a3fb738884707ca5da3ecfe5e7b3d07f` alone and
+  `34d50cf6ba3af892bea340f9244d5a1074cd9796` cumulative with `0100` (both re-verified by
+  `scripts/validate-set.sh` check 8 on every run; `scripts/gate-mixed-kv.sh` **14/14 PASS** on the `fa12` config this
+  artifact's README requires, in the r411 ladder).  Mechanical re-cut: block `0011` grew (the gemma4 decode fusions),
+  and r410's issue #415 moved device accessors this artifact does not touch.
+* **r410 re-cut verification**: applies strictly, unchanged, at the **r410** default tree
   `69739369a18ff70b722f0149a6f3750db3c4dcbd` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
   `0dbb386de`, base `81a22ceb7`), sha256 `4fbab7d031ac377534e27c243741f90f1348a94213c7234d3ebbc6d9f5599e14`,
   producing tree `7735096e00a6eb6f24794ee93e85ffa78aad9f78` alone and

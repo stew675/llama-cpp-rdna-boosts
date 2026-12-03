@@ -1,7 +1,14 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**Optional artifact, not part of the delivery.  Optional block `0100`; verified unchanged against `r410`
-(2026-12-02).**
+**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r411` (2026-12-02).**
+r411 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`376f078e60a619e32eb4d1b6763802548c5d11c8`, default tip `a1ae66544`, base `81a22ceb7`): mechanical re-cut, needed only
+because block `0011` grew (the two gemma4 decode fusions, PR #396) on top of r410's issue #415 -- this artifact patches
+the scheduler and the backends, not the fusion TU, so the rebase moved hunk context only.  sha256
+`c5825f2ecd4acefcd828528bd319780d535911d06399cf1992851fe7a0392943`; producing tree
+`9b56c8145598ae52bae017786e0e0e46bda805df` alone and `34d50cf6ba3af892bea340f9244d5a1074cd9796` cumulative with
+`0101` (both re-verified by `scripts/validate-set.sh` check 8 on every run); `scripts/gate-optional-build.sh`
+(gate 47) **PASS** on the cumulative tree in the r411 ladder.
 r410 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `69739369a18ff70b722f0149a6f3750db3c4dcbd`, default tip `0dbb386de`, base `81a22ceb7`): applies strictly,
 **unchanged** -- sha256 `45fa19928773ee35d257c0c70efa1a63c18671b5f2ccb7ca323bd10f12a1fd85`, producing tree

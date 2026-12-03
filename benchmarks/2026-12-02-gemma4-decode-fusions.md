@@ -1,9 +1,9 @@
-# gemma4 decode fusions (block `0011`, contributor PR #396) — measured record, r410
+# gemma4 decode fusions (block `0011`, contributor PR #396) — measured record, r411
 
 Two default-on matchers in the fusion extension, both **bit-identical** to the launches they replace, so nothing
 below is a correctness finding: this file is the *shape* evidence (what fires, where) and the *throughput* record.
-The gate is `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 52); the rules are `INVARIANTS.md` r410 and
-`GREEDY-PURITY.md` §113; the knobs and censuses are `DIAGNOSTIC.md` §39.
+The gate is `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 52); the rules are `INVARIANTS.md` r411 and
+`GREEDY-PURITY.md` §116; the knobs and censuses are `DIAGNOSTIC.md` §39.
 
 ## What the two matchers claim
 
@@ -16,7 +16,7 @@ The tail's node chain as dumped from the r409 tree (gemma4-26B-A4B Q8_0, layer 3
 `RMS_NORM norm-3 · MUL ffn_mlp-3 · RMS_NORM norm-3 · MUL ffn_moe-3 · ADD ffn_moe_combined-3 · RMS_NORM norm ·
 MUL ffn_post_norm-3 · ADD node_339 · MUL l_out-3` — exactly the matcher's `ops8` plus the layer-scale MUL.
 
-## Non-vacuity (the census, r410 gfx1201)
+## Non-vacuity (the census, r411 gfx1201)
 
 `GGML_CUDA_QK_PAIR_CENSUS=1 GGML_CUDA_FUSE_NORM3_CENSUS=1 … -lv 4`, gemma4-26B-A4B Q8_0, `-sm layer`:
 

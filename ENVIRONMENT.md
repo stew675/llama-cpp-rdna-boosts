@@ -1025,6 +1025,6 @@ numbers; it carries no end-user variable.
 
 Both are catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §39, together with their two census variables
 (`GGML_CUDA_FUSE_NORM3_CENSUS`, `GGML_CUDA_QK_PAIR_CENSUS`): they are the A/B and bisect arms of the two default-on
-gemma4 decode fusions (block `0011`, r410), and they exist only to turn a beneficial default **off**.  There is no
+gemma4 decode fusions (block `0011`, r411), and they exist only to turn a beneficial default **off**.  There is no
 end-user variable here — the fusions are on, they are bit-identical to the launches they replace, and a consumer never
 needs to set either.  This section exists only because the two catalogues share section numbers.
