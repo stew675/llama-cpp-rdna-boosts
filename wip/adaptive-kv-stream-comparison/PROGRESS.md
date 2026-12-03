@@ -1034,3 +1034,127 @@ the two ROCm issues (#14771 `hipHostRegister` is not a pin; #12528 the pin path 
 **maintainer's proposal to adapt rather than fight** (non-mmap modes read into anonymous `mmap` + `MADV_HUGEPAGE` +
 `mlock` buffers we own, instead of heap), the experiment ladder, and the last-resort fallback (override `dio` to
 mmap with a WARN when a window is active — explicitly the maintainer's last choice, not the default).
+
+---
+
+## S3.7 — the load-mode A/B, first pass: not a buffer, not the fill path — the loss is in the RECURRENT-layer
+## kernels.  **MEASUREMENT PAUSED pending r417** (`TODO` #401), because r417 moves exactly those kernels
+
+This session took `HANDOVER-LOADMODE.md`'s ladder from the top.  It refuted the two cheapest candidates with
+instruments that can see them, localised the loss with a kernel timeline — and then stopped, because r417
+converts the recurrent GDN model from the delivery's snapshot engine to upstream's replay and will rewrite the
+code the loss was localised to.  Re-measuring after that rebase costs two minutes; measuring against a tree that
+is about to move does not.
+
+Harness: `lm/probe.sh` (one arm + a `/proc`/sysfs sampler), `lm/rpsum.py` (a whole-trace bucket table),
+`lm/decodewin.py` (a decode-window kernel aggregate), `lm/README.md`.
+
+### The reproduction stands, on today's binary
+
+`-lm` is the only variable; `prose12.txt` (63 015 tokens), `--kv-window 8192`, `-n 64`, one arm at a time:
+
+| arm | run | decode |
+|---|---|---:|
+| `-lm mmap` | r1 / c / p / devin / replay | **24.7 / 24.5 / 24.6 / 24.3 / 24.6** |
+| `-lm none` | r1 / c / p / devin / replay | **16.5 / 16.5 / 16.5 / 15.9 / 16.5** |
+| either mode, `LLAMA_KV_STAGE=0` | measured this session | **15.3 / 15.3** |
+| either mode, `--kv-window 0` | §S3.6 | 28.0 |
+
+So §S3.6's table is intact and the stage-off control is mode-independent *measured by me*, not inherited.
+
+### Two candidates excluded with instruments (not with a rate)
+
+1. **The model buffers' placement — excluded, and this needed the fork's own switch.**  `-lm none` puts the
+   input-layer tensors that the CLI keeps host-resident (682.03 MiB) in a `ROCm_Host` buffer where `-lm mmap`
+   leaves them `CPU_Mapped` in the file mapping — the one *mechanical* difference a log diff finds.  With
+   `LLAMA_DEVICE_INPUT=1` **both** modes report no host model buffer at all (only `ROCm0 = 16400.51 MiB`), so the
+   two processes' buffers are identical: **24.3 vs 15.9, the split survives.**  A buffer placement is not the
+   lever.
+2. **The process's page fingerprint — excluded.**  `lm/probe.sh` samples `/proc/<pid>/status`,
+   `/proc/<pid>/smaps_rollup` and the driver's `mem_info_gtt_used` / `mem_info_vram_used` every 2 s for a whole
+   run.  At the same points the two arms are equal to the kilobyte: `RSS`, `VmLck`, `VmPin`, `AnonHugePages`
+   (2 162 688 kB), `ShmemPmdMapped` (0), `VmSwap` (0), GTT (1.25 → 1.92 GB in the same steps), VRAM (18.3 GB).
+   The `LLAMA_DEVICE_INPUT=1` arms are equal on **every** column including GTT.
+
+### The stage's own path is identical to the byte, and the kernel DOES consume it in both modes
+
+`-lv 4` census, same `-n 16` arm, `LLAMA_KV_STAGE_DEBUG=1` + `GGML_CUDA_FA_STAGE_PROBE=1`:
+
+| line | `-lm mmap` | `-lm none` |
+|---|---|---|
+| `KV stage MIRROR` | slides 14, fills 448, 1792.00 MiB mirrored, 2112.00 MiB pinned, bad 0, faults 0 | **identical** |
+| `KV stage RING` | 2 slot(s) of 156.00 MiB, staged 1855 of 1856, fills 1856 (120190.17 MiB), waits 3710 | **identical** |
+| `FILL RATE under load` | 55.6 GB/s | 53.9 GB/s |
+| `WAIT EXPOSURE` | 0.009 ms/staged launch | 0.006 ms |
+| `fa-probe` dispatch + launch lines | MMA_F16, `Qne=[256,1,24,1]`, `Kne=[256,63232,4,1]`, `engage=1` | **identical** |
+
+**And the poison arm, run correctly this time** (§S3.6's retraction 3 was the `getenv != nullptr` bug): the hook
+now takes `atoi(e) != 0`, and `LLAMA_KV_STAGE_POISON=1` — destroy the slot's bytes *after* the fill — changes the
+generated text **identically in both modes** (`109 chars sha=57c0cbc07a5b` → `38 chars sha=11f10cffbcf1`).  A
+served-but-ignored stage is therefore excluded in the `none` mode too: the kernel reads the staged rows there.
+
+### The only instrument that localised the loss: the decode-window kernel timeline
+
+`rocprofv3 --kernel-trace --memory-copy-trace`, `-n 8`, both modes; the window starts at the first decode-shaped
+FA dispatch (`flash_attn_ext_f16<256, 256, 4, 8, …> gx=128`, a different instantiation from prefill's).  Columns
+are the sum of kernel durations over the whole 8-token decode:
+
+| | `-lm mmap` | `-lm none` |
+|---|---:|---:|
+| decode window (8 tokens) | **354.3 ms** | **503.2 ms** |
+| kernel-busy inside it | 307.8 ms (87 %) | 352.7 ms (70 %) |
+| FA `flash_attn_ext_f16<…,4,8,…>` (n=128) | 33 336 µs | 32 224 µs |
+| `mul_mat_vec_q_ksplit gx=557088` (n=575) | 88 455 | 94 137 |
+| `mul_mat_vec_q_ksplit gx=40992` (n=688) | 53 522 | 50 884 |
+| `rms_norm_q8_1_f32<1024>` (n=897) | 5 303 | **15 505** |
+| `quantize_q8_1<float> gx=17408` (n=449) | < 1 448 | **8 511** |
+| `gdn_conv_direct_kernel<true,128,true>` (n=381) | 1 448 | **7 234** |
+| `ssm_gate_beta_fused_q8_0` (n=336) | 2 742 | **7 023** |
+| `gated_delta_net_cuda<128,…>` (n=381) | 4 458 | **6 793** |
+| `unary_gated_q8_1_norm_kernel` (n=336) | < 1 448 | **3 673** |
+| `unary_gated_q8_1_op_kernel` (n=112) | < 1 448 | **3 477** |
+| `unary_gated_op_kernel gx=17408` (n=175) | < 1 448 | **3 157** |
+| H2D copies in the tail (3 131 each) | 1 940 ms | 1 938 ms |
+
+Read it as two separate facts, and they are the whole finding:
+
+1. **The attention path is untouched** — the FA kernel and every `mul_mat_vec_q` GEMM are within ±6 % with equal
+   dispatch counts.  The stage is not making the attention read slower.
+2. **The RECURRENT-layer kernels are 1.5–6.6× slower**, with *equal dispatch counts*: the GDN conv/gate/delta
+   kernels and the q8_1 quantize/norm pair.  Plus **~150 ms of non-kernel time** inside the window (~19 ms/step)
+   that the `mmap` arm does not have, while the copy-engine volume is identical (1 938 vs 1 940 ms).
+
+A kernel that runs 6.6× longer with identical operands, identical grid and identical counts is not a scheduling
+difference; it is reading slower memory.  The obvious next question — *which* memory, and is it ours or the
+driver's — is not worth answering on a tree whose recurrent path is about to be replaced, which is why this
+stopped here.
+
+### The one arm that could have pre-empted r417, and why it is vacuous today
+
+`LLAMA_RS_REPLAY=1` (DIAGNOSTIC §35) reads **24.6 / 16.5** — the same split — but it is **vacuous**: the same run
+prints `llama_context: rs_replay = false`, because upstream's auto-enable rule needs `n_rs_seq > 0` and a plain
+generation has one sequence.  So this pair says nothing about the snapshot engine, and it is recorded here so
+nobody reads it as one.  The moment a speculator is in the arm (`n_rs_seq > 0`) the two engines become
+distinguishable, and that is `--spec-type draft-mtp` work, i.e. after r417.
+
+### PAUSED — what r417 (`TODO` #401) changes, and the re-measure order
+
+r417 makes upstream's **replay** engine the live path for the recurrent GDN model instead of the delivery's
+snapshot (rollback) engine.  The profiles above localise the load-mode loss to the GDN kernels and to ~19 ms/step
+of gaps in the same layers, so r417 can move the result either way: it may remove the whole interaction, or it
+may move it without removing it.  **Nothing else in this campaign should be measured until the rebase**, and the
+order after it is:
+
+1. Rebase `~/llama.cpp`'s `wip/adaptive-kv-stage` onto the r417 `rdna-boosts` tip, rebuild, and re-run the
+   five-minute reproduction (`HANDOVER-LOADMODE.md` §1) — `mmap` and `none`, twice each.
+2. If the split is **gone**: no adapter, no WARN, no delivery change — record it, and the fallback in
+   `HANDOVER-LOADMODE.md` §5 is not needed.  Re-run the exactness arms (§6.2) in every mode, then the 3-GPU
+   handoff.
+3. If the split **persists**: repeat the decode-window profile.  If the GDN kernels are still the slow ones, the
+   remaining candidates are (a) the recurrent/conv state's own backing (`ROCm RS buffer` 149.62 MiB, plus the
+   `init_rotation` buffer) and (b) the cell rotation's traffic — and the maintainer's adapter proposal
+   (`HANDOVER-LOADMODE.md` §4, non-mmap modes read into anon `mmap` + THP + `mlock` we own) applies to the
+   *loader*, so it should be implemented and A/B'd, not reasoned about.
+4. Keep the instruments honest: no `-lv` on a rate arm, `GGML_CUDA_DISABLE_GRAPHS=1` for any event-based timing
+   (decode is captured), `atoi()` on every test hook, and a two-run ≤2 % pair before quoting a number
+   (`s3/README.md`).
