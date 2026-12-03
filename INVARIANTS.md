@@ -1790,5 +1790,8 @@ what the r410 matchers exist for.  All measured on the r409 tree (`81a22ceb7`), 
 Measured: tg128 **+12.1 %** gfx1201 (3-device `-sm layer`, gemma4-26B-A4B Q8_0, rotated order), **+5.3 %** gfx1100,
 +5–6 % under `draft-mtp`, neutral on gfx1151; kernel dispatches 33,376 → 27,997 on the 6-token + 64-decode-token arm;
 same-seed text identical on five models and four configurations, `llama-perplexity` identical to every printed digit,
-prefill-logit KLD **0.000000 / 100.000 %** on both `-sm layer` and `-sm tensor`.  Gate
-`scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS 52); numbers `benchmarks/2026-12-02-gemma4-decode-fusions.md`.
+prefill-logit KLD **0.000000 / 100.000 %** on both `-sm layer` and `-sm tensor`.
+
+Record: `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 52); `benchmarks/2026-12-02-gemma4-decode-fusions.md`;
+`DIAGNOSTIC.md` §39; `GREEDY-PURITY.md` §116; `patches/README.md` block `0011`; `WORKLOG.md` 261202.017;
+`CONTRIBUTORS.md` (@briansp2020, PR #396).
