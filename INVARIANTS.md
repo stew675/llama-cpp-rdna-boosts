@@ -1795,3 +1795,40 @@ prefill-logit KLD **0.000000 / 100.000 %** on both `-sm layer` and `-sm tensor`.
 Record: `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 52); `benchmarks/2026-12-02-gemma4-decode-fusions.md`;
 `DIAGNOSTIC.md` §39; `GREEDY-PURITY.md` §116; `patches/README.md` block `0011`; `WORKLOG.md` 261202.017;
 `CONTRIBUTORS.md` (@briansp2020, PR #396).
+## r412 (2026-12-02, `WORKLOG.md` 261202.018, contributor PR #414) — a re-base rule ported for the engine the delivery does NOT run is a defect: the moved-out cell keeps its recurrent rollback bound
+
+1. **Upstream's `rs_max = 0` is the complement of a copy the delivery does not do.**  `find_slot()` re-orders a
+   ubatch's cells into `[min, min + n_seqs)`; a state that is displaced out of that range becomes one of the ubatch's
+   *extra states*.  Upstream `d35dc4d9e` (#31669) drops that cell's rollback bound (`src_cell.rs_max = 0`) because its
+   snapshot form copies **only the final state** of an extra state.  The delivery's `build_rs` does more:
+   `s_copy_extra` (block `0012`, a delivery addition — upstream #29856's input of that name was a row-id view and is
+   gone) relocates the extra states' snapshot planes 1..`n_rs_seq` together with their final state, **before** the
+   ubatch writes its own snapshots.  Planes are keyed `plane*size + src0`, and `src0` after the move is the cell the
+   next ubatch reads, so the relocated planes are exactly the rows a later rollback looks up.  The bound is therefore
+   still valid, and dropping it only refuses legal rollbacks.
+2. **It entered at r400, with the `A079` port of the replay engine, and it is the live engine's rule that broke.**
+   The r400 re-base carried upstream #31669 as a *union* (`wip/upstream-rebase-261130/LEDGER.md` row 2, decision
+   D102): the replay engine ships compiled and off (`LLAMA_RS_REPLAY`), the snapshot engine stays the default.  The
+   `rs_max = 0` half is only correct for the engine that is off.  This is the r383 rule-13 class — a mechanism the
+   delivery *replaced* must be A/B'd against the delivery's own mechanism, not against upstream's.
+3. **The two symptoms, and neither is what the r402 diagnosis said.**  `test-recurrent-state-depth` Phase C
+   ("snapshots of a moved cell") failed **every** arm with `ok_plain=1 ok_moved=0`, which reads like "the cell does
+   not move" (TODO #415's r402 reading) and is actually `seq_rm()` refusing the rollback: instrumenting `find_slot`
+   shows the move and then the refusal with `rs_max 0`.  The user-facing half is a speculative **server abort** —
+   `common_context_seq_rm`'s `failed to remove sequence N with p0=…, p1=-1` (`GGML_ABORT`) — when several slots share
+   a batch that `split_equal` cuts into ubatches and a later ubatch moves a slot whose short draft (<= `n_rs_seq`, so
+   no checkpoint) is then rejected.
+4. **Measured at r412** (gfx1201, ROCm 10.2, `Qwen3.5-4B-Q8_0`, `LLAMA_RS_MOVED_OUT_ROLLBACK=0` as the control, one
+   binary): CPU Phase C **15/15 arms fail -> 0** (31/31 overall); 1 GPU Phase C **0/4 -> 4/4** with Phase A's 64-line
+   failure set **identical** in both arms (the known `n_rs_seq >= 8` numeric band, not this change); 3-GPU
+   `-sm tensor` Phase C **0/4 -> 4/4** (79 -> 64 failures), i.e. the relocation holds across a split graph.  The
+   server arm: 4 slots, `--kv-unified`, 27B UD-Q4_K_XL + DFlash2, `--spec-type ngram-mod,draft-dflash`, 16 prompts at
+   8 in flight — abort at round 3 with `0` (`p0=527`), **4 rounds / 64 requests clean** at the default.  The census is
+   `LLAMA_RS_ROLLBACK_DEBUG=1`'s `RSMOVE` line (30 on the CPU test arm).
+5. **The rule that outlives the fix.**  The bound and the relocation are one contract: a future re-base that drops
+   `s_copy_extra` (or ports a snapshot-form rule from upstream) must take `rs_max = 0` with it, and any such port owes
+   `test-recurrent-state-depth` Phase C on CPU **and** a multi-device `-sm tensor` arm before it lands.  Neither
+   `llama-cli` nor the coherence gate ever rolls back, so both are blind to this class.
+
+Record: `scripts/check-offline-tests.sh` (gate 49, the CPU arm); `DIAGNOSTIC.md` §35; `patches/README.md` block
+`0012`; `WORKLOG.md` 261202.018; `CONTRIBUTORS.md` (@overdoingism, PR #414).

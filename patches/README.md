@@ -744,13 +744,21 @@ _and_ upstream's `rs_replay`; both are threaded through the five memory-context 
 `rep_n`/`rep_cols` (+ `set_extra_input`/`set_input_rep`); `rs_max` is swapped out under `if (!rs_replay)`.  The
 `LLAMA_RS_REPLAY` arm (read **once** as a value — a cached `getenv()` pointer is unsafe on Windows) gates
 upstream's architecture list, so **no hop may flip `rs_replay`'s default**: that is `TODO` #401's campaign.
+**The moved-out rollback bound is kept since r412** (PR #414): upstream #31669's `src_cell.rs_max = 0` is the
+complement of a copy upstream does and the delivery does not — `s_copy_extra` relocates the extra states' snapshot
+planes 1..`n_rs_seq` with their final state, keyed by the row the next ubatch reads, so the rule only refused legal
+rollbacks (`test-recurrent-state-depth` Phase C 15/15 fail -> 0; a 4-slot `--kv-unified` speculator server aborted in
+`common_context_seq_rm`).  `LLAMA_RS_MOVED_OUT_ROLLBACK=0` restores upstream's rule as the A/B arm, and **the bound
+and the relocation go together**: a future re-base that drops `s_copy_extra` must drop the bound with it
+(`INVARIANTS.md` r412).
 
 **Gate** `gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`,
 `gate-gather-mask.sh` (r407: the bitmap's memory type and the used test's answer-neutrality), `gate-kv-residency.sh`,
-`check-offline-tests.sh`.
+`check-offline-tests.sh` (whose `test-recurrent-state-depth` Phase C is the moved-cell bound's only oracle; it needs
+CPU **and** a multi-device `-sm tensor` arm, because `llama-cli` never rolls back — r412).
 
 **Credit** @briansp2020 (Windows host memory, the batched state copy's destination), @slavap (the per-copy input
-event), @autopeasant (the offline ctest sweep).
+event), @autopeasant (the offline ctest sweep), @overdoingism (the recurrent moved-cell rollback bound, PR #414).
 
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*

@@ -1,8 +1,9 @@
-From 888638406d6882b31ca14f25a0f53ceaaf4c7342 Mon Sep 17 00:00:00 2001
+From 9168b1397e6690aae1565c21cd4f4affdf4db8ae Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:52 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
 
+Co-authored-by: overdoingism <overdoingism@users.noreply.github.com>
 ---
  common/common.cpp                             |    3 +
  common/common.h                               |    5 +
@@ -138,7 +139,7 @@ Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
  src/llama-memory-hybrid-iswa.h                |    4 +
  src/llama-memory-hybrid.cpp                   |   21 +
  src/llama-memory-hybrid.h                     |   11 +
- src/llama-memory-recurrent.cpp                |   78 +
+ src/llama-memory-recurrent.cpp                |  100 +-
  src/llama-memory-recurrent.h                  |   10 +
  src/llama-memory.cpp                          |   69 +
  src/llama-memory.h                            |   29 +
@@ -174,7 +175,7 @@ Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
  tests/test-recurrent-state-depth.cpp          |    9 +
  tools/cli/cli.cpp                             |    6 +
  tools/server/server-context.cpp               |    2 +
- 170 files changed, 16994 insertions(+), 8 deletions(-)
+ 170 files changed, 17015 insertions(+), 9 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -31998,7 +31999,7 @@ index 57c4937fc..e1d99003c 100644
  
      void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 605d137ed..c0283f3d1 100644
+index 605d137ed..68dbe339d 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -8,6 +8,8 @@
@@ -32049,7 +32050,7 @@ index 605d137ed..c0283f3d1 100644
                  ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
                  ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f),
                  ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
-@@ -193,6 +206,13 @@ void llama_memory_recurrent::clear(bool data) {
+@@ -193,6 +206,24 @@ void llama_memory_recurrent::clear(bool data) {
      std::fill(rs_idx.begin(), rs_idx.end(), 0);
  }
  
@@ -32060,10 +32061,21 @@ index 605d137ed..c0283f3d1 100644
 +    return debug;
 +}
 +
++// LLAMA_RS_MOVED_OUT_ROLLBACK=0: find_slot() drops the rollback bound of a cell it moves out of the ubatch's range in the
++// snapshot form (upstream #31669's rule, the r400..r411 behaviour).  Default on: the bound stays, because build_rs
++// relocates that cell's snapshot planes with its final state (s_copy_extra).  Read once, as above.
++static bool rs_moved_out_rollback() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_RS_MOVED_OUT_ROLLBACK");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
  bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
      uint32_t new_head = size;
  
-@@ -545,10 +565,45 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
+@@ -545,10 +576,45 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
      used = org_used;
      head = org_head;
  
@@ -32109,20 +32121,32 @@ index 605d137ed..c0283f3d1 100644
      const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
      const uint32_t n_seqs       = ubatch.n_seqs;
  
-@@ -685,6 +740,12 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+@@ -685,8 +751,23 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
              std::swap(dst_cell.rs_max, src_cell.rs_max);
              std::swap(dst_cell.rs_pend, src_cell.rs_pend);
              std::swap(dst_cell.seq_id, src_cell.seq_id);
+-            if (!rs_replay) {
 +            // the rollback bound belongs to the state, not to the cell index: a moved cell keeps the
 +            // snapshots of the state that lived there (r195 moves planes 1..n_rs_seq by index), so the
 +            // bound has to travel with pos/src/seq_id or a rollback after a move reads the wrong limit
-+            // -- the swap above does that.  Upstream #31669 adds the complementary half: with replay the
-+            // pending columns travel with the state, but without it only the final state is copied, so
-+            // the cell moved out must not be rolled back into.
-             if (!rs_replay) {
++            // -- the swap above does that.  The cell moved OUT keeps its bound as well: it becomes one of
++            // this ubatch's extra states, and build_rs relocates the extra states' planes 1..n_rs_seq
++            // together with their final state (s_copy_extra), before this ubatch writes its own
++            // snapshots, so a rollback into it reads its own snapshots at its new index.  Upstream
++            // #31669 drops the bound here (its snapshot form copies only the final state); with the
++            // relocation that only refused legal rollbacks: test-recurrent-state-depth Phase C
++            // (TODO #415), and llama-server's speculative rollback of a short draft aborted
++            // (common_context_seq_rm) when several slots shared a batch that split into ubatches.
++            // LLAMA_RS_MOVED_OUT_ROLLBACK=0 restores upstream's rule.
++            if (!rs_replay && !rs_moved_out_rollback()) {
                  src_cell.rs_max = 0;
++            } else if (!rs_replay && src_cell.rs_max > 0 && rs_rollback_debug()) {
++                LLAMA_LOG_WARN("%s: RSMOVE cell %d -> %d keeps rollback bound %u (seq %d)\n", __func__, dst_id, src_id,
++                               src_cell.rs_max, src_cell.seq_id.empty() ? -1 : *src_cell.seq_id.begin());
              }
-@@ -708,6 +769,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+ 
+             // swap tails
+@@ -708,6 +789,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
          const int32_t cell_id = s + min;
          auto & cell = cells[cell_id];
  
@@ -32133,7 +32157,7 @@ index 605d137ed..c0283f3d1 100644
              // What should happen when the pos backtracks or skips a value?
              // Clearing the state mid-batch would require special-casing which isn't done.
              LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
-@@ -782,9 +847,12 @@ bool llama_memory_recurrent::is_empty() const {
+@@ -782,9 +867,12 @@ bool llama_memory_recurrent::is_empty() const {
  }
  
  size_t llama_memory_recurrent::total_size() const {
@@ -32146,7 +32170,7 @@ index 605d137ed..c0283f3d1 100644
  }
  
  size_t llama_memory_recurrent::size_r_bytes() const {
-@@ -955,6 +1023,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
+@@ -955,6 +1043,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
              io.write(&n_seq_id, sizeof(n_seq_id));
  
              if (n_seq_id) {
@@ -32155,7 +32179,7 @@ index 605d137ed..c0283f3d1 100644
                  }
              }
  
-@@ -1480,6 +1550,14 @@ ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
+@@ -1480,6 +1570,14 @@ ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
      return mem->p_l[il];
  }
  

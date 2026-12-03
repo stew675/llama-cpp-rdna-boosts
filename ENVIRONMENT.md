@@ -991,12 +991,15 @@ value-gated, and `*_FUSE_*` changed from opt-in to kill-switch.  Give each new v
 default-on if it helps, with the variable as the kill-switch that restores the old behaviour; default-off only
 for a known-risky correctness workaround.
 
-## 35. The GDN rollback engine (`LLAMA_RS_REPLAY`) — a diagnostic arm, not an end-user variable
+## 35. The GDN rollback engine (`LLAMA_RS_REPLAY`, `LLAMA_RS_MOVED_OUT_ROLLBACK`) — two diagnostic arms, not end-user variables
 
 `LLAMA_RS_REPLAY` is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §35, **not here**: it selects upstream's
 replay engine over the delivery's default snapshot rollback for an A/B measurement, it is default-off, and
-nothing a user configures depends on it. This section exists only because the two catalogues share section
-numbers; it carries no end-user variable.
+nothing a user configures depends on it.  The same section carries `LLAMA_RS_MOVED_OUT_ROLLBACK` (r412), the
+snapshot engine's own moved-cell rollback bound: it is the arm that *reproduces* the r400..r411 defect and it is
+**on by default**, so no user needs to set it either — a run that sets it to `0` is deliberately degrading the
+result.  This section exists only because the two catalogues share section numbers; it carries no end-user
+variable.
 
 ## 36. The MoE amax rescaling (`LLAMA_MOE_AMAX_SKIP`) — a diagnostic arm, not an end-user variable
 

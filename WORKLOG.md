@@ -16,6 +16,70 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.018 (release `v18-81a22ceb7-r412`) — PR #414: the recurrent moved-cell rollback bound is restored (a 4-slot server abort + `test-recurrent-state-depth` Phase C), i.e. r400's port of upstream #31669 dropped a rule the delivery's own `s_copy_extra` had made unnecessary
+
+**What the PR is.**  Contributor PR #414 (@overdoingism) ships one `wip/` patch: `find_slot()` drops the rollback
+bound of the cell it moves OUT of a ubatch's range in the snapshot form (`src_cell.rs_max = 0`, upstream
+`d35dc4d9e` = #31669, in the delivery since **r400**'s `A079` port) and the patch keeps it, with
+`LLAMA_RS_MOVED_OUT_ROLLBACK=0` restoring upstream's rule and an `RSMOVE` line under the existing
+`LLAMA_RS_ROLLBACK_DEBUG=1` as the census.
+
+**Assessment — accepted, and it is a real defect, not a preference.**  The delivery's `build_rs` relocates the extra
+states' snapshot planes 1..`n_rs_seq` together with their final state (`s_copy_extra`, a delivery addition in block
+`0012`), keyed `plane*size + src0` — exactly the rows a later rollback looks up — so upstream's rule only refused
+legal rollbacks.  The r400 re-base took that rule as part of a **union** port (`LEDGER.md` row 2, D102) whose
+replay engine ships *off*: the half it took is correct for the engine the delivery does not run.  This is
+`AGENTS.md` rule 13's class, and the fourth instance of "a re-base changed behaviour, every gate stayed green or
+was read as something else".  Verified independently on **r411/r412** (the PR measured r403):
+`test-recurrent-state-depth` on `Qwen3.5-4B-Q8_0` — CPU **15/15 Phase C arms fail -> 0 failures (31/31)**, 1 GPU
+Phase C **0/4 -> 4/4** with Phase A's 64-line set **byte-identical in both arms** (the documented `n_rs_seq >= 8`
+numeric band), 3-GPU `-sm tensor` Phase C **0/4 -> 4/4** (79 -> 64) — the PR's own "not tested: several devices"
+gap, closed here; and `LLAMA_RS_MOVED_OUT_ROLLBACK=0` reproduces the failure set exactly on every arm.
+The user-facing half is a **server abort**: 4 slots, `--kv-unified`, 27B UD-Q4_K_XL + DFlash2,
+`--spec-type ngram-mod,draft-dflash` (n-max 15 / n-min 1 / n-match 30, probabilistic), 16 prompts at 8 in flight ->
+`common/common.cpp:2070: failed to remove sequence 2 with p0=527, p1=-1` at round 3 with the switch at 0 (**3 of 3
+starts** on the reporter's pair), and **4 rounds / 64 requests, 0 errors, 0 aborts** at the default.
+
+**What was corrected in our own record.**  `TODO` #415's r402 note read `ok_moved=0` as "the setup does not move a
+cell" and sent the next session to instrument the move; the cell does move and `seq_rm()` then refuses it.  Row 415
+is closed (its entry is this one) and the wrong diagnosis is corrected in `DIAGNOSTIC.md` §35 rather than left in
+place — the same misreading is what kept the row open for twelve releases.
+
+**The change.**  Folded into **block `0012`** (the layer that owns `src/llama-memory-recurrent.cpp`; no new block, no
+re-cut of the layer structure): the moved-out cell keeps its bound, `LLAMA_RS_MOVED_OUT_ROLLBACK=0` restores
+upstream's rule, `LLAMA_RS_ROLLBACK_DEBUG=1` logs `RSMOVE` per move that keeps a bound, and the replay form is
+untouched (`!rs_replay` still gates both).  The relocated `s_copy_extra` is what makes the bound valid, so the
+bound and the relocation are recorded as ONE contract (`INVARIANTS.md` r412).
+
+**Verified before the cut** (gfx1201, ROCm 10.2, build `f615aabd6`).  1 GPU / 3-GPU `-sm tensor` / CPU arms
+above, the **existing** A/B switch reproducing the pre-fix failure set on each, the census non-vacuous (30
+`RSMOVE` on the CPU arm); the server protocol above re-run on the cut (2 rounds / 32 requests clean, **50
+`RSMOVE`** in the `LLAMA_RS_ROLLBACK_DEBUG=1` round); `scripts/validate-set.sh` **green** (fresh-tarball strict
+apply, both optional artifacts on the new tree, file-set reconciliation `envs 527 -> 528` = this one switch,
+credit 60 rows / 0 debt, closure 0, portability + hygiene clean); `check-offline-tests.sh` (gate 49) **red on
+`test-quant-type-selection` only** (`TODO` #414, untouched and pre-existing) with **both**
+`test-recurrent-state-depth` and `-qwen4exp` **PASS** — the fixture arm closes the PR's "qwen4exp not run" gap,
+and `test-llama-context`'s own `rollback`/`replay` state cases ride the same run; `llama-cli` coherence
+`1c5d32ac537d` on 1 GPU `-sm layer` **and** 3-GPU `-sm tensor` (the long-standing anchor — a rollback needs a
+speculator, so no `llama-cli` arm reaches the rule); `gate-prefill-logits.sh` **0.000000 / 100.000 %** (27B Q8_0,
+40 x 512) with the kernel journal clean; `gate-spec-purity.sh` **PASS** in 10m25s (27B, 3 devices `-sm tensor`,
+`plain == draft-mtp` on q8_0 and bf16 over all four axes + both width-probe prefixes) — the arm that says a
+REJECTED draft still may not move the answer; `gate-optional-build.sh` (gate 47) PASS (cumulative tree
+`b3f7ce78`, `all` target); `check-shlib-symbols.sh` **29/29**; the whole set's `all` build at the tip; and
+`check-gpu-faults.sh` clean inside the KLD gate.  **Not run, with the reason:** the MTP four-axis *throughput*
+protocol A (no kernel, no arithmetic and no drafting change — the four-axis *purity* point was run in
+`gate-spec-purity.sh`, and a rollback that used to abort cannot have been in any acceptance count);
+`gate-state-pipe.sh` / `gate-ckpt-reuse.sh` (this change touches neither `llama_io_*`/`state_stage` nor the
+checkpoint store — gate 49 runs `test-llama-context`'s state cases); a 2-device arm (1 and 3 devices bracket the
+split path); gfx1100/gfx1151 and Windows (host-side bookkeeping with no arithmetic and no new syscall: the
+portability lint is green and the r195 campaign measured the same mechanism on 1 and 3 devices).
+
+**Delivered with the cut.**  `patches/` re-cut at the new tip (blocks `0012`-`0300` re-exported, all 19 patches and
+`rdna-boosts-all.patch`), both optional artifacts re-cut onto the new tree (`0100`, `0101`), `release.json` refreshed
+(`tip` `f615aabd6`, `tree` `b0127c0af`), `DIAGNOSTIC.md` §35 (+ its `ENVIRONMENT.md` pointer), `INVARIANTS.md` r412,
+`patches/README.md` block `0012`, `CONTRIBUTORS.md` (@overdoingism, PR #414, `co-author`), the `AGENTS.md` gate-table
+row, the `MANIFESTS.md` block-12 row, and `TODO` #415 closed.
+
 ## 261202.017 (release `v18-81a22ceb7-r411`) -- PR #396: the two gemma4 decode fusions that survive review (the Q/K pair past a plain V norm, the FFN tail in one launch), +12.1 % tg128 on gfx1201; the third patch is dead code on this base and is dropped
 
 `@briansp2020` sent three gemma4 decode patches, each argued bit-identical, with per-patch kernel counts and a three-round

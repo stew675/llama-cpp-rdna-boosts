@@ -118,7 +118,6 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **410** | `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate tests `split_mode() != LLAMA_SPLIT_MODE_TENSOR`, so the delivery's sequence-parallel prefill declines under `-sm relaxed-tensor` even though the two modes place weights identically (`src/llama-impl.h`'s own rule says every *is this the tensor path?* check must use `llm_split_mode_is_tensor_like()`) | delivery feature / decision (block `0300`) | **OPEN -- the maintainer's call**: converting it *engages* an unvalidated delivery feature on a mode it was never measured on, so the refresh at the 261130 re-base (`wip/upstream-rebase-261130/`, `D108`) left it declining with a census message.  The instrument if it is to be enabled: a Flash-Next (`qwen4exp`) `-sm relaxed-tensor` arm against `-sm tensor`, same text + `gate-prefill-logits.sh` -- §410 |
 | **412** | the shapes this box validates are **not bit-reproducible run to run**: two identical fresh processes differ at the last bit (Max KLD 4.9e-5, Mean 0.000000, top-p 100 %) and eight identical `-n 512` runs landed in four text basins | correctness / instrument (delivery) | **OPEN — the MECHANISM is unnamed; the text-oracle audit was done 2026-12-01 (after r400).** The spread is pre-existing (the r385 build reads 5.3e-5 on the same probe), survives every all-reduce chain, 1 GPU, `-fa off` and the GDN switches. **Audit done:** the rule is one implementation now (`scripts/textbasin.sh`) and `gate-spec-purity.sh` is fully on it (its A/B manifests were the last single-run arms inside it); six gates still compare single runs at **>= 256 tokens** and are listed, with the per-gate decision, in the section below — each is owed its own change + run. Gates at `-n <= 200` stay single-run (measured stable). **Do not read a single-run text difference at long length as evidence** — §412 |
 | **414** | `test-quant-type-selection` FAILS (gate 49): `Qwen3.6-27B 13/33 ftype sections`, `[MXFP4_MOE] override count mismatch: listed 402, matched 306`, per-tensor `expected mxfp4, got q8_0` on `attn_qkv`/`attn_gate`/`ssm_alpha`/`ssm_beta` | policy / test alignment (delivery) | **OPEN** — decide first whether those tensors *should* be q8_0 (then regenerate the snapshot **and** document the rule in `patches/README.md` block 0003) or the dispatch over-applies an override (then fix the code); do not regenerate before the decision — §414 |
-| **415** | `test-recurrent-state-depth` (both variants) fails **Phase C** — every `snapshots of a moved cell` arm reads `arm did not run (ok_plain=1 ok_moved=0)` — while Phases A and B pass | correctness / test (delivery) | **OPEN** (gate 49) — run it on a GPU build to decide defect vs a missing skip for a CPU-only configuration; the test has a history of Phase-B failures at large `n_rs_batch` (130-174), Phase C failing outright is new — §415 |
 | **416** | the RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave (`static_assert(96 % warp_size == 0)`, `160`, `224`, `nv > 1`), so the 15-arch image matrix (issue #404) died at the first `gfx908` compile | cross-arch build (delivery) | **FIXED for the compile at r400** — the assert is now on `vblock % 32` (the fast path's virtual-thread count) and the wave32 requirement stays in the launch predicate, so the 15-arch matrix builds (block 0007; the TU was compile-verified for `gfx908` first). **Owed**: a GCN **behavioural** arm (no such box here), the wave32 RDNA arches that are compiled but never run (`gfx1101`, `gfx1102`, `gfx1103`, `gfx1152`, `gfx1153`), and a sweep of the neighbour TUs for the same `warp_size`-dependent class — §416 |
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port keeps `#403`; the two rows collided and a duplicate handle cannot be sorted or referenced) |
 
@@ -622,30 +621,6 @@ attention/ssm projections — then the snapshot needs regenerating **and** the r
 `patches/README.md` block 0003) or whether the dispatch is over-applying an override (then the fix is code).  The
 regeneration command is printed by the gate (`test-quant-type-selection --generate`); do not regenerate before the
 decision, because a regenerated snapshot silently blesses whatever the code does.
-
-## 415. `test-recurrent-state-depth` Phase C ("snapshots of a moved cell") does not run on a CPU-only build (gate 49, FOUND at r400)
-
-**What.** Both delivery-added variants (`test-recurrent-state-depth`, `-qwen4exp`) pass Phase A (verify-batch shape)
-and Phase B (deeper-than-K refusal) and then fail **every** Phase C arm with `arm did not run (ok_plain=1
-ok_moved=0)` — i.e. the plain arm runs and the *moved cell* arm does not.  That is a delivery test of a delivery
-feature (the recurrent-state rollback/snapshot path), so gate 49 must stay RED until it is understood.
-
-History: this test has carried known Phase-B failures before (`archive/worklog/WORKLOG-20260924.md` records 153,
-`20260925.md` 174, `20261010.md` 130 at large `n_rs_batch`), always read as a *per-arm FAIL/PASS set* comparison
-rather than a clean pass; Phase C failing outright is new to this row.
-
-**The work.** Run it on a GPU build (the arm may need a device-side cell move) and, if it fails there too, treat it
-as a real recurrent-state defect; if the CPU-only configuration cannot express a moved cell, the test needs a skip
-with a reason (the check's `--strict` form must still be honest).  Do not "fix" it by dropping the arm.
-
-**Measured at r402 (the GPU arm this row owed): it is NOT a CPU-only configuration issue.**  The CUDA build
-(`build-rocm`, gfx1201, `-m Qwen3.5-4B-Q8_0 -ngl 99`) fails the same way and worse: **79 failures**, every Phase C arm
-reading `arm did not run (ok_plain=1 ok_moved=0)` for `n_rs_seq` 1/2/4/8 at `r` = 1..n, while Phases A and B behave as
-on the CPU.  So the precondition (`ok_moved`) is what fails: the setup does not move a cell, which is a real finding
-about the delivery's moved-cell path (block 14's pool/window provider) rather than about the backend.  The next step is
-therefore on the FEATURE side, not the test: instrument the move the test asks for (`n_rs_seq` 3, seq 1 an extra state,
-`[seq 0, seq 2]` as one ubatch) and find why the cell does not move on this tree.  Do not add a skip: the arm is
-reachable, it just does not happen.
 
 ## 416. The RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave — the compile is FIXED at r400 (the 15-arch image matrix builds); what is owed is a GCN behavioural arm (FOUND at r400 by the widened matrix)
 
