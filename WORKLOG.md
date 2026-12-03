@@ -88,13 +88,27 @@ The cause is **arming a rollback depth at all**, not the engine: `GGML_FORCE_N_R
 model's own greedy text, and the **r416 tree** — snapshot engine, before this port — produces the *same two hashes*
 as this tree does (`aede554ff266` plain, `ce62f0663a2c` armed, `-n 100 --seed 42`, prose prompt, 1 GPU; identical on
 both trees).  So (a) the port is **text-identical to r416** on both arms, and (b) the gate has been failing since some
-release after r282's PASS record and nothing noticed, because the gate is not on the per-push path.  Attribution so far: it is **not** the
-`split_equal(..., n_rs_seq + 1)` tail-keep — with `-ub 2048` (one ubatch, no split boundary to move) the two arms
-still differ (`aede554ff266` plain vs `6fd9b6265974` armed), so the mechanism is the graph itself: the replay graph's
-conv path (`build_conv_state_replay`'s window gather + pending columns) and/or the GDN op's replay form is not
-bit-equivalent to the depth-0 graph on a plain 1-token decode.  The next instrument is a value-level comparison of
-`conv_input` and the state row between the two graphs (`GGML_CUDA_GDN_CHUNKED=0` pins the GDN kernel; the conv is
-already the same kernel in both arms).  **The r417 tag is therefore NOT cut in this session** (`AGENTS.md`:
+release after r282's PASS record and nothing noticed, because the gate is not on the per-push path.  **Localised with the delivery's own purity instrument, and it is the ARMED/UNARMED boundary, not the depth.**
+`test-logits-width-probe` (`RS=0` vs `RS=from_w`, Qwen3.5-4B-Q8_0, wikitext `wiki.test.raw`, P=4096 and the
+4348 boundary, gfx1201):
+
+| arm | row-0 hash, W=1 | row-0 hash, W=2..8 | width purity |
+|---|---|---|---|
+| `RS=0` (rollback unarmed at every width) | `fcd38af9dad173b6` | the same, all eight | **PASS**, worst diff 0 |
+| `RS=from_w` (`n_rs_seq = W-1`: W=1 unarmed, W=2..8 depth 1..7) | `fcd38af9dad173b6` | `ba1b48558e434822`, all seven identical | **FAIL**, worst diff **6.40** (3.81 at the boundary) |
+
+So `n_rs_seq = 0 -> 1` moves the logits and depth 1..7 moves nothing: it is the *arming* boundary, and the prefill
+split is not involved (`-ub 2048`, one ubatch, still differs).  **The r416 tree produces byte-identical numbers**
+(the same two hashes and the same 6.40198 / 3.80741 worst diffs, with the snapshot engine), and with `RS=0` the
+port's hashes match r416's exactly.  So the port is **logits-identical to r416** in both configurations, and the
+defect is pre-existing, engine-independent and older than this release.  The mechanism is now narrowed to the one
+thing arming changes in the kernel: the GDN launch template argument (`keep_rs`/`replay` instantiations are separate
+compilations of the same source, so fp contraction or register-pressure-driven instruction selection can differ),
+and/or the depth-0 vs depth-n conv row layout.  Next instruments, in order: the same probe with
+`GGML_CUDA_GDN_CHUNKED=0` and with `GGML_CUDA_DISABLE_CONV_FUSION=1` (conv vs GDN), then an op-level output
+comparison between the plain and the armed instantiation.  **This is a purity defect of `GREEDY-PURITY.md` invariant
+1/§27/§88's family (a knob that is not part of the model's math moves the model's own logits), not a design trade:
+arming rollback must be text-neutral, and it is not.**  **The r417 tag is therefore NOT cut in this session** (`AGENTS.md`:
 findings are reported before shipping, and a HARD gate that fails is not a pass).
 
 **Owed, and recorded rather than hidden:** the -1.4 % prefill is the delivery's fused GDN conv step not covering the
