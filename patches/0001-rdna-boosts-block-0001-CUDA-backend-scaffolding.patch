@@ -1,8 +1,9 @@
-From a524df735dd8a61df473dae59cf2c2dafb6efc84 Mon Sep 17 00:00:00 2001
+From 6a2f9f2d880fe92180a357634948457c21f27be1 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/18] rdna-boosts: block 0001: CUDA backend scaffolding:
 
+Co-authored-by: bsp2020 <bsp2020@gmail.com>
 ---
  common/sampling.cpp                           |    2 +
  ggml/cmake/common.cmake                       |    1 +
@@ -21,7 +22,7 @@ Subject: [PATCH 01/18] rdna-boosts: block 0001: CUDA backend scaffolding:
  ggml/src/ggml-cpu/repack.cpp                  |    3 +
  ggml/src/ggml-cpu/spacemit/ime.cpp            |    1 +
  ggml/src/ggml-cuda/allreduce-hip.cu           |    1 +
- ggml/src/ggml-cuda/common.cuh                 | 1440 +++++
+ ggml/src/ggml-cuda/common.cuh                 | 1450 +++++
  ggml/src/ggml-cuda/cpy-batch.cu               |  116 +
  ggml/src/ggml-cuda/cpy-batch.cuh              |   10 +
  ggml/src/ggml-cuda/cpy.cu                     |   96 +
@@ -104,7 +105,7 @@ Subject: [PATCH 01/18] rdna-boosts: block 0001: CUDA backend scaffolding:
  src/llama-model.h                             |    2 +
  src/models/qwen4exp.cpp                       |    1 +
  tests/test-backend-ops.cpp                    |   12 +
- 100 files changed, 13845 insertions(+), 20 deletions(-)
+ 100 files changed, 13855 insertions(+), 20 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
@@ -1679,7 +1680,7 @@ index 000000000..e2752ff02
 @@ -0,0 +1 @@
 +ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 71c228db1..59a0e969a 100644
+index 71c228db1..d76abfeed 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -1,4 +1,5 @@
@@ -2009,7 +2010,7 @@ index 71c228db1..59a0e969a 100644
  
  // backend interface
  
-@@ -1413,12 +1615,169 @@ struct ggml_tensor_extra_gpu {
+@@ -1413,12 +1615,179 @@ struct ggml_tensor_extra_gpu {
  struct ggml_cuda_graph;
  struct ggml_cuda_stream_context;
  
@@ -2095,6 +2096,11 @@ index 71c228db1..59a0e969a 100644
 +// whose block count is a multiple of 256, or whose work-item count is a multiple of 65536, waits ~6-10 us before it
 +// kernel returns at once for a block past its last row) asks this helper and adds that block; the arithmetic is
 +// their grids around the same stall.
++// RDNA4 ONLY BY DEFAULT: the stall is measured on gfx1201, and on other HIP archs the extra block is a tail round of
++// its own -- on gfx1100 a 196608-block single-warp mul_mat_vec_q_ksplit launch runs 18.6 us with the grid it asked for
++// and 20.9 us with the padding block, and gemma-4-26B-A4B tg128 reads 0.6-1.0 % slower padded (2026-12-03, r413).
++// So unset pads on RDNA4 only, GGML_CUDA_GRID_STALL_PAD=1 forces every HIP arch (the pre-r413 default) and =0 turns
++// it off everywhere.  The arch test sits AFTER the shape test, so a launch that never pads pays nothing for it.
 +// BACKING IT OUT once AMD ships the fix: GGML_CUDA_GRID_STALL_PAD=0 turns it off at run time; to remove it, delete
 +// this function and its call sites (grep ggml_cuda_grid_stall_pad) -- the kernels' row guards are harmless left in.
 +//
@@ -2106,16 +2112,21 @@ index 71c228db1..59a0e969a 100644
 +static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & block,
 +                                            const char * site = nullptr, const int64_t pad_blocks = 1) {
 +#if defined(GGML_USE_HIP)
-+    static const bool on = [] {
++    // -1 unset: RDNA4 only (the arch test is below, so only a launch that would really pad reads the device);
++    //  0: off on every arch;  otherwise: forced on every arch (an A/B or a box whose stall is not RDNA4).
++    static const int mode = [] {
 +        const char * e = getenv("GGML_CUDA_GRID_STALL_PAD");
-+        return e == nullptr || atoi(e) != 0;
++        return e == nullptr ? -1 : atoi(e);
 +    }();
-+    if (!on) {
++    if (mode == 0) {
 +        return false;
 +    }
 +    const int64_t nblk = (int64_t) grid.x * grid.y * grid.z;
 +    const int64_t nthr = (int64_t) block.x * block.y * block.z;
 +    if (nblk <= 0 || (nblk % 256 != 0 && (nblk * nthr) % 65536 != 0)) {
++        return false;
++    }
++    if (mode < 0 && !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
 +        return false;
 +    }
 +    static const bool debug = [] {
@@ -2179,7 +2190,7 @@ index 71c228db1..59a0e969a 100644
      cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-@@ -1429,11 +1788,21 @@ struct ggml_backend_cuda_context {
+@@ -1429,11 +1798,21 @@ struct ggml_backend_cuda_context {
  
      int curr_stream_no = 0;
  
@@ -2201,7 +2212,7 @@ index 71c228db1..59a0e969a 100644
  
      // Check if any CUDA graph is enabled for this context (used by kernels that need to know
      // if graphs are in use without having access to the specific graph key)
-@@ -1445,12 +1814,810 @@ struct ggml_backend_cuda_context {
+@@ -1445,12 +1824,810 @@ struct ggml_backend_cuda_context {
  
      explicit ggml_backend_cuda_context(int device);
  
@@ -3012,7 +3023,7 @@ index 71c228db1..59a0e969a 100644
          if (streams[device][stream] == nullptr) {
              ggml_cuda_set_device(device);
              CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
-@@ -1458,6 +2625,7 @@ struct ggml_backend_cuda_context {
+@@ -1458,6 +2635,7 @@ struct ggml_backend_cuda_context {
          return streams[device][stream];
      }
  
@@ -3020,7 +3031,7 @@ index 71c228db1..59a0e969a 100644
  
      ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
  
-@@ -1496,6 +2664,121 @@ struct ggml_backend_cuda_context {
+@@ -1496,6 +2674,121 @@ struct ggml_backend_cuda_context {
      // pool
      std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
  
@@ -3142,7 +3153,7 @@ index 71c228db1..59a0e969a 100644
      static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
  
      ggml_cuda_pool & pool(int device) {
-@@ -1510,8 +2793,51 @@ struct ggml_backend_cuda_context {
+@@ -1510,8 +2803,51 @@ struct ggml_backend_cuda_context {
      }
  };
  
@@ -3194,7 +3205,7 @@ index 71c228db1..59a0e969a 100644
                                     const ggml_tensor * ffn_gate_bias = nullptr);
  
  struct ggml_cuda_mm_fusion_args_host {
-@@ -1520,12 +2846,34 @@ struct ggml_cuda_mm_fusion_args_host {
+@@ -1520,12 +2856,34 @@ struct ggml_cuda_mm_fusion_args_host {
      const ggml_tensor * gate_bias = nullptr;
      const ggml_tensor * x_scale = nullptr;
      const ggml_tensor * gate_scale = nullptr;
@@ -3229,7 +3240,7 @@ index 71c228db1..59a0e969a 100644
  };
  struct ggml_cuda_mm_fusion_args_device {
      const void * x_bias = nullptr;
-@@ -1533,18 +2881,70 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -1533,18 +2891,70 @@ struct ggml_cuda_mm_fusion_args_device {
      const void * gate_bias = nullptr;
      const void * x_scale = nullptr;
      const void * gate_scale = nullptr;
@@ -3300,7 +3311,7 @@ index 71c228db1..59a0e969a 100644
  
      // size_t shmem
      ggml_cuda_kernel_launch_params(const dim3& block_nums_, const dim3& block_dims_, const size_t shmem_, const cudaStream_t stream_)
-@@ -1606,3 +3006,43 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
+@@ -1606,3 +3016,43 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
      kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
      CUDA_CHECK(cudaGetLastError());
  }

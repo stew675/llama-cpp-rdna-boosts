@@ -298,10 +298,21 @@ rule: a lane-0-only reduction whose result is published unguarded is a write rac
 invisible on every box here).  It is kept **unpromoted** (D107) — no default path selects it and no gate can run a
 wave64 arm — so it is carry-only content whose owner is this block by its file, not by a feature.
 
+**r413: the grid-stall pad is RDNA4-only by default (contributor PR #397).**  `ggml_cuda_grid_stall_pad()`
+works around a dispatch stall MEASURED ON gfx1201, but an unset `GGML_CUDA_GRID_STALL_PAD` padded every HIP arch,
+and on gfx1100 the extra block is a tail round of its own: a 196608-block single-warp `mul_mat_vec_q_ksplit`
+launch runs **18.6 us** with the grid it asked for and **20.9 us** padded, and gemma-4-26B-A4B tg128 reads
+**0.6-1.0 % slower** padded (r412 tree, `benchmarks/2026-12-03-grid-pad-arch-default.md`).  Unset now pads on
+**RDNA4 only**; `=1` forces every HIP arch (the pre-r413 default, and the A/B arm) and `=0` turns it off
+everywhere.  The arch test sits AFTER the shape test, so a launch that never pads pays nothing for it, and the
+gfx1201 default is unchanged by construction (the gate, the coherence anchor and an old-vs-new binary A/B all
+agree).  gfx1151 was measured for this: neutral in both arms (no stall observed there).
+
 **Gate** `gate-stage-keepup.sh` (the carve/probe and the declined arm), `gate-graph-replay-width.sh`,
 `gate-node-budget.sh`, `check-shlib-symbols.sh`, `check-gpu-faults.sh`, `gate-prefill-logits.sh` where a kernel moved.
 
-**Credit** @briansp2020 (the scheduler/slab/offload series, the Windows host-memory work), @DanoPTT (the reports
+**Credit** @briansp2020 (the scheduler/slab/offload series, the Windows host-memory work, the r413 grid-stall pad
+arch default of PR #397), @DanoPTT (the reports
 behind the r369 transport), @Nyshone (issue #409: the Windows `path::native()` build stop), @julianlam (issue #413:
 the duplicate device names the per-arch split introduced).
 

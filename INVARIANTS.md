@@ -1832,3 +1832,35 @@ Record: `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 52); `benchmarks
 
 Record: `scripts/check-offline-tests.sh` (gate 49, the CPU arm); `DIAGNOSTIC.md` §35; `patches/README.md` block
 `0012`; `WORKLOG.md` 261202.018; `CONTRIBUTORS.md` (@overdoingism, PR #414).
+## r413 (2026-12-03, `WORKLOG.md` 261203.001, contributor PR #397) — the grid-stall pad is a gfx1201 workaround and was paying a tail round on every other HIP arch
+
+1. **The stall is measured on gfx1201 only; the pad was HIP-wide.**  `ggml_cuda_grid_stall_pad()` exists for the
+   gfx1201 dispatch stall (ROCm/legacy-rocm-build#6689, ROCm/TheRock#8634: a block count that is a multiple of 256,
+   or a work-item count that is a multiple of 65536, waits ~6-11 us).  Its switch was `getenv() == nullptr ||
+   atoi != 0`, i.e. **on for every HIP arch**, and `archive/work/rdna4-grid-stall-pad/` recorded that limit: RDNA3
+   was never measured, and the assumed cost elsewhere was "one empty block".
+2. **On gfx1100 the empty block is a tail round, and it is measurable at both levels.**  Same build, r412 tree,
+   `GGML_CUDA_GRID_STALL_PAD=1` vs `0`, three rotated rounds: gemma-4-26B-A4B-QAT UD-Q4_K_XL tg128
+   **167.82/169.50/169.51 -> 170.76/170.91/170.59** (+0.7-1.0 %), Qwen3.8-27B NVFP4-Q8_0 tg128
+   **37.075/37.046/37.053 -> 37.257/37.132/37.307** (+0.5 %), pp512 flat.  `rocprofv3` names the mechanism: a
+   196608-block single-warp `mul_mat_vec_q_ksplit` launch runs **18.62 us** unpadded against **20.95 us** padded
+   (+2.33 us x 175 launches in a 13-token run, which is the ~0.5 % the end-to-end arm reads).
+3. **gfx1151 is neutral, so the "unmeasured RDNA3.5" gap is closed in the other direction.**  gemma-4-12B Q8_0
+   tg128 15.7768/15.7749/15.7707 (pad) vs 15.7724/15.7752/15.7705 (off) and 27B NVFP4 11.2953/11.2991/11.2971 vs
+   11.2973/11.3005/11.2975: no difference, and no stall observed to lose.  So "RDNA4 only" is a measured default and
+   not a guess, and `=1` remains the way to force the workaround on any box whose stall is not RDNA4.
+4. **The default is RDNA4 only, and the arch test sits AFTER the shape test.**  Unset pads on
+   `GGML_CUDA_CC_IS_RDNA4`; `=1` forces every HIP arch (the pre-r413 default, and the A/B arm); `=0` is off
+   everywhere.  A launch that never pads reads no device, and the gfx1201 behaviour is unchanged by construction —
+   verified with an old-vs-new binary A/B (27B tg128 20.583/20.586/20.599 against 20.573/20.583/20.580), the
+   coherence anchor `1c5d32ac537d`, and gate 23.
+5. **A forced-switch gate cannot see its own default.**  Every arm of `gate-grid-stall-pad.sh` passed `=1`/`=0`, so
+   a default that silently went HIP-wide again (or went off on RDNA4) would have left the gate green.  Its new
+   **B0** arm runs the switch UNSET, reads the arch from the run's own probe log (the *selected* device, so
+   `HIP_VISIBLE_DEVICES` is honoured where a bare `rocminfo` lists every agent) and asserts the census both ways;
+   that is also what makes the gate runnable on a gfx1100/gfx1151 box.  The rule for a bit-identical default
+   change: pin the DEFAULT in the same gate, never only the forced arms.
+
+Record: `scripts/gate-grid-stall-pad.sh` (MANIFESTS gate 23, the B0 arm); `benchmarks/2026-12-03-grid-pad-arch-default.md`;
+`DIAGNOSTIC.md` §7.4; `patches/README.md` block `0001`; `WORKLOG.md` 261203.001; `CONTRIBUTORS.md`
+(@briansp2020, PR #397).

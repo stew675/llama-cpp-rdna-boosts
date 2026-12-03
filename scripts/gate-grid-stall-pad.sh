@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
-# The gfx1201 GRID-STALL PAD gate (issue #273, extended by issue #277).
+# The gfx1201 GRID-STALL PAD gate (issue #273, extended by issue #277; the ARCH DEFAULT since r413).
 #
 # WHY THIS EXISTS
 #   On gfx1201 a dispatch whose block count is a multiple of 256 (or whose work-item count is a multiple
 #   of 65536) waits ~6-11 us before it runs (ROCm/legacy-rocm-build#6689, ROCm/TheRock#8634;
 #   archive/work/rdna4-grid-stall-pad/).  `ggml_cuda_grid_stall_pad()` in common.cuh detects that shape
 #   and each launch site adds one block that returns at once, so the arithmetic is unchanged.  The pad is
-#   DEFAULT ON and it is a *launch-shape* change, which makes two things worth checking and neither was
-#   covered by a gate:
+#   DEFAULT ON ON RDNA4 ONLY since r413 (the stall is measured there; on gfx1100 the extra block is a tail
+#   round of its own, measured 18.6 -> 20.9 us on a 196608-block ksplit launch and 0.7-1.0 % tg128 on
+#   gemma-4-26B-A4B, `benchmarks/2026-12-03-grid-pad-arch-default.md`).  It is a *launch-shape* change,
+#   which makes three things worth checking and none of them was covered by a gate:
 #     1. the extra block must not change a byte (a kernel whose row guard or grid-stride bound is wrong
 #        would compute a row twice, or past the end, and every text/op check would still look plausible
 #        on the shapes that do not pad);
 #     2. the pad must actually FIRE at the sites it claims to cover -- a call site that is missing, or
 #        whose pad lands on another multiple of 256 (issue #277: get_rows' grid.x is the token count, so
-#        one extra y row can add a multiple of 256 blocks), silently does nothing.
+#        one extra y row can add a multiple of 256 blocks), silently does nothing;
+#     3. the arch DEFAULT must be the one the docs name -- `unset` pads on RDNA4 and nowhere else (r413).
+#        Every other arm here FORCES the switch, so without section B0 a default that silently went
+#        HIP-wide again (or went OFF on RDNA4) would leave this gate green.  B0 derives the box's arch
+#        from `rocminfo` and asserts the default both ways, so the gate is runnable on a gfx1100/gfx1151
+#        box too -- where the whole of section A/B then runs with the switch forced, and B0 is the arm
+#        that pins "the default is inert here".
 #
 #   Section A therefore drives the GET_ROWS op oracle in both arms.  Four shapes were added to
 #   tests/test-backend-ops.cpp (block 08) so that each of the four get_rows launches is dispatched at a
@@ -52,6 +60,7 @@
 #   EXTRA_ARGS  extra llama-cli args for dense arms (default: "-ngl 99 -sm tensor -mg 0")
 #   EXTRA_MOE   extra llama-cli args for the MoE arm (default: "-ngl 99 -ncmoe 40")
 #   A_ARM / B_ARM / TENSOR_ARM / MOE_ARM   0 skips that section (default: all 1)
+#   DEFAULT_ARM  run section B0, the arch-default arm     (default: 1)
 #   KEEPOUT     dir for logs                        (default: mktemp -d)
 #   TIME_LIMIT  per-run timeout                     (default: 900 s)
 set -uo pipefail
@@ -76,6 +85,7 @@ A_ARM="${A_ARM:-1}"
 B_ARM="${B_ARM:-1}"
 TENSOR_ARM="${TENSOR_ARM:-1}"
 MOE_ARM="${MOE_ARM:-1}"
+DEFAULT_ARM="${DEFAULT_ARM:-1}"
 
 # The four GET_ROWS launch sites the pad covers (issue #277).  Each must appear in the pad arm's census.
 GET_ROWS_SITES="get_rows_float_vec get_rows_float get_rows_q get_rows_kq"
@@ -239,6 +249,67 @@ if [ "$B_ARM" -eq 1 ]; then
 fi
 
 # -----------------------------------------------------------------------------------------------------
+# B0. the ARCH DEFAULT (r413): `unset` pads on RDNA4 only
+# -----------------------------------------------------------------------------------------------------
+# The arms above force `=1`/`=0`, so they prove the helper and its call sites, not the default.  This arm
+# runs the same launch with the variable UNSET and compares its census against the box's arch: RDNA4 pads,
+# everything else does not, and the text is identical to the `=0` arm either way.  It is also the arm that
+# makes this gate meaningful on a gfx1100/gfx1151 box (where the whole of A/B still runs with the switch
+# forced, and the DEFAULT must be inert).  The arch is read out of the PROBE LOG the run itself printed
+# ("using device ROCm0 (… (gfx1201))"), which respects HIP_VISIBLE_DEVICES where a bare `rocminfo` lists
+# every agent on the box; a log that names no arch fails the arm rather than guessing.  One arch per run:
+# a box that mixes RDNA4 with another arch takes a single answer here, so run the gate on a homogeneous set
+# (the delivery's per-arch library filter is what makes that the normal case).
+arch_note() { grep -oE 'gfx1[0-9]{3}' "$KEEPOUT/default_v.log" 2>/dev/null | sort -u | tr '\n' ' '; }
+if [ "$DEFAULT_ARM" -eq 1 ]; then
+    echo
+    echo "==> B0. the arch default (unset: RDNA4 pads, every other HIP arch does not)"
+    {
+        # shellcheck disable=SC2086
+        env -u GGML_CUDA_GRID_STALL_PAD GGML_CUDA_GRID_STALL_PAD_DEBUG=1 HIP_VISIBLE_DEVICES="$GPU" \
+            timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" -c "$CTX" $EXTRA_ARGS \
+            -p "$PROMPT" -n "$NGEN" --seed 42 --temp 0 --no-display-prompt --single-turn \
+            > "$KEEPOUT/default_text.log" 2>&1
+        note "default_text: exit $?"
+    }
+    {
+        # shellcheck disable=SC2086
+        env -u GGML_CUDA_GRID_STALL_PAD GGML_CUDA_GRID_STALL_PAD_DEBUG=1 HIP_VISIBLE_DEVICES="$GPU" \
+            timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" -c "$CTX" $EXTRA_ARGS \
+            -p "$PROMPT" -n 1 --seed 42 --temp 0 --no-display-prompt --single-turn -v \
+            > "$KEEPOUT/default_v.log" 2>&1
+        note "default_probe: exit $?"
+    }
+    src_archs="$(arch_note)"
+    if [ -z "$src_archs" ]; then
+        fail "the probe log names no gfx arch, so the default arm cannot judge the box"
+    fi
+    want=0
+    printf '%s' "$src_archs" | grep -qE 'gfx120[0-9]' && want=1
+    if [ -n "$src_archs" ]; then
+        note "run arch: ${src_archs}-> the default must $([ "$want" -eq 1 ] && echo PAD || echo 'not pad')"
+        def_lines="$(grep -c 'grid-stall-pad:' "$KEEPOUT/default_v.log")"
+        note "default probe: ${def_lines:-0} pad line(s) with GGML_CUDA_GRID_STALL_PAD unset"
+        if [ "$want" -eq 1 ] && [ "${def_lines:-0}" -lt 1 ]; then
+            fail "the default padded nothing on RDNA4 (the arch test is inverted or the default is off)"
+        fi
+        if [ "$want" -eq 0 ] && [ "${def_lines:-1}" -ne 0 ]; then
+            fail "the default padded $def_lines launch(es) on a non-RDNA4 arch (the default is still HIP-wide)"
+        fi
+        if [ -f "$KEEPOUT/dense_off.log" ]; then
+            read -r c_def h_def < <(text_hash "$KEEPOUT/default_text.log")
+            read -r c_off h_off < <(text_hash "$KEEPOUT/dense_off.log")
+            note "default text: ${c_def:-0} chars sha=${h_def:-none}   pad0: ${c_off:-0} chars sha=${h_off:-none}"
+            if [ -z "${h_def:-}" ] || [ "${h_def:-}" != "${h_off:-}" ] || [ "${c_def:-0}" != "${c_off:-0}" ]; then
+                fail "the DEFAULT arm and the GGML_CUDA_GRID_STALL_PAD=0 arm produced different text"
+            fi
+        else
+            note "dense_off.log not present (B_ARM/DEFAULT_ARM combination), text comparison skipped"
+        fi
+    fi
+fi
+
+# -----------------------------------------------------------------------------------------------------
 # the fault check: scoped to this gate's own journal window (#294)
 # -----------------------------------------------------------------------------------------------------
 if [ "$FAULTS" -eq 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
@@ -255,7 +326,8 @@ fi
 echo
 if [ "$fails" -eq 0 ]; then
     echo "PASS: the pad fires at every covered launch site, a padded launch reproduces the CPU reference"
-    echo "      byte for byte, and the model arms' greedy text is identical with the pad on and off."
+    echo "      byte for byte, the model arms' greedy text is identical with the pad on and off, and the"
+    echo "      UNSET default matches the box's arch (RDNA4 pads, every other HIP arch does not)."
     exit 0
 fi
 echo "FAIL: $fails check(s) failed -- logs in $KEEPOUT"

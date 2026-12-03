@@ -763,7 +763,14 @@ in CI.  The model-level gates are manual:
    cannot help.  **B** requires same-seed greedy text to be byte-identical between the pad arm and the
    kill-switch arm on a dense 1-device arm, a `-sm tensor` 3-device arm and a MoE `-ncmoe` arm, with a
    verbose 1-token probe of each arm proving the pad fired (pad arm) and never fired (kill-switch arm).
-   `GGML_CUDA_GRID_STALL_PAD_DEBUG=1` is the diagnostic all of that rests on.  Required for any change to
+   `GGML_CUDA_GRID_STALL_PAD_DEBUG=1` is the diagnostic all of that rests on.  **B0 (r413) is the ARCH
+   DEFAULT arm**: every other arm FORCES the switch (`=1`/`=0`), so without B0 a default that silently went
+   HIP-wide again — or off on RDNA4 — would leave this gate green.  B0 runs the dense launch with
+   `GGML_CUDA_GRID_STALL_PAD` **unset**, reads the arch out of the run's own probe log (the selected device,
+   so it honours `HIP_VISIBLE_DEVICES` where a bare `rocminfo` lists every agent) and requires the census to
+   match: RDNA4 pads, every other HIP arch does not, and the text is identical to the `=0` arm either way.
+   That is also what makes the gate runnable on a gfx1100/gfx1151 box (A and B still exercise the helper with
+   the switch forced; B0 pins "the default is inert here").  Required for any change to
    `ggml_cuda_grid_stall_pad()` or a call site of it, and every release (the site that was missing is what
    issue #277 reported: `get_rows` was unpadded from r46 to r225).
 
