@@ -25,8 +25,8 @@ records it points at (`WORKLOG.md`, the campaign, the `benchmarks/` or `archive/
 still means the same subject after that item is closed and removed from this file.  New items append.
 
 **Current state:** the **19-patch default set** (18 official blocks `0000`-`0017` + the temporary `0300`)
-at fork point **`919794500`**; read `.release` in `release.json` for the release id -- it is the source of
-truth, not this line.  **Block 17 (the two-arm server) remains WITHDRAWN from the delivery** (r352) and its
+at the fork point and release id `release.json` records -- that file is the single source of truth for the
+base, the tip/tree and the counts, so this line repeats none of them.  **Block 17 (the two-arm server) remains WITHDRAWN from the delivery** (r352) and its
 repair is the standalone project `wip/prefill-decode-arms-v2/` -- **this file carries no row for that feature**
 (the 2026-11-23 housekeeping note below says why).  `#375` is the cache-off host-tier GPU page fault (open,
 **not reproducible at r352**) and is a *delivery* item (blocks 09/12/15), not a feature item.  Block 14 is the **streamed KV** (the resident window, the
@@ -124,7 +124,6 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 
 | **418** | **build and image cost** (two measurements, one job): (a) the default build compiles **267** HIP TUs against upstream's **152** (measured at r401 after the FA pair narrowing: ~105 of them are `fattn-mma-f16-instance`, 5 typed K/V pairs x 21 `ncols1/ncols2` shapes, where upstream has 21 untyped); (b) the three image targets `full`/`light`/`server` share one base (so the compile is already shared — measured: 422 TUs then 0, 0), and the build context **does** carry a `.dockerignore` (`.devops/dockerignore`, written into the context by `scripts/build-containers.sh`; corrected at r401 — this row had claimed it did not exist) | tooling / release time (delivery) | **OPEN — nothing waits on it.**  **Levers (2) and half of (4) are DONE (2026-12-01, after r400):** the ignore list now also covers `*.kld`, `*.moe-heatmap`, `server-logs/` and `node_modules/` (`.git`, `build`/`build-*` and `*.gguf` were already in it), and the compile stage takes `-G Ninja` **only when the base image has ninja** — measured 2026-12-01 in both local ROCm dev images: no ninja, no cmake, no make, and the apt layer's Ubuntu `cmake` pulls no ninja, so the images stay on make with no new apt dependency.  Remaining levers in the order that actually shortens a `build-rocm`: (1) **prune the tiling axis** (21 `ncols1/ncols2` shapes/pair; keep only what `switch_ncols2` / `ggml_cuda_fattn_tile_type()` can select — the `preserve.py` reachability method; 1:1 compile-time); (3) collapse `light`+`server` (and decide whether `full`'s python/git tooling is used) into one `runtime` image — image size and clarity, **not** speed; (4) measure `GGML_CPU_ALL_VARIANTS=ON` (ours on, AMD's `lemonade-sdk/llamacpp-rocm` off); (5) ship `rocblas/library` for every arch.  The pair prune (`#411`) is explicitly NOT a build-time win — the default build already compiles only the five diagonal pairs — §418.  **r401 changed this row's shape: the image builds ONE `ggml-hip` library per arch** (`libggml-hip-<arch>.so`, ~388 MB each, `CONTAINERS.md`), so the arch width is no longer a link question and each extra arch costs one `ggml-hip`-only compile instead of endangering the whole link; `--arch` now trims image build time 1:1.  A cold ccache still dominates (a cold per-arch compile is ~12 min), so the tiling-axis prune stays the only lever that shortens the per-arch compile |
 | **421** | **a MIXED K/V pair with no compiled FA instance FAULTS instead of staging** (optional `0101`'s fallback): `test-backend-ops -o FLASH_ATTN_EXT` reaches `no FlashAttention tile instance compiled for the mixed K/V pair q8_0-q4_0, staging both operands to f16 instead` and aborts with `HSA_STATUS_ERROR_MEMORY_FAULT` in `dequantize_block<…, dequantize_q4_0>` at `hsk=hsv=256`, on gfx1201, in both the `nb=32` and `nb=64` rows; reproduced identically on the **r409 tag's** tree, so it predates r411 | correctness / optional artifact (`optional/mixed-kv/`) | **OPEN** -- the defect is in the staging fallback for a pair with no compiled instance, NOT in `0101`: the artifact's own config (`GGML_CUDA_FA_QUANTS=...;q8_0-q4_0;q8_0-q5_0;q8_0-q5_1`, `build-rocm-fa12`) compiles the pairs and reads **14/14 PASS**.  Re-entry: any `FLASH_ATTN_EXT` abort whose log carries the "staging both operands to f16" line; the fix needs the staging path's `dst`/`src1` sizing at head 256 checked against the `q4_0` dequant's row stride, and a build that proves the staged pair N/N |
-| **422** | **`llama-batched-bench` produces an EMPTY result table on this box**: the `n_kv_max` banner and the table header print, then zero rows, exit 0, no error -- on gemma-4-26B-A4B Q8_0 (3 devices, `-sm layer`) **and** on Qwen3.5-4B Q8_0 (1 device), with and without `-c`, i.e. the tool, not a model or a split | tooling (delivery `tools/`) | **OPEN** -- so the decode gate's rule-5 multi-sequence arm (`-npl 1,4,8`) cannot be produced here, and r411 records it as "not run, with the reason" instead of quoting a number.  Re-entry: any release that wants an `-npl` number, or an upstream `llama-batched-bench` change; first step is `-lv 4` to find which row iteration returns without printing, and a pre-`b4da5f5e` build to separate the shim from the row loop |
 ## Handle numbering
 
 **`#400` is CLOSED (r383, 2026-11-29), issued and closed in the same re-cut**: the writer-driven attendance pool
@@ -761,25 +760,6 @@ a mixed pair.  First steps: the staged copy's destination sizing per row at head
 
 **Record.**  `WORKLOG.md` 261202.017 (the r411 entry's finding paragraph); `optional/mixed-kv/README.md`;
 `scripts/gate-mixed-kv.sh` (the arm that trips it) and `scripts/gate-optional-build.sh` (the build it trips on).
-
-## 422. `llama-batched-bench` prints no rows on this box (found r411)
-
-**What happens.**  `llama-batched-bench -m <model> -ngl 99 -fa 1 -p 512 -n 128 -npl 1,4,8 -t 8` prints its
-`llama_batched_bench: n_kv_max = ...` banner and the table header, then **zero result rows**, and exits 0.  No error, no
-warning, no "insufficient memory" line.  It does it on a 25 GiB MoE (3 devices, `-sm layer`) and on a 4B dense
-(1 device), with and without `-c`, so it is not a model, size or split problem.
-
-**Why it matters.**  The decode gate owes `llama-batched-bench -npl 1,4,8` as its multi-sequence arm.  At r411 the arm
-could not be produced, so the WORKLOG entry records it as "not run, with the reason" and the multi-sequence coverage is
-carried by the r411 gate's `-sm tensor` census arm instead (both matchers must fire in a SPLIT graph).  That is honest,
-but it is a gap for any change that only shows up at `npl > 1`.
-
-**Re-entry.**  The next release that wants an `-npl` number, or an upstream change to `llama-batched-bench`.  First
-steps: run at `-lv 4` and find which row iteration returns without printing (the delivery's bench tools are shims over
-the server impl, so check whether the shim swallows the loop), and compare against a build from before `b4da5f5e` to
-separate "the tool regressed" from "this box's build cannot run it".
-
-**Record.**  `WORKLOG.md` 261202.017 (the "not run, with the reason" row).
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
