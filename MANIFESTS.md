@@ -126,6 +126,16 @@ silently drops hunks (measured: 30 files / 2483 lines instead of 35 / 6094).  Th
 **Where the gates run.**  There are three tiers, and which one a change hits is what keeps the cheap gate
 cheap:
 
+**A docs-only change owes no tier.**  The repo's own records and reference Markdown (`WORKLOG.md`,
+`archive/worklog/`, `TODO.md`, `INVARIANTS.md`, `GREEDY-PURITY.md`, `ENVIRONMENT.md`, `DIAGNOSTIC.md`,
+`benchmarks/`, `archive/docs/`, `archive/work/`, `wip/` prose, `README.md`, `CONTAINERS.md`, `NOTICE`) never reach
+`patches/` or a build, so the release flow below and a local `scripts/validate-set.sh` are **not owed** for them.
+Tier 1 still runs on the push, because it runs on every push; a document cannot make the set fail.  The exemption
+stops at anything the delivery ships or a check reads: `patches/` (including `patches/README.md` and
+`patches/FILE-SET-RETIREMENTS.tsv`), `CONTRIBUTORS.md`, `release.json`, `scripts/`, `optional/`, `beta/`,
+`prompts/`, `utilities/`, `third_party/` and `.github/` owe the gate their row names (the policy form is
+`AGENTS.md` -> *Verify*).
+
 | tier | where | what | trigger |
 |---|---|---|---|
 | 1 | `.github/workflows/validate.yml` (hosted, no GPU) | `validate-set.sh`: strict apply on a fresh tarball, tree/count, per-artifact sha256, the Windows path + portability lints, a conflict-marker/subject scan of every block tree, and the file-set reconciliation when the clone has the previous release's tag | every push and PR, ~20 s |

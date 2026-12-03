@@ -386,6 +386,19 @@ bash <this-repo>/scripts/apply-all.sh --include-optional .   # 19 default blocks
 
 ### Verify (the coherence gate — mandatory after any change)
 
+**A docs-only change owes no gate.**  This repo's own records and reference Markdown (`WORKLOG.md`,
+`archive/worklog/`, `TODO.md`, `INVARIANTS.md`, `GREEDY-PURITY.md`, `ENVIRONMENT.md`, `DIAGNOSTIC.md`,
+`benchmarks/`, `archive/docs/`, `archive/work/`, `wip/` prose, `README.md`, `CONTAINERS.md`, `NOTICE`) never reach
+`patches/` or a build, so **neither the coherence gate nor `scripts/validate-set.sh` is owed for them.**  The
+verification a docs change owes is its own: the WORKLOG id and roll-over rule, the TODO index, and every link and
+number it cites still resolving.  The exemption stops at anything the delivery ships or a check READS:
+`patches/` (including `patches/README.md` and `patches/FILE-SET-RETIREMENTS.tsv`, which `check-credit.sh` and the
+rung check read), `CONTRIBUTORS.md`, `release.json`, `rdna-boosts-all.patch`, `scripts/`, `optional/`, `beta/`,
+`prompts/`, `third_party/`, `utilities/` and `.github/` are code-and-artifact changes and owe the gate row that
+names them.  A mixed commit is judged by its most demanding file.  (CI still runs `validate-set.sh` on every push
+because that is what tier 1 is for; a green CI run is not evidence for a document, and a document cannot make the
+set fail.)
+
 Local models live under `/llm/models/` (e.g. `Qwen3.5/4B/Q8_0/...`, `Qwen3.8/27B/Q4_K_XL/...`,
 `Qwen3.6/35B-A3B/Q8_0/...`, the Gemma4 tree). Paths in older docs are host-specific; resolve them
 against `/llm/models/`.
@@ -516,6 +529,7 @@ tier runs what); this table is the quick answer for a change in flight.
 | the allocator's in-place rule (`ggml_op_can_inplace`, which parent's memory a node may take) | `scripts/gate-glu-inplace.sh` (the unit leg plus the compute-buffer saving and ON/OFF text), plus the whole-set build (an early block's breakage surfaces at the tip) |
 | the exact top-k fast path, its penalty arm, the `llama_sampler_penalties_get_*()` accessors or the fast path's census/self-check | `scripts/gate-fast-topk-penalties.sh` (the `GGML_LF_FAST_TOPK=0` full-vocabulary arm is the text oracle, so a penalised profile's text must match it byte for byte; the census is the non-vacuity check -- two arms that both fell back read identical text, which is why the arm is unreadable without it) |
 | the delivery set itself (any regenerated patch) | `scripts/validate-set.sh` |
+| **this repo's own records and reference docs only** (`WORKLOG.md`, `archive/worklog/`, `TODO.md`, `INVARIANTS.md`, `GREEDY-PURITY.md`, `ENVIRONMENT.md`, `DIAGNOSTIC.md`, `benchmarks/`, `archive/docs/`, `archive/work/`, `wip/` prose, `README.md`, `CONTAINERS.md`, `NOTICE`) | **none** — no patch is touched and nothing is built, so neither the coherence gate nor `scripts/validate-set.sh` is owed (the exemption and its boundary are stated in *Verify* above).  `patches/README.md`, `CONTRIBUTORS.md`, `release.json`, `scripts/`, `optional/`, `beta/`, `prompts/`, `utilities/`, `third_party/` and `.github/` are **not** docs |
 | a runtime policy that replaces an upstream one (a diagnostic upstream's tests assert on, a configuration upstream accepts and the delivery refuses), or an option added/reordered in `common/arg.cpp` | `scripts/check-offline-tests.sh` (gate 49): the default set on a CPU-only test build, then upstream's own `ctest` -- the delivery's four tests are never exempt (`test-kv-cache`, `test-fp8-kv`, `test-arg-parser`, `test-llama-context`) |
 | an **optional** artifact (`optional/*/01xx-*.patch`) — a re-cut, or a block amendment that touches a file it patches | `scripts/gate-optional-build.sh` (gate 47: the cumulative optional tree must **build**, which check 8 cannot see — issue #371) plus `validate-set.sh` and the artifact's own gate (`gate-mixed-kv.sh`) on that build |
 | a re-cut patch set / a re-base rung (any block that lands fewer files than the patch it replaces) | `scripts/check-rung-file-sets.py` (`--rung NNNN --new-chain ~/llama.cpp --new-base <sha>` per rung, then the whole set; a deliberate retirement goes in `patches/FILE-SET-RETIREMENTS.tsv`), then `scripts/validate-set.sh` |

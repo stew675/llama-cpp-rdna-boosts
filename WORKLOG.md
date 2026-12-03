@@ -95,6 +95,15 @@ still worth knowing about: an empty `n_pp`/`n_tg` is not diagnosed by the tool i
 **`TODO.md`'s `Current state` fork point was stale** (`919794500` against `release.json.base` `81a22ceb7`); the
 literal is gone and the line points at `release.json` only, which is the file's own rule.
 
+**Contract change: a docs-only change owes no gate.**  `scripts/validate-set.sh` was being run after an entry like
+this one, which costs a fresh-tarball strict apply for a change that cannot reach `patches/` or a build.  The
+contract now says so in both places it is stated: `AGENTS.md` -> *Verify* and its gate table, and `MANIFESTS.md` ->
+*Where the gates run*.  The exemption is bounded by what the delivery SHIPS or a check READS (`patches/`, including
+`patches/README.md` and `FILE-SET-RETIREMENTS.tsv`, plus `CONTRIBUTORS.md`, `release.json`,
+`rdna-boosts-all.patch`, `scripts/`, `optional/`, `beta/`, `prompts/`, `utilities/`, `third_party/` and `.github/`),
+and a mixed commit is judged by its most demanding file.  Tier 1 still runs on every push, so a wrong reading of the
+boundary is caught by the set and not by review.
+
 ## 261202.019 (release `v18-81a22ceb7-r412`, publication) — what the tag published, the fork read back, and the images still owed by the worker
 
 **The tag.**  `v18-81a22ceb7-r412` (annotated) on the delivery repo, pushed; both CI runs on it **green**
