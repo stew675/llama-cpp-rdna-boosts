@@ -187,3 +187,140 @@ this needs `gate-state-pipe.sh` or the server's slot save/restore), and **the po
 `kv_stage_active()` is false when `has_kv_pool()` — but not measured).  Also owed: the 21 k depth point, and
 `LLAMA_KV_STAGE_SLOTS`/`_AHEAD`/`_DEBUG`/`_VERIFY`/`_MIRROR_FAULT`/`_ALIAS` need their `DIAGNOSTIC.md` §17.0 rows
 when the amendment is written.
+
+
+---
+
+## S2, second pass: the shapes that were owed (same box, same model unless stated)
+
+All at `-n 64` unless noted, greedy, one arm at a time, `HIP_VISIBLE_DEVICES=0` (this box has ONE R9700 —
+see the correction above).  "of resident" = staged ÷ resident, i.e. how much of the window's cost is recovered.
+
+### q4_0 / q4_0 KV — the fairness arm against the upstream design's `q8_0`K/`q4_0`V
+
+Half the bytes per cell (1 152 B vs 2 176 B), so this is the *optimistic* end of the transport budget:
+
+| arm | prefill t/s | decode t/s | of resident |
+|---|---:|---:|---:|
+| `--kv-window 0` (resident) | 1072.3 | 27.8 | 100 % |
+| `--kv-window 8192`, `LLAMA_KV_STAGE=0` | 1061.8 | 20.2 | 73 % |
+| `--kv-window 8192`, **staged** | 1057.2 | **25.9** | **93 %** |
+
+Read this as the fair-comparison row: the window's decode penalty shrinks from −45 % (q8_0) to **−27 %** at
+q4_0, and the stage closes **93 %** of it.  A `q8_0`K/`q4_0`V pair sits between the two tables (~22 % fewer
+bytes than q8_0/q8_0).  The delivery refuses *mixed* K/V types without optional block `0101`, so
+`q8_0`/`q4_0` itself is not measurable here; q4_0/q4_0 is the honest stand-in.  (And a q4_0 KV is degenerate
+for coherence at depth — this row is a transport measurement, not a recommendation.)
+
+### bf16 / bf16 KV — the quality end, and a PROXY for a narrower link
+
+bf16 doubles the cell (2 048 B), so the fill per layer doubles while the gap between layers stays: the ratio
+`fill_time / gap` doubles, which is exactly what a PCIe 5.0 **x8 or x4** link does to the q8_0 case.
+
+| arm | decode t/s (-n 32) | of resident |
+|---|---:|---:|
+| `--kv-window 0` (resident) | 26.1 | 100 % |
+| `--kv-window 8192`, `LLAMA_KV_STAGE=0` | 9.9 | 38 % |
+| `--kv-window 8192`, **staged**, 2 slots, 1 ahead | **15.9** | 61 % |
+| ... 3 slots, 2 ahead | 15.0 | 57 % |
+| ... 4 slots, 3 ahead | 16.0 | 61 % |
+
+Two findings, and the second is the answer to "what about a narrower link":
+
+1. **The stage still wins big at bf16**: 9.9 → 15.9 t/s (**+61 %**), the same multiple as q8_0.
+2. **Deeper buffering does NOT help at bf16** — 2 / 3 / 4 slots with 1 / 2 / 3 layers ahead are within run noise
+   of each other (15.9 / 15.0 / 16.0).  The reason is that at bf16 the copy per step (3.5 GiB ≈ 64 ms) already
+   *exceeds* the step (35.7 ms), so the arm is transfer-bound: no amount of pipeline depth can hide a transfer
+   that is longer than the work it hides behind.  A narrower link is the same regime scaled up, so the
+   prediction for x8/x4 is **worse absolute numbers with the same 2-slot default, not a slots win** — the lever
+   there stays *fewer bytes* (the KV type), not more buffers.  Slots/ahead is the lever only in the band where
+   the copy is latency-bound (fits in a gap but the gap is short), which is the q8_0 case and there it measured
+   no better either.
+
+### MTP (the delivery's headline): a DFlash2 draft on the same 27B, 63 015 tokens, `-n 20`
+
+| arm | decode t/s | text |
+|---|---:|---|
+| `--kv-window 0` (resident) | 68.5 | `sha=57c0cbc07a5b` |
+| `--kv-window 8192`, `LLAMA_KV_STAGE=0` | 42.1 | — |
+| `--kv-window 8192`, **staged** | **63.0** | `sha=57c0cbc07a5b` |
+
+The stage is **transparent to a speculator**: the speculative decode reproduces the plain greedy text exactly,
+and the staged window reaches **92 % of the resident MTP rate** while today's windowed arm sits at 61 % — i.e.
+**+50 % with MTP on**.  Nothing in the stage is speculator-aware; it works because the verify batch launches the
+same per-layer attention.  (Verify widths 9..16 do not stage — the launcher F16-stages those, `native_width`
+false — so widening `--spec-draft-n-max` past 8 silently declines the stage per launch; that is a *decline*, not
+a wrong answer, but it is worth a census note when the knob surface is written.)
+
+### Flash-Next `GSQ-IQ3_XXS` (`-ncmoe 48 -lme mirror`, 21 k tokens, `-c 32768`, `-n 64`)
+
+| arm | prefill t/s | decode t/s |
+|---|---:|---:|
+| `--kv-window 0` (resident) | 924.4 | 52.7 |
+| `--kv-window 8192`, `LLAMA_KV_STAGE=0` | 648.2 | 47.6 |
+| `--kv-window 8192`, **staged** | 648.5 | **47.9** |
+
+Here the stage buys **+0.6 %**: this shape's window costs only −10 % on decode (attention is a smaller share of
+a sparse/MoE step) but **−30 % on PREFILL** (924 → 648 t/s), and prefill is the phase the stage does *not* cover —
+exactly S3's subject (DESIGN §4 S3: "nothing new should be needed" is the assumption I flagged as probably wrong,
+because at prefill the launcher F16-stages and reads the region through the convert kernel).  So the
+"small KV residence → a bigger expert arena with `-ncmoe 48 -lme mirror`" idea is the right motivation, and this
+measurement says the phase that unlocks it is **S3 (prefill), not S2 (decode)**.  The attendance pool
+(`--kv-region-pool`) stays out of the stage's scope (DESIGN §9.5) and remains the better fit for this shape at
+depth, as `runme` in that directory does.
+
+### Host cost (the "3-4 busy cores" observation)
+
+| arm | wall | user | sys | %CPU |
+|---|---:|---:|---:|---:|
+| staged | 65.24 s | 207.67 s | 4.52 s | 325 % |
+| `LLAMA_KV_STAGE=0` | 66.43 s | 205.38 s | 4.68 s | 316 % |
+
+The busy cores are llama's own and are present in **both** arms; the stage adds **2.3 CPU-seconds** over a
+65-second run (3.5 % of one core, mostly the slide-time mirror copies), which cannot account for the ~4.8 ms/step
+of exposure — that was already attributed to the link by three independent measurements (the fill's own 2.12 ms
+against a 2.2 ms gap, `AHEAD=2/3` and 3-4 slots measuring no better, and a near-empty spill
+`--kv-window 61440` reading exactly the resident rate).  The one speculative host cost — a `memset` of each new
+mirror segment, added hoping for huge pages — has been **removed**: it measured no change in either the fill or
+the decode rate, and it was the only place the stage showed up in CPU time.
+
+---
+
+## Travel kit (this is what leaves the box)
+
+`wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — S0 + S1 + S2 squashed, cut against
+`release.json`'s tree at the r412 tip:
+
+| | |
+|---|---|
+| patch | `overlapped-kv-stage.patch`, 98 179 B |
+| sha256 | `1f605a56a84b42cc0e5d10be3ef6e1c7605ed542dc2d2c04b5a9fb828c67cbf6` |
+| applies to | `release.json` `.base` + the default apply (fork tip `7a1ca31e1`, tree `6621312e37`) |
+| produces | tree `0eb1fa2a90cadbc77ed1eb4d95d4423c3f8db2ce` |
+| size | 14 files, +1 296 / −23 |
+| fork branch | `wip/adaptive-kv-stage`, commits `1e8467e99`… (`d6b9052e4` at the memset removal) |
+
+```bash
+# on the other box
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+git checkout <release.json .base>
+bash ~/llama-cpp-rdna-boosts/scripts/apply-all.sh .            # the 19 default blocks
+git apply <this repo>/wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch
+~/bin/build-llama-rocm
+git diff --stat && git rev-parse HEAD^{tree}                   # expect 14 files, tree 0eb1fa2a9...
+```
+
+**Owed on the multi-GPU box** (this box has one HIP device, so none of it is reachable here):
+
+* the tensor split: DESIGN §6.2's decline for a Meta KV, §9.4's per-child ring cost (each child keeps its own
+  share of the lead, so the ring's VRAM doubles), and a `-sm tensor` text claim;
+* park/defrag — two `llama-server` requests over a long common prefix (`block 0012`'s park reaches `0014`);
+* state save/restore — `scripts/gate-state-pipe.sh`, or the server's slot save/restore (the CLI has no
+  `--prompt-cache` any more);
+* the pool arm (`--kv-attendance-pool on` must decline while a window is active — structurally asserted in
+  `kv_stage_active()`, not measured);
+* `scripts/gate-kv-residency.sh`, `gate-spec-purity.sh` and `gate-prefill-logits.sh` on a `draft-mtp` shape;
+* the 21 k depth point on the 27B (63 k and 136 k are done).
+
+**Not a block amendment.**  Nothing here is in `patches/`, `release.json` or `TODO.md`; block `0014` remains the
+target of a *later* promotion decision (`AGENTS.md`: a block change is never a gate outcome).
