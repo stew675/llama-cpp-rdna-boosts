@@ -366,3 +366,125 @@ host-mapped pages inside the KV's VA, not by the volume read from them — and t
 convert kernel's read path over a mixed mapping, vs link sharing with the expert transport, the maintainer's
 hypothesis) are what S3's first step must separate.  The 27B dense model pays only ~2 % at prefill with a window,
 so this is a host-expert-shape phenomenon.
+
+> **CORRECTION (S3, measured — see *S3* below):** that reading is wrong, and so is the `DESIGN` §4 S3 premise.
+> The penalty is **not** the KV: it is block 09's scheduler transport decision (`sched_stage_exposure_decides`,
+> `ggml-backend.cpp:3275`) flipping from `gather` to `STAGE` between the two runs — the ratio sits at 2.00-2.01x
+> against a 2.0x threshold.  Held equal, a KV window costs **0 to −3 %** of prefill (it is usually *faster*,
+> because it frees VRAM for the expert arena).  The volume-independence in this table was the clue, not the
+> conclusion: the read path *is* volume-proportional and is worth ~2 % at 63 k, which is exactly what the dense
+> 27B shows.  Everything else in the S2 record stands.
+
+---
+
+## S3 — prefill: the premise is refuted before any code is written  ⛔ no code change
+
+**The brief's claim** (`HANDOVER-S3.md`, `DESIGN` §4 S3): prefill converts the whole K/V prefix into the F16 arena
+by reading the region over PCIe in a kernel, unhidden, and on the host-expert shape that costs 30-33 % of prefill;
+S3 should make prefill read a staged prefix instead.
+
+**What is actually true:** the 30-33 % is block 09's **transport decision**, not the KV.  With the transport held
+equal, a KV window is worth **0 to −3 %** of prefill on this box — and it is more often *positive* than negative.
+S3 as chartered therefore has no target worth a staged convert (its ceiling is the ~2 % a deep spill's read path
+really costs, measured on the dense 27B).  The finding that replaces it is a delivery-level one and is **not**
+this campaign's to change: report it, do not fix it here.
+
+Harness: `s3/run.sh` (one arm, one process, `HIP_VISIBLE_DEVICES=0`, no `-lv` on a rate arm, `--single-turn`,
+`timeout`); every log under `~/.cache/rdna-boosts/s3logs/`.  Model = `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS`,
+`-ncmoe 48 -lme mirror`, `-fa on -ctk/ctv q8_0`, prose ×1 / ×4 / ×12 (`5 246` / `21 k` / `63 k` tokens), `-n 8`,
+greedy, one arm at a time.
+
+### The instrument: one INFO line names the whole decision
+
+`-lv 4` prints it per wide graph (`ggml-backend.cpp:3380`):
+
+```
+transport: fill 39.61 MB/tok (exposed 19338.7 MiB / 512 tok) against the gather's MEASURED 19.81 MB/tok
+           = 2.00x vs 2.0x -> STAGE (cache band 16 tok, link 55.4 GB/s)
+```
+
+`stage` is chosen iff `exposed_per_token <= 2.0 x gather_per_token` (`GGML_SCHED_STAGE_FILL_RATIO`), where
+`exposed = host expert bytes - arena-resident` and the gather figure is **measured from the run's own first wide
+graph**.  Both operands therefore move with the VRAM layout.
+
+### The measurements, and the 2x2 that separates the mechanism
+
+**5.2 k prompt, `-c 8192`** — prefill t/s (resident = `--kv-window 0`, windowed = `4096`, ~1.2 k cells spilled):
+
+| transport | resident | windowed | verdict |
+|---|---:|---:|---|
+| **delivered default** | 926.0 / 962.5 / 927.1 | 634.6 / 634.7 / 634.1 | the window appears to cost **−32 %** |
+| forced `gather` (`GGML_SCHED_STAGE_SELECT=0`) | 1055.5 | 1053.5 | the window costs **−0.2 %** |
+| forced `STAGE` (`GGML_SCHED_STAGE_FILL_RATIO=10`) | 600.9 | 601.2 | the window costs **+0.05 %** |
+
+**The decision line for the two default arms** — this is the whole finding:
+
+| arm | exposed | gather measured | ratio | choice |
+|---|---:|---:|---:|---|
+| `--kv-window 0` | 19248.8 MiB → 39.42 MB/tok | 19.57 MB/tok | **2.01x** | `gather` |
+| `--kv-window 4096` | 19338.7 MiB → 39.61 MB/tok | 19.81 MB/tok | **2.00x** | **`STAGE`** |
+| `--kv-window 8192` (zero spill) | 19248.8 MiB → 39.42 MB/tok | 19.57 MB/tok | 2.01x | `gather` |
+
+The window's own VRAM accounting moves `exposed` by **+90 MiB out of 19 250 MiB (0.47 %)** and the measured gather
+statistic by **1.2 %**; the margin it has to cross is **0.2-0.5 %**.  That is the entire "spill penalty".  The
+zero-spill control is neutral for the same reason: with `-c 8192 --kv-window 8192` the KV is fully resident, the
+arena accounting is *identical* to the resident arm (same 19248.8 MiB), so it lands back on `gather`.
+
+**At depth** (transport held equal, matching pairs):
+
+| shape | resident (gather) | windowed (gather) | resident (default) | windowed (default) |
+|---|---:|---:|---:|---:|
+| 21 k, `-c 32768`, `W 8192` | 947.3 / 946.2 | **1023.9 / 994.6** | 909.6 (2.00x, gather) | **657.0 (1.99x, STAGE)** |
+| 63 k, `-c 131072`, `W 8192` | 839.9 / **840.7** (carve kept) | **868.7 / 829.0** | 655.8 (1.94x, STAGE) | 667.8 (1.99x, STAGE) |
+
+* **The window is never a prefill cost.**  Equalised, it is +8 % at 21 k and +1..3 % at 63 k (the freed VRAM grows
+  the expert arena).  At 63 k *both* default arms stage (1.94x / 1.99x) and both sit at ~660, so there the window is
+  not even the tiebreaker — the selector chooses the losing transport on its own.
+* **Causality, one knob, same KV:** at 21 k, `--kv-window 0` + `GGML_SCHED_STAGE_FILL_RATIO=5` → **657.9** (stage)
+  against the same arm's 909.6 (gather); at 63 k the carve is free (`FILL_RATIO=1.0` keeps the carve and gathers:
+  840.7 / 829.0) while staging costs **−22 %** on the same KV and the same prompt.
+* **The decision is stable per configuration, not per run**: the same 21 k command re-run 4 times logged `2.00x`
+  and `gather` every time.  What the 0.5 % margin buys is a *compositional* sensitivity — an unrelated change to
+  the VRAM layout (a KV window, at 0.5-8 % of `exposed`) decides a 30-40 % throughput question.
+
+### What this does to the phase plan
+
+* **S3 as chartered is not worth building.**  Its target was the 30-33 % the window appeared to cost; the real
+  number is 0-3 %, and the honest upper bound for any staged-convert work is the **−2.2 %** the dense 27B pays at
+  63 k with a 1.78 GiB spill (`S0` table: 1044.0 vs 1067.2) — which is what the arithmetic predicts (a 63 k
+  prefill with 512-token ubatches reads the spilled prefix ~120 times: ~43 GB at the 22 GB/s in-place rate =
+  ~2 s of a ~75 s prefill).  A staged convert would chase a ≤2 % term while the transport flip is worth 30 %.
+* **The finding belongs to block 09**, not block 14: `sched_stage_exposure_decides` picks `STAGE` on this box at a
+  ratio of 1.94-2.00 where staging measures **656-668 t/s against the gather's 829-869** (−22 % at 63 k, −30 % at
+  21 k, −43 % at 5.2 k).  Also measured: on the resident (no-window) 5.2 k arm `GGML_SCHED_STAGE_SELECT=0` reads
+  **1055.5 vs 927.1** (+14 %), i.e. the carve costs something even when the decision is `gather` — at 63 k the
+  carve is free (840.7 with vs 839.9 without), so that is a second, smaller, depth-dependent term.  Changing any
+  of it is a `TODO`/block-09 decision with its own gate (`gate-stage-keepup.sh`) and is **not** done here.
+* **S2's decode claims are untouched**: a decode graph is narrow, so it never reaches this selector; the 63 k
+  decode path (15.3 → 24.7 t/s) is unaffected.  The *prefill* columns of the S2 Flash-Next table are the flip.
+* `LLAMA_KV_STAGE=0` reading "the same" slowdown (`S2` second pass) is consistent with this: the transport flip
+  has nothing to do with S0-S2's code either.
+
+### Still open (and what would change the answer)
+
+1. **A deep spill with the transport equalised on the dense 27B** — the −2.2 % is measured under the *default*
+   transport, which for a dense model is always `gather`; it is the best estimate of the read path we have.
+2. **A narrower link / bf16 KV** (`S2` second pass): the read path's share grows with the bytes per cell, so the
+   2 % bound is a PCIe 5.0 x16 q8_0 bound.  On an x4 link it would be the read path's turn — but the same run
+   would also move the transport ratio, so this must be measured, not extrapolated.
+3. **S4** changes the question: once the lead is unmapped, the convert reads a pinned buffer instead of today's
+   in-place host mapping (22 GB/s here).  If that is faster, prefill gets *cheaper*; if S4 ever reads through a
+   slower path, S3's two-span convert comes back — as an S4 property, not an S3 one.
+4. The multi-GPU box is still owed everything `PROGRESS.md` → *Travel kit* lists; nothing here reaches it.
+
+```bash
+# the separation, in full (5.2 k, one process per arm, ~14 s each)
+cd wip/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
+CTX=8192 WINDOW=0    ./run.sh fn-W0-resident $P1 8
+CTX=8192 WINDOW=4096 ./run.sh fn-W4096-tinyspill $P1 8          # the 'penalty'
+CTX=8192 WINDOW=0    GGML_SCHED_STAGE_SELECT=0 ./run.sh fn-W0-gather $P1 8
+CTX=8192 WINDOW=4096 GGML_SCHED_STAGE_SELECT=0 ./run.sh fn-W4096-gather $P1 8   # penalty gone
+CTX=8192 WINDOW=0    GGML_SCHED_STAGE_FILL_RATIO=10 ./run.sh fn-W0-stage $P1 8
+# and the decision itself, per wide graph:
+CTX=8192 WINDOW=4096 RATE_LV='-lv 4' ./run.sh fn-W4096-lv4 $P1 8   # grep 'transport: fill'
+```
