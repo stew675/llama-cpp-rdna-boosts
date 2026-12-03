@@ -16,6 +16,78 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.012 (release `v18-81a22ceb7-r419`) — `TODO` #424 closed: gfx1151's plain decode was width-dependent because upstream's RDNA3_5 dense Q8_0 MMVQ gate stops at 6 columns, and the band is a family contract
+
+**It was one upstream line, and the campaign's suspects were all innocent.**  `archive/work/gfx1151-width-purity/` (the campaign just closed) predicted
+the decode-band matmul family, the GDN launcher's `nsm`-keyed `num_warps` shrink, the FA tile band or a per-arch
+dispatch table.  It is none of them: `ggml_cuda_should_use_mmvq()` in `ggml/src/ggml-cuda/mmvq.cu` carried
+`if (GGML_CUDA_CC_IS_RDNA3_5(cc)) { switch (type) { case GGML_TYPE_Q8_0: return ne11 <= 6; ... } }` — upstream
+`c7518dbec` (PR #32308, "tuned on Radeon 8060S"), present in the **release base**.  So on gfx1151 (and only there: no
+other arch has that row) a Q8_0 dense weight ran `mul_mat_vec_q` at 1..6 columns and `mul_mat_q` from 7, two different
+K-split accumulation orders.  The 6-vs-7 boundary the campaign measured was a literal `<= 6`.  Found by grepping every
+width predicate for the exact boundary (`grep -n "> 6\|>= 7\|<= 7\|< 7"`), not by a census: the census was the
+planned instrument, and the static predicate plus a one-line A/B is stronger evidence than any kernel trace.
+
+**The fix, and why it is a fix and not a relaxation.**  Block `0003` now returns `ne11 <= MMVQ_MAX_BATCH_SIZE` for
+RDNA3_5 too — the band `W = 1..8` resolves to one family, with a comment saying why a tuning win at a narrow width
+must go in a band-uniform knob (`nwarps`, `rows_per_block`) instead of the boundary.  `GREEDY-PURITY.md` §118 carries
+the rule; `INVARIANTS.md` r419 the facts.
+
+**Measured on `ssh halo` (gfx1151, ROCm 10.2), one build, two library variants that differ only in that predicate**
+(so every A/B below is same-binary, box idle):
+
+| arm | probe 4B Q8_0 (P=1024 flat / boundary) | 27B Q8_0 | 35B-A3B Q8_0 | Phase A pass band |
+|---|---|---|---|---|
+| pre-fix | FAIL **1.01122** / **0.188655** | FAIL 2.5443 / 0.205616 | FAIL 0.796055 / 0.532269 | `n_rs_seq` 1..5 (92 failures) |
+| fixed | **PASS 0 / 0** | **PASS 0 / 0** | **PASS 0 / 0** | **1..7** (80 failures, fails from 8) |
+
+4B probe PASS at P=8 / 32 / 1024 / 3584, flat **and** the 256-cell boundary, one row-0 hash per arm (flat P=1024
+`8c5c39977d86c9ea` at every `W`; the boundary arm `517803a90688da6f`).  `test-recurrent-state-depth` was re-measured
+in **both** arms with the **same** binary (the earlier 92-failure figure came from a stale binary on the handover
+checkout), Phase B/C green in both.  Text, 4B, `-n 512`, seed 42: `plain` **`2d33de66e433`** in both arms (3/3);
+`draft-mtp --spec-draft-n-max 7` **`671a41dea0f2`** (3/3, 75.9 t/s) -> **`2d33de66e433`** (3/3, **77.5 t/s**) — the
+speculator now reproduces the model's own greedy text, and is faster doing it.  `gate-spec-purity.sh --devices 0`
+**PASS** on the fix (both manifests, all eight four-axis arms, probe at `KV=q8_0` and `bf16`) and **FAIL** pre-fix, so
+the gate is not vacuous here; `test-backend-ops -o MUL_MAT -p type_a=q8_0` **124/124**.
+
+**The row was also costing throughput, so purity bought it.**  Op level, MUL_MAT `q8_0 m=4096 k=14336 n=8` (its own
+tuning width, 3 interleaved reps) **303.2-303.7 -> 286.2-286.5 us (-5.7 %)**; 4B `llama-bench` **pp7 +6.9 %** (258.58
+-> 276.37), **pp8 +6.5 %** (293.70 -> 312.86), **tg128 unchanged** (44.32, `W = 1` is MMVQ either way);
+`llama-batched-bench` **B=8 TG +6.3 %** (250.71 -> 266.43), B=1/B=4 unmoved.  Upstream tuned the row against a
+different MMVQ launch: block `0003`'s `MMVQ_PARAMETERS_RDNA3_5` policy is `nwarps = 2` for the whole band.
+
+**The re-cut, rebased onto r418.**  The change was prepared and validated against the r417 tree, and r418 landed from
+another box (the Vulkan GDN `K`-snapshot gate retirement, `TODO` #402) while it was in flight, so the chain was rebuilt
+on r418's: a fresh `apply-all.sh` at `81a22ceb7` reproduced r418's tip/tree exactly
+(`4fae68c61` / `20c298e0f`) as the control, then `git commit --amend` on block `0003` (the identity and author date
+preserved, as `apply-all.sh` stamps them) + `git rebase --onto` for blocks `0004`-`0300`.  Canonical tip
+**`6a8b23fdee45670560cbddc0e53b6b6a6a104c88`** / tree **`d8332fad3323772589b92123bfb210d317a191dd`**, and the delta
+against r418's tip is exactly the one file (`mmvq.cu`, 14 lines added / 6 removed); `make-patches.sh ~/llama.cpp
+81a22ceb7 6a8b23fde`, then `make-release.sh`.  No block was added, removed or renumbered; only `0003`'s body moved (the
+other 18 patches differ only in their `From`/`index` lines).  The optional artifacts were **not** re-cut — neither
+touches `mmvq.cu`, and both still apply strictly — but their recorded trees moved with the default tree: `0100` alone
+**`b9aa00b66`**, `0101` alone **`7b8dff760`**, both **`8299f9b56`**.  `validate-set.sh` green end to end (checksums,
+fresh-tarball strict apply, the r418 file-set reconciliation with 0 unexplained, the system-header check, tree hygiene,
+block closure, and both optional artifacts applying strictly with their recorded trees).  `check-credit.sh` green (28
+handles, 64 rows, no debt); `gate-optional-build.sh` **PASS** on the new cumulative optional tree `8299f9b56` (`all`
+target) — the artifacts' own text is unchanged and neither patches `mmvq.cu`, so their own gates (`gate-mixed-kv.sh`)
+were not re-run, and that build is gfx1201-targeted while this box is gfx1151.  `gate-prefill-logits.sh` against a base
+recorded from the **r418-era pre-fix** library reads **0.000000 / 99.980 %** (PASS) — the canonical point's ubatches
+are 512 tokens, so the change cannot reach prefill there, which is the point of running it.
+
+**Re-verified on the combined tree (r418 + this change), because a re-cut is a decode change.**  The arm-A/B library
+swap above is the mechanism evidence (it isolates the one predicate); these are the same checks on the published tree,
+built from the re-cut patches: `test-logits-width-probe` 4B Q8_0 **PASS, worst maxdiff 0** flat and boundary;
+`test-recurrent-state-depth` **Phase A `n_rs_seq` 1..7 PASS** (80 failures, from 8 — the other arches' boundary),
+Phase B/C green; `plain` **`2d33de66e433`** (42.5 t/s) == `draft-mtp --spec-draft-n-max 7` **`2d33de66e433`**
+(77.5 t/s), twice each; `gate-spec-purity.sh --devices 0` **PASS**; `test-backend-ops -o MUL_MAT -p type_a=q8_0`
+**124/124**.  r418's own change is Vulkan/CPU-side and moved none of these, which is what its record predicted.
+
+**Owed.**  gfx1201 and gfx1100 were busy with other work and off-limits this session, so their **no-movement**
+check is argued rather than measured: the changed branch is entered only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`, so their
+dispatch answer is identical before and after and their probe/four-axis texts cannot move.  The confirming run on those
+two boxes (probe worst 0 + the MTP four-axis hashes of §117's table) is the one open follower of this release.
+
 ## 261203.011 — r418 published: tag, both CI runs green, the fork tip read back, and the container images still in the worker's hands
 
 **Published.**  `v18-81a22ceb7-r418` is an annotated tag on `c24a9a1c` (the same form as r417), and `main` moved
@@ -84,7 +156,6 @@ picks the new tag up (then `build-containers.sh --verify-only` is the check, `TO
 **TODO housekeeping.**  `#402` is retired (refuted) and `#401` is retired too: it was already CLOSED at r417 and had
 been left in the open list, which this file's own rule forbids.  Both are recorded in an `r418` housekeeping note;
 the handle numbers are never reused.
-
 ## 261203.009 (re-cut, `v18-81a22ceb7-r417`) — the #423 fix folded into block `0012`: new tip `16ab8bc9f` / tree `1d8d3901f`, the optional artifacts re-cut and re-gated, and the Flash-Next host-expert shape confirmed pure with its external MTP head
 
 **The re-cut.**  `git commit --fixup` on block `0012` (`2a06dfec9`) + `rebase -i --autosquash 81a22ceb7`, so the block's
@@ -112,7 +183,7 @@ recorded here because the campaign's DoD did not name it.
 **Campaign housekeeping.**  `gdn-arming-boundary` is **promoted** and its record moved to
 `archive/work/gdn-arming-boundary/` (with the fix kept as `gdn-conv-history-read-isolation.patch`); no stub is left, the
 `wip/CAMPAIGNS.md` row is replaced by a promotion note, and every reference now points at the archive path.  The gfx1151
-finding from the same session is a **new campaign** `wip/gfx1151-width-purity/` (`TODO` #424), written as a box handover
+finding from the same session was a **new campaign**, `archive/work/gfx1151-width-purity/` (`TODO` #424, closed at r419), written as a box handover
 for the agent that will work on that machine.
 
 **Published the same session.**  This repo pushed (`63ebb3d6..58eabd5d`); tag `v18-81a22ceb7-r417` created and pushed,

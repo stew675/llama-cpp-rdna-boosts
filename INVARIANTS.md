@@ -2079,3 +2079,38 @@ Record: this entry; `GREEDY-PURITY.md` §117; `WORKLOG.md` 261203.008; `patches/
 Record: this entry; `WORKLOG.md` 261203.010; `patches/README.md` block `0000`; `patches/FILE-SET-RETIREMENTS.tsv`
 (`v18-81a22ceb7-r417` → `0010`/`0012`); `wip/upstream-rebase-261130/LEDGER.md` (F-1, resolved); `TODO` #402 (retired),
 #401 (retired).
+## r419 (2026-12-03, `WORKLOG.md` 261203.012, `TODO` #424 closed) — the decode/verify band is a FAMILY contract: gfx1151's dense Q8_0 MMVQ gate stopped at 6 columns, so plain decode was already width-dependent there
+
+1. **The defect was an upstream tuning row in the release base, not a delivery kernel.**  `ggml_cuda_should_use_mmvq()`
+   in `ggml/src/ggml-cuda/mmvq.cu` carried `if (GGML_CUDA_CC_IS_RDNA3_5(cc)) { case GGML_TYPE_Q8_0: return ne11 <= 6; }`
+   (upstream `c7518dbec`, PR #32308, "tuned on Radeon 8060S").  A Q8_0 dense weight therefore ran `mul_mat_vec_q` at
+   1..6 columns and `mul_mat_q` from 7, and the two families are different K-split accumulation orders.  Row 0's own
+   logits moved with the decode batch width: worst maxdiff **1.01122** (P=1024) / **0.188655** (256-cell boundary) on
+   `Qwen3.5-4B-Q8_0`, **2.5443** on the dense 27B Q8_0 and **0.796055** on the MoE 35B-A3B Q8_0.  No other arch has
+   that row (gfx1201/gfx1100 return `ne11 <= MMVQ_MAX_BATCH_SIZE`), which is exactly why only gfx1151 read non-zero.
+2. **The band is one family by contract.**  `W = 1..MMVQ_MAX_BATCH_SIZE` must resolve to a single matmul family; an
+   arch row that caps MMVQ below `MMVQ_MAX_BATCH_SIZE` splits the family *inside* the band and breaks
+   `GREEDY-PURITY.md` invariant 1 at the base configuration (no speculator, no rollback depth).  A tuning win at a
+   narrow width belongs in a band-uniform knob (`nwarps`, `rows_per_block`), never in where the boundary falls —
+   `GREEDY-PURITY.md` §118.
+3. **The two visible consequences, and their measured repair.**  `draft-mtp --spec-draft-n-max 7` now reproduces
+   plain decode's text on gfx1151 (`2d33de66e433`, 3/3 runs, 77.5 t/s against `671a41dea0f2` / 75.9 t/s before), and
+   `test-recurrent-state-depth` Phase A's pass band moved from `n_rs_seq` **1..5** (92 failures) to **1..7** (80
+   failures, failing from 8 = gfx1201/gfx1100's boundary).  Phase B/C unchanged and green.
+4. **A gate row narrower than the band is a release-gate question on that arch.**  `scripts/gate-spec-purity.sh
+   --devices 0` (1 device) **PASSes** on the fix — both manifests, all eight four-axis arms and the probe at `KV=q8_0`
+   and `bf16` — and **FAILs** on the pre-fix build, so the gate's arms are not vacuous on gfx1151.  The probe alone
+   (`test-logits-width-probe RS=0`) is the deterministic instrument; a text diff is not (spread).
+5. **The removed row was also a pessimisation on this tree, so purity cost nothing.**  Op level (MUL_MAT
+   `type_a=q8_0 m=4096 k=14336 n=8`, the row's own tuning width) **303.2-303.7 -> 286.2-286.5 us (-5.7 %)**;
+   `llama-bench` 4B **pp7 +6.9 %**, **pp8 +6.5 %**, **tg128 unchanged**; `llama-batched-bench` **B=8 TG +6.3 %**,
+   B=1/B=4 unchanged.  Upstream's premise does not transfer to the delivery's tree: block `0003`'s own
+   `MMVQ_PARAMETERS_RDNA3_5` Q8_0 policy is `nwarps = 2` for the whole band, a different launch from the one the row
+   was tuned against.
+6. **The other arches are zero by construction, and the measurement of that is owed.**  The changed branch is entered
+   only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`; gfx1201/gfx1100 never evaluate it and their dispatch answer is identical
+   before and after, so their probe and MTP texts cannot move.  The confirming gfx1201/gfx1100 run is an open follower
+   (both boxes were busy/off-limits in the closing session) — argued, not assumed, and tracked rather than dropped.
+
+Record: this entry; `GREEDY-PURITY.md` §118; `WORKLOG.md` 261203.012; `patches/README.md` block `0003`;
+`TODO` #424 (closed); `archive/work/gfx1151-width-purity/README.md`.

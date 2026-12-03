@@ -415,6 +415,21 @@ The win is why it stays the default: gfx1100 `m 4096 k 14336` µs/call at n = 1/
 device selection in `vecdotq.cuh` (`GGML_CUDA_Q5K_DENSE_VDR4`) and this block's host `get_vdr_mmvq_dense()` read
 one flag, so the K partition cannot disagree (GitHub issue #403).
 
+**r419: the RDNA3_5 dense band is uniform, because the band is the arithmetic.**  `ggml_cuda_should_use_mmvq()` no
+longer carries upstream's gfx1151 row (`c7518dbec`, PR #32308, "tuned on Radeon 8060S") that capped **Q8_0** MMVQ at
+`ne11 <= 6`: a Q8_0 weight then ran `mul_mat_vec_q` at 1..6 columns and `mul_mat_q` from 7, so a row's own logits moved
+with the decode batch width (worst maxdiff **1.01122** at P=1024 on `Qwen3.5-4B-Q8_0`, **2.5443** on the dense 27B
+Q8_0, **0.796055** on the MoE 35B-A3B Q8_0; gfx1201/gfx1100 have no such row and read 0 at every width).  That broke
+`GREEDY-PURITY.md` invariant 1 at the base configuration — a `draft-mtp n_max 7` verify batch could not reproduce plain
+decode's text, and `test-recurrent-state-depth` Phase A failed from `n_rs_seq = 6` instead of 8.  The band is now
+`ne11 <= MMVQ_MAX_BATCH_SIZE` for every type on RDNA3_5, like every other arch, and a Q8_0 win at 7..8 columns has to
+come from a band-**uniform** knob (`nwarps`, this block's `calc_rows_per_block_weight` row decomposition), never from
+where the family boundary falls (`GREEDY-PURITY.md` §118, `INVARIANTS.md` r419).  It is **not a trade**: the removed
+row was also a pessimisation on this tree — MUL_MAT `q8_0 m=4096 k=14336 n=8` **303.2-303.7 -> 286.2-286.5 us
+(-5.7 %)**, 4B `pp7` +6.9 % / `pp8` +6.5 % / `tg128` unchanged, `batched-bench` B=8 TG +6.3 %, and the campaign's own
+`draft-mtp n7` arm 75.9 -> 77.5 t/s.  Upstream's premise does not transfer: this block's `MMVQ_PARAMETERS_RDNA3_5`
+policy is `nwarps = 2` for the whole band, a different launch from the one the row was tuned against.
+
 **Gate** `gate-prefill-logits.sh` (a dispatch change is not bit-neutral), `test-backend-ops -o MUL_MAT` across the
 quant types, `gate-fast-topk-penalties.sh` where the sampler surface is touched.
 

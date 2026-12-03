@@ -1,0 +1,31 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 4c11e5405..e8ec35ab1 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -403,12 +403,20 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+         }
+     }
+     if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+-        switch (type) { // tuned on Radeon 8060S (gfx1151)
+-            case GGML_TYPE_Q8_0:
+-                return ne11 <= 6;
+-            default:
+-                return ne11 <= MMVQ_MAX_BATCH_SIZE;
+-        }
++        // rdna-boosts: gfx1151 (Radeon 8060S) takes the FULL dense band, for every type.  Upstream's row
++        // here (c7518dbec, PR #32308 -- "tuned on Radeon 8060S") narrowed Q8_0 to n <= 6, a throughput
++        // tuning taken without a purity check.  A cap below MMVQ_MAX_BATCH_SIZE splits the matmul FAMILY
++        // INSIDE the decode/verify band: W = 1..6 then run mul_mat_vec_q and W = 7..8 run mul_mat_q, whose
++        // K-split accumulation orders differ, so row 0's own logits move with the batch width -- 1.011
++        // maxdiff at P=1024 on Qwen3.5-4B Q8_0 (`test-logits-width-probe RS=0`), on every Q8_0 model and
++        // on no other arch (gfx1201/gfx1100 have no such row and read 0 at every width).  That breaks
++        // GREEDY-PURITY.md invariant 1 at the BASE configuration: a speculator's 7-8-token verify batch
++        // cannot reproduce plain decode's text (`plain != draft-mtp n_max 7`), and
++        // `test-recurrent-state-depth` Phase A failed from n_rs_seq = 6 instead of 8.
++        // The band is a purity contract, not a tuning surface (GREEDY-PURITY.md section 118, INVARIANTS r418):
++        // a Q8_0 win at 7..8 columns belongs in a band-UNIFORM knob (nwarps or rows-per-block, a row-block
++        // decomposition), never in where the family boundary falls.
++        return ne11 <= MMVQ_MAX_BATCH_SIZE;
+     }
+     if (GGML_CUDA_CC_IS_CDNA(cc)) {
+         if (GGML_CUDA_CC_IS_CDNA1(cc)) {

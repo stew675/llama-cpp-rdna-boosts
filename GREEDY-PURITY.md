@@ -3750,3 +3750,66 @@ arming boundary itself is pure on gfx1151 (`RS=0` and `RS=from_w` read the same 
 **Record.**  This entry; `archive/work/gdn-arming-boundary/README.md`; `INVARIANTS.md` r417 (cont.); `WORKLOG.md` 261203.008;
 `patches/README.md` block `0012`; `TODO` #423 (closed) and #424 (the gfx1151 width defect it uncovered);
 `MANIFESTS.md` gate 10 (`gate-spec-gdn-split.sh`).
+
+## 118 (r419, block `0003`; `TODO` #424) — the decode/verify band is a FAMILY contract: an arch's dense MMVQ gate may not stop below `MMVQ_MAX_BATCH_SIZE`, because where that boundary sits IS the arithmetic
+
+**Claim.**  On gfx1151 (RDNA3_5, Radeon 8060S) an **unarmed** decode's own row-0 logits depended on how many tokens
+shared the batch: `test-logits-width-probe RS=0` read `8c5c39977d86c9ea` for `W = 1..6` and `e68aceb74b6dcc31` for
+`W = 7..8` (worst maxdiff **1.01122** at P=1024; **0.188655** at the 256-cell boundary P=1276) on
+`Qwen3.5-4B-Q8_0`, and on *every* Q8_0 model tried (dense 27B **2.5443**; MoE 35B-A3B **0.796055**).  It was not a
+kernel: it was one **upstream** row in `ggml_cuda_should_use_mmvq()` — `if (GGML_CUDA_CC_IS_RDNA3_5(cc)) { switch
+(type) { case GGML_TYPE_Q8_0: return ne11 <= 6; ... } }`, upstream `c7518dbec` (PR #32308, "tuned on Radeon
+8060S") — present in the release base, so a Q8_0 dense weight ran `mul_mat_vec_q` at 1..6 columns and `mul_mat_q`
+from 7.  gfx1201 and gfx1100 have no such row (they return `ne11 <= MMVQ_MAX_BATCH_SIZE` = 8), which is exactly why
+those two arches read **0** at every width.  The suspected families (the GDN launcher's `num_warps`/`nsm` shrink,
+the FA tile band, the MoE/SSM gate-beta fusions, the per-arch dispatch tables) were all wrong: the 6-vs-7 boundary
+was a literal `<= 6`.
+
+**Rule.**  **The decode/verify band (`W = 1..MMVQ_MAX_BATCH_SIZE`) must resolve to ONE matmul family.**  A per-arch
+gate below `MMVQ_MAX_BATCH_SIZE` puts `mul_mat_vec_q` and `mul_mat_q` on two sides of a width, and they are different
+K-split accumulation orders, so a row's logits move with the batch width.  That breaks **invariant 1 at the base
+configuration** — no speculator, no rollback depth — and its two consequences are the visible symptoms: the
+speculator's `plain == draft-mtp` guarantee (`n_max <= 7`) does not hold, and `test-recurrent-state-depth` Phase A's
+pass boundary drops by the same two widths.  A **throughput tuning may never live in where the family boundary
+falls**; it goes in a band-*uniform* knob (`nwarps`, or `rows_per_block`, a row-block decomposition that leaves each
+row's accumulation alone — §10/§11/§19/§24/§25).  Corollary: a band predicate is the one place a re-base can import
+a purity defect with no local diff to review, so an arch whose gate row is narrower than the band is a **release
+gate** question on that arch (`test-logits-width-probe RS=0`), not a tuning detail.
+
+**Numbers** (gfx1151, ROCm 10.2, box idle; one build, the two library variants differ only in that one predicate, so
+every A/B below is same-binary):
+
+| arm | probe, 4B Q8_0 (P=1024 flat / boundary) | 27B Q8_0 | 35B-A3B Q8_0 | Phase A pass band |
+|---|---|---|---|---|
+| pre-fix (`ne11 <= 6`) | FAIL 1.01122 / 0.188655 | FAIL 2.5443 / 0.205616 | FAIL 0.796055 / 0.532269 | `n_rs_seq` 1..5 (92 failures) |
+| fixed (`<= MMVQ_MAX_BATCH_SIZE`) | **PASS 0 / 0** | **PASS 0 / 0** | **PASS 0 / 0** | **1..7** (80 failures, fails from 8 = the other arches) |
+
+The fix passes at P=8, 32, 1024 and 3584 (flat **and** boundary) on the 4B, with one row-0 hash per arm (e.g. flat
+P=1024 `8c5c39977d86c9ea` at every `W`), and Phase B/C stay green.  Text (4B, `prompts/prose-rdna-boosts.txt`,
+`-n 512`, seed 42, temp 0): `plain` **`2d33de66e433`** in both arms (3/3 runs, 42.5 t/s); `draft-mtp --spec-draft-n-max
+7` **`671a41dea0f2`** (3/3, 75.9 t/s) pre-fix -> **`2d33de66e433`** (3/3, **77.5 t/s**) fixed, i.e. the speculator now
+reproduces the model's own greedy text and is **2.1 % faster** for it.  `scripts/gate-spec-purity.sh --devices 0`
+(1 device, 4B): **PASS** on the fix — both manifests and all eight four-axis arms `plain == draft`, the probe PASS at
+`KV=q8_0` and `KV=bf16` — and **FAIL** on the pre-fix build (its probe arms diverge 0.187648 / 0.221047 and the text
+arms differ), so the gate's arms are not vacuous on this box.  `test-backend-ops -o MUL_MAT -p type_a=q8_0`
+**124/124** against the CPU reference.
+
+**The row it removes was also a pessimisation on this tree** (so nothing is traded away for the purity): MUL_MAT
+`type_a=q8_0 m=4096 k=14336 n=8` (the width the upstream row was tuned at, op level, 3 interleaved reps)
+**303.23 / 303.72 / 303.70 -> 286.15 / 286.18 / 286.47 us** (**-5.7 %**); `llama-bench` on the 4B **pp7**
+258.58 -> **276.37** t/s (**+6.9 %**), **pp8** 293.70 -> **312.86** (**+6.5 %**), **tg128** 44.32 -> 44.32
+(unchanged, `W = 1` takes MMVQ either way); `llama-batched-bench -npp 512 -ntg 128` **B=8** TG 250.71 -> **266.43**
+t/s (**+6.3 %**) with **B=1** (43.21 / 43.22) and **B=4** (153.95 / 153.98) unmoved.  The upstream tuning's premise
+does not hold on the delivery's tree: this block's own `MMVQ_PARAMETERS_RDNA3_5` Q8_0 policy (`nwarps = 2` for the
+whole band) is a different launch from the one the row was measured against, so MMVQ wins at 7..8 columns.
+
+**Reachability, not a measurement (owed).**  The changed branch is entered only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`;
+gfx1201 (RDNA4) and gfx1100 (RDNA3_0) never evaluate it and their dispatch result is unchanged
+(`ne11 <= MMVQ_MAX_BATCH_SIZE` before and after), so their probe and MTP four-axis texts **cannot** move — this is a
+compile-time-guarded branch, not a shared predicate.  The *measurement* of that (a gfx1201/gfx1100 probe + four-axis
+re-run) is owed, because both boxes were off-limits in the session that closed this; it is the one open follower.
+
+**Record.**  This entry; `archive/work/gfx1151-width-purity/README.md`; `INVARIANTS.md` r418; `WORKLOG.md` 261203.010;
+`patches/README.md` block `0003`; `TODO` #424 (closed); `scripts/gate-spec-purity.sh` (its probe + text arms are the
+gate, and they run on a 1-device gfx1151 with `--devices 0`); `benchmarks/` — the arm is small enough that its tables
+are in this entry (the numbers above are the record).

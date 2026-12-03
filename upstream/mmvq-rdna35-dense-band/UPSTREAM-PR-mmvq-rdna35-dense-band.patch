@@ -1,0 +1,27 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index fad806d76..c6fcb9048 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -391,12 +391,16 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+         }
+     }
+     if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+-        switch (type) { // tuned on Radeon 8060S (gfx1151)
+-            case GGML_TYPE_Q8_0:
+-                return ne11 <= 6;
+-            default:
+-                return ne11 <= MMVQ_MAX_BATCH_SIZE;
+-        }
++        // MMVQ must cover the whole decode/verify band (n <= MMVQ_MAX_BATCH_SIZE) for every type.  A per-type
++        // cap below it splits the matmul FAMILY inside the band: mul_mat_vec_q up to the cap, mul_mat_q above
++        // it, and the two reduce K in different orders, so a token's logits depend on how many tokens share
++        // the batch.  That breaks the width identity speculative decoding relies on: a W-token verify batch
++        // does not reproduce the logits plain decode produced for the same row at W = 1.  The row this
++        // replaces capped Q8_0 at n <= 6 (a throughput tune); on gfx1151 it reads as a width dependence
++        // instead -- worst logit maxdiff 1.011 between W = 6 and W = 7 at P = 1024 on a Qwen3.5-4B Q8_0, 0
++        // with the band uniform.  A narrow-width win belongs in a band-uniform launch knob (nwarps, or a
++        // row-block decomposition), never in where the family boundary falls.
++        return ne11 <= MMVQ_MAX_BATCH_SIZE;
+     }
+     if (GGML_CUDA_CC_IS_CDNA(cc)) {
+         if (GGML_CUDA_CC_IS_CDNA1(cc)) {

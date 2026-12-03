@@ -1,6 +1,6 @@
 # `gfx1151-width-purity` — the plain decode path on gfx1151 is width-dependent, so a speculator's verify batch cannot reproduce the model's own text
 
-**Status: OPEN, not started. `TODO` #424. Box: `ssh halo` (gfx1151, "Radeon 8060S Graphics", Strix Halo).**
+**Status: CLOSED at r419 (2026-12-03), fixed in block `0003`; `TODO` #424 closed; outcome in §8 below.**  The defect was **not** any of the suspects this handover ranked — it was one upstream row in `ggml_cuda_should_use_mmvq()` (a dense Q8_0 MMVQ cap of `ne11 <= 6` on RDNA3_5, upstream `c7518dbec` / PR #32308), present in the release base.  Read §8 for the mechanism, the numbers and the re-cut; §§1-7 are the original handover, kept because §1 is the reproduction.  `GREEDY-PURITY.md` §118 is the rule and `INVARIANTS.md` r419 the facts.  The fix is `mmvq-rdna35-dense-band.patch` beside this file.
 Read this file top to bottom before touching anything; there is no other doc in this campaign.
 
 **One-paragraph claim.**  On gfx1151 the **unarmed** decode path already depends on the batch WIDTH:
@@ -208,3 +208,82 @@ once `~/llama.cpp` carries the release:
 
 `GREEDY-PURITY.md` §117 is the sibling entry (#423, the arming boundary); its records section names every
 instrument this campaign reuses.
+
+---
+
+## 8. Outcome (CLOSED, r419, 2026-12-03) — it was one upstream row, not a kernel
+
+**The mechanism.**  `ggml/src/ggml-cuda/mmvq.cu`'s `ggml_cuda_should_use_mmvq()` carried, in the **release base**:
+
+```c
+if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+    switch (type) { // tuned on Radeon 8060S (gfx1151)
+        case GGML_TYPE_Q8_0:  return ne11 <= 6;
+        default:              return ne11 <= MMVQ_MAX_BATCH_SIZE;
+    }
+}
+```
+
+Upstream `c7518dbec` ("MMVQ: Tune ne11 Gate for RDNA3_5", PR #32308) — a **throughput** tuning with no purity check
+behind it.  A Q8_0 dense weight therefore ran `mul_mat_vec_q` at `W = 1..6` and `mul_mat_q` (MMQ) from `W = 7`, and
+the two are different K-split accumulation orders (`MMQ` tiles the K axis and reduces in another order), so a row's
+own logits depend on how many rows share the batch.  That is why the boundary is exactly 6-vs-7 (this handover's
+"one row below `MMVQ_MAX_BATCH_SIZE`" reading was right about the location and wrong about the family), why the
+magnitude is large (a whole different kernel, not a rounding difference), why it appears on **every** Q8_0 model
+(4B hybrid, 27B dense, 35B-A3B MoE) and why gfx1201/gfx1100 are pure: **neither has that row**.
+
+**How it was found (cheaply).**  `grep -n "> 6\|>= 7\|<= 7\|< 7" ggml/src/ggml-cuda/*.cu*` over the whole backend —
+the exact 6-vs-7 boundary has only a handful of candidates, and one of them was this row, guarded by
+`GGML_CUDA_CC_IS_RDNA3_5(cc)`.  The planned `rocprofv3` census was never needed: a one-line A/B on one build is a
+stronger instrument than a kernel trace (the trace would have shown `mul_mat_vec_q` vs `mul_mat_q` and stopped
+there).  The lesson for the next campaign of this shape: **grep the boundary first, census second.**
+
+**The fix.**  Uniform band for RDNA3_5: `return ne11 <= MMVQ_MAX_BATCH_SIZE;`, with a comment that a Q8_0 win at 7..8
+columns belongs in a band-**uniform** knob (`nwarps`, `rows_per_block` — a row-block decomposition, which leaves each
+row's accumulation alone), never in where the family boundary falls.  It is block `0003`'s diff (14 added / 6 removed
+lines), kept beside this file as `mmvq-rdna35-dense-band.patch` (the delta against the r417 tree,
+`16ab8bc9f -> 58de51f0f`).
+
+**Verification (gfx1151, `ssh halo`, ROCm 10.2; one build, two library variants differing only in that predicate, so
+every pair below is same-binary and box-idle).**
+
+| check | pre-fix | fixed |
+|---|---|---|
+| probe 4B Q8_0, P=1024 flat / 256-cell boundary | FAIL **1.01122** / **0.188655** | **PASS 0 / 0** |
+| probe 4B at P=8 / 32 / 3584 (flat + boundary) | — | **PASS 0**, one row-0 hash per arm |
+| probe 27B Q8_0 (dense) | FAIL 2.5443 / 0.205616 | **PASS 0 / 0** |
+| probe 35B-A3B Q8_0 (MoE) | FAIL 0.796055 / 0.532269 | **PASS 0 / 0** |
+| `test-recurrent-state-depth` Phase A pass band | `n_rs_seq` 1..5 (92 FAILs) | **1..7** (80 FAILs, fails from 8) |
+| `plain` vs `draft-mtp n_max 7`, 4B, `-n 512` | `2d33de66e433` vs `671a41dea0f2` | **`2d33de66e433` == `2d33de66e433`**, 3/3 runs |
+| `gate-spec-purity.sh --devices 0` | **FAIL** (probe 0.187648 / 0.221047 + text arms) | **PASS** (2 manifests, 8 axes, probe q8_0+bf16) |
+| `test-backend-ops -o MUL_MAT -p type_a=q8_0` | — | **124/124** vs CPU |
+
+Phase B/C pass in both arms; the Phase A numbers were taken with the **same** binary in both arms (the handover's
+92-failure figure had come from the older test binary on that checkout, which is why this file's §1.2 and the original
+`TODO` row are still numerically right but were not an A/B).  Note also that `gate-spec-purity.sh` has grown
+`--devices`, so the "1-device variant" this campaign planned as tooling work already exists: the gate runs unchanged
+on gfx1151 with `--devices 0`.
+
+**It was also slower, so the purity cost nothing** (op level and end-to-end agree):
+
+| arm | MUL_MAT q8_0 `m=4096 k=14336 n=8` | 4B `pp7` | 4B `pp8` | 4B `tg128` | batched B=8 TG | 4B `draft-mtp n7` |
+|---|---|---|---|---|---|---|
+| pre-fix | 303.2-303.7 us | 258.58 t/s | 293.70 t/s | 44.32 t/s | 250.71 t/s | 75.9 t/s |
+| fixed | **286.2-286.5 us (-5.7 %)** | **276.37 (+6.9 %)** | **312.86 (+6.5 %)** | 44.32 (same) | **266.43 (+6.3 %)** | **77.5 (+2.1 %)** |
+
+Upstream's tuning premise does not transfer to this tree: block `0003`'s `MMVQ_PARAMETERS_RDNA3_5` Q8_0 policy is
+`nwarps = 2` for the whole band, a different launch from the one the row was tuned against.  `n = 8` is the row's own
+tuning width, so this is not a shape-picking contest.
+
+**No movement on the other arches — argued, owed as a measurement.**  The changed branch is entered only under
+`GGML_CUDA_CC_IS_RDNA3_5(cc)`; gfx1201 and gfx1100 never evaluate it and their `ggml_cuda_should_use_mmvq()` answer is
+identical before and after, so their probe and MTP four-axis texts cannot move.  Both boxes were busy with other work
+during the closing session, so the confirming gfx1201/gfx1100 run (probe worst 0 + the four-axis hashes of
+`GREEDY-PURITY.md` §117's table) is **owed** and tracked rather than assumed — this campaign's DoD item 4 is the one
+item not measured here.
+
+**DoD status.**  1 done (P=8/32/1024/3584 + boundary, 4B, and both a 27B **and** a 35B-A3B).  2 done (1..5 -> 1..7;
+Phase B/C green).  3 done (`plain == draft-mtp n7` with a spread-aware oracle — the plain arm was 4/4 identical — plus
+the gate run on 1 device, which needed no new tooling).  4 **owed** (argued by construction; the other two boxes were
+off-limits).  5 done (`GREEDY-PURITY.md` §118, `INVARIANTS.md` r419, `WORKLOG.md` 261203.012, `TODO` #424 closed,
+`patches/README.md` block `0003`).
