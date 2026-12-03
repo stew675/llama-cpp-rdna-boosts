@@ -51,7 +51,7 @@ upstream's rule, `LLAMA_RS_ROLLBACK_DEBUG=1` logs `RSMOVE` per move that keeps a
 untouched (`!rs_replay` still gates both).  The relocated `s_copy_extra` is what makes the bound valid, so the
 bound and the relocation are recorded as ONE contract (`INVARIANTS.md` r412).
 
-**Verified before the cut** (gfx1201, ROCm 10.2, build `f615aabd6`).  1 GPU / 3-GPU `-sm tensor` / CPU arms
+**Verified before the cut** (gfx1201, ROCm 10.2, the release tree `6621312e`, fork tip `7a1ca31e1`).  1 GPU / 3-GPU `-sm tensor` / CPU arms
 above, the **existing** A/B switch reproducing the pre-fix failure set on each, the census non-vacuous (30
 `RSMOVE` on the CPU arm); the server protocol above re-run on the cut (2 rounds / 32 requests clean, **50
 `RSMOVE`** in the `LLAMA_RS_ROLLBACK_DEBUG=1` round); `scripts/validate-set.sh` **green** (fresh-tarball strict
@@ -76,7 +76,7 @@ portability lint is green and the r195 campaign measured the same mechanism on 1
 
 **Delivered with the cut.**  `patches/` re-cut at the new tip (blocks `0012`-`0300` re-exported, all 19 patches and
 `rdna-boosts-all.patch`), both optional artifacts re-cut onto the new tree (`0100`, `0101`), `release.json` refreshed
-(`tip` `f615aabd6`, `tree` `b0127c0af`), `DIAGNOSTIC.md` §35 (+ its `ENVIRONMENT.md` pointer), `INVARIANTS.md` r412,
+(`tip` `7a1ca31e1`, `tree` `6621312e`), `DIAGNOSTIC.md` §35 (+ its `ENVIRONMENT.md` pointer), `INVARIANTS.md` r412,
 `patches/README.md` block `0012`, `CONTRIBUTORS.md` (@overdoingism, PR #414, `co-author`), the `AGENTS.md` gate-table
 row, the `MANIFESTS.md` block-12 row, and `TODO` #415 closed.
 
