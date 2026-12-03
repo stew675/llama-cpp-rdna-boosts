@@ -1026,3 +1026,11 @@ box (or with rocprof here): the load mode changes the process's host pages in a 
 eviction/pinning behaviour during the fills, and the stage is the only arm that pays it.**  Until that is measured,
 the finding is *operational*: **a staged window needs `--load-mode mmap` (the CLI's `auto`), and the Flash-Next
 `runme`'s `-lm dio` silently disables the win.**
+
+**This is now its own session's subject — `HANDOVER-LOADMODE.md`** — because the maintainer will not accept that a
+load mode can govern whether an H2D buffer is pinned (it must be orthogonal), and it must be resolved before the
+3-GPU handoff.  That handover carries the five-minute reproduction, the exclusion table above with its instruments,
+the two ROCm issues (#14771 `hipHostRegister` is not a pin; #12528 the pin path drives KFD queue eviction), the
+**maintainer's proposal to adapt rather than fight** (non-mmap modes read into anonymous `mmap` + `MADV_HUGEPAGE` +
+`mlock` buffers we own, instead of heap), the experiment ladder, and the last-resort fallback (override `dio` to
+mmap with a WARN when a window is active — explicitly the maintainer's last choice, not the default).
