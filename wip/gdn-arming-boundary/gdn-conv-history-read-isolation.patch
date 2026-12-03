@@ -1,0 +1,24 @@
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 0d389cb01..db2f44a65 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -161,8 +161,18 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
+     GGML_ASSERT(n_conv <= inp->n_conv);
+ 
++    // The conv history is READ here and the same row is STORED at the end of this function, so the read
++    // must be a copy -- never the live cache view `build_rs`'s from-cache form returns (see the contract on
++    // `build_rs(inp, ...)`: "expand every reader of the returned tensor before the store into s").  This
++    // function cannot honour that order: it returns before the caller builds the conv node, so the store is
++    // expanded first and the conv convolves its own output window -- invisible while the stored window
++    // columns still hold the old window (a keep ubatch writes the whole row), a wrong answer otherwise
++    // (measured: n_rs_seq 0 -> 1 moved row-0 logits by up to 16, defects `TODO` #423).  `gathered` is the
++    // copy, already materialised by the gather below; a caller-supplied history view is copied the same way.
+     if (hist_rows == nullptr) {
+-        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
++        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs, nullptr, /*gathered=*/true);
++    } else {
++        hist_rows = ggml_cont(ctx0, hist_rows);
+     }
+     GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
+ 

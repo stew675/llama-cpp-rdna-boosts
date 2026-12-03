@@ -1,7 +1,11 @@
 # `gdn-arming-boundary` — arming a rollback depth must not move the model's own logits
 
-**Status: OPEN, not started. `TODO` #423. Read this file top to bottom before touching anything; there is no other
-doc in this campaign.**
+**Status: ROOT-CAUSED AND FIXED in the fork tree (block `0012`, 11 lines, no new knob). The re-cut that folds it into
+`patches/`, the optional-artifact re-cut and the tag remain. `TODO` #423 is closed (`WORKLOG.md` 261203.008); the
+outcome is §11 below, and `GREEDY-PURITY.md` §117 is the rule. Two findings this campaign uncovered are open as their
+own rows: `TODO` #424 (gfx1151 fails the UNARMED width probe) and #425 (a flaky REQUIRED offline test). Read §11
+first if you are here for the result; §1-§10 are the original handover, kept because they are the repro and the
+code map.**
 
 **One-paragraph claim.**  In the current delivery (r417 tree and, identically, the r416 tree) a delta-net/hybrid
 model's own **row-0 logits change when a rollback depth is armed** — `n_rs_seq = 0 -> 1` — while every depth
@@ -296,3 +300,76 @@ away (~2-3 min with ccache) — **do that before claiming any behaviour is new.*
 * **Do not "fix" the 64 pre-existing `test-recurrent-state-depth` Phase-A failures as part of this** — a different
   defect (`n_rs_seq >= 8`, present on r416 in both engines); it must stay byte-identical so the two are not
   conflated, and it is worth its own row.
+
+---
+
+## 11. Outcome (2026-12-03) — root cause, the fix, and the verification matrix
+
+**Root cause.**  `build_conv_state_replay` (`src/models/delta-net-base.cpp`) reads the conv history through
+`build_rs`'s **from-cache form, which returns a live view of the cache row** — its own declaration states the
+contract: *"the returned states can be a view of the cache, so callers must ... expand every reader of the returned
+tensor before the store into `s`"* — and then stores the new window into that same row **in the same pass**.  This
+function returns before the caller builds the conv node, so it cannot honour that order; the store is expanded first
+and the conv reads the post-store row.
+
+Two details turn that into the exact signature §2 measured:
+
+* **`keep` hides it.**  A `keep=true` ubatch stores `[old_window | x]`, so columns `0..n_conv-1` still hold the OLD
+  window and the aliased read gives the right window.  A committed ubatch (`keep=false`, `n_seq_tokens >= n_conv`)
+  takes the `n_from_w == 0` fast path, whose source is a **bare view of `x`** — that removes the only dependency which
+  ordered the store after the window gather — and stores the last three tokens of `x` into the window columns.  The
+  conv then convolves its own output window.
+* **A 1- or 2-token prefill** takes the concat branch, whose source depends on the window gather, so it is ordered
+  correctly and is pure.  That is why the defect reads as a **`0 vs >= 1` boundary with no depth dependence**, and why
+  `RS=1` at P=8 also showed a third, width-dependent answer for `W > depth+1` (same cause: the committed prefill).
+
+**How it was named** (in order, each step cheap): the kernel census showed the arms differ only in the conv chain and
+the GDN instantiation; `GGML_CUDA_DISABLE_CONV_FUSION=1` moved **no hash in either arm**, so the conv fusion (and the
+generic `ssm_conv_*` chain) is bit-identical and the GDN instantiation was exonerated by the `keep=true` arms being
+bit-perfect; `SSMDUMP` on the conv input showed the armed window as `[-0.07720416 -0.7061971 -0.0440487 | 0.09537488
+…]` = `x[5],x[6],x[7]` against the unarmed `[0 0 0 | 0.09537488 …]`.  (`GGML_CUDA_GDN_CHUNKED=0`,
+`GGML_CUDA_DISABLE_GDN_CPY=1`, `GGML_CUDA_FUSE_GDN_STATE_GATHER=0` and `GGML_CUDA_FUSE_GDN_BETA_SIGMOID=0` all moved no
+number — see §3/H2/H4 and the §6 table; they were ruled out in that order.)
+
+**The fix** (block `0012`, `src/models/delta-net-base.cpp`): read the history as a **copy** — `gathered = true` for the
+built history, `ggml_cont` for a caller-supplied view.  This is the same remedy `build_recurrent_attn_replay`'s
+k/v/g/beta gathers already used, and it needs no switch.  The unarmed path needs nothing: its store's source is
+`conv_input`, so the store depends on the window's materialisation, and the fused conv does the read and the write in
+one kernel.
+
+**Verification**
+
+| instrument | result |
+|---|---|
+| `test-logits-width-probe RS=0/RS=1/RS=from_w` | **PASS, worst maxdiff 0** at P=1/8/32/1024 and at the 256-cell boundary (before: 6.65 flat / 10.48 boundary at P=1024) |
+| `gate-spec-gdn-split.sh` (Unsloth **and** Bartowski Q8_0) | **PASS** — one tail (16), `plain == mtp == ngram-narrow == ngram-default`; `02c3e328c0ca` / `90476b7aec22`, **plain unchanged** |
+| `gate-spec-purity.sh` | PASS — both KV types, four axes, 3-device `-sm tensor`, width probe PASS at both |
+| adaptive MTP, `n_max 7` (the `GREEDY-PURITY` ceiling), 4 axes, `-n 3000` | byte-identical on every axis: `5ae5f7fc9846` / `d6be36a440d0` / `7c7bdb51a486` / `a87c4318b649`; 37.1→69.1 / 36.7→101.5 / 36.9→114.4 / 37.1→138.2 t/s; acceptance pos-1 0.823/0.902/0.971/0.986 |
+| qwen35moe 35B-A3B Q8_0 (MoE hybrid) | PASS both arms |
+| `test-backend-ops -o GATED_DELTA_NET` | 112/112 (gfx1201 and gfx1100) |
+| `test-recurrent-state-depth` | Phase B/C pass; Phase A's pre-existing band **unchanged** (gfx1201 64, gfx1100 80 — same `n_rs_seq >= 8` boundary) |
+| `gate-prefill-logits.sh` | mean KLD **0.000000**, same-top-p **100.000 %** |
+| `validate-set.sh` / `check-gen-docs.sh` / `check-shlib-symbols.sh` / GPU faults | green / ok / OK (16 libs) / clean in today's window |
+| whole-set build | gfx1201, gfx1151, gfx1100 all `all`-profile clean |
+| gfx1100 A/B (fingon, r418 candidate in a scratch worktree) | `RS=from_w` **FAIL without the fix**, **PASS worst 0 with it**; `plain == draft-mtp n_max 7` (`acbdff298230`), 85.5→147.1 t/s, acceptance 0.550 |
+| gfx1151 (halo) | arming boundary **pure** (`RS=0` and `RS=from_w` read the same row-0 hashes); the FAIL there is the pre-existing **unarmed** defect (`TODO` #424); decode healthy, 42.5→75.9 t/s, acceptance 0.511 |
+
+**Two things this campaign did not fix, and one it corrected in the record.**
+
+* `TODO` #424 — **gfx1151 fails the unarmed probe** (`RS=0`: `W=1..6` vs `W=7..8`, worst 1.011, byte-identical on the
+  r415 tree).  So `n_max <= 7` byte-identity does not hold on gfx1151 today, and a speculator text diff there is this
+  defect, not an arming boundary.  Its own campaign is owed.
+* `TODO` #425 — `test-llama-context` **flaked once** inside gate 49's parallel model walk and then passed 9/9
+  standalone; gate 49's only expected failure stays `test-quant-type-selection` (`TODO` #414).  A/B'd: unrelated to
+  this fix (it reproduces with the fix reverted, i.e. it is not a fix effect at all).
+* The DoD (§8) expected the fix to move the delivery's own text once.  It did **not**: every `plain` arm is
+  byte-identical to its pre-fix value, so no text reference needed re-recording — the armed arms moved onto the
+  unarmed reference, which is the direction the rule wants.
+
+**The fix as a patch** (applied and verified on gfx1201, gfx1100 and gfx1151, and on the offline CPU test tree): `wip/gdn-arming-boundary/gdn-conv-history-read-isolation.patch` — 11 lines against `src/models/delta-net-base.cpp` on the r417 tree.
+
+**Remaining to ship** (the re-cut, which is the maintainer's call because it rewrites the series): fold the fix into
+block `0012` (`git commit --fixup` on the block, `rebase --autosquash`), `make-patches.sh ~/llama.cpp 81a22ceb7
+<new tip>`, `make-release.sh --tip <apply-all tip> --tree <applied tree>`, `validate-set.sh`, re-cut + re-verify the
+optional artifacts (`gate-optional-build.sh`, `gate-mixed-kv.sh`), `patches/README.md` block `0012` note, then the
+release steps in `AGENTS.md` (fork refresh, tag, images, `build-containers.sh --verify-only`).

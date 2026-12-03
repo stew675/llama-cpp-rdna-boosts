@@ -1998,3 +1998,42 @@ Record: `benchmarks/2026-12-03-r406-few-row-wmma.md`; `patches/README.md` blocks
    (`GREEDY-PURITY.md` invariant 1: W = 1..8 must hash the same inside one engine).
 
 Record: `patches/README.md` blocks `0012`/`0016`; `DIAGNOSTIC.md` §35; `TODO` #401 (closed); `WORKLOG.md` 261203.007.
+
+## r417 (cont.) (2026-12-03, `WORKLOG.md` 261203.008, `TODO` #423 closed) — arming a rollback depth moved the model's own logits, because the replay conv path read the cache row it was about to store into
+
+1. **The defect was the arming boundary, not the replay engine.**  `n_rs_seq = 0 -> 1` moved row-0 logits by up to
+   6.40 (flat) / 3.81 (boundary) while depths 1..7 were bit-identical and the unarmed arm was pure at worst 0.  present on r416 (snapshot engine) with byte-identical numbers, so it is engine-independent and predates the port.
+   Gate 10's r282 record reads PASS, so the introduction point lies between r282 and r416 and is NOT bisected.
+2. **`build_rs`'s from-cache form returns a LIVE view of the cache row** and its declaration states the contract:
+   *"expand every reader of the returned tensor before the store into s"*.  A builder that returns before its reader
+   is built (the replay conv path returns `conv_input`; the caller builds the conv) cannot honour it and must pass
+   `gathered = true`.  The unarmed conv path is safe **by construction** (its store's source is `conv_input`, so the
+   store depends on the window materialisation); the replay path's `n_from_w == 0` fast path (a committed prefill,
+   `n_seq_tokens >= n_conv`) made the store's source a bare view of `x` and removed that dependency.
+3. **`keep` hides it.**  A `keep=true` ubatch stores `[old_window | x]`, so columns `0..n_conv-1` still hold the old
+   window and the aliased read is correct; a committed ubatch stores the last `n_conv` columns of `x` and the conv
+   convolves its own output window.  A 1- or 2-token prefill takes the concat branch (which depends on the window
+   gather) and is pure, which is why the signature read as a `0 vs >= 1` boundary with no depth dependence.
+4. **The conv-fusion family was innocent** and must not be blamed when this signature appears: `disabled` and default
+   arms move no hash (`GGML_CUDA_DISABLE_CONV_FUSION=1` in both arms), i.e. `gdn_conv_direct_kernel` == the generic
+   `ssm_conv_*` chain bit for bit.  The kernel census still NAMES the divergence (the armed arm runs
+   `ssm_conv_long_token_f32` + `concat_transposed_src1_dim0` + `cpy_scalar_transpose` where the unarmed runs the fused
+   conv, and the GDN instantiation differs) — a census shows *which code ran*, not *what was wrong*.
+5. **The fix is one file and it moves no reference:** `src/models/delta-net-base.cpp` (block `0012`), `gathered` for
+   the built history and `ggml_cont` for a caller-supplied one.  The `plain` text of every gate is **unchanged**
+   (`02c3e328c0ca`, `90476b7aec22`) — the armed arms moved onto the unarmed reference, not the reverse.
+6. **It reproduces and is fixed on gfx1100 too** (`RS=from_w` FAIL without the fix, PASS worst 0 with it), and the
+   op/rollback oracles are unchanged there (112/112, the same Phase-A band boundary at `n_rs_seq >= 8`, 80 failures
+   vs gfx1201's 64 — the count is arch numerics, the *boundary* is the contract).
+7. **gfx1151 does not fail this defect and does not show the fix** — because it fails the UNARMED probe first:
+   `RS=0` reads `W=1..6` against `W=7..8` (worst 1.011), byte-identical on the r415 tree.  That is a separate,
+   pre-existing width dependence (`TODO` #424), and it means the `n_max <= 7` byte-identical guarantee does **not**
+   hold on gfx1151 today.  Do not read a gfx1151 draft-vs-plain text difference as an arming-boundary regression:
+   check `RS=0` first.
+8. **A flaky REQUIRED offline test is a coin-flip release.**  `test-llama-context` failed once inside
+   `check-offline-tests.sh`'s parallel model walk (4 models x 4 threads) and then passed 9/9 standalone on the same
+   binary — it is not related to this change and it is recorded as `TODO` #425.  Gate 49's only *expected* failure is
+   `test-quant-type-selection` (`TODO` #414, pre-existing and deliberately unregenerated).
+
+Record: this entry; `GREEDY-PURITY.md` §117; `WORKLOG.md` 261203.008; `patches/README.md` block `0012`;
+`TODO` #423 (closed), #424, #425; `wip/gdn-arming-boundary/README.md`.

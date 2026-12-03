@@ -3687,3 +3687,66 @@ per graph); prefill-logit KLD 0.000000 / 100.000 % on both splits; no GPU faults
 **Record.**  This entry; `scripts/gate-gemma4-decode-fusions.sh`; `MANIFESTS.md` gate 52; `DIAGNOSTIC.md` §39;
 `patches/README.md` block `0011`; `INVARIANTS.md` r411; `WORKLOG.md` 261202.017; `CONTRIBUTORS.md` (@briansp2020);
 `benchmarks/2026-12-02-gemma4-decode-fusions.md`; contributor PR #396.
+
+## 117 (r417, block `0012`; `TODO` #423) — arming a rollback depth must not move the model's own logits, and a reader of a cache row the same pass stores into must read a copy
+
+**Claim.**  In the r417 tree *and* the r416 tree, a delta-net/hybrid model's own row-0 logits moved when a rollback
+depth was armed (`n_rs_seq = 0 -> 1`): worst maxdiff **6.40** (flat) / **3.81** (4348 boundary) on
+`Qwen3.5-4B-Q8_0` from `test-logits-width-probe RS=from_w`, while every depth `1..7` agreed with every other and the
+unarmed arm was perfectly pure (worst **0** at widths 1..8).  `scripts/gate-spec-gdn-split.sh` failed its HARD
+cross-arm text check one level up (`plain=02c3e328c0ca`, `mtp=c424371538fc`, `ngram-narrow=080a9e2bd815`,
+`ngram-default=1897791fa27f`, one prefill tail).  The r417 release was held rather than tagged with a red gate.  **The introduction point is not bisected:**
+gate 10's r282 record reads PASS with all four texts identical, so it landed between r282 and r416; the conv
+fusion is the prime suspect (it is what makes the two arms take different conv chains, and the fused kernel is
+the one that orders its read before its write), but that is a hypothesis, not a measurement.
+
+**Rule 1 — a rollback depth is not part of the model's math** (invariant 1/2, §27, §88, restated as a bound on the
+*arming boundary*, not on the draft width): the plain and armed arms must be **bit-identical** for the same state.  A
+fix is never "pin `n_rs_seq = 0` when no speculator is used", and never "the replay engine is a different arithmetic
+order": both arms run the same kernels on the same values, which is also what the replay kernel's own comment says.
+
+**Rule 2 — a reader of the recurrent cache row that the same pass stores into must read a COPY.**  `build_rs`'s
+`from_cache` form returns a **live view of the cache row** and says so on the declaration: *"the returned states can be
+a view of the cache, so callers must ... expand every reader of the returned tensor before the store into s"*.  A
+graph builder that returns before its reader is built cannot honour that order, so it must pass `gathered = true` —
+the copy — exactly as the pending k/v/g/beta gathers in `build_recurrent_attn_replay` already did.  The unarmed path is
+safe **by construction** (its store's source is `conv_input`, so the store depends on the window's materialisation),
+and a fusion that does the read and the write in one kernel is safe by its own order; the replay path's
+`n_from_w == 0` fast path — the committed-prefill case, where the tail is a bare view of `x` — removed the only
+dependency that ordered the store after the window gather.
+
+**Mechanism (why it looked like a 0-vs-≥1 boundary and why it hid).**  `build_conv_state_replay` reads the conv history
+through `build_rs(...)`, then stores the new window into the same row *in the same pass*.  With `keep=true` the stored
+columns `0..n_conv-1` still hold the OLD window, so the aliasing is invisible; with `keep=false` and
+`n_seq_tokens >= n_conv` they hold the last three tokens of `x`, and the conv convolves **its own output window**.  A
+`keep=true` prefill is therefore bit-perfect, a committed prefill is not, and a 1-token or 2-token prefill
+(`n_from_w != 0`, the concat branch) restores the dependency and is pure — which is why the boundary read as
+`0 vs >= 1` and why the depth did not matter.  `SSMDUMP` on the conv input named it exactly: armed `c0` window
+`[-0.07720416 -0.7061971 -0.0440487 | 0.09537488 ...]` = `x[5],x[6],x[7]`, unarmed `[0 0 0 | 0.09537488 ...]`.
+The kernel census had already said which family it was *not* (`gdn_conv_direct_kernel` vs
+`ssm_conv_long_token_f32` + `concat_transposed_src1_dim0` + `cpy_scalar_transpose`), and the conv fusion was proved
+**bit-identical** by `GGML_CUDA_DISABLE_CONV_FUSION=1` in both arms (the switch moves no hash).
+
+**Numbers** (gfx1201 unless stated).  Probe `RS=0`, `RS=1`, `RS=from_w`: `width_purity=PASS (worst maxdiff 0)` at
+P=1/8/32/1024 and at the 256-cell boundary (before: 6.65 flat / 10.48 boundary at P=1024; `RS=1` also showed a third,
+width-dependent answer for `W > depth+1`, which this fix also removes).  `gate-spec-gdn-split.sh` **PASS** on the
+Unsloth Q8_0 *and* the Bartowski Q8_0: one tail (16), and `plain == mtp == ngram-narrow == ngram-default` —
+`02c3e328c0ca` / `90476b7aec22`, **the plain arms unchanged**, so the fix moved the armed arms onto the unarmed
+reference and no text reference moved.  `test-backend-ops -o GATED_DELTA_NET` 112/112 (gfx1201 and gfx1100);
+`test-recurrent-state-depth` Phase B/C pass and Phase A's pre-existing failures are unchanged (gfx1201 64, band
+boundary `n_rs_seq >= 8`).  Prefill-logit KLD **0.000000 / 100.000 %**.  Adaptive MTP at the **`n_max 7`** purity
+ceiling, 4 axes, dense 27B Q8_0, 3-device `-sm tensor`, `-n 3000`: byte-identical on every axis
+(`5ae5f7fc9846` / `d6be36a440d0` / `7c7bdb51a486` / `a87c4318b649`) at 37.1 -> 69.1, 36.7 -> 101.5, 36.9 -> 114.4,
+37.1 -> 138.2 t/s.  MoE hybrid (qwen35moe 35B-A3B Q8_0): PASS both arms.
+
+**Second and third arches.**  gfx1100 (fingon): the defect **reproduces** without the fix (`RS=from_w` FAIL) and
+**PASSes** with it (worst 0); `plain == draft-mtp n_max 7` byte-identical (`acbdff298230`), 85.5 -> 147.1 t/s,
+acceptance 0.550 (pos-1 0.858).  gfx1151 (halo): the fix is inert there because a **separate, pre-existing** defect
+fails the *unarmed* arm — `RS=0` reads `W=1..6` against `W=7..8` (worst **1.011**), byte-identical on the r415 tree and
+unchanged by the fix, so a verify batch legitimately diverges from plain decode on that arch (`TODO` #424).  The
+arming boundary itself is pure on gfx1151 (`RS=0` and `RS=from_w` read the same row-0 hashes, `8c5c39977d86c9ea` /
+`e68aceb74b6dcc31`), and decode is healthy (42.5 -> 75.9 t/s, acceptance 0.511).
+
+**Record.**  This entry; `wip/gdn-arming-boundary/README.md`; `INVARIANTS.md` r417 (cont.); `WORKLOG.md` 261203.008;
+`patches/README.md` block `0012`; `TODO` #423 (closed) and #424 (the gfx1151 width defect it uncovered);
+`MANIFESTS.md` gate 10 (`gate-spec-gdn-split.sh`).

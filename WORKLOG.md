@@ -16,6 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.008 (`TODO` #423 closed; block `0012`) — arming a GDN rollback depth moved the model's own logits: the replay conv path read the cache row it was about to write, and `gate-spec-gdn-split.sh` goes green on both Q8_0 models and on gfx1100
+
+**Why.**  The r417 tag was held (261203.007) because `gate-spec-gdn-split.sh`'s HARD cross-arm text check failed.  The
+campaign `wip/gdn-arming-boundary/` localised it to the *arming boundary*: `test-logits-width-probe` moved row-0
+logits by 6.40 (flat) / 3.81 (boundary) on `n_rs_seq 0 -> 1`, depths 1..7 were bit-identical, and the unarmed arm was
+pure at worst 0 — on r417 *and*, with byte-identical numbers, on the r416 snapshot engine (gate 10's r282 record reads PASS, so the introduction point lies between r282 and
+r416 and is *not* bisected — the conv fusion, which is what makes the two arms take different conv chains, is
+the prime suspect but that is a hypothesis).
+
+**Root cause.**  `build_conv_state_replay` read the conv history through `build_rs`'s from-cache form, which returns a
+**live view of the cache row** (its declaration says so: *"expand every reader of the returned tensor before the store
+into s"*), and then stored the new window into that same row in the same pass.  This function returns before the
+caller builds the conv node, so it cannot honour that order.  With `keep=true` the stored columns `0..n_conv-1` still
+hold the OLD window (the aliasing is invisible); with a committed prefill (`n_from_w == 0`, `n_seq_tokens >= n_conv`)
+the store's source is a bare view of `x`, which removes the only dependency that ordered it after the window gather,
+and the conv convolves **its own output window**.  A 1/2-token prefill takes the concat branch and is pure — which is
+why the signature read as `0 vs >= 1` with no depth dependence.  `SSMDUMP` on the conv input settled it: armed window
+`[-0.07720416 -0.7061971 -0.0440487 | 0.09537488 …]` = `x[5],x[6],x[7]`, unarmed `[0 0 0 | …]`.  The conv **fusion**
+family was proved innocent first (`GGML_CUDA_DISABLE_CONV_FUSION=1` moves no hash in either arm; the fused and generic
+conv are bit-identical) — the kernel census had only named which code ran.
+
+**Fix** (`src/models/delta-net-base.cpp`, block `0012`, 11 lines): read the history as a copy — `gathered = true` for
+the built history, `ggml_cont` for a caller-supplied view.  It is the same remedy the pending k/v/g/beta gathers in
+`build_recurrent_attn_replay` already used, and it needs no new knob.
+
+**Verification.**  probe `RS=0`/`RS=1`/`RS=from_w` = `PASS (worst maxdiff 0)` at P=1/8/32/1024 and at the 256-cell
+boundary (and the `RS=1` `W > depth+1` third answer is gone too); `gate-spec-gdn-split.sh` **PASS** with one tail (16)
+and `plain == mtp == ngram-narrow == ngram-default` on Unsloth **and** Bartowski Q8_0, with the **plain** texts
+unchanged (`02c3e328c0ca` / `90476b7aec22`) — the armed arms moved onto the unarmed reference; `gate-spec-purity.sh`
+PASS (both caches, four axes, 3-device tensor, width probe PASS at both KV types); adaptive MTP at the `n_max 7`
+purity ceiling byte-identical on all four axes at `-n 3000` (37.1→69.1 / 36.7→101.5 / 36.9→114.4 / 37.1→138.2 t/s);
+qwen35moe 35B-A3B PASS both arms; `test-backend-ops -o GATED_DELTA_NET` 112/112; `test-recurrent-state-depth` Phase B/C
+pass with Phase A's pre-existing band unchanged (64 on gfx1201, 80 on gfx1100 — same `n_rs_seq >= 8` boundary);
+prefill-logit KLD 0.000000 / 100.000 %; `validate-set.sh` green, `check-gen-docs.sh` ok, `check-shlib-symbols.sh` OK (16
+libraries), GPU faults clean in today's window, and the whole set builds on gfx1201, gfx1151 and gfx1100.
+
+**Remote arches** (the replay engine had never been the default on either — both boxes carry r415, so the candidate was
+built in a scratch worktree there): **gfx1100** reproduces the defect without the fix (`RS=from_w` FAIL) and passes
+with it, `plain == draft-mtp n_max 7` byte-identical (`acbdff298230`) at 85.5 → 147.1 t/s, acceptance 0.550.
+**gfx1151** is pure on the arming boundary too (`RS=0` and `RS=from_w` read the same row-0 hashes) but fails the
+defect's instrument for a *different, pre-existing* reason: the **unarmed** arm reads `W=1..6` against `W=7..8` (worst
+1.011), byte-identical on the r415 tree — `TODO` #424, and it means `n_max <= 7` byte-identity does not hold on
+gfx1151 today.  Decode there is healthy (42.5 → 75.9 t/s, acceptance 0.511).
+
+**Also found.**  gate 49's only expected failure is `test-quant-type-selection` (`TODO` #414, unchanged);
+`test-llama-context` failed **once** inside the gate's parallel model walk and then passed 9/9 standalone — a flaky
+REQUIRED test in a release gate is a coin flip, recorded as `TODO` #425.
+
+**Not yet done:** the re-cut that folds the fix into block `0012` (then `validate-set.sh` against the new tree, the
+optional artifacts re-cut and `gate-optional-build.sh`), the fork-branch refresh, and the tag.
+
 ## 261203.007 (release `v18-81a22ceb7-r417`) — `TODO` #401 closed: the delivery's GDN rollback is upstream's REPLAY, the snapshot engine and `n_rs_batch` are deleted, and the delivery is 4.5x smaller on recurrent state
 
 **The campaign ran, and replay won.**  The row asked for a measured verdict before changing a default, so both
