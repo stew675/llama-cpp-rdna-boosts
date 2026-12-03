@@ -46,9 +46,18 @@ recorded here because the campaign's DoD did not name it.
 finding from the same session is a **new campaign** `wip/gfx1151-width-purity/` (`TODO` #424), written as a box handover
 for the agent that will work on that machine.
 
-**Remaining (the release itself):** tag `v18-81a22ceb7-r417`, push this repo, `scripts/fork-refresh.sh
---build --gates --push` for the personal fork's `rdna-boosts`, then `scripts/build-containers.sh --verify-only` after the
-worker publishes from the tag.
+**Published the same session.**  This repo pushed (`63ebb3d6..58eabd5d`); tag `v18-81a22ceb7-r417` created and pushed,
+with CI green on both workflows at the tag ("Release patch set" 28 s, "Validate delivery set" 1 m 48 s) and green on
+`main`; `fork-refresh.sh --build --push` refreshed the personal fork's `rdna-boosts` to `16ab8bc9f`, read back with
+`gh api` (== `release.json.tip`).  The gate ladder recorded above is the manually-run one on the identical tree (tree
+equality is the contract), so `--gates` was not repeated.
+
+**One item is still open at the time of writing: the container images.**  `build-containers.sh --verify-only` reads
+`2 missing, 0 stale, 4/6 present` — the moving tags still carry the previous release's digest
+(`sha256:3751cf681d25`) and the two `-v18-81a22ceb7-r417` tags do not exist yet, which is exactly the #364 check
+doing its job.  The worker on `radiance` is mid-build (no failed marker; 61 % of the HIP objects at the time of the
+check).  Re-run `./scripts/build-containers.sh --verify-only` when it finishes; a second failure after the worker
+reports done is a real defect, not this state.
 
 ## 261203.008 (`TODO` #423 closed; block `0012`) — arming a GDN rollback depth moved the model's own logits: the replay conv path read the cache row it was about to write, and `gate-spec-gdn-split.sh` goes green on both Q8_0 models and on gfx1100
 
