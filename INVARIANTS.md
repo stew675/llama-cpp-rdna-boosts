@@ -1864,3 +1864,37 @@ Record: `scripts/check-offline-tests.sh` (gate 49, the CPU arm); `DIAGNOSTIC.md`
 Record: `scripts/gate-grid-stall-pad.sh` (MANIFESTS gate 23, the B0 arm); `benchmarks/2026-12-03-grid-pad-arch-default.md`;
 `DIAGNOSTIC.md` §7.4; `patches/README.md` block `0001`; `WORKLOG.md` 261203.001; `CONTRIBUTORS.md`
 (@briansp2020, PR #397).
+
+## r414 (2026-12-03, found assessing PR #417, `WORKLOG.md` 261203.003) — a graph-lived pool block reserved inside a caller that holds PLAIN pool blocks is a guaranteed out-of-order free; TODO #298's rule is scoped to its own function and cannot see a caller's
+
+1. **The invariant.**  The device pool is a LIFO (`ggml_cuda_pool_vmm::free` asserts `ptr == pool_addr +
+   pool_used`) and `pool_stack` entries are GRAPH-LIVED, so a `bf16_src1_cache_put()` block is freed at graph end.
+   A plain `ggml_cuda_pool_alloc` that was allocated BEFORE it is freed EARLIER, i.e. below a live block →
+   `pool free OUT OF ORDER` → `GGML_ASSERT` abort.  The reservation rule added for `TODO` #298 ("reserve the
+   block before any plain pool allocation **in this scope**") only orders the block against the temporaries of
+   `ggml_cuda_mul_mat_cublas_impl`; a *caller* holding its own plain blocks is invisible to it.
+2. **Where it bites.**  `ggml_cuda_mul_mat_id`'s sort/scatter fallback holds three plain pool allocations
+   (`ids_buf_dev`, `src1_sorted`, `dst_sorted`) across a `ggml_cuda_mul_mat()` call, and it is the only scope in
+   the backend that does (every `ggml_cuda_pool_alloc<` in `ggml-cuda.cu` was enumerated).  It is reached
+   whenever `compute_type` is BF16 *with a src0 that needs its own conversion* — an F8_E4M3/NVFP4 expert table at
+   BF16 compute, an F16 src0 under `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`, or a `prefer_fp32_acc` device.  A BF16
+   *weight* does NOT trip it (`src0->type == compute_type`, so no `src0_alloc`), which is why it stayed hidden.
+3. **It was already live in the delivery; the switch is the documented arm.**  r413 aborts on
+   `test-backend-ops -o MUL_MAT_ID -p f8_e4m3` under `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16` (the env arm the TODO
+   #298 comment itself names), 78/78; `GGML_CUDA_BF16_SRC1_CACHE=0` clears it, which is what identifies the cache
+   as the block.  It is **VMM-only** (`GGML_HIP_NO_VMM:BOOL=OFF` is the default; the legacy pool tolerates an
+   arbitrary free order), so a non-VMM build cannot see it — that is the likely reason it survived the reported
+   measurements of the arm that exposed it.
+4. **The fix is one line at the END of the fallback**, not at the start and not in `bf16_src1_cache_put`:
+   `ctx.bf16_src1_cache_clear()` while the block is still the newest live one, so the pop is LIFO-correct and the
+   three destructors then unwind.  Clearing at the START is not enough (the loop's matmul re-reserves it above
+   them).  r414: `test-backend-ops -o MUL_MAT_ID` 1097/1097 and `-p f8_e4m3` 78/78, both by default and under the
+   `bf16` override; text is unchanged everywhere the fallback is not reached (Inkling-2 Q8_0 at 15 K, NVFP4 27B,
+   Qwen3.5-4B; prefill-logit KLD −0.000000 / 100.000 %).
+5. **The class, generalized.**  Any future graph-lived `pool_stack` reservation made from a function whose caller
+   may hold plain pool blocks owes either a clear at that caller's exit or a plain-allocation-free scope.  The
+   instrument is `GGML_CUDA_POOL_TRACE=1` (it prints both blocks and the allocation stacks) plus the gate's new D
+   arm; `GGML_CUDA_POOL_STACK_CENSUS=1` shows the retention side of the same LIFO, which is what issue #290 was.
+
+Record: `scripts/gate-hc-base-copy.sh` (section D, negative-tested on r413; MANIFESTS gates 21 / `gate-hc-base-copy.sh`);
+`patches/README.md` block `0001`; `WORKLOG.md` 261203.003.

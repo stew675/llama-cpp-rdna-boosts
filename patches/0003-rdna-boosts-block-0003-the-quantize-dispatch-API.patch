@@ -1,4 +1,4 @@
-From 653439c5d6bdbcae3033d20fea51e385177852c0 Mon Sep 17 00:00:00 2001
+From d47da2558920dd6d1d50b7567a7856e980f0e5f8 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/18] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -1434,7 +1434,7 @@ index f6c164748..787c123b7 100644
 +            const ggml_tensor * ids  = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
 +        const ggml_tensor * ids  = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a970d334b..652858fdd 100644
+index b68672172..832af8f9b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -37,6 +37,8 @@
@@ -1853,7 +1853,7 @@ index a970d334b..652858fdd 100644
              // MMVF reads src0 in pairs of values, so it needs an even number of columns
              if (GGML_CUDA_CC_IS_AMD(cc) && ne00 % 2 == 0) {
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-@@ -7046,6 +7155,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7062,6 +7171,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
              if (cgraph->n_nodes > 0 && cgraph->nodes[cgraph->n_nodes-1] != nullptr) {
                  const ggml_tensor * last = cgraph->nodes[cgraph->n_nodes-1];
                  ggml_cuda_ar_stage_hook_run(cuda_ctx->device, cuda_ctx->stream(),
@@ -1861,7 +1861,7 @@ index a970d334b..652858fdd 100644
                                              ggml_nelements(last));
              }
  
-@@ -7086,6 +7196,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7102,6 +7212,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
          std::map<std::string, double> op_ms;
          std::map<std::string, int>    op_cnt;
          for (const auto & [node, idx, fused] : op_nodes) {
@@ -1869,7 +1869,7 @@ index a970d334b..652858fdd 100644
  #ifdef GGML_USE_HIP
              CUDA_CHECK(hipEventElapsedTime(&ms, (hipEvent_t) op_ev0[idx], (hipEvent_t) op_ev1[idx]));
  #else
-@@ -7831,6 +7942,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7847,6 +7958,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
  
          // Small projections and a larger one over the same input (Qwen3.5/3.6 GDN: ssm_beta and ssm_alpha, 32 rows, then
          // with the same activation, weight type and K (any number of small ones, one larger one) directly after it, so
@@ -1877,7 +1877,7 @@ index a970d334b..652858fdd 100644
          // between (row concat does not check memory ranges).  Never a MUL_MAT whose output feeds a CONCAT within 8 nodes
          // (the ssm_conv_in fusion skips the nodes up to its CONCAT, e.g. attn_qkv), not Q8_0 (the GDN prescan matches
          // positions).  Only nodes reading that activation and a weight move earlier: bit-identical.  Structural only, every
-@@ -7896,6 +8008,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7912,6 +8024,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  ggml_tensor * glu  = cgraph->nodes[i + 2];
                  ggml_tensor * gate = glu->src[0];
                  ggml_tensor * up   = glu->src[1];
@@ -1885,7 +1885,7 @@ index a970d334b..652858fdd 100644
                      add_alloc_deps(i, i + 2);
              }
              if (cgraph->nodes[i]->op == GGML_OP_CONCAT) {
-@@ -7948,6 +8061,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7964,6 +8077,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
  
                          int out_nodes[2];  // nodes which can't be elided
  
@@ -1894,7 +1894,7 @@ index a970d334b..652858fdd 100644
                              out_nodes[0] = i_probs + 4;
                          } else {
                              out_nodes[0] = i_probs + 3;
-@@ -9330,8 +9445,11 @@ static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve),
+@@ -9346,8 +9461,11 @@ static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve),
  // The floor, in GB/s.  `GGML_SCHED_STAGE_FILL_GBPS` overrides; `GGML_SCHED_STAGE_FILL_KEEPUP=0` removes the test
  // (restores the pre-r381 rule: carve whenever staging could be chosen).
  static float slab_transport_fill_floor_gbps(void) {
@@ -1906,7 +1906,7 @@ index a970d334b..652858fdd 100644
      return v;
  }
  static size_t slab_transport_fill_piece(size_t max_host_table) {
-@@ -9351,9 +9469,13 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
+@@ -9367,9 +9485,13 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
      if (off != nullptr && off[0] != '\0' && atoi(off) == 0) {
          g_transport_fill_verdict = 1;
          return true;
@@ -1920,7 +1920,7 @@ index a970d334b..652858fdd 100644
      g_transport_fill_verdict = fill < floor_gbps ? 0 : 1;
      if (link > 0.0f) {
          GGML_LOG_INFO("%s: device %d: the 512 MiB link ceiling is %.1f GB/s against the fill's %.1f GB/s at "
-@@ -9860,6 +9982,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -9876,6 +9998,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
          return (void *)ggml_backend_cuda_comm_init_rank;
      }
  #endif // GGML_USE_NCCL

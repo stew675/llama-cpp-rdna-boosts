@@ -206,6 +206,16 @@ the **build-time** options `ggml/src/ggml-hip/CMakeLists.txt` turns into definit
 `GGML_HIP_GRAPHS`, and since r405 the two RDNA3_0 escapes `GGML_HIP_RDNA3_Q5K_DENSE_VDR2` /
 `GGML_HIP_FA_RDNA3_Q256_REG`, declared by `0000` and consumed by `0003`/`0004`).
 
+**r414: the `bf16_src1_cache` block is dropped at the end of the `MUL_MAT_ID` fallback.**  The pool is a LIFO and
+`bf16_src1_cache_put()` reserves a GRAPH-LIVED block on the `pool_stack`, so reserving one from a scope whose
+*caller* holds plain pool blocks frees those below a live block.  `ggml_cuda_mul_mat_id()`'s sort/scatter fallback
+holds three (`ids_buf_dev`, `src1_sorted`, `dst_sorted`) — the only such scope in the backend — so with a BF16
+compute type and a src0 that needs its own conversion (an F8_E4M3/NVFP4 expert table, an F16 src0 under
+`GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`, `prefer_fp32_acc`) the free aborted: `pool free OUT OF ORDER`.  It is
+VMM-only, which is why a non-VMM build never saw it.  `INVARIANTS.md` r414; the arm is `gate-hc-base-copy.sh`
+section D, negative-tested on the r413 build (which aborts on `test-backend-ops -o MUL_MAT_ID -p f8_e4m3` under the
+`bf16` override).
+
 **Notes** this is where 15 r382 blocks used to contend on one file; a family's *seam* line (the dispatcher's
 `#include` and call) arrives with the family's own block, so this block carries only the engine's own code.
 `GGML_CUDA_ALLREDUCE=nccl` is **not** a bit-identical reference under `-sm tensor` (`INVARIANTS.md`).

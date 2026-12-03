@@ -16,6 +16,66 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.003 (r414, block `0001`) — the BF16 src1 cache is left above a plain pool block by the MUL_MAT_ID fallback, so the free is out of order; found while assessing PR #417 and folded into block `0001`
+
+**How it surfaced.**  Assessing PR #417 (three patches: FP8 cuBLAS at BF16, the NVFP4 MMVQ scale fold, and
+Inkling 2's K/V rows from the K clip) the op oracle was run on the arm carrying only its patch 0001:
+`test-backend-ops -o MUL_MAT_ID` **aborted** where r413 reads 1097/1097, bisected to that patch alone.  It is not
+that patch's arithmetic — it is a pre-existing lifetime bug that the patch makes reachable BY DEFAULT:
+
+```
+free: device 0: pool free OUT OF ORDER: freeing 528384 bytes at offset 266368, but the LIFO contract expects
+      the newest allocation at offset 301696 (live extent 830080)
+ggml-cuda.cu:1788: GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used)) failed
+```
+
+Confirmed on the **unmodified r413** build, no PR patches: `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16` +
+`test-backend-ops -o MUL_MAT_ID -p f8_e4m3` aborts identically (78/78), and `GGML_CUDA_BF16_SRC1_CACHE=0` clears
+it, which names the block.
+
+**The defect.**  `bf16_src1_cache_put()` reserves a GRAPH-LIVED block on the device `pool_stack`, but the pool is
+a LIFO and `ggml_cuda_mul_mat_id`'s sort/scatter fallback holds three PLAIN pool allocations (`ids_buf_dev`,
+`src1_sorted`, `dst_sorted`) across a matmul call — so the graph-lived block sits above blocks that are freed
+first.  `TODO` #298's rule orders the block against the temporaries of *its own* function and cannot see a
+caller's three.  Enumerating every `ggml_cuda_pool_alloc<` in `ggml-cuda.cu`: this fallback is the only scope in
+the backend shaped that way.  Reached when `compute_type` is BF16 **and** the src0 needs its own conversion (an
+F8_E4M3/NVFP4 expert table, an F16 src0 under the `bf16` override, `prefer_fp32_acc`); a BF16 *weight* skips the
+conversion, which is why it stayed hidden.  **VMM-only**: the legacy pool tolerates an arbitrary free order, so a
+`GGML_HIP_NO_VMM=ON` build cannot see it — the likely reason a non-VMM measurement of the same arm was green.
+
+**The fix (block `0001`, +16 lines).**  `ctx.bf16_src1_cache_clear()` at the END of that fallback, while the block
+is still the newest live one, so the pop is LIFO-correct and the three destructors unwind.  Not at the start (the
+loop's matmul re-reserves it above them), and not in `bf16_src1_cache_put` (it cannot know the caller's state).
+`INVARIANTS.md` r414.
+
+| check | r413 | r414 |
+|---|---|---|
+| `test-backend-ops -o MUL_MAT_ID` | 1097/1097 | **1097/1097** |
+| `-p f8_e4m3` + `CUBLAS_COMPUTE_TYPE=bf16` | **abort** | **78/78** |
+| `gate-hc-base-copy.sh` section D (new) | **FAIL** (`OUT OF ORDER`) | **PASS** |
+
+**Gate.**  The change is to `bf16_src1_cache_put()` / the device `pool_stack`, whose row in the gate table is
+`scripts/gate-hc-base-copy.sh` — it gained **section D**, the arm above, so the class has a permanent instrument
+instead of a note: it fails on the r413 build with the assert and passes 78/78 on r414.  Full local ladder, all
+green: `validate-set.sh` (applied tree `4cf053a5b`, block closure 0), the `all` build at the tip, `check-gen-docs`
+(`4d72f6442`), `check-windows-portability`, `check-windows-paths`, `check-credit`, `check-shlib-symbols` (29
+libraries), `gate-optional-build.sh` (gate 47, tree `f08a30d60`), `gate-prefill-logits.sh` (mean KLD −0.000000,
+same-top-p 100.000 %, base recorded from r413), and the coherence arms on gfx1201 — Inkling-2-Mini Q8_0 at 15 K
+(`9698844c167c`), Qwen3.8-27B-NVFP4-Q8_0 (`23da724c8bdc`), Qwen3.5-4B Q8_0 (`372f4cfa8c70`) — all unchanged from
+r413.  The fallback is not reached by any validated model, which is why the text arms are the right oracle here
+and the op-level arm is the one that has teeth.
+
+**Re-cut.**  Tip `4d72f6442` (was `174ec3727`), applied tree `4cf053a5b` (was `8dce1b391`); only block `0001`'s
+content moved (every other patch differs by its `From <sha>`/`index` line only, verified line-by-line).  Both
+optional artifacts were re-cut against the new default tree: `0100` tree `d9271436c`, `0101` tree `c6ac6e41e`,
+cumulative `f08a30d60`; `release.json` carries the new tip/tree/hashes and the id `v18-81a22ceb7-r414`.
+
+**Found, not fixed (recorded for review, no action taken here):** `MANIFESTS.md`'s block table lists "the BF16 src1
+cache" and "the mmq/mmvq/mmvf signatures" under block `0003` (F2), while the r383 re-cut actually puts
+`bf16_src1_cache_put()` and `ggml_cuda_should_fuse_mul_mat_vec_q()` in block `0001` (verified against the block
+each line arrives in).  The table is descriptive and the layer rule is satisfied either way, so this is a doc
+accuracy nit for the maintainer, not a closure violation.
+
 ## 261203.002 (release `v18-81a22ceb7-r413`, publication) — what the tag published, the fork tip read back, and the images in the worker's hands
 
 **Tag.**  `v18-81a22ceb7-r413` (annotated, on `85264fe2`), pushed.  The tag's four assets are attached and the
