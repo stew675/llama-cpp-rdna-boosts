@@ -76,10 +76,16 @@ its reporter on r402.
 **Tool use is the model, verified rather than assumed.**  `POST /apply-template` renders the tool declaration in
 the template's own `tool_declare` form with the right JSON, and the model still calls tools that were **never
 declared** (`excel_list_sheets`, `excel_read_range` against a two-tool list).  The model card's limitation section
-admits the agentic reliability, so nothing in the build is owed here.  A text-only Inkling GGUF also answers an
-image part with HTTP 500 `image input is not supported - ... you may need to provide the mmproj`, not with an
-empty message, which matters because the model is image-text-to-text upstream and the reporter's screenshot step
-is a vision step.
+admits the agentic reliability, so nothing in the build is owed here.
+
+**The vision half is verified too, once the projector is present.**  `mmproj-F16.gguf` (639 MB) was added to the
+model directory after the first pass, and with `--mmproj` the screenshot step works: a 1.9 MB PNG sent as a base64
+`image_url` part is described accurately (a winged armoured figure with a halo, golden wings and a long sword above
+rocky terrain with castles), a follow-up detail question answers correctly (white/grey feathers with golden edges,
+holding a sword), and the DSpark head runs alongside it (52.3 t/s, `draft_n` 144 / accepted 51).  Without the
+projector the same request is an explicit HTTP 500 `image input is not supported - ... you may need to provide the
+mmproj`, not an empty answer, so a client that swallows the error is the only way that arm looks empty.  The model
+is image-text-to-text upstream, and the reporter's "inspect the chart screenshot" step is this path.
 
 **No delivery change and no release.**  Nothing in `patches/` moves and `release.json` stays at r412; the issue
 carries the verified working configuration (server command, `-md` + `--spec-type draft-dflash` for the DSpark head,
