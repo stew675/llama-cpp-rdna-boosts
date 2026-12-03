@@ -16,10 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.009 (re-cut, `v18-81a22ceb7-r417`) — the #423 fix folded into block `0012`: new tip `16ab8bc9f` / tree `1d8d3901f`, the optional artifacts re-cut and re-gated, and the Flash-Next host-expert shape confirmed pure with its external MTP head
+
+**The re-cut.**  `git commit --fixup` on block `0012` (`2a06dfec9`) + `rebase -i --autosquash 81a22ceb7`, so the block's
+own commit (`0fcbe6421` in the working chain) carries the 11-line conv-history read-isolation, then
+`make-patches.sh ~/llama.cpp 81a22ceb7 d0983e7b4` and `make-release.sh`.  The canonical chain (a fresh
+`apply-all.sh` at `81a22ceb7`) reads tip **`16ab8bc9fe13b0dd88933963d16396931c7f4004`** and tree
+**`1d8d3901fc18692ff2d9ce15d1b52b6f24df5c95`**; `fork-refresh.sh` (no push yet) confirms both against
+`release.json`.  No block was added or renumbered.
+
+**The optional artifacts owe the same re-cut, and they got it.**  Their recorded trees moved with the default tree:
+`0100` alone **`6ad388d29`**, `0101` alone **`d55854055`**, both **`a7104a4ef`** (`release.json.optional_tree`).
+`validate-set.sh` green end to end (checksums, fresh-tarball strict apply, the r416 file-set reconciliation with 0
+unexplained, the system-header check, tree hygiene, block closure, and both optional artifacts applying strictly with
+their recorded trees), `gate-optional-build.sh` **PASS** (the cumulative optional-applied tree builds — `all` target, 455
+s, tree `a7104a4ef`), and the artifact's own gate `gate-mixed-kv.sh --quick` **5/5 PASS** on that build.
+
+**Flash-Next (the host-expert shape) with its external MTP head — greedy purity PASS.**  The one shape §261203.008 did
+not cover: `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS` (2 shards, 75 GiB) with `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` as
+`-md`, 2-device `-sm tensor`, `-ncmoe 48 --limit-host-experts mirror`, q8_0 KV, and both r310 pins
+(`MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`).  `plain` **`31f47b48364f`** (twice) == `draft-mtp --spec-draft-n-max 7`
+**`31f47b48364f`** (twice), 58.6/58.8 -> 77.7/77.8 t/s, acceptance 0.29082 (pos-1 0.750, mean len 3.04).  This is the
+external-shared-NextN-head shape that `gate-draft-ctx.sh` covers as a BETA-only arm since r352; it passes, and it is
+recorded here because the campaign's DoD did not name it.
+
+**Campaign housekeeping.**  `gdn-arming-boundary` is **promoted** and its record moved to
+`archive/work/gdn-arming-boundary/` (with the fix kept as `gdn-conv-history-read-isolation.patch`); no stub is left, the
+`wip/CAMPAIGNS.md` row is replaced by a promotion note, and every reference now points at the archive path.  The gfx1151
+finding from the same session is a **new campaign** `wip/gfx1151-width-purity/` (`TODO` #424), written as a box handover
+for the agent that will work on that machine.
+
+**Remaining (the release itself):** tag `v18-81a22ceb7-r417`, push this repo, `scripts/fork-refresh.sh
+--build --gates --push` for the personal fork's `rdna-boosts`, then `scripts/build-containers.sh --verify-only` after the
+worker publishes from the tag.
+
 ## 261203.008 (`TODO` #423 closed; block `0012`) — arming a GDN rollback depth moved the model's own logits: the replay conv path read the cache row it was about to write, and `gate-spec-gdn-split.sh` goes green on both Q8_0 models and on gfx1100
 
 **Why.**  The r417 tag was held (261203.007) because `gate-spec-gdn-split.sh`'s HARD cross-arm text check failed.  The
-campaign `wip/gdn-arming-boundary/` localised it to the *arming boundary*: `test-logits-width-probe` moved row-0
+campaign `archive/work/gdn-arming-boundary/` localised it to the *arming boundary*: `test-logits-width-probe` moved row-0
 logits by 6.40 (flat) / 3.81 (boundary) on `n_rs_seq 0 -> 1`, depths 1..7 were bit-identical, and the unarmed arm was
 pure at worst 0 — on r417 *and*, with byte-identical numbers, on the r416 snapshot engine (gate 10's r282 record reads PASS, so the introduction point lies between r282 and
 r416 and is *not* bisected — the conv fusion, which is what makes the two arms take different conv chains, is

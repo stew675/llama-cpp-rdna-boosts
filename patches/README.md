@@ -831,6 +831,15 @@ speculator server aborted in `common_context_seq_rm`).  `LLAMA_RS_MOVED_OUT_ROLL
 now governs the **SSM form only**, and **the bound and the relocation go together**: a future re-base that drops
 `s_copy_extra` must drop the bound with it (`INVARIANTS.md` r412/r417).
 
+**Notes (cont., r417).**  The GDN replay conv path reads its history as a **copy** (`build_rs(..., gathered=true)`),
+never the live cache view `build_rs`'s from-cache form returns: it stores the new conv window into that same row later
+in the same call, and it returns before its caller builds the conv node, so it cannot honour the declaration's
+"expand every reader before the store" rule.  Without the copy a committed prefill (`n_from_w == 0`) made the store's
+source a bare view of `x`, which ordered the store first and had the conv convolve its own output window — arming a
+rollback depth moved the model's own row-0 logits by up to 16 and `gate-spec-gdn-split.sh`'s cross-arm text check
+failed (`GREEDY-PURITY.md` §117, `TODO` #423 closed).  The unarmed path is safe by construction (its store's source is
+`conv_input`) and the fused conv does its read and its write in one kernel; nothing there changed.
+
 **Gate** `gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`,
 `gate-gather-mask.sh` (r407: the bitmap's memory type and the used test's answer-neutrality), `gate-kv-residency.sh`,
 `check-offline-tests.sh` (whose `test-recurrent-state-depth` Phase C is the moved-cell bound's only oracle; it needs

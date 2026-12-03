@@ -1,4 +1,4 @@
-From 2a06dfec997d216dee813b14ad2ccbb153a3c71f Mon Sep 17 00:00:00 2001
+From 0fcbe64210570b7e6ce3f1ccebbe6733e8f51687 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:52 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
@@ -154,7 +154,7 @@ Co-authored-by: overdoingism <overdoingism@users.noreply.github.com>
  src/llama-state-pipe.cpp                      |  306 ++
  src/llama-vocab.cpp                           |   22 +
  src/llama.cpp                                 |   63 +
- src/models/delta-net-base.cpp                 |   76 +-
+ src/models/delta-net-base.cpp                 |   88 +-
  src/models/dflash.cpp                         |  232 ++
  src/models/dflash2.cpp                        |   18 +
  src/models/gemma4-assistant.cpp               |   15 +
@@ -174,7 +174,7 @@ Co-authored-by: overdoingism <overdoingism@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    9 +
  tools/cli/cli.cpp                             |    6 +
  tools/server/server-context.cpp               |    2 +
- 169 files changed, 17078 insertions(+), 75 deletions(-)
+ 169 files changed, 17089 insertions(+), 76 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -35896,7 +35896,7 @@ index 282cbe22e..acc61dd5d 100644
  }
  
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index d2c1f4eca..0d389cb01 100644
+index d2c1f4eca..db2f44a65 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
 @@ -32,6 +32,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
@@ -35918,7 +35918,27 @@ index d2c1f4eca..0d389cb01 100644
      if (cparams.rs_replay) {
          return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
      }
-@@ -176,16 +181,39 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+@@ -156,8 +161,18 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
+     GGML_ASSERT(n_conv <= inp->n_conv);
+ 
++    // The conv history is READ here and the same row is STORED at the end of this function, so the read
++    // must be a copy -- never the live cache view `build_rs`'s from-cache form returns (see the contract on
++    // `build_rs(inp, ...)`: "expand every reader of the returned tensor before the store into s").  This
++    // function cannot honour that order: it returns before the caller builds the conv node, so the store is
++    // expanded first and the conv convolves its own output window -- invisible while the stored window
++    // columns still hold the old window (a keep ubatch writes the whole row), a wrong answer otherwise
++    // (measured: n_rs_seq 0 -> 1 moved row-0 logits by up to 16, defects `TODO` #423).  `gathered` is the
++    // copy, already materialised by the gather below; a caller-supplied history view is copied the same way.
+     if (hist_rows == nullptr) {
+-        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
++        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs, nullptr, /*gathered=*/true);
++    } else {
++        hist_rows = ggml_cont(ctx0, hist_rows);
+     }
+     GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
+ 
+@@ -176,16 +191,39 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
  
      // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
      // (built channels first, a transposed concat is much slower than a concat and a transpose)
@@ -35966,7 +35986,7 @@ index d2c1f4eca..0d389cb01 100644
      // the rows as [channels, n_blk*n_hist, cells], so that the view of the ubatch cells keeps their strides (-sm tensor)
      ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
      ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
-@@ -263,6 +291,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+@@ -263,6 +301,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
      };
  
      // the gdn op replays the kept pending tokens, then runs the new tokens
@@ -35974,7 +35994,7 @@ index d2c1f4eca..0d389cb01 100644
  
      ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
              ggml_row_size(result->type, S_v),
-@@ -276,7 +305,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+@@ -276,7 +315,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
              ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
      ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
  
@@ -35991,7 +36011,7 @@ index d2c1f4eca..0d389cb01 100644
  
      return output;
  }
-@@ -295,10 +332,31 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+@@ -295,10 +342,31 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
          return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
      }
  

@@ -366,10 +366,13 @@ one kernel.
   byte-identical to its pre-fix value, so no text reference needed re-recording — the armed arms moved onto the
   unarmed reference, which is the direction the rule wants.
 
-**The fix as a patch** (applied and verified on gfx1201, gfx1100 and gfx1151, and on the offline CPU test tree): `wip/gdn-arming-boundary/gdn-conv-history-read-isolation.patch` — 11 lines against `src/models/delta-net-base.cpp` on the r417 tree.
+**The fix as a patch** (applied and verified on gfx1201, gfx1100 and gfx1151, and on the offline CPU test tree): `archive/work/gdn-arming-boundary/gdn-conv-history-read-isolation.patch` — 11 lines against `src/models/delta-net-base.cpp` on the r417 tree.
 
-**Remaining to ship** (the re-cut, which is the maintainer's call because it rewrites the series): fold the fix into
-block `0012` (`git commit --fixup` on the block, `rebase --autosquash`), `make-patches.sh ~/llama.cpp 81a22ceb7
-<new tip>`, `make-release.sh --tip <apply-all tip> --tree <applied tree>`, `validate-set.sh`, re-cut + re-verify the
-optional artifacts (`gate-optional-build.sh`, `gate-mixed-kv.sh`), `patches/README.md` block `0012` note, then the
-release steps in `AGENTS.md` (fork refresh, tag, images, `build-containers.sh --verify-only`).
+**Re-cut (done 2026-12-03, `WORKLOG.md` 261203.009).**  The fix was folded into block `0012` (`git commit --fixup` +
+`rebase --autosquash`), the patches regenerated, and the canonical chain reads tip `16ab8bc9f` / tree `1d8d3901f`.
+Both optional artifacts were re-cut (`0100` `6ad388d29`, `0101` `d55854055`, both `a7104a4ef`), `validate-set.sh` is
+green, `gate-optional-build.sh` PASS and `gate-mixed-kv.sh` 5/5 on that build.  The Flash-Next host-expert shape was
+confirmed pure with its external MTP head (`plain == draft-mtp n_max 7`, `31f47b48364f`, 58.6 -> 77.7 t/s) — the one
+arm §8's DoD did not name.  **Only the release itself remains:** tag `v18-81a22ceb7-r417`, push this repo,
+`scripts/fork-refresh.sh --build --gates --push`, then `scripts/build-containers.sh --verify-only` once the worker has
+published from the tag.  This campaign is promoted; the gfx1151 finding it uncovered is `wip/gfx1151-width-purity/`.

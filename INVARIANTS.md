@@ -2036,4 +2036,4 @@ Record: `patches/README.md` blocks `0012`/`0016`; `DIAGNOSTIC.md` §35; `TODO` #
    `test-quant-type-selection` (`TODO` #414, pre-existing and deliberately unregenerated).
 
 Record: this entry; `GREEDY-PURITY.md` §117; `WORKLOG.md` 261203.008; `patches/README.md` block `0012`;
-`TODO` #423 (closed), #424, #425; `wip/gdn-arming-boundary/README.md`.
+`TODO` #423 (closed), #424, #425; `archive/work/gdn-arming-boundary/README.md`.

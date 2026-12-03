@@ -3747,6 +3747,6 @@ unchanged by the fix, so a verify batch legitimately diverges from plain decode 
 arming boundary itself is pure on gfx1151 (`RS=0` and `RS=from_w` read the same row-0 hashes, `8c5c39977d86c9ea` /
 `e68aceb74b6dcc31`), and decode is healthy (42.5 -> 75.9 t/s, acceptance 0.511).
 
-**Record.**  This entry; `wip/gdn-arming-boundary/README.md`; `INVARIANTS.md` r417 (cont.); `WORKLOG.md` 261203.008;
+**Record.**  This entry; `archive/work/gdn-arming-boundary/README.md`; `INVARIANTS.md` r417 (cont.); `WORKLOG.md` 261203.008;
 `patches/README.md` block `0012`; `TODO` #423 (closed) and #424 (the gfx1151 width defect it uncovered);
 `MANIFESTS.md` gate 10 (`gate-spec-gdn-split.sh`).

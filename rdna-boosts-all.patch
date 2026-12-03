@@ -151068,7 +151068,7 @@ index cee6a7dc4..936b4576e 100644
  }
  
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index 4ea6fb757..0d389cb01 100644
+index 4ea6fb757..db2f44a65 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
 @@ -32,8 +32,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
@@ -151092,7 +151092,27 @@ index 4ea6fb757..0d389cb01 100644
      if (cparams.rs_replay) {
          return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
      }
-@@ -178,16 +181,39 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+@@ -158,8 +161,18 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
+     GGML_ASSERT(n_conv <= inp->n_conv);
+ 
++    // The conv history is READ here and the same row is STORED at the end of this function, so the read
++    // must be a copy -- never the live cache view `build_rs`'s from-cache form returns (see the contract on
++    // `build_rs(inp, ...)`: "expand every reader of the returned tensor before the store into s").  This
++    // function cannot honour that order: it returns before the caller builds the conv node, so the store is
++    // expanded first and the conv convolves its own output window -- invisible while the stored window
++    // columns still hold the old window (a keep ubatch writes the whole row), a wrong answer otherwise
++    // (measured: n_rs_seq 0 -> 1 moved row-0 logits by up to 16, defects `TODO` #423).  `gathered` is the
++    // copy, already materialised by the gather below; a caller-supplied history view is copied the same way.
+     if (hist_rows == nullptr) {
+-        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
++        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs, nullptr, /*gathered=*/true);
++    } else {
++        hist_rows = ggml_cont(ctx0, hist_rows);
+     }
+     GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
+ 
+@@ -178,16 +191,39 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
  
      // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
      // (built channels first, a transposed concat is much slower than a concat and a transpose)
@@ -151140,7 +151160,7 @@ index 4ea6fb757..0d389cb01 100644
      // the rows as [channels, n_blk*n_hist, cells], so that the view of the ubatch cells keeps their strides (-sm tensor)
      ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
      ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
-@@ -279,7 +305,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+@@ -279,7 +315,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
              ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
      ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
  
@@ -151157,7 +151177,7 @@ index 4ea6fb757..0d389cb01 100644
  
      return output;
  }
-@@ -298,22 +332,31 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+@@ -298,22 +342,31 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
          return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
      }
  
