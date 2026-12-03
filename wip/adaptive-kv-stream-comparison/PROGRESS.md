@@ -952,3 +952,77 @@ re-checked it.  **Two-span prefill is therefore not a win on this box and is not
 * **Travel kit**: `overlapped-kv-stage.patch` re-cut (`f8b349f48b7c1eb5…`, tree `2f74066f…`, 15 files
   +1 536 / −28) and verified with `git apply --check` **against the delivery tree** (`7a1ca31e1`, tree
   `6621312e37`) — not against `release.json` `.base`, which is raw upstream and cannot take this patch by design.
+
+---
+
+## S3.6 — CORRECTION: S2's headline is intact, S3-b is +0.8 %, and the open question is the LOAD MODE
+
+Three things in §S3.5 were wrong and are retracted here.  The cause of all three was one default in this session's
+own harness: **`-lm dio`**.
+
+### Retraction 1 — "S2's 24.7 does not reproduce"
+
+It reproduces exactly, and on the S2-tip binary as well.  `DESIGN` §10's bare command:
+
+| arm | run 1 | run 2 | run 3 | run 4 |
+|---|---:|---:|---:|---:|
+| `--kv-window 8192` (staged) | 24.7 | 24.7 | 24.6 | 24.7 |
+| `LLAMA_KV_STAGE=0` | 15.3 | — | 15.3 | — |
+| `--kv-window 0` (resident) | 28.0 | — | — | — |
+
+The 16.5-16.6 I reported was produced by my harness's `-lm dio`.  **The S2 record stands unchanged.**
+
+### Retraction 2 — "S3-b is a wash"
+
+Under the correct load mode, S3-b is a small but consistent **win**, four runs each, only `LLAMA_KV_STAGE_PREFILL`
+differing:
+
+| depth | prefill staged | prefill off | Δ |
+|---|---:|---:|---:|
+| 63 k, `-ub 2048`, `-n 2000` | 1 072.5 / 1 068.1 | 1 062.6 / 1 061.5 | **+0.8 %** |
+| 136 k, `-ub 2048`, `-n 8` | 804.0 / 804.8 | 797.1 / 797.7 | **+0.9 %** |
+
+Decode is unchanged (24.6 in all four 63 k arms).  The C2/C3 evidence in §S3.5 is unaffected (KLD 0.000000,
+same-top-p 100 %, `staged 2623 of 2624`).
+
+### Retraction 3 — my own poison test was invalid, and the stage IS consumed
+
+`LLAMA_KV_STAGE_POISON=0` still *set* the variable, so both arms poisoned identically and the "text unchanged"
+reading proved nothing.  The correct discriminator is `LLAMA_KV_STAGE_NO_SERVE` (fills run, the launcher is never
+served a slot), and it is decisive:
+
+| arm (63 k, `-lm mmap`) | decode |
+|---|---:|
+| stage on, fills + serve | **24.7** |
+| stage on, fills only (`NO_SERVE`) | 13.9 |
+| `LLAMA_KV_STAGE=0` | 15.3 |
+| `MIRROR_FAULT=1` (no fills, declines) | 15.3 |
+
+So serving the stage is worth **+10.8 t/s** over running the fills without serving them, and fills without service
+are *worse* than no stage at all.  The kernel consumes the staged rows.  Both hooks now take `=0` as off.
+
+### The open question: `--load-mode` decides whether the staged arm gets its win
+
+Deterministic, blocked A/B, same binary, same everything else — 4 runs each way:
+
+| `--load-mode` | staged decode | prefill |
+|---|---:|---:|
+| `auto` / `mmap` / `mmap+mlock` | **24.7** | 1 048 |
+| `none` / `mlock` / `dio` | **16.5** | 998 |
+
+Excluded by measurement, in both modes: the fill rate under load (55.3 vs 54.3 GB/s, events on the copy stream),
+the compute stream's wait exposure (0.009 vs 0.007 ms per staged launch), the launch census (`staged 1023 of 1024`,
+`fills 1024 (114 686.25 MiB)`, same slot size), graph capture (`graphs reused` 63 both, and the split survives
+`GGML_CUDA_DISABLE_GRAPHS=1`), the FA kernel family and decode shape (identical `fa-probe` dispatch lines), the
+mirror's THP backing (2.1 GiB of `AnonHugePages` — 1.42 GiB + 660 MiB + 66 MiB — in both), and an explicit
+`mlock()` of the mirror (added, no change).
+
+What the ROCm record says about this class: **`hipHostRegister` is not a pin on ROCm** (rocm-systems **#14771**:
+`VmLck`/`VmPin` 0, a registered *file-backed* range is re-read from disk after `MADV_PAGEOUT`, and the range stays
+mirrored after unregister), and **the pin path can be the slow path under host pressure** because pinning drives
+KFD queue eviction (rocm-systems **#12528**: `evicted_ms` 1.0 s → 146.5 s, SDMA waits of 45 s).  This box does not
+expose `/sys/class/kfd/kfd/proc/*/stats`, so `evicted_ms` cannot be read here.  **Hypothesis to test on the 3-GPU
+box (or with rocprof here): the load mode changes the process's host pages in a way that changes KFD queue
+eviction/pinning behaviour during the fills, and the stage is the only arm that pays it.**  Until that is measured,
+the finding is *operational*: **a staged window needs `--load-mode mmap` (the CLI's `auto`), and the Flash-Next
+`runme`'s `-lm dio` silently disables the win.**
