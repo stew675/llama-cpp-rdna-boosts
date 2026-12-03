@@ -16,6 +16,75 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.007 (release `v18-81a22ceb7-r417`) — `TODO` #401 closed: the delivery's GDN rollback is upstream's REPLAY, the snapshot engine and `n_rs_batch` are deleted, and the delivery is 4.5x smaller on recurrent state
+
+**The campaign ran, and replay won.**  The row asked for a measured verdict before changing a default, so both
+engines were A/B'd in the same binary (`LLAMA_RS_REPLAY=1` was the r383..r416 arm) on the delivery's own shapes
+before anything was deleted.  gfx1201, ROCm 10.2, Qwen3.8-27B Q8_0, `-sm tensor -ts 1,2,2`, `--spec-type draft-mtp
+--spec-draft-n-max 4`, three runs each:
+
+| metric | snapshot (r416 default) | replay (now the only engine) |
+|---|---|---|
+| recurrent state, `n_rs_seq = 4` | **748.1 MiB** (R 28.1 + S 720.0) | **166.6 MiB** (R 15.0 + S 151.6) — 4.5x |
+| prefill `pp2048`, 3 GPUs | 1219-1227 t/s | 1204-1208 t/s (**-1.4 %**) |
+| decode `tg128`, forced `n_rs_seq=4`, 1 GPU | 20.12 t/s | 20.05 t/s (parity) |
+| speculator decode, 1 / 2 / 3 GPUs | 39.4 / 60.8 / 66.8 t/s | **48.9 / 76.5 / 79.2 t/s** (+19..+26 %) |
+| `test-backend-ops -o GATED_DELTA_NET` | 114/114 | 114/114 (see the tolerance note) |
+| `test-recurrent-state-depth` | 64 pre-existing Phase-A failures (`n_rs_seq >= 8`) | the **same 64**, byte-identical set |
+
+The end-to-end speculator number is partly an accept-rate effect (the two engines' state arithmetic differs, so their
+drafts and their accept rates differ — 0.458 vs 0.558 on the prose prompt), which is why the per-token comparison is
+the forced-depth decode (parity) and the prefill is the one real cost.
+
+**Three integration fixes made replay usable, and they are the work of this campaign.**  (1) The chunked GDN
+prefill refused every replay op (`if (chunked_on && src_pend == nullptr)`) — that alone was **6 % of prefill**; the
+dispatcher now replays the pending tokens into the state output with `n_tokens = 0` + `keep` and then chunks from
+that state in place, and the chunked ops take an optional `state_in`.  (2) `store_inputs()` kept the pending k/v/g/b
+of *every* ubatch, including the ones `find_slot()` marks `rs_pend = 0` (a 1-token decode, a prefill wider than
+`n_pend`); nothing may replay those and the four copies per layer were worth ~**19 % of end-to-end decode** —
+it is now gated on `rs_replay_keep`, the memory module's own rule.  (3) The conv input is built as a window
+transpose plus a dim-0 concat (the snapshot path's own form) instead of a full-size transpose of
+`[channels, n_conv + n_tokens]`.
+
+**What was deleted** (no `#if 0`, no tombstone, per `AGENTS.md`): the `K = n_rs_seq + 1` GDN graph in
+`build_recurrent_attn`/`build_delta_net`, the conv store's per-slot windows and its `s_slot_rev` constant in
+`build_conv_state_store`, `qwen4exp`'s PLE conv slot loop, `cparams.n_rs_batch` + `llama_context_params.n_rs_batch` +
+the op's op-param `[3]`, the `n_rs_batch` plumbing through five memory constructors / `common/` /
+`llama_context::verify_batch_width()` / the QSA band, and the `LLAMA_RS_REPLAY` switch itself.  The op's signature
+is **upstream's** again: `ggml_gated_delta_net(..., K)` and `ggml_gated_delta_net_ext(..., keep)`.
+
+**What deliberately stayed: the SSM snapshot form.**  `ggml_ssm_scan(..., K)` (`mamba-base.cpp`:
+mamba/nemotron-h/dsv4/lfm/inkling2/plamo2) is a *different* engine on a different op, it is upstream's, and those
+six architectures write `K = n_rs_seq + 1` states through the same memory module.  So `llama_memory_recurrent`
+keeps its `1 + n_rs_seq` planes, `rs_idx`, `rs_max`, `s_copy_extra` and `LLAMA_RS_MOVED_OUT_ROLLBACK` for the
+`!rs_replay` case — deleting them with the GDN form would have silently broken rollback off the delivery's validated
+set (`AGENTS.md`'s cross-arch rule).  `LLAMA_RS_MOVED_OUT_ROLLBACK` therefore survives as the **SSM form's** rule
+(`INVARIANTS.md` r412 is corrected in place).
+
+**The one op-oracle decision.**  `test-backend-ops`' chunked-*replay* cases (65..4097 tokens) now take the
+bf16/WMMA chunked kernel on ROCm and read `ERR 2.2e-6..1.4e-5` against the fp32 oracle, where the fp32 chunked arm
+reads exact.  That is the kernel's own documented near-lossless accuracy (~1e-5, gated by the prefill-logit KLD gate
+and same-seed text, never by this oracle — the plain chunked cases have always run it), so those five cases are
+bounded by 1e-4 on ROCm at `head_size == 128`, `n_tokens > 16`, `!keep`; `GATED_DELTA_NET` is 114/114 and
+`GGML_CUDA_GDN_CHUNKED=0` reads 114/114 as the exact control.
+
+**`test-recurrent-state-depth` was already failing at `n_rs_seq >= 8`.**  Phase A fails 64 arms on the **r416 tree
+with either engine selected** (`git stash` + rebuild proved it: the pre-change build reads the same 64 lines), so it
+is a pre-existing numeric band and not this change; Phase B (a batch wider than the pending capacity refuses every
+rollback — rewritten for the replay bound) and Phase C (a moved cell) pass, and the test's `n_rs_batch` plumbing is
+gone.
+
+**Release.**  The patch set was re-cut: the 19 default patches and `rdna-boosts-all.patch` are regenerated, the
+optional artifacts re-applied to the new default tree (`0100` alone `58979c9ac`, `0101` alone `c44a47806`, both
+`6e023d6ee`), `release.json` refreshed (tip `f0c40af8`, tree `2f4c28f4`) and renamed `v18-81a22ceb7-r417`.
+`scripts/validate-set.sh` green (checksums, fresh-tarball strict apply, file-set reconciliation **0 unexplained**,
+block closure **0 violations**, tree hygiene, shlib symbols).  `scripts/gate-spec-gdn-split.sh` now reports
+`n_rs_seq` per arm instead of the deleted `n_rs_batch`.
+
+**Owed, and recorded rather than hidden:** the -1.4 % prefill is the delivery's fused GDN conv step not covering the
+replay conv layout (a matcher/kernel campaign); the 8-row Phase-A band above; and a GCN/RDNA2 arm for the replay
+chunked path (`TODO` #361's fleet has no such device here).
+
 ## 261203.006 — r416 published: tag, four assets, both CI runs green, the fork tip read back, and the two r416 container tags in the worker's hands
 
 **Published.**  `v18-81a22ceb7-r416` on `4eb6ed46` (the tag carries `release.json` at tip `41a571b44`), pushed to

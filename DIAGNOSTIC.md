@@ -431,7 +431,7 @@ both weight classes) and `LLAMA_HC_MIX_PLANAR` (the planar output, both ops).  G
 | `GGML_CUDA_FUSE_GDN_CONV_DECODE` | on | kill-switch | The 1-token direct GDN conv on RDNA4/RDNA3_0, and only where it also elides the q/k l2 norm pair and the decode-only `ssm_prescan` would not take the conv first.  It is the enabler for the two folds above at one token.  `0` turns off only the 1-token path; `GGML_CUDA_FUSE_GDN_CONV_VERIFY=0` turns off the whole band. |
 | `GGML_CUDA_FUSE_GDN_CONV_STORE` | on | kill-switch | The streamed-KV-era GDN conv step of a speculative graph (1..16 tokens a sequence, **1..8 sequences**, RDNA4) as one kernel: it reads the conv state (the cache row itself when the `GET_ROWS` is deferred), `x` and the taps, and writes the conv+silu row, the normalized q/k and the `Kw` snapshot windows straight into the rollback slots, so `CONCAT`, the window view, `SET_ROWS`, `SSM_CONV`, `SILU` and the norm pair all launch nothing.  Bit-identical (measured as prefill-logit KLD and width-probe maxdiff 0).  `=0` restores the chain; **`GGML_CUDA_DISABLE_CONV_FUSION=1` also stands this kernel down** — it replaces the same conv step, and disabling only the direct conv would leave the "chain" reference arm running this kernel.  `GGML_CUDA_CONV_DEBUG=1` prints a line per sequence count it fires at, which is what proves it ran. |
 | `GGML_CUDA_FUSE_SHEXP_GATE_SIGMOID` | on | kill-switch | The shared-expert gate `MUL_MAT` (one row) + `SIGMOID` + `MUL` + `ADD` of qwen4exp in one launch: every block recomputes the one gate row and applies the same sigmoid/contraction expression to its slice, so the gate, the sigmoid and the product are never stored.  BF16/F32 gate weights only, decode/verify band.  Inert on every quantized model here. |
-| `LLAMA_RS_ROLLBACK_DEBUG` | unset | **diagnostic** | `1` logs one `RSPREP` line per prepared ubatch and one `RSROLL` line per partial recurrent rollback (rollback distance, the sequence's last-batch shape, `n_rs_seq`, `n_rs_batch`).  Verbose; diagnosing only. |
+| `LLAMA_RS_ROLLBACK_DEBUG` | unset | **diagnostic** | `1` logs one `RSPREP` line per prepared ubatch and one `RSROLL` line per partial recurrent rollback (rollback distance, the sequence's last-batch shape, `n_rs_seq`).  Verbose; diagnosing only. |
 | `GGML_CUDA_GDN_GATHER_INDEX` | unset = on | **kill-switch / diagnostic** | Replaces the `O(gathers × nodes)` `ggml_cuda_gdn_state_gather_deferrable` forward walk with one index per graph evaluation, built lazily on the first candidate so a non-GDN graph pays one pointer check per `GET_ROWS`.  `0` = the per-gather walk; `2` = both, aborting on a different answer.  Conservative relative to the walk, so the kernel path is unchanged. |
 | `GDN_DBG_SKIP_KKT`, `GDN_DBG_SKIP_SCAN` | off | diagnostic | Skip stages (debug). |
 
@@ -977,55 +977,54 @@ it is not `A239`'s, and closing it is `TODO` #398's other half.  Consequence for
 arm is on" as "the band is pure" -- and when the band does become pure, this probe is the gate that says whether the
 arm may stay on (the W=1..8 row-0 logits must stop moving with the width).
 
-## 35. The GDN rollback engine: snapshot (default) vs upstream's replay (`LLAMA_RS_REPLAY`), and the snapshot engine's moved-cell rollback bound (`LLAMA_RS_MOVED_OUT_ROLLBACK`), block 05 (re-base 261130, D102)
+## 35. The GDN rollback engine: upstream's **replay** only (r417, `TODO` #401), and the SSM form's moved-cell bound (`LLAMA_RS_MOVED_OUT_ROLLBACK`), blocks 0012/0016
 
 **What it is.**  A delta-net/KDA model that rolls back (any speculative decode: `--spec-type draft-mtp`,
-`ngram-*`, a DFlash drafter) does it one of two ways.  **The delivery's SNAPSHOT engine is the default**: the
-`GGML_OP_GATED_DELTA_NET` op keeps `K = n_rs_seq + 1` per-token state snapshots and a rollback restores one,
-bounded by `n_rs_batch` and the cell's `rs_max`.  **Upstream's REPLAY engine** (upstream `d35dc4d9e`, *GDN: use
-replay instead of rollback*) keeps no snapshots: the op carries the previous ubatch's pending inputs
-(`pend_k`/`pend_v`/`pend_gb`/`n_rep`) and replays them, so a rollback only drops pending tokens.
+`ngram-*`, a DFlash drafter) keeps **one** committed recurrent state per sequence plus the pending *inputs* of the
+last ubatch (`pend_k`/`pend_v`/`pend_gb`, `n_rep`); a rollback drops pending tokens and the next ubatch replays
+the kept ones (`ggml_gated_delta_net_ext`, upstream `d35dc4d9e`).  Since **r417** that is the delivery's only
+rollback engine for these architectures: the per-token **snapshot** form (the op's `K = n_rs_seq + 1` states, its
+`n_rs_batch` bound, `build_rs`'s `s_copy_extra` relocation for the GDN family and `LLAMA_RS_REPLAY`) is deleted —
+the campaign is `TODO` #401, the measurement is `WORKLOG.md` 261203.007 and the facts are `INVARIANTS.md` r417.
+`cparams.rs_replay` is therefore **derived** (`n_rs_seq > 0 && upstream's delta-net/KDA arch list`) and there is no
+switch: nothing may re-arm the snapshot form.
 
-**Why the switch exists.**  The re-base carries **both** engines (decision D102 = option 1).  Moving the delivery
-onto replay is deliberately **out of scope for the re-base**: replay is the cleaner mechanism, but its cost on the
-delivery's own shapes (the chunked GDN prefill, `n_rs_batch`, the extra-state snapshots, the streamed-KV pool) is
-unmeasured.  So the replay engine ships **compiled and off**, and this variable is the only way to reach it.
+**The SSM architectures keep upstream's K-snapshot form** (`ggml_ssm_scan(..., K)`, `src/models/mamba-base.cpp`:
+mamba, nemotron-h, dsv4, lfm, inkling2, plamo2).  That is a **different** engine on a different op, it is
+upstream's, and `llama_memory_recurrent` still allocates its `1 + n_rs_seq` state planes and still relocates a
+moved cell's planes (`build_rs`, `s_copy_extra`) — which is what the surviving switch below is about.
 
 | variable | default | what it does |
 |---|---|---|
-| `LLAMA_RS_REPLAY` | **unset (off)** | `1` lets `cparams.rs_replay` take upstream's auto-enable rule for the delta-net/KDA architectures when `n_rs_seq > 0`, i.e. the A/B arm selectable per run.  `0` or unset keeps the delivery's snapshot engine.  It is **read once per context** (a cached `getenv()` pointer is unsafe on Windows) and it only *gates* upstream's architecture list — it cannot enable replay on an architecture upstream does not list |
-| `LLAMA_RS_MOVED_OUT_ROLLBACK` | **unset (on)** | `0` restores upstream's rule (upstream `d35dc4d9e`, #31669) that a cell `find_slot()` moves **out** of a ubatch's range drops its rollback bound in the snapshot engine (`src_cell.rs_max = 0`, the r400..r411 behaviour).  The delivery keeps the bound, because `build_rs` relocates the moved cell's snapshot planes 1..`n_rs_seq` together with its final state (`s_copy_extra`, block `0012`), so they sit at the index the *next* ubatch reads |
+| `LLAMA_RS_MOVED_OUT_ROLLBACK` | **unset (on)** | `0` restores upstream's rule (upstream #31669) that a cell `find_slot()` moves **out** of a ubatch's range drops its rollback bound (`src_cell.rs_max = 0`, the r400..r411 behaviour).  The delivery keeps the bound, because `build_rs` relocates the moved cell's snapshot planes 1..`n_rs_seq` together with its final state (`s_copy_extra`, block `0012`), so they sit at the index the *next* ubatch reads.  It applies to the **SSM snapshot form only** (`!rs_replay`): the GDN family has no planes to move. |
+| `LLAMA_RS_ROLLBACK_DEBUG` | unset | `1` logs one `RSPREP` line per prepared ubatch and one `RSMOVE` line per `find_slot` move, plus one `RSROLL` line per partial rollback (rollback distance, the ubatch shape, `n_rs_seq`).  Verbose; diagnosing only. |
 
-**This is an A/B arm, not an end-user option.**  Nothing measures replay as a win on this delivery yet, so it is
-never default-on and nothing in `ENVIRONMENT.md` depends on it.  Its one obligation is **non-vacuity**: an arm
-that reads `LLAMA_RS_REPLAY=1` must show the engine really engaged, which is visible at `-lv 4` as
-`llama_context: rs_replay = true` and the memory module's `rs seg` tag (`... 4 rs_seq replay), R (f32): ...`).
-A run that prints `rs_replay = false` and no ` replay` tag has not tested the replay path, whatever its text says
-(`MANIFESTS.md`'s "a gate that cannot fire is not a pass").
+**The deleted switch, for the record.**  `LLAMA_RS_REPLAY=1` was the r383..r416 A/B arm that reached upstream's
+replay while the snapshot engine stayed the default (`DIAGNOSTIC.md` §35 of those releases, `DECISIONS.md` D102).
+It is **gone**: there is nothing left to switch to.  A run that used to set it now simply runs the engine.
 
-**The moved-out bound is the snapshot engine's own switch, and it is default-on** (r412, contributor PR #414).  Unlike
-`LLAMA_RS_REPLAY` this one is not an alternative engine: `0` reproduces a **defect** the delivery inherited at r400
-when it took upstream's rule for a mechanism it had replaced.  Two arms read it.  (a) `test-recurrent-state-depth`
-Phase C: **15/15 arms fail** at `0` and **0** at the default (`ok_plain=1 ok_moved=0` is a `seq_rm()` refusal, not a
-cell that failed to move — TODO #415's r402 diagnosis said the opposite and was wrong).  (b) A 4-slot
-`--kv-unified` `llama-server` (27B UD-Q4_K_XL + DFlash2, `--spec-type ngram-mod,draft-dflash`, 16 prompts 8 in
-flight) aborts in `common_context_seq_rm` (`failed to remove sequence 2 with p0=527, p1=-1`) at the first concurrent
-round at `0`, and runs four rounds clean at the default.  Its census is the **existing** instrument: with
-`LLAMA_RS_ROLLBACK_DEBUG=1` every move that keeps a bound prints one `RSMOVE` line (30 on the CPU test arm), so an
-arm that reads no `RSMOVE` line never reached the code.
+**The moved-out bound is default-on** (r412, contributor PR #414).  `0` reproduces a **defect** the delivery
+inherited at r400 when it took upstream's rule for a mechanism it had replaced.  Two arms read it.  (a)
+`test-recurrent-state-depth` Phase C: **15/15 arms fail** at `0` and **0** at the default (`ok_plain=1 ok_moved=0`
+is a `seq_rm()` refusal, not a cell that failed to move — `TODO` #415's r402 diagnosis said the opposite and was
+wrong).  (b) A 4-slot `--kv-unified` `llama-server` (27B UD-Q4_K_XL + DFlash2, `--spec-type
+ngram-mod,draft-dflash`, 16 prompts 8 in flight) aborts in `common_context_seq_rm`
+(`failed to remove sequence 2 with p0=527, p1=-1`) at the first concurrent round at `0`, and runs four rounds clean
+at the default.  Its census is the `RSMOVE` line above (30 on the CPU test arm), so an arm that reads no `RSMOVE`
+line never reached the code.
 
-**What it cannot tell you.**  The two engines give *different* greedy text on a rollback shape (different
-arithmetic order), so cross-arm text identity is **not** a validity check here and must never be used as one —
-each engine is judged against itself.  The purity rules that do apply are unchanged (`GREEDY-PURITY.md` invariant
-1): a W = 1..8 batch must hash the same within one engine, whichever one is selected.
+**What it cannot tell you.**  A rollback shape's greedy text is *engine-specific*: the port changed the delivery's
+own text there (the state arithmetic differs), so a text comparison against a pre-r417 build is not a validity
+check.  The purity rules that do apply are unchanged (`GREEDY-PURITY.md` invariant 1): a W = 1..8 batch must hash
+the same within the delivery.
 
-**Where it lands.**  The switch is read in `src/llama-context.cpp`'s cparams block (block `0012`'s layer); the
-engine itself is block `0005`'s (the gdn op, the CUDA kernel's dispatch and `delta-net-base.cpp`'s graph
-builder).  The campaign that decides the delivery's future engine — and owes the A/B above — is `TODO` **#401**
-(`wip/upstream-rebase-261130/DECISIONS.md` D102 has the full register entry).  `LLAMA_RS_MOVED_OUT_ROLLBACK` is read
-in `find_slot()` (`src/llama-memory-recurrent.cpp`, also block `0012`'s layer) and it is a *one-rule* switch: the
-relocation it relies on is the graph's `s_copy_extra` block, so a future re-base that drops that relocation must
-drop this bound with it (`INVARIANTS.md` r412).
+**Where it lands.**  `cparams.rs_replay` is set in `src/llama-context.cpp` (block `0012`); the engine is
+`src/models/delta-net-base.cpp`'s `build_recurrent_attn_replay`/`build_conv_state_replay` (block `0012`), the op is
+`ggml_gated_delta_net_ext` with op params `[0] = K`, `[1] = n_pend`, `[2] = keep`, and the CUDA kernel is
+`ggml/src/ggml-cuda/gated_delta_net.cu` (block `0012`/`0016`, including the replay-capable chunked prefill).
+`LLAMA_RS_MOVED_OUT_ROLLBACK` is read in `find_slot()` (`src/llama-memory-recurrent.cpp`, block `0012`) and it is a
+*one-rule* switch: the relocation it relies on is the graph's `s_copy_extra` block, so a future re-base that drops
+that relocation must drop this bound with it (`INVARIANTS.md` r412).
 
 ## 36. The MoE amax rescaling (`LLAMA_MOE_AMAX_SKIP`), upstream's arm carried by the re-base (blocks 06/09)
 

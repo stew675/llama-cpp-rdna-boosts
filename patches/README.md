@@ -170,12 +170,14 @@ any slot upstream has taken (its bias keeps `src[6]`/`src[7]`), with the policy 
 held by a `static_assert`.  `GGML_MAX_SRC` must move in **pairs** — `src[]` is the last member of
 `struct ggml_tensor` and `ggml.c` asserts the size is 16-byte aligned, so 10 → 11 does not compile.  Owner of the
 slot *numbers*: this block; owner of the *readers*: `0004`.  **The GDN op's op-parameter block is also this
-block's** (re-base 261130, hop 2, D102): `ggml_gated_delta_net_impl(…, pend_*, K, n_rs_batch, keep)` is one
-private constructor behind **both** public entry points — the delivery's snapshot form
-`ggml_gated_delta_net(…, K, n_rs_batch)` (the live path, not deprecated in this tree) and upstream's replay form
-`ggml_gated_delta_net_ext(…, n_rs_batch, keep)` — with `[0] = K`, `[1] = n_pend`, `[2] = keep`, `[3] =
-n_rs_batch`, because upstream took `[1]`/`[2]` for replay and the delivery's value had to move to `[3]`.  The
-Vulkan debug cloner clones whichever engine the op carries (a replay op owns `src[6..9]`).
+block's** (re-base 261130 hop 2 D102, and since **r417** `TODO` #401 upstream's shape again):
+`ggml_gated_delta_net_impl(…, pend_*, K, keep)` is one private constructor behind **both** public entry points —
+`ggml_gated_delta_net(…, K)` (upstream's deprecated K-snapshot form, kept for upstream's callers and
+`test-backend-ops`; **no delivery path uses it** since the snapshot engine was deleted) and
+`ggml_gated_delta_net_ext(…, keep)` (upstream's replay form, the **delivery's only rollback engine** for the
+delta-net/KDA architectures) — with `[0] = K`, `[1] = n_pend`, `[2] = keep`.  The delivery's own `[3] =
+n_rs_batch` (r383..r416) went with the snapshot engine.  The Vulkan debug cloner clones whichever engine the op
+carries (a replay op owns `src[6..9]`).
 
 **Gate** `scripts/gate-glu-inplace.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`, `gate-fused-probe-splits.sh`,
 `gate-node-budget.sh`.
@@ -499,8 +501,8 @@ buffer guards), @d32768 (masked-V and the prefill staging bound), @a-n-t-0 (the 
 | 694 | `gated_delta_net_chunked.cu` | the f32 chunked-prefill kernel and its split-K body |
 | 467 | `ggml/src/ggml-cuda/gdn-conv.cu` | the direct conv kernel (it steps aside for the pre-scan) |
 | 375 | `ggml/src/ggml-cuda/gdn-conv-store.cu` | the conv-state store/rollback and the conv-state gather's deferral check |
-| 425 | `ggml/src/ggml-cuda/gated_delta_net.cu` | the op entry, the per-arch dispatch, the replay engine's args and input-cpy capture |
-| 57 | `gated_delta_net_chunked.cuh` | the chunked kernel's declarations (`n_rs_batch`, the thresholds) |
+| 425 | `ggml/src/ggml-cuda/gated_delta_net.cu` | the op entry, the per-arch dispatch, the replay engine's args and input-cpy capture, and the replay-capable chunked prefill (r417) |
+| 57 | `gated_delta_net_chunked.cuh` | the chunked kernel's declarations (the thresholds, the optional `state_in` a replay op passes) |
 | 46 | `ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu` | the arms' seam TU (the SSM conv-input fold, the pre-scan) — the rest of that TU is T4/T7 scaffolding |
 
 **Knobs** `GGML_CUDA_GDN_*` (chunked thresholds, the conv/store arms), `GGML_CUDA_FUSE_GDN_*` (the norm-gate,
@@ -814,19 +816,20 @@ every row of a ROUTED expert and the prefill is NaN (~1 start in 4).  It is allo
 hipDeviceMallocFinegrained)` on HIP, which is the one thing that fixes it (14/14 against ~1/4; `Uncached` still
 fails, a private buffer still fails), and which costs nothing off the reporter's platform: on gfx1201 + Linux the
 allocation is ordinary VRAM and the bitmap's access pattern is below the noise of its own launch.  `INVARIANTS.md`
-r407, `DIAGNOSTIC.md` §38.  **The GDN rollback seam is here** (re-base 261130, hop 2): `cparams` carries `n_rs_batch`
-_and_ upstream's `rs_replay`; both are threaded through the five memory-context constructors and the four
-`llama-model.cpp` call sites; `llama-graph`'s rs input carries the delivery's `s_copy_extra` beside upstream's
-`rep_n`/`rep_cols` (+ `set_extra_input`/`set_input_rep`); `rs_max` is swapped out under `if (!rs_replay)`.  The
-`LLAMA_RS_REPLAY` arm (read **once** as a value — a cached `getenv()` pointer is unsafe on Windows) gates
-upstream's architecture list, so **no hop may flip `rs_replay`'s default**: that is `TODO` #401's campaign.
-**The moved-out rollback bound is kept since r412** (PR #414): upstream #31669's `src_cell.rs_max = 0` is the
-complement of a copy upstream does and the delivery does not — `s_copy_extra` relocates the extra states' snapshot
-planes 1..`n_rs_seq` with their final state, keyed by the row the next ubatch reads, so the rule only refused legal
-rollbacks (`test-recurrent-state-depth` Phase C 15/15 fail -> 0; a 4-slot `--kv-unified` speculator server aborted in
-`common_context_seq_rm`).  `LLAMA_RS_MOVED_OUT_ROLLBACK=0` restores upstream's rule as the A/B arm, and **the bound
-and the relocation go together**: a future re-base that drops `s_copy_extra` must drop the bound with it
-(`INVARIANTS.md` r412).
+r407, `DIAGNOSTIC.md` §38.  **The GDN rollback seam is here, and since r417 it is ONE engine** (`TODO` #401): the
+delta-net/KDA architectures **replay** (upstream's `ggml_gated_delta_net_ext`, one state plane plus the pending
+columns), `cparams.rs_replay` is derived from `n_rs_seq > 0` + upstream's arch list with no switch, and the
+snapshot form with its `n_rs_batch` bound is deleted.  `llama-graph`'s rs input carries upstream's
+`rep_n`/`rep_cols` plus `s_copy_extra`; `rs_max` is swapped out under `if (!rs_replay)`.  **The SSM architectures
+keep upstream's K-snapshot form** (`ggml_ssm_scan(..., K)`: mamba/nemotron-h/dsv4/lfm/inkling2/plamo2), which is why
+the memory module keeps its `1 + n_rs_seq` planes, `rs_idx`, `rs_max` and `s_copy_extra` for `!rs_replay` — those are
+**not** the deleted engine.  **The moved-out rollback bound is kept since r412** (PR #414): upstream #31669's
+`src_cell.rs_max = 0` is the complement of a copy upstream does and the delivery does not — `s_copy_extra` relocates
+the extra states' snapshot planes 1..`n_rs_seq` with their final state, keyed by the row the next ubatch reads, so the
+rule only refused legal rollbacks (`test-recurrent-state-depth` Phase C 15/15 fail -> 0; a 4-slot `--kv-unified`
+speculator server aborted in `common_context_seq_rm`).  `LLAMA_RS_MOVED_OUT_ROLLBACK=0` is still the A/B arm and it
+now governs the **SSM form only**, and **the bound and the relocation go together**: a future re-base that drops
+`s_copy_extra` must drop the bound with it (`INVARIANTS.md` r412/r417).
 
 **Gate** `gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`,
 `gate-gather-mask.sh` (r407: the bitmap's memory type and the used test's answer-neutrality), `gate-kv-residency.sh`,

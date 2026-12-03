@@ -1,6 +1,15 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r411` (2026-12-02).**
+**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r417` (2026-12-03).**
+r417 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`2f4c28f4f1df283207b7f4721e8d9195d684c141`, default tip `f0c40af8`, base `81a22ceb7`): mechanical re-cut at the new
+default tree — the r417 change is the GDN rollback engine (`TODO` #401), which this artifact's hunks do not touch, and
+the patch applied strictly unchanged.  sha256 `318c7c492adf5ecc99f685fdf65a6f04ac217f46afd8f02b4d321bad35014e24`;
+producing tree `58979c9ac187836c8f41a7041eae42fba548b48e` alone and
+`6e023d6ee86c821b8a81843e36b66f57472e52a9` cumulative with `0101` (both re-verified by `scripts/validate-set.sh` check
+8 on every run).  Gate 47 (`scripts/gate-optional-build.sh`) was **not** re-run on this cut: the artifact's files are
+untouched by r417, so the previous PASS carries; re-run it on the cumulative tree before the next promotion attempt.
+r411 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 r411 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `376f078e60a619e32eb4d1b6763802548c5d11c8`, default tip `a1ae66544`, base `81a22ceb7`): mechanical re-cut, needed only
 because block `0011` grew (the two gemma4 decode fusions, PR #396) on top of r410's issue #415 -- this artifact patches

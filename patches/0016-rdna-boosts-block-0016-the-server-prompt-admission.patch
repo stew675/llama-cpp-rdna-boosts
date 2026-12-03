@@ -1,15 +1,15 @@
-From 38b702f581e25386c98cd749526f44276e36c5a0 Mon Sep 17 00:00:00 2001
+From e7e2c9d572df6205a48f79a8f7de1a7257587c68 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
 
 ---
- common/common.cpp                             |    6 +
+ common/common.cpp                             |   33 +-
  common/common.h                               |    2 +
  common/draft-reserve.cpp                      |    1 +
  common/draft-reserve.h                        |    1 +
  common/fit.cpp                                |    9 +
- common/speculative.cpp                        |    1 +
+ common/speculative.cpp                        |    2 +-
  common/speculative.h                          |    1 +
  ggml/include/ggml-backend.h                   |    3 +
  ggml/include/ggml-cuda.h                      |    1 +
@@ -65,34 +65,44 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  ggml/src/ggml-cuda/tq.cuh                     |    1 +
  ggml/src/ggml-cuda/unary.cu                   |    2 +
  ggml/src/ggml-cuda/wddm-mem.cu                |    1 +
- include/llama.h                               |    4 +
+ include/llama.h                               |    5 +-
  src/llama-arch.cpp                            |    2 +
  src/llama-context-mask.cpp                    |    1 +
- src/llama-context.cpp                         |   14 +
- src/llama-context.h                           |    1 +
+ src/llama-context-seams.cpp                   |   10 +-
+ src/llama-context.cpp                         |   52 +-
+ src/llama-context.h                           |    5 +-
+ src/llama-cparams.h                           |    3 +-
  src/llama-expert-gtt.cpp                      |   15 +
  src/llama-expert-tier.cpp                     |    6 +
  src/llama-ext.h                               |    1 +
+ src/llama-graph.cpp                           |   58 +-
+ src/llama-graph.h                             |    9 -
  src/llama-kv-cache.h                          |    3 +
  src/llama-kv-park.cpp                         |    1 +
  src/llama-kv-region.cpp                       |    6 +
  src/llama-lazy-reader.h                       |    3 +
  src/llama-loader-mlock.cpp                    |    7 +
- src/llama-memory-hybrid-idx.h                 |    1 +
- src/llama-memory-hybrid.h                     |    1 +
+ src/llama-memory-hybrid-idx.cpp               |    3 +-
+ src/llama-memory-hybrid-idx.h                 |    2 +-
+ src/llama-memory-hybrid-iswa.cpp              |    5 +-
+ src/llama-memory-hybrid-iswa.h                |    2 +-
+ src/llama-memory-hybrid.cpp                   |    2 -
+ src/llama-memory-hybrid.h                     |    2 +-
+ src/llama-memory-recurrent.cpp                |   23 +-
+ src/llama-memory-recurrent.h                  |    5 -
  src/llama-memory.h                            |    2 +
  src/llama-mmap.h                              |    1 +
  src/llama-model-loader.cpp                    |   15 +
  src/llama-model-loader.h                      |   14 +
- src/llama-model.cpp                           |    9 +
+ src/llama-model.cpp                           |   18 +-
  src/llama-model.h                             |    2 +
  src/llama-state-pipe.cpp                      |    1 +
- src/models/qwen4exp.cpp                       |    8 +
+ src/models/qwen4exp.cpp                       |   57 +-
  tests/test-backend-meta-plan.cpp              |    1 +
  tests/test-backend-ops.cpp                    |    5 +
  tests/test-llama-archs.cpp                    |    3 +
  tests/test-logits-width-probe.cpp             |    1 +
- tests/test-recurrent-state-depth.cpp          |    1 +
+ tests/test-recurrent-state-depth.cpp          |   49 +-
  tools/server/README.md                        |   20 +
  tools/server/server-common.cpp                |  354 ++++++
  tools/server/server-common.h                  |    8 +
@@ -102,10 +112,10 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  117 ++
  tools/server/server-slot-sched.h              |   35 +
  .../tests/unit/test_kv_keep_only_active.py    |   50 +
- 98 files changed, 3287 insertions(+), 1 deletion(-)
+ 108 files changed, 3384 insertions(+), 203 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
-index 05c971eff..dad73313d 100644
+index 05c971eff..72aa7ba56 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1346,6 +1346,7 @@ static common_draft_reserve common_draft_reserve_derive(const common_params & pa
@@ -134,7 +144,45 @@ index 05c971eff..dad73313d 100644
      // run the stock streaming path with NO arena -- exactly the class in the issue #214 report
      // (`the movable-boundary slab does NOT fit` + `moe_cache_disable_streaming`) -- and that cost the
      // copy-heavy win the wide draft gives off the arena (2x R9700 control: 67.6 wide vs 52.2 capped t/s).
-@@ -2136,6 +2140,7 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -1658,11 +1662,11 @@ common_init_result::common_init_result(common_params & params, bool model_only,
+     // `-sm layer` run answers 0 however `moe_cache_enabled()` happens to be set.)
+     //
+     // The deferral is free: nothing between here and the speculator's construction reads the draft length.
+-    // What must NOT be deferred is `cparams.n_rs_batch`, which stays the UNCLAMPED safety bound from
+-    // `common_context_params_to_llama` -- it is the correctness bound (the widest per-seq batch a partial
+-    // rollback can land in) and it floors the chunked-GDN threshold.  The slab's narrow (decode/verify)
+-    // reserve takes the band-limited width instead (`llama_context::verify_batch_width()`), so a live arena
+-    // still reserves for the clamped draft rather than for the wide one.
++    // What must NOT be deferred is `cparams.n_rs_seq` (the rollback depth, from
++    // `common_speculative::need_n_rs_seq()`): it is the correctness bound (the pending columns a partial
++    // rollback can land in, n_rs_seq + 1 per-seq tokens).  The slab's narrow (decode/verify) reserve takes
++    // the band-limited width instead (`llama_context::verify_batch_width()`), so a live arena still
++    // reserves for the clamped draft rather than for the wide one.
+ 
+     llama_context * lctx = llama_init_from_model(model, cparams);
+     llama_model_set_embeddings_layer_inp_preset(model, nullptr, 0); // only this context: not an MTP draft context made later
+@@ -1747,15 +1751,11 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+     //
+     // 1. correctness - recurrent rollback coverage.  A verify batch decodes n_max + 1 query rows
+     //    and a partial accept rolls the recurrent (chunked-GDN) state back into that same batch.
+-    //    The sequential GDN kernel writes n_rs_seq + 1 = n_max + 1 rollback snapshots, and the
+-    //    whole-batch chunked kernel threshold is floored at max(K, 16, n_rs_batch) with
+-    //    n_rs_batch = n_max + 1, so every verify batch runs the sequential kernel and restores
+-    //    snapshots it wrote.  The "16" in that floor is the constant the K-independent chunked
+-    //    path was built around (K <= 16, i.e. n_max <= 15); a deeper draft makes K the active
+-    //    floor and re-introduces the K-dependent prefill/verify boundary.  This bound is hard,
+-    //    which is why the clamp stays at 15.  (test-rs-depth, the deterministic snapshot sweep,
+-    //    is green for n_rs_seq 1..15 on qwen35 / dsv4 / kimi-k3 / qwen4exp, including deep
+-    //    drafts n_tokens = n_rs_batch > K.)
++    //    Since the replay port (TODO #401) the op keeps ONE state plus the pending columns of the
++    //    last ubatch, so a rollback is bounded by n_rs_seq + 1 = n_max + 1 per-seq tokens and a
++    //    batch outside 2..n_rs_seq + 1 is simply not a rollback target.  This bound is hard, which
++    //    is why the clamp stays at 15.  (test-recurrent-state-depth, the deterministic rollback
++    //    sweep, is green for n_rs_seq 1..15 on qwen35 / dsv4 / kimi-k3 / qwen4exp.)
+     //
+     // 2. greedy purity - kernel-family switches at 8 rows.  A verify wider than 8 rows changes
+     //    kernel family in more than one place: the HIP FA chooser switches from the tile kernel
+@@ -2136,6 +2136,7 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
  // Why here: `common_model_params_to_llama()` is the one funnel every tool (llama-cli, llama-server,
  // llama-bench, llama-batched-bench, llama-perplexity, ...) passes through AFTER `llama_backend_init()` has
  // registered the backends and BEFORE any model or context exists.  `common_init_from_params()` would not do:
@@ -142,7 +190,7 @@ index 05c971eff..dad73313d 100644
  static void common_apply_backend_options(const common_params & params) {
      if (params.wmma_verify == 0) {
          return;
-@@ -2199,6 +2204,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2199,6 +2200,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -150,6 +198,16 @@ index 05c971eff..dad73313d 100644
      mparams.load_mtp                    = params.load_mtp || params.speculative.has_mtp();
  
      return mparams;
+@@ -2223,9 +2225,6 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.n_ctx             = params.n_ctx;
+     cparams.n_seq_max         = params.n_parallel;
+     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+-    // the longest draft any enabled speculator can produce plus the sampled token; a speculative
+-    // verify batch with more tokens than this cannot be rolled back into
+-    cparams.n_rs_batch        = std::max(1, common_speculative_n_max(&params.speculative) + 1);
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+     cparams.n_batch           = params.n_batch;
 diff --git a/common/common.h b/common/common.h
 index fe0125055..9f1a4831a 100644
 --- a/common/common.h
@@ -263,10 +321,18 @@ index 1e85472d0..461e1572d 100644
              }
          }
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index ef7b0aa12..c6378c466 100644
+index ef7b0aa12..b18eb27f9 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -3884,6 +3884,7 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3875,7 +3875,6 @@ common_speculative_init_result::common_speculative_init_result(
+     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
+     //       the extra memory for small models is likely negligible?
+     cparams.n_rs_seq  = 0;
+-    cparams.n_rs_batch = 1;
+     cparams.ctx_other = ctx_tgt;
+ 
+     std::string model_path;
+@@ -3884,6 +3883,7 @@ common_speculative_init_result::common_speculative_init_result(
  
          // wip/slab-transient-absorption (step 4): `common_init_result` normally loads the draft model
          // before the target context, so the slab is sized from the free VRAM measured with it resident.
@@ -2529,10 +2595,10 @@ index 1751aa577..dc085fd60 100644
      // ggml_cuda_flash_attn_ext_get_f16_extra_data).  Every other backend keeps its allocation.
      const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 3bab30555..b7324894e 100644
+index f57c4ea37..167240f46 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
-@@ -614,6 +614,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
+@@ -607,6 +607,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
          // H * n_seqs of 5..7 is unmeasured and takes the sequential kernel.
          // This does NOT reintroduce the issue-#309 impurity: n_seqs is a property of the batch, not of a
          // speculator (a draft/verify batch on one sequence keeps n_seqs == 1), and n_rs_batch is not read
@@ -2541,7 +2607,7 @@ index 3bab30555..b7324894e 100644
          bool chunked_on = (chunked_env != 0);
  #if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
 diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked.cu
-index fdebdd13a..56d7be2a5 100644
+index 438b562da..828592040 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net_chunked.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net_chunked.cu
 @@ -60,6 +60,7 @@
@@ -2569,7 +2635,7 @@ index fdebdd13a..56d7be2a5 100644
          {
              const float4 * src = (const float4 *) (KQ_sc + KQ_off);
 diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
-index cec1e3500..0a49ef4a8 100644
+index cc982b42a..c0c22e741 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
 @@ -58,6 +58,7 @@
@@ -2581,7 +2647,7 @@ index cec1e3500..0a49ef4a8 100644
  
  #include "gated_delta_net_chunked.cuh"
 diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
-index 5ae9c79ae..192411a31 100644
+index f2aaa103b..eeee410e9 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
 @@ -59,6 +59,7 @@
@@ -7307,7 +7373,7 @@ index 1fe198b74..d5eac16e5 100644
  // 10.0.3661.0 on issue #278's box) refuses a pinned allocation at ~9.3 GiB of adapter shared (aperture)
  // usage even on a 64 GiB machine, latches the pinned tier off, and on that box spins two threads inside its
 diff --git a/include/llama.h b/include/llama.h
-index bee4d189e..b50890966 100644
+index bee4d189e..5ca3ad94b 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -223,9 +223,11 @@ extern "C" {
@@ -7330,7 +7396,15 @@ index bee4d189e..b50890966 100644
      };
  
      enum llama_context_type {
-@@ -513,6 +516,7 @@ extern "C" {
+@@ -431,7 +434,6 @@ extern "C" {
+         uint32_t n_ubatch;              // physical maximum batch size
+         uint32_t n_seq_max;             // max number of sequences (i.e. distinct states for recurrent models)
+         uint32_t n_rs_seq;              // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
+-        uint32_t n_rs_batch;            // largest per-seq batch that can be rolled back into (0 = n_rs_seq + 1) [EXPERIMENTAL]
+         uint32_t n_outputs_max;         // max outputs in a ubatch (0 = n_batch)
+         uint32_t n_outputs_max_per_seq; // max outputs per sequence (0 = n_outputs_max)
+         int32_t  n_threads;             // number of threads to use for generation
+@@ -513,6 +515,7 @@ extern "C" {
                                         // `--kv-region-pool`): 0 = off (default), non-zero = on.  The
                                         // attention KV becomes an authoritative pinned host MIRROR plus a
                                         // compact device pool of indexer pages the sparse QSA decode resolves
@@ -7363,8 +7437,37 @@ index 764e1b1e9..aaa6d50cd 100644
      const bool multiseq_packed = cparams.n_seq_max > 1 &&
              (kq_mask_multiseq_seen || !cparams.kq_mask_derived || kq_mask_kvs().empty() ||
               !llama_kv_cache::kq_mask_derived_multiseq_enabled());
+diff --git a/src/llama-context-seams.cpp b/src/llama-context-seams.cpp
+index 0cc0428c9..a087a7af9 100644
+--- a/src/llama-context-seams.cpp
++++ b/src/llama-context-seams.cpp
+@@ -2,7 +2,7 @@
+ //
+ //   sched_alt_select / sched_alt_for  block 09's second scheduler -- the one the host-resident MoE offload runs on
+ //                                     (`-ncmoe`/`-lme`), switched per ubatch by `process_ubatch`
+-//   verify_batch_width                the speculative verify width (block 12's `n_rs_batch`, band-limited)
++//   verify_batch_width                the speculative verify width (block 12's n_rs_seq + 1, band-limited)
+ //
+ // T7 split the DERIVED kq mask (block 05's `kq_mask_kvs`/`kq_mask_packed_reachable`) out into
+ // `src/llama-context-mask.cpp`, so each block's patch carries only its own code.  `verify_batch_width` stays
+@@ -94,9 +94,13 @@ uint32_t llama_context::verify_batch_width() const {
+     // TODO #96: see the declaration.  The band is queried live (not cached) on purpose: it is 0 once the
+     // slab declines or the arena is released, and the reserve probes below run after the first compute
+     // buffer (i.e. after that decision), so the answer here is the one the run will really issue.
++    // the rollback bound: one state plane plus the pending columns of the last ubatch, i.e. n_rs_seq + 1
++    // per-seq tokens (the delivery's replay engine, TODO #401; the snapshot engine's separate `n_rs_batch`
++    // bound is gone with it)
++    const uint32_t n_rollback = cparams.n_rs_seq + 1;
+     const int band = llama_model_moe_cache_band(&model);
+-    if (band > 1 && (uint32_t) band < cparams.n_rs_batch) {
++    if (band > 1 && (uint32_t) band < n_rollback) {
+         return (uint32_t) band;
+     }
+-    return cparams.n_rs_batch;
++    return n_rollback;
+ }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2eac967aa..f4ed59538 100644
+index 2eac967aa..d921f6492 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -238,6 +238,8 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
@@ -7376,7 +7479,40 @@ index 2eac967aa..f4ed59538 100644
  // Measured (Strix Halo, gfx1151, Qwen3.8 Flash-Next IQ4_NL, `--kv-unified`, ONE active slot, 15.5K depth):
  // plain decode `-c 32768` 11.0 t/s and 25 backend splits in the decode graph, against 32.5 t/s with
  // `LLAMA_KV_ROWS_DISABLE=1` and 32.5 t/s for `--no-kv-unified` (prefill unaffected); MTP `draft-mtp n3`
-@@ -691,6 +693,7 @@ llama_context::llama_context(
+@@ -535,25 +537,13 @@ llama_context::llama_context(
+         cparams.n_rs_seq = 0;
+     }
+ 
+-    // a rollback candidate decodes the sampled token plus a full draft, which can be longer than
+-    // the snapshot depth; never allow the bound to drop below the snapshot depth itself
+-    cparams.n_rs_batch = std::max(cparams.n_rs_seq + 1, params.n_rs_batch);
+-
+-    // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept
+-    // tokens before the new ones.
+-    //
+-    // THE DELIVERY SHIPS THE SNAPSHOT ENGINE, NOT THIS ONE (re-base 261130 decision D102 = option 1, the
+-    // maintainer's 2026-11-30 ruling): both are compiled, and `rs_replay` is false unless the A/B arm asks
+-    // for it, so `LLAMA_RS_REPLAY=1` is the only way to reach upstream's replay here.  That is the switch
+-    // the A/B owes, not an end-user option (`DIAGNOSTIC.md` §35), and moving the delivery onto replay is
+-    // its own campaign (`TODO` #401).  Upstream's architecture list is kept verbatim below -- if it grows,
+-    // this block is still the one that decides.
+-    // Read once as a value: a cached getenv() pointer is unsafe on Windows (the CRT buffer is reused).
+-    static const bool rs_replay_opt_in = [] {
+-        const char * env = getenv("LLAMA_RS_REPLAY");
+-        return env != nullptr && strcmp(env, "0") != 0;
+-    }();
+-    cparams.rs_replay = rs_replay_opt_in && cparams.n_rs_seq > 0 && (
++    // Delta-net rollback keeps ONE state and the inputs of the last ubatch; the gdn op replays the kept
++    // tokens before the new ones.  That is the delivery's only rollback engine (campaign TODO #401,
++    // measured on the delivery's own shapes: 4.5x less recurrent state than the snapshot engine it
++    // replaced, decode parity, prefill -1.4 %) -- the per-token snapshot form is gone, with its
++    // `n_rs_batch` bound, its `s_copy_extra` relocation and `LLAMA_RS_MOVED_OUT_ROLLBACK`.  Upstream's
++    // architecture list is kept verbatim below: if it grows, this block is the one that decides.
++    cparams.rs_replay = cparams.n_rs_seq > 0 && (
+             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+             model.arch == LLM_ARCH_CLOVER_MOE ||
+             // KDA
+@@ -691,6 +681,7 @@ llama_context::llama_context(
      // it.  For an M-RoPE model (Qwen3.x is IMROPE even for text) that is a batch carrying non-degenerate
      // 2-D positions, i.e. an image/audio chunk from a multimodal projector.  Two signals decide it:
      //   * `params.pos_2d` - the caller declares that 2-D positions can reach this context (`common` sets
@@ -7384,7 +7520,15 @@ index 2eac967aa..f4ed59538 100644
      //     never has to grow later;
      //   * `kq_mask_pos_2d_seen` - latched in decode() when a 2-D batch actually arrives from a caller that
      //     did not declare it, which forces one re-reserve with the packed mask.
-@@ -1221,6 +1224,7 @@ llama_context::llama_context(
+@@ -932,7 +923,6 @@ llama_context::llama_context(
+     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
+     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
+     LLAMA_LOG_INFO("%s: n_rs_seq              = %u\n",   __func__, cparams.n_rs_seq);
+-    LLAMA_LOG_INFO("%s: n_rs_batch            = %u\n",   __func__, cparams.n_rs_batch);
+     LLAMA_LOG_INFO("%s: rs_replay             = %s\n",   __func__, cparams.rs_replay ? "true" : "false");
+     LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
+     LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
+@@ -1221,6 +1211,7 @@ llama_context::llama_context(
          // wip/first-prefill-latency: reserve the wide prefill work region in the slab BEFORE the MoE
          // cache's priming sizing (during the warmup) places the arena.  `sched_reserve` has just measured
          // the widest compute layout, so its largest compute buffer is the wide view; pinning that much
@@ -7392,7 +7536,7 @@ index 2eac967aa..f4ed59538 100644
          // will use, instead of taking it and being evicted back on the first request.
          if (!model.moe_host_expert_bytes.empty()) {
              size_t wide_bytes = 0;
-@@ -1312,6 +1316,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -1312,6 +1303,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              // the probe graph could not be built or does not fit the scheduler's per-tensor tables.  Nothing
              // was verified, so the fused op is disabled (its unfused path is the reference); the reserve
              // that follows this probe reports the model's own graph as a hard failure if that does not fit
@@ -7400,7 +7544,7 @@ index 2eac967aa..f4ed59538 100644
              LLAMA_LOG_WARN("%s: %s: the probe graph could not be reserved, set to disabled\n", func, probe.name);
              enabled = false;
              return;
-@@ -1541,6 +1546,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -1541,6 +1533,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
  //     depends on the *cache* rather than only on the batch - which is why the decode() latch exists.
  //   * alibi, which encodes a *value* (the distance) rather than a predicate.
  // Every other reason the derived form is skipped is already covered without this predicate:
@@ -7408,7 +7552,7 @@ index 2eac967aa..f4ed59538 100644
  //     branch at all, so their reserve graph already holds the packed mask;
  //   * alibi, a multi-stream KV cache and a disabled flash attention disable the derived form globally
  //     (resolve_fused_ops()'s probe), so those reserves are packed anyway - the alibi term above is
-@@ -1549,11 +1555,13 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -1549,11 +1542,13 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
  //     pads to at least 256 cells, so the stride gate always holds (verified on gfx1100 with a
  //     text-only append at an off-stride position: every prefill graph logged DERIVED);
  //   * a `n_tokens <= 8` batch, and a multi-sequence batch of at most KQ_DERIVED_MULTISEQ_MIN_TOKENS (32)
@@ -7422,7 +7566,52 @@ index 2eac967aa..f4ed59538 100644
  void llama_context::sched_new(const sched_params & params) {
      // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
      if (sched && params.can_reuse(sched_params_cur)) {
-@@ -4681,6 +4689,8 @@ private:
+@@ -2731,7 +2726,7 @@ bool llama_context::set_adapter_cvec(
+ 
+     // OPEN 2: how much wider than the last settled narrow layout the live work region must be before the
+     // compute reserve is dropped and re-reserved.  A material difference only -- the narrow layout varies a
+-    // little between a 1-token decode and an `n_rs_batch`-token verify pass, and dropping for that would
++    // little between a 1-token decode and an `n_rs_seq + 1`-token verify pass, and dropping for that would
+     // thrash the layout every token.  The real cases are GiBs (a 6.75 GiB wide reserve vs a ~1 GiB narrow
+     // one), so 512 MiB is comfortably below anything worth reclaiming.
+     static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
+@@ -2799,7 +2794,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     };
+     bool drop_now = false;
+     // The work region actually observed before the drop.  The reference must be at least this: the narrow
+-    // layout varies with the graph (the MTP decode/verify graph is wider than the `n_rs_batch` reserve the
++    // layout varies with the graph (the MTP decode/verify graph is wider than the `n_rs_seq + 1` reserve the
+     // drop re-creates), and recording only the post-reserve size made every following pass look
+     // "materially wider" -- one drop per decode step, each evicting the band from the arena.
+     size_t drop_observed = 0;
+@@ -2816,7 +2811,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             const auto it = slab_narrow_boundary.find(kv.first);
+             const size_t was = it == slab_narrow_boundary.end() ? 0 : it->second;
+             // A material difference only: the narrow layout varies a little between a 1-token and a
+-            // `n_rs_batch`-token verify pass, and dropping for that would thrash the layout every token.
++            // `n_rs_seq + 1`-token verify pass, and dropping for that would thrash the layout every token.
+             // A wide -> narrow transition ALWAYS drops.  `slab_narrow_boundary` is recorded as
+             // `max(re-reserved narrow, drop_observed)`, and at a prefill -> decode transition
+             // `drop_observed` is the WIDE prefill region, so an equally-wide SECOND prefill would compare
+@@ -2920,7 +2915,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         // can pin its narrow floor AHEAD of the cache's deferred sizing (which runs later in this same pass).
+         // `split_only` + a `sizes` array is a size-only reserve (no allocation); the real reserve follows.
+         // TODO #96: the width is the band-limited one (`verify_batch_width`), so a live arena reserves for
+-        // the clamped draft while `n_rs_batch` stays the unclamped correctness bound.
++        // the clamped draft while the rollback bound (`n_rs_seq + 1`) stays the unclamped one.
+         const uint32_t n_verify = verify_batch_width();
+         {
+             size_t narrow_sizes[16] = {0};
+@@ -2977,7 +2972,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         // Record the work region's size AFTER the narrow re-reserve: that is the steady state this workload
+         // settled on, and the value the next pass is compared against.  Take the MAX with the region
+         // actually observed before the drop, because the re-reserve here is not the widest narrow graph
+-        // (`n_rs_batch` vs the MTP decode/verify layout).
++        // (`n_rs_seq + 1` vs the MTP decode/verify layout).
+         for (const auto & kv : model.moe_host_expert_bytes) {
+             const size_t cur = ggml_backend_dev_slab_work_size(kv.first);
+             const size_t settled = std::max(cur, drop_observed);
+@@ -4681,6 +4676,8 @@ private:
  // as async copies into one reused pinned staging area, synchronize each backend once, and copy to the caller's
  // buffer on the host.  Restores are batched the same way through the same stage (llama_io_read_host, below;
  // LLAMA_STATE_ASYNC_READ=0 keeps their per-tensor synchronous sets).  States above LLAMA_STATE_ASYNC_MAX_MIB (default
@@ -7431,7 +7620,7 @@ index 2eac967aa..f4ed59538 100644
  // Fold (r96, PR #189): the staging buffer (`state_stage`) is kept by the context across saves and rounded up to
  // 16 MiB, so a context holds the checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory
  // for its lifetime.  It is ONE buffer per context, so state saves and restores on the same context must not run
-@@ -4706,6 +4716,7 @@ static bool llama_state_async_enabled(size_t total) {
+@@ -4706,6 +4703,7 @@ static bool llama_state_async_enabled(size_t total) {
  // the next group's pack never overwrites a range a queued copy still reads; the SAVE side records one event per
  // (backend, group) AFTER that group's copies are queued and synchronizes it before the group is copied out (an
  // event re-recorded for a later group would move past the earlier one, hence one event per group); and a
@@ -7439,7 +7628,7 @@ index 2eac967aa..f4ed59538 100644
  // the single `llama_state_sync_all` path, exactly as before.  The restore side needs no events: it queues each
  // group's `set_async` and keeps the one-per-backend sync at the end.
  static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & sizes, size_t total) {
-@@ -4742,6 +4753,7 @@ static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & s
+@@ -4742,6 +4740,7 @@ static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & s
  //     the threads are where this box's win is and the streaming stores are free; three or more threads lose to two
  //     on a dual-channel DDR5 controller.
  // The copy is per group (see llama_state_pipe_groups), and the group loop stays the caller's: a group's device
@@ -7447,7 +7636,7 @@ index 2eac967aa..f4ed59538 100644
  // LLAMA_STATE_COPY_THREADS: 0 = the pre-r152 path (one plain memcpy per piece), 1 = streaming stores on one
  // thread, N = streaming stores on N threads (default 2).  States below 16 MiB keep the plain copy: the whole copy
  // is then a few hundred us and a thread hand-off costs more than it saves.
-@@ -4866,6 +4878,7 @@ struct llama_state_copy_job {
+@@ -4866,6 +4865,7 @@ struct llama_state_copy_job {
  // (~100 MB/s) against 21.9/38.9 ms for the same bytes over the host path.  Queue one band of pieces through the
  // context's pinned state stage and synchronize once per band instead: 14.7/17.2 ms, i.e. 150x, and the
  // single-device arm (which copies on the device and never reaches this) is unchanged at 3.0/3.2 ms.
@@ -7455,7 +7644,7 @@ index 2eac967aa..f4ed59538 100644
  // STAGE_MIB=0 which is the A/B arm).
  static bool llama_state_copy_staged(llama_context * lctx, const std::vector<llama_state_copy_job> & jobs) {
      static const size_t band_max = [] {
-@@ -4946,6 +4959,7 @@ static bool llama_state_copy_window_ok(const ggml_tensor * t, size_t off, size_t
+@@ -4946,6 +4946,7 @@ static bool llama_state_copy_window_ok(const ggml_tensor * t, size_t off, size_t
  }
  
  // whether a copy into `buf` has to be staged: the destination cannot copy on device (the meta backend), so
@@ -7463,18 +7652,47 @@ index 2eac967aa..f4ed59538 100644
  static bool llama_state_copy_bounces(ggml_backend_buffer_t buf) {
      ggml_backend_dev_t dev = buf != nullptr ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
      return dev != nullptr && ggml_backend_dev_is_meta(dev);
+@@ -6735,7 +6736,6 @@ llama_context_params llama_context_default_params() {
+         /*.n_ubatch                    =*/ 512,
+         /*.n_seq_max                   =*/ 1,
+         /*.n_rs_seq                    =*/ 0,
+-        /*.n_rs_batch                  =*/ 0,
+         /*.n_outputs_max               =*/ 0,
+         /*.n_outputs_max_per_seq       =*/ 1,
+         /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 71d15055c..3eb07ba04 100644
+index 71d15055c..082361525 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -370,6 +370,7 @@ public:
+@@ -366,11 +366,12 @@ public:
+     bool kq_mask_packed_reachable() const;
+ 
+     // TODO #96: the width of the decode/verify layout the slab must keep always-resident.
+-    // `cparams.n_rs_batch` is the CORRECTNESS bound (the widest per-seq batch a partial rollback can land
++    // `cparams.n_rs_seq + 1` is the CORRECTNESS bound (the widest per-seq batch a partial rollback can land
      // in) and is set from the UNCLAMPED speculator config, because whether the draft may stay wide is
      // decided after the context exists.  The layout this run will actually issue is capped by the MoE
      // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
+-    // forbids.  Returns `cparams.n_rs_batch` when there is no band (no arena: nothing to reserve for).
 +    // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
-     // forbids.  Returns `cparams.n_rs_batch` when there is no band (no arena: nothing to reserve for).
++    // forbids.  Returns `cparams.n_rs_seq + 1` when there is no band (no arena: nothing to reserve for).
      uint32_t verify_batch_width() const;
  
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 5f824e259..b3c6a00c1 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -14,8 +14,7 @@ struct llama_cparams {
+     uint32_t n_ubatch;
+     uint32_t n_seq_max;
+     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
+-    uint32_t n_rs_batch;      // largest per-seq batch that can be rolled back into (0 = n_rs_seq + 1)
+-    bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
++    bool     rs_replay;       // rollback replays the kept pending tokens (one state plane; n_rs_seq + 1 per seq)
+                               // (off by default in this delivery: D102 option 1 keeps the snapshot engine live,
+                               //  the replay engine is reachable through LLAMA_RS_REPLAY=1, TODO #401)
+     uint32_t n_outputs_max;   // max outputs supported by the context
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
 index 5e82bce9f..8367a25e3 100644
 --- a/src/llama-expert-gtt.cpp
@@ -7636,6 +7854,95 @@ index dbe0f8491..46b72576d 100644
  // the KV's bytes.  No batch ever runs on such a context.
  LLAMA_API void llama_kv_region_set_probe(bool on);
  
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 4b9a2cb6a..b9e6da4de 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4476,57 +4476,13 @@ void llm_graph_context::build_conv_state_store(
+         return;
+     }
+ 
+-    // [TAG_RECURRENT_ROLLBACK_SPLITS]
+-    // this logic assumes that the last (n_rs_seq + 1) tokens of a sequence in a batch are inside
+-    //   the same ubatch, which `split_equal()` guarantees via its n_keep_tail argument
+-    // a rollback of k tokens reads slot k, and the memory allows k < n only (see rs_max), so slots from n on are left unwritten
+-    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
+-    const int64_t Kw = std::min(n, K);
+-
+-    // the slot order {K-1, ..., 0} is identical for EVERY conv layer of a graph and never depends on
+-    // the ubatch, so it is built ONCE per (graph, device) and each layer takes its own tail
+-    // {Kw-1, ..., 0} as a view of it (a view is not a graph node).  Built per layer instead -- as
+-    // upstream does -- it is arange + scale_bias + cast per conv layer, i.e. 3 nodes and 3 launches
+-    // per layer per graph: 144 nodes of 1268 in the dense-27B MTP verify graph, ~11 % of the graph,
+-    // spent rebuilding a 4-element constant.  Measured on gfx1201 (issue #291): the verify graph's
+-    // dispatch entry count and GPU time both rise with it, and the loss is per LAUNCH, so it is worst
+-    // where a launch is expensive (GGML_CUDA_DISABLE_GRAPHS=1, and Windows).
+-    // The device is the one the conv state itself lives on: sharing across devices would turn every
+-    // consumer on another device into a cross-device copy of the index.
+-    ggml_backend_buffer_type_t slot_rev_buft = s->buffer != nullptr ? ggml_backend_buffer_get_type(s->buffer) : nullptr;
+-    ggml_tensor * s_slot_rev = nullptr;
+-    if (share_slot_rev) {
+-        auto it = s_slot_rev_cache.find(slot_rev_buft);
+-        if (it != s_slot_rev_cache.end()) {
+-            s_slot_rev = it->second;
+-        }
+-    }
+-    if (s_slot_rev == nullptr) {
+-        s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+-        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+-        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+-        cb(s_slot_rev, "s_slot_rev", -1);
+-        if (share_slot_rev) {
+-            s_slot_rev_cache[slot_rev_buft] = s_slot_rev;
+-        }
+-    }
+-
+-    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+-
+-    // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
+-    // consecutive windows start one element apart, so they overlap
+-    ggml_tensor * windows = ggml_view_4d(ctx0, conv_x,
+-            n_cols, Kw, channels, n_seqs,
+-            ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
+-            ggml_row_size(conv_x->type, n - (Kw - 1)));
+-
+-    // [n_cols, slot, channel, seq] view of the cells of this ubatch
+-    ggml_tensor * slots = ggml_view_4d(ctx0, s,
+-            n_cols, K, channels, n_seqs,
+-            (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
+-            cell_offs);
+-
+-    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
++    // The delta-net GDN family no longer reaches this function with a rollback depth: a non-zero
++    // `n_rs_seq` there means the replay engine (build_conv_state_replay), whose conv history row holds the
++    // window plus the pending columns and needs no per-slot windows.  The deleted snapshot form wrote
++    // K = n_rs_seq + 1 rollback windows of the conv input into index-addressed slots here, with the
++    // per-graph `s_slot_rev` constant and a SET_ROWS (TODO #401).  A depth-0 context returns above.
++    GGML_UNUSED(n_cols);
++    GGML_UNUSED(offs);
+ }
+ 
+ ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 9b739f3ae..224f9a075 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1215,15 +1215,6 @@ struct llm_graph_context {
+ 
+     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
+ 
+-    // build_conv_state_store: the rollback slot order is a graph constant, so it is built once per
+-    // (graph, device) instead of once per conv layer.  `share_slot_rev` is the kill switch
+-    // (LLAMA_SHARE_SLOT_REV=0 restores the per-layer chain, for an A/B or a bisect).
+-    const bool share_slot_rev = [] {
+-        const char * e = getenv("LLAMA_SHARE_SLOT_REV");
+-        return e == nullptr || atoi(e) != 0;
+-    }();
+-    mutable std::map<ggml_backend_buffer_type_t, ggml_tensor *> s_slot_rev_cache;
+-
+     const llama_adapter_cvec     * cvec;
+     const llama_adapter_loras    * loras;
+     const llama_memory_context_i * mctx;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
 index 42af92ca6..dc1538c25 100644
 --- a/src/llama-kv-cache.h
@@ -7770,11 +8077,40 @@ index d5ec13a77..1a392e94b 100644
      // from disk.  Measured (Qwen3.8-Flash-Next GSQ-RCO-IQ3_S, 2 devices `-sm tensor -ncmoe 48`, `-p 512`):
      // `mlock` 1070-1282 t/s with a 13 t/s rep in one run and `MemAvailable` bottoming at 1.0 GiB (VmRSS
      // 76.1 GiB); `mlockr` 1250-1286 t/s flat, every rep.  `-lzm off` is the other stable arm (1263-1296).
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index affe42c95..caf56fc41 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -60,7 +60,6 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+                             /* common */
+                  uint32_t   n_seq_max,
+                  uint32_t   n_rs_seq,
+-                 uint32_t   n_rs_batch,
+                  bool       rs_replay,
+                      bool   offload,
+                      bool   unified,
+@@ -75,7 +74,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+         no_alloc,
+         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
+         type_r, type_s, rs_size,
+-        n_seq_max, n_rs_seq, n_rs_batch, rs_replay, offload, unified,
++        n_seq_max, n_rs_seq, rs_replay, offload, unified,
+         filter_attn, filter_recr, kv_pool, kv_pool_cells),
+     hparams_idx(model.hparams),
+     mem_idx(filter_idx == nullptr ? nullptr : [&] {
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index ec794d754..5b856d115 100644
+index ec794d754..b4d1d8a02 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
-@@ -42,6 +42,7 @@ public:
+@@ -33,7 +33,6 @@ public:
+                             /* common */
+                  uint32_t   n_seq_max,
+                  uint32_t   n_rs_seq,
+-                 uint32_t   n_rs_batch,
+                  bool       rs_replay,
+                      bool   offload,
+                      bool   unified,
+@@ -42,6 +41,7 @@ public:
      const layer_filter_cb & filter_recr,
                              /* the indexer cache exists only if this is given */
      const layer_filter_cb & filter_idx,
@@ -7782,17 +8118,160 @@ index ec794d754..5b856d115 100644
                       bool   kv_pool = false,
                       int32_t kv_pool_cells = 0);
  
+diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
+index 716b25116..af53cd52a 100644
+--- a/src/llama-memory-hybrid-iswa.cpp
++++ b/src/llama-memory-hybrid-iswa.cpp
+@@ -25,7 +25,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
+                             /* common */
+                  uint32_t   n_seq_max,
+                  uint32_t   n_rs_seq,
+-                 uint32_t   n_rs_batch,
++                     bool   rs_replay,
+                      bool   offload,
+                      bool   unified,
+                             /* layer filters */
+@@ -60,8 +60,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
+         rs_size,
+         n_seq_max,
+         n_rs_seq,
+-        n_rs_batch,
+-        false,          // rs_replay: the delivery keeps the snapshot engine (D102)
++        rs_replay,
+         filter_recr == nullptr ?
+             [&](int32_t il) { return hparams.is_recr(il); }
+             : filter_recr
+diff --git a/src/llama-memory-hybrid-iswa.h b/src/llama-memory-hybrid-iswa.h
+index a8026ba8f..482fb5ee7 100644
+--- a/src/llama-memory-hybrid-iswa.h
++++ b/src/llama-memory-hybrid-iswa.h
+@@ -35,7 +35,7 @@ public:
+                             /* common */
+                  uint32_t   n_seq_max,
+                  uint32_t   n_rs_seq,
+-                 uint32_t   n_rs_batch,
++                     bool   rs_replay,
+                      bool   offload,
+                      bool   unified,
+                             /* layer filters */
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index 1881dc1d1..72a266352 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -25,7 +25,6 @@ llama_memory_hybrid::llama_memory_hybrid(
+                             /* common */
+                  uint32_t   n_seq_max,
+                  uint32_t   n_rs_seq,
+-                 uint32_t   n_rs_batch,
+                  bool       rs_replay,
+                      bool   offload,
+                      bool   unified,
+@@ -69,7 +68,6 @@ llama_memory_hybrid::llama_memory_hybrid(
+         rs_size,
+         n_seq_max,
+         n_rs_seq,
+-        n_rs_batch,
+         rs_replay,
+         filter_recr == nullptr ?
+             [&](int32_t il) { return hparams.is_recr(il); }
 diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
-index e1d99003c..f44fc4f0c 100644
+index e1d99003c..01a052817 100644
 --- a/src/llama-memory-hybrid.h
 +++ b/src/llama-memory-hybrid.h
-@@ -42,6 +42,7 @@ public:
+@@ -35,13 +35,13 @@ public:
+                             /* common */
+                  uint32_t   n_seq_max,
+                  uint32_t   n_rs_seq,
+-                 uint32_t   n_rs_batch,
+                  bool       rs_replay,
+                      bool   offload,
+                      bool   unified,
                              /* layer filters */
      const layer_filter_cb & filter_attn = nullptr,
      const layer_filter_cb & filter_recr = nullptr,
 +    // wip/kv-residency (TODO #118) B-A: the attention cache may take the attendance pool
                       bool   kv_pool     = false,
                       int32_t kv_pool_cells = 0);
+ 
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 68dbe339d..e1ca591c6 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -28,7 +28,6 @@ llama_memory_recurrent::llama_memory_recurrent(
+                  uint32_t   mem_size,
+                  uint32_t   n_seq_max,
+                  uint32_t   n_rs_seq,
+-                 uint32_t   n_rs_batch,
+                  bool       rs_replay,
+     const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
+     const int32_t n_layer = hparams.n_layer();
+@@ -37,9 +36,8 @@ llama_memory_recurrent::llama_memory_recurrent(
+     size = mem_size;
+     used = 0;
+ 
+-    this->n_rs_seq   = n_rs_seq;
+-    this->n_rs_batch = n_rs_batch > 0 ? n_rs_batch : n_rs_seq + 1;
+-    this->rs_replay  = rs_replay && n_rs_seq > 0;
++    this->n_rs_seq  = n_rs_seq;
++    this->rs_replay = rs_replay && n_rs_seq > 0;
+     rs_idx.assign(n_seq_max, 0);
+ 
+     cells.clear();
+@@ -206,16 +204,10 @@ void llama_memory_recurrent::clear(bool data) {
+     std::fill(rs_idx.begin(), rs_idx.end(), 0);
+ }
+ 
+-// LLAMA_RS_ROLLBACK_DEBUG=1: instrumentation for the recurrent rollback boundary (the RSMTP lines below).  Read
+-// ONCE: seq_rm() and prepare() run on every speculative step, and getenv() is slow on Windows (issue #273).
+-static bool rs_rollback_debug() {
+-    static const bool debug = getenv("LLAMA_RS_ROLLBACK_DEBUG") != nullptr;
+-    return debug;
+-}
+-
+ // LLAMA_RS_MOVED_OUT_ROLLBACK=0: find_slot() drops the rollback bound of a cell it moves out of the ubatch's range in the
+ // snapshot form (upstream #31669's rule, the r400..r411 behaviour).  Default on: the bound stays, because build_rs
+-// relocates that cell's snapshot planes with its final state (s_copy_extra).  Read once, as above.
++// relocates that cell's snapshot planes with its final state (s_copy_extra).  The delta-net GDN family no longer uses
++// this form at all (it replays, campaign TODO #401); the SSM archs (ggml_ssm_scan's K form) still do.
+ static bool rs_moved_out_rollback() {
+     static const bool on = [] {
+         const char * e = getenv("LLAMA_RS_MOVED_OUT_ROLLBACK");
+@@ -224,6 +216,13 @@ static bool rs_moved_out_rollback() {
+     return on;
+ }
+ 
++// LLAMA_RS_ROLLBACK_DEBUG=1: instrumentation for the recurrent rollback boundary (the RSMTP lines below).  Read
++// ONCE: seq_rm() and prepare() run on every speculative step, and getenv() is slow on Windows (issue #273).
++static bool rs_rollback_debug() {
++    static const bool debug = getenv("LLAMA_RS_ROLLBACK_DEBUG") != nullptr;
++    return debug;
++}
++
+ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+     uint32_t new_head = size;
+ 
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index 2a55a84d7..6aa71ff8b 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -25,7 +25,6 @@ public:
+                      uint32_t   mem_size,
+                      uint32_t   n_seq_max,
+                      uint32_t   n_rs_seq,
+-                     uint32_t   n_rs_batch,
+                      bool       rs_replay,
+         const layer_filter_cb & filter);
+ 
+@@ -76,10 +75,6 @@ public:
+     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
+     uint32_t n_rs_seq = 0;
+ 
+-    // largest per-seq batch that can be rolled back into; batches above this bound cannot be
+-    // speculative verify batches, so their rollback snapshots are never read
+-    uint32_t n_rs_batch = 0;
+-
+     // per-seq rollback index
+     std::vector<uint32_t> rs_idx;
  
 diff --git a/src/llama-memory.h b/src/llama-memory.h
 index ac33b9f22..395c0a5c2 100644
@@ -8014,7 +8493,7 @@ index 7eb1d3601..b2092652e 100644
          std::set<std::string>                  tensors;
          // tensors read into a private host buffer (not served from the mapping)
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index e8caad964..488c7d8a3 100644
+index e8caad964..9345a857a 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1091,6 +1091,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
@@ -8062,6 +8541,57 @@ index e8caad964..488c7d8a3 100644
      // `load_all_data`), so the placement is only readable afterwards -- the same point the tier census uses.
      check_host_expert_split_shares();
  
+@@ -3702,7 +3711,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                     /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                     /* n_seq_max         */ cparams.n_seq_max,
+                     /* n_rs_seq          */ cparams.n_rs_seq,
+-                    /* n_rs_batch        */ cparams.n_rs_batch,
+                     /* rs_replay         */ cparams.rs_replay,
+                     /* offload           */ cparams.offload_kqv,
+                     /* unified           */ cparams.kv_unified,
+@@ -3938,7 +3946,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                         /* n_seq_max         */ cparams.n_seq_max,
+                         /* n_rs_seq          */ cparams.n_rs_seq,
+-                        /* n_rs_batch        */ cparams.n_rs_batch,
+                         /* rs_replay         */ cparams.rs_replay,
+                         /* offload           */ cparams.offload_kqv,
+                         /* unified           */ cparams.kv_unified,
+@@ -3960,8 +3967,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             std::max((uint32_t) 1, cparams.n_seq_max),
+                             cparams.n_seq_max,
+                             cparams.n_rs_seq,
+-                            cparams.n_rs_batch,
+-                            false,
++                            false,          // rs_replay: the SSM archs keep upstream's K-snapshot form
+                             nullptr);
+                 } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
+                     // The main difference between hybrid architectures is the
+@@ -4036,7 +4042,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,
+-                            /* n_rs_batch        */ cparams.n_rs_batch,
++                            /* rs_replay         */ cparams.rs_replay,
+                             /* offload           */ cparams.offload_kqv,
+                             /* unified           */ cparams.kv_unified,
+                             /* filter_attn       */ std::move(filter_attn),
+@@ -4057,7 +4063,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,
+-                            /* n_rs_batch        */ cparams.n_rs_batch,
+                             /* rs_replay         */ cparams.rs_replay,
+                             /* offload           */ cparams.offload_kqv,
+                             /* unified           */ cparams.kv_unified,
+@@ -4081,7 +4086,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,
+-                            /* n_rs_batch        */ cparams.n_rs_batch,
+                             /* rs_replay         */ cparams.rs_replay,
+                             /* offload           */ cparams.offload_kqv,
+                             /* unified           */ cparams.kv_unified,
 diff --git a/src/llama-model.h b/src/llama-model.h
 index 36f593e4c..84dd66dfc 100644
 --- a/src/llama-model.h
@@ -8088,10 +8618,10 @@ index 55002df6a..d85b819a3 100644
          // shape r379-wip measured at 313 ms of enqueue, and what wip/state-stage-per-device/ replaces with one
          // region per device (so this line is also how the new path proves it ran).
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 9d992ff55..1686e1545 100644
+index 9d992ff55..77b36ba63 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -45,6 +45,7 @@ static constexpr int64_t HC_BF16_MAX_TOKENS = 16;
+@@ -45,11 +45,12 @@ static constexpr int64_t HC_BF16_MAX_TOKENS = 16;
  
  // The same band for the QSA decode arm policy: the "dense decode below the arch crossover"
  // arm must not be gated on n_tokens == 1, or a W=1 decode and a W=(--spec-draft-n-max + 1)
@@ -8099,6 +8629,12 @@ index 9d992ff55..1686e1545 100644
  // selection) and the greedy stream diverges - measured 2026-09-11 with an arm trace: at
  // n_kv = 2304 > width = indexer_top_k + r - 1 = 2051 the plain run took the dense arm and
  // the verify the sparse one from the first decode graph on.  Prefill (n_tokens >> the band)
+ // keeps the sparse selection (the arch policy: "prefill is untouched, QSA always").
+-// The effective band is extended to the widest speculative verify batch (cparams.n_rs_batch,
++// The effective band is extended to the widest rollback (n_rs_seq + 1 per-seq tokens,
+ // i.e. common_speculative_n_max() + 1) in build_layer_attn: this constant is only the
+ // no-speculation floor.  With --spec-draft-n-max clamped at 7 the verify is <= 8 tokens and
+ // the floor covers it, but a deeper draft (n_max > 7, LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0) makes
 @@ -704,6 +705,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
                  /*budget*/     ml.lazy.managed_budget,
              });
@@ -8131,15 +8667,29 @@ index 9d992ff55..1686e1545 100644
      // every pass.  The attention still reads the mask (qwen4exp_want_derived_vis keeps its own
      // n_tokens > 1 gate), so this changes the top-k only.
      const bool vis_supported = dbias_mode != 0 && qwen4exp_derived_vis_enabled() &&
-@@ -2787,6 +2792,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -2597,7 +2602,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
+     ggml_tensor * top_k_kv = nullptr;
+     if (qsa_sparse && mctx_cur->has_kv_pool()) {
+-        const int64_t pool_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_batch);
++        const int64_t pool_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
+         if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
+             top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
+             ggml_build_forward_expand(gf, top_k_kv);
+@@ -2787,16 +2792,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
              const int64_t env = qsa_env_tokens("LLAMA_QSA_DENSE_PREFILL_UNTIL");
              return env >= 0 ? env : 0;
          }();
 +        // the dense decode band and the verify width: a speculative verify batch must take the
          // dense decode arm whenever the W=1 decode does (see QSA_DECODE_BAND above).  The widest
-         // batch that can be a verify is cparams.n_rs_batch (the rollback bound = the longest
+-        // batch that can be a verify is cparams.n_rs_batch (the rollback bound = the longest
++        // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
          // enabled draft + 1), so the effective band is at least that wide; it is 1 without
-@@ -2797,6 +2803,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         // speculation, which leaves the plain QSA_DECODE_BAND in charge.
+-        const int64_t qsa_decode_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_batch);
++        const int64_t qsa_decode_band = std::max<int64_t>(QSA_DECODE_BAND, (int64_t) cparams.n_rs_seq + 1);
+         if (shortcut && n_kv <= width) {
+             build_qsa_store_k(mctx_hyb, cur, il);
          } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
                     !qwen4exp_kv_streams(mctx_hyb, n_kv)) {
              // arch policy gate: dense decode below the crossover depth (store keys only).
@@ -8155,6 +8705,62 @@ index 9d992ff55..1686e1545 100644
              // the same arm; a prefill chunk is > the band by definition (a chunk <= the band
              // cannot be distinguished from a verify batch - that is the point).
              build_qsa_store_k(mctx_hyb, cur, il);
+@@ -3319,7 +3327,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+         int64_t              state_cols,
+         int64_t              channels,
+         int                  il) {
+-    // upstream's replay engine (off by default here: D102, TODO #401)
++    // a rollback depth means the replay engine (the delivery's only one, TODO #401)
+     if (cparams.rs_replay) {
+         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
+     }
+@@ -3345,31 +3353,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+ 
+     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
+ 
+-    // [TAG_RECURRENT_ROLLBACK_SPLITS] keep the last state_cols columns once per rollback slot,
+-    // slot s ending s tokens earlier so a rollback of s tokens reads a history that never saw them
++    // no rollback depth (no speculator): one state row, one tail write
+     const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
+-    const uint32_t mem_size = mctx_cur->get_size();
+-
+-    const int64_t n_slots = (int64_t) cparams.n_rs_seq + 1;
+-
+-    for (int64_t slot = 0; slot < n_slots; ++slot) {
+-        const int64_t s_idx = std::max<int64_t>(0, conv_input->ne[0] - state_cols - slot);
+-
+-        ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
+-                state_cols, channels, n_seqs,
+-                conv_input->nb[1], conv_input->nb[2],
+-                ggml_row_size(conv_input->type, s_idx));
+-
+-        ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
+-                state_cols * channels, n_seqs,
+-                conv_states_all->nb[1],
+-                (slot * mem_size + kv_head) * row_size);
+-
+-        // copy the strided tail straight into the slot (one copy, a 2D memcpy on CUDA) instead of cont + cpy;
+-        // LLAMA_CONV_TAIL_CONT=1 restores the intermediate contiguous copy for A/B
+-        static const bool tail_cont = [] { const char * e = getenv("LLAMA_CONV_TAIL_CONT"); return e != nullptr && atoi(e) != 0; }();
+-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_cont ? ggml_cont(ctx0, tail) : tail, dst));
+-    }
++    ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
++            state_cols, channels, n_seqs,
++            conv_input->nb[1], conv_input->nb[2],
++            ggml_row_size(conv_input->type, conv_input->ne[0] - state_cols));
++
++    ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
++            state_cols * channels, n_seqs,
++            conv_states_all->nb[1],
++            kv_head * row_size);
++
++    // copy the strided tail straight into the row (one copy, a 2D memcpy on CUDA) instead of cont + cpy;
++    // LLAMA_CONV_TAIL_CONT=1 restores the intermediate contiguous copy for A/B
++    static const bool tail_cont = [] { const char * e = getenv("LLAMA_CONV_TAIL_CONT"); return e != nullptr && atoi(e) != 0; }();
++    ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail_cont ? ggml_cont(ctx0, tail) : tail, dst));
+ 
+     return conv_input;
+ }
 diff --git a/tests/test-backend-meta-plan.cpp b/tests/test-backend-meta-plan.cpp
 index 01336ece7..cc4426605 100644
 --- a/tests/test-backend-meta-plan.cpp
@@ -8168,10 +8774,10 @@ index 01336ece7..cc4426605 100644
  // WHY THIS EXISTS (wip/state-stage-per-device, STEP 1)
  //   A state copy's destination was always ONE device's pinned allocation, which every device of a `-sm tensor` split
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 360830518..99c66cf6b 100644
+index 5f86bf3aa..c738bcc3b 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12977,6 +12977,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12988,6 +12988,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
      // the 128-dim GQA dispatch: ratios 5, 6, 7 and 12 on 8 and 4 K/V heads with query widths 1..16 (9..16 are the
      // n-gram verify rows), q8_0 and f16 K/V, and at kv 4096 a 256-cell group masked for every row (the packed
@@ -8179,7 +8785,7 @@ index 360830518..99c66cf6b 100644
      // dispatcher/width coverage and `GGML_HIP_FA_BAND_WMMA_H128=1` runs the same cases through the band.
      for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
          for (int64_t nh : { 8, 4 }) {
-@@ -15629,6 +15630,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15640,6 +15641,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  
      // RDNA4 decode/verify band (fattn-common.cuh: ggml_cuda_fattn_band_wmma_applies): the band
      // folds the GQA group into ncols2 = 8.  A ratio above 8 (the qwen4exp head-256 gqa 12, issue
@@ -8187,7 +8793,7 @@ index 360830518..99c66cf6b 100644
      // the dst write; the CPU reference is the oracle for that masking.  nb <= 8 is the band's
      // decode/verify width range and kv % FATTN_KQ_STRIDE (256) == 0 is its alignment condition.
      for (int nb : {1, 3, 5, 8}) {
-@@ -15902,6 +15904,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15913,6 +15915,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 4096, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16, {0, 2, 1, 3}, true, false, 0, false, false, false, 0, 1, true));
  
      // upstream 786da8594's consistency case: GQA 3 does not divide 2, so the fold width and the
@@ -8195,7 +8801,7 @@ index 360830518..99c66cf6b 100644
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 3, 1},  512,  32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // dense-allocated (non-view) quant K/V at batch >= 64, in cache and native layouts
-@@ -15936,6 +15939,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15947,6 +15950,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      // The one derived shape that reaches the TILE launcher's GQA choice (r268): head 512 is above
      // RDNA3_5's WMMA cap (320) and above RDNA3_0's, and a fallback/WMMA-off layout sends every head
      // above the cap to the tile kernel.  K/V is FATTN_KQ_STRIDE-aligned and the GQA ratio is even, so
@@ -8203,7 +8809,7 @@ index 360830518..99c66cf6b 100644
      // on gfx1201 (cap 576) the MMA kernel answers it instead, which is the other arm of the same
      // predicate.  Without this case the tile dispatch is reached only by an aligned derived op that
      // never occurs in the suite, so the change would ship with no oracle.
-@@ -16378,6 +16382,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16389,6 +16393,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  #endif
  
      // FLASH_ATTN_QSA (qwen4exp): the fused sparse attention reads only the indexer-selected
@@ -8250,10 +8856,53 @@ index 047a6afa1..5b1e3702c 100644
  
      ggml_backend_load_all();
 diff --git a/tests/test-recurrent-state-depth.cpp b/tests/test-recurrent-state-depth.cpp
-index d30e10073..249d83a35 100644
+index d30e10073..6bf4743b0 100644
 --- a/tests/test-recurrent-state-depth.cpp
 +++ b/tests/test-recurrent-state-depth.cpp
-@@ -149,6 +149,7 @@ static double run_case(
+@@ -24,12 +24,11 @@
+ 
+ static llama_context * make_ctx(
+         const common_params & params, llama_model * model,
+-        uint32_t n_rs_seq, uint32_t n_rs_batch, uint32_t n_ubatch,
++        uint32_t n_rs_seq, uint32_t n_ubatch,
+         uint32_t n_seq_max, uint32_t n_ctx) {
+     auto cparams = common_context_params_to_llama(params);
+     cparams.n_seq_max  = n_seq_max;
+     cparams.n_rs_seq   = n_rs_seq;
+-    cparams.n_rs_batch = n_rs_batch;
+     cparams.n_ctx      = n_ctx;
+     cparams.n_batch    = n_ctx;
+     cparams.n_ubatch   = n_ubatch;
+@@ -75,14 +74,14 @@ static std::vector<llama_token> make_tokens(
+ static double run_case(
+         const common_params & params, llama_model * model, llama_context * ctx_tok,
+         const llama_vocab * vocab,
+-        uint32_t n_rs_seq, uint32_t n_rs_batch, uint32_t n_ubatch,
++        uint32_t n_rs_seq, uint32_t n_ubatch,
+         uint32_t n_tokens, uint32_t n_rollback, bool verbose, bool * refused_out = nullptr) {
+     const int n_vocab = llama_vocab_n_tokens(vocab);
+ 
+     std::vector<llama_token> toks = make_tokens(ctx_tok, vocab, n_tokens, (uint32_t) n_vocab);
+ 
+-    llama_context * ctx_roll = make_ctx(params, model, n_rs_seq, n_rs_batch, n_ubatch, 1, 512);
+-    llama_context * ctx_ref  = make_ctx(params, model, n_rs_seq, n_rs_batch, n_ubatch, 1, 512);
++    llama_context * ctx_roll = make_ctx(params, model, n_rs_seq, n_ubatch, 1, 512);
++    llama_context * ctx_ref  = make_ctx(params, model, n_rs_seq, n_ubatch, 1, 512);
+     if (ctx_roll == nullptr || ctx_ref == nullptr) {
+         fprintf(stderr, "  [%s] failed to init contexts\n", __func__);
+         if (ctx_roll) llama_free(ctx_roll);
+@@ -134,8 +133,8 @@ static double run_case(
+     }
+ 
+     if (verbose) {
+-        fprintf(stderr, "  n_rs_seq=%2u n_rs_batch=%2u n_ub=%4u n_tokens=%3u rollback=%2u -> max diff %g\n",
+-                n_rs_seq, n_rs_batch, n_ubatch, n_tokens, n_rollback, diff_max);
++        fprintf(stderr, "  n_rs_seq=%2u n_ub=%4u n_tokens=%3u rollback=%2u -> max diff %g\n",
++                n_rs_seq, n_ubatch, n_tokens, n_rollback, diff_max);
+     }
+ 
+     llama_free(ctx_roll);
+@@ -149,6 +148,7 @@ static double run_case(
  // sequence's rollback must keep its snapshot planes.  build_rs relocates the
  // extra states (the cells inside [head, head+n_rs) that no sequence of this
  // ubatch uses) by copying plane 0 only, so a moved cell's planes 1..n_rs_seq
@@ -8261,6 +8910,95 @@ index d30e10073..249d83a35 100644
  // place.  With n_seq_max = 3 and 3 resident sequences, a batch of
  // [seq 0, seq 2] spans cells 0..2, and find_slot swaps seq 1 (cell 1) with
  // seq 2 (cell 2): seq 1 becomes the extra state, its snapshots are read from
+@@ -159,11 +159,10 @@ static double run_case(
+ //
+ // Both arms must produce identical logits for the rolled-back sequence.
+ static llama_context * make_ctx_seq( const common_params & params, llama_model * model,
+-        uint32_t n_rs_seq, uint32_t n_rs_batch, uint32_t n_ubatch) {
++        uint32_t n_rs_seq, uint32_t n_ubatch) {
+     auto cparams = common_context_params_to_llama(params);
+     cparams.n_seq_max  = 3;
+     cparams.n_rs_seq   = n_rs_seq;
+-    cparams.n_rs_batch = n_rs_batch;
+     cparams.n_ctx      = 512;
+     cparams.n_batch    = 512;
+     cparams.n_ubatch   = n_ubatch;
+@@ -205,7 +204,7 @@ static std::vector<float> run_moved_cell(
+     std::vector<llama_token> pool = make_tokens(ctx_tok, vocab, 64, (uint32_t) n_vocab);
+     auto tok = [&](uint32_t i, uint32_t s) { return pool[(i + 7u*s) % pool.size()]; };
+ 
+-    llama_context * ctx = make_ctx_seq(params, model, n_rs_seq, n_rs_seq + 1, 32);
++    llama_context * ctx = make_ctx_seq(params, model, n_rs_seq, 32);
+     if (ctx == nullptr) {
+         return none;
+     }
+@@ -294,11 +293,10 @@ int main(int argc, char ** argv) {
+     // accept path for depth n_max = n_rs_seq.
+     fprintf(stderr, "=== Phase A: verify-batch shape (n_tokens = n_rs_seq+1) ===\n");
+     for (uint32_t n_rs_seq = 1; n_rs_seq <= 15; ++n_rs_seq) {
+-        const uint32_t n_rs_batch = n_rs_seq + 1;
+         const uint32_t n_tokens   = n_rs_seq + 1;
+         int fail_a = 0;
+         for (uint32_t r = 1; r <= n_rs_seq; ++r) {
+-            const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, n_rs_batch, 32, n_tokens, r, false);
++            const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32, n_tokens, r, false);
+             if (d < 0 || d > eps) {
+                 fprintf(stderr, "FAIL A: n_rs_seq=%u rollback=%u max diff=%g\n", n_rs_seq, r, d);
+                 ++fail_a;
+@@ -308,41 +306,38 @@ int main(int argc, char ** argv) {
+         fprintf(stderr, "  n_rs_seq=%2u verify shape: %s\n", n_rs_seq, fail_a ? "FAIL" : "PASS");
+     }
+ 
+-    // Phase B: a batch deeper than K = n_rs_seq + 1.  The rollback bound is upstream's
+-    // (#31368): rs_max = min(n_seq_tokens, n_rs_seq) for a ubatch of n_seq_tokens tokens, and
+-    // 0 when the ubatch is longer than n_rs_seq + 1 -- a batch that long only guarantees its final
+-    // state, so every rollback into it must be REFUSED.  (The delivery's own ubatch tracker used to
+-    // allow a rollback up to n_rs_batch tokens, which is where the deep-draft verify batch lived;
+-    // that relaxation went with the tracker -- see wip/upstream-rebase-261108, rung R04, D4.)
++    // Phase B: a batch deeper than the pending capacity, n_tokens > n_rs_seq + 1.  The replay engine
++    // keeps no pending columns for such a batch (find_slot(): rs_pend is only set for 2..n_rs_seq + 1
++    // tokens), so a batch that long cannot be rolled back into at all and every rollback into it must be
++    // REFUSED.  (The deleted snapshot engine carried a separate, wider `n_rs_batch` bound here; TODO #401.)
+     fprintf(stderr, "=== Phase B: deeper than K (n_tokens > n_rs_seq+1) refuses every rollback ===\n");
+     for (uint32_t n_rs_seq = 7; n_rs_seq <= 15; n_rs_seq += 4) {
+         const uint32_t K = n_rs_seq + 1;
+         for (uint32_t extra = 1; extra <= 16; extra += 5) {
+-            const uint32_t n_rs_batch = K + extra;
+-            const uint32_t n_tokens   = n_rs_batch;
++            const uint32_t n_tokens = K + extra;
+             int fail_b = 0;
+             for (uint32_t r = 1; r <= n_rs_seq; ++r) {
+                 bool refused = false;
+-                const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, n_rs_batch, 32,
++                const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32,
+                                           n_tokens, r, false, &refused);
+                 if (d >= 0 || !refused) {
+-                    fprintf(stderr, "FAIL B: n_rs_seq=%u n_rs_batch=%u n_tokens=%u rollback=%u was NOT refused (d=%g)\n",
+-                            n_rs_seq, n_rs_batch, n_tokens, r, d);
++                    fprintf(stderr, "FAIL B: n_rs_seq=%u n_tokens=%u rollback=%u was NOT refused (d=%g)\n",
++                            n_rs_seq, n_tokens, r, d);
+                     ++fail_b;
+                 }
+             }
+             n_fail += fail_b;
+-            fprintf(stderr, "  n_rs_seq=%2u n_rs_batch=%2u n_tokens=%2u: %s\n",
+-                    n_rs_seq, n_rs_batch, n_tokens, fail_b ? "FAIL" : "PASS");
++            fprintf(stderr, "  n_rs_seq=%2u n_tokens=%2u: %s\n",
++                    n_rs_seq, n_tokens, fail_b ? "FAIL" : "PASS");
+         }
+     }
+ 
+-    // Phase C: a find_slot-moved cell keeps its rollback snapshots.  The two arms
++    // Phase C: a find_slot-moved cell keeps its pending columns.  The two arms
+     // differ only in whether seq 1's cell is relocated between its verify batch and
+     // the rollback (one batch of [seq 0, seq 2] vs the same two tokens decoded one
+     // at a time), so their logits must match.
+     {
+-        fprintf(stderr, "=== Phase C: snapshots of a moved cell (3 sequences) ===\n");
++        fprintf(stderr, "=== Phase C: a moved cell keeps its pending columns (3 sequences) ===\n");
+         for (uint32_t n_rs_seq = 1; n_rs_seq <= 8; n_rs_seq *= 2) {
+             int fail_c = 0;
+             for (uint32_t r = 1; r <= n_rs_seq; ++r) {
 diff --git a/tools/server/README.md b/tools/server/README.md
 index bd82ecb9a..77a69cc2c 100644
 --- a/tools/server/README.md

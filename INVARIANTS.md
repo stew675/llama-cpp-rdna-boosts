@@ -1806,11 +1806,14 @@ Record: `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 52); `benchmarks
    ubatch writes its own snapshots.  Planes are keyed `plane*size + src0`, and `src0` after the move is the cell the
    next ubatch reads, so the relocated planes are exactly the rows a later rollback looks up.  The bound is therefore
    still valid, and dropping it only refuses legal rollbacks.
-2. **It entered at r400, with the `A079` port of the replay engine, and it is the live engine's rule that broke.**
+2. **It entered at r400, with the `A079` port of the replay engine, and it was that live engine's rule that broke.**
    The r400 re-base carried upstream #31669 as a *union* (`wip/upstream-rebase-261130/LEDGER.md` row 2, decision
-   D102): the replay engine ships compiled and off (`LLAMA_RS_REPLAY`), the snapshot engine stays the default.  The
-   `rs_max = 0` half is only correct for the engine that is off.  This is the r383 rule-13 class — a mechanism the
-   delivery *replaced* must be A/B'd against the delivery's own mechanism, not against upstream's.
+   D102): the replay engine shipped compiled and off (`LLAMA_RS_REPLAY`, deleted at r417), the snapshot engine was
+   the default.  The `rs_max = 0` half is only correct for the engine that was off.  This is the r383 rule-13 class —
+   a mechanism the delivery *replaced* must be A/B'd against the delivery's own mechanism, not against upstream's.
+   **r417 correction:** the GDN family has no snapshot planes at all any more (it replays, `TODO` #401), so this rule
+   now governs the **SSM** snapshot form only (`ggml_ssm_scan(..., K)`, mamba/nemotron-h/dsv4/lfm/inkling2/plamo2),
+   and the `LLAMA_RS_MOVED_OUT_ROLLBACK` switch survives for exactly that form (`DIAGNOSTIC.md` §35).
 3. **The two symptoms, and neither is what the r402 diagnosis said.**  `test-recurrent-state-depth` Phase C
    ("snapshots of a moved cell") failed **every** arm with `ok_plain=1 ok_moved=0`, which reads like "the cell does
    not move" (TODO #415's r402 reading) and is actually `seq_rm()` refusing the rollback: instrumenting `find_slot`
@@ -1946,3 +1949,52 @@ Record: `scripts/gate-hc-base-copy.sh` (section D, negative-tested on r413; MANI
 
 Record: `benchmarks/2026-12-03-r406-few-row-wmma.md`; `patches/README.md` blocks `0001`/`0003`/`0007`;
 `WORKLOG.md` 261203.005.
+## r417 (2026-12-03, `WORKLOG.md` 261203.007, `TODO` #401) — the GDN rollback engine is upstream's replay, and the snapshot form is deleted rather than left beside it
+
+1. **The port's verdict, measured on the delivery's own shapes** (gfx1201, ROCm 10.2, Qwen3.8-27B Q8_0, `-sm tensor`
+   `-ts 1,2,2`, `draft-mtp n4`, both engines selectable in the same binary via `LLAMA_RS_REPLAY` **before** the
+   deletion): recurrent state **748.1 -> 166.6 MiB** at `n_rs_seq = 4` (4.5x; the snapshot form kept
+   `1 + n_rs_seq` state planes and the replay form keeps one plus the pending columns), prefill `pp2048`
+   **1219-1227 -> 1204-1208 t/s** (-1.4 %), decode at parity on a forced-depth pure decode (`tg128` 20.12 vs 20.05
+   t/s), and end-to-end speculator decode **+19..+26 %** (48.9 vs 39.4 / 76.5 vs 60.8 / 79.2 vs 66.8 t/s at 1/2/3
+   GPUs).  The end-to-end number is an accept-rate effect as much as an engine effect (the engines' state arithmetic
+   differs, so their drafts and accept rates differ); the per-token comparison is the forced-depth decode, which is
+   parity.  The **-1.4 % prefill is the port's cost**: the delivery's fused GDN conv step (`gdn_conv_direct_kernel`,
+   ~106 ms/run) matches the *snapshot* graph's `[window | x]` concat and not the replay graph's
+   `[window | pending]` row, so a replay prefill runs `ssm_conv` + `concat` + `transpose` (~232 ms/run) instead.
+   Closing it needs a replay-layout arm in that matcher, which is a kernel campaign of its own.
+2. **What made replay usable was three fixes to the delivery's own integration, not the engine.**  (a) The chunked
+   GDN prefill refused every replay op (`if (chunked_on && src_pend == nullptr)`), which cost **6 % prefill**;
+   `gated_delta_net.cu` now runs the pending loop first with `n_tokens = 0` + `keep = true` into the state output and
+   then chunks from that state in place (`state_in == state_out`, the same in-place contract the snapshot tail
+   already used), worth +4 %.  (b) `store_inputs()` stored the pending k/v/g/b of *every* ubatch, including the
+   ones `find_slot()` gives `rs_pend = 0` (a 1-token decode, a prefill wider than `n_pend`) — nothing may replay
+   those, and the four copies per layer cost ~**19 % of end-to-end decode** once the fused-cpy path stops covering
+   them; it is now gated on the same rule as `find_slot()` (`rs_replay_keep`).  (c) The conv input is built as a
+   window transpose + a dim-0 concat with the new tokens' transpose as src1, instead of materialising a full-size
+   transpose of `[channels, n_conv + n_tokens]`.
+3. **The chunked GDN kernel's accuracy contract does not survive a replayed state as an op oracle.**  The delivery's
+   own `test-backend-ops` chunked-replay cases (65/257/513/2048/4097 tokens) read `ERR 2.2e-6 .. 1.4e-5` against the
+   fp32 oracle once the bf16/WMMA arm serves them, where the fp32 chunked arm reads exact; they are bounded by the
+   kernel's own documented near-lossless accuracy (1e-4, ROCm + `head_size == 128` + `n_tokens > 16` + `!keep`) and
+   the kernel is gated by the prefill-logit KLD gate + same-seed text, as every plain chunked case already was.
+   `GATED_DELTA_NET` is **114/114** with that bound, and `GGML_CUDA_GDN_CHUNKED=0` reads 114/114 without it.
+4. **`n_rs_batch` was three things and only one of them was removable.**  It was the snapshot form's rollback bound
+   (deleted with the form), the *slab's* narrow-reserve width (`llama_context::verify_batch_width()`, now
+   `n_rs_seq + 1`), and the QSA decode band's floor in `qwen4exp` (now `n_rs_seq + 1`).  `n_rs_batch` is gone from
+   `llama_context_params`, `llama_cparams`, the memory-module constructors and the op (`ggml_gated_delta_net(..., K)`
+   and `ggml_gated_delta_net_ext(..., keep)` are upstream's shapes again).
+5. **The SSM snapshot form is NOT the deleted engine and stays.**  `ggml_ssm_scan(..., K)` (`mamba-base.cpp`,
+   mamba/nemotron-h/dsv4/lfm/inkling2/plamo2) still writes `K = n_rs_seq + 1` states, so
+   `llama_memory_recurrent` keeps its `1 + n_rs_seq` planes, `rs_idx`, `rs_max`, `s_copy_extra` and
+   `LLAMA_RS_MOVED_OUT_ROLLBACK` for the `!rs_replay` case.  Deleting those with the GDN form would have broken
+   rollback on six architectures the delivery does not validate but must not injure.
+6. **`test-recurrent-state-depth` Phase A fails at `n_rs_seq >= 8` on r416 and on r417, in both engines** (64
+   failures, byte-identical line sets) — a pre-existing numeric band, not this change; Phase B (a batch wider than
+   the pending capacity must refuse every rollback) and Phase C (a moved cell) pass.  Do not credit or blame a
+   rollback change for that set.
+7. **A rollback shape's text is engine-specific.**  The port changes the delivery's own greedy text on a speculator
+   arm (different state arithmetic); that is expected, and the text oracles for this class are within-engine
+   (`GREEDY-PURITY.md` invariant 1: W = 1..8 must hash the same inside one engine).
+
+Record: `patches/README.md` blocks `0012`/`0016`; `DIAGNOSTIC.md` §35; `TODO` #401 (closed); `WORKLOG.md` 261203.007.

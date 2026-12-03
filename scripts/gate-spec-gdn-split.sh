@@ -7,7 +7,8 @@
 #   (ggml/src/ggml-cuda/gated_delta_net.cu).  The tail length is a *numeric* property of the graph: move it
 #   and every state the prefill hands to the decode changes, so the model's own greedy output changes.
 #
-#   For one release cycle the threshold was floored with `n_rs_batch`, i.e. with the WIDEST draft any enabled
+#   For one release cycle the threshold was floored with `n_rs_batch` (a bound that went with the snapshot
+#   engine at r417, TODO #401), i.e. with the WIDEST draft any enabled
 #   speculator can produce (`common_speculative_n_max() + 1`).  The draft-based family is clamped to 15
 #   (`--spec-draft-n-max`), so its bound was 16 and the gate below would have passed; the DRAFTLESS n-gram
 #   family is not clamped (`--spec-ngram-mod-n-max` defaults to 64), so merely ADDING
@@ -26,7 +27,8 @@
 #   HARD  * every arm really ran a chunked GDN prefill: the `chunked GDN prefill ... sequential tail N` INFO
 #           line appears in every arm's log (with -lv 4).  A model/config that never chunks (a short prompt, a
 #           non-recurrent arch, `GGML_CUDA_GDN_CHUNKED=0`) SKIPs instead of passing vacuously.
-#   HARD  * the tail length N is the SAME in every arm, and `n_rs_batch` is reported per arm so a reader can
+#   HARD  * the tail length N is the SAME in every arm, and each arm's rollback depth (`n_rs_seq`, the replay
+#           engine's pending capacity at r417) is reported so a reader can
 #           see that the bound DID differ between them.  This is the mechanism check: an arm whose tail
 #           differs has moved the prefill split, which is the defect.
 #   HARD  * every arm's greedy text is byte-identical to the `plain` arm (`--spec-type none`), per prompt
@@ -163,9 +165,9 @@ check_model() { # model tag
         local clog tail rs
         clog="$(run_arm "$m" "$PROMPT_A" "$arm" "census-$arm" 1 "-lv 4")"
         tail="$(grep -oE "sequential tail [0-9]+" "$clog" | grep -oE "[0-9]+" | head -1)"
-        rs="$(grep -oE "rollback bound n_rs_batch=[0-9]+" "$clog" | grep -oE "[0-9]+$" | head -1)"
+        rs="$(grep -oE "^[0-9.]+ [A-Z] llama_context: n_rs_seq += [0-9]+" "$clog" | grep -oE "[0-9]+$" | head -1)"
         tails+=("$arm=${tail:-none}")
-        rsb+=("$arm=n_rs_batch=${rs:-?}")
+        rsb+=("$arm=n_rs_seq=${rs:-?}")
     done
 
     echo "    --- $TAG_MODEL ---"
@@ -190,7 +192,7 @@ check_model() { # model tag
     if [ "$uniq" -ne 1 ]; then
         fail "$TAG_MODEL: the speculator set moved the GDN prefill tail: ${tails[*]}"
     else
-        pass "$TAG_MODEL: one GDN prefill tail for every speculator set (${tails[0]#*=}), n_rs_batch ${rsb[*]}"
+        pass "$TAG_MODEL: one GDN prefill tail for every speculator set (${tails[0]#*=}), ${rsb[*]}"
     fi
 
     # HARD: every arm reproduces `plain` byte for byte

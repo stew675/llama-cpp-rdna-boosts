@@ -10,7 +10,15 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 * `0101-mixed-kv.patch` — the artifact.  sha256
   `4c20d776140dd9c8d1568f1cb5ef6d376ec4b901c089ca1e9069a1dc87fd120a` (the current cut; every earlier cut is
   recorded below)
-* **r411 re-cut verification (current)**: applies strictly at the **r411** default tree
+* **r417 re-cut verification (current)**: applies strictly at the **r417** default tree
+  `2f4c28f4f1df283207b7f4721e8d9195d684c141` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
+  `f0c40af8`, base `81a22ceb7`), sha256 `f470c810522a541962875d76acb1ecc2c4f3e40b1bfb1293288850fe00795525`,
+  producing tree `c44a47806e7557984e037faeb963544df015452f` alone and
+  `6e023d6ee86c821b8a81843e36b66f57472e52a9` cumulative with `0100` (both re-verified by `scripts/validate-set.sh`
+  check 8 on every run).  A mechanical re-cut: r417 replaced the GDN rollback engine (`TODO` #401), which this
+  artifact's FA tile hunks do not touch.  `scripts/gate-mixed-kv.sh` and gate 47 were **not** re-run on this cut (the
+  artifact's files are untouched by r417); their r411 PASS carries until the next promotion attempt.
+* **r411 re-cut verification**: applies strictly at the **r411** default tree
   `376f078e60a619e32eb4d1b6763802548c5d11c8` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
   `a1ae66544`, base `81a22ceb7`), sha256 `4c20d776140dd9c8d1568f1cb5ef6d376ec4b901c089ca1e9069a1dc87fd120a`,
   producing tree `682ddaa4a3fb738884707ca5da3ecfe5e7b3d07f` alone and
