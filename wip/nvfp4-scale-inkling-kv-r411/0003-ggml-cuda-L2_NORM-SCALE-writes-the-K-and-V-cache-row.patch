@@ -1,0 +1,213 @@
+From c85be85f6e7c31efb21372a0c37981ca0c386565 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 2 Dec 2026 12:22:51 -0800
+Subject: [PATCH 3/3] ggml-cuda: L2_NORM + SCALE writes the K and V cache rows
+ when its output is a K cache write (Inkling 2)
+
+Inkling 2 attention clips K (L2_NORM -> SCALE, fused as l2_clip) and stores it with VIEW -> SET_ROWS, then stores the
+already normalized V the same way. When the two row writes follow the clip directly (an optional RESHAPE of a
+multi-stream cache before each), the l2_clip kernel also writes both F16 cache rows with k_set_rows' cast, and the
+two set_rows launches go away (96 per Inkling decode token).
+
+The K row is cast from the value read back from dst: clang contracted the stored value into an FMA but rounded a
+second use of the same expression separately, which changed the cache (KLD 1e-3) until the cast read what was
+stored, as k_set_rows does. GGML_CUDA_L2_CLIP_KV=0: off.
+
+Bit-identical vs r411 + the FP8 fix (0001) on gfx1100 (Inkling 2 Mini greedy replies, KLD 0).
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 66 ++++++++++++++++++++++++
+ ggml/src/ggml-cuda/norm.cu               | 47 +++++++++++++++--
+ ggml/src/ggml-cuda/norm.cuh              | 16 ++++++
+ 3 files changed, 125 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index d6f85a5a20..3a9e1c8bbe 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2441,6 +2441,72 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
+             continue;
+         }
+ 
++        // the K cache row write and the V row write after it: VIEW(dst), [RESHAPE(cache)], SET_ROWS, VIEW(v), [RESHAPE(cache)], SET_ROWS
++        // (Inkling 2 attention). The kernel writes both F16 rows with k_set_rows' cast. GGML_CUDA_L2_CLIP_KV=0: off.
++        static const bool kv_on = [] { const char * e = getenv("GGML_CUDA_L2_CLIP_KV"); return e == nullptr || atoi(e) != 0; }();
++        if (kv_on && !has_w && !has_f && dst->ne[3] == 1 && dst->ne[2] <= UINT16_MAX) {
++            const int64_t row_len = dst->ne[0]*dst->ne[1];
++            const int64_t n_tok   = dst->ne[2];
++            // a row write at j: returns the node count (2 or 3 with the RESHAPE of a multi-stream cache) or 0
++            const auto row_write = [&](const int j, const ggml_tensor *& view, const ggml_tensor *& sr) -> int {
++                if (j + 1 >= cgraph->n_nodes) {
++                    return 0;
++                }
++                view = cgraph->nodes[j];
++                int k = j + 1;
++                const ggml_tensor * rs = nullptr;
++                if (cgraph->nodes[k]->op == GGML_OP_RESHAPE && cgraph->nodes[k]->src[0] != nullptr && cgraph->nodes[k]->src[0]->op == GGML_OP_NONE) {
++                    rs = cgraph->nodes[k];
++                    ++k;
++                    if (k >= cgraph->n_nodes) {
++                        return 0;
++                    }
++                }
++                sr = cgraph->nodes[k];
++                if (rs != nullptr && sr->src[2] != rs) {
++                    return 0;
++                }
++                const ggml_tensor * idx = sr->src[1];
++                const bool ok = view->op == GGML_OP_VIEW && view->type == GGML_TYPE_F32 && ggml_is_contiguous(view) &&
++                    view->ne[0] == row_len && view->ne[1] == n_tok && view->ne[2] == 1 && view->ne[3] == 1 &&
++                    ggml_node_get_use_count(cgraph, j) == 1 && (view->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
++                    sr->op == GGML_OP_SET_ROWS && sr->src[0] == view && sr->type == GGML_TYPE_F16 && sr->nb[0] == sizeof(half) &&
++                    sr->ne[0] == row_len && sr->ne[2] == 1 && sr->ne[3] == 1 && (sr->flags & GGML_TENSOR_FLAG_COMPUTE) &&
++                    idx != nullptr && idx->type == GGML_TYPE_I64 && ggml_is_contiguous(idx) && idx->ne[0] == n_tok &&
++                    ggml_nelements(idx) == n_tok;
++                return ok ? k - j + 1 : 0;
++            };
++            const ggml_tensor * kview = nullptr;
++            const ggml_tensor * ksr   = nullptr;
++            const ggml_tensor * vview = nullptr;
++            const ggml_tensor * vsr   = nullptr;
++            const int nk = row_write(i + n, kview, ksr);
++            const int nv = nk ? row_write(i + n + nk, vview, vsr) : 0;
++            if (nk && nv && kview->view_src == dst && kview->view_offs == 0 && vview->view_src != nullptr &&
++                vview->view_src->type == GGML_TYPE_F32 && ggml_is_contiguous(vview->view_src) && vview->view_offs == 0 &&
++                ggml_nelements(vview->view_src) == row_len*n_tok) {
++                const ggml_tensor * vsrc = vview->view_src;
++                bool ok = !ggml_cuda_tensors_overlap(ksr, vsr) && (vsrc == dst || !ggml_cuda_tensors_overlap(dst, vsrc));
++                for (const ggml_tensor * wr : { ksr, vsr }) {
++                    for (const ggml_tensor * rd : std::initializer_list<const ggml_tensor *>{ x, dst, vsrc, ksr->src[1], vsr->src[1] }) {
++                        ok = ok && !ggml_cuda_tensors_overlap(wr, rd);
++                    }
++                }
++                if (ok) {
++                    ggml_cuda_l2_clip_kv kv = {};
++                    kv.k     = (half *) ksr->data;
++                    kv.v     = (half *) vsr->data;
++                    kv.k_idx = (const int64_t *) ksr->src[1]->data;
++                    kv.v_idx = (const int64_t *) vsr->src[1]->data;
++                    kv.v_src = (const float *) vsrc->data;
++                    kv.k_s1  = ksr->nb[1]/sizeof(half);
++                    kv.v_s1  = vsr->nb[1]/sizeof(half);
++                    ggml_cuda_op_l2_clip_kv(*cuda_ctx, x, l2, sc, dst, kv);
++                    return n - 1 + nk + nv;
++                }
++            }
++        }
++
+         ggml_cuda_op_l2_clip(*cuda_ctx, x, w, l2, sc, f, dst);
+         return n - 1;
+     }
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index 9d56b99e1d..6a1a474dd6 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -622,12 +622,13 @@ static __global__ void l2_norm_f32(
+ 
+ // l2_norm with an optional per-column weight before it and SCALE (+ an optional MUL by a per-channel/sample factor) after it,
+ // with the reduction of l2_norm_f32
+-template <int block_size, bool has_w, bool has_f>
++template <int block_size, bool has_w, bool has_f, bool has_kv = false>
+ static __global__ void l2_clip_f32(
+         const float * x, const float * w, const float * f, float * dst, const int ncols, const int nchannels, const int nsamples,
+         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+         const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
+-        const int64_t f_stride_channel, const int64_t f_stride_sample, const float eps, const float scale, const float bias) {
++        const int64_t f_stride_channel, const int64_t f_stride_sample, const float eps, const float scale, const float bias,
++        const ggml_cuda_l2_clip_kv kv) {
+     ggml_cuda_pdl_lc();
+     const int nrows = gridDim.x;
+     const int row   = blockIdx.x;
+@@ -659,6 +660,14 @@ static __global__ void l2_clip_f32(
+                 const float xi = has_w ? xc[col]*wc[col] : xc[col];
+                 const float yi = scale*(l2*xi) + bias;
+                 dstc[col] = has_f ? yi*fc : yi;
++                if constexpr (has_kv) {
++                    // channel is the token, row the head: r is the position in the token's cache row
++                    const int64_t r = (int64_t) row*ncols + col;
++                    // the stored value, read back: clang may contract the store's yi into an FMA and round a second use
++                    // of the expression separately, and k_set_rows casts what dst holds
++                    kv.k[kv.k_idx[channel]*kv.k_s1 + r] = ggml_cuda_cast<half>(*(volatile const float *) &dstc[col]);
++                    kv.v[kv.v_idx[channel]*kv.v_s1 + r] = ggml_cuda_cast<half>(kv.v_src[(int64_t) channel*nrows*ncols + r]);
++                }
+             }
+ 
+             if constexpr (block_size > WARP_SIZE) {
+@@ -990,12 +999,12 @@ static void l2_clip_f32_cuda(
+         const ggml_cuda_kernel_launch_params params(blocks_num, dim3(WARP_SIZE, 1, 1), 0, stream);
+         ggml_cuda_kernel_launch(l2_clip_f32<WARP_SIZE, has_w, has_f>, params, x, w, f, dst, ncols, nchannels, nsamples,
+                 stride_row, stride_channel, stride_sample, w_stride_row, w_stride_channel, w_stride_sample,
+-                f_stride_channel, f_stride_sample, eps, scale, bias);
++                f_stride_channel, f_stride_sample, eps, scale, bias, ggml_cuda_l2_clip_kv{});
+     } else {
+         const ggml_cuda_kernel_launch_params params(blocks_num, dim3(1024, 1, 1), 32 * sizeof(float), stream);
+         ggml_cuda_kernel_launch(l2_clip_f32<1024, has_w, has_f>, params, x, w, f, dst, ncols, nchannels, nsamples,
+                 stride_row, stride_channel, stride_sample, w_stride_row, w_stride_channel, w_stride_sample,
+-                f_stride_channel, f_stride_sample, eps, scale, bias);
++                f_stride_channel, f_stride_sample, eps, scale, bias, ggml_cuda_l2_clip_kv{});
+     }
+ }
+ 
+@@ -1044,6 +1053,36 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
+     }
+ }
+ 
++void ggml_cuda_op_l2_clip_kv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * l2_norm,
++        const ggml_tensor * scale, ggml_tensor * dst, const ggml_cuda_l2_clip_kv & kv) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float));
++    GGML_ASSERT(ggml_is_contiguous(dst) && ggml_are_same_shape(x, dst) && x->ne[3] == 1);
++
++    GGML_TENSOR_LOCALS(int64_t, ne0, x, ne);
++    GGML_TENSOR_LOCALS(size_t,  nb0, x, nb);
++
++    const float eps = ggml_get_op_params_f32(l2_norm, 0);
++    const float s   = ggml_get_op_params_f32(scale, 0);
++    const float b   = ggml_get_op_params_f32(scale, 1);
++
++    // the same launch as l2_clip_f32_cuda<false, false>, with the cache rows
++    GGML_ASSERT(ne02 <= UINT16_MAX);
++    const dim3 blocks_num(ne01, ne02, 1);
++    const float * x_d = (const float *) x->data;
++    float       * d_d = (float *) dst->data;
++    if (ne00 < 1024) {
++        const ggml_cuda_kernel_launch_params params(blocks_num, dim3(WARP_SIZE, 1, 1), 0, ctx.stream());
++        ggml_cuda_kernel_launch(l2_clip_f32<WARP_SIZE, false, false, true>, params, x_d, (const float *) nullptr, (const float *) nullptr, d_d,
++                (int) ne00, (int) ne02, 1, (int64_t) (nb01/sizeof(float)), (int64_t) (nb02/sizeof(float)), (int64_t) (nb03/sizeof(float)),
++                (int64_t) 0, (int64_t) 0, (int64_t) 0, (int64_t) 0, (int64_t) 0, eps, s, b, kv);
++    } else {
++        const ggml_cuda_kernel_launch_params params(blocks_num, dim3(1024, 1, 1), 32 * sizeof(float), ctx.stream());
++        ggml_cuda_kernel_launch(l2_clip_f32<1024, false, false, true>, params, x_d, (const float *) nullptr, (const float *) nullptr, d_d,
++                (int) ne00, (int) ne02, 1, (int64_t) (nb01/sizeof(float)), (int64_t) (nb02/sizeof(float)), (int64_t) (nb03/sizeof(float)),
++                (int64_t) 0, (int64_t) 0, (int64_t) 0, (int64_t) 0, (int64_t) 0, eps, s, b, kv);
++    }
++}
++
+ void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul, ggml_tensor * add) {
+     const ggml_tensor * src0 = dst->src[0];
+     const float * src0_d = (const float *) src0->data;
+diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
+index 8cedb810e3..7d72ccd725 100644
+--- a/ggml/src/ggml-cuda/norm.cuh
++++ b/ggml/src/ggml-cuda/norm.cuh
+@@ -48,3 +48,19 @@ int  ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+ // [MUL by w ->] L2_NORM -> SCALE [-> MUL by f], w broadcasts over the rows, f is one value per channel/sample
+ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * l2_norm,
+         const ggml_tensor * scale, const ggml_tensor * f, ggml_tensor * dst);
++
++// L2_NORM -> SCALE (no w, no f) whose output is also a K cache row write, with the V row write after it: the kernel writes the
++// F16 cache rows the two SET_ROWS would write (k[k_idx[t]*k_s1 + r] = half(dst[t][r]), v[v_idx[t]*v_s1 + r] = half(v_src[t][r]),
++// r the position in the token's row of row_len values), with k_set_rows' cast
++struct ggml_cuda_l2_clip_kv {
++    half          * k;
++    half          * v;
++    const int64_t * k_idx;
++    const int64_t * v_idx;
++    const float   * v_src;
++    int64_t         k_s1;
++    int64_t         v_s1;
++};
++
++void ggml_cuda_op_l2_clip_kv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * l2_norm,
++        const ggml_tensor * scale, ggml_tensor * dst, const ggml_cuda_l2_clip_kv & kv);
+-- 
+2.53.0
+

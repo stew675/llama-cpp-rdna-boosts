@@ -1,0 +1,101 @@
+From 2a06e48605c48abcf51c48e7949aa6c264fcc6c6 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Wed, 2 Dec 2026 10:10:03 -0800
+Subject: [PATCH 2/3] ggml-cuda: MMVQ applies the NVFP4 weight scale again for
+ a scaled matmul (#405 guard narrowed)
+
+ggml_cuda_should_fuse_mul_mat_vec_q declines every scaled MUL_MAT / MUL_MAT_ID because the MUL / gate / GLU /
+bias arms do not apply the weight scale (TODO #405). That also turned off the plain NVFP4 scale fold, whose MMVQ
+epilogue does apply it (result *= x_scale[channel_x] on the reduced row, the same multiply as the separate
+ggml_cuda_op_mul_mat_scale pass), so every 1-token NVFP4 matmul paid an extra launch. The fold callers
+(ggml_cuda_mul_mat, ggml_cuda_mul_mat_id) now ask with scale_arm; the fused arms keep the guard.
+GGML_CUDA_MMVQ_SCALE_FOLD=0 restores the separate pass.
+
+Not folded in the expert cache's redirected re-entry (src0 is the arena copy): its ids can be cache slots while
+the kernels index the scale by the ids they read, so the outer call's scale pass applies it with the raw ids
+(this also covers the MMQ fold there). Not for an MWR-armed down node, whose down + reduction fold declines an
+x_scale.
+
+Bit-identical vs r411 + the FP8 fix (0001) on gfx1100 (greedy replies on Inkling 2 Mini incl. two expert-cache configs and
+Qwen3.8-27B NVFP4-QAD; KLD 0). NVFP4 scale launches per decode token: QAD 401 -> 94, Inkling 88 -> 44.
+7900 XTX tg128: QAD 29.0 -> 29.7 t/s.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 11 +++++++----
+ ggml/src/ggml-cuda/mmvq.cu      | 10 +++++++---
+ ggml/src/ggml-cuda/mmvq.cuh     |  3 ++-
+ 3 files changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 7aa7cd2fc6..c7cbca1247 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -7855,7 +7855,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         use_mmvq = true;
+     }
+     if (!use_mmq_few && use_mmvq) {
+-        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
++        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
+         MMB_T(ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr), 4);
+         return fold;
+     }
+@@ -8005,8 +8005,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+ 
+-    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
+-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
++    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4. Not in the expert cache's
++    // redirected re-entry (src0 is the arena copy, buffer == nullptr): its ids may be cache slots, and the kernels index
++    // the scale by the ids they read, so there the caller's ggml_cuda_op_mul_mat_scale applies it with the raw ids.
++    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL && src0->buffer != nullptr &&
+         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
+         ggml_is_contiguous(ggml_get_src_scale(dst, 0));
+     ggml_cuda_mm_fusion_args_host fusion = {};
+@@ -8029,7 +8031,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         if (ggml_is_quantized(src0->type)) {
+             const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+             if (ne2 <= mmvq_mmid_max) {
+-                const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
++                // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
++                const bool fold = scale_fold && ctx.mwr_fold_experts != dst && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
+                 ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
+                 return fold;
+             }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 730b33e69f..b5e928cbc5 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3500,9 +3500,13 @@ int ggml_cuda_shexp_down_gate_try_fuse(ggml_backend_cuda_context & ctx, const gg
+ 
+ 
+ // moved out of ggml-cuda.cu (Phase-2 self-contained extraction)
+-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band) {
+-    if (ggml_cuda_mm_scaled(tensor)) {
+-        return false;   // the weight scale is a matmul operand now, and these arms do not apply it (#405)
++bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band, const bool scale_arm) {
++    // the weight scale is a matmul operand now, and the MUL / gate / GLU / bias arms do not apply it (#405); the
++    // NVFP4 scale fold arm does (result *= x_scale[channel_x] on the reduced row, as ggml_cuda_op_mul_mat_scale's
++    // post-multiply), so the plain scaled matmul may still take it. GGML_CUDA_MMVQ_SCALE_FOLD=0: separate pass again.
++    static const bool scale_fold_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_SCALE_FOLD"); return e == nullptr || atoi(e) != 0; }();
++    if (ggml_cuda_mm_scaled(tensor) && !(scale_arm && scale_fold_on)) {
++        return false;
+     }
+     ggml_tensor *       src0 = tensor->src[0];
+     ggml_tensor *       src1 = tensor->src[1];
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 589e062190..fe3084c918 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -55,7 +55,8 @@ void ggml_cuda_mul_mat_id_weighted_rdna3_5(
+     ggml_backend_cuda_context & ctx,
+     const ggml_tensor * experts, const ggml_tensor * weights, ggml_tensor * dst);
+ 
+-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band = false);
++// scale_arm: the caller's only fusion is the weight-scale fold (fusion.x_scale), which the MMVQ epilogue applies itself
++bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band = false, const bool scale_arm = false);
+ 
+ int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ 
+-- 
+2.53.0
+
