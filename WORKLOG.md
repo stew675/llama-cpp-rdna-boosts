@@ -67,7 +67,7 @@ block's `patches/README.md` note.
 | MTP four axes, `-n 3000` (prose / code / reasoning / recall), gemma4 26B-A4B Q8_0 + the external NextN head passed as `-md mtp-gemma-4-26B-A4B-it.gguf` (gemma4 has no built-in head in this GGUF, so `-md` IS the protocol's drafter here — the methodology's "do not pass the old standalone `mtp-*.gguf`" is about the Qwen-style built-in heads) | `none` == `draft-mtp` **byte-identical text on all four axes** (`1a67799a95ad` / `c75f513075f2` / `2d65cbc63eda` / `0db640ec3b57`), and `draft-mtp` faster than plain on every axis (55.8→61.4, 56.7→71.2, 56.6→80.9, 56.4→81.2 t/s); the short-prompt fusions A/B reads 84.7/84.8 → **89.3/90.1** t/s |
 | `scripts/gate-optional-build.sh` (gate 47) | **PASS** — both optional artifacts re-cut onto the new tree, cumulative `all` build green at `1caac52e9` |
 | `scripts/gate-mixed-kv.sh` on the **`fa12`** config its README requires (the mixed pairs compiled; ~/llama-scratch/build-rocm-fa12) | **PASS 14/14**, journal clean — op arms 7745/7745 in all three settings, width purity + text on q8_0/{q8_0,q5_1,q5_0,q4_0}, both refusals |
-| `llama-batched-bench -npl 1,4,8` | **not run: the tool emits no rows on this box/build** (header + zero rows, exit 0, every model — including a Qwen it cannot touch; pre-existing tooling behaviour, not this change).  Multi-sequence coverage is the gate's `-sm tensor` arm, where both matchers are censused in a SPLIT graph (30 pairs + 30 norm3 layers) |
+| `llama-batched-bench -npl 1,4,8` | **not run: the tool emits no rows on this box/build** (header + zero rows, exit 0, every model — including a Qwen it cannot touch; pre-existing tooling behaviour, not this change), so the arm is filed as **`TODO` #422** rather than quoted.  Multi-sequence coverage is the gate's `-sm tensor` arm, where both matchers are censused in a SPLIT graph (30 pairs + 30 norm3 layers) |
 | `scripts/check-gen-docs.sh` / `scripts/check-shlib-symbols.sh` (29 libraries) / `scripts/check-credit.sh` / `scripts/check-windows-*.sh` / `scripts/check-gpu-faults.sh` | **PASS** |
 | `scripts/gate-rdna3-text-escapes.sh --arm default` | **PASS** (no escape on the HIP compile line; the two `test-backend-ops` arms green) |
 | arch sweeps (gfx1100 fingon, gfx1151 halo) | text identical on/off in every arm; tg128 +5.3 % gfx1100, 0.2 % gfx1151 |
@@ -81,7 +81,7 @@ K/V pair q8_0-q4_0, staging both operands to f16 instead`.  That configuration i
 (its README says the three mixed pairs must be **compiled** — the `fa12` config — or the gate passes vacuously), and the
 same abort reproduces on a build of the **r409 tag's** tree (`apply-all --include-optional-all` at
 `v18-81a22ceb7-r409`), so it is neither this change nor this re-cut: it is a defect in the staging fallback for a pair
-with no compiled instance.  Recorded in the artifact's README so a default-quants gate run is never read as evidence;
+with no compiled instance.  Filed as **`TODO` #421**.  Recorded in the artifact's README so a default-quants gate run is never read as evidence;
 the correct configuration PASSES 14/14 (row above).  Fixing the fallback is a campaign of its own and is **not** in this
 release.
 

@@ -51,6 +51,15 @@ EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1
 That is `build-rocm-fa12` in the release record, and it is the only config on which this artifact's gate means
 anything (`INVARIANTS.md` r400, "the 0101 guard's `tile_type_op` F16 override").  The reachability predicate reads
 the **kernel's** type pair (after `tile_type_op`), not the cache's `type_V`.
+
+**Do not run this gate on a default-quants build and read the result as evidence either way (measured at r411).**
+With the mixed pairs uncompiled, `test-backend-ops -o FLASH_ATTN_EXT` reaches the f16-staging fallback
+(`no FlashAttention tile instance compiled for the mixed K/V pair q8_0-q4_0, staging both operands to f16 instead`) and
+**aborts with `HSA_STATUS_ERROR_MEMORY_FAULT`** in `dequantize_block<..., dequantize_q4_0>` at head 256 on gfx1201.
+That is a defect in the staging fallback for a pair with no compiled instance, not a property of this artifact or of the
+released default set (which never compiles, and never reaches, a mixed pair); it reproduces on the r409 tag's tree and is
+filed as **`TODO` #421**.  On the `fa12` config above the same gate reads **14/14 PASS** (op arms 7745/7745 in all
+three settings).
 * **r376 re-cut verification (current)**: applies strictly at the r376 default tree
   `223fbb80b1f2340b9bac698f5da8820d29d8f8f8` (18 official blocks `0000`-`0017` + temporary `0300`, default tip `01eb98010`), sha256
   `01eeeb6dffb768beb5dcdb81ffa3dfbae1e20af8ed1a9834d2d335429486e70e` -- the sha moved because the exported commit id did, and the cut was REBASED rather than
