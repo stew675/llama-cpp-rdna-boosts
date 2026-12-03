@@ -296,7 +296,7 @@ the decode rate, and it was the only place the stage showed up in CPU time.
 | patch | `overlapped-kv-stage.patch`, 98 179 B |
 | sha256 | `1f605a56a84b42cc0e5d10be3ef6e1c7605ed542dc2d2c04b5a9fb828c67cbf6` |
 | applies to | `release.json` `.base` + the default apply (fork tip `7a1ca31e1`, tree `6621312e37`) |
-| produces | tree `0eb1fa2a90cadbc77ed1eb4d95d4423c3f8db2ce` |
+| produces | the fork branch's HEAD tree `0eb1fa2a90cadbc77ed1eb4d95d4423c3f8db2ce` (see the note below) |
 | size | 14 files, +1 296 / −23 |
 | fork branch | `wip/adaptive-kv-stage`, commits `1e8467e99`… (`d6b9052e4` at the memset removal) |
 
@@ -307,8 +307,14 @@ git checkout <release.json .base>
 bash ~/llama-cpp-rdna-boosts/scripts/apply-all.sh .            # the 19 default blocks
 git apply <this repo>/wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch
 ~/bin/build-llama-rocm
-git diff --stat && git rev-parse HEAD^{tree}                   # expect 14 files, tree 0eb1fa2a9...
+git diff --stat                                               # expect 14 files, +1296 / -23
 ```
+
+Verified here with `git apply --check` on a clean export of the base: **applies cleanly**.  A tree-hash
+comparison must use a real checkout (`git worktree add`), not a `git archive` export: archive honours
+`export-ignore` and this tree drops three optional paths (`benches/dgx-spark/*.log`, `build-xcframework.sh`, the
+SwiftUI `IDEWorkspaceChecks.plist`), so an archive-based reproduction differs in exactly those three files and
+in nothing the patch touches.
 
 **Owed on the multi-GPU box** (this box has one HIP device, so none of it is reachable here):
 
