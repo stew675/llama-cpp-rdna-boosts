@@ -1,5 +1,27 @@
 # HANDOVER → the 3-GPU box (final testing, the pool decision, wrap-up)
 
+> **STATUS 2026-12-03 — READ THIS BLOCK FIRST, IT SUPERSEDES §1's FIRST BULLET AND ALL OF §2's PREAMBLE.**
+>
+> **§2's central worry is CLOSED: the 24.7 reproduces, and the 16.6 was a load-mode defect.**  The campaign's
+> staged decode reads 15.3 -> 24.7 t/s in **every** `--load-mode` once the loader has the
+> `LLAMA_LOAD_ANON_MLOCK` arm (`PROGRESS.md` §S3.9: `auto`/`mmap`/`mmap+mlock`/`buffered`/`mlock`/`none`/`dio`
+> all 24.7, one text `sha=d9abefe5f103`, copy overlap back to 86.5 % from 62.7 %).  Without it, `mlock`/`none`/
+> `dio` read 16.5 — which is exactly what §2 measured and could not explain.  **So: run every arm below with
+> either `-lm mmap` (the mapped family) or `LLAMA_LOAD_ANON_MLOCK=1` on top of the loader, and say which.**  The
+> `s3/README.md` recipe's `-lm dio -lzm mlockr` pin (pin 4, the anti-bimodal one) now needs the arm alongside it.
+>
+> **§2's "re-take S2's numbers" is therefore not a re-derivation any more: it is a 2-arm confirmation.**  Do it
+> (it is the cheapest thing here and it validates the box), but expect it to reproduce, not to refute.
+>
+> **The wider question this campaign uncovered is NOT yours — it is
+> [`../host-memory-unification/`](../host-memory-unification/README.md)** (the maintainer split it off
+> 2026-12-03): one unified host-side allocation policy, the loader's async upload kept, the census of remaining
+> `hipHostMalloc` users.  Your loader dependency is satisfied by the arm as it stands; do not expand it here.
+>
+> **Your scope is unchanged and now unblocked:** §2's six arms, §3's pool verdict (the maintainer's call), §4's
+> correctness arms, and §6's wrap-up.  `DESIGN` §7.2/§7.3 still govern.  If you ship, the block `0014` amendment
+> is the maintainer's decision, with `DESIGN` §7.2's S4 ladder.
+
 Read this first, then `PROGRESS.md` (the phase record; §S3.4 is the measurement recipe and §S3.5 is where S3-b
 landed), then `DESIGN-overlapped-kv.md` §2 (the mechanism), §6 (the correctness contract) and §7 (the ladder, and
 §7.4b the value axis this campaign is judged on).  `s3/README.md` is the recipe in the form you will use it.
