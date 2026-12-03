@@ -31,8 +31,9 @@ landed), then `DESIGN-overlapped-kv.md` §2 (the mechanism), §6 (the correctnes
 | | |
 |---|---|
 | delivery repo | `~/llama-cpp-rdna-boosts`, branch **`wip/adaptive-kv-stage`** (pushed) |
-| fork tree | `~/llama.cpp`, branch **`wip/adaptive-kv-stage`** — S0, S1, S2, the S3 diagnostics, and S3-b |
-| travel patch | `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature as one file, cut against `release.json`'s tree; sha256 and the tree it produces are in `PROGRESS.md` → *Travel kit*, re-read them from the file |
+| fork tree | `~/llama.cpp`, branch **`wip/adaptive-kv-stage`** at **r418** (`4fae68c61`), **ONE commit** `da7ff2324` (S0 … S3.9 squashed 2026-12-03; the phase record is `PROGRESS.md`) |
+| travel patch | `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature as one diff, cut against **r418**'s tree; sha256 `3149a30f…`, 16 files `+1779 / −36`, produces tree `924f9cf678…` (verified by worktree apply).  Re-read sha256/tree from the *Travel kit* table and from the file itself |
+| loader precondition | **`LLAMA_LOAD_ANON_MLOCK=1`** (or `-lm mmap`).  The arm is an env opt-in on this branch, so a `-lm dio`/`none`/`mlock` arm *without* it reads the crippled 16.5 t/s and that is the old defect, not a regression (`PROGRESS.md` §S3.9) |
 | nothing shipped | `patches/`, `release.json`, `TODO.md`, `rdna-boosts-all.patch` are untouched and **block `0014` is not amended**. Promotion is a maintainer decision and it is *not* taken yet |
 | this box (1 R9700) | everything in `PROGRESS.md` was measured here.  A `-sm tensor` arm on this box is a **single-device split** — never read one as "the tensor split" |
 

@@ -288,17 +288,18 @@ the decode rate, and it was the only place the stage showed up in CPU time.
 
 ## Travel kit (this is what leaves the box)
 
-`wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — S0 + S1 + S2 squashed, cut against
-`release.json`'s tree at the r412 tip:
+`wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature (S0 … S3.9) as ONE diff, cut
+against `release.json`'s tree at the **r418** tip:
 
 | | |
 |---|---|
-| patch | `overlapped-kv-stage.patch` (regenerate after any fork change: `git -C ~/llama.cpp diff 7a1ca31e1 HEAD`) |
-| sha256 | `f8b349f48b7c1eb5…` — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth) |
-| applies to | `release.json` `.base` + the default apply (fork tip `7a1ca31e1`, tree `6621312e37`) |
-| produces | the fork branch's HEAD tree `2f74066fb047465d6e9a80164fc9210addfb9775` (see the note below) |
-| size | 15 files, +1 536 / −28 (the sixth commit adds `GGML_CUDA_FA_STAGE_PROBE`; the seventh S3-b, its kill switch and the fill-rate census) |
-| fork branch | `wip/adaptive-kv-stage`, seven commits `d89618051` … `19ad910d6` |
+| patch | `overlapped-kv-stage.patch` (regenerate after any fork change: `git -C ~/llama.cpp diff 4fae68c61 HEAD`) |
+| sha256 | `3149a30f0307370c…` (`3149a30f0307370c573dad3777b8db38645c9996c02a5674022efc460f6e151b`) — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth) |
+| applies to | `release.json` `.base` + the default apply (r418: fork tip `4fae68c61`, tree `20c298e0f5`) |
+| produces | tree `924f9cf67886087d6d5c4f983fd5d9c025fdd40f` — **verified** in a `git worktree` at `4fae68c61`: `git apply --check` clean, apply, `git add -A`, `git write-tree` = that exact tree |
+| size | 133 032 bytes; **16 files, +1 779 / −36** |
+| fork branch | `wip/adaptive-kv-stage`, **ONE commit** `da7ff2324` (the ten phase commits S0 … S3.9 squashed on the maintainer's instruction 2026-12-03; the phases and their retractions stay in this file) |
+| off by default | `LLAMA_LOAD_ANON_MLOCK` — the S3.9 loader fix is an **env opt-in on this branch** because it also drops the async-upload ring.  **A 3-GPU arm that runs `-lm dio`/`none`/`mlock` without it will read the crippled 16.5 and it is not a defect**: either export the arm or use `-lm mmap` (S3.9 closes the interaction; the wider fix is `wip/host-memory-unification/`) |
 
 ```bash
 # on the other box
@@ -310,8 +311,9 @@ git apply <this repo>/wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patc
 git diff --stat                                               # expect 15 files, +1536 / -28
 ```
 
-Verified here with `git apply --check` on a clean export of the base: **applies cleanly**.  A tree-hash
-comparison must use a real checkout (`git worktree add`), not a `git archive` export: archive honours
+Verified here on **r418** with `git apply --check`, then an apply + `git add -A` + `git write-tree` in a
+`git worktree` at the fork tip, which reproduced the branch's tree exactly.  A tree-hash comparison must use a
+real checkout (`git worktree add`), not a `git archive` export: archive honours
 `export-ignore` and this tree drops three optional paths (`benches/dgx-spark/*.log`, `build-xcframework.sh`, the
 SwiftUI `IDEWorkspaceChecks.plist`), so an archive-based reproduction differs in exactly those three files and
 in nothing the patch touches.
