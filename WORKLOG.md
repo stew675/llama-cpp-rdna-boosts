@@ -16,6 +16,149 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.016 (release `v18-81a22ceb7-r410`) -- issue #415: r401's filtered device table made the runtime ORDINAL and the table POSITION two different index spaces, so `ggml_cuda_get_device()` answered an index past `info.devices[]` and the model aborted at load; the accessor now translates, the ten other sites that handed a position to a runtime call are translated with it, and the arch gate gains the arm that DECODES at a nonzero ordinal
+
+`@julianlam`'s follow-up to issue #413: r408 fixed the device *numbering* and the next image aborted while loading the
+main model on his eGPU -- `ROCm error: invalid configuration argument` at `ggml-cuda.cu:154`, inside a
+`mul_mat_vec_q` launch, "current device: 1".  His box numbers the iGPU (gfx1103, which no delivery library serves)
+0 and the card 1, and he reported the two candidate fix directions with the reason only one of them is real.
+
+### Two index spaces, and r401 is what pulled them apart
+
+The HIP/CUDA **runtime** addresses devices by ORDINAL (`hipGetDevice`/`hipSetDevice`, `hipMemcpyPeerAsync`,
+`hipGetDeviceProperties`, `hipDeviceGetAttribute`, `ncclCommInitAll`, ...).  Everything else in this backend indexes
+the device **TABLE**: `ctx->device`, `ggml_cuda_info().devices[i]`, a buffer type's `device`, `dev_ids[]`, every
+`int device` parameter -- 90 call sites of `ggml_cuda_get_device()` use it that way, mostly as
+`devices[ggml_cuda_get_device()]`.  Before r401 the table WAS the identity map (`device_count ==
+physical_device_count`), so answering one for the other was invisible.  r401's per-arch filter
+(`INVARIANTS.md` r401) renumbers the served devices, so on a box whose served device is not ordinal 0 the library's
+table has ONE entry and the ordinal names entry 1.
+
+The abort follows from that alone: `devices[1]` on a one-entry table is zero-initialised memory, `warp_size == 0`
+makes the block width `nwarps * warp_size == 0`, and HIP refuses a zero-width launch before any arithmetic runs.
+Reproduced here byte for byte (same `ggml-cuda.cu:154`, same `ggml_cuda_kernel_launch` frame at `common.cuh:3241`)
+with nothing but `HIP_VISIBLE_DEVICES=1,0` on this box -- the reproducer needs no mixed-arch build, only an
+arch-filtered library (any build with `GGML_CUDA_DEVICE_ARCHES`, which `~/bin/build-llama-rocm` sets from
+`GPU_TARGETS=gfx1201`) and a visibility order that puts an unserved device first:
+
+```
+Loading model... |-\|/-\|/home/stew675/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu:154: ROCm error
+0.02.162.041 E ROCm error: invalid configuration argument
+0.02.162.044 E   current device: 1, in function ggml_cuda_kernel_launch at .../ggml-cuda/common.cuh:3241
+```
+
+### The change: a block `0001`/`0002`/`0006`/`0008` amendment (no new block, no env var, no kernel)
+
+`ggml_cuda_init()` now also builds `info.physical_to_device[]` -- for each runtime ORDINAL, the position of that
+device in `devices[]` (`-1` when this library does not serve it; a virtual device that shares its physical GPU
+resolves to the first of them, which is what the pre-r401 code did implicitly).  `ggml_cuda_get_device()` translates
+through it and returns a TABLE POSITION; `ggml_cuda_get_physical_device()` stays the inverse and
+`ggml_cuda_set_device()` stays the one call that translates on the way out.  An ordinal this library does not serve
+answers table entry 0 plus a once-only warning, never an index past the table.
+
+Ten other sites had the same confusion, each one a wrong-DEVICE bug rather than a crash, and each is translated in
+the block that owns the line:
+
+* **`0001`** -- the p2p enable loop (it iterated the ORDINALS `0..physical_device_count-1`, so a filtered library
+  enabled peer access between whichever devices held the low ordinals), the copy-engine `cdev()` lambdas and peer
+  enable, `ncclCommInitAll`, `cudaMemAdvise`, and `wddm_luid`.
+* **`0002`** -- `allreduce-hip.cu`'s `hipGetDeviceProperties`, three `hipDeviceGetAttribute` wall-clock reads,
+  `hipDeviceEnablePeerAccess` and `hipMemcpyPeerAsync`: its `p->devices[]` are table positions (they come from
+  `ctx->device`), and only `ggml_cuda_set_device()` was translating.
+* **`0006`** -- `mmb_cfg_for_device()`, which keys its cache by a table position but switched the runtime with the
+  same number: an arch-filtered library resolved one device's row while another card was current, i.e. the r245
+  cross-arch leak by a new route.
+* **`0008`** -- `device_guard` (constructed with `t.device`/`g_device`/`dr_device`, i.e. table positions, and
+  calling `cudaSetDevice` raw: on a filtered table it made the **other** GPU current while the arena, the fills and
+  the gather were issued for the served one), `moe_cache_shared_pool_device`'s `cudaGetDeviceProperties`, the
+  self-test's save/restore, and the "fills on the wrong device" warning's comparison.
+
+One library serving the whole visible set maps every ordinal to itself, so a plain source build and every pre-r401
+image are unchanged -- which is what the measurements below show rather than assume.  No env var, no option, no
+kernel and no default moved, so `ENVIRONMENT.md`/`DIAGNOSTIC.md` are untouched.
+
+### Answer neutrality, measured on the two libraries
+
+Pre-fix and post-fix `libggml-hip.so` from the same build tree (`build-dl`), same argv, same seed, greedy, three
+fresh processes each:
+
+| arm | pre-fix library | post-fix library |
+|---|---|---|
+| 4B Q8_0, `HIP_VISIBLE_DEVICES=0`, 3 runs | `1c5d32ac537d` x3 | `1c5d32ac537d` x3 |
+| 4B Q8_0, `HIP_VISIBLE_DEVICES=1,0` (offset ordinal) | **abort** (the reporter's three lines) | `1c5d32ac537d` x3 |
+| gpt-oss-20B MXFP4, both orderings, 32 tokens-trimmed | -- | `26960b9e825d` x4 |
+| gpt-oss-20B MXFP4 `-ncmoe 20` (host-expert tier), both orderings | -- | `26960b9e825d` (the same hash as the default arm: this prompt is not residency-sensitive) |
+
+The prefill-logit point is a real pre/post A/B, not a self-test: the base was recorded from the **pre-fix** library
+and the candidate is the **post-fix** one -- 27B Q8_0, base PPL 5.9325, **mean KLD 0.000000, same-top-p 100.000 %**,
+kernel journal clean by both windows.  The `-ncmoe 20` arm's `-lv 4` census shows the engine really ran
+(`tables=60, slots=1920, takeover=0 decline_all=0 get_ok=414`), so `device_guard`'s path was exercised rather than
+merely compiled.
+
+### The instrument: `gate-arch-variants.sh` arm 7, and its negative test
+
+None of arms 1-6 could see this: they all run with the served device at runtime ordinal 0, where an ordinal and a
+table position agree.  **Arm 7 `offset-table`** re-exposes the box with an UNSERVED device FIRST
+(`HIP_VISIBLE_DEVICES=<unserved>,<served>`), so the local library serves one device at table position 0 whose
+runtime ordinal is 1, and requires one enumerated device named `ROCm1`, a COMPLETED decode and the same text hash.
+It reads the box's device list with the second-arch library placed (arm 6's fixture) because a library's own filter
+hides the devices it does not serve, then places the local library alone.
+
+* **PASS** on this tree: `1 device named ROCm1 served at table position 0 / runtime ordinal 1, decode completed,
+  text 787406751c1b` (the gate's own arm hash).
+* **Negative test** with the r409 library: `FAIL arm 7 offset-table: the decode FAILED (exit 134) ... ROCm error`
+  and the log carries the reporter's three lines verbatim, while arms 1-4 and 6 still PASS on that library -- so the
+  arm grades this defect and nothing else.
+* Arms 1/2/3/4 PASS, arm 6 PASS on this box (`ROCm1,ROCm0`, unique and selectable), arm 2c SKIP (no census line, as
+  its header documents) and arm 5 SKIP (the union needs two *supported* architectures in one box).
+
+### Two things found on the way, and fixed
+
+**`scripts/extract-generated.py` could hash a shutdown message instead of the text.**  llama-cli runs on the
+internal `cli_server`, whose `terminate()` unblocks any still-open request with `srv send_error: ... the server is
+shutting down` (block `0016`'s code, which exists so a SIGTERM cannot hang the exit inside HIP's teardown).  A
+single-turn run that finishes within a millisecond of the CLI exiting can therefore get that line INSIDE the
+generated text: measured on this box in ~4 of 8 runs, which changed a captured hash while the text was
+byte-identical (`182 chars` against `100 chars`, the difference being the injected log line).  The extractor now
+drops llama log lines (`^<n>.<n>.<n>.<n> <LEVEL> `) from the span; every arm above then reads one hash over eight
+fresh starts.  The runtime side is deliberately untouched: the abort IS what unblocks the reader, and the message is
+the only signal a genuinely interrupted request gets.
+
+**Both optional READMEs' headline rows had drifted.**  Their "current cut" sha256 and trees still described the r400
+re-cuts while the shipped files are the r409 cuts, so a reader comparing `release.json` with the README saw two
+different artifacts.  Both now carry an r410 row (applies strictly, unchanged, new trees) with the r400 row demoted
+to superseded.  Neither artifact's own diff changed: r410 touches no file they patch.
+
+### Gate table (r410)
+
+| gate | result |
+|---|---|
+| whole-set `all` build at the re-cut tree (`~/bin/build-llama-rocm`) | **green** (tree `69739369a`) |
+| coherence, 4B Q8_0, canonical build, 2 orderings x 3 fresh starts | one text `1c5d32ac537d` in every arm after the extractor fix; MoE arm `26960b9e825d` x4 |
+| `scripts/gate-arch-variants.sh` (arms 1, 2, 3, 4, 6, **7**) | **PASS** on all six; 2c/5 SKIP as documented; **arm 7 negative-tested** against the r409 library (FAIL with the reporter's abort, arms 1-4/6 unaffected) |
+| `scripts/gate-prefill-logits.sh` (27B Q8_0, base = PRE-fix library, candidate = POST-fix) | **PASS 0.000000 / 100.000 %**, journal clean |
+| `scripts/gate-host-pool.sh` (Flash-Next GSQ-RCO IQ3_XXS, 13 arms) | **PASS 58/58** -- the expert cache's guards, fills and placement queue on the file this release changes: text `de61b9b1bed7` in twelve arms, and `pinlate` (the one arm its own doctrine gates on the KLD, a ~1e-5 fp32 mixed-fault path) `171 chars 8c39335bbceb` as documented; journal clean |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** (2 artifacts, cumulative tree `62bb5c275`, `all` target, 763 s) -- owed because block `0001`'s change is in `ggml-cuda.cu`, which `0100` patches |
+| `scripts/validate-set.sh` | **GREEN**: checksums/counts, fresh-tarball strict apply, tree `69739369a`, both optional artifacts alone (`ffbe86ea0` / `7735096e0`) and cumulative (`62bb5c275`), conflict-marker scan, Windows/portability (2120 files + inserted lines), credit (**24 handles, 58 rows, 0 debt**), system-header closure, tree hygiene, block closure **0 violations / CLOSED**, r409 -> r410 reconciliation **0 unexplained** (2156 files, 211 defines, 523 envs, 13 options) |
+| `check-gen-docs.sh` / `check-shlib-symbols.sh` / `check-gpu-faults.sh` | generated docs match at `0dbb386de`; **24/24** libraries resolve; no GPU fault in either gate window |
+| **not run, with the reason** | the MTP four-axis protocol and `llama-batched-bench -npl 1,4,8` (**no kernel, speculator, fusion or scheduler path changed**: host-side device indices only, proven answer-neutral by the KLD point and the identical text); `check-offline-tests.sh` (gate 49: no CLI option or runtime policy moved, and the three known-red tests are r409's `TODO` #414/#415); `gate-mixed-kv.sh` (the `0101` artifact's own diff is unchanged; its tree is built by gate 47 and verified by check 8); and every 3-device arm -- **this box has ONE R9700 plus the iGPU**, so a `-sm tensor` split across three cards cannot be run here |
+
+### Findings reported with this release
+
+* `scripts/extract-generated.py` could hash a shutdown log line (above) -- fixed.
+* Both optional READMEs' headline rows were two releases stale -- corrected.
+* `MANIFESTS.md`'s "Current delivery" header still named r400 as the current release (r400 is the *re-base*) -- it now
+  points at `release.json` and keeps r400 as the re-base.
+* `scripts/gate-host-pool.sh`'s default `MODEL` path (`.../STEW675-IQ4_NL/...`) does not exist in this host's
+  Flash-Next tree, and `scripts/gate-arch-variants.sh`'s default `--foreign-lib` (`build-gfx1100`) is not built on a
+  fresh box: both were passed explicitly.  Neither default is wrong for the box they were written on; a portable
+  default would have to probe.
+* `INVARIANTS.md` r410, `patches/README.md` (blocks `0001`/`0002`/`0006`/`0008`), `MANIFESTS.md` gate 01 and
+  `scripts/README.md` carry the table-position/ordinal contract, and gate 01's trigger list now names the three
+  device accessors plus "a new `cuda*`/`hip*` call given a `device` argument".
+
+`CONTRIBUTORS.md`: issue #415 is `@julianlam`'s report and its diagnosis (register-only -- no code of theirs ships).
+
 ## 261202.015 (no release) -- `INVARIANTS.md` reference audit + condense: 5 546 -> 1 706 lines, 130 -> 149 records, no measured number or hash lost, and the six-class verifier reads 0 (`TODO` #420 closed)
 
 The facts file is the engineering-facts contract; it had drifted into 5 546 lines of essays with dead pointers.  The

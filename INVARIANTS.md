@@ -1704,3 +1704,49 @@ End to end the two arms read mean KLD **0.000000 / 100.000 %**, same-seed text i
 **Template value `WTYPE 20` is the old code, not a new weight format**, and `GGML_CUDA_MMB_FP4_PERM=0` selects it for MXFP4 exactly as it selects `WTYPE 19` for NVFP4 — one switch, both FP4 types, kept so the A/B arm needs no rebuild.  The only `WTYPE`-keyed decisions that had to learn about 20 are the two `wrow_bytes` chains, the `tile_gemm`/`tile_gemm_glu` dequant dispatch and the seven launch sites; the `load_regs` prefetch chain needs nothing (`WTYPE >= 6` is the no-prefetch arm, so 20 behaves like 14).
 
 Record: `archive/docs/patch-notes-history.md` (r382 block `0006`); `DIAGNOSTIC.md` 10.3; `archive/work/mmb-mxfp4/`; contributor PR #395, `@briansp2020`.
+
+## r410 (2026-12-02, issue #415, `WORKLOG.md` 261202.016) — `ggml_cuda_get_device()` answers a TABLE POSITION, never the runtime's ordinal: r401's filtered table made the two diverge, so every `info.devices[ggml_cuda_get_device()]` read past the table
+
+`@julianlam`'s follow-up to issue #413: the device numbering was fixed at r408 and the next release aborted while
+loading the main model on his eGPU, `ROCm error: invalid configuration argument` at `ggml-cuda.cu:154`, inside a
+`mul_mat_vec_q` launch.  His box numbers the iGPU (gfx1103, unserved) 0 and the card 1.
+
+1. **Two index spaces, and r401 is what pulled them apart.**  The HIP/CUDA *runtime* addresses devices by ORDINAL
+   (`hipGetDevice`, `hipSetDevice`, `hipMemcpyPeerAsync`, `hipGetDeviceProperties`, ...).  Everything else in this
+   backend indexes the device TABLE: `ctx->device`, `ggml_cuda_info().devices[i]`, a buffer type's `device`,
+   `dev_ids[]`, every `int device` parameter.  Before r401 the table was the identity map (`device_count ==
+   physical_device_count`, ordinal == position), so answering one for the other was invisible.  r401's per-arch
+   filter renumbers the served devices, so on a box whose served device is not ordinal 0 the table has ONE entry
+   and the ordinal names entry 1.
+2. **The crash signature is a garbage table entry, not a bad kernel.**  `devices[1]` on a one-entry table is
+   zero-initialised memory: `warp_size == 0` makes the block width `nwarps * warp_size == 0`, and HIP refuses a
+   zero-width launch with `invalid configuration argument` before any arithmetic runs.  Reproduced here byte for
+   byte (same `ggml-cuda.cu:154`, same `ggml_cuda_kernel_launch` frame) with `HIP_VISIBLE_DEVICES=1,0` on a box
+   whose card is otherwise ordinal 0 — **the reproducer needs no mixed-arch build**, only an arch-filtered
+   library (any build with `GGML_CUDA_DEVICE_ARCHES` set, which the canonical `~/bin/build-llama-rocm` sets from
+   `GPU_TARGETS=gfx1201`) and a visibility order that puts an unserved device first.
+3. **The translation belongs in the two accessors, not at the 90 call sites.**  `ggml_cuda_get_device()` now maps
+   the runtime ordinal through `info.physical_to_device[]` (built once in `ggml_cuda_init()`; `-1` = not served)
+   and returns a table position; `ggml_cuda_get_physical_device()` is the inverse and already existed.
+   `ggml_cuda_set_device()` remains the one call that translates on the way out.  One library serving the whole
+   visible set maps every ordinal to itself, so a plain source build and every pre-r401 image are unchanged —
+   measured: 4B Q8_0 `6e7ad68862c7`, gpt-oss-20B MXFP4 `5018630253fc`, gpt-oss-20B `-ncmoe 20` `5018630253fc`,
+   byte-identical across `HIP_VISIBLE_DEVICES=0` and `=1,0`.
+4. **The same confusion had ten more sites, and each one is a wrong-DEVICE bug, not a crash.**  Anything that fed
+   a table position to a runtime call: `device_guard` in the expert cache (constructed with `t.device` — table
+   position — and calling `cudaSetDevice` directly, so on a filtered table it made the *other* GPU current while
+   the code allocated and launched for the served one), `mmb_cfg_for_device` (resolved the arch-config row with
+   the wrong GPU current), `moe_cache_shared_pool_device`, the cache self-test, the p2p enable loop, the
+   copy-engine `cdev()` lambdas and peer enable, `ncclCommInitAll`, `ggml_cuda_ar_pipeline_init`'s hip calls,
+   `cudaMemAdvise`, `wddm_luid`.  All translated.  On an identity table the translation is a no-op, so this is
+   provable on a homogeneous box.
+5. **A gate arm has to run a DECODE with the served device at a nonzero ordinal.**  Arms 1-6 of
+   `scripts/gate-arch-variants.sh` all run at ordinal 0, where an ordinal and a position agree — which is why a
+   fully green ladder shipped this for nine releases.  Arm 7 `offset-table` re-exposes the box with an unserved
+   device FIRST and requires one device named `ROCm1`, a COMPLETED decode and the same text hash.  The pre-fix
+   library fails it with the reporter's abort.
+6. **An ordinal this library does not serve is answered with table entry 0 plus a once-only warning.**  Each
+   variant library owns its own ordinal set, so another library in the process can be the one that made its
+   device current; there is no entry to name it and an out-of-range index is strictly worse.
+
+Record: `scripts/gate-arch-variants.sh` (arm 7); `archive/docs/patch-notes-history.md` (r382 blocks `0001`/`0002`/`0006`/`0008`); `CONTRIBUTORS.md` (issue #415, @julianlam); `WORKLOG.md` 261202.016; GitHub issue #415.

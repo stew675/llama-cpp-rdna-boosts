@@ -44,6 +44,18 @@
 #                         library in the build serves a second visible architecture.  A GGML_CUDA_DEVICES
 #                         emulation is out of scope by design: a virtual device shares its physical GPU
 #                         and keeps a position-based name on purpose.
+#   arm 7 `offset-table`  issue #415: a filtered table whose ONE served device is NOT runtime ORDINAL 0.
+#                         The box's devices are exposed with an unserved one FIRST, so the local library
+#                         serves ordinal 1 as its table position 0 -- the reporter's shape (his iGPU is
+#                         HIP 0, his card HIP 1) and the shape in which r401..r409 aborted at model load
+#                         with `ROCm error: invalid configuration argument`: `ggml_cuda_get_device()`
+#                         answered the ORDINAL, callers index `info.devices[]` by TABLE POSITION, and entry
+#                         1 of a one-entry table is a garbage `warp_size` (0) -- a zero-width block.  Arm 7
+#                         requires one enumerated device named `ROCm1`, a completed decode and text hash H.
+#                         SKIPPED (never PASSed) when no second architecture is visible, since the reorder
+#                         then cannot make the served device's ordinal differ from its position.  This is
+#                         the arm that grades the TABLE, not just the names: arms 1-6 all run with the
+#                         served device at ordinal 0, where an ordinal and a position agree.
 #
 # USAGE
 #   ./scripts/gate-arch-variants.sh [--build DIR] [--foreign-lib PATH] [--foreign-arch ARCH]
@@ -338,11 +350,75 @@ else
     fi
 fi
 
+# ---- arm 7: a filtered table whose ONE served device is not ordinal 0 (issue #415) --------------
+# Everything above runs with the served device at runtime ordinal 0, where an ordinal and a table position
+# agree -- which is exactly why r401..r409 shipped a crash a homogeneous box could not see.  Expose the box's
+# devices with an UNSERVED one first: the local library then serves a single device whose table position is 0
+# while the runtime ordinal is 1 (the reporter's shape: iGPU at HIP 0, card at HIP 1), so any caller that
+# confuses the two indexes `info.devices[1]` on a one-entry table.  Pre-fix that aborts at model load with
+# `ROCm error: invalid configuration argument` (a garbage `warp_size` of 0, i.e. a zero-width block); the arm
+# requires one enumerated device, a COMPLETED decode and the same text H.
+# The box's device LIST has to be read with a library placed for every visible arch, or each library's own filter
+# hides the devices this arm needs to know about: with only the local library in the view, an unserved device is
+# not merely unserved, it is not listed at all.  So reuse arm 6's second-arch library for the enumeration, then
+# place the local library alone for the arm itself.
+if [ -n "${SECOND_LIB:-}" ]; then
+    rm -f "$WORK"/libggml-hip*
+    cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+    cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    enumerate_all "$WORK/a7.all"
+fi
+place local
+a7_served=""
+a7_unserved=""
+while read -r a7_name a7_arch; do
+    [ -n "$a7_name" ] || continue
+    case "$a7_arch" in
+        "$LOCAL_ARCH") [ -n "$a7_served" ]   || a7_served="$a7_name" ;;
+        *)             [ -n "$a7_unserved" ] || a7_unserved="$a7_name" ;;
+    esac
+done <<EOF
+$(awk '/^[[:space:]]*ROCm[0-9]+:/ {
+           name = $1; sub(/:$/, "", name);
+           arch = "";
+           if (match($0, /\(gfx[0-9a-z]+\)/)) { arch = substr($0, RSTART + 1, RLENGTH - 2); }
+           print name, arch;
+       }' "$WORK/a7.all" 2>/dev/null)
+EOF
+if [ -z "$a7_served" ] || [ -z "$a7_unserved" ]; then
+    echo "  SKIP arm 7 offset-table: this box does not expose two architectures to place in order"
+    echo "         (needs two VISIBLE devices of different arch AND a library for the second, to list them) -- never PASSed unproven"
+else
+    # an unserved device FIRST, so the local library's one served device is runtime ordinal 1
+    a7_vis="${a7_unserved#ROCm},${a7_served#ROCm}"
+    HIP_VISIBLE_DEVICES="$a7_vis" timeout 600 "$WORK/llama-cli" --list-devices > "$WORK/a7.dev" 2>&1
+    a7_n="$(devices "$WORK/a7.dev")"
+    a7_name="$(dev_names "$WORK/a7.dev" | head -1)"
+    HIP_VISIBLE_DEVICES="$a7_vis" timeout 600 "$WORK/llama-cli" \
+        -m "$MODEL" -ngl 99 -c 2048 -p "The capital of France is" -n 8 \
+        --seed 42 --temp 0 --no-display-prompt --single-turn > "$WORK/a7.txt" 2>&1
+    a7_rc=$?
+    a7_hash="$(text_hash "$WORK/a7.txt" 2>/dev/null || echo unknown)"
+    if [ "$a7_n" -ne 1 ]; then
+        fail "arm 7 offset-table: $a7_n ROCm device(s) with HIP_VISIBLE_DEVICES=$a7_vis, expected 1 -- the arch filter did not reduce the table"
+    elif [ "$a7_name" != "ROCm1" ]; then
+        fail "arm 7 offset-table: the one served device is named '$a7_name', expected 'ROCm1' (it is the second visible ordinal) -- the name must carry the runtime id, see arm 6"
+    elif [ "$a7_rc" -ne 0 ] || grep -q 'ROCm error\|GGML_ASSERT\|GGML_ABORT' "$WORK/a7.txt"; then
+        fail "arm 7 offset-table: the decode FAILED (exit $a7_rc) with the served device at runtime ordinal 1 -- the table position and the runtime ordinal are being confused (issue #415): $(grep -m1 'ROCm error\|GGML_ASSERT' "$WORK/a7.txt")"
+    elif [ "$a7_hash" != "$H" ]; then
+        fail "arm 7 offset-table: text changed ($a7_hash != $H) with the served device at runtime ordinal 1"
+    else
+        echo "  PASS arm 7 offset-table: 1 device named $a7_name served at table position 0 / runtime ordinal 1"
+        echo "       (an unserved $a7_unserved placed first), decode completed, text $a7_hash"
+    fi
+fi
+
 echo
 if [ "$FAILED" -ne 0 ]; then
     echo "FAIL: at least one arm failed"
     exit 1
 fi
 echo "OK: arch variants -- one library per arch, the device table excludes foreign devices, the loader opens"
-echo "    only what the arch probe asks for, the plain-name fallback still works, and two libraries that serve"
-echo "    devices side by side expose unique, selectable device names."
+echo "    only what the arch probe asks for, the plain-name fallback still works, two libraries that serve"
+echo "    devices side by side expose unique, selectable device names, and a filtered table whose served"
+echo "    device is not runtime ordinal 0 decodes instead of aborting."

@@ -239,9 +239,23 @@ That is upstream's own variant mechanism (`libggml-cpu-<isa>.so` works this way)
 which is what lets a server use three architectures at once without opening the other five libraries.
 
 **Gate** `scripts/gate-arch-variants.sh` (arms: match-only, mixed libraries, foreign-only **non-vacuity**, the
-plain-name fallback, and — since r408 — **arm 6: two libraries that both serve a device**, whose device names
-must be unique and each one selectable with `-dev`; the union arm needs a mixed-arch box and is never PASSed
-without one).
+plain-name fallback, — since r408 — **arm 6: two libraries that both serve a device**, whose device names must
+be unique and each one selectable with `-dev`, and — since r410 — **arm 7: a filtered table whose one served
+device is at a nonzero runtime ordinal**, which must still DECODE; the union arm needs a mixed-arch box and is
+never PASSed without one).
+
+**r410: `ggml_cuda_get_device()` answers a TABLE POSITION, and that is what the filter made ambiguous
+(issue #415).**  The runtime addresses devices by ORDINAL; the whole library indexes the TABLE.  r401's filter
+renumbers the served devices, so on a box whose served device is not ordinal 0 the two differ and
+`devices[ggml_cuda_get_device()]` (90 call sites) read past the table — reported as
+`ROCm error: invalid configuration argument` at model load, because entry 1 of a one-entry table is a garbage
+`warp_size` of 0 and a zero-width block is an invalid launch.  `ggml_cuda_init()` now also builds
+`info.physical_to_device[]` (ordinal -> position, `-1` = not served) and `ggml_cuda_get_device()` translates
+through it; `ggml_cuda_get_physical_device()` stays the inverse and `ggml_cuda_set_device()` the one call that
+translates on the way out.  One library serving the whole visible set is the identity map, so a plain source
+build does not move.  The ten other sites that handed a table position to a runtime call (the p2p enable loop,
+the copy-engine `cdev()`/peer enable, `ncclCommInitAll`, `cudaMemAdvise`, `wddm_luid`) are translated here too.
+`INVARIANTS.md` r410.
 
 **r408: a device is named after its PHYSICAL id, not its position in a variant library's filtered table
 (issue #413).**  r401 had each per-arch library renumber the devices it serves from zero, so two libraries in
@@ -307,6 +321,14 @@ scratch, the peer arm, the single-shot arm), `NCCL_P2P_DISABLE`.
 layer, so the gate must run a multi-device `-sm tensor` arm or it is vacuous.
 
 **Gate** `gate-prefill-logits.sh --device 0,1,2 --sm tensor`; same-seed greedy text on the same split.
+
+**r410 (issue #415): this file's runtime calls take the physical ORDINAL, its `p->devices[]` hold TABLE
+POSITIONS.**  `p->devices[]` comes from `ggml_backend_cuda_context::device` and is used with
+`ggml_cuda_set_device()` (which translates), but `hipGetDeviceProperties`/`hipDeviceGetAttribute`/
+`hipDeviceEnablePeerAccess`/`hipMemcpyPeerAsync` address the runtime directly: a per-arch variant library
+renumbers the two, so each of those now goes through `ggml_cuda_get_physical_device()`.  Same translation in
+`ggml-cuda.cu`'s copy-engine `cdev()` lambdas, its peer enable and `ncclCommInitAll` (all this block's comm
+scaffolding).  Identity on one library serving the whole visible set, so nothing moves on a homogeneous box.
 
 **Credit** @briansp2020, @mjohanning99 (the original contribution).
 
@@ -493,6 +515,12 @@ scale form -- the arm is vacuous on a scale-free model, which is why the census 
 `gate-prefill-logits.sh` on the MoE shape, a `llama-bench` prefill depth curve in both `GGML_CUDA_MMB_ROUTED` arms,
 `gate-host-pool.sh` (the down fold is a gate-less `moe_cache_fusion_serve()` site).
 
+**r410 (issue #415): the per-device MMB config row is resolved with the RIGHT GPU current.**  `mmb_cfg_for_device()`
+keys its cache by a TABLE POSITION but switched the runtime with the same number, so on an arch-filtered library it
+resolved one device's row while another card was current (RDNA3_0's `f32split`/`gatemix`/`tiny_m` rows leaking into
+RDNA4's, the r245 class).  It now switches through `ggml_cuda_get_physical_device()`.  Identity when one library
+serves the whole visible set.
+
 **Credit** @briansp2020 (BF16 dense MMB, the NVFP4 LUT dequant, the MXFP4 LUT dequant at r409), @overdoingism (the
 down epilogue's rounding), @noctrex (the RDNA3_0 routed stand-down, issue #385).  Issue #408 (the scaled down) is
 @briansp2020's report: it named the operand and the layout dependence, and the per-expert/per-tensor forms follow its
@@ -560,6 +588,14 @@ and split), `GGML_CUDA_SLAB_RESERVE_MIB`/`_SLAB_STATS`, `MLOCK`/`LLAMA_HOST_MAST
 **Notes** the engine is default-on only where it pays: on a discrete GPU the store/arena is inert by measurement.
 Residency selects the MoE kernel set, and the sets are not bit-identical — pin `MOE_EXPERT_HEATMAP=load` on any
 fresh-process comparison (`GREEDY-PURITY.md` §89).
+
+**r410 (issue #415): the engine's device switches take a TABLE POSITION, and `device_guard` was handing it to
+`cudaSetDevice` raw.**  `t.device`, `g_device` and `dr_device` are table positions (they come from `ctx->device`),
+so on an arch-filtered table `device_guard(0)` made a DIFFERENT GPU current while the arena, the fills and the
+gather were issued for the served one — a wrong-device bug with no crash to announce it.  The guard,
+`moe_cache_shared_pool_device`'s `cudaGetDeviceProperties`, the self-test's save/restore and the "fills on the
+wrong device" warning now translate through `ggml_cuda_get_physical_device()`.  Identity when one library serves
+the whole visible set.
 
 **Gate** `gate-host-pool.sh` (13 arms incl. the fill faults and the placement read queue), `gate-moe-promise.sh`
 (a promise's lifetime), `gate-fusion-alias-copy.sh`, `gate-kv-residency.sh`'s multi-device section,

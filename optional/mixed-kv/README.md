@@ -8,9 +8,17 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `0429cbde5a7ef5bf65a8649528964d8b4c36a98a7b9d8770fec3beab15916c5e` (the current cut; every earlier cut is
+  `4fbab7d031ac377534e27c243741f90f1348a94213c7234d3ebbc6d9f5599e14` (the current cut; every earlier cut is
   recorded below)
-* **r400 re-cut verification (current)**: applies strictly at the **r400** default tree
+* **r410 re-cut verification (current)**: applies strictly, unchanged, at the **r410** default tree
+  `69739369a18ff70b722f0149a6f3750db3c4dcbd` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
+  `0dbb386de`, base `81a22ceb7`), sha256 `4fbab7d031ac377534e27c243741f90f1348a94213c7234d3ebbc6d9f5599e14`,
+  producing tree `7735096e00a6eb6f24794ee93e85ffa78aad9f78` alone and
+  `62bb5c275e09ff88e9b180dbb52a20770e2296ee` cumulative with `0100` (both re-verified by `scripts/validate-set.sh`
+  check 8 on every run).  **A mechanical re-export, not a re-derivation**: r410's change is in
+  `ggml-cuda.cu`'s device accessors and in `mmb.cu`/`moe-expert-cache.cu`/`allreduce-hip.cu`, none of which this
+  artifact's hunks touch.
+* **r400 re-cut verification (superseded by r410)**: applies strictly at the **r400** default tree
   `ed8163a38bf2a6407c03f4b2f92d5af82e3dec1e` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
   `13bcd05d5`, base `81a22ceb7`), sha256 `0429cbde5a7ef5bf65a8649528964d8b4c36a98a7b9d8770fec3beab15916c5e`,
   producing tree `b9c60d96c69fa15bf1ca7fcadbcd7fecd3c324b4` alone and

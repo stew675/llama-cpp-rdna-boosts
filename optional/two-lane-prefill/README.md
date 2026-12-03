@@ -1,6 +1,14 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r400` (2026-12-01).**
+**Optional artifact, not part of the delivery.  Optional block `0100`; verified unchanged against `r410`
+(2026-12-02).**
+r410 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`69739369a18ff70b722f0149a6f3750db3c4dcbd`, default tip `0dbb386de`, base `81a22ceb7`): applies strictly,
+**unchanged** -- sha256 `45fa19928773ee35d257c0c70efa1a63c18671b5f2ccb7ca323bd10f12a1fd85`, producing tree
+`ffbe86ea041a6c2f035170db2bf90365b78f218e` alone and `62bb5c275e09ff88e9b180dbb52a20770e2296ee` cumulative with
+`0101` (both re-verified by `scripts/validate-set.sh` check 8 on every run).  Mechanical: r410's change is in
+`ggml-cuda.cu`'s device accessors and in `mmb.cu`/`moe-expert-cache.cu`/`allreduce-hip.cu`, none of which this
+artifact's hunks touch.
 r400 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `ed8163a38bf2a6407c03f4b2f92d5af82e3dec1e`, default tip `13bcd05d5`, base `81a22ceb7`): **RE-CUT, and it needed a
 re-derivation rather than a mechanical rebase** — its cut predated D103, so its own hunk *reverted*

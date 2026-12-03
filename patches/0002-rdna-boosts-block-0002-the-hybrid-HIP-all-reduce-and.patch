@@ -1,11 +1,11 @@
-From fface6a77e395354a58fc4ca5fc964848865f6d5 Mon Sep 17 00:00:00 2001
+From 0910fccba0475aafebbab0cd8629d152bc5dedfc Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/18] rdna-boosts: block 0002: the hybrid HIP all-reduce and
 
 ---
  ggml/src/ggml-backend.cpp                |    1 +
- ggml/src/ggml-cuda/allreduce-hip.cu      | 1642 ++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce-hip.cu      | 1650 ++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu          |   21 +
  ggml/src/ggml-cuda/allreduce.cuh         |   14 +
  ggml/src/ggml-cuda/fattn-common.cuh      |    7 +
@@ -13,7 +13,7 @@ Subject: [PATCH 02/18] rdna-boosts: block 0002: the hybrid HIP all-reduce and
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |   28 +
  src/llama.cpp                            |    2 +
  tests/test-backend-ops.cpp               |    1 +
- 9 files changed, 1719 insertions(+)
+ 9 files changed, 1727 insertions(+)
 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 index b4bf3ba25..7fabb81b8 100644
@@ -28,10 +28,10 @@ index b4bf3ba25..7fabb81b8 100644
          if (sched->n_copies > 1) {
              for (int c = 0; c < sched->n_copies; c++) {
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
-index e2752ff02..7ef56769f 100644
+index e2752ff02..8b22fe6f6 100644
 --- a/ggml/src/ggml-cuda/allreduce-hip.cu
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -1 +1,1643 @@
+@@ -1 +1,1651 @@
 +#include "allreduce.cuh"
 +
 +#if defined(GGML_USE_HIP)
@@ -797,7 +797,9 @@ index e2752ff02..7ef56769f 100644
 +    const bool allow_non_rdna4 = ggml_cuda_ar_env_u64("GGML_CUDA_AR_ALLOW_NON_RDNA4", 1) != 0;
 +        hipDeviceProp_t prop;
 +        ggml_cuda_set_device(devices[i]);
-+        if (hipGetDeviceProperties(&prop, devices[i]) != hipSuccess) {
++        // `devices[]`/`p->devices[]` hold TABLE POSITIONS; the hip runtime API takes the physical ORDINAL,
++        // which a per-arch variant library renumbers (issue #415).
++        if (hipGetDeviceProperties(&prop, ggml_cuda_get_physical_device(devices[i])) != hipSuccess) {
 +            GGML_LOG_ERROR("%s: hipGetDeviceProperties failed for device %d; falling back\n",
 +                           __func__, devices[i]);
 +            return nullptr;
@@ -960,7 +962,9 @@ index e2752ff02..7ef56769f 100644
 +        p->spin_hard_ms = p->spin_timeout_ms;
 +    }
 +    int wall_khz = 0;
-+    if (hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, p->devices[0]) != hipSuccess || wall_khz <= 0) {
++    if (hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate,
++                              ggml_cuda_get_physical_device(p->devices[0])) != hipSuccess || wall_khz <= 0) {
++        (void) hipGetLastError();
 +        wall_khz = 100000;
 +    }
 +    p->spin_budget_cycles      = (uint64_t) p->spin_timeout_ms * (uint64_t) wall_khz;
@@ -992,7 +996,7 @@ index e2752ff02..7ef56769f 100644
 +    if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P", 0) != 0 && n_devices == 2 && !p->fused) {
 +        bool ok = true;
 +            ggml_cuda_set_device(p->devices[i]);
-+            const hipError_t pe = hipDeviceEnablePeerAccess(p->devices[1 - i], 0);
++            const hipError_t pe = hipDeviceEnablePeerAccess(ggml_cuda_get_physical_device(p->devices[1 - i]), 0);
 +            if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
 +                ok = false;
 +            }
@@ -1101,7 +1105,8 @@ index e2752ff02..7ef56769f 100644
 +            ggml_cuda_set_device(p->devices[dev]);
 +            CUDA_CHECK(hipMemcpy(spin.data(), p->prof_spin[dev], 2 * p->prof_n * sizeof(int64_t), hipMemcpyDeviceToHost));
 +            int rate_khz = 0;
-+            CUDA_CHECK(hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, p->devices[dev]));
++            CUDA_CHECK(hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate,
++                                              ggml_cuda_get_physical_device(p->devices[dev])));
 +            std::vector<double> sp_us; sp_us.reserve(p->prof_n);
 +                if (spin[2*i] != 0 || spin[2*i+1] != 0) {  // kernel may not have run for late calls
 +                    double d = (double)(spin[2*i+1] - spin[2*i]) * 1e3 / (double)rate_khz;
@@ -1123,7 +1128,8 @@ index e2752ff02..7ef56769f 100644
 +        {
 +            int rate_khz = 0;
 +            ggml_cuda_set_device(p->devices[0]);
-+            CUDA_CHECK(hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, p->devices[0]));
++            CUDA_CHECK(hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate,
++                                              ggml_cuda_get_physical_device(p->devices[0])));
 +            for (int dev = 0; dev < p->n_devices; ++dev) {
 +                std::vector<int64_t> start(p->prof_n), spin(2 * p->prof_n);
 +                ggml_cuda_set_device(p->devices[dev]);
@@ -1258,7 +1264,9 @@ index e2752ff02..7ef56769f 100644
 +                CUDA_CHECK(hipStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
 +            }
 +            CUDA_CHECK(hipStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].cpy[0]));
-+            CUDA_CHECK(hipMemcpyPeerAsync(p->dev_tmp[i], p->devices[i], src_buf[peer], p->devices[peer], nbytes, p->streams[i]));
++            CUDA_CHECK(hipMemcpyPeerAsync(p->dev_tmp[i], ggml_cuda_get_physical_device(p->devices[i]),
++                                          src_buf[peer], ggml_cuda_get_physical_device(p->devices[peer]),
++                                          nbytes, p->streams[i]));
 +            CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
 +        }
 +        // 3. Each compute stream waits for its own pull (the peer data) and the peer's pull (which reads this device's

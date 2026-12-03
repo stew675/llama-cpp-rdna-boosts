@@ -13,6 +13,14 @@ actually generated.  This strips the backspaces first, then takes the span betwe
 the prompt echo (`> `) and the `[ Prompt: ... ]` footer, exactly as the delivery's
 text-purity gate does.
 
+It also DROPS llama's own log lines that land inside that span.  llama-cli runs on the internal
+`cli_server`, whose `terminate()` unblocks any still-open request with
+`srv send_error: ... the server is shutting down` (block 0016, which exists so that a SIGTERM cannot hang the exit
+inside HIP's teardown).  A single-turn run that finishes within a millisecond of the CLI exiting can therefore get
+that line INSIDE the generated text -- measured on one box in ~4 of 8 runs, which silently changed the hash while
+the text was byte-identical.  A log line is `^<n>.<n>.<n>.<n> <LEVEL> ` (llama's `LOG_TMPL`), which generated text
+does not start a line with; a `-lv 3`/`-lv 4` census arm is still not a text arm (see the note below).
+
 Run llama-cli with `--single-turn --no-display-prompt` and **no `-lv` at all**: llama-cli's own default is
 errors-only, so the stream carries only the generated text.  Every level that prints its per-slot statistics
 block (`-lv 3` and up) interleaves log lines into that stream, and `-lv 3` still hides ggml's INFO censuses --
@@ -20,7 +28,11 @@ so a number/census arm is a SEPARATE `-lv 4` run (see AGENTS.md, Verify, the `-l
 """
 
 import hashlib
+import re
 import sys
+
+# llama's log-line prefix: `<us>.<us>.<us> <LEVEL> <tag> ...`
+LOG_LINE = re.compile(r"^\d+(?:\.\d+)+ [A-Z] ")
 
 
 def extract(path: str) -> str:
@@ -37,7 +49,8 @@ def extract(path: str) -> str:
     if i is None:
         raise SystemExit("extract-generated: no prompt echo ('> ') found in " + path)
     j = next((k for k in range(i + 1, len(lines)) if lines[k].startswith("[ Prompt:")), len(lines))
-    return "\n".join(lines[i + 1:j]).strip()
+    span = [l for l in lines[i + 1:j] if not LOG_LINE.match(l)]
+    return "\n".join(span).strip()
 
 
 def main() -> int:
