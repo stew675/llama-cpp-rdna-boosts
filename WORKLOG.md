@@ -16,6 +16,46 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.013 — r419 published: tag, both CI runs green, the fork tip read back, and the container images still in the worker's hands
+
+**Published.**  `v18-81a22ceb7-r419` is an annotated tag on `4aa23c30`, and `main` moved `125fdab8..4aa23c30`.  CI at
+the tag: **Release patch set green**, **Validate delivery set green**.  The fork's `rdna-boosts` was re-cut and
+force-pushed (`4fae68c61...e5406151c`), and its tip reads back through the API as
+`e5406151ca136800969c771de84f5e7efd7cd5b0` — the value in `release.json.tip`, with tree `d8332fad3`.
+
+**The `.tip` trap bit once, and it was caught before the release stood.**  The first cut of this release recorded
+`6a8b23fde` — the *working chain* tip in `~/llama.cpp`, which carries the same tree — instead of the commit a fresh
+`apply-all.sh` produces from the patches.  `fork-refresh.sh` prints the canonical value on every run and reported the
+mismatch, so a second commit records `e5406151c` and moves the tag onto it; the tree, the optional trees and every
+artifact hash were already correct and did not change.  This is trap (a) of `AGENTS.md`'s `.tip` rule, hit in the one
+session that has the rule in front of it — the script's own check is what makes it recoverable in minutes.
+
+**Gates run on this box (gfx1151, ROCm 10.2), on the published tree.**  `validate-set.sh` green end to end;
+`gate-optional-build.sh` **PASS** (the cumulative optional tree builds, 2 artifacts, `8299f9b56`); `check-credit.sh`
+green; `check-shlib-symbols.sh` **24/24** libraries resolve on the re-cut branch; `gate-prefill-logits.sh` **PASS**
+(0.000000 / 99.990 %) against the canonical 27B `gfx1151` base recorded earlier in this session (this arch had none —
+see 261203.012); `test-logits-width-probe` **PASS, worst 0**; `test-recurrent-state-depth` Phase A **1..7**;
+`gate-spec-purity.sh --devices 0` **PASS**; `test-backend-ops -o MUL_MAT -p type_a=q8_0` **124/124**.
+
+**The maintainer's ruling (2026-12-03): the `GGML_CUDA_CC_IS_RDNA3_5` guard is trusted as it stands.**  The
+gfx1201/gfx1100 *no-movement* run that 261203.012 filed as "owed" is **not owed and gets no `TODO` row**: the guard has
+a long record of holding, a broken one would show up everywhere at once, and the reachability argument (the branch is
+entered only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`, so the other arches' dispatch answer cannot change) stands on its own.
+261203.012's wording is left as written — it records what the session knew before the ruling.
+
+**`TODO` housekeeping.**  `#424` is retired into this release (`WORKLOG.md` 261203.012) and left both the table and the
+detail sections.  The open-list table itself is re-joined: a blank line had split it in two (`#418` and after were
+rendering outside the table), so it is now one contiguous, handle-ordered table again, and a blank line separates it
+from `## Handle numbering`.  Ten rows (`#361`, `#379`, `#384`, `#387`, `#388`, `#390`, `#394`, `#395`, `#417`, `#425`)
+still have no `## NNN.` detail section, which this file's own rule asks for; they are left for whoever owns those items
+rather than written from memory here.
+
+**Owed (the worker's).**  The r419 image tags do not resolve yet — `build-containers.sh --verify-only` at publish time
+read `full-rocm-10.2-v18-81a22ceb7-r419` and `rocm-10.2-v18-81a22ceb7-r419` **MISSING** (4/6 present, and the tags that
+do resolve still carry the r418 image).  That is the off-host worker's job (`scripts/container-watch.sh` on
+`radiance`), it is building r418 and this release in sequence, and the check to re-run is the same `--verify-only` — the
+same open item r417 and r418 recorded.
+
 ## 261203.012 (release `v18-81a22ceb7-r419`) — `TODO` #424 closed: gfx1151's plain decode was width-dependent because upstream's RDNA3_5 dense Q8_0 MMVQ gate stops at 6 columns, and the band is a family contract
 
 **It was one upstream line, and the campaign's suspects were all innocent.**  `archive/work/gfx1151-width-purity/` (the campaign just closed) predicted
@@ -74,9 +114,13 @@ fresh-tarball strict apply, the r418 file-set reconciliation with 0 unexplained,
 block closure, and both optional artifacts applying strictly with their recorded trees).  `check-credit.sh` green (28
 handles, 64 rows, no debt); `gate-optional-build.sh` **PASS** on the new cumulative optional tree `8299f9b56` (`all`
 target) — the artifacts' own text is unchanged and neither patches `mmvq.cu`, so their own gates (`gate-mixed-kv.sh`)
-were not re-run, and that build is gfx1201-targeted while this box is gfx1151.  `gate-prefill-logits.sh` against a base
-recorded from the **r418-era pre-fix** library reads **0.000000 / 99.980 %** (PASS) — the canonical point's ubatches
-are 512 tokens, so the change cannot reach prefill there, which is the point of running it.
+were not re-run, and that build is gfx1201-targeted while this box is gfx1151.  `gate-prefill-logits.sh` on the 4B (20 chunks) against a base
+recorded from the **r417-era pre-fix** library reads **0.000000 / 99.980 %** (PASS), and again **0.000000** run on the
+published tree — the canonical point's ubatches are 512 tokens, so the change cannot reach prefill there, which is the
+point of running it.  This box had **no canonical 27B `gfx1151` prefill base** (the gate's default point), so one was
+recorded from the r419 build (40 chunks, `Qwen3.8-27B-Q8_0`, `prefill-logit-gfx1151-Qwen3.8-27B-Q8_0-rocm-10.2.0-gfx1151.kld`)
+— legitimate because r419's prefill path is unmodified (the 4B comparison above is the evidence), and it gives the next
+release on this arch a reference it did not have.
 
 **Re-verified on the combined tree (r418 + this change), because a re-cut is a decode change.**  The arm-A/B library
 swap above is the mechanism evidence (it isolates the one predicate); these are the same checks on the published tree,
