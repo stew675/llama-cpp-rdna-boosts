@@ -394,6 +394,11 @@ Harness: `s3/run.sh` (one arm, one process, `HIP_VISIBLE_DEVICES=0`, no `-lv` on
 `-ncmoe 48 -lme mirror`, `-fa on -ctk/ctv q8_0`, prose ×1 / ×4 / ×12 (`5 246` / `21 k` / `63 k` tokens), `-n 8`,
 greedy, one arm at a time.
 
+**BASELINE (the maintainer's decision, this session): `-ub 4096`** for this shape — the middle ground between
+prefill and decode for host-resident experts; `8192` is a prefill benchmark, not a general-purpose setting.  The
+`ub 512` arms below are kept because they are what exposed the transport flip, not because they are the shape.
+Every number quoted from this campaign from now on names its ubatch.
+
 ### The instrument: one INFO line names the whole decision
 
 `-lv 4` prints it per wide graph (`ggml-backend.cpp:3380`):
@@ -558,4 +563,75 @@ CTX=8192 WINDOW=4096 GGML_SCHED_STAGE_SELECT=0 ./run.sh fn-W4096-gather $P1 8   
 CTX=8192 WINDOW=0    GGML_SCHED_STAGE_FILL_RATIO=10 ./run.sh fn-W0-stage $P1 8
 # and the decision itself, per wide graph:
 CTX=8192 WINDOW=4096 RATE_LV='-lv 4' ./run.sh fn-W4096-lv4 $P1 8   # grep 'transport: fill'
+```
+
+---
+
+## S3.1 — the window's unit, and what raising it buys  (63 k, `-ub 4096`, `-n 32`)
+
+**The unit.**  `--kv-window N` is **N cells**, and a cell is *one token position in one cache tensor*, per sequence
+stream — so `N` is the number of token positions kept resident in VRAM, and every used cell past it is mapped to
+pinned host RAM inside the same VA reservation (lossless: nothing is dropped, the attention reads it in place).
+The VRAM cost is therefore **linear in N** at this shape's cell bytes: `n_head_kv = 2`, `n_embd_head_{k,v} = 256`,
+q8_0 → **544 B per cell per tensor over 24 tensors ≈ 12.5 KiB per cell**, i.e. 8 192 → ~102 MiB, 65 536 → ~816 MiB.
+The spill boundary is quantised down to the 4 MiB map unit *per tensor*, so a window within one unit of the depth
+is the same as no spill.
+
+**The ladder** — 63 015 tokens, `-c 131072`, `-ub/-b 4096`, Flash-Next, greedy:
+
+| `--kv-window` | KV in VRAM | expert arena | arena residency | prefill t/s | decode t/s |
+|---:|---:|---:|---:|---:|---:|
+| 0 (resident) | ~1.7 GiB | 22 860 MiB | 55.9 % | 2 198.3 | 44.7 |
+| **8 192** | ~102 MiB | **24 459 MiB** | **59.8 %** | 2 177.6 / 2 130.1 / 2 164.5 | 41.9 / 41.8 / 41.9 |
+| 16 384 | ~205 MiB | 24 299 MiB | 59.4 % | 2 255.8 | 41.8 |
+| 32 768 | ~410 MiB | 24 139 MiB | 59.0 % | 2 216.5 | 41.9 |
+| **65 536** (covers the depth) | ~816 MiB | 23 660 MiB | 57.8 % | 2 237.3 / 2 237.1 / 2 268.7 | **45.3 / 45.1 / 45.2** |
+
+Read it three ways:
+
+* **Prefill is flat** (2 130-2 269, i.e. inside this shape's run noise) across the whole ladder — consistent with
+  §S3: the window's prefill cost is the read path, and at `ub 4096` that is ~2 %.
+* **Raising the window buys VRAM back for the arena, 1:1** (24 459 → 23 660 MiB as 48 k more cells are made
+  resident).  That is the trade the whole "small KV residence → bigger expert arena" idea is made of, and it is
+  **~1.6 GiB at 8 192 cells against resident**, on a 41 GB host-expert set (~+4 pp of residency).
+* **Decode is NOT proportional here**: 8 192 → 32 768 cells (a 4x smaller spill) reads **41.9 / 41.8 / 41.9** —
+  identical — and only a window that covers the depth recovers the last 3.4 t/s (41.9 → 45.2).  So on *this*
+  shape a spill costs a fixed ~6 % of decode and its size does not matter, and there is nothing to buy by raising
+  the window short of "no spill at all".  (The dense 27B is the opposite shape: there the window costs −45.7 % of
+  decode and the `S2` stage recovers it, so *there* the ladder is the knob.)
+
+### ⚠ Found while measuring this: the S2 stage is INERT on the Flash-Next shape
+
+The `-lv 4` census on every windowed Flash-Next arm reads:
+
+```
+KV stage REGISTRY: 0 operand(s) in 1 region(s), declare 132 call(s) / 132 ok, begin 0 call(s) / 0 declined
+KV stage MIRROR: none (the stage never allocated) -- the run read every ...
+KV stage RING: 2 slot(s) of 0.00 MiB, staged 0 of 0 launch(es), fills 0 (0.00 MiB), waits 0, declines 0, faults 0
+```
+
+`declare` succeeds 132 times and **`begin` is never called**, so `n_stage` is never non-zero and the ring never
+leaves 0.00 MiB — at q8_0 **and** at f16 K/V (`head_dim 256`, GQA 12:1), so it is not the KV type.  The launcher's
+engagement test is `kv_native_kernel_K/V != FATTN_KV_NATIVE_NONE` (`fattn-common.cuh:3275`), so the selected FA
+kernel for this shape has no *native* K/V loader and the launcher F16-stages instead.
+
+Two consequences, both recorded rather than acted on:
+
+1. **Every "staged vs `LLAMA_KV_STAGE=0`" comparison on this shape is vacuous** — the two arms are identical by
+   construction.  That includes `PROGRESS.md`'s own Flash-Next S2 row (`648.2` vs `648.5` prefill, `47.6` vs
+   `47.9` decode), whose "the stage buys +0.6 %" was really "the stage did nothing, in both arms".  This is
+   exactly the hazard the campaign's rule 5 names; the census is what caught it, and the row must not be quoted.
+2. It does **not** affect the dense-27B result: there the census reads `staged 1023 of 1024 launch(es)` and the
+   ring does the work (the 15.3 → 24.7 t/s win is real).  But it means the campaign has **no measured stage win on
+   the host-expert shape**, which is the shape `--kv-window` exists for — an owed follow-up (why does this model's
+   FA dispatch have no native K/V loader: head_dim 256 with GQA 12:1, or a kernel-family choice), and a decode
+   upside that may be small anyway, since a window only costs this shape 6 % of decode.
+
+```bash
+# the ladder (63 k, ub 4096): one arm per window, ~45 s each
+cd wip/adaptive-kv-stream-comparison/s3 && P12=~/.cache/rdna-boosts/s3prompts/prose12.txt
+for W in 0 8192 16384 32768 65536; do
+  CTX=131072 UB=4096 B=4096 WINDOW=$W RATE_LV='-lv 4' ./run.sh ws63k-W$W $P12 32
+done
+grep -E "arena [0-9.]+ MiB of|KV stage (RING|MIRROR|REGISTRY)" ~/.cache/rdna-boosts/s3logs/ws63k-W8192.log
 ```
