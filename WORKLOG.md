@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.011 — r418 published: tag, both CI runs green, the fork tip read back, and the container images still in the worker's hands
+
+**Published.**  `v18-81a22ceb7-r418` is an annotated tag on `c24a9a1c` (the same form as r417), and `main` moved
+`129bf682..c24a9a1c`.  CI at the tag: **Release patch set 18 s green**, **Validate delivery set 1 m 53 s green**;
+`main`'s own validate run 2 m 34 s green.
+
+**Fork refreshed and read back.**  `fork-refresh.sh --build --push` re-cut the checkout (19 patches, tree
+`20c298e0f` == `release.json.tree`), built the `all` target, and force-with-lease pushed
+`16ab8bc9f...4fae68c61` to `git@github.com:stew675/llama.cpp.git` (the personal fork only, lease recorded from the
+remote's previous tip).  `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`4fae68c61df5e16daa14f75dc618da1347b107f4` == `release.json.tip`.  `--gates` was not repeated: the change touches
+two Vulkan files only, so no HIP output can move; `check-shlib-symbols.sh` was run on its own and reads 16/16.
+
+**One item open: the container images.**  `build-containers.sh --verify-only` reads **2 missing, 0 stale, 4/6
+present** — both `full-rocm-10.2-v18-81a22ceb7-r418` and `rocm-10.2-v18-81a22ceb7-r418` do not exist yet, and the
+moving tags still carry the r417 digest `sha256:3751cf681d25`.  That is the expected state minutes after the tag:
+the worker on `radiance` polls for it and builds off-host, and the #364 check is doing its job.  Re-run
+`./scripts/build-containers.sh --verify-only` when the worker reports done; a second failure after that is a real
+defect, not this state.  (The `261203.010` entry's "publication state" paragraph is the as-of-writing record and is
+superseded by this one.)
+
 ## 261203.010 (re-cut, `v18-81a22ceb7-r418`) — `TODO` #402 retired: the Vulkan GDN `K`-snapshot gate was vacuous (refuted by measurement), the dead cloner call r417 left behind is fixed, and `#401` leaves the `TODO` list
 
 **What was actually wrong.**  `TODO` #402 asked for a Vulkan box check of a gate block `0000` added at r383: it
