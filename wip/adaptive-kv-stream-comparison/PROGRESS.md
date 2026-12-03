@@ -294,11 +294,11 @@ the decode rate, and it was the only place the stage showed up in CPU time.
 | | |
 |---|---|
 | patch | `overlapped-kv-stage.patch` (regenerate after any fork change: `git -C ~/llama.cpp diff 7a1ca31e1 HEAD`) |
-| sha256 | `ff794ae8216d8afc…` — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth) |
+| sha256 | `a3871cf28709743c…` — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth) |
 | applies to | `release.json` `.base` + the default apply (fork tip `7a1ca31e1`, tree `6621312e37`) |
-| produces | the fork branch's HEAD tree `311002fe9ba28b5060709df023e071b6fcc4b1af` (see the note below) |
-| size | 14 files, +1 303 / −23 |
-| fork branch | `wip/adaptive-kv-stage`, four commits `1e8467e99` … `21cafc214` |
+| produces | the fork branch's HEAD tree `c8d5f0ac83ebcab9c49356e8305a2bdf5c613ed2` (see the note below) |
+| size | 15 files, +1 361 / −24 (the sixth commit adds the `GGML_CUDA_FA_STAGE_PROBE` diagnostic) |
+| fork branch | `wip/adaptive-kv-stage`, six commits `d89618051` … `1b64cfd2a` |
 
 ```bash
 # on the other box
@@ -307,7 +307,7 @@ git checkout <release.json .base>
 bash ~/llama-cpp-rdna-boosts/scripts/apply-all.sh .            # the 19 default blocks
 git apply <this repo>/wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch
 ~/bin/build-llama-rocm
-git diff --stat                                               # expect 14 files, +1303 / -23
+git diff --stat                                               # expect 15 files, +1361 / -24
 ```
 
 Verified here with `git apply --check` on a clean export of the base: **applies cleanly**.  A tree-hash
@@ -818,3 +818,60 @@ CTX=1048576 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh ceil-1M-W8192 $P
 CTX=1048576 UB=4096 B=4096 WINDOW=0    RATE_LV='-lv 4' ./run.sh ceil-1M-W0    $P1 8
 grep -E "slab |arena [0-9.]+ MiB of|WINDOWED KV ENABLED|cannot meet free memory" ~/.cache/rdna-boosts/s3logs/ceil-1M-*.log
 ```
+
+---
+
+## S3.4 — the stable measurement recipe, and the numbers re-taken under it  ⚠ supersedes every decode figure above
+
+Three confounds were found in the arms above (all three by the maintainer, all three measured), and together they
+mean **no decode number recorded earlier in this document is quotable**.  The recipe that fixes them is
+`s3/README.md`; this section is the record of what each one did and the numbers under the fixed recipe.
+
+### The three confounds
+
+1. **The expert-residency prior was DRIFTING.**  The Flash-Next family writes its `.moe-heatmap` sidecar back at
+   teardown — measured: `mtime` advanced on *every* arm (the last one at `08:41:27`, four seconds before it was
+   checked).  So the W=0 arm and the W=8192 arm seeded **different** expert sets, and each run started from what
+   the previous one had learned (`INVARIANTS.md` §89: residency selects the MoE kernel set).  Fixed by
+   `MOE_EXPERT_HEATMAP=load` (load + seed, never write) **plus** `chmod 444` on the sidecar, so a run that forgets
+   the variable cannot mutate it either.  Verified: `sha256` `3c5106ba…` unchanged across an arm, and the run still
+   reports `loaded 144 heat entries` / `heat-seeded 308/308 slots`.  A copy of the file as it stood at the end of
+   this session is at `~/.cache/rdna-boosts/Qwen3.8-…moe-heatmap.session-end` — **the map this session ran
+   against is not a pristine curated one**, it was advanced by this session's own runs before it was locked.
+2. **The host tier's residency was a lottery.**  Without `-lm dio -lzm mlockr` an expert miss is served from a page
+   cache that is evicting a 71 GB model on a 93 GB box.  The signature is unmistakable once seen: **bimodal decode,
+   45.0 vs 50.6 t/s, with identical work counters** (`MoE arena = 0.9628 (2775156 hit / 2882530 reaches)`, same
+   arena 24459.1 MiB, same 1991 reused graphs) — only the host read latency differed.  With the runme's two flags:
+   50.6, 50.6.
+3. **Short generations are noise.**  Flash-Next decode is expert-streaming dominated; `-n 8`/`-n 32` is not a
+   measurement.  The same 1 M-ceiling arm read **37.6 t/s at `-n 8` and 61.9 at `-n 2000`**.  Everything below is
+   `-n 2000`, twice, and the two runs agree to ≤0.3 %.
+
+### The numbers, re-taken (`-ub 4096`, prior pinned, `-lm dio -lzm mlockr`, `-n 2000`, two runs each)
+
+| depth / ceiling | prefill resident | prefill windowed (8 192) | decode resident | decode windowed |
+|---|---:|---:|---:|---:|
+| 63 k used, `-c 131072` | 2 306.3 / 2 234.6 | 2 167.9 / 2 176.9 → **−4.3 %** | 53.8 / 53.7 | 50.6 / 50.6 → **−5.9 %** |
+| 136 k used, `-c 160000` | 2 159.9 / 2 131.7 | 2 006.1 / 2 013.8 → **−6.3 %** | 45.8 / 45.8 | 44.7 / 44.7 → **−2.4 %** |
+| 5.2 k used, **`-c 1048576`** | 1 585.5 / 1 589.3 | 1 620.1 / 1 567.3 → +0.4 % | 52.1 / 52.1 | **61.9 / 61.9 → +18.8 %** |
+
+* **The window's prefill cost is real and grows with depth**: −4.3 % at 63 k, −6.3 % at 136 k.  That is the KV read
+  path (§S3.3's arithmetic: the convert reads the spilled prefix once per ubatch), and it is the one term a staged
+  prefill could take back — the `GGML_CUDA_FA_STAGE_PROBE` run confirms the mechanism is live at prefill
+  (`need_f16=1/1`, i.e. the launcher really does stage a whole-prefix F16 copy).
+* **On a QSA model the window's DECODE cost is small and shrinks with depth** (−5.9 % at 63 k, −2.4 % at 136 k),
+  and **at a 1 M-cell ceiling the window is 18.8 % FASTER** because the VRAM it frees becomes a 19.1 GiB expert
+  arena instead of a 4.6 GiB one.  That is the ceiling framing (§S3.3) in rate terms: the deeper the ceiling the
+  window aims at, the better it looks.
+* The 1 M row's *resident* arm is the configuration the fit refuses to fund (`cannot meet free memory target of
+  8 902 MiB…`): it runs at 11.3 % residency and 52.1 t/s where the window runs 46.7 %/61.9.  Its prefill is
+  unchanged, so the cost of the ceiling is paid entirely in expert residency.
+
+### What this leaves owed
+
+* Every Flash-Next rate in §S3-S3.3 above (and the S2 second-pass Flash-Next row) is superseded by the table here.
+  The *conclusions* those sections draw are unaffected — the transport flip, the QSA bound and the pool-vs-window
+  resolution are all census facts, not rate facts — but their numbers must not be quoted.
+* The 21 k point has not been re-taken under the recipe.
+* `sweep-ub-{21k,63k}.txt` predates pins 2/4/5: its *comparisons* (which transport wins at which width) are
+  census-backed and stand; its absolute rates do not.

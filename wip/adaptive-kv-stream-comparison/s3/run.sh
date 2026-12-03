@@ -29,6 +29,21 @@ B=${B:-}
 if [[ -n $UB ]]; then ARGS+=(-ub "$UB"); fi
 if [[ -n $B  ]]; then ARGS+=(-b  "$B");  fi
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
+# The expert-residency PRIOR must be identical in every arm, or the arms are not comparable: the Flash-Next
+# family writes its `.moe-heatmap` sidecar back at teardown (measured: mtime advanced on every arm), so a
+# W=0 arm and a W=8192 arm seed DIFFERENT expert sets and the second arm starts from what the first learned
+# (INVARIANTS §89: residency selects the MoE kernel set).  `load` = load + seed, never write; the sidecar is
+# also chmod 444 so a run that forgets this cannot mutate it.  Override with HEATMAP=1 for a deliberate
+# warm-start experiment.
+HEATMAP=${HEATMAP:-load}
+if [[ $HEATMAP == load ]]; then ENVS+=(MOE_EXPERT_HEATMAP=load); fi
+# The host expert tier's own residency policy, from the model's `runme`: WITHOUT these two, an expert miss is
+# served from a page cache that is evicting a 71 GB model on a 93 GB box, and the same arm reads 45.0 or 50.6 t/s
+# depending on what was cached (measured: identical hit/reach counters, identical arena, 12 % apart).  With them,
+# 50.6 twice.  A rate arm on this shape is unreadable without them.
+LOADMODE=${LOADMODE:-dio}
+LAZYMODE=${LAZYMODE:-mlockr}
+ARGS+=(-lm "$LOADMODE" -lzm "$LAZYMODE")
 
 mkdir -p "$(dirname "$LOG")"
 env "${ENVS[@]:-IGNORE=1}" timeout 900 "$LLAMA" \
