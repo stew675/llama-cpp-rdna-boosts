@@ -293,12 +293,12 @@ the decode rate, and it was the only place the stage showed up in CPU time.
 
 | | |
 |---|---|
-| patch | `overlapped-kv-stage.patch`, 98 179 B |
-| sha256 | `1f605a56a84b42cc0e5d10be3ef6e1c7605ed542dc2d2c04b5a9fb828c67cbf6` |
+| patch | `overlapped-kv-stage.patch` (regenerate after any fork change: `git -C ~/llama.cpp diff 7a1ca31e1 HEAD`) |
+| sha256 | `ff794ae8216d8afc…` — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth) |
 | applies to | `release.json` `.base` + the default apply (fork tip `7a1ca31e1`, tree `6621312e37`) |
-| produces | the fork branch's HEAD tree `0eb1fa2a90cadbc77ed1eb4d95d4423c3f8db2ce` (see the note below) |
-| size | 14 files, +1 296 / −23 |
-| fork branch | `wip/adaptive-kv-stage`, commits `1e8467e99`… (`d6b9052e4` at the memset removal) |
+| produces | the fork branch's HEAD tree `311002fe9ba28b5060709df023e071b6fcc4b1af` (see the note below) |
+| size | 14 files, +1 303 / −23 |
+| fork branch | `wip/adaptive-kv-stage`, four commits `1e8467e99` … `21cafc214` |
 
 ```bash
 # on the other box
@@ -307,7 +307,7 @@ git checkout <release.json .base>
 bash ~/llama-cpp-rdna-boosts/scripts/apply-all.sh .            # the 19 default blocks
 git apply <this repo>/wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch
 ~/bin/build-llama-rocm
-git diff --stat                                               # expect 14 files, +1296 / -23
+git diff --stat                                               # expect 14 files, +1303 / -23
 ```
 
 Verified here with `git apply --check` on a clean export of the base: **applies cleanly**.  A tree-hash
@@ -330,3 +330,39 @@ in nothing the patch touches.
 
 **Not a block amendment.**  Nothing here is in `patches/`, `release.json` or `TODO.md`; block `0014` remains the
 target of a *later* promotion decision (`AGENTS.md`: a block change is never a gate outcome).
+
+
+---
+
+## S2, closing fixes (handoff to S3)
+
+Two things the second pass exposed, both fixed rather than carried:
+
+1. **The stage was engaged at prefill for nothing.**  At prefill the launcher F16-stages K/V (`native_width` is
+   `Q->ne[1] <= 8` on RDNA4), so the kernel reads the arena and ignores the stage — yet `launch_fattn` still ran
+   `begin`/`end`, filling the ring for every prefill launch: the census read `staged 1919 of 2336 launches` and
+   **127 GB** of filled bytes for 20 decoded tokens, i.e. PCIe traffic competing with the prefill it was meant to
+   help.  The stage is now engaged only when an operand is read natively: same arm → `staged 1023 of 1024`,
+   `fills 1023 (114.7 GiB)`, prefill 1047.0, decode 24.7 t/s.  Prefill gets no stage until S3 (`HANDOVER-S3.md`).
+2. **The speculative huge-page `memset` is gone** (see the commit): it measured nothing in either the fill rate or
+   the decode rate, and it was the only stage cost visible in CPU time.
+
+### The Flash-Next prefill penalty, characterised (the S3 starting point)
+
+`GSQ-IQ3_XXS`, host experts (`-ncmoe 48 -lme mirror`), `-n 8`, greedy — prefill t/s:
+
+| `-c` | `--kv-window` | spilled | prefill |
+|---|---|---:|---:|
+| 32768 | 0 | none | 914.6 |
+| 32768 | 8192 | ~13 k cells | 633.6 |
+| 32768 | 16384 | ~5 k cells | 660.7 |
+| 8192 | 0 | none | 943.8 |
+| 8192 | 4096 | ~1.2 k cells | 633.7 |
+| 8192 | 8192 | **none** (window buft taken, nothing spills) | 960.0 |
+
+**Any** spill costs ~30-33 %; **no** spill costs nothing even with the window's VMM buffer type taken; and the
+cost is **not proportional** to the spill (1.2 k cells ≈ 13 k cells).  So it is triggered by the presence of
+host-mapped pages inside the KV's VA, not by the volume read from them — and the two candidate mechanisms (the
+convert kernel's read path over a mixed mapping, vs link sharing with the expert transport, the maintainer's
+hypothesis) are what S3's first step must separate.  The 27B dense model pays only ~2 % at prefill with a window,
+so this is a host-expert-shape phenomenon.

@@ -36,7 +36,7 @@ index dddf85820..60ed7923a 100644
      virtual ~ggml_cuda_pool() = default;
  
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 455857c9b..603cdf99d 100644
+index 455857c9b..491fe1eea 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -127,6 +127,17 @@ static __device__ __forceinline__ float fattn_normalize(float value, float rowsu
@@ -117,7 +117,7 @@ index 455857c9b..603cdf99d 100644
                  part_meta, (int) k0,
                  // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
                  // tile or vec kernel (fused bias the MMA kernel does not implement), so a chunked launch
-@@ -3215,6 +3263,15 @@ void launch_fattn(
+@@ -3215,6 +3263,22 @@ void launch_fattn(
          return;
      }
  
@@ -126,14 +126,21 @@ index 455857c9b..603cdf99d 100644
 +    // anything enqueued between that wait and the kernel would be ordered behind the fill too.  It declines --
 +    // empty, n_stage 0 -- on every launch that has no stage (every default run), on an operand the launcher
 +    // staged into the F16 arena (an arena read has no region rows to stage), and on any refusal inside.
++    // Only a launch that reads an operand NATIVELY can read a stage: an operand the launcher F16-staged is read
++    // from that arena, so the kernel ignores the stage (see flash_attn_ext_f16_load_tile_impl's native arms) and
++    // filling a ring for it is pure PCIe traffic.  That is the PREFILL case on this box (`native_width` is
++    // `Q->ne[1] <= 8`), where it cost ~1 600 pointless fills per 63 k run -- so the stage is engaged only when an
++    // operand is native, and prefill gets no stage at all until S3 teaches the prefill path to use one.
 +    fattn_kv_stage_t kv_stage;
-+    const bool kv_staged = ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
-+                                                   n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
++    const bool kv_staged =
++        (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE) &&
++        ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
++                                 n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
 +
      ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
      ggml_cuda_kernel_launch(fattn_kernel, launch_params,
          (const float2 *) Q->data,
-@@ -3242,6 +3299,7 @@ void launch_fattn(
+@@ -3242,6 +3306,7 @@ void launch_fattn(
          tok_lo   ? (const int *) tok_lo  ->data : nullptr,
          tok_hi   ? (const int *) tok_hi  ->data : nullptr,
          kv_native_kernel_K, kv_native_kernel_V,
@@ -141,7 +148,7 @@ index 455857c9b..603cdf99d 100644
          // wip/fa-stage-chunking: the whole-prefix launch keeps the shipping (final, normalized)
          // contract; only the chunk loop above uses the partial one.
          nullptr, 0,
-@@ -3253,6 +3311,13 @@ void launch_fattn(
+@@ -3253,6 +3318,13 @@ void launch_fattn(
      );
      CUDA_CHECK(cudaGetLastError());
  

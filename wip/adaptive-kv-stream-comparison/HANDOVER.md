@@ -1,5 +1,11 @@
 # HANDOVER → the implementation session (overlapped KV streaming)
 
+> **Session 2 has landed (S0 + S1 + S2).**  This file is the ORIGINAL brief for that session; the current state,
+> every measured arm, the two corrections and the travel kit are in [`PROGRESS.md`](PROGRESS.md), and **S3**
+> (prefill) has its own brief in [`HANDOVER-S3.md`](HANDOVER-S3.md) + [`PROMPT-S3.md`](PROMPT-S3.md).  Read those
+> before this one.
+
+
 Read this, then `DESIGN-overlapped-kv.md` (the architecture and the measurements behind it), then `README.md` (the
 original study — §4/S2 is what this campaign is implementing).  Do **not** re-derive the design decisions: §0 of
 the design document names them and §1 is the measurement that picks each one.
