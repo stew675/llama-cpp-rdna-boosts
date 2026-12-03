@@ -143,6 +143,15 @@ to superseded.  Neither artifact's own diff changed: r410 touches no file they p
 | `check-gen-docs.sh` / `check-shlib-symbols.sh` / `check-gpu-faults.sh` | generated docs match at `0dbb386de`; **24/24** libraries resolve; no GPU fault in either gate window |
 | **not run, with the reason** | the MTP four-axis protocol and `llama-batched-bench -npl 1,4,8` (**no kernel, speculator, fusion or scheduler path changed**: host-side device indices only, proven answer-neutral by the KLD point and the identical text); `check-offline-tests.sh` (gate 49: no CLI option or runtime policy moved, and the three known-red tests are r409's `TODO` #414/#415); `gate-mixed-kv.sh` (the `0101` artifact's own diff is unchanged; its tree is built by gate 47 and verified by check 8); and every 3-device arm -- **this box has ONE R9700 plus the iGPU**, so a `-sm tensor` split across three cards cannot be run here |
 
+### Published
+
+| step | result |
+|---|---|
+| tag `v18-81a22ceb7-r410` | created on `6488b048` (the r410 commit), pushed |
+| GitHub Release | four assets: `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`; its `Validate delivery set` run green |
+| fork `stew675/llama.cpp` `rdna-boosts` | `0dbb386def7875f29026826c880aee4f2c76ddf2` = `release.json.tip`, read back from the API; `scripts/fork-refresh.sh` re-cut it from `81a22ceb7` and reproduced both the tip and the tree, so the deterministic contract holds |
+| container images | **still building** on the worker (started 18:35, `podman build --target full` with `RELEASE_TAG=v18-81a22ceb7-r410` / `RELEASE_TIP=0dbb386def...`); `scripts/build-containers.sh --verify-only` read `4/6 present, 2 missing` at 18:31, which is the expected state before the worker pushes.  Verify with `--verify-only` once it reports |
+
 ### Findings reported with this release
 
 * `scripts/extract-generated.py` could hash a shutdown log line (above) -- fixed.
