@@ -684,3 +684,87 @@ for W in 0 8192 16384 32768 65536; do
 done
 grep -E "arena [0-9.]+ MiB of|KV stage (RING|MIRROR|REGISTRY)" ~/.cache/rdna-boosts/s3logs/ws63k-W8192.log
 ```
+
+---
+
+## S3.2 — which mechanism this model actually runs, and why the window is cheap on it
+
+All at Flash-Next `GSQ-IQ3_XXS`, `-ncmoe 48 -lme mirror`, `-ub/-b 4096`, greedy, one arm at a time.
+
+### The window and the pool resolve to ONE of them, and it is the window
+
+`--kv-window N --kv-attendance-pool on` (the model's own `runme` passes both, `102400`/`102400`):
+
+```
+attention pool is active (--kv-attendance-pool): ...        <- the fit's opening line, before the caches exist
+WINDOWED KV ENABLED: the newest 8192 of up to 32768 cells ...  <- the ATTENTION cache: 12.8 KiB per cell
+--kv-attendance-pool was declined: the windowed KV is already active (LLAMA_KV_RESIDENT_CELLS).
+WINDOWED KV ENABLED: the newest 8192 of up to 32768 cells ...  <- the INDEXER cache: 1.6 KiB per cell
+```
+
+So the pair **silently resolves to the window and declines the pool** (one WARN, and the pool's knobs are still
+accepted).  That matters beyond ergonomics: the Flash-Next `runme` passes both, so **the shipped runme does not
+exercise the attendance pool at all** — the mechanism block 15 was built for this model is replaced by the window in
+the very configuration the model ships with.  `--kv-window 0 --kv-attendance-pool on` does enable the pool, sized
+from the indexer's decode band: `204.40 MiB of device pool, 408.00 MiB of pinned host mirror, 4104 pages of 4
+cells` (= 16 416 cells/layer, the number the `runme`'s comment quotes).
+
+| 5.2 k tokens, `-c 32768`, ub 4096 | prefill t/s | decode t/s |
+|---|---:|---:|
+| window, `--kv-window 8192` (nothing spills at this depth) | 1 751.9 | **43.8** |
+| pool, `--kv-window 0 --kv-attendance-pool on` | 1 756.3 | 40.5 |
+
+At a shallow depth the window is the better of the two (it holds everything resident); the pool's argument is the
+204 MiB it uses at depth, which this ladder below shows the window can match with a `--kv-window` that fits the
+depth.  Deciding between them is the knob-cleanup rule's job, not this campaign's.
+
+### QSA is why a window costs almost nothing at decode on this model
+
+`qwen4exp.attention.indexer.top_k = 2048` (with the derived indexer cache above): a token attends **at most
+2 048 KV entries**, so the attended set does not grow with depth.  Measured, same window, `-n 32`:
+
+| depth | `--kv-window 0` | `--kv-window 8192` | window's decode cost | prefill cost (transport equal) |
+|---:|---:|---:|---:|---:|
+| 21 k | — | 45.4 | ~0 % | +0.4 % (gather both) |
+| 63 k | 44.7 | 41.9 / 41.8 / 41.9 | −6 % | −2 % (stage both, 1.13x / 1.14x) |
+| 136 k | 39.0 / 39.0 | 37.3 / 36.9 | −4 % | **−3.7 %** (stage both, 1.26x / 1.28x) |
+
+Contrast the dense 27B, which pays **−45.7 %** at 63 k and −64 % at 136 k.  So on a QSA/hybrid model the *window's
+decode* argument largely disappears (there is little depth-proportional read to hide), the S2 stage has nothing to
+win (≤ 2048 cells ≈ 25 MB per step), and the `WINDOWED KV ENABLED` warning's "72.5 ms per token at full context"
+figure is wrong by more than an order of magnitude because it assumes a dense read of the whole spilled prefix.
+
+**The prefill read path does grow with depth and is the one real residue**: −2 % at 63 k and −3.7 % at 136 k at
+`ub 4096`.  That is the only part of S3's original target that survives — a ≤ 4 % term at the deepest context this
+box can run, against a transport decision worth 22-43 % at a small ubatch.  S3's verdict (do not build a staged
+prefill convert) is unchanged; if it is ever revisited it is owed at 136 k, not at 63 k.
+
+### The inert stage: what is ruled out, and what is left
+
+| candidate | how it was tested | verdict |
+|---|---|---|
+| the attendance pool is the active mechanism | these runs never enabled it; and `kv_stage_active()` is false whenever `has_kv_pool()`, by design | **ruled out** — and a pool could not turn the stage on |
+| the K/V type (q8_0 vs f16) | an f16 arm — **invalid**: `kv_native_K = !need_f16_K ? NONE : …`, so an f16 cache resolves to NONE by construction | **ruled out (bad test, retracted)** |
+| the FA kernel family | `GGML_CUDA_FA_WMMA_256=0` (tile family) → decode 41.8 vs 41.9 | **no effect** |
+| the native q8_0 arm being off | `GGML_CUDA_FA_KV_NATIVE=0` → decode 41.2 vs 41.9 | **no effect** |
+| … so whatever consumes this KV is not sensitive to either knob | — | **open** |
+
+The one lead worth following is in the log: `resolve_fused_ops: derived kq mask flash attention not supported, set
+to disabled` — this model's mask takes the non-derived route, and the `declare` hook (a *model-side* call, which is
+why it fires 132 times) is decoupled from the launcher's `begin`.  Finding the exact predicate is a **fork change
+with its own instrument** (one `-lv 4` line naming the chosen FA kernel per op), which is why it is not done here:
+it needs the maintainer's go-ahead and it is not S3.  What is settled is the fact and its scope: **the campaign has
+no measured stage win on the host-expert shape**, and every staged-vs-`LLAMA_KV_STAGE=0` row on this shape —
+including the S2 one — is two identical arms.
+
+```bash
+# the mechanism resolution (two arms, ~40 s each)
+cd wip/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
+CTX=32768 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh fn-W8192-plus-pool $P1 8 -- --kv-attendance-pool on
+CTX=32768 UB=4096 B=4096 WINDOW=0    RATE_LV='-lv 4' ./run.sh fn-poolonly       $P1 8 -- --kv-attendance-pool on
+grep -iE "attendance pool|WINDOWED KV|declined" ~/.cache/rdna-boosts/s3logs/fn-W8192-plus-pool.log
+# the depth ladder (ub 4096, -lv 4 so the transport decision is readable)
+P12=~/.cache/rdna-boosts/s3prompts/prose12.txt; P26=~/.cache/rdna-boosts/s3prompts/prose26.txt
+CTX=131072 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh ws63k-W8192  $P12 32
+CTX=160000 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh ws136k-W8192 $P26 32
+```
