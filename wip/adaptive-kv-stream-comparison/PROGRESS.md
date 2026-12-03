@@ -610,11 +610,6 @@ KV stage MIRROR: none (the stage never allocated) -- the run read every ...
 KV stage RING: 2 slot(s) of 0.00 MiB, staged 0 of 0 launch(es), fills 0 (0.00 MiB), waits 0, declines 0, faults 0
 ```
 
-`declare` succeeds 132 times and **`begin` is never called**, so `n_stage` is never non-zero and the ring never
-leaves 0.00 MiB — at q8_0 **and** at f16 K/V (`head_dim 256`, GQA 12:1), so it is not the KV type.  The launcher's
-engagement test is `kv_native_kernel_K/V != FATTN_KV_NATIVE_NONE` (`fattn-common.cuh:3275`), so the selected FA
-kernel for this shape has no *native* K/V loader and the launcher F16-stages instead.
-
 Two consequences, both recorded rather than acted on:
 
 1. **Every "staged vs `LLAMA_KV_STAGE=0`" comparison on this shape is vacuous** — the two arms are identical by
@@ -623,9 +618,63 @@ Two consequences, both recorded rather than acted on:
    exactly the hazard the campaign's rule 5 names; the census is what caught it, and the row must not be quoted.
 2. It does **not** affect the dense-27B result: there the census reads `staged 1023 of 1024 launch(es)` and the
    ring does the work (the 15.3 → 24.7 t/s win is real).  But it means the campaign has **no measured stage win on
-   the host-expert shape**, which is the shape `--kv-window` exists for — an owed follow-up (why does this model's
-   FA dispatch have no native K/V loader: head_dim 256 with GQA 12:1, or a kernel-family choice), and a decode
-   upside that may be small anyway, since a window only costs this shape 6 % of decode.
+   the host-expert shape**, which is the shape `--kv-window` exists for.
+
+#### The cause, corrected — it is QSA, and neither window-vs-pool nor the KV type
+
+**The f16 control in the first write-up of this was invalid.**  `kv_native_K = !need_f16_K ? FATTN_KV_NATIVE_NONE :
+kv_native_of(K, kv_native_cap_K)` (`fattn-common.cuh:2406`): an **f16** cache makes `need_f16_K` false and so
+resolves to NONE *by construction* — an f16 cache is read raw, it has no native loader to find.  "It happens at
+q8_0 and at f16 alike, so it is not the KV type" therefore proved nothing.  The predicate is a native-loader
+capability of the **selected kernel family** for the *quantized* type at this cache geometry, and Flash-Next does
+not satisfy it (`q8_0`, `n_embd_head_{k,v} = 256`, GQA 12:1), so `begin` is never called.
+
+**The attendance pool was not the active mechanism, and could not have helped.**  These runs selected the
+*WINDOW* (`kv_window_setup: WINDOWED KV ENABLED` twice — the attention cache and a second cache — and no pool
+line anywhere).  And a pool would not turn the stage on either: `kv_stage_active()` is false whenever
+`has_kv_pool()`, by design (`DESIGN` §9.5).  So the two mechanisms make S2 inert on this model for *different*
+reasons, and neither can be swapped in to fix the other.
+
+**What really makes this shape a different mechanism is QSA.**  The metadata is
+`qwen4exp.attention.indexer.top_k = 2048` with a derived indexer cache (`pool_create: derived indexer cache
+(pool) = 12 layers x 128 dims`, its own windowed cache, 1.6 KiB per cell against the attention cache's 12.8):
+a token attends **at most 2 048 KV entries, not the whole depth**.  Measured, and it explains both puzzles above:
+
+| arm (same window family) | depth | spill | decode t/s |
+|---|---:|---:|---:|
+| `--kv-window 8192`, ub 4096 | 21 k | ~13 k cells | **45.4** |
+| `--kv-window 8192`, ub 4096 | 63 k | ~55 k cells | 41.9 |
+| `--kv-window 65536` (none) | 63 k | 0 | **45.1** |
+
+Decode is essentially **depth-independent** and **flat in the spill's size** — because the attended set is
+bounded at 2 048 cells (~25 MB), not 0.7 GB.  So on this shape (i) a window is nearly free, (ii) the S2 stage has
+nothing to win, and (iii) **the `WINDOWED KV ENABLED` warning's cost model is wrong by an order of magnitude for a
+sparse model**: it prints "the spill grows … up to 1530.00 MiB at full context, and every spilled cell is read IN
+PLACE on every step … about 72.5 ms", which assumes a dense read of the whole spilled prefix.  On Flash-Next a
+token at full context reads ≤ 2048 cells.  That is a knob-surface defect, not just an over-scared message.
+
+#### For the knob cleanup (`DESIGN` §8.2) — the invisible selectors this session found
+
+The campaign's second half is one rule that picks the mechanism instead of five knobs.  Today the *active*
+mechanism is decided by at least five things a user cannot see, and one of them is a model property:
+
+1. **window vs pool** — mutually exclusive (`kv_stage_active()`, and the pool refuses where the window is set);
+   the pool is qwen4exp-trunk-only and is **refused outright** on a shared-memory device (gfx1151: "the pool is
+   NOT SUPPORTED on such a device, by design"), where the window is supported.  So `--kv-window` means one thing
+   on a discrete card and another on a Strix Halo.
+2. **the model's attention sparsity** — QSA/indexer models attend `top_k` cells, so a window's *cost model* (and
+   the warning that quotes it) is a different function entirely.  A MiB-denominated `--kv-resident-mib` has to
+   know this or it will size the wrong thing.
+3. **how many KV caches the model has** — Flash-Next has two (attention 12.8 KiB/cell + indexer 1.6 KiB/cell),
+   and one `--kv-window N` silently applies to both, printing two different cost estimates.
+4. **the FA kernel family and the cache geometry** — which decides whether the S2 stage engages *at all* on a
+   windowed run, silently (inert, no WARN; only the `-lv 4` census says so).
+5. **block 09's transport ratio** — the prefill-side selector of §S3.
+
+The measured consequence for the cleanup's *target*, not just its ergonomics: unifying the knobs is not a
+renaming exercise, because on this box the two mechanisms are not even competing for the same win — the window
+buys arena, and the stage (inert here) exists for a shape this model is not.  A single rule has to be derived from
+`(attention sparsity, caches, link, depth)` rather than from "which knob did the user find".
 
 ```bash
 # the ladder (63 k, ub 4096): one arm per window, ~45 s each
