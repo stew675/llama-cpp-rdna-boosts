@@ -56,6 +56,17 @@ pre-existing r383 re-cut artifact (the intermediate trees of blocks `0000`-`0015
 block `0016` restores the tail); it does not affect the shipped tree, the matcher's insertion point exists at `0011`,
 and it is recorded under `TODO` for the restructure campaign.
 
+**Publication.**  Tag `v18-81a22ceb7-r415` (annotated, on `a343d8095`), pushed; the four assets are attached
+(`patches.tar.gz` 2 830 008 B, `rdna-boosts-all.patch` 9 313 309 B, `release.json` 3 536 B, `SHA256SUMS` 2 974 B) and
+both tag-triggered runs are green (`Validate delivery set`, `Release patch set`) as is `main`'s.
+
+| item | value |
+|---|---|
+| fork `stew675/llama.cpp` `rdna-boosts` | `2cff8fe9d13e6aaab0c20f306f958d19559bf8f4` = `release.json.tip`, read back from the API; `fork-refresh.sh --push` re-cut it from `81a22ceb7` and reproduced both the tip and the tree |
+| containers (`--verify-only`, after the worker reported) | **6/6 present** on `sha256:31eda35234a8`, and every moving tag (`full-rocm-10.2`, `full-rocm-10.2-81a22ceb7`, `rocm-10.2`, `latest`) carries this release — the r413 case where two tags lingered on the previous digest does not repeat |
+| validation boxes | fingon (gfx1100) and halo (gfx1151) re-cut the set to the same tip/tree, built it, and read `MUL_MAT_ID -p f8_e4m3` 78/78 with unchanged text (`da2e2d192e21` / `6ff72e08d38b`) — the folded PR is text-neutral on all three arches |
+| PR #417 | answered and **closed as integrated, not merged** (it carries a `wip/` directory, which the delivery never applies); the reply records the pool-lifetime defect their arm exposed, the credit form, and what could not be verified here |
+
 **Cut.**  Tip `2cff8fe9d`, applied tree `75d49540055a310d1647446f372c769ba826ca60` (r414 was `4d72f6442` /
 `4cf053a5b`); optional artifacts re-cut against it (`0100` `587fe2e3c`, `0101` `703273fb6`, cumulative `3a8cc22dc`).
 The folded tree differs from the r414 tip + the three PR patches by exactly the 18-line `GGML_CUDA_FUSE_TRACE` census
