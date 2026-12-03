@@ -1,0 +1,189 @@
+# Overlapped KV streaming — implementation progress (session 2)
+
+The phase log for `DESIGN-overlapped-kv.md` (the plan) and `HANDOVER.md` (the brief).  One section per phase,
+newest last; each one carries the gate it had to clear (`DESIGN` §7.2) and the numbers that cleared it.  Nothing
+here is in `patches/`, nothing is applied, no block is proposed: the endpoint (an amendment to block `0014`) is the
+maintainer's decision.
+
+Work tree: fork `~/llama.cpp` on `wip/adaptive-kv-stage`; delivery `wip/adaptive-kv-stage`.  `main` and
+`rdna-boosts` are untouched.
+
+---
+
+## Design corrections this session found
+
+Found while implementing; none changes a §0 decision (D1-D5 all stand), three change S2's shape.  Recorded here
+because the maintainer will want them beside the amendment.
+
+1. **`n_stage` is one number but K and V have independent leads.**  `lead_bytes/nb1` is per tensor, so the kernel
+   takes `min(n_K, n_V)` (both operands are staged to the same prefix length, or neither).  Consistent with the
+   prefix property; the design's `fattn_kv_stage_t` implied a single count without saying it.
+2. **The stage must be laid out with the tensor's own `nb1`/`nb2`/`nb3` strides.**  The kernel's base is
+   `K + s13*sequence + s12*z_KV`; a compact per-segment run would break that equality.  §2.1's "one contiguous run
+   per operand" holds for `ne2 = ne3 = 1`, which is the only case S2 accepts (see 3).
+3. **Staging is declined when the K/V view has more than one sequence stream (`ne13 > 1`).**  That is also what
+   §9.3 (the server arm) defers; it keeps the per-sequence lead out of the ring's size.
+4. **A captured graph bakes the memcpy SOURCE too**, so a mirror that is re-allocated (grown) must bump
+   `ggml_cuda_graph_mem_freed()` exactly as a slide does for `n_stage`.  §2.3 item 2 covers only the kernel args.
+5. **S3 ("nothing new is needed") is probably wrong.**  At prefill `native_width` is false, so the launcher stages
+   the prefix into the F16 arena through `ggml_get_to_fp16_nc_cuda` — a different code path that would still read
+   the region's host mapping.  Prefill needs either that convert kernel two-span (its own change) or native reads
+   for a windowed run.  To be proven in S3, not assumed.
+6. **The fill must be issued once per (layer, step).**  `GGML_CUDA_FA_STAGE_CHUNK` launches the same op once per KV
+   chunk, and a layer can be launched more than once in a pass; the "always prefetch `j+1`" rule would re-copy the
+   whole per-layer lead per extra launch.  Needs a per-slot generation guard.
+7. **The graph node budget.**  §2.2 adds three nodes per KV layer (~48 per 16-layer step) to a captured graph;
+   `scripts/gate-node-budget.sh` owns that class.
+8. **The §2.2 sequence is NOT capturable as written — and the fix is one edge at the end of the capture.**  See
+   below; this was the schedule risk, and it is now measured, not guessed.
+
+---
+
+## S0 — plumbing with `n_stage` always 0  ✅ (fork `d89618051`)
+
+**What landed.**  `fattn_kv_stage_t` (per-launch stage answer), `fattn_kv_native_t` gains `K_stage`/`V_stage`/
+`n_stage`, `fattn_kv_row()` is the one row-fetch indirection (all five native sites of §1.4 plus the RDNA4 band's
+fetch-ahead), `fattn_kernel_t` carries the stage so the tile/vec/gqa6-fold kernels take and ignore it, and
+`ggml_cuda_kv_stage_resolve()` is the registry seam that **always declines** in S0.
+
+**Gate (§7.2 S0)** — all arms at `-c 131072`, `prompts/prose-rdna-boosts.txt` × 12 (63 015 tokens), `-n 20 --temp 0
+--seed 42`, `HIP_VISIBLE_DEVICES=0`:
+
+| arm | pre-S0 (build 7a1ca31e1) | S0 | text |
+|---|---:|---:|---|
+| `--kv-window 0` | 1075.5 / 28.1 t/s | 1078.5 / 28.0 | `sha=57c0cbc07a5b` both |
+| `--kv-window 8192` | 1043.3 / 15.3 | 1045.9 / 15.2 | `sha=57c0cbc07a5b` both |
+| windowed + `GGML_CUDA_FA_WMMA_256=0` | 578.3 / 13.4 | 578.3 / 13.4 | `sha=57c0cbc07a5b` both |
+
+* **prefill logits, default arm, versus a base recorded from the PRE-S0 build** (`--record` on a stashed tree,
+  base PPL 5.9325, `Qwen3.8-27B-Q8_0`, wikitext 512×40, f16 KV): **mean KLD 0.000000, same-top-p 100.0 %**.  That
+  is the strong form of C1: the default path's logits are bit-identical, not merely close.  The base is now
+  `~/.cache/rdna-boosts/gates/prefill-logit-gfx1201-Qwen3.8-27B-Q8_0.kld` on ROCm 10.2, and S1/S2 reuse it.
+* `GGML_HIP_NO_VMM=ON` builds and links (gate 40); `scripts/check-shlib-symbols.sh` green on **both**
+  configurations (24 and 16 libraries).
+
+---
+
+## The S2 blocking question, answered before S1: is the fill capturable?
+
+`probes/captureprobe.cpp` (`hipcc --offload-arch=gfx1201 -O3 -o captureprobe captureprobe.cpp`; each variant in its
+own process, because a failed `hipStreamEndCapture` leaves the stream poisoned).  It reproduces §2.2 exactly: a
+2-slot ring, a `burn` kernel that reads the slot (so a wrong order is a wrong byte), an H2D from an
+`mmap`+THP+`hipHostRegister` mirror on a second stream, and 20 graph replays checked byte-for-byte.
+
+| variant | capture |
+|---|---|
+| **A** §2.2 as written | **FAIL** — `hipStreamEndCapture`: *capturing stream has unjoined work* |
+| **B** A + a fork event on the capturing stream | **FAIL** — same |
+| **C** copy waits on `consumed[this slot]` (always in-capture) | **FAIL** — same |
+| **D** B + a JOIN event that closes the fork before `EndCapture` | PASS (capture, 20 replays, DATA-OK) |
+| **E** D with the C fence | PASS |
+| **F** C + the end JOIN only | PASS |
+| **G** **A (the design verbatim) + the end JOIN** | **PASS** |
+
+Read this as two facts:
+
+1. **ROCm requires the forked stream to be RE-JOINED inside the capture.**  §2.2's last edge is the wrap fill (for
+   layer 0), whose reader is the *next* step — i.e. outside the capture — so the fork is left open and the capture
+   is refused.  It is not a per-op problem: every individual op is accepted; only `EndCapture` refuses.
+2. **One extra edge fixes it and nothing else changes.**  With `K = the design's own protocol`, plus *record an
+   event on the copy stream; have the capturing stream wait on it, before `EndCapture`*, the sequence captures,
+   instantiates, replays and delivers the right bytes (variant **G**).
+
+So S2 does **not** decline capture.  The change is two host calls, at capture time only, in
+`ggml_cuda_graph_evaluate_and_capture`'s capture branch (which already knows `cuda_ctx->capturing`): if a fill was
+issued during this capture, close the fork.  Replay pays nothing.
+
+Consequences recorded for S2:
+* The wrap fill is inside the graph, so the step boundary waits for one fill (~2.1 ms at 63 k, 1 of 16) — bounded,
+  and the census must report it rather than hide it.
+* The captured graph holds the mirror's address ⇒ a mirror growth bumps `ggml_cuda_graph_mem_freed` (finding 4).
+* **The fallback cost is ~0 anyway**, measured for the record: the windowed arm at `-n 64` reads **15.3 t/s** with
+  graphs and **15.2 t/s** with `GGML_CUDA_DISABLE_GRAPHS=1`.  So declining capture was never the expensive option
+  the design feared; it is simply not needed.
+
+
+---
+
+## S2 — the device stage ring and the prefetch (THE WIN)  ✅ fork `937adfad5`
+
+**What landed.**  One ring per windowed region (= per device): `LLAMA_KV_STAGE_SLOTS` slots (2 default), each
+holding ONE KV layer's staged prefix as `[K rows | V rows]` at the operands' own strides, so the kernel's row
+arithmetic is unchanged inside the stage.  The §2.2 protocol verbatim, plus two host-side tags that discharge the
+hazards with no kernel bookkeeping:
+
+| tag | what it does |
+|---|---|
+| `ready_layer[slot]` | which layer's bytes the slot holds; a mismatched consumer reads the region, i.e. today's path.  Covers the first step, an unknown wrap, a second graph, a re-launch, a re-allocated slot. |
+| `ready_gen[slot]` | the MIRROR's content generation, bumped by any write into the spill.  A fill taken before a park/defrag/state write is never served afterwards. |
+
+The declare hook (`build_attn` → `ggml_backend_cuda_kv_stage_declare`, resolved by proc address) maps a layer's
+K/V VIEW pointers to region tensors **by range**, and takes the layer ordinal from the graph-build order; its gate
+is `llama_memory_context_i::kv_stage_active()`, false on every default run and forwarded by the hybrid memory
+context (the delivery's main shapes are hybrid — without that forward the hook was unreachable, which is how the
+first three S2 runs measured `declare 0`).
+
+`n_stage` is `min(lead_bytes/nb1)` over the two operands, from the operator's own watermarks, never a cell count.
+
+**Graph capture: measured first, then declined.**  `probes/captureprobe.cpp` (§ above) says §2.2 as written is
+*not* capturable on ROCm and that the design's protocol **plus one join edge** is.  But a captured graph is
+*slower* for a staged KV: **20.0 t/s captured vs 24.7 direct**, while the graph was worth 15.3 → 15.2 on the arm
+it replaces — so a staged KV now declines capture, and the fork/join machinery stays only for a capture that
+starts before the stage is live.
+
+### The numbers (one GPU, greedy, one arm at a time, `-n 64` at 63 k and `-n 32` at 136 k)
+
+| arm | prefill t/s | decode t/s | vs windowed | vs resident |
+|---|---:|---:|---:|---:|
+| 63 k, `--kv-window 0` (resident) | 1067.2 | 28.0 | — | — |
+| 63 k, `--kv-window 8192`, `LLAMA_KV_STAGE=0` | 1044.0 | 15.3 | — | 55 % |
+| 63 k, `--kv-window 8192`, **staged (default)** | **1046.1** | **24.7** | **+61 %** | **88 %** |
+| 136 k, resident | 810.9 | 24.8 | — | — |
+| 136 k, `LLAMA_KV_STAGE=0` | 781.0 | 9.0 | — | 36 % |
+| 136 k, **staged** | 774.7 | **12.5** | **+39 %** | 50 % |
+| 63 k, `-sm tensor`, `LLAMA_KV_STAGE=0` | — | 15.2 | — | — |
+| 63 k, `-sm tensor`, **staged** | — | **16.5** | +8.6 % | — |
+
+**CORRECTION (folded in before this left the branch):** that `-sm tensor` arm was first written up as
+"3-device".  It is **one device**: this box enumerates exactly ONE HIP device (`--list-devices` reports a single
+`ROCm0`; there is no second R9700 to put in `HIP_VISIBLE_DEVICES`), so `-sm tensor` degenerated to a
+single-device split — no Meta buffer, no per-child fan-out.  The two numbers are therefore a single-device arm
+with a different `-sm` spelling, and they are **not** evidence about the tensor split: DESIGN §6.2's decline for
+a Meta KV and §9.4's per-child ring cost stay **untested here** and owed.
+
+Read this against the design's targets (§7.4 item 4): **136 k lands exactly on §1.3's 12-14 t/s prediction**; 63 k
+lands at 24.7 against the design's "≥ 26, estimate ~30" — i.e. **5 % short of the target, 88 % of resident**.  The
+reason is measured, not inferred: the fill runs at **55.3-55.5 GB/s** (112.00 MiB in 2.12 ms, the §1.2 transport
+rate) against a ~2.2 ms gap between two FA layers at 63 k, so one step needs 32 ms of copy against 35.7 ms of
+compute — the link, not the pipeline, is the limiter, and `LLAMA_KV_STAGE_AHEAD=2/3` with 3-4 slots measured
+23.6/24.7, i.e. no better.  Closing the last 5 % would need the ring to hold every layer's prefix
+(`n_slots == n_layers`), which costs exactly the VRAM the window saves.
+
+### Gates
+
+* **C1, the default path untouched**: `--kv-window 0` text `sha=57c0cbc07a5b` (identical to pre-S0) and
+  0.000000 KLD against the base recorded from the pre-S0 build.
+* **C2, the windowed path EXACTLY equal**: text `sha=57c0cbc07a5b` on the staged arm and on
+  `LLAMA_KV_STAGE=0`; and `gate-prefill-logits.sh --ab "LLAMA_KV_STAGE=0" --extra "--kv-window 256" --ctx 512`
+  → **mean KLD 0.000000, same-top-p 100.000 %** (a windowed point, so the stage really ran under it).
+* **C3, the mechanism ran**: `staged 1919 of 1920 launch(es), fills 1920 (127 358 MiB)`, `LLAMA_KV_STAGE=0`
+  → zeros; `LLAMA_KV_STAGE_VERIFY=1` → mirror `bad 0`.
+* **Hazard arms reached**: a *slide* (14 of them in the 63 k run, fills continue, `bad 0`); a *refused fill*
+  (`LLAMA_KV_STAGE_MIRROR_FAULT=1` → one WARN, `n_stage 0`, run completes on today's path, text identical); the
+  *first step* (`declines 1`); the *empty spill* (`--kv-window 61440` → 28.0 t/s, i.e. resident).
+* **`-sm tensor` is NOT a reached arm** (see the correction above): one device, so the split is degenerate and
+  the Meta/per-child question is untouched.  That arm's 15.2 → 16.5 t/s with identical text is a single-device
+  observation only.
+* `scripts/check-windows-portability.sh` green; `check-shlib-symbols.sh` green on the `all` **and** the
+  `GGML_HIP_NO_VMM=ON` configuration.
+
+### Owed before this phase is closed (§7.2/§7.3)
+
+Not reached in this session, and named so they are not mistaken for passed: **the tensor split** (this box has
+one HIP device, so the Meta decline, the per-child ring cost AND a `-sm tensor` text claim all need a multi-GPU
+host), **park/defrag** (a two-request
+`llama-server` arm over a long common prefix), **state save/restore** (the CLI has no `--prompt-cache` any more, so
+this needs `gate-state-pipe.sh` or the server's slot save/restore), and **the pool arm** (structurally asserted —
+`kv_stage_active()` is false when `has_kv_pool()` — but not measured).  Also owed: the 21 k depth point, and
+`LLAMA_KV_STAGE_SLOTS`/`_AHEAD`/`_DEBUG`/`_VERIFY`/`_MIRROR_FAULT`/`_ALIAS` need their `DIAGNOSTIC.md` §17.0 rows
+when the amendment is written.
