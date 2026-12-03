@@ -36,7 +36,7 @@ index dddf85820..60ed7923a 100644
      virtual ~ggml_cuda_pool() = default;
  
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 455857c9b..edc616dc7 100644
+index 455857c9b..47bc8e118 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -127,6 +127,17 @@ static __device__ __forceinline__ float fattn_normalize(float value, float rowsu
@@ -68,7 +68,7 @@ index 455857c9b..edc616dc7 100644
          // wip/fa-stage-chunking (TODO #114): per-row PARTIAL contract.  Non-null = every block
          // publishes its own rows as (unnormalized numerator, max, rowsum) instead of a final value:
          // the no-seam (whole-tile-in-one-block) case writes its meta here, element-major, and the
-@@ -280,8 +295,38 @@ struct fattn_kv_native_t {
+@@ -280,8 +295,59 @@ struct fattn_kv_native_t {
      int stride_V;
      int type_K;     // fattn_kv_native_type
      int type_V;
@@ -104,10 +104,145 @@ index 455857c9b..edc616dc7 100644
 +    return out;
 +}
 +
++// wip/adaptive-kv-stream-comparison S3: the PREFILL half of the stage, a kill switch of its own.  `LLAMA_KV_STAGE=0`
++// disables the whole stage (S2 decode + S3 prefill), which cannot separate the two arms: this variable exists so a
++// prefill change is measured with the decode stage still on.  Default ON (the delivery's default-on policy).
++static inline bool kv_stage_prefill_on() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_KV_STAGE_PREFILL");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return on;
++}
++
++// wip/adaptive-kv-stream-comparison S3: how many leading ROWS of operand `t` the device stage holds, 0 when it
++// holds none.  The ring stages one stream's prefix (the region declines a multi-stream cache, DESIGN §9.3), so a
++// tensor with more than one sequence stream takes the whole-range convert, exactly as before this change.
++static inline int64_t kv_stage_ns(const ggml_tensor * t, const char * stage, int64_t n_rows) {
++    if (stage == nullptr || t == nullptr || t->ne[3] != 1 || n_rows <= 0) {
++        return 0;
++    }
++    return std::min<int64_t>(n_rows, t->ne[1]);
++}
++
  // Dequantize the GGML_CUDA_FA_Q8_CHUNK elements starting at element `el` of a q8_0 row into
  // GGML_CUDA_FA_Q8_CHUNK/2 half2.  `el` must be a multiple of GGML_CUDA_FA_Q8_CHUNK so the chunk
  // never straddles two blocks.  Same arithmetic as convert.cu's dequantize_block_q8_0_f16.
-@@ -3192,6 +3237,9 @@ void launch_fattn(
+@@ -2564,6 +2630,27 @@ void launch_fattn(
+     size_t nb22 = V->nb[2];
+     size_t nb23 = V->nb[3];
+ 
++    // wip/adaptive-kv-stream-comparison S3 (DESIGN §4 S3): PREFILL reads the stage too.
++    //
++    // At prefill neither operand is native (`native_width` is false above the 8-row band), so the launcher converts
++    // the whole K/V prefix into the F16 arena -- and that convert reads the region's own VA, i.e. the spill, over
++    // PCIe, unhidden, from a kernel.  The stage already holds a byte copy of the region's spilled PREFIX (filled
++    // from the pinned mirror by the copy engine, one KV layer ahead), and it is laid out with the tensor's own
++    // strides, so it is a drop-in source for rows [0, n_stage) and the convert is two calls per plane with
++    // adjusted ne[1] -- no new kernel, no new layout.
++    //
++    // `begin` is called HERE rather than just before the launch because the convert below READS the slot: the wait
++    // it enqueues must precede the convert, not just the kernel.  The overlap is unchanged -- the slot's fill was
++    // issued at the previous FA layer's `end` -- so the wait is normally already satisfied.  A launch that reads
++    // an operand NATIVELY keeps its `begin` at the launch (below), where the wait belongs.
++    fattn_kv_stage_t kv_stage;
++    bool kv_staged = false;
++    const bool stage_prefill = !chunk && (stage_K || stage_V) && kv_stage_prefill_on();
++    if (stage_prefill) {
++        kv_staged = ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
++                                             n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
++    }
++
+     if (need_f16_K && K->type != GGML_TYPE_F16 && !use_native_K && !chunk) {
+         const size_t bs = ggml_blck_size(K->type);
+         const size_t ts = ggml_type_size(K->type);
+@@ -2575,7 +2662,7 @@ void launch_fattn(
+             GGML_ASSERT(f16_extra.K != 0);
+             K_f16 = (half *) f16_extra.K;
+         }
+-        if (ggml_is_contiguously_allocated(K)) {
++        if (ggml_is_contiguously_allocated(K) && kv_stage_ns(K, kv_staged ? kv_stage.K : nullptr, kv_stage.n_rows) == 0) {
+             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
+ 
+@@ -2583,12 +2670,35 @@ void launch_fattn(
+             nb12 = nb12*bs*sizeof(half)/ts;
+             nb13 = nb13*bs*sizeof(half)/ts;
+         } else {
++            // Per (head, stream) PLANE, and within a plane one call per span: rows [0, n_stage) from the device
++            // stage, rows [n_stage, ne1) from the region.  The stage holds the region's bytes verbatim for the
++            // staged prefix (the copy engine copies `lead_rows * nb1` per stream), so both spans take the SAME
++            // source strides and only the base and the row count differ.  The arena is dense, so a plane's rows
++            // start at `y`, and the second span starts `n_stage` rows in.
+             GGML_ASSERT(K->nb[0] == ts);
+             to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
++            GGML_ASSERT(to_fp16 != nullptr);
+             const int64_t s01 = nb11 / ts;
+             const int64_t s02 = nb12 / ts;
+             const int64_t s03 = nb13 / ts;
+-            to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
++            const int64_t ns  = kv_stage_ns(K, kv_staged ? kv_stage.K : nullptr, kv_stage.n_rows);
++            const int64_t ne0 = K->ne[0], ne1 = K->ne[1], ne2 = K->ne[2], ne3 = K->ne[3];
++            for (int64_t i3 = 0; i3 < ne3; ++i3) {
++                for (int64_t i2 = 0; i2 < ne2; ++i2) {
++                    half * y = K_f16 + (size_t) ((i3*ne2 + i2)*ne1*ne0);
++                    const char * xr = (const char *) K->data + i3*K->nb[3] + i2*K->nb[2];
++                    if (ns > 0) {
++                        // the staged prefix: same offsets inside the row, so the plane base is the stage base
++                        // plus the head's offset within the row (`nb2`), which stays inside the staged span
++                        const char * xs = kv_stage.K + i3*K->nb[3] + i2*K->nb[2];
++                        to_fp16(xs, y, ne0, ns, 1, 1, s01, s02, s03, main_stream);
++                    }
++                    if (ns < ne1) {
++                        to_fp16(xr + (size_t) ns*K->nb[1], y + (size_t) ns*ne0, ne0, ne1 - ns, 1, 1,
++                                s01, s02, s03, main_stream);
++                    }
++                }
++            }
+ 
+             nb11 = K->ne[0] * sizeof(half);
+             nb12 = K->ne[1] * nb11;
+@@ -2614,7 +2724,7 @@ void launch_fattn(
+                 GGML_ASSERT(f16_extra.V != 0);
+                 V_f16 = (half *) f16_extra.V;
+             }
+-            if (ggml_is_contiguously_allocated(V)) {
++            if (ggml_is_contiguously_allocated(V) && kv_stage_ns(V, kv_staged ? kv_stage.V : nullptr, kv_stage.n_rows) == 0) {
+                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
+                 to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
+                 V_data = (char *) V_f16;
+@@ -2623,12 +2733,29 @@ void launch_fattn(
+                 nb22 = nb22*bs*sizeof(half)/ts;
+                 nb23 = nb23*bs*sizeof(half)/ts;
+             } else {
++                // Same two-span split as K above (S3): [0, n_stage) from the stage, [n_stage, ne1) from the region.
+                 GGML_ASSERT(V->nb[0] == ts);
+                 to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
++                GGML_ASSERT(to_fp16 != nullptr);
+                 const int64_t s01 = nb21 / ts;
+                 const int64_t s02 = nb22 / ts;
+                 const int64_t s03 = nb23 / ts;
+-                to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
++                const int64_t ns  = kv_stage_ns(V, kv_staged ? kv_stage.V : nullptr, kv_stage.n_rows);
++                const int64_t ne0 = V->ne[0], ne1 = V->ne[1], ne2 = V->ne[2], ne3 = V->ne[3];
++                for (int64_t i3 = 0; i3 < ne3; ++i3) {
++                    for (int64_t i2 = 0; i2 < ne2; ++i2) {
++                        half * y = V_f16 + (size_t) ((i3*ne2 + i2)*ne1*ne0);
++                        const char * xr = (const char *) V->data + i3*V->nb[3] + i2*V->nb[2];
++                        if (ns > 0) {
++                            const char * xs = kv_stage.V + i3*V->nb[3] + i2*V->nb[2];
++                            to_fp16(xs, y, ne0, ns, 1, 1, s01, s02, s03, main_stream);
++                        }
++                        if (ns < ne1) {
++                            to_fp16(xr + (size_t) ns*V->nb[1], y + (size_t) ns*ne0, ne0, ne1 - ns, 1, 1,
++                                    s01, s02, s03, main_stream);
++                        }
++                    }
++                }
+ 
+                 nb21 = V->ne[0] * sizeof(half);
+                 nb22 = V->ne[1] * nb21;
+@@ -3192,6 +3319,9 @@ void launch_fattn(
                  tok_lo   ? ((const int *) tok_lo  ->data) : nullptr,
                  tok_hi   ? ((const int *) tok_hi  ->data) : nullptr,
                  FATTN_KV_NATIVE_NONE, FATTN_KV_NATIVE_NONE,
@@ -117,7 +252,7 @@ index 455857c9b..edc616dc7 100644
                  part_meta, (int) k0,
                  // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
                  // tile or vec kernel (fused bias the MMA kernel does not implement), so a chunked launch
-@@ -3215,6 +3263,40 @@ void launch_fattn(
+@@ -3215,6 +3345,59 @@ void launch_fattn(
          return;
      }
  
@@ -126,16 +261,29 @@ index 455857c9b..edc616dc7 100644
 +    // of guessed.  `GGML_CUDA_FA_STAGE_PROBE=1`, capped, and it changes no decision.
 +    static const bool stage_probe_on = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
 +    if (stage_probe_on) {
-+        static int64_t n_probe = 0;
-+        if (n_probe++ < 160) {
-+            GGML_LOG_INFO("%s: fa-probe launch #%lld n_q=%lld n_kv_cols=%lld sparse=%d native_width=%d need_f16=%d/%d "
++        // One line per DISTINCT decision shape (not per launch): a prefill graph is ~48 identical launches, so a
++        // count-based cap shows only the reserve graphs.  A new (n_q, n_kv, sparse, native, need_f16, stage_ok)
++        // tuple is the only thing worth a line.
++        static int64_t keys[24][6] = {};
++        static int n_keys = 0;
++        const int64_t key[6] = { Q->ne[1], n_kv_cols, (int64_t) use_sparse, (int64_t) native_width,
++                                 (int64_t) need_f16_K, (int64_t) stage_ok };
++        bool fresh = true;
++        for (int k = 0; k < n_keys; ++k) {
++            if (memcmp(keys[k], key, sizeof(key)) == 0) { fresh = false; break; }
++        }
++        if (fresh && n_keys < 24) {
++            memcpy(keys[n_keys++], key, sizeof(key));
++            {
++            GGML_LOG_INFO("%s: fa-probe launch n_q=%lld n_kv_cols=%lld sparse=%d native_width=%d need_f16=%d/%d "
 +                          "kv_native=%d/%d cap=%d/%d stage_ok=%d stage_cap=%d/%d use_native=%d/%d "
-+                          "-> engage=%d\n", __func__, (long long) n_probe,
++                          "-> engage=%d\n", __func__,
 +                          (long long) Q->ne[1], (long long) n_kv_cols, (int) use_sparse, (int) native_width,
 +                          (int) need_f16_K, (int) need_f16_V, kv_native_K, kv_native_V,
 +                          kv_native_cap_K, kv_native_cap_V, (int) stage_ok, (int) stage_cap_K, (int) stage_cap_V,
 +                          (int) use_native_K, (int) use_native_V,
 +                          (int) (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE));
++            }
 +        }
 +    }
 +
@@ -144,21 +292,27 @@ index 455857c9b..edc616dc7 100644
 +    // anything enqueued between that wait and the kernel would be ordered behind the fill too.  It declines --
 +    // empty, n_stage 0 -- on every launch that has no stage (every default run), on an operand the launcher
 +    // staged into the F16 arena (an arena read has no region rows to stage), and on any refusal inside.
-+    // Only a launch that reads an operand NATIVELY can read a stage: an operand the launcher F16-staged is read
-+    // from that arena, so the kernel ignores the stage (see flash_attn_ext_f16_load_tile_impl's native arms) and
-+    // filling a ring for it is pure PCIe traffic.  That is the PREFILL case on this box (`native_width` is
-+    // `Q->ne[1] <= 8`), where it cost ~1 600 pointless fills per 63 k run -- so the stage is engaged only when an
-+    // operand is native, and prefill gets no stage at all until S3 teaches the prefill path to use one.
-+    fattn_kv_stage_t kv_stage;
-+    const bool kv_staged =
-+        (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE) &&
-+        ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
-+                                 n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
++    // Two launches can read a stage, and they read it in different places:
++    //   * NATIVE (the <= 8-row decode/verify band): the KERNEL reads the staged rows through `fattn_kv_row`, so
++    //     `begin` belongs here, last before the launch.
++    //   * F16-STAGED (prefill): the LAUNCHER's whole-prefix convert reads the staged rows, so `begin` was called
++    //     above, before the convert (S3).  Filling a ring for such a launch used to be pure PCIe traffic -- that is
++    //     why it was declined from S2 until S3 taught the convert to read the stage -- and it is now the whole
++    //     point: the convert's host reads become copy-engine fills that overlap with the previous layer's compute.
++    // The stage was already begun ABOVE when this launch F16-stages (prefill, S3), because the convert reads it.
++    // Only a launch that reads an operand NATIVELY begins here, which is where the wait belongs: it must be the
++    // last host work before the launch, or anything enqueued between the wait and the kernel queues behind the
++    // fill.  The two cases are mutually exclusive (`use_native_*` and `stage_*` cannot both be true).
++    if (!stage_prefill) {
++        kv_staged = (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE) &&
++            ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
++                                     n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
++    }
 +
      ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
      ggml_cuda_kernel_launch(fattn_kernel, launch_params,
          (const float2 *) Q->data,
-@@ -3242,6 +3324,7 @@ void launch_fattn(
+@@ -3242,6 +3425,7 @@ void launch_fattn(
          tok_lo   ? (const int *) tok_lo  ->data : nullptr,
          tok_hi   ? (const int *) tok_hi  ->data : nullptr,
          kv_native_kernel_K, kv_native_kernel_V,
@@ -166,7 +320,7 @@ index 455857c9b..edc616dc7 100644
          // wip/fa-stage-chunking: the whole-prefix launch keeps the shipping (final, normalized)
          // contract; only the chunk loop above uses the partial one.
          nullptr, 0,
-@@ -3253,6 +3336,13 @@ void launch_fattn(
+@@ -3253,6 +3437,13 @@ void launch_fattn(
      );
      CUDA_CHECK(cudaGetLastError());
  
@@ -491,10 +645,10 @@ index eac5ac495..86e6a51d8 100644
                              float2 *, const int,
          const fattn_bias_indexed bias) {
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index dc085fd60..bc732ca77 100644
+index dc085fd60..bad2db83d 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -1270,9 +1270,48 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1270,9 +1270,52 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
  
  thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
  
@@ -524,10 +678,14 @@ index dc085fd60..bc732ca77 100644
 +    const ggml_tensor * Q = dst->src[0];
 +    const ggml_tensor * K = dst->src[1];
 +    const ggml_tensor * V = dst->src[2];
-+    GGML_LOG_INFO("%s: fa-probe dispatch #%lld kernel=%s n_q=%lld dkq=%lld dv=%lld n_head=%lld n_head_kv=%lld "
++    GGML_LOG_INFO("%s: fa-probe dispatch #%lld kernel=%s Qne=[%lld,%lld,%lld,%lld] Kne=[%lld,%lld,%lld,%lld] "
++                  "dstne=[%lld,%lld] dkq=%lld dv=%lld n_head=%lld n_head_kv=%lld "
 +                  "gqa=%lld tK=%s tV=%s mask=%d derived=%d kv_rows=%d natK=%d natV=%d\n", __func__, (long long) n,
-+                  ggml_cuda_fa_probe_kernel_name(kernel), (long long) Q->ne[1], (long long) Q->ne[0],
-+                  (long long) V->ne[0], (long long) Q->ne[2], (long long) K->ne[2],
++                  ggml_cuda_fa_probe_kernel_name(kernel),
++                  (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3],
++                  (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (long long) K->ne[3],
++                  (long long) dst->ne[0], (long long) dst->ne[1],
++                  (long long) Q->ne[0], (long long) V->ne[0], (long long) Q->ne[2], (long long) K->ne[2],
 +                  K->ne[2] != 0 ? (long long) (Q->ne[2] / K->ne[2]) : 0,
 +                  ggml_type_name(K->type), ggml_type_name(V->type),
 +                  (int) (dst->src[3] != nullptr), (int) (dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr),
@@ -545,7 +703,7 @@ index dc085fd60..bc732ca77 100644
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 0676a66d0..41f73dab6 100644
+index 0676a66d0..6b971449e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2065,6 +2065,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -590,7 +748,7 @@ index 0676a66d0..41f73dab6 100644
              ggml_cuda_vmm_region_free(vmm_region);   // unmaps its units and releases the VA
              vmm_region = nullptr;
              return;
-@@ -3583,6 +3604,974 @@ static void ggml_backend_cuda_kv_region_log(const char * what, ggml_backend_cuda
+@@ -3583,6 +3604,1040 @@ static void ggml_backend_cuda_kv_region_log(const char * what, ggml_backend_cuda
  // wip/kv-residency: the diagnostic skip list (defined with the spill ceiling, below).
  static bool ggml_cuda_kv_spill_skip(int tensor_index);
  
@@ -1129,6 +1287,12 @@ index 0676a66d0..41f73dab6 100644
 +}
 +
 +// Fill one slot with the NEXT KV layer's staged prefix: the §2.2 step-4 sequence, on the copy stream.
++// S3 diagnostic: the fill's own transfer rate, measured with events on the COPY stream (the one place the number
++// can be read without guessing).  The S2 record quotes 55.3 GB/s from a single measurement; a rate arm that
++// depends on the fill needs the number for THAT run.
++static double g_kv_stage_fill_bytes = 0.0;
++static double g_kv_stage_fill_ms    = 0.0;
++
 +static void ggml_cuda_kv_stage_fill(ggml_backend_cuda_context & cuda_ctx,
 +        ggml_backend_cuda_buffer_context * bctx, const int slot, const int layer,
 +        const size_t it_k, const size_t it_v) {
@@ -1313,12 +1477,33 @@ index 0676a66d0..41f73dab6 100644
 +    return true;
 +}
 +
++// wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): WHY `begin` declined.  The census counts the
++// refusals that reach the ring, not the silent ones before it, so a prefill arm that stages nothing had no
++// readable reason.  One line per distinct reason under `GGML_CUDA_FA_STAGE_PROBE`, capped.
++static void ggml_cuda_kv_stage_why(const char * why) {
++    if (getenv("GGML_CUDA_FA_STAGE_PROBE") == nullptr) {
++        return;
++    }
++    static const char * seen[16] = {};
++    static int n_seen = 0;
++    for (int i = 0; i < n_seen; ++i) {
++        if (seen[i] == why) {
++            return;
++        }
++    }
++    if (n_seen < 16) {
++        seen[n_seen++] = why;
++        GGML_LOG_INFO("%s: KV stage begin declined: %s\n", __func__, why);
++    }
++}
++
 +bool ggml_cuda_kv_stage_begin(ggml_backend_cuda_context & cuda_ctx, const void * k_data, const void * v_data,
 +        int64_t n_kv_rows, const char ** k_stage, const char ** v_stage, int * n_stage) {
 +    *k_stage = nullptr;
 +    *v_stage = nullptr;
 +    *n_stage = 0;
 +    if (!ggml_cuda_kv_stage_enabled()) {
++        ggml_cuda_kv_stage_why("the stage is disabled (LLAMA_KV_STAGE=0)");
 +        return false;
 +    }
 +    g_kv_stage_begin_calls.fetch_add(1, std::memory_order_relaxed);
@@ -1334,35 +1519,59 @@ index 0676a66d0..41f73dab6 100644
 +    auto ik = g_kv_stage_ops.find(k_data);
 +    auto iv = g_kv_stage_ops.find(v_data);
 +    if (ik == g_kv_stage_ops.end() || iv == g_kv_stage_ops.end() || ik->second.ctx != iv->second.ctx) {
++        ggml_cuda_kv_stage_why("the launched K/V pointers are not a declared windowed operand (a different view "
++                               "address, or a region that is not this device's)");
 +        return false;   // not a windowed region, or a view this launch cannot stage
 +    }
 +    ggml_backend_cuda_buffer_context * bctx = ik->second.ctx;
 +    const size_t it_k = ik->second.it;
 +    const size_t it_v = iv->second.it;
 +    if (bctx->kv_resident_cells == 0 || it_k >= bctx->vmm_tensors.size() || it_v >= bctx->vmm_tensors.size()) {
++        ggml_cuda_kv_stage_why("the region has no resident window, or a tensor index is out of range");
 +        return false;
 +    }
 +    // A V that is a VIEW of K (MLA) is the same tensor with a different row width: there is no second staged
 +    // operand to declare.  Declined rather than guessed (the campaign's models are not MLA).
 +    if (it_k == it_v) {
++        ggml_cuda_kv_stage_why("V is a view of K (MLA): there is no second staged operand");
 +        return false;
 +    }
 +    // A multi-stream KV cache keeps one lead per stream; the ring stages one stream's (DESIGN §9.3 defers it).
 +    if (bctx->vmm_tensors[it_k].ne2 != 1 || bctx->vmm_tensors[it_v].ne2 != 1) {
++        ggml_cuda_kv_stage_why("the cache has more than one sequence stream (one lead per stream)");
 +        return false;
 +    }
 +    ggml_cuda_kv_stage_ring * r = bctx->kv_ring;
 +    if (r == nullptr || r->disabled) {
++        ggml_cuda_kv_stage_why(r == nullptr ? "the ring was never created (no slide has happened yet)"
++                                            : "the ring is disabled (slot allocation or a ring event failed)");
++        if (getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr) {
++            static bool once = false;
++            if (!once) {
++                once = true;
++                GGML_LOG_INFO("%s: KV stage probe: this operand's region ctx=%p ring=%p; %zu registered region(s):\n",
++                              __func__, (const void *) bctx, (const void *) r, g_kv_stage_ctxs.size());
++                for (ggml_backend_cuda_buffer_context * c : g_kv_stage_ctxs) {
++                    GGML_LOG_INFO("%s: KV stage probe:   ctx=%p ring=%p tensors=%zu resident_cells=%lld\n", __func__,
++                                  (const void *) c, c != nullptr ? (const void *) c->kv_ring : nullptr,
++                                  c != nullptr ? c->vmm_tensors.size() : (size_t) 0,
++                                  c != nullptr ? (long long) c->kv_resident_cells : -1);
++                }
++            }
++        }
 +        return false;
 +    }
 +
 +    auto ic = g_kv_stage_caches.find(ik->second.cache);
 +    if (ic == g_kv_stage_caches.end() || ic->second.n_layers <= 0) {
++        ggml_cuda_kv_stage_why("the declared cache has no layer registry (nothing to order the prefetch by)");
 +        return false;
 +    }
 +    ggml_cuda_kv_stage_cache & cache = ic->second;
 +    auto io = cache.ord.find(ik->second.il);
 +    if (io == cache.ord.end()) {
++        ggml_cuda_kv_stage_why("this operand's layer ordinal is not in the cache's layer registry (a stale "
++                               "declare: the graph was rebuilt and the pointer map still names the old layer)");
 +        return false;
 +    }
 +    const int j  = io->second;
@@ -1379,12 +1588,15 @@ index 0676a66d0..41f73dab6 100644
 +        ggml_cuda_kv_stage_operand ek, ev;
 +        if (!(jn < (int) cache.k.size()) || !cache.k[jn] ||
 +                g_kv_stage_ops.find(cache.k[jn]) == g_kv_stage_ops.end()) {
++            ggml_cuda_kv_stage_why("the NEXT layer's operands are not declared (the declare hook ran for fewer "
++                                   "layers than the ring's layer count)");
 +            r->declines++;
 +            return false;
 +        }
 +        ek = g_kv_stage_ops[cache.k[jn]];
 +        ev = cache.v[jn] != nullptr ? g_kv_stage_ops[cache.v[jn]] : ggml_cuda_kv_stage_operand{};
 +        if (ek.ctx != bctx || ev.ctx != bctx || ek.it == ev.it) {
++            ggml_cuda_kv_stage_why("the next layer's operands resolve to a different region, or to one tensor");
 +            r->declines++;
 +            return false;
 +        }
@@ -1474,6 +1686,18 @@ index 0676a66d0..41f73dab6 100644
 +                  m.dirty ? " (DIRTY)" : "");
 +    if (ctx->kv_ring != nullptr) {
 +        const auto & r = *ctx->kv_ring;
++        // The fill's own transfer rate (S3): the events around the LAST fill, read back here.  One 100+ MiB sample
++        // is the same measurement the S2 record quotes (55.3 GB/s); a rate arm that depends on the fill needs the
++        // number for THAT run, not a constant from another day.
++        if (r.ev_t0 != nullptr && r.ev_t1 != nullptr && r.last_fill_bytes != 0) {
++            (void) cudaDeviceSynchronize();
++            float ms = 0.0f;
++            if (hipEventElapsedTime(&ms, r.ev_t0, r.ev_t1) == hipSuccess && ms > 0.0f) {
++                GGML_LOG_INFO("%s: device %d: KV stage FILL RATE: %.2f MiB in %.3f ms = %.1f GB/s\n", __func__,
++                              ctx->device, (double) r.last_fill_bytes / 1048576.0, (double) ms,
++                              (double) r.last_fill_bytes / ((double) ms*1.0e6));
++            }
++        }
 +        GGML_LOG_INFO("%s: device %d: KV stage RING: %d slot(s) of %.2f MiB, staged %zu of %zu launch(es), fills "
 +                      "%zu (%.2f MiB), waits %zu, grew %zu, declines %zu, faults %zu%s\n", __func__, ctx->device,
 +                      r.n_slots, (double) r.slot_bytes / 1048576.0, r.staged, r.launches, r.fills,
@@ -1565,7 +1789,7 @@ index 0676a66d0..41f73dab6 100644
  // Grow the region so the first `n_cells` cells of every tensor it holds are mapped.  This is the extent the
  // graph views read and write: `llama_kv_cache` sizes its views by the PADDED n_kv (`get_n_kv`), so growing
  // to the used cells instead would leave a kernel reading unmapped VA.
-@@ -3627,6 +4616,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+@@ -3627,6 +4682,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
      if (ctx->kv_resident_cells != 0) {
          const uint64_t w = ctx->kv_resident_cells;
          const size_t lead_cells = n_used > w ? (size_t) (n_used - w) : 0;   // cells that SPILL
@@ -1573,7 +1797,7 @@ index 0676a66d0..41f73dab6 100644
          size_t lead_max = 0;
          size_t dev_max  = 0;
          for (size_t it = 0; it < ctx->vmm_tensors.size(); ++it) {
-@@ -3638,6 +4628,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+@@ -3638,6 +4694,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
              // diagnostic: a listed tensor never spills (so its cells are all VRAM, and its "boundary" is 0)
              const size_t lead_c = ggml_cuda_kv_spill_skip((int) it)
                      ? 0 : std::min(lead_cells, cells_mapped);
@@ -1581,7 +1805,7 @@ index 0676a66d0..41f73dab6 100644
              // the boundary in THIS tensor's bytes, floored to a map unit: down, so the window never shrinks
              size_t lead_t = unit != 0 ? (lead_c * t.nb1 / unit) * unit : lead_c * t.nb1;
              if (lead_t < t.lead_bytes) {
-@@ -3706,6 +4697,37 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+@@ -3706,6 +4763,37 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
              t.dev_bytes  = std::max(t.dev_bytes, used_up);
              lead_max = std::max(lead_max, t.lead_bytes);
              dev_max  = std::max(dev_max,  t.dev_bytes);
@@ -1619,7 +1843,7 @@ index 0676a66d0..41f73dab6 100644
          }
          ctx->kv_lead_bytes = lead_max;
          ctx->kv_dev_bytes  = dev_max;
-@@ -4296,6 +5318,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_kv_region_buffer_type_alloc_buffe
+@@ -4296,6 +5384,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_kv_region_buffer_type_alloc_buffe
      ctx->vmm_region = region;
      ctx->kv_resident_cells = buft_ctx->kv_resident_cells;
      ctx->vmm_tensors.reserve(64);
@@ -1631,7 +1855,7 @@ index 0676a66d0..41f73dab6 100644
  
      GGML_LOG_INFO("%s: device %d: KV region reserved %.2f MiB (VA only, nothing mapped; %zu MiB map unit%s)\n",
                    __func__, buft_ctx->device, (ggml_cuda_vmm_region_size(region) / 1024.0 / 1024.0),
-@@ -9159,6 +10186,18 @@ static bool ggml_cuda_graph_debug_enabled() {
+@@ -9159,6 +10252,18 @@ static bool ggml_cuda_graph_debug_enabled() {
  }
  
  static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
@@ -1650,7 +1874,7 @@ index 0676a66d0..41f73dab6 100644
  
      // wip/moe-expert-cache: the slot-remap redirect is a HOST decision made in `ggml_cuda_mul_mat_id`,
      // which a CUDA graph only executes during CAPTURE.  The captured graph bakes in, per op, whether it
-@@ -9643,6 +10682,10 @@ static int ggml_cuda_graph_chunk_size() {
+@@ -9643,6 +10748,10 @@ static int ggml_cuda_graph_chunk_size() {
  
  // end the capture of chunk `idx`, update or create its executable and launch it
  static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
@@ -1661,7 +1885,7 @@ index 0676a66d0..41f73dab6 100644
      cudaGraph_t cuda_graph = nullptr;
      CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
  
-@@ -9816,6 +10859,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -9816,6 +10925,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  // a concurrent region must join before its capture can end
                  if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
                      ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
@@ -1669,7 +1893,7 @@ index 0676a66d0..41f73dab6 100644
                      CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                      chunk_end = i + chunk_size;
                  }
-@@ -10266,6 +11310,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -10266,6 +11376,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
          graph->mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
          cuda_ctx->capturing = true;   // no arena growth / synchronising allocation may happen from here
@@ -1677,7 +1901,7 @@ index 0676a66d0..41f73dab6 100644
          CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
      }
  
-@@ -13267,6 +14312,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -13267,6 +14378,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_cuda_kv_region_grow") == 0) {
          return (void *) ggml_backend_cuda_kv_region_grow_cells;
      }
