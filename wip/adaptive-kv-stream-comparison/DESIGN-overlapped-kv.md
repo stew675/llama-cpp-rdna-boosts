@@ -463,6 +463,27 @@ Each of these is a *state* the ring may be in, and each needs an arm that really
 | 7 | RAM | `free`/`meminfo` shows the mirror, and the creation-time clamp WARN names **spill + mirror** |
 | 8 | neighbours' gates | `scripts/gate-kv-residency.sh` (window + pool), `scripts/gate-prefill-logits.sh` (default arm), `scripts/gate-moe-promise.sh` + `gate-host-pool.sh` if a fusion/placement predicate moves, `scripts/validate-set.sh` once it becomes a patch |
 
+### §7.4b What a phase is judged on: exactness, rate, and the CONTEXT CEILING (amended 2026-12-03)
+
+The table above judges a phase on rate.  That is one axis of three, and on a shape where the rate win is small it
+is the wrong one to lead with.  **The win this campaign exists for is VRAM: a very large per-slot KV without the
+VRAM bill, so the context ceiling moves from device memory to system memory and the VRAM freed goes to the expert
+arena.**  The maintainer's framing (2026-12-03), recorded here as a criterion so a rate-neutral result is not read
+as a neutral one:
+
+| axis | what it means | instrument |
+|---|---|---|
+| **exactness** | C1/C2/C3 — the bytes are identical and the mechanism ran | the gates in §7.2 |
+| **rate** | prefill and decode t/s at the depths the shape actually runs | `-n 20`/`-n 32` arms, per ubatch |
+| **ceiling / VRAM** | the context that FITS, and the VRAM the KV stops taking (which the arena then receives) | the slab/arena/residency lines at a large `-c`, windowed vs resident |
+
+Measured for the ceiling axis (`PROGRESS.md` §S3.3, 1 M cells, one R9700): a window of 8 192 cells runs a 1 M-cell
+context for **~118 MiB** of VRAM and keeps the expert arena at 19.1 GiB (decode 37.6 t/s), where the resident
+configuration is refused its memory request and collapses to a 4.6 GiB arena (17.6 t/s).  A model whose staged
+window holds rate to a few percent at a *small* window is therefore the campaign's best case, not its weakest —
+and it **inverts the shipped advice**, which is to set a large window/pool so that spilling does not hurt.
+The axis does not apply to a UMA/GTT deployment (one memory tier; nothing to win back).
+
 Do **not** run any of these in parallel (`AGENTS.md` rule 7), and use `ROCBLAS_USE_HIPBLASLT=0` on any
 fresh-process A/B (`INVARIANTS.md` §44).  A gate another change makes vacuous (a switch that no longer reaches
 the code) is called out in its own header — do not simplify a gate to the arm that passes.

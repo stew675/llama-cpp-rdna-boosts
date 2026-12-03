@@ -768,3 +768,53 @@ P12=~/.cache/rdna-boosts/s3prompts/prose12.txt; P26=~/.cache/rdna-boosts/s3promp
 CTX=131072 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh ws63k-W8192  $P12 32
 CTX=160000 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh ws136k-W8192 $P26 32
 ```
+
+---
+
+## S3.3 — what this campaign is actually worth: the CONTEXT CEILING, not the t/s  (the maintainer's framing)
+
+The phases so far were being judged on rate (`DESIGN` §7.4's "15.3 → ≥ 26 t/s").  That is the wrong single axis
+for a shape where the win is small, and the maintainer named the right one: **the win is the ability to run a very
+large per-slot KV without it consuming VRAM** — the context ceiling moves from "limited by device memory" to
+"limited by system memory", and the VRAM freed goes to the expert arena.  A model whose staging window holds
+performance to a few percent at `--kv-window 8192` is exactly where that matters: today a consumer is told to set a
+**large** window/pool so that spilling does not hurt, which spends the VRAM the window was meant to save.
+
+Measured on this box (Flash-Next, 5.2 k-token prompt, `-ub 4096`, `-c 1048576` = **1 M cells**, one R9700 32 GB):
+
+| `--kv-window` | KV resident in VRAM | slab | expert arena | residency | prefill | decode |
+|---|---:|---:|---:|---:|---:|---:|
+| **8 192** | **~118 MiB** (8192 × 14.4 KiB) | 24.69 GiB | **19 103.7 MiB** | **46.7 %** | 1 537.0 | **37.6** |
+| 0 (resident) | ~14.4 GB (1 M × 14.4 KiB) | 10.56 GiB | 4 636.0 MiB | 11.3 % | 1 535.3 | **17.6** |
+
+* The resident arm **cannot have the context**: the fit refuses its request (`cannot meet free memory target of
+  8 902 MiB, need to reduce device memory by 1 773 MiB`) and the slab collapses from 24.69 to 10.56 GiB.  The
+  expert arena loses **14.5 GiB** (19.1 → 4.6 GiB, 46.7 % → 11.3 % residency) and decode **halves** (37.6 → 17.6
+  t/s).  On a 16 GB card the resident configuration does not load at all.
+* The windowed arm keeps the *normal* arena and runs the same 1 M-cell context for **~118 MiB** of VRAM — the
+  context ceiling is now system RAM (`LLAMA_KV_SPILL_RAM_PCT`, 85 % of MemAvailable) plus the S1 mirror, not VRAM.
+* Cell arithmetic, confirmed by the delivery's own accounting: **12.8 KiB (attention) + 1.6 KiB (indexer) = 14.4 KiB
+  per cell**, so 1 M cells = 14.4 GB resident, and any window `W` costs `W × 14.4 KiB` however deep the context is
+  (8 192 → 118 MiB; 65 536 → 921 MiB).
+* The rate costs that buy it, on this shape at `ub 4096`: decode −6 % / −4 % at 63 k / 136 k, prefill −2 % / −3.7 %.
+
+**Three consequences for the decision making, recorded so they are not lost:**
+
+1. **`DESIGN` §7 is amended (below) to judge a phase on three axes: exactness, rate, and the ceiling/VRAM freed.**
+   A phase that is rate-neutral on a shape but moves the ceiling is a win, and this campaign's headline is now the
+   1 M-cell row above rather than a t/s number.
+2. **The "set a large window" advice inverts.** The shipped situation needs a big window/pool because the spill is
+   read unhidden (the dense 27B still pays −45.7 % at 63 k).  With the stage in place the cost at a *small* window
+   is a few percent, so a small window is the recommended configuration and the VRAM saving is at its maximum —
+   which is the opposite of what a consumer is told today.
+3. **This value is nil on a UMA/GTT deployment** (gfx1151 Strix Halo): host and device are one tier, so there is no
+   VRAM to win back, and the delivery already refuses the pool there by design.  The framing is for **discrete
+   cards with more system RAM than VRAM**, which is the case the window exists for.
+
+```bash
+# the ceiling pair (each ~40 s; the prompt is irrelevant to the accounting, the CONTEXT is the subject)
+cd wip/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
+CTX=1048576 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh ceil-1M-W8192 $P1 8
+CTX=1048576 UB=4096 B=4096 WINDOW=0    RATE_LV='-lv 4' ./run.sh ceil-1M-W0    $P1 8
+grep -E "slab |arena [0-9.]+ MiB of|WINDOWED KV ENABLED|cannot meet free memory" ~/.cache/rdna-boosts/s3logs/ceil-1M-*.log
+```
