@@ -46,10 +46,14 @@ LAZYMODE=${LAZYMODE:-mlockr}
 ARGS+=(-lm "$LOADMODE" -lzm "$LAZYMODE")
 
 mkdir -p "$(dirname "$LOG")"
-env "${ENVS[@]:-IGNORE=1}" timeout 900 "$LLAMA" \
+# A dense model has no host expert tier: LME="" skips the three host-expert options (and the recipe's
+# heatmap pin, which only means anything with an expert cache).
+HE_ARGS=()
+if [[ -n ${LME:-} ]]; then HE_ARGS=(-ncmoe "$NCMOE" -lme "$LME" -ot 'per_layer_token_embd.*=CPU'); fi
+env "${ENVS[@]:-IGNORE=1}" timeout 1800 "$LLAMA" \
     -m "$MODEL" -ngl 99 -fa on -ctk q8_0 -ctv q8_0 \
     -c "$CTX" -n "$NTOK" -f "$PROMPT" \
-    -ncmoe "$NCMOE" -lme "$LME" -ot 'per_layer_token_embd.*=CPU' \
+    "${HE_ARGS[@]}" \
     --kv-window "$WINDOW" --temp 0 --seed 42 \
     --no-display-prompt --single-turn $LV "${ARGS[@]}" > "$LOG" 2>&1
 

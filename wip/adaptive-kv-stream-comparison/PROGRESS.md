@@ -294,11 +294,11 @@ the decode rate, and it was the only place the stage showed up in CPU time.
 | | |
 |---|---|
 | patch | `overlapped-kv-stage.patch` (regenerate after any fork change: `git -C ~/llama.cpp diff 7a1ca31e1 HEAD`) |
-| sha256 | `a3871cf28709743c…` — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth) |
+| sha256 | `f8b349f48b7c1eb5…` — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth) |
 | applies to | `release.json` `.base` + the default apply (fork tip `7a1ca31e1`, tree `6621312e37`) |
-| produces | the fork branch's HEAD tree `c8d5f0ac83ebcab9c49356e8305a2bdf5c613ed2` (see the note below) |
-| size | 15 files, +1 361 / −24 (the sixth commit adds the `GGML_CUDA_FA_STAGE_PROBE` diagnostic) |
-| fork branch | `wip/adaptive-kv-stage`, six commits `d89618051` … `1b64cfd2a` |
+| produces | the fork branch's HEAD tree `2f74066fb047465d6e9a80164fc9210addfb9775` (see the note below) |
+| size | 15 files, +1 536 / −28 (the sixth commit adds `GGML_CUDA_FA_STAGE_PROBE`; the seventh S3-b, its kill switch and the fill-rate census) |
+| fork branch | `wip/adaptive-kv-stage`, seven commits `d89618051` … `19ad910d6` |
 
 ```bash
 # on the other box
@@ -307,7 +307,7 @@ git checkout <release.json .base>
 bash ~/llama-cpp-rdna-boosts/scripts/apply-all.sh .            # the 19 default blocks
 git apply <this repo>/wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch
 ~/bin/build-llama-rocm
-git diff --stat                                               # expect 15 files, +1361 / -24
+git diff --stat                                               # expect 15 files, +1536 / -28
 ```
 
 Verified here with `git apply --check` on a clean export of the base: **applies cleanly**.  A tree-hash
@@ -875,3 +875,63 @@ mean **no decode number recorded earlier in this document is quotable**.  The re
 * The 21 k point has not been re-taken under the recipe.
 * `sweep-ub-{21k,63k}.txt` predates pins 2/4/5: its *comparisons* (which transport wins at which width) are
   census-backed and stand; its absolute rates do not.
+
+---
+
+## S3.5 — S3-b IMPLEMENTED AND MEASURED: the prefill stage is exact, and it is a WASH
+
+**What landed (fork `wip/adaptive-kv-stage`, three commits after the S2 tip).**
+
+1. **The two-span prefill convert** (`fattn-common.cuh`).  A prefill launch F16-stages both operands
+   (`need_f16=1/1`), and that convert used to read the region's own VA for the whole prefix — the spill, over PCIe,
+   unhidden.  It now reads rows `[0, n_stage)` from the **device stage** and `[n_stage, ne1)` from the region, as
+   two calls per (head, stream) plane with adjusted `ne[1]` — no new kernel, no new layout, because the ring
+   already holds a byte copy of the region's prefix at the tensor's own strides.
+2. **`begin` moved before the convert for this case** (the convert reads the slot, so the wait must precede it),
+   kept at the launch for the native decode case.  The two are mutually exclusive (`use_native_*` vs `stage_*`).
+3. **`LLAMA_KV_STAGE_PREFILL=0`** — a kill switch for the prefill half ONLY.  `LLAMA_KV_STAGE=0` disables both
+   halves, which cannot separate the arms; this is what made the measurement below readable.
+4. **`GGML_CUDA_FA_STAGE_PROBE=1`** — the instrument: one line per distinct decision shape naming the FA kernel
+   family and every operand of the engagement predicate, and (in `ggml-cuda.cu`) the reason a `begin` declined.
+   Plus a **fill-rate line** in the census (events around the last fill, read back at teardown).
+5. **`KV stage FILL RATE: 112.00 MiB in 2.152 ms = 54.6 GB/s`** — the S2 record's 55.3 GB/s, reproduced exactly,
+   so the transport is intact and every number below is read against a working mechanism.
+
+**The mechanism ran (C3).**  63 k, 27B dense, `--kv-window 8192`: `RING: 2 slot(s) of 156.00 MiB, staged 2623 of
+2624 launch(es), fills 2624 (206 204.85 MiB)`, `begin 3008 call(s) / 0 declined`.  Prefill shapes from the probe:
+`n_q=2048`, `n_kv_cols` 10 496…18 688, `kernel=MMA_F16`, `need_f16=1/1`, `stage_ok=1`, `use_native=0/0` — and for
+the first time those launches engage the stage (S2 declined every one of them by construction).
+
+**It is EXACT (C2, strong form).**  `scripts/gate-prefill-logits.sh --ab "LLAMA_KV_STAGE_PREFILL=0" --extra
+"--kv-window 256" --ctx 512` → **mean KLD 0.000000, same-top-p 100.000 %** (a windowed point, so the stage ran under
+the gate).  Same-seed greedy text identical across staged / `LLAMA_KV_STAGE=0` / resident (`sha=5236c0257ca3`).
+
+**It buys NOTHING.**  Two runs each, same build, the only difference `LLAMA_KV_STAGE_PREFILL`:
+
+| depth | prefill staged | prefill off | Δ | decode staged | decode off |
+|---|---:|---:|---:|---:|---:|
+| 63 k, `-ub 2048`, `-n 2000` | 1 065.7 / 1 051.4 | 1 059.7 / 1 058.5 | **−0.05 %** | 16.5 / 16.5 | 16.6 / 16.6 |
+| 136 k, `-ub 2048`, `-n 8` | 797.1 / 796.0 | 797.2 / 797.5 | **−0.1 %** | 11.0 | 11.0 |
+
+**Why, measured, and it retires S3's cost model.**  The whole idea assumed the convert's host read runs at the
+*calibrated in-place rate* — 22 GB/s, a single cold 128 MiB pass at backend init.  That figure is ~2.5× pessimistic:
+at prefill the in-place read measures at or above the copy engine's 54.6 GB/s, so replacing it with
+`copy-engine fill (54.6 GB/s) + device read` is **traffic-neutral and adds one extra pass**, which is exactly the
+−0.1 % measured.  The study's own `archive` note said the constant was 62-69 GB/s warm; S3's premise never
+re-checked it.  **Two-span prefill is therefore not a win on this box and is not proposed for promotion.**
+
+### Two findings that came out of it, both owed to the 3-GPU session
+
+1. **Flash-Next's prefill attention is not `FLASH_ATTN_EXT` at all.**  Its sparse layers build
+   **`ggml_flash_attn_qsa`** (`src/models/qwen4exp.cpp` → `fattn-qsa.cu`, which reads `K->data` directly), so S3 has
+   *no mechanism* on that model: the only `FLASH_ATTN_EXT` launches it has are the ~42-row warmup graph and the
+   decode band.  That also explains §S3.2's "stage inert on Flash-Next" completely, and it means the window's
+   measured 4-6 % prefill cost there lives in the QSA kernel, not in any convert.
+2. **S2's decode headline does not reproduce on this box today.**  At S2's own conditions (63 k, `-ub 512`,
+   `-n 64`, 27B) the staged arm reads **16.6 t/s**, not the recorded **24.7**, while the *no-stage* arm reproduces
+   the recorded 15.3 exactly and the census is byte-for-byte S2's (`staged 1023 of 1024`, `fills 1 024
+   (114 686.25 MiB)`, fill 54.6 GB/s).  So the code, the mechanism and the transport are unchanged and the
+   *rate* is not: the arm sits at the overlap edge (≈34 ms of copy per step against ≈35 ms of compute), so it is
+   sensitive to anything that moves either side.  **This must be resolved before promotion** — it is the
+   campaign's headline number — and it is the first thing the 3-GPU session should re-take (see
+   `HANDOVER-3GPU.md`).
