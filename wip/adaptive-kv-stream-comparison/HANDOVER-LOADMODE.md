@@ -1,19 +1,24 @@
 # HANDOVER → the `--load-mode` × pinning session
 
-> **STATUS 2026-12-03: the first pass is done and the measurement is PAUSED pending r417 (`TODO` #401).**
-> Read [`PROGRESS.md`](PROGRESS.md) **§S3.7** before re-running anything below: it excludes the model-buffer
-> placement (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives, 24.3 vs
-> 15.9) and the whole process page fingerprint (RSS / `VmLck` / `VmPin` / THP / GTT / VRAM equal to the
-> kilobyte), proves with a **correct** poison arm that the kernel consumes the stage in *both* modes, and then
-> localises the loss with a `rocprofv3` decode-window trace: the **attention/GEMM kernels are within ±6 %** while
-> the **recurrent-layer kernels are 1.5–6.6× slower** (`quantize_q8_1` 1.4 → 8.5 ms, `rms_norm_q8_1` 5.3 → 15.5,
-> `gdn_conv_direct` 1.4 → 7.2, `ssm_gate_beta_fused` 2.7 → 7.0, `gated_delta_net` 4.5 → 6.8) plus ~19 ms/step of
-> gaps, over an identical copy-engine volume.  `LLAMA_RS_REPLAY=1` reads the same split but is **vacuous** here
-> (`rs_replay = false`, `n_rs_seq = 0`) — do not read it as "the snapshot engine is excluded".
-> **r417 converts the recurrent GDN model to upstream's replay, i.e. it rewrites the code the loss was localised
-> to, so nothing more should be measured until the rebase.**  §S3.7's "PAUSED" list is the order to resume in;
-> the ladder below (§1 reproduction, §2 the exclusion table, §4 the maintainer's adapter, §5 the fallback) is
-> unchanged and still owed.
+> **STATUS 2026-12-03 (updated after r417): re-measured on r417 and the split is UNCHANGED — `mmap` 24.7/24.7,
+> `none` 16.5/16.6 — so it is NOT the GDN rollback engine, and the loss is now pinned to a COPY-OVERLAP defect:
+> the fills' copy-engine time that is hidden behind compute reads **86.6 % in `mmap` and 62.7 % in `none`**, with
+> identical copy volume (269.9 ms both) and identical copy duration, and `LLAMA_KV_STAGE_NO_SERVE` shows the fills
+> alone costing 7 % of step time in `mmap` vs 35 % in `none`.  Read [`PROGRESS.md`](PROGRESS.md) **§S3.8** (the
+> r417 pass, with the 2x2 that puts the whole effect inside the stage path, the exclusion table and the next two
+> candidates) and then **§S3.7** (the first pass: the buffer/fingerprint exclusions and the kernel localisation).
+> The ladder below (§1 reproduction, §2 the exclusion table, §4 the maintainer's adapter, §5 the fallback) is
+> unchanged and still owed; §S3.8 says which step is next.
+>
+> **Both passes' exclusions, so they are not re-derived:** §S3.7 excludes the model-buffer placement
+> (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives, 24.3 vs 15.9),
+> the whole process page fingerprint (RSS / `VmLck` / `VmPin` / THP / GTT / VRAM equal to the kilobyte), and
+> proves with a **correct** poison arm that the kernel consumes the stage in *both* modes; §S3.8 adds the
+> two-instantiation stage-off 2x2 (`mmap` 539.8 ms vs `none` 539.7 ms, 7 gaps each — the load mode does
+> nothing without the stage) and the mirror-allocation arm (`LLAMA_KV_STAGE_HOSTALLOC=1`, driver host pool
+> instead of a registered anon range: no change).  `LLAMA_RS_REPLAY=1` was **vacuous** on the r412 tree
+> (`rs_replay = false`, `n_rs_seq = 0`) and r417 deleted the arm together with the snapshot engine, so
+> "the rollback engine" is not a candidate any more — r417 measured the same split.
 
 **One sentence:** a staged window's decode win (24.7 vs 15.3 t/s) is *silently destroyed* by
 `--load-mode dio` / `none` / `mlock` (16.5 t/s), while `auto` / `mmap` / `mmap+mlock` keep it — deterministic,
