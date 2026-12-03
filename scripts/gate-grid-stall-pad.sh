@@ -135,7 +135,7 @@ if [ "$A_ARM" -eq 1 ]; then
         # A1: the four get_rows launch sites, each at a pad-able 256-block grid (the shapes block 08 adds to
         # tests/test-backend-ops.cpp).  Only an F32 src0 reaches the vec branch: ggml_get_rows always returns
         # F32 (ggml.c "TODO: implement non F32 return") and the vec copy requires src0_t == dst_t.
-        tbo_arm getrows_pad  GET_ROWS
+        tbo_arm getrows_pad  GET_ROWS GGML_CUDA_GRID_STALL_PAD=1
         tbo_arm getrows_pad0 GET_ROWS GGML_CUDA_GRID_STALL_PAD=0
 
         for arm in getrows_pad getrows_pad0; do
@@ -163,7 +163,7 @@ if [ "$A_ARM" -eq 1 ]; then
         # pad instead of launching an empty block row that cannot help (issue #277).
         echo
         echo "==> A2. the pad's refusal branch (a grid whose one-step pad stays a multiple of 256)"
-        tbo_arm mmid_pad  MUL_MAT_ID
+        tbo_arm mmid_pad  MUL_MAT_ID GGML_CUDA_GRID_STALL_PAD=1
         tbo_arm mmid_pad0 MUL_MAT_ID GGML_CUDA_GRID_STALL_PAD=0
         for arm in mmid_pad mmid_pad0; do
             total="$(summary "$arm")"
