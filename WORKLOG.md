@@ -16,6 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261202.019 (release `v18-81a22ceb7-r412`, publication) — what the tag published, the fork read back, and the images still owed by the worker
+
+**The tag.**  `v18-81a22ceb7-r412` (annotated) on the delivery repo, pushed; both CI runs on it **green**
+(`Validate delivery set`, `Release patch set`), and the GitHub Release carries the four assets
+(`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`).
+
+**The fork.**  `scripts/fork-refresh.sh --build --gates --push` re-cut `rdna-boosts` from `patches/` at the base,
+asserted the applied tree == `release.json.tree` (`6621312e`) and the commit count (19), ran
+`check-shlib-symbols.sh` + the coherence and prefill-logit gates (clean), and force-with-leased the **personal fork
+only**.  `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads **`7a1ca31e1`**, which is the
+value `release.json.tip` records.  One gotcha worth remembering: the *working* chain in `~/llama.cpp` after an
+`--amend` has different commit ids from the applied ones (the amend's committer is mine, `apply-all.sh` pins the
+series identity and stamps the committer date from the author date), so the tip it printed before the refresh
+(`0674447bf`) is exactly the "working chain tip, never record it" trap in `AGENTS.md`'s Pushing policy — the tree
+matched throughout, which is why every gate on the working chain is valid evidence for the release tree.
+
+**The images are OWED.**  `scripts/build-containers.sh --verify-only` reads **2 missing / 4 present**: the moving
+tags (`full-rocm-10.2`, `rocm-10.2`, `latest`, ...) still carry r411's manifest (`sha256:44801628b99a`) and both
+`*-v18-81a22ceb7-r412` tags are `manifest unknown`.  That is the expected state immediately after a tag — the
+off-host worker watcher (`scripts/container-watch.sh` on `radiance`) polls for it — but it is **not** a published
+release until a re-run of `--verify-only` reads 6/6 (`AGENTS.md`, issue #364).
+
+**Archived.**  The submission's own record moved to
+[`archive/work/recurrent-moved-out-rollback/`](archive/work/recurrent-moved-out-rollback/README.md) (a promoted
+campaign does not become a `wip/` stub), with its `as submitted` sha256s and the delivery-side resolution on top.
+
 ## 261202.018 (release `v18-81a22ceb7-r412`) — PR #414: the recurrent moved-cell rollback bound is restored (a 4-slot server abort + `test-recurrent-state-depth` Phase C), i.e. r400's port of upstream #31669 dropped a rule the delivery's own `s_copy_extra` had made unnecessary
 
 **What the PR is.**  Contributor PR #414 (@overdoingism) ships one `wip/` patch: `find_slot()` drops the rollback
