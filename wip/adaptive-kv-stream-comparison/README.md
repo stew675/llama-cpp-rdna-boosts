@@ -1,5 +1,12 @@
 # Comparing the delivery's streamed KV against RaymondHuang210129's "adaptive KV streaming" (achyudh's ROCm port)
 
+> **Status 2026-12-03:** the staged window's decode win is measured and exact, and the `--load-mode`
+> blocker that defeated it is **solved** (`PROGRESS.md` §S3.9 — every load mode 24.7 t/s, copy overlap
+> 86.5 %).  The wider host-allocation question it uncovered is now its own campaign,
+> [`../host-memory-unification/`](../host-memory-unification/README.md).  The 3-GPU handoff is
+> [`HANDOVER-3GPU.md`](HANDOVER-3GPU.md) and its status block supersedes the older sections.
+
+
 **Status: OPEN — the study is done and the mechanism is DESIGNED; the implementation is handed off.**  Nothing
 here is in `patches/`, nothing is applied, no block is proposed.  §4's `S1`-`S3` remain the maintainer's decisions,
 but the *engine* half (S2) now has a decided architecture and the measurements that pick it:
