@@ -683,12 +683,10 @@ split.  `-lv 4` prints the configuration once at startup and `-lv 5` adds the pe
 
 ---
 
-## 23. The two-arm server (block 17 until r352) — **a frozen artifact: beta only, absent from a default build,
-and no longer applicable to the current tree**
+## 23. The two-arm server (block 17 until r352) — **beta only, absent from a default build**
 
-Every variable in this section belongs to the frozen candidate in [`archive/work/prefill-decode-arms/artifact-r382/`](archive/work/prefill-decode-arms/artifact-r382/README.md)
-and only ever existed in a checkout applied with `apply-all.sh --include-beta` (it was archived on 2026-12-03;
-its r382 cut does not apply to the r383 layer tree, so §24's v2 design is the only live path).  Nothing here is a delivery default
+Every variable in this section belongs to the frozen candidate in [`wip/prefill-decode-arms/`](wip/prefill-decode-arms/README.md)
+and only exists in a checkout applied with `apply-all.sh --include-beta`.  Nothing here is a delivery default
 or a delivery knob.  §24 is the authoritative catalogue for the v2 design, which replaces this one in its
 entirety on promotion; the rows below are what the frozen artifact reads.
 

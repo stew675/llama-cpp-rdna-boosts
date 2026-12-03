@@ -1,11 +1,5 @@
 # prefill-decode-arms — one prefill arm and one decode arm, both live on one GPU
 
-> **ADDED 2026-12-03 — the frozen artifact now sits in [`artifact-r382/`](artifact-r382/README.md).**  It was
-> withdrawn from the delivery at r352, held in `beta/` and then `wip/`, and it was archived here on 2026-12-03:
-> `artifact-r382/` carries its `README.md`, `BETA-TESTING.md` and the one `prefill-decode-arms.patch` unchanged.
-> The campaign's replacement is the open campaign `wip/prefill-decode-arms-v2/` — a re-port follows that
-> project, never this patch.  The promotion banner below and the record that follows are the r346 state.
-
 > **PROMOTED (r346, 2026-11-22) — this campaign is official delivery block 17.**  `--prefill-decode-arms` /
 > `--prefill-decode-arms-mode off|on|auto` ship **default OFF, opt-in only** (the maintainer's decision: the pair
 > buys a decoder's interactivity for -21…-24 % prefill, so it is an operator's trade, not a default).  The

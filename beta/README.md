@@ -1,8 +1,7 @@
 # `beta/` — promotion-candidate patches (NOT part of the delivery)
 
-> **EMPTY at r383 (2026-11-29).**  The last candidate, the two-arm server, left `beta/` by the maintainer's
-> decision and now sits at
-> [`../archive/work/prefill-decode-arms/artifact-r382/`](../archive/work/prefill-decode-arms/artifact-r382/README.md): `beta/` is for
+> **EMPTY at r383 (2026-11-29).**  The last candidate, the two-arm server, moved back to
+> [`../wip/prefill-decode-arms/`](../wip/prefill-decode-arms/README.md) by the maintainer's decision: `beta/` is for
 > a candidate cut against the CURRENT release tree and ready for an external validation window, and that artifact
 > was frozen (2026-11-23) -- its r382 cut no longer applies to the r383 layer tree (six files conflict) and
 > `wip/prefill-decode-arms-v2/` is the design that replaces it.  The conventions below stand for the next
@@ -51,11 +50,10 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
   the root); on promotion it is **delivery block 17 as ONE self-contained patch**, a modification to the
   lower-numbered blocks.  Applied on the **r355** default tree (`4244d077e`) it produces tree
   **`dc9c657e60`** (no re-cut was needed: the patch files are unchanged, and every produced tree moved with
-  the default tree).  Files (now archived at `archive/work/prefill-decode-arms/artifact-r382/`, 2026-12-03):
-  [`artifact-r382/README.md`](../archive/work/prefill-decode-arms/artifact-r382/README.md) (what it is, the
+  the default tree).  Files: [`prefill-decode-arms/README.md`](prefill-decode-arms/README.md) (what it is, the
   measured numbers, the residuals, the shapes it refuses),
-  [`artifact-r382/BETA-TESTING.md`](../archive/work/prefill-decode-arms/artifact-r382/BETA-TESTING.md) (the apply, build and arm ladder)
-  and [`artifact-r382/prefill-decode-arms.patch`](../archive/work/prefill-decode-arms/artifact-r382/prefill-decode-arms.patch)
+  [`prefill-decode-arms/BETA-TESTING.md`](prefill-decode-arms/BETA-TESTING.md) (the apply, build and arm ladder)
+  and [`prefill-decode-arms/prefill-decode-arms.patch`](prefill-decode-arms/prefill-decode-arms.patch)
   (**THREE** patch files, applied in filename order, one commit each: `prefill-decode-arms.patch` — block 17,
   sha256 `a2badad1…e366fe3c`, 42 files, +3073/−741 — then two delivery-level fixes the candidate carries for
   now, `state-split-2d-read.patch` (STEP 15, sha256 `b3f0645a…c2a7336b`, 1 file, +85/−46) and
