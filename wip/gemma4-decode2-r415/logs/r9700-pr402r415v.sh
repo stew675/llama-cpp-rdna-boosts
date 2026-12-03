@@ -1,20 +1,20 @@
 #!/bin/bash
-# pr402ab.sh: stew675/llama-cpp-rdna-boosts PR #402 on the R9700 (gfx1201), 1 GPU, stock r382 builds:
-#   S   = stock r382 (tree c1d8dbbb4386)
-#   B   = r382 + 0001-0006 with the PR's switches off = r382 + #396
-#   P   = r382 + 0001-0006 (tree 4dd37f6f1ae6), defaults
+# pr402r415v.sh: stew675/llama-cpp-rdna-boosts PR #402 on the R9700 (gfx1201), 1 GPU, stock r415 builds:
+#   S   = stock r415 (has #396)
+#   B   = r415 + PR with its switches off
+#   P   = r415 + PR, defaults
 t() { TZ=America/Los_Angeles date "+%-I:%M %p"; }; cd ~
 echo $(ps -o pgid= $$ | tr -d " ") > ~/w1100/soak235.pid
-L=~/w1100/pr402logs; rm -rf $L; mkdir -p $L; IMG=rocm/dev-ubuntu-24.04:10.2.0-full
-SB=/pwd/w1100/r382/build102/bin; PB=/pwd/w1100/gd2/build102/bin; CB=/pwd/w1100/gd2bc/build102/bin
+L=~/w1100/pr402r415v/logs; mkdir -p $L; IMG=rocm/dev-ubuntu-24.04:10.2.0-full
+SB=/pwd/w1100/r415/build102/bin; PB=/pwd/w1100/g415v/build102/bin; CB=/pwd/w1100/g415vbc/build102/bin
 OFF4="-e GGML_CUDA_FUSE_NORM_HUB=0 -e GGML_CUDA_QK_DEFER_PLAIN=0 -e GGML_CUDA_QK_PAIR_VNORM=0 -e GGML_CUDA_FUSE_NORM4=0"
 G=gemma-4-26B-A4B-it-MXFP4_MOE.gguf; Q=Qwen3.8-27B-MXFP4.gguf
 { echo "host: 2 x AMD Radeon AI PRO R9700 (gfx1201), runs on GPU 0 only; ROCm 10.2 (image $IMG)"
-  echo "stock r382: $(git -C ~/w1100/r382 log -1 --format='%h %s' | cut -c1-80), tree $(git -C ~/w1100/r382 rev-parse --short=12 HEAD^{tree})"
-  echo "PR: $(git -C ~/w1100/gd2 log -1 --format=%h), tree $(git -C ~/w1100/gd2 rev-parse --short=12 HEAD^{tree})"
+  echo "stock r415: $(git -C ~/w1100/r415 log -1 --format='%h %s' | cut -c1-80), tree $(git -C ~/w1100/r415 rev-parse --short=12 HEAD^{tree})"
+  echo "PR: $(git -C ~/w1100/g415v log -1 --format=%h), tree $(git -C ~/w1100/g415v rev-parse --short=12 HEAD^{tree})"
   echo "cmake: -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 -DCMAKE_BUILD_TYPE=Release -DGGML_HIP_GRAPHS=ON -DGGML_NATIVE=ON -DGGML_HIP_RCCL=1 -DGGML_CUDA_NCCL=ON -DGGML_HIP_NO_VMM=ON -DGGML_HIP_MMQ_MFMA=ON"
-  echo "arm B (= r382 + #396) is the PR build with: $OFF4"; } > $L/README.txt
-echo "### pr402ab $(t)"; cat $L/README.txt
+  echo "arm B is the PR build with: $OFF4"; } > $L/README.txt
+echo "### pr402r415v $(t)"; cat $L/README.txt
 dr() { local e=$1 b=$2 x=$3; shift 3
   docker run --rm --device /dev/kfd --device /dev/dri --ipc host --group-add video --group-add 991 --ulimit memlock=-1:-1 --memory=48g -e HIP_VISIBLE_DEVICES=0 -e ROCR_VISIBLE_DEVICES=0 -v $HOME:/pwd -w /pwd $e -e LD_LIBRARY_PATH=$b:/opt/rocm/lib --entrypoint $b/$x $IMG "$@"; }
 arm() { case $1 in S) echo "$SB|";; B) echo "$PB|$OFF4";; P) echo "$PB|";; esac; }
@@ -48,4 +48,4 @@ docker stop -t 60 hub >/dev/null 2>&1; docker logs hub 2>&1 | grep BITCHK >> $L/
 echo "   MISMATCH lines: $(grep -c MISMATCH $L/bitchk-gemma.log)"
 for k in hub norm4 vfold; do grep "BITCHK $k compared" $L/bitchk-gemma.log | tail -1 | sed "s/^/   /"; done
 : > ~/w1100/soak235.pid
-echo "### pr402ab DONE $(t)"
+echo "### pr402r415v DONE $(t)"

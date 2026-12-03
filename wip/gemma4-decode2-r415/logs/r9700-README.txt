@@ -1,5 +1,5 @@
 host: 2 x AMD Radeon AI PRO R9700 (gfx1201), runs on GPU 0 only; ROCm 10.2 (image rocm/dev-ubuntu-24.04:10.2.0-full)
-stock r382: 80f6f9c33d stew r382 (rdna-boosts-all.patch v18-919794500-r382), tree c1d8dbbb4386
-PR: 6a80ef0246, tree 4dd37f6f1ae6
+stock r415: edeeb9b346 stew r415 (rdna-boosts-all.patch v18-81a22ceb7-r415), tree 75d49540055a
+PR: c25a062242, tree 5eaf4526e8ca
 cmake: -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201 -DCMAKE_BUILD_TYPE=Release -DGGML_HIP_GRAPHS=ON -DGGML_NATIVE=ON -DGGML_HIP_RCCL=1 -DGGML_CUDA_NCCL=ON -DGGML_HIP_NO_VMM=ON -DGGML_HIP_MMQ_MFMA=ON
-arm B (= r382 + #396) is the PR build with: -e GGML_CUDA_FUSE_NORM_HUB=0 -e GGML_CUDA_QK_DEFER_PLAIN=0 -e GGML_CUDA_QK_PAIR_VNORM=0 -e GGML_CUDA_FUSE_NORM4=0
+arm B is the PR build with: -e GGML_CUDA_FUSE_NORM_HUB=0 -e GGML_CUDA_QK_DEFER_PLAIN=0 -e GGML_CUDA_QK_PAIR_VNORM=0 -e GGML_CUDA_FUSE_NORM4=0

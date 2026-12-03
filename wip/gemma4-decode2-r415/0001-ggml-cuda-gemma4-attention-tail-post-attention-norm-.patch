@@ -1,4 +1,4 @@
-From 89df47541b6c209f458c8687e2531b752e5e9cbd Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bsp2020 <bsp2020@gmail.com>
 Date: Sun, 29 Nov 2026 13:40:46 -0800
 Subject: [PATCH 1/3] ggml-cuda: gemma4 attention tail -- post-attention norm +
@@ -21,43 +21,34 @@ gemma-4-26B-A4B MXFP4_MOE decode, 7900 XTX, r382 + #396: 668 -> 555 launches per
 GGML_CUDA_FUSE_NORM_HUB unset: RDNA3_0 and RDNA4 (the archs whose outputs were compared bit for bit with the separate
 launches); =1: every arch; =0: off (no reorder, no hub).
 ---
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |  10 +-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |   6 +
  ggml/src/ggml-cuda/ggml-cuda.cu          |  62 +++++
  ggml/src/ggml-cuda/norm.cu               | 274 ++++++++++++++++++++++-
  ggml/src/ggml-cuda/norm.cuh              |   5 +
- 4 files changed, 340 insertions(+), 11 deletions(-)
+ 4 files changed, 338 insertions(+), 9 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 50535c801e..b7b86cfa37 100644
+index 2780ff6d9d..ab466a04e1 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -2441,13 +2441,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -3195,6 +3195,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          return n_mwr;
      }
  
--    // Verify band: the residual ADD in front of such a norm is folded into the norm kernel (norm surface).
--    // GGML_CUDA_FUSE_ADD_RMS_Q8=0 turns it off.
 +    // gemma4's attention tail: the post-attention norm + residual and the three norms of its output in one launch
 +    // (norm.cu; graph_optimize puts the two FFN input norms behind the router norm). GGML_CUDA_FUSE_NORM_HUB=0: off.
 +    if (const int n_hub = ggml_cuda_rms_norm_hub_try_fuse(*cuda_ctx, cgraph, i)) {
 +        return n_hub;
 +    }
 +
-     // gemma4's FFN tail: three chained norms (+ the layer scale) in one launch (norm.cu). GGML_CUDA_FUSE_NORM3=0: off.
-     if (const int n_norm3 = ggml_cuda_rms_norm3_try_fuse(*cuda_ctx, cgraph, i)) {
-         return n_norm3;
-     }
- 
-+    // Verify band: the residual ADD in front of such a norm is folded into the norm kernel (norm surface).
-+    // GGML_CUDA_FUSE_ADD_RMS_Q8=0 turns it off.
-     if (const int n_add_rms_q8 = ggml_cuda_add_rms_q8_1_try_fuse(*cuda_ctx, cgraph, i)) {
-         return n_add_rms_q8;
-     }
+     // gemma4's FFN tail: three chained norms (+ the layer scale) in one launch (norm.cu).  Ahead of the verify band's
+     // ADD+RMS_NORM->q8_1 arm below, which would otherwise take the last residual ADD of this chain and leave the three
+     // norms as separate launches.  GGML_CUDA_FUSE_NORM3=0: off.
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index ad8be32893..99d0341f5c 100644
+index 684b2fc016..e72b16be43 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -10585,6 +10585,68 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -10836,6 +10836,68 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              i = j + 2;
          }
  
@@ -127,10 +118,10 @@ index ad8be32893..99d0341f5c 100644
          // its RESHAPE + ROPE before the V and K projections over the same input, so the decode fusion
          // (ggml_cuda_tq_try_fuse) could take only V and K.  Move the V / K projections (MUL_MAT + the RESHAPE / VIEW of
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index fb6553e769..126f7a8444 100644
+index 6a1a474dd6..33d25a0721 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
-@@ -1525,19 +1525,41 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1679,19 +1679,41 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
      return 0;
  }
  
@@ -178,7 +169,7 @@ index fb6553e769..126f7a8444 100644
      for (int j = i + 2; j < scan_end; ++j) {
          const ggml_tensor * n = cgraph->nodes[j];
          const ggml_tensor * n_src1 = n->src[1];
-@@ -1553,11 +1575,20 @@ int ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
+@@ -1707,11 +1729,20 @@ int ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
                  node->ne[0] % QK8_1 == 0 &&
                  ggml_cuda_should_fuse_mul_mat_vec_q(n, true) &&
                  mmid_single) {
@@ -202,7 +193,7 @@ index fb6553e769..126f7a8444 100644
  }
  // Pair of L2 norms over two views of the same tensor (the SSM conv output q/k slices).  The view
  // source is an external compute tensor, so the subgraph helper cannot express the pattern.
-@@ -1889,3 +1920,228 @@ int ggml_cuda_rms_norm3_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
+@@ -2056,3 +2087,228 @@ int ggml_cuda_rms_norm3_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
          (int) ncols, row_stride(a), row_stride(b), row_stride(rr), eps1, eps2, eps3);
      return count - 1;
  }
@@ -432,7 +423,7 @@ index fb6553e769..126f7a8444 100644
 +    return 9;
 +}
 diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
-index 578858f7e0..95973ac225 100644
+index 7d72ccd725..6b7767f7d8 100644
 --- a/ggml/src/ggml-cuda/norm.cuh
 +++ b/ggml/src/ggml-cuda/norm.cuh
 @@ -22,6 +22,11 @@ void ggml_cuda_op_rms_norm_scale_pair_fused(ggml_backend_cuda_context & ctx, ggm
