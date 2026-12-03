@@ -41,7 +41,11 @@ if [[ $HEATMAP == load ]]; then ENVS+=(MOE_EXPERT_HEATMAP=load); fi
 # served from a page cache that is evicting a 71 GB model on a 93 GB box, and the same arm reads 45.0 or 50.6 t/s
 # depending on what was cached (measured: identical hit/reach counters, identical arena, 12 % apart).  With them,
 # 50.6 twice.  A rate arm on this shape is unreadable without them.
-LOADMODE=${LOADMODE:-dio}
+# LOAD MODE IS A RATE VARIABLE, not a load-time detail: `-lm dio` costs the STAGED arm 24.7 -> 16.5 t/s at 63 k
+# (fill rate and wait exposure unchanged: it degrades the copy engine's concurrency with compute) and 5 % of
+# prefill, while leaving the no-stage baseline at 15.3.  The delivery's Flash-Next `runme` uses `-lm dio`, so this
+# is a finding, not a preference -- but for measurement the default is `mmap` (= the CLI's `auto`).
+LOADMODE=${LOADMODE:-mmap}
 LAZYMODE=${LAZYMODE:-mlockr}
 ARGS+=(-lm "$LOADMODE" -lzm "$LAZYMODE")
 
