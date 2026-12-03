@@ -36,7 +36,7 @@ index dddf85820..60ed7923a 100644
      virtual ~ggml_cuda_pool() = default;
  
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 455857c9b..491fe1eea 100644
+index 455857c9b..edc616dc7 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -127,6 +127,17 @@ static __device__ __forceinline__ float fattn_normalize(float value, float rowsu
@@ -117,10 +117,28 @@ index 455857c9b..491fe1eea 100644
                  part_meta, (int) k0,
                  // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
                  // tile or vec kernel (fused bias the MMA kernel does not implement), so a chunked launch
-@@ -3215,6 +3263,22 @@ void launch_fattn(
+@@ -3215,6 +3263,40 @@ void launch_fattn(
          return;
      }
  
++    // wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): the launch side of the stage's engagement
++    // question -- every input the predicate below reads, so a launch that does not engage can be explained instead
++    // of guessed.  `GGML_CUDA_FA_STAGE_PROBE=1`, capped, and it changes no decision.
++    static const bool stage_probe_on = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
++    if (stage_probe_on) {
++        static int64_t n_probe = 0;
++        if (n_probe++ < 160) {
++            GGML_LOG_INFO("%s: fa-probe launch #%lld n_q=%lld n_kv_cols=%lld sparse=%d native_width=%d need_f16=%d/%d "
++                          "kv_native=%d/%d cap=%d/%d stage_ok=%d stage_cap=%d/%d use_native=%d/%d "
++                          "-> engage=%d\n", __func__, (long long) n_probe,
++                          (long long) Q->ne[1], (long long) n_kv_cols, (int) use_sparse, (int) native_width,
++                          (int) need_f16_K, (int) need_f16_V, kv_native_K, kv_native_V,
++                          kv_native_cap_K, kv_native_cap_V, (int) stage_ok, (int) stage_cap_K, (int) stage_cap_V,
++                          (int) use_native_K, (int) use_native_V,
++                          (int) (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE));
++        }
++    }
++
 +    // wip/adaptive-kv-stream-comparison (DESIGN §2.2/§2.5): the overlapped KV stage.  `begin` is deliberately
 +    // the LAST host work before the launch: it enqueues the compute stream's wait for this slot's fill, and
 +    // anything enqueued between that wait and the kernel would be ordered behind the fill too.  It declines --
@@ -140,7 +158,7 @@ index 455857c9b..491fe1eea 100644
      ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
      ggml_cuda_kernel_launch(fattn_kernel, launch_params,
          (const float2 *) Q->data,
-@@ -3242,6 +3306,7 @@ void launch_fattn(
+@@ -3242,6 +3324,7 @@ void launch_fattn(
          tok_lo   ? (const int *) tok_lo  ->data : nullptr,
          tok_hi   ? (const int *) tok_hi  ->data : nullptr,
          kv_native_kernel_K, kv_native_kernel_V,
@@ -148,7 +166,7 @@ index 455857c9b..491fe1eea 100644
          // wip/fa-stage-chunking: the whole-prefix launch keeps the shipping (final, normalized)
          // contract; only the chunk loop above uses the partial one.
          nullptr, 0,
-@@ -3253,6 +3318,13 @@ void launch_fattn(
+@@ -3253,6 +3336,13 @@ void launch_fattn(
      );
      CUDA_CHECK(cudaGetLastError());
  
@@ -472,6 +490,60 @@ index eac5ac495..86e6a51d8 100644
                              // wip/fa-stage-chunking (TODO #114): MMA-prefill only.
                              float2 *, const int,
          const fattn_bias_indexed bias) {
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index dc085fd60..bc732ca77 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1270,9 +1270,48 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
+ 
++// wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): why did the overlapped KV stage NOT engage
++// on this op?  `GGML_CUDA_FA_STAGE_PROBE=1` prints one line per FLASH_ATTN_EXT launch (capped) naming the chosen
++// kernel family and every operand that decides whether the launcher can read the cache natively -- which is the
++// precondition for the stage.  It measures and reports; it changes no decision.
++static const char * ggml_cuda_fa_probe_kernel_name(best_fattn_kernel k) {
++    switch (k) {
++        case BEST_FATTN_KERNEL_NONE:   return "NONE";
++        case BEST_FATTN_KERNEL_TILE:   return "TILE";
++        case BEST_FATTN_KERNEL_VEC:    return "VEC";
++        case BEST_FATTN_KERNEL_MMA_F16:return "MMA_F16";
++    }
++    return "?";
++}
++
++static void ggml_cuda_fa_stage_probe(const ggml_tensor * dst, best_fattn_kernel kernel) {
++    static const bool on = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
++    if (!on) {
++        return;
++    }
++    static int64_t n = 0;
++    if (n++ >= 160) {
++        return;
++    }
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    GGML_LOG_INFO("%s: fa-probe dispatch #%lld kernel=%s n_q=%lld dkq=%lld dv=%lld n_head=%lld n_head_kv=%lld "
++                  "gqa=%lld tK=%s tV=%s mask=%d derived=%d kv_rows=%d natK=%d natV=%d\n", __func__, (long long) n,
++                  ggml_cuda_fa_probe_kernel_name(kernel), (long long) Q->ne[1], (long long) Q->ne[0],
++                  (long long) V->ne[0], (long long) Q->ne[2], (long long) K->ne[2],
++                  K->ne[2] != 0 ? (long long) (Q->ne[2] / K->ne[2]) : 0,
++                  ggml_type_name(K->type), ggml_type_name(V->type),
++                  (int) (dst->src[3] != nullptr), (int) (dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr),
++                  (int) (dst->src[5] != nullptr),
++                  ggml_cuda_fattn_kv_native_type(K), ggml_cuda_fattn_kv_native_type(V));
++}
++
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
+-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
++    const best_fattn_kernel probe_kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
++    ggml_cuda_fa_stage_probe(dst, probe_kernel);
++    switch (probe_kernel) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+         case BEST_FATTN_KERNEL_TILE:
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index 0676a66d0..41f73dab6 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
