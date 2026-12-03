@@ -16,6 +16,64 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.014 -- six finished `wip/` campaigns archived in one pass, with the index and every live pointer moved with them
+
+**No delivery change.**  `patches/`, `release.json`, `rdna-boosts-all.patch`, `optional/` and the fork are
+untouched: this is a record-and-index pass, so the coherence gate and `validate-set.sh` are not owed
+(`AGENTS.md`, *Verify*).
+
+**Archived (each with a dated closure banner at the top of its `README.md`, and no stub left behind):**
+
+* `wip/expert-transfer-engine/` -> `archive/work/expert-transfer-engine/` — the transport question is answered
+  (bytes and first-completion latency, not the engine); its remaining lever was the arena-sizing policy, which
+  went to `bimodal-slab/`'s promoted S (block `0009` at r292).  Both parked patches stay as evidence and
+  `TODO` #273's arena-sizing framing is the only live thread.
+* `wip/patch-restructure/` -> `archive/work/patch-restructure/` — the restructure itself, shipped as the 19
+  LAYER blocks of `v18-919794500-r383`; the checker it wrote is `scripts/check-block-closure.py`
+  (validate-set check 11) and `LAYER-MAP.md` §7 is the block-numbering decision `AGENTS.md` and
+  `patches/README.md` cite.
+* `wip/upstream-rebase-261129/` -> `archive/work/upstream-rebase-261129/` — parked after R08 (the blocks are
+  not dependency-closed) and its branches were deleted on 2026-11-30; kept for its trap lists and its measured
+  mechanism facts only.
+* `wip/upstream-rebase-261130/` -> `archive/work/upstream-rebase-261130/` — the ping-pong ladder carried the
+  `carry` oracle to `A262`, and the r400 re-cut then produced the artifact the ladder existed for
+  (`v18-81a22ceb7-r400`); the `LEDGER`/`DECISIONS`/`TRAPS`/`recut-tools` record is what survives.
+* `wip/upstream-rebase-r383-restructured/` -> `archive/work/upstream-rebase-r383-restructured/` — closed
+  **unstarted**: it was written to consume the restructured set and was superseded by the 261130 climb.
+* `wip/prefill-decode-arms/` -> `archive/work/prefill-decode-arms/artifact-r382/` — a move, not a closure: the
+  frozen r382 artifact (its `README.md`, `BETA-TESTING.md` and the one patch, unchanged) now sits inside the
+  r346 promotion record's directory, so the campaign has exactly one `wip/` entry left,
+  `prefill-decode-arms-v2/`.
+
+**The index.**  `wip/CAMPAIGNS.md` loses the five table rows and gained one dated archive block at the top
+naming what closed each campaign; the open table is now 15 rows for 15 `wip/` directories.  The pass also
+found and removed a **pre-existing index defect**: the promoted `flash-next-prefill` row's start line had been
+deleted at r369 while three continuation lines (its `HANDOVER-session8` tail) were left in the table as dead
+text with no row — the same class the promotion note itself was supposed to replace.
+
+**The pointers.**  A campaign that moves must not leave the live docs pointing at a directory that no longer
+exists, so every *current-state* reference follows it: `AGENTS.md` (the two-arm server's location, the LAYER
+rule's `LAYER-MAP` cite), `MANIFESTS.md` (the withdrawal paragraph and gates 17/39), `patches/README.md`
+(the LAYER rule, `FOUNDATIONS.md`, the re-cut instrument, the `beta/` note), `TODO.md` (#273, #378, #403, #410,
+#422, #423's re-entry), `ENVIRONMENT.md` §23 (whose "beta only" line is now "a frozen artifact, not applicable
+to the current tree"), `GREEDY-PURITY.md`'s block-17 naming note, `beta/README.md`, `scripts/gate-graph-opt-streams.sh`'s
+header, `patches/BLOCK-CLOSURE-ALLOW.tsv` and `patches/FILE-SET-RETIREMENTS.tsv` comments,
+`wip/bimodal-slab/README.md` (four cites) and the active `wip/prefill-decode-arms-v2/` project, whose
+`HANDOVER.md`/`PLAN.md`/`RUNS.md`/`README.md`/campaign handover name the artifact's path for a future re-port.
+
+**What keeps its old path, on purpose.**  Every *dated* record — `archive/worklog/`, `archive/docs/`,
+`archive/work/<other campaigns>/`, and the dated `rNN` entries in `INVARIANTS.md` — keeps the `wip/` path it
+was written with, per `AGENTS.md`'s move rule; a `wip/` path in a record older than this entry is a historical
+location, not a missing directory.  The two `wip/expert-transfer-engine/0002` mentions inside block `0001`'s
+and block `0016`'s shipped source comments are delivery code and were not touched by a record pass.
+
+**Findings for the maintainer, none of them a block decision.**  (a) `prefill-decode-arms` is a frozen
+artifact rather than a finished campaign, and its removal from `wip/` needed a subdirectory because
+`archive/work/prefill-decode-arms/` already held the r346 promotion record — `artifact-r382/` keeps both
+records whole.  (b) `upstream-rebase-r383-restructured/` never executed a single step, so its banner says
+"closed unstarted" rather than claiming work that did not happen.  (c) `TODO` #273, #378, #403, #410 and #422
+stay open: archiving a campaign does not close a forward-looking row, and each now cites the archived path.
+
 ## 261203.013 — r419 published: tag, both CI runs green, the fork tip read back, and the container images still in the worker's hands
 
 **Published.**  `v18-81a22ceb7-r419` is an annotated tag on `4aa23c30`, and `main` moved `125fdab8..4aa23c30`.  CI at

@@ -1,3 +1,11 @@
+> **ARCHIVED 2026-12-03 — closed; this is not an open `wip/` campaign any more.**  The restructure shipped as
+> the 19 LAYER blocks of `v18-919794500-r383`: a block is a layer, one TU may receive hunks from several
+> blocks, and the closure property reads 0 (`patches/BLOCK-CLOSURE-ALLOW.tsv` has had no rows since r383).
+> The checker this campaign wrote is `scripts/check-block-closure.py` (`validate-set.sh` check 11), and
+> `LAYER-MAP.md` §7 / `INVENTORY-tools/` are the block-numbering decision and the per-line ownership
+> instrument that `AGENTS.md` and `patches/README.md` cite — those citations point here.  `TASKS.md` T7 is the
+> session close-out on the day the chain was cut, not open work; the numbers it lists are historical.
+
 # CAMPAIGN — patch-set restructure: foundations, not a web of patches
 
 **Status:** **IN PROGRESS — T1, T2 accepted; T3 executed; T4 is the next task.**  Read

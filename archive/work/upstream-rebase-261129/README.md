@@ -1,3 +1,10 @@
+> **ARCHIVED 2026-12-03 — closed; this is not an open `wip/` campaign any more.**  The climb was parked after
+> R08 (`PARKED.md`) because the delivery's blocks are not dependency-closed, and its working branches and shas
+> were then deleted — the r383 layer set was delivered from the restructure instead, and the re-base that
+> followed it is the successor campaign's (r400).  Keep this for its trap lists and its measured mechanism
+> facts; do not climb it and do not re-derive anything from its shas.  The status line below is the state on
+> the day it was parked.
+
 # Upstream re-base campaign — 19 default blocks from `919794500` onto `db1165480`
 
 **Status: ACTIVE (started 2026-11-29).**  Target revision: the next delivery `r383` (revision taken from

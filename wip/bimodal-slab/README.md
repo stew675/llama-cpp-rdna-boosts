@@ -290,7 +290,7 @@ cold encoding `slots + pool slot`, r203) — so a "miss" is a local device read,
 then mostly buying **kernel shape** (resident routing), not bytes. **The arena's value should be
 re-derived on a `MOE_HOST_POOL_DIO=1` disk tier or a partial pool** before anyone sizes an arena policy on
 the mirror number — that is the arm where a miss costs a PCIe copy or a drive read, and it is the
-`wip/expert-transfer-engine/` §6.1 open question arriving from the other side.
+`archive/work/expert-transfer-engine/` §6.1 open question arriving from the other side.
 
 **Why the capacity still matters despite the small slope:** the extra slots cost nothing (the slab owns
 the VA, the drop has already happened, the tables are already being re-allocated there), and the defect
@@ -449,7 +449,7 @@ draft-token turn (`-n 8`) pays 0.5 s to save 0.2 s.
 * **A separate "prefill only" allocation path.** The boundary already does it; a second path is the
   pre-slab crash mode (`INVARIANTS.md`, `cache_unusable`/`declined`).
 * **A second copy stream for the refill.** Measured before and rejected: extra streams delay the first
-  completion without adding bandwidth on this shape (`wip/expert-transfer-engine/README.md`).
+  completion without adding bandwidth on this shape (`archive/work/expert-transfer-engine/README.md`).
 * **Reloading from disk.** The premise is the *mirror*; a partial pool is `-lme < n_experts` and the
   refill would be a drive read — the campaign's whole design constraint.
 
@@ -499,7 +499,7 @@ means "18 GiB of the 23 GiB the drop returned".
 The recurring theme: **the ring is the discretionary 47 %**. Any small-card campaign that starts by
 moving the arena should start by asking why the ring is `1800 + ub/1.7` MiB, i.e. 6.5 GiB at `-ub 8192`
 for a 341 MiB table. The recorded trade is "ring 6.00 -> 2.50 GiB = prefill −11 %, decode +2.7 %, arena
-unchanged" (`wip/expert-transfer-engine/README.md` §7) — that needs re-deriving on the current tree but
+unchanged" (`archive/work/expert-transfer-engine/README.md` §7) — that needs re-deriving on the current tree but
 it is the same lever, one order of magnitude cheaper than a bimodal rewrite.
 
 ---
@@ -600,5 +600,5 @@ grep -E "model buffer size|KV buffer size|RS buffer size|SLAB_INIT" /tmp/probe.l
   `gate-per-block-build.sh`.
 * `wip/slab-draft-aux-reserve/` — the open 2.4 GiB `aux` accounting error in the same sizing path; a
   bimodal mode would be sized against the same `aux` and should land after it is fixed.
-* `wip/expert-transfer-engine/README.md` §6/§7 — the ring sizing and the "shrinking the ring strands
+* `archive/work/expert-transfer-engine/README.md` §6/§7 — the ring sizing and the "shrinking the ring strands
   VRAM" measurement, i.e. the cheaper version of this lever.

@@ -1,3 +1,10 @@
+> **ARCHIVED 2026-12-03 — the frozen artifact left `wip/` for here.**  It moved
+> `wip/prefill-decode-arms/` -> `archive/work/prefill-decode-arms/artifact-r382/` (three files, unchanged).
+> The r346 promotion record of the campaign is one level up
+> ([`../README.md`](../README.md)) and the active replacement is still `wip/prefill-decode-arms-v2/` — a
+> re-port follows that campaign, never this patch.  The status block below is the state on the day it was
+> frozen: never applied, not a design reference, and its r382 cut does not apply to the r383 layer tree.
+
 # `wip/prefill-decode-arms` — the two-arm server (the withdrawn block 17), **v2 design**
 
 > **STATUS r383 (2026-11-29) — MOVED BACK TO `wip/`, AND IT DOES NOT APPLY.**

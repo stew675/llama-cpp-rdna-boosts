@@ -13,7 +13,7 @@ numbering, which this file used to carry inline, are preserved in
 
 ## How the set is built
 
-**A block is a LAYER** (the maintainer's decision, 2026-11-29; `wip/patch-restructure/LAYER-MAP.md` §7).  Block `N`
+**A block is a LAYER** (the maintainer's decision, 2026-11-29; `archive/work/patch-restructure/LAYER-MAP.md` §7).  Block `N`
 is the *n*-th layer of the delivery: its label names the **highest-level feature it carries**, and its content is
 that layer plus whatever foundational infrastructure that feature needs.  Two consequences a reader must know:
 
@@ -22,7 +22,7 @@ that layer plus whatever foundational infrastructure that feature needs.  Two co
   says which r382 blocks each layer absorbed, in measured line share).
 * **A block's commit is a set of added LINES, not a set of files.**  One TU may receive hunks from several blocks
   (block `0012` alone touches 162 files), so ownership is per line — the re-cut's instrument is
-  `wip/patch-restructure/INVENTORY-tools/`, and the property it guarantees is checked by
+  `archive/work/patch-restructure/INVENTORY-tools/`, and the property it guarantees is checked by
   `scripts/check-block-closure.py` (`validate-set.sh` check 11, ratcheted; `BLOCK_CLOSURE_STRICT=1` is the
   acceptance form and the r383 set reads **0**).
 
@@ -41,22 +41,22 @@ bash /path/to/rdna-boosts/scripts/apply-all.sh --include-optional . # + a [y/N] 
 All blocks with **`git am`**, in order.  `git apply` on the concatenated series silently drops hunks; the manual
 equivalent is `git am patches/00[0-9][0-9]-*.patch patches/03[0-9][0-9]-*.patch`.  `apply-all.sh` asserts the applied
 tree equals `release.json.tree` on the strict path.  `beta/` is empty at r383 (the two-arm server lives in
-`wip/prefill-decode-arms/` as WIP, which is never applied).
+`archive/work/prefill-decode-arms/artifact-r382/` as a frozen record, which is never applied).
 
 ## Block index — the r383 LAYER blocks
 
-**A block is a LAYER** (the maintainer's decision, 2026-11-29, `wip/patch-restructure/LAYER-MAP.md` §7): block `N`
+**A block is a LAYER** (the maintainer's decision, 2026-11-29, `archive/work/patch-restructure/LAYER-MAP.md` §7): block `N`
 is the *n*-th layer of the delivery, its label names the **highest-level feature it carries**, and its content is
 that layer plus whatever foundational infrastructure that feature needs.  So a block is no longer a feature
 grouping: **one TU may receive hunks from several blocks**, and a block's commit is a set of added *lines*, not a
 set of files.  The per-line ownership is the re-cut's instrument
-(`wip/patch-restructure/INVENTORY-tools/`), the closure property is `scripts/check-block-closure.py` (`validate-set.sh` check 11:
+(`archive/work/patch-restructure/INVENTORY-tools/`), the closure property is `scripts/check-block-closure.py` (`validate-set.sh` check 11:
 **0 rows**, allowlist empty).  The long-form per-feature notes and the amendment history are in
 [`../archive/docs/patch-notes-history.md`](../archive/docs/patch-notes-history.md).
 
 Sizes are `git diff` line counts against the block's parent (what that one commit adds), measured on the
 **261130 re-base's** chain (the hop's re-cut; the per-block note says what moved and why).  The **provenance** column is the measured line share of the r382 feature blocks each layer absorbed
-(`wip/patch-restructure/INVENTORY-tools/owner-detail.tsv`).
+(`archive/work/patch-restructure/INVENTORY-tools/owner-detail.tsv`).
 
 | # | layer | label | +/− | files | absorbed (r382 → line share) |
 |---|---|---|---|---|---|
@@ -93,7 +93,7 @@ and the rule is mechanical — *no block may reference a symbol, header, struct 
 environment variable that a LATER block introduces* (`scripts/check-block-closure.py`; the r383 set reads 0).  That
 one property is what makes a block independently applicable and independently testable, and it is what keeps a rung's
 gates from being vacuous.  The model, with the measured reasoning, is
-[`../wip/patch-restructure/FOUNDATIONS.md`](../wip/patch-restructure/FOUNDATIONS.md).
+[`../archive/work/patch-restructure/FOUNDATIONS.md`](../archive/work/patch-restructure/FOUNDATIONS.md).
 
 **`F` stands for Foundation, not Layer.**  The model is a *stack of foundations*: the rule is written
 "`F(k)` may reference only `F(0..k-1)`", and the letter is meant to say what a position in the stack *is* — a
@@ -1047,4 +1047,4 @@ architectures.
 | the purity rules behind a **Notes** line (`§N`) | [`../GREEDY-PURITY.md`](../GREEDY-PURITY.md) |
 | the r382 feature-block notes (the long-form per-feature explanations, the amendment chronology, the r328 re-base table) | [`../archive/docs/patch-notes-history.md`](../archive/docs/patch-notes-history.md) |
 | the release chronology and every dated decision | [`../WORKLOG.md`](../WORKLOG.md) |
-| the re-cut's instrument: per-line ownership, the closure map, the measurements | [`../wip/patch-restructure/`](../wip/patch-restructure/README.md) |
+| the re-cut's instrument: per-line ownership, the closure map, the measurements | [`../archive/work/patch-restructure/`](../archive/work/patch-restructure/README.md) |

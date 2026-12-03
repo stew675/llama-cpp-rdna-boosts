@@ -5,7 +5,7 @@
 #   The concurrent fork/join scheduler that `GGML_CUDA_GRAPH_OPT=1` installs maps each branch of an
 #   `attn_norm` fork onto its own stream.  It used to map branch `b` to `stream(device, b + 1)`, so
 #   **branch 0 landed on `copy_stream()`** -- the stream every staging fill, `stage_gather` and pool fill
-#   uses -- and a second copy stream (the parked `wip/expert-transfer-engine/0002`) would have collided at
+#   uses -- and a second copy stream (the parked `archive/work/expert-transfer-engine/0002`) would have collided at
 #   index 2 the same way.  The two ranges are now disjoint by construction: `common.cuh` reserves
 #   1..4 for copy streams (`copy_stream()` stays index 1) and bases the branch streams at 5, with a
 #   `static_assert` that both fit `GGML_CUDA_MAX_STREAMS`.  `ggml_cuda_is_copy_stream_index()` is asserted

@@ -1,3 +1,11 @@
+> **ARCHIVED 2026-12-03 — closed; this is not an open `wip/` campaign any more.**  The campaign answered its
+> own question: the prefill gap is bytes and first-completion latency, not the transport *engine*, and the
+> "one transport" direction was declined (its §7.6; `INVARIANTS.md` r250/r252).  Its remaining lever — the
+> arena-sizing policy — went to `bimodal-slab/`'s promoted **S** (block `0009` at r292, record
+> [`../arena-steady-sizing/`](../arena-steady-sizing/README.md)).  Both patches here are parked experiments and
+> ship nowhere.  `TODO` #273 remains open on its arena-sizing framing and cites this directory.  The status
+> line below is the state on the day it was parked.
+
 # expert-transfer-engine — ONE prefill transport for every shape (OPEN, scoping + a parked experiment)
 
 **Status: OPEN — the transport question is now bounded, and the answer is not a transport.  Nothing in

@@ -1,3 +1,8 @@
+> **ARCHIVED 2026-12-03 — closed unstarted; this is not an open `wip/` campaign any more.**  It was written to
+> consume the restructured set and its layer map, and it was superseded before it started: the re-base that
+> followed the restructure is `upstream-rebase-261130/`'s climb, delivered at r400.  Nothing here was executed.
+> It is kept as the record of the directive and the procedure that were planned.
+
 # CAMPAIGN — re-base the RESTRUCTURED patch set onto the new upstream
 
 **Status:** OPEN, not started. **Blocked by** `wip/patch-restructure/` (T1–T7 must be accepted first: this

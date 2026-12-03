@@ -1,3 +1,10 @@
+> **ARCHIVED 2026-12-03 — closed; this is not an open `wip/` campaign any more.**  The ladder was carried to
+> `A262` and then stopped being the method: the r400 re-base carried the layer set onto `81a22ceb7` as 19
+> patches and compared the resulting tree against this campaign's `carry` oracle, which is the artifact the
+> ladder existed to produce (`v18-81a22ceb7-r400`).  `LEDGER.md` (to `A262`), `DECISIONS.md`
+> (`D102`-`D112`), `TRAPS.md` and `recut-tools/` are the record of the hops and of the two re-cut findings the
+> probe left.  The status line below is the state on the day it was parked.
+
 # CAMPAIGN — re-base the r383 delivery set onto the 2026-11-30 upstream snapshot, by ping-pong ladder
 
 **Status:** OPEN, starting 2026-11-30 (`WORKLOG.md` 261130.003).  Owner: the maintainer.
