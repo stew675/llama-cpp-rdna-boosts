@@ -409,6 +409,13 @@ graph**.  Both operands therefore move with the VRAM layout.
 
 ### The measurements, and the 2x2 that separates the mechanism
 
+**FIRST: every arm in this subsection and the next one ran at the DEFAULT `-ub 512`.**  That is `llama-cli`'s
+default and it is **not** this shape's operating point — the delivery's own Flash-Next `runme` uses
+`--batch-size 8192 --ubatch-size 8192`.  The ubatch sweep at the end of this section shows why that matters: it
+moves prefill by **2.5x** and it *reverses* the transport ranking, so the sub-512 corner is the one regime where
+the gather wins and the window's transport flip costs 30 %.  Read the two subsections as that corner, and the
+sweep as the shape.
+
 **5.2 k prompt, `-c 8192`** — prefill t/s (resident = `--kv-window 0`, windowed = `4096`, ~1.2 k cells spilled):
 
 | transport | resident | windowed | verdict |
@@ -447,6 +454,66 @@ arena accounting is *identical* to the resident arm (same 19248.8 MiB), so it la
   and `gather` every time.  What the 0.5 % margin buys is a *compositional* sensitivity — an unrelated change to
   the VRAM layout (a KV window, at 0.5-8 % of `exposed`) decides a 30-40 % throughput question.
 
+### The ubatch sweep — and the retraction of two claims above  ⚠
+
+Prompt = prose ×4 (`21 k`) at `-c 32768`, and prose ×12 (`63 k`) at `-c 131072`; Flash-Next, `-ncmoe 48 -lme
+mirror`, `-n 8`, `-lv 4` on **every** arm (so the census is readable; it costs 1-3 % and it costs it equally in
+all three arms).  Three transports: `default`, forced `gather` and forced `STAGE`, the latter two via
+`GGML_SCHED_STAGE_FILL_RATIO` so the **carve stays in all three** and the decision is the only difference
+(`s3/sweep-ub.sh`, logs `sweep-ub-*.txt`).
+
+**21 k, `-c 32768`** — prefill t/s:
+
+| ub | window | default | gather | stage | ratio | selector chose | the faster one |
+|---:|---:|---:|---:|---:|---:|---|---|
+| 512 | 0 | 937.8 | **947.0** | 663.9 | 2.00x | gather | gather ✓ |
+| 512 | 8192 | 659.3 | **918.2** | 659.4 | 1.98x | **STAGE** | gather ✗ (−28 %) |
+| 1024 | 0 | 1202.3 | **1355.8** | 1243.1 | 1.70x | gather | gather ✓ |
+| 1024 | 8192 | 1224.5 | **1345.2** | 1193.8 | 1.68x | gather | gather ✓ |
+| 2048 | 0 | 1850.4 | 1678.4 | **1823.4** | 1.45x | STAGE | stage ✓ |
+| 2048 | 8192 | 1831.8 | 1666.6 | **1808.3** | 1.44x | STAGE | stage ✓ |
+| 4096 | 0 | 2099.0 | 1942.8 | **2190.1** | 1.28x | STAGE | stage ✓ |
+| 4096 | 8192 | 2148.7 | 1952.5 | **2073.6** | 1.28x | STAGE | stage ✓ |
+| 8192 | 0 | 2321.2 | 2260.5 | **2379.1** | 2.02x | gather | stage (+2.5 %) |
+| 8192 | 8192 | 2318.2 | 2199.1 | **2344.4** | 2.02x | gather | stage (+1.1 %) |
+
+**63 k, `-c 131072`** — prefill t/s:
+
+| ub | window | default | gather | stage | ratio | selector chose | the faster one |
+|---:|---:|---:|---:|---:|---:|---|---|
+| 4096 | 0 | 2236.8 | 2025.8 | **2233.1** | 1.27x | STAGE | stage ✓ |
+| 4096 | 8192 | 2168.1 | 1984.7 | **2172.0** | 1.28x | STAGE | stage ✓ |
+| 8192 | 0 | 2518.3 | 2354.1 | **2517.8** | 1.13x | STAGE | stage ✓ |
+| 8192 | 8192 | 2470.3 | 2301.3 | **2464.7** | 1.14x | STAGE | stage ✓ |
+
+Read this as four facts, two of which retract what the subsections above concluded:
+
+1. **Prefill is 2.5x faster at the shape's own ubatch**: 938 (`ub 512`) → 1 850 (`2048`) → 2 321 (`8192`) at 21 k,
+   and 2 518 at 63 k.  So **every prefill number in this campaign's Flash-Next tables — including `S2`'s
+   `924.4 / 648.2 / 648.5` and `HANDOVER-S3`'s six-point table — is a `ub 512` number**, ~40 % of what the shape
+   delivers.  The comparisons inside them are still valid; their *absolute* rates are not quoted-able.
+2. **The transport ranking reverses with the ubatch, exactly as expected**: the gather wins at `ub ≤ 1024`
+   (only routed experts move: 947 vs 664 at 512, 1 356 vs 1 243 at 1024) and the staged whole-table fill wins at
+   `ub ≥ 2048` (1 823 vs 1 678 at 2048, 2 190 vs 1 943 at 4096, 2 518 vs 2 354 at 63 k / 8192).  The crossover sits
+   between ratio 1.70 (gather still better) and 1.45 (stage better), i.e. **the shipped `GGML_SCHED_STAGE_FILL_RATIO`
+   default of 2.0 is too generous at the small-ubatch end** — but only there.
+3. **RETRACTION 1 — "the selector picks the losing transport at 63 k on its own".**  False at the shape's ubatch:
+   at `ub 4096`/`8192` and 63 k it picks `STAGE` (ratio 1.13-1.28) and that **is** the faster transport (+7..10 %).
+   The 22 % misfire I reported was `ub 512` (ratio 1.94, gather better) — a real misfire, but in the corner, not
+   the shape.
+4. **RETRACTION 2 (partly) — "the window is *faster* at prefill".**  At the sweep's depths the window costs
+   **0-3 %**, never more: 21 k pairs differ by −3.0 / −0.7 / +0.5 / −2.7 % across the four equalised transport
+   pairs, and 63 k is consistently **−2 %** at every transport (2 518→2 470 default, 2 354→2 301 gather,
+   2 518→2 465 stage).  The 63 k figure *is* the KV read path and it lands on the same ~2 % the dense 27B pays
+   (and on the `1/ub` arithmetic: the convert reads the prefix once per ubatch, so the spill's total read is
+   `∝ n_kv²/(2·ub)` — a bigger ubatch makes the read path *cheaper*, which is why `ub 512` was its worst case).
+   The transport-flip is what made the window look 30 % expensive; with it out of the picture the window's own
+   prefill cost at the delivery's operating point is **~2 % at 63 k, ~0 % at 21 k**.
+
+The verdict on S3 does not move: there is no 30 % to recover in the KV, and the ≤2 % that is really there is the
+same order as the noise in a 4-run sample.  What *does* move is the diagnosis of this shape's prefill ceiling —
+`ub 512` was leaving 1.4-2.5x of prefill on the table for reasons that have nothing to do with the KV.
+
 ### What this does to the phase plan
 
 * **S3 as chartered is not worth building.**  Its target was the 30-33 % the window appeared to cost; the real
@@ -454,9 +521,13 @@ arena accounting is *identical* to the resident arm (same 19248.8 MiB), so it la
   63 k with a 1.78 GiB spill (`S0` table: 1044.0 vs 1067.2) — which is what the arithmetic predicts (a 63 k
   prefill with 512-token ubatches reads the spilled prefix ~120 times: ~43 GB at the 22 GB/s in-place rate =
   ~2 s of a ~75 s prefill).  A staged convert would chase a ≤2 % term while the transport flip is worth 30 %.
-* **The finding belongs to block 09**, not block 14: `sched_stage_exposure_decides` picks `STAGE` on this box at a
-  ratio of 1.94-2.00 where staging measures **656-668 t/s against the gather's 829-869** (−22 % at 63 k, −30 % at
-  21 k, −43 % at 5.2 k).  Also measured: on the resident (no-window) 5.2 k arm `GGML_SCHED_STAGE_SELECT=0` reads
+* **The finding belongs to block 09**, not block 14 — but only in its **small-ubatch** form (see the sweep
+  above): at `-ub 512` the selector picks `STAGE` where staging measures **656-668 t/s against the gather's
+  829-947** (−22 % at 63 k, −30 % at 21 k, −43 % at 5.2 k), and at `ub 1024` it correctly keeps the gather.  At
+  `ub ≥ 2048` — and at the delivery's own Flash-Next `runme` setting of 8192 — it picks `STAGE` and that is the
+  *faster* transport, so there is nothing to fix at the operating point.  The measured crossover sits between
+  ratio 1.70 (gather better) and 1.45 (stage better); the shipped default is 2.0, which is generous only in the
+  corner nobody runs at.  Also measured: on the resident (no-window) 5.2 k arm `GGML_SCHED_STAGE_SELECT=0` reads
   **1055.5 vs 927.1** (+14 %), i.e. the carve costs something even when the decision is `gather` — at 63 k the
   carve is free (840.7 with vs 839.9 without), so that is a second, smaller, depth-dependent term.  Changing any
   of it is a `TODO`/block-09 decision with its own gate (`gate-stage-keepup.sh`) and is **not** done here.

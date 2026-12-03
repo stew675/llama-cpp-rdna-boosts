@@ -24,6 +24,10 @@ NCMOE=${NCMOE:-48}
 LME=${LME:-mirror}
 LOG=${LOG:-$HOME/.cache/rdna-boosts/s3logs/$LABEL.log}
 LV=${RATE_LV:-}
+UB=${UB:-}
+B=${B:-}
+if [[ -n $UB ]]; then ARGS+=(-ub "$UB"); fi
+if [[ -n $B  ]]; then ARGS+=(-b  "$B");  fi
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
 
 mkdir -p "$(dirname "$LOG")"
