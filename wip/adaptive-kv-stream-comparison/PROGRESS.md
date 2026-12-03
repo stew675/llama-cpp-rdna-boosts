@@ -1265,3 +1265,79 @@ process did not mmap-load the model**, and the small recurrent/quantize kernels 
 Both are wip work; neither changes `patches/`, `release.json` or a default.  The fallback (override `dio`/
 `none`/`mlock` to mmap with one WARN when a window is active) remains the maintainer's last resort and is
 still *not* taken.
+
+---
+
+## S3.9 — SOLVED: the maintainer's adapter.  Every `--load-mode` reads 24.7 t/s, and the copy overlap comes
+## back (86.5 %), so the whole `--load-mode` × stage interaction was the LOADER's host staging, not the ring
+
+The maintainer's proposal from the outset (`HANDOVER-LOADMODE.md` §4) was: a non-mmap mode should read the
+weights into buffers **we** own — anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned, which `O_DIRECT`
+needs anyway — instead of the two shapes the loader uses today (a per-tensor `malloc`'d staging buffer, and the
+driver's `hipHostMalloc` upload ring).  It is 40 lines in `src/llama-model-loader.cpp` as
+`LLAMA_LOAD_ANON_MLOCK=1`, and it is the fix.  **It should have been built first**; §S3.7/§S3.8's two passes
+excluded the two *premises* it might have rested on and localised the loss, but the arm that settles it cost
+twenty minutes, and the campaign spent the time on measurements instead.
+
+### The matrix (63 015 tokens, `--kv-window 8192`, `-n 64`, one arm at a time, two runs where marked)
+
+| `--load-mode` | family | without the adapter | with `LLAMA_LOAD_ANON_MLOCK=1` |
+|---|---|---:|---:|
+| `auto` | mmap | 24.7 | **24.7** |
+| `mmap` | mmap | 24.7 / 24.7 | **24.7** |
+| `mmap+mlock` | mmap | 24.7 | **24.7** |
+| `buffered` | mmap (mapped master) | 24.7 | **24.7** |
+| `mlock` | no mmap | 16.5 | **24.7** |
+| `none` | no mmap | 16.5 / 16.6 | **24.7 / 24.7** |
+| `dio` | no mmap | 16.5 | **24.7 / 24.7** |
+
+So the split was never a property of `--load-mode` as such: it was **the loader's host staging**, and it happens
+to be absent in the modes that map the GGUF.  §S3.8's "the load mode does nothing without the stage" and "the
+process fingerprint is identical" both remain true — the difference was one allocation shape below both.
+
+### Exactness: one text, everywhere, and it matches the pre-arm tree
+
+Same seed, `--kv-window 8192`, `-n 64`: `262 chars sha=d9abefe5f103` in **all seven** arms above, in the staged
+`mmap`/`none` arms of the pre-arm tree, and in the `LLAMA_KV_STAGE=0` control.  A loader change alters which
+bytes are read from disk, so this is the arm that says it did not alter a byte of the model.
+
+### The mechanism, confirmed at the engine level (`lm/overlap.py`, decode window, `-n 8`)
+
+| | `none`, before | `none`, with the adapter | `mmap` |
+|---|---:|---:|---:|
+| copy busy (union) | 269.94 ms | 269.80 ms | 240.30 ms |
+| kernel busy (union) | 348.48 ms | **307.52 ms** | 274.57 ms |
+| copy time hidden behind compute | 62.7 % | **86.5 %** | 86.4 % |
+
+The `none` arm now has the *same* overlap fraction as the `mmap` arm and the same kernel-busy shape: the fills
+are hidden again, the 2681 holes and the 3–6× recurrent-kernel inflation are gone.
+
+### What is NOT yet established (do not over-generalise yet)
+
+1. **The arm currently drops the async-upload ring** (it needs a device-accessible pinned buffer, i.e. the
+   driver's pool, which is what we are avoiding), so what is proven is *"own the pages, upload synchronously"*.
+   The delivery-quality shape is *"own the pages AND keep the async upload"* — allocate the ring from anon+THP+
+   `mlock` and register it — and that is **untested**.  It is the one experiment that decides how far this
+   generalises: if registering our own pages keeps the decode healthy, the unified-allocator model holds (any
+   disk→RAM transport, one H2D/D2H behaviour); if it does not, the poison is the driver-pool pinned allocation
+   itself, which is a sharper and much more invasive finding (it would implicate every `hipHostMalloc` in the
+   process — though `LLAMA_DEVICE_INPUT=1` already showed the model's `ROCm_Host` tensors are not enough on
+   their own).
+2. **We know the lever, not the cause** — no driver counter on this box names it (§S3.8: the KFD per-process
+   dir exposes only `pasid_*`), and every API/ioctl call count is identical, so the cause is below that line.
+3. The load-time cost of the arm is unmeasured (it gives up the async upload's overlap on a 17.5 GB read).
+
+### If it generalises, the distilled campaign is three items
+
+1. **One host allocation policy** for weight-side memory: anon `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned,
+   owned by us — used by the loader's staging path (this change).  Then, as separate decisions with their own
+   gates: the **lazy reader's** on-demand tables (`--lazy-mode`), and the ring/transport users that today take
+   the driver's pool.  The **KV spill** already allocates its own way (`cuMemCreate(HOST)`) and the host-expert
+   pool already uses `thp` (`pool_mmap_thp_alloc`), so the drift is smaller than it looks: the loader is the
+   remaining odd one out.
+2. **The ring/prefetch** (this campaign's S2 mechanism) stays as it is — it was never the defect.
+3. **The `--load-mode` surface** stops being a *transport* switch that also changes H2D behaviour: it selects
+   only how bytes come off disk, and that is what the mode names already claim.
+
+This is a **block `0012` (loader) amendment**, and a block-boundary decision is the maintainer's, not a gate
+outcome — so it is asked, not taken.

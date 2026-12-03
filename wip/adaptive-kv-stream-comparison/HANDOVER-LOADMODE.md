@@ -1,24 +1,19 @@
 # HANDOVER → the `--load-mode` × pinning session
 
-> **STATUS 2026-12-03 (updated after r417): re-measured on r417 and the split is UNCHANGED — `mmap` 24.7/24.7,
-> `none` 16.5/16.6 — so it is NOT the GDN rollback engine, and the loss is now pinned to a COPY-OVERLAP defect:
-> the fills' copy-engine time that is hidden behind compute reads **86.6 % in `mmap` and 62.7 % in `none`**, with
-> identical copy volume (269.9 ms both) and identical copy duration, and `LLAMA_KV_STAGE_NO_SERVE` shows the fills
-> alone costing 7 % of step time in `mmap` vs 35 % in `none`.  Read [`PROGRESS.md`](PROGRESS.md) **§S3.8** (the
-> r417 pass, with the 2x2 that puts the whole effect inside the stage path, the exclusion table and the next two
-> candidates) and then **§S3.7** (the first pass: the buffer/fingerprint exclusions and the kernel localisation).
-> The ladder below (§1 reproduction, §2 the exclusion table, §4 the maintainer's adapter, §5 the fallback) is
-> unchanged and still owed; §S3.8 says which step is next.
+> **STATUS 2026-12-03: SOLVED — the maintainer's adapter is the fix.**  `LLAMA_LOAD_ANON_MLOCK=1` (40 lines in
+> `src/llama-model-loader.cpp`: non-mmap modes read into anon `mmap` + `MADV_HUGEPAGE` + `mlock` pages we own,
+> page-aligned; `-lm mmap` untouched) makes **every** load mode read **24.7 t/s** — `auto`, `mmap`,
+> `mmap+mlock`, `buffered`, `mlock`, `none`, `dio` — with one text everywhere
+> (`262 chars sha=d9abefe5f103`, matching the pre-arm tree and the `LLAMA_KV_STAGE=0` control) and the copy
+> overlap back to **86.5 %** (from 62.7 %) with the kernel-busy shape equal to the `mmap` arm.  Read
+> [`PROGRESS.md`](PROGRESS.md) **§S3.9** (the matrix, the exactness, the mechanism, and what is NOT yet
+> established) — then §S3.8/§S3.7 for the two passes that localised it and the premises they excluded.
 >
-> **Both passes' exclusions, so they are not re-derived:** §S3.7 excludes the model-buffer placement
-> (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives, 24.3 vs 15.9),
-> the whole process page fingerprint (RSS / `VmLck` / `VmPin` / THP / GTT / VRAM equal to the kilobyte), and
-> proves with a **correct** poison arm that the kernel consumes the stage in *both* modes; §S3.8 adds the
-> two-instantiation stage-off 2x2 (`mmap` 539.8 ms vs `none` 539.7 ms, 7 gaps each — the load mode does
-> nothing without the stage) and the mirror-allocation arm (`LLAMA_KV_STAGE_HOSTALLOC=1`, driver host pool
-> instead of a registered anon range: no change).  `LLAMA_RS_REPLAY=1` was **vacuous** on the r412 tree
-> (`rs_replay = false`, `n_rs_seq = 0`) and r417 deleted the arm together with the snapshot engine, so
-> "the rollback engine" is not a candidate any more — r417 measured the same split.
+> **Owed before this is a delivery change:** (1) the *keep-async-upload* variant (own the pages AND register
+> them for the ring) — untested, and it decides whether the unified-allocation reading holds; (2) the
+> load-time cost of the arm; (3) the gate row for a block `0012` loader change (`gate-prefill-logits.sh`,
+> greedy text in every mode, the campaign's exactness arms, the `-sm tensor` arms); (4) the 3-GPU box.
+> The block-boundary decision is the maintainer's.
 
 **One sentence:** a staged window's decode win (24.7 vs 15.3 t/s) is *silently destroyed* by
 `--load-mode dio` / `none` / `mlock` (16.5 t/s), while `auto` / `mmap` / `mmap+mlock` keep it — deterministic,
