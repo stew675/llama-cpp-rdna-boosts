@@ -2107,10 +2107,11 @@ Record: this entry; `WORKLOG.md` 261203.010; `patches/README.md` block `0000`; `
    B=1/B=4 unchanged.  Upstream's premise does not transfer to the delivery's tree: block `0003`'s own
    `MMVQ_PARAMETERS_RDNA3_5` Q8_0 policy is `nwarps = 2` for the whole band, a different launch from the one the row
    was tuned against.
-6. **The other arches are zero by construction, and the measurement of that is owed.**  The changed branch is entered
-   only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`; gfx1201/gfx1100 never evaluate it and their dispatch answer is identical
-   before and after, so their probe and MTP texts cannot move.  The confirming gfx1201/gfx1100 run is an open follower
-   (both boxes were busy/off-limits in the closing session) — argued, not assumed, and tracked rather than dropped.
+6. **The other arches are zero by construction, and the guard is trusted rather than re-measured.**  The changed
+   branch is entered only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`; gfx1201/gfx1100 never evaluate it and their dispatch
+   answer is identical before and after, so their probe and MTP texts cannot move.  The maintainer's ruling
+   (2026-12-03): the guard is trusted on its own record, so no gfx1201/gfx1100 arm is owed for this or for a future
+   change behind it — the reachability argument is the evidence, and a broken guard would show up on every arch at once.
 
 Record: this entry; `GREEDY-PURITY.md` §118; `WORKLOG.md` 261203.012; `patches/README.md` block `0003`;
 `TODO` #424 (closed); `archive/work/gfx1151-width-purity/README.md`.

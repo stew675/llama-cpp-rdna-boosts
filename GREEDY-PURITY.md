@@ -3803,11 +3803,11 @@ t/s (**+6.3 %**) with **B=1** (43.21 / 43.22) and **B=4** (153.95 / 153.98) unmo
 does not hold on the delivery's tree: this block's own `MMVQ_PARAMETERS_RDNA3_5` Q8_0 policy (`nwarps = 2` for the
 whole band) is a different launch from the one the row was measured against, so MMVQ wins at 7..8 columns.
 
-**Reachability, not a measurement (owed).**  The changed branch is entered only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`;
-gfx1201 (RDNA4) and gfx1100 (RDNA3_0) never evaluate it and their dispatch result is unchanged
-(`ne11 <= MMVQ_MAX_BATCH_SIZE` before and after), so their probe and MTP four-axis texts **cannot** move — this is a
-compile-time-guarded branch, not a shared predicate.  The *measurement* of that (a gfx1201/gfx1100 probe + four-axis
-re-run) is owed, because both boxes were off-limits in the session that closed this; it is the one open follower.
+**Reachability, not a measurement.**  The changed branch is entered only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`; gfx1201
+(RDNA4) and gfx1100 (RDNA3_0) never evaluate it and their dispatch result is unchanged (`ne11 <= MMVQ_MAX_BATCH_SIZE`
+before and after), so their probe and MTP four-axis texts **cannot** move — a compile-time-guarded branch, not a shared
+predicate.  Both boxes were busy elsewhere in the closing session, and the maintainer's ruling (2026-12-03) is that the
+guard is trusted on its own record rather than re-measured per change, so no gfx1201/gfx1100 arm is owed for it.
 
 **Record.**  This entry; `archive/work/gfx1151-width-purity/README.md`; `INVARIANTS.md` r418; `WORKLOG.md` 261203.010;
 `patches/README.md` block `0003`; `TODO` #424 (closed); `scripts/gate-spec-purity.sh` (its probe + text arms are the

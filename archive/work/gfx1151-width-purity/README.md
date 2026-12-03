@@ -275,15 +275,15 @@ Upstream's tuning premise does not transfer to this tree: block `0003`'s `MMVQ_P
 `nwarps = 2` for the whole band, a different launch from the one the row was tuned against.  `n = 8` is the row's own
 tuning width, so this is not a shape-picking contest.
 
-**No movement on the other arches — argued, owed as a measurement.**  The changed branch is entered only under
-`GGML_CUDA_CC_IS_RDNA3_5(cc)`; gfx1201 and gfx1100 never evaluate it and their `ggml_cuda_should_use_mmvq()` answer is
-identical before and after, so their probe and MTP four-axis texts cannot move.  Both boxes were busy with other work
-during the closing session, so the confirming gfx1201/gfx1100 run (probe worst 0 + the four-axis hashes of
-`GREEDY-PURITY.md` §117's table) is **owed** and tracked rather than assumed — this campaign's DoD item 4 is the one
-item not measured here.
+**No movement on the other arches — argued, and the maintainer accepted the argument (2026-12-03).**  The changed
+branch is entered only under `GGML_CUDA_CC_IS_RDNA3_5(cc)`; gfx1201 and gfx1100 never evaluate it and their
+`ggml_cuda_should_use_mmvq()` answer is identical before and after, so their probe and MTP four-axis texts cannot move.
+Both boxes were busy with other work during the closing session, so that run was not measured; the maintainer's ruling
+is that the guard is trusted on its own record (a broken one would show up everywhere at once), so **DoD item 4 is
+closed on the reachability argument and is not carried as a `TODO`** — `WORKLOG.md` 261203.013.
 
 **DoD status.**  1 done (P=8/32/1024/3584 + boundary, 4B, and both a 27B **and** a 35B-A3B).  2 done (1..5 -> 1..7;
 Phase B/C green).  3 done (`plain == draft-mtp n7` with a spread-aware oracle — the plain arm was 4/4 identical — plus
-the gate run on 1 device, which needed no new tooling).  4 **owed** (argued by construction; the other two boxes were
-off-limits).  5 done (`GREEDY-PURITY.md` §118, `INVARIANTS.md` r419, `WORKLOG.md` 261203.012, `TODO` #424 closed,
+the gate run on 1 device, which needed no new tooling).  4 **done by accepted argument** (the branch is RDNA3_5-guarded; the
+maintainer's ruling, 2026-12-03).  5 done (`GREEDY-PURITY.md` §118, `INVARIANTS.md` r419, `WORKLOG.md` 261203.012, `TODO` #424 closed,
 `patches/README.md` block `0003`).
