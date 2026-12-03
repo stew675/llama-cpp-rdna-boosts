@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.006 — r416 published: tag, four assets, both CI runs green, the fork tip read back, and the two r416 container tags in the worker's hands
+
+**Published.**  `v18-81a22ceb7-r416` on `4eb6ed46` (the tag carries `release.json` at tip `41a571b44`), pushed to
+`github.com:stew675/llama-cpp-rdna-boosts` with `--follow-tags`.  `Release patch set` **success** (27 s, all four
+assets: `patches.tar.gz` 2 829 930 B, `rdna-boosts-all.patch` 9 316 861 B, `release.json`, `SHA256SUMS`), and
+`Validate delivery set` **success** on both the `main` push (2 m 39 s) and the tag (1 m 43 s).
+
+**Fork refresh.**  `scripts/fork-refresh.sh --gates` then `--push --yes`: the strict apply reproduced tree
+`4db9d3dd5` and printed **tip `41a571b44`** (== `release.json.tip`), 16/16 shared libraries resolved, the coherence
+and prefill-logit gates passed, and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads back
+**`41a571b44826038eee71ab154936f014bde92325`**.
+
+**Containers.**  `scripts/build-containers.sh --verify-only` at publish time: **4/6 present**
+(`full-rocm-10.2`, `full-rocm-10.2-81a22ceb7`, `rocm-10.2`, `latest`, all on digest `sha256:31eda35234a8`) and the two
+release tags (`full-rocm-10.2-v18-81a22ceb7-r416`, `rocm-10.2-v18-81a22ceb7-r416`) **owed by the worker**: the watcher
+on `radiance` was alive and had just polled `up to date (v18-81a22ceb7-r415)` 1 minute before the tag push, and it
+polls every 10 minutes.  Nothing else is needed here -- the source build and every gate ran on the primary box.  If
+the two tags are still absent on the next check, the worker's own log
+(`~/.cache/rdna-containers/build-v18-81a22ceb7-r416.log` on `radiance`) is the first place to look (issue #364's
+class: a push's exit status is not proof, which is why this verify step exists).
+
 ## 261203.005 (release `v18-81a22ceb7-r416`) — `TODO` #406 closed: the few-row WMMA arm was never wrong on RDNA4, two fusion predicates were, and the arm's window is measured on all three arches
 
 **The premise was refuted before anything was fixed.**  #406 was opened on D112's finding that upstream's few-row
