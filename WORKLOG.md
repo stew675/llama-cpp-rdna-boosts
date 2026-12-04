@@ -17,6 +17,39 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261204.005 (r423 published) — tag, four assets, both CI runs green, the fork tip read back, the worker's 6/6 image tags on one digest, and PR #427 merged, answered and de-stubbed
+
+**Published `v18-81a22ceb7-r423`** (tree `86d8e75efedfdf3de8746998e7206354877bfed8`, default tip
+`5cd9881e36bc45b012deea83eea654dc27e0c323`):
+
+* Tag pushed; the `Release patch set` workflow completed in **26 s** and attached the four assets -- `rdna-boosts-all.patch`
+  (sha256 `1c191851572fab71b3b03521addb8fa29cbdb6eb1ebc7ddd74501eebaafeae44`, read back from the release and equal to
+  `release.json`), `patches.tar.gz`, `release.json`, `SHA256SUMS`.
+* `Validate delivery set` green on both `main` (`c479565c`, 1 m 53 s) and the tag (1 m 48 s) -- tier 1 re-ran the strict
+  apply on a fresh tarball, the Windows lints, the credit register (31 handles, 68 rows), the file-set reconciliation
+  (2 new, 0 unexplained) and the block closure.
+* **Fork branch read back**: `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
+  `5cd9881e36bc45b012deea83eea654dc27e0c323` = `release.json.tip`.  `scripts/fork-refresh.sh --build --gates --push
+  --yes` re-cut it from `81a22ceb7`, matched the tree, re-ran the build, `check-shlib-symbols.sh` (16/16), the coherence
+  arm (4B `1c5d32ac537d`) and the prefill-logit gate (**0.000000 / 100.000 %**) before the force-with-lease push (lease
+  read `52122ad41`).
+* **Container images published off-host** by the `radiance` watcher: it picked the tag up on its 08:20 poll and pushed
+  at **08:24:17**.  **Verified to resolve** -- `build-containers.sh --verify-only` reads **6/6 tags PRESENT** at one
+  digest, `sha256:15a6f4e5700f`, with every moving tag (`full-rocm-10.2`, `rocm-10.2`, `latest`) carrying this release
+  and so moved off r422's `8fafedb8ffeb`.
+* **PR #427 merged** (`--rebase`, so the contributor's own commit is in the history) and **answered** with the
+  assessment, the reproduced/not-reproduced split and the two fold changes.  Because the promotion landed *before* the
+  merge, the `wip/ple-advise-once/` copy the merge brought in was removed in the next commit
+  (`ple-advise-once: the merged wip/ copy goes -- the record is archive/work/ple-advise-once/`), so no stub is left
+  behind; that commit's CI is green (1 m 43 s) and the merged-wip commit's run was auto-cancelled by concurrency, which
+  is expected for two pushes a minute apart.
+
+**Not outstanding for this release.**  Gate 49 remains RED on the same two PRE-EXISTING tests (`TODO` #414,
+`TODO` #425) as r421/r422, with no new failure; the submitter's full cgroup pressure arms are owed nothing here
+because the counter's cgroup behaviour was verified directly (`INVARIANTS.md` r423 fact 2).
+
+**Record.**  This entry; the r423 gate table and the delivery mechanics in 261204.004; PR #427's comment thread.
+
 ## 261204.004 (r423) — the host PLE gather hints each table page once (block `0012` amendment, contributor PR #427): 34 % of the `madvise` calls dropped, and a submitted 3-4 % that reads 0.7-1.0 % here
 
 `@overdoingism` submitted (`wip/ple-advise-once`, PR #427) a patch for the **qwen4exp host-table PLE gather**:
