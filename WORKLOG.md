@@ -17,6 +17,58 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261204.006 (r424) — MTP read incoherent on Qwen4 under a 2-GPU `-sm tensor` split (GitHub issue #430), fixed by making the Meta backend's view slot a CONTEXT IDENTITY: the merged-layout hc weight views are the delivery's only per-graph view of a model-buffer tensor, and a target plus an in-model draft shared one pair of view containers
+
+`@vineetskumar` reported Qwen4-35B-A3B Q8_0 going incoherent with `--spec-type draft-mtp` under a two-GPU `-sm tensor`
+split, with the isolation matrix that made it a bug rather than a near-tie: coherent on `-sm layer`, without a
+speculator, and with n-gram only; incoherent with MTP alone, at draft depth 1, with graphs disabled and with
+`GGML_CUDA_ALLREDUCE=none`; and **coherent with `LLAMA_FUSED_HC_MIX=0`**, matching plain decoding byte for byte over
+192 tokens.  Reproduced here on 2x gfx1201 (his box is 2x gfx1100): `The isT isT isT` from the first verify step, the
+same text under every mixer sub-kernel arm, the same text with the slab, the narrow-2 routing and CUDA graphs off, and
+the plain/verify width probe clean — i.e. the values were right in every graph a single context built.
+
+**Mechanism.**  A `-sm tensor` multi-device is ONE "Meta" backend over the sub-devices, and a view llama builds over a
+tensor living in a MODEL (Meta) buffer is registered in a per-BUFFER rotating pair of "compute" containers **keyed by
+the view's address**.  The buffer is the model's, so every context built on it shares the containers, and the backend
+keeps one pair per VIEW SLOT on the "one live graph" assumption.  The slot was derived from a ROLE
+(`ggml_backend_meta_set_view_slot(alt ? 1 : 0)`, posted only from `sched_alt_select`, and only after its
+"already in this state" early return), so a target and its in-model MTP draft both posted slot 0.  The addresses a
+graph-local view is registered at are recycled by the next graph of the same shape, so the pointer-keyed lookup does
+not miss — it SUCCEEDS and hands back the other context's per-device tensors.  The trigger is `build_hc_mix`'s slice of
+a post-#31028 **merged-layout** GGUF (`hc_*_down_inject`, so `w_down == nullptr` and the mixer slices `w_down_f` /
+`w_inject_f` per graph): the delivery's only per-graph view over a model-buffer tensor.  The chain GEMMs the merged
+tensor whole and `ggml_cont`s only a *result* slice, which is exactly why `LLAMA_FUSED_HC_MIX=0` hid it — and why
+`scripts/gate-spec-purity.sh`, whose claim is "a speculator may not change the model's own text", passed through it
+(its model is a separate-tensor hc file, so no registration happens).
+
+**Fix, block `0016`** — the withdrawn block 17's repair, ported (`wip/prefill-decode-arms-v2/steps/STEP-4-...` +
+`STEP-7e-...`; `INVARIANTS.md` r355-wip / r806 are the same defect seen from that campaign): `thread_local` slot,
+8 slots (four context pairs) from a process-wide allocator released in `~llama_context`, each context owning
+`meta_slot_base`/`+1`, and the slot bound in `sched_reserve()`, in `sched_alt_select()` **before** its early return,
+and at the top of `graph_compute()`.  `LLAMA_META_VIEW_SLOT_ROLE=1` posts the pre-fix role slot as a
+bug-reproduction diagnostic so the new gate's non-vacuity arm needs no pre-fix build.  Not a fusion change: the fused
+mixer stays on by default, as the maintainer asked.
+
+**Verified** (Qwen4-35B-A3B Q8_0, 2 devices `-sm tensor`, `--spec-draft-n-max 2`, bf16 KV, seed 42, temp 0,
+`-n 256`, spread-aware via `scripts/textbasin.sh`): the default `plain` == default `draft-mtp` **byte-identical**
+(`605 chars sha=90e87cad6783`), and the `LLAMA_FUSED_HC_MIX=0` pair likewise (`499 chars sha=101eef03d01e`); the
+role-slot arm reads `513 chars sha=7b43be841b7c`, in none of those basins, so the arm is not vacuous.  The fused arm
+and the chain are a documented **numeric arm pair** (`INVARIANTS.md` r309) and therefore read *different* texts on a
+correct build — at `-n 32` all three agree (`156 chars sha=ecad54757071`) and by `-n 64` they separate (chain 311
+`4de875d5fea8` vs fused 337 `775c76112e0f`, `gate-hc-fusions.sh` on this very file, which now classifies it as
+`FUSED-capable mixer (merged hc_attn_down_inject Q8_0, post-#31028 layout)` — a class no box here could previously
+produce), so the gate states purity per configuration instead of asserting fused == chain.  Also: the 3-device arm
+reads one text across `plain`/`draft-mtp`; `-sm layer` untouched; the server path (`/completion`, 2 slots,
+`--cache-idle-slots`, `--no-kv-unified`, `-ot per_layer_token_embd.weight=ROCm0`) answers coherently; the Flash-Next
+GSQ-RCO IQ3_S + external shared MTP head shape (3 devices `-sm tensor -mg 0`, the campaign's own reproducer) keeps
+`plain` == `draft-mtp` (`176 chars sha=a9f95990b8ee`); `gate-spec-purity.sh` PASSes 3-device `-sm tensor` (both
+caches, four axes, both width-probe prefixes); `fork-refresh.sh --build --gates` PASS (tree `7e6c4de5`, shlib symbols,
+coherence, prefill-logit **0.000000 / 100.000 %**); `gate-optional-build.sh` (gate 47) PASS on the cumulative tree;
+GPU journal clean.  New gate `scripts/gate-meta-slot.sh` (gate 53) — it refuses a separate-tensor, non-hc or
+single-device runtime rather than pass vacuously.
+`scripts/validate-set.sh` green (2 optional artifacts mechanically re-cut; the rung reconciliation reads 1 new env var,
+`LLAMA_META_VIEW_SLOT_ROLE`, documented in `DIAGNOSTIC.md` §3).
+
 ## 261204.005 (r423 published) — tag, four assets, both CI runs green, the fork tip read back, the worker's 6/6 image tags on one digest, and PR #427 merged, answered and de-stubbed
 
 **Published `v18-81a22ceb7-r423`** (tree `86d8e75efedfdf3de8746998e7206354877bfed8`, default tip

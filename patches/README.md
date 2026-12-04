@@ -76,7 +76,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +1519 / −81 | 9 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +6906 / −82 | 42 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +780 | 3 | old 15 13 %, 09 5 % |
-| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking | +2180 / −63 | 97 | old 16 91 %, 00 2 % |
+| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, and the Meta backend's per-context view slot | +2380 / −72 | 108 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface, the two catalogues and the three generated docs | +530 / −47 | 7 | old 12 6 %, 03 8 % |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +108 / −11 | 11 | old 0300 100 % |
 | `0301` | F0/F1 | **TEMPORARY**: the Qwen4 model family (upstream PR #33626), deleted at the next re-base | +462 / −17 | 9 | upstream 100 % |
@@ -1037,7 +1037,7 @@ run `gate-host-pool.sh` there instead.
 **Credit** @tazmaniax (the gfx1100 `-lme`/GTT diagnosis, issue #347).
 
 ### `0016` — F6 · the server
-*+2181 / −59 · 97 files · absorbed r382 16 (91 %), 00 (2 %)*
+*+2381 / −68 · 108 files · absorbed r382 16 (91 %), 00 (2 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -1056,8 +1056,27 @@ run `gate-host-pool.sh` there instead.
 oracle on purpose** — do not "fix" that by adding a cross-run comparison (`INVARIANTS.md` r377).  A parked slot's
 cache and its indexer cache move together.
 
+**r424 (GitHub issue #430, `@vineetskumar`): the Meta backend's view slot is a context IDENTITY, bound at every
+build/reserve/resolve path.**  This block owns the `ggml_backend_meta_set_view_slot` call in `sched_alt_select()`, and it derived the slot
+from a ROLE (`alt ? 1 : 0`), posted *after* the `alt == sched_alt_in_use` early return and from no other place.  The
+Meta backend keeps a rotating pair of view containers per (buffer, view slot) — the buffer is the MODEL's, shared by
+every context — so a target and its in-model MTP draft both posted slot 0 and shared one pair, and a graph-local view
+of a model-buffer tensor (a merged-layout GGUF's `hc_*_down_inject` slice in `build_hc_mix`) resolved a recycled
+address to the other context's per-device tensors.  The fix is the withdrawn block 17's STEP 4 + STEP 7e
+(`INVARIANTS.md` r355-wip / r806, ported): a `thread_local` slot, 8 slots (four context pairs) from a process-wide
+allocator released in `~llama_context`, and the slot bound in `sched_reserve()`, in `sched_alt_select()` *before* its
+early return, and at the top of `graph_compute()`.  `LLAMA_META_VIEW_SLOT_ROLE=1` posts the pre-fix role slot (a
+bug-reproduction arm only).  Measured on Qwen4-35B-A3B Q8_0 (a merged-layout file) with `draft-mtp`, 2 devices
+`-sm tensor`, `-n 256`: default `plain` == default `draft-mtp` byte for byte (`605 chars sha=90e87cad6783`), the
+`LLAMA_FUSED_HC_MIX=0` pair likewise (`499 chars sha=101eef03d01e`), and the pre-fix role slot reads `513 chars
+sha=7b43be841b7c`.  The fused arm and the chain are a documented NUMERIC arm pair, so their texts differ from each
+other on a correct build -- the gate says so instead of asserting they match (`gate-hc-fusions.sh` on the same file,
+`-n 64`: chain 311 `4de875d5fea8` vs fused 337 `775c76112e0f`).  `-sm layer` is untouched, and the Flash-Next GSQ-RCO
+IQ3_S + external shared MTP head shape keeps plain == `draft-mtp` (`176 chars sha=a9f95990b8ee`).
+
 **Gate** `gate-prefill-fairness.sh` (+ `--self-test`), `gate-prefill-duty.sh`, `gate-kv-admit.sh` (incl. the
-`full`/`fullfit`/`fullstream` arms), `gate-park-idle-slots.sh`, `gate-prefill-server-slots.sh`.
+`full`/`fullfit`/`fullstream` arms), `gate-park-idle-slots.sh`, `gate-prefill-server-slots.sh`,
+`gate-meta-slot.sh` (the Meta view-slot identity, r424 / issue #430).
 
 **Credit** @briansp2020 (KV admission, the KV full stop, the max-min share, the idle-slot save/clear ordering),
 @overdoingism (the tool-text protection).

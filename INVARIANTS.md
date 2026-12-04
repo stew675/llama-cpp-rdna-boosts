@@ -2214,3 +2214,64 @@ idle between ubatches. Prompt-sized batches now keep one bit per page on the mod
 Record: this entry; `scripts/gate-ple-advise-once.sh` (`MANIFESTS.md` gate 52); `patches/README.md` block `0012`
 (the r423 note); `DIAGNOSTIC.md` §4; `CONTRIBUTORS.md` (`@overdoingism`, PR #427, `register`);
 `archive/work/ple-advise-once/`; `WORKLOG.md` 261204.004.
+
+## r424 (2026-12-04, GitHub issue #430, release r424) — the Meta backend's view slot is a context IDENTITY bound at every build/reserve/resolve path, never an `alt ? 1 : 0` ROLE: a target plus its in-model MTP draft is two contexts and one shared pair of view containers
+
+**The defect.** A `-sm tensor` multi-device is ONE "Meta" backend over the sub-devices, and the views llama builds
+over a tensor that lives in a MODEL (Meta) buffer are registered in a per-BUFFER rotating pair of "compute"
+containers, **keyed by the view's address**. A buffer is shared by every context built on that model, so the
+registration is only sound while one graph at a time owns a pair: the backend keeps one pair per VIEW SLOT, and a
+slot must identify ONE context. Until r424 the slot was derived from a ROLE — `ggml_backend_meta_set_view_slot(alt ?
+1 : 0)` — and `sched_alt_select(alt)` is only called with `alt = 1` for a `ctx_other` draft's second scheduler, so
+the ordinary path of BOTH a target and its in-model MTP draft posted slot 0 and the two graphs shared one pair.
+The addresses a graph-local view is registered at are **recycled by the next graph of the same shape** (a different
+ggml context, the same sizes), so the pointer-keyed lookup does not miss — it SUCCEEDS and returns the other
+graph's per-device tensors. Silently the wrong device pointers; the *missing* entry is the assert the campaign saw.
+
+**Where it bites.** Only a graph that creates a view over a **model-buffer** tensor pays: `build_hc_mix`'s slice of
+a post-#31028 **merged-layout** hyper-connection GGUF (`hc_*_down_inject`, so `w_down == nullptr` and the mixer
+slices `w_down_f`/`w_inject_f` per graph) is the delivery's one such view. Measured on Qwen4-35B-A3B Q8_0 (merged
+layout, in-model NextN head) + `--spec-type draft-mtp` on 2 devices `-sm tensor`: the target's 81 hc mixers per step
+read the draft's per-device slices and the output collapses into repeated tokens from the first verify step
+(`The isT isT isT`), while the same arm is coherent on `-sm layer` (no Meta backend), without a speculator, with
+`--spec-ngram` (no draft context), and with `LLAMA_FUSED_HC_MIX=0` (the chain GEMMs the merged tensor whole and
+`ggml_cont`s only a *result* slice, so nothing is registered).  One repaired build reads the plain text byte for byte
+in both configurations: default `plain` == default `draft-mtp` (`605 chars sha=90e87cad6783`, `-n 256`) and the
+fusion-off pair likewise (`499 chars sha=101eef03d01e`) -- while the pre-fix role slot reads `513 chars
+sha=7b43be841b7c`.  The fused and chain arms are a **documented numeric arm pair** even when correct
+(`INVARIANTS.md` r309), so the two configurations' texts differ from each other and a "fused == chain" oracle would be
+the wrong instrument: same-configuration purity is the claim, and `scripts/gate-meta-slot.sh` states it that way.
+
+**The rule.**
+1. **A per-buffer rotating resource is selected by an IDENTITY, and the identity is the context.** Each
+   `llama_context` owns a PAIR of slots (`meta_slot_base`, `meta_slot_base + 1`) from a process-wide allocator that
+   takes the pair back in `~llama_context`, so a sequence of short-lived contexts (llama-bench, common's `--fit`
+   trial) reuses pair 0 instead of counting up; a fifth context alive at once WARNs and wraps. A role-derived slot
+   cannot express "three contexts, two roles", and a role is invisible at the place the defect happens (a buffer
+   lookup in the backend).
+2. **The slot must be `thread_local`, because the state it selects lives inside a BUFFER.** The thread that builds
+   the graph is the thread that resolves it; a plain `static` lets two threads' contexts resolve each other's views.
+3. **Bind on EVERY path that builds, reserves or resolves a graph: `sched_reserve()`, `sched_alt_select()` BEFORE
+   its "already in this state" early return, and `graph_compute()`.** The early return is the trap: "the requested
+   state is already the current state" is a statement about `alt`, not about the slot, and the reserve and the KV
+   cache's own cache-compute graph reach neither `sched_alt_select` call site.
+4. **A merged-layout hyper-connection GGUF + an in-model draft on a tensor split is the arm to test**, and it was
+   documented as untested before this (`TODO` #888 / this file's r313 item 5: "a merged-layout GGUF with Q8_0 hc
+   weights: no such file on this box"). `scripts/gate-meta-slot.sh` is that arm; it REFUSES a separate-tensor file
+   rather than pass vacuously, and its non-vacuity arm is `LLAMA_META_VIEW_SLOT_ROLE=1` (post the pre-fix role slot:
+   the text must DIVERGE from every reference basin, and it does — `513 chars sha=7b43be841b7c` against the clean
+   `605 chars sha=90e87cad6783` at `-n 256`, `105` against `156` at `-n 32`).  `gate-hc-fusions.sh` now also has this
+   class as a real arm: on the same file it reads `class: FUSED-capable mixer (merged hc_attn_down_inject Q8_0,
+   post-#31028 layout)`, which no box could produce before r424.
+5. **A 2-device tensor split is enough; `-sm layer` cannot see this class at all** (no Meta backend is armed), which
+   is why `scripts/gate-spec-purity.sh` — the gate whose claim is exactly "a speculator may not change the model's
+   own text" — passed on this shape's family and would still pass through this defect.
+
+Fix provenance: `wip/prefill-decode-arms-v2/steps/STEP-4-0004-meta-view-slot-identity.patch` +
+`STEP-7e-0013-meta-slot-per-graph.patch` (the withdrawn block 17's repair; this file's r355-wip and r806 entries are
+the same defect seen from that campaign). The delivery had the r12-era global slot, so the port is STEP 4 + 7e, with
+the pair released on context destruction added here.
+
+Record: this entry; `scripts/gate-meta-slot.sh` (`MANIFESTS.md` gate 53); `patches/README.md` block `0016` (the r424
+note); `DIAGNOSTIC.md` §3 (`LLAMA_META_VIEW_SLOT_ROLE`); `CONTRIBUTORS.md` (`@vineetskumar`, issue #430, `register`);
+`WORKLOG.md` 261204.006.

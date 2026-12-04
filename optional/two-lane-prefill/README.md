@@ -1,6 +1,17 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r422` (2026-12-04).**
+**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r424` (2026-12-04).**
+r424 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`7e6c4de5edbc080c935ba50b3094b1a198f4260c`, default tip `d3f15dad0`, base `81a22ceb7`): mechanical re-cut at the new
+default tree -- r424 is the Meta backend's view-slot identity (issue #430) in `src/llama-context{,.h}`,
+`llama-context-seams.cpp` and `ggml-backend-meta.cpp`, which this artifact's hunks do not overlap (it applied strictly,
+`git am` with no conflict, and only context lines moved).  sha256
+`22161d95379d507ece4139a338a44d3173beefe1b78d9805f61aba84c7ff6cd6`; producing tree
+`193565dad8b4485dbb6f3950a36d1f4e05961726` alone and `894a3d3f5dbcafddadaed31bb2ff4480b52924bb` cumulative with
+`0101` (both re-verified by `scripts/validate-set.sh` check 8 on every run).  Gate 47 was **not** re-run on this cut:
+the artifact's files are untouched by r424, so the r422 PASS carries; re-run it on the cumulative tree before the next
+promotion attempt.  r422 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`17c83014b56261e5d1f5eb7f5c509fb5f55e4de1`, default tip `52122ad41`, base `81a22ceb7`): mechanical re-cut at the new
 r422 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `17c83014b56261e5d1f5eb7f5c509fb5f55e4de1`, default tip `52122ad41`, base `81a22ceb7`): mechanical re-cut at the new
 default tree -- r422 is two Windows-only fixes (GitHub issues #425/#426: the WDDM host helper's ordinal argument and a

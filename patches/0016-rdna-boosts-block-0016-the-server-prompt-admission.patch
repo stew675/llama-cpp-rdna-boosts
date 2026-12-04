@@ -1,4 +1,4 @@
-From 31d6597b2087a09c8fd440a1998ef8fff4a34523 Mon Sep 17 00:00:00 2001
+From 4d7bd7f3739d2539020f7214255dbb0fedf96e3b Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -15,7 +15,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  ggml/include/ggml-cuda.h                      |    1 +
  ggml/src/ggml-alloc.c                         |    3 +
  ggml/src/ggml-backend-impl.h                  |   11 +
- ggml/src/ggml-backend-meta.cpp                |   22 +
+ ggml/src/ggml-backend-meta.cpp                |   53 +-
  ggml/src/ggml-backend.cpp                     |   21 +
  ggml/src/ggml-cuda/allreduce-hip.cu           |    2 +
  ggml/src/ggml-cuda/common.cuh                 |    7 +
@@ -68,9 +68,9 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  include/llama.h                               |    5 +-
  src/llama-arch.cpp                            |    2 +
  src/llama-context-mask.cpp                    |    1 +
- src/llama-context-seams.cpp                   |   10 +-
- src/llama-context.cpp                         |   52 +-
- src/llama-context.h                           |    5 +-
+ src/llama-context-seams.cpp                   |   19 +-
+ src/llama-context.cpp                         |  132 ++-
+ src/llama-context.h                           |   29 +-
  src/llama-cparams.h                           |    3 +-
  src/llama-expert-gtt.cpp                      |   15 +
  src/llama-expert-tier.cpp                     |    6 +
@@ -112,7 +112,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  117 ++
  tools/server/server-slot-sched.h              |   35 +
  .../tests/unit/test_kv_keep_only_active.py    |   50 +
- 108 files changed, 3381 insertions(+), 203 deletions(-)
+ 108 files changed, 3520 insertions(+), 208 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index 1d13e0a99..dcb97a6ed 100644
@@ -487,7 +487,7 @@ index 129bff758..f66086412 100644
          // backend without one must answer.
          size_t (*gtt_store_free_bytes)(ggml_backend_dev_t dev);
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 4108556c8..d61fb6263 100644
+index 4108556c8..b4a7b64e0 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -172,6 +172,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
@@ -506,7 +506,61 @@ index 4108556c8..d61fb6263 100644
  static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
      ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
      for (ggml_backend_dev_t d : ctx->simple_devs) {
-@@ -1805,6 +1807,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -862,10 +864,31 @@ struct ggml_backend_meta_simple_tensor_container {
+ // The external views of a buffer live in a rotating pair of containers that assumes ONE live graph: a rebuild
+ // clears the container the previous graph used.  A second live graph (a second scheduler of the same context)
+ // selects its own view slot, so the two graphs keep separate pairs and do not clear each other's views.
+-static int g_meta_view_slot = 0;
++//
++// The slot is an IDENTITY, never a ROLE.  Each llama_context owns a PAIR of slots (base, base + 1) from a
++// process-wide counter, assigned once at construction (llama_context::meta_slot_base).  Deriving the slot from a
++// role -- `alt ? 1 : 0` == "the second scheduler of the ctx_other context" -- gives a target context plus a
++// drafter THREE contexts and only two roles, so the target and the draft share a pair.  The container is per
++// BUFFER (the target's and the draft's graphs share the model's Meta buffer), so a shared pair means one
++// context's views are resolved through the other's per-device tensors: the addresses a graph-local view is
++// registered at are recycled by the next graph of the same shape, so the lookup SUCCEEDS and returns the wrong
++// device pointers, silently (a *missing* entry is an assert, a recycled one is not).  Measured: Qwen4-35B-A3B
++// Q8_0 (a merged-layout `hc_*_down_inject` GGUF, so `build_hc_mix` slices the hc weights with per-graph views)
++// + the in-model NextN MTP head on 2 devices `-sm tensor` read incoherent text from the first verify step, and
++// `LLAMA_FUSED_HC_MIX=0` (no weight views) hid it.  Issue #430, `INVARIANTS.md` r355-wip/r412.
++//
++// `thread_local` is load-bearing: the slot selects state inside a BUFFER, which every thread of every context
++// shares, so two contexts building graphs on two threads must not see each other's selection.  The thread that
++// builds the graph is the thread that resolves it.
++static thread_local int g_meta_view_slot = 0;
++
++// 8 slots = 4 contexts' pairs.  A target + a drafter is 2; the counter refuses to promise more than it can keep
++// (llama_context warns once when it has to wrap) rather than silently sharing a live context's slot.
++static constexpr int g_meta_n_view_slots = 8;
++static_assert(g_meta_n_view_slots % 2 == 0, "each context owns a PAIR of view slots");
+ 
+ void ggml_backend_meta_set_view_slot(int slot) {
+-    GGML_ASSERT(slot >= 0 && slot < 2);
++    GGML_ASSERT(slot >= 0 && slot < g_meta_n_view_slots);
+     g_meta_view_slot = slot;
+ }
+ 
+@@ -888,8 +911,9 @@ struct ggml_backend_meta_buffer_context {
+     // Current solution: rotating set of 2 "compute" containers to hold external views, works correctly for llama.cpp.
+     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
+     //     currently not possible due to graph-external operations in the backend scheduler.
+-    // stc_compute[slot][2]: one rotating pair per view slot (see g_meta_view_slot); slot 1 is created on first use
+-    static constexpr int n_view_slots = 2;
++    // stc_compute[slot][2]: one rotating pair per view slot (see g_meta_view_slot); a slot's pair is created on
++    // its first use, so an unused slot costs nothing
++    static constexpr int n_view_slots = g_meta_n_view_slots;
+     ggml_backend_meta_simple_tensor_container stc_static;
+     ggml_backend_meta_simple_tensor_container stc_compute[n_view_slots][2];
+     // views created between graph evals, reset by their creator once the copies that read them are done
+@@ -977,6 +1001,7 @@ struct ggml_backend_meta_buffer_context {
+     // container `index` of the current view slot, created on the slot's first use
+     ggml_backend_meta_simple_tensor_container & compute_container(int index) {
+         const int slot = g_meta_view_slot;
++        GGML_ASSERT(slot >= 0 && slot < n_view_slots);
+         if (slot > 0 && stc_compute[slot][0].ctxs.empty()) {
+             for (auto & stc : stc_compute[slot]) {
+                 stc = ggml_backend_meta_simple_tensor_container(stc_compute_params, (int) bufs.size());
+@@ -1805,6 +1830,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          // TOKEN_SCATTER (sequence parallelism): contiguous token slices (equal, or one token more on the first
          // T % n devices) of a mirrored input -- or of a partial sum
          // whose all-reduce graph_compute turns into a reduce-scatter (assume_sync sees that one as mirrored
@@ -514,7 +568,7 @@ index 4108556c8..d61fb6263 100644
          if (tensor->op == GGML_OP_TOKEN_SCATTER) {
              const int axis = ggml_get_op_params_i32(tensor, 0);
              GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
-@@ -1813,6 +1816,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1813,6 +1839,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              for (int k = axis + 1; k < GGML_MAX_DIMS; k++) {
                  GGML_ASSERT(tensor->ne[k] == 1 && "token_scatter: the token axis must be the slowest dim");
              }
@@ -522,7 +576,7 @@ index 4108556c8..d61fb6263 100644
              ggml_backend_meta_split_state ret = {ggml_backend_meta_split_axis(axis), {0}, {1}, 1};
              const int64_t nt = tensor->ne[axis];
              for (size_t j = 0; j < n_bufs; j++) {
-@@ -2177,6 +2181,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -2177,6 +2204,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
      };
      // Resolve THIS tensor's cache version before the walk (TODO #330): a version switch here would move the
      // version the walk is about to fill, and the walk would then be stranded.  A switch is a search of the
@@ -530,7 +584,7 @@ index 4108556c8..d61fb6263 100644
      // one; under the pin a nested lookup only invalidates its own stale entry instead.
      const std::pair key = std::make_pair(tensor, assume_sync);
      auto * cache = &buf_ctx->split_state_cache[buf_ctx->split_state_cache_cur];
-@@ -2193,6 +2198,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -2193,6 +2221,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              cache->erase(it);
              it = cache->end();
              return;
@@ -539,7 +593,7 @@ index 4108556c8..d61fb6263 100644
          int k_new = -1;
          for (int k = 0; k < buf_ctx->n_split_state_caches && k_new < 0; k++) {
              if (k == buf_ctx->split_state_cache_cur) {
-@@ -2267,6 +2274,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -2267,6 +2297,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
      const bool verify_hit = it != cache->end() && ss_verify && !ss_verify_active;
      if (it == cache->end() || verify_hit) {
          ss_verify_active = ss_verify_active || verify_hit;   // the recomputation's own source lookups are not verified
@@ -547,7 +601,7 @@ index 4108556c8..d61fb6263 100644
          const ggml_backend_meta_split_state ss = calculate_split_state();
          if (verify_hit) {
              bool same = ss.axis == c.axis && ss.n_segments == c.n_segments;
-@@ -2319,6 +2327,7 @@ static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
+@@ -2319,6 +2350,7 @@ static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
  // allocator has not given its inherited buffer yet.  Out of line on purpose: the hot dispatcher below
  // runs on every tensor of every graph allocation (~10k lookups per decode step under `-sm tensor`), so
  // it keeps the exact pre-#170 two-test shape and this path -- which only the #170 alias case and host
@@ -555,7 +609,7 @@ index 4108556c8..d61fb6263 100644
  #if defined(__GNUC__)
  #  define GGML_META_COLD __attribute__((noinline, cold))
  #else
-@@ -2772,6 +2781,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -2772,6 +2804,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
          // inside.  Whole rows are one description; the ragged ends are one plan call each (see set_row_clipped).
          const size_t row_stride = axis == GGML_BACKEND_SPLIT_AXIS_0 ? tensor->nb[1] : tensor->nb[2];
          // FLAT rows: a 3-D/4-D tensor's rows run on across the outer dimensions (they are contiguous), so the bound is
@@ -563,7 +617,7 @@ index 4108556c8..d61fb6263 100644
          const size_t ne_rows    = ggml_nbytes(tensor) / row_stride;
  
          size_t pos = offset;
-@@ -2811,6 +2821,9 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -2811,6 +2844,9 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                      /*zero_tail =*/ fused);
          }
          return;
@@ -573,7 +627,7 @@ index 4108556c8..d61fb6263 100644
      // replicated run (`mirrored`) is written to EVERY device because the plan names the one that reads it.
      for (const auto & p : ggml_backend_meta_plan_pieces(tensor, offset, size, __func__)) {
          const size_t j_first = p.mirrored ? 0 : (size_t) p.device;
-@@ -3355,6 +3368,7 @@ struct ggml_backend_meta_context {
+@@ -3355,6 +3391,7 @@ struct ggml_backend_meta_context {
      // chunked upload can then hand the NEXT chunk -- whose first bytes are real weight data -- to the
      // SYNCHRONOUS splice, and a synchronous write is not ordered against copies already queued on a device
      // stream: a late guard zeroes those bytes, so two loads of the same file produce different weights (each
@@ -581,7 +635,7 @@ index 4108556c8..d61fb6263 100644
      // segmented upload may still be in flight on a model/weights buffer"; the synchronous arm drains it
      // first, which also restores the intended ordering (guard first, real bytes after).
      bool                        seg_upload_async_pending = false;
-@@ -3506,6 +3520,7 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend);
+@@ -3506,6 +3543,7 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend);
  // Issue #308, kill switch: `GGML_META_SEG_DRAIN=0` restores the pre-fix ordering (the synchronous splice does
  // not wait for a queued async segmented upload) so the fix has an A/B and bisect arm.  The census
  // (`GGML_META_SEG_DRAIN_LOG=1`) prints one line per drain, because a fix whose firing is invisible cannot be
@@ -589,7 +643,7 @@ index 4108556c8..d61fb6263 100644
  static bool ggml_backend_meta_seg_drain_enabled() {
      static const bool on = [] {
          const char * e = getenv("GGML_META_SEG_DRAIN");
-@@ -3875,6 +3890,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
+@@ -3875,6 +3913,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
  
      // MIRRORED: a single contiguous copy per device covers the whole tensor.
      // Split op-offload (wip/tensor-split-expert-split): the tensor is uploaded whole and each device
@@ -597,7 +651,7 @@ index 4108556c8..d61fb6263 100644
      // host into the ring slot -- which keeps the transfer on the copy stream (queueable) instead of the
      // in-order spliced path, whose pre-upload host synchronize exposed it (§25).
      const size_t size = ggml_nbytes(input_cpy);
-@@ -5220,6 +5236,7 @@ static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
+@@ -5220,6 +5259,7 @@ static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
  
  // A split table must be servable on EVERY device before the ring is skipped, so this is all-or-nothing (and
  // "asked" -- a split of devices that do not implement the query keeps the ring as before).
@@ -605,7 +659,7 @@ index 4108556c8..d61fb6263 100644
  // input over only if ALL of them can (a mixed outcome would leave one device reading an arena nobody
  // filled).
  static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const struct ggml_tensor * weight,
-@@ -5246,8 +5263,12 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
+@@ -5246,8 +5286,12 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
      }
      return all;
  }
@@ -618,7 +672,7 @@ index 4108556c8..d61fb6263 100644
  static bool ggml_backend_meta_moe_cache_in_place(ggml_backend_t backend, const struct ggml_tensor * weight,
          const struct ggml_tensor * weight_cpy, int64_t n_tok) {
      if (weight == nullptr || weight_cpy == nullptr || weight->ne[2] < 1) {
-@@ -5437,6 +5458,7 @@ static bool ggml_backend_meta_moe_cache_remap(ggml_backend_t backend, const stru
+@@ -5437,6 +5481,7 @@ static bool ggml_backend_meta_moe_cache_remap(ggml_backend_t backend, const stru
          }
          if (!simple_backend->iface.moe_cache_remap(simple_backend, weight, simple_tensor, ids_j, check_only)) {
              // Short-circuit BOTH passes: on the check pass one device's no is the whole answer, and on the
@@ -7431,7 +7485,7 @@ index 764e1b1e9..aaa6d50cd 100644
              (kq_mask_multiseq_seen || !cparams.kq_mask_derived || kq_mask_kvs().empty() ||
               !llama_kv_cache::kq_mask_derived_multiseq_enabled());
 diff --git a/src/llama-context-seams.cpp b/src/llama-context-seams.cpp
-index 0cc0428c9..a087a7af9 100644
+index 0cc0428c9..28232a4a2 100644
 --- a/src/llama-context-seams.cpp
 +++ b/src/llama-context-seams.cpp
 @@ -2,7 +2,7 @@
@@ -7443,7 +7497,30 @@ index 0cc0428c9..a087a7af9 100644
  //
  // T7 split the DERIVED kq mask (block 05's `kq_mask_kvs`/`kq_mask_packed_reachable`) out into
  // `src/llama-context-mask.cpp`, so each block's patch carries only its own code.  `verify_batch_width` stays
-@@ -94,9 +94,13 @@ uint32_t llama_context::verify_batch_width() const {
+@@ -42,6 +42,14 @@
+ #include <emmintrin.h>
+ 
+ void llama_context::sched_alt_select(bool alt) {
++    // Bind the Meta view slot BEFORE the "already in this state" early return.  The slot is `thread_local`, and a
++    // thread that runs two contexts (a target and its MTP draft head) has last bound whichever context built a
++    // graph most recently, so "the requested state is already the current state" says nothing about the SLOT.
++    // Without this rebind the context's graph is built AND allocated under the other context's view containers,
++    // and the Meta backend's pointer-keyed view lookup resolves a recycled address to the other graph's
++    // per-device tensors: silently the wrong device pointers (issue #430), or a null tensor for a buffer the two
++    // share (`GGML_ASSERT` in ggml_backend_tensor_set_async, `INVARIANTS.md` r806).  A thread-local int store.
++    meta_bind_view_slot(alt);
+     if (alt == sched_alt_in_use) {
+         return;
+     }
+@@ -58,7 +66,6 @@ void llama_context::sched_alt_select(bool alt) {
+     std::swap(sched, sched_alt);
+     std::swap(gf_res_prev_active, gf_res_prev_active_alt);
+     sched_alt_in_use = alt;
+-    ggml_backend_meta_set_view_slot(alt ? 1 : 0);
+ }
+ 
+ bool llama_context::sched_alt_for(const llama_ubatch & ubatch) const {
+@@ -94,9 +101,13 @@ uint32_t llama_context::verify_batch_width() const {
      // TODO #96: see the declaration.  The band is queried live (not cached) on purpose: it is 0 once the
      // slab declines or the arena is released, and the reserve probes below run after the first compute
      // buffer (i.e. after that decision), so the answer here is the one the run will really issue.
@@ -7460,10 +7537,17 @@ index 0cc0428c9..a087a7af9 100644
 +    return n_rollback;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2eac967aa..d921f6492 100644
+index 2eac967aa..6d96df471 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -238,6 +238,8 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
+@@ -1,5 +1,6 @@
+ // Fold (r96, PR #189): std::find in llama_state_sync_all.
+ #include <algorithm>
++#include <mutex>
+ 
+ #include "llama-context.h"
+ 
+@@ -238,6 +239,8 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
  // Since r359 the form is OPT-IN and this probe runs only when `LLAMA_KV_ROWS_DISABLE=0` asks for it: the rows
  // form was measured slower than the dense one on gfx1201 at every reachable shape, including an 18x-compacted
  // row list (the seven-arm table is in `INVARIANTS.md` r359 and in the constructor's `auto_fkvr` block below),
@@ -7472,7 +7556,87 @@ index 2eac967aa..d921f6492 100644
  // Measured (Strix Halo, gfx1151, Qwen3.8 Flash-Next IQ4_NL, `--kv-unified`, ONE active slot, 15.5K depth):
  // plain decode `-c 32768` 11.0 t/s and 25 backend splits in the decode graph, against 32.5 t/s with
  // `LLAMA_KV_ROWS_DISABLE=1` and 32.5 t/s for `--no-kv-unified` (prefill unaffected); MTP `draft-mtp n3`
-@@ -535,25 +537,13 @@ llama_context::llama_context(
+@@ -496,6 +499,52 @@ static bool ggml_backend_dev_implements_kq_derived(ggml_backend_dev_t dev) {
+     }
+ }
+ 
++namespace {
++
++// The Meta backend keeps a rotating PAIR of view containers per (buffer, view slot), and a slot pair is a
++// resource of the BUFFER: every context that uses the same model tensors shares it (see
++// `llama_context::meta_slot_base`).  So each LIVE context needs its own pair, and the pair must be an identity
++// -- never a role (`alt ? 1 : 0`), which gives a target plus a drafter only two pairs for three contexts.
++//
++// A process-wide allocator hands out the lowest free pair and takes it back when the context is destroyed, so a
++// sequence of short-lived contexts (llama-bench's per-test contexts, common's `--fit` trial context) reuses pair
++// 0 instead of counting up.  Only a FIFTH context alive at once cannot be served: it wraps to pair 0 with one
++// WARN, which is the pre-fix behaviour and is the only honest answer left.
++class llama_meta_slot_pairs {
++public:
++    static constexpr int n_pairs = 4;   // ggml-backend-meta.cpp's g_meta_n_view_slots / 2
++
++    int acquire() {
++        std::lock_guard<std::mutex> lock(mtx);
++        for (int i = 0; i < n_pairs; ++i) {
++            if (!used[i]) {
++                used[i] = true;
++                return i;
++            }
++        }
++        return -1;
++    }
++
++    void release(int pair) {
++        if (pair < 0) {
++            return;
++        }
++        std::lock_guard<std::mutex> lock(mtx);
++        used[pair] = false;
++    }
++
++private:
++    std::mutex mtx;
++    bool       used[n_pairs] = {};
++};
++
++llama_meta_slot_pairs & meta_slot_pairs() {
++    static llama_meta_slot_pairs inst;
++    return inst;
++}
++
++} // namespace
++
+ llama_context::llama_context(
+         const llama_model & model,
+               llama_context_params params) :
+@@ -512,6 +561,26 @@ llama_context::llama_context(
+     t_start_us = model.t_start_us;
+     t_load_us  = model.t_load_us;
+ 
++    // the Meta backend view slot PAIR this context owns (see meta_slot_base): a target plus an in-model MTP
++    // draft is TWO contexts over one model, and a role-derived slot gave them one shared pair, which resolved
++    // the target's graph-local views of a merged-layout GGUF's hc weights through the draft's per-device
++    // tensors (issue #430: incoherent output from the first verify step under `-sm tensor`).
++    meta_slot_pair = meta_slot_pairs().acquire();
++    if (meta_slot_pair < 0) {
++        LLAMA_LOG_WARN("%s: %d contexts are already alive and the Meta backend has only %d view-slot pairs: "
++                "this context WRAPS to pair 0 and shares its views with the first one.  A graph that registers "
++                "graph-local views over a Meta-buffer tensor (the merged-layout hyper-connection weights) can "
++                "then resolve the other context's per-device tensors\n",
++                __func__, llama_meta_slot_pairs::n_pairs, llama_meta_slot_pairs::n_pairs);
++        meta_slot_pair = 0;
++    }
++    meta_slot_base = 2*meta_slot_pair;
++    // DEBUG, not INFO: a per-context line at INFO would change the startup log of every single-context run
++    // (llama-cli, llama-bench, every gate) for a diagnostic only a multi-context run reads.
++    LLAMA_LOG_DEBUG("%s: this context %p owns Meta view slots %d/%d (slot pair %d of %d)\n",
++            __func__, (const void *) this, meta_slot_base, meta_slot_base + 1,
++            meta_slot_pair, llama_meta_slot_pairs::n_pairs);
++
+     const auto & hparams = model.hparams;
+ 
+     llama_context_set_fa_tensor_parallel_hint(model);
+@@ -535,25 +604,13 @@ llama_context::llama_context(
          cparams.n_rs_seq = 0;
      }
  
@@ -7505,7 +7669,7 @@ index 2eac967aa..d921f6492 100644
              model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
              model.arch == LLM_ARCH_CLOVER_MOE ||
              // KDA
-@@ -691,6 +681,7 @@ llama_context::llama_context(
+@@ -691,6 +748,7 @@ llama_context::llama_context(
      // it.  For an M-RoPE model (Qwen3.x is IMROPE even for text) that is a batch carrying non-degenerate
      // 2-D positions, i.e. an image/audio chunk from a multimodal projector.  Two signals decide it:
      //   * `params.pos_2d` - the caller declares that 2-D positions can reach this context (`common` sets
@@ -7513,7 +7677,7 @@ index 2eac967aa..d921f6492 100644
      //     never has to grow later;
      //   * `kq_mask_pos_2d_seen` - latched in decode() when a 2-D batch actually arrives from a caller that
      //     did not declare it, which forces one re-reserve with the packed mask.
-@@ -932,7 +923,6 @@ llama_context::llama_context(
+@@ -932,7 +990,6 @@ llama_context::llama_context(
      LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
      LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
      LLAMA_LOG_INFO("%s: n_rs_seq              = %u\n",   __func__, cparams.n_rs_seq);
@@ -7521,7 +7685,7 @@ index 2eac967aa..d921f6492 100644
      LLAMA_LOG_INFO("%s: rs_replay             = %s\n",   __func__, cparams.rs_replay ? "true" : "false");
      LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
      LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
-@@ -1221,6 +1211,7 @@ llama_context::llama_context(
+@@ -1221,6 +1278,7 @@ llama_context::llama_context(
          // wip/first-prefill-latency: reserve the wide prefill work region in the slab BEFORE the MoE
          // cache's priming sizing (during the warmup) places the arena.  `sched_reserve` has just measured
          // the widest compute layout, so its largest compute buffer is the wide view; pinning that much
@@ -7529,7 +7693,18 @@ index 2eac967aa..d921f6492 100644
          // will use, instead of taking it and being evicted back on the first request.
          if (!model.moe_host_expert_bytes.empty()) {
              size_t wide_bytes = 0;
-@@ -1312,6 +1303,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -1260,6 +1318,10 @@ llama_context::llama_context(
+ }
+ 
+ llama_context::~llama_context() {
++    // give the Meta view-slot pair back: the pair belongs to the BUFFER, so a later context may reuse it
++    meta_slot_pairs().release(meta_slot_pair);
++    meta_slot_pair = -1;
++
+     for (auto & be : state_pipe_evs) {
+         for (ggml_backend_event_t ev : be.second) {
+             if (ev != nullptr) {
+@@ -1312,6 +1374,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              // the probe graph could not be built or does not fit the scheduler's per-tensor tables.  Nothing
              // was verified, so the fused op is disabled (its unfused path is the reference); the reserve
              // that follows this probe reports the model's own graph as a hard failure if that does not fit
@@ -7537,7 +7712,7 @@ index 2eac967aa..d921f6492 100644
              LLAMA_LOG_WARN("%s: %s: the probe graph could not be reserved, set to disabled\n", func, probe.name);
              enabled = false;
              return;
-@@ -1541,6 +1533,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -1541,6 +1604,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
  //     depends on the *cache* rather than only on the batch - which is why the decode() latch exists.
  //   * alibi, which encodes a *value* (the distance) rather than a predicate.
  // Every other reason the derived form is skipped is already covered without this predicate:
@@ -7545,7 +7720,7 @@ index 2eac967aa..d921f6492 100644
  //     branch at all, so their reserve graph already holds the packed mask;
  //   * alibi, a multi-stream KV cache and a disabled flash attention disable the derived form globally
  //     (resolve_fused_ops()'s probe), so those reserves are packed anyway - the alibi term above is
-@@ -1549,11 +1542,13 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -1549,11 +1613,13 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
  //     pads to at least 256 cells, so the stride gate always holds (verified on gfx1100 with a
  //     text-only append at an off-stride position: every prefill graph logged DERIVED);
  //   * a `n_tokens <= 8` batch, and a multi-sequence batch of at most KQ_DERIVED_MULTISEQ_MIN_TOKENS (32)
@@ -7559,7 +7734,18 @@ index 2eac967aa..d921f6492 100644
  void llama_context::sched_new(const sched_params & params) {
      // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
      if (sched && params.can_reuse(sched_params_cur)) {
-@@ -2731,7 +2726,7 @@ bool llama_context::set_adapter_cvec(
+@@ -1575,6 +1641,10 @@ void llama_context::sched_reserve() {
+         return;
+     }
+ 
++    // a reserve builds, allocates AND resolves a graph, so it must run under THIS context's view slot: the
++    // reserve can happen with no alt-state change, i.e. without going through sched_alt_select()
++    meta_bind_view_slot(sched_alt_in_use);
++
+     sched_need_reserve = false;
+ 
+     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
+@@ -2731,7 +2801,7 @@ bool llama_context::set_adapter_cvec(
  
      // OPEN 2: how much wider than the last settled narrow layout the live work region must be before the
      // compute reserve is dropped and re-reserved.  A material difference only -- the narrow layout varies a
@@ -7568,7 +7754,7 @@ index 2eac967aa..d921f6492 100644
      // thrash the layout every token.  The real cases are GiBs (a 6.75 GiB wide reserve vs a ~1 GiB narrow
      // one), so 512 MiB is comfortably below anything worth reclaiming.
      static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
-@@ -2799,7 +2794,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2799,7 +2869,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
      };
      bool drop_now = false;
      // The work region actually observed before the drop.  The reference must be at least this: the narrow
@@ -7577,7 +7763,7 @@ index 2eac967aa..d921f6492 100644
      // drop re-creates), and recording only the post-reserve size made every following pass look
      // "materially wider" -- one drop per decode step, each evicting the band from the arena.
      size_t drop_observed = 0;
-@@ -2816,7 +2811,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2816,7 +2886,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              const auto it = slab_narrow_boundary.find(kv.first);
              const size_t was = it == slab_narrow_boundary.end() ? 0 : it->second;
              // A material difference only: the narrow layout varies a little between a 1-token and a
@@ -7586,7 +7772,7 @@ index 2eac967aa..d921f6492 100644
              // A wide -> narrow transition ALWAYS drops.  `slab_narrow_boundary` is recorded as
              // `max(re-reserved narrow, drop_observed)`, and at a prefill -> decode transition
              // `drop_observed` is the WIDE prefill region, so an equally-wide SECOND prefill would compare
-@@ -2920,7 +2915,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2920,7 +2990,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          // can pin its narrow floor AHEAD of the cache's deferred sizing (which runs later in this same pass).
          // `split_only` + a `sizes` array is a size-only reserve (no allocation); the real reserve follows.
          // TODO #96: the width is the band-limited one (`verify_batch_width`), so a live arena reserves for
@@ -7595,7 +7781,7 @@ index 2eac967aa..d921f6492 100644
          const uint32_t n_verify = verify_batch_width();
          {
              size_t narrow_sizes[16] = {0};
-@@ -2977,7 +2972,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2977,7 +3047,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          // Record the work region's size AFTER the narrow re-reserve: that is the steady state this workload
          // settled on, and the value the next pass is compared against.  Take the MAX with the region
          // actually observed before the drop, because the re-reserve here is not the widest narrow graph
@@ -7604,7 +7790,19 @@ index 2eac967aa..d921f6492 100644
          for (const auto & kv : model.moe_host_expert_bytes) {
              const size_t cur = ggml_backend_dev_slab_work_size(kv.first);
              const size_t settled = std::max(cur, drop_observed);
-@@ -4681,6 +4676,8 @@ private:
+@@ -4569,6 +4639,11 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+ ggml_status llama_context::graph_compute(
+             ggml_cgraph * gf,
+                    bool   batched) {
++    // resolving a graph reads the Meta backend's per-view-slot state, so bind on this path too: it is the one
++    // choke point every resolve goes through, including the ones that do not pass sched_alt_select() (the KV
++    // cache's own cache-compute graph).  Same thread-local store, same reason as in sched_alt_select().
++    meta_bind_view_slot(sched_alt_in_use);
++
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
+@@ -4681,6 +4756,8 @@ private:
  // as async copies into one reused pinned staging area, synchronize each backend once, and copy to the caller's
  // buffer on the host.  Restores are batched the same way through the same stage (llama_io_read_host, below;
  // LLAMA_STATE_ASYNC_READ=0 keeps their per-tensor synchronous sets).  States above LLAMA_STATE_ASYNC_MAX_MIB (default
@@ -7613,7 +7811,7 @@ index 2eac967aa..d921f6492 100644
  // Fold (r96, PR #189): the staging buffer (`state_stage`) is kept by the context across saves and rounded up to
  // 16 MiB, so a context holds the checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory
  // for its lifetime.  It is ONE buffer per context, so state saves and restores on the same context must not run
-@@ -4706,6 +4703,7 @@ static bool llama_state_async_enabled(size_t total) {
+@@ -4706,6 +4783,7 @@ static bool llama_state_async_enabled(size_t total) {
  // the next group's pack never overwrites a range a queued copy still reads; the SAVE side records one event per
  // (backend, group) AFTER that group's copies are queued and synchronizes it before the group is copied out (an
  // event re-recorded for a later group would move past the earlier one, hence one event per group); and a
@@ -7621,7 +7819,7 @@ index 2eac967aa..d921f6492 100644
  // the single `llama_state_sync_all` path, exactly as before.  The restore side needs no events: it queues each
  // group's `set_async` and keeps the one-per-backend sync at the end.
  static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & sizes, size_t total) {
-@@ -4742,6 +4740,7 @@ static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & s
+@@ -4742,6 +4820,7 @@ static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & s
  //     the threads are where this box's win is and the streaming stores are free; three or more threads lose to two
  //     on a dual-channel DDR5 controller.
  // The copy is per group (see llama_state_pipe_groups), and the group loop stays the caller's: a group's device
@@ -7629,7 +7827,7 @@ index 2eac967aa..d921f6492 100644
  // LLAMA_STATE_COPY_THREADS: 0 = the pre-r152 path (one plain memcpy per piece), 1 = streaming stores on one
  // thread, N = streaming stores on N threads (default 2).  States below 16 MiB keep the plain copy: the whole copy
  // is then a few hundred us and a thread hand-off costs more than it saves.
-@@ -4866,6 +4865,7 @@ struct llama_state_copy_job {
+@@ -4866,6 +4945,7 @@ struct llama_state_copy_job {
  // (~100 MB/s) against 21.9/38.9 ms for the same bytes over the host path.  Queue one band of pieces through the
  // context's pinned state stage and synchronize once per band instead: 14.7/17.2 ms, i.e. 150x, and the
  // single-device arm (which copies on the device and never reaches this) is unchanged at 3.0/3.2 ms.
@@ -7637,7 +7835,7 @@ index 2eac967aa..d921f6492 100644
  // STAGE_MIB=0 which is the A/B arm).
  static bool llama_state_copy_staged(llama_context * lctx, const std::vector<llama_state_copy_job> & jobs) {
      static const size_t band_max = [] {
-@@ -4946,6 +4946,7 @@ static bool llama_state_copy_window_ok(const ggml_tensor * t, size_t off, size_t
+@@ -4946,6 +5026,7 @@ static bool llama_state_copy_window_ok(const ggml_tensor * t, size_t off, size_t
  }
  
  // whether a copy into `buf` has to be staged: the destination cannot copy on device (the meta backend), so
@@ -7645,7 +7843,7 @@ index 2eac967aa..d921f6492 100644
  static bool llama_state_copy_bounces(ggml_backend_buffer_t buf) {
      ggml_backend_dev_t dev = buf != nullptr ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
      return dev != nullptr && ggml_backend_dev_is_meta(dev);
-@@ -6735,7 +6736,6 @@ llama_context_params llama_context_default_params() {
+@@ -6735,7 +6816,6 @@ llama_context_params llama_context_default_params() {
          /*.n_ubatch                    =*/ 512,
          /*.n_seq_max                   =*/ 1,
          /*.n_rs_seq                    =*/ 0,
@@ -7654,7 +7852,7 @@ index 2eac967aa..d921f6492 100644
          /*.n_outputs_max_per_seq       =*/ 1,
          /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 71d15055c..082361525 100644
+index 71d15055c..ba6bee804 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -366,11 +366,12 @@ public:
@@ -7672,6 +7870,37 @@ index 71d15055c..082361525 100644
      uint32_t verify_batch_width() const;
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+@@ -406,6 +407,30 @@ private:
+     // swap the second scheduler (and its graph-reuse state) in or out of `sched`, creating it on first use
+     void sched_alt_select(bool alt);
+ 
++    // The Meta backend keeps, per (buffer, view slot), a rotating pair of view containers, and a graph must be
++    // built AND resolved under the same slot (see `g_meta_view_slot` in ggml-backend-meta.cpp).  Each CONTEXT
++    // owns a pair -- `meta_slot_base` and `meta_slot_base + 1` -- from a process-wide counter assigned once at
++    // construction, so the identity is a context and never a role: a target plus a drafter is two contexts, and
++    // a role-derived slot (`alt ? 1 : 0`) makes them share one pair.  `alt` picks which of the pair: this
++    // context's main scheduler or its second one.
++    //
++    // Contract: a llama_context is never inside two graphs at once, so its two slots suffice; what must be
++    // unique per context is the SLOT IDENTITY.  Bound on every path that can build, reserve or resolve a graph,
++    // on the thread that does it (`sched_reserve`, `sched_alt_select`, `graph_compute`).
++    //
++    // `LLAMA_META_VIEW_SLOT_ROLE=1` is the BUG-REPRODUCTION arm (a diagnostic, never a configuration): it posts
++    // the pre-fix role-derived slot (`alt ? 1 : 0`), which makes a target and its draft share one pair again, so
++    // a gate can prove its own arm is not vacuous without holding a pre-fix build (`scripts/gate-meta-slot.sh`).
++    int  meta_slot_pair = -1;   // the pair this context holds, -1 before/after the holding
++    int  meta_slot_base = 0;    // = 2 * meta_slot_pair, i.e. the context's two view slots
++    void meta_bind_view_slot(bool alt) const {
++        static const bool role_slot = [] {
++            const char * e = getenv("LLAMA_META_VIEW_SLOT_ROLE");
++            return e != nullptr && atoi(e) != 0;
++        }();
++        ggml_backend_meta_set_view_slot(role_slot ? (alt ? 1 : 0) : meta_slot_base + (alt ? 1 : 0));
++    }
++
+     // whether this ubatch is the draft context's second graph (the draft step) rather than its ingest /
+     // KV-injection graph; the batch kind, not `n_outputs`, is the discriminator for DFlash/DFlash2
+     bool sched_alt_for(const llama_ubatch & ubatch) const;
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
 index 5f824e259..b3c6a00c1 100644
 --- a/src/llama-cparams.h

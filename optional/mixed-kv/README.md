@@ -8,9 +8,17 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `4512c4d31bef1a69243bfad7a404a31e480de85e207931368cee0ae1689ceb02` (the current cut; every earlier cut is
+  `38391491fa527fc8c21d2b540f3c364108653b8a5bc249166fe23f73f56be33c` (the current cut; every earlier cut is
   recorded below)
-* **r422 re-cut verification (current)**: applies strictly at the **r422** default tree
+* **r424 re-cut verification (current)**: applies strictly at the **r424** default tree
+  `7e6c4de5edbc080c935ba50b3094b1a198f4260c` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
+  tip `d3f15dad0`, base `81a22ceb7`), sha256 `38391491fa527fc8c21d2b540f3c364108653b8a5bc249166fe23f73f56be33c`,
+  producing tree `01c9b1f31e8dec797e852a09d97b82dec4ccbd33` alone and
+  `894a3d3f5dbcafddadaed31bb2ff4480b52924bb` cumulative with `0100` (`scripts/validate-set.sh` check 8 on both; gate
+  47 was not re-run on this cut -- r424 is a Meta-backend view-slot fix in `src/llama-context*` and
+  `ggml-backend-meta.cpp`, which this artifact's hunks do not touch, so the r422 PASS carries).  A mechanical re-cut:
+  the patch applied strictly and unchanged in content.
+* **r422 re-cut verification (superseded by r424)**: applies strictly at the **r422** default tree
   `17c83014b56261e5d1f5eb7f5c509fb5f55e4de1` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
   tip `52122ad41`, base `81a22ceb7`), sha256 `4512c4d31bef1a69243bfad7a404a31e480de85e207931368cee0ae1689ceb02`,
   producing tree `211d4141d2b7a7cf4b6deb1c17243c881a865a8f` alone and
