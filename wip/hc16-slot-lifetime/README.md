@@ -1,8 +1,10 @@
 # MMB HC16 — the BF16 producer slot's lifetime on qwen4exp/gfx1151
 
-**Status: OPEN — opened 2026-12-04, after r425.  Nothing here is implemented.  HC16 is OFF by default on RDNA3_5
-(`GGML_CUDA_MMB_HC16=1` opts into the old arm) and must stay off until this campaign turns the gate into a positive
-oracle.**
+**Status: ROOT-CAUSED AND FIXED IN THE WORKING TREE (2026-12-04, `r426`), PENDING PROMOTION.  The defect is a
+producer that publishes its BF16 producer slot and does not fill it (the plain-UNARY *strided* kernel); the fix is
+`ggml/src/ggml-cuda/unary.cu` only, plus a DIAGNOSTIC fault hook so the gate stays a positive oracle.  HC16 stays
+**OFF by default** — not because of the defect (which is gone) but by the maintainer's ruling that a
+divergent-numerics arm is never a default; see §9.6.  `GGML_CUDA_MMB_HC16=1` is now a coherent opt-in.**
 
 This is a **self-contained handover**: a new session can start from this file.  The defect is real, reproduced, and
 already kept out of the shipped default by r425; the work here is the *real* fix that lets the ~6 % prefill win be
@@ -239,3 +241,154 @@ The r425 release commit is `c3d56067` (the tip correction) on top of `a81627e6` 
 - **`DIAGNOSTIC.md` §10** — `GGML_CUDA_MMB_HC16` (off on RDNA3_5; `=1` is the old arm).
 - **`MANIFESTS.md` gate 54**, **`scripts/README.md`** — the gate and its refusal.
 - **`WORKLOG.md` 261204.008** — the release entry; `261204.009` — this campaign opened.
+
+---
+
+# 9 RESULT — the campaign's outcome (2026-12-04, `r426` work session)
+
+## 9.1 What the instrumented build showed (§5 Step 1 was built and run)
+
+A temporary census (`GGML_CUDA_MMB_HC16_TRACE=1`: every mark, every `slot_reserve`/`reserve_auto`, every lookup
+miss, every consumer's `w16`/`x16` choice, and a generic "does this node read a BF16-only tensor's F32" sweep over
+the dispatch) was run on the canonical 5.3K chat.  **Every consumer HIT its slot; no lookup missed, no marked
+tensor was converted from a dead F32, and no node read a marked tensor's F32 through an unknown path.**  So §3's
+"consumer reads an unwritten slot" was right, but its stated form — a mark/lifetime mismatch at the *elision* — was
+not: the elision was consistent.  The campaign's hypothesis list (Step 1 items 1-5) does not contain the actual
+defect, which is why the bisect below, not the trace, localised it.
+
+## 9.2 The bisect that localised it (Step 3, by mark kind and producer op)
+
+Ask the *same* question the trace could not: does the corruption need the F32 elision at all?  A temporary
+`GGML_CUDA_MMB_HC16_MARK_OPS=<op>` filter and a `_NOELIDE` / `_NO_ACT` switch answered it on the 5268-token chat:
+
+| arm | text |
+|---|---|
+| `GGML_CUDA_MMB_HC16=0` | coherent, sha `8e0ebf8cde80` |
+| HC16 on, everything marked | **64 x `3`**, sha `32729886f35d` |
+| HC16 on, **`_NOELIDE=1`** (BF16 copies written, F32 always kept) | **64 x `3`** — the elision is NOT needed |
+| HC16 on, step-3 pass disabled (`_NO_ACT=1`) | coherent, sha `8e0ebf8cde80` |
+| `_NOELIDE=1 MARK_OPS=MUL` (xn, `attn_gated`) | coherent |
+| `_NOELIDE=1 MARK_OPS=DSV4_HC_PRE` (the mixed stream) | coherent |
+| `_NOELIDE=1 MARK_OPS=UNARY` (the silu activation) | **64 x `3`** |
+
+So the defect is in the **copy** path, in the **UNARY producer**.  (The earlier per-arm filter readings that all
+corrupted were a bug in the filter: it gated only the `bf16_only` branch, so every arm still marked copies.)
+
+## 9.3 Root cause — a producer that publishes a slot and never fills it
+
+`ggml_cuda_op_unary` reserves the producer slot (`ggml_cuda_mmb_reserve_auto`, which registers `(root, data, n)` in
+the slot) and then launches one of two kernels:
+
+* `unary_op_kernel` (contiguous source) — took `dst16`/`store_f32` and wrote the BF16 side copy;
+* `unary_op_kernel_strided` (**arbitrary striding**) — took neither, and wrote the F32 output unconditionally.
+
+The strided path therefore published a slot whose buffer was never written, and the consumer GEMM
+(`mmb_bf16_activation`, which matches `(root, data, n)`) read that slot instead of converting the F32.  That is
+uninitialised memory, and it is answer-changing for the whole layer.
+
+It is not re-base damage to the *marking* code: upstream PR **#29781** (2026-10-08, "support arbitrary striding for
+unary ops") split the unary kernels, and the delivery's HC16 producer support — written against the older single
+kernel — was only ever wired into the contiguous one.  It became *reachable* when the qwen4exp converter started
+emitting the merged `hc_down|hc_inject` tensor (upstream **#31028**): `build_hc_mix` then builds
+`lo = ggml_view_2d(lo_inject, n_lo, nt, lo_inject->nb[1], 0)` — a **strided row view** — and `lo = ggml_silu(...)`
+is the HC gate GEMM's activation.  On a merged-layout GGUF the silu is strided on **every** prefill, which is why
+the r425 arm corrupted for any prompt at or above `mmb_min_t` (512) and not below it.
+
+## 9.4 The fix (working tree, not yet in `patches/`)
+
+`ggml/src/ggml-cuda/unary.cu` only:
+
+* `unary_op_kernel_strided` takes `uint16_t * dst16, bool store_f32` and performs the same
+  `if (store_f32) dst[i] = …; if (dst16) dst16[i] = unary_f2bf(v);` as the contiguous kernel — correct because a
+  strided *source* still has a **linear** destination, so the copy's element order is the tensor's own;
+* `unary_cuda_strided` forwards both, and `ggml_cuda_op_unary`'s strided branch passes them for F16/BF16/F32;
+* a DIAGNOSTIC hook `GGML_CUDA_MMB_HC16_SKIP_FILL` (strided path only) passes `dst16 = nullptr` after the slot was
+  reserved — the pre-r426 behaviour on purpose — so the gate keeps a non-vacuity control on a fixed build
+  (`DIAGNOSTIC.md` §10; the precedent is `MOE_EXPERT_TAKEOVER_FAULT`).
+
+**Neutral when HC16 is off**: with no mark, `dst16 == nullptr` and `store_f32 == true`, so the kernel stores exactly
+what it stored before.  Verified: Qwen3.5-4B Q8_0, greedy 32 tokens, pre-fix binary vs fixed binary → identical
+text.
+
+**Sibling audit (the same "publish but do not fill" class).**  Every other slot/cache producer was read:
+`norm.cu` fused rms_norm+mul (writes `dst16c`, honours `store_f32`), `norm.cu`'s `dsv4_hc_post_rms_f32` (writes,
+honours), `unary.cu`'s fused unary+mul (`unary_gated_op_kernel`, writes), `unary.cu`'s fused scale+unary (asserts a
+contiguous source, writes), `hyperconn.cu`'s combine+norm (both kernel variants write `xh`), `dsv4-hc.cu`'s pre
+(writes), and the `bf16_src1_cache` producers `ggml-cuda.cu:8567` (filled when `src1_bf16_new`), `norm.cu` and
+`hyperconn.cu` (same kernels).  No second hole.  **`ggml_cuda_op_unary`'s strided branch was the only one.**
+
+## 9.5 Verification (all on gfx1151, the fixed build)
+
+| check | result |
+|---|---|
+| `gate-mmb-hc16.sh` re-cut (`wip/hc16-slot-lifetime/gate-mmb-hc16.recut.sh`) | **PASS** — default 226 chars coherent; `=1` 226 chars coherent, sha `8e0ebf8cde80` **identical to default**; fault arm 64 x `3` (non-vacuity); short raw 408 tokens coherent |
+| 73,466-token raw prompt | coherent with `=1` (was 64 x `3`); text differs from `=0` — the numeric arm, see §9.6 |
+| prefill-logit KLD, pinned qwen4exp point (ctx 512, wikitext, base PPL 6.49) | HC16 vs `=0`: mean KLD **0.019428**, same-top-p **94.382 %**; the same-point `-ub 256` control reads 0.029113 / 93.176 % |
+| prefill-logit KLD, ctx 1024 (PPL 6.97) | HC16 vs `=0`: **0.015575 / 95.259 %**; a **genuine** same-kernel control (`-ub 1024` vs `-ub 512`, MMB on in both) reads **0.012270 / 95.886 %** |
+| **the oracle**: HC16 vs the F32 stream rounded to BF16 *in-register* with the same RNE helper | **mean KLD 0.000000, same-top-p 100.000 %** |
+| neutrality with HC16 off (Qwen3.5-4B, greedy 32, pre-fix vs fixed binary) | identical text |
+
+The oracle is the load-bearing one: the pre op was temporarily made to read the F32 `xn` and round it with
+`dsv4_f2bf` (the same RNE helper the producers use, and all four producer helpers — `norm_f2bf`, `unary_f2bf`,
+`hc_f2bf32`, `dsv4_f2bf` — are byte-identical to `mmb_f2bf`).  Reading the producer's pre-rounded copy is
+**bit-identical** to that.  So the machinery (buffer, index order, rounding, consumer arithmetic) is exact and
+HC16's whole numerical effect is **one RNE BF16 rounding of the `xn` stream** — nothing else.
+
+## 9.6 Numerics verdict and the standing decision
+
+* The divergence is **not larger than the rounding implies**: 0.000000 against the in-register-rounding oracle.
+* Its *magnitude at a point* is the point's: at ctx 1024 a benign same-kernel ubatch change (1024 vs 512) reads
+  0.012270 / 95.886 %, i.e. HC16 is +0.0033 in mean KLD and *better* on top-p; at ctx 512 the `-ub 256` control is
+  contaminated (256 < `mmb_min_t` drops MMB entirely) and cannot calibrate anything.
+* **Maintainer's ruling (2026-12-04): a feature whose numerics are strongly divergent is never a default**, however
+  good the speed-up.  So `mmb_arch_cfg.hc16` **stays 0 on every arch**; the fix ships so that the *opt-in* arm is
+  coherent, and consumers who choose it get the documented numeric cost.
+
+Measured cost of the opt-in (gfx1151, Qwen4-35B-A3B Q8_0, prompt eval, interleaved pairs):
+
+| arm | 557 tok | ~2100 tok | 5268 tok | 73,466 tok |
+|---|---|---|---|---|
+| HC16 `=0` (shipped) | 1002.2 / 998.4 | 1234.4 / 1065.8 | 1315.0 / 1260.0 | 1392.0 / 1392.3 |
+| HC16 `=1` (fixed, full) | 1000.3 / 1019.1 | 1243.0 / 1259.9 | 1404.0 / 1388.7 | 1456.6 / 1450.9 |
+| delta | +0.9 % (noise) | noisy | **+8.5 %** | **+4.4 %** |
+
+and, at 73K, the split of that +4.4 %: the **bit-identical** variant (BF16 copies kept, `dsv4_hc_pre` reads the F32
+`xn`) is 1402.6 / 1404.9 → **+0.8 % over `=0`**, so the pre op's BF16 read is worth **+3.6 %**.  A consumer who
+wants coherence-with-`=0` numerics rather than speed has no shipped switch for that split today; if it is ever
+wanted, `GGML_CUDA_MMB_HC16_PRE_F32` (the measurement knob this session used) is the shape of it.
+
+## 9.7 RDNA3 / other arches
+
+The hole is in **arch-neutral code** (the shared unary producer), but no non-RDNA3_5 configuration reaches it today:
+every marking pass that can mark a **UNARY** tensor is gated on
+`GGML_CUDA_MMB_HC16 && GGML_CUDA_CC_IS_RDNA3_5`, and `hc16` is 0 on RDNA4 and on RDNA3_0.  `BLK16`/`RES16`/`DOWN16`
+mark MUL/reduction/GEMM outputs, never a unary.  So the same *class* could only appear on another arch if a future
+pass marks a unary (or another producer gains a fallback path like the strided one) — the sibling audit in §9.4 is
+the list to re-run at that point.  **No gfx1100 is present on this box**, so an RDNA3_0 arm could not be run here;
+the fix itself needs no arch validation (with HC16 off it is bit-identical by construction, and verified).
+
+## 9.8 What remains (Step 5, needs the maintainer's go-ahead)
+
+1. amend the block that owns `unary.cu`'s HC16 producer support with §9.4 (a block amendment, **no new block**);
+2. install `wip/hc16-slot-lifetime/gate-mmb-hc16.recut.sh` as `scripts/gate-mmb-hc16.sh` **in the same change**
+   (the current gate would fail on the fixed tree, because it still requires `=1` to corrupt);
+3. `DIAGNOSTIC.md` §10 (`GGML_CUDA_MMB_HC16_SKIP_FILL`), `MANIFESTS.md` gate 54, `scripts/README.md`,
+   `patches/README.md` block note, `INVARIANTS.md` (the fact), `TODO.md` #427 (close), `WORKLOG.md`;
+4. `scripts/make-patches.sh`, `scripts/make-release.sh`, `scripts/validate-set.sh`.
+
+## 9.9 Three gate/coverage findings from this session (record them at promotion)
+
+1. **`gate-prefill-logits.sh` cannot see the F32 elision.**  It runs `llama-perplexity` with `--kl-divergence`, so
+   the scheduler passes an eval callback and `elide_f32` is false (`ggml-cuda.cu`: `params == nullptr ||
+   !params->has_eval_callback`): every HC16 mark downgrades to the *copy* form.  The gate therefore measures the
+   copy path only.  That is fine for a precision question (the copies are exact, §9.5) but it means a future
+   *elision* defect would pass the prefill-logit gate — the coherence/text gates are the only ones that reach it.
+   Worth a `TODO` row rather than a gate change: an elision oracle needs a build without an eval callback.
+2. **A `--control-ub 256` control is not a same-kernel control for an MMB change.**  `mmb_min_t` is 512, so
+   `-ub 256` runs a *different kernel family* (rocBLAS/MMVF): at ctx 512 the "control" reads 0.029113 / 93.176 %,
+   which is MMB-off's divergence (0.029115 / 93.422 %), not a reordering.  A genuine control for an MMB arm must
+   keep `T >= mmb_min_t` in both arms — `--ctx 1024 --control-ub 512` is the shape that works here.
+3. **`GGML_CUDA_MMB_HC16=1` on a non-RDNA3_5 device is inert**, by two independent gates (the marking passes
+   require `GGML_CUDA_CC_IS_RDNA3_5`), so the only cross-arch effect of `hc16` there is a wasted slot-1
+   allocation in the `K == 320 && M == 10240` branch.  That is why the r431 corruption cannot be an RDNA3_0/RDNA4
+   report, and why an RDNA3 report must be a different mechanism.
