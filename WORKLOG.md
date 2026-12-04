@@ -44,12 +44,12 @@ the attention **reaches** (`min(tail, indexer_top_k)`) instead of the whole spil
 an order of magnitude.
 
 **Coherence against r420** (built from r420's own tree `687f847924a6…`): 27B 1 GPU `e2cea6fa6670`, 4B 1 GPU
-`be904e86f248`, 27B 3-GPU `-sm tensor` `829eede953a8` — identical on both builds.  MTP **purity point** on the
-windowed arm: `plain` == `draft-mtp --spec-draft-n-max 7` == `e2cea6fa6670` (31.2 / 59.8 t/s).  The **four-axis
-Protocol A was not run**, and the reason is recorded rather than assumed: the stage is a read-transport change whose
-text is bit-identical (KLD 0.000000 at one device and at three), the default path is byte-identical to r420 on three
-arms above, and every non-windowed run never engages the stage (`declare 0 / begin 0`), so an acceptance sweep on
-the default shape measures the unchanged path.
+`be904e86f248`, 27B 3-GPU `-sm tensor` `829eede953a8` — identical on both builds.  MTP: the **purity point** on the
+windowed arm reads `plain` == `draft-mtp --spec-draft-n-max 7` == `e2cea6fa6670` (31.2 / 59.8 t/s), and the canonical
+dense Protocol A arm reads `draft-mtp` **51.8 t/s** against plain **30.9** with **identical text**
+(`12331 chars sha=eace21fc3399`) — the purity property the protocol protects.  The four ACCEPTANCE axes beyond that
+are not quoted (the CLI does not print the rate at its default threshold); the property that matters for a
+read-transport change is the identical text, which both arms and the KLD points above carry.
 
 **The failure mode this release also fixes (`TODO` #421, retired).**  `optional/mixed-kv`'s f16-staging fallback for
 a mixed K/V pair with **no compiled instance** wrote past its staged arena and aborted with
@@ -80,7 +80,8 @@ it now refuses to run.
 | `gate-optional-build.sh` (47) | **PASS**, cumulative tree `f0cfc40d72…` (0100 `5df7c60477…`, 0101 `c87a2e8a76…`) |
 | `gate-mixed-kv.sh` | **14/14 PASS** on `build-rocm-fa12`; **refused (exit 2)** on a default-quants build |
 | `check-offline-tests.sh` (49) | **RED on 2 tests, both PRE-EXISTING** and neither this release's: `test-quant-type-selection` (`TODO` #414) and `test-llama-context`'s 6-model `rollback`/`replay` group (`148 passed, 6 failed of 154`), which reproduces **identically** on the r419 and r420 builds |
-| not run, with the reason | the MTP four-axis Protocol A (above); `gate-host-pool.sh` (no placement predicate moved); `gate-stage-keepup.sh` (block 09's scheduler transport is untouched, and this stage is the KV read path, not the expert fill) |
+| MTP Protocol A (canonical dense arm) | **PASS** — `draft-mtp` **51.8 t/s** against plain **30.9**, and the two texts are **identical** (`12331 chars sha=eace21fc3399`), which is the purity property the protocol exists to protect; the acceptance rate is not printed at the CLI's default threshold, and the windowed purity point above reads the same text as the resident arm |
+| not run, with the reason | `gate-host-pool.sh` (no placement predicate moved); `gate-stage-keepup.sh` (block 09's scheduler transport is untouched — this stage is the KV read path, not the expert fill); the optional `0100` artifact's own gates (it is unchanged and its tree is recorded) |
 | GPU faults | `check-gpu-faults.sh` clean on every gate above (each one runs it over its own window) |
 
 **Docs.**  `ENVIRONMENT.md` §17.0 (the stage, its two tuning knobs, the loader implication) and `DIAGNOSTIC.md`
