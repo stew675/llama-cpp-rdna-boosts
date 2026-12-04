@@ -17,6 +17,32 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261204.003 (r422 published) — tag, four assets, both CI runs green, the fork tip read back, the worker's 6/6 image tags on this release's digest, and both issues answered and closed
+
+**Published `v18-81a22ceb7-r422`** (tree `17c83014b56261e5d1f5eb7f5c509fb5f55e4de1`, default tip
+`52122ad4111e2bf2148b77beda4c11724e985893`):
+
+* Tag pushed; the `Release patch set` workflow completed in **23 s** and attached the four assets
+  (`rdna-boosts-all.patch` sha256 `5e4568beb652c609f0c1b28797438188081d64c7bf127c5c870d52b06a6aad21`, matching
+  `release.json`; `patches.tar.gz`, `release.json`, `SHA256SUMS`).
+* `Validate delivery set` green on **both** `main` and the tag (1 m 52 s / 2 m 44 s) -- tier 1 re-ran the strict
+  apply on a fresh tarball, the Windows lints (with this release's mlock rule), the credit register (31 handles,
+  67 rows) and the file-set reconciliation.
+* **Fork branch read back**: `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
+  `52122ad4111e2bf2148b77beda4c11724e985893` = `release.json.tip`.  `scripts/fork-refresh.sh --build --gates --push
+  --yes` re-cut it from `81a22ceb7`, matched the tree, and re-ran the build, the shlib symbol check (16/16), the
+  coherence arm (4B `1c5d32ac537d`) and the prefill-logit gate (**0.000000 / 100.000 %**, kernel journal clean)
+  before the force-with-lease push.
+* **Container images published off-host** by the `radiance` watcher (picked the tag up on its 07:10 poll and pushed
+  at 07:15:39), and **verified to resolve**: `build-containers.sh --verify-only` reads **6/6 tags PRESENT** at one
+  digest, `sha256:8fafedb8ffeb`, with every moving tag (`full-rocm-10.2`, `rocm-10.2`, `latest`) carrying this
+  release and so moved off r421's `c169b1a181a1`.
+* **GitHub issues #425 (@icocoon) and #426 (@GoldenLeafBird)** answered with the diagnosis and the fix, then closed
+  as completed.  Both replies name the tag to rebuild from, state plainly that no Windows runner exists here (so
+  their build is the confirmation), and ask for the trace if anything else stops the compiler.
+
+No TODO row was filed: both fixes are complete in this release and nothing is owed on either.
+
 ## 261204.002 (release `v18-81a22ceb7-r422`) — two Windows-only defects fixed and the lint that should have caught one of them: an ordinal fed to a table-position accessor (GitHub issue #425), and a `mlock` whose gate sat on the `munmap` below it (GitHub issue #426)
 
 **What ships.**  Two Windows-only fixes, both unreachable in a Linux build, cut into the blocks that own the
