@@ -25,6 +25,14 @@
 #   is why this is a reviewable lint and not a compiler.  Comments and literals are stripped first, so a
 #   documented `close(fd)` is not a finding.
 #
+#   The mmap family is in the call list for the same reason as `close` (GitHub issue #426): r421's
+#   `LLAMA_KV_STAGE_MLOCK` block grew an `mlock()` in `ggml-cuda.cu`'s stage-mirror growth path with the
+#   `#if defined(__linux__)` sitting on the `munmap` fallback BELOW it instead of around it, and the tree
+#   shipped through r421 without this lint saying a word -- `mlock`/`munlock`/`madvise` were simply not in
+#   the list, so the only detector was a reporter's Windows build log.  Everything `<sys/mman.h>` declares
+#   that a delivery line could call is now listed; the guard belongs on the OS (`__linux__`), never on the
+#   macro a header declares (the r342 moved-include rule).
+#
 #   It also rejects a POSIX-only TYPE name (`ssize_t`) on a Windows-compiled line, which the call list
 #   cannot carry: `(ssize_t) first` is a type in a cast, not a function, and the MSVC/UCRT headers never
 #   declare it (PR #352: block 17's state-move VERIFY printed `%zd` through it in llama-context.cpp, and
@@ -288,6 +296,10 @@ POSIX = (
     "posix_memalign", "posix_fadvise", "posix_fallocate", "fallocate", "copy_file_range",
     "ftruncate", "mkstemp", "symlink", "readlink", "sysconf", "getpid", "dlopen", "dlsym",
     "mmap", "munmap", "usleep",
+    # the raw-mapping family beside mmap: `mlock`/`munlock`/`madvise` are POSIX and a `#if defined(__linux__)`
+    # is the only correct guard for them (GitHub issue #426, see the header).
+    "mlock", "munlock", "mlock2", "mlockall", "munlockall",
+    "madvise", "mprotect", "msync", "mincore",
     # the environment pair: the MSVC CRT (clang-cl under the Windows HIP SDK) has neither, only
     # `_putenv`/`_putenv_s`/`getenv`.  r279's `tests/test-llama-archs.cpp` used these ungated and broke a
     # Windows build of the tests (PR #310).  `putenv` is POSIX too (MSVC's is the deprecated `_putenv`).
@@ -306,6 +318,19 @@ NON_WINDOWS_MACROS = {
     "_POSIX_VERSION", "_POSIX_MAPPED_FILES", "_POSIX_C_SOURCE", "_GNU_SOURCE", "__USE_MISC",
 }
 WINDOWS_MACROS = {"_WIN32", "_WIN64", "_MSC_VER", "__MINGW32__", "__MINGW64__", "_WIN32_WINNT"}
+
+
+def is_non_windows_macro(name):
+    """Is `name` a platform macro that is false under `_WIN32`?
+
+    The `_POSIX_*` option-group family (declared by <unistd.h> on POSIX and by nothing on Windows) is matched
+    by PREFIX rather than enumerated: the enumerated list kept losing members, and a lost member makes a
+    POSIX call behind that guard look Windows-compiled -- a FALSE FINDING, the direction that costs a review
+    and invites someone to "fix" the list wrongly.  `_POSIX_MEMLOCK_RANGE` was exactly that: once `mlock`
+    joined the call list it reported upstream's own guarded `mlock(addr_l, size_l)` in src/llama-mmap.cpp as
+    a delivery defect.  Keep the explicit set for the non-`_POSIX_` names.
+    """
+    return name in NON_WINDOWS_MACROS or name.startswith("_POSIX_")
 
 T, F, U = True, False, None
 
@@ -483,7 +508,7 @@ class Parser:
                 return T
             if val in WINDOWS_MACROS:
                 return T if self.win else F
-            if val in NON_WINDOWS_MACROS:
+            if is_non_windows_macro(val):
                 return F if self.win else U
             return U
         if kind == "num":
@@ -496,7 +521,7 @@ class Parser:
                 return self.macros[val]
             if val in WINDOWS_MACROS:
                 return T if self.win else F
-            if val in NON_WINDOWS_MACROS:
+            if is_non_windows_macro(val):
                 return F if self.win else U
             return U
         return U

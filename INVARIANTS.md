@@ -2126,3 +2126,52 @@ Record: this entry; `GREEDY-PURITY.md` §118; `WORKLOG.md` 261203.012; `patches/
 6. **The dense 27B is measured at `-ub`/`-b` 1024** (the maintainer's ruling, 2026-12-04): a wider ubatch buys nothing on that model and only eats VRAM.  The `-ub/-b 4096` in `wip`-era harness commands is the **Flash-Next** prefill pin (its prefill is 938 t/s at `ub 512` and 2321 at 8192), not a 27B one — do not carry it across.
 
 Record: this entry; `patches/README.md` blocks `0012`/`0014`; `DIAGNOSTIC.md` §17.0; `ENVIRONMENT.md` §17.0; the archived campaign `archive/work/adaptive-kv-stream-comparison/` (`PROGRESS.md` §S2-S4, `gpu-multi/README.md`); `INVARIANTS.md` r383 (why an op-level instrument is owed for a transport change).
+
+## r422 (2026-12-04, GitHub issues #425 and #426, release r422) — a runtime ORDINAL is not a table POSITION, so `wddm_luid` must not be translated; and a guard on the `munmap` below is not a guard on the `mlock` above
+
+Two Windows-only reports against r420/r421, both from a one-arch `GPU_TARGETS=gfx1100` HIP source build on a box whose
+iGPU (gfx1036) is `ROCm0` and whose card (gfx1100) is `ROCm1`.
+
+1. **The per-arch device-table filter (r401) is not the defect, and it stays.**  A one-arch build carries
+   `GGML_CUDA_DEVICE_ARCHES` and `ggml_cuda_init()` drops the devices it has no kernels for, which is correct: serving
+   gfx1036 from a gfx1100-only library is `ROCm error: invalid kernel file`.  The report's `--list-devices` abort is a
+   *second* failure layered on top of it, and it is Windows-only, which is why no Linux arm (including this box's own
+   iGPU, enumerated LAST so the filter is the identity) could see it.
+2. **r410's sweep had one site backwards.**  That change translated ten places from table position to runtime ordinal.
+   `wddm_luid()` was not one of them: both of its callers read their id from `hipGetDevice()`, i.e. an ORDINAL already,
+   and r410 pushed it through `ggml_cuda_get_physical_device()` (which maps a POSITION).  On a one-entry filtered table
+   the ordinal 1 becomes the argument to that function's `GGML_ASSERT(device >= 0 && device < info.device_count)` and the
+   process aborts.  `cudaMemGetInfo` is `ggml_hip_mem_get_info` on Windows and reaches it, so the abort took out
+   `--list-devices` AND every model load (issue #425's two repros, one cause).
+3. **Translate only in the direction the value came from.**  There are two accessors and no others: `ggml_cuda_get_device()`
+   maps ordinal -> position (r410), `ggml_cuda_get_physical_device()` maps position -> ordinal, and a value that is
+   *already* a runtime ordinal (anything from `hipGetDevice`/`cudaGetDevice`) is passed through UNCHANGED.  A site that
+   holds an ordinal needs no help; "add the translation" is only correct at a site that holds a position.
+4. **Issue #426: a guard on the failure path is not a guard on the call.**  Block `0014`'s `LLAMA_KV_STAGE_MLOCK` block
+   sat inside `if (!hostalloc)` with `#if defined(__linux__)` on the `munmap` fallback *below* it, so `mlock`/`strerror`/
+   `errno` compiled on Windows (where this file includes `<cerrno>`/`<cstring>`/`<sys/mman.h>` only under `!defined(_WIN32)`)
+   and stopped the build.  The correct scope is the whole `!hostalloc` block, the `cudaHostRegister` included: off Linux
+   that branch does not `mmap`, it allocates through `cudaMallocHost`, i.e. exactly the driver-pool buffer the `hostalloc`
+   arm gets -- already pinned and device-mapped, so there is nothing to lock and nothing to register.
+5. **The unguarded `cudaHostRegister` was also a silent disable, not just a redundancy.**  `hipHostRegister` on an
+   already-`hipHostMalloc`ed range is refused, and the grow path returns false on that refusal, so the streamed KV's
+   mirror was never created on Windows.  Both Windows arms now take the driver-pool alias (the `cudaHostGetDevicePointer`
+   fallback to the host pointer) and the release path already matched the allocation (`cudaFreeHost` under the same `#else`).
+6. **The lint that exists for this class could not see it.**  `scripts/check-windows-portability.sh` carried `mmap`/
+   `munmap` but not `mlock`/`munlock`/`madvise`, so the r421 tree scanned clean.  The mmap family is now in its call list,
+   and the `_POSIX_*` option-group macros are matched by PREFIX rather than enumerated: the enumerated set was missing
+   `_POSIX_MEMLOCK_RANGE`, which made upstream's own guarded `mlock` in `src/llama-mmap.cpp` read as a delivery defect the
+   first time it could be reported (a false finding, the direction that costs a review).  Negative control: the script
+   reports exactly `ggml/src/ggml-cuda/ggml-cuda.cu:3779 (mlock)` on the r421 tree and nothing on this one.
+
+**On this tree nothing moves.**  Both edits are unreachable in a Linux build (`wddm-mem.cu` is
+`#if defined(GGML_USE_HIP) && defined(_WIN32)`; the guard's Linux body is the same statements in the same order), so the
+owed evidence is the set's own anchors: dense 4B `1c5d32ac537d` (1 GPU), 27B UD-Q4_K_XL `d45e2221805a` (2 GPU
+`-sm tensor`) and `019844e4b185` (3 GPU `-sm tensor`), all three the recorded values; prefill-logit KLD
+**0.000000 / 100.000 %**; plain == `draft-mtp` on one text.  The Windows behaviour is verified by the reporter's own
+arms (identically-named devices, `--list-devices` exit 0, a decode at the served ordinal) -- there is no Windows runner
+here and this is the class the portability lint can only partly cover.
+
+Record: this entry; `scripts/check-windows-portability.sh` (the mmap family + the `_POSIX_` prefix rule);
+`patches/README.md` blocks `0001`/`0014`; `DIAGNOSTIC.md` §17.0 (`LLAMA_KV_STAGE_MLOCK` is Linux-only); `WORKLOG.md`
+261204.002; GitHub issues #425, #426.

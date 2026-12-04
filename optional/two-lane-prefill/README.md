@@ -1,7 +1,15 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r417` (2026-12-03).**
-r417 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r422` (2026-12-04).**
+r422 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`17c83014b56261e5d1f5eb7f5c509fb5f55e4de1`, default tip `52122ad41`, base `81a22ceb7`): mechanical re-cut at the new
+default tree -- r422 is two Windows-only fixes (GitHub issues #425/#426: the WDDM host helper's ordinal argument and a
+missing `__linux__` guard on block `0014`'s `mlock`), which this artifact's hunks do not touch, so the patch applied
+strictly and only its `ggml-cuda.cu` hunk offsets moved.  sha256
+`f8f72ed09910eaabd7e9326e28df391ba9cd1fd756ceca4e83da1e5be6d36461`; producing tree
+`c79e2bd889061b4a3333c293cbf828a5c07d21b4` alone and `ef60e632738fca0ecd1665cd4cc55cceeac7db41` cumulative with
+`0101` (both re-verified by `scripts/validate-set.sh` check 8 on every run); `scripts/gate-optional-build.sh`
+(gate 47) **PASS** on the cumulative tree in the r422 ladder.  r417 (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `2f4c28f4f1df283207b7f4721e8d9195d684c141`, default tip `f0c40af8`, base `81a22ceb7`): mechanical re-cut at the new
 default tree — the r417 change is the GDN rollback engine (`TODO` #401), which this artifact's hunks do not touch, and
 the patch applied strictly unchanged.  sha256 `318c7c492adf5ecc99f685fdf65a6f04ac217f46afd8f02b4d321bad35014e24`;

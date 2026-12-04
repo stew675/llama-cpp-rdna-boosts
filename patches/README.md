@@ -281,8 +281,19 @@ renumbers the served devices, so on a box whose served device is not ordinal 0 t
 through it; `ggml_cuda_get_physical_device()` stays the inverse and `ggml_cuda_set_device()` the one call that
 translates on the way out.  One library serving the whole visible set is the identity map, so a plain source
 build does not move.  The ten other sites that handed a table position to a runtime call (the p2p enable loop,
-the copy-engine `cdev()`/peer enable, `ncclCommInitAll`, `cudaMemAdvise`, `wddm_luid`) are translated here too.
+the copy-engine `cdev()`/peer enable, `ncclCommInitAll`, `cudaMemAdvise`, `wddm_luid`) are translated here too —
+**except `wddm_luid`, whose argument was already an ordinal; see r422 below, which corrects it.**
 `INVARIANTS.md` r410.
+
+**r422 (GitHub issue #425, [@icocoon](https://github.com/icocoon)): `wddm_luid()` must NOT be translated — its argument is already a runtime ORDINAL,
+and the r410 sweep pushed it through the position->ordinal accessor.**  Both callers read their id from
+`hipGetDevice()`.  On a filtered table (a one-arch source build: the reporter's Windows box has the iGPU gfx1036
+at `ROCm0` and the served gfx1100 at `ROCm1`, so the table has ONE entry whose device 0 is ordinal 1) the ordinal
+1 then reached `ggml_cuda_get_physical_device()`'s bounds assert and the process aborted — on `--list-devices`
+AND on every model load, because `cudaMemGetInfo` is `ggml_hip_mem_get_info` here and calls it.  The fix is to
+pass the ordinal straight to `hipGetDeviceProperties()`; the per-LUID cache stays keyed by ordinal.  The r401
+filter itself is not at fault and stays: a gfx1100-only library that served the iGPU would abort with
+`invalid kernel file` instead.  `INVARIANTS.md` r422.
 
 **r408: a device is named after its PHYSICAL id, not its position in a variant library's filtered table
 (issue #413).**  r401 had each per-arch library renumber the devices it serves from zero, so two libraries in
@@ -957,6 +968,17 @@ the tensor-split per-child fan-out (exact, and a loss everywhere an AR is active
 that read the ring (−0.05 %/−0.1 %, a wash).  A windowed run also **implies `LLAMA_LOAD_ANON_MLOCK=1`** (block
 `0012`): without it a non-mapped `--load-mode` destroys the win (9.4 against 14.3 t/s on the x8 box, the same 0.66
 ratio the x16 box reads), because the loss was the loader's host staging and not the ring.
+
+**r422 (GitHub issue #426, [@GoldenLeafBird](https://github.com/GoldenLeafBird)): the mirror's `mlock` needs `#if defined(__linux__)` AROUND it, not on the `munmap`
+below.**  The pin block sat inside `if (!hostalloc)` with the guard only on the register's failure path, so
+`mlock`/`strerror`/`errno` compiled on Windows, where this file includes `<cerrno>`/`<cstring>`/`<sys/mman.h>`
+only under `!defined(_WIN32)` — `use of undeclared identifier 'mlock'` stopped every Windows HIP build at r421.
+The guard now wraps the whole `!hostalloc` block, `cudaHostRegister` included, because off Linux that branch does
+not `mmap`: it allocates through `cudaMallocHost`, which is the same driver-pool buffer the `LLAMA_KV_STAGE_HOSTALLOC`
+arm gets — pinned and device-mapped already, so there is nothing to lock and nothing to register.  That also
+repairs a silent disable: `hipHostRegister` on an already-registered pool buffer is refused, and the grow path
+declines the mirror on that refusal, so the stage could not be created on Windows at all.  `INVARIANTS.md` r422,
+`DIAGNOSTIC.md` §17.0.
 
 **Notes** all three streamed-KV features are **opt-in and default OFF** since r247 — they are fittability features
 that cost decode where the KV fits, so a default run carries no placement decision.  The pool's residency claims

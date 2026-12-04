@@ -8,8 +8,16 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `4c20d776140dd9c8d1568f1cb5ef6d376ec4b901c089ca1e9069a1dc87fd120a` (the current cut; every earlier cut is
+  `4512c4d31bef1a69243bfad7a404a31e480de85e207931368cee0ae1689ceb02` (the current cut; every earlier cut is
   recorded below)
+* **r422 re-cut verification (current)**: applies strictly at the **r422** default tree
+  `17c83014b56261e5d1f5eb7f5c509fb5f55e4de1` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
+  tip `52122ad41`, base `81a22ceb7`), sha256 `4512c4d31bef1a69243bfad7a404a31e480de85e207931368cee0ae1689ceb02`,
+  producing tree `211d4141d2b7a7cf4b6deb1c17243c881a865a8f` alone and
+  `ef60e632738fca0ecd1665cd4cc55cceeac7db41` cumulative with `0100` (`scripts/validate-set.sh` check 8 and
+  `gate-optional-build.sh` PASS on both).  A mechanical re-cut: r422 is two Windows-only fixes (GitHub issues
+  #425/#426), and only this artifact's `0101-mixed-kv.patch` header line moved with the delivery's patch count;
+  its FA tile hunks are untouched.
 * **r417 re-cut verification (current)**: applies strictly at the **r417** default tree
   `2f4c28f4f1df283207b7f4721e8d9195d684c141` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
   `f0c40af8`, base `81a22ceb7`), sha256 `f470c810522a541962875d76acb1ecc2c4f3e40b1bfb1293288850fe00795525`,
@@ -18,7 +26,7 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
   check 8 on every run).  A mechanical re-cut: r417 replaced the GDN rollback engine (`TODO` #401), which this
   artifact's FA tile hunks do not touch.  `scripts/gate-mixed-kv.sh` and gate 47 were **not** re-run on this cut (the
   artifact's files are untouched by r417); their r411 PASS carries until the next promotion attempt.
-* **r421 re-cut verification (current)**: applies strictly at the **r421** default tree
+* **r421 re-cut verification (superseded by r422)**: applies strictly at the **r421** default tree
   `5f69677874748ab159a062e4f8be76e23220766b` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
   tip `f06ae95414ed9d79`), sha256 `8991f9c39b88dcc7ca33f9f70f483b61fb927eb0644320a651ad0d0704b6aa58`, producing tree
   `c87a2e8a763548eb2ea1dd238ad4eee6f7096d87` alone and `f0cfc40d72c60a9bc4d585f36d91d064abcc208f` cumulative with

@@ -17,6 +17,66 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261204.002 (release `v18-81a22ceb7-r422`) — two Windows-only defects fixed and the lint that should have caught one of them: an ordinal fed to a table-position accessor (GitHub issue #425), and a `mlock` whose gate sat on the `munmap` below it (GitHub issue #426)
+
+**What ships.**  Two Windows-only fixes, both unreachable in a Linux build, cut into the blocks that own the
+code: block **`0001`** (`ggml/src/ggml-cuda/wddm-mem.cu`) and block **`0014`** (`ggml/src/ggml-cuda/ggml-cuda.cu`).
+No kernel, no dispatch, no default moves; tree `17c83014b56261e5d1f5eb7f5c509fb5f55e4de1`, default tip
+`52122ad4111e2bf2148b77beda4c11724e985893`, still 18 official + `0300` + `0301` = **20** default patches.
+
+**#425: `wddm_luid()` was translated in the wrong direction.**  The reporter's box (Windows, iGPU gfx1036 as
+`ROCm0` beside an RX 7900 XTX as `ROCm1`, one-arch `GPU_TARGETS=gfx1100` source build) aborted at
+`GGML_ASSERT(device >= 0 && device < info.device_count)` on `--list-devices` **and** on every model load, and
+pinning `HIP_VISIBLE_DEVICES=1` was the only way to run.  The per-arch device-table filter (r401) is not at fault
+and was left alone: that library has no gfx1036 kernels, so serving the iGPU would abort with
+`invalid kernel file` instead.  What broke is that r410's sweep pushed `wddm_luid()`'s argument through
+`ggml_cuda_get_physical_device()` although both of its callers read the id from `hipGetDevice()`, i.e. it was
+*already* a runtime ordinal; on a one-entry filtered table the ordinal 1 became the assert's argument.  `cudaMemGetInfo`
+is `ggml_hip_mem_get_info` on Windows, which is why the abort reached `--list-devices` and the loader with one cause.
+The ordinal is now passed straight to `hipGetDeviceProperties()`, and the per-LUID cache stays ordinal-keyed.
+
+**#426: the `#if defined(__linux__)` was on the failure path, not on the call.**  Block `0014`'s
+`LLAMA_KV_STAGE_MLOCK` block guarded the `munmap` *below* itself, so `mlock`/`strerror`/`errno` compiled on Windows
+(this file includes `<cerrno>`/`<cstring>`/`<sys/mman.h>` only under `!defined(_WIN32)`) and stopped the build at
+`ggml-cuda.cu:3779`.  The guard now wraps the whole `!hostalloc` block, `cudaHostRegister` included: off Linux that
+branch does not `mmap`, it allocates through `cudaMallocHost`, which is exactly the driver-pool buffer the
+`LLAMA_KV_STAGE_HOSTALLOC` arm gets -- already pinned and device-mapped, so there is nothing to lock and nothing to
+register.  That also repairs a silent disable: `hipHostRegister` on an already-registered pool buffer is refused and
+the grow path declines the mirror on that refusal, so the streamed KV's mirror could never be created on Windows.
+
+**The instrument, because a reporter's build log was the only detector for a second time.**
+`scripts/check-windows-portability.sh` carried `mmap`/`munmap` but not `mlock`/`munlock`/`madvise`, so the r421 tree
+scanned **clean**.  The mmap family is now in its POSIX call list, and the `_POSIX_*` option-group macros are matched
+by prefix instead of enumerated -- the enumerated set lacked `_POSIX_MEMLOCK_RANGE`, which made upstream's own guarded
+`mlock` in `src/llama-mmap.cpp` read as a delivery defect the moment `mlock` could be reported (a false finding, the
+direction that wastes a review).  Negative control: the script reports exactly `ggml-cuda.cu:3779 (mlock)` on the
+r421 tree and nothing on this one; its `--self-test` still passes.
+
+**Verified (this box, gfx1201; both edits are inert in a Linux build, so the arms are the set's anchors).**
+`validate-set.sh` green (strict apply on a fresh tarball, tree, 20 + 2 artifact sha256, Windows lints, credit, file-set
+reconciliation against r420 with **0 unexplained**, block closure 0, system headers); the whole set builds (`all`);
+coherence **4B Q8_0 1 GPU `1c5d32ac537d`** (the recorded anchor), **27B UD-Q4_K_XL 2 GPU `-sm tensor` `d45e2221805a`**
+and **3 GPU `-sm tensor` `019844e4b185`** (both recorded), plain == `draft-mtp` on one text
+(`113 chars 1acb04bd9104`); prefill-logit **mean KLD 0.000000 / same-top-p 100.000 %** with the kernel journal clean;
+`check-gen-docs.sh` and `check-shlib-symbols.sh` (16/16 libraries) green; gate 47 `gate-optional-build.sh` PASS on
+the cumulative optional tree.
+
+**Arch boxes.**  gfx1100 (`fingon`, 7900 XTX, the reporter's arch): the set applies strictly and produces exactly
+the recorded tip/tree, the **whole set builds** with `GGML_CUDA_DEVICE_ARCHES="gfx1100"` (the reporter's build shape),
+`--list-devices` reads `ROCm0: AMD Radeon RX 7900 XTX (gfx1100)` and a 9B Q8_0 arm decodes
+(`101 chars aa6691ba9089`; that box's model set has no 4B/27B-UD, so this arm carries no oracle).  gfx1151 (`halo`):
+the set builds and the 4B anchor reads `1c5d32ac537d`.
+
+**Optional artifacts: mechanical re-cut only.**  Both `01xx` patches were re-cut against the new default tree
+(`0100` sha256 `f8f72ed09910eaabd7e9326e28df391ba9cd1fd756ceca4e83da1e5be6d36461`, alone tree `c79e2bd8…`; `0101`
+sha256 `4512c4d31bef1a69243bfad7a404a31e480de85e207931368cee0ae1689ceb02`, alone tree `211d4141…`; cumulative
+`ef60e632738fca0ecd1665cd4cc55cceeac7db41`), and their hunk bodies are byte-identical to r421's -- only hunk offsets
+moved where block `0014`'s line count changed.  `0101`'s own gate (`gate-mixed-kv.sh`) was not re-run for that reason.
+
+**Record.**  `INVARIANTS.md` r422, `patches/README.md` blocks `0001`/`0014` (and the r410 sentence that named
+`wddm_luid` as translated is corrected there), `DIAGNOSTIC.md` §17.0 (`LLAMA_KV_STAGE_MLOCK` is Linux-only).  Both
+issues answered and closed; nothing was added to `TODO.md` (no follow-up is owed).
+
 ## 261204.001 (release `v18-81a22ceb7-r421`) — the overlapped KV stage folded into blocks `0014`/`0012`, and the mixed-KV fallback that could WEDGE a release now refuses the pair instead of staging it
 
 **What ships.**  The `adaptive-kv-stream-comparison` campaign's staged transport, folded into **block `0014`**

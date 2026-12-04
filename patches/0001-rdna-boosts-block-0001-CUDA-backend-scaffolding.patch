@@ -1,4 +1,4 @@
-From 41a0225eca8e69fdfa5fc6dbb979a8fa9ad4c5f7 Mon Sep 17 00:00:00 2001
+From 247399f525e503351bc5ac02b46c34817e7c67b4 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/19] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -93,7 +93,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/tq.cuh                     |    2 +
  ggml/src/ggml-cuda/vendors/hip.h              |   18 +
  ggml/src/ggml-cuda/vendors/musa.h             |    1 +
- ggml/src/ggml-cuda/wddm-mem.cu                |  267 +
+ ggml/src/ggml-cuda/wddm-mem.cu                |  275 +
  ggml/src/ggml-hip/CMakeLists.txt              |  106 +
  ggml/src/ggml-hip/arch-probe.cpp              |   91 +
  include/llama.h                               |    1 +
@@ -105,7 +105,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-model.h                             |    2 +
  src/models/qwen4exp.cpp                       |    1 +
  tests/test-backend-ops.cpp                    |   12 +
- 100 files changed, 13892 insertions(+), 23 deletions(-)
+ 100 files changed, 13900 insertions(+), 23 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
@@ -16312,10 +16312,10 @@ index 518b99114..166db32ac 100644
  #define cudaLaunchCooperativeKernel musaLaunchCooperativeKernel
 diff --git a/ggml/src/ggml-cuda/wddm-mem.cu b/ggml/src/ggml-cuda/wddm-mem.cu
 new file mode 100644
-index 000000000..671667c19
+index 000000000..ed8bf48f0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/wddm-mem.cu
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,275 @@
 +// Free device memory on Windows (WDDM).
 +//
 +// hipMemGetInfo counts only this process's allocations, so when other processes hold memory on the card it reports more
@@ -16367,7 +16367,8 @@ index 000000000..671667c19
 +    return on;
 +}
 +
-+// the adapter LUID of each HIP device, read once (hipGetDeviceProperties is slow)
++// the adapter LUID of each HIP device, read once (hipGetDeviceProperties is slow).  Keyed by the runtime
++// ORDINAL, which is the index every caller here has (`hipGetDevice()`), not a table position.
 +struct wddm_device {
 +    std::once_flag luid_once;
 +    bool           luid_ok = false;
@@ -16377,12 +16378,19 @@ index 000000000..671667c19
 +
 +wddm_device g_wddm_device[WDDM_MAX_DEVICES];
 +
-+bool wddm_luid(int device, LUID & out) {
-+    wddm_device & d = g_wddm_device[device];
++bool wddm_luid(int ordinal, LUID & out) {
++    wddm_device & d = g_wddm_device[ordinal];
 +    std::call_once(d.luid_once, [&] {
 +        hipDeviceProp_t prop;
-+        // `device` is a TABLE POSITION; hipGetDeviceProperties takes the physical ORDINAL (issue #415)
-+        if (hipGetDeviceProperties(&prop, ggml_cuda_get_physical_device(device)) != hipSuccess) {
++        // `ordinal` is the runtime's own device id (both callers read it from `hipGetDevice()`), which is what
++        // `hipGetDeviceProperties` takes -- so it is passed through UNCHANGED.  It must NOT go through
++        // `ggml_cuda_get_physical_device()`, which maps a TABLE POSITION: this backend's per-arch filter
++        // renumbers the table (a gfx1036 iGPU at ordinal 0 beside a served gfx1100 leaves a ONE-entry table
++        // whose device 0 is ordinal 1), and the ordinal then landed in that function's bounds assert -- aborting
++        // `--list-devices` and every model load on a mixed-arch Windows box, since `cudaMemGetInfo` reaches here
++        // (GitHub issue #425).  On a library that serves the whole visible set the two index spaces coincide and
++        // nothing moves.
++        if (hipGetDeviceProperties(&prop, ordinal) != hipSuccess) {
 +            (void) hipGetLastError();
 +            return;
 +        }
@@ -16394,11 +16402,11 @@ index 000000000..671667c19
 +    return d.luid_ok;
 +}
 +
-+// every process's free memory in the adapter's local segments
-+bool wddm_free(int device, size_t & free_out) {
++// every process's free memory in the adapter's local segments (by runtime ORDINAL)
++bool wddm_free(int ordinal, size_t & free_out) {
 +    const wddm_query_fn query = wddm_query();
 +    LUID luid;
-+    if (query == nullptr || !wddm_luid(device, luid)) {
++    if (query == nullptr || !wddm_luid(ordinal, luid)) {
 +        return false;
 +    }
 +    D3DKMT_QUERYSTATISTICS q = {};
@@ -16437,7 +16445,7 @@ index 000000000..671667c19
 +    if (err != hipSuccess || !wddm_enabled()) {
 +        return err;
 +    }
-+    int device = 0;
++    int device = 0;   // the runtime ORDINAL (not a table position): what `wddm_free` and the log line want
 +    if (hipGetDevice(&device) != hipSuccess) {
 +        return err;
 +    }
@@ -16540,7 +16548,7 @@ index 000000000..671667c19
 +    if (limit_mib    != nullptr) { *limit_mib    = -1; }
 +    if (resident_mib != nullptr) { *resident_mib = -1; }
 +    const wddm_query_fn query = wddm_query();
-+    int device = 0;
++    int device = 0;   // the runtime ORDINAL (not a table position)
 +    if (query == nullptr || hipGetDevice(&device) != hipSuccess) {
 +        return false;
 +    }

@@ -1,4 +1,4 @@
-From a90d3783e3678b5aab1de68b466215020deb96c0 Mon Sep 17 00:00:00 2001
+From 2b26537a15d4d2f66656f3824b40b43d1064d948 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/19] rdna-boosts: block 0014: the streamed KV: the growable
@@ -48,7 +48,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
  ggml/src/ggml-cuda/fattn.cu                   |   51 +-
  ggml/src/ggml-cuda/gdn-conv.cu                |    1 +
- ggml/src/ggml-cuda/ggml-cuda.cu               | 3030 ++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 3034 ++++++++++++++++-
  .../template-instances/generate_cu_files.py   |    1 +
  src/llama-expert-gtt.cpp                      |   66 +
  src/llama-expert-tier.cpp                     |  327 ++
@@ -70,7 +70,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   48 +
  tests/test-speculative-adaptive.cpp           |  236 ++
- 42 files changed, 6906 insertions(+), 82 deletions(-)
+ 42 files changed, 6910 insertions(+), 82 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -3798,7 +3798,7 @@ index 80d804dc9..98899e761 100644
  // the read is ordered ahead of the write inside one thread -- the same order the CPY it replaces would give.  Refusing
  // here is what does NOT work: it leaves the CONCAT fold in place with the snapshot CPY still in the graph, so the store
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index c3d5ae62f..a10edf0be 100644
+index c3d5ae62f..a1bc8e3df 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1833,6 +1833,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -3843,7 +3843,7 @@ index c3d5ae62f..a10edf0be 100644
              ggml_cuda_vmm_region_free(vmm_region);   // unmaps its units and releases the VA
              vmm_region = nullptr;
              return;
-@@ -2976,118 +2997,2652 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -2976,118 +2997,2656 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
  // nullptr when VMM is unavailable, and `alloc_buffer` falls back to the plain device buffer if the driver
  // refuses the reservation, so the plain path is always available.
  
@@ -4378,6 +4378,13 @@ index c3d5ae62f..a10edf0be 100644
 +    }
 +    }
 +#endif
++    // LINUX ONLY, and so is the `cudaHostRegister` beside it: `mlock`/`munlock` are POSIX, and this file
++    // includes `<cerrno>`, `<cstring>` and `<sys/mman.h>` under `!defined(_WIN32)`, so an unguarded block here
++    // is a Windows build error (`mlock`/`strerror`/`errno` all undeclared -- GitHub issue #426, where it stopped
++    // `ggml-cuda.cu` on every Windows HIP build).  Off Linux the `!hostalloc` branch above did NOT mmap: it
++    // allocated through `cudaMallocHost`, i.e. a driver-pool buffer that is pinned and device-mapped already --
++    // exactly the hostalloc arm -- so there is nothing here to lock and nothing to register.
++#if defined(__linux__)
 +    if (!hostalloc) {
 +    // wip/adaptive-kv-stream-comparison S3: `hipHostRegister` is NOT a pin on ROCm -- the range stays a GUP/userptr
 +    // BO on the normal LRU (VmLck/VmPin 0, ROCm issue #14771), and a reclaim path can re-populate or evict it while
@@ -4397,14 +4404,11 @@ index c3d5ae62f..a10edf0be 100644
 +    }
 +    if (cudaHostRegister(base, total, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
 +        (void) cudaGetLastError();
-+#if defined(__linux__)
 +        munmap(base, total);
-+#else
-+        (void) cudaFreeHost(base);
-+#endif
 +        return false;
 +    }
-+    }   // !hostalloc: a driver-pool buffer is already device-mapped and needs neither the pin nor the register
++    }   // !hostalloc: an anonymous Linux mapping -- the pin and the registration are what make it DMA-able
++#endif // defined(__linux__)
 +    void * dev = nullptr;
 +    if (cudaHostGetDevicePointer(&dev, base, 0) != cudaSuccess) {
 +        // UVA: the host pointer IS the device address.  An unavailable alias is not a failure.
@@ -6535,7 +6539,7 @@ index c3d5ae62f..a10edf0be 100644
  static bool ggml_backend_cuda_comm_is_small(int64_t ne, size_t n_ranks) {
      return (n_ranks <= 2 && ne < 131072) ||
             (n_ranks == 3 && ne < 131072) ||
-@@ -4900,37 +7455,317 @@ struct ggml_backend_cuda_kv_pool_mirror_ctx {
+@@ -4900,37 +7459,317 @@ struct ggml_backend_cuda_kv_pool_mirror_ctx {
      };
      std::vector<tensor> tensors;
  };
@@ -6853,7 +6857,7 @@ index c3d5ae62f..a10edf0be 100644
      GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
  
      static struct ggml_backend_buffer_type bufts[GGML_CUDA_MAX_DEVICES];
-@@ -4939,20 +7774,54 @@ static int ggml_backend_cuda_kv_pool_mirror_grow(ggml_backend_buffer_t buffer, u
+@@ -4939,20 +7778,54 @@ static int ggml_backend_cuda_kv_pool_mirror_grow(ggml_backend_buffer_t buffer, u
      if (!init[device]) {
          bufts[device] = {
              /* .iface    = */ {
@@ -6908,7 +6912,7 @@ index c3d5ae62f..a10edf0be 100644
  static const char * ggml_backend_cuda_gtt_store_buffer_type_name(ggml_backend_buffer_type_t buft) {
      return ((ggml_backend_cuda_buffer_type_context *) buft->context)->name.c_str();
  }
-@@ -5794,6 +8663,16 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+@@ -5794,6 +8667,16 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
      if (ggml_cuda_mm_scaled(ffn_up) || ggml_cuda_mm_scaled(ffn_gate)) {
          return false;
      }
@@ -6925,7 +6929,7 @@ index c3d5ae62f..a10edf0be 100644
          if (ffn_up_bias->op != expected_bias_op || ffn_gate_bias->op != expected_bias_op) {
              return false;
          }
-@@ -6878,6 +9757,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+@@ -6878,6 +9761,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
  
      delete cuda_ctx;
@@ -6933,7 +6937,7 @@ index c3d5ae62f..a10edf0be 100644
  }
  
  
-@@ -6895,6 +9775,8 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -6895,6 +9779,8 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -6942,7 +6946,7 @@ index c3d5ae62f..a10edf0be 100644
          memcpy((char *) tensor->data + offset, data, size);
          return;
      }
-@@ -6909,6 +9791,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -6909,6 +9795,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
          // does not wait for the compute stream -- so sync it first, or a restore lands in the middle of the
          // batch that is still reading the destination cells (measured: the windowed/split state-pipe arm
          // restored torn text in every cycle until this wait was added).
@@ -6950,7 +6954,7 @@ index c3d5ae62f..a10edf0be 100644
          ggml_backend_tensor_set(tensor, data, offset, size);
          return;
      }
-@@ -6964,6 +9847,8 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -6964,6 +9851,8 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -6959,7 +6963,7 @@ index c3d5ae62f..a10edf0be 100644
          memcpy(data, (const char *) tensor->data + offset, size);
          return;
      }
-@@ -6975,6 +9860,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -6975,6 +9864,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
          // ... and the same ordering on the read side: a blocking default-stream read does not wait for the
          // compute stream, and a state save that reads the KV while the batch is still writing it saves a TORN
          // state (a silent wrong answer on the next restore).  The pool mirror does exactly this.
@@ -6967,7 +6971,7 @@ index c3d5ae62f..a10edf0be 100644
          ggml_backend_tensor_get(tensor, data, offset, size);
          return;
      }
-@@ -6995,6 +9881,8 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -6995,6 +9885,8 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -6976,7 +6980,7 @@ index c3d5ae62f..a10edf0be 100644
          for (size_t i = 0; i < n_copies; ++i) {
              memcpy((char *) tensor->data + offset + i*stride_tensor, (const char *) data + i*stride_data, size);
          }
-@@ -7010,6 +9898,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -7010,6 +9902,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      // per-row `ggml_backend_tensor_set` loop this replaced cost one synchronous copy per ROW, which measured
      // synchronous arm's 41 ms) while a row is only a few hundred bytes.
      if (buf->iface.set_tensor_2d == ggml_backend_cuda_kv_region_set_tensor_2d) {
@@ -6984,7 +6988,7 @@ index c3d5ae62f..a10edf0be 100644
          buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
          return;
      }
-@@ -7112,6 +10001,8 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -7112,6 +10005,8 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -6993,7 +6997,7 @@ index c3d5ae62f..a10edf0be 100644
          for (size_t i = 0; i < n_copies; ++i) {
              memcpy((char *) data + i*stride_data, (const char *) tensor->data + offset + i*stride_tensor, size);
          }
-@@ -7125,6 +10016,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -7125,6 +10020,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      // whole chunk per sync; the per-row synchronous copies this used to loop over measured 480 ms on the batched
      // save and 4.2 s on the batched restore of a windowed 16k cache (gate-state-pipe.sh).
      if (buf->iface.get_tensor_2d == ggml_backend_cuda_kv_region_get_tensor_2d) {
@@ -7001,7 +7005,7 @@ index c3d5ae62f..a10edf0be 100644
          buf->iface.get_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
          return;
      }
-@@ -7343,6 +10235,18 @@ static bool ggml_cuda_graph_debug_enabled() {
+@@ -7343,6 +10239,18 @@ static bool ggml_cuda_graph_debug_enabled() {
  }
  
  static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
@@ -7020,7 +7024,7 @@ index c3d5ae62f..a10edf0be 100644
  
      // wip/moe-expert-cache: the slot-remap redirect is a HOST decision made in `ggml_cuda_mul_mat_id`,
      // which a CUDA graph only executes during CAPTURE.  The captured graph bakes in, per op, whether it
-@@ -7820,6 +10724,10 @@ static int ggml_cuda_graph_chunk_size() {
+@@ -7820,6 +10728,10 @@ static int ggml_cuda_graph_chunk_size() {
  
  // end the capture of chunk `idx`, update or create its executable and launch it
  static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
@@ -7031,7 +7035,7 @@ index c3d5ae62f..a10edf0be 100644
      cudaGraph_t cuda_graph = nullptr;
      CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
  
-@@ -7990,6 +10898,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7990,6 +10902,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  // a concurrent region must join before its capture can end
                  if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
                      ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
@@ -7039,7 +7043,7 @@ index c3d5ae62f..a10edf0be 100644
                      CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                      chunk_end = i + chunk_size;
                  }
-@@ -8438,6 +11347,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -8438,6 +11351,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
          graph->mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
          cuda_ctx->capturing = true;   // no arena growth / synchronising allocation may happen from here
@@ -7047,7 +7051,7 @@ index c3d5ae62f..a10edf0be 100644
          CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
      }
  
-@@ -9681,6 +12591,7 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
+@@ -9681,6 +12595,7 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
      *free_swap_kb = -1;
  
      // Parse the file buffer line by line
@@ -7055,7 +7059,7 @@ index c3d5ae62f..a10edf0be 100644
      char * line_next;
      while (line < file_buffer.get() + bytes_read) {
          // Find the end of the current line
-@@ -10387,6 +13298,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
+@@ -10387,6 +13302,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
          // this device's split and `MUL_MAT_ID` reads it in place.  Not a host buft on purpose: a host buft would
          // make the table a scheduler INPUT and re-upload the expert bank on every ubatch.
          (ggml_backend_buft_is_cuda_gtt_store(buft) && buft->device == dev) ||
@@ -7063,7 +7067,7 @@ index c3d5ae62f..a10edf0be 100644
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -11372,22 +14284,62 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -11372,22 +14288,62 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
  //                                      -- 1 ok, 0 n/a, -1 refused   (n_used = the unpadded extent: the
  //                                      window's spill boundary follows it, the MAPPING follows n_cells)
  static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_for_dev(ggml_backend_dev_t dev) {
