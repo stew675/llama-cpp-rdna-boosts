@@ -19,6 +19,24 @@ otherwise look its day up in the index.
 
 
 
+## 261204.013 (r427) -- published: tag `v18-81a22ceb7-r427`, both CI workflows green, the fork branch at `bdee3b5b4`, the six image tags on one digest, and issue #420 answered and closed
+
+The r427 release commit `8bab87e5` was tagged `v18-81a22ceb7-r427` (annotated) and pushed; both of the tag's
+workflows read success (`Validate delivery set`, and `Release patch set`, which published `patches.tar.gz`,
+`rdna-boosts-all.patch`, `release.json` and `SHA256SUMS`), as did `Validate delivery set` on `main`.
+`scripts/fork-refresh.sh --gates --push --yes` re-cut `rdna-boosts` from the patches at `release.json.base`,
+confirmed tree `d992dbd27` and tip `bdee3b5b4`, ran the shared-library symbol check (16/16), the coherence gate and
+the prefill-logit gate (PASS against the recorded base), and force-pushed the personal fork
+(`6d2678960 -> bdee3b5b4`, force-with-lease); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads `bdee3b5b42d16382362d5eee19e43d0251923d8b`, equal to `.tip`.  The worker watcher on `radiance` picked the tag
+up on its 16:10 tick and pushed in 5 min 23 s; `scripts/build-containers.sh --verify-only` reports **all 6 tags
+PRESENT on one digest** (`sha256:e4b1ef110d6e`), the moving tags (`latest`, `rocm-10.2`, `full-rocm-10.2`) carrying
+this release.  `check-gen-docs.sh` ok against `bdee3b5b4`; `check-credit.sh` 32 handles / 70 rows / 0 debt.
+Issue #420 answered and closed as completed, with the measured
+before/after table, the `-ts` spelling change for repeat-layer models, and the honest scope of the win (the split
+buys fit and sane balance, never single-sequence throughput).
+
+
 ## 261204.012 (r427) — a layer split divides the layers that CARRY weights, not the cache slots: Inkling 2 Mini's 24 blocks run 12 of them three times, so the default split put every weight on one card (GitHub issue #420)
 
 **The report.** @mjohanning99 measured Inkling 2 Mini (RX 9070 + RX 7900 GRE, IQ3_S) at 374 / 18.6 t/s
