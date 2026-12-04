@@ -42,8 +42,10 @@ otherwise look its day up in the index.
   default (nothing disabled, no kernel changed), and carries the measured arms: default `plain` == default
   `draft-mtp` byte-identical, the `LLAMA_FUSED_HC_MIX=0` pair likewise, and the pre-fix role slot incoherent.  It also
   says why `scripts/gate-spec-purity.sh` could not have caught this (its model's hc tensors are the separate layout,
-  so nothing is ever registered).  Closed after the reporter confirmed it on his 2x gfx1100 box, running without the
-  `LLAMA_FUSED_HC_MIX=0` workaround.  `@vineetskumar`'s row is in `CONTRIBUTORS.md`.
+  so nothing is ever registered).  Closed after the maintainer confirmed it by hand on the release build (no
+  `LLAMA_FUSED_HC_MIX=0` workaround, and faster); the reporter's 2x gfx1100 box is the outstanding outside arm, offered
+  in the reply but not owed -- the defect reproduces on 2x gfx1201 here.  `@vineetskumar`'s row is in
+  `CONTRIBUTORS.md`.
 
 **Gate 49 (offline ctest) stays RED on exactly the two pre-existing tests** -- `test-quant-type-selection`
 (`TODO` #414) and `test-llama-context` (`TODO` #425, deterministic on this box: 148 passed / 6 failed of 154 in the
