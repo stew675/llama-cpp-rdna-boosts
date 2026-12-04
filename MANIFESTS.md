@@ -18,7 +18,7 @@ and the upstream base moved there; its MTP gate is
 moved: r401-r410 are amendments and deliveries on that tree, and each release's own record is the top of
 [`WORKLOG.md`](WORKLOG.md).
 
-**18 official blocks (`0000`-`0017`) + the temporary block `0300` = 19 default patches** against
+**18 official blocks (`0000`-`0017`) + the temporary blocks `0300` and `0301` = 20 default patches** against
 `release.json.base`, canonical chain `release.json.tip` / `.tree` (`release.json.n_default` is the apply
 count; `release.json.n_blocks` is the **official** count that names the `v<N>` tag).  Block 17 is the
 TQ1_0 / TQ2_0 (ternary) GPU path from r356 — the number was the two-arm server's until it was withdrawn at
@@ -41,14 +41,15 @@ r382 cut no longer applies to the layer tree — six files conflict; the follow-
 (ONE `llama_memory_i`, TWO `llama_context`s: the prefill arm owns the memory, the decode arm borrows it; see the
 row at the end of the block table): the `scripts/gate-arms-*.sh` names above are the **OLD** artifact's gates,
 while the v2 candidate's own gates live in `wip/prefill-decode-arms-v2/gates/`, and neither set is a release gate.
-**Block `0300` is temporary** (`-sm relaxed-tensor`, a local relaxation of an upstream rule, not a
-supported feature) -- it is applied last, kept separate, and expected to be dropped.  Each block is
+**Blocks `0300` and `0301` are temporary** -- `0300` is `-sm relaxed-tensor` (a local relaxation of an upstream
+rule, not a supported feature) and `0301` is the Qwen4 model family (upstream PR #33626, which the next re-base
+carries).  They are applied last, kept separate, and expected to be dropped.  Each block is
 **one** `git am` commit and the series is **linear**: apply in order, never reorder, never insert.
 
 ## Apply order
 
 **Since r383 a block is a LAYER** (`LAYER_MAP` §7, the maintainer's decision 2026-11-29): 18 official layer
-blocks `0000`-`0017` plus the temporary `0300`, applied in filename order.  The label names the highest-level
+blocks `0000`-`0017` plus the temporary `0300` and `0301`, applied in filename order.  The label names the highest-level
 feature the layer carries; its content is that layer plus the foundational infrastructure the feature needs, and
 **one TU may receive hunks from several blocks**.  What each layer carries in detail is
 [`patches/README.md`](patches/README.md)'s per-block sections (the long-form per-feature notes and the r382
@@ -76,6 +77,7 @@ with `BLOCK_CLOSURE_STRICT=1` -- the acceptance form: **0 rows** at r383, allowl
 | `0016` | **F6** | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking | `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-kv-admit.sh`, `gate-park-idle-slots.sh` |
 | `0017` | **F6/F7** | the CLI/args surface, the two catalogues and the three generated docs | `check-gen-docs.sh` + `check-offline-tests.sh` |
 | `0300` | **F0/F1** | `-sm relaxed-tensor` (TEMPORARY, **in the default apply but not an official block**) | a local relaxation of upstream #31081; **not a supported feature** -- delete this patch to return to the r136 tree |
+| `0301` | **F0/F1** | the Qwen4 model family, upstream PR #33626 (TEMPORARY, **in the default apply but not an official block**) | upstream's own change, needed only because the fork point predates the merge; **delete this patch at the re-base** -- upstream then carries it (`patches/README.md` `0301`) |
 
 `rdna-boosts-all.patch` (repo root) is the entire net as ONE patch.  It is a convenience for a one-off
 build at the fork point; it is **not** the reviewable increment and not a substitute for the per-block

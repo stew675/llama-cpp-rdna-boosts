@@ -3131,6 +3131,61 @@ index 431c41836..b6c762b26 100644
  };
  
  // fits mparams and cparams to free device memory (assumes system memory is unlimited)
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index c943b93f3..3256660fc 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -20,12 +20,30 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+     auto is_qwen3_coder  = !supports_reasoning;
+ 
++    // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
++    // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
++    bool compact_think = false;
++    if (supports_reasoning) {
++        autoparser::generation_params probe;
++        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
++        probe.add_generation_prompt = true;
++        probe.enable_thinking       = false;
++        try {
++            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
++        } catch (const std::exception &) {
++            // a template that cannot render without thinking keeps the default layout
++        }
++    }
++
+     if (supports_reasoning) {
+         data.thinking_start_tag = "<think>";
+         // Support both </think> and <tool_call> as reasoning end sequences.
+         // The newline variant comes first so it is included in the forced message
+         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+         data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
++        if (compact_think) {
++            data.thinking_end_tags = { "</think>", "<tool_call>" };
++        }
+         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
+     }
+ 
+@@ -33,6 +51,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
++        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
+         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
+         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+     };
+@@ -47,9 +66,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+         data.generation_prompt = GEN_PREFIX;
+         if (supports_reasoning) {
+-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
++            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-                data.generation_prompt += "\n</think>\n\n";
++                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+             }
+         }
+         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
 diff --git a/common/sampling.cpp b/common/sampling.cpp
 index 078bfd984..f29693d65 100644
 --- a/common/sampling.cpp
@@ -5202,6 +5257,108 @@ index 949114f35..14d30193f 100644
 -common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 +common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt,
 +                                                                       llama_model * model_dft = nullptr);
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 6b54c88e8..46cfddf63 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -305,6 +305,10 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "Qwen3_5TextModel": "qwen",
+     "Qwen4ExpForCausalLM": "qwen4exp",
+     "Qwen4ExpForConditionalGeneration": "qwen4exp",
++    "Qwen4MoeForCausalLM": "qwen4exp",
++    "Qwen4MoeForConditionalGeneration": "qwen4exp",
++    "Qwen4ForCausalLM": "qwen4exp",
++    "Qwen4ForConditionalGeneration": "qwen4exp",
+     "RND1": "qwen",
+     "RWForCausalLM": "falcon",
+     "RWKV6Qwen2ForCausalLM": "rwkv",
+@@ -450,6 +454,8 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
+     "Qwen3_5ForConditionalGeneration": "qwen3vl",
+     "Qwen3_5MoeForConditionalGeneration": "qwen3vl",
+     "Qwen4ExpForConditionalGeneration": "qwen4exp",
++    "Qwen4MoeForConditionalGeneration": "qwen4exp",
++    "Qwen4ForConditionalGeneration": "qwen4exp",
+     "RADIOModel": "nemotron",
+     "Sarashina2VisionForCausalLM": "sarashina2",
+     "SmolVLMForConditionalGeneration": "smolvlm",
+diff --git a/conversion/qwen4exp.py b/conversion/qwen4exp.py
+index 8eac47275..409fe405c 100644
+--- a/conversion/qwen4exp.py
++++ b/conversion/qwen4exp.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import json
+ from typing import Iterable, cast
+ 
+ import torch
+@@ -13,7 +14,9 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
+ from .qwen3vl import Qwen3VLVisionModel
+ 
+ 
+-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
++@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
++                    "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
++                    "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
+ @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
+ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+     """Qwen3.8-Flash-Next.
+@@ -54,6 +57,29 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+                 self._ple_scale = float(scale[0])
+         super().dequant_model()
+ 
++    def set_vocab(self):
++        # no tokenizer.json at the root: load the one in tokenizer-compat/
++        compat = self.dir_model / "tokenizer-compat"
++        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
++            super().set_vocab()
++            return
++        dir_model = self.dir_model
++        self.dir_model = compat
++        try:
++            super().set_vocab()
++        finally:
++            self.dir_model = dir_model
++
++    def get_vocab_base_pre(self, tokenizer) -> str:
++        res = super().get_vocab_base_pre(tokenizer)
++        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
++        tokenizer_json = self.dir_model / "tokenizer.json"
++        if res == "qwen35" and tokenizer_json.is_file():
++            with open(tokenizer_json, encoding="utf-8") as f:
++                if json.load(f).get("model", {}).get("ignore_merges"):
++                    res = "qwen4"
++        return res
++
+     def _has_fp8_source_scale(self, name: str) -> bool:
+         if ".ngram_embedding.shard_" in name:
+             prefix = name.split(".ngram_embedding.shard_")[0]
+@@ -102,14 +128,14 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+         layer_types = hp["layer_types"]
+         # the MTP block is a full-attention QSA layer too
+         self.gguf_writer.add_attention_compress_ratios(
+-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
++            [0 if layer_types[i] == "linear_attention" else ratio for i in range(n_layer)]
+             + [ratio] * (self.block_count - n_layer)
+         )
+ 
+         # ple_layer_ids is 1-based in the HF config; empty means no n-gram table,
+         # so emit no PLE keys rather than optional ones
+         # the MTP head never reads PLE, so an MTP-only file carries none of it
+-        ple_layers = [i - 1 for i in hp["ple_layer_ids"]]
++        ple_layers = [i - 1 for i in hp.get("ple_layer_ids") or []]
+         if not ple_layers or self.mtp_only:
+             return
+         self.gguf_writer.add_ple_layers(ple_layers)
+@@ -259,7 +285,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+             )
+ 
+ 
+-@ModelBase.register("Qwen4ExpForConditionalGeneration")
++@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration", "Qwen4ForConditionalGeneration")
+ @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
+ class Qwen4ExpVisionModel(Qwen3VLVisionModel):
+     """The vision tower is an unmodified Qwen3-VL ViT."""
 diff --git a/docs/build.md b/docs/build.md
 index 759985544..e5fcfbd20 100644
 --- a/docs/build.md
@@ -134638,6 +134795,20 @@ index 6a0835b62..7316ad912 100644
                  return false;
              }
              view_src = view_src->view_src;
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 64f2b5b25..adc863dae 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -3905,6 +3905,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.SSM_BETA,
+         MODEL_TENSOR.SSM_ALPHA,
+         MODEL_TENSOR.SSM_OUT,
++        MODEL_TENSOR.FFN_GATE,
++        MODEL_TENSOR.FFN_UP,
++        MODEL_TENSOR.FFN_DOWN,
+         MODEL_TENSOR.FFN_GATE_INP,
+         MODEL_TENSOR.FFN_GATE_INP_SHEXP,
+         MODEL_TENSOR.FFN_UP_SHEXP,
 diff --git a/include/llama.h b/include/llama.h
 index 9cc17a82b..a8ecd66fc 100644
 --- a/include/llama.h
@@ -134890,6 +135061,232 @@ index 9cc17a82b..a8ecd66fc 100644
      /// maximum number of distinct DRY sequence breakers, duplicates not counted
      /// processing each breaker scans the entire vocabulary, so the init cost is O(num_breakers x n_vocab)
      #define LLAMA_DRY_MAX_SEQ_BREAKERS 64
+diff --git a/models/templates/Qwen4-35B-A3B.jinja b/models/templates/Qwen4-35B-A3B.jinja
+new file mode 100644
+index 000000000..88f39cd16
+--- /dev/null
++++ b/models/templates/Qwen4-35B-A3B.jinja
+@@ -0,0 +1,220 @@
++{#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:
++    - tool-result ordering is limited to text-only runs with explicit tool_call_id.
++      Media runs keep input order: HF collects media before rendering this template.
++      Missing/null tool_call_id never falls back to id: newer HF versions strip null
++      fields before rendering, so these cases cannot be distinguished here.
++      For full Python ordering semantics, reorder messages before media collection.
++    - tool_calls[].function.arguments is only read as a dict; other types cause exceptions.
++    - no anti-injection: the encoder tokenizes data with allow_special=false, so message
++      text can never become a control token. A flat string cannot express that, and
++      re-tokenizing it does not reproduce the encoder's token ids -- use the Qwen4
++      tokenizer's apply_chat_template(tokenize=True) for exact ids.
++    - the generation blocks (return_assistant_tokens_mask) cover a whole assistant
++      body; the encoder additionally masks out media placeholders inside it.
++-#}
++{%- macro render_content(content) -%}
++    {%- if content is string -%}
++        {{- content -}}
++    {%- elif content is iterable and content is not mapping -%}
++        {%- for item in content -%}
++            {%- if item is string -%}
++                {{- item -}}
++            {%- elif item.get('type') == 'text' -%}
++                {{- item.get('text', '') | default('', true) -}}
++            {%- elif item.get('type') in ('image', 'image_url') -%}
++                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
++            {%- elif item.get('type') in ('video', 'video_url') -%}
++                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
++            {%- elif item.get('type') in ('audio', 'audio_url') -%}
++                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
++            {%- else -%}
++                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}
++            {%- endif -%}
++        {%- endfor -%}
++    {%- elif content is not none -%}
++        {{- content | tojson -}}
++    {%- endif -%}
++{%- endmacro -%}
++{%- macro render_reasoning(reasoning) -%}
++    {%- if reasoning is string -%}
++        {{- reasoning -}}
++    {%- elif reasoning is iterable and reasoning is not mapping -%}
++        {%- for item in reasoning -%}
++            {%- if item is string -%}
++                {{- item -}}
++            {%- elif item.get('type') in (none, 'text') -%}
++                {{- item.get('text', '') | default('', true) -}}
++            {%- else -%}
++                {{- item | tojson -}}
++            {%- endif -%}
++        {%- endfor -%}
++    {%- elif reasoning is not none -%}
++        {{- reasoning | tojson -}}
++    {%- endif -%}
++{%- endmacro -%}
++{%- macro render_tools(tools) -%}
++    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
++    {%- for tool in tools -%}
++        {%- if tool is not mapping -%}
++            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}
++        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
++            {{- tool | tojson -}}
++        {%- elif 'function' in tool -%}
++            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
++        {%- else -%}
++            {{- ({'type': 'function', 'function': tool}) | tojson -}}
++        {%- endif -%}
++        {{- '\n' -}}
++    {%- endfor -%}
++    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
++    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
++{%- endmacro -%}
++{%- macro render_tool_calls(tool_calls) -%}
++    {%- for tool_call in tool_calls -%}
++        {%- if tool_call.function is mapping -%}
++            {%- set name = tool_call.function.get('name', '') -%}
++            {%- set arguments = tool_call.function.get('arguments') -%}
++        {%- else -%}
++            {%- set name = tool_call.get('name', '') -%}
++            {%- set arguments = tool_call.get('arguments') -%}
++        {%- endif -%}
++        {{- '<tool_call>\n<function=' ~ name ~ '>\n' -}}
++        {%- if arguments is mapping -%}
++            {%- for arg_name, arg_value in arguments | items -%}
++                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\n' -}}
++                {{- arg_value if arg_value is string else arg_value | tojson -}}
++                {{- '\n</parameter>\n' -}}
++            {%- endfor -%}
++        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}
++            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
++        {%- endif -%}
++        {{- '</function>\n</tool_call>' -}}
++    {%- endfor -%}
++{%- endmacro -%}
++{%- set enable_thinking = enable_thinking | default(none) -%}
++{%- if enable_thinking is not none and enable_thinking is not boolean -%}
++    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
++{%- endif -%}
++{%- set reasoning_effort = reasoning_effort | default(none) -%}
++{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
++    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
++{%- endif -%}
++{%- if enable_thinking is none -%}
++    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
++{%- elif enable_thinking -%}
++    {%- if reasoning_effort == 'off' -%}
++        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
++    {%- endif -%}
++    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
++{%- else -%}
++    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
++        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
++    {%- endif -%}
++    {%- set effort = 'off' -%}
++{%- endif -%}
++{%- set preserve_thinking = preserve_thinking | default(true) -%}
++{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
++    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
++{%- endif -%}
++{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
++{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}
++{%- if tools -%}
++    {{- '\n\n' -}}
++    {{- render_tools(tools) -}}
++{%- endif -%}
++{{- '<|im_end|>\n' -}}
++{#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}
++{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
++{%- for message in messages + [none] -%}
++    {%- if message is none or message.get('role') != 'tool' -%}
++        {%- if not order.unresolved -%}
++            {%- set order.pending = order.pending | sort(attribute='position') -%}
++        {%- endif -%}
++        {%- for item in order.pending -%}
++            {%- set order.messages = order.messages + [item.message] -%}
++        {%- endfor -%}
++        {%- set order.pending = [] -%}
++        {%- set order.unresolved = false -%}
++        {%- if message is not none -%}
++            {%- if message.get('role') == 'assistant' -%}
++                {%- set order.call_ids = [] -%}
++                {%- for call in message.get('tool_calls') or [] -%}
++                    {%- if call is mapping and call.get('id') is not none -%}
++                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
++                    {%- endif -%}
++                {%- endfor -%}
++            {%- endif -%}
++            {%- set order.messages = order.messages + [message] -%}
++        {%- endif -%}
++    {%- else -%}
++        {#- Do not reorder media independently of the processor's already-collected inputs. -#}
++        {%- set content = message.get('content') -%}
++        {%- if content is iterable and content is not string and content is not mapping -%}
++            {%- for part in content -%}
++                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
++                    {%- set order.unresolved = true -%}
++                {%- endif -%}
++            {%- endfor -%}
++        {%- elif content is not none and content is not string -%}
++            {%- set order.unresolved = true -%}
++        {%- endif -%}
++        {%- set cid = message.get('tool_call_id') -%}
++        {%- set match = namespace(position=none) -%}
++        {%- for call_id in order.call_ids -%}
++            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
++                {%- set match.position = loop.index0 -%}
++            {%- endif -%}
++        {%- endfor -%}
++        {%- if match.position is none -%}
++            {%- set order.unresolved = true -%}
++        {%- endif -%}
++        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
++    {%- endif -%}
++{%- endfor -%}
++{%- set messages = order.messages -%}
++{#- with preserve_thinking=false, reasoning survives only on and after the last user turn -#}
++{%- set ns = namespace(last_user=-1) -%}
++{%- if not preserve_thinking -%}
++    {%- for message in messages -%}
++        {%- if message.get('role') == 'user' -%}
++            {%- set ns.last_user = loop.index0 -%}
++        {%- endif -%}
++    {%- endfor -%}
++{%- endif -%}
++{%- for message in messages -%}
++    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
++    {%- if role in ('system', 'user') -%}
++        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
++    {%- elif role == 'assistant' -%}
++        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
++            {%- set reasoning = '' -%}
++        {%- elif 'reasoning_content' in message -%}
++            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}
++        {%- elif 'reasoning' in message -%}
++            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}
++        {%- else -%}
++            {%- set reasoning = '' -%}
++        {%- endif -%}
++        {%- set content = render_content(message.get('content')) | trim -%}
++        {{- '<|im_start|>assistant\n' -}}
++        {%- generation -%}
++        {{- '<think>' + reasoning + '</think>' + content -}}
++        {%- if message.get('tool_calls') -%}
++            {{- render_tool_calls(message['tool_calls']) -}}
++        {%- endif -%}
++        {{- '<|im_end|>' -}}
++        {%- endgeneration -%}
++        {{- '\n' -}}
++    {%- elif role == 'tool' -%}
++        {{- '<|im_start|>tool\n' + render_content(message.get('content')) + '\n<|im_end|>\n' -}}
++    {%- else -%}
++        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
++    {%- endif -%}
++{%- endfor -%}
++{%- if add_generation_prompt -%}
++    {{- '<|im_start|>assistant\n' -}}
++    {{- '<think>' -}}
++    {%- if effort == 'off' -%}
++        {{- '</think>' -}}
++    {%- endif -%}
++{%- endif -%}
 diff --git a/scripts/hip/gcn-cdna-metrics.py b/scripts/hip/gcn-cdna-metrics.py
 index a1feeb8e1..b74eea401 100644
 --- a/scripts/hip/gcn-cdna-metrics.py
@@ -150835,10 +151232,22 @@ index 000000000..d85b819a3
 +    return nullptr;
 +}
 diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index 674daaa23..6a8c5596a 100644
+index 674daaa23..7d32241d1 100644
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
-@@ -3483,11 +3483,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -2582,6 +2582,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     tokenizer_pre == "qwen35") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
++            } else if (
++                    tokenizer_pre == "qwen4") {
++                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
++                ignore_merges = true;
++                clean_spaces = false;
+             } else if (
+                 tokenizer_pre == "stablelm2") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
+@@ -3483,11 +3488,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
          };
  
          std::string model_name;
@@ -150852,7 +151261,7 @@ index 674daaa23..6a8c5596a 100644
          ml.get_key(LLM_KV_GENERAL_ARCHITECTURE, general_arch, false);
  
          // model name to lowercase
-@@ -3499,7 +3499,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -3499,7 +3504,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
  
          // set attributes by model/tokenizer/architecture name
          if (false
@@ -150861,7 +151270,7 @@ index 674daaa23..6a8c5596a 100644
                  || _contains_any(general_arch, {"nomic-bert-moe", "jina-bert-v3"})
             ) {
              if (token_to_id.count("<mask>") == 0) {
-@@ -3609,10 +3609,10 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
+@@ -3609,10 +3614,10 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
      return id_to_token.at(id).attr;
  }
  
@@ -150875,7 +151284,7 @@ index 674daaa23..6a8c5596a 100644
          case LLAMA_VOCAB_TYPE_SPM:
              tokenizer = std::make_unique<llm_tokenizer_spm>(vocab);
              break;
-@@ -4085,19 +4085,19 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
+@@ -4085,19 +4090,19 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
  
      // copy piece chars to output text buffer
      // skip up to 'lstrip' leading spaces before copying
@@ -151753,7 +152162,7 @@ index cf6dd9e74..1b524a4b3 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index be02ac07a..77b36ba63 100644
+index be02ac07a..244f4cde9 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -4,7 +4,462 @@
@@ -152288,7 +152697,15 @@ index be02ac07a..77b36ba63 100644
  
      // PLE n-gram hash embeddings; if the key group is absent every field stays zero
      hparams.is_ple_impl.reset();
-@@ -179,19 +650,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -166,6 +637,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+     }
+ 
+     switch (hparams.n_layer()) {
++        case 40: type = LLM_TYPE_35B_A3B; break;
+         case 48: type = LLM_TYPE_A3B; break;
+         default: type = LLM_TYPE_UNKNOWN;
+     }
+@@ -179,19 +651,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
      const int64_t hc_lr  = hparams.hc_low_rank;
  
      const auto nf = nextn_flags(ml, LLM_TENSOR_HC_ATTN_NORM);
@@ -152314,7 +152731,7 @@ index be02ac07a..77b36ba63 100644
          output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
      }
  
-@@ -205,7 +677,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -205,7 +678,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
  
          // the converter pads the table; a model synthesised from metadata has no tensor to ask
          const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
@@ -152324,7 +152741,7 @@ index be02ac07a..77b36ba63 100644
              if (ple_w->tensor->ne[1] < ple_rows) {
                  throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                  ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
-@@ -213,8 +686,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -213,8 +687,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
              ple_rows = ple_w->tensor->ne[1];
          }
  
@@ -152364,7 +152781,7 @@ index be02ac07a..77b36ba63 100644
          // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
          per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
          if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
-@@ -222,9 +724,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -222,10 +725,17 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -152374,14 +152791,17 @@ index be02ac07a..77b36ba63 100644
 +    for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
          auto & layer = layers[il];
  
+-        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
 +        // the MTP block is structurally a trunk block: is_recr()/is_ple() are both false past
 +        // the trunk, so it takes the full-attention + MoE path below with no special casing
 +        const int flags = il < n_layer ? trunk_flags : mtp_flags;
 +
-         const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
++        // a fully dense file (n_expert == 0) has no expert FFN width, and n_expert_used is 0 with it
++        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
          const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
  
-@@ -291,9 +799,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         const int64_t head_k_dim = hparams.ssm_d_state;
+@@ -291,38 +801,51 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          if (hparams.is_ple(il)) {
              layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { n_embd, hc_dim }, flags);
              layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { n_embd, n_embd }, flags);
@@ -152394,15 +152814,36 @@ index be02ac07a..77b36ba63 100644
              layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, hc_dim }, flags);
          }
  
-@@ -305,24 +813,28 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
-         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
-         layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
-         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
+-        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+-
+-        layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+-        layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
+-        layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
+-        layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
 -    };
 -
 -    for (int il = 0; il < n_layer; ++il) {
 -        load_block(il, trunk_flags);
 -    }
++        // a dense file (n_expert == 0) carries a plain gated FFN per layer instead of a routed
++        // expert bank.  Upstream's loader returns from the equivalent place; here the MTP head is
++        // created further down THIS loop, so the dense branch must fall through to it.
++        if (n_expert == 0) {
++            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), { n_embd, hparams.n_ff(il) }, flags);
++            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), { n_embd, hparams.n_ff(il) }, flags);
++            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), { hparams.n_ff(il), n_embd }, flags);
++        } else {
++            layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
++            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
++            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
++
++            layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
++            layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
++            layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
++            layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
++        }
  
 -    // the MTP block: one full-attention QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream
 -    for (int il = n_layer; il < n_layer_all; ++il) {
@@ -152439,7 +152880,7 @@ index be02ac07a..77b36ba63 100644
      }
  }
  
-@@ -330,6 +842,11 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
+@@ -330,6 +853,11 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
      if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
          return std::make_unique<graph_mtp>(params);
      }
@@ -152451,7 +152892,7 @@ index be02ac07a..77b36ba63 100644
      return std::make_unique<graph>(params);
  }
  
-@@ -348,20 +865,108 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+@@ -348,20 +876,108 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
  }
  
  // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
@@ -152563,7 +153004,7 @@ index be02ac07a..77b36ba63 100644
      // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
      // the converter folded each gamma to (1 + w)
      ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
-@@ -369,18 +974,41 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -369,18 +985,41 @@ llama_model_qwen4exp::graph::build_hc_mix(
      cb(xn, "hc_norm", il);
  
      ggml_tensor * lo = nullptr;
@@ -152611,7 +153052,7 @@ index be02ac07a..77b36ba63 100644
      }
      lo = ggml_silu(ctx0, lo);
      ggml_tensor * gate = build_lora_mm(w_up, lo);
-@@ -411,12 +1039,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -411,12 +1050,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
      }
      cb(mixed, "hc_mixed", il);
  
@@ -152625,7 +153066,7 @@ index be02ac07a..77b36ba63 100644
  }
  
  ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
-@@ -427,10 +1050,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -427,10 +1061,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
      const int64_t hc = hparams.dsv4_hc_mult;
      const int64_t nt = residual->ne[2];
  
@@ -152675,7 +153116,7 @@ index be02ac07a..77b36ba63 100644
      ggml_tensor * cur = nullptr;
      if (cparams.fused_dsv4_hc_post && il >= 0) {
          // identity comb: every stream adds the same block output, scaled by its own weight
-@@ -438,6 +1100,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -438,6 +1111,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
          res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
      } else {
          w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
@@ -152688,7 +153129,7 @@ index be02ac07a..77b36ba63 100644
  
          ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
          b = ggml_repeat_4d(ctx0, b, n_embd, hc, nt, 1);
-@@ -455,6 +1123,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -455,6 +1134,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
  
      GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
  
@@ -152698,7 +153139,7 @@ index be02ac07a..77b36ba63 100644
      auto * inp = build_inp_mem_hybrid();
  
      // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
-@@ -467,10 +1138,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -467,10 +1149,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  "the indexer cache must track the attention cache cell for cell");
      }
  
@@ -152711,7 +153152,7 @@ index be02ac07a..77b36ba63 100644
          ggml_build_forward_expand(gf, ple_emb);
      }
  
-@@ -478,13 +1150,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -478,13 +1161,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      cb(inpL, "model.input_embed", -1);
      ggml_build_forward_expand(gf, inpL);
  
@@ -152725,7 +153166,7 @@ index be02ac07a..77b36ba63 100644
      ggml_tensor * inp_pos     = build_inp_pos();
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
-@@ -493,83 +1158,196 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -493,83 +1169,196 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
              n_embd, hc, n_tokens, 1);
      cb(res_hc, "hc_init", -1);
@@ -152819,14 +153260,14 @@ index be02ac07a..77b36ba63 100644
          } else {
 -            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
 +            cur = build_layer_attn(inp->get_attn(), mctx_hyb, cur, inp_pos, sections, il);
-+        }
-+
-+        if (res_split) {
-+            // the partial attention output: reduce-scattered by tokens (or all-reduced and sliced)
-+            cur = sp_scatter(cur, (sp_rs & 1) != 0);
          }
  
 -        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
++        if (res_split) {
++            // the partial attention output: reduce-scattered by tokens (or all-reduced and sliced)
++            cur = sp_scatter(cur, (sp_rs & 1) != 0);
++        }
++
 +        // The last layer's tail is always computed on the gathered output rows, so the
 +        // logits path is bit-identical to `--spec-type none` (a plain decode gathers here
 +        // too).  An unmasked MTP export additionally needs a hidden row for *every* token,
@@ -152947,7 +153388,7 @@ index be02ac07a..77b36ba63 100644
  
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
-@@ -579,19 +1357,40 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -579,19 +1368,40 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -152994,7 +153435,7 @@ index be02ac07a..77b36ba63 100644
  
      auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
  
-@@ -602,70 +1401,218 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -602,70 +1412,218 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      ggml_set_input(inp->embd);
  
      inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
@@ -153107,30 +153548,19 @@ index be02ac07a..77b36ba63 100644
 +        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
 +    Qcur = build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
 +    cb(Qcur, "mtp_Qcur_normed", il);
- 
--    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
--    cur    = ffn_mix.cur;
--    cur    = build_layer_ffn(cur, il);
--    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++
 +    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
 +        ggml_element_size(Qcur_full) * n_embd_head * 2,
 +        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
 +        ggml_element_size(Qcur_full) * n_embd_head);
 +    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
 +    cb(gate, "mtp_gate", il);
- 
--    // the next draft step reads this residual as its h
--    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
--    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
--    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
--    cb(res->t_h_nextn, "h_nextn", il);
--    ggml_build_forward_expand(gf, res->t_h_nextn);
++
 +    ggml_tensor * Kcur = build_lora_mm(layer.wk, cur);
 +    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
 +    Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
 +    cb(Kcur, "mtp_Kcur_normed", il);
- 
--    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
++
 +    ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
 +    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 +    cb(Vcur, "mtp_Vcur", il);
@@ -153194,16 +153624,27 @@ index be02ac07a..77b36ba63 100644
 +
 +    res_hc = build_hc_combine(res_hc, cur, inject, il);
 +    cb(res_hc, "mtp_hc_attn_post", il);
-+
+ 
+-    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+-    cur    = ffn_mix.cur;
+-    cur    = build_layer_ffn(cur, il);
+-    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 +    // ---- MoE, identical to the trunk's build_layer_ffn ----
 +    cur = build_hc_mix(res_hc,
 +            layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject,
 +            layer.hc_ffn_down_inject, &inject, il);
 +    cb(cur, "mtp_hc_ffn_pre", il);
-+
+ 
+-    // the next draft step reads this residual as its h
+-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+-    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
+-    cb(res->t_h_nextn, "h_nextn", il);
+-    ggml_build_forward_expand(gf, res->t_h_nextn);
 +    cur = build_layer_ffn(cur, il);
 +    cb(cur, "mtp_ffn_out", il);
-+
+ 
+-    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
 +    res_hc = build_hc_combine(res_hc, cur, inject, il);
 +    cb(res_hc, "mtp_hc_ffn_post", il);
 +
@@ -153252,7 +153693,7 @@ index be02ac07a..77b36ba63 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -715,16 +1662,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
+@@ -715,16 +1673,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
      return ggml_mul(ctx0, normalized, gated);
  }
  
@@ -153275,7 +153716,7 @@ index be02ac07a..77b36ba63 100644
      }
  
      bool can_reuse(const llm_graph_params & params) override {
-@@ -735,237 +1682,845 @@ public:
+@@ -735,237 +1693,845 @@ public:
              return false;
          }
  
@@ -153389,7 +153830,9 @@ index be02ac07a..77b36ba63 100644
 -    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 +    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, k_raw, qsa_k_inp->k_idxs, il));
 +}
-+
+ 
+-    // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
+-    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 +// QSA attends to a budget of whole blocks of compress_ratio tokens, plus the incomplete tail
 +// one mean-pooled indexer key scores each block; set_input resolves the cache layout
 +//
@@ -153414,7 +153857,10 @@ index be02ac07a..77b36ba63 100644
 +    }();
 +    return enabled;
 +}
-+
+ 
+-    // pool only the blocks this ubatch completes or regroups
+-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 +// The per-cell half of the same bias (the attention mask) is derived from two compact keys as
 +// well: cell_vis is a cell's compaction key (-1 for an empty or foreign cell) and q_vis is the
 +// query's key, and a cell is visible iff 0 <= cell_vis <= q_vis.  GGML_QSA_DERIVED_VIS=0 keeps
@@ -153457,7 +153903,12 @@ index be02ac07a..77b36ba63 100644
 +    const bool kv_native = qsa_op_supported(model, hparams, il, cparams.type_k);
 +    return enabled && cparams.flash_attn && kv_native;
 +}
-+
+ 
+-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+-    ggml_tensor * pooled_new = nullptr;
+-    for (int64_t i = 0; i < kpool; ++i) {
+-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
 +// the mask may be dropped (never created, hence never allocated) only when nothing in the graph
 +// reads it: the derived-visibility path plus the sparse FA that derives the cell visibility in
 +// its kernel.  This is the -800 MiB win; the predicate is exactly the one blk_bias would have
@@ -153507,7 +153958,9 @@ index be02ac07a..77b36ba63 100644
 +    // cell-clamped kernel path - keep the bound there only
 +    if (!enabled || !derived_bias || !derived_vis || ubatch.n_tokens < 128 || strip <= 0) {
 +        return {};
-+    }
+     }
+-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
 +    return mctx->qsa_score_key_limits(ubatch, n_blocks, strip, ratio, budget);
 +}
 +
@@ -153516,10 +153969,20 @@ index be02ac07a..77b36ba63 100644
 +    llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, bool blk_bias, bool derived_bias, bool derived_vis, bool vis_supported) :
 +        mctx(mctx), ratio(ratio), blk_bias(blk_bias), derived_bias(derived_bias), derived_vis(derived_vis), vis_supported(vis_supported) {}
 +    virtual ~llm_graph_input_qsa() = default;
-+
+ 
+-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
+-    pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
+-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
+-    cb(pooled_new, "indexer_pool_k_new", il);
 +    void set_input(const llama_ubatch * ubatch) override {
 +        mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-+
+ 
+-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+-    // the older pools come from the rows earlier ubatches wrote
+-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+-    cb(pooled, "indexer_k", il);
 +        // the QSA mapping tensors (cell_blk/blk_cells/blk_pos + the per-block and per-cell bias
 +        // forms) are reachable only from the indexer top-k node.  The policies that store K only
 +        // (decode and short-context graphs) do not build it, so the allocator leaves these
@@ -153594,7 +154057,7 @@ index be02ac07a..77b36ba63 100644
 +
 +        return res;
 +    }
-+
+ 
 +    // per stream: a cell index names a different token in each stream
 +    ggml_tensor * k_idxs    = nullptr;   // I32 [n_tokens]
 +    ggml_tensor * cell_blk  = nullptr;   // I32 [n_kv, n_stream]
@@ -153643,9 +154106,7 @@ index be02ac07a..77b36ba63 100644
 +        int *                                   sections,
 +        int                                     il) {
 +    const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
- 
--    // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
--    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
++
 +    const int64_t idx_dim  = hparams.indexer_head_size;
 +    const int64_t n_idx_h  = hparams.indexer_n_head;
 +    const int64_t r        = hparams.dsv4_compress_ratios[il];
@@ -153785,49 +154246,29 @@ index be02ac07a..77b36ba63 100644
 +        if (qsa->rng != nullptr) {
 +            ggml_set_input(qsa->rng);
 +        }
- 
--    // pool only the blocks this ubatch completes or regroups
--    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
--    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
++
 +        // [QSA_SCORE_BOUNDS] the prefill scorer is striped and causally trimmed; the widths are
 +        // baked into this graph and re-checked by can_reuse above.
 +        qsa->score_strip      = qwen4exp_query_strip(n_tps, n_stream);
 +        qsa->score_key_limits = qwen4exp_score_key_limits(mctx_hyb, ubatch, derived_bias, derived_vis, n_blocks,
 +                qsa->score_strip, (uint32_t) r, (int64_t) hparams.indexer_top_k/r);
- 
--    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
--    ggml_tensor * pooled_new = nullptr;
--    for (int64_t i = 0; i < kpool; ++i) {
--        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
--        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
++
 +        inp = qsa.get();
 +        res->add_input(std::move(qsa));
 +        qsa_inps.emplace((uint32_t) r, inp);
-     }
--    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
--    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
- 
--    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
--    pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
--    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
--    cb(pooled_new, "indexer_pool_k_new", il);
++    }
++
 +    // cached indexer keys are raw: pooling precedes norm and rotation, so apply neither
 +    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
 +    k_raw = ggml_reshape_3d(ctx0, k_raw, idx_dim, 1, n_tokens);
 +    cb(k_raw, "indexer_k_raw", il);
 +
 +    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, k_raw, inp->k_idxs, il));
- 
--    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
--    // the older pools come from the rows earlier ubatches wrote
--    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
--    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
--    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
--    cb(pooled, "indexer_k", il);
++
 +    // one key head, so rows are contiguous. get_k gives [idx_dim, n_head_kv, n_kv, n_stream].
 +    ggml_tensor * k_all = mctx_idx->get_k(ctx0, il);
 +    k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
- 
++
 +    // query side: project + norm + rotate (shared by the fused and per-op paths)
      ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
      q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -154154,6 +154595,9 @@ index be02ac07a..77b36ba63 100644
 +            const int64_t score_blocks = inp->score_key_limits.empty()
 +                    ? n_blocks : inp->score_key_limits[first/strip];
 +            GGML_ASSERT(score_blocks > 0 && score_blocks <= n_blocks);
++
++            ggml_tensor * sc = compute_score(first, n_query, score_blocks);
++            cb(sc, "indexer_score", il);
  
 -    // the top blocks, then the incomplete tail with n_kv for missing cells
 -    ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
@@ -154162,16 +154606,12 @@ index be02ac07a..77b36ba63 100644
 -    sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
 -    const int64_t n_sel = sel_idx->ne[0];
 -    GGML_ASSERT(n_sel == inp_kpool->n_sel);
-+            ggml_tensor * sc = compute_score(first, n_query, score_blocks);
-+            cb(sc, "indexer_score", il);
- 
--    ggml_build_forward_expand(gf, sel_idx);
 +            ggml_tensor * tk = run_top_k(sc, first, n_query, score_blocks);
 +            cb(tk, "indexer_top_k", il);
 +            strips.push_back(tk);
 +        }
  
--    // TODO: figure out to reduce the large copmute buffer that this creates
+-    ggml_build_forward_expand(gf, sel_idx);
 +        // balanced concatenation along the query dimension keeps the strips in order
 +        while (strips.size() > 1) {
 +            ggml_tensor * right = strips.back(); strips.pop_back();
@@ -154188,16 +154628,13 @@ index be02ac07a..77b36ba63 100644
 +        cb(top_k, "indexer_top_k", il);
 +    }
  
--    // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
--    // seeding from sel_idx ties the scatter storage lifetime to this layer
--    const int64_t n_kv = inp_kpool->n_kv;
+-    // TODO: figure out to reduce the large copmute buffer that this creates
 +    return top_k;
 +}
  
--    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
--    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
--    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
--    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
+-    // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
+-    // seeding from sel_idx ties the scatter storage lifetime to this layer
+-    const int64_t n_kv = inp_kpool->n_kv;
 +// qsa3 packed-block layouts (the F16 layouts the WMMA prefill kernel reads, ggml/src/ggml-cuda/
 +// fattn-qsa3.cu).  The pack itself is done by the launcher in one fused pass per tensor
 +// (qsa3_pack_{keys,values}_kernel, session 7); the graph only materialises the natural contiguous F16
@@ -154221,6 +154658,20 @@ index be02ac07a..77b36ba63 100644
 +        default:
 +            return false;
 +    }
++}
+ 
+-    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
+-    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
+-    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
+-    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
++// qsa3 works on F16 packs.  Materialize the cache view as F16 from its *natural* (contiguous)
++// layout before any permute: a quantized tensor cannot be permuted, and the backend dup only
++// dequantizes to F32, so those route through an F32 intermediate.  The permute/cont that follows
++// is then a plain F16 copy.
++static ggml_tensor * qsa3_f16_cast(ggml_context * ctx0, ggml_tensor * raw) {
++    if (raw->type == GGML_TYPE_F16)  { return raw; }
++    if (raw->type == GGML_TYPE_BF16) { return ggml_cast(ctx0, raw, GGML_TYPE_F16); }
++    return ggml_cast(ctx0, ggml_cast(ctx0, raw, GGML_TYPE_F32), GGML_TYPE_F16);
 +}
  
 -    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, type_mask, n_sel, 1, 1, 1);
@@ -154253,16 +154704,6 @@ index be02ac07a..77b36ba63 100644
 -    cb(sel, "indexer_sel", il);
 -
 -    return sel;
-+// qsa3 works on F16 packs.  Materialize the cache view as F16 from its *natural* (contiguous)
-+// layout before any permute: a quantized tensor cannot be permuted, and the backend dup only
-+// dequantizes to F32, so those route through an F32 intermediate.  The permute/cont that follows
-+// is then a plain F16 copy.
-+static ggml_tensor * qsa3_f16_cast(ggml_context * ctx0, ggml_tensor * raw) {
-+    if (raw->type == GGML_TYPE_F16)  { return raw; }
-+    if (raw->type == GGML_TYPE_BF16) { return ggml_cast(ctx0, raw, GGML_TYPE_F16); }
-+    return ggml_cast(ctx0, ggml_cast(ctx0, raw, GGML_TYPE_F32), GGML_TYPE_F16);
-+}
-+
 +static ggml_tensor * qsa3_f16_natural(ggml_context * ctx0, ggml_tensor * raw) {
 +    ggml_tensor * t = qsa3_f16_cast(ctx0, raw);
 +    if (!ggml_is_contiguous(t)) { t = ggml_cont(ctx0, t); }
@@ -154300,7 +154741,7 @@ index be02ac07a..77b36ba63 100644
      }
  
      // these nodes are added to the graph together so that they are not reordered
-@@ -986,41 +2541,289 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -986,41 +2552,289 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
      }
  
@@ -154419,25 +154860,25 @@ index be02ac07a..77b36ba63 100644
 +            ggml_tensor * v16 = qsa3_f16_natural(ctx0, v_raw);
 +            ggml_flash_attn_qsa_set_packed(cur, k16, v16);
 +        }
-+
-+        ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
-+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
-+        cb(cur, "kqv_out", il);
-+
-+        // the rotation is its own inverse, so undo it on the value side of the output
-+        if (ggml_tensor * v_rot = inp->self_v_rot[il]) {
-+            cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
-+        }
  
 -    // the selection replaces the kq_mask: split it into the streams of the K view
 -    const int64_t n_stream = k->ne[3];
 -    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
 -    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
 -    cb(sel, "kq_mask_qsa", il);
-+        return cur;
-+    }
++        ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
++        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
++        cb(cur, "kqv_out", il);
  
 -    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++        // the rotation is its own inverse, so undo it on the value side of the output
++        if (ggml_tensor * v_rot = inp->self_v_rot[il]) {
++            cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
++        }
++
++        return cur;
++    }
++
 +    cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
      cb(cur, "kqv_out", il);
  
@@ -154605,7 +155046,7 @@ index be02ac07a..77b36ba63 100644
  
      // Qwen3Next uses a single Q projection that outputs query + gate
      ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
-@@ -1054,8 +2857,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1054,8 +2868,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
  
      // Apply IMRoPE
@@ -154625,7 +155066,7 @@ index be02ac07a..77b36ba63 100644
  
      cb(Qcur, "Qcur", il);
      cb(Kcur, "Kcur", il);
-@@ -1063,12 +2875,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1063,12 +2886,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
  
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
@@ -154646,15 +155087,26 @@ index be02ac07a..77b36ba63 100644
      }
      cb(cur, "attn_pregate", il);
  
-@@ -1216,11 +3034,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1216,11 +3045,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
 -ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+-    GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 +ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * cur_full,
 +        bool reduce_scatter) {
-     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
- 
++    // a fully dense file has no routed experts: a plain SILU FFN instead of the MoE below
++    if (model.layers[il].ffn_gate_inp == nullptr) {
++        cur = build_ffn(cur,
++            model.layers[il].ffn_up,   NULL,
++            model.layers[il].ffn_gate, NULL,
++            model.layers[il].ffn_down, NULL,
++            NULL,
++            LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(cur, "ffn_out", il);
++        return cur;
++    }
++
 +    // The shared expert is mirrored under -sm tensor while the MoE output is a partial sum: expanding the shared
 +    // expert first keeps it in the same meta-backend segment as the MoE (before the MoE AllReduce), so its Q8_1
 +    // activation is quantized once for both instead of again after the segment boundary.  Node order only;
@@ -154674,14 +155126,14 @@ index be02ac07a..77b36ba63 100644
 +            ggml_build_forward_expand(gf, ffn_shexp);
 +        }
 +    }
-+
+ 
      ggml_tensor * moe_out =
 -        build_moe_ffn(cur,
 +        build_moe_ffn(cur_full ? cur_full : cur,
              model.layers[il].ffn_gate_inp,
              model.layers[il].ffn_up_exps,
              model.layers[il].ffn_gate_exps,
-@@ -1233,17 +3072,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1233,17 +3093,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              nullptr, model.layers[il].ffn_gate_up_exps);
      cb(moe_out, "ffn_moe_out", il);
  
@@ -154707,7 +155159,7 @@ index be02ac07a..77b36ba63 100644
          // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
          ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
          cb(shared_gate, "shared_expert_gate", il);
-@@ -1267,49 +3104,59 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1267,49 +3125,59 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
  // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
  
@@ -154783,7 +155235,7 @@ index be02ac07a..77b36ba63 100644
      const int64_t n_prev   = n_gram - 1;
  
      std::vector<int32_t> idx(n_heads * n_tokens);
-@@ -1339,29 +3186,136 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1339,29 +3207,136 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
  
          for (int64_t n = 2; n <= n_gram; ++n) {
@@ -154914,12 +155366,12 @@ index be02ac07a..77b36ba63 100644
 +            for (auto & w : workers) {
 +                w.join();
 +            }
-+        }
+         }
 +        // a silent optimisation makes a later arm vacuous (the r225/r238 rule), so name the split when asked
 +        static const bool gather_debug = [] { const char * e = getenv("LLAMA_PLE_DEBUG"); return e != nullptr && atoi(e) != 0; }();
 +        if (gather_debug) {
 +            LLAMA_LOG_INFO("%s: ple gather: %zu rows, %d threads, direct=%d\n", __func__, n_rows, n_thr, (int) direct);
-         }
++        }
 +        if (!direct) {
 +            ggml_backend_tensor_set(emb, emb_scratch.data(), 0, emb_scratch.size()*sizeof(float));
 +        }
@@ -154931,7 +155383,7 @@ index be02ac07a..77b36ba63 100644
  }
  
  // Read a conv history out of its own recurrent row and write the new tail back.
-@@ -1373,10 +3327,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1373,10 +3348,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
          int64_t              state_cols,
          int64_t              channels,
          int                  il) {
@@ -154947,7 +155399,7 @@ index be02ac07a..77b36ba63 100644
      const int64_t n_seqs    = ubatch.n_seqs;
      const int64_t row_total = conv_states_all->ne[0];
  
-@@ -1394,7 +3353,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1394,7 +3374,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
@@ -154971,7 +155423,7 @@ index be02ac07a..77b36ba63 100644
  
      return conv_input;
  }
-@@ -1404,7 +3378,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1404,7 +3399,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      const int64_t n_heads = hparams.ple_n_heads;
  
      // the attention cells see every ubatch regardless of the layer types
@@ -157416,6 +157868,190 @@ index 3f480a9ec..963584437 100644
          },
          /* .device  = */ NULL,
          /* .context = */ NULL,
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index 7726473d0..659fa0b64 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -2903,6 +2903,77 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+         }
+     }
+ 
++    {
++        // Qwen4: Qwen3-Coder tool calls, compact "<think>...</think>" with no separators
++        auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
++        tst.specials(qwen3_coder_specials);
++
++        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .enable_thinking(true)
++            .expect(message_assist_thoughts)
++            .run();
++
++        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
++            .enable_thinking(true)
++            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
++            .expect_content("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
++            .run();
++
++        tst.test("Hello, world!\nWhat's up?")
++            .enable_thinking(false)
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect(message_assist)
++            .run();
++
++        tst.test(
++               "I'm\nthinking</think>"
++               "<tool_call>\n"
++               "<function=special_function>\n"
++               "<parameter=arg1>\n1\n</parameter>\n"
++               "</function>\n"
++               "</tool_call>")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .enable_thinking(true)
++            .tools({ special_function_tool })
++            .expect(message_assist_call_thoughts)
++            .run();
++
++        tst.test(
++               "<tool_call>\n"
++               "<function=special_function>\n"
++               "<parameter=arg1>\n1\n</parameter>\n"
++               "</function>\n"
++               "</tool_call>"
++               "<tool_call>\n"
++               "<function=special_function_with_opt>\n"
++               "<parameter=arg1>\n1\n</parameter>\n"
++               "<parameter=arg2>\n2\n</parameter>\n"
++               "</function>\n"
++               "</tool_call>")
++            .enable_thinking(false)
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .parallel_tool_calls(true)
++            .tools({
++                special_function_tool, special_function_tool_with_optional_param
++        })
++            .expect_tool_calls({
++                { "special_function", R"({"arg1": 1})", {} },
++                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
++            })
++            .run();
++
++        tst.test(
++               "I need to output the invoice details in JSON</think>"
++               R"({"amount": 123.45, "date": "2025-12-03"})")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .enable_thinking(true)
++            .json_schema(invoice_schema)
++            .expect_reasoning("I need to output the invoice details in JSON")
++            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
++            .run();
++    }
++
+     {
+         // Ministral-3-14B-Reasoning-2512
+         auto tst = peg_tester("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", detailed_debug);
+@@ -8468,6 +8539,13 @@ static void test_template_generation_prompt() {
+         assert_ends_with(params.prompt.str(), expected_generation_prompt);
+     };
+ 
++    {
++        auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
++        check(tmpls, basic(),                  "<|im_start|>assistant\n<think>");
++        check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ");
++        check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>I'm");
++    }
++
+     {
+         auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
+         check(tmpls, basic(),                  "<|im_start|>assistant\n<think>\n");
+@@ -9271,6 +9349,71 @@ static void test_chat_session() {
+     }
+ }
+ 
++// Qwen4 writes "<think>" + reasoning + "</think>" + content with no separators
++static void test_qwen4_chat_session() {
++    LOG_DBG("%s\n", __func__);
++    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
++
++    common_chat_templates_inputs inputs;
++    inputs.messages         = { message_user };
++    inputs.tools            = { special_function_tool };
++    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
++
++    {
++        common_chat_session session(tmpls.get(), nullptr, inputs);
++        assert_equals(std::string("<|im_start|>assistant\n<think>"), session.generation_prompt());
++        // the reasoning budget closes with the bare tag, the template never writes a newline before it
++        assert_equals(json(std::vector<std::string>{ "</think>", "<tool_call>" }).dump(), json(session.thinking_end_tags()).dump());
++
++        const std::string output =
++            "I'm\nthinking</think>"
++            "Let me check."
++            "<tool_call>\n"
++            "<function=special_function>\n"
++            "<parameter=arg1>\n1\n</parameter>\n"
++            "</function>\n"
++            "</tool_call>";
++        for (size_t i = 0; i < output.size(); i += 3) {
++            session.feed(common_chat_input(output.substr(i, 3)));
++        }
++        assert_msg_equals(simple_assist_msg("Let me check.", "I'm\nthinking", "special_function", "{\"arg1\":1}"), session.finish());
++    }
++
++    // thinking off renders an empty think block, the output is content only
++    {
++        common_chat_templates_inputs off = inputs;
++        off.enable_thinking = false;
++        common_chat_session session(tmpls.get(), nullptr, off);
++        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), session.generation_prompt());
++        session.feed(common_chat_input("Hello, world!"));
++        assert_msg_equals(simple_assist_msg("Hello, world!"), session.finish());
++    }
++
++    // a continued message is written back the way the template renders it
++    {
++        common_chat_templates_inputs cont;
++        cont.messages               = { message_user, message_assist_prefill_content };
++        cont.add_generation_prompt  = false;
++        cont.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
++        cont.reasoning_format       = COMMON_REASONING_FORMAT_AUTO;
++
++        common_chat_session session(tmpls.get(), nullptr, cont);
++        assert_equals(std::string("<|im_start|>assistant\n<think>I'm thinking</think>Hello, "), session.generation_prompt());
++        session.feed(common_chat_input("world!"));
++        assert_msg_equals(simple_assist_msg("Hello, world!", "I'm thinking"), session.msg());
++    }
++
++    // tool results are their own turn, "<|im_start|>tool"
++    {
++        bool found = false;
++        common_chat_session session(tmpls.get(), nullptr, inputs);
++        for (const auto & d : session.message_delimiters().delimiters) {
++            found |= d.role == COMMON_CHAT_ROLE_TOOL && d.delimiter == "<|im_start|>tool\n";
++        }
++        assert_equals(true, found);
++    }
++}
++
+ static void test_chat_json_depth() {
+     LOG_DBG("%s\n", __func__);
+     const auto arrays = [](size_t n) {
+@@ -9421,6 +9564,7 @@ static void test_reasoning_effort_caps() {
+     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
+     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
+     assert_effort_levels("models/templates/muse-glimmer.jinja", all_levels);
++    assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
+     assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
+     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
+     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
+@@ -9605,6 +9749,7 @@ int main(int argc, char ** argv) {
+         test_reasoning_effort_caps();
+         test_prompt_parts();
+         test_chat_session();
++        test_qwen4_chat_session();
+         test_chat_json_depth();
+         test_reasoning_budget_tokens_per_request();
+         test_reasoning_budget_message_per_request();
 diff --git a/tests/test-fp8.cpp b/tests/test-fp8.cpp
 index c478f3e0c..4f159bc9c 100644
 --- a/tests/test-fp8.cpp
@@ -160169,7 +160805,7 @@ index 62cc57551..77a69cc2c 100644
  | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
  | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index 18564b6e4..7c108650c 100644
+index 18564b6e4..a30d9d67f 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
 @@ -1485,6 +1485,302 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
@@ -160475,6 +161111,20 @@ index 18564b6e4..7c108650c 100644
  // used by /chat/completions endpoint
  json oaicompat_chat_params_parse(
      const llama_vocab * vocab,
+@@ -1649,11 +1945,11 @@ json oaicompat_chat_params_parse(
+         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+     }
+ 
+-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
++    // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
+     if (body.contains("reasoning_effort")) {
+         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+-        if (reasoning_effort == "none") {
++        if (reasoning_effort == "none" || reasoning_effort == "off") {
+             inputs.enable_thinking = false;
+             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
+             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
 @@ -1672,12 +1968,67 @@ json oaicompat_chat_params_parse(
  
      inputs.force_pure_content = opt.force_pure_content;

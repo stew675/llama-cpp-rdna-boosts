@@ -26,7 +26,7 @@ that layer plus whatever foundational infrastructure that feature needs.  Two co
   `scripts/check-block-closure.py` (`validate-set.sh` check 11, ratcheted; `BLOCK_CLOSURE_STRICT=1` is the
   acceptance form and the r383 set reads **0**).
 
-The blocks are applied in filename order: the 18 official `0000`-`0017`, then the temporary `0300`.  The optional
+The blocks are applied in filename order: the 18 official `0000`-`0017`, then the temporary `0300` and `0301`.  The optional
 `0100`/`0101` are **not** in this set and never in the default apply — see [`../optional/README.md`](../optional/README.md).
 
 ## Apply
@@ -34,14 +34,14 @@ The blocks are applied in filename order: the 18 official `0000`-`0017`, then th
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout "$(jq -r .base /path/to/rdna-boosts/release.json)"
-bash /path/to/rdna-boosts/scripts/apply-all.sh .                    # branch rdna-boosts, 19 commits
+bash /path/to/rdna-boosts/scripts/apply-all.sh .                    # branch rdna-boosts, 20 commits
 bash /path/to/rdna-boosts/scripts/apply-all.sh --include-optional . # + a [y/N] per optional 01xx artifact
 ```
 
 All blocks with **`git am`**, in order.  `git apply` on the concatenated series silently drops hunks; the manual
 equivalent is `git am patches/00[0-9][0-9]-*.patch patches/03[0-9][0-9]-*.patch`.  `apply-all.sh` asserts the applied
-tree equals `release.json.tree` on the strict path.  `beta/` is empty at r383 (the two-arm server lives in
-`wip/prefill-decode-arms/` as WIP, which is never applied).
+tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (the two-arm server lives in
+`wip/prefill-decode-arms/` as WIP, which is never applied; the Qwen4 candidate was promoted to `0301`).
 
 ## Block index — the r383 LAYER blocks
 
@@ -79,6 +79,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking | +2180 / −63 | 97 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface, the two catalogues and the three generated docs | +530 / −47 | 7 | old 12 6 %, 03 8 % |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +108 / −11 | 11 | old 0300 100 % |
+| `0301` | F0/F1 | **TEMPORARY**: the Qwen4 model family (upstream PR #33626), deleted at the next re-base | +462 / −17 | 9 | upstream 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14602` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
@@ -994,7 +995,7 @@ cache and its indexer cache move together.
 `-lme`, `--cache-idle-slots`, `-of/--optional-features`, `--lazy-mode`, `--load-mode`, …
 
 **Notes** the three generated docs are **generated**: a block that adds or changes an option owes a regeneration, and
-it is folded into the last *official* block that touches `common/arg.cpp` — never into `0300`, which is dropped.  A
+it is folded into the last *official* block that touches `common/arg.cpp` — never into a `03xx` block, which is dropped.  A
 runtime policy that replaces an upstream one can break upstream's own tests, which is what `check-offline-tests.sh`
 exists for.
 
@@ -1002,6 +1003,45 @@ exists for.
 `ctest`).
 
 **Credit** @briansp2020 (the `-of`/`--optional-features` tag layer).
+
+### `0301` — TEMPORARY, the Qwen4 model family
+*+462 / −17 · 9 files · upstream PR #33626 (squashed upstream as `74e7f4465`)*
+
+| lines | file | what it is |
+|---:|---|---|
+| +220 | `models/templates/Qwen4-35B-A3B.jinja` | the Qwen4 chat template |
+| +145 | `tests/test-chat.cpp` | the template/parser cases for it (6 new `peg_tester` blocks) |
+| +23/−2 | `common/parsers/qwen3-coder.cpp` | Qwen4's compact `<think>...</think>` layout, detected by probing the template, and the `<|im_start|>tool` tool-response role |
+| +39/−13 | `src/models/qwen4exp.cpp` | the 40-layer `LLM_TYPE_35B_A3B` type, the dense (`n_expert == 0`) FFN path, `n_ff / max(n_expert_used, 1)` |
+| +5 | `src/llama-vocab.cpp` | the `tokenizer.ggml.pre = "qwen4"` pre-tokenizer: QWEN35's pre-type with `ignore_merges` |
+| +4/−2 | `tools/server/server-common.cpp` | `reasoning_effort: "off"` as a second spelling of `"none"` |
+| +34/−4 | `conversion/qwen4exp.py` | the `Qwen4{,Moe}For…` registrations, the `tokenizer-compat/` vocab location, the `qwen4` pre-tokenizer inference |
+| +6/+3 | `conversion/__init__.py`, `gguf-py/gguf/constants.py` | the model maps and the dense `FFN_GATE/UP/DOWN` tensors in the arch's tensor list |
+
+**Notes** this block exists for exactly one reason: the delivery's fork point (`81a22ceb7`, 2026-11-30) predates
+the upstream merge (`74e7f4465`, 2026-12-03), so without it the set **cannot load a Qwen4 checkpoint** — the release
+tip fails at `error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'`.  It is a `03xx` **temporary**
+block: in the default apply, **not** counted in `v<N>`, and **deleted at the next upstream re-base**, where upstream
+carries all of it.  Removing it is `rm patches/0301-*.patch` plus a re-cut, with nothing to unwind.
+
+Back-ported onto a tree 102 upstream commits behind the PR's own base; only `src/models/qwen4exp.cpp` conflicted,
+because block `0010` restructures that file into a model class with sequence parallelism and a shared-loop MTP head.
+Two adaptations there: the dense branch **falls through to the MTP head** instead of returning early (upstream
+creates the nextn tensors outside its `load_block`, so upstream's `return` is safe there and would silently drop
+the head here), and `n_ff_exp` keeps this tree's `std::max<int64_t>(n_expert_used, 1)` guard.  The commit is
+authored by the PR's author, with upstream's `Co-authored-by:` trailers preserved (whole-cloth their work).
+
+**Verified** (r420, ROCm 10.2, gfx1201, 1 × R9700, `-ngl 99 -ncmoe 40` on Qwen4-35B-A3B Q8_0): loads and generates
+where the r419 tip cannot load; two same-seed greedy runs byte-identical (226 chars, `sha=51c2fa2b7338`); the MTP
+draft head loads; `test-chat` passes with the 6 new cases; **neutrality** byte-identical to the release tip on
+Qwen3.5-4B Q8_0 (147 chars, `sha=b065f37593b3`); GPU journal clean.  **Owed:** the dense (`n_expert == 0`) path has
+no Qwen4 file on this box, so it is ported and read, not run.
+
+**Gate** `scripts/validate-set.sh`; the offline ctests (`test-chat` is the substantive one here — gate 49's two
+recorded failures, `TODO` #414 and `#425`, are unchanged by this block and present at r419).
+
+**Credit** @ngxson (Xuan-Son Nguyen) — upstream PR #33626, whole-cloth; `author` in the patch, with the PR's three
+`Co-authored-by:` trailers.
 
 ### `0300` — F0/F1 · TEMPORARY, `-sm relaxed-tensor`
 *+108 / −11 · 11 files · absorbed r382 0300 (100 %)*

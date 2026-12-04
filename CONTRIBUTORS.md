@@ -9,7 +9,7 @@ maintainer — which used to leave their name alone on work that was not theirs 
 ## How the credit actually travels (the mechanism)
 
 **r383 (2026-11-29) — the maintainer's decision: this register IS the record.**  The layer re-cut renumbers the
-blocks so that a block is a *layer* (`LAYER_MAP` §7: 0000-0017 + 0300), and every layer block mixes lines from
+blocks so that a block is a *layer* (`LAYER_MAP` §7: 0000-0017 + 0300/0301), and every layer block mixes lines from
 several of the old feature blocks — a per-block `Co-authored-by:` would have to name most of this file on several
 blocks at once, which is noise, not credit.  So the r383 set carries **no per-block trailers**, and a row's credit
 form is **`register`**: recorded here, no trailer claimed (it is neither debt nor a trailer claim that
@@ -41,6 +41,7 @@ policy is to add the trailer at the next message re-cut that touches the block; 
 
 | contributor | contribution | landed in | evidence | credit |
 |---|---|---|---|---|
+| [@ngxson](https://github.com/ngxson) | **the Qwen4 model family**: the `tokenizer.ggml.pre = "qwen4"` pre-tokenizer, the `qwen4exp` arch's 40-layer `35B.A3B` type and its dense (`n_expert == 0`) FFN path, the `Qwen4-35B-A3B.jinja` chat template, Qwen4's compact `<think>...</think>` parser layout and the `im_start` tool-response role, `reasoning_effort: "off"`, the converter/`gguf-py` support and 145 lines of template tests — whole-cloth; the delivery's part is only the back-port onto a tree 102 commits behind the PR's base (see block `0301`) | block `0301` (r420, TEMPORARY) | PR #33626, squashed upstream as `74e7f4465` | **author** ✅ `as "Xuan-Son Nguyen <son@huggingface.co>"`, with the PR's own `Co-authored-by:` trailers for Sigbjørn Skjæret `<sigbjorn.skjaeret@huggingface.co>`, Pedro Cuenca `<pedro@huggingface.co>` and Pascal `<admin@serveurperso.com>` |
 | [@overdoingism](https://github.com/overdoingism) | TQ1_0 / TQ2_0 (ternary) weights on the GPU — `MUL_MAT`, `GET_ROWS`, the dequantise rows | block `0009` (r382 `0017`) | PR #358 | **author** ✅ |
 | [@overdoingism](https://github.com/overdoingism) | the server's tool-text protection (a tool result's special-token strings stay TEXT) | block `0016` (r382 `0012`) | PR #360 | **register** ✅ |
 | [@overdoingism](https://github.com/overdoingism) | an FFN's GLU may take the memory of its gate (in-place fold) | block `0000` (r382 `0000`) | PR #334, item 1 of 3 | **register** ✅ |

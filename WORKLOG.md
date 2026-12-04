@@ -16,7 +16,87 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.016 (r420) -- release: temporary block `0301` (the Qwen4 model family, upstream PR #33626) joins the default set
+
+`release.json` is now `v18-81a22ceb7-r420`: the base is **unchanged** (`81a22ceb7`, no re-base in this release),
+**18 official blocks + 2 temporary = 20 default patches**, canonical tip `1e839d213`, tree `687f847924a6`, optional
+`n_optional` 2 with `optional_tree` `9cc9e21ce5`.  The only delivery change is the new `03xx` block.
+
+**Why a block and why TEMPORARY.**  The fork point (2026-11-30) predates upstream's merge of PR #33626
+(`74e7f4465`, 2026-12-03), so the set **could not load a Qwen4 checkpoint at all**: the r419 tip dies at
+`error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'` on `Qwen4-35B-A3B-Q8_0`
+(`tokenizer.ggml.pre = "qwen4"`, `block_count` 41, 256 experts).  A weekly re-base was not an option for this model,
+so it goes in as `0301` -- in the default apply, not counted in `v<N>`, **deleted at the next re-base**, where
+upstream carries all of it.  Removal is `rm patches/0301-*.patch` plus a re-cut, with nothing to unwind
+(`TODO` #426).
+
+**The back-port.**  `cherry-pick -n` of the squashed upstream commit onto the r419 tree: 8 of 9 files 3-way merge,
+and only `src/models/qwen4exp.cpp` conflicts, because block `0010` restructures that file into a model class with
+sequence parallelism and a shared-loop MTP head.  Two adaptations: the dense (`n_expert == 0`) branch **falls
+through to the MTP head** instead of returning early (upstream creates the nextn tensors outside its `load_block`,
+so upstream's `return` is safe there and would silently drop the head here), and `n_ff_exp` keeps this tree's
+`std::max<int64_t>(n_expert_used, 1)` guard.  The commit is **authored by the PR's author** (`Xuan-Son Nguyen
+<son@huggingface.co>`) with upstream's three `Co-authored-by:` trailers preserved -- the block is whole-cloth their
+work and `CONTRIBUTORS.md` carries the `author` row.
+
+**The re-cut found a pre-existing record defect, and it is fixed here.**  `scripts/make-patches.sh` re-exported
+every block from the canonical chain and blocks `0004`-`0300` came back with a different `From <sha>` header: the
+shipped patch files had been exported from a *working* chain (its `0300` was `6a8b23fde`), not from the canonical
+one whose tip is `release.json.tip`.  Trees and `git am` were unaffected (the mbox `From` line is not the author),
+which is why nothing had ever noticed.  The set is re-cut from a canonical apply -- fresh clone at the base, one
+`git am` per block -- whose `From` headers now all name the chain that `.tip` records.  The `Subject: [PATCH n/19]`
+series totals also move to `n/20`; both changes are why every patch's sha256 moved, and `make-release.sh`
+refreshed them.
+
+**Validated (ROCm 10.2, gfx1201, 1 x R9700, `-ngl 99 -ncmoe 40`).**  Strict `git am` from a fresh clone at the base
+reproduces tree `687f847924a6` and tip `1e839d213` (twice, independently); the `all` build is clean;
+`test-chat` reads **all tests passed**, including the 145 new Qwen4 template cases; the 35B-A3B **loads and
+generates** (77.9 / 55.2 t/s prompt/gen) where the r419 tip cannot load; two same-seed greedy runs are
+byte-identical (226 chars, `sha=51c2fa2b7338`); the MTP draft head (`-md mtp-Qwen4-35B-A3B-Q8_0.gguf`) loads and
+generates (53.6 / 40.1 t/s); **neutrality** on Qwen3.5-4B Q8_0 is byte-identical against the release tip (147
+chars, `sha=b065f37593b3`, both arms `ROCBLAS_USE_HIPBLASLT=0`); `check-gpu-faults.sh` is clean over every arm;
+`validate-set.sh` is green on the re-cut set (closure **0**, rung reconciliation 0 unexplained, credit 29 handles
+/ 0 debt).
+
+**Gate 49 (offline ctests) on a CPU-only build of both trees -- and the findings, reported before the tag:**
+`test-quant-type-selection` fails (`Qwen3.6-27B 13/33`, `expected q2_K got q4_K` on `attn_qkv`) and
+`test-llama-context` fails (`rollback` 6, `replay` 6 of 154, `models: 148 passed, 6 failed`).  **Both are
+pre-existing and recorded, not this block:** the r419 tree without `0301` reads the identical counts, and the
+`rollback`/`replay` `nmse` moves run to run on the same binary (0.025306 then 0.000636) -- that is `TODO` #425's
+load-dependent near-tie, and `TODO` #414 is the other.  Neither is exempted by `check-offline-tests.sh` and
+neither is new, so r420 ships gate 49 in the same state r419 did; #425's row now carries this reproduction.
+
+**CORRECTION (same session, before the push): the expert-cache floor WARN is NOT new and NOT a finding.**  An
+earlier cut of this entry called it "the first shape here" to print
+`alloc_all_locked: auto arena … is below the floor`.  That is wrong: `archive/work/first-prefill-latency/
+server-prof.log` carries the same line (5355.4 MiB against a 7366.5 MiB floor, `_MIN_RES_PCT=18` of 40925.0 MiB
+host experts), so the condition predates this release and is a normal consequence of the sizing rule.  What it
+means: the floor is **18 % of the routed expert bytes that went to host memory**, and `-ncmoe 40` is what puts
+those 32640 MiB there -- so the floor scales with the host-resident expert set (5875.2 MiB) while the arena is
+whatever the card's spare VRAM buys (5482.5 MiB: free minus reserve minus aux, divided by bytes-per-expert).  A
+smaller model in host memory *lowers* the floor, so the two numbers are not comparable across models by size.
+The run is correct (the cache keeps its small arena; the log's own note says the early `moe_cache_preflight` is
+where a disable belongs, and this is the late branch), and nothing is owed.  Nothing for `TODO`.
+
+**`check-shlib-symbols.sh` (the pre-tag row) found an ORPHAN, not a defect.**  On the long-lived scratch build it
+flagged `libllama.so.1.0.0` with 3 undefined delivery symbols (`ggml_backend_dev_slab_aux_floor`,
+`ggml_backend_sched_disable_staged_transport`, `ggml_backend_dev_slab_compute_aux`).  That file is a **stale
+leftover from a Nov 29 mid-state build**: the current SONAME is `libllama.so.1` -> `libllama.so.1.1.0`, nothing
+`DT_NEEDED`s `1.0.0`, and the same-named stale file in the canonical r419 build resolves clean.  Removing the
+orphan makes the check pass over all 23 libraries on the r420 tree.  Worth knowing for the next release: a SONAME
+bump leaves the old versioned `.so` in `bin/`, and a build dir that has been switched through many states keeps
+one -- `check-shlib-symbols.sh` reports it as a failure, and `~/bin/build-llama-rocm clean` is the cure.
+
+**Owed (also `TODO` #426 and the block's `patches/README.md` note).**  The dense (`n_expert == 0`) Qwen4 FFN path
+has no file on this box -- it is ported, read and never executed; `reasoning_effort: "off"` reached no gate arm;
+and the fork's `rdna-boosts` branch refresh (`scripts/fork-refresh.sh`, which is what makes `.tip` true) plus the
+container images are the release-time actions after the push.
+
 ## 261203.015 -- Qwen4 (upstream PR #33626) staged as temporary block `0301`, held for the r420 re-base
+
+**Superseded the same session by 261203.016, which promoted it:** `beta/qwen4-pr33626/` no longer exists (it was
+promoted to `patches/0301-*.patch` and deleted, no stub), so the `beta/` paths below are where the work was done,
+not where it is.
 
 **No delivery change yet.**  `patches/`, `release.json`, `rdna-boosts-all.patch` and the fork are untouched: the
 block has to be cut against the tree r420 produces (the r420 release is being cut on another box), so the
@@ -57,10 +137,10 @@ promotion pass owes `validate-set.sh` + `gate-optional-build.sh` (47) + `check-o
 re-cut tree plus the `CONTRIBUTORS.md` row, the `patches/README.md` `0301` section, and the "`beta/` is EMPTY"
 one-liners in `AGENTS.md` and `patches/README.md`.
 
-**One delivery-side observation, not the overlay's:** this is the first shape here where the auto expert-cache
-arena (5482.5 MiB) lands **below** the floor (5875.2 MiB, `_MIN_RES_PCT=18` of 32640.0 MiB host experts), so
-every load prints `alloc_all_locked: auto arena … is below the floor`.  The run is correct; whether the floor
-rule wants a `TODO` row is the maintainer's call.
+**One delivery-side observation, not the overlay's:** every load prints `alloc_all_locked: auto arena 5482.5 MiB
+is below the floor (5875.2 MiB …)`.  **This is pre-existing and expected, not a finding** -- see the correction in
+261203.016: the floor is 18 % of the host-resident expert bytes (`-ncmoe 40` is what makes that set 32640 MiB) and
+the arena is the card's spare VRAM, so the two numbers move independently.
 
 ## 261203.014 -- five finished `wip/` campaigns archived in one pass, with the index and every live pointer moved with them
 

@@ -12,7 +12,7 @@ upstream moves.  It is not a changelog — the current release, tip/tree and per
 | item | value |
 |---|---|
 | fork point (upstream `ggml-org/llama.cpp` master) | **`release.json .base`** |
-| delivery | **19 default patches**: 18 official blocks `0000`-`0017` + the temporary `0300` (`release.json .n_default`; `v<N>` names `.n_blocks` = 18).  Block `0009` is the TQ1_0 / TQ2_0 ternary GPU path (r356 as block 17; the r383 layer restructure renumbered it), block 14 the streamed KV window/pool, block 15 the UMA GTT expert store, block 16 the server's prompt admission policy (split out of block 12 at r301, `TODO` #339), and **block `0300` is temporary**.  The optional blocks `0100` (two-lane prefill) and `0101` (mixed K/V cache types — block 17 of r287 until the r288 re-org) are under `optional/`, never in the default tree (`release.json .n_optional` / `.optional`) |
+| delivery | **20 default patches**: 18 official blocks `0000`-`0017` + the temporary `0300` and `0301` (`release.json .n_default`; `v<N>` names `.n_blocks` = 18).  Block `0009` is the TQ1_0 / TQ2_0 ternary GPU path (r356 as block 17; the r383 layer restructure renumbered it), block 14 the streamed KV window/pool, block 15 the UMA GTT expert store, block 16 the server's prompt admission policy (split out of block 12 at r301, `TODO` #339), and **block `0300` is temporary**.  The optional blocks `0100` (two-lane prefill) and `0101` (mixed K/V cache types — block 17 of r287 until the r288 re-org) are under `optional/`, never in the default tree (`release.json .n_optional` / `.optional`) |
 | canonical chain | `release.json .tip` / `.tree` |
 | release identity | `release.json .release` (`v<blocks>-<base>-r<N>`) |
 

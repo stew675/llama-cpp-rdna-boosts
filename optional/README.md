@@ -10,8 +10,8 @@ default apply:
 
 | range | meaning | default apply? | in `v<N>`? |
 |---|---|---|---|
-| `00xx` | official supported blocks (`0000`-`0015`) | yes | **yes — `N` = the count** |
-| `03xx` | TEMPORARY block (`0300`, the `-sm relaxed-tensor` port) | yes, after the `00xx` blocks | no |
+| `00xx` | official supported blocks (`0000`-`0017`) | yes | **yes — `N` = the count** |
+| `03xx` | TEMPORARY blocks (`0300` the `-sm relaxed-tensor` port, `0301` the Qwen4 model family) | yes, after the `00xx` blocks | no |
 | `01xx` | **optional** block (this directory: `0100`, `0101`) | no — `--include-optional` only | no |
 
 So an artifact here is **optional block `01xx`**, applied in **numeric order** after the verified default
