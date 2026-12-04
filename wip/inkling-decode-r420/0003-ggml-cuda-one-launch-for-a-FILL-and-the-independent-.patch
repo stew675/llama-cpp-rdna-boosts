@@ -1,0 +1,122 @@
+From edd56b43ea3dd27396b63112cd8be1862b1158c5 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 3 Dec 2026 16:39:27 -0800
+Subject: [PATCH 3/5] ggml-cuda: one launch for a FILL and the independent PAD
+ after it (Inkling attention sinks and bias table)
+
+Each Inkling attention layer fills its zero sinks and pads the relative-bias table with one zero row, back to back.
+A FILL followed, past views only, by a PAD that appends zeros on the right (no left pad, no wrap, F32, contiguous
+output, nothing shared between the two) now runs as one kernel that writes the constant as fill_kernel does and the
+copy and zeros as pad_f32 does.  Same bytes: bit-identical.
+
+GGML_CUDA_FUSE_FILL_PAD=0: off.  GGML_CUDA_FUSE_TRACE=1: one census line per shape that takes it.
+
+Bit-identical: Inkling greedy shas off = on (2K and 22K prompts, multi-turn), equal to the previous builds'.
+Inkling-2-Mini UD-IQ4_XS on the 7900 XTX: decode launches 1826 -> 1778 per token, tg128 76.2 -> 77.1 (+1.1 %).
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 82 ++++++++++++++++++++++++
+ 1 file changed, 82 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 760ccc6fb..5157c576f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -3100,6 +3100,86 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
+     return n - 1;
+ }
+ 
++// FILL followed (past views only) by an independent PAD that appends zeros on the right: one launch writes both, the
++// constant as fill_kernel writes it and the copy and zeros as pad_f32 writes them (Inkling's zero attention sinks and its
++// padded relative-bias table, one pair per attention layer).  GGML_CUDA_FUSE_FILL_PAD=0: off.
++static __global__ void fill_pad_f32(float * __restrict__ fdst, const int64_t nf, const float c,
++        const float * __restrict__ src, const int64_t s01, float * __restrict__ pdst, const int ne0, const int ne1,
++        const int ne00, const int ne01) {
++    const int64_t idx = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++    if (idx < nf) {
++        fdst[idx] = c;
++    }
++    if (idx < (int64_t) ne0*ne1) {
++        const int i0 = (int) (idx % ne0);
++        const int i1 = (int) (idx / ne0);
++        pdst[idx] = i0 < ne00 && i1 < ne01 ? src[i1*s01 + i0] : 0.0f;
++    }
++}
++
++// GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per (fill elements, pad ne0 x ne1) when the pair runs as
++// one launch (bit-identical, so the census is the proof that an arm took it)
++static void fill_pad_trace(int64_t nf, int64_t ne0, int64_t ne1) {
++    static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
++    if (!on) {
++        return;
++    }
++    static std::map<std::string, int> seen;
++    const std::string k = std::to_string((long long) nf) + "/" + std::to_string((long long) ne0) + "x" + std::to_string((long long) ne1);
++    if (seen.emplace(k, 1).second) {
++        GGML_LOG_WARN("FUSE_TRACE FILL_PAD fill=%lld pad=%lldx%lld (1 launch folded)\n", (long long) nf, (long long) ne0, (long long) ne1);
++    }
++}
++
++static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_FILL_PAD"); return e == nullptr || atoi(e) != 0; }();
++    ggml_tensor * fill = cgraph->nodes[i];
++    if (!on || fill->op != GGML_OP_FILL || fill->type != GGML_TYPE_F32 || !ggml_is_contiguous(fill)) {
++        return 0;
++    }
++    int j = i + 1;
++    while (j < cgraph->n_nodes && j <= i + 4 && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++        ++j;
++    }
++    if (j >= cgraph->n_nodes || j > i + 4) {
++        return 0;
++    }
++    ggml_tensor *       pad = cgraph->nodes[j];
++    const ggml_tensor * src = pad->src[0];
++    if (pad->op != GGML_OP_PAD || (pad->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || pad->type != GGML_TYPE_F32 ||
++        src->type != GGML_TYPE_F32 || !ggml_is_contiguous(pad) || src->nb[0] != sizeof(float) || src->nb[1] % sizeof(float) ||
++        pad->ne[2] != 1 || pad->ne[3] != 1 || src->ne[2] != 1 || src->ne[3] != 1) {
++        return 0;
++    }
++    // right padding of the first two dims only, no wrap: lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3, circular
++    for (int k = 0; k < 9; ++k) {
++        if (k != 1 && k != 3 && ggml_get_op_params_i32(pad, k) != 0) {
++            return 0;
++        }
++    }
++    if (pad->ne[0] != src->ne[0] + ggml_get_op_params_i32(pad, 1) || pad->ne[1] != src->ne[1] + ggml_get_op_params_i32(pad, 3) ||
++        pad->ne[0] > INT_MAX || pad->ne[1] > INT_MAX || ggml_nelements(pad) > INT_MAX) {
++        return 0;
++    }
++    // independent: the pad reads nothing the fill writes, and the two outputs are apart
++    if (src == fill || ggml_cuda_tensors_overlap(fill, src) || ggml_cuda_tensors_overlap(fill, pad) ||
++        ggml_cuda_tensors_overlap(pad, src)) {
++        return 0;
++    }
++
++    const int64_t nf = ggml_nelements(fill);
++    const int64_t np = ggml_nelements(pad);
++    const int64_t nt = std::max(nf, np);
++    const int     bs = 256;
++    fill_pad_f32<<<(unsigned) ((nt + bs - 1)/bs), bs, 0, cuda_ctx->stream()>>>(
++            (float *) fill->data, nf, ggml_get_op_params_f32(fill, 0),
++            (const float *) src->data, (int64_t) (src->nb[1]/sizeof(float)), (float *) pad->data,
++            (int) pad->ne[0], (int) pad->ne[1], (int) src->ne[0], (int) src->ne[1]);
++    CUDA_CHECK(cudaGetLastError());
++    fill_pad_trace(nf, pad->ne[0], pad->ne[1]);
++    return j - i;
++}
++
+ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     switch (cgraph->nodes[i]->op) {
+         case GGML_OP_CONCAT:
+@@ -3119,6 +3199,8 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
+             return ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
+         case GGML_OP_SCALE:
+             return ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
++        case GGML_OP_FILL:
++            return ggml_cuda_try_fuse_fill_pad(cuda_ctx, cgraph, i);
+         default:
+             return 0;
+     }
+-- 
+2.53.0
+

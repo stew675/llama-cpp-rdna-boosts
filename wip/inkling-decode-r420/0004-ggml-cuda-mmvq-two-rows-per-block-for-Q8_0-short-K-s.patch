@@ -1,0 +1,82 @@
+From 27d089174e0657d8a4d00276cb1aed41c9e39d3b Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 3 Dec 2026 16:39:27 -0800
+Subject: [PATCH 4/5] ggml-cuda mmvq: two rows per block for Q8_0 short-K
+ single-token GEMVs on RDNA3_0 too
+
+The RDNA4 rule (two rows of a short-K Q8_0 GEMV per block) now also applies on RDNA3_0 up to 4096 rows, except the
+dense GLU gate/up launch (fusion.gate), which keeps one row per block.  Rows are independent: bit-identical.  Our build
+had this rule before it moved to upstream's Inkling, and lost it with that move.
+
+The mmvq row concat (sibling GEMVs sharing an input) predicts the launcher's rows per block from the total row
+count, so on RDNA3_0 a short-K Q8_0 concat now needs every segment even (as on RDNA4), and only while the rule is on
+and the total is even and within 1024..4096 rows; other concats run as before.
+
+GGML_MMVQ_RDNA3_TWO_ROWS=0: off (both the launcher and the row concat read it).
+
+7900 XTX, this patch alone on our r415 tree, tg128 alternating pairs:
+- Inkling-2-Mini UD-IQ4_XS: 77.3/77.9/77.9 -> 80.6/80.7/80.8 (+3.7 %), greedy shas off = on.
+- Sibling Q8_0 GEMVs (test-backend-ops, K 2304, rows 513+511, 512+255+257, 1025+1023, 512+512, 1536+512, 3071+1025):
+  OK with the rule on and off.
+
+7900 XTX, stock Stew r420 vs r420 + this series (0001-0005), tg128, 4 alternating pairs, greedy shas stock = series:
+- Inkling-2-Mini UD-IQ4_XS: 55.2 -> 59.4 (+7.6 %), launches/token 3170 -> 3079.
+- Qwen3.8-27B MXFP4: 44.36 -> 44.44 (+0.2 %).
+- gemma-4-26B-A4B MXFP4: 124.90 -> 124.51 (-0.3 %, every pair).  Its 2816-row Q8_0 GEMV is slower as 1408
+  two-row blocks (kernel time +0.17 % on the r415 tree); the 4096-row cap keeps its larger GEMVs one row per block.
+---
+ ggml/src/ggml-cuda/mmvq.cu | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index c138a16d4..1e89027ea 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1320,6 +1320,12 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+ }
+ 
+ 
++// GGML_MMVQ_RDNA3_TWO_ROWS=0: no two-row short-K Q8_0 GEMVs on RDNA3_0 (read by the launcher and by the row concat)
++static bool ggml_mmvq_rdna3_two_rows_enabled() {
++    static const bool on = [] { const char * e = getenv("GGML_MMVQ_RDNA3_TWO_ROWS"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
+ template <ggml_type type>
+ static void mul_mat_vec_q_switch_ncols_dst(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+@@ -1617,7 +1623,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                 // rows, as in r28. Rows are independent: bit-identical.
+                 if constexpr (c_ncols_dst == 1 && (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                                                    type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS)) {
+-                    const bool two_rows = table_id == MMVQ_PARAMETERS_RDNA4 && ids == nullptr && nrows_x % 2 == 0 &&
++                    // RDNA3_0 (gfx1100): Q8_0 short-K up to 4096 rows, not for a dense GLU gate/up launch (fusion.gate),
++                    // the shapes measured to gain there (Inkling-2 dense projections, 1024..3072 rows at K 2304 / 3072);
++                    // the gemma-4 8192-row GEMV and its fused dense GLU gate/up lose on gfx1100 as two-row blocks.
++                    const bool rdna3_q8 = ggml_mmvq_rdna3_two_rows_enabled() && table_id == MMVQ_PARAMETERS_RDNA3_0 &&
++                        type == GGML_TYPE_Q8_0 && !long_k && nrows_x <= 4096 && fusion.gate == nullptr;
++                    const bool two_rows = (table_id == MMVQ_PARAMETERS_RDNA4 || rdna3_q8) && ids == nullptr && nrows_x % 2 == 0 &&
+                         nrows_x >= 2*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS &&
+                         (type == GGML_TYPE_Q8_0   ? !long_k :
+                          type == GGML_TYPE_Q6_K   ? long_k && nrows_x >= 2176 && nrows_x <= 3584 :
+@@ -3250,6 +3261,17 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+             }
+         }
+     } else {
++        // the launcher may take two rows per block for a short-K Q8_0 GEMV on RDNA3_0 too (GGML_MMVQ_RDNA3_TWO_ROWS),
++        // chosen from the concatenated row count (even, 2*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS..4096): every segment
++        // boundary must then be even
++        if (type == GGML_TYPE_Q8_0 && !long_k && ggml_mmvq_rdna3_two_rows_enabled() && total % 2 == 0 &&
++                total >= 2*GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS && total <= 4096) {
++            for (int k = 0; k < n_mm; ++k) {
++                if (mm[k]->ne[0] % 2 != 0) {
++                    return 0;
++                }
++            }
++        }
+         const bool small_m = mmvq_rdna3_0_small_m_weight(type, total);
+         const int rpb = calc_rows_per_block_weight(type, 1, MMVQ_PARAMETERS_RDNA3_0, false,
+                                                    calc_nwarps_weight(type, 1, MMVQ_PARAMETERS_RDNA3_0, long_k, small_m));
+-- 
+2.53.0
+

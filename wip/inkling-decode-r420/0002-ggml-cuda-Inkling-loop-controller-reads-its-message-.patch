@@ -1,0 +1,227 @@
+From a9f77da9c8c620bb1fa689c62cd73fc9aba2dc6c Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 3 Dec 2026 16:39:27 -0800
+Subject: [PATCH 2/5] ggml-cuda: Inkling loop controller reads its message
+ column in place
+
+Each cross-pass message is a column of the depth mix output ([Q, n, T]), copied out with CONT(VIEW) before the fused
+loop controller reads it.  The controller kernels now take the message as a pointer with element and token strides,
+and a CONT(VIEW) followed (past views only) by the controller that reads it is fused into the controller: it reads
+the view, and the copy is skipped.  Declines unless the copy and its reshape have no other readers and are not graph
+outputs, the view is a [1, n, T] F32 column, and the controller's gate and output do not overlap the view.  The
+values read are the same and the arithmetic is unchanged: bit-identical.
+
+GGML_CUDA_LOOP_CTRL_MSG_VIEW=0: off.  GGML_CUDA_FUSE_TRACE=1: one census line per (ne, n_tok) that takes it.
+
+Bit-identical: Inkling greedy shas off = on (2K and 22K prompts, multi-turn), equal to the previous build's.
+Inkling-2-Mini UD-IQ4_XS on the 7900 XTX: decode launches 1919 -> 1826 per token, tg128 74.2 -> 76.0 (+2.4 %).
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 77 +++++++++++++++++++++++-
+ ggml/src/ggml-cuda/inkling2.cu           | 23 +++----
+ ggml/src/ggml-cuda/inkling2.cuh          |  8 ++-
+ 3 files changed, 92 insertions(+), 16 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 2780ff6d9..760ccc6fb 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2679,9 +2679,26 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
+     return n - 1;
+ }
+ 
++// GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per (ne, T) when the loop controller reads its message
++// view in place.  It removes one copy launch per controller; the result is bit-identical, so the census is the proof
++// that an arm took it.
++static void loop_ctrl_msg_view_trace(int64_t ne, int64_t T) {
++    static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
++    if (!on) {
++        return;
++    }
++    static std::map<std::string, int> seen;
++    const std::string k = std::to_string((long long) ne) + "/" + std::to_string((long long) T);
++    if (seen.emplace(k, 1).second) {
++        GGML_LOG_WARN("FUSE_TRACE LOOP_CTRL_MSG_VIEW ne=%lld n_tok=%lld (1 CONT folded per controller)\n", (long long) ne, (long long) T);
++    }
++}
++
+ // loop controller: CONCAT(cur, msg) -> RMS_NORM -> RESHAPE -> MUL_MAT(down) -> MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB(cur),
+ // MUL_MAT(gain) -> TANH -> MUL(msg) -> ADD
+-static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++// cont_idx >= 0: the message is CONT(VIEW) at node cont_idx (a column of the depth mix output, before the controller with
++// only views between); the controller reads that column in place and the CONT is skipped
++static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int cont_idx = -1) {
+     static constexpr ggml_op ops[] = {
+         GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
+         GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+@@ -2750,10 +2767,64 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
+         return 0;
+     }
+ 
+-    ggml_cuda_op_loop_ctrl(*cuda_ctx, cur, msg, ggml_get_op_params_f32(nd[1], 0), wd, wg, wf, nd[3], dst);
++    const float * msg_data = (const float *) msg->data;
++    int64_t       msg_s0   = 1;
++    int64_t       msg_s1   = msg->nb[1]/sizeof(float);
++    if (cont_idx >= 0) {
++        // msg = RESHAPE(CONT(VIEW(messages))), read by the CONCAT's RESHAPE and the gain MUL only; the view is
++        // [1, ne, T] F32 with any element and token strides
++        const ggml_tensor * cont = cgraph->nodes[cont_idx];
++        const ggml_tensor * view = cont->src[0];
++        int msg_idx = -1;
++        int cat_idx = -1;
++        for (int k = cont_idx + 1; k < i; ++k) {
++            if (cgraph->nodes[k] == msg) {
++                msg_idx = k;
++            }
++            if (cgraph->nodes[k] == cc->src[1]) {
++                cat_idx = k;
++            }
++        }
++        if (msg->src[0] != cont || cont->type != GGML_TYPE_F32 || view->type != GGML_TYPE_F32 || view->ne[0] != 1 ||
++            view->ne[1] != ne || view->ne[2] != T || view->ne[3] != 1 || view->nb[1] % sizeof(float) || view->nb[2] % sizeof(float) ||
++            (cont->flags & GGML_TENSOR_FLAG_OUTPUT) || (msg->flags & GGML_TENSOR_FLAG_OUTPUT) ||
++            (cc->src[1]->flags & GGML_TENSOR_FLAG_OUTPUT) || msg_idx < 0 || cat_idx < 0 ||
++            ggml_node_get_use_count(cgraph, cont_idx) != 1 || ggml_node_get_use_count(cgraph, msg_idx) != 2 ||
++            ggml_node_get_use_count(cgraph, cat_idx) != 1 ||
++            ggml_cuda_tensors_overlap(view, dst) || ggml_cuda_tensors_overlap(view, down)) {
++            return 0;
++        }
++        msg_data = (const float *) view->data;
++        msg_s0   = view->nb[1]/sizeof(float);
++        msg_s1   = view->nb[2]/sizeof(float);
++        loop_ctrl_msg_view_trace(ne, T);
++    }
++
++    ggml_cuda_op_loop_ctrl(*cuda_ctx, cur, msg_data, msg_s0, msg_s1, ggml_get_op_params_f32(nd[1], 0), wd, wg, wf, nd[3], dst);
+     return n - 1;
+ }
+ 
++// CONT(VIEW) -> [views] -> the loop controller reading it as its message: the controller reads the view, no copy.
++// GGML_CUDA_LOOP_CTRL_MSG_VIEW=0: off
++static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_LOOP_CTRL_MSG_VIEW"); return e == nullptr || atoi(e) != 0; }();
++    if (!on || cgraph->nodes[i]->src[0] == nullptr || cgraph->nodes[i]->src[0]->op != GGML_OP_VIEW) {
++        return 0;
++    }
++    // only no-op nodes between the copy and the controller's CONCAT, which are safe to skip
++    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 8; ++j) {
++        const ggml_op op = cgraph->nodes[j]->op;
++        if (op == GGML_OP_CONCAT) {
++            const int n = ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, j, i);
++            return n ? (j - i) + n : 0;
++        }
++        if (op != GGML_OP_RESHAPE && op != GGML_OP_VIEW && op != GGML_OP_PERMUTE && op != GGML_OP_TRANSPOSE && op != GGML_OP_NONE) {
++            return 0;
++        }
++    }
++    return 0;
++}
++
+ // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
+ // each tap: VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE, [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
+ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+@@ -3041,6 +3112,8 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
+             return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
+         case GGML_OP_RMS_NORM:
+             return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
++        case GGML_OP_CONT:
++            return ggml_cuda_try_fuse_loop_ctrl_msg_view(cuda_ctx, cgraph, i);
+         case GGML_OP_MUL:
+         case GGML_OP_L2_NORM:
+             return ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
+diff --git a/ggml/src/ggml-cuda/inkling2.cu b/ggml/src/ggml-cuda/inkling2.cu
+index 702100ce1..5854eee58 100644
+--- a/ggml/src/ggml-cuda/inkling2.cu
++++ b/ggml/src/ggml-cuda/inkling2.cu
+@@ -483,7 +483,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ template <int block_size>
+ static __global__ void loop_ctrl_down_f32(
+         const float * cur, const float * msg, const float * w, float * gate, const int n,
+-        const int64_t cur_s1, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1, const float eps) {
++        const int64_t cur_s1, const int64_t msg_s0, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1, const float eps) {
+     ggml_cuda_pdl_lc();
+     const int r   = blockIdx.x;
+     const int t   = blockIdx.y;
+@@ -499,7 +499,7 @@ static __global__ void loop_ctrl_down_f32(
+     float2 dd = make_float2(0.0f, 0.0f);
+     for (int i = tid; i < n; i += block_size) {
+         const float c = xc[i];
+-        const float m = xm[i];
++        const float m = xm[i*msg_s0];
+         ss.x += c*c;
+         ss.y += m*m;
+         dd.x += wr[i]*c;
+@@ -519,7 +519,7 @@ static __global__ void loop_ctrl_down_f32(
+ // one warp per (output channel, token): the gain and forget dot products over the rank and the combine
+ static __global__ void loop_ctrl_up_f32(
+         const float * cur, const float * msg, const float * gate, const float * wg, const float * wf, float * dst,
+-        const int n, const int rank, const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1,
++        const int n, const int rank, const int64_t cur_s1, const int64_t msg_s0, const int64_t msg_s1, const int64_t gate_s1,
+         const int64_t wg_s1, const int64_t wf_s1, const int64_t dst_s1) {
+     ggml_cuda_pdl_lc();
+     const int i    = blockIdx.x*blockDim.y + threadIdx.y;
+@@ -545,19 +545,20 @@ static __global__ void loop_ctrl_up_f32(
+ 
+     if (lane == 0) {
+         const float c = cur[t*cur_s1 + i];
+-        const float m = msg[t*msg_s1 + i];
++        const float m = msg[t*msg_s1 + i*msg_s0];
+         const float a = __fsub_rn(c, __fmul_rn(tanhf(f), c));
+         dst[t*dst_s1 + i] = __fadd_rn(a, __fmul_rn(tanhf(g), m));
+     }
+ }
+ 
+-void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
+-        const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst) {
++void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const float * msg, int64_t msg_s0,
++        int64_t msg_s1, float eps, const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget,
++        ggml_tensor * gate, ggml_tensor * dst) {
+     const int64_t n    = cur->ne[0];
+     const int64_t T    = cur->ne[1];
+     const int64_t rank = w_down->ne[1];
+ 
+-    GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
++    GGML_ASSERT(cur->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+     GGML_ASSERT(w_down->ne[0] == 2*n && w_gain->ne[0] == rank && w_forget->ne[0] == rank && w_gain->ne[1] == n && w_forget->ne[1] == n);
+     GGML_ASSERT(T <= GGML_CUDA_LOOP_CTRL_MAX_TOKENS);
+ 
+@@ -567,17 +568,17 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         const int block_size = 256;
+         const ggml_cuda_kernel_launch_params params(dim3(rank, T, 1), dim3(block_size, 1, 1), 0, stream);
+         ggml_cuda_kernel_launch(loop_ctrl_down_f32<block_size>, params,
+-                (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data, (int) n,
+-                (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)),
++                (const float *) cur->data, msg, (const float *) w_down->data, (float *) gate->data, (int) n,
++                (int64_t) (cur->nb[1]/sizeof(float)), msg_s0, msg_s1,
+                 (int64_t) (w_down->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)), eps);
+     }
+     {
+         const int rows_per_block = 8;
+         const ggml_cuda_kernel_launch_params params(dim3((n + rows_per_block - 1)/rows_per_block, T, 1), dim3(WARP_SIZE, rows_per_block, 1), 0, stream);
+         ggml_cuda_kernel_launch(loop_ctrl_up_f32, params,
+-                (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
++                (const float *) cur->data, msg, (const float *) gate->data,
+                 (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data, (int) n, (int) rank,
+-                (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)),
++                (int64_t) (cur->nb[1]/sizeof(float)), msg_s0, msg_s1, (int64_t) (gate->nb[1]/sizeof(float)),
+                 (int64_t) (w_gain->nb[1]/sizeof(float)), (int64_t) (w_forget->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/inkling2.cuh b/ggml/src/ggml-cuda/inkling2.cuh
+index dcffe3e60..51dff3d30 100644
+--- a/ggml/src/ggml-cuda/inkling2.cuh
++++ b/ggml/src/ggml-cuda/inkling2.cuh
+@@ -50,6 +50,8 @@ void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_sh
+ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
+         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst);
+ 
+-// loop controller: gate = w_down . [rms_norm(cur); rms_norm(msg)], dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
+-void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
+-        const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
++// loop controller: gate = w_down . [rms_norm(cur); rms_norm(msg)], dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg;
++// msg element i of token t is msg[t*msg_s1 + i*msg_s0] (floats)
++void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const float * msg, int64_t msg_s0,
++        int64_t msg_s1, float eps, const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget,
++        ggml_tensor * gate, ggml_tensor * dst);
+-- 
+2.53.0
+
