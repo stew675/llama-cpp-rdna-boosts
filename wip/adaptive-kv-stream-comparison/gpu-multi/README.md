@@ -143,7 +143,9 @@ on that model by construction (`PROGRESS.md` §S3.5: its prefill attention is `g
 
 The question this answers: staging moves the same bytes faster than the in-place read, so how can it be slower?
 `rocprofv3 --kernel-trace --memory-copy-trace`, **dense 27B, `-n 64` (its steady state), 63 k, 2 devices (0,2),
-tensor split, W 8192**, last 1 s of the trace as the window (~500 FA launches sampled):
+tensor split, W 8192**, last 1 s of the trace as the window (~500 FA launches sampled).  Both raw traces are kept
+as the last 2.0 s of each run, gzipped, with their `rocprofv3` stdout (the exact command line) — see
+[`logs/README.md`](logs/README.md):
 
 | per launch, steady state | in-place | staged | change |
 |---|---:|---:|---:|

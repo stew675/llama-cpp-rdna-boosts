@@ -1458,7 +1458,8 @@ host-experts, window+pool, the 1 M-cell ceiling pair) once the prefill instabili
 `rocprofv3` on both arms (dense 27B, `-n 64`, 63 k, 2 devices tensor, steady-state 1 s window): the FA decode kernel
 goes **2.052 -> 0.190 ms per launch (10.8x faster)** — the stage does its job — while the all-reduce kernel goes
 0.0113 -> 0.0555 ms (5x), `mul_mat_vec_q_ksplit` 1.4x, small norm/quantize kernels appear, and 145 ms/s of fill is
-exposed.  Net **-12..-15 %**.  **All five all-reduce arms (default / `nccl` / `ce` / `hybrid` / `q8ce`) give the same
+exposed.  Net **-12..-15 %**.  (The traces themselves — the last 2.0 s of each run, gzipped, with each run's
+exact command line — are [`gpu-multi/logs/`](gpu-multi/logs/README.md); the prefill part was never quoted.)  **All five all-reduce arms (default / `nccl` / `ce` / `hybrid` / `q8ce`) give the same
 pair** (in-place 17.8-18.4, staged 15.3-15.7), so the AR is exonerated; **ring depth (2/4/8 slots), a truly pinned
 mirror (`HOSTALLOC`) and the registered alias change nothing**, and graph capture is declined in *both* arms.  The
 signature is §S3.7/§S3.8's (small kernels inflated with equal dispatch counts while the copy engine runs), cause
