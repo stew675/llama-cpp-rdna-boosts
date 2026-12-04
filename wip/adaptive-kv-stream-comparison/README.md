@@ -1,15 +1,29 @@
 # Comparing the delivery's streamed KV against RaymondHuang210129's "adaptive KV streaming" (achyudh's ROCm port)
 
-**Status: OPEN — a study.  Nothing here is in `patches/`, nothing is applied, no block is proposed, and no `TODO`
-handle was taken: the decisions (§4's `S1`-`S3`, the calibration text, and whether any of it is worth building) are
-deferred deliberately.**  Opened 2026-11-28 on the maintainer's question — in substance, whether a different
+> **Status 2026-12-03:** the staged window's decode win is measured and exact, and the `--load-mode`
+> blocker that defeated it is **solved** (`PROGRESS.md` §S3.9 — every load mode 24.7 t/s, copy overlap
+> 86.5 %).  The wider host-allocation question it uncovered is now its own campaign,
+> [`../host-memory-unification/`](../host-memory-unification/README.md).  The 3-GPU handoff is
+> [`HANDOVER-3GPU.md`](HANDOVER-3GPU.md) and its status block supersedes the older sections.
+
+
+**Status: OPEN — the study is done and the mechanism is DESIGNED; the implementation is handed off.**  Nothing
+here is in `patches/`, nothing is applied, no block is proposed.  §4's `S1`-`S3` remain the maintainer's decisions,
+but the *engine* half (S2) now has a decided architecture and the measurements that pick it:
+[`DESIGN-overlapped-kv.md`](DESIGN-overlapped-kv.md) (the mechanism, the four probes behind it, a phase-by-phase
+implementation plan and a correctness ladder), [`HANDOVER.md`](HANDOVER.md) (the brief for the implementation
+session) and [`probes/`](probes/) (four working HIP probes).  Work tree: delivery `wip/adaptive-kv-stage`, fork
+`~/llama.cpp` `wip/adaptive-kv-stage`; `main`/`rdna-boosts` untouched.
+
+Opened 2026-11-28 on the maintainer's question — in substance, whether a different
 adaptive KV-cache streaming that was ported into a much older version of rdna-boosts holds lessons worth applying
 here — with the standing caveat that **our implementation's
 user-configuration surface is clumsy, largely because of Qwen3.8-Flash-Next (KV pool vs KV window)**.
 
 Read order: §1 the two designs, §2 the measurements (the deliverable), §3 findings `F1`-`F9`, **§4 the scoped
 conclusion — the minimal change set for parity, with the three amendments it needs**, §5 the configuration-surface
-proposal, §6 reproduction, §7 caveats.
+proposal, §6 reproduction, §7 caveats.  **Then `DESIGN-overlapped-kv.md`**, which takes §4/S2 as its brief and
+adds the one thing this study could not know: the spill's host backing cannot be prefetched concurrently.
 
 **The two outside trees, pinned:**
 

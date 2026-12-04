@@ -1,0 +1,2613 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index 72aa7ba56..dcb97a6ed 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1746,6 +1746,22 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+ }
+ 
+ common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool preload_draft) {
++    // A WINDOWED KV run gets the loader's anon+mlock staging path BY DEFAULT (wip/adaptive-kv-stream-comparison,
++    // PROGRESS.md §S3.9).  The staged transport's win is measured AWAY under a non-mapped --load-mode: `-lm
++    // dio`/`mlock`/`none` read 16.5 t/s where the mapped family reads 24.7 on the x16 box, and 9.4 against 14.3
++    // on the 3-GPU box (the same 0.66 ratio), because the difference is the LOADER's host staging and nothing the
++    // ring controls.  The loader is the only place it can be decided, and it has to be decided here: the request
++    // is known from the parsed params, and the model is loaded below (the fit's `auto` decision comes later and
++    // cannot reach the loader, which is why `auto` counts as a request).
++    //
++    // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
++    // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
++    // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
++    if ((params.kv_resident_cells != 0 || !common_get_env("LLAMA_KV_RESIDENT_CELLS").empty()) &&
++            common_get_env("LLAMA_LOAD_ANON_MLOCK").empty()) {
++        common_set_env("LLAMA_LOAD_ANON_MLOCK", "1");
++    }
++
+     // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
+     // bounds, and they have different severities:
+     //
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index f66086412..594920765 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -161,6 +161,8 @@ extern "C" {
+     // address a device's slice directly and compare a split plan against the bytes that are really there
+     // (tests/test-backend-meta-plan.cpp); the state path reads slices through the plan, not through this.
+     GGML_API struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index);
++    // number of child ("simple") buffers behind a Meta buffer: the fan-out bound for any per-device pass
++    GGML_API size_t ggml_backend_meta_buffer_n_bufs(ggml_backend_buffer_t meta_buf);
+ 
+     //
+     // Backend (stream)
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 365ad5e41..31be4967a 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -997,7 +997,7 @@ static void ggml_backend_meta_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     delete buf_ctx;
+ }
+ 
+-static size_t ggml_backend_meta_buffer_n_bufs(ggml_backend_buffer_t meta_buf) {
++size_t ggml_backend_meta_buffer_n_bufs(ggml_backend_buffer_t meta_buf) {
+     GGML_ASSERT(ggml_backend_buffer_is_meta(meta_buf));
+     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) meta_buf->context;
+     return buf_ctx->bufs.size();
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index d0cdfe686..346d724a8 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1589,6 +1589,32 @@ bool ggml_cuda_pool_debug_enabled();
+ uint64_t ggml_cuda_graph_mem_gen(int device);
+ void     ggml_cuda_graph_mem_freed(int device);
+ 
++// wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.2/§2.5): the overlapped KV stage.
++//
++// The windowed KV's spilled leading cells are read IN PLACE over PCIe by the attention kernel, fully exposed
++// (28.2 -> 15.3 t/s at 63 k on a 27B).  The stage prefetches a KV layer's spilled prefix into a small device
++// ring with the copy engine, one layer ahead, from the pinned `thp` mirror; the attention then reads a
++// PREFIX of each operand from the ring and the rest from the region.  The bytes are identical, so the claim
++// is exactness (KLD 0.000000) rather than bit-identical-by-luck text.
++//
++// The three entries below are the whole interface `launch_fattn` needs (defined in ggml-cuda.cu):
++//
++//   begin()  -- resolve the launch to its layer + ring slot, wait for that slot's fill and hand the kernel
++//               the stage bases.  Returns false, with the out-params empty, whenever the stage does not
++//               apply -- which is EVERY launch of every default run (no registry entry, no ring, no spill),
++//               and always a silent today's-path, never an abort.
++//   end()    -- call AFTER the kernel is enqueued: mark the slot consumed and issue the fill for the next
++//               KV layer (the §2.2 protocol).
++//   capture_close() -- see the definition: ROCm refuses a capture whose forked copy stream was never
++//               RE-JOINED, and the last fill's reader is the next step.
++struct ggml_backend_cuda_context;
++bool ggml_cuda_kv_stage_begin(ggml_backend_cuda_context & cuda_ctx, const void * k_data, const void * v_data,
++        int64_t n_kv_rows, const char ** k_stage, const char ** v_stage, int * n_stage);
++void ggml_cuda_kv_stage_end(ggml_backend_cuda_context & cuda_ctx);
++bool ggml_cuda_kv_stage_graphs_declined();
++void ggml_cuda_kv_stage_capture_begin(ggml_backend_cuda_context * cuda_ctx);
++void ggml_cuda_kv_stage_capture_close(ggml_backend_cuda_context * cuda_ctx);
++
+ struct ggml_cuda_pool {
+     virtual ~ggml_cuda_pool() = default;
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 455857c9b..47bc8e118 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -127,6 +127,17 @@ static __device__ __forceinline__ float fattn_normalize(float value, float rowsu
+     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
+ }
+ 
++// wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.2/§2.5): what the launcher hands the kernel
++// for this launch's overlapped KV stage, resolved by `ggml_cuda_kv_stage_resolve`.  `n_rows` is already
++// clamped to the launched extent, to the stage allocation and to the SMALLER of the two operands' leads --
++// the spill boundary is per tensor, and a row is only ever staged for both operands or for neither.
++// Empty (nullptr / 0) on every launch with no stage, which is the whole default set.
++struct fattn_kv_stage_t {
++    const char * K = nullptr;
++    const char * V = nullptr;
++    int n_rows = 0;
++};
++
+ using fattn_kernel_t = void (*)(
+         const float2 * __restrict__ Q,
+         const char   * __restrict__ Q_h2,
+@@ -162,6 +173,10 @@ using fattn_kernel_t = void (*)(
+         // the kernel reads the raw cache itself (V4 / the block-15 amendment).  Always NONE for the
+         // tile and vec kernels, which stage whichever type they were compiled for.
+         const int kv_native_K, const int kv_native_V,
++        // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the overlapped KV stage -- the device-resident
++        // prefix of each operand the kernel should read instead of the region's own VA (see fattn_kv_row).
++        // Empty on every launch that has no stage; the tile and vec kernels never receive one.
++        const fattn_kv_stage_t kv_stage,
+         // wip/fa-stage-chunking (TODO #114): per-row PARTIAL contract.  Non-null = every block
+         // publishes its own rows as (unnormalized numerator, max, rowsum) instead of a final value:
+         // the no-seam (whole-tile-in-one-block) case writes its meta here, element-major, and the
+@@ -280,8 +295,59 @@ struct fattn_kv_native_t {
+     int stride_V;
+     int type_K;     // fattn_kv_native_type
+     int type_V;
++    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.2/§2.5): the STAGED prefix of the SAME
++    // operand, laid out with the tensor's own strides and rebased by the same (sequence, head) terms as
++    // K/V.  Rows `[0, n_stage)` are a byte copy of the region's spilled leading cells, held on the device
++    // by the launcher's ring; everything else is still read from the region, which is why the bytes -- and
++    // therefore the result -- are identical.  nullptr / 0 is every launch with no stage (the whole default
++    // set) and is exactly the pre-change row arithmetic.
++    const char * K_stage  = nullptr;
++    const char * V_stage  = nullptr;
++    int          n_stage  = 0;
+ };
+ 
++// The one row-fetch indirection the stage adds, used at every KV row fetch the native loaders do.  `i_KV`
++// below `n_stage` is a staged row; the rest read the region's own VA, i.e. today's path.  `n_stage == 0`
++// (every default run) keeps the base unchanged -- one predictable compare, against a 1-2 KiB row read.
++static __device__ __forceinline__ const char * fattn_kv_row(
++        const char * const __restrict__ base, const char * const __restrict__ stage,
++        const int n_stage, const int64_t i_KV) {
++    return (n_stage > 0 && i_KV < n_stage) ? stage : base;
++}
++
++// The per-block stage bases: the same (sequence, head) rebase the native K/V bases take in the MMA kernel,
++// plus the rule that a V which is a VIEW of K shares K's stage (the launcher gives it no ring of its own).
++// Called once per block, never per row.
++static __device__ __forceinline__ fattn_kv_stage_t fattn_kv_stage_rebase(
++        const fattn_kv_stage_t & st, const bool v_is_k_view, const int64_t k_off, const int64_t v_off) {
++    fattn_kv_stage_t out;
++    out.n_rows = st.n_rows;
++    out.K = st.K != nullptr ? st.K + k_off : nullptr;
++    out.V = v_is_k_view ? out.K : (st.V != nullptr ? st.V + v_off : nullptr);
++    return out;
++}
++
++// wip/adaptive-kv-stream-comparison S3: the PREFILL half of the stage, a kill switch of its own.  `LLAMA_KV_STAGE=0`
++// disables the whole stage (S2 decode + S3 prefill), which cannot separate the two arms: this variable exists so a
++// prefill change is measured with the decode stage still on.  Default ON (the delivery's default-on policy).
++static inline bool kv_stage_prefill_on() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_KV_STAGE_PREFILL");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return on;
++}
++
++// wip/adaptive-kv-stream-comparison S3: how many leading ROWS of operand `t` the device stage holds, 0 when it
++// holds none.  The ring stages one stream's prefix (the region declines a multi-stream cache, DESIGN §9.3), so a
++// tensor with more than one sequence stream takes the whole-range convert, exactly as before this change.
++static inline int64_t kv_stage_ns(const ggml_tensor * t, const char * stage, int64_t n_rows) {
++    if (stage == nullptr || t == nullptr || t->ne[3] != 1 || n_rows <= 0) {
++        return 0;
++    }
++    return std::min<int64_t>(n_rows, t->ne[1]);
++}
++
+ // Dequantize the GGML_CUDA_FA_Q8_CHUNK elements starting at element `el` of a q8_0 row into
+ // GGML_CUDA_FA_Q8_CHUNK/2 half2.  `el` must be a multiple of GGML_CUDA_FA_Q8_CHUNK so the chunk
+ // never straddles two blocks.  Same arithmetic as convert.cu's dequantize_block_q8_0_f16.
+@@ -2564,6 +2630,27 @@ void launch_fattn(
+     size_t nb22 = V->nb[2];
+     size_t nb23 = V->nb[3];
+ 
++    // wip/adaptive-kv-stream-comparison S3 (DESIGN §4 S3): PREFILL reads the stage too.
++    //
++    // At prefill neither operand is native (`native_width` is false above the 8-row band), so the launcher converts
++    // the whole K/V prefix into the F16 arena -- and that convert reads the region's own VA, i.e. the spill, over
++    // PCIe, unhidden, from a kernel.  The stage already holds a byte copy of the region's spilled PREFIX (filled
++    // from the pinned mirror by the copy engine, one KV layer ahead), and it is laid out with the tensor's own
++    // strides, so it is a drop-in source for rows [0, n_stage) and the convert is two calls per plane with
++    // adjusted ne[1] -- no new kernel, no new layout.
++    //
++    // `begin` is called HERE rather than just before the launch because the convert below READS the slot: the wait
++    // it enqueues must precede the convert, not just the kernel.  The overlap is unchanged -- the slot's fill was
++    // issued at the previous FA layer's `end` -- so the wait is normally already satisfied.  A launch that reads
++    // an operand NATIVELY keeps its `begin` at the launch (below), where the wait belongs.
++    fattn_kv_stage_t kv_stage;
++    bool kv_staged = false;
++    const bool stage_prefill = !chunk && (stage_K || stage_V) && kv_stage_prefill_on();
++    if (stage_prefill) {
++        kv_staged = ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
++                                             n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
++    }
++
+     if (need_f16_K && K->type != GGML_TYPE_F16 && !use_native_K && !chunk) {
+         const size_t bs = ggml_blck_size(K->type);
+         const size_t ts = ggml_type_size(K->type);
+@@ -2575,7 +2662,7 @@ void launch_fattn(
+             GGML_ASSERT(f16_extra.K != 0);
+             K_f16 = (half *) f16_extra.K;
+         }
+-        if (ggml_is_contiguously_allocated(K)) {
++        if (ggml_is_contiguously_allocated(K) && kv_stage_ns(K, kv_staged ? kv_stage.K : nullptr, kv_stage.n_rows) == 0) {
+             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
+ 
+@@ -2583,12 +2670,35 @@ void launch_fattn(
+             nb12 = nb12*bs*sizeof(half)/ts;
+             nb13 = nb13*bs*sizeof(half)/ts;
+         } else {
++            // Per (head, stream) PLANE, and within a plane one call per span: rows [0, n_stage) from the device
++            // stage, rows [n_stage, ne1) from the region.  The stage holds the region's bytes verbatim for the
++            // staged prefix (the copy engine copies `lead_rows * nb1` per stream), so both spans take the SAME
++            // source strides and only the base and the row count differ.  The arena is dense, so a plane's rows
++            // start at `y`, and the second span starts `n_stage` rows in.
+             GGML_ASSERT(K->nb[0] == ts);
+             to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
++            GGML_ASSERT(to_fp16 != nullptr);
+             const int64_t s01 = nb11 / ts;
+             const int64_t s02 = nb12 / ts;
+             const int64_t s03 = nb13 / ts;
+-            to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
++            const int64_t ns  = kv_stage_ns(K, kv_staged ? kv_stage.K : nullptr, kv_stage.n_rows);
++            const int64_t ne0 = K->ne[0], ne1 = K->ne[1], ne2 = K->ne[2], ne3 = K->ne[3];
++            for (int64_t i3 = 0; i3 < ne3; ++i3) {
++                for (int64_t i2 = 0; i2 < ne2; ++i2) {
++                    half * y = K_f16 + (size_t) ((i3*ne2 + i2)*ne1*ne0);
++                    const char * xr = (const char *) K->data + i3*K->nb[3] + i2*K->nb[2];
++                    if (ns > 0) {
++                        // the staged prefix: same offsets inside the row, so the plane base is the stage base
++                        // plus the head's offset within the row (`nb2`), which stays inside the staged span
++                        const char * xs = kv_stage.K + i3*K->nb[3] + i2*K->nb[2];
++                        to_fp16(xs, y, ne0, ns, 1, 1, s01, s02, s03, main_stream);
++                    }
++                    if (ns < ne1) {
++                        to_fp16(xr + (size_t) ns*K->nb[1], y + (size_t) ns*ne0, ne0, ne1 - ns, 1, 1,
++                                s01, s02, s03, main_stream);
++                    }
++                }
++            }
+ 
+             nb11 = K->ne[0] * sizeof(half);
+             nb12 = K->ne[1] * nb11;
+@@ -2614,7 +2724,7 @@ void launch_fattn(
+                 GGML_ASSERT(f16_extra.V != 0);
+                 V_f16 = (half *) f16_extra.V;
+             }
+-            if (ggml_is_contiguously_allocated(V)) {
++            if (ggml_is_contiguously_allocated(V) && kv_stage_ns(V, kv_staged ? kv_stage.V : nullptr, kv_stage.n_rows) == 0) {
+                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
+                 to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
+                 V_data = (char *) V_f16;
+@@ -2623,12 +2733,29 @@ void launch_fattn(
+                 nb22 = nb22*bs*sizeof(half)/ts;
+                 nb23 = nb23*bs*sizeof(half)/ts;
+             } else {
++                // Same two-span split as K above (S3): [0, n_stage) from the stage, [n_stage, ne1) from the region.
+                 GGML_ASSERT(V->nb[0] == ts);
+                 to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
++                GGML_ASSERT(to_fp16 != nullptr);
+                 const int64_t s01 = nb21 / ts;
+                 const int64_t s02 = nb22 / ts;
+                 const int64_t s03 = nb23 / ts;
+-                to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
++                const int64_t ns  = kv_stage_ns(V, kv_staged ? kv_stage.V : nullptr, kv_stage.n_rows);
++                const int64_t ne0 = V->ne[0], ne1 = V->ne[1], ne2 = V->ne[2], ne3 = V->ne[3];
++                for (int64_t i3 = 0; i3 < ne3; ++i3) {
++                    for (int64_t i2 = 0; i2 < ne2; ++i2) {
++                        half * y = V_f16 + (size_t) ((i3*ne2 + i2)*ne1*ne0);
++                        const char * xr = (const char *) V->data + i3*V->nb[3] + i2*V->nb[2];
++                        if (ns > 0) {
++                            const char * xs = kv_stage.V + i3*V->nb[3] + i2*V->nb[2];
++                            to_fp16(xs, y, ne0, ns, 1, 1, s01, s02, s03, main_stream);
++                        }
++                        if (ns < ne1) {
++                            to_fp16(xr + (size_t) ns*V->nb[1], y + (size_t) ns*ne0, ne0, ne1 - ns, 1, 1,
++                                    s01, s02, s03, main_stream);
++                        }
++                    }
++                }
+ 
+                 nb21 = V->ne[0] * sizeof(half);
+                 nb22 = V->ne[1] * nb21;
+@@ -3192,6 +3319,9 @@ void launch_fattn(
+                 tok_lo   ? ((const int *) tok_lo  ->data) : nullptr,
+                 tok_hi   ? ((const int *) tok_hi  ->data) : nullptr,
+                 FATTN_KV_NATIVE_NONE, FATTN_KV_NATIVE_NONE,
++                // A chunked launch reads its own F16 slot ring (K_slot/V_slot above), so it carries no
++                // overlapped stage -- the operands it reads are not the region's rows.
++                fattn_kv_stage_t{},
+                 part_meta, (int) k0,
+                 // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
+                 // tile or vec kernel (fused bias the MMA kernel does not implement), so a chunked launch
+@@ -3215,6 +3345,59 @@ void launch_fattn(
+         return;
+     }
+ 
++    // wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): the launch side of the stage's engagement
++    // question -- every input the predicate below reads, so a launch that does not engage can be explained instead
++    // of guessed.  `GGML_CUDA_FA_STAGE_PROBE=1`, capped, and it changes no decision.
++    static const bool stage_probe_on = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
++    if (stage_probe_on) {
++        // One line per DISTINCT decision shape (not per launch): a prefill graph is ~48 identical launches, so a
++        // count-based cap shows only the reserve graphs.  A new (n_q, n_kv, sparse, native, need_f16, stage_ok)
++        // tuple is the only thing worth a line.
++        static int64_t keys[24][6] = {};
++        static int n_keys = 0;
++        const int64_t key[6] = { Q->ne[1], n_kv_cols, (int64_t) use_sparse, (int64_t) native_width,
++                                 (int64_t) need_f16_K, (int64_t) stage_ok };
++        bool fresh = true;
++        for (int k = 0; k < n_keys; ++k) {
++            if (memcmp(keys[k], key, sizeof(key)) == 0) { fresh = false; break; }
++        }
++        if (fresh && n_keys < 24) {
++            memcpy(keys[n_keys++], key, sizeof(key));
++            {
++            GGML_LOG_INFO("%s: fa-probe launch n_q=%lld n_kv_cols=%lld sparse=%d native_width=%d need_f16=%d/%d "
++                          "kv_native=%d/%d cap=%d/%d stage_ok=%d stage_cap=%d/%d use_native=%d/%d "
++                          "-> engage=%d\n", __func__,
++                          (long long) Q->ne[1], (long long) n_kv_cols, (int) use_sparse, (int) native_width,
++                          (int) need_f16_K, (int) need_f16_V, kv_native_K, kv_native_V,
++                          kv_native_cap_K, kv_native_cap_V, (int) stage_ok, (int) stage_cap_K, (int) stage_cap_V,
++                          (int) use_native_K, (int) use_native_V,
++                          (int) (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE));
++            }
++        }
++    }
++
++    // wip/adaptive-kv-stream-comparison (DESIGN §2.2/§2.5): the overlapped KV stage.  `begin` is deliberately
++    // the LAST host work before the launch: it enqueues the compute stream's wait for this slot's fill, and
++    // anything enqueued between that wait and the kernel would be ordered behind the fill too.  It declines --
++    // empty, n_stage 0 -- on every launch that has no stage (every default run), on an operand the launcher
++    // staged into the F16 arena (an arena read has no region rows to stage), and on any refusal inside.
++    // Two launches can read a stage, and they read it in different places:
++    //   * NATIVE (the <= 8-row decode/verify band): the KERNEL reads the staged rows through `fattn_kv_row`, so
++    //     `begin` belongs here, last before the launch.
++    //   * F16-STAGED (prefill): the LAUNCHER's whole-prefix convert reads the staged rows, so `begin` was called
++    //     above, before the convert (S3).  Filling a ring for such a launch used to be pure PCIe traffic -- that is
++    //     why it was declined from S2 until S3 taught the convert to read the stage -- and it is now the whole
++    //     point: the convert's host reads become copy-engine fills that overlap with the previous layer's compute.
++    // The stage was already begun ABOVE when this launch F16-stages (prefill, S3), because the convert reads it.
++    // Only a launch that reads an operand NATIVELY begins here, which is where the wait belongs: it must be the
++    // last host work before the launch, or anything enqueued between the wait and the kernel queues behind the
++    // fill.  The two cases are mutually exclusive (`use_native_*` and `stage_*` cannot both be true).
++    if (!stage_prefill) {
++        kv_staged = (kv_native_kernel_K != FATTN_KV_NATIVE_NONE || kv_native_kernel_V != FATTN_KV_NATIVE_NONE) &&
++            ggml_cuda_kv_stage_begin(ctx, K->data, V_is_K_view ? K->data : V->data,
++                                     n_kv_cols, &kv_stage.K, &kv_stage.V, &kv_stage.n_rows);
++    }
++
+     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
+     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+         (const float2 *) Q->data,
+@@ -3242,6 +3425,7 @@ void launch_fattn(
+         tok_lo   ? (const int *) tok_lo  ->data : nullptr,
+         tok_hi   ? (const int *) tok_hi  ->data : nullptr,
+         kv_native_kernel_K, kv_native_kernel_V,
++        kv_stage,
+         // wip/fa-stage-chunking: the whole-prefix launch keeps the shipping (final, normalized)
+         // contract; only the chunk loop above uses the partial one.
+         nullptr, 0,
+@@ -3253,6 +3437,13 @@ void launch_fattn(
+     );
+     CUDA_CHECK(cudaGetLastError());
+ 
++    // The slot is read as of NOW: mark it consumed and issue the fill for the NEXT KV layer, so it has the
++    // whole gap between two FA layers to land (DESIGN §2.2 step 4).  Nothing waits on the copy engine from
++    // inside a kernel, so there is no cycle.
++    if (kv_staged) {
++        ggml_cuda_kv_stage_end(ctx);
++    }
++
+     if (stream_k) {
+         const int nblocks_launched = (int)(blocks_num.x * blocks_num.y); // 2-D only in the band
+         sk_fold(ntiles_KV, nblocks_launched, (float *) KQV->data, dst_tmp_meta.ptr, nullptr);
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index f3721686d..c3036fd81 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -559,7 +559,10 @@ template<ggml_type type_KV, int stride_tile, bool swz, int nwarps, int nbatch_fa
+          bool use_indices = false>
+ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_native(
+         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+-        const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
++        const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
++        // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the staged prefix of THIS operand, and how many
++        // rows it holds.  Empty (nullptr / 0) on every launch that has no stage -- today's default.
++        const char * const __restrict__ stage, const int n_stage) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     // The minimum granularity is 16 bytes, i.e. GGML_CUDA_FA_Q8_CHUNK elements.
+     constexpr int h2_per_chunk = 16/sizeof(half2);
+@@ -603,7 +606,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_native(
+ 
+                 __align__(16) half2 tmp[h2_per_chunk];
+                 if ((use_sparse ? i_KV >= 0 : true) && (!oob_check || i < i_sup)) {
+-                    const char * const __restrict__ row = KV + (size_t) i_KV*stride_KV;
++                    const char * const __restrict__ row =
++                        fattn_kv_row(KV, stage, n_stage, i_KV) + (size_t) i_KV*stride_KV;
+                     const int el = el_off + k*h2_per_chunk*2;
+                     if constexpr (type_KV == GGML_TYPE_Q8_0) {
+                         ggml_cuda_fattn_dequantize_q8_0_chunk(row, el, tmp);
+@@ -646,7 +650,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_native(
+ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, bool use_sparse, bool use_indices = false>
+ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_bf16(
+         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+-        const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
++        const int el_off, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
++        // the staged prefix of this operand (see flash_attn_ext_f16_load_tile_native)
++        const char * const __restrict__ stage, const int n_stage) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     // The minimum granularity is 16 bytes, i.e. GGML_CUDA_FA_Q8_CHUNK 2-byte elements.
+     constexpr int h2_per_chunk = 16/sizeof(half2);
+@@ -692,7 +698,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_bf16(
+                 if ((use_sparse ? i_KV >= 0 : true) && (!oob_check || i < i_sup)) {
+                     // el_off counts elements within the row and a bf16 element is 2 bytes, so the
+                     // chunk at (el_off + k*h2_per_chunk*2) starts at 2*el_off + 16*k bytes.
+-                    ggml_cuda_memcpy_1<16>(tmp_bf, KV + (size_t) i_KV*stride_KV + (el_off + k*h2_per_chunk*2)*2);
++                    ggml_cuda_memcpy_1<16>(tmp_bf, fattn_kv_row(KV, stage, n_stage, i_KV) + (size_t) i_KV*stride_KV + (el_off + k*h2_per_chunk*2)*2);
+ #pragma unroll
+                     for (int l = 0; l < h2_per_chunk; ++l) {
+                         tmp[l] = __float22half2_rn(ggml_cuda_cast<float2>(tmp_bf[l]));
+@@ -725,7 +731,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_impl(
+         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
+         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
+-        const int kv_native_type) {
++        const int kv_native_type,
++        // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the staged prefix of THIS operand.  It is only
++        // ever non-empty on the NATIVE arms below -- an operand the launcher staged into the F16 arena has
++        // no region rows to stage, so its row base is the arena and the stage does not apply to it.
++        const char * const __restrict__ stage, const int n_stage) {
+     // The launcher's per-operand decision is WHETHER this operand is native; the instance's own type
+     // says WHICH arm reads it.  For every pair the host dispatch compiles, the two agree -- the launch
+     // passes the instance's native code as kv_native_kernel, so a mismatched operand reads NONE here
+@@ -738,12 +748,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_impl(
+             // V4 / issue #30 item 2: dequantize the raw quantized source instead of reading the F16
+             // staging copy.
+             flash_attn_ext_f16_load_tile_native<type_KV, stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
+-                (KV_native, tile_KV, D2, stride_KV_native, el_off, k_VKQ_0, i_sup, indices);
++                (KV_native, tile_KV, D2, stride_KV_native, el_off, k_VKQ_0, i_sup, indices, stage, n_stage);
+             return;
+         } else if constexpr (type_KV == GGML_TYPE_BF16) {
+             // Block 15: convert the bf16 source while staging instead of reading the F16 staging copy.
+             flash_attn_ext_f16_load_tile_bf16<stride_tile, swz, nwarps, nbatch_fa, oob_check, use_sparse, use_indices>
+-                (KV_native, tile_KV, D2, stride_KV_native, el_off, k_VKQ_0, i_sup, indices);
++                (KV_native, tile_KV, D2, stride_KV_native, el_off, k_VKQ_0, i_sup, indices, stage, n_stage);
+             return;
+         }
+     }
+@@ -865,9 +875,10 @@ static __device__ __noinline__ void flash_attn_ext_f16_load_tile_rows(
+         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
+         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
+-        const int kv_native_type) {
++        const int kv_native_type, const char * const __restrict__ stage, const int n_stage) {
+     flash_attn_ext_f16_load_tile_impl<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, true>
+-        (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type);
++        (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type,
++         stage, n_stage);
+ }
+ 
+ // The one entry the kernel uses: pick the loader specialisation once per tile load, not per 16-byte chunk.
+@@ -876,13 +887,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
+         const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices,
+         const char * const __restrict__ KV_native, const int stride_KV_native, const int el_off,
+-        const int kv_native_type) {
++        const int kv_native_type, const char * const __restrict__ stage, const int n_stage) {
+     if (use_sparse || indices != nullptr) {
+         flash_attn_ext_f16_load_tile_rows<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+-            (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type);
++            (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type,
++             stage, n_stage);
+     } else {
+         flash_attn_ext_f16_load_tile_impl<type_KV, stride_tile, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, false>
+-            (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type);
++            (KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, KV_native, stride_KV_native, el_off, kv_native_type,
++             stage, n_stage);
+     }
+ }
+ 
+@@ -1043,7 +1056,9 @@ struct flash_attn_ext_f16_band_batch {
+ template<int nwarps, int nbatch_fa, int D2, bool oob_check>
+ static __device__ __forceinline__ void flash_attn_ext_f16_band_fetch(
+         flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2> & batch, const char * const __restrict__ KV, const int stride_KV,
+-        const int el_off, const int k_VKQ_0, const int i_sup) {
++        const int el_off, const int k_VKQ_0, const int i_sup,
++        // wip/adaptive-kv-stream-comparison: the staged prefix of this operand (see fattn_kv_row)
++        const char * const __restrict__ stage, const int n_stage) {
+     using batch_t = flash_attn_ext_f16_band_batch<nwarps, nbatch_fa, D2>;
+     static_assert(nbatch_fa*batch_t::chunks_per_row % (nwarps*32) == 0, "bad band batch");
+     const int tid = threadIdx.y*32 + threadIdx.x;
+@@ -1054,7 +1069,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_band_fetch(
+         const int k = c % batch_t::chunks_per_row;
+         batch.ok[j] = !oob_check || i < i_sup;
+         if (batch.ok[j]) {
+-            ggml_cuda_fattn_load_q8_0_chunk(KV + (size_t) (k_VKQ_0 + i)*stride_KV, el_off + k*GGML_CUDA_FA_Q8_CHUNK, batch.raw[j]);
++            ggml_cuda_fattn_load_q8_0_chunk(
++                fattn_kv_row(KV, stage, n_stage, k_VKQ_0 + i) + (size_t) (k_VKQ_0 + i)*stride_KV,
++                el_off + k*GGML_CUDA_FA_Q8_CHUNK, batch.raw[j]);
+         }
+     }
+ }
+@@ -1213,7 +1230,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+ #pragma unroll
+             for (int t = 0; t < band_depth; ++t) {
+                 flash_attn_ext_f16_band_fetch<nwarps, nbatch_fa, nbatch_K2, false>
+-                    (band_ring[t], kv_native.K, kv_native.stride_K, 2*t*nbatch_K2, k_VKQ_0, nbatch_fa);
++                    (band_ring[t], kv_native.K, kv_native.stride_K, 2*t*nbatch_K2, k_VKQ_0, nbatch_fa,
++                     kv_native.K_stage, kv_native.n_stage);
+             }
+         }
+     }
+@@ -1230,10 +1248,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+             }
+             if (tb < n_band_K) {
+                 flash_attn_ext_f16_band_fetch<nwarps, nbatch_fa, nbatch_K2, false>
+-                    (band_ring[t % band_depth], kv_native.K, kv_native.stride_K, 2*tb*nbatch_K2, kv, nbatch_fa);
++                    (band_ring[t % band_depth], kv_native.K, kv_native.stride_K, 2*tb*nbatch_K2, kv, nbatch_fa,
++                     kv_native.K_stage, kv_native.n_stage);
+             } else {
+                 flash_attn_ext_f16_band_fetch<nwarps, nbatch_fa, nbatch_V2, false>
+-                    (band_ring[t % band_depth], kv_native.V, kv_native.stride_V, 2*(tb - n_band_K)*nbatch_V2, kv, nbatch_fa);
++                    (band_ring[t % band_depth], kv_native.V, kv_native.stride_V, 2*(tb - n_band_K)*nbatch_V2, kv, nbatch_fa,
++                     kv_native.V_stage, kv_native.n_stage);
+             }
+         }
+     };
+@@ -1254,7 +1274,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         __syncthreads();
+         flash_attn_ext_f16_load_tile<type_V, stride_tile_V, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+             (V_h2, tile_V, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, indices,
+-             kv_native.V, kv_native.stride_V, 0, kv_native.type_V);
++             kv_native.V, kv_native.stride_V, 0, kv_native.type_V, kv_native.V_stage, kv_native.n_stage);
+     } else {
+         // the sparse mask values are gathered per element, always load them synchronously
+         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
+@@ -1298,7 +1318,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+             if (!staged) {
+                 flash_attn_ext_f16_load_tile<type_K, stride_tile_K, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                     (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices,
+-                     kv_native.K, kv_native.stride_K, 2*k0_start, kv_native.type_K);
++                     kv_native.K, kv_native.stride_K, 2*k0_start, kv_native.type_K,
++                     kv_native.K_stage, kv_native.n_stage);
+                 if (use_cp_async) {
+                     cp_async_wait_all();
+                 }
+@@ -1638,7 +1659,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+             }
+             flash_attn_ext_f16_load_tile<type_K, stride_tile_K, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                 (K_h2, tile_K, nbatch_K2, stride_K, k_VKQ_0 + nbatch_fa, k_VKQ_sup, indices,
+-                 kv_native.K, kv_native.stride_K, 0, kv_native.type_K);
++                 kv_native.K, kv_native.stride_K, 0, kv_native.type_K, kv_native.K_stage, kv_native.n_stage);
+         }
+     }
+ 
+@@ -1665,7 +1686,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+                 if (!staged) {
+                     flash_attn_ext_f16_load_tile<type_V, stride_tile_V, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                         (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices,
+-                         kv_native.V, kv_native.stride_V, i0_start, kv_native.type_V);
++                         kv_native.V, kv_native.stride_V, i0_start, kv_native.type_V,
++                         kv_native.V_stage, kv_native.n_stage);
+                     if (use_cp_async) {
+                         cp_async_wait_all();
+                     }
+@@ -2119,7 +2141,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         }
+         flash_attn_ext_f16_load_tile<type_K, stride_tile_K, swz, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+             (K_h2, tile_K, nbatch_K2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices,
+-             kv_native.K, kv_native.stride_K, 0, kv_native.type_K);
++             kv_native.K, kv_native.stride_K, 0, kv_native.type_K, kv_native.K_stage, kv_native.n_stage);
+     }
+ 
+     // kb0_start < kb0_stop for every stream-k block, so the last iter can be executed unconditionally.
+@@ -2184,7 +2206,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+ #pragma unroll
+                     for (int t = 0; t < band_depth; ++t) {
+                         flash_attn_ext_f16_band_fetch<nwarps, nbatch_fa, nbatch_K2, false>
+-                            (band_ring[t], kv_native.K, kv_native.stride_K, 2*t*nbatch_K2, kb0_first*nbatch_fa, nbatch_fa);
++                            (band_ring[t], kv_native.K, kv_native.stride_K, 2*t*nbatch_K2, kb0_first*nbatch_fa, nbatch_fa,
++                             kv_native.K_stage, kv_native.n_stage);
+                     }
+                 }
+             }
+@@ -2721,6 +2744,9 @@ static __global__ void flash_attn_ext_f16(
+         // Native (V4 q8_0 / block-15 bf16) K/V: byte-addressed rows, read natively by the loaders
+         // (null / FATTN_KV_NATIVE_NONE when the launcher staged F16).
+         const int kv_native_K, const int kv_native_V,
++        // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the overlapped KV stage (see fattn_kv_stage_t and
++        // fattn_kv_row).  Empty on every launch with no stage, which is every default run.
++        const fattn_kv_stage_t kv_stage,
+         // wip/fa-stage-chunking (TODO #114): non-null enables the per-row partial contract -- every
+         // block publishes (unnormalized numerator, max, rowsum) for its rows here (element-major) and
+         // the launcher merges KV chunks.  nullptr = the shipping behaviour, bit-identical.  `kv_start`
+@@ -2843,11 +2869,16 @@ static __global__ void flash_attn_ext_f16(
+             float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
+ 
+             const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + (s23*sequence + s22*z_KV));
++            // wip/adaptive-kv-stream-comparison: the stage bases take the SAME (sequence, head) rebase
++            // the native bases do (empty on every launch with no ring, i.e. the whole default set).
++            const fattn_kv_stage_t kv_stage_blk = fattn_kv_stage_rebase(kv_stage, V_is_K_view,
++                s13*sequence + s12*z_KV, s23*sequence + s22*z_KV);
+             const fattn_kv_native_t kv_native = {
+                 kv_native_K ? K + (s13*sequence + s12*z_KV) : nullptr,
+                 kv_native_V ? V + (s23*sequence + s22*z_KV) : nullptr,
+                 s11, s21,
+                 kv_native_K, kv_native_V,
++                kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
+             };
+             const float * sinks_f = sinks ? (const float *) sinks + zt_Q : nullptr;
+             const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
+@@ -2920,11 +2951,16 @@ static __global__ void flash_attn_ext_f16(
+         const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + (s23*sequence + s22*z_KV));
+ 
+         // Native (V4 q8_0 / block-15 bf16) K/V: byte-addressed rows for the loaders.
++        // wip/adaptive-kv-stream-comparison: the stage bases take the SAME (sequence, head) rebase
++        // the native bases do (empty on every launch with no ring, i.e. the whole default set).
++        const fattn_kv_stage_t kv_stage_blk = fattn_kv_stage_rebase(kv_stage, V_is_K_view,
++            s13*sequence + s12*z_KV, s23*sequence + s22*z_KV);
+         const fattn_kv_native_t kv_native = {
+             kv_native_K ? K + (s13*sequence + s12*z_KV) : nullptr,
+             kv_native_V ? V + (s23*sequence + s22*z_KV) : nullptr,
+             s11, s21,
+             kv_native_K, kv_native_V,
++            kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
+         };
+         const float * sinks_f = sinks ? (const float *) sinks + zt_Q : nullptr;
+         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+@@ -2993,11 +3029,16 @@ static __global__ void flash_attn_ext_f16(
+         kv_partial_meta + int64_t(sequence*ne01.z*ne02) + zt_Q : nullptr;
+ 
+     const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + (s23*sequence + s22*z_KV));
++    // wip/adaptive-kv-stream-comparison: the stage bases take the SAME (sequence, head) rebase
++    // the native bases do (empty on every launch with no ring, i.e. the whole default set).
++    const fattn_kv_stage_t kv_stage_blk = fattn_kv_stage_rebase(kv_stage, V_is_K_view,
++        s13*sequence + s12*z_KV, s23*sequence + s22*z_KV);
+     const fattn_kv_native_t kv_native = {
+         kv_native_K ? K + (s13*sequence + s12*z_KV) : nullptr,
+         kv_native_V ? V + (s23*sequence + s22*z_KV) : nullptr,
+         s11, s21,
+         kv_native_K, kv_native_V,
++        kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
+     };
+     const float * sinks_f = sinks ? (const float *) sinks + zt_Q : nullptr;
+     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
+index c551f1bf2..d546384a9 100644
+--- a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
+@@ -655,6 +655,8 @@ static __global__ void flash_attn_tile_gqa6_fold(
+                             // per-cell visibility state, read instead of the packed mask when present.
+                             const int * cell_pos_ptr, const int * tok_lo_ptr, const int * tok_hi_ptr,
+                             const int, const int,
++                            // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
++                            const fattn_kv_stage_t,
+                             // wip/fa-stage-chunking (TODO #114): the per-row partial contract is
+                             // MMA-prefill only; the tile kernel keeps its single whole-prefix launch.
+                             float2 *, const int,
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 558890974..0f9d5a412 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -1134,6 +1134,8 @@ static __global__ void flash_attn_tile(
+                             // per-cell visibility state, read instead of the packed mask when present.
+                             const int * cell_pos_ptr, const int * tok_lo_ptr, const int * tok_hi_ptr,
+                             const int, const int,
++                            // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
++                            const fattn_kv_stage_t,
+                             // wip/fa-stage-chunking (TODO #114): the per-row partial contract is
+                             // MMA-prefill only; the tile kernel keeps its single whole-prefix launch.
+                             float2 *, const int,
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index eac5ac495..86e6a51d8 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -47,6 +47,8 @@ static __global__ void flash_attn_ext_vec(
+                             // batches with n_tps <= 8, which keep the packed mask).
+                             const int *, const int *, const int *,
+                             const int, const int,
++                            // wip/adaptive-kv-stream-comparison: the overlapped KV stage is MMA-only.
++                            const fattn_kv_stage_t,
+                             // wip/fa-stage-chunking (TODO #114): MMA-prefill only.
+                             float2 *, const int,
+         const fattn_bias_indexed bias) {
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index dc085fd60..bad2db83d 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1270,9 +1270,52 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
+ 
++// wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): why did the overlapped KV stage NOT engage
++// on this op?  `GGML_CUDA_FA_STAGE_PROBE=1` prints one line per FLASH_ATTN_EXT launch (capped) naming the chosen
++// kernel family and every operand that decides whether the launcher can read the cache natively -- which is the
++// precondition for the stage.  It measures and reports; it changes no decision.
++static const char * ggml_cuda_fa_probe_kernel_name(best_fattn_kernel k) {
++    switch (k) {
++        case BEST_FATTN_KERNEL_NONE:   return "NONE";
++        case BEST_FATTN_KERNEL_TILE:   return "TILE";
++        case BEST_FATTN_KERNEL_VEC:    return "VEC";
++        case BEST_FATTN_KERNEL_MMA_F16:return "MMA_F16";
++    }
++    return "?";
++}
++
++static void ggml_cuda_fa_stage_probe(const ggml_tensor * dst, best_fattn_kernel kernel) {
++    static const bool on = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
++    if (!on) {
++        return;
++    }
++    static int64_t n = 0;
++    if (n++ >= 160) {
++        return;
++    }
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    GGML_LOG_INFO("%s: fa-probe dispatch #%lld kernel=%s Qne=[%lld,%lld,%lld,%lld] Kne=[%lld,%lld,%lld,%lld] "
++                  "dstne=[%lld,%lld] dkq=%lld dv=%lld n_head=%lld n_head_kv=%lld "
++                  "gqa=%lld tK=%s tV=%s mask=%d derived=%d kv_rows=%d natK=%d natV=%d\n", __func__, (long long) n,
++                  ggml_cuda_fa_probe_kernel_name(kernel),
++                  (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3],
++                  (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (long long) K->ne[3],
++                  (long long) dst->ne[0], (long long) dst->ne[1],
++                  (long long) Q->ne[0], (long long) V->ne[0], (long long) Q->ne[2], (long long) K->ne[2],
++                  K->ne[2] != 0 ? (long long) (Q->ne[2] / K->ne[2]) : 0,
++                  ggml_type_name(K->type), ggml_type_name(V->type),
++                  (int) (dst->src[3] != nullptr), (int) (dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] != nullptr),
++                  (int) (dst->src[5] != nullptr),
++                  ggml_cuda_fattn_kv_native_type(K), ggml_cuda_fattn_kv_native_type(V));
++}
++
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
+-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
++    const best_fattn_kernel probe_kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
++    ggml_cuda_fa_stage_probe(dst, probe_kernel);
++    switch (probe_kernel) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+         case BEST_FATTN_KERNEL_TILE:
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 40abc22ec..334765d72 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2065,6 +2065,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+ 
+ // cuda buffer
+ 
++// wip/adaptive-kv-stream-comparison: the stage's pinned transport mirror and its device ring (defined with the
++// KV region, below).
++struct ggml_backend_cuda_buffer_context;
++static void ggml_cuda_kv_stage_mirror_free(struct ggml_cuda_kv_stage_mirror * m);
++static void ggml_cuda_kv_stage_mirror_census(struct ggml_backend_cuda_buffer_context * ctx);
++static void ggml_cuda_kv_stage_ring_free(struct ggml_cuda_kv_stage_ring * r);
++static void ggml_cuda_kv_stage_register_ctx(struct ggml_backend_cuda_buffer_context * ctx, bool add);
++
+ struct ggml_backend_cuda_buffer_context {
+     int device;
+     void * dev_ptr = nullptr;
+@@ -2105,6 +2113,13 @@ struct ggml_backend_cuda_buffer_context {
+         size_t   dev_bytes;  // the unit-aligned VRAM watermark inside one stream of this tensor
+     };
+     std::vector<vmm_tens>  vmm_tensors;
++    // wip/adaptive-kv-stream-comparison (DESIGN §2.1/§2.4): the stage's pinned transport mirror -- one
++    // `thp`-shaped segment per region tensor, refreshed when the window slides.  Allocated lazily on the
++    // first slide, so a non-windowed region pays nothing.  nullptr until then.
++    struct ggml_cuda_kv_stage_mirror * kv_stage = nullptr;
++    // ... and the device ring the attention reads it through (§2.2): created on the first slide with the
++    // mirror, `LLAMA_KV_STAGE_SLOTS` slots (2 default).
++    struct ggml_cuda_kv_stage_ring * kv_ring = nullptr;
+     std::string name;
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+@@ -2114,6 +2129,12 @@ struct ggml_backend_cuda_buffer_context {
+ 
+     ~ggml_backend_cuda_buffer_context() {
+         if (vmm_region != nullptr) {
++            ggml_cuda_kv_stage_register_ctx(this, false);
++            ggml_cuda_kv_stage_mirror_census(this);   // the mechanism census, once, from the teardown
++            ggml_cuda_kv_stage_ring_free(kv_ring);     // the ring is device memory
++            kv_ring = nullptr;
++            ggml_cuda_kv_stage_mirror_free(kv_stage);   // the mirror is host memory: release it first
++            kv_stage = nullptr;
+             ggml_cuda_vmm_region_free(vmm_region);   // unmaps its units and releases the VA
+             vmm_region = nullptr;
+             return;
+@@ -3583,6 +3604,1358 @@ static void ggml_backend_cuda_kv_region_log(const char * what, ggml_backend_cuda
+ // wip/kv-residency: the diagnostic skip list (defined with the spill ceiling, below).
+ static bool ggml_cuda_kv_spill_skip(int tensor_index);
+ 
++// ---------------------------------------------------------------------------------------------
++// wip/adaptive-kv-stream-comparison: the overlapped KV stage (DESIGN-overlapped-kv.md §2.5).
++//
++// The windowed KV's spilled leading cells are read IN PLACE over PCIe by the attention kernel, fully
++// exposed (measured 28.2 -> 15.3 t/s at 63 k on a 27B).  The stage is a small device ring the copy engine
++// fills one KV layer ahead from a pinned `thp` mirror; the attention then reads a PREFIX of each operand from
++// the ring and the rest from the region.  The bytes are identical, so the claim is exactness (KLD 0.000000)
++// rather than bit-identical-by-luck text.
++//
++
++// ---------------------------------------------------------------------------------------------
++// wip/adaptive-kv-stream-comparison S1: the transport MIRROR.
++//
++// DESIGN §1.2: the region's spilled cells live in a `cuMemCreate(location=HOST)` mapping, and a copy engine
++// reading THAT mapping runs at 30.3 GB/s while compute runs -- 55.7 for every other pinned backing -- so a
++// prefetch sourced from it buys nothing (1.78 GiB / 30 GB/s = 63 ms/step at 63 k, against the 65 ms the
++// in-place read already costs).  The transport source is therefore a second, `thp`-shaped pinned copy of the
++// spill: `mmap` + `MADV_HUGEPAGE` + `cudaHostRegister(Portable|Mapped)`, the expert pool's own shape
++// (`pool_mmap_thp_alloc`/`pool_mmap_thp_pin` in moe-expert-cache.cu, MOE_HOST_POOL_ALLOC=thp's default).
++//
++// It is refreshed when the window SLIDES and never read in S1 (S2 adds the ring that reads it).  The cost is
++// 1x the spill in pinned host RAM, and one byte copy per slide -- off the hot path, and a slide already pays
++// a unit flip.
++//
++// Layout: one segment per REGION TENSOR (the same order as `ctx->vmm_tensors`), so a tensor's arrival in the
++// mirror is independent of every other tensor's and a slide only ever extends one segment.  Inside a segment
++// the streams are `stride` apart, and `stride` is what a growth has to move.
++//
++// DIAGNOSTIC.md §17.0: LLAMA_KV_STAGE (kill switch), LLAMA_KV_STAGE_DEBUG (the per-slide line),
++// LLAMA_KV_STAGE_VERIFY (the byte-compare oracle), LLAMA_KV_STAGE_MIRROR_FAULT (refuse every fill).
++
++struct ggml_cuda_kv_stage_seg {
++    char * base     = nullptr;   // mmap + MADV_HUGEPAGE, then cudaHostRegister(Portable|Mapped)
++    char * base_dev = nullptr;   // the device alias (UVA: the host pointer is the device address)
++    size_t bytes    = 0;         // pinned
++    size_t stride   = 0;         // bytes per stream (`bytes / ne2`)
++    size_t valid    = 0;         // bytes of [0, valid) of EVERY stream really copied from the region
++};
++
++struct ggml_cuda_kv_stage_mirror {
++    std::vector<ggml_cuda_kv_stage_seg> seg;   // one per `ctx->vmm_tensors`
++    bool   dirty  = false;   // some byte of the lead is not (or may not be) in the mirror
++    uint64_t gen  = 0;       // CONTENT generation: bumped when the mirror's bytes stop being authoritative
++    size_t pinned = 0;       // bytes currently pinned (what the feature costs in host RAM)
++    // census
++    size_t slides = 0, fills = 0, bytes_filled = 0, grows = 0, bad = 0, faults = 0;
++};
++
++static bool ggml_cuda_kv_stage_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_KV_STAGE");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
++static bool ggml_cuda_kv_stage_debug() {
++    static const bool on = getenv("LLAMA_KV_STAGE_DEBUG") != nullptr && atoi(getenv("LLAMA_KV_STAGE_DEBUG")) != 0;
++    return on;
++}
++
++static bool ggml_cuda_kv_stage_verify() {
++    static const bool on = getenv("LLAMA_KV_STAGE_VERIFY") != nullptr && atoi(getenv("LLAMA_KV_STAGE_VERIFY")) != 0;
++    return on;
++}
++
++// A test hook, not a knob: every mirror fill is refused, so S2 can prove a refused fill DECLINES the stage
++// (one WARN, today's path, the run completes) instead of serving a hole.
++static bool ggml_cuda_kv_stage_mirror_fault() {
++    static const bool on = getenv("LLAMA_KV_STAGE_MIRROR_FAULT") != nullptr && atoi(getenv("LLAMA_KV_STAGE_MIRROR_FAULT")) != 0;
++    return on;
++}
++
++// An A/B arm, never a knob: allocate the mirror from the DRIVER's host pool (`hipHostMalloc`) instead of an
++// anonymous `mmap` + `MADV_HUGEPAGE` + `hipHostRegister`.  Both are "pinned" to us and both measured 55.7-55.8
++// GB/s concurrent with compute (DESIGN 1.2), but on ROCm they are NOT the same object: a registered range is a
++// GUP/userptr BO on the normal LRU (rocm-systems #14771), a `hipHostMalloc` buffer is driver-owned host memory.
++// The load-mode A/B needs them told apart: a userptr BO's cost can depend on the process's OTHER host pages
++// (which is exactly what a load mode changes) and a driver-pool allocation cannot.
++static bool ggml_cuda_kv_stage_hostalloc() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_KV_STAGE_HOSTALLOC");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++static void ggml_cuda_kv_stage_seg_release(ggml_cuda_kv_stage_seg & s) {
++    if (s.base == nullptr) {
++        return;
++    }
++    if (ggml_cuda_kv_stage_hostalloc()) {
++        (void) cudaFreeHost(s.base);
++        (void) cudaGetLastError();
++        s.base = s.base_dev = nullptr;
++        s.bytes = s.stride = s.valid = 0;
++        return;
++    }
++#if defined(__linux__)
++    (void) cudaHostUnregister(s.base);
++    (void) cudaGetLastError();
++    (void) munlock(s.base, s.bytes);   // S3: undo the explicit mlock taken in seg_grow (ROCm #14771)
++    munmap(s.base, s.bytes);
++#else
++    (void) cudaFreeHost(s.base);
++#endif
++    s.base = s.base_dev = nullptr;
++    s.bytes = s.stride = s.valid = 0;
++}
++
++// Grow one segment to `need` bytes per stream (kept: the bytes already valid).  A growth REPLACES the
++// registration, so it moves the device alias: the next capture must be re-made
++// (`ggml_cuda_graph_mem_freed`), exactly as a slide invalidates a capture that baked `n_stage`.
++static bool ggml_cuda_kv_stage_seg_grow(ggml_cuda_kv_stage_seg & s, const size_t need, const size_t ne2,
++        const int device, size_t * pinned) {
++    if (need <= s.stride) {
++        return true;
++    }
++    // Geometric, so a run pays O(log) registrations rather than one per slide: +50% and at least 8 MiB.
++    size_t want = need + std::max(need/2, (size_t) 8 << 20);
++    want = ((want + (2u << 20) - 1) / (2u << 20)) * (2u << 20);
++    const size_t n = ne2 > 0 ? ne2 : 1;
++    const size_t total = want * n;
++
++    // The mirror is PINNED RAM and it is charged against the same ceiling as the spill it mirrors (the
++    // design's §5: a box that holds an S-GiB spill at the percentage must see S + mirror).  Charge the DELTA:
++    // the ceiling's counter only ever grows, so charging the total on every regrow would count one segment
++    // several times.
++    if (total > s.bytes && !ggml_cuda_kv_spill_allow(total - s.bytes)) {
++        return false;
++    }
++    ggml_cuda_set_device(device);
++
++    char * base = nullptr;
++    const bool hostalloc = ggml_cuda_kv_stage_hostalloc();
++    if (hostalloc) {
++        if (cudaMallocHost((void **) &base, total) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++    } else
++#if defined(__linux__)
++    {
++    base = (char *) mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (base == MAP_FAILED) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    (void) madvise(base, total, MADV_HUGEPAGE);   // best effort; no THP is only the historical pin cost
++    // NOT memset here, on purpose: a host touch (added to pre-fault huge pages, hoping for the probes' 55.8 GB/s)
++    // measured NO change in either the fill rate or the decode rate -- the DMA reaches 55.3 GB/s from a mapping
++    // whose pages were first written by the copy engine -- and it costs host memory bandwidth at every growth.
++    }
++#else
++    {
++    if (cudaMallocHost((void **) &base, total) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    }
++#endif
++    if (!hostalloc) {
++    // wip/adaptive-kv-stream-comparison S3: `hipHostRegister` is NOT a pin on ROCm -- the range stays a GUP/userptr
++    // BO on the normal LRU (VmLck/VmPin 0, ROCm issue #14771), and a reclaim path can re-populate or evict it while
++    // the copy engine is streaming, which is the class of stall ROCm issue #12528 measures (pinning drives KFD
++    // queue eviction).  So take the pin we thought we had: MCL_CURRENT|MCL_FUTURE on just this range.  This is OUR
++    // allocation, so it is ours to lock; `LLAMA_KV_STAGE_MLOCK=0` is the A/B arm.
++    {
++        static const bool mlock_on = [] {
++            const char * e = getenv("LLAMA_KV_STAGE_MLOCK");
++            return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++        }();
++        if (mlock_on && mlock(base, total) != 0) {
++            GGML_LOG_WARN("%s: device %d: the stage mirror could not lock %.2f MiB (mlock: %s); it stays a "
++                          "reclaimable registered range, which ROCm may evict mid-fill (rocm-systems #14771)\n",
++                          __func__, device, (double) total / 1048576.0, strerror(errno));
++        }
++    }
++    if (cudaHostRegister(base, total, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
++        (void) cudaGetLastError();
++#if defined(__linux__)
++        munmap(base, total);
++#else
++        (void) cudaFreeHost(base);
++#endif
++        return false;
++    }
++    }   // !hostalloc: a driver-pool buffer is already device-mapped and needs neither the pin nor the register
++    void * dev = nullptr;
++    if (cudaHostGetDevicePointer(&dev, base, 0) != cudaSuccess) {
++        // UVA: the host pointer IS the device address.  An unavailable alias is not a failure.
++        (void) cudaGetLastError();
++        dev = base;
++    }
++    // Keep what is already valid, per stream, at the NEW stride.
++    if (s.base != nullptr) {
++        for (size_t st = 0; st < n; ++st) {
++            if (s.valid != 0) {
++                memcpy(base + st*want, s.base + st*s.stride, s.valid);
++            }
++        }
++        *pinned -= s.bytes;
++        ggml_cuda_kv_stage_seg_release(s);
++    }
++    s.base     = base;
++    s.base_dev = (char *) dev;
++    s.bytes    = total;
++    s.stride   = want;
++    *pinned   += total;
++    ggml_cuda_graph_mem_freed(device);   // a capture may hold the OLD mirror's address
++    return true;
++}
++
++static void ggml_cuda_kv_stage_mirror_free(ggml_cuda_kv_stage_mirror * m) {
++    if (m == nullptr) {
++        return;
++    }
++    for (auto & s : m->seg) {
++        ggml_cuda_kv_stage_seg_release(s);
++    }
++    delete m;
++}
++
++// Bring `[from, to)` of one region tensor's per-stream lead into the mirror.  `to` is the operator's
++// AUTHORITATIVE staged row count in bytes (`lead_bytes`, unit-aligned), never a cell count.
++static bool ggml_cuda_kv_stage_mirror_fill(ggml_backend_cuda_buffer_context * ctx, size_t it,
++        const size_t from, const size_t to) {
++    GGML_ASSERT(it < ctx->vmm_tensors.size());
++    const auto & t = ctx->vmm_tensors[it];
++    if (to <= from || t.nb1 == 0 || t.ne2 <= 0) {
++        return true;
++    }
++    if (ctx->kv_stage == nullptr) {
++        ctx->kv_stage = new ggml_cuda_kv_stage_mirror();
++        ctx->kv_stage->seg.resize(ctx->vmm_tensors.size());
++    }
++    auto & m = *ctx->kv_stage;
++    auto & s = m.seg[it];
++
++    if (ggml_cuda_kv_stage_mirror_fault()) {
++        m.faults++;
++        m.dirty = true;
++        if (m.faults == 1) {
++            GGML_LOG_WARN("%s: device %d: the KV stage mirror refuses to fill (LLAMA_KV_STAGE_MIRROR_FAULT); the "
++                          "stage declines and the run keeps the in-place read\n", __func__, ctx->device);
++        }
++        return false;
++    }
++    if (!ggml_cuda_kv_stage_seg_grow(s, to, (size_t) t.ne2, ctx->device, &m.pinned)) {
++        m.faults++;
++        m.dirty = true;
++        if (m.faults == 1) {
++            GGML_LOG_WARN("%s: device %d: the KV stage mirror cannot pin %.2f MiB more (pinned %.2f MiB); the stage "
++                          "declines and the run keeps the in-place read\n", __func__, ctx->device,
++                          (double) (to*(size_t) t.ne2) / 1048576.0, (double) m.pinned / 1048576.0);
++        }
++        return false;
++    }
++
++    // The spill is already in the region's host-location mapping, written by the slide's flip; the copy engine
++    // reads it (a D2H at slide time, where its 30 GB/s is irrelevant).  Device-sync first: the flip's own copy
++    // is on the compute stream, and this is not a stream-ordered read of it.
++    if (cudaDeviceSynchronize() != cudaSuccess) {
++        (void) cudaGetLastError();
++        m.faults++;
++        m.dirty = true;
++        return false;
++    }
++    const size_t len = to - from;
++    for (int64_t st = 0; st < t.ne2; ++st) {
++        const char * src = (const char *) ctx->dev_ptr + t.off + (size_t) st*t.nb2 + from;
++        char * dst = s.base + (size_t) st*s.stride + from;
++        if (cudaMemcpy(dst, src, len, cudaMemcpyDeviceToHost) != cudaSuccess) {
++            (void) cudaGetLastError();
++            m.faults++;
++            m.dirty = true;
++            return false;
++        }
++    }
++    m.fills++;
++    m.bytes_filled += len*(size_t) t.ne2;
++    if (to > s.valid) {
++        s.valid = to;
++    }
++
++    // The oracle (LLAMA_KV_STAGE_VERIFY=1): read the region AGAIN through a second path and compare.  It costs
++    // a second pass, so never time this arm (the LLAMA_KV_POOL_VERIFY precedent).
++    if (ggml_cuda_kv_stage_verify()) {
++        std::vector<char> again(len);
++        for (int64_t st = 0; st < t.ne2; ++st) {
++            const char * src = (const char *) ctx->dev_ptr + t.off + (size_t) st*t.nb2 + from;
++            if (cudaMemcpy(again.data(), src, len, cudaMemcpyDeviceToHost) != cudaSuccess) {
++                (void) cudaGetLastError();
++                m.bad += len;
++                continue;
++            }
++            const char * got = s.base + (size_t) st*s.stride + from;
++            for (size_t i = 0; i < len; ++i) {
++                if (got[i] != again[i]) { m.bad++; }
++            }
++        }
++    }
++
++    if (ggml_cuda_kv_stage_debug()) {
++        GGML_LOG_INFO("%s: device %d: KV stage mirror: tensor %zu lead %.2f -> %.2f MiB x %lld stream(s), mirror "
++                      "%.2f MiB pinned in %zu segment(s), bad %zu\n", __func__, ctx->device, it,
++                      (double) from / 1048576.0, (double) to / 1048576.0, (long long) t.ne2,
++                      (double) m.pinned / 1048576.0, m.seg.size(), m.bad);
++    }
++    return true;
++}
++
++// --- S2: the ring, the registry and the §2.2 protocol ----------------------------------------
++//
++// One ring per windowed region buffer (= per device).  `n_slots` device buffers, each holding ONE KV layer's
++// staged prefix as [K rows 0..n) | V rows 0..n) at the operands' own strides, so the kernel's row arithmetic is
++// unchanged inside the stage.  The slot is cycled by the KV layer ORDINAL: a layer's slot is `j % n_slots`, and
++// the fill issued at layer `j` targets layer `(j+1) % n_kv_layers` -- the next FA layer -- so it has the whole
++// gap between two FA layers to land (DESIGN §1.3: 2.13 ms of fill per layer against a ~2.2 ms gap at 63 k).
++//
++// Two host-side tags make the ring safe with no kernel-side bookkeeping, and they are what S2's "refused fill /
++// stale slot / short fill" hazards are discharged by:
++//
++//   ready_layer[slot] -- WHICH layer's bytes the slot holds.  A consumer with a different ordinal reads the
++//                        region (n_stage 0) instead of trusting the slot: the first step (nothing filled yet), a
++//                        wrap whose layer count was not known, a second graph or a server rebuild, a re-launch of
++//                        the same layer inside one pass, and a slot whose allocation was re-made.
++//   ready_gen[slot]   -- the MIRROR's content generation.  A write into the spill (park/defrag, state
++//                        save/restore, context shift, set_tensor, memset) bumps it, so a fill taken before the
++//                        write is never served afterwards (DESIGN §6.1 item 2).
++//
++// A SHORT fill is safe by construction: the spill is a prefix, so a slot holding fewer rows than the lead just
++// lets the extra rows fall through to the region -- today's path (DESIGN §6.1 item 3).
++
++#define GGML_KV_STAGE_MAX_SLOTS 4
++
++struct ggml_cuda_kv_stage_ring {
++    int    n_slots    = 2;
++    size_t slot_bytes = 0;
++    char * dev        = nullptr;
++
++    cudaEvent_t ev_ready   [GGML_KV_STAGE_MAX_SLOTS] = {};
++    cudaEvent_t ev_consumed[GGML_KV_STAGE_MAX_SLOTS] = {};
++    bool        consumed_used[GGML_KV_STAGE_MAX_SLOTS] = {};
++    int         ready_layer  [GGML_KV_STAGE_MAX_SLOTS] = {-1, -1, -1, -1};
++    size_t      ready_rows   [GGML_KV_STAGE_MAX_SLOTS] = {};
++    uint64_t    ready_gen    [GGML_KV_STAGE_MAX_SLOTS] = {};
++
++    // the LAST fill's copy-engine time (a reused event pair, read at teardown): the instrument for "is the fill
++    // hidden or exposed", and for the transport rate the §1.2 probes predicted.
++    cudaEvent_t ev_t0 = nullptr, ev_t1 = nullptr;
++    size_t      last_fill_bytes = 0;
++    // S3 diagnostic: the last few (before-wait, after-wait) event pairs on the COMPUTE stream.
++    std::pair<cudaEvent_t, cudaEvent_t> wait_samples[8] = {};
++
++    // the capture's fork close (DESIGN §2.3; probes/captureprobe.cpp)
++    cudaEvent_t ev_join        = nullptr;
++    bool        capture_filled = false;
++    // Was the slot's `ready`/`consumed` event RECORDED INSIDE the current capture?  ROCm refuses a capture whose
++    // cross-stream dependency names work it did not capture ("dependency created on uncaptured work in another
++    // stream"), so the first fill/consume of a capture must not wait on a pre-capture record; the pre-capture
++    // ordering is established by the drain in `capture_begin` instead.
++    bool        ready_in_cap   [GGML_KV_STAGE_MAX_SLOTS] = {};
++    bool        consumed_in_cap[GGML_KV_STAGE_MAX_SLOTS] = {};
++
++    bool   disabled = false;   // a latched refusal: no VRAM, the env switch, a failed allocation
++    // census
++    size_t launches = 0, staged = 0, fills = 0, waits = 0, sized = 0, faults = 0, declines = 0;
++    size_t filled_bytes = 0;
++};
++
++// One attention operand's place in the registry: which region buffer and tensor back this K/V view.
++struct ggml_cuda_kv_stage_operand {
++    ggml_backend_cuda_buffer_context * ctx   = nullptr;
++    size_t       it    = 0;        // index into ctx->vmm_tensors
++    const void * cache = nullptr;  // the llama memory context: one ring cycle per cache
++    int32_t      il    = -1;
++};
++
++// One cache's layer ordering: `il` -> dense ordinal, and the ordinal's K/V view pointers (for the "next layer").
++struct ggml_cuda_kv_stage_cache {
++    int n_layers = 0;
++    std::unordered_map<int32_t, int> ord;
++    std::vector<const void *> k;
++    std::vector<const void *> v;
++};
++
++static std::mutex g_kv_stage_mutex;
++static std::unordered_map<const void *, ggml_cuda_kv_stage_operand> g_kv_stage_ops;
++// PER REGION, not per cache: under a tensor split (Meta KV) one cache has one region PER DEVICE, and the ring is
++// per region (per child), so its layer order and its per-layer pointers must be per region too.  Keying by the
++// cache alone made the fan-out's second child overwrite the first child's pointers (measured before the fix: the
++// `c.k[io->second] != k_data` branch fired for every child).
++struct ggml_cuda_kv_stage_cache_key {
++    const void * cache;
++    ggml_backend_cuda_buffer_context * ctx;
++    bool operator==(const ggml_cuda_kv_stage_cache_key & o) const { return cache == o.cache && ctx == o.ctx; }
++};
++struct ggml_cuda_kv_stage_cache_hash {
++    size_t operator()(const ggml_cuda_kv_stage_cache_key & k) const {
++        return std::hash<const void *>()(k.cache) ^ (std::hash<void *>()((void *) k.ctx) << 1);
++    }
++};
++static std::unordered_map<ggml_cuda_kv_stage_cache_key, ggml_cuda_kv_stage_cache, ggml_cuda_kv_stage_cache_hash>
++                                                                    g_kv_stage_caches;
++static std::vector<ggml_backend_cuda_buffer_context *>              g_kv_stage_ctxs;
++static std::atomic<bool> g_kv_stage_any{false};
++// Global counters, so a decline is readable even when no ring was ever created (the non-vacuity instrument:
++// two arms that both silently declined read identical text, DESIGN §7.1 C3).
++static std::atomic<size_t> g_kv_stage_begin_calls{0};
++static std::atomic<size_t> g_kv_stage_declined{0};
++static std::atomic<size_t> g_kv_stage_declare_calls{0};
++static std::atomic<size_t> g_kv_stage_declare_ok{0};
++// Set by the first FILL: a staged KV is really running, so graph capture must be declined (see
++// ggml_cuda_graph_check_compability).  Read once per graph_compute, so it is a relaxed atomic.
++static std::atomic<bool> g_kv_stage_staged{false};
++
++// What `begin` leaves for `end` on this device (begin/end bracket ONE kernel launch).
++struct ggml_cuda_kv_stage_pending {
++    bool   active = false;
++    ggml_backend_cuda_buffer_context * bctx = nullptr;
++    int    slot = 0;
++    int    jn   = -1;
++    size_t it_k = 0;   // the TARGET layer's operands (a model may not have one row length per layer)
++    size_t it_v = 0;
++};
++static ggml_cuda_kv_stage_pending g_kv_stage_pending[GGML_CUDA_MAX_DEVICES];
++
++static void ggml_cuda_kv_stage_register_ctx(ggml_backend_cuda_buffer_context * ctx, bool add) {
++    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++    if (add) {
++        for (auto * c : g_kv_stage_ctxs) {
++            if (c == ctx) {
++                return;
++            }
++        }
++        g_kv_stage_ctxs.push_back(ctx);
++        return;
++    }
++    for (size_t i = 0; i < g_kv_stage_ctxs.size(); ++i) {
++        if (g_kv_stage_ctxs[i] == ctx) {
++            g_kv_stage_ctxs.erase(g_kv_stage_ctxs.begin() + i);
++            break;
++        }
++    }
++    // Drop every operand that pointed into this (now freed) region.
++    for (auto it = g_kv_stage_ops.begin(); it != g_kv_stage_ops.end(); ) {
++        it = it->second.ctx == ctx ? g_kv_stage_ops.erase(it) : std::next(it);
++    }
++    for (auto it = g_kv_stage_caches.begin(); it != g_kv_stage_caches.end(); ) {
++        ggml_cuda_kv_stage_cache & c = it->second;
++        if (it->first.ctx == ctx) {
++            for (const void * p : c.k) { g_kv_stage_ops.erase(p); }
++            for (const void * p : c.v) { if (p != nullptr) { g_kv_stage_ops.erase(p); } }
++            it = g_kv_stage_caches.erase(it);
++            continue;
++        }
++        ++it;
++    }
++    g_kv_stage_any.store(!g_kv_stage_ops.empty(), std::memory_order_relaxed);
++}
++
++// How many KV layers ahead the fill is issued.  1 is the design's §2.2 ("one KV layer ahead"); a larger distance
++// needs that many more slots (the target slot must not be the one being read) and buys the fill more gap to land
++// in, which is the lever when the link -- not the pipeline -- is the limiter.
++static int ggml_cuda_kv_stage_ahead() {
++    static const int n = [] {
++        const char * e = getenv("LLAMA_KV_STAGE_AHEAD");
++        int v = e != nullptr ? atoi(e) : 1;
++        if (v < 1) { v = 1; }
++        if (v > GGML_KV_STAGE_MAX_SLOTS - 1) { v = GGML_KV_STAGE_MAX_SLOTS - 1; }
++        return v;
++    }();
++    return n;
++}
++
++static int ggml_cuda_kv_stage_slots() {
++    static const int n = [] {
++        const char * e = getenv("LLAMA_KV_STAGE_SLOTS");
++        int v = e != nullptr ? atoi(e) : 2;
++        if (v < 1) { v = 1; }
++        if (v > GGML_KV_STAGE_MAX_SLOTS) { v = GGML_KV_STAGE_MAX_SLOTS; }
++        return v;
++    }();
++    return n;
++}
++
++static void ggml_cuda_kv_stage_ring_free(ggml_cuda_kv_stage_ring * r) {
++    if (r == nullptr) {
++        return;
++    }
++    for (int s = 0; s < GGML_KV_STAGE_MAX_SLOTS; ++s) {
++        if (r->ev_ready[s]    != nullptr) { (void) cudaEventDestroy(r->ev_ready[s]); }
++        if (r->ev_consumed[s] != nullptr) { (void) cudaEventDestroy(r->ev_consumed[s]); }
++    }
++    if (r->ev_join != nullptr) { (void) cudaEventDestroy(r->ev_join); }
++    if (r->ev_t0 != nullptr) { (void) cudaEventDestroy(r->ev_t0); }
++    if (r->ev_t1 != nullptr) { (void) cudaEventDestroy(r->ev_t1); }
++    if (r->dev != nullptr) { (void) cudaFree(r->dev); }
++    (void) cudaGetLastError();
++    delete r;
++}
++
++static bool ggml_cuda_kv_stage_ring_init(ggml_cuda_kv_stage_ring * r, const int device) {
++    ggml_cuda_set_device(device);
++    if (r->ev_join == nullptr &&
++            cudaEventCreateWithFlags(&r->ev_join, cudaEventDisableTiming) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    for (int s = 0; s < GGML_KV_STAGE_MAX_SLOTS; ++s) {
++        if (r->ev_ready[s] == nullptr &&
++                cudaEventCreateWithFlags(&r->ev_ready[s], cudaEventDisableTiming) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        if (r->ev_consumed[s] == nullptr &&
++                cudaEventCreateWithFlags(&r->ev_consumed[s], cudaEventDisableTiming) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++    }
++    return true;
++}
++
++// (Re)allocate the slot buffers to `need` bytes each.  A captured graph bakes the slot ADDRESSES, so a forced
++// re-allocation invalidates it (`ggml_cuda_graph_mem_freed`) and resets every slot's tag.
++static bool ggml_cuda_kv_stage_ring_resize(ggml_cuda_kv_stage_ring * r, const size_t need, const int device) {
++    if (need <= r->slot_bytes) {
++        return true;
++    }
++    // Round up, so this moves a few times per run rather than once per map unit.
++    size_t want = need + std::max(need/2, (size_t) 8 << 20);
++    want = ((want + (2u << 20) - 1) / (2u << 20)) * (2u << 20);
++
++    ggml_cuda_set_device(device);
++    // Nothing may still be in flight from a slot we are about to free.
++    if (cudaDeviceSynchronize() != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    void * dev = nullptr;
++    if (ggml_cuda_device_malloc(&dev, want*(size_t) r->n_slots, device) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    if (r->dev != nullptr) {
++        (void) cudaFree(r->dev);
++        (void) cudaGetLastError();
++    }
++    r->dev        = (char *) dev;
++    r->slot_bytes = want;
++    for (int s = 0; s < GGML_KV_STAGE_MAX_SLOTS; ++s) {
++        r->ready_layer[s] = -1;   // every slot's content is gone
++        r->ready_rows [s] = 0;
++    }
++    ggml_cuda_graph_mem_freed(device);
++    r->sized++;
++    return true;
++}
++
++// Refresh the WHOLE mirror from the region (a write into the spill invalidated it).  A slide-time cost, never on
++// the hot path -- once after each dirtying write.
++static bool ggml_cuda_kv_stage_mirror_refresh(ggml_backend_cuda_buffer_context * ctx) {
++    auto * m = ctx->kv_stage;
++    if (m == nullptr) {
++        return false;
++    }
++    ggml_cuda_set_device(ctx->device);
++    if (cudaDeviceSynchronize() != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    for (size_t it = 0; it < ctx->vmm_tensors.size() && it < m->seg.size(); ++it) {
++        const auto & t = ctx->vmm_tensors[it];
++        auto & s = m->seg[it];
++        if (s.base == nullptr || s.valid == 0 || t.nb1 == 0 || t.ne2 <= 0) {
++            continue;
++        }
++        for (int64_t st = 0; st < t.ne2; ++st) {
++            const char * src = (const char *) ctx->dev_ptr + t.off + (size_t) st*t.nb2;
++            if (cudaMemcpy(s.base + (size_t) st*s.stride, src, s.valid, cudaMemcpyDeviceToHost) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++        }
++        m->fills++;
++        m->bytes_filled += s.valid*(size_t) t.ne2;
++    }
++    m->dirty = false;
++    return true;
++}
++
++// Forget the mirror's content: a capture (or a ready tag) that baked the old bytes must be re-made, never replayed.
++static void ggml_cuda_kv_stage_dirty(ggml_backend_cuda_buffer_context * ctx) {
++    if (ctx == nullptr || ctx->kv_stage == nullptr) {
++        return;
++    }
++    ctx->kv_stage->dirty = true;
++    ctx->kv_stage->gen++;
++    ggml_cuda_graph_mem_freed(ctx->device);
++}
++
++// Fill one slot with the NEXT KV layer's staged prefix: the §2.2 step-4 sequence, on the copy stream.
++// S3 diagnostic: the fill's own transfer rate under LOAD.  The single sample the census used to print is taken at
++// teardown, when the compute stream is idle -- and a fill that runs at 55 GB/s idle can be far slower while a
++// kernel is running (that is the whole reason DESIGN D2 exists).  So keep the last few (t0,t1) pairs and read them
++// at teardown: no extra synchronisation on the hot path at all.
++#define GGML_KV_STAGE_FILL_SAMPLES 8
++// PER DEVICE, and only under LLAMA_KV_STAGE_DEBUG.  A HIP event is a handle on the device that created it, so a
++// process-global set is created by whichever device fills FIRST and recording it on a second device's copy stream
++// aborts with `ROCm error: invalid resource handle` -- measured 2026-12-04 on a 3-device `-sm layer` run at
++// 0.14 s (ggml_cuda_kv_stage_fill).  The census that reads these is itself debug-gated, so a rate arm must not
++// create or record them at all; only the per-ring `r->ev_t0/ev_t1` (created on the ring's own device) stay
++// unconditional.
++static cudaEvent_t g_kv_stage_fill_t0[GGML_CUDA_MAX_DEVICES][GGML_KV_STAGE_FILL_SAMPLES] = {};
++static cudaEvent_t g_kv_stage_fill_t1[GGML_CUDA_MAX_DEVICES][GGML_KV_STAGE_FILL_SAMPLES] = {};
++static size_t      g_kv_stage_fill_sz[GGML_CUDA_MAX_DEVICES][GGML_KV_STAGE_FILL_SAMPLES] = {};
++static int         g_kv_stage_fill_n[GGML_CUDA_MAX_DEVICES] = {};
++
++static void ggml_cuda_kv_stage_fill(ggml_backend_cuda_context & cuda_ctx,
++        ggml_backend_cuda_buffer_context * bctx, const int slot, const int layer,
++        const size_t it_k, const size_t it_v) {
++    ggml_cuda_kv_stage_ring * r = bctx->kv_ring;
++    r->ready_layer[slot] = -1;
++    r->ready_rows [slot] = 0;
++    if (it_k >= bctx->vmm_tensors.size() || it_v >= bctx->vmm_tensors.size() || it_k == it_v) {
++        return;
++    }
++    const auto & tk = bctx->vmm_tensors[it_k];
++    const auto & tv = bctx->vmm_tensors[it_v];
++
++    // The spill's authority can be refilled only here: a write into the lead set `dirty`, and serving a hole is
++    // the one failure with no symptom.
++    if (bctx->kv_stage != nullptr && bctx->kv_stage->dirty &&
++            !ggml_cuda_kv_stage_mirror_refresh(bctx)) {
++        r->faults++;
++        return;
++    }
++    auto * m = bctx->kv_stage;
++    if (m == nullptr || it_k >= m->seg.size() || it_v >= m->seg.size() || tk.nb1 == 0 || tv.nb1 == 0) {
++        return;
++    }
++
++    // The staged row count is the OPERATOR's authoritative lead in ROWS -- `lead_bytes / nb1`, floored to a map
++    // unit -- never a cell count (DESIGN §6.1 item 1), and never more than the mirror really holds.
++    size_t rows = std::min(std::min(tk.lead_bytes / tk.nb1, tv.lead_bytes / tv.nb1),
++                           std::min(m->seg[it_k].valid / tk.nb1, m->seg[it_v].valid / tv.nb1));
++    if (rows == 0) {
++        return;
++    }
++    if (!ggml_cuda_kv_stage_ring_init(r, bctx->device)) {
++        r->disabled = true;
++        return;
++    }
++    if (!ggml_cuda_kv_stage_ring_resize(r, rows*tk.nb1 + rows*tv.nb1, bctx->device)) {
++        r->faults++;
++        r->disabled = true;
++        GGML_LOG_WARN("%s: device %d: the KV stage ring cannot allocate %.2f MiB for its %d slot(s); the stage "
++                      "declines and the run keeps the in-place read\n", __func__, bctx->device,
++                      (double) (rows*tk.nb1 + rows*tv.nb1)*(double) r->n_slots / 1048576.0, r->n_slots);
++        return;
++    }
++
++    cudaStream_t s = cuda_ctx.copy_stream();
++
++    // 1. the slot's previous READER must be done before it is overwritten.  Inside a capture that is only
++    //    expressible for a reader the capture itself recorded (`capture_begin` has already drained the rest).
++    if (r->consumed_used[slot] && (!cuda_ctx.capturing || r->consumed_in_cap[slot])) {
++        CUDA_CHECK(cudaStreamWaitEvent(s, r->ev_consumed[slot], 0));
++        r->waits++;
++    }
++    if (ggml_cuda_kv_stage_debug() && r->ev_t0 == nullptr) {
++        if (hipEventCreate(&r->ev_t0) != cudaSuccess || hipEventCreate(&r->ev_t1) != cudaSuccess) {
++            (void) cudaGetLastError();
++            r->ev_t0 = r->ev_t1 = nullptr;
++        }
++    }
++    const int dev = bctx->device;
++    static bool ring_ok[GGML_CUDA_MAX_DEVICES] = {};
++    static bool ring_tried[GGML_CUDA_MAX_DEVICES] = {};
++    const bool want_samp = ggml_cuda_kv_stage_debug() && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES;
++    if (want_samp && !ring_tried[dev]) {
++        ring_tried[dev] = true;
++        ggml_cuda_set_device(dev);   // the events must belong to the device whose copy stream records them
++        bool ok = true;
++        for (int i = 0; i < GGML_KV_STAGE_FILL_SAMPLES && ok; ++i) {
++            ok = hipEventCreate(&g_kv_stage_fill_t0[dev][i]) == cudaSuccess &&
++                 hipEventCreate(&g_kv_stage_fill_t1[dev][i]) == cudaSuccess;
++        }
++        if (!ok) {
++            (void) cudaGetLastError();
++        }
++        ring_ok[dev] = ok;
++    }
++    const int samp = (want_samp && ring_ok[dev]) ? (g_kv_stage_fill_n[dev]++ % GGML_KV_STAGE_FILL_SAMPLES) : -1;
++    if (samp >= 0) {
++        CUDA_CHECK(cudaEventRecord(g_kv_stage_fill_t0[dev][samp], s));
++    }
++    if (r->ev_t0 != nullptr) {
++        CUDA_CHECK(cudaEventRecord(r->ev_t0, s));
++    }
++    // 2. the fill itself, straight from the pinned `thp` mirror -- never from the region's host mapping, which
++    //    runs at 30 GB/s while compute runs (DESIGN D2 / §1.2)
++    char * dst = r->dev + (size_t) slot*r->slot_bytes;
++    // The HOST pointer, not the registered device alias: `hipHostRegister`'s alias is a device address that the
++    // runtime routes as an aperture read, and the pinned-host fast path is the one §1.2 measured at 55.8 GB/s.
++    static const bool use_alias = getenv("LLAMA_KV_STAGE_ALIAS") != nullptr;
++    const char * src_k = use_alias ? m->seg[it_k].base_dev : m->seg[it_k].base;
++    const char * src_v = use_alias ? m->seg[it_v].base_dev : m->seg[it_v].base;
++    CUDA_CHECK(cudaMemcpyAsync(dst, src_k, rows*tk.nb1, cudaMemcpyHostToDevice, s));
++    CUDA_CHECK(cudaMemcpyAsync(dst + rows*tk.nb1, src_v, rows*tv.nb1, cudaMemcpyHostToDevice, s));
++    // 3. publish it
++    // TEST HOOK (never default): destroy the slot's bytes after the fill.  If a run's output text does NOT change,
++    // the kernel is reading the REGION and the stage is decorative -- the only honest way to prove the stage is
++    // actually consumed, because a byte copy makes a wrong address indistinguishable by correctness.
++    if ([] { const char * e = getenv("LLAMA_KV_STAGE_POISON"); return e != nullptr && atoi(e) != 0; }()) {
++        CUDA_CHECK(cudaMemsetAsync(dst, 0xFF, rows*(tk.nb1 + tv.nb1), s));
++    }
++    CUDA_CHECK(cudaEventRecord(r->ev_ready[slot], s));
++    if (samp >= 0) {
++        CUDA_CHECK(cudaEventRecord(g_kv_stage_fill_t1[dev][samp], s));
++        g_kv_stage_fill_sz[dev][samp] = rows*(tk.nb1 + tv.nb1);
++    }
++    if (r->ev_t1 != nullptr) {
++        CUDA_CHECK(cudaEventRecord(r->ev_t1, s));
++        r->last_fill_bytes = rows*(tk.nb1 + tv.nb1);
++    }
++
++    r->ready_layer[slot] = layer;
++    r->ready_rows [slot] = rows;
++    r->ready_gen  [slot] = m->gen;
++    r->ready_in_cap[slot] = cuda_ctx.capturing;
++    r->filled_bytes += rows*(tk.nb1 + tv.nb1);
++    g_kv_stage_staged.store(true, std::memory_order_relaxed);
++    if (ggml_cuda_kv_stage_debug()) {
++        GGML_LOG_INFO("%s: device %d: stage fill: layer %d -> slot %d, %zu rows, %.2f MiB (K %.0f B + V %.0f B/row)\n",
++                      __func__, bctx->device, layer, slot, rows,
++                      (double) rows*(tk.nb1 + tv.nb1) / 1048576.0, (double) tk.nb1, (double) tv.nb1);
++    }
++    r->fills++;
++    if (cuda_ctx.capturing) {
++        r->capture_filled = true;   // the capture has FORKED: it must be re-joined before it may end
++    }
++}
++
++// The declare hook's body: map one attention layer's K/V views to the region tensors that back them.  Under a
++// tensor split this is called once per CHILD (with that child's own K/V pointers) by the fan-out below.
++static bool ggml_cuda_kv_stage_declare_pair(const void * cache, int32_t il,
++        const void * k_data, const void * v_data) {
++
++    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++
++    // Resolve a view pointer to (region context, tensor index) by RANGE.  The region's tensors are disjoint and
++    // there are a handful of region buffers, so this is a handful of compares and needs no per-tensor bookkeeping
++    // that a re-base could get wrong.  A pointer that lands in NO region (a Meta VA, a plain cache) resolves to
++    // nothing, which declines -- the safe answer.
++    auto resolve = [&](const void * p, ggml_cuda_kv_stage_operand & e) {
++        if (p == nullptr) {
++            return false;
++        }
++        for (ggml_backend_cuda_buffer_context * c : g_kv_stage_ctxs) {
++            if (c == nullptr || c->dev_ptr == nullptr || c->vmm_region == nullptr) {
++                continue;
++            }
++            const char * base = (const char *) c->dev_ptr;
++            if ((const char *) p < base || (const char *) p >= base + ggml_cuda_vmm_region_size(c->vmm_region)) {
++                continue;
++            }
++            const size_t off = (size_t) ((const char *) p - base);
++            for (size_t it = 0; it < c->vmm_tensors.size(); ++it) {
++                const auto & t = c->vmm_tensors[it];
++                const size_t span = (size_t) t.cells * t.nb1 * (size_t) t.ne2;
++                if (off >= t.off && off < t.off + span) {
++                    e.ctx   = c;
++                    e.it    = it;
++                    e.cache = cache;
++                    e.il    = il;
++                    return true;
++                }
++            }
++        }
++        return false;
++    };
++
++    ggml_cuda_kv_stage_operand e;
++    if (!resolve(k_data, e)) {
++        return false;
++    }
++
++    // The layer registry is PER REGION (see ggml_cuda_kv_stage_cache_key): under a tensor split each child has
++    // its own region, its own ring and therefore its own layer order and per-layer pointers.
++    ggml_cuda_kv_stage_cache & c = g_kv_stage_caches[{ cache, e.ctx }];
++    auto io = c.ord.find(il);
++    if (io == c.ord.end()) {
++        // The graph is built layer by layer in ascending `il`, so the dense ordinal is the declaration order.
++        c.ord.emplace(il, c.n_layers);
++        c.k.push_back(k_data);
++        c.v.push_back(v_data);
++        c.n_layers++;
++    } else if (c.k[io->second] != k_data) {
++        // A rebuilt graph gives new view pointers for the same layer: keep the ordinal, replace the keys.
++        g_kv_stage_ops.erase(c.k[io->second]);
++        if (c.v[io->second] != nullptr) {
++            g_kv_stage_ops.erase(c.v[io->second]);
++        }
++        c.k[io->second] = k_data;
++        c.v[io->second] = v_data;
++    }
++
++    g_kv_stage_ops[k_data] = e;
++    if (v_data != nullptr && v_data != k_data) {
++        ggml_cuda_kv_stage_operand ev;
++        if (resolve(v_data, ev)) {
++            g_kv_stage_ops[v_data] = ev;
++        }
++    }
++    g_kv_stage_any.store(true, std::memory_order_relaxed);
++    g_kv_stage_declare_ok.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
++// The declare hook.  A plain (per-device region) cache is one call; a TENSOR SPLIT is a Meta KV whose children are
++// the per-device regions, and there the model-side pointer is the Meta VA, which lands in no child region.  The
++// per-child pointers do resolve (measured 2026-12-04: the launcher's own `begin` pointer lands in the child region
++// by range), so the fan-out maps the Meta view to each child's simple tensor and declares that child's pair.
++// Each child then runs its own ring over its own share of the lead, which is what DESIGN §9.4's per-child cost is.
++static bool ggml_cuda_kv_stage_declare(ggml_backend_buffer_t buf, const void * cache, int32_t il,
++        const void * k_data, const void * v_data, const struct ggml_tensor * k, const struct ggml_tensor * v) {
++    if (buf == nullptr || cache == nullptr || k_data == nullptr) {
++        return false;
++    }
++    g_kv_stage_declare_calls.fetch_add(1, std::memory_order_relaxed);
++
++    // DIAGNOSTIC (GGML_CUDA_FA_STAGE_PROBE): what the declare actually receives on this split mode.  A tensor-split
++    // KV reaches here through a buffer type whose identity decides the whole fan-out, so name it rather than guess.
++    if (getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr) {
++        static int dbg = 0;
++        if (dbg++ < 3) {
++            ggml_backend_buffer_type_t bt  = ggml_backend_buffer_get_type(buf);
++            ggml_backend_buffer_type_t kbt = (k != nullptr && k->buffer != nullptr) ?
++                ggml_backend_buffer_get_type(k->buffer) : nullptr;
++            GGML_LOG_INFO("%s: declare probe: buf=%p type=%s size=%zu is_meta=%d | k=%p k_data=%p k->data=%p "
++                          "k->buffer=%p kbt=%s is_meta=%d | il=%d | %zu region(s)\n", __func__, (const void *) buf,
++                          bt != nullptr ? ggml_backend_buft_name(bt) : "(null)", buf->size,
++                          (int) ggml_backend_buffer_is_meta(buf), (const void *) k, k_data,
++                          k != nullptr ? k->data : nullptr, k != nullptr ? (const void *) k->buffer : nullptr,
++                          kbt != nullptr ? ggml_backend_buft_name(kbt) : "(null)",
++                          kbt != nullptr ? (int) ggml_backend_buffer_is_meta(k->buffer) : -1, (int) il,
++                          g_kv_stage_ctxs.size());
++        }
++    }
++
++    // A Meta buffer type carries no device, so the buffer is the predicate (`ggml_backend_dev_is_meta` on
++    // `buft->device` is false here -- which is why the old tensor-split decline was dead code and the decline it
++    // was credited with was really the range resolver failing on the Meta VA).
++    if (!ggml_backend_buffer_is_meta(buf)) {
++        return ggml_cuda_kv_stage_declare_pair(cache, il, k_data, v_data);
++    }
++    // OFF BY DEFAULT (opt-in LLAMA_KV_STAGE_META=1): the fan-out is EXACT (text identical, `bad 0` with
++    // LLAMA_KV_STAGE_VERIFY=1) but on the 63 k dense shape it is a 15 % decode LOSS, because a tensor split
++    // already reads the spill in place in PARALLEL on every card, so the per-child fill only adds a second
++    // consumer of the same host bandwidth plus a stream-wait stall.  Measured 2026-12-04 on 2x gfx1201:
++    // 18.4 t/s in place vs 15.7 staged at 63 k.  The lever it should win on is a deeper spill -- measured in
++    // the campaign record before any default changes.
++    if (getenv("LLAMA_KV_STAGE_META") == nullptr || atoi(getenv("LLAMA_KV_STAGE_META")) == 0) {
++        static bool warned_off = false;
++        if (!warned_off) {
++            warned_off = true;
++            GGML_LOG_INFO("%s: the KV stage is declined under this tensor split (per-child regions and leads; "
++                          "opt in with LLAMA_KV_STAGE_META=1); the windowed KV keeps the in-place read\n", __func__);
++        }
++        return false;
++    }
++
++    // A Meta KV's per-graph K/V VIEWS are not allocated at build time (measured 2026-12-04: k->data is the
++    // placeholder 0x2000..., k->buffer is null), so the child views cannot be taken from them.  Their `view_src`
++    // ROOT -- the cache tensor itself -- is allocated (it is created once, at cache setup), and that is what
++    // `ggml_backend_meta_buffer_simple_tensor` is keyed on.  So: walk to the root, and require the view to start at
++    // the root's origin (the KV prefix view is rows [0, n_used)); a nonzero offset would have to be re-scaled per
++    // child under a row split, which is not derived here -- it DECLINES, loudly and once.
++    auto root_of = [](const struct ggml_tensor * t, const struct ggml_tensor ** root) -> size_t {
++        size_t offs = 0;
++        const struct ggml_tensor * r = t;
++        while (r != nullptr && r->view_src != nullptr) {
++            offs += (size_t) r->view_offs;
++            r = r->view_src;
++        }
++        *root = r;
++        return offs;
++    };
++    const struct ggml_tensor * rk = nullptr;
++    const struct ggml_tensor * rv = nullptr;
++    const size_t offs_k = root_of(k, &rk);
++    const size_t offs_v = root_of(v, &rv);
++    if (rk == nullptr || rv == nullptr || rk->buffer == nullptr || rv->buffer == nullptr) {
++        return ggml_cuda_kv_stage_declare_pair(cache, il, k_data, v_data);
++    }
++    if (!ggml_backend_buffer_is_meta(rk->buffer) || !ggml_backend_buffer_is_meta(rv->buffer)) {
++        return ggml_cuda_kv_stage_declare_pair(cache, il, k_data, v_data);
++    }
++    if (offs_k != 0 || offs_v != 0) {
++        static bool warned_off = false;
++        if (!warned_off) {
++            warned_off = true;
++            GGML_LOG_INFO("%s: the KV stage is declined under this tensor split: the K/V view starts %zu/%zu byte(s) "
++                          "into its cache tensor, and a nonzero view offset is not re-scaled per child\n",
++                          __func__, offs_k, offs_v);
++        }
++        return false;
++    }
++
++    const size_t n_children = ggml_backend_meta_buffer_n_bufs(rk->buffer);
++    bool any = false;
++    for (size_t i = 0; i < n_children; ++i) {
++        const ggml_tensor * sk = ggml_backend_meta_buffer_simple_tensor(rk, i);
++        const ggml_tensor * sv = ggml_backend_meta_buffer_simple_tensor(rv, i);
++        if (sk == nullptr || sv == nullptr || sk->data == nullptr || sv->data == nullptr) {
++            continue;
++        }
++        if (ggml_cuda_kv_stage_declare_pair(cache, il, sk->data, sv->data)) {
++            any = true;
++        }
++    }
++    static bool warned_once = false;
++    if (!any && !warned_once) {
++        warned_once = true;
++        GGML_LOG_INFO("%s: the KV stage is declined under this tensor split: none of the %zu child region(s) "
++                      "resolved (the windowed KV keeps the in-place read)\n", __func__, n_children);
++    }
++    return any;
++}
++
++// wip/adaptive-kv-stream-comparison S3 (a DIAGNOSTIC, default off): WHY `begin` declined.  The census counts the
++// refusals that reach the ring, not the silent ones before it, so a prefill arm that stages nothing had no
++// readable reason.  One line per distinct reason under `GGML_CUDA_FA_STAGE_PROBE`, capped.
++static void ggml_cuda_kv_stage_why(const char * why) {
++    if (getenv("GGML_CUDA_FA_STAGE_PROBE") == nullptr) {
++        return;
++    }
++    static const char * seen[16] = {};
++    static int n_seen = 0;
++    for (int i = 0; i < n_seen; ++i) {
++        if (seen[i] == why) {
++            return;
++        }
++    }
++    if (n_seen < 16) {
++        seen[n_seen++] = why;
++        GGML_LOG_INFO("%s: KV stage begin declined: %s\n", __func__, why);
++    }
++}
++
++bool ggml_cuda_kv_stage_begin(ggml_backend_cuda_context & cuda_ctx, const void * k_data, const void * v_data,
++        int64_t n_kv_rows, const char ** k_stage, const char ** v_stage, int * n_stage) {
++    *k_stage = nullptr;
++    *v_stage = nullptr;
++    *n_stage = 0;
++    if (!ggml_cuda_kv_stage_enabled()) {
++        ggml_cuda_kv_stage_why("the stage is disabled (LLAMA_KV_STAGE=0)");
++        return false;
++    }
++    g_kv_stage_begin_calls.fetch_add(1, std::memory_order_relaxed);
++    if (!g_kv_stage_any.load(std::memory_order_relaxed)) {
++        g_kv_stage_declined.fetch_add(1, std::memory_order_relaxed);
++        // EXPERIMENT: with LLAMA_KV_STAGE_META_TRY=1 fall through to the registry lookup so the diagnostic below
++        // can say whether the launcher's per-child pointer is inside a registered region.
++        if (getenv("LLAMA_KV_STAGE_META_TRY") == nullptr) {
++            return false;
++        }
++    }
++    if (cuda_ctx.device < 0 || cuda_ctx.device >= GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++
++    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++    auto ik = g_kv_stage_ops.find(k_data);
++    auto iv = g_kv_stage_ops.find(v_data);
++    if (ik == g_kv_stage_ops.end() || iv == g_kv_stage_ops.end() || ik->second.ctx != iv->second.ctx) {
++        ggml_cuda_kv_stage_why("the launched K/V pointers are not a declared windowed operand (a different view "
++                               "address, or a region that is not this device's)");
++        // PROBE (diagnostic): is the LAUNCHER's pointer inside a registered region by range, even though no declare
++        // registered it?  That separates "the tensor split hands the launcher a Meta VA" (a fan-out cannot help
++        // without the child views) from "the launcher already holds a child pointer" (the fan-out is bookkeeping).
++        if (getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr) {
++            static int probe_n = 0;
++            if (probe_n++ < 6) {
++                GGML_LOG_INFO("%s: KV stage probe: begin k=%p v=%p on device %d, %zu recorded operand(s); "
++                              "range scan over %zu region(s):\n", __func__, k_data, v_data, cuda_ctx.device,
++                              g_kv_stage_ops.size(), g_kv_stage_ctxs.size());
++                for (ggml_backend_cuda_buffer_context * c : g_kv_stage_ctxs) {
++                    if (c == nullptr || c->dev_ptr == nullptr) {
++                        continue;
++                    }
++                    for (size_t t = 0; t < c->vmm_tensors.size(); ++t) {
++                        const auto & vt = c->vmm_tensors[t];
++                        const char * b = (const char *) c->dev_ptr + vt.off;
++                        const char * e = b + vt.lead_bytes + vt.dev_bytes;
++                        if ((const char *) k_data >= b && (const char *) k_data < e) {
++                            GGML_LOG_INFO("%s: KV stage probe:   K lands in ctx=%p (device %d) tensor %zu "
++                                          "range [%p,%p)\n", __func__, (const void *) c, c->device, t,
++                                          (const void *) b, (const void *) e);
++                        }
++                    }
++                }
++            }
++        }
++        return false;   // not a windowed region, or a view this launch cannot stage
++    }
++    ggml_backend_cuda_buffer_context * bctx = ik->second.ctx;
++    const size_t it_k = ik->second.it;
++    const size_t it_v = iv->second.it;
++    if (bctx->kv_resident_cells == 0 || it_k >= bctx->vmm_tensors.size() || it_v >= bctx->vmm_tensors.size()) {
++        ggml_cuda_kv_stage_why("the region has no resident window, or a tensor index is out of range");
++        return false;
++    }
++    // A V that is a VIEW of K (MLA) is the same tensor with a different row width: there is no second staged
++    // operand to declare.  Declined rather than guessed (the campaign's models are not MLA).
++    if (it_k == it_v) {
++        ggml_cuda_kv_stage_why("V is a view of K (MLA): there is no second staged operand");
++        return false;
++    }
++    // A multi-stream KV cache keeps one lead per stream; the ring stages one stream's (DESIGN §9.3 defers it).
++    if (bctx->vmm_tensors[it_k].ne2 != 1 || bctx->vmm_tensors[it_v].ne2 != 1) {
++        ggml_cuda_kv_stage_why("the cache has more than one sequence stream (one lead per stream)");
++        return false;
++    }
++    ggml_cuda_kv_stage_ring * r = bctx->kv_ring;
++    if (r == nullptr || r->disabled) {
++        ggml_cuda_kv_stage_why(r == nullptr ? "the ring was never created (no slide has happened yet)"
++                                            : "the ring is disabled (slot allocation or a ring event failed)");
++        if (getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr) {
++            static bool once = false;
++            if (!once) {
++                once = true;
++                GGML_LOG_INFO("%s: KV stage probe: this operand's region ctx=%p ring=%p; %zu registered region(s):\n",
++                              __func__, (const void *) bctx, (const void *) r, g_kv_stage_ctxs.size());
++                for (ggml_backend_cuda_buffer_context * c : g_kv_stage_ctxs) {
++                    GGML_LOG_INFO("%s: KV stage probe:   ctx=%p ring=%p tensors=%zu resident_cells=%lld\n", __func__,
++                                  (const void *) c, c != nullptr ? (const void *) c->kv_ring : nullptr,
++                                  c != nullptr ? c->vmm_tensors.size() : (size_t) 0,
++                                  c != nullptr ? (long long) c->kv_resident_cells : -1);
++                }
++            }
++        }
++        return false;
++    }
++
++    auto ic = g_kv_stage_caches.find({ ik->second.cache, bctx });
++    if (ic == g_kv_stage_caches.end() || ic->second.n_layers <= 0) {
++        ggml_cuda_kv_stage_why("the declared cache has no layer registry (nothing to order the prefetch by)");
++        return false;
++    }
++    ggml_cuda_kv_stage_cache & cache = ic->second;
++    auto io = cache.ord.find(ik->second.il);
++    if (io == cache.ord.end()) {
++        ggml_cuda_kv_stage_why("this operand's layer ordinal is not in the cache's layer registry (a stale "
++                               "declare: the graph was rebuilt and the pointer map still names the old layer)");
++        return false;
++    }
++    const int j  = io->second;
++    const int jn = (j + ggml_cuda_kv_stage_ahead()) % cache.n_layers;
++
++    r->launches++;
++    const int slot = j % r->n_slots;
++
++    // The next fill targets `jn`; resolve ITS operands now, so a model whose layers differ in row length is
++    // filled with its own rows.  This happens on EVERY resolved launch -- including one whose own slot is not
++    // ready -- because the producer step is what makes the ring non-vacuous: the first launch of a pass stages
++    // nothing (nothing is filled yet) but must still issue the fill for the next layer.
++    {
++        ggml_cuda_kv_stage_operand ek, ev;
++        if (!(jn < (int) cache.k.size()) || !cache.k[jn] ||
++                g_kv_stage_ops.find(cache.k[jn]) == g_kv_stage_ops.end()) {
++            ggml_cuda_kv_stage_why("the NEXT layer's operands are not declared (the declare hook ran for fewer "
++                                   "layers than the ring's layer count)");
++            r->declines++;
++            return false;
++        }
++        ek = g_kv_stage_ops[cache.k[jn]];
++        ev = cache.v[jn] != nullptr ? g_kv_stage_ops[cache.v[jn]] : ggml_cuda_kv_stage_operand{};
++        if (ek.ctx != bctx || ev.ctx != bctx || ek.it == ev.it) {
++            ggml_cuda_kv_stage_why("the next layer's operands resolve to a different region, or to one tensor");
++            r->declines++;
++            return false;
++        }
++        g_kv_stage_pending[cuda_ctx.device] = { true, bctx, slot, jn, ek.it, ev.it };
++    }
++
++    // CONSUME: only a slot whose (layer, generation) tag matches this launch is trusted.  Anything else reads the
++    // region, which is exactly today's path -- a silent decline, never an abort -- and the launch still returns
++    // true so its `end` can issue the next fill.
++    ggml_cuda_set_device(cuda_ctx.device);
++    const uint64_t gen = bctx->kv_stage != nullptr ? bctx->kv_stage->gen : 0;
++    if (r->ready_layer[slot] != j || r->ready_gen[slot] != gen || r->ready_rows[slot] == 0) {
++        r->declines++;
++        return true;
++    }
++    const size_t rows = (size_t) std::min<int64_t>((int64_t) r->ready_rows[slot], n_kv_rows);
++    if (rows == 0) {
++        r->declines++;
++        return true;
++    }
++
++    // TEST HOOK (never default): keep the fills running but never SERVE a slot to the launcher, so an arm can
++    // separate "the fills happened" from "the kernel read the staged rows".  With LLAMA_KV_STAGE_POISON this is
++    // how we established that the kernel does not consume the stage at all -- and therefore that any rate
++    // difference between LLAMA_KV_STAGE=0 and =1 belongs to the fill/mirror side, not to the stage.
++    if ([] { const char * e = getenv("LLAMA_KV_STAGE_NO_SERVE"); return e != nullptr && atoi(e) != 0; }()) {
++        r->declines++;
++        return true;
++    }
++    if (!cuda_ctx.capturing || r->ready_in_cap[slot]) {
++        // S3 diagnostic: how long the compute stream actually STALLS on this slot's fill.  Events around the wait,
++        // on the compute stream, so the number is the exposure itself and not a proxy.  Never on a hot path that
++        // is being timed for a rate claim unless GGML_CUDA_FA_STAGE_PROBE is set.
++        const bool time_wait = getenv("GGML_CUDA_FA_STAGE_PROBE") != nullptr;
++        // PER DEVICE, like the fill samples above: an event created on device 0 is not recordable on device 1's
++        // compute stream, and with 2+ devices that aborted here (`invalid resource handle`, measured 2026-12-04
++        // on HIP_VISIBLE_DEVICES=0,2 with GGML_CUDA_FA_STAGE_PROBE=1).  Nothing is created unless the probe is on.
++        static cudaEvent_t w0[GGML_CUDA_MAX_DEVICES][GGML_KV_STAGE_FILL_SAMPLES] = {};
++        static cudaEvent_t w1[GGML_CUDA_MAX_DEVICES][GGML_KV_STAGE_FILL_SAMPLES] = {};
++        static int  w_n [GGML_CUDA_MAX_DEVICES] = {};
++        static bool w_ok[GGML_CUDA_MAX_DEVICES] = {};
++        static bool w_tried[GGML_CUDA_MAX_DEVICES] = {};
++        const int wdev = cuda_ctx.device;
++        if (time_wait && wdev >= 0 && wdev < GGML_CUDA_MAX_DEVICES && !w_tried[wdev]) {
++            w_tried[wdev] = true;
++            ggml_cuda_set_device(wdev);
++            bool ok = true;
++            for (int i = 0; i < GGML_KV_STAGE_FILL_SAMPLES && ok; ++i) {
++                ok = hipEventCreate(&w0[wdev][i]) == cudaSuccess && hipEventCreate(&w1[wdev][i]) == cudaSuccess;
++            }
++            if (!ok) {
++                (void) cudaGetLastError();
++            }
++            w_ok[wdev] = ok;
++        }
++        const int ws = (time_wait && wdev >= 0 && wdev < GGML_CUDA_MAX_DEVICES && w_ok[wdev]) ?
++            (w_n[wdev]++ % GGML_KV_STAGE_FILL_SAMPLES) : -1;
++        if (ws >= 0) {
++            CUDA_CHECK(cudaEventRecord(w0[wdev][ws], cuda_ctx.stream()));
++        }
++        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx.stream(), r->ev_ready[slot], 0));
++        if (ws >= 0) {
++            CUDA_CHECK(cudaEventRecord(w1[wdev][ws], cuda_ctx.stream()));
++            r->wait_samples[ws] = { w0[wdev][ws], w1[wdev][ws] };
++        }
++        r->waits++;
++    }
++    const auto & tk = bctx->vmm_tensors[it_k];
++    *k_stage = r->dev + (size_t) slot*r->slot_bytes;
++    *v_stage = *k_stage + r->ready_rows[slot]*tk.nb1;
++    *n_stage = (int) rows;
++    r->staged++;
++    return true;
++}
++
++void ggml_cuda_kv_stage_end(ggml_backend_cuda_context & cuda_ctx) {
++    if (cuda_ctx.device < 0 || cuda_ctx.device >= GGML_CUDA_MAX_DEVICES) {
++        return;
++    }
++    ggml_cuda_kv_stage_pending & p = g_kv_stage_pending[cuda_ctx.device];
++    if (!p.active) {
++        return;
++    }
++    p.active = false;
++
++    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++    ggml_cuda_kv_stage_ring * r = p.bctx->kv_ring;
++    if (r == nullptr || r->disabled) {
++        return;
++    }
++    ggml_cuda_set_device(cuda_ctx.device);
++    if (!ggml_cuda_kv_stage_ring_init(r, cuda_ctx.device)) {
++        r->disabled = true;   // no events: nothing to record, nothing to fill
++        return;
++    }
++    // The kernel that reads the slot is now ENQUEUED on the compute stream: record that, so the copy stream can
++    // wait on it before it overwrites the slot.  With two slots the next fill targets the OTHER one, whose last
++    // reader was the previous FA layer -- so the fill has two layers of slack, and nothing waits on the copy
++    // engine from inside a kernel (no cycle, no ROCr/SDMA work; DESIGN §2.2).  A launch that DECLINED the slot
++    // still records it: the slot was not read, so "free as of now" is the safe (conservative) statement.
++    CUDA_CHECK(cudaEventRecord(r->ev_consumed[p.slot], cuda_ctx.stream()));
++    r->consumed_used   [p.slot] = true;
++    r->consumed_in_cap [p.slot] = cuda_ctx.capturing;
++
++    ggml_cuda_kv_stage_fill(cuda_ctx, p.bctx, p.jn % r->n_slots, p.jn, p.it_k, p.it_v);
++}
++
++// The mechanism census, once, from the teardown (DESIGN §7.1 C3: two arms that both silently declined read
++// identical text, so the numbers are not optional).
++static void ggml_cuda_kv_stage_mirror_census(ggml_backend_cuda_buffer_context * ctx) {
++    // Printed even when the stage DECLINED (no mirror, no ring): "0 staged of N launches" is the non-vacuity
++    // evidence for a refused-fill or a declined-device arm (DESIGN §7.1 C3).
++    {
++        std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++        GGML_LOG_INFO("%s: device %d: KV stage REGISTRY: %zu operand(s) in %zu region(s), declare %zu call(s) / "
++                      "%zu ok, begin %zu call(s) / %zu declined\n", __func__, ctx->device, g_kv_stage_ops.size(),
++                      g_kv_stage_ctxs.size(), g_kv_stage_declare_calls.load(), g_kv_stage_declare_ok.load(),
++                      g_kv_stage_begin_calls.load(), g_kv_stage_declined.load());
++    }
++    if (ctx->kv_stage == nullptr) {
++        GGML_LOG_INFO("%s: device %d: KV stage MIRROR: none (the stage never allocated) -- the run read every\n"
++                      "                      spilled cell IN PLACE, i.e. today's path\n", __func__, ctx->device);
++        return;
++    }
++    const auto & m = *ctx->kv_stage;
++    GGML_LOG_INFO("%s: device %d: KV stage MIRROR: slides %zu, fills %zu, %.2f MiB mirrored, %.2f MiB pinned, "
++                  "grows %zu, bad %zu, faults %zu%s\n", __func__, ctx->device, m.slides, m.fills,
++                  (double) m.bytes_filled / 1048576.0, (double) m.pinned / 1048576.0, m.grows, m.bad, m.faults,
++                  m.dirty ? " (DIRTY)" : "");
++    if (ctx->kv_ring != nullptr) {
++        const auto & r = *ctx->kv_ring;
++        // The fill's own transfer rate (S3): the events around the LAST fill, read back here.  One 100+ MiB sample
++        // is the same measurement the S2 record quotes (55.3 GB/s); a rate arm that depends on the fill needs the
++        // number for THAT run, not a constant from another day.
++        if (ggml_cuda_kv_stage_debug()) {
++            (void) cudaDeviceSynchronize();
++            {
++                double wms = 0.0;
++                int    wn  = 0;
++                for (int i = 0; i < GGML_KV_STAGE_FILL_SAMPLES; ++i) {
++                    float e = 0.0f;
++                    if (r.wait_samples[i].first != nullptr && r.wait_samples[i].second != nullptr &&
++                            hipEventElapsedTime(&e, r.wait_samples[i].first, r.wait_samples[i].second) == hipSuccess &&
++                            e > 0.0f) {
++                        wms += (double) e;
++                        wn++;
++                    }
++                }
++                if (wn > 0) {
++                    GGML_LOG_INFO("%s: device %d: KV stage WAIT EXPOSURE: %.3f ms per staged launch on average "
++                                  "(%d sample(s)) -- this is the compute stream stalling on the fill\n",
++                                  __func__, ctx->device, wms / wn, wn);
++                }
++            }
++            double bytes = 0.0, ms = 0.0;
++            const int d  = ctx->device;
++            const int n  = (d >= 0 && d < GGML_CUDA_MAX_DEVICES) ?
++                std::min(g_kv_stage_fill_n[d], GGML_KV_STAGE_FILL_SAMPLES) : 0;
++            for (int i = 0; i < n; ++i) {
++                float e = 0.0f;
++                if (g_kv_stage_fill_sz[d][i] != 0 && hipEventElapsedTime(&e, g_kv_stage_fill_t0[d][i],
++                        g_kv_stage_fill_t1[d][i]) == hipSuccess && e > 0.0f) {
++                    bytes += (double) g_kv_stage_fill_sz[d][i];
++                    ms    += (double) e;
++                }
++            }
++            if (ms > 0.0) {
++                GGML_LOG_INFO("%s: device %d: KV stage FILL RATE under load: %d fill(s), %.2f MiB in %.3f ms = "
++                              "%.1f GB/s (average over the last %d)\n", __func__, ctx->device, n,
++                              bytes / 1048576.0, ms, bytes / (ms*1.0e6), GGML_KV_STAGE_FILL_SAMPLES);
++            }
++        }
++        if (r.ev_t0 != nullptr && r.ev_t1 != nullptr && r.last_fill_bytes != 0) {
++            (void) cudaDeviceSynchronize();
++            float ms = 0.0f;
++            if (hipEventElapsedTime(&ms, r.ev_t0, r.ev_t1) == hipSuccess && ms > 0.0f) {
++                GGML_LOG_INFO("%s: device %d: KV stage FILL RATE: %.2f MiB in %.3f ms = %.1f GB/s\n", __func__,
++                              ctx->device, (double) r.last_fill_bytes / 1048576.0, (double) ms,
++                              (double) r.last_fill_bytes / ((double) ms*1.0e6));
++            }
++        }
++        GGML_LOG_INFO("%s: device %d: KV stage RING: %d slot(s) of %.2f MiB, staged %zu of %zu launch(es), fills "
++                      "%zu (%.2f MiB), waits %zu, grew %zu, declines %zu, faults %zu%s\n", __func__, ctx->device,
++                      r.n_slots, (double) r.slot_bytes / 1048576.0, r.staged, r.launches, r.fills,
++                      (double) r.filled_bytes / 1048576.0, r.waits,
++                      r.sized, r.declines, r.faults, r.disabled ? " (DISABLED)" : "");
++        if (r.ev_t0 != nullptr && r.last_fill_bytes != 0) {
++            ggml_cuda_set_device(ctx->device);
++            float ms = 0.0f;
++            if (cudaEventSynchronize(r.ev_t1) == cudaSuccess &&
++                    hipEventElapsedTime(&ms, (hipEvent_t) r.ev_t0, (hipEvent_t) r.ev_t1) == cudaSuccess && ms > 0.0f) {
++                GGML_LOG_INFO("%s: device %d: KV stage FILL: %.2f MiB in %.3f ms = %.1f GB/s (copy engine, one\n"
++                              "                      fill; the gap between two FA layers is what it must fit in)\n",
++                              __func__, ctx->device, (double) r.last_fill_bytes / 1048576.0, (double) ms,
++                              (double) r.last_fill_bytes / ((double) ms * 1e6));
++            } else {
++                (void) cudaGetLastError();
++            }
++        }
++    }
++}
++
++// Called immediately BEFORE `cudaStreamBeginCapture`: drain the copy stream into the compute stream OUTSIDE the
++// capture, and forget which events were recorded in the previous one.  Without the drain, the capture's first
++// fill/consume would have to wait on a copy-stream write it cannot name (ROCm: "dependency created on uncaptured
++// work in another stream").  A capture happens a few times per run, so a synchronise here costs nothing.
++// Must a windowed KV whose spill is STAGED decline graph capture?  YES, and it is measured, not defensive:
++// at 63 k on a 27B the staged decode reads 24.7 t/s with the graph path disabled and 20.0 t/s replayed through a
++// captured graph (the in-graph cross-stream event nodes cost ~0.3 ms per KV layer), while the graph itself was
++// worth only 15.3 -> 15.2 t/s on the windowed arm it replaces.  Declining it is therefore free, and it is the
++// design's §2.3 fallback (b) -- whose cost the §2.3 note expected to be the risk, and which measured at ~0.
++bool ggml_cuda_kv_stage_graphs_declined() {
++    return g_kv_stage_staged.load(std::memory_order_relaxed);
++}
++
++void ggml_cuda_kv_stage_capture_begin(ggml_backend_cuda_context * cuda_ctx) {
++    if (cuda_ctx == nullptr || !g_kv_stage_any.load(std::memory_order_relaxed) ||
++            cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++    for (ggml_backend_cuda_buffer_context * c : g_kv_stage_ctxs) {
++        if (c == nullptr || c->kv_ring == nullptr || c->device != cuda_ctx->device) {
++            continue;
++        }
++        ggml_cuda_kv_stage_ring * r = c->kv_ring;
++        ggml_cuda_set_device(c->device);
++        if (cudaStreamSynchronize(cuda_ctx->copy_stream()) != cudaSuccess) {
++            (void) cudaGetLastError();
++        }
++        for (int s = 0; s < GGML_KV_STAGE_MAX_SLOTS; ++s) {
++            r->ready_in_cap   [s] = false;
++            r->consumed_in_cap[s] = false;
++        }
++    }
++}
++
++void ggml_cuda_kv_stage_capture_close(ggml_backend_cuda_context * cuda_ctx) {
++    if (cuda_ctx == nullptr || cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
++        return;
++    }
++    // ROCm's stream capture treats a second stream as a FORK that must be RE-JOINED before `EndCapture`; without a
++    // join the call fails with "capturing stream has unjoined work" (probes/captureprobe.cpp variants A/B/C).  The
++    // last fill of a captured region is for the NEXT step's layer 0, whose reader is outside this capture, so
++    // nothing else closes the fork -- variants D/E/F/G measure that this one edge is what is needed (the design's
++    // §2.2 protocol VERBATIM, plus this edge, captures, replays and delivers the right bytes), and H measures it
++    // with `ready[]` recorded before the capture, i.e. the first captured step.
++    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++    for (ggml_backend_cuda_buffer_context * c : g_kv_stage_ctxs) {
++        if (c == nullptr || c->kv_ring == nullptr || !c->kv_ring->capture_filled ||
++                c->device != cuda_ctx->device) {
++            continue;
++        }
++        ggml_cuda_kv_stage_ring * r = c->kv_ring;
++        ggml_cuda_set_device(c->device);
++        r->capture_filled = false;
++        CUDA_CHECK(cudaEventRecord(r->ev_join, cuda_ctx->copy_stream()));
++        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), r->ev_join, 0));
++        r->waits++;
++    }
++}
++
++// The registry entry point the backend exports through its reg (DESIGN §2.5), resolved by proc address from the
++// cache exactly like `llama_kv_region_grow_hook`.
++extern "C" bool ggml_backend_cuda_kv_stage_declare(ggml_backend_buffer_t buf, const void * cache, int32_t il,
++        const void * k_data, const void * v_data, const struct ggml_tensor * k, const struct ggml_tensor * v) {
++    return ggml_cuda_kv_stage_declare(buf, cache, il, k_data, v_data, k, v);
++}
++
+ // Grow the region so the first `n_cells` cells of every tensor it holds are mapped.  This is the extent the
+ // graph views read and write: `llama_kv_cache` sizes its views by the PADDED n_kv (`get_n_kv`), so growing
+ // to the used cells instead would leave a kernel reading unmapped VA.
+@@ -3627,6 +5000,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+     if (ctx->kv_resident_cells != 0) {
+         const uint64_t w = ctx->kv_resident_cells;
+         const size_t lead_cells = n_used > w ? (size_t) (n_used - w) : 0;   // cells that SPILL
++        bool slid = false;
+         size_t lead_max = 0;
+         size_t dev_max  = 0;
+         for (size_t it = 0; it < ctx->vmm_tensors.size(); ++it) {
+@@ -3638,6 +5012,7 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+             // diagnostic: a listed tensor never spills (so its cells are all VRAM, and its "boundary" is 0)
+             const size_t lead_c = ggml_cuda_kv_spill_skip((int) it)
+                     ? 0 : std::min(lead_cells, cells_mapped);
++            const size_t lead_prev = t.lead_bytes;
+             // the boundary in THIS tensor's bytes, floored to a map unit: down, so the window never shrinks
+             size_t lead_t = unit != 0 ? (lead_c * t.nb1 / unit) * unit : lead_c * t.nb1;
+             if (lead_t < t.lead_bytes) {
+@@ -3706,6 +5081,37 @@ static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer,
+             t.dev_bytes  = std::max(t.dev_bytes, used_up);
+             lead_max = std::max(lead_max, t.lead_bytes);
+             dev_max  = std::max(dev_max,  t.dev_bytes);
++
++            // wip/adaptive-kv-stream-comparison S1 (DESIGN §2.1, §4 S1): the stage's transport mirror follows
++            // the SAME boundary.  `lead_t` is the authoritative staged byte count -- unit-aligned, and derived
++            // from THIS tensor's own `nb1`, never from a cell count -- and the fill only ever extends the
++            // prefix.  A refused or failed fill leaves `dirty` set, which S2 turns into a refresh from 0
++            // before the next fill (never a hole served as resident).
++            if (ggml_cuda_kv_stage_enabled() && lead_t > lead_prev) {
++                const bool refresh = ctx->kv_stage != nullptr && ctx->kv_stage->dirty;
++                if (ggml_cuda_kv_stage_mirror_fill(ctx, it, refresh ? 0 : lead_prev, lead_t)) {
++                    if (ctx->kv_stage != nullptr) {
++                        ctx->kv_stage->dirty = false;
++                    }
++                    // the transport has a mirror, so the device ring exists from here on (§2.2)
++                    if (ctx->kv_ring == nullptr) {
++                        ctx->kv_ring = new ggml_cuda_kv_stage_ring();
++                        ctx->kv_ring->n_slots = std::max(ggml_cuda_kv_stage_slots(),
++                                                         ggml_cuda_kv_stage_ahead() + 1);
++                        // the events exist from the ring's creation: the first launch of a pass RECORDS its
++                        // consumed event before any fill has happened
++                        if (!ggml_cuda_kv_stage_ring_init(ctx->kv_ring, ctx->device)) {
++                            ctx->kv_ring->disabled = true;
++                        }
++                    }
++                } else {
++                    ctx->kv_stage->dirty = true;
++                }
++                slid = true;
++            }
++        }
++        if (slid && ctx->kv_stage != nullptr) {
++            ctx->kv_stage->slides++;
+         }
+         ctx->kv_lead_bytes = lead_max;
+         ctx->kv_dev_bytes  = dev_max;
+@@ -4296,6 +5702,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_kv_region_buffer_type_alloc_buffe
+     ctx->vmm_region = region;
+     ctx->kv_resident_cells = buft_ctx->kv_resident_cells;
+     ctx->vmm_tensors.reserve(64);
++    // wip/adaptive-kv-stream-comparison: the declare hook resolves a K/V view pointer by RANGE over the region
++    // buffers, so the stage needs to know them (and nothing else: a non-windowed region is never declared to).
++    if (buft_ctx->kv_resident_cells != 0) {
++        ggml_cuda_kv_stage_register_ctx(ctx, true);
++    }
+ 
+     GGML_LOG_INFO("%s: device %d: KV region reserved %.2f MiB (VA only, nothing mapped; %zu MiB map unit%s)\n",
+                   __func__, buft_ctx->device, (ggml_cuda_vmm_region_size(region) / 1024.0 / 1024.0),
+@@ -9189,6 +10600,18 @@ static bool ggml_cuda_graph_debug_enabled() {
+ }
+ 
+ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
++    // wip/adaptive-kv-stream-comparison (DESIGN §2.3): a STAGED windowed KV must not capture -- see
++    // ggml_cuda_kv_stage_graphs_declined, which carries the measurement.
++    if (ggml_cuda_kv_stage_graphs_declined()) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            GGML_LOG_INFO("%s: the KV stage is running: graph capture is declined for this run (measured: the\n"
++                          "                      staged decode is faster direct than replayed, and the windowed\n"
++                          "                      arm never wanted the graph)\n", __func__);
++        }
++        return false;
++    }
+ 
+     // wip/moe-expert-cache: the slot-remap redirect is a HOST decision made in `ggml_cuda_mul_mat_id`,
+     // which a CUDA graph only executes during CAPTURE.  The captured graph bakes in, per op, whether it
+@@ -9673,6 +11096,10 @@ static int ggml_cuda_graph_chunk_size() {
+ 
+ // end the capture of chunk `idx`, update or create its executable and launch it
+ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
++    // wip/adaptive-kv-stream-comparison (DESIGN §2.3): the overlapped KV stage's fills run on the COPY stream, so
++    // a capture that issued one has FORKED.  ROCm refuses `EndCapture` until the fork is re-joined, and the last
++    // fill's reader is the next step (outside this capture), so close it here -- the one place a capture ends.
++    ggml_cuda_kv_stage_capture_close(cuda_ctx);
+     cudaGraph_t cuda_graph = nullptr;
+     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+ 
+@@ -9846,6 +11273,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 // a concurrent region must join before its capture can end
+                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
++                    ggml_cuda_kv_stage_capture_begin(cuda_ctx);   // a new chunk is a new capture
+                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                     chunk_end = i + chunk_size;
+                 }
+@@ -10296,6 +11724,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ 
+         graph->mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
+         cuda_ctx->capturing = true;   // no arena growth / synchronising allocation may happen from here
++        ggml_cuda_kv_stage_capture_begin(cuda_ctx);   // drain the stage's copy stream OUTSIDE the capture
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+     }
+ 
+@@ -13297,6 +14726,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_cuda_kv_region_grow") == 0) {
+         return (void *) ggml_backend_cuda_kv_region_grow_cells;
+     }
++    // wip/adaptive-kv-stream-comparison (§2.5): the overlapped KV stage's declare hook.
++    if (strcmp(name, "ggml_backend_cuda_kv_stage_declare") == 0) {
++        return (void *) ggml_backend_cuda_kv_stage_declare;
++    }
+     // wip/kv-residency (TODO #118) A3: `--fit`'s window sizing + reporting, and the RAM ceiling on the
+     // spill (`LLAMA_KV_SPILL_RAM_PCT`).
+     if (strcmp(name, "ggml_backend_cuda_kv_region_is_kv_buft") == 0) {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b9e6da4de..e1a12e940 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -15,6 +15,7 @@
+ #include "llama-kv-cache-dsa-iswa.h"
+ #include "llama-kv-cache-msa.h"
+ #include "llama-kv-cache-dsv4.h"
++#include "llama-kv-region.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-memory-hybrid-iswa.h"
+ #include "llama-memory-recurrent.h"
+@@ -3657,6 +3658,24 @@ ggml_tensor * llm_graph_context::build_attn(
+ 
+         k = mctx_cur->get_k(ctx0, il);
+         v = mctx_cur->get_v(ctx0, il);
++
++        // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): declare this layer's K/V views to the
++        // overlapped KV stage.  This is the ONE seam every model in the delivery passes through, and the views'
++        // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
++        // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
++        // cannot stage exports no proc address and the hook is null.
++        if (mctx_cur->kv_stage_active()) {
++            static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
++            // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
++            // through `view_src`), so the buffer comes from the root.
++            const ggml_tensor * k_root = k;
++            while (k_root->view_src != nullptr) {
++                k_root = k_root->view_src;
++            }
++            if (declare != nullptr && k_root->buffer != nullptr) {
++                declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
++            }
++        }
+     }
+ 
+     const auto & kq_mask = inp->self_attn_mask.raw;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index dc1538c25..3268880e2 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -215,6 +215,11 @@ public:
+     // sparse QSA decode, a resident one the dense arm; wip/kv-residency/B1-STRATA-PLAN.md §3.2).
+     bool is_streaming(uint32_t n_kv) const;
+ 
++    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): this cache is WINDOWED, so a spilled
++    // prefix can be prefetched into a device staging ring.  False for every cache that is not windowed (and for
++    // an active attendance pool), so the graph's declare hook is unreachable on a default run.
++    bool kv_stage_active() const;
++
+     // wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL.
+     //
+     // The attention KV is kept twice: the MIRROR (`layers[].k`/`v`, pinned host memory, authoritative and
+@@ -636,6 +641,9 @@ public:
+     // wip/kv-residency (TODO #118) B2: see llama_kv_cache::is_streaming
+     bool is_streaming(uint32_t n_kv_asked) const;
+ 
++    // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
++    bool kv_stage_active() const override;
++
+     // wip/kv-residency (TODO #118) B-A: see llama_kv_cache::has_kv_pool
+     bool has_kv_pool() const;
+     // the K/V views of the compact pool (same 4-D layout as get_k/get_v, n_kv = the pool's cells)
+diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
+index 1496d19ce..7f322e44d 100644
+--- a/src/llama-kv-region.cpp
++++ b/src/llama-kv-region.cpp
+@@ -420,6 +420,35 @@ llama_kv_region_grow_fn llama_kv_region_grow_hook() {
+     return fn;
+ }
+ 
++// wip/adaptive-kv-stream-comparison (DESIGN §2.5): the overlapped KV stage's declare hook, resolved exactly like
++// the grow hook above.  It is null on a build whose backend does not export it, and on a cache that is not
++// windowed the caller never asks (llama_memory_context_i::kv_stage_active).
++llama_kv_stage_declare_fn llama_kv_stage_declare_hook() {
++    static llama_kv_stage_declare_fn fn = nullptr;
++    static bool done = false;
++    if (!done) {
++        done = true;
++        if (llama_kv_region_enabled()) {
++            for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
++                ggml_backend_reg_t reg = ggml_backend_reg_get(i);
++                fn = (llama_kv_stage_declare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_stage_declare");
++                if (fn != nullptr) {
++                    break;
++                }
++            }
++        }
++    }
++    return fn;
++}
++
++bool llama_kv_cache::kv_stage_active() const {
++    // The overlapped stage needs a window that actually SPILLS: `kv_region` is set only where the per-layer region
++    // buft was taken (a refused buft, `-nkvo` and `GGML_HIP_NO_VMM=0` all leave it false) and `kv_resident_cells`
++    // is the window itself.  The attendance POOL is not covered -- its fills are indexed-page DMAs inside a resolve
++    // node, not a prefix (DESIGN §9.5) -- and under a tensor split the backend declines at the declare hook.
++    return kv_region && kv_resident_cells != 0 && !has_kv_pool();
++}
++
+ // TODO #123: the attendance pool's pinned host mirror grows with the cell watermark too.
+ llama_kv_pool_grow_fn llama_kv_pool_mirror_grow_hook() {
+     static llama_kv_pool_grow_fn fn = nullptr;
+@@ -953,6 +982,11 @@ bool llama_kv_cache_context::is_streaming(uint32_t n_kv_asked) const {
+ }
+ 
+ 
++bool llama_kv_cache_context::kv_stage_active() const {
++    return kv->kv_stage_active();
++}
++
++
+ bool llama_kv_cache::has_kv_pool() const {
+     return kv_pool_page != 0;
+ }
+diff --git a/src/llama-kv-region.h b/src/llama-kv-region.h
+index fb2dddc90..9123086d7 100644
+--- a/src/llama-kv-region.h
++++ b/src/llama-kv-region.h
+@@ -48,6 +48,15 @@ llama_kv_spill_cost         llama_kv_region_spill_cost  (const llama_model & mod
+ llama_kv_region_grow_fn     llama_kv_region_grow_hook        (void);
+ llama_kv_pool_grow_fn       llama_kv_pool_mirror_grow_hook   (void);
+ 
++// wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): the overlapped KV stage's DECLARE hook.
++// `build_attn` calls it once per attention layer, right after the layer's K/V views are made, so the backend can
++// map those view pointers to the region tensors that back them and cycle a staging ring on the layer ordinal.
++// `cache` is the llama memory context (an opaque per-cache key); a provider that cannot stage simply does not
++// export the proc address, and the hook resolves to nullptr.
++typedef bool (*llama_kv_stage_declare_fn)(ggml_backend_buffer_t buf, const void * cache, int32_t il,
++        const void * k_data, const void * v_data, const struct ggml_tensor * k, const struct ggml_tensor * v);
++llama_kv_stage_declare_fn   llama_kv_stage_declare_hook      (void);
++
+ // The region PROBE (`llama_kv_region_set_probe`): true while the provider is being asked whether a device can
+ // host a window, so the cache can print what it found instead of silently falling back.  Shared state, one
+ // process (the provider is one per process).
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index 72a266352..b9443c04c 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -288,6 +288,11 @@ llama_memory_status llama_memory_hybrid_context::get_status() const {
+     return status;
+ }
+ 
++bool llama_memory_hybrid_context::kv_stage_active() const {
++    const llama_kv_cache_context * attn = get_attn();
++    return attn != nullptr && attn->kv_stage_active();
++}
++
+ const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {
+     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+     return ubatches[i_next];
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index 01a052817..b4ec922f8 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -130,6 +130,11 @@ public:
+     llama_memory_status  get_status() const override;
+     const llama_ubatch & get_ubatch() const override;
+ 
++    // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the attention cache of a hybrid model is the one that can
++    // be windowed, so the stage question is ITS question.  Without this forward the graph's declare hook is
++    // unreachable on every hybrid model (Qwen3.5/3.6/3.8, the delivery's main shapes).
++    bool kv_stage_active() const override;
++
+     //
+     // llama_memory_hybrid_context
+     //
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 395c0a5c2..2aec838f8 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -104,6 +104,12 @@ struct llama_memory_context_i {
+ 
+     // get the status of the memory context - used for error handling and checking if any updates would be applied
+     virtual llama_memory_status get_status() const = 0;
++
++    // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): is this cache WINDOWED, i.e. may its
++    // spilled leading cells be prefetched into a device staging ring (`--kv-window`)?  The graph asks this once
++    // per attention layer, so the declare hook below is unreachable on a cache that has no spill: false on every
++    // default run, and false for the recurrent caches (their "KV" is a state, not a cell grid).
++    virtual bool kv_stage_active() const { return false; }
+ };
+ 
+ using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 00ab62400..66c056717 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -15,6 +15,68 @@
+ #include <future>
+ #include <regex>
+ #include <unordered_set>
++#if defined(__linux__)
++#include <sys/mman.h>
++#endif
++#include <cerrno>
++
++// wip/adaptive-kv-stream-comparison S3.8 -- EXPERIMENT, default OFF (HANDOVER-LOADMODE.md §4).
++//
++// The maintainer's proposal, as an arm: a non-mmap load mode (`none`, `dio`, `mlock`) should read the weights
++// into buffers WE own -- anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned (which `O_DIRECT` needs
++// anyway) -- instead of the two shapes it uses today: a per-tensor `malloc`'d staging buffer from
++// `ggml_backend_cpu_buffer_type()` (the `dio`/sync path), and the driver's `hipHostMalloc` upload ring (the
++// `none` async-upload path).  `-lm mmap` keeps doing what it does: a file mapping of the GGUF.
++//
++// Why it is worth an arm and not a fix: the load-mode A/B's loss is a *copy-overlap* defect (PROGRESS.md
++// §S3.8), and its two cheapest explanations are already excluded -- the model buffers' placement
++// (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives) and the process's
++// page fingerprint (RSS/VmLck/VmPin/THP/GTT/VRAM equal to the kilobyte).  What remains is the HISTORY of the
++// host pages the loader touched, which is exactly what this arm changes.
++//
++// ONE confound, stated up front: with the arm on the async-upload ring is not built (it needs a
++// device-accessible pinned buffer, i.e. the driver's pool, which is what we are avoiding), so the arm also gives
++// up the load-time overlap.  That is a load-time cost, not a decode-time one; if the arm moves the decode rate,
++// the follow-up is to give the ring the same treatment through `hipHostRegister`.
++static bool llama_load_anon_mlock() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_LOAD_ANON_MLOCK");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++static void * llama_load_anon_alloc(size_t n) {
++#if defined(__linux__)
++    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (p == MAP_FAILED) {
++        return nullptr;
++    }
++    (void) madvise(p, n, MADV_HUGEPAGE);   // best effort
++    if (mlock(p, n) != 0) {
++        // not fatal: the buffer is still readable and writable, it is just reclaimable
++        LLAMA_LOG_WARN("%s: could not mlock the %.2f MiB anon staging buffer (%s); the arm continues with an "
++                       "unlocked buffer\n", __func__, (double) n / 1048576.0, strerror(errno));
++    }
++    return p;
++#else
++    (void) n;
++    return nullptr;
++#endif
++}
++
++static void llama_load_anon_free(void * p, size_t n) {
++    if (p == nullptr) {
++        return;
++    }
++#if defined(__linux__)
++    (void) munlock(p, n);
++    (void) munmap(p, n);
++#else
++    (void) n;
++    (void) p;
++#endif
++}
+ 
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+@@ -2137,6 +2199,11 @@ bool llama_model_loader::load_all_data(
+         if (use_mmap || check_tensors) {
+             return nullptr;
+         }
++        if (llama_load_anon_mlock()) {
++            LLAMA_LOG_DEBUG("%s: LLAMA_LOAD_ANON_MLOCK: the staging path is used and the async upload ring is not "
++                            "built (it needs the driver's pinned pool, which is what this arm avoids)\n", func);
++            return nullptr;
++        }
+         // When not using mmaped io use async uploads from pinned memory to GPU memory.
+         // First determine if the backend supports the necessary features for async uploads.
+         auto * buf = bufs.empty() ? nullptr : bufs[0];
+@@ -2265,6 +2332,8 @@ bool llama_model_loader::load_all_data(
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
++    // LLAMA_LOAD_ANON_MLOCK's staging block (declared here so it outlives the tensor loop)
++    struct { void * p = nullptr; size_t n = 0; } anon_stage;
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+@@ -2454,16 +2523,32 @@ bool llama_model_loader::load_all_data(
+                     const size_t buf_size       = read_size + align - 1;
+ 
+                     // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
+-                    const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+-                    if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+-                        // free the old buffer first, so only one is alive
+-                        read_buf.reset();
+-                        read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+-                        if (!read_buf) {
+-                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
++                    void * stage_base = nullptr;
++                    if (llama_load_anon_mlock()) {
++                        // LLAMA_LOAD_ANON_MLOCK: OUR anon+THP+mlock buffer, page-aligned (what O_DIRECT needs)
++                        if (anon_stage.n < buf_size || anon_stage.n > 2*buf_size) {
++                            llama_load_anon_free(anon_stage.p, anon_stage.n);
++                            anon_stage.p = llama_load_anon_alloc(buf_size);
++                            anon_stage.n = buf_size;
++                            if (anon_stage.p == nullptr) {
++                                throw std::runtime_error(format("failed to allocate a %zu-byte anon staging buffer",
++                                                                buf_size));
++                            }
+                         }
++                        stage_base = anon_stage.p;
++                    } else {
++                        const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
++                        if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
++                            // free the old buffer first, so only one is alive
++                            read_buf.reset();
++                            read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
++                            if (!read_buf) {
++                                throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
++                            }
++                        }
++                        stage_base = ggml_backend_buffer_get_base(read_buf.get());
+                     }
+-                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
++                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) stage_base, align);
+                     file->seek(aligned_offset, SEEK_SET);
+                     file->read_raw_unsafe(read_dst, read_size);
+ 
+@@ -2502,6 +2587,8 @@ bool llama_model_loader::load_all_data(
+         size_done += n_size;
+     }
+ 
++    llama_load_anon_free(anon_stage.p, anon_stage.n);
++
+     // free temporary resources used for async uploads
+     for (auto * event : events) {
+         ggml_backend_event_synchronize(event);
