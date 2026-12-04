@@ -1,5 +1,11 @@
 # HANDOVER → the 3-GPU box (final testing, the pool decision, wrap-up)
 
+> **SUPERSEDED FOR THE PROMOTION (2026-12-04):** this brief's remaining instructions were executed and the
+> campaign is now at the promotion stage.  **Read [`HANDOVER-PROMOTION.md`](HANDOVER-PROMOTION.md)** for the
+> current state, the four decisions the maintainer owes, and the r420 cut; and
+> [`gpu-multi/README.md`](gpu-multi/README.md) for the multi-GPU record and the selection rule.  This file stays
+> as the record of the 3-GPU brief.
+
 > **STATUS 2026-12-03 — READ THIS BLOCK FIRST, IT SUPERSEDES §1's FIRST BULLET AND ALL OF §2's PREAMBLE.**
 >
 > **§2's central worry is CLOSED: the 24.7 reproduces, and the 16.6 was a load-mode defect.**  The campaign's

@@ -294,11 +294,11 @@ against `release.json`'s tree at the **r419** tip:
 | | |
 |---|---|
 | patch | `overlapped-kv-stage.patch` (regenerate after any fork change: `git -C ~/llama.cpp diff e5406151c HEAD`) |
-| sha256 | `3149a30f0307370c…` (`3149a30f0307370c573dad3777b8db38645c9996c02a5674022efc460f6e151b`) — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth).  Unchanged from the r418 cut: r418→r419 moved no file this diff touches, so the diff is byte-identical and only its BASE moved |
+| sha256 | `2d1cad73db67ec3a…` (`2d1cad73db67ec3a85e7fa14643f7b02819ad3f2b10f778bcdac99dd01ad91e2`) — **re-read the file and re-state it whenever the patch is regenerated** (the table is a snapshot, the file is the truth).  Unchanged from the r418 cut: r418→r419 moved no file this diff touches, so the diff is byte-identical and only its BASE moved |
 | applies to | `release.json` `.base` + the default apply (**r419**: fork tip `e5406151c`, tree `d8332fad33`) |
-| produces | tree `c932b8ff74da513f212d90361bacbdac471947fe` — **verified** in a `git worktree` at `e5406151c`: `git apply --check` clean, apply, `git add -A`, `git write-tree` = that exact tree |
-| size | 133 032 bytes; **16 files, +1 779 / −36** |
-| fork branch | `wip/adaptive-kv-stage`, **ONE commit** `498a21896` on the r419 tip (the ten phase commits S0 … S3.9 squashed on the maintainer's instruction 2026-12-03; the phases and their retractions stay in this file) |
+| produces | tree `6d133374c9b401b954ef521e507f3543793806a5` — **verified** in a `git worktree` at `e5406151c`: `git apply --check` clean, apply, `git add -A`, `git write-tree` = that exact tree |
+| size | 147 762 bytes; **19 files, +1 968 / −37** |
+| fork branch | `wip/adaptive-kv-stage`, **ONE commit** `efb76c06f` on the r419 tip (the ten phase commits S0 … S3.9 squashed on the maintainer's instruction 2026-12-03; the phases and their retractions stay in this file) |
 | re-cut procedure | materialise the release tip with `scripts/apply-all.sh` in a throwaway worktree (the deterministic ids reproduce `release.json.tip` exactly, checked again for r419: `e5406151c`), then `git diff <tip> <branch>`.  The fork's `rdna-boosts` branch was still at the **r418** tip when this was cut, so the baseline came from the apply, not from the fork |
 | off by default | `LLAMA_LOAD_ANON_MLOCK` — the S3.9 loader fix is an **env opt-in on this branch** because it also drops the async-upload ring.  **A 3-GPU arm that runs `-lm dio`/`none`/`mlock` without it will read the crippled 16.5 and it is not a defect**: either export the arm or use `-lm mmap` (S3.9 closes the interaction; the wider fix is `wip/host-memory-unification/`) |
 
@@ -1346,3 +1346,136 @@ are hidden again, the 2681 holes and the 3–6× recurrent-kernel inflation are 
 
 This is a **block `0012` (loader) amendment**, and a block-boundary decision is the maintainer's, not a gate
 outcome — so it is asked, not taken.
+
+---
+
+## S4 — THE MULTI-GPU BOX: 2 and 3 devices, layer AND tensor splits  (2026-12-04)
+
+The handover's §2 arms, run on the 3x R9700 box (the campaign had only ever run on one).  Harness
+[`gpu-multi/`](gpu-multi/README.md) — `arm.sh` (one arm, one process, the six pins of `s3/README.md` plus an
+explicit device set and `--split-mode`) and `build.sh` (**fail loudly**: a build piped into `grep` reports
+`grep`'s status, and that ran an arm on a stale binary once).  Model: `Qwen3.8-27B-UD-Q4_K_XL` (the campaign's
+own dense model), 63 015-token prompt, `-ub/-b 4096`, `-c 131072`, `-n 64`, greedy, `-lm mmap`.
+
+### The box is NOT symmetric, and that is the first thing to say
+
+| | dev 0 | dev 1 | dev 2 |
+|---|---|---|---|
+| physical link | PCIe 5.0 **x8** (x16 bifurcation with dev 2) | PCIe 5.0 **x4** (M.2 riser) | PCIe 5.0 **x8** |
+| H2D alone (`gpu-multi/hipmulti-h2d.cpp`, new) | 28.7 GB/s | **14.5 GB/s** | 28.7 GB/s |
+| H2D with all three filling | 23.5 | 14.5 (never moves: at its ceiling) | 23.4 |
+
+`LnkSta` reports x16 for all three; the achievable rate is the physical one.  Aggregate: 57.3 GB/s for 0+2, 61.4
+for all three — **adding the x4 card to the x8 pair buys +4 GB/s while taking 5 from each of the others**.  The
+1-GPU box's 54.6 GB/s fill is that card's x16 link; this box's 28.7 is x8, which is why every link-bound number
+here lands at 0.6-0.68x of the §S3.4 record (resident 27.6 vs 28.0 = 0.99; `STAGE=0` 10.4 vs 15.3 = 0.68; staged
+15.1 vs 24.7 = 0.61).  The §S3.9 load-mode interaction reproduces with the same factor (`mmap` 14.3 =
+`mmap`+`LLAMA_LOAD_ANON_MLOCK` 14.3; `-lm dio` **9.4**; `dio`+the adapter 14.3 — 0.66, against the 1-GPU box's
+0.67), so `mmap` is the adapted-equivalent path here and the loader is not the limiter.
+
+### Three defects the multi-device arms found (all fixed; the first two are why it could not run at all)
+
+1. **Both diagnostic event sets were PROCESS-GLOBAL**, i.e. created on whichever device reached them first and
+   then recorded on another device's stream: `ROCm error: invalid resource handle` in `ggml_cuda_kv_stage_fill`
+   (the fill-rate samples, at 0.14 s) and again in `ggml_cuda_kv_stage_begin` (the wait-exposure samples, under
+   `GGML_CUDA_FA_STAGE_PROBE=1`).  **Every >=2-device staged run aborted.**  Both are now `[device][sample]` and
+   created only under the diagnostic that reads them.
+2. **The per-cache layer registry had to be per REGION.**  `g_kv_stage_caches` was keyed by the cache alone, so in
+   a layer split both devices declared into one entry and the second child erased the first's pointers (`c.k[j] !=
+   k_data` -> erase+replace): **44 of 176 launches declined** and the stage measured 11.0 t/s instead of 12.5 (2
+   devices) / 8.9 instead of 11.8 (3, `-ts 2,1,2`).  Keyed by `(cache, region)` now: `staged 175 of 176`, declines 1.
+3. **The tensor-split "decline" of DESIGN §6.2 was DEAD CODE.**  `ggml_backend_dev_is_meta(buft->device)` is false
+   because a Meta buffer *type* carries no device, so the branch never ran; what the record credited to it was the
+   range resolver failing on the Meta VA (`declare 336 / 0 ok`).  The predicate is `ggml_backend_buffer_is_meta`.
+
+### The matrix (decode t/s; **text `sha=b9fb42a81e6f` in every arm**)
+
+| config | resident (W 0) | windowed staged | windowed `LLAMA_KV_STAGE=0` |
+|---|---:|---:|---:|
+| 1 GPU (layer) | 27.6 | **15.1** | 10.4 |
+| 2 GPU 0,2 (layer) | 23.0 | 12.5 | 9.4 |
+| 3 GPU (layer, `-ts 2,1,2`) | 21.9 | 11.8 | 7.8 |
+| 2 GPU 0,2 (tensor) | 42.3 | 18.4 in place / 15.7 fan-out | 18.4 |
+| 3 GPU (tensor, even) | **50.3** | 14.8 in place / 14.1 fan-out | — |
+| 3 GPU (tensor, `-ts 2,1,2`) | 46.2 | 17.4 in place / 14.1 fan-out | — |
+
+* **A layer split is a serial chain and it LOSSES with device count**: resident 27.6 -> 17.2 -> 15.9, prefill flat
+  (1 002 / 1 006 / 1 008 t/s), and the boot log says why the hops are not free — *"the driver refused peer access
+  ... copies between those two devices stage through host memory"*.  ~11-22 ms per hop.
+* **`-ts` is mode-dependent**: a resident tensor split wants an EVEN share (50.3 vs 46.2 — the step is the largest
+  share) and a windowed one wants the bandwidth-proportional **`2:1:2`** (17.4 vs 14.8).  On the layer split the
+  same ratio is worth +18…+33 % on the link-bound arms and nothing on resident.
+* **For a windowed KV on this box, devices 0,2 is the configuration**; the x4 card is a net loss (2 gT 18.5 ->
+  3 gT 14.8, or 17.4 with `-ts 2,1,2`).
+* The best absolute numbers here are **resident** ones (3 devices tensor 50.3), which is the answer to "use the
+  extra VRAM": a 27B at 131 k with a q8_0 KV needs 4.3 GiB, which three cards have — the window is a
+  small-VRAM mechanism, and its cost is a *transport* cost, not a KV cost.
+
+### The tensor-split fan-out: built, EXACT, and a measured LOSS (opt-in `LLAMA_KV_STAGE_META=1`)
+
+Per child, the stage now engages (`declare 336 / 672 ok`, `begin 1056 / 0 declined`, `RING: 2 slot(s) of 60.00 MiB,
+staged 463 of 464`, `bad 0` under `LLAMA_KV_STAGE_VERIFY=1`, text identical).  It is **not** a win:
+
+| 2 devices (0,2) tensor, 63 k | decode |
+|---|---:|
+| windowed, stage declined (in-place read) | **18.4** (18.5 at exactly `STAGE=0`) |
+| windowed, stage engaging | **15.7 (−15 %)** |
+| 3 devices tensor | 14.8 vs 14.1 |
+| 136 k, 2 devices | 10.0 vs 10.0 (wash) |
+
+The reason is measured, not inferred: under a tensor split the KV is row-split, so a spilled cell is read **in
+place on every card concurrently** (the window's own warning prints ~19.9 / 11.9 / 20.5 GB/s per device, "read in
+parallel"), and that read already overlaps the kernel that consumes it.  The per-child fill re-copies the same
+bytes through each child's copy engine out of the same host budget and adds a stream wait — a second consumer for
+nothing.  **Graph capture is not the cause** (`STAGE=0 GGML_CUDA_DISABLE_GRAPHS=1` = 18.5 = with graphs).
+
+Two things learned on the way there, both needed for any future attempt:
+* a Meta KV's per-graph K/V **views are unallocated at declare time** (`k->data = 0x2000…`, `k->buffer = NULL`),
+  so the children cannot be taken from them; the `view_src` **root** (the cache tensor) is allocated and is what
+  `ggml_backend_meta_buffer_simple_tensor()` is keyed on — and the view must start at the root's origin, else it
+  declines (loudly, once).  `ggml_backend_meta_buffer_n_bufs()` is now exported for the bound.
+* a **declined** stage still builds and maintains the mirror: 1 344 MiB pinned per device plus 224 mirror fills
+  per run, read by nobody.  It should be declined together with the ring.
+
+### Flash-Next at 2 and 3 devices — decode solid, prefill NOT readable
+
+See `gpu-multi/README.md` for the table.  In short: tensor split is the only mode that scales on the QSA shape
+(decode 44.7 -> 53.2 -> 54.2), a layer split loses (27.6 at 2 devices), the window costs −8.7 % at 1 GPU but
+−15.4 % / −18…−21 % on 2 / 3 devices under tensor split (**open: why, when the read is now parallel per card**),
+and the same 3-device tensor + window prefill reads **576.7 / 2 585.4 / 1 815.2 t/s on three runs with identical
+text** — not quotable, and not the §S3 transport flip (that config prints no `transport: fill` at all, because the
+expert cache holds the whole 40 925 MiB set at 100 % residency).  Next instrument: `lm/probe.sh`.
+
+### Still owed
+
+`scripts/gate-prefill-logits.sh --ab "LLAMA_KV_STAGE=0"` at one multi-device point; `gate-kv-residency.sh`;
+`check-gpu-faults.sh` over every quoted log; the Flash-Next arms 3-6 of `HANDOVER-3GPU.md` (resident-experts,
+host-experts, window+pool, the 1 M-cell ceiling pair) once the prefill instability is settled; and the
+`DIAGNOSTIC.md` §17.0 rows only when the mechanism lands in the delivery.
+
+### Why the tensor-split fan-out loses: transport wins, system loses (measured, `gpu-multi/README.md`)
+
+`rocprofv3` on both arms (dense 27B, `-n 64`, 63 k, 2 devices tensor, steady-state 1 s window): the FA decode kernel
+goes **2.052 -> 0.190 ms per launch (10.8x faster)** — the stage does its job — while the all-reduce kernel goes
+0.0113 -> 0.0555 ms (5x), `mul_mat_vec_q_ksplit` 1.4x, small norm/quantize kernels appear, and 145 ms/s of fill is
+exposed.  Net **-12..-15 %**.  **All five all-reduce arms (default / `nccl` / `ce` / `hybrid` / `q8ce`) give the same
+pair** (in-place 17.8-18.4, staged 15.3-15.7), so the AR is exonerated; **ring depth (2/4/8 slots), a truly pinned
+mirror (`HOSTALLOC`) and the registered alias change nothing**, and graph capture is declined in *both* arms.  The
+signature is §S3.7/§S3.8's (small kernels inflated with equal dispatch counts while the copy engine runs), cause
+still unnamed on this box (rocm #12528's `evicted_ms` is unreadable).  The untried lever is a **device-pull fill**
+(a copy kernel reading the pinned mirror on the compute stream, no SDMA) — the only variant that matches how the
+*winning* arms move their bytes.
+
+### D1 decided: the loader adapter is implied by a WINDOWED run (maintainer, 2026-12-04)
+
+The stage's transport win is measured away under a non-mapped load mode (§S3.9), so shipping the stage without the
+loader arm would ship a trap.  The decision: `common_init_from_params()` now sets `LLAMA_LOAD_ANON_MLOCK=1` when a
+window is requested (`--kv-window != 0`, or the deprecated `LLAMA_KV_RESIDENT_CELLS` alias) **and only then**, via
+the portable `common_set_env`, never overriding an explicit value.  A non-windowed run sets nothing, so the loader
+is byte-for-byte today's and the wider host-allocation policy stays with `wip/host-memory-unification/` (opened,
+assessed, **not** activated by this).
+
+Measured, 27B 1 GPU layer, `-lm dio`, W 8192, `-n 64`: **no env 15.1 t/s** (the mapped rate; `dio` alone 10.8,
+9.4 on the pre-change build), `LLAMA_LOAD_ANON_MLOCK=0` **10.8**, `--kv-window 0` 27.7 with **no** anon-mlock line
+in the loader (the scope's non-vacuity check, `-lv 5`).  Flash-Next at `-n 2000`: 40.7 with the default, 40.7
+forced off — neutral on the shape where the stage is inert.  Text identical in every arm.
