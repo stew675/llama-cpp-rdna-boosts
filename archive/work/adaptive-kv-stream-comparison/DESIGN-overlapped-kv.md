@@ -583,7 +583,7 @@ done
 GGML_CUDA_FA_WMMA_256=0 HIP_VISIBLE_DEVICES=0 …   # prefill 1072.5 -> 592.1, decode 28.1 -> 26.3
 
 # the probes
-cd <repo>/wip/adaptive-kv-stream-comparison/probes
+cd <repo>/archive/work/adaptive-kv-stream-comparison/probes
 hipcc --offload-arch=gfx1201 -O3 -o allocprobe allocprobe.cpp && HIP_VISIBLE_DEVICES=0 ./allocprobe -m 256
 hipcc --offload-arch=gfx1201 -O3 -o concprobe  concprobe.cpp  && HIP_VISIBLE_DEVICES=0 ./concprobe
 hipcc --offload-arch=gfx1201 -O3 -o remapprobe remapprobe.cpp && HIP_VISIBLE_DEVICES=0 ./remapprobe

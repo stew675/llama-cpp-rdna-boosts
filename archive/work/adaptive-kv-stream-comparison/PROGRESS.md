@@ -288,7 +288,7 @@ the decode rate, and it was the only place the stage showed up in CPU time.
 
 ## Travel kit (this is what leaves the box)
 
-`wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature (S0 … S3.9) as ONE diff, cut
+`archive/work/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature (S0 … S3.9) as ONE diff, cut
 against `release.json`'s tree at the **r419** tip:
 
 | | |
@@ -307,7 +307,7 @@ against `release.json`'s tree at the **r419** tip:
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout <release.json .base>
 bash ~/llama-cpp-rdna-boosts/scripts/apply-all.sh .            # the 19 default blocks
-git apply <this repo>/wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch
+git apply <this repo>/archive/work/adaptive-kv-stream-comparison/overlapped-kv-stage.patch
 ~/bin/build-llama-rocm
 git diff --stat                                               # expect 15 files, +1536 / -28
 ```
@@ -560,7 +560,7 @@ same order as the noise in a 4-run sample.  What *does* move is the diagnosis of
 
 ```bash
 # the separation, in full (5.2 k, one process per arm, ~14 s each)
-cd wip/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
+cd archive/work/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
 CTX=8192 WINDOW=0    ./run.sh fn-W0-resident $P1 8
 CTX=8192 WINDOW=4096 ./run.sh fn-W4096-tinyspill $P1 8          # the 'penalty'
 CTX=8192 WINDOW=0    GGML_SCHED_STAGE_SELECT=0 ./run.sh fn-W0-gather $P1 8
@@ -683,7 +683,7 @@ buys arena, and the stage (inert here) exists for a shape this model is not.  A 
 
 ```bash
 # the ladder (63 k, ub 4096): one arm per window, ~45 s each
-cd wip/adaptive-kv-stream-comparison/s3 && P12=~/.cache/rdna-boosts/s3prompts/prose12.txt
+cd archive/work/adaptive-kv-stream-comparison/s3 && P12=~/.cache/rdna-boosts/s3prompts/prose12.txt
 for W in 0 8192 16384 32768 65536; do
   CTX=131072 UB=4096 B=4096 WINDOW=$W RATE_LV='-lv 4' ./run.sh ws63k-W$W $P12 32
 done
@@ -764,7 +764,7 @@ including the S2 one — is two identical arms.
 
 ```bash
 # the mechanism resolution (two arms, ~40 s each)
-cd wip/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
+cd archive/work/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
 CTX=32768 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh fn-W8192-plus-pool $P1 8 -- --kv-attendance-pool on
 CTX=32768 UB=4096 B=4096 WINDOW=0    RATE_LV='-lv 4' ./run.sh fn-poolonly       $P1 8 -- --kv-attendance-pool on
 grep -iE "attendance pool|WINDOWED KV|declined" ~/.cache/rdna-boosts/s3logs/fn-W8192-plus-pool.log
@@ -818,7 +818,7 @@ Measured on this box (Flash-Next, 5.2 k-token prompt, `-ub 4096`, `-c 1048576` =
 
 ```bash
 # the ceiling pair (each ~40 s; the prompt is irrelevant to the accounting, the CONTEXT is the subject)
-cd wip/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
+cd archive/work/adaptive-kv-stream-comparison/s3 && P1=~/.cache/rdna-boosts/s3prompts/prose1.txt
 CTX=1048576 UB=4096 B=4096 WINDOW=8192 RATE_LV='-lv 4' ./run.sh ceil-1M-W8192 $P1 8
 CTX=1048576 UB=4096 B=4096 WINDOW=0    RATE_LV='-lv 4' ./run.sh ceil-1M-W0    $P1 8
 grep -E "slab |arena [0-9.]+ MiB of|WINDOWED KV ENABLED|cannot meet free memory" ~/.cache/rdna-boosts/s3logs/ceil-1M-*.log
@@ -1350,6 +1350,11 @@ outcome — so it is asked, not taken.
 ---
 
 ## S4 — THE MULTI-GPU BOX: 2 and 3 devices, layer AND tensor splits  (2026-12-04)
+
+**Reading rule for the dense 27B (the maintainer's ruling, 2026-12-04): `-ub`/`-b` 1024, never more.**  The
+`-ub/-b 4096` in the arms below is `s3/README.md`'s **Flash-Next** prefill pin, not a 27B one — on this model a
+wider ubatch buys nothing and only eats VRAM.  The decode figures below are VRAM/link bound and stand; a 27B arm
+run from here uses 1024.
 
 The handover's §2 arms, run on the 3x R9700 box (the campaign had only ever run on one).  Harness
 [`gpu-multi/`](gpu-multi/README.md) — `arm.sh` (one arm, one process, the six pins of `s3/README.md` plus an

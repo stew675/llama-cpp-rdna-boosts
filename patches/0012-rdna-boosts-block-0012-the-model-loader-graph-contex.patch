@@ -1,4 +1,4 @@
-From 4f4298ebabc1159f3b0a68f2feac9cb0a2128b1b Mon Sep 17 00:00:00 2001
+From 7d7063890ec5d24e0c85404aafdb74c3061be030 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:52 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -143,7 +143,7 @@ Co-authored-by: overdoingism <overdoingism@users.noreply.github.com>
  src/llama-memory.h                            |   29 +
  src/llama-mmap.cpp                            |   85 +
  src/llama-mmap.h                              |   19 +
- src/llama-model-loader.cpp                    |  529 ++++
+ src/llama-model-loader.cpp                    |  632 +++-
  src/llama-model-loader.h                      |  245 ++
  src/llama-model.cpp                           |  747 +++++
  src/llama-model.h                             |   56 +
@@ -173,7 +173,7 @@ Co-authored-by: overdoingism <overdoingism@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    9 +
  tools/cli/cli.cpp                             |    6 +
  tools/server/server-context.cpp               |    2 +
- 168 files changed, 17087 insertions(+), 76 deletions(-)
+ 168 files changed, 17182 insertions(+), 84 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -32816,10 +32816,10 @@ index c1bd5e4ca..23d95bedd 100644
  
      static const bool SUPPORTED;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index aeed69915..0c54a41d6 100644
+index aeed69915..2626b8d02 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -10,6 +10,7 @@
+@@ -10,10 +10,73 @@
  #include <array>
  #include <cinttypes>
  #include <cstdint>
@@ -32827,7 +32827,73 @@ index aeed69915..0c54a41d6 100644
  #include <cstring>
  #include <future>
  #include <regex>
-@@ -98,6 +99,8 @@ static std::vector<std::string> llama_get_list_splits(const std::string & path,
+ #include <unordered_set>
++#if defined(__linux__)
++#include <sys/mman.h>
++#endif
++#include <cerrno>
++
++// wip/adaptive-kv-stream-comparison S3.8 -- EXPERIMENT, default OFF (HANDOVER-LOADMODE.md §4).
++//
++// The maintainer's proposal, as an arm: a non-mmap load mode (`none`, `dio`, `mlock`) should read the weights
++// into buffers WE own -- anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned (which `O_DIRECT` needs
++// anyway) -- instead of the two shapes it uses today: a per-tensor `malloc`'d staging buffer from
++// `ggml_backend_cpu_buffer_type()` (the `dio`/sync path), and the driver's `hipHostMalloc` upload ring (the
++// `none` async-upload path).  `-lm mmap` keeps doing what it does: a file mapping of the GGUF.
++//
++// Why it is worth an arm and not a fix: the load-mode A/B's loss is a *copy-overlap* defect (PROGRESS.md
++// §S3.8), and its two cheapest explanations are already excluded -- the model buffers' placement
++// (`LLAMA_DEVICE_INPUT=1` leaves no host model buffer in either mode and the split survives) and the process's
++// page fingerprint (RSS/VmLck/VmPin/THP/GTT/VRAM equal to the kilobyte).  What remains is the HISTORY of the
++// host pages the loader touched, which is exactly what this arm changes.
++//
++// ONE confound, stated up front: with the arm on the async-upload ring is not built (it needs a
++// device-accessible pinned buffer, i.e. the driver's pool, which is what we are avoiding), so the arm also gives
++// up the load-time overlap.  That is a load-time cost, not a decode-time one; if the arm moves the decode rate,
++// the follow-up is to give the ring the same treatment through `hipHostRegister`.
++static bool llama_load_anon_mlock() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_LOAD_ANON_MLOCK");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++static void * llama_load_anon_alloc(size_t n) {
++#if defined(__linux__)
++    void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (p == MAP_FAILED) {
++        return nullptr;
++    }
++    (void) madvise(p, n, MADV_HUGEPAGE);   // best effort
++    if (mlock(p, n) != 0) {
++        // not fatal: the buffer is still readable and writable, it is just reclaimable
++        LLAMA_LOG_WARN("%s: could not mlock the %.2f MiB anon staging buffer (%s); the arm continues with an "
++                       "unlocked buffer\n", __func__, (double) n / 1048576.0, strerror(errno));
++    }
++    return p;
++#else
++    (void) n;
++    return nullptr;
++#endif
++}
++
++static void llama_load_anon_free(void * p, size_t n) {
++    if (p == nullptr) {
++        return;
++    }
++#if defined(__linux__)
++    (void) munlock(p, n);
++    (void) munmap(p, n);
++#else
++    (void) n;
++    (void) p;
++#endif
++}
+ 
+ static const size_t kiB = 1024;
+ static const size_t MiB = 1024*kiB;
+@@ -98,6 +161,8 @@ static std::vector<std::string> llama_get_list_splits(const std::string & path,
          throw std::runtime_error(format("invalid split file: %s", path.c_str()));
      }
  
@@ -32836,7 +32902,7 @@ index aeed69915..0c54a41d6 100644
          paths.push_back(std::string(buf.data(), ret));
      }
  
-@@ -540,13 +543,19 @@ llama_model_loader::llama_model_loader(
+@@ -540,13 +605,19 @@ llama_model_loader::llama_model_loader(
          std::vector<std::string> & splits,
          FILE * file,
          llama_load_mode load_mode,
@@ -32856,7 +32922,7 @@ index aeed69915..0c54a41d6 100644
      }
  
      if (param_overrides_p != nullptr) {
-@@ -556,7 +565,60 @@ llama_model_loader::llama_model_loader(
+@@ -556,7 +627,60 @@ llama_model_loader::llama_model_loader(
      }
  
      tensor_buft_overrides = param_tensor_buft_overrides_p;
@@ -32917,7 +32983,7 @@ index aeed69915..0c54a41d6 100644
  
      if (!fname.empty()) {
          // Load the main GGUF
-@@ -1181,7 +1243,11 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+@@ -1181,7 +1305,11 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
          return false;
      }
  
@@ -32929,7 +32995,7 @@ index aeed69915..0c54a41d6 100644
          return false;
      }
  
-@@ -1194,17 +1260,123 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+@@ -1194,17 +1322,123 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
      if (w) {
          tensors.insert(name);
  
@@ -33053,7 +33119,7 @@ index aeed69915..0c54a41d6 100644
  
          auto it = ctx_map.find(key);
          if (it == ctx_map.end()) {
-@@ -1259,7 +1431,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1259,7 +1493,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // skip unused tensors
@@ -33065,7 +33131,7 @@ index aeed69915..0c54a41d6 100644
  
              size_data -= nbytes;
              n_created++;
-@@ -1281,6 +1457,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1281,6 +1519,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          if (is_matmul_scale) {
              const auto it = matmul_weight_bufts.find(LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str());
              if (it != matmul_weight_bufts.end()) {
@@ -33073,7 +33139,7 @@ index aeed69915..0c54a41d6 100644
                  // CPU extra buffers (repack, AMX, KleidiAI) only hold the layouts of their weights
                  if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(it->second)) {
                      return ggml_backend_dev_buffer_type(dev);
-@@ -1354,6 +1531,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1354,6 +1593,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const buft_list_t * buft_list;
          switch (info.layer) {
              case LLM_TENSOR_LAYER_INPUT:
@@ -33084,7 +33150,7 @@ index aeed69915..0c54a41d6 100644
                  break;
              case LLM_TENSOR_LAYER_OUTPUT:
                  buft_list = buft_list_output;
-@@ -1368,11 +1549,112 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1368,11 +1611,112 @@ struct ggml_tensor * llama_model_loader::create_tensor(
  
          ggml_backend_buffer_type_t buft = nullptr;
  
@@ -33197,7 +33263,7 @@ index aeed69915..0c54a41d6 100644
                              buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
                          }
                          if (use_mmap) {
-@@ -1394,6 +1676,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1394,6 +1738,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              }
          }
  
@@ -33238,7 +33304,7 @@ index aeed69915..0c54a41d6 100644
          if (!buft) {
              buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
              if (!buft) {
-@@ -1402,6 +1718,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1402,6 +1780,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // avoid using a host buffer when using mmap
@@ -33253,7 +33319,7 @@ index aeed69915..0c54a41d6 100644
              auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
              if (!cpu_dev) {
                  throw std::runtime_error("no CPU backend found");
-@@ -1427,6 +1751,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1427,6 +1813,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      };
  
      if (files.empty()) {
@@ -33266,7 +33332,7 @@ index aeed69915..0c54a41d6 100644
              return nullptr;
          }
          ggml_type type = GGML_TYPE_F32;
-@@ -1462,6 +1792,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1462,6 +1854,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          ggml_set_name(&t_meta, tn.str().c_str());
  
          ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
@@ -33280,7 +33346,7 @@ index aeed69915..0c54a41d6 100644
          ggml_context * ctx = ctx_for_buft(buft);
          ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
          ggml_set_name(ret, tn.str().c_str());
-@@ -1474,7 +1811,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1474,7 +1873,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return NULL;
      }
  
@@ -33302,7 +33368,7 @@ index aeed69915..0c54a41d6 100644
      }
  
      ggml_tensor t_meta = *cur;
-@@ -1497,6 +1848,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1497,6 +1910,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      if (buft == nullptr) {
          return nullptr;
      }
@@ -33313,7 +33379,7 @@ index aeed69915..0c54a41d6 100644
  
      ggml_context * ctx = ctx_for_buft(buft);
  
-@@ -1563,8 +1918,21 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1563,8 +1980,21 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
      }
  }
  
@@ -33335,7 +33401,7 @@ index aeed69915..0c54a41d6 100644
          mappings.reserve(files.size());
          mmaps_used.reserve(files.size());
          for (uint32_t idx = 0; idx < files.size(); idx++) {
-@@ -1572,6 +1940,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1572,6 +2002,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
  
              bool is_numa = false;
  
@@ -33343,7 +33409,7 @@ index aeed69915..0c54a41d6 100644
              if (dev) {
                  auto * reg = ggml_backend_dev_backend_reg(dev);
                  auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
-@@ -1580,9 +1949,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1580,9 +2011,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                  }
              }
  
@@ -33358,7 +33424,7 @@ index aeed69915..0c54a41d6 100644
              if (mlock_mmaps) {
                  std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
                  mlock_mmap->init(mapping->addr());
-@@ -1598,6 +1972,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1598,6 +2034,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
      }
  }
  
@@ -33372,7 +33438,7 @@ index aeed69915..0c54a41d6 100644
  using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
  
  // merge a list of [first, last) ranges into a sorted, non-overlapping list
-@@ -1715,8 +2096,12 @@ bool llama_model_loader::load_all_data(
+@@ -1715,8 +2158,12 @@ bool llama_model_loader::load_all_data(
      }
      GGML_ASSERT(size_data != 0 && "call init_mappings() first");
  
@@ -33385,7 +33451,7 @@ index aeed69915..0c54a41d6 100644
      constexpr size_t n_buffers = 4;
  
      size_t alignment = 1;
-@@ -1724,6 +2109,16 @@ bool llama_model_loader::load_all_data(
+@@ -1724,6 +2171,16 @@ bool llama_model_loader::load_all_data(
          alignment = std::max(file->read_alignment(), alignment);
      }
  
@@ -33402,7 +33468,19 @@ index aeed69915..0c54a41d6 100644
  
      std::vector<ggml_backend_buffer_t> host_buffers;
      std::vector<ggml_backend_event_t> events;
-@@ -1742,12 +2137,27 @@ bool llama_model_loader::load_all_data(
+@@ -1733,6 +2190,11 @@ bool llama_model_loader::load_all_data(
+         if (use_mmap || check_tensors) {
+             return nullptr;
+         }
++        if (llama_load_anon_mlock()) {
++            LLAMA_LOG_DEBUG("%s: LLAMA_LOAD_ANON_MLOCK: the staging path is used and the async upload ring is not "
++                            "built (it needs the driver's pinned pool, which is what this arm avoids)\n", func);
++            return nullptr;
++        }
+         // When not using mmaped io use async uploads from pinned memory to GPU memory.
+         // First determine if the backend supports the necessary features for async uploads.
+         auto * buf = bufs.empty() ? nullptr : bufs[0];
+@@ -1742,12 +2204,27 @@ bool llama_model_loader::load_all_data(
          }
  
          auto * buft = ggml_backend_buffer_get_type(buf);
@@ -33430,7 +33508,7 @@ index aeed69915..0c54a41d6 100644
          if (buft != ggml_backend_dev_buffer_type(dev)) {
              LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                  ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-@@ -1763,6 +2173,21 @@ bool llama_model_loader::load_all_data(
+@@ -1763,6 +2240,21 @@ bool llama_model_loader::load_all_data(
          }
  
          auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
@@ -33452,7 +33530,7 @@ index aeed69915..0c54a41d6 100644
          if (!host_buft) {
              LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
                  ggml_backend_dev_name(dev));
-@@ -1771,11 +2196,16 @@ bool llama_model_loader::load_all_data(
+@@ -1771,11 +2263,16 @@ bool llama_model_loader::load_all_data(
  
          // If the backend is supported, create pinned memory buffers and events for synchronisation.
          for (size_t idx = 0; idx < n_buffers; ++idx) {
@@ -33469,7 +33547,16 @@ index aeed69915..0c54a41d6 100644
  
              auto * event = ggml_backend_event_new(dev);
              if (!event) {
-@@ -1840,6 +2270,18 @@ bool llama_model_loader::load_all_data(
+@@ -1825,6 +2322,8 @@ bool llama_model_loader::load_all_data(
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
++    // LLAMA_LOAD_ANON_MLOCK's staging block (declared here so it outlives the tensor loop)
++    struct { void * p = nullptr; size_t n = 0; } anon_stage;
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+@@ -1840,6 +2339,18 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  
@@ -33488,7 +33575,7 @@ index aeed69915..0c54a41d6 100644
  
          if (from_mapping) {
              const auto & mapping = mappings.at(weight->idx);
-@@ -1868,16 +2310,67 @@ bool llama_model_loader::load_all_data(
+@@ -1868,16 +2379,67 @@ bool llama_model_loader::load_all_data(
                  // locking a lazy tensor would fault all of it in, which is what lazy avoids
                  if (lmlocks && !lazy.has(cur)) {
                      const auto & lmlock = lmlocks->at(weight->idx);
@@ -33556,7 +33643,48 @@ index aeed69915..0c54a41d6 100644
                  if (check_tensors) {
                      validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                          return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
-@@ -1968,6 +2461,29 @@ bool llama_model_loader::load_all_data(
+@@ -1946,16 +2508,32 @@ bool llama_model_loader::load_all_data(
+                     const size_t buf_size       = read_size + align - 1;
+ 
+                     // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
+-                    const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+-                    if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+-                        // free the old buffer first, so only one is alive
+-                        read_buf.reset();
+-                        read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+-                        if (!read_buf) {
+-                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
++                    void * stage_base = nullptr;
++                    if (llama_load_anon_mlock()) {
++                        // LLAMA_LOAD_ANON_MLOCK: OUR anon+THP+mlock buffer, page-aligned (what O_DIRECT needs)
++                        if (anon_stage.n < buf_size || anon_stage.n > 2*buf_size) {
++                            llama_load_anon_free(anon_stage.p, anon_stage.n);
++                            anon_stage.p = llama_load_anon_alloc(buf_size);
++                            anon_stage.n = buf_size;
++                            if (anon_stage.p == nullptr) {
++                                throw std::runtime_error(format("failed to allocate a %zu-byte anon staging buffer",
++                                                                buf_size));
++                            }
++                        }
++                        stage_base = anon_stage.p;
++                    } else {
++                        const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
++                        if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
++                            // free the old buffer first, so only one is alive
++                            read_buf.reset();
++                            read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
++                            if (!read_buf) {
++                                throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
++                            }
+                         }
++                        stage_base = ggml_backend_buffer_get_base(read_buf.get());
+                     }
+-                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
++                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) stage_base, align);
+                     file->seek(aligned_offset, SEEK_SET);
+                     file->read_raw_unsafe(read_dst, read_size);
+ 
+@@ -1968,9 +2546,34 @@ bool llama_model_loader::load_all_data(
              }
          }
  
@@ -33586,7 +33714,12 @@ index aeed69915..0c54a41d6 100644
          size_done += n_size;
      }
  
-@@ -2000,6 +2516,19 @@ bool llama_model_loader::load_all_data(
++    llama_load_anon_free(anon_stage.p, anon_stage.n);
++
+     // free temporary resources used for async uploads
+     for (auto * event : events) {
+         ggml_backend_event_synchronize(event);
+@@ -2000,6 +2603,19 @@ bool llama_model_loader::load_all_data(
          if (use_mmap) {
              for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                  auto & mapping = mappings.at(idx);

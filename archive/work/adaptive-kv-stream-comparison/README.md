@@ -1,9 +1,18 @@
+> **PROMOTED AND ARCHIVED (r420, 2026-12-04).**  The staged transport this campaign built ships in delivery
+> block `0014` (plus `0012` for the loader's `LLAMA_LOAD_ANON_MLOCK` path), with its selection rule — *stage iff the
+> graph owes no all-reduce*.  Two candidates were **rejected by the maintainer on the measurements in this record**:
+> the tensor-split per-child fan-out (exact, and a loss everywhere an all-reduce is active) and S3-b's two-span
+> prefill convert (a wash).  This directory is the campaign's **whole** record — the dated phase notes
+> (`PROGRESS.md` §S2-S4), the harnesses (`gpu-multi/`, `s3/`, `lm/`, `probes/`) and the travel patch — moved here
+> from `wip/` with no stub left behind.  A `wip/adaptive-kv-stream-comparison/` path in a record written before this
+> date is a historical location.  Read `HANDOVER-PROMOTION.md` first, then its **promotion addendum** at the top.
+
 # Comparing the delivery's streamed KV against RaymondHuang210129's "adaptive KV streaming" (achyudh's ROCm port)
 
 > **Status 2026-12-03:** the staged window's decode win is measured and exact, and the `--load-mode`
 > blocker that defeated it is **solved** (`PROGRESS.md` §S3.9 — every load mode 24.7 t/s, copy overlap
 > 86.5 %).  The wider host-allocation question it uncovered is now its own campaign,
-> [`../host-memory-unification/`](../host-memory-unification/README.md).  The 3-GPU handoff is
+> [`../host-memory-unification/`](../../../wip/host-memory-unification/README.md).  The 3-GPU handoff is
 > [`HANDOVER-3GPU.md`](HANDOVER-3GPU.md) and its status block supersedes the older sections.
 
 

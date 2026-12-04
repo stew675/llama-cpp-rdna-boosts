@@ -4,12 +4,18 @@ The multi-GPU continuation of `s3/`. **Read this before quoting a number here**:
 `s3/README.md` (applied by `arm.sh`) plus an explicit device set and `--split-mode`, because every campaign number
 before 2026-12-04 was a single-device one.
 
+**Qwen3.8-27B: `-ub`/`-b` 1024, never more** (the maintainer's ruling, 2026-12-04).  The pins' `-ub 4096` is the
+**Flash-Next** prefill pin of `s3/README.md` (its prefill is 938 t/s at `ub 512` and 2 321 at 8192); on the dense
+27B a wider ubatch buys nothing and only eats VRAM.  The 2026-12-04 matrix below was taken at `-ub/-b 4096` -- its
+decode figures stand (they are VRAM/link bound, not prefill bound), but a 27B arm run from here uses 1024.
+
 ```bash
 ./build.sh                                   # build + FAIL LOUDLY (never leaves a stale binary)
 M=/llm/models/Qwen3.8/27B/Q4_K_XL/Qwen3.8-27B-UD-Q4_K_XL.gguf      # the campaign's dense model
 P12=$HOME/.cache/rdna-boosts/s3prompts/prose12.txt                 # 63 015 tokens (63 004 after tokenising)
 
 # arm.sh LABEL MODEL CTX WINDOW NTOK UB B DEVICES SM [ENV=VAL ...] [-- extra cli args]
+#   the dense 27B takes UB=B=1024 (see above); the Flash-Next arms of s3/ take 4096
 ./arm.sh d27-4k-2gL-stage  "$M" 131072 8192 64 4096 4096 0,2 layer
 ./arm.sh d27-4k-2gL-nostage "$M" 131072 8192 64 4096 4096 0,2 layer LLAMA_KV_STAGE=0
 ./arm.sh d27-4k-2gT-stage   "$M" 131072 8192 64 4096 4096 0,2 tensor LLAMA_KV_STAGE_META=1

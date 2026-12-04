@@ -493,11 +493,31 @@ model and devices can actually take, and the advice is a WARN, not part of the e
 The KV cache's VRAM cost becomes a **resident window** of the newest `W` cells; the cells below it live in
 pinned system RAM in the same VA reservation, so no kernel and no op changes.  Default off — unset, the KV
 takes the plain device buffer and the run is byte-identical to a build without the block, including its OOM.
-Nothing is copied for a spilled cell: the attention kernel reads the host mapping **in place**, so the
-per-token cost is `spilled bytes / the in-place read rate`.  That rate is **calibrated at startup** per device
+Nothing is copied for a spilled cell **that the stage does not cover**: the ring stages the leading prefix of each KV layer, and any spilled cell beyond it is still read in place, so the per-token cost of the uncovered
+remainder is `spilled bytes / the in-place read rate`.  That rate is **calibrated at startup** per device
 and both the enable line and `--fit`'s per-token estimate divide by it, never by the copy-engine rate.  The
 spill is quantised to a whole map unit per tensor, so a window whose spill is under one unit costs nothing.
 **The figures are DECODE, and the prefill side is not settled** — measure both phases on your own hardware.
+
+**The stage (on by default for a windowed run).**  A windowed cache keeps a **pinned host mirror** of the spilled
+prefix and copies one KV layer's leading prefix into a small device **ring** one layer ahead, so the attention
+kernel reads a device-resident copy instead of the host mapping.  It is what makes a window worth taking at depth:
+on the dense 27B at 63 k it reads **24.7 t/s staged against 15.3 in place** on an x16 card (+61 %, 88 % of
+resident) and **12.5 against 9.4** on the 3-device x8 box.  It is selected **iff the graph owes no all-reduce** —
+a single GPU or a `-sm layer` split.  On a **row (`-sm tensor`) split** the KV is split by row, so every card
+reads its own slice of the spill **in place, in parallel, already overlapping the kernel**; the stage is a
+measured loss there (−15 % at 63 k, −24 % at a wide window) and declines with one INFO line naming the reason.
+A 1-device `-sm tensor` is not a row split (no all-reduce) and keeps the stage.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_KV_STAGE_SLOTS` | **`2`** (1..8) | tuning | Ring depth: how many KV layers' staged prefixes the device holds at once.  Measured flat at 2/4/8 — the fill is link-bound, not pipeline-bound — so raise it only on an experiment |
+| `LLAMA_KV_STAGE_AHEAD` | **`1`** (1..slots−1) | tuning | How many KV layers ahead the fill is issued.  1 is the point of the mechanism (one layer's compute hides one layer's fill); more only adds slots for no measured gain |
+
+**A windowed run also implies `LLAMA_LOAD_ANON_MLOCK=1`** (the loader's own anon `mmap`+THP+`mlock` staging path):
+without it a non-mapped `--load-mode` (`dio`/`mlock`/`none`) destroys the stage's win — 9.4 t/s against 14.3 on
+the 3-device x8 box, the same 0.66 ratio the x16 box reads — because the loss was the loader's host staging, not
+the ring.  It is scoped to a windowed run and an explicit value always wins; see `DIAGNOSTIC.md` §17.0.
 
 | variable | default | class | what it does |
 |---|---|---|---|

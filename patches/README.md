@@ -72,9 +72,9 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +718 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +5973 / −69 | 16 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +4031 | 17 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext` | +15892 / −1013 | 162 | old 09 13 %, 12 30 %, 00 24 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext` | +17182 / −84 | 168 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +1519 / −81 | 9 | old 02 43 %, 13 31 % |
-| `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring | +5453 / −1314 | 25 | old 14 39 %, 12 22 % |
+| `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +6906 / −82 | 42 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +780 | 3 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking | +2180 / −63 | 97 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface, the two catalogues and the three generated docs | +530 / −47 | 7 | old 12 6 %, 03 8 % |
@@ -805,7 +805,7 @@ classes and both splits, the kill switches, text on MoE/dense/control, prefill-l
 `Co-authored-by` in this block's message).
 
 ### `0012` — F5 · the model/loader/graph/context seams
-*+15992 / −1039 · 162 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+*+17182 / −84 · 168 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -859,6 +859,18 @@ rollback depth moved the model's own row-0 logits by up to 16 and `gate-spec-gdn
 failed (`GREEDY-PURITY.md` §117, `TODO` #423 closed).  The unarmed path is safe by construction (its store's source is
 `conv_input`) and the fused conv does its read and its write in one kernel; nothing there changed.
 
+**r421 — the loader's own staging path (`LLAMA_LOAD_ANON_MLOCK`).**  A non-mapped `--load-mode`
+(`dio`/`mlock`/`none`) used to read weights through the loader's per-tensor `malloc` staging block / driver upload
+ring, and that host staging cost the windowed KV's staged transport its whole win (9.4 against 14.3 t/s on the
+3-device x8 box; 16.5 against 24.7 on the x16 box — the same 0.66 ratio both boxes).  The loader can now read a
+non-mmap mode into buffers **it owns**: page-aligned anon `mmap` + `MADV_HUGEPAGE` + `mlock`, uploaded
+synchronously.  It is **implied by a windowed run** and by nothing else — `common_init_from_params()` sets it when
+`--kv-window != 0` (or the `LLAMA_KV_RESIDENT_CELLS` alias) and the user has not, so a non-windowed run loads
+through exactly the path that shipped before, and an explicit `0`/`1` wins.  Measured on this box: every
+`--load-mode` reads 24.7 t/s on the staged 63 k arm with one text (`d9abefe5f103`, equal to the pre-arm tree) and
+the copy overlap returns to 86.5 % from 62.7 %.  The **wider** host-allocation policy (owning the pages *and*
+keeping the async upload ring) is `wip/host-memory-unification/` — opened, assessed, **not** activated here.
+
 **Gate** `gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`,
 `gate-gather-mask.sh` (r407: the bitmap's memory type and the used test's answer-neutrality), `gate-kv-residency.sh`,
 `check-offline-tests.sh` (whose `test-recurrent-state-depth` Phase C is the moved-cell bound's only oracle; it needs
@@ -893,7 +905,7 @@ the MTP target's h-rows default to the host readback — the device path is opt-
 realignment, issue #272).
 
 ### `0014` — F6 · the streamed KV
-*+5453 / −1314 · 25 files · absorbed r382 14 (39 %), 12 (22 %)*
+*+6906 / −82 · 42 files · absorbed r382 14 (39 %), 12 (22 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -919,6 +931,32 @@ an enabled TYPE, so a target whose drafter was never attached still ran its recu
 chunked-GDN kernel + one snapshot per token) — it now answers 0 unless `has_aux()`, measured 31.9 -> 33.1 t/s against
 the 33.2 specless arm for `--spec-type draft-dflash2` with no `-md`, with every arm that does attach unchanged
 (acceptance and text identical).  `INVARIANTS.md` r406.  Credit @martino2k6.
+
+**Notes (cont., r421 — the stage: the overlapped read of the window's spill).**  A windowed cache used to read its
+spilled prefix IN PLACE over PCIe on every step, unhidden — which is the whole of its cost.  The block now keeps a
+**pinned host mirror** of the spill and copies one KV layer's leading prefix into a **per-device ring** one layer
+ahead (`LLAMA_KV_STAGE_SLOTS` = 2, `_AHEAD` = 1), and the FA launcher hands the kernel the staged prefix, so its row
+fetch is a device read.  The mirror is `thp`-shaped (anon `mmap` + `MADV_HUGEPAGE` + `mlock` + `hipHostRegister`)
+because a `cuMemCreate(HOST)` mapping is the one host object here that cannot be prefetched concurrently
+(30.3 GB/s under compute against 55.7 for this shape); the ring costs `2 x per-layer streamed bytes` of VRAM.
+**It is selected iff the graph owes NO all-reduce** — the KV buffer is not a Meta buffer, i.e. a single GPU or a
+`-sm layer` split.  A row (`-sm tensor`) split reads its spill in place on every card in parallel and already
+overlaps the kernel, so the stage is a measured LOSS there (−15 % at W 8192, −24 % at W 32768, −9 % on a QSA shape),
+invariant across ring depth, mirror pinning, the address alias and all five all-reduce arms — so the rule is on the
+AR, not on the split-mode enum (four spellings exist, and a 1-device `-sm tensor` creates no Meta KV and keeps the
+stage).  Where it applies: dense 27B at 63 k reads **15.3 -> 24.7 t/s** on an x16 card (+61 %, 88 % of resident),
+**9.4 -> 12.5** at 2 devices and **7.8 -> 11.8** at 3 on the x8 box; text-neutral and exact (`LLAMA_KV_STAGE=0` is
+KLD 0.000000 at one device and at three, and one text `b9fb42a81e6f` reads on every arm).  Two multi-device defects
+found and fixed on the way: the fill/wait diagnostic **event sets were process-global** (HIP events are per device,
+so every >=2-device staged run aborted on `invalid resource handle`) and the per-cache layer registry was keyed by
+the cache alone (one key measured `staged 132/176` and 11.0 against 12.5 t/s at 2 devices, 8.9 against 11.8 at 3).
+Also corrected: the window's cost message divided the WHOLE spill by the link rate, which overstates a cache with an
+indexer — its attention reaches at most `indexer_top_k` entries per step — by an order of magnitude; it now reports
+the attended subset it actually reads.  **Not shipped**, both measured and both rejected (maintainer, 2026-12-04):
+the tensor-split per-child fan-out (exact, and a loss everywhere an AR is active) and a two-span prefill convert
+that read the ring (−0.05 %/−0.1 %, a wash).  A windowed run also **implies `LLAMA_LOAD_ANON_MLOCK=1`** (block
+`0012`): without it a non-mapped `--load-mode` destroys the win (9.4 against 14.3 t/s on the x8 box, the same 0.66
+ratio the x16 box reads), because the loss was the loader's host staging and not the ring.
 
 **Notes** all three streamed-KV features are **opt-in and default OFF** since r247 — they are fittability features
 that cost decode where the KV fits, so a default run carries no placement decision.  The pool's residency claims

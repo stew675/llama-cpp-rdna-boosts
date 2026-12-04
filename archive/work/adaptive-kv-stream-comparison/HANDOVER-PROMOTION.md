@@ -1,3 +1,31 @@
+# HANDOVER → PROMOTION (block `0014`, release **r421**) — **SHIPPED; read this addendum first**
+
+> **PROMOTION ADDENDUM (2026-12-04, r421).**  Everything below was written before the cut.  What actually shipped:
+>
+> * **Release `v18-81a22ceb7-r421`**, default apply **18 official + `0300` + `0301` = 20 patches**, rung tree
+>   `5f69677874748ab1…`, fork tip `f06ae95414ed9d79…`.  The promotion was re-cut onto **r420** (which shipped
+>   `0301`, the Qwen4 model family, while this was in flight): the two amended blocks were re-applied on that set,
+>   and the §0 numbers below (patch sha256, tree, "18 files, +1952/−37") are the **r419-era** ones — the shipped
+>   artifact is the stripped tree described here, re-cut, at tip `f06ae95414ed9d79…`.
+> * **D2 = do NOT ship the tensor-split fan-out** (exact, and a measured loss wherever an all-reduce is active; the
+>   AR rule makes it dead code), **D3 = do NOT ship S3-b** (−0.05 %/−0.1 %, a wash), **D4 = the window's cost
+>   message is fixed** (it now divides by the attended subset, `min(tail, indexer_top_k)`).  D1 shipped as
+>   specified: the loader's `LLAMA_LOAD_ANON_MLOCK` path in **block `0012`**, implied by a windowed run only.
+> * Stripped before the cut: `LLAMA_KV_STAGE_META_TRY`, the `begin` range-scan probe, the fan-out with its
+>   `ggml_backend_meta_buffer_n_bufs` export, and S3-b with `LLAMA_KV_STAGE_PREFILL`.
+> * The block split: the loader half is **`0012`** (`src/llama-model-loader.cpp`), the stage is **`0014`** (16 files,
+>   including `common/common.cpp`'s windowed-run implication and the shared `V_h2`/`fattn_kv_stage_t` lines the FA
+>   kernels need before the code that reads them).
+> * Gates and their results are in `WORKLOG.md` **261204.001** (the r421 entry): validate-set GREEN, `all` build on
+>   both VMM configurations, coherence against an r420 build on three arms, prefill-logits 0.000000 at one and three
+>   devices (default and windowed A/B), `gate-kv-residency`, `gate-kv-admit`, shlib-symbols 16/16 + 24/24,
+>   gen-docs, gate 47, and the mixed-KV gate — where the **fallback that could wedge a release** was found and
+>   retired (`TODO` #421).
+> * `CONTRIBUTORS.md`: no row — the design is the delivery's own; the study this campaign compared against is not
+>   code.  `wip/host-memory-unification/` stays open and unactivated.
+> * The Flash-Next 3-device prefill instability (§3) was **documented, not fixed**: no release note quotes an FM
+>   multi-GPU prefill rate, and no `TODO` was opened (the maintainer's ruling).
+
 # HANDOVER → PROMOTION (block `0014`, release r420)
 
 **One line:** promote the overlapped KV stage into the delivery, amending block `0014` (+ possibly `0012`, see
@@ -22,7 +50,7 @@ Read in this order: this file → [`gpu-multi/README.md`](gpu-multi/README.md) (
 
 **D1 — block boundary, the loader half.**  The stage's transport win collapses under a non-mapped load mode
 (`-lm dio`/`mlock`/`none`) *without* `LLAMA_LOAD_ANON_MLOCK`, the loader adapter that `PROGRESS.md` §S3.9 built
-and that was split into [`../host-memory-unification/`](../host-memory-unification/README.md) (measured on this
+and that was split into [`../host-memory-unification/`](../../../wip/host-memory-unification/README.md) (measured on this
 box: mapped family 14.3 t/s, `dio` **9.4**, `dio` + adapter 14.3 — ratio 0.66, the same as the 1-GPU box's 0.67).
 Options: **(a)** promote both (a block `0012` change, i.e. two campaigns land together), **(b)** promote `0014`
 only and ship a WARN/DIAGNOSTIC row saying a staged window needs the mapped load family, **(c)** hold until the
@@ -106,7 +134,7 @@ sessions of record that `main` does not have: 29 commits, 175 files.  What is an
 
 | | on `origin/main`? |
 |---|---|
-| `wip/adaptive-kv-stream-comparison/` (the directory, `DESIGN-overlapped-kv.md`, `README.md`) | **yes** — session 1 landed before the divergence |
+| `archive/work/adaptive-kv-stream-comparison/` (the directory, `DESIGN-overlapped-kv.md`, `README.md`) | **yes** — session 1 landed before the divergence |
 | sessions 2-5 (`PROGRESS.md` §S2-S4, `HANDOVER*`, the re-cut travel patch) | **no** — 24 of the 29 commits |
 | the harnesses `s3/`, `lm/`, `probes/`, `gpu-multi/` | **no** |
 | `wip/host-memory-unification/` (the whole campaign) | **no** — entirely new to `main` |
@@ -129,7 +157,7 @@ overlap with the branch is **exactly one file: `wip/CAMPAIGNS.md`** — so:
    that the loader adapter shipped (it did not — see D1).
 
 **At promotion time (Track A), the record moves, it does not linger.**  When block `0014` carries the stage, the
-no-stub rule applies: `wip/adaptive-kv-stream-comparison/` moves **whole** to
+no-stub rule applies: `archive/work/adaptive-kv-stream-comparison/` moves **whole** to
 `archive/work/adaptive-kv-stream-comparison/` (records *and* the harnesses — `gpu-multi/`, `s3/`, `lm/`, `probes/`,
 the travel patch), its `wip/CAMPAIGNS.md` row is deleted and an `archive/work/` entry is added, and the dated
 records' `wip/...` paths are fixed to the new location (a `wip/` path in an old record is a historical location —

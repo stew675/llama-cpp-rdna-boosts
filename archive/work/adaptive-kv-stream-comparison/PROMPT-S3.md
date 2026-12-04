@@ -10,12 +10,12 @@ prefill.**
 
 **Read first, in this order, and do not re-derive what they settle:**
 
-1. `wip/adaptive-kv-stream-comparison/HANDOVER-S3.md` — the brief: the state you inherit, why the design's S3
+1. `archive/work/adaptive-kv-stream-comparison/HANDOVER-S3.md` — the brief: the state you inherit, why the design's S3
    assumption ("nothing new is needed") is wrong, the six measured Flash-Next prefill points that reframe the
    problem, the plan in order, the gates, and the code hooks with file:line.
-2. `wip/adaptive-kv-stream-comparison/PROGRESS.md` — the record of S0-S2: every arm, the two corrections (the
+2. `archive/work/adaptive-kv-stream-comparison/PROGRESS.md` — the record of S0-S2: every arm, the two corrections (the
    `-sm tensor` arm is single-device; `patches/`/`release.json`/`TODO.md` untouched), and the travel kit.
-3. `wip/adaptive-kv-stream-comparison/DESIGN-overlapped-kv.md` §4 S3, §6 (the correctness contract) and §7 (the
+3. `archive/work/adaptive-kv-stream-comparison/DESIGN-overlapped-kv.md` §4 S3, §6 (the correctness contract) and §7 (the
    ladder) — the contract S3 is judged against.
 
 **Work tree (already prepared):**
@@ -24,7 +24,7 @@ prefill.**
 * fork tree `~/llama.cpp`, branch **`wip/adaptive-kv-stage`**: three commits (S0, S1, S2 + a memset removal) on
   the r412 tip `7a1ca31e1`.  Build with `~/bin/build-llama-rocm` → `build-rocm` (ROCm 10.2, gfx1201).
 * the whole feature also travels as one file:
-  `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch`.
+  `archive/work/adaptive-kv-stream-comparison/overlapped-kv-stage.patch`.
 * **Do not touch `main`, do not touch `rdna-boosts`, do not push anything except this delivery repo's
   `wip/adaptive-kv-stage` branch, do not edit `TODO.md`/`patches/`/`release.json`.**  No block `0014` amendment:
   the campaign is tracked in `wip/CAMPAIGNS.md`, and promotion is a later decision.
@@ -74,7 +74,7 @@ listed — this box cannot reach them.
 
 **Report to me before committing anything delivery-affecting**, and report S3's prefill numbers with the census
 before proposing anything about promotion.  Commit freely on the two `wip/adaptive-kv-stage` branches as you go,
-regenerate `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` whenever the fork changes, and keep its
+regenerate `archive/work/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` whenever the fork changes, and keep its
 sha256/tree current in `PROGRESS.md`.
 
 Start by reading the three documents, then confirm the plan back to me in a few lines plus anything you think

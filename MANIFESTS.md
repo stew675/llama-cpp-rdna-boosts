@@ -1295,6 +1295,12 @@ in CI.  The model-level gates are manual:
     Required for any change to `server_slot_sched::admit`/`select`, `kv_admit_ok`/`kv_admit_cells`,
     `LLAMA_SERVER_KV_ADMIT[_RESERVE]`, `kv_full_check`, `LLAMA_SERVER_KV_FULL_STOP`, the `n_batch_fill` cap in the
     prompt pass, the wake logic in `update_slots`, or `server_queue::take_deferred_tasks`.
+    **And the artifact's own gate must run on a build that can EXERCISE it** (r421): `gate-mixed-kv.sh` reads the
+    target build's `GGML_CUDA_FA_QUANTS` and **refuses (exit 2)** one that does not compile `q8_0-q4_0`/`q8_0-q5_0`/
+    `q8_0-q5_1` (`EXTRA_CMAKE_FLAGS=...`, `build-rocm-fa12`), printing the command.  With the delivery default (the nine
+    diagonal pairs) the artifact now refuses the mixed pair -- the op takes the CPU backend -- so every arm there is
+    vacuous, and before r421 that configuration reached a staging fallback that aborted with
+    `HSA_STATUS_ERROR_MEMORY_FAULT` and could wedge the process (`TODO` #421, retired; `optional/mixed-kv/README.md`).
 47. **An optional artifact's tree must BUILD, not only apply** (r367, `optional/mixed-kv` `0101`, GitHub issue #371) --
     `scripts/gate-optional-build.sh`.  `validate-set.sh` check 8 proves every `optional/*/01xx-*.patch` still applies
     strictly and produces `release.json.optional`/`.optional_tree`, but **nothing compiled an optional-applied tree**:

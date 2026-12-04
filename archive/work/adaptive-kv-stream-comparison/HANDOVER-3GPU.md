@@ -20,7 +20,7 @@
 > (it is the cheapest thing here and it validates the box), but expect it to reproduce, not to refute.
 >
 > **The wider question this campaign uncovered is NOT yours — it is
-> [`../host-memory-unification/`](../host-memory-unification/README.md)** (the maintainer split it off
+> [`../host-memory-unification/`](../../../wip/host-memory-unification/README.md)** (the maintainer split it off
 > 2026-12-03): one unified host-side allocation policy, the loader's async upload kept, the census of remaining
 > `hipHostMalloc` users.  Your loader dependency is satisfied by the arm as it stands; do not expand it here.
 >
@@ -38,7 +38,7 @@ landed), then `DESIGN-overlapped-kv.md` §2 (the mechanism), §6 (the correctnes
 |---|---|
 | delivery repo | `~/llama-cpp-rdna-boosts`, branch **`wip/adaptive-kv-stage`** (pushed) |
 | fork tree | `~/llama.cpp`, branch **`wip/adaptive-kv-stage`** at **r419** (`e5406151c`), **ONE commit** `498a21896` (S0 … S3.9 squashed 2026-12-03; the phase record is `PROGRESS.md`) |
-| travel patch | `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature as one diff, cut against **r419**'s tree; sha256 `3149a30f…`, 133 032 bytes, 16 files `+1779 / −36`, produces tree `c932b8ff74…` (verified by worktree apply; the sha is unchanged from the r418 cut because r418→r419 moved no file this diff touches, only the base moved).  Re-read sha256/tree from the *Travel kit* table and from the file itself |
+| travel patch | `archive/work/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` — the whole feature as one diff, cut against **r419**'s tree; sha256 `3149a30f…`, 133 032 bytes, 16 files `+1779 / −36`, produces tree `c932b8ff74…` (verified by worktree apply; the sha is unchanged from the r418 cut because r418→r419 moved no file this diff touches, only the base moved).  Re-read sha256/tree from the *Travel kit* table and from the file itself |
 | r419 smoke | 24.7 t/s staged in `-lm mmap` and 24.7 in `-lm none` + `LLAMA_LOAD_ANON_MLOCK=1`, one text `sha=d9abefe5f103`, on a clean build of the r419 tree |
 | loader precondition | **`LLAMA_LOAD_ANON_MLOCK=1`** (or `-lm mmap`).  The arm is an env opt-in on this branch, so a `-lm dio`/`none`/`mlock` arm *without* it reads the crippled 16.5 t/s and that is the old defect, not a regression (`PROGRESS.md` §S3.9) |
 | nothing shipped | `patches/`, `release.json`, `TODO.md`, `rdna-boosts-all.patch` are untouched and **block `0014` is not amended**. Promotion is a maintainer decision and it is *not* taken yet |
@@ -123,7 +123,7 @@ above).  Each passes on `bad 0` from `LLAMA_KV_STAGE_VERIFY=1` plus text identic
 cd ~/llama.cpp && ~/bin/build-llama-rocm
 
 # the harness: one arm, one process, every pin applied (see s3/README.md for why each one matters)
-cd ~/llama-cpp-rdna-boosts/wip/adaptive-kv-stream-comparison/s3
+cd ~/llama-cpp-rdna-boosts/archive/work/adaptive-kv-stream-comparison/s3
 P12=~/.cache/rdna-boosts/s3prompts/prose12.txt      # 63 015 tokens; prose26 = 136 k
 MODEL=/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   CTX=131072 UB=4096 B=4096 WINDOW=8192 HIP_VISIBLE_DEVICES=0,1,2 \

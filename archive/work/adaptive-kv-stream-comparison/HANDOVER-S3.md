@@ -10,7 +10,7 @@ design decisions or re-measure S2’s numbers.
 |---|---|
 | delivery repo | `~/llama-cpp-rdna-boosts`, branch **`wip/adaptive-kv-stage`**, pushed to `origin` |
 | fork tree | `~/llama.cpp`, branch **`wip/adaptive-kv-stage`** — S0 + S1 + S2 are three commits on top of the r412 tip `7a1ca31e1` |
-| the whole feature, as one file | `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` (see *Travel kit* in `PROGRESS.md` for its sha256 and the tree it produces; it applies cleanly to a clean r412 base) |
+| the whole feature, as one file | `archive/work/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` (see *Travel kit* in `PROGRESS.md` for its sha256 and the tree it produces; it applies cleanly to a clean r412 base) |
 | build | `~/bin/build-llama-rocm` → `build-rocm` (ROCm 10.2, gfx1201); a `GGML_HIP_NO_VMM=ON` tree lives in `build-rocm-novmm` |
 | this box | **ONE** R9700.  There is no second/third device: a `-sm tensor` arm here is a single-device split (see the correction in `PROGRESS.md`) |
 | `main` | clean; `patches/`, `release.json`, `TODO.md`, `rdna-boosts-all.patch` are **untouched**, and block `0014` is **not** amended |
@@ -136,7 +136,7 @@ the pool arm, `gate-kv-residency.sh`, and the 21 k depth point.
 * `prompts/prose-rdna-boosts.txt` × 1 / 4 / 12 / 26 = 5.2 k / 21 k / 63 k / 136 k tokens through this model’s
   tokenizer; a shipped prompt is never edited in place.
 * Commit on `wip/adaptive-kv-stage` in **both** trees as you go; regenerate
-  `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` whenever the fork changes (`git diff 7a1ca31e1
+  `archive/work/adaptive-kv-stream-comparison/overlapped-kv-stage.patch` whenever the fork changes (`git diff 7a1ca31e1
   HEAD`), and update its sha256/tree in `PROGRESS.md`.
 * **Report findings before any delivery-affecting change**, and do not propose a block amendment: block `0014` is
   the eventual target, and the promotion decision is the maintainer’s, taken after the multi-GPU work.

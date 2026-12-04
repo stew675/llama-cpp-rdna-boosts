@@ -6,7 +6,7 @@ and each of them was added because an arm was wrong without it.
 
 ```bash
 # one arm, one process, ~1-3 min.  Never two at once (AGENTS.md rule 7).
-cd wip/adaptive-kv-stream-comparison/s3
+cd archive/work/adaptive-kv-stream-comparison/s3
 P12=~/.cache/rdna-boosts/s3prompts/prose12.txt          # 63 015 tokens (prose-rdna-boosts.txt x 12)
 CTX=131072 UB=4096 B=4096 WINDOW=8192 ./run.sh arm-name "$P12" 2000
 # WINDOW=0 is the resident control; WINDOW=<cells> the windowed arm.  MODEL/CTX/NCMOE/LME are env too.

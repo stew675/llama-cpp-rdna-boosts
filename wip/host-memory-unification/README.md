@@ -4,7 +4,7 @@
 (`hipHostMalloc`), a `malloc`'d CPU-buft staging block, an anonymous `mmap` + `MADV_HUGEPAGE` + `mlock` range
 registered with `hipHostRegister`, and a VMM `cuMemCreate(HOST)` mapping — and the choice of shape has been
 measured to change **decode throughput by 50 %** on a path that never touches those buffers
-(`wip/adaptive-kv-stream-comparison` `PROGRESS.md` §S3.9).  This campaign makes the shape a **first-class,
+(`archive/work/adaptive-kv-stream-comparison` `PROGRESS.md` §S3.9).  This campaign makes the shape a **first-class,
 single allocator**, so that a caller asks for "host memory the device can read" and gets one policy; the only
 variable left is the *disk → RAM transport*.
 
@@ -19,18 +19,18 @@ The `adaptive-kv-stream-comparison` campaign found that its staged-window decode
 destroyed in the load modes that pair with the model being read into host buffers rather than mapped (16.5 t/s),
 and that the *entire* difference was the loader's host staging allocation — not the ring, not the attention read,
 not the load mode as a name.  With a 40-line arm (`LLAMA_LOAD_ANON_MLOCK`, in
-`wip/adaptive-kv-stream-comparison`'s fork tip) every load mode reads 24.7 t/s and the copy engine's overlap with
+`archive/work/adaptive-kv-stream-comparison`'s fork tip) every load mode reads 24.7 t/s and the copy engine's overlap with
 compute returns from 62.7 % to 86.5 %.
 
 Read, in this order, and do not re-derive:
 
-1. `../adaptive-kv-stream-comparison/PROGRESS.md` **§S3.9** — the load-mode matrix (7 modes), the exactness
+1. `../../archive/work/adaptive-kv-stream-comparison/PROGRESS.md` **§S3.9** — the load-mode matrix (7 modes), the exactness
    hashes, the overlap measurement, and the list of what is **not** established.
-2. `../adaptive-kv-stream-comparison/PROGRESS.md` §S3.7 and §S3.8 — the two passes that localised it: which
+2. `../../archive/work/adaptive-kv-stream-comparison/PROGRESS.md` §S3.7 and §S3.8 — the two passes that localised it: which
    premises are already excluded (the model buffers' placement via `LLAMA_DEVICE_INPUT=1`; the process's whole
    page fingerprint: RSS / `VmLck` / `VmPin` / THP / GTT / VRAM) and the engine-level instrument
-   (`../adaptive-kv-stream-comparison/lm/overlap.py`).
-3. `../adaptive-kv-stream-comparison/HANDOVER-LOADMODE.md` — the ladder as it was briefed, and the maintainer's
+   (`../../archive/work/adaptive-kv-stream-comparison/lm/overlap.py`).
+3. `../../archive/work/adaptive-kv-stream-comparison/HANDOVER-LOADMODE.md` — the ladder as it was briefed, and the maintainer's
    decision that the wider question is **its own campaign** (2026-12-03), with this campaign's arm as the seed.
 
 **The seed implementation is not the design.**  It is the smallest change that proved the lever: the non-mmap
@@ -101,7 +101,7 @@ source campaign before the pins were right.  Reuse, do not re-invent:
 
 ```bash
 # the harness the finding was made with: one arm, one process, /proc + sysfs sampling
-cd ~/llama-cpp-rdna-boosts/wip/adaptive-kv-stream-comparison/lm
+cd ~/llama-cpp-rdna-boosts/archive/work/adaptive-kv-stream-comparison/lm
 ./probe.sh <name> -lm none            # + LLAMA_LOAD_ANON_MLOCK=1 for the arm
 python3 overlap.py <kernel.csv> <copy.csv>    # the engine-level point: 86 % hidden or it is not fixed
 ```

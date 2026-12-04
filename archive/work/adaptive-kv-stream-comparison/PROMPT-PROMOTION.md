@@ -6,15 +6,15 @@ Paste the block below as the first message of a fresh session in `~/llama-cpp-rd
 
 Promote the overlapped KV stage campaign into the delivery (release **r420**) and land its record on `main`.
 
-**Read first, in this order:** `wip/adaptive-kv-stream-comparison/HANDOVER-PROMOTION.md` (the brief — state,
-decisions, what to strip, owed gates, cut/release order), then `wip/adaptive-kv-stream-comparison/gpu-multi/README.md`
+**Read first, in this order:** `archive/work/adaptive-kv-stream-comparison/HANDOVER-PROMOTION.md` (the brief — state,
+decisions, what to strip, owed gates, cut/release order), then `archive/work/adaptive-kv-stream-comparison/gpu-multi/README.md`
 (the multi-GPU record and the selection rule), then `PROGRESS.md` §S2-S4, then `AGENTS.md` (*Before you change
 anything*, *Report findings before shipping*, *Pushing policy*) and `MANIFESTS.md` → *Release gates*.
 
 **State, verified 2026-12-04** (re-verify before acting, cheaply):
 - fork `~/llama.cpp`: branch `wip/adaptive-kv-stage`, one commit `efb76c06f` on the r419 tip `e5406151c`, clean;
   `git diff e5406151c HEAD | sha256sum` must be `2d1cad73db67ec3a…`, which is
-  `wip/adaptive-kv-stream-comparison/overlapped-kv-stage.patch`; that patch's tree is `6d133374c9b4…`.
+  `archive/work/adaptive-kv-stream-comparison/overlapped-kv-stage.patch`; that patch's tree is `6d133374c9b4…`.
 - delivery repo: branch `wip/adaptive-kv-stage`, clean, **29+ commits ahead / 5 behind** `origin/main`; main's
   release is `v18-81a22ceb7-r419`; the campaign is cut against that same r419.
 

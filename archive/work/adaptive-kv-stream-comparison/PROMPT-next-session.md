@@ -7,12 +7,12 @@ delivery repo).  Session 1 designed the mechanism and measured the substrate; **
 
 **Read first, in this order, and do not re-derive what they settle:**
 
-1. `wip/adaptive-kv-stream-comparison/HANDOVER.md` — the brief: state, build order, the six things most likely to
+1. `archive/work/adaptive-kv-stream-comparison/HANDOVER.md` — the brief: state, build order, the six things most likely to
    go wrong, and the exact code hooks (with file:line).
-2. `wip/adaptive-kv-stream-comparison/DESIGN-overlapped-kv.md` — §0 the decisions, §1 the measurements that force
+2. `archive/work/adaptive-kv-stream-comparison/DESIGN-overlapped-kv.md` — §0 the decisions, §1 the measurements that force
    them, §2 the mechanism (incl. §2.3 graph capture), §4 the phase plan, **§6 the correctness contract, §7 the
    per-phase correctness/coherence ladder**.
-3. `wip/adaptive-kv-stream-comparison/README.md` §4 — the original study (context only; its §4/S2 is the brief).
+3. `archive/work/adaptive-kv-stream-comparison/README.md` §4 — the original study (context only; its §4/S2 is the brief).
 
 **Work tree (already prepared, nothing to set up):**
 

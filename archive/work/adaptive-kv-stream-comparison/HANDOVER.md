@@ -17,7 +17,7 @@ the design document names them and §1 is the measurement that picks each one.
 | delivery repo | `~/llama-cpp-rdna-boosts`, branch **`wip/adaptive-kv-stage`** (cut from `main` @ r412).  `main` is clean and must stay clean until the amendment is approved. |
 | fork tree | `~/llama.cpp`, branch **`wip/adaptive-kv-stage`** (cut from the r412 `rdna-boosts` tip `7a1ca31e1`, tree `6621312e37`).  `rdna-boosts` is pristine — do not commit on it, do not push it. |
 | build | `~/bin/build-llama-rocm` → `build-rocm` (`all` profile, ROCm 10.2).  Nothing has been changed yet, so it is up to date. |
-| campaign dir | `wip/adaptive-kv-stream-comparison/` — `README.md` (study), `DESIGN-overlapped-kv.md` (**the plan**), `probes/` (four working probes), this file. |
+| campaign dir | `archive/work/adaptive-kv-stream-comparison/` — `README.md` (study), `DESIGN-overlapped-kv.md` (**the plan**), `probes/` (four working probes), this file. |
 | git | **commit on the campaign branches only.**  The fork tree's changes stay uncommitted-or-committed on `wip/adaptive-kv-stage`, never on `rdna-boosts`. |
 | tracking | **no `TODO.md` handle, and do not take one.**  The campaign is tracked in `wip/CAMPAIGNS.md`, and `TODO.md` is left exactly as `main` has it so the two branches do not conflict; a delivery handle is taken only when the maintainer decides on the block `0014` amendment. |
 

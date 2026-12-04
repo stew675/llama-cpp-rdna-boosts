@@ -110,7 +110,37 @@ done
 [ -f "$PROMPT" ] || { echo "gate-mixed-kv: no prompt $PROMPT" >&2; exit 2; }
 
 FIRST_DEV="${DEVICE%%,*}"
-T0="$(date '+%Y-%m-%d %H:%M:%S')"
+t0="$(date '+%Y-%m-%d %H:%M:%S')"
+
+# ---- 0. the BUILD must be able to exercise the mixed pairs at all ------------
+#
+# With the default `GGML_CUDA_FA_QUANTS` (the nine diagonal pairs) the three mixed pairs are compiled OUT
+# (`-DGGML_CUDA_FA_Q8_0_Q4_0=0`), so 0101 refuses the pair (it is UNSUPPORTED, not staged) and NO arm of this
+# gate tests the feature -- a "PASS" there is vacuous and the width-purity arms fail.  Before that refusal the
+# f16-staging fallback ABORTED with `HSA_STATUS_ERROR_MEMORY_FAULT` in `dequantize_block<..., dequantize_q4_0>`
+# at head 256 on gfx1201 and the process then spun (measured 2026-12-04: 32 min at 100 % CPU).  So refuse a
+# default-quants build HERE: a vacuous PASS and a wedged run are both worse than no verdict
+# (`optional/mixed-kv/README.md`, "The build configuration this artifact needs").
+CACHE_DIR="$BUILD"
+[ -f "$CACHE_DIR/CMakeCache.txt" ] || CACHE_DIR="$(dirname "$BUILD")"
+if [ -f "$CACHE_DIR/CMakeCache.txt" ]; then
+    quants="$(sed -n 's/^GGML_CUDA_FA_QUANTS:STRING=//p' "$CACHE_DIR/CMakeCache.txt" | head -1)"
+    missing=""
+    for pair in q8_0-q4_0 q8_0-q5_0 q8_0-q5_1; do
+        case ";$quants;" in *";$pair;"*) ;; *) missing="$missing $pair" ;; esac
+    done
+    if [ -n "$missing" ]; then
+        echo "gate-mixed-kv: this build cannot exercise the mixed K/V pairs -- GGML_CUDA_FA_QUANTS lacks$missing" >&2
+        echo "  ($CACHE_DIR/CMakeCache.txt: GGML_CUDA_FA_QUANTS=$quants)" >&2
+        echo "  0101 refuses an uncompiled mixed pair (it is UNSUPPORTED, so the op takes the CPU backend), which" >&2
+        echo "  makes every arm here vacuous or failing.  Build the artifact's supported configuration instead:" >&2
+        echo "    EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_0;q8_0-q5_1' \\" >&2
+        echo "      BUILD_DIR=build-rocm-fa12 ~/bin/build-llama-rocm" >&2
+        echo "    BUILD=<that build dir> $0" >&2
+        exit 2
+    fi
+fi
+
 FAIL=0
 CHECKS=0
 SKIPPED=0
@@ -223,7 +253,7 @@ fi
 
 # ---- 5. the kernel journal ---------------------------------------------------
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
-    if "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$T0" --quiet; then
+    if "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$t0" --quiet; then
         pass "kernel journal clean since $T0"
     else
         fail "kernel journal reports a GPU fault since $T0"

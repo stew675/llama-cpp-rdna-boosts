@@ -18,6 +18,14 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
   check 8 on every run).  A mechanical re-cut: r417 replaced the GDN rollback engine (`TODO` #401), which this
   artifact's FA tile hunks do not touch.  `scripts/gate-mixed-kv.sh` and gate 47 were **not** re-run on this cut (the
   artifact's files are untouched by r417); their r411 PASS carries until the next promotion attempt.
+* **r421 re-cut verification (current)**: applies strictly at the **r421** default tree
+  `5f69677874748ab159a062e4f8be76e23220766b` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
+  tip `f06ae95414ed9d79`), sha256 `8991f9c39b88dcc7ca33f9f70f483b61fb927eb0644320a651ad0d0704b6aa58`, producing tree
+  `c87a2e8a763548eb2ea1dd238ad4eee6f7096d87` alone and `f0cfc40d72c60a9bc4d585f36d91d064abcc208f` cumulative with
+  `0100` (`scripts/validate-set.sh` check 8 and `gate-optional-build.sh` PASS on both).  **This cut changes the
+  artifact's behaviour for an UNCOMPILED pair** (see the section below): it is now REFUSED (the op takes the CPU
+  backend) instead of staged, and the staging fallback that faulted is deleted.  `gate-mixed-kv.sh` reads **14/14
+  PASS** on `build-rocm-fa12` (7693/7693 op arms) and now **refuses** a default-quants build (exit 2).
 * **r411 re-cut verification**: applies strictly at the **r411** default tree
   `376f078e60a619e32eb4d1b6763802548c5d11c8` (18 official blocks `0000`-`0017` + temporary `0300`, default tip
   `a1ae66544`, base `81a22ceb7`), sha256 `4c20d776140dd9c8d1568f1cb5ef6d376ec4b901c089ca1e9069a1dc87fd120a`,
@@ -60,14 +68,17 @@ That is `build-rocm-fa12` in the release record, and it is the only config on wh
 anything (`INVARIANTS.md` r400, "the 0101 guard's `tile_type_op` F16 override").  The reachability predicate reads
 the **kernel's** type pair (after `tile_type_op`), not the cache's `type_V`.
 
-**Do not run this gate on a default-quants build and read the result as evidence either way (measured at r411).**
-With the mixed pairs uncompiled, `test-backend-ops -o FLASH_ATTN_EXT` reaches the f16-staging fallback
-(`no FlashAttention tile instance compiled for the mixed K/V pair q8_0-q4_0, staging both operands to f16 instead`) and
-**aborts with `HSA_STATUS_ERROR_MEMORY_FAULT`** in `dequantize_block<..., dequantize_q4_0>` at head 256 on gfx1201.
-That is a defect in the staging fallback for a pair with no compiled instance, not a property of this artifact or of the
-released default set (which never compiles, and never reaches, a mixed pair); it reproduces on the r409 tag's tree and is
-filed as **`TODO` #421**.  On the `fa12` config above the same gate reads **14/14 PASS** (op arms 7745/7745 in all
-three settings).
+**A default-quants build is now REFUSED by the gate (arm 0), and that is the fix for `TODO` #421 (retired at r421).**
+Before r421 the uncompiled pair reached the f16-staging fallback and **aborted with
+`HSA_STATUS_ERROR_MEMORY_FAULT`** in `dequantize_block<..., dequantize_q4_0>` at head 256 on gfx1201 -- and the process
+could then spin (32 min at 100 % CPU, measured), so a release could read a vacuous pass or hang.  Since r421:
+`ggml_cuda_fattn_tile_kv_mixed_ok()` requires the pair's instance to be **compiled**
+(`GGML_CUDA_FA_Q8_0_Q4_0 != 0` ..., from `GGML_CUDA_FA_QUANTS`), `ggml_cuda_flash_attn_ext_supported()` refuses an
+uncompiled mixed pair so the op takes the **CPU backend** (`test-backend-ops` prints `not supported [ROCm0]`, and the
+op matrix passes 7693/7693 with no fault), and the staging fallback itself is **deleted** (an unreachable
+`GGML_ABORT` remains as a guard).  `GGML_CUDA_FA_KV_MIXED=0` therefore declines the pair to the CPU rather than staging
+it.  `scripts/gate-mixed-kv.sh` reads the build's `CMakeCache.txt` and exits 2 with the command above when the pairs
+are not compiled.  On the `fa12` config the gate reads **14/14 PASS** (7693/7693 op arms in all three settings).
 * **r376 re-cut verification (current)**: applies strictly at the r376 default tree
   `223fbb80b1f2340b9bac698f5da8820d29d8f8f8` (18 official blocks `0000`-`0017` + temporary `0300`, default tip `01eb98010`), sha256
   `01eeeb6dffb768beb5dcdb81ffa3dfbae1e20af8ed1a9834d2d335429486e70e` -- the sha moved because the exported commit id did, and the cut was REBASED rather than
