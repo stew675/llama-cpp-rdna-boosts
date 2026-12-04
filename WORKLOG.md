@@ -17,7 +17,7 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
-## 261204.007 (r424 published) -- tag, four assets, both CI runs green, the fork tip read back, and the new view-slot gate on the release tree
+## 261204.007 (r424 published) -- tag, four assets, both CI runs green, the fork tip read back, and 6/6 image tags on one digest
 
 **Published `v18-81a22ceb7-r424`** (tree `7e6c4de5edbc080c935ba50b3094b1a198f4260c`, default tip
 `d3f15dad0c00a1f0d46d40f61fda566bbc18c52a`; `rdna-boosts-all.patch` sha256
@@ -32,8 +32,11 @@ otherwise look its day up in the index.
 * **Fork branch read back**: `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
   `d3f15dad0c00a1f0d46d40f61fda566bbc18c52a` = `release.json.tip`, after `scripts/fork-refresh.sh --build --gates
   --push --yes` re-cut it from `81a22ceb7` (lease read `5cd9881e3`) and matched the tree.
-* **Container images**: published off-host by the `radiance` watcher from the tag; `scripts/build-containers.sh
-  --verify-only` is the proof, not the worker's exit status (`INVARIANTS.md`; GitHub issue #364).
+* **Container images published off-host** by the `radiance` watcher and **verified to resolve**:
+  `scripts/build-containers.sh --verify-only` reads **6/6 tags PRESENT at one digest, `sha256:ece897ba0846`** -- both
+  the release tags (`full-rocm-10.2-v18-81a22ceb7-r424`, `rocm-10.2-v18-81a22ceb7-r424`) and every moving tag
+  (`full-rocm-10.2`, `rocm-10.2`, `full-rocm-10.2-81a22ceb7`, `latest`), so the moving tags moved off r423's
+  `sha256:15a6f4e5700f`.  The verify is the proof, not the worker's exit status (GitHub issue #364).
 
 **Gate 49 (offline ctest) stays RED on exactly the two pre-existing tests** -- `test-quant-type-selection`
 (`TODO` #414) and `test-llama-context` (`TODO` #425, deterministic on this box: 148 passed / 6 failed of 154 in the
