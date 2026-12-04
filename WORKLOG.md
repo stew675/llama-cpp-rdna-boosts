@@ -18,6 +18,23 @@ otherwise look its day up in the index.
 
 
 
+
+## 261204.009 -- wip: `hc16-slot-lifetime/` opened, the campaign to fix the HC16 slot/mark lifetime and re-enable it after r425 shipped it OFF
+
+r425 (261204.008) made the HC16 marking passes read the per-device policy and set the RDNA3_5 arch row to 0, which
+stops issue #431's long-prefill corruption but gives up the measured **+6.1 % prompt eval** the old arm held.  The
+real defect -- the `DSV4_HC_PRE` consumer reading a BF16 producer slot the producer did not write for the long /
+continuation graph -- is not localised, so it is now a self-contained campaign rather than an open thread:
+[`wip/hc16-slot-lifetime/`](wip/hc16-slot-lifetime/README.md), indexed in `wip/CAMPAIGNS.md`.
+
+The handover carries the code map (`ggml-cuda.cu`'s two marking passes, `mmb.cu`'s slot/mark lifetime, `dsv4-hc.cu`'s
+consumer), the r425 measurements and bisect eliminations, a census plan for the producer/consumer/slot crossing, the
+preferred fix order (consumer fallback -> slot identity -> mark lifetime), the verification ladder that must turn
+`scripts/gate-mmb-hc16.sh` into a **positive** oracle (`=1` coherent and equal to `=0`), the ~+6.1 % measurement it
+owes, and the guardrails (the first marking block does not fire; a true no-spec run and a long one-shot prefill both
+reproduce; gfx1201 never reaches the arm).  `TODO` #427 stays open until the campaign's Step 5.  Nothing is applied
+to `patches/`; HC16 remains OFF by default.
+
 ## 261204.008 (r425) — Qwen4-35B-A3B on gfx1151: a long prefill read a run of ONE character from the first decoded token (GitHub issue #431), fixed by shipping MMB **HC16 OFF on RDNA3_5** — the two HC16 marking passes now read the per-device policy instead of a hardcoded default
 
 **The report.**  `@stew675`'s own Qwen4-35B-A3B Q8_0 `runme` on **gfx1151** (Strix Halo, 1 GPU) returned a run of `/`
