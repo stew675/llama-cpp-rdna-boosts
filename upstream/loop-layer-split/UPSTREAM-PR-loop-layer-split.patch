@@ -1,0 +1,230 @@
+From 717b3cf8cd7a07b09257054b8f35ffd3db4add8f Mon Sep 17 00:00:00 2001
+From: rdna-boosts recut <recut@local>
+Date: Fri, 4 Dec 2026 15:59:04 -0600
+Subject: [PATCH] model : the layer split places a cache slot with the weights
+ it reads
+
+A model whose architecture runs some layers more than once (inkling2_loop,
+nanbeige, metis16) gives every pass its own KV cache slot over SHARED weights:
+Inkling 2 Mini has 24 blocks with layers 6-17 run three times, so n_layer_all
+is 48 cache slots over 24 weight layers, and slots 24-47 read blocks 6-17's
+weights.
+
+load_tensors() divided those SLOTS, so a default 50:50 split of two cards put
+slots 0-23 -- every weight layer, then the output layer -- on the first card
+and the repeated passes' KV/conv state on the second: 25.6 GiB + 0.5 GiB, one
+card ran the whole model and the other sat idle, its cache read over the link.
+Measured on two identical cards (Inkling 2 Mini Q8_0, q8_0 KV): 940 / 18.7
+t/s pp2048/tg128 against 1718 / 39.4 on ONE card.
+
+Give llama_model a hook that names the layer whose weights a slot uses, resolve
+one device per placement unit (the layers that carry weights, then the output
+layer), and place each slot on the same device as its layer.  n_gpu_layers and
+tensor_split then count the weight layers, which is what llama_model_n_layer_weights()
+reports to --fit.  Every other architecture keeps layer_weights(il) == il, so
+its placement, -ngl and tensor-split are unchanged.
+---
+ common/fit.cpp      |  3 ++-
+ include/llama.h     |  4 ++++
+ src/llama-model.cpp | 58 ++++++++++++++++++++++++++++++++++-----------
+ src/llama-model.h   |  9 +++++++
+ src/models/models.h |  8 +++++++
+ 5 files changed, 67 insertions(+), 15 deletions(-)
+
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc09..47970ba3d 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -149,7 +149,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+         devs.push_back(llama_model_get_device(model, i));
+     }
+ 
+-    hp_ngl         = llama_model_n_layer(model);
++    // n_gpu_layers counts the layers that carry their own weights, not the cache slots
++    hp_ngl         = llama_model_n_layer_weights(model) - llama_model_n_layer_nextn(model);
+     if (mparams->load_mtp) {
+         hp_ngl    += llama_model_n_layer_nextn(model);
+     }
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a82b..dd025246b 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -601,6 +601,10 @@ extern "C" {
+     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
++    // the number of layers that carry their own weights, i.e. the count `n_gpu_layers` and `tensor_split`
++    // divide (the output layer is placed after them).  Equal to llama_model_n_layer for every model that
++    // visits each layer once; a model that repeats a set of layers over shared weights has more cache slots.
++    LLAMA_API int32_t llama_model_n_layer_weights(const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 3d133d19c..944accd77 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1920,32 +1920,50 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
+     }
+ 
+-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
+-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+-    auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
+-        const bool is_swa = il < n_layer_all && hparams.is_swa(il);
+-        if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
+-            LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
++    // the layer split divides the layers that carry their own weights, then the output layer.  For a model
++    // that visits each layer once these are the cache slots, so nothing moves; a model that repeats a set of
++    // layers over shared weights has more slots than weight layers (inkling2_loop: 24 blocks, 12 of them run
++    // three times, 48 slots), and counting slots hands every weight to the device that received the low half
++    const int n_layer_place = n_layer_weights();
++
++    const int i_gpu_start = std::max(n_layer_place + 1 - n_gpu_layers, 0);
++    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_place + 1);
++    auto get_layer_buft_list = [&](int ip) -> llama_model::impl::layer_dev {
++        const bool is_swa = ip < n_layer_all && hparams.is_swa(ip);
++        if (ip < i_gpu_start || (ip - i_gpu_start) >= act_gpu_layers) {
++            LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", ip, ggml_backend_dev_name(cpu_dev), is_swa);
+             return {cpu_dev, &pimpl->cpu_buft_list};
+         }
+-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
++        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(ip - i_gpu_start)/act_gpu_layers) - splits.begin();
+         auto * dev = devices.at(layer_gpu).dev;
+-        LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
++        LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", ip, ggml_backend_dev_name(dev), is_swa);
+         return {dev, &pimpl->gpu_buft_list.at(dev)};
+     };
+ 
++    // resolve every placement unit once (the output layer is the unit after the last weight layer)
++    std::vector<llama_model::impl::layer_dev> dev_place(n_layer_place + 1);
++    for (int ip = 0; ip <= n_layer_place; ++ip) {
++        dev_place[ip] = get_layer_buft_list(ip);
++    }
++
+     // assign the input layer
+     // there is very little benefit to offloading the input layer, so always keep it on the CPU
+     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+ 
+-    // assign the repeating layers to the devices according to the splits
++    // assign the repeating layers to the devices according to the splits, each cache slot with the unit
++    // whose weights it reads (see `layer_weights()`)
+     pimpl->dev_layer.resize(n_layer_all);
+     for (int il = 0; il < n_layer_all; ++il) {
+-        pimpl->dev_layer[il] = get_layer_buft_list(il);
++        const int ip = layer_weights(il);
++        pimpl->dev_layer[il] = dev_place[ip];
++        if (ip != il) {
++            LLAMA_LOG_DEBUG("load_tensors: slot %3d reads weights layer %3d on device %s\n",
++                    il, ip, ggml_backend_dev_name(dev_place[ip].dev));
++        }
+     }
+ 
+     // assign the output layer
+-    pimpl->dev_output = get_layer_buft_list(n_layer_all);
++    pimpl->dev_output = dev_place[n_layer_place];
+ 
+     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
+ 
+@@ -2107,7 +2125,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     }
+ 
+     if (llama_supports_gpu_offload()) {
+-        const int n_gpu = std::min(n_gpu_layers, n_layer_all);
++        const int n_gpu = std::min(n_gpu_layers, n_layer_place);
+ 
+         int n_repeating = n_gpu;
+         if (n_repeating > 0) {
+@@ -2116,8 +2134,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+         LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
+ 
+-        const int max_backend_supported_layers = n_layer_all + 1;
+-        const int max_offloadable_layers       = n_layer_all + 1;
++        const int max_backend_supported_layers = n_layer_place + 1;
++        const int max_offloadable_layers       = n_layer_place + 1;
+ 
+         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
+     }
+@@ -2854,6 +2872,14 @@ void llama_model::print_info() const {
+     vocab.print_info();
+ }
+ 
++int llama_model::n_layer_weights() const {
++    int n = 0;
++    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
++        n = std::max(n, layer_weights((int) il) + 1);
++    }
++    return n;
++}
++
+ ggml_backend_dev_t llama_model::dev_layer(int il) const {
+     return pimpl->dev_layer.at(il).dev;
+ }
+@@ -3709,6 +3735,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
+     return model->hparams.n_layer();
+ }
+ 
++int32_t llama_model_n_layer_weights(const llama_model * model) {
++    return model->n_layer_weights();
++}
++
+ int32_t llama_model_n_layer_nextn(const llama_model * model) {
+     return model->hparams.n_layer_nextn;
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index a1fb968b8..b13eafb0f 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1032,6 +1032,15 @@ struct llama_model {
+ 
+     void print_info() const;
+ 
++    // the layer whose weights cache slot `il` uses.  Every model that visits each layer once returns `il`;
++    // a model that repeats a set of layers (inkling2_loop, nanbeige, metis16) gives each pass its own cache
++    // slot over SHARED weights, and the layer split must place a slot with the weights it reads.
++    virtual int layer_weights(int il) const { return il; }
++
++    // the number of layer slots that carry their own weights, i.e. the placement units the layer split
++    // divides (the output layer comes after them).  `n_gpu_layers` and `tensor_split` count these.
++    int n_layer_weights() const;
++
+     ggml_backend_dev_t dev_layer(int il) const;
+     ggml_backend_dev_t dev_output() const;
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 7c0b9ca2f..db344fcbc 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -483,6 +483,9 @@ struct llama_model_nanbeige : public llama_model_base {
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
++    // the loop slots after the physical layers reuse the physical layer's weights
++    int layer_weights(int il) const override { return n_layer_phys > 0 ? il % n_layer_phys : il; }
++
+     int  n_loops = 1;
+     int  n_layer_phys = 0;
+     bool skip_loop_final_norm = false;
+@@ -1904,6 +1907,9 @@ struct llama_model_metis16 : public llama_model_base {
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
++    // the virtual layers of the later passes reuse the physical layer's weights
++    int layer_weights(int il) const override { return n_layer_phys > 0 ? il % (int) n_layer_phys : il; }
++
+     uint32_t n_pass       = 1;
+     uint32_t n_stream     = 1;
+     uint32_t n_mem        = 0;
+@@ -2720,6 +2726,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+ 
+     int n_layer_phys() const override { return n_phys; }
+     int layer_phys(int il) const;
++    // every pass after the first reuses the core layers' weights
++    int layer_weights(int il) const override { return layer_phys(il); }
+ 
+     int      n_phys     = 0;
+     uint32_t core_start = 0;
+-- 
+2.56.1
+

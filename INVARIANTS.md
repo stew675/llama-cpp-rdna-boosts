@@ -2361,3 +2361,38 @@ Established by the `archive/work/hc16-slot-lifetime/` campaign (gfx1151, Qwen4-3
 Record: this entry; the `archive/work/hc16-slot-lifetime/` campaign (§9 = the bisect, the oracle and the measurements);
 `WORKLOG.md` 261204.010; `patches/README.md` blocks `0006` and `0007`; `DIAGNOSTIC.md` §10; `MANIFESTS.md` gate 54 and
 the block-`0007` verification row; `scripts/gate-mmb-hc16.sh`.
+
+## r427 (2026-12-04, GitHub issue #420, release r427, `WORKLOG.md` 261204.012) — a layer split divides the layers that CARRY weights, not the cache slots; and a layer split can never make one sequence faster than one card
+
+Established by the block `0012` amendment (the `layer_weights(il)` hook), `scripts/gate-loop-layer-split.sh` (gate 55)
+and llama-bench on gfx1201 x2 with Inkling-2-Mini Q8_0.
+
+1. **`n_layer_all` is a CACHE-SLOT count, not a weight-layer count, and the layer split used it as the latter.**
+   `inkling2_loop` has 24 blocks, `loop.start` 6 / `loop.end` 18 / `loop.count` 3, so `hparams.n_layer_all` = 24 +
+   2*(18-6) = 48: slots 24-47 are later passes over blocks 6-17 and share their weights (`layer_phys(il)`).
+   `load_tensors()` divided the slots, so a default 50:50 split of two cards put slots 0-23 (every weight layer, then
+   the output layer) on card 0 and slots 24-47 on card 1: 25581 + 469 MiB, one card ran the whole model, and the
+   pre-fix pair measured 0.55x the prefill / 0.47x the decode of ONE card.  `nanbeige` (`il % n_layer_phys`) and
+   `metis16` (`il % n_layer_phys`) are the same shape.  **A model-provided `layer_weights(il)` is the hook** (identity
+   for every arch that visits each layer once) and every placement unit is resolved once, then each slot mapped onto
+   the unit whose weights it reads.
+2. **The same slot-space count broke `-ngl`, `-tensor-split`, `--fit` and `-ncmoe`, and the `-ncmoe` form was SILENT.**
+   `-ngl 13` read `offloaded 13/49`; the count is now the weight layers + the output layer (`13/25`, `llama_model_n_layer_weights()`),
+   `--fit` asks the same number, and `-ncmoe`'s tail bound -- which names the file's own `blk.<i>` blocks -- asked for
+   `blk.36..47` on a 24-block file and hosted NOTHING (`-ncmoe 4` now hosts `blk.20..23`).  A silent no-op placement
+   needs a `GGML_STAGE_TRACE=1` census to see, which is why it survived: the model still ran, just without the host tier.
+3. **A layer split cannot beat one card on ONE sequence, and that is not a defect to chase.**  The layers are a serial
+   chain and every split boundary costs a copy plus a synchronize, so the ceiling is "the pair matches one card".  Fixed:
+   0.92x prefill / 0.90x decode of one card (1580 / 35.5 against 1718 / 39.4 t/s); a dense 27B Q4_K_XL reads 1335 / 26.6
+   on two cards against 1385 / 31.6 on one, on BOTH the r426 and r427 builds.  The value of the fix is fit (a file too
+   big for one card fits two) and sane balance, never throughput.  A `-ts` boundary inside the loop is the pre-fix
+   workaround and reads one card's rate (1654 / 39.3) because the card holding 18 weight layers sets the pace.
+4. **A misplacement also changes the ANSWER, via the fused-op probe.**  With a layer's weights on card 0 and its KV on
+   card 1, `resolve_fused_ops` prints `layer N is assigned to device ROCm1 but Flash Attention is assigned to device
+   ROCm0 (usually due to missing support)` and stands the FA down -- so the pre-fix arm reads a different greedy text
+   (269 chars `95d4cec16c80` against 283 `1cf69424a03a`).  The gate uses that warning as its mechanism oracle (0 on the
+   fixed arm, >= 1 on the `LLAMA_LAYER_WEIGHTS=0` arm), because a byte count alone does not say the attention moved.
+5. **Greedy text is a per-DEVICE-COUNT reference on this model even after the fix.**  `prompts/reasoning.txt` at `-n 48`
+   reads 744 chars on 1 device and 745 on 2 on the fixed build (identical on `prompts/code-python.txt` and
+   `prompts/prose-rdna-boosts.txt`), with the expert heat map pinned off as well -- so a layer-split text oracle compares
+   two spellings of ONE partition (`-ts <per-card unit counts>`), never 1 device against 2.

@@ -1,4 +1,4 @@
-From 58f96f65e596990dfb40c5fdba7d6a4b96a652dc Mon Sep 17 00:00:00 2001
+From a800e2d4295f7975807d980953900185056f42cb Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -8,7 +8,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  common/common.h                               |    2 +
  common/draft-reserve.cpp                      |    1 +
  common/draft-reserve.h                        |    1 +
- common/fit.cpp                                |    9 +
+ common/fit.cpp                                |    8 +
  common/speculative.cpp                        |    2 +-
  common/speculative.h                          |    1 +
  ggml/include/ggml-backend.h                   |    3 +
@@ -112,7 +112,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  117 ++
  tools/server/server-slot-sched.h              |   35 +
  .../tests/unit/test_kv_keep_only_active.py    |   50 +
- 108 files changed, 3520 insertions(+), 208 deletions(-)
+ 108 files changed, 3519 insertions(+), 208 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index 1d13e0a99..dcb97a6ed 100644
@@ -253,7 +253,7 @@ index 675bc2c15..20a42f3b2 100644
  // This estimate is deliberately CONSERVATIVE where the metadata is ambiguous (it returns `ok = false`
  // rather than guessing when a key it needs is missing, and the caller then keeps the constant).
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 1e85472d0..461e1572d 100644
+index 52c7e0a1d..0c30b78f6 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -226,12 +226,14 @@ static float fit_kv_spill_read_gbps(ggml_backend_dev_t dev) {
@@ -271,15 +271,7 @@ index 1e85472d0..461e1572d 100644
  // that the code will refuse is worse than saying nothing -- it is a wall of advice about a no-op, and a reader
  // has no way to tell it apart from a supported request.  Two independent predicates:
  //   * the MODEL needs the sparse indexer geometry the pool resolves through (qwen4exp/glm5-next trunks);
-@@ -370,6 +372,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
-         devs.push_back(llama_model_get_device(model, i));
-     }
- 
-+    // TODO #300 (retired r264): record whether the ATTENDANCE POOL is a placement this model+device can take
-     // at all, so `--fit`'s advice never offers one the cache will refuse.  Model: the sparse indexer geometry.
-     // Device: the pool's pinned host MIRROR has to be a SEPARATE tier, which it is not on a shared
-     // host/device pool (an integrated GPU), and a tensor split has no per-device mirror at all.  Only the
-@@ -559,6 +562,8 @@ static void fit_placement_hint(const llama_context_params * cparams, enum ggml_l
+@@ -563,6 +565,8 @@ static void fit_placement_hint(const llama_context_params * cparams, enum ggml_l
      const bool offer_win  = !win_on;
      const bool offer_pool = !pool_on && g_fit_kv_pool_applicable;
      if (!offer_win && !offer_pool) {
@@ -288,7 +280,7 @@ index 1e85472d0..461e1572d 100644
      // ONE log call per line: `common_log_add` prefixes the message it is given, not each `\n`-separated line
      // of a multi-line one, so a single call would print the continuation lines with no level or timestamp.
      common_log_add(common_log_main(), level,
-@@ -1065,6 +1070,7 @@ static void common_params_fit_impl(
+@@ -1069,6 +1073,7 @@ static void common_params_fit_impl(
                              "the fit sizes a fully resident context instead (%" PRIu32 " cells).  Pass `-c <cells>` "
                              "next to `auto` to keep a bigger context and spill the tail.\n", __func__, n_ctx_max);
                  } else {
@@ -296,7 +288,7 @@ index 1e85472d0..461e1572d 100644
                      const size_t   ram_budget = fit_kv_spill_ram_budget(tdevs[0]);
                      // F4: every child reads its own slice of the spill IN PARALLEL, so the wait is
                      // max_i(share_i x spill_i / rate_i) -- calibrate every device, not device 0.
-@@ -1311,6 +1317,7 @@ static void common_params_fit_impl(
+@@ -1315,6 +1320,7 @@ static void common_params_fit_impl(
                  const size_t   cell_bytes = kv_cells != 0 ? kv_bytes / kv_cells : 0;   // every tensor, one cell
                  const int64_t  used_other = (int64_t) dmds_full[0].mb.total() - (int64_t) kv_bytes;
                  const int64_t  free_dev   = dmds_full[0].free;
@@ -304,7 +296,7 @@ index 1e85472d0..461e1572d 100644
                  const size_t   ram_budget = fit_kv_spill_ram_budget(devs[0]);
  
                  size_t w = kv_fixed ? (size_t) kv_w_req : 0;
-@@ -1326,6 +1333,7 @@ static void common_params_fit_impl(
+@@ -1330,6 +1336,7 @@ static void common_params_fit_impl(
                          (size_t) (kv_cells - w) * cell_bytes > ram_budget) {
                      // the spill is PINNED, non-swappable RAM: widen the window until the worst case fits
                      // (`llama_kv_cache` applies the same clamp at creation; doing it here keeps the report and
@@ -312,7 +304,7 @@ index 1e85472d0..461e1572d 100644
                      // window still meets the VRAM target: otherwise it would "fix" the RAM ceiling by breaking
                      // the VRAM one, and the config would be reported as unfittable for the wrong reason.
                      const size_t tail_cells = ram_budget / cell_bytes;
-@@ -1618,6 +1626,7 @@ static void common_params_fit_impl(
+@@ -1622,6 +1629,7 @@ static void common_params_fit_impl(
                      LOG_ERR("%s:   allocation can fault the GPU instead of failing cleanly\n", __func__);
                  }
                  // Advice, not an error: the facts above are the errors.  Offering a placement this model+device
@@ -7420,7 +7412,7 @@ index ffe72074a..45674cf51 100644
  // 10.0.3661.0 on issue #278's box) refuses a pinned allocation at ~9.3 GiB of adapter shared (aperture)
  // usage even on a 64 GiB machine, latches the pinned tier off, and on that box spins two threads inside its
 diff --git a/include/llama.h b/include/llama.h
-index bee4d189e..5ca3ad94b 100644
+index dfb5323fa..8db3fc41f 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -223,9 +223,11 @@ extern "C" {
@@ -8025,7 +8017,7 @@ index 5e82bce9f..8367a25e3 100644
      int     n_tables = 0;
      int64_t n_slots  = 0;
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index 0310ef005..e16e18300 100644
+index 0564a1c14..94cd7924c 100644
 --- a/src/llama-expert-tier.cpp
 +++ b/src/llama-expert-tier.cpp
 @@ -3,6 +3,7 @@
@@ -8036,7 +8028,7 @@ index 0310ef005..e16e18300 100644
  // `llama-loader-mlock.cpp`, because a block's patch may carry only its own code.)
  //
  // These are `llama_model_loader` members, so the move costs no interface; the helpers they need came along, and
-@@ -404,6 +405,7 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+@@ -408,6 +409,7 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
          return;
      }
  
@@ -8044,7 +8036,7 @@ index 0310ef005..e16e18300 100644
      ggml_backend_dev_t heat_dev = nullptr;
      if (!files.empty()) {
          for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-@@ -476,6 +478,7 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+@@ -480,6 +482,7 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
  }
  
  void llama_model_loader::report_host_expert_placement() {
@@ -8052,7 +8044,7 @@ index 0310ef005..e16e18300 100644
      // backend knows the region's realised extent, its registration mode and its huge-page granularity; the
      // loader knows how many slots it placed and how many bytes it read in).
      if (host_experts_store_buft != nullptr) {
-@@ -519,8 +522,11 @@ void llama_model_loader::report_host_expert_placement() {
+@@ -523,8 +526,11 @@ void llama_model_loader::report_host_expert_placement() {
                         : "",
                     host_experts_policy.empty() ? "legacy mode-keyed placement" : host_experts_policy.c_str());
  
@@ -8521,7 +8513,7 @@ index 23d95bedd..d8b4f8b06 100644
      // fits at all (TODO #333).  Granularity-aligned outwards, like grow_to(); the two modes are not mixed
      // on one object.  `size()` is the pinned byte count in both modes.
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 2626b8d02..66c056717 100644
+index 96390c4ce..8b6058124 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -636,6 +636,7 @@ llama_model_loader::llama_model_loader(
@@ -8549,7 +8541,7 @@ index 2626b8d02..66c056717 100644
              // at a sub-complement budget (the coalesced buffered read, 821-875 t/s against 631-663 for O_DIRECT
              // at `-lme 12`).
              transport = 1;   // POOL_TR_FILE
-@@ -1710,6 +1714,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1713,6 +1717,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                                  if (hb == nullptr || hb == ggml_backend_cpu_buffer_type()) {
                                      continue;
                                  }
@@ -8557,7 +8549,7 @@ index 2626b8d02..66c056717 100644
                                      buft = hb;
                                      break;
                                  }
-@@ -1881,6 +1886,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1884,6 +1889,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          is_lazy = lazy.add(tn.str(), cur, w);
  
          // an explicit `--lazy-mode off` overrides the mmap-backed buffer for these tensors, so
@@ -8565,7 +8557,7 @@ index 2626b8d02..66c056717 100644
          // PLE/engram table is still read into host RAM.  Only the explicit OFF does this: AUTO
          // below its 4 GiB threshold stays on the normal (mapped) path, so default loads do not
          // change.
-@@ -1991,6 +1997,8 @@ static bool llama_load_release_mmap() {
+@@ -1994,6 +2000,8 @@ static bool llama_load_release_mmap() {
  
  void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
      // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
@@ -8574,7 +8566,7 @@ index 2626b8d02..66c056717 100644
      // the pool's transport), not whether the host experts have a home that costs no RAM.  The mapping is built with
      // `prefetch_size == 0` below (the `use_mmap` term), i.e. no MAP_POPULATE and no MADV_WILLNEED, so it costs
      // address space and no pages; its pages are only touched by a fill that chooses the `map` transport.
-@@ -2173,6 +2181,7 @@ bool llama_model_loader::load_all_data(
+@@ -2176,6 +2184,7 @@ bool llama_model_loader::load_all_data(
  
      // Buffer size: balance between memory usage and I/O efficiency.  `n_buffers` slots are
      // allocated (4), so the staging ring holds n_buffers * buffer_size of pinned host memory.
@@ -8582,7 +8574,7 @@ index 2626b8d02..66c056717 100644
      // 1 MiB 15.7 s, 2 MiB 13.7, 4 MiB 13.7, 8 MiB 14.8, 32 MiB 16.3, 64 MiB 16.8); larger slots
      // scale better on faster disks at 4x the pinned footprint.  LLAMA_LOAD_STAGE_MB overrides.
      static const size_t stage_size = [] {
-@@ -2225,6 +2234,7 @@ bool llama_model_loader::load_all_data(
+@@ -2228,6 +2237,7 @@ bool llama_model_loader::load_all_data(
          // stream, behind that chunk's queued copies.  So `set_tensor_async`'s "source outlives the
          // copies" precondition holds here by construction, not by luck.
          // (The old `ggml_backend_dev_is_meta(dev) -> nullptr` bail predated that and forced the
@@ -8590,7 +8582,7 @@ index 2626b8d02..66c056717 100644
          if (buft != ggml_backend_dev_buffer_type(dev)) {
              LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                  ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-@@ -2342,7 +2352,9 @@ bool llama_model_loader::load_all_data(
+@@ -2345,7 +2355,9 @@ bool llama_model_loader::load_all_data(
          // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
          // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
          // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
@@ -8600,7 +8592,7 @@ index 2626b8d02..66c056717 100644
          // through to the staging path (a memcpy into the slot -- correct, just not the measured arm).
          const std::string store_name = ggml_get_name(cur) != nullptr ? ggml_get_name(cur) : "";
          const bool store_fill = host_expert_is_store(store_name) &&
-@@ -2383,6 +2395,7 @@ bool llama_model_loader::load_all_data(
+@@ -2386,6 +2398,7 @@ bool llama_model_loader::load_all_data(
                      if (hole) {
                          // TODO #333: the `-lme` budget is the operator's explicit reservation, and a hole is a
                          // host-expert tensor DELIBERATELY left in the pageable model mapping -- pinning it here
@@ -8608,7 +8600,7 @@ index 2626b8d02..66c056717 100644
                          // pin therefore does not apply to the hole set: the GPU reads those bytes through the
                          // pinned pool (or the per-table bounce ring), which wires only what it serves, and the
                          // rest stays reclaimable page cache.  One line, once per process: the two flags now
-@@ -2407,10 +2420,12 @@ bool llama_model_loader::load_all_data(
+@@ -2410,10 +2423,12 @@ bool llama_model_loader::load_all_data(
                      }
                  }
  
@@ -8622,7 +8614,7 @@ index 2626b8d02..66c056717 100644
                  // which starves a memory-constrained host.  `madvise(MADV_DONTNEED)` is not enough
                  // here -- the ROCm runtime re-faults the pages on the next pageable H2D copy -- so the
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index 7eb1d3601..b2092652e 100644
+index 1dcead587..d2eac5e93 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -113,7 +113,10 @@ struct llama_model_loader {
@@ -8715,7 +8707,7 @@ index 7eb1d3601..b2092652e 100644
          std::set<std::string>                  tensors;
          // tensors read into a private host buffer (not served from the mapping)
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index e8caad964..9345a857a 100644
+index 2d0bc34dd..1a42c8083 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1091,6 +1091,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
@@ -8726,7 +8718,7 @@ index e8caad964..9345a857a 100644
              // (tensor_axis_0), so their SPLIT-AXIS boundaries stay identical and only the grouping changes.
              //
              // WHY OPT-IN (r338): the granularity IS the reduction's grouping, so enabling this moves the logits of
-@@ -2186,6 +2187,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2222,6 +2223,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
          std::vector<ggml_backend_buffer_ptr> bufs;
  
@@ -8735,7 +8727,7 @@ index e8caad964..9345a857a 100644
          // a host-pointer buffer over the mapping -- that is the whole point of `off` -- so it takes
          // the plain host-buffer path below and the loader reads its tensors into RAM.
          const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
-@@ -2218,6 +2221,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2254,6 +2257,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      }
                      bufs.emplace_back(buf);
                  }
@@ -8745,7 +8737,7 @@ index e8caad964..9345a857a 100644
              for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                  const auto * w = ml.get_weight(ggml_get_name(t));
                  if (w != nullptr) {
-@@ -2349,7 +2355,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2387,7 +2393,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -8755,7 +8747,7 @@ index e8caad964..9345a857a 100644
      // bytes than the same run without the exemption, not the whole expert set.
      if (use_mlock && !ml.no_alloc && !pimpl->mlock_mmaps.empty()) {
          size_t pinned = 0;
-@@ -2383,6 +2391,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2421,6 +2429,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      // TODO #135: refuse a degenerate `-sm tensor` spread of the host-resident expert tables (a silent ~5x
      // decode cliff).  It goes here, not earlier: a host-expert tensor does not have its host buffer until
@@ -8763,7 +8755,7 @@ index e8caad964..9345a857a 100644
      // `load_all_data`), so the placement is only readable afterwards -- the same point the tier census uses.
      check_host_expert_split_shares();
  
-@@ -3702,7 +3711,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3752,7 +3761,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                      /* n_seq_max         */ cparams.n_seq_max,
                      /* n_rs_seq          */ cparams.n_rs_seq,
@@ -8771,7 +8763,7 @@ index e8caad964..9345a857a 100644
                      /* rs_replay         */ cparams.rs_replay,
                      /* offload           */ cparams.offload_kqv,
                      /* unified           */ cparams.kv_unified,
-@@ -3938,7 +3946,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3988,7 +3996,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                          /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                          /* n_seq_max         */ cparams.n_seq_max,
                          /* n_rs_seq          */ cparams.n_rs_seq,
@@ -8779,7 +8771,7 @@ index e8caad964..9345a857a 100644
                          /* rs_replay         */ cparams.rs_replay,
                          /* offload           */ cparams.offload_kqv,
                          /* unified           */ cparams.kv_unified,
-@@ -3960,8 +3967,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -4010,8 +4017,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              std::max((uint32_t) 1, cparams.n_seq_max),
                              cparams.n_seq_max,
                              cparams.n_rs_seq,
@@ -8789,7 +8781,7 @@ index e8caad964..9345a857a 100644
                              nullptr);
                  } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
                      // The main difference between hybrid architectures is the
-@@ -4036,7 +4042,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -4086,7 +4092,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                              /* n_seq_max         */ cparams.n_seq_max,
                              /* n_rs_seq          */ cparams.n_rs_seq,
@@ -8798,7 +8790,7 @@ index e8caad964..9345a857a 100644
                              /* offload           */ cparams.offload_kqv,
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),
-@@ -4057,7 +4063,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -4107,7 +4113,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                              /* n_seq_max         */ cparams.n_seq_max,
                              /* n_rs_seq          */ cparams.n_rs_seq,
@@ -8806,7 +8798,7 @@ index e8caad964..9345a857a 100644
                              /* rs_replay         */ cparams.rs_replay,
                              /* offload           */ cparams.offload_kqv,
                              /* unified           */ cparams.kv_unified,
-@@ -4081,7 +4086,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -4131,7 +4136,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                              /* n_seq_max         */ cparams.n_seq_max,
                              /* n_rs_seq          */ cparams.n_rs_seq,
@@ -8815,10 +8807,10 @@ index e8caad964..9345a857a 100644
                              /* offload           */ cparams.offload_kqv,
                              /* unified           */ cparams.kv_unified,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 36f593e4c..84dd66dfc 100644
+index e16cd9fae..a057fb29d 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -1075,6 +1075,8 @@ struct llama_model {
+@@ -1076,6 +1076,8 @@ struct llama_model {
  
      // total number of parameters in the model
      uint64_t n_elements() const;

@@ -19,6 +19,77 @@ otherwise look its day up in the index.
 
 
 
+## 261204.012 (r427) — a layer split divides the layers that CARRY weights, not the cache slots: Inkling 2 Mini's 24 blocks run 12 of them three times, so the default split put every weight on one card (GitHub issue #420)
+
+**The report.** @mjohanning99 measured Inkling 2 Mini (RX 9070 + RX 7900 GRE, IQ3_S) at 374 / 18.6 t/s
+(pp2048 / tg128) on the default two-card layer split against 1463 / 58.2 on the 9070 alone, and a 15.9 GB
+Q4_K_XL that "did not fit at all" on the pair.  They diagnosed it exactly right: `inkling2_loop` has 24 layers
+with weights, layers 6-17 run three times, so `n_layer_all` is 48 cache slots, and `load_tensors()` shared the 48
+SLOTS over the devices -- slots 0-23 (every weight layer, then the output layer) on the first card, slots 24-47
+(the repeated passes' KV/conv state, over weights that live on the first card) on the second.  They supplied a
+`layer_weights(il)` hook and the loader change, and named `metis16` as the same shape.
+
+**Reproduced here** (gfx1201 x2, R9700 pair, Inkling-2-Mini Q8_0, q8_0 KV, `-fit off`, llama-bench pp2048/tg128
+at depth 0), and it is worse than the report on a larger quant:
+
+| arm | prompt | decode | model buffers |
+|---|---|---|---|
+| 1 card | 1718.30 +- 1.29 | 39.41 +- 0.21 | 26050 MiB on one card |
+| 2 cards, default split, PRE-fix | 940.12 +- 1.26 | 18.73 +- 0.07 | 25581 + 469 MiB |
+| 2 cards, `-ts 5.5,43.5`, PRE-fix (the report's workaround) | 1654.34 +- 2.16 | 39.29 +- 0.22 | (a boundary outside the loop) |
+| **2 cards, default split, fixed** | **1580.53 +- 1.00** | **35.49 +- 0.03** | **13861 + 12190 MiB** |
+
+The pre-fix pair also failed a compute-buffer allocation on the second test (`ggml_backend_cuda_buffer_type_alloc_buffer:
+allocating 6726.46 MiB on device 0: cudaMalloc failed: out of memory`, then `failed to allocate ROCm0 buffer of size
+6412008064`): the whole pipeline was squeezed onto one card.  Placement log: `load_tensors: layer N assigned to device`
+now names 24 placement units and every looped slot reads `load_tensors: slot N reads weights layer M on device D`.
+
+**The fix (block `0012`).**  `llama_model::layer_weights(int il)` -- `il` for every model that visits each layer
+once, `layer_phys(il)` / `il % n_layer_phys` for `inkling2_loop` / `nanbeige` / `metis16`.  `load_tensors()` resolves
+one device per placement UNIT (the layers that carry weights, then the output layer) and maps each cache slot onto
+the unit whose weights it reads; `n_layer_weights()` is the count, so `-ngl`, `tensor-split` and the
+`offloaded N/M` line all speak weight layers (`-ngl 13` reads `offloaded 13/25`, was `13/49`), and `--fit` asks the
+same count through the new `llama_model_n_layer_weights()` (`common/fit.cpp`).  `-ncmoe`'s tail bound was the same
+class of defect and is fixed with it: it asked for `blk.36..47` on a 24-block file and hosted **nothing** (`-ncmoe 4`
+now hosts `blk.20..23`, verified with `GGML_STAGE_TRACE=1`).  `LLAMA_LAYER_WEIGHTS=0` is the pre-r427 placement
+(`DIAGNOSTIC.md` §42) and is what makes the gate a positive oracle.
+
+**The honest scope of the win.**  A layer split cannot make ONE sequence faster than one card: the layers are a
+serial chain and each split boundary costs a copy plus a synchronize, so the ceiling is "the pair matches one card".
+Measured: 0.92x the prefill and 0.90x the decode of one card, against 0.55x / 0.47x before.  A dense 27B Q4_K_XL
+reads the same on both builds (1 card 1385 / 31.6, 2 cards 1335 / 26.6, pre-fix 1340 / 26.1), i.e. this change moves
+only the repeated-layer placement.  What the fix BUYS is that any split behaves sensibly and that a file (or a
+context) too big for one card fits two -- the reporter's Q4_K_XL case.
+
+**Regression arms (2 GPUs, r426 build vs r427 build, one hash per arm).**  Qwen3.5-9B Q8_0: `-sm layer` and
+`-sm tensor` both `bd53993610fc` on both builds.  Qwen3.6-35B-A3B UD-Q4_K_M (a 40-layer MoE with NO loops): `-sm
+tensor` `b68f9d767515` and `-sm layer` `227f7a044de0` on both builds, and `-ncmoe 4` still hosts `blk.36..39`.  Inkling
+2 Mini: 1 device == 2 devices default split == `-ts 13,12` (the same partition, spelled in weight units) at 283 chars
+`1cf69424a03a`, two repeats each, with the heat map pinned; the kill-switch arm reads 269 chars `95d4cec16c80`, because
+the misplacement also changes which device runs attention (`resolve_fused_ops: layer N is assigned to device ROCm1 but
+Flash Attention is assigned to device ROCm0` on the pre-fix arm, none on the fixed one).  Greedy text is a
+per-device-count reference here (`prompts/reasoning.txt` at `-n 48` reads 744 chars on 1 device and 745 on 2 on the
+FIXED build, with the expert cache pinned off as well) -- so the gate compares one placement against itself, not 1
+device against 2.
+
+**Gate 55, `scripts/gate-loop-layer-split.sh`** (new): placement (every looped slot on its weights layer's device,
+>= 25 % of the larger card's model bytes on the smaller one), the attention-device probe (0 cross-device FA warnings,
+>= 1 on the kill switch), `-ngl 13` counting weight layers with the right slots on the CPU, the `-ts` spelling of the
+default partition reading the same text across N repeats, and no GPU fault.  Negative-tested on the r426 binary:
+6 failing checks.  PASS on the r427 tree with the numbers above.
+
+**Also delivered with it.**  `validate-set.sh` green (applied tree `d992dbd27`, tip `bdee3b5b4`, both optional
+artifacts re-cut onto the new tree: `0100` alone `ba3ae7e12`, `0101` alone `1ec023d90`, cumulative `c19b99dfd`;
+the file-set reconciliation reports 0 loss / 0 gone / 0 shrunk and the one new env var).
+`check-shlib-symbols.sh` 16/16 (the new public accessor is unconditional, so both configurations link).
+`upstream/loop-layer-split/` carries the same change for unadulterated llama.cpp (without the env kill switch), because
+this is upstream's code and upstream's bug.
+
+**Credit.** @mjohanning99 supplied the diagnosis, the hook and the loader hunks; the delivery's part is the two
+other repeated-layer architectures (`nanbeige`, `metis16`), the `n_layer_weights()` counting that `-ngl`,
+`-tensor-split` and `--fit` need, the `-ncmoe` bound, the kill switch and the gate.  `CONTRIBUTORS.md` (`register`),
+block `0012`'s note, `INVARIANTS.md` r427.
+
 ## 261204.011 (r426) -- published: tag `v18-81a22ceb7-r426`, both CI workflows green, the fork branch at `6d2678960`, and the container images verified
 
 The r426 release commit `4326ffff` was tagged `v18-81a22ceb7-r426` (annotated) and pushed with the branch; the

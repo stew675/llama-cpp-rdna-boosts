@@ -930,16 +930,36 @@ avoid; Windows keeps its single `PrefetchVirtualMemory` call.  Measured on Qwen4
 reproduced, the magnitude did not; the 26.8 GiB Flash-Next arm reads neutral).  `LLAMA_PLE_ADVISE_ONCE=0` is the kill
 switch and `LLAMA_PLE_CENSUS=1` the census (`DIAGNOSTIC.md` §4).
 
+**r427 — the layer split divides the layers that CARRY weights (issue #420).**  `hparams.n_layer_all` is a **cache
+slot** count, and for a model that runs some layers more than once it is larger than the number of weight layers:
+`inkling2_loop` (Inkling 2 Mini) has 24 blocks with layers 6-17 run three times, so 48 slots over 24 weight layers,
+and slots 24-47 read blocks 6-17's weights.  `load_tensors()` divided the SLOTS, so a default 50:50 split of two cards
+put slots 0-23 (every weight layer, then the output layer) on the first card and slots 24-47 on the second: 25.6 GiB
++ 0.5 GiB, one card ran the whole model, its KV was read over the link, and `resolve_fused_ops` stood Flash Attention
+down for every layer whose cache had moved.  Measured on gfx1201 x2 (Inkling-2-Mini Q8_0, q8_0 KV, `-fit off`,
+llama-bench pp2048/tg128 d0): **940 / 18.7 t/s against 1718 / 39.4 on ONE card**, and a 6.4 GiB compute buffer that
+did not allocate.  The split now resolves one device per **placement unit** (`llama_model::layer_weights(il)`: the
+identity for every arch that visits each layer once, `layer_phys(il)` / `il % n_layer_phys` for `inkling2_loop`,
+`nanbeige`, `metis16`) and maps each cache slot onto the unit whose weights it reads: 1580 / 35.5 t/s with the model
+bytes at 13.9 + 12.2 GiB.  `-ngl`, `-tensor-split` and `--fit` count the same units (`llama_model_n_layer_weights()`;
+`-ngl 13` reads `offloaded 13/25`, was `13/49`), and `-ncmoe`'s tail bound — which names the file's own `blk.<i>`
+blocks — was the same defect and was SILENT: on a 24-block model it asked for `blk.36..47` and hosted nothing
+(`-ncmoe 4` now hosts `blk.20..23`).  A layer split cannot make one sequence faster than one card (a serial chain plus
+a copy and a synchronize per boundary), so the win is fit and sane balance, not throughput (`INVARIANTS.md` r427).
+`LLAMA_LAYER_WEIGHTS=0` is the pre-r427 placement (`DIAGNOSTIC.md` §42).  Gate `gate-loop-layer-split.sh` (55).
+
 **Gate** `gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`,
 `gate-gather-mask.sh` (r407: the bitmap's memory type and the used test's answer-neutrality), `gate-ple-advise-once.sh`
 (r423: the marks are used at all, the reclaim reset is live, the kill switch restores the per-row path, and a
-sub-4096-row arm is inert), `gate-kv-residency.sh`,
+sub-4096-row arm is inert), `gate-loop-layer-split.sh` (r427: every looped cache slot on its weights layer's device,
+the attention-device probe, `-ngl`/`-ts` in weight units, and the kill-switch arm as the positive control),
+`gate-kv-residency.sh`,
 `check-offline-tests.sh` (whose `test-recurrent-state-depth` Phase C is the moved-cell bound's only oracle; it needs
 CPU **and** a multi-device `-sm tensor` arm, because `llama-cli` never rolls back — r412).
 
 **Credit** @briansp2020 (Windows host memory, the batched state copy's destination), @slavap (the per-copy input
 event), @autopeasant (the offline ctest sweep), @overdoingism (the recurrent moved-cell rollback bound, PR #414; the
-host PLE WILLNEED-once marks, PR #427).
+host PLE WILLNEED-once marks, PR #427), @mjohanning99 (the repeated-layer layer split, issue #420).
 
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*

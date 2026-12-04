@@ -1222,3 +1222,28 @@ not hand it, so it is exactly the shape a future graph change could make wrong s
 process, at WARN (`-lv 2`).  It is the non-vacuity proof: the fusion is bit-identical, so a text arm cannot tell a
 matcher that stopped matching from one that runs.  The other instrument is an `rocprofv3` `set_rows` count (1 536 → 0
 on the 13-graph Inkling arm described above).
+
+## 42. The layer-split placement (`LLAMA_LAYER_WEIGHTS`) — the A/B and bisect arm for issue #420, r427
+
+**What it is.**  The layer split places a cache slot on the device that holds the weights it reads.  That is the
+default since r427 (block `0012`): `llama_model::layer_weights(il)` names the layer whose weights slot `il` uses, and
+`load_tensors()` resolves one device per **placement unit** (the layers that carry weights, then the output layer)
+and maps every slot onto its unit.  A model that repeats a layer set over shared weights (`inkling2_loop`, `nanbeige`,
+`metis16`) has more cache slots than weight layers, so the split, `-ngl`, `-tensor-split`, `--fit` and `-ncmoe` all
+count the weight layers (`llama_model_n_layer_weights()`), not the slots.
+
+**Why a switch.**  It is a placement rule in the loader, so it changes no number that a text arm can read as "wrong":
+the pre-r427 placement still runs, just badly (Inkling 2 Mini: every weight on one card, the repeated passes' KV on the
+other, 0.55x the prefill / 0.47x the decode of one card, and `resolve_fused_ops` standing Flash Attention down for
+every layer whose cache moved).  `=0` is therefore what turns the gate's placement and attention checks into a
+positive oracle instead of a claim.
+
+| variable | default | class | what `=0` restores |
+|---|---|---|---|
+| `LLAMA_LAYER_WEIGHTS` | unset / `1` = on | **kill-switch / A-B** | the pre-r427 placement: every cache slot counted as its own layer, `n_layer_weights()` = `n_layer_all`, `layer_weights(il)` = `il`, and `-ngl`/`-tensor-split`/`-ncmoe` back in slot space.  For every architecture that visits each layer once the two arms are IDENTICAL (no such model is affected either way). |
+
+**Read it with.**  `-lv 5` prints the resolved placement: one `load_tensors: layer N assigned to device D` line per
+placement unit and one `load_tensors: slot N reads weights layer M on device D` line per repeated slot, which is what
+`scripts/gate-loop-layer-split.sh` (gate 55) parses.  The model-buffer sizes in the same log (`ROCm0/ROCm1 model
+buffer size = ... MiB`) are the byte-level statement: a default 50:50 split of two identical cards is ~50/50 with the
+fix and 25.6 GiB vs 0.5 GiB without it.

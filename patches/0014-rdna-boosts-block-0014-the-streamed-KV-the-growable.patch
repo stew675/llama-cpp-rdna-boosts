@@ -1,4 +1,4 @@
-From d12f68162f790518ef1b4b67c998dd848fd986cc Mon Sep 17 00:00:00 2001
+From db9233823abb35927529956dc46f61267c076b5c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/19] rdna-boosts: block 0014: the streamed KV: the growable
@@ -31,7 +31,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  common/CMakeLists.txt                         |    2 +
  common/common.cpp                             |  525 +++
  common/common.h                               |  182 +
- common/fit.cpp                                | 1106 ++++++
+ common/fit.cpp                                | 1107 ++++++
  common/fit.h                                  |    7 +
  common/sampling.cpp                           |  438 +++
  common/speculative.h                          |    2 +
@@ -70,7 +70,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   48 +
  tests/test-speculative-adaptive.cpp           |  236 ++
- 42 files changed, 6910 insertions(+), 82 deletions(-)
+ 42 files changed, 6911 insertions(+), 82 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -1123,7 +1123,7 @@ index 8a270ba1c..fe0125055 100644
          buft_override_strings.push_back(llm_ffn_block_regex(i, ffn_regex));
          overrides.push_back({buft_override_strings.back().c_str(), ggml_backend_cpu_buffer_type()});
 diff --git a/common/fit.cpp b/common/fit.cpp
-index c21ded629..1e85472d0 100644
+index 80a2e27b9..52c7e0a1d 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -55,6 +55,199 @@ private:
@@ -1392,10 +1392,11 @@ index c21ded629..1e85472d0 100644
  
          size_t free;
          size_t total;
-@@ -146,6 +370,26 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -146,6 +370,27 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          devs.push_back(llama_model_get_device(model, i));
      }
  
++    // TODO #300 (retired r264): record whether the ATTENDANCE POOL is a placement this model+device can take
 +    // at all, so `--fit`'s advice never offers one the cache will refuse.  Model: the sparse indexer geometry.
 +    // Device: the pool's pinned host MIRROR has to be a SEPARATE tier, which it is not on a shared
 +    // host/device pool (an integrated GPU), and a tensor split has no per-device mirror at all.  Only the
@@ -1416,10 +1417,10 @@ index c21ded629..1e85472d0 100644
 +        g_fit_kv_pool_applicable = takes_pool;
 +    }
 +
-     hp_ngl         = llama_model_n_layer(model);
-     if (mparams->load_mtp) {
-         hp_ngl    += llama_model_n_layer_nextn(model);
-@@ -155,6 +399,28 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+     // `n_gpu_layers` counts the layers that carry their own weights, not the cache slots: a model that
+     // repeats a set of layers has more slots than weight layers, and the loader places a slot with the
+     // weights it reads (issue #420).  For every model that visits each layer once the two counts are equal.
+@@ -158,6 +403,28 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
      hp_n_ctx_train = llama_model_n_ctx_train(model);
      hp_n_expert    = llama_model_n_expert(model);
  
@@ -1448,7 +1449,7 @@ index c21ded629..1e85472d0 100644
      common_memory_breakdown_print(ctx);
  
      llama_free(ctx);
-@@ -258,10 +524,83 @@ common_device_memory_data_vec common_get_device_memory_data(
+@@ -261,10 +528,83 @@ common_device_memory_data_vec common_get_device_memory_data(
      return ret;
  }
  
@@ -1532,7 +1533,7 @@ index c21ded629..1e85472d0 100644
      typedef std::vector<llama_device_memory_data> dmds_t;
      const llama_model_params default_mparams = llama_model_default_params();
  
-@@ -303,8 +642,48 @@ static void common_params_fit_impl(
+@@ -306,8 +646,48 @@ static void common_params_fit_impl(
                  measured = common_get_device_memory_data_impl(
                      extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
              } catch (const std::runtime_error & e) {
@@ -1581,7 +1582,7 @@ index c21ded629..1e85472d0 100644
                  return;
              }
  
-@@ -336,9 +715,30 @@ static void common_params_fit_impl(
+@@ -339,9 +719,30 @@ static void common_params_fit_impl(
          }
      };
  
@@ -1612,7 +1613,7 @@ index c21ded629..1e85472d0 100644
  
      // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
      const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
-@@ -350,10 +750,27 @@ static void common_params_fit_impl(
+@@ -353,10 +754,27 @@ static void common_params_fit_impl(
          if (n_streams > 1) {
              LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                  __func__, n_ctx_max, n_streams);
@@ -1640,7 +1641,7 @@ index c21ded629..1e85472d0 100644
      const size_t nd = devs.size(); // number of devices
  
      std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
-@@ -362,6 +779,623 @@ static void common_params_fit_impl(
+@@ -365,6 +783,623 @@ static void common_params_fit_impl(
          margins.push_back(margins_s[0]);
      } else {
          for (size_t id = 0; id < nd; id++) {
@@ -2264,7 +2265,7 @@ index c21ded629..1e85472d0 100644
          }
      }
  
-@@ -465,6 +1499,15 @@ static void common_params_fit_impl(
+@@ -468,6 +1503,15 @@ static void common_params_fit_impl(
                      "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                      __func__, -global_surplus/MiB);
              }
@@ -2280,7 +2281,7 @@ index c21ded629..1e85472d0 100644
                  if (n_ctx_max > n_ctx_min_total) {
                      int64_t sum_used_target = sum_free;
                      if (nd == 0) {
-@@ -527,29 +1570,85 @@ static void common_params_fit_impl(
+@@ -530,29 +1574,85 @@ static void common_params_fit_impl(
                  }
              } else {
                  LOG_TRC("%s: context size set by user to %" PRIu32 " -> no change\n", __func__, cparams->n_ctx);
@@ -2366,7 +2367,7 @@ index c21ded629..1e85472d0 100644
      }
  
      // step 3: iteratively fill the back to front with "dense" layers
-@@ -651,6 +1750,7 @@ static void common_params_fit_impl(
+@@ -654,6 +1754,7 @@ static void common_params_fit_impl(
                      tensor_buft_overrides[itbo].buft    = nullptr;
                      itbo++;
                      mparams.tensor_buft_overrides = tensor_buft_overrides;
@@ -2374,7 +2375,7 @@ index c21ded629..1e85472d0 100644
                          + std::to_string(ntbo) + " is insufficient for model");
                  }
                  tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
-@@ -968,11 +2068,14 @@ enum common_params_fit_status common_fit_params(
+@@ -971,11 +2072,14 @@ enum common_params_fit_status common_fit_params(
          ggml_log_level log_level) {
      const int64_t t0_us = llama_time_us();
      common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
@@ -2389,7 +2390,7 @@ index c21ded629..1e85472d0 100644
          status = COMMON_PARAMS_FIT_STATUS_FAILURE;
      } catch (const std::runtime_error & e) {
          LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
-@@ -1012,6 +2115,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
+@@ -1015,6 +2119,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
              seen_buffer_types.insert(buft);
              continue;
          }
@@ -2397,7 +2398,7 @@ index c21ded629..1e85472d0 100644
          if (dev) {
              int i_dev = -1;
              for (size_t i = 0; i < devices.size(); i++) {
-@@ -1034,6 +2138,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
+@@ -1037,6 +2142,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
      rows.reserve(devices.size() + 1 + memory_breakdown.size());
  
      for (size_t i = 0; i < devices.size(); i++) {
@@ -2405,7 +2406,7 @@ index c21ded629..1e85472d0 100644
  
          common_memory_breakdown_row row;
          row.kind        = common_memory_breakdown_row::DEVICE;
-@@ -1100,6 +2205,7 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
+@@ -1103,6 +2209,7 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
  
      table_data.push_back({template_header, "memory breakdown [MiB]", "total", "free", "self", "model", "context", "compute", "unaccounted"});
  
@@ -7216,7 +7217,7 @@ index ef1663287..21a980524 100644
 +
 +
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index 89deaa716..17666ca50 100644
+index 85d2a94aa..2792c412d 100644
 --- a/src/llama-expert-tier.cpp
 +++ b/src/llama-expert-tier.cpp
 @@ -1,9 +1,48 @@
@@ -7279,7 +7280,7 @@ index 89deaa716..17666ca50 100644
          }
      }
          }
-@@ -47,63 +88,349 @@ int host_expert_layer_of(const std::string & name) {
+@@ -47,16 +88,20 @@ int host_expert_layer_of(const std::string & name) {
  }
  
  void llama_model_loader::set_host_experts_umem(bool on) {
@@ -7300,9 +7301,10 @@ index 89deaa716..17666ca50 100644
          }
          }
      }
- }
+@@ -67,47 +112,329 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+     // shared-pool device refuses the placement altogether (issue #420)
+     n_layer_trunk_tail = n_layer_trunk;
  
- void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
 +    if (host_experts_plan_done) {
 +        return;
      }

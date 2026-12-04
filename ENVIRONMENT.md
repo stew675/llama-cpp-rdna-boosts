@@ -1065,3 +1065,11 @@ Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §41, with its `GGML_CUDA_FUSE_TR
 r415 Inkling 2 fusion that writes the K and V cache rows from the `l2_clip` kernel (kernel in block `0007`, matcher
 in `0011`), removing two `SET_ROWS` launches per layer.  It is bit-identical to the launches it replaces, so it stays
 on and a consumer never sets it.  This section exists only because the two catalogues share section numbers.
+
+## 42. (pointer) `LLAMA_LAYER_WEIGHTS` — a kill switch, not an end-user variable
+
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §42: it restores the pre-r427 layer-split placement, which counted every
+KV cache slot as its own layer.  A model that repeats a layer set over shared weights (`inkling2_loop`, `nanbeige`,
+`metis16`) then puts every weight on the card that received the low half of the slots.  Every architecture that visits
+each layer once is unaffected by either arm, and the variable is read once at model load.  This section exists only
+because the two catalogues share section numbers.
