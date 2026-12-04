@@ -38,6 +38,13 @@ otherwise look its day up in the index.
   (`full-rocm-10.2`, `rocm-10.2`, `full-rocm-10.2-81a22ceb7`, `latest`), so the moving tags moved off r423's
   `sha256:15a6f4e5700f`.  The verify is the proof, not the worker's exit status (GitHub issue #364).
 
+* **GitHub issue #430 answered and closed.**  The reply names the mechanism, states that the fused mixer keeps its
+  default (nothing disabled, no kernel changed), and carries the measured arms: default `plain` == default
+  `draft-mtp` byte-identical, the `LLAMA_FUSED_HC_MIX=0` pair likewise, and the pre-fix role slot incoherent.  It also
+  says why `scripts/gate-spec-purity.sh` could not have caught this (its model's hc tensors are the separate layout,
+  so nothing is ever registered).  Closed after the reporter confirmed it on his 2x gfx1100 box, running without the
+  `LLAMA_FUSED_HC_MIX=0` workaround.  `@vineetskumar`'s row is in `CONTRIBUTORS.md`.
+
 **Gate 49 (offline ctest) stays RED on exactly the two pre-existing tests** -- `test-quant-type-selection`
 (`TODO` #414) and `test-llama-context` (`TODO` #425, deterministic on this box: 148 passed / 6 failed of 154 in the
 `rollback`/`replay` groups) -- plus the four environment-exempt python/vocab tests.  No new failure: the pair is the
