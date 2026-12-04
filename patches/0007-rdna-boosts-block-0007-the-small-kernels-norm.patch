@@ -1,4 +1,4 @@
-From a678e736ea8b30ef08ef5cc9b14469f7070a3d10 Mon Sep 17 00:00:00 2001
+From 92f8cc3a51b8251a038bee444b5abc34bc0a600f Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/19] rdna-boosts: block 0007: the small kernels: norm,
@@ -93,7 +93,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/top-k.cu                   |  38 +
  ggml/src/ggml-cuda/topk-moe.cu                |   3 +
  ggml/src/ggml-cuda/topk-moe.cuh               |   1 +
- ggml/src/ggml-cuda/unary.cu                   | 447 ++++++++
+ ggml/src/ggml-cuda/unary.cu                   | 481 ++++++++-
  ggml/src/ggml-cuda/unary.cuh                  |  15 +
  ggml/src/ggml-cuda/wddm-mem.cu                |   3 +
  ggml/src/ggml-hip/CMakeLists.txt              |   3 +
@@ -112,7 +112,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  tests/test-mtp-draft-vocab.cpp                |   1 +
  tests/test-recurrent-state-depth.cpp          | 363 +++++++
  tools/server/server-slot-sched.cpp            |   2 +
- 107 files changed, 7415 insertions(+), 10 deletions(-)
+ 107 files changed, 7442 insertions(+), 17 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -9476,7 +9476,7 @@ index 7796623fa..029be83d1 100644
                                    ggml_tensor *                   weights,
                                    ggml_tensor *                   ids,
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index e058da998..11d99a34f 100644
+index e058da998..f993c6777 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -1,5 +1,15 @@
@@ -9503,7 +9503,7 @@ index e058da998..11d99a34f 100644
      ggml_cuda_pdl_lc();
      const int i = blockDim.x*blockIdx.x + threadIdx.x;
  
-@@ -123,11 +134,18 @@ template <float (*op)(float), typename T>
+@@ -123,15 +134,23 @@ template <float (*op)(float), typename T>
      }
  
      ggml_cuda_pdl_sync();
@@ -9522,7 +9522,41 @@ index e058da998..11d99a34f 100644
  }
  
  template <float (*op)(float), typename T>
-@@ -169,10 +187,21 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-static __global__ void unary_op_kernel_strided(const T * x, T * dst, const int k,const int64_t ne00,const int64_t ne01,const int64_t ne02,const size_t nb00,const size_t nb01,const size_t nb02,const size_t nb03) {
++static __global__ void unary_op_kernel_strided(const T * x, T * dst, const int k,const int64_t ne00,const int64_t ne01,const int64_t ne02,const size_t nb00,const size_t nb01,const size_t nb02,const size_t nb03,
++                                                uint16_t * dst16 = nullptr, bool store_f32 = true) {
+     ggml_cuda_pdl_lc();
+     const int i = blockDim.x*blockIdx.x + threadIdx.x;
+ 
+@@ -148,14 +167,24 @@ static __global__ void unary_op_kernel_strided(const T * x, T * dst, const int k
+     const T * src_ptr = (const T *)((const char *)x + src_byte_offset);
+ 
+     ggml_cuda_pdl_sync();
+-    dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(*src_ptr)));
++    // A strided source is still a *linear* destination: the dst element order is the tensor's own, so
++    // the BF16 side copy the HC16 graph optimizer asked for is written at the same index the contiguous
++    // kernel uses.  Dropping it here (as this kernel used to) is a correctness defect, not a missed
++    // optimisation: the producer has already published (root, data) in its BF16 producer slot, so the
++    // consumer GEMM finds that slot and reads uninitialised memory instead of converting the F32 --
++    // the qwen4exp hc gate activation (silu of a row view of the merged hc_down|hc_inject GEMM) is
++    // strided on every prefill, which is the long-prefill corruption of issue #431.
++    const float v = op(ggml_cuda_cast<float>(*src_ptr));
++    if (store_f32) dst[i] = ggml_cuda_cast<T>(v);
++    if (dst16 != nullptr) dst16[i] = unary_f2bf(v);
+ }
+ 
+ template <float (*op)(float), typename T>
+-static void unary_cuda_strided(const T * x, T * dst, const int k,const int64_t ne00,const int64_t ne01,const int64_t ne02,const size_t nb00,const size_t nb01,const size_t nb02,const size_t nb03, cudaStream_t stream) {
++static void unary_cuda_strided(const T * x, T * dst, const int k,const int64_t ne00,const int64_t ne01,const int64_t ne02,const size_t nb00,const size_t nb01,const size_t nb02,const size_t nb03, cudaStream_t stream,
++                               uint16_t * dst16 = nullptr, bool store_f32 = true) {
+     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+-    ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params, x, dst, k, ne00,ne01,ne02,nb00,nb01,nb02,nb03);
++    ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params, x, dst, k, ne00,ne01,ne02,nb00,nb01,nb02,nb03, dst16, store_f32);
+ }
+ 
+ template <float (*op)(float)>
+@@ -169,24 +198,44 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
      GGML_ASSERT(src0->type == dst->type);
  
@@ -9543,8 +9577,34 @@ index e058da998..11d99a34f 100644
 +            unary_cuda<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), stream, dst16, store_f32);
          }
      } else {
++        // The HC16 BF16 side copy and the F32 elision must be honoured on this path too (see the
++        // kernel's comment): the producer slot is already published, so a copy that is not written is
++        // read back by the consumer GEMM as uninitialised memory (issue #431).
++        // DIAGNOSTIC (test hook, never a supported configuration; DIAGNOSTIC.md section 10): keep the
++        // producer slot published but write no copy -- the pre-r426 behaviour, on purpose.  It is
++        // scripts/gate-mmb-hc16.sh's non-vacuity control: the shipped build must be coherent and this
++        // arm must reproduce the run of one character, or the gate cannot see the defect it pins.
++        static const bool hc16_skip_fill = getenv("GGML_CUDA_MMB_HC16_SKIP_FILL") != nullptr;
++        uint16_t * dst16_strided = hc16_skip_fill ? nullptr : dst16;
          if (src0->type == GGML_TYPE_F16) {
-@@ -231,6 +260,50 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+             unary_cuda_strided<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0),
+                 src0->ne[0], src0->ne[1], src0->ne[2],
+-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream);
++                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream, dst16_strided, store_f32);
+         } else if (src0->type == GGML_TYPE_BF16) {
+             unary_cuda_strided<op>((const nv_bfloat16 *)src0_d, (nv_bfloat16 *)dst_d, ggml_nelements(src0),
+                 src0->ne[0], src0->ne[1], src0->ne[2],
+-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream);
++                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream, dst16_strided, store_f32);
+         } else {
+             unary_cuda_strided<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0),
+                 src0->ne[0], src0->ne[1], src0->ne[2],
+-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream);
++                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream, dst16_strided, store_f32);
+         }
+     }
+ }
+@@ -231,6 +280,50 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_relu>(ctx, dst);
  }
  
@@ -9595,7 +9655,7 @@ index e058da998..11d99a34f 100644
  void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_sigmoid>(ctx, dst);
  }
-@@ -291,6 +364,43 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -291,6 +384,43 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_expm1>(ctx, dst);
  }
  
@@ -9639,7 +9699,7 @@ index e058da998..11d99a34f 100644
  void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_softplus>(ctx, dst);
  }
-@@ -310,11 +420,205 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
+@@ -310,11 +440,205 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
      const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
  
      ggml_cuda_pdl_sync();
@@ -9845,7 +9905,7 @@ index e058da998..11d99a34f 100644
  }
  
  template <float (*op)(float)>
-@@ -374,6 +678,35 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -374,6 +698,35 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
          if (!src1) {
              src0_p += swapped ? nc : 0;
              src1_p += swapped ? 0 : nc;
@@ -9881,7 +9941,7 @@ index e058da998..11d99a34f 100644
          }
  
          unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
-@@ -695,6 +1028,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -695,6 +1048,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
  /* fused unary + mul */
  
  template <float (*op)(float)>
@@ -9889,7 +9949,7 @@ index e058da998..11d99a34f 100644
      // unary_node: UNARY op applied to unary_node->src[0]
      // mul_node:   MUL(a, b) where one of a/b is unary_node
      // Output goes to mul_node->data
-@@ -722,22 +1056,36 @@ template <float (*op)(float)>
+@@ -722,22 +1076,36 @@ template <float (*op)(float)>
      if (unary_src->type == GGML_TYPE_F16) {
          unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
                               (half *) mul_node->data, k, nc,
@@ -9926,7 +9986,7 @@ index e058da998..11d99a34f 100644
              break;
          default:
              GGML_ABORT("Unsupported unary op for fused unary+mul");
-@@ -761,3 +1109,102 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
+@@ -761,3 +1129,102 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
          unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
      }
  }

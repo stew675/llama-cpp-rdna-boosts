@@ -19,13 +19,67 @@ otherwise look its day up in the index.
 
 
 
+## 261204.010 (r426) -- MMB HC16's corruption is FIXED: the strided UNARY producer published its BF16 slot and never filled it (issue #431); HC16 stays OFF by default because it is a numerics arm
+
+**What was actually wrong.**  r425 shipped HC16 off on RDNA3_5 to stop issue #431's long-prefill corruption, and left
+the cause open (`TODO` #427).  The cause is one producer: `ggml_cuda_op_unary` reserves the HC16 BF16 producer slot
+(`ggml_cuda_mmb_reserve_auto` publishes `(root, data, n)`) and then, for a **non-contiguous** source, launches
+`unary_op_kernel_strided` -- which since upstream PR #29781 split the unary kernels took neither `dst16` nor
+`store_f32`.  The slot was published and never written, and the consumer GEMM (`mmb_bf16_activation`, keyed on
+root/data/n) read **uninitialised memory** instead of converting the F32.  It is reachable on every qwen4exp prefill
+because the merged `hc_down|hc_inject` layout (upstream #31028) makes `build_hc_mix` slice a row view and `ggml_silu`
+of that view the HC gate GEMM's activation.  The delivery's producer support predates #29781's kernel split, so this
+is an integration gap, not re-base damage; the merged layout is what made it reachable.
+
+**How it was found (and what the campaign's hypothesis missed).**  An instrumented build showed the mark/slot crossing
+to be *consistent*: every consumer hit its slot, no miss, no elided F32 re-converted.  The instrument that worked was
+a bisect: with the F32 elision fully disabled the corruption is unchanged, and with the marking pass disabled it is
+gone -- so the **copy** path was broken, not the elision, and a per-op filter named the UNARY producer.  That detail
+is `INVARIANTS.md` r426 point 1, because it is the transferable lesson: for this class, bisect the producer, do not
+trace the marks.
+
+**The fix (block `0007` amendment).**  `unary_op_kernel_strided` takes `dst16`/`store_f32` and performs the same
+`if (store_f32) dst[i] = ...; if (dst16) dst16[i] = unary_f2bf(v);` as the contiguous kernel (a strided *source*
+still has a linear destination), and `ggml_cuda_op_unary` passes both for F16/BF16/F32.  Neutral when HC16 is off:
+verified against the pre-fix binary on Qwen3.5-4B (identical greedy text).  `GGML_CUDA_MMB_HC16_SKIP_FILL`
+(`DIAGNOSTIC.md` §10) keeps the pre-fix behaviour available as a fault-injection arm.
+
+**The gate is now a positive oracle.**  `scripts/gate-mmb-hc16.sh` was re-cut in the same change, because the r425
+version passed *because* `=1` corrupted and would have gone vacuous: `default` coherent (226 chars), `=1` coherent
+**and byte-identical to the default** (sha `8e0ebf8cde80`), the `fault` arm (`SKIP_FILL=1`) corrupts (77 chars,
+64 x `3` -- the r425 signature), the short raw control coherent, GPU journal clean.
+
+**Numerics: the divergence is exactly one rounding, and HC16 stays OFF.**  The fused pre op reads the RNE-rounded
+BF16 `xn`, worth mean KLD **0.015575 / 95.259 %** on the pinned point at ctx 1024.  An oracle arm (F32 `xn` rounded
+in-register with the same RNE helper) reads **0.000000 / 100.000 %** against the shipped arm, so the machinery is
+exact; a genuine same-kernel control (`-ub 1024` vs `512`, MMB on in both) reads 0.012270 / 95.886 %, i.e. the
+divergence is the point's reordering band plus ~0.003.  By the maintainer's decision a divergent-numerics feature is
+never a default, so `mmb_arch_cfg.hc16` stays 0 on every arch and the fix ships for the **opt-in** arm.
+
+**Corrected win (the r425 +6.1 % was a 557-token arm measured on the corrupt build).**  Prompt eval, gfx1151
+Qwen4-35B-A3B Q8_0, interleaved pairs: **73,466 tokens +4.4 %** (`=1` 1456.6/1450.9 vs `=0` 1392.0/1392.3 t/s),
+**5268 tokens +8.5 %** (1404.0/1388.7 vs 1315.0/1260.0), 557 tokens +0.9 % (noise).  At 73K a bit-identical variant
+(copies kept, pre op on F32) is +0.8 %, so the BF16 read is worth +3.6 %.
+
+**Ladder.**  `validate-set.sh` green (applied tree `76be2c24844b4a274de811dc5d99946748d43a84`, optional trees
+re-derived: 0100 `d1b95384`, 0101 `60b9fb09`, both `032fa89d`; the rung check reads 1 new env = the fault hook);
+`check-rung-file-sets.py` 0 loss/gone/shrunk; credit and shlib scans clean; neutrality with HC16 off proved against
+the pre-fix binary; the 73,466-token raw arm is coherent with `=1` (was 64 x `3`).  The full `all` build of the
+amended tip is the release's own step (`fork-refresh.sh`).
+
+**Records.**  `INVARIANTS.md` r426; `patches/README.md` blocks `0006` (the r425 note corrected: the cause was not
+this block) and `0007` (the amendment); `DIAGNOSTIC.md` §10 (`GGML_CUDA_MMB_HC16` re-stated as an opt-in numerics arm
+plus `GGML_CUDA_MMB_HC16_SKIP_FILL`); `MANIFESTS.md` gate 54 and the block-`0007` verification row;
+`scripts/README.md`; `TODO` #427 closed; `archive/work/hc16-slot-lifetime/README.md` §9 (the bisect table, the oracle, every
+measurement) with the unary fix and the re-cut gate as artifacts.  GitHub issue #431 carries the user-facing answer.
+
 ## 261204.009 -- wip: `hc16-slot-lifetime/` opened, the campaign to fix the HC16 slot/mark lifetime and re-enable it after r425 shipped it OFF
 
 r425 (261204.008) made the HC16 marking passes read the per-device policy and set the RDNA3_5 arch row to 0, which
 stops issue #431's long-prefill corruption but gives up the measured **+6.1 % prompt eval** the old arm held.  The
 real defect -- the `DSV4_HC_PRE` consumer reading a BF16 producer slot the producer did not write for the long /
 continuation graph -- is not localised, so it is now a self-contained campaign rather than an open thread:
-[`wip/hc16-slot-lifetime/`](wip/hc16-slot-lifetime/README.md), indexed in `wip/CAMPAIGNS.md`.
+[`archive/work/hc16-slot-lifetime/`](archive/work/hc16-slot-lifetime/README.md), indexed in `wip/CAMPAIGNS.md`.
 
 The handover carries the code map (`ggml-cuda.cu`'s two marking passes, `mmb.cu`'s slot/mark lifetime, `dsv4-hc.cu`'s
 consumer), the r425 measurements and bisect eliminations, a census plan for the producer/consumer/slot crossing, the

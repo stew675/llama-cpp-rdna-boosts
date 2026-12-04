@@ -596,9 +596,12 @@ long qwen4exp prefill -- the canonical 5.3K-token prose chat (64 `3`s from the f
 ~71K prompt, and a chat continuation chunk >= `mmb_min_t` all reach it; a ~600-token prompt does not.  The two HC16
 marking passes read `GGML_CUDA_MMB_HC16` with a **hardcoded default 1**, so the arch row alone did not control the
 feature; they now read `ggml_cuda_mmb_hc16()` (the per-device policy, env override first) and the RDNA3_5 default is
-0 (RDNA4 already had 0).  `GGML_CUDA_MMB_HC16=1` is the A/B control and still reproduces the corruption; the exact
-slot/mark lifetime is not localised (`TODO` #427).  Cost of the correction: the control is **+6.1 % prompt eval** on
-a 557-token Qwen4-35B-A3B Q8_0 gfx1151 arm (1033/1034 vs 974/971 t/s, 2 pairs).  Correctness first.
+0 (RDNA4 already had 0).  `GGML_CUDA_MMB_HC16=1` was the A/B control and reproduced the corruption.  Cost of the correction: the control is
+**+6.1 % prompt eval** on a 557-token Qwen4-35B-A3B Q8_0 gfx1151 arm (1033/1034 vs 974/971 t/s, 2 pairs).
+Correctness first.  **The cause was found at r426 and it was not this block**: the producer slot was published and
+never filled by block `0007`'s strided unary producer (`TODO` #427 closed, `INVARIANTS.md` r426, `WORKLOG.md`
+261204.010).  r425's per-device policy stays as it was, and **HC16 remains OFF on every arch by decision** -- it is
+a numerics arm, and the corrected win (+4.4 % at 73K tokens) does not buy a divergent default.
 
 **Gate** `gate-mmb-hc16.sh` (default coherent vs the `GGML_CUDA_MMB_HC16=1` corrupt control, the short control
 below `mmb_min_t` coherent, RDNA3_5-only refusal), `gate-mwr-exact.sh` (the fold's text and KLD against the unfused chain, **and arm F, a SCALED down**: with
@@ -620,6 +623,23 @@ description.
 
 ### `0007` — F3 · the small kernels
 *+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
+
+**r426 (GitHub issue #431): the HC16 BF16 side copy is filled on the strided unary path -- the producer that made
+HC16 corrupt a long prefill.**  This block owns `ggml_cuda_op_unary`'s HC16 producer support, and that support was
+wired into the contiguous kernel only: for a **non-contiguous** source the op reserves the producer slot
+(`ggml_cuda_mmb_reserve_auto`, which publishes `(root, data, n)` in the slot) and launches
+`unary_op_kernel_strided`, which -- since upstream PR #29781 split the unary kernels -- took neither `dst16` nor
+`store_f32`.  The slot was therefore published and never written, and the consumer GEMM (`mmb_bf16_activation`,
+matching on root/data/n) read **uninitialised memory** instead of converting the F32.  The qwen4exp hc gate's
+activation is exactly that shape on a merged-layout GGUF (upstream #31028 folds `hc_down|hc_inject` into one tensor,
+so `build_hc_mix` slices a row view and `ggml_silu` of it feeds the gate GEMM), i.e. it fires on every prefill at or
+above `mmb_min_t` -- the r425 `64 x 3` corruption.  The kernel now takes both arguments and performs the same
+`if (store_f32) dst = ...; if (dst16) dst16 = unary_f2bf(v)` as the contiguous one (a strided *source* still has a
+linear destination, so the copy's element order is the tensor's own), and the dispatcher passes them for
+F16/BF16/F32.  With HC16 off it is byte-identical (verified against the pre-fix binary).  `GGML_CUDA_MMB_HC16_SKIP_FILL`
+(a DIAGNOSTIC fault hook, `DIAGNOSTIC.md` §10) keeps the pre-fix behaviour available so `scripts/gate-mmb-hc16.sh`
+(gate 54, re-cut to a positive oracle) keeps a non-vacuity control.  The audit of the class -- every other slot and
+`bf16_src1_cache` producer fills what it publishes -- is in `archive/work/hc16-slot-lifetime/README.md` §9.
 
 **r415 (PR #417, co-author @briansp2020): two additions.**  `norm.cu`'s `l2_clip_f32` gains a `has_kv` arm that
 writes Inkling 2's K and V F16 cache rows with `k_set_rows`' cast (the K row cast from the value READ BACK from

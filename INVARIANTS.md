@@ -2306,3 +2306,58 @@ prose chat both return a run of ONE character from the first decoded token -- `/
 
 Record: this entry; `WORKLOG.md` 261204.008; `patches/README.md` block `0006`; `DIAGNOSTIC.md` §10; `MANIFESTS.md`
 gate 54; `scripts/gate-mmb-hc16.sh`; `TODO.md` #427.
+
+## r426 (2026-12-04, GitHub issue #431, release r426, `WORKLOG.md` 261204.010, `TODO` #427 closed) — a producer that PUBLISHES a BF16 producer slot and does not FILL it poisons every consumer, and the strided UNARY path was that producer
+
+Established by the `archive/work/hc16-slot-lifetime/` campaign (gfx1151, Qwen4-35B-A3B Q8_0), the block `0007` amendment, and
+`scripts/gate-mmb-hc16.sh` re-cut as a positive oracle.
+
+1. **r425's mask was correct and its stated cause was wrong.**  An instrumented build (every mark, every
+   `slot_reserve`/`reserve_auto`, every lookup miss, every `DSV4_HC_PRE` `w16`/`x16` choice, plus a sweep of every node
+   that reads a BF16-only-marked tensor's F32) showed the **crossing is consistent**: every consumer hit its slot, no
+   lookup missed, and no elided F32 was ever re-converted.  The defect is not a mark lifetime at all, so the campaign's
+   Step-1 candidate list (§3 of its README) does not contain it; a per-op bisect did.  **A bisect that switches the
+   *elision* off is the instrument**: with the F32 elision fully disabled the corruption is unchanged, and with the
+   marking pass disabled it is gone -- i.e. the **copy** path was broken, not the elision.
+2. **The producer contract is "fill what you publish", and one producer broke it.**  `ggml_cuda_op_unary` reserves the
+   HC16 producer slot (`ggml_cuda_mmb_reserve_auto` publishes `(root, data, n)`), then for a **non-contiguous** source
+   launches `unary_op_kernel_strided`, which -- since upstream PR **#29781** split the unary kernels -- took neither
+   `dst16` nor `store_f32`.  The consumer GEMM finds the entry by `(root, data, n)` (`mmb_bf16_activation`) and reads
+   the **unwritten** buffer instead of converting the F32: uninitialised device memory, answer-changing for the layer.
+   The delivery's HC16 producer support was written against the older single unary kernel, so this is an integration
+   gap, not a re-base regression; it became *reachable* when the qwen4exp converter started emitting the merged
+   `hc_down|hc_inject` tensor (upstream **#31028**), because `build_hc_mix` then slices a **row view** and
+   `ggml_silu` of that view is the HC gate GEMM's activation -- i.e. strided on **every** prefill at or above
+   `mmb_min_t` (512), which is exactly the observed prompt-length dependence.
+3. **A strided *source* still has a linear *destination*.**  The fix is to take `dst16`/`store_f32` in the strided
+   kernel and write `dst16[i] = unary_f2bf(v)` at the same index the contiguous kernel uses (the destination's element
+   order is the tensor's own), and to honour `store_f32` there.  With HC16 off the path is bit-identical (verified
+   against the pre-fix binary: identical greedy text on Qwen3.5-4B).
+4. **When a fixed build must still be able to FAIL, keep a fault hook.**  The r425 gate passed *because* `=1`
+   corrupted, so fixing the bug would have made it vacuous.  `GGML_CUDA_MMB_HC16_SKIP_FILL` (a DIAGNOSTIC hook,
+   `DIAGNOSTIC.md` §10) publishes the slot and writes nothing -- the pre-r426 behaviour on purpose -- and the gate's
+   `fault` arm must corrupt.  A gate whose only arm is "the shipped build is coherent" cannot see the defect it pins.
+5. **HC16 is a NUMERICS arm and stays OFF by default.**  The fused `dsv4_hc_pre` reads the RNE-rounded BF16 `xn`; on
+   the pinned prefill-logit point (ctx 1024) that is mean KLD **0.015575** / same-top-p **95.259 %** against the F32
+   chain.  Two facts make it readable: an oracle arm that reads the F32 and rounds in-register with the same RNE helper
+   reads **0.000000 / 100.000 %** against the shipped arm (so the machinery is exact: buffer, index order, rounding,
+   consumer arithmetic), and a *genuine* same-kernel control (`-ub 1024` vs `-ub 512`, both with `T >= mmb_min_t`) reads
+   **0.012270 / 95.886 %** -- so the divergence is the point's own reordering band plus ~0.003, not a defect.  All four
+   producer rounding helpers (`norm_f2bf`, `unary_f2bf`, `hc_f2bf32`, `dsv4_f2bf`) are byte-identical to `mmb_f2bf`.
+   **A divergent-numerics feature is never a default** (the maintainer's decision, 2026-12-04), so the corrected win
+   (**+4.4 %** prompt eval at 73,466 tokens, +8.5 % at 5268; the bit-identical variant that keeps the pre op on F32 is
+   +0.8 %, i.e. the BF16 read is worth +3.6 %) ships as an **opt-in**, not as a default.
+6. **An MMB change's "same-kernel control" must keep `T >= mmb_min_t`.**  `gate-prefill-logits.sh --control-ub 256` at
+   ctx 512 flips **MMB itself** off (min_t 512), so its "control" reads MMB-off's divergence (0.029113 / 93.176 %
+   against MMB-off's 0.029115 / 93.422 %) and cannot calibrate anything; `--ctx 1024 --control-ub 512` is the shape
+   that works.  And the gate runs `llama-perplexity` with an eval callback, so `elide_f32` is false and **the F32
+   elision is never exercised** by the prefill-logit gate -- only the copy path is.
+7. **The hole is arch-neutral code but no non-RDNA3_5 configuration reaches it** (all UNARY-marking passes are
+   `CC_IS_RDNA3_5`-gated; `BLK16`/`RES16`/`DOWN16` mark MUL/ADD/reduction/GEMM outputs, never a unary).  The audit of
+   every other slot and `bf16_src1_cache` producer (norm's two fused producers, unary's fused unary+mul and
+   scale+unary, hyperconn's two combine kernels, `dsv4_hc_pre`, and `ggml-cuda.cu`'s cuBLAS src1 conversion) found no
+   second unfilled publish.  Re-run that list whenever a new producer gains a fallback path.
+
+Record: this entry; the `archive/work/hc16-slot-lifetime/` campaign (§9 = the bisect, the oracle and the measurements);
+`WORKLOG.md` 261204.010; `patches/README.md` blocks `0006` and `0007`; `DIAGNOSTIC.md` §10; `MANIFESTS.md` gate 54 and
+the block-`0007` verification row; `scripts/gate-mmb-hc16.sh`.

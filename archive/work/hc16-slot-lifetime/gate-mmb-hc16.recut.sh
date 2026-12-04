@@ -15,7 +15,7 @@
 #   there), so a non-contiguous unary source reserved the slot and wrote nothing.  The qwen4exp hc gate
 #   activation is exactly that shape on a merged-layout GGUF (upstream #31028), i.e. on every prefill.
 #   The fix fills the copy on the strided path and honours the F32 elision there.  See
-#   wip/hc16-slot-lifetime/README.md for the bisect, the trace and the measurements.
+#   archive/work/hc16-slot-lifetime/README.md for the bisect, the trace and the measurements.
 #
 # WHAT IT CHECKS (one seed-42 greedy request per arm; no -lv on any arm)
 #   default  the shipped configuration.  MUST be coherent: non-empty text and no run of 8 identical

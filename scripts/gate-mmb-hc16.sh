@@ -1,41 +1,47 @@
 #!/usr/bin/env bash
-# The MMB HC16 continuation-chunk gate (GitHub issue #431, r425).
+# The MMB HC16 producer-slot gate (GitHub issue #431, r425; re-cut at r426).
 #
 # WHY THIS EXISTS
-#   qwen4exp's hyper-connection "gate" is a dense MUL_MAT [K=320, M=10240].  On gfx1151 the delivery's
-#   MMB HC16 path lets that producer write a BF16 side copy into a pinned producer slot and skip its
-#   F32 output, and the fused `DSV4_HC_PRE` consumer reads the BF16 slot instead.  The optimisation is
-#   correct for a short prompt.  It is NOT correct for a LONG PREFILL: the canonical 5.3K-token prose
-#   chat, the reporter's ~71K prompt, and a chat continuation chunk at or above `mmb_min_t` (512) all
-#   reach it -- the first decoded token is a run of ONE character (the reporter saw `/`, this box reads
-#   `3`), from the first token.  A ~600-token prefill (in either shape) does not.
+#   qwen4exp's hyper-connection "gate" is a dense MUL_MAT whose activation is the silu of a row view of
+#   the merged hc_down|hc_inject GEMM, and on gfx1151 the delivery's MMB HC16 path lets producers write
+#   a BF16 side copy into a pinned producer slot so the BF16 readers (the dense MMB GEMMs) skip their
+#   own conversion pass.  A producer that PUBLISHES a slot but does not FILL it makes every consumer
+#   read uninitialised memory: r425 shipped HC16 OFF on RDNA3_5 because a long prefill returned a run of
+#   ONE character from the first decoded token (the canonical 5.3K prose chat reads 64 x `3`).
 #
-#   This is the third member of a known family: a BF16-only activation mark must not be elided while a
-#   consumer that needs the F32 tensor can still run (GREEDY-PURITY.md §69, r171/TODO #115).  The
-#   HC16 marking passes are RDNA3_5-only, so gfx1201 never reaches it; gfx1100 has no qwen4exp file
-#   that fits.  The fix for r425 is therefore to make HC16's per-device policy actually the switch
-#   (the marking passes used a separate hardcoded default) and to ship it OFF on RDNA3_5 until the
-#   slot/mark lifetime is fixed.  `GGML_CUDA_MMB_HC16=1` restores the old arm as the A/B control.
+#   ROOT CAUSE (r426): the plain-UNARY producer's *strided* kernel dropped the copy.  Upstream PR
+#   #29781 split unary into a contiguous and an arbitrary-striding kernel; the delivery's HC16 producer
+#   support wired only the contiguous one (it reserves the slot before the launch and passes dst16 only
+#   there), so a non-contiguous unary source reserved the slot and wrote nothing.  The qwen4exp hc gate
+#   activation is exactly that shape on a merged-layout GGUF (upstream #31028), i.e. on every prefill.
+#   The fix fills the copy on the strided path and honours the F32 elision there.  See
+#   archive/work/hc16-slot-lifetime/README.md for the bisect, the trace and the measurements.
 #
-# WHAT IT CHECKS (one seed-42 greedy chat request per arm; no -lv on any arm)
+# WHAT IT CHECKS (one seed-42 greedy request per arm; no -lv on any arm)
 #   default  the shipped configuration.  MUST be coherent: non-empty text and no run of 8 identical
-#            characters.  A pre-fix build (HC16 on by default) fails here.
-#   on       `GGML_CUDA_MMB_HC16=1` (the pre-fix arm).  MUST reproduce the corruption: a run of >= 32
-#            identical characters.  This is the non-vacuity control -- an arm that cannot be made to
-#            fail proves nothing, and it needs no pre-fix binary.
+#            characters.
+#   on       `GGML_CUDA_MMB_HC16=1` (the fixed HC16 arm).  MUST be coherent AND byte-identical to
+#            `default` on this prompt -- the pinned arm reads one text (measured on the r426 build).
+#            HC16 IS a numeric arm in general (its dsv4_hc_pre reads the RNE-rounded BF16 xn, worth
+#            mean KLD 0.0156 / same-top-p 95.3 % against the F32 chain at ctx 1024 on the pinned
+#            prefill-logit point); the general numeric oracle is scripts/gate-prefill-logits.sh, and
+#            this arm only pins the text of the arm it ships with.  HC16 stays OFF by default (the
+#            maintainer's ruling: a divergent numerics arm is never a default), so `on` is an opt-in.
+#   fault    `GGML_CUDA_MMB_HC16=1 GGML_CUDA_MMB_HC16_SKIP_FILL=1` (the DIAGNOSTIC hook that publishes
+#            the producer slot and writes no copy -- the pre-r426 behaviour).  MUST reproduce the
+#            corruption: a run of >= 32 identical characters.  This is the non-vacuity control: it
+#            proves the gate can still see the defect it pins, on a build that no longer has it.
 #   short    a raw `/completion` of the first ~1200 bytes of the same prompt with
 #            `GGML_CUDA_MMB_HC16=1`.  MUST be coherent: it is below `mmb_min_t`, so the HC16 path is not
-#            reached, and it proves the server, model and sampler are fine -- the control arm's defect
-#            is the long prefill, not the text or the harness.
+#            reached, and it proves the server, model and sampler are fine -- an arm's defect is the
+#            long prefill, not the text or the harness.
 #   Every arm's log is also scanned for an abort/assert line.
 #
 # THE MODEL AND DEVICE
 #   The arm is RDNA3_5-only.  The gate refuses (exit 2) when the served device is not gfx1151 or the
 #   model is not qwen4exp, rather than pass vacuously.  The prompt is the delivery's canonical
-#   `prompts/prose-rdna-boosts.txt` (5246 tokens; ~5252 as the chat user message), chosen because a
-#   and a chat continuation chunk >= mmb_min_t (512) also reaches it; a short prompt below that floor
-#   does not, which is the `short` arm.  The first corrupted token is the thinking path's first token.
-#   A future real HC16 fix must re-cut the control.
+#   `prompts/prose-rdna-boosts.txt` (5246 tokens; ~5252 as the chat user message); a prefill below
+#   `mmb_min_t` (512) does not reach the path, which is the `short` arm.
 #
 # Usage: ./gate-mmb-hc16.sh [--model FILE] [--prompt FILE] [--build DIR] [--devices 0] [--port N] [--n N]
 #                           [--keep DIR] [--no-fault-check]
@@ -44,6 +50,9 @@
 set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# staged under wip/<campaign>/ for the trial run: the repo root is one level up from scripts/.  After it
+# is installed as scripts/gate-mmb-hc16.sh the first resolution wins.
+[ -d "$REPO_DIR/prompts" ] || REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MODEL="${MODEL:-/llm/models/Qwen4/35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf}"
 BUILD="${BUILD:-}"
 DEVICES="${DEVICES:-0}"
@@ -122,6 +131,8 @@ start_server() { # tag, hc16 (0|1)
     local tag=$1 hc16=$2
     cleanup
     spid=""
+    unset GGML_CUDA_MMB_HC16_SKIP_FILL
+    if [ "$tag" = fault ]; then export GGML_CUDA_MMB_HC16_SKIP_FILL=1; fi
     if [ "$hc16" = 1 ]; then export GGML_CUDA_MMB_HC16=1; else unset GGML_CUDA_MMB_HC16; fi
     env HIP_VISIBLE_DEVICES="$DEVICES" ROCBLAS_USE_HIPBLASLT=0 LLAMA_FUSED_HC_MIX=0 \
         "$SERVER" \
@@ -183,35 +194,41 @@ fail() { echo "FAIL: $*" >&2; fails=$((fails+1)); }
 head -c 1200 "$PROMPT" > "$KEEPOUT/short.txt"
 run_arm default chat 0 || fail "default arm did not run"
 run_arm on      chat 1 || fail "hc16=1 arm did not run"
+run_arm fault   chat 1 || fail "fault-injection arm did not run"
 run_arm short   raw  1 "$KEEPOUT/short.txt" || fail "short control arm did not run"
 
 # parse the one-line summaries
 get() { sed -n "s/.*$2=\([^ ]*\).*/\1/p" "$KEEPOUT/$1.out" 2>/dev/null; }
-d_mr=$(get default max_run); d_ch=$(get default chars)
-o_mr=$(get on max_run);      o_ch=$(get on chars)
+d_mr=$(get default max_run); d_ch=$(get default chars); d_sh=$(get default sha)
+o_mr=$(get on max_run);      o_ch=$(get on chars);      o_sh=$(get on sha)
+f_mr=$(get fault max_run);   f_ch=$(get fault chars);   f_sh=$(get fault sha)
 s_mr=$(get short max_run);   s_ch=$(get short chars)
-d_pt=$(get default prompt_tokens); o_pt=$(get on prompt_tokens); s_pt=$(get short prompt_tokens)
+d_pt=$(get default prompt_tokens); o_pt=$(get on prompt_tokens); f_pt=$(get fault prompt_tokens); s_pt=$(get short prompt_tokens)
 
 echo
 echo "arm       prompt_tokens  chars  max_run  verdict"
-for a in default on short; do
+for a in default on fault short; do
     case $a in default) mr=$d_mr; ch=$d_ch; pt=$d_pt ;;
                 on)      mr=$o_mr; ch=$o_ch; pt=$o_pt ;;
+                fault)   mr=$f_mr; ch=$f_ch; pt=$f_pt ;;
                 short)   mr=$s_mr; ch=$s_ch; pt=$s_pt ;; esac
     if [ -z "$mr" ]; then v="NO RESULT"; else
-        if [ "$a" = on ]; then [ "$mr" -ge 32 ] && v="corrupt (control)" || v="NOT CORRUPT"; else
+        if [ "$a" = fault ]; then [ "$mr" -ge 32 ] && v="corrupt (control)" || v="NOT CORRUPT"; else
             [ "$mr" -lt 8 ] && [ "${ch:-0}" -gt 0 ] && v="coherent" || v="CORRUPT"; fi
     fi
     printf "%-9s %14s %6s %8s  %s\n" "$a" "${pt:-?}" "${ch:-?}" "${mr:-?}" "$v"
 done
+echo "text sha: default=$d_sh on=$o_sh fault=$f_sh"
 echo
 
 [ -n "$d_ch" ] && [ "${d_ch:-0}" -gt 0 ] && [ "${d_mr:-999}" -lt 8 ] || fail "default arm is not coherent"
-[ -n "$o_ch" ] && [ "${o_mr:-0}" -ge 32 ] || fail "the hc16=1 control did not reproduce the corruption (arm is vacuous)"
+[ -n "$o_ch" ] && [ "${o_ch:-0}" -gt 0 ] && [ "${o_mr:-999}" -lt 8 ] || fail "the hc16=1 arm is not coherent"
+[ -n "$d_sh" ] && [ "$d_sh" = "$o_sh" ] || fail "the hc16=1 arm's text is not byte-identical to the default arm (pinned arm; the general numeric oracle is gate-prefill-logits.sh)"
+[ -n "$f_ch" ] && [ "${f_mr:-0}" -ge 32 ] || fail "the fault-injection arm did not reproduce the corruption (the gate is vacuous: it cannot see the defect it pins)"
 [ -n "$s_ch" ] && [ "${s_ch:-0}" -gt 0 ] && [ "${s_mr:-999}" -lt 8 ] || fail "the short control is not coherent"
 
 # any abort in any arm's log is a failure
-for a in default on short; do
+for a in default on fault short; do
     if grep -Eq 'GGML_ASSERT|abort|HSA_STATUS_ERROR|Memory access fault|GPU hang' "$KEEPOUT/$a.log" 2>/dev/null; then
         fail "arm '$a' log reports an abort/fault"
     fi
@@ -226,5 +243,6 @@ if [ "$fails" -ne 0 ]; then
     echo "RESULT: FAIL ($fails)"
     exit 1
 fi
-echo "RESULT: PASS -- the shipped default is coherent; GGML_CUDA_MMB_HC16=1 still reproduces the long-prefill corruption"
+echo "RESULT: PASS -- the shipped default and the fixed HC16 arm are coherent and read one text; the"
+echo "              fault-injection arm reproduces the pre-r426 corruption, so the gate is not vacuous"
 exit 0

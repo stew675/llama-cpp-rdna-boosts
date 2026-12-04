@@ -1,14 +1,15 @@
 # MMB HC16 — the BF16 producer slot's lifetime on qwen4exp/gfx1151
 
-**Status: ROOT-CAUSED AND FIXED IN THE WORKING TREE (2026-12-04, `r426`), PENDING PROMOTION.  The defect is a
-producer that publishes its BF16 producer slot and does not fill it (the plain-UNARY *strided* kernel); the fix is
-`ggml/src/ggml-cuda/unary.cu` only, plus a DIAGNOSTIC fault hook so the gate stays a positive oracle.  HC16 stays
-**OFF by default** — not because of the defect (which is gone) but by the maintainer's ruling that a
-divergent-numerics arm is never a default; see §9.6.  `GGML_CUDA_MMB_HC16=1` is now a coherent opt-in.**
+**Status: CLOSED AND PROMOTED at `r426` (2026-12-04) — archived.**  The defect is a producer that published its BF16
+producer slot and did not fill it (the plain-UNARY *strided* kernel); the fix is block `0007`'s amendment
+(`ggml/src/ggml-cuda/unary.cu`) plus a DIAGNOSTIC fault hook, and `scripts/gate-mmb-hc16.sh` was re-cut to a positive
+oracle in the same change.  HC16 stays **OFF by default** — not because of the defect (which is gone) but by the
+maintainer's ruling that a divergent-numerics arm is never a default; see §9.6.  `GGML_CUDA_MMB_HC16=1` is now a
+coherent opt-in.
 
-This is a **self-contained handover**: a new session can start from this file.  The defect is real, reproduced, and
-already kept out of the shipped default by r425; the work here is the *real* fix that lets the ~6 % prefill win be
-re-enabled without corrupting a long prefill.
+**The two artifacts in this directory were consumed at r426** and are kept only as the record of the change:
+`hc16-strided-unary-fill.patch` is the unary fix as it was applied to block `0007`, and
+`gate-mmb-hc16.recut.sh` is the gate exactly as staged before it became `scripts/gate-mmb-hc16.sh`.
 
 ---
 
@@ -222,7 +223,7 @@ If (and only if) Step 4 is green and the win is measured:
 ```sh
 cd ~/llama-cpp-rdna-boosts
 git log --oneline -3                                  # r425 release commit + the tip correction
-cat wip/hc16-slot-lifetime/README.md                  # this file
+cat archive/work/hc16-slot-lifetime/README.md                  # this file
 ./scripts/gate-mmb-hc16.sh --keep /tmp/hc16-step0     # baseline: PASS (default coherent / =1 corrupt)
 # build: ~/llama.cpp, branch rdna-boosts at ae9886222 (the r425 canonical tip), build-rocm
 # model: /llm/models/Qwen4/35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
@@ -321,7 +322,7 @@ contiguous source, writes), `hyperconn.cu`'s combine+norm (both kernel variants 
 
 | check | result |
 |---|---|
-| `gate-mmb-hc16.sh` re-cut (`wip/hc16-slot-lifetime/gate-mmb-hc16.recut.sh`) | **PASS** — default 226 chars coherent; `=1` 226 chars coherent, sha `8e0ebf8cde80` **identical to default**; fault arm 64 x `3` (non-vacuity); short raw 408 tokens coherent |
+| `gate-mmb-hc16.sh` re-cut (`archive/work/hc16-slot-lifetime/gate-mmb-hc16.recut.sh`) | **PASS** — default 226 chars coherent; `=1` 226 chars coherent, sha `8e0ebf8cde80` **identical to default**; fault arm 64 x `3` (non-vacuity); short raw 408 tokens coherent |
 | 73,466-token raw prompt | coherent with `=1` (was 64 x `3`); text differs from `=0` — the numeric arm, see §9.6 |
 | prefill-logit KLD, pinned qwen4exp point (ctx 512, wikitext, base PPL 6.49) | HC16 vs `=0`: mean KLD **0.019428**, same-top-p **94.382 %**; the same-point `-ub 256` control reads 0.029113 / 93.176 % |
 | prefill-logit KLD, ctx 1024 (PPL 6.97) | HC16 vs `=0`: **0.015575 / 95.259 %**; a **genuine** same-kernel control (`-ub 1024` vs `-ub 512`, MMB on in both) reads **0.012270 / 95.886 %** |
@@ -367,15 +368,13 @@ pass marks a unary (or another producer gains a fallback path like the strided o
 the list to re-run at that point.  **No gfx1100 is present on this box**, so an RDNA3_0 arm could not be run here;
 the fix itself needs no arch validation (with HC16 off it is bit-identical by construction, and verified).
 
-## 9.8 What remains (Step 5, needs the maintainer's go-ahead)
+## 9.8 What remained (Step 5) -- DONE at r426
 
-1. amend the block that owns `unary.cu`'s HC16 producer support with §9.4 (a block amendment, **no new block**);
-2. install `wip/hc16-slot-lifetime/gate-mmb-hc16.recut.sh` as `scripts/gate-mmb-hc16.sh` **in the same change**
-   (the current gate would fail on the fixed tree, because it still requires `=1` to corrupt);
-3. `DIAGNOSTIC.md` §10 (`GGML_CUDA_MMB_HC16_SKIP_FILL`), `MANIFESTS.md` gate 54, `scripts/README.md`,
-   `patches/README.md` block note, `INVARIANTS.md` (the fact), `TODO.md` #427 (close), `WORKLOG.md`;
-4. `scripts/make-patches.sh`, `scripts/make-release.sh`, `scripts/validate-set.sh`.
-
+All four steps landed in the r426 release commit: the block `0007` amendment, `scripts/gate-mmb-hc16.sh` installed from
+`gate-mmb-hc16.recut.sh`, the documentation set (`DIAGNOSTIC.md` §10, `MANIFESTS.md` gate 54 + the block-`0007`
+verification row, `scripts/README.md`, `patches/README.md` blocks `0006`/`0007`, `INVARIANTS.md` r426, `TODO` #427
+closed, `WORKLOG.md` 261204.010) and the re-cut (`make-patches.sh`, `make-release.sh`, `validate-set.sh`; applied tree
+`76be2c24844b4a274de811dc5d99946748d43a84`, fork branch tip `6d2678960`).
 ## 9.9 Three gate/coverage findings from this session (record them at promotion)
 
 1. **`gate-prefill-logits.sh` cannot see the F32 elision.**  It runs `llama-perplexity` with `--kl-divergence`, so

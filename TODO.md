@@ -143,7 +143,6 @@ single file, applied tree `c1d50b664` on the r364 tree (`WORKLOG.md` 261125.013)
 | **422** | **the r383 re-cut left `ggml-cuda-try-fuse.cu` brace-unbalanced in the intermediate block trees**: blocks `0000`-`0015` each carry a `try-fuse.cu` whose `{`/`}` counts do not match (block `0011`: 803 open / 698 close; the final tree is 860/860), so `ggml_cuda_try_fuse_l2_clip` and `ggml_cuda_try_fuse_situ` are truncated mid-function until block `0016` restores the tail. Found 2026-12-03 while folding PR #417 (the matcher's hunk had no valid insertion point at block `0011` — the call line exists there, the trailing `return n - 1; }` does not) | tooling / patch structure | **OPEN — no effect on the shipped tree** (the final tree balances, the applied set builds, and block closure reads 0, because a block is a layer and a block tree is never built: r332).  It is a *re-cut quality* defect: a block whose own tree cannot parse is one `git am` away from a confusing conflict, and any future per-block bisect (`gate-per-block-build.sh`) will report block `0016` as "the fix" for a file nobody changed.  Re-entry: the next re-cut of `try-fuse.cu`, or the `archive/work/patch-restructure/` campaign's next pass — the repair is to move the truncated tail back into the block that owns each function, then re-verify with `scripts/check-rung-file-sets.py` and a brace-balance scan per block (a scan `validate-set.sh` does not do today) |
 | **425** | **a REQUIRED release-gate test is flaky: `test-llama-context` failed once inside `check-offline-tests.sh` (gate 49) and then passed 9/9 standalone on the same binary** -- its `rollback`/`replay` columns read `replay logits mismatch at position 7, nmse 0.032702` and a multi-seq split mismatch (`nmse 0.018206`) on the recurrent models (`inkling2-moe`, `lfm2/lfm3`, `nemotron_h`), under the gate's 4-model x 4-thread parallel walk on a busy box.  Not caused by the `TODO` #423 fix (reproduced A/B: with and without it) and not reproducible serially.  **REPRODUCED AGAIN at r420 (2026-12-03)**: a CPU-only test build of the r419 tree fails it and a build of the r419+`0301` tree fails it identically (`rollback` 6, `replay` 6 of 154, `models: 148 passed, 6 failed`), and the recorded `nmse` moves run to run (0.025306 then 0.000636 on the same binary) -- so it is the load-dependent near-tie this row describes, NOT a regression from block `0301`, which changes no such path | test robustness (delivery) | **OPEN** -- gate 49's only *expected* failure must stay `test-quant-type-selection` (`TODO` #414); a REQUIRED test that flips on load makes the release ladder a coin flip.  Decide whether the test's eps/near-tie handling or the gate's parallelism is at fault, and make the gate deterministic (or record an accepted failure budget) |  **Correction (2026-12-04, r421):** it is NOT intermittent on this box -- it fails **deterministically** (`148 passed, 6 failed of 154` in the `rollback` and `replay` groups, the recurrent models named above) and reads the SAME on the r419, r420 and r421 builds, so it is not a release regression and not a flake: treat it as one accepted limitation of this box's CPU test build until the recurrent replay path is fixed.
 | **426** | **block `0301` (the Qwen4 model family, r420) must be DELETED at the next upstream re-base.**  It is in `patches/` only because the fork point (`81a22ceb7`, 2026-11-30) predates upstream's merge of PR #33626 (`74e7f4465`, 2026-12-03); a base at or after that commit carries every line of it, so keeping the block would double-apply nothing and pollute the layer set with a non-layer.  Associated follow-ups owed at that re-base: the dense (`n_expert == 0`) Qwen4 FFN path has no file here to run, so it is ported and read but never executed -- if upstream is still the only source of that path, a dense Qwen4 smoke run is owed before the delivery claims the arch; and `reasoning_effort: "off"` reached no gate arm | patch structure / cleanup (delivery) | **OPEN** -- the removal is `rm patches/0301-*.patch`, `scripts/make-patches.sh` + `scripts/make-release.sh` (`n_temporary` 2 -> 1, `n_default` 20 -> 19), then `scripts/validate-set.sh` and the `patches/README.md` note removed with the block.  `0300` (`TODO` #104) is the same shape and the two are decided in the same re-base pass -- §426 |
-| **427** | MMB HC16's BF16 producer slot corrupts a long qwen4exp prefill on gfx1151 (a run of one character from the first decoded token; GitHub issue #431).  The feature ships **OFF** at r425 | block `0006` / correctness (delivery) | **OPEN** -- the exact slot/mark lifetime is not localised: the first HC16 marking pass does not fire, the defect survives on a single-context graph, and a ~600-token prompt is coherent.  Re-enable only after the consumer's BF16 slot is proved written for the long / continuation graphs; gate `scripts/gate-mmb-hc16.sh`; §427 |
 
 ## Handle numbering
 
@@ -715,32 +714,6 @@ each truncated tail back into the block that owns the function, then re-verify w
 plus a per-block brace/paren balance scan — a scan `validate-set.sh` does not do today, which is why the re-cut could
 produce this without a red run.
 
-
-## 427. MMB HC16 corrupts a long qwen4exp prefill on gfx1151 — the feature ships OFF at r425
-
-**What it is.**  The qwen4exp hc gate is a dense MUL_MAT [K=320, M=10240].  On gfx1151 the MMB HC16 path lets that
-producer write a BF16 side copy into a pinned producer slot and have the fused `DSV4_HC_PRE` consumer read the BF16
-slot instead of the F32 tensor.  With `GGML_CUDA_MMB_HC16=1` a long prefill returns a run of ONE character from the
-first decoded token: the canonical `prompts/prose-rdna-boosts.txt` chat (5268 tokens) reads 64 x `3`, the reporter's
-~71K prompt reads `/`, and a ~600-token prompt is coherent.  `GGML_CUDA_MMB=0` or `GGML_CUDA_MMB_HC16=0` fixes it;
-QSA off, dense QSA decode, no speculator and a single-context graph do not.
-
-**What r425 did.**  The two HC16 marking passes in `ggml_backend_cuda_graph_optimize` read
-`getenv("GGML_CUDA_MMB_HC16")` with a hardcoded default 1, so setting the arch row to 0 would have left the marks on;
-they now read `ggml_cuda_mmb_hc16()` (the per-device policy, env override first) and the RDNA3_5 arch row is 0.
-`GGML_CUDA_MMB_HC16=1` remains the A/B control and still corrupts.  Cost of the shipped default: +6.1 % prompt eval
-on a 557-token Qwen4-35B-A3B Q8_0 gfx1151 arm (the control is faster), so this is a correctness trade, not a win.
-
-**Why it is not closed.**  The defect is in the HC16 slot/mark lifetime, not in the MMB GEMM itself, and the exact
-consumer/producer pair has not been isolated.  The first marking block (the gate producer) does not fire; the
-activation-slot path does.  A fix must prove that every consumer of the marked activation in the graph that takes
-MMB really reads a slot the producer wrote -- the r171/`GREEDY-PURITY.md` §69 rule, which is the family this
-belongs to.
-
-**Re-entry.**  Re-enable HC16 on gfx1151 only with a mechanism proof (a slot-write/read census per graph, or the
-consumer falling back to F32 when the slot was not written) plus the gate turned into a positive oracle (default
-`GGML_CUDA_MMB_HC16=1` coherent and equal to the `=0` arm) and the measured prefill win.  `scripts/gate-mmb-hc16.sh`
-is the arm; `patches/README.md` block `0006` and `INVARIANTS.md` r425 carry the measurements.
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
