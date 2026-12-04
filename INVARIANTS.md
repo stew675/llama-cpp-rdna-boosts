@@ -2275,3 +2275,34 @@ the pair released on context destruction added here.
 Record: this entry; `scripts/gate-meta-slot.sh` (`MANIFESTS.md` gate 53); `patches/README.md` block `0016` (the r424
 note); `DIAGNOSTIC.md` §3 (`LLAMA_META_VIEW_SLOT_ROLE`); `CONTRIBUTORS.md` (`@vineetskumar`, issue #430, `register`);
 `WORKLOG.md` 261204.006.
+
+## r425 (2026-12-04, `WORKLOG.md` 261204.008) — the MMB HC16 producer slot corrupts a long qwen4exp prefill on gfx1151, and a per-device policy is not a switch while a pass reads its own default
+
+Established by GitHub issue #431 (Qwen4-35B-A3B Q8_0, gfx1151, 1 GPU: a ~71K-token prefill and the canonical 5.3K-token
+prose chat both return a run of ONE character from the first decoded token -- `/` in the report, `3` here), the r425 block
+`0006` amendment, and `scripts/gate-mmb-hc16.sh`.
+
+1. **A per-device arch policy is not a switch while a pass reads its own hardcoded default.**  `mmb_arch_cfg.hc16` had
+   been set to 0 on RDNA4 and 1 elsewhere, but both HC16 marking passes in `ggml_backend_cuda_graph_optimize` read
+   `getenv("GGML_CUDA_MMB_HC16")` with their own default of **1**.  Changing the arch row alone would therefore have left
+   every mark and every slot on gfx1151.  The passes now call `ggml_cuda_mmb_hc16()` (the per-device policy, env override
+   first), so the arch row really controls the feature and `GGML_CUDA_MMB_HC16=1` stays the A/B control.  This is the
+   same shape as r410's "resolve the row with the right device": one decision, one reader.
+2. **The HC16 defect.**  With HC16 on, the qwen4exp hc gate's BF16 producer slot (`K=320, M=10240`) poisons a long
+   prefill: the canonical `prompts/prose-rdna-boosts.txt` chat (5268 tokens) reads 64 x `3` from the first token; the
+   73,458-token raw arm reads `3`s; a ~600-token prompt is coherent.  `GGML_CUDA_MMB_HC16=0` and `GGML_CUDA_MMB=0`
+   both fix every arm.  **Not** the QSA arm (`LLAMA_QSA_OFF=1`, dense decode and no-spec all still corrupt), not the
+   MTP draft (a true no-spec server corrupts), and not a continuation-only path: a long one-shot `/completion` reaches
+   it too.  So the arm is disabled on RDNA3_5 by default (`GGML_CUDA_MMB_HC16=1` opts back in) and `TODO` #427 tracks
+   the real fix; do not read "the gate passes" as "HC16 is fixed".
+3. **Cost of the correction.**  The control is **+6.1 % prompt eval** on a 557-token Qwen4-35B-A3B Q8_0 gfx1151 arm
+   (2 pairs: HC16 on 1033.07 / 1033.86 t/s against off 976.03 / 971.47).  That is the price of the shipped default; a
+   future re-enable needs the slot/mark lifetime fix and a measured win, not this trade.
+4. **The gate must be able to fail, and only on the arch that can reach it.**  `scripts/gate-mmb-hc16.sh` runs the
+   canonical prose chat with the shipped default (must be coherent), with `GGML_CUDA_MMB_HC16=1` (must read a run of
+   >= 32 -- the non-vacuity control, no pre-fix binary needed), and a short raw `/completion` with `=1` (must be
+   coherent, below `mmb_min_t`).  It refuses a non-gfx1151 device or a non-qwen4exp file: the HC16 marking passes are
+   RDNA3_5-gated, so gfx1201 would pass vacuously.
+
+Record: this entry; `WORKLOG.md` 261204.008; `patches/README.md` block `0006`; `DIAGNOSTIC.md` §10; `MANIFESTS.md`
+gate 54; `scripts/gate-mmb-hc16.sh`; `TODO.md` #427.

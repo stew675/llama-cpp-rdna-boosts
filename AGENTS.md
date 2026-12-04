@@ -510,6 +510,7 @@ tier runs what); this table is the quick answer for a change in flight.
 | the chunked-GDN prefill threshold (`GDN_CHUNKED_MIN_TOKENS`), `n_rs_batch`'s use as a kernel input, or a speculator's draft width | `scripts/gate-spec-gdn-split.sh` |
 | the MTP target h-rows path (`LLAMA_MTP_DEV_ROWS`), the `h_nextn` device buffer, or `llama_set_ctx_state_src` | `scripts/gate-mtp-dev-rows.sh` |
 | a qwen4exp hyper-connection op, chain or matcher | `scripts/gate-hc-fusions.sh MODEL.gguf` |
+| the MMB HC16 producer slot / `GGML_CUDA_MMB_HC16` / the qwen4exp hc-gate MMB dispatch | `scripts/gate-mmb-hc16.sh` (default coherent, `=1` must reproduce the long-prefill run of one character; RDNA3_5-only, refuses other arches) |
 | a ROCm line / its hipBLASLt, or anything that quotes §44's pin | `scripts/check-hipblaslt-lottery.sh` (a **check**, one verdict per line, no pass/fail on `EXPOSED`) |
 | a GDN gate/beta chain fusion (the mmvf launch, the ksplit epilogue, its memory rule) or the concat reorder's `GGML_CUDA_FUSE_GDN_EPI` branch | `scripts/gate-gdn-epi.sh` (+ `tests/test-fusion-gate-beta-multiseq`) |
 | a TQ1_0 / TQ2_0 kernel, the TQ fusor (`ggml_cuda_tq_try_fuse`), the TQ `graph_optimize` reorder, or the TQ branch of `supports_op` | `scripts/gate-tq.sh` (the op oracle's NMSE must read exactly 0 — a fused accumulation is invisible to every text arm — plus the three-arm text identity, the census and the neutrality hash), and because the fusor sits in block 10's dispatcher also `gate-lora-fusion.sh` + `gate-prefill-logits.sh` |

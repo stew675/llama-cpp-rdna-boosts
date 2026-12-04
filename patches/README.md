@@ -566,7 +566,7 @@ live path (`cparams.rs_replay` is off; the arm is `LLAMA_RS_REPLAY=1`, `DIAGNOST
 | 156 | `ggml/src/ggml-moe-weighted-reduction.h` | the reduction's public contract header |
 | 39 | `ggml/src/ggml-cuda/ggml-cuda.cu` | the dispatcher's MoE seam lines |
 
-**Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
+**Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
 `GGML_Q6_COMPACT_J`.
 
@@ -591,7 +591,17 @@ per-channel x per-expert form DECLINES.  The census (`GGML_CUDA_MWR_DEBUG`) name
 SWIGLU-to-down-MMQ folds, which elide the down node's whole launch, and
 `ggml_cuda_try_fuse()` declines a scaled matmul node outright.
 
-**Gate** `gate-mwr-exact.sh` (the fold's text and KLD against the unfused chain, **and arm F, a SCALED down**: with
+**r425 (GitHub issue #431): HC16 ships OFF on RDNA3_5.**  On gfx1151 the hc gate's BF16 producer slot corrupts a
+long qwen4exp prefill -- the canonical 5.3K-token prose chat (64 `3`s from the first decoded token), the reporter's
+~71K prompt, and a chat continuation chunk >= `mmb_min_t` all reach it; a ~600-token prompt does not.  The two HC16
+marking passes read `GGML_CUDA_MMB_HC16` with a **hardcoded default 1**, so the arch row alone did not control the
+feature; they now read `ggml_cuda_mmb_hc16()` (the per-device policy, env override first) and the RDNA3_5 default is
+0 (RDNA4 already had 0).  `GGML_CUDA_MMB_HC16=1` is the A/B control and still reproduces the corruption; the exact
+slot/mark lifetime is not localised (`TODO` #427).  Cost of the correction: the control is **+6.1 % prompt eval** on
+a 557-token Qwen4-35B-A3B Q8_0 gfx1151 arm (1033/1034 vs 974/971 t/s, 2 pairs).  Correctness first.
+
+**Gate** `gate-mmb-hc16.sh` (default coherent vs the `GGML_CUDA_MMB_HC16=1` corrupt control, the short control
+below `mmb_min_t` coherent, RDNA3_5-only refusal), `gate-mwr-exact.sh` (the fold's text and KLD against the unfused chain, **and arm F, a SCALED down**: with
 `SCALED_MODEL` set, a model whose down carries a weight scale must read `default == unfused` while the census names the
 scale form -- the arm is vacuous on a scale-free model, which is why the census line is part of the check),
 `gate-prefill-logits.sh` on the MoE shape, a `llama-bench` prefill depth curve in both `GGML_CUDA_MMB_ROUTED` arms,

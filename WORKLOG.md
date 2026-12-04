@@ -17,6 +17,58 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+
+## 261204.008 (r425) — Qwen4-35B-A3B on gfx1151: a long prefill read a run of ONE character from the first decoded token (GitHub issue #431), fixed by shipping MMB **HC16 OFF on RDNA3_5** — the two HC16 marking passes now read the per-device policy instead of a hardcoded default
+
+**The report.**  `@stew675`'s own Qwen4-35B-A3B Q8_0 `runme` on **gfx1151** (Strix Halo, 1 GPU) returned a run of `/`
+after a ~71K-token prefill; reproduced here as **64 × `3`** from the first decoded token on the canonical
+`prompts/prose-rdna-boosts.txt` chat (5268 tokens) and on a 73,458-token raw prompt, at every seed-42 greedy setting.
+Shorter prompts are coherent.  Filed as **GitHub issue #431** before the bisect, because a second reporter
+(`@mjohanning99`, a 7900 GRE + 9070 tensor split) reported the same shape; that report is **not yet confirmed as this
+class** — the thread asks for the release and whether r424 changed it, and a tensor-split arm is not reachable on this
+one-GPU box.
+
+**The bisect, and what it excluded.**  MTP on/off, `-ub` 512/2048/3072, 1 vs 2 slots, `--kv-unified` on/off, f16/q8_0
+KV, `LLAMA_FUSED_HC_MIX=0/1`, `--ctx-size 8192` vs 262144, `--load-mode none`, `--lazy-mode off`,
+`LLAMA_QSA_OFF=1` (dense, no indexer), forced dense QSA decode, `GGML_CUDA_QSA3=0`, `LLAMA_KQ_MASK_DERIVED=0`,
+`GGML_CUDA_GDN_CHUNKED=0`, `GGML_CUDA_FA_KV_NATIVE=0`, `GGML_CUDA_DISABLE_GRAPHS=1`, `GGML_CUDA_MMB_ROUTED=0`,
+`GGML_CUDA_MMB_DENSE=0`, `GGML_CUDA_MMB_F32SPLIT=0`, `GGML_CUDA_MMB_TALL=0`, `GGML_CUDA_MMB_CACHE=0`,
+`GGML_CUDA_MMB_HC16=0` and no-spec all failed to fix it; **`GGML_CUDA_MMB=0` and `GGML_CUDA_MMB_HC16=0` both did**.
+A ~600-token prompt is coherent; a chat whose user content is a >=512-token continuation chunk, a 5268-token chat and a
+73,458-token raw prompt all fail, and the failure survives on a single-context graph, so it is a **long-prefill HC16**
+defect, not the QSA arm, not the MTP draft and not continuation-only.
+
+**The mechanism.**  The qwen4exp hc gate is a dense MUL_MAT `[K=320, M=10240]`.  On gfx1151 MMB's HC16 path writes a
+BF16 side copy into a pinned producer slot and skips the F32 output; the fused `DSV4_HC_PRE` consumer reads the slot.
+With HC16 on, a long prefill's first decoded token is a run of one character.  The two HC16 marking passes in
+`ggml_backend_cuda_graph_optimize` read `getenv("GGML_CUDA_MMB_HC16")` with their **own default of 1**, so the arch
+row alone could not have switched the feature off: the fix reads `ggml_cuda_mmb_hc16()` (the per-device policy, env
+override first) in both passes and the RDNA3_5 arch row is 0.  `GGML_CUDA_MMB_HC16=1` remains the A/B control and
+still reproduces the corruption.  The exact slot/mark lifetime is **not** localised (the first marking block does not
+fire; the activation-slot path does) — `TODO` #427.
+
+**The change.**  Block `0006` (three files): `mmb.cu` (the per-device `hc16` row is 0 and `ggml_cuda_mmb_hc16()` is
+exported), `mmb.cuh`, and `ggml-cuda.cu` (both marking passes call the wrapper, replacing the hardcoded env default).
+New gate **54** `scripts/gate-mmb-hc16.sh`: the shipped default must be coherent (non-empty, no run of 8), the
+`GGML_CUDA_MMB_HC16=1` arm must reproduce the corruption (run >= 32 — the non-vacuity control, no pre-fix binary
+needed), and a short raw control with `=1` must be coherent; it refuses a non-gfx1151 device or a non-qwen4exp file
+so it cannot pass vacuously.  `MANIFESTS.md` gate 54, `scripts/README.md`, `DIAGNOSTIC.md` §10, `INVARIANTS.md` r425,
+`TODO` #427, `patches/README.md` block `0006`.
+
+**Verified.**  `gate-mmb-hc16.sh` **PASS** on the r425 tip: default `226 chars`, no run; `GGML_CUDA_MMB_HC16=1`
+`77 chars` with a **64**-character run of `3`; short control `266 chars` coherent; every arm's log free of
+abort/fault, GPU journal clean.  The 73,458-token raw arm reads coherent text on the default and `3`s with `=1`.
+Cost of the correction, measured on a 557-token raw arm (2 interleaved pairs): HC16 on **1033.07 / 1033.86 t/s** vs
+the shipped off **976.03 / 971.47** — the control is **+6.1 %** prompt eval, so this is a correctness trade, not a
+win.  The whole-set `all` build is clean; `scripts/validate-set.sh` green (tree `87b7962e`, the 2 optional artifacts
+re-derived at `c8cc1d79` / `c9c42bde`, cumulative `46e3a3e9`); the per-block walker is not owed (r332).
+
+**Release.**  `v18-81a22ceb7-r425`, base `81a22ceb7`, 18 official + 2 temporary = 20 default blocks, 2 optional,
+tree **`87b7962e5f997cdef4d2fcae4476d905011b7424`**, default tip **`5140ffeb7`**, optional tree
+`46e3a3e9e212a515d5c599dcd378e69b4966be6a`.  The tag/publication steps (release assets, fork refresh, worker image
+push) follow the r424 sequence; the fork tip and the 6/6 image tags are checked after they run, never inferred from a
+push exit status.
+
 ## 261204.007 (r424 published) -- tag, four assets, both CI runs green, the fork tip read back, and 6/6 image tags on one digest
 
 **Published `v18-81a22ceb7-r424`** (tree `7e6c4de5edbc080c935ba50b3094b1a198f4260c`, default tip

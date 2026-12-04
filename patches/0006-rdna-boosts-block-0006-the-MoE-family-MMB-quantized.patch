@@ -1,4 +1,4 @@
-From c5a2d45444d45ca4057845c3d984c2706db75f36 Mon Sep 17 00:00:00 2001
+From 73d8856e3c7cb189cf4d08413f85191904a33600 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/19] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -9,10 +9,10 @@ Subject: [PATCH 06/19] rdna-boosts: block 0006: the MoE family: MMB quantized
  ggml/src/ggml-cuda/dsv4-hc.cu                 |    1 +
  ggml/src/ggml-cuda/fattn-common.cuh           |    1 +
  ggml/src/ggml-cuda/fattn-tile.cuh             |    1 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |   60 +
+ ggml/src/ggml-cuda/ggml-cuda.cu               |   62 +-
  ggml/src/ggml-cuda/hyperconn.cu               |    1 +
- ggml/src/ggml-cuda/mmb.cu                     | 2658 +++++++++++++++++
- ggml/src/ggml-cuda/mmb.cuh                    |   34 +
+ ggml/src/ggml-cuda/mmb.cu                     | 2667 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cuh                    |   35 +
  ggml/src/ggml-cuda/mmq.cu                     |   16 +
  ggml/src/ggml-cuda/mmvf.cu                    |    8 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |  517 ++++
@@ -25,7 +25,7 @@ Subject: [PATCH 06/19] rdna-boosts: block 0006: the MoE family: MMB quantized
  ggml/src/ggml-cuda/topk-moe.cuh               |    9 +
  ggml/src/ggml-moe-weighted-reduction.h        |  156 +
  tests/test-backend-ops.cpp                    |    1 +
- 21 files changed, 4297 insertions(+), 2 deletions(-)
+ 21 files changed, 4307 insertions(+), 4 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cuh
  create mode 100644 ggml/src/ggml-moe-weighted-reduction.h
 
@@ -123,7 +123,7 @@ index 4cf0e5963..1c84cf191 100644
      const int stride_V2   = s21 / int(sizeof(T_V));
      const int stride_mask = s31;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 3282e9a1e..f6d267b4e 100644
+index 3282e9a1e..ea76c2546 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,5 +1,6 @@
@@ -238,15 +238,16 @@ index 3282e9a1e..f6d267b4e 100644
      // start of EVERY compute, so with an eval callback (llama-imatrix, common/debug) the scheduler
      // runs each MUL_MAT as its own sub-graph and the cache is cleared between the producer and the
      // GEMM -- which then re-converts the never-written F32 buffer and reads garbage (imatrix:
-@@ -7573,6 +7595,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7572,7 +7594,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+     // first win.  STRUCTURE ONLY: inside graph_optimize the data pointers are not assigned yet, so
      // the check must not look at alias/buffer state.  LLAMA_MMB_HC16>=1 (== GGML_CUDA_MMB_HC16).
      {
-         static const int hc16 = [] { const char * e = getenv("GGML_CUDA_MMB_HC16"); return e ? atoi(e) : 1; }();
-+        if (hc16 >= 1 && ggml_cuda_mmb_active() &&
+-        static const int hc16 = [] { const char * e = getenv("GGML_CUDA_MMB_HC16"); return e ? atoi(e) : 1; }();
++        if (ggml_cuda_mmb_hc16() && ggml_cuda_mmb_active() &&
                  GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
              auto reads = [](const ggml_tensor * t, const ggml_tensor * x) {
                  for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) if (t->src[s] == x || t->src[s]->view_src == x) return true;
-@@ -7587,6 +7610,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7587,6 +7609,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  // the gate weight is [K=320, M=10240]; gr itself is [M=10240, T]
                  if (gr->src[0]->ne[0] != 320 || gr->src[0]->ne[1] != 10240) continue;
                  if (ggml_nrows(gr) < 512) continue;
@@ -254,7 +255,7 @@ index 3282e9a1e..f6d267b4e 100644
                  int gi = -1;
                  for (int k = 0; k <= i; ++k) if (cgraph->nodes[k] == gr) { gi = k; break; }
                  if (gi < 0) continue;   // producer not in this split -- cannot guarantee the BF16 copy
-@@ -7600,6 +7624,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7600,6 +7623,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                      ok = false;
                  }
                  if (ok && nread > 0 && elide_f32) {
@@ -262,15 +263,15 @@ index 3282e9a1e..f6d267b4e 100644
                      static const int lg = [] { const char * e = getenv("GGML_CUDA_MMB_LOG"); return e ? atoi(e) : 0; }();
                      if (lg) { static unsigned hits = 0; if (hits++ < 2) fprintf(stderr, "MMB_HC16 gate marked BF16-only: %s (M=%d K=%d T=%d)\n",
                              gr->name, (int) gr->ne[1], (int) gr->ne[0], (int) (gr->ne[2] * gr->ne[3])); }
-@@ -7612,12 +7637,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7612,12 +7636,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      // copy".  Producers that can emit one (the fused rms_norm+mul, the fused sigmoid+mul, and
      // dsv4_hc_pre) write it into slot 0 in addition to the F32 output, and the GEMM's activation
      // conversion finds and skips it.  The F32 output stays valid for every other consumer, and the
 +    // copy is RNE-rounded exactly as mmb_cvt_f32_bf16, so the GEMM arithmetic is bit-identical.
      // Dense MUL_MAT only; F32-weight GEMMs read the activation directly (tiny-M / f32split).
      {
-         static const int hc16 = [] { const char * e = getenv("GGML_CUDA_MMB_HC16"); return e ? atoi(e) : 1; }();
-+        if (hc16 >= 1 && ggml_cuda_mmb_active() &&
+-        static const int hc16 = [] { const char * e = getenv("GGML_CUDA_MMB_HC16"); return e ? atoi(e) : 1; }();
++        if (ggml_cuda_mmb_hc16() && ggml_cuda_mmb_active() &&
                  GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
              auto rootof = [](const ggml_tensor * t) { while (t->view_src) t = t->view_src; return t; };
              // The marking pass runs per split, but a tensor's consumers may live in another split,
@@ -278,7 +279,7 @@ index 3282e9a1e..f6d267b4e 100644
              // the start of every backend compute) is not populated.  Scan the whole scheduled graph
              // and treat any consumer outside this split as a non-BF16 consumer.
              const ggml_cgraph * full = (params && params->full_graph) ? params->full_graph : cgraph;
-@@ -7640,18 +7668,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7640,18 +7666,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                      any = true;
                      if (i < split_off || i >= split_end) return 2;   // consumer in another split
                      if (t->op == GGML_OP_MUL_MAT && t->src[1] && rootof(t->src[1]) == root && t->src[0] &&
@@ -301,7 +302,7 @@ index 3282e9a1e..f6d267b4e 100644
                      }
                      return 2;
                  }
-@@ -7661,16 +7693,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7661,16 +7691,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  const ggml_tensor * t = cgraph->nodes[i];
                  if (t->op != GGML_OP_MUL_MAT || t->src[0] == nullptr || t->src[1] == nullptr) continue;
                  if (t->src[0]->type == GGML_TYPE_F32) continue;
@@ -325,7 +326,7 @@ index 3282e9a1e..f6d267b4e 100644
              ggml_moe_weighted_reduction_match match;
              if (!ggml_match_moe_weighted_reduction(cgraph, i, match)) {
                  continue;
-@@ -7683,6 +7722,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7683,6 +7720,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              if (xi < 0 || ex->op != GGML_OP_MUL_MAT_ID || ex->type != GGML_TYPE_F32) {
                  continue;
              }
@@ -335,7 +336,7 @@ index 3282e9a1e..f6d267b4e 100644
              if (ex->src[0]->type != GGML_TYPE_IQ4_NL) {
                  continue;
              }
-@@ -7691,11 +7733,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7691,11 +7731,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              }
              if (ex->ne[0] % 8 != 0 || ggml_nrows(ex) < 512) {
                  continue;
@@ -352,7 +353,7 @@ index 3282e9a1e..f6d267b4e 100644
          auto reads_any = [](const ggml_tensor * t, const ggml_tensor * x) {
              for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) if (t->src[s] == x || t->src[s]->view_src == x) return true;
              return false;
-@@ -7704,6 +7751,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7704,6 +7749,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
          for (int i = 0; i < cgraph->n_nodes; ++i) {
              ggml_cuda_hc_combine_norm_args ca;
          static const int blk_dbg = [] { const char * e = getenv("GGML_CUDA_HC_BLK16_DEBUG"); return e ? atoi(e) : 0; }();
@@ -360,7 +361,7 @@ index 3282e9a1e..f6d267b4e 100644
              std::vector<const ggml_tensor *> blks;
              for (const auto & ca : comb) blks.push_back(ca.block_out->view_src ? ca.block_out->view_src : ca.block_out);
              for (const ggml_tensor * b : blks) {
-@@ -7714,6 +7762,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7714,6 +7760,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  // arms are taken here (the reduction/merge arm is retained for trees where they are
                  // adjacent, as in the reference).
                  bool producer_ok = false;
@@ -368,7 +369,7 @@ index 3282e9a1e..f6d267b4e 100644
                  if (blk_dbg) fprintf(stderr, "HC_BLK16 blk %s op=%s prod=%d\n", b->name, ggml_op_name(b->op), (int) producer_ok);
                  if (!producer_ok) {
                      for (int k = 0; k < cgraph->n_nodes && !producer_ok; ++k) {
-@@ -7740,6 +7789,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7740,6 +7787,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                      if (t->op == GGML_OP_MUL || t->op == GGML_OP_ADD) continue;
                      ok = false;
                  }
@@ -379,7 +380,7 @@ index 3282e9a1e..f6d267b4e 100644
              std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> combp;
              for (const auto & ca : comb) combp.emplace_back(ca.residual, ca.out_res);
              for (const auto & c : combp) {
-@@ -7763,6 +7816,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7763,6 +7814,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                      if (next_combine) continue;
                      ok = false;
                  }
@@ -389,7 +390,7 @@ index 3282e9a1e..f6d267b4e 100644
      }
      }   // !allocs_only (marking passes)
  
-@@ -7775,6 +7831,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -7775,6 +7829,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      // meta backend runs before allocation -- the marking pass alone cannot reach the graft
      // allocator.  Re-run the structural matcher here so it lands in the same place as the other
      // fusion deps.
@@ -398,7 +399,7 @@ index 3282e9a1e..f6d267b4e 100644
              ggml_cuda_hc_combine_norm_args ca;
                  ggml_tensor * rr = const_cast<ggml_tensor *>(ca.residual->view_src ? ca.residual->view_src : ca.residual);
                  params->add_alloc_dep(params->user_data, rr, ca.out_res);
-@@ -8105,6 +8163,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8105,6 +8161,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                      params->add_alloc_dep(
                          params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
                  }
@@ -418,10 +419,10 @@ index 8e280f7ab..84c73433c 100644
  void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_combine_args & args) {
  bool ggml_cuda_hc_combine_norm_identify(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc_combine_norm_args & args) {
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index a8d8a25fa..3dfe6ba6b 100644
+index a8d8a25fa..c3a5722f8 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -1,37 +1,2695 @@
+@@ -1,37 +1,2704 @@
 +#include "common.cuh"
 +#include "mmb.cuh"
 +#include "unary.cuh"
@@ -1911,7 +1912,14 @@ index a8d8a25fa..3dfe6ba6b 100644
 +    int  shadow_mode    = 0;     // bf16 weight shadow
 +    int  shadow_cap_mb  = 6144;
 +    int  iq3xxs_glu     = 0;     // fused IQ3_XXS routed GLU (measured a net loss on gfx1151)
-+    int  hc16           = 1, down16 = 0, gatemix = 1, blk16 = 0, res16 = 0;   // hc16 + gatemix default ON (policy 2026-09-21; gatemix is RDNA3_5-only at its call site)
++    // hc16 is OFF by default (issue #431, r425).  On gfx1151 the HC16 gate's BF16 producer slot corrupts a
++    // LONG PREFILL: the canonical 5.3K-token prose chat, the reporter's ~71K prompt, and a chat continuation
++    // chunk of at least mmb_min_t all reach it (the first decoded token becomes a run of one character); a
++    // ~600-token prefill does not.  The HC16 marking passes are RDNA3_5-only and RDNA4 already had this off;
++    // a build that wants the old arm can opt in with GGML_CUDA_MMB_HC16=1.  Do not flip it back on until the
++    // slot/mark lifetime is fixed: scripts/gate-mmb-hc16.sh pins the default and keeps the corrupt arm as its
++    // control.
++    int  hc16           = 0, down16 = 0, gatemix = 1, blk16 = 0, res16 = 0;   // gatemix default ON (policy 2026-09-21; RDNA3_5-only at its call site)
 +    int  glu            = 1;     // fused routed gate+up+GLU
 +    int  bf16w          = 1;     // BF16 dense weights
 +    int  tiny_m_bf16    = 0;     // the tiny-M warp-per-token kernel for BF16 weights with M <= 8 (see mmb_tiny_m_bf16_ok)
@@ -2613,6 +2621,8 @@ index a8d8a25fa..3dfe6ba6b 100644
 +    return mmb_tall() && t == GGML_TYPE_IQ4_NL && M <= 384 && K >= 4096 && T >= 2048;
 +}
 +
++bool ggml_cuda_mmb_hc16() { return mmb_hc16(); }
++
  bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 +    // Null-safe: the fusion matchers ask this predicate about arbitrary graph node pairs (TODO #115),
 +    // where a short op with no src[1] can sit in front of a MUL_MAT.
@@ -3118,10 +3128,10 @@ index a8d8a25fa..3dfe6ba6b 100644
 +    static unsigned hits = 0; if (mmb_dbg() && (hits++ < 3 || (hits % 50) == 0)) fprintf(stderr, "MMB_SHADOW %s [%lld x %lld] -> BF16 (%.1f MB total)\n", w->name, (long long) w->ne[0], (long long) w->ne[1], g_mmb_shadow_bytes / 1048576.0);
 +}
 diff --git a/ggml/src/ggml-cuda/mmb.cuh b/ggml/src/ggml-cuda/mmb.cuh
-index 5f3af046e..cbc8ff9ee 100644
+index 5f3af046e..09f868c6f 100644
 --- a/ggml/src/ggml-cuda/mmb.cuh
 +++ b/ggml/src/ggml-cuda/mmb.cuh
-@@ -1,20 +1,54 @@
+@@ -1,20 +1,55 @@
 +#pragma once
 +#include "common.cuh"
  bool ggml_cuda_mmb_supported_mm  (const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
@@ -3163,6 +3173,7 @@ index 5f3af046e..cbc8ff9ee 100644
  void ggml_cuda_mmb_mark_bf16_copy(const ggml_tensor * t);
 +bool ggml_cuda_mmb_wants_bf16_copy(const ggml_tensor * t);
 +bool ggml_cuda_mmb_gatemix();
++bool ggml_cuda_mmb_hc16();
  bool ggml_cuda_mmb_active();
 +// A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid() (the top
 +// of this header), i.e. the same predicate the dispatch uses -- never a weight-type-only test (TODO
