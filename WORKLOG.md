@@ -64,7 +64,7 @@ win.  The whole-set `all` build is clean; `scripts/validate-set.sh` green (tree 
 re-derived at `c8cc1d79` / `c9c42bde`, cumulative `46e3a3e9`); the per-block walker is not owed (r332).
 
 **Release.**  `v18-81a22ceb7-r425`, base `81a22ceb7`, 18 official + 2 temporary = 20 default blocks, 2 optional,
-tree **`87b7962e5f997cdef4d2fcae4476d905011b7424`**, default tip **`5140ffeb7`**, optional tree
+tree **`87b7962e5f997cdef4d2fcae4476d905011b7424`**, default tip **`ae9886222`** (the canonical re-cut from `patches/`; the working chain in `~/llama.cpp` was `5140ffeb7`, same tree), optional tree
 `46e3a3e9e212a515d5c599dcd378e69b4966be6a`.  The tag/publication steps (release assets, fork refresh, worker image
 push) follow the r424 sequence; the fork tip and the 6/6 image tags are checked after they run, never inferred from a
 push exit status.
