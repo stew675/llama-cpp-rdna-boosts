@@ -19,6 +19,23 @@ otherwise look its day up in the index.
 
 
 
+## 261204.011 (r426) -- published: tag `v18-81a22ceb7-r426`, both CI workflows green, the fork branch at `6d2678960`, and the container images verified
+
+The r426 release commit `4326ffff` was tagged `v18-81a22ceb7-r426` (annotated) and pushed with the branch; the
+tag's own runs both read success (`Validate delivery set` and `Release patch set`, which published
+`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json` and `SHA256SUMS` as release assets).  `scripts/fork-refresh.sh
+--push --yes` re-cut `rdna-boosts` from the patches at `release.json.base` and force-pushed it to the personal fork
+(`ae9886222 -> 6d2678960`, force-with-lease); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads `6d2678960`, equal to `release.json.tip`, and the applied tree is the recorded
+`76be2c24844b4a274de811dc5d99946748d43a84`.
+
+The `radiance` worker watcher (cron, `rdna-container-watch.sh`) picked the tag up on its next tick, built the ROCm
+10.2 line and pushed it in **4 min 30 s** (warm ccache and base images; the r425 build took 60 min cold) --
+`build-v18-81a22ceb7-r426.log` in `~/.cache/rdna-containers/`.  `scripts/build-containers.sh --verify-only` then read
+all **6** tags PRESENT with one digest (`sha256:c419a8e53222`), i.e. `latest`, `rocm-10.2`, `full-rocm-10.2`, their
+`-81a22ceb7` aliases and both `-v18-81a22ceb7-r426` tags carry this release -- the check that r354-r358 would have
+failed (issue #364), because a push's exit status is not proof.
+
 ## 261204.010 (r426) -- MMB HC16's corruption is FIXED: the strided UNARY producer published its BF16 slot and never filled it (issue #431); HC16 stays OFF by default because it is a numerics arm
 
 **What was actually wrong.**  r425 shipped HC16 off on RDNA3_5 to stop issue #431's long-prefill corruption, and left
