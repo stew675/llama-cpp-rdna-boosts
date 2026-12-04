@@ -16,6 +16,52 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261203.015 -- Qwen4 (upstream PR #33626) staged as temporary block `0301`, held for the r420 re-base
+
+**No delivery change yet.**  `patches/`, `release.json`, `rdna-boosts-all.patch` and the fork are untouched: the
+block has to be cut against the tree r420 produces (the r420 release is being cut on another box), so the
+candidate sits in `beta/qwen4-pr33626/` cut against **r419** and the promotion is a separate, mechanical pass.
+`beta/` is a file a check reads, so `scripts/validate-set.sh` was run and is green on the unmodified set.
+
+**Why a block at all.**  The delivery's fork point (`81a22ceb7`, 2026-11-30) predates the upstream merge
+(`74e7f4465`, 2026-12-03), so the set **cannot load a Qwen4 checkpoint**: the release tip fails at
+`error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'` on
+`Qwen4-35B-A3B-Q8_0` (the user's first Qwen4 model, `tokenizer.ggml.pre = "qwen4"`, `block_count` 41,
+256 experts).  Waiting for the weekly re-base is not acceptable for this model, so it goes in as a `03xx`
+**temporary** block -- in the default apply, not counted in `v<N>`, and deleted at the next re-base, which is
+exactly its useful lifetime because upstream then carries all of it.  Removal later is
+`rm patches/0301-*.patch` plus a re-cut, with nothing to unwind.
+
+**The back-port.**  `git cherry-pick -n` of the squashed upstream commit onto the r419 tree: 8 of 9 files 3-way
+merge cleanly, and only `src/models/qwen4exp.cpp` conflicts, because block `0010` restructures that file into a
+model class with sequence parallelism and a shared-loop MTP head.  Two adaptations there, both recorded in the
+commit message: the dense (`n_expert == 0`) branch **falls through to the MTP head** instead of returning early
+(upstream creates the nextn tensors outside its `load_block`, so upstream's `return` is safe there and would
+silently drop the head here), and `n_ff_exp` keeps this tree's `std::max<int64_t>(n_expert_used, 1)` guard.  The
+commit is **authored by the PR's author** with upstream's `Co-authored-by:` trailers preserved (the block is
+whole-cloth their work); the patch is sha256 `7cf2c284…e2bb4125`, 9 files, +462/−17, producing tree
+**`687f847924a6`**.
+
+**Validated here (r419 tree + the candidate, ROCm 10.2, gfx1201, 1 x R9700, `-ngl 99 -ncmoe 40`).**  Strict
+`git am` from a fresh clone at `release.json.base` through `scripts/apply-all.sh --include-beta` reproduces the
+recorded tree; the `all` build is clean; `test-chat` reads **all tests passed** including the 145 new Qwen4
+cases; the 35B-A3B **loads and generates** (77.9 / 55.2 t/s prompt/gen) where the release tip cannot load it;
+two same-seed greedy runs are byte-identical (226 chars, `sha=51c2fa2b7338`); the MTP draft head loads and
+generates (53.6 / 40.1 t/s); the **neutrality** arm is byte-identical against the release tip on
+Qwen3.5-4B Q8_0 (147 chars, `sha=b065f37593b3`, both with `ROCBLAS_USE_HIPBLASLT=0`); and
+`check-gpu-faults.sh` is clean over every arm.
+
+**Owed, none blocking** (also in the candidate's `README.md`): the dense path is untested (no dense Qwen4 file
+here -- only the MoE path is exercised), `reasoning_effort: "off"` is ported but not reached by any arm, and the
+promotion pass owes `validate-set.sh` + `gate-optional-build.sh` (47) + `check-offline-tests.sh` (49) on the
+re-cut tree plus the `CONTRIBUTORS.md` row, the `patches/README.md` `0301` section, and the "`beta/` is EMPTY"
+one-liners in `AGENTS.md` and `patches/README.md`.
+
+**One delivery-side observation, not the overlay's:** this is the first shape here where the auto expert-cache
+arena (5482.5 MiB) lands **below** the floor (5875.2 MiB, `_MIN_RES_PCT=18` of 32640.0 MiB host experts), so
+every load prints `alloc_all_locked: auto arena … is below the floor`.  The run is correct; whether the floor
+rule wants a `TODO` row is the maintainer's call.
+
 ## 261203.014 -- five finished `wip/` campaigns archived in one pass, with the index and every live pointer moved with them
 
 **No delivery change.**  `patches/`, `release.json`, `rdna-boosts-all.patch`, `optional/` and the fork are

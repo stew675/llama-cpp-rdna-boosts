@@ -1,11 +1,11 @@
 # `beta/` — promotion-candidate patches (NOT part of the delivery)
 
-> **EMPTY at r383 (2026-11-29).**  The last candidate, the two-arm server, moved back to
-> [`../wip/prefill-decode-arms/`](../wip/prefill-decode-arms/README.md) by the maintainer's decision: `beta/` is for
-> a candidate cut against the CURRENT release tree and ready for an external validation window, and that artifact
-> was frozen (2026-11-23) -- its r382 cut no longer applies to the r383 layer tree (six files conflict) and
-> `wip/prefill-decode-arms-v2/` is the design that replaces it.  The conventions below stand for the next
-> candidate.
+> **ONE candidate at r419 (2026-12-03): `qwen4-pr33626`**, cut against the r419 tree and waiting on the r420
+> re-base before it is promoted to temporary block `0301`.  The two-arm server, which was this directory's last
+> candidate, moved back to [`../wip/prefill-decode-arms/`](../wip/prefill-decode-arms/README.md) by the
+> maintainer's decision: that artifact was frozen (2026-11-23), its r382 cut no longer applies to the r383 layer
+> tree (six files conflict) and `wip/prefill-decode-arms-v2/` is the design that replaces it.  The conventions
+> below stand for every candidate.
 
 This directory holds **self-contained patches that are candidates for folding into the delivery block
 set**, staged for a validation window before the maintainer decides.  Nothing here is part of
@@ -41,6 +41,23 @@ candidate moves to `archive/work/<name>/` and is recorded in `WORKLOG.md`.  If i
 move happens with a "refuted" status.  A finished candidate leaves `beta/`; no stubs.
 
 ## Current candidates
+
+* **`qwen4-pr33626`** — **the Qwen4 model family, as temporary block `0301`** (2026-12-03).  Upstream
+  [`PR #33626`](https://github.com/ggml-org/llama.cpp/pull/33626) (`model: qwen4`, squashed upstream as
+  `74e7f44650e264c311e777cd894e24f9847dc050`): the `tokenizer.ggml.pre = "qwen4"` pre-tokenizer, the arch's
+  40-layer `35B.A3B` type and dense (`n_expert == 0`) FFN path, the Qwen4 chat template, the compact
+  `<think>...</think>` parser layout, `reasoning_effort: "off"`, and the converter/vocab/test support.  Without
+  it this delivery cannot load a Qwen4 checkpoint at all (`unknown pre-tokenizer type: 'qwen4'`).  It is a
+  **`03xx` temporary** block rather than a folded amendment because the next upstream re-base carries all of it:
+  the block exists only because the fork point predates the merge, and it is deleted at that re-base.  Patch
+  [`qwen4-pr33626/qwen4-pr33626.patch`](qwen4-pr33626/qwen4-pr33626.patch), sha256 `7cf2c284...e2bb4125`, 9
+  files, +462/-17, cut against the **r419** tree and producing tree **`687f847924a6`**.  Held here until the
+  **r420** re-base lands (the block must be cut against r420's tree):
+  [`qwen4-pr33626/README.md`](qwen4-pr33626/README.md) has the measurements, the back-port and the owed items,
+  [`qwen4-pr33626/BETA-TESTING.md`](qwen4-pr33626/BETA-TESTING.md) the arm ladder.  Whole-cloth PR #33626's
+  work; the patch's author and `Co-authored-by:` trailers are the PR's own.
+
+### Not a candidate here any more (pointer kept for old links)
 
 * **`prefill-decode-arms`** — **the two-arm server (the withdrawn delivery block 17), REBUILT as v2** (2026-11-24).
   **ONE `llama_memory_i`, TWO `llama_context`s**: the prefill arm owns the memory and the decode arm borrows it
