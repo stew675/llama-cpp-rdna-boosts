@@ -2175,3 +2175,42 @@ here and this is the class the portability lint can only partly cover.
 Record: this entry; `scripts/check-windows-portability.sh` (the mmap family + the `_POSIX_` prefix rule);
 `patches/README.md` blocks `0001`/`0014`; `DIAGNOSTIC.md` §17.0 (`LLAMA_KV_STAGE_MLOCK` is Linux-only); `WORKLOG.md`
 261204.002; GitHub issues #425, #426.
+
+## r423 (2026-12-04, contributor PR #427, release r423) — the host PLE gather's per-row `MADV_WILLNEED` is mostly a syscall bill, but the marks may only be kept where the kernel's reclaim can be read back
+
+The qwen4exp host-table gather (`llm_graph_input_ple::set_input`, block 12) hinted every gathered row group with
+`madvise(MADV_WILLNEED)`. A 2048-token ubatch gathers ~33k rows, and once the pages are resident those calls change
+nothing while costing **15-25 ms of host time per ubatch** — serial, ahead of the gather fan-out, i.e. while the GPUs
+idle between ubatches. Prompt-sized batches now keep one bit per page on the model and hint each page once.
+
+1. **"Bit-identical" is trivially true here and is therefore not the evidence.** `madvise` moves no bytes; the gathered
+   bytes are the same either way and the text reads one hash (`151 chars sha=6f8ff3d2e087` on the gate's prompt pair).
+   What actually needs evidence is (2) and (3).
+2. **The marks must be forgotten after reclaim, or the change loses under memory pressure.** `wip/ple-residency`
+   measured the per-row loop as load-bearing: removing it costs **40 % of prefill** (1 708 -> 1 046 t/s) because a cold
+   row then takes a synchronous ~26 us fault instead of joining one batched hint. So the marks are dropped whenever
+   `/proc/vmstat` reports file-page reclaim (`pgsteal_file`, or the `pgsteal_*` sum on an older kernel, plus
+   `drop_pagecache`) since the previous batch, or cannot be read. **That counter does move for cgroup reclaim on this
+   kernel** (Linux 6.x): a 1 GiB `--user` scope reading 8 GiB of file data moved `pgsteal_file` by 1 820 229 pages, which
+   is why the submitter's `MemoryMax` arms reset 5-8 times per run and read stock's decode. A pin, `--lazy-mode mlock`,
+   never resets — the marks stay valid because the pages cannot leave.
+3. **The marks are Linux-only, and that is a correctness constraint, not a platform nicety.** macOS has no
+   `/proc/vmstat`; a mark there could never be forgotten, and a page reclaimed in the meantime would be faulted back one
+   row at a time — exactly the loss the hint exists to avoid. Windows never had this path (it issues one
+   `PrefetchVirtualMemory` per batch).
+4. **The 4096-gathered-row cut is what keeps decode off the `/proc` read.** A decode step gathers 16 rows; reading the
+   reclaim counter there would cost more than the calls it saves. Measured: the decode arm reads 496 calls / 0 skipped,
+   identical with the kill switch, i.e. the cut makes the switch inert below it.
+5. **The end-to-end size is smaller here than the submission's, and the direction is what reproduced.** 34 % of the calls
+   dropped (84 848 -> 55 772 on a 5 268-token prompt): prompt eval **1847.1 -> 1834.6 ms** warm and **6 649.7 -> 6 584.1
+   ms** on a cold page cache (-0.7 % / -1.0 %) on Qwen4-35B-A3B Q8_0, 3 GPUs `-sm layer`, decode unchanged; the 26.8 GiB
+   Flash-Next GSQ arm reads **neutral** (its 3.7-12 s prefill hides 15-90 ms, and the arm is bimodal by page-cache
+   state). Per-call cost here is ~0.5 us against the submission's 0.73 us, so their 2.4-3.4 % is 4-5x what this box can
+   read — the mechanism reproduced, the magnitude did not. Do not quote their number as this delivery's.
+6. **The census is not a text arm.** `LLAMA_PLE_CENSUS=1` prints a teardown `fprintf`, which `extract-generated.py`
+   does not filter (it drops `<time> <LEVEL> <tag>` lines only), so it lands inside a `llama-cli --single-turn` text
+   span and changes the hash while the text is byte-identical. Hash and census are two runs.
+
+Record: this entry; `scripts/gate-ple-advise-once.sh` (`MANIFESTS.md` gate 52); `patches/README.md` block `0012`
+(the r423 note); `DIAGNOSTIC.md` §4; `CONTRIBUTORS.md` (`@overdoingism`, PR #427, `register`);
+`archive/work/ple-advise-once/`; `WORKLOG.md` 261204.004.

@@ -17,6 +17,99 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261204.004 (r423) — the host PLE gather hints each table page once (block `0012` amendment, contributor PR #427): 34 % of the `madvise` calls dropped, and a submitted 3-4 % that reads 0.7-1.0 % here
+
+`@overdoingism` submitted (`wip/ple-advise-once`, PR #427) a patch for the **qwen4exp host-table PLE gather**:
+`llm_graph_input_ple::set_input()` called `madvise(MADV_WILLNEED)` once per gathered row group, ~33k calls per
+2048-token ubatch, which is 15-25 ms of host time per ubatch once the pages are resident — serial, ahead of the gather
+fan-out, i.e. while the GPUs idle between ubatches.  The patch keeps **one bit per page** on the model and gives each
+page once, forgetting the marks whenever `/proc/vmstat` reports file-page reclaim (or cannot), so a box short of RAM
+keeps the per-row path `wip/ple-residency` measured as load-bearing (removing that loop costs 40 % of prefill).
+
+**The assessment split in two, and the split is the record.**  The mechanism reproduced exactly: 32 704 calls in the
+first 2048-token ubatch, 34 % of the calls dropped (84 848 -> 55 772 on a 5 268-token prompt), one reset (the first
+batch), the decode cut real (496 calls / 0 skipped on a decode-shaped arm, identical with the switch off), and one text
+everywhere — against the stock arm and against `LLAMA_PLE_ADVISE_ONCE=0`.  What did **not** reproduce is the size.
+Their 2.4 % (no draft) / 3.0-3.4 % (`draft-mtp`) on a 10.7 GiB Q4_K_XL arm is 4-5x what this box reads on
+Qwen4-35B-A3B Q8_0, 3 GPUs `-sm layer`, `prompts/prose-rdna-boosts.txt`:
+
+| arm | stock | patched | delta |
+|---|---|---|---|
+| 5 268-token prompt, warm | 1849.0 / 1843.6 / 1848.7 ms | 1837.3 / 1834.7 / 1831.8 ms | **-0.68 %** |
+| 21k-token prompt, **cold** page cache | 6657.0 / 6642.4 ms | 6584.1 / 6584.1 ms | **-0.99 %** |
+| + `draft-mtp n3` | 2028.9 / 2037.9 / 2040.1 ms | 2021.3 / 2019.5 / 2023.7 / 2025.0 ms | **-0.65 %** |
+| Flash-Next GSQ-RCO-IQ3_S, one R9700 `-sm tensor` | 3755.3 / 3728.1 ms | 3778.1 / 3712.3 ms | ±0 (noise) |
+| Flash-Next, 21k prompt, heat map pinned | 12769 / 12705 / 11862 ms | 12684 / 12755 / 11822 ms | ±0.4 % (bimodal) |
+
+Per-call cost here is ~0.5 us against their 0.73 us, and the 26.8 GiB Flash-Next arm — the delivery's own
+PLE-on-CPU shape — reads **neutral** because its 3.7-12 s prefill hides the 15-90 ms saved.  So the release claims the
+direction and the deltas above, never their numbers (`INVARIANTS.md` r423 fact 5).
+
+**The design's safety net was verified, not assumed.**  The reset reads the kernel's reclaim counters, so it only
+works if cgroup reclaim moves them: a 1 GiB `--user` scope reading 8 GiB of file data moved `pgsteal_file` by
+1 820 229 pages on this kernel (6.x), which is consistent with the submitter's 5-8 resets per run under a 3.3-3.6 GB
+`MemoryMax` and with stock's decode in their pressure arms.  Their cgroup arms in full were not re-run here (no limit
+that the 60 GB Q8_0 arm survives provokes pressure: the PLE pages a prompt touches are ~120 MB).
+
+**Two defects fixed in the fold.**  (1) The submission enabled the marks on `__linux__ || __APPLE__` while
+`ple_reclaim_count()` returns `UINT64_MAX` off Linux, so every prompt batch on macOS cleared the whole bitmap
+(336-856 KiB memset) and still hinted every row — a cost with no possible benefit, on the one platform where a mark
+could never be forgotten.  The bitmap block is `#if defined(__linux__)` now and the Apple arm keeps the per-row loop it
+shipped with.  (2) `LLAMA_PLE_CENSUS=1` prints a teardown `fprintf`, which `extract-generated.py` does not filter, so it
+lands inside a `llama-cli --single-turn` text span and changes the hash while the text is byte-identical (measured:
+that line was the whole diff) — the census is not a text arm, and the gate keeps them as two runs.  The census's
+`rows skipped` also counted page-aligned row *groups*, so it says `calls skipped`.
+
+**The kill switch stays** (`LLAMA_PLE_ADVISE_ONCE=0`): it is the gate's only non-vacuous control arm on the same tree
+(`>= 1.25x` the calls; measured 1.53x), and reachability of the path is invisible to text, so a `--lazy-mode mlock`-less
+box under pressure needs the bisect knob.  The maintainer questioned it and it is kept on that reasoning.
+
+**So it is gated.**  `scripts/gate-ple-advise-once.sh` (`MANIFESTS.md` gate 52) — four arms on one tree (`ref`, `off`,
+`dec`/`decoff` below the 4096-row cut): one text per prompt pair, `calls skipped > 0` on a >= 4096-row batch (a box
+that serves the table from VRAM fails loudly instead of passing green), `resets after reclaim >= 1` (the first batch
+always resets, so this is the only arm that proves the counter is read), the switch at `0` skipped and >= 1.25x the
+calls, and the sub-cut arm inert; plus `--self-test`, which must reject the pre-amendment census.  **PASS 13/13** on the
+amended tree (`ref` 29 076 of 84 352 skipped at a 32 768-row batch, 1 reset).
+
+**Delivery mechanics.**  Block `0012` is amended (a re-cut, no new block: +99 / -3 lines in `models.h` and
+`qwen4exp.cpp`, `+17289 / -84` over 168 files for the block) and its message now names the amendment and PR #427.
+`release.json` moves to `v18-81a22ceb7-r423`: default tip `5cd9881e36bc45b012deea83eea654dc27e0c323`, tree
+`86d8e75efedfdf3de8746998e7206354877bfed8`; the optional artifacts were re-cut against the new default tree (`0100` alone
+`07124095f46642aed47d1704988a9fc0467977ff`, `0101` alone `f2d370d2cec2f010f4e6dfc96f7c178806efeb79`, cumulative
+`dab0f00537fe1ce2508fe9ddd7f357e64e544856` = `optional_tree`).
+
+**The ladder (r423).**
+
+| gate | result |
+|---|---|
+| `scripts/validate-set.sh` | **GREEN** -- 20 default blocks, applied tree `86d8e75efedfdf3de8746998e7206354877bfed8` = `release.json.tree`; 2 162 files / 213 `#define`s / 547 envs (+2) / 13 options reconciled against r422 with **0 unexplained**; Windows portability 2 122 files clean; credit 31 handles / 68 rows; optional `0100 07124095f…` / `0101 f2d370d2c…` / cumulative `dab0f0053…`; block closure 0 |
+| `check-rung-file-sets.py` (38) | inside validate-set: **0 loss / 0 gone / 0 shrunk / 0 moved, 2 new** (the two env vars) |
+| whole-set `all` build at the tip | **OK** (`5cd9881e3`) |
+| `check-shlib-symbols.sh` | **16/16**, every symbol resolved |
+| `check-gen-docs.sh` | **ok** at `5cd9881e3` (no option added) |
+| coherence, 4B 3-GPU `-sm tensor` | `100 chars sha=1c5d32ac537d` -- the r422 anchor, i.e. the change is inert outside qwen4exp |
+| `gate-ple-advise-once.sh` (52) | **PASS 13/13** (`ref` 29 076 of 84 352 calls skipped at a 32 768-row batch, 1 reset; `off` 84 352 / 0 / 0 at 1.53x; `dec`/`decoff` 496 / 0 at a 208-row batch and identical; one text per pair; `--self-test` rejects the pre-amendment census) |
+| `gate-prefill-logits.sh` | **0.000000 / 100.000 %** against the r422 gfx1201 base |
+| `gate-optional-build.sh` (47) | **PASS** -- cumulative tree `dab0f00537fe1ce2508fe9ddd7f357e64e544856` builds the `all` target |
+| `check-offline-tests.sh` (49) | **RED on the two PRE-EXISTING tests only** -- `test-quant-type-selection` (`TODO` #414) and `test-llama-context`'s `rollback`/`replay` group (`148 passed, 6 failed of 154`, `TODO` #425), the same set r421/r422 recorded; no new failure |
+| MTP Protocol A (qwen4exp + its MTP head) | **PASS** -- `draft-mtp n3` **58.0 t/s** against plain **51.2**, and the two texts **identical** (`873 chars sha=3375d94c9e5d`) |
+| not run, with the reason | the submitter's cgroup pressure arms (no `MemoryMax` that the 60 GB Q8_0 arm survives provokes reclaim -- the PLE pages a prompt touches are ~120 MB; the counter's cgroup behaviour was verified directly instead, fact 2); `gate-mixed-kv.sh` (`0101` is unchanged and its own gate, on the `build-rocm-fa12` build) |
+| GPU faults | `check-gpu-faults.sh` clean on every gate above (each runs it over its own window) |
+
+**Docs.**  `DIAGNOSTIC.md` §4 (`LLAMA_PLE_ADVISE_ONCE` kill switch, `LLAMA_PLE_CENSUS` diagnostic; `ENVIRONMENT.md`
+§4's pointer covers both because neither is an opt-in), `patches/README.md` block 12 (the r423 note + the block's
+counts), `INVARIANTS.md` **r423** (six facts: bit-identity is not the evidence, the reclaim reset is what makes it
+safe under pressure and the counter does move for cgroup reclaim, the marks have to be Linux-only, the 4096-row cut is
+what keeps decode off the `/proc` read, the size is smaller here than claimed, and the census is not a text arm),
+`MANIFESTS.md` gate 52, `scripts/README.md` + `AGENTS.md` (the picker row), `CONTRIBUTORS.md`
+(`@overdoingism`, PR #427, `register`), `archive/work/ple-advise-once/`.
+
+**Record.**  `INVARIANTS.md` r423; `patches/README.md` block 12 (the r423 note, the block's counts and the
+`qwen4exp.cpp` row); `MANIFESTS.md` gate 52; `scripts/gate-ple-advise-once.sh` + `scripts/README.md` + `AGENTS.md` (the
+gate-picker row); `DIAGNOSTIC.md` §4 (`LLAMA_PLE_ADVISE_ONCE`, `LLAMA_PLE_CENSUS`; `ENVIRONMENT.md` §4's pointer
+covers them); `CONTRIBUTORS.md` (`@overdoingism`, PR #427, `register`); `archive/work/ple-advise-once/` (the submission,
+the re-measurement and the reproduced/not-reproduced split); the PR itself, merged and closed against this release.
+
 ## 261204.003 (r422 published) — tag, four assets, both CI runs green, the fork tip read back, the worker's 6/6 image tags on this release's digest, and both issues answered and closed
 
 **Published `v18-81a22ceb7-r422`** (tree `17c83014b56261e5d1f5eb7f5c509fb5f55e4de1`, default tip

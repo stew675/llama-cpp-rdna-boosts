@@ -1,0 +1,189 @@
+From a86fbf96bc6a52ef288d55baa9fd30c8f66d8c92 Mon Sep 17 00:00:00 2001
+From: overdoingism <overdoingism@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 19:44:51 +0800
+Subject: [PATCH] qwen4exp: madvise each host PLE page once per prompt batch,
+ again after reclaim (LLAMA_PLE_ADVISE_ONCE)
+
+The host-table PLE gather called madvise(MADV_WILLNEED) for every gathered
+row: ~33k calls per 2048-token ubatch, ~24 ms of host time once the table is
+resident.  In a batch of 4096 rows or more, one bit per page on the model now
+lets each page through once.  A page given once can be reclaimed later, and
+the per-row call is what reads it back in one batch when the box is short of
+RAM, so the marks are forgotten whenever /proc/vmstat reports file-page
+reclaim (pgsteal_file, or the pgsteal_* sum, plus drop_pagecache) since the
+previous batch, or cannot be read.  Smaller batches (decode steps) keep the
+per-row call.  The gathered bytes are the same.  LLAMA_PLE_ADVISE_ONCE=0: the
+per-row call everywhere.  LLAMA_PLE_CENSUS=1: calls, skipped rows and resets
+when the model is freed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/models/models.h     | 23 ++++++++++++
+ src/models/qwen4exp.cpp | 79 +++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 99 insertions(+), 3 deletions(-)
+
+diff --git a/src/models/models.h b/src/models/models.h
+index 422dc7ee4..9c8c8e270 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -6,10 +6,13 @@
+ #include "llama-lazy-reader.h"
+ 
+ // note: almost all graphs require at least sqrtf, so include cmath globally
++#include <atomic>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <map>
++#include <memory>
++#include <mutex>
+ 
+ class llama_memory_hybrid_idx_context;
+ 
+@@ -3099,8 +3102,28 @@ struct llama_model_clef : public llama_model_qwen35 {
+ struct llama_model_qwen4exp : public llama_model_base {
+     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+ 
++    // the pages of the host PLE table already given to madvise(MADV_WILLNEED), one bit per page (llm_graph_input_ple)
++    mutable std::once_flag                           ple_advised_once;
++    mutable std::unique_ptr<std::atomic<uint64_t>[]> ple_advised;
++    mutable size_t                                   ple_advised_words = 0;
++    // the kernel's reclaim counter when the marks were last checked (ple_reclaim_count() in qwen4exp.cpp)
++    mutable std::atomic<uint64_t>                    ple_reclaim_seen{UINT64_MAX};
++    mutable std::atomic<uint64_t> ple_advise_resets{0};
++    // census (LLAMA_PLE_CENSUS=1 prints it when the model is freed): madvise calls made, and rows whose pages had been given already
++    mutable std::atomic<uint64_t> ple_advise_calls{0};
++    mutable std::atomic<uint64_t> ple_advise_skipped{0};
++
+     // env: LLAMA_LAZY_READER_STATS
+     ~llama_model_qwen4exp() override {
++        static const bool ple_census = []() {
++            const char * env = getenv("LLAMA_PLE_CENSUS");
++            return env ? atoi(env) : 0;
++        }();
++        if (ple_census) {
++            fprintf(stderr, "%s: PLE advise census: %llu madvise calls, %llu rows skipped (pages given already), %llu resets after reclaim\n", __func__,
++                    (unsigned long long) ple_advise_calls.load(), (unsigned long long) ple_advise_skipped.load(),
++                    (unsigned long long) ple_advise_resets.load());
++        }
+         if (lazy_reader) {
+             static const bool stats = []() {
+                 const char * env = getenv("LLAMA_LAZY_READER_STATS");
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 244f4cde9..5bbc59ee3 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -4,6 +4,7 @@
+ #include "llama-memory-recurrent.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <functional>
+ #include <set>
+ #include <mutex>
+@@ -3125,6 +3126,38 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
+ // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
+ 
++// File pages the kernel has reclaimed so far (pgsteal_file; the pgsteal_* sum on a kernel without it) plus page-cache drops,
++// or UINT64_MAX when it cannot be read.  Only its changes matter: llm_graph_input_ple forgets which PLE pages it gave to
++// madvise whenever it moves.
++static uint64_t ple_reclaim_count() {
++#if defined(__linux__)
++    FILE * f = fopen("/proc/vmstat", "r");
++    if (f == nullptr) {
++        return UINT64_MAX;
++    }
++    char key[64];
++    unsigned long long v = 0;
++    uint64_t file = 0, any = 0, drop = 0;
++    bool has_file = false, has_any = false;
++    while (fscanf(f, "%63s %llu", key, &v) == 2) {
++        if (strcmp(key, "pgsteal_file") == 0) {
++            file = v; has_file = true;
++        } else if (strncmp(key, "pgsteal_", 8) == 0) {
++            any += v; has_any = true;
++        } else if (strcmp(key, "drop_pagecache") == 0) {
++            drop = v;
++        }
++    }
++    fclose(f);
++    if (!has_file && !has_any) {
++        return UINT64_MAX;
++    }
++    return (has_file ? file : any) + drop;
++#else
++    return UINT64_MAX;
++#endif
++}
++
+ class llm_graph_input_ple : public llm_graph_input_i {
+ public:
+     llm_graph_input_ple(const llama_model_qwen4exp & pmodel,
+@@ -3248,20 +3281,60 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+         const auto * traits = ggml_get_type_traits(tab->type);
+ 
+ #if defined(__linux__) || defined(__APPLE__)
++        // LLAMA_PLE_ADVISE_ONCE (default 1): in a prompt-sized batch, give each page of the table to madvise(MADV_WILLNEED)
++        // once instead of once per row.  A 2048-token ubatch gathers ~33k rows; once their pages are resident the per-row
++        // calls cost ~24 ms of host time and change nothing.  A page given once can be reclaimed later, though, and the
++        // per-row call is what reads it back in one batch when the box is short of RAM, so the marks are forgotten
++        // whenever the kernel reports file-page reclaim (or a page-cache drop) since the previous batch, or cannot
++        // report it: under memory pressure this is the per-row path every batch.  A decode step's few rows keep the
++        // per-row path (they cost less than reading the reclaim counter).  =0: the per-row path everywhere.
++        static const bool advise_once = [] { const char * e = getenv("LLAMA_PLE_ADVISE_ONCE"); return e == nullptr || atoi(e) != 0; }();
+         {
+             const long page = sysconf(_SC_PAGESIZE);
+             if (page > 0) {
+-                const uintptr_t base = (uintptr_t) tab->data;
+-                const uintptr_t mask = ~((uintptr_t) page - 1);
++                const uintptr_t base  = (uintptr_t) tab->data;
++                const uintptr_t mask  = ~((uintptr_t) page - 1);
++                const uintptr_t first = base & mask;
++                std::atomic<uint64_t> * advised = nullptr;
++                if (advise_once && idx.size() >= 4096) {
++                    std::call_once(pmodel.ple_advised_once, [&] {
++                        const size_t n_pages = (base + ggml_nbytes(tab) - first + (size_t) page - 1) / (size_t) page;
++                        pmodel.ple_advised_words = (n_pages + 63) / 64;
++                        pmodel.ple_advised.reset(new (std::nothrow) std::atomic<uint64_t>[pmodel.ple_advised_words]());
++                    });
++                    advised = pmodel.ple_advised.get();
++                    const uint64_t reclaim = ple_reclaim_count();
++                    const uint64_t prev    = pmodel.ple_reclaim_seen.exchange(reclaim, std::memory_order_relaxed);
++                    if (advised != nullptr && (reclaim == UINT64_MAX || reclaim != prev)) {
++                        for (size_t w = 0; w < pmodel.ple_advised_words; ++w) {
++                            advised[w].store(0, std::memory_order_relaxed);
++                        }
++                        pmodel.ple_advise_resets.fetch_add(1, std::memory_order_relaxed);
++                    }
++                }
+                 uintptr_t prev_page = 0;
++                uint64_t  n_calls = 0, n_skipped = 0;
+                 for (const int32_t r : idx) {
+                     const uintptr_t a0 = (base + (size_t) r * row_size) & mask;
+                     const uintptr_t a1 = base + (size_t) r * row_size + row_size;
+                     if (a0 != prev_page) {
+-                        madvise((void *) a0, a1 - a0, MADV_WILLNEED);
+                         prev_page = a0;
++                        bool fresh = advised == nullptr;
++                        for (uintptr_t pg = a0; pg < a1 && !fresh; pg += (uintptr_t) page) {
++                            const size_t   i   = (pg - first) / (size_t) page;
++                            const uint64_t bit = 1ull << (i & 63);
++                            fresh = (advised[i >> 6].fetch_or(bit, std::memory_order_relaxed) & bit) == 0;
++                        }
++                        if (fresh) {
++                            madvise((void *) a0, a1 - a0, MADV_WILLNEED);
++                            n_calls++;
++                        } else {
++                            n_skipped++;
++                        }
+                     }
+                 }
++                pmodel.ple_advise_calls.fetch_add(n_calls, std::memory_order_relaxed);
++                pmodel.ple_advise_skipped.fetch_add(n_skipped, std::memory_order_relaxed);
+             }
+         }
+ #elif defined(_WIN32)
+-- 
+2.43.0
+

@@ -816,12 +816,12 @@ classes and both splits, the kill switches, text on MoE/dense/control, prefill-l
 `Co-authored-by` in this block's message).
 
 ### `0012` — F5 · the model/loader/graph/context seams
-*+17182 / −84 · 168 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+*+17289 / −84 · 168 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
 | lines | file | what it is |
 |---:|---|---|
 | 2663 | `src/llama-context.cpp` | the context: scheduling, the KV admission/window hooks, the state save/restore entry, the decode loop's seams |
-| 1704 | `src/models/qwen4exp.cpp` | the qwen4exp graph seams (the parts that are model/graph plumbing rather than kernels) |
+| 1741 | `src/models/qwen4exp.cpp` | the qwen4exp graph seams (the parts that are model/graph plumbing rather than kernels), and the **host PLE gather** (the r423 WILLNEED-once marks) |
 | 1215 | `ggml/src/ggml-cuda/moe-expert-cache.cu` | the loader-side engine seams (source registration, the host tier's budget) and the gather's **used-expert bitmap allocation** (r407: fine-grained on HIP, issue #398) |
 | 857 | `src/llama-memory-hybrid-idx.cpp` | the hybrid memory's index context (the attention/iSWA pair) |
 | 737 | `src/llama-model.cpp` | the model's cparams/type decisions and the per-arch hooks |
@@ -882,13 +882,34 @@ through exactly the path that shipped before, and an explicit `0`/`1` wins.  Mea
 the copy overlap returns to 86.5 % from 62.7 %.  The **wider** host-allocation policy (owning the pages *and*
 keeping the async upload ring) is `wip/host-memory-unification/` — opened, assessed, **not** activated here.
 
+**r423 — the host PLE gather hints each table page ONCE (contributor PR #427).**  The host-table gather (every arm
+whose 10-27 GiB `per_layer_token_embd` is served from the host mapping, which is the default for qwen4exp here — `-ot
+per_layer_token_embd=CPU` is not needed) called `madvise(MADV_WILLNEED)` once per gathered row group: ~33k calls per
+2048-token ubatch, 15-25 ms of host time each ubatch once the pages are resident, and it sits ahead of the gather
+fan-out, i.e. while the GPUs idle between ubatches.  A prompt-sized batch now keeps one bit per page on the model
+(`llama_model_qwen4exp::ple_advised`) and gives each page once; **the marks are forgotten whenever `/proc/vmstat`
+reports file-page reclaim** (`pgsteal_file`, or the `pgsteal_*` sum on an older kernel, plus `page_cache_drop`) since
+the previous batch, or cannot be read — so a box short of RAM keeps the per-row path `wip/ple-residency` measured as
+load-bearing (removing that loop costs 40 % of prefill / 1 708 -> 1 046 t/s).  Decode steps (fewer than 4096 gathered
+rows) keep the per-row call, and the marks are **Linux-only**: macOS has no reclaim counter, so a mark could never be
+forgotten there and a reclaimed page would be faulted back one row at a time, which is the cost the hint exists to
+avoid; Windows keeps its single `PrefetchVirtualMemory` call.  Measured on Qwen4-35B-A3B Q8_0, 3 GPUs `-sm layer`,
+`prompts/prose-rdna-boosts.txt`: **34 % of the calls dropped** (84 848 -> 55 772 on a 5 268-token prompt), prompt eval
+1847.1 -> 1834.6 ms warm and 6 649.7 -> 6 584.1 ms on a cold page cache (-0.7 % / -1.0 %), one text, decode unchanged
+(the submitter's 3-4 % with `draft-mtp` on a 10.7 GiB Q4_K_XL arm is 4-5x what this box reads — the mechanism
+reproduced, the magnitude did not; the 26.8 GiB Flash-Next arm reads neutral).  `LLAMA_PLE_ADVISE_ONCE=0` is the kill
+switch and `LLAMA_PLE_CENSUS=1` the census (`DIAGNOSTIC.md` §4).
+
 **Gate** `gate-state-pipe.sh`, `gate-ckpt-reuse.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`,
-`gate-gather-mask.sh` (r407: the bitmap's memory type and the used test's answer-neutrality), `gate-kv-residency.sh`,
+`gate-gather-mask.sh` (r407: the bitmap's memory type and the used test's answer-neutrality), `gate-ple-advise-once.sh`
+(r423: the marks are used at all, the reclaim reset is live, the kill switch restores the per-row path, and a
+sub-4096-row arm is inert), `gate-kv-residency.sh`,
 `check-offline-tests.sh` (whose `test-recurrent-state-depth` Phase C is the moved-cell bound's only oracle; it needs
 CPU **and** a multi-device `-sm tensor` arm, because `llama-cli` never rolls back — r412).
 
 **Credit** @briansp2020 (Windows host memory, the batched state copy's destination), @slavap (the per-copy input
-event), @autopeasant (the offline ctest sweep), @overdoingism (the recurrent moved-cell rollback bound, PR #414).
+event), @autopeasant (the offline ctest sweep), @overdoingism (the recurrent moved-cell rollback bound, PR #414; the
+host PLE WILLNEED-once marks, PR #427).
 
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*
