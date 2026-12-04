@@ -17,6 +17,32 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261204.007 (r424 published) -- tag, four assets, both CI runs green, the fork tip read back, and the new view-slot gate on the release tree
+
+**Published `v18-81a22ceb7-r424`** (tree `7e6c4de5edbc080c935ba50b3094b1a198f4260c`, default tip
+`d3f15dad0c00a1f0d46d40f61fda566bbc18c52a`; `rdna-boosts-all.patch` sha256
+`4142c95a8c57897ae0b8aa81d97de5056c0606142cfca2e20df85b0ec1a2dc95`):
+
+* Tag pushed; the `Release patch set` workflow completed in **24 s** and attached the four assets --
+  `rdna-boosts-all.patch` (downloaded back and equal to `release.json`, sha256 `4142c95a8c57`), `patches.tar.gz`,
+  `release.json`, `SHA256SUMS`.
+* `Validate delivery set` green on both `main` (`8ae13707`) and the tag -- tier 1 re-ran the strict apply on a fresh
+  tarball, the Windows lints, the credit register (32 handles, 69 rows), the file-set reconciliation (1 new: the
+  `LLAMA_META_VIEW_SLOT_ROLE` diagnostic, 0 unexplained) and the block closure.
+* **Fork branch read back**: `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` =
+  `d3f15dad0c00a1f0d46d40f61fda566bbc18c52a` = `release.json.tip`, after `scripts/fork-refresh.sh --build --gates
+  --push --yes` re-cut it from `81a22ceb7` (lease read `5cd9881e3`) and matched the tree.
+* **Container images**: published off-host by the `radiance` watcher from the tag; `scripts/build-containers.sh
+  --verify-only` is the proof, not the worker's exit status (`INVARIANTS.md`; GitHub issue #364).
+
+**Gate 49 (offline ctest) stays RED on exactly the two pre-existing tests** -- `test-quant-type-selection`
+(`TODO` #414) and `test-llama-context` (`TODO` #425, deterministic on this box: 148 passed / 6 failed of 154 in the
+`rollback`/`replay` groups) -- plus the four environment-exempt python/vocab tests.  No new failure: the pair is the
+same set r421/r422/r423 recorded.
+
+**Record.** This entry; 261204.006 (the fix and its verification); the gate table in `MANIFESTS.md` (gate 53);
+`patches/README.md` block `0016`.
+
 ## 261204.006 (r424) — MTP read incoherent on Qwen4 under a 2-GPU `-sm tensor` split (GitHub issue #430), fixed by making the Meta backend's view slot a CONTEXT IDENTITY: the merged-layout hc weight views are the delivery's only per-graph view of a model-buffer tensor, and a target plus an in-model draft shared one pair of view containers
 
 `@vineetskumar` reported Qwen4-35B-A3B Q8_0 going incoherent with `--spec-type draft-mtp` under a two-GPU `-sm tensor`
