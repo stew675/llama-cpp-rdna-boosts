@@ -1,0 +1,596 @@
+From cc2dd129193581494fbab1980822d42cfb913442 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Sat, 5 Dec 2026 08:45:51 -0600
+Subject: [PATCH] wip/host-memory-unification U1: ROCm_HostOwned host shape +
+ LLAMA_LOAD_RING arms
+
+The loader's async-upload ring on pages we own (anon mmap + MADV_HUGEPAGE + mlock,
+registered with cudaHostRegister(Portable|Mapped)) instead of the driver's pinned
+pool, exposed as a buffer type behind one policy entry point:
+
+  ggml-backend.h        enum ggml_backend_host_shape, ggml_backend_dev_host_buffer_type_shape(),
+                        ggml_backend_dev_host_buffer_type_owned()
+  ggml-backend-impl.h   optional (*get_host_buffer_type_owned)
+  ggml-cuda.cu          ROCm_HostOwned (+ the census counters and the no-UVA-alias refusal)
+  llama-model-loader    LLAMA_LOAD_RING = off | pool | owned | pageable | sync | syncstream |
+                        bounced | spare   (default unchanged: off with ANON_MLOCK, else pool)
+
+Measured (27B Q4_K_XL, 63 015 tokens, --kv-window 8192, one R9700): under -lm dio
+owned+async reads the healthy 15.1 t/s with a 3.30 s load (no ring: 4.35 s, blocking:
+3.89 s) while the driver's pool reads 10.9; under buffered -lm none every async shape
+reads 10.8-10.9 and only blocking uploads recover 15.1; -lm dio with a userspace
+memcpy into the same registered slot reads 12.2.  Record:
+llama-cpp-rdna-boosts wip/host-memory-unification/PROGRESS.md 261205.001.
+---
+ ggml/include/ggml-backend.h     |  24 ++++
+ ggml/src/ggml-backend-impl.h    |   7 +
+ ggml/src/ggml-backend.cpp       |  20 +++
+ ggml/src/ggml-cuda/ggml-cuda.cu | 220 ++++++++++++++++++++++++++++++++
+ src/llama-model-loader.cpp      | 170 ++++++++++++++++++++++--
+ 5 files changed, 432 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 5f8368fc1..af521113b 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -380,6 +380,30 @@ extern "C" {
+     GGML_API ggml_backend_buffer_type_t    ggml_backend_dev_host_buffer_type(ggml_backend_dev_t device);
+     GGML_API ggml_backend_buffer_t         ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device, void * ptr, size_t size, size_t max_tensor_size);
+ 
++    // wip/host-memory-unification U1: the SHAPE of "host memory the device can read", as a first-class choice.
++    //
++    // Today the delivery allocates host-side memory FOUR different ways (the driver's pinned pool, a `malloc`'d
++    // CPU-buft staging block, an anonymous `mmap` + `MADV_HUGEPAGE` + `mlock` + host-registered range, and a VMM
++    // host-location mapping), and the shape alone was measured to move a staged decode rate by 50 % on a path that
++    // never touches those buffers (`wip/host-memory-unification/README.md` §0).  The one at issue here is the
++    // difference between the driver's pool and pages WE own: a driver-pool allocation is one opaque object with a
++    // driver-defined cost (measured: 2.2 s allocate + 1.1 s free of a ~10 s model load), while an owned anon range
++    // is ours to align, lock, grow and release.
++    //
++    // The end state of the campaign is ONE of these (README §5 item 1); until then this enum names the policy and
++    // each backend answers with the shapes it has.  A backend that has no owned shape returns NULL for it and the
++    // caller keeps the driver's -- so `_shape(dev, DRIVER)` is always today's behaviour.
++    enum ggml_backend_host_shape {
++        // the driver's pinned pool (`cudaHostMalloc` / `hipHostMalloc`): device-accessible, page-locked by the
++        // driver, NOT ours (no growth, no release, an allocation cost we do not control)
++        GGML_BACKEND_HOST_SHAPE_DRIVER = 0,
++        // pages WE own: anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned, registered for device access
++        GGML_BACKEND_HOST_SHAPE_OWNED = 1,
++    };
++
++    GGML_API ggml_backend_buffer_type_t    ggml_backend_dev_host_buffer_type_shape(ggml_backend_dev_t device, enum ggml_backend_host_shape shape);
++    GGML_API ggml_backend_buffer_type_t    ggml_backend_dev_host_buffer_type_owned(ggml_backend_dev_t device);
++
+     // wip/host-expert-master-drop (TODO #55): the host buffer type a POOL-BACKED host expert MASTER should
+     // use, or NULL when the backend has no such mode (then host expert weights stay in the pinned host
+     // buffer).  The returned type is a host buffer type that carries its device (so the scheduler still
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index f66086412..4026bd892 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -686,6 +686,13 @@ extern "C" {
+         // declined in the cache, and was refused as if the device had no arena at all.  APPENDED at the very
+         // end for the positional-initializer reason above; zero-initialized = no arena tier.
+         size_t (*gtt_store_arena_min)(ggml_backend_dev_t dev);
++
++        // (optional) wip/host-memory-unification U1: the device's OWNED host buffer type -- host memory the
++        // device can read whose pages WE own (anonymous `mmap` + `MADV_HUGEPAGE` + `mlock`, page-aligned,
++        // registered for device access) instead of the driver's pinned pool (`get_host_buffer_type`).  NULL =
++        // this backend has no owned shape, and a caller asking for one keeps the driver's.  APPENDED at the
++        // very end for the positional-initializer reason above; zero-initialized = no owned shape.
++        ggml_backend_buffer_type_t (*get_host_buffer_type_owned)(ggml_backend_dev_t dev);
+     };
+ 
+     struct ggml_backend_device {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 4db1ac30d..bd7f9869a 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1397,6 +1397,26 @@ ggml_backend_buffer_type_t ggml_backend_dev_host_buffer_type(ggml_backend_dev_t
+     return device->iface.get_host_buffer_type(device);
+ }
+ 
++// wip/host-memory-unification U1: the owned host shape, or NULL when this backend has none.
++ggml_backend_buffer_type_t ggml_backend_dev_host_buffer_type_owned(ggml_backend_dev_t device) {
++    GGML_ASSERT(device);
++    if (device->iface.get_host_buffer_type_owned == NULL) {
++        return NULL;
++    }
++
++    return device->iface.get_host_buffer_type_owned(device);
++}
++
++ggml_backend_buffer_type_t ggml_backend_dev_host_buffer_type_shape(ggml_backend_dev_t device, enum ggml_backend_host_shape shape) {
++    GGML_ASSERT(device);
++    switch (shape) {
++        case GGML_BACKEND_HOST_SHAPE_DRIVER: return ggml_backend_dev_host_buffer_type(device);
++        case GGML_BACKEND_HOST_SHAPE_OWNED:  return ggml_backend_dev_host_buffer_type_owned(device);
++    }
++
++    return NULL;
++}
++
+ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device, void * ptr, size_t size, size_t max_tensor_size) {
+     GGML_ASSERT(device);
+     return device->iface.buffer_from_host_ptr(device, ptr, size, max_tensor_size);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8e3cda41d..8909e3122 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -124,6 +124,7 @@
+ #include <cerrno>
+ #include <cstring>
+ #include <sys/mman.h>
++#include <unistd.h>   // sysconf(_SC_PAGESIZE): the owned host shape's page rounding
+ #endif
+ #include "ggml-cuda-try-fuse.cuh"
+ #include "ggml-cuda-vmm.h"
+@@ -7663,6 +7664,209 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+     return ggml_backend_cuda_host_buffer_type_dev(0);
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// wip/host-memory-unification U1: the OWNED host buffer type.
++//
++// Same contract as `ROCm_Host` (a HOST buffer type that carries its device, so the scheduler keeps the consumers
++// of its tensors on that GPU), different SHAPE: the pages are OURS -- an anonymous `mmap` grown with
++// `MADV_HUGEPAGE`, locked with `mlock`, and registered for device access with `cudaHostRegister(Portable|Mapped)`
++// -- instead of the driver's pinned pool (`cudaMallocHost`).  It is the shape the KV stage mirror and the
++// host-expert pool already use (`pool_mmap_thp_alloc`, `ggml_cuda_kv_stage_seg_grow`), named once.
++//
++// Why the shape is a CHOICE and not an implementation detail: the shape alone moved a staged decode rate by
++// 50 % on a path that never touches these buffers (the load-mode matrix in
++// `archive/work/adaptive-kv-stream-comparison/PROGRESS.md` §S3.9), and the driver's pool is also what costs
++// 2.2 s allocate + 1.1 s free of a ~10 s model load here (the pinned-upload-cache comment above).  An owned
++// range is ours to align, lock, grow and release, which is what makes ONE host policy possible at all; a
++// driver-pool allocation is one opaque object whose cost the driver decides.
++//
++// THREE facts this type rests on, each already measured elsewhere in this file:
++//   * `cudaHostRegister` is NOT a pin on ROCm (rocm-systems #14771): the range stays a GUP/userptr BO on the
++//     normal LRU, so `mlock` is taken explicitly (the KV stage mirror learned this in
++//     `wip/adaptive-kv-stream-comparison` S3).
++//   * a REGISTERED range is a GUP/userptr BO and a `cudaMallocHost` buffer is driver-owned host memory: they
++//     are NOT the same object to the driver, which is exactly what an A/B has to be able to tell apart
++//     (`LLAMA_KV_STAGE_HOSTALLOC=1` is the same arm on the stage mirror).
++//   * THPs survive the registration (`wip/apu-expert-gtt` MEASUREMENTS §15: AnonHugePages unchanged across it).
++//
++// The device ALIAS: a registered range's device address is `cudaHostGetDevicePointer()`'s answer, which is the
++// host pointer itself under UVA (Linux).  This type's `is_host` is true and `ggml_backend_cpu_buffer_from_ptr`
++// publishes the HOST pointer, so every CPU-side consumer is correct -- but a consumer a DEVICE kernel reads (the
++// model's `ROCm_Host` tensors, campaign U4) needs the alias to be the same address, so an allocation whose alias
++// DIFFERS is refused here instead of being handed out with a silent second address.
++//
++// POSIX only (`mmap`/`mlock`): on Windows this type is not offered, so `get_host_buffer_type_owned` answers NULL
++// and the caller keeps the driver's pool.  That is the platform line the campaign records in README §8 -- a
++// Windows HIP conclusion does not transfer here and a Linux shape does not transfer there.
++
++static const char * ggml_backend_cuda_host_owned_buffer_type_name(ggml_backend_buffer_type_t buft) {
++    return GGML_CUDA_NAME "_HostOwned";
++
++    GGML_UNUSED(buft);
++}
++
++static bool ggml_backend_buft_is_cuda_host_owned(ggml_backend_buffer_type_t buft) {
++    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_host_owned_buffer_type_name;
++}
++
++// census: what the owns shape did in this process (the campaign's U6 check reads this shape, and an arm that
++// fell back must not be readable as an arm that ran)
++static std::mutex g_cuda_host_owned_mtx;
++static size_t g_cuda_host_owned_live    = 0;   // ranges currently allocated
++static size_t g_cuda_host_owned_bytes   = 0;   // bytes currently allocated
++static size_t g_cuda_host_owned_mlock_f = 0;   // ranges whose mlock() failed (registered, but reclaimable)
++static size_t g_cuda_host_owned_refused = 0;   // allocations refused (see the alias rule above)
++
++static size_t ggml_cuda_host_owned_page_size() {
++#if defined(_WIN32)
++    return 4096;
++#else
++    static const size_t ps = [] {
++        const long v = sysconf(_SC_PAGESIZE);
++        return v > 0 ? (size_t) v : (size_t) 4096;
++    }();
++    return ps;
++#endif
++}
++
++// the page-rounded length of a mapping allocated for `size` bytes -- the length every page call uses
++static size_t ggml_cuda_host_owned_len(size_t size) {
++    const size_t page = ggml_cuda_host_owned_page_size();
++    return (size + page - 1) / page * page;
++}
++
++static void ggml_backend_cuda_host_owned_buffer_free_buffer(ggml_backend_buffer_t buffer) {
++    void * ptr = buffer->context;
++    const size_t len = ggml_cuda_host_owned_len(buffer->size);
++#if !defined(_WIN32)
++    (void) cudaHostUnregister(ptr);
++    (void) cudaGetLastError();
++    (void) munlock(ptr, len);
++    (void) munmap(ptr, len);
++#else
++    (void) ptr;
++    (void) len;
++#endif
++    {
++        std::lock_guard<std::mutex> lock(g_cuda_host_owned_mtx);
++        g_cuda_host_owned_live--;
++        g_cuda_host_owned_bytes -= buffer->size;
++    }
++}
++
++static ggml_backend_buffer_t ggml_backend_cuda_host_owned_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++#if defined(_WIN32)
++    // not offered on Windows: `get_host_buffer_type_owned` answers NULL there, so this is unreachable
++    GGML_UNUSED(buft);
++    GGML_UNUSED(size);
++    return nullptr;
++#else
++    const size_t len = ggml_cuda_host_owned_len(size);
++
++    void * ptr = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (ptr == MAP_FAILED) {
++        GGML_LOG_WARN("%s: could not reserve %.2f MiB for the owned host shape (%s); the caller keeps the "
++                      "driver's pinned pool\n", __func__, (double) size / 1048576.0, strerror(errno));
++        return nullptr;
++    }
++    (void) madvise(ptr, len, MADV_HUGEPAGE);   // best effort: no THP costs the historical pin cost, not correctness
++    if (mlock(ptr, len) != 0) {
++        // not fatal, but it must be COUNTED: a registered-and-unlocked range is what rocm-systems #14771 says can
++        // be reclaimed mid-copy, so an arm that reads like an owned arm must be shown to have really locked
++        std::lock_guard<std::mutex> lock(g_cuda_host_owned_mtx);
++        g_cuda_host_owned_mlock_f++;
++        GGML_LOG_WARN("%s: the owned host range could not be locked (mlock of %.2f MiB: %s); it stays a "
++                      "registered, RECLAIMABLE range (rocm-systems #14771).  Raise RLIMIT_MEMLOCK.\n",
++                      __func__, (double) size / 1048576.0, strerror(errno));
++    }
++    if (cudaHostRegister(ptr, len, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
++        (void) cudaGetLastError();
++        (void) munlock(ptr, len);
++        (void) munmap(ptr, len);
++        GGML_LOG_WARN("%s: cudaHostRegister of the %.2f MiB owned host range failed; the caller keeps the "
++                      "driver's pinned pool\n", __func__, (double) size / 1048576.0);
++        return nullptr;
++    }
++
++    void * dev = nullptr;
++    if (cudaHostGetDevicePointer(&dev, ptr, 0) != cudaSuccess) {
++        (void) cudaGetLastError();
++    }
++    if (dev != nullptr && dev != ptr) {
++        // No UVA alias: this type publishes the host pointer as the tensor address, so handing out a range whose
++        // device address is different would give its consumers a silent second address.  Refuse it (the caller
++        // keeps the driver's pool) and say so once per process.
++        static bool warned = false;
++        if (!warned) {
++            warned = true;
++            GGML_LOG_WARN("%s: this platform's host registration has NO UVA alias (host %p, device %p), so the "
++                          "owned host shape cannot be published as one address; the driver's pinned pool is "
++                          "used instead\n", __func__, ptr, dev);
++        }
++        std::lock_guard<std::mutex> lock(g_cuda_host_owned_mtx);
++        g_cuda_host_owned_refused++;
++        (void) cudaHostUnregister(ptr);
++        (void) cudaGetLastError();
++        (void) munlock(ptr, len);
++        (void) munmap(ptr, len);
++        return nullptr;
++    }
++
++    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
++    if (buffer == nullptr) {
++        (void) cudaHostUnregister(ptr);
++        (void) cudaGetLastError();
++        (void) munlock(ptr, len);
++        (void) munmap(ptr, len);
++        return nullptr;
++    }
++    buffer->buft = buft;
++    buffer->iface.free_buffer = ggml_backend_cuda_host_owned_buffer_free_buffer;
++
++    {
++        std::lock_guard<std::mutex> lock(g_cuda_host_owned_mtx);
++        g_cuda_host_owned_live++;
++        g_cuda_host_owned_bytes += size;
++    }
++
++    return buffer;
++#endif
++}
++
++static size_t ggml_backend_cuda_host_owned_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
++    GGML_UNUSED(buft);
++    // Same ceiling as the driver's pinned pool: a range that cannot be locked is only reclaimable, and the
++    // per-allocation lock is what makes the shape a reservation.
++    return 4ull*1024*1024*1024;
++}
++
++static ggml_backend_buffer_type_t ggml_backend_cuda_host_owned_buffer_type_dev(int device) {
++    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
++
++    static struct ggml_backend_buffer_type bufts[GGML_CUDA_MAX_DEVICES];
++    static bool init[GGML_CUDA_MAX_DEVICES] = {};
++
++    if (!init[device]) {
++        bufts[device] = {
++            /* .iface    = */ {
++                /* .get_name            = */ ggml_backend_cuda_host_owned_buffer_type_name,
++                /* .alloc_buffer        = */ ggml_backend_cuda_host_owned_buffer_type_alloc_buffer,
++                /* .alloc_buffer_n      = */ NULL,
++                /* .get_alignment       = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
++                /* .get_max_size        = */ ggml_backend_cuda_host_owned_buffer_type_get_max_size,
++                /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
++                /* .get_alloc_size_n    = */ NULL,
++                /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
++            },
++            /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
++            /* .context  = */ nullptr,
++        };
++        init[device] = true;
++    }
++
++    return &bufts[device];
++}
++
+ // wip/kv-residency (TODO #118) B-A: the ATTENDANCE POOL's host mirror buffer type.
+ //
+ // The pool's authoritative copy of the KV lives in pinned host RAM (a spilled cell is read by a kernel at
+@@ -13121,6 +13325,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
+     return ggml_backend_cuda_host_buffer_type_dev(ctx->device);
+ }
+ 
++// wip/host-memory-unification U1: the owned shape, or NULL where this platform has none (Windows: the shape is
++// an anonymous `mmap`, so there is nothing to offer and the caller keeps the driver's pool).
++static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type_owned(ggml_backend_dev_t dev) {
++#if defined(_WIN32)
++    GGML_UNUSED(dev);
++    return nullptr;
++#else
++    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
++    return ggml_backend_cuda_host_owned_buffer_type_dev(ctx->device);
++#endif
++}
++
+ // TODO: move these functions here
+ // TQ1_0 / TQ2_0 (ternary) weights on the GPU: MUL_MAT (tq.cu, bit-identical to the CPU backend's x86 AVX2 path) and
+ // GET_ROWS.  GGML_CUDA_TQ=0: not supported, so the weights stay in host memory and the CPU backend runs them, as before.
+@@ -13732,7 +13948,10 @@ static bool ggml_backend_buft_is_cuda_host_expert(ggml_backend_buffer_type_t buf
+     // r307: the pageable model mapping behind the pool (`ROCm_HostMap`) is the second half of the tier.  It is
+     // recognised by its name because `ggml_backend_buft_is_cuda_host()` above is the PINNED type's identity, and
+     // this block is where that buffer type is defined.
++    // wip/host-memory-unification U1: the OWNED host shape is the third one -- same host-master contract as the
++    // pinned type, different allocation shape, so a host master placed in it must take the same tier paths.
+     return buft != nullptr && (ggml_backend_buft_is_cuda_host(buft) ||
++        ggml_backend_buft_is_cuda_host_owned(buft) ||
+         buft->iface.get_name == ggml_backend_cuda_host_map_buffer_type_name);
+ }
+ 
+@@ -14596,6 +14815,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+     /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
+     /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
+     /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
++    /* .get_host_buffer_type_owned = */ ggml_backend_cuda_device_get_host_buffer_type_owned,
+ };
+ 
+ // backend reg
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 8b6058124..48a4866c3 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -46,6 +46,62 @@ static bool llama_load_anon_mlock() {
+     return on;
+ }
+ 
++// wip/host-memory-unification U1 -- the follow-up the paragraph above names.  Which host SHAPE the async-upload
++// ring is allocated from:
++//
++//   off   -- no ring: the r421 seed (own the staging pages, upload synchronously)
++//   pool  -- the driver's pinned pool (`cudaHostMalloc`): the shipped pre-r421 shape
++//   owned -- pages WE own: anon `mmap` + `MADV_HUGEPAGE` + `mlock`, registered for device access, i.e. the
++//            backend's `GGML_BACKEND_HOST_SHAPE_OWNED` buffer type.  This is U1: own the pages AND keep the
++//            async upload, so the load-time overlap survives the shape change.
++//
++// The DEFAULT is today's shipped behaviour in both directions: with the anon-mlock staging path on (which a
++// windowed run implies) the ring is not built; without it the ring comes from the driver's pool.  Nothing here
++// ships until the campaign's arms say which shape wins (`README.md` §5).
++//
++// U1's own answer (PROGRESS.md 261205.001) was NOT the shape: a ring on our own registered pages reads the same
++// crippled rate as a ring on the driver's pool, so the following arms exist to name WHICH part of the ring does
++// it -- its pages, its asynchronous submission, or merely its construction:
++//   pageable -- same ring, same `set_tensor_async` uploads, but allocated from the CPU buffer type (a `malloc`
++//               source, which the driver stages itself): pages vs transport
++//   sync     -- the ring's pages, but each chunk uploaded with a BLOCKING `ggml_backend_tensor_set`: async
++//               submission vs everything else
++//   syncstream -- the ring's pages and `set_tensor_async`, but the copy is waited for IMMEDIATELY (no slot is
++//               ever in flight while the host reads the next chunk): the API's asynchrony vs its OVERLAP
++//   bounced   -- the ring's pages and `set_tensor_async`, but the file is read into a throwaway buffer and COPIED
++//               into the ring slot by the CPU (what a BUFFERED `pread` does in the kernel, and what `O_DIRECT`
++//               does not): the slot page's PROVENANCE (CPU-written vs device-written) as the variable
++//   spare    -- the ring is built and torn down (host buffers, events, a second device backend) and never used:
++//               construction vs the copies themselves
++enum llama_load_ring_shape {
++    LLAMA_LOAD_RING_OFF = 0,
++    LLAMA_LOAD_RING_POOL,
++    LLAMA_LOAD_RING_OWNED,
++    LLAMA_LOAD_RING_PAGEABLE,
++    LLAMA_LOAD_RING_SYNC,
++    LLAMA_LOAD_RING_SYNCSTREAM,
++    LLAMA_LOAD_RING_BOUNCED,
++    LLAMA_LOAD_RING_SPARE,
++};
++
++static enum llama_load_ring_shape llama_load_ring_shape_get() {
++    static const enum llama_load_ring_shape s = [] {
++        const char * e = getenv("LLAMA_LOAD_RING");
++        if (e == nullptr || e[0] == '\0') {
++            return llama_load_anon_mlock() ? LLAMA_LOAD_RING_OFF : LLAMA_LOAD_RING_POOL;
++        }
++        if (strcmp(e, "pool")       == 0) { return LLAMA_LOAD_RING_POOL;       }
++        if (strcmp(e, "owned")      == 0) { return LLAMA_LOAD_RING_OWNED;      }
++        if (strcmp(e, "pageable")   == 0) { return LLAMA_LOAD_RING_PAGEABLE;   }
++        if (strcmp(e, "sync")       == 0) { return LLAMA_LOAD_RING_SYNC;       }
++        if (strcmp(e, "syncstream") == 0) { return LLAMA_LOAD_RING_SYNCSTREAM; }
++        if (strcmp(e, "bounced")    == 0) { return LLAMA_LOAD_RING_BOUNCED;    }
++        if (strcmp(e, "spare")      == 0) { return LLAMA_LOAD_RING_SPARE;      }
++        return LLAMA_LOAD_RING_OFF;
++    }();
++    return s;
++}
++
+ static void * llama_load_anon_alloc(size_t n) {
+ #if defined(__linux__)
+     void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+@@ -2202,9 +2258,13 @@ bool llama_model_loader::load_all_data(
+         if (use_mmap || check_tensors) {
+             return nullptr;
+         }
+-        if (llama_load_anon_mlock()) {
+-            LLAMA_LOG_DEBUG("%s: LLAMA_LOAD_ANON_MLOCK: the staging path is used and the async upload ring is not "
+-                            "built (it needs the driver's pinned pool, which is what this arm avoids)\n", func);
++        // wip/host-memory-unification U1: which host SHAPE the ring is allocated from.  `off` is the r421 seed
++        // and the DEFAULT whenever the anon-mlock staging path is on (a windowed run implies it), so a plain run
++        // is exactly the shipped loader.
++        const enum llama_load_ring_shape ring_shape = llama_load_ring_shape_get();
++        if (ring_shape == LLAMA_LOAD_RING_OFF) {
++            LLAMA_LOG_DEBUG("%s: LLAMA_LOAD_RING=off: the staging path is used and the async upload ring is not "
++                            "built (LLAMA_LOAD_RING=owned is the arm that keeps it on pages we own)\n", func);
+             return nullptr;
+         }
+         // When not using mmaped io use async uploads from pinned memory to GPU memory.
+@@ -2274,9 +2334,70 @@ bool llama_model_loader::load_all_data(
+             return nullptr;
+         }
+ 
++        // wip/host-memory-unification U1: pick the ring's SHAPE.  `pool` is the driver's pinned host buffer
++        // type (today's shipped ring); `owned` is the backend's own-pages shape, whose allocation is anon
++        // `mmap` + `MADV_HUGEPAGE` + `mlock` registered with `cudaHostRegister(Portable|Mapped)`; `pageable` is
++        // the CPU buffer type, i.e. the same ring with an ordinary `malloc` behind it.  The ring is a small fixed
++        // set of slots, so its shape is pure policy -- and it is the shape the campaign's deciding experiment
++        // turns on (`wip/host-memory-unification/README.md` §3 U1).
++        ggml_backend_buffer_type_t ring_buft = host_buft;
++        if (ring_shape == LLAMA_LOAD_RING_PAGEABLE) {
++            ring_buft = ggml_backend_cpu_buffer_type();
++        } else if (ring_shape == LLAMA_LOAD_RING_OWNED || ring_shape == LLAMA_LOAD_RING_SYNC ||
++                   ring_shape == LLAMA_LOAD_RING_SYNCSTREAM || ring_shape == LLAMA_LOAD_RING_BOUNCED) {
++            ggml_backend_buffer_type_t owned =
++                    ggml_backend_dev_host_buffer_type_shape(dev, GGML_BACKEND_HOST_SHAPE_OWNED);
++            if (owned == nullptr) {
++                // Under `-sm tensor` the device is the Meta device, whose simple devices carry the per-device
++                // types (the same reason the host_buft fallback above exists).  The allocation is
++                // device-agnostic (UVA) and only this ring uses it.
++                for (size_t i = 0; i < ggml_backend_dev_count() && owned == nullptr; i++) {
++                    ggml_backend_dev_t dev_i = ggml_backend_dev_get(i);
++                    if (dev_i != nullptr) {
++                        owned = ggml_backend_dev_host_buffer_type_shape(dev_i, GGML_BACKEND_HOST_SHAPE_OWNED);
++                    }
++                }
++            }
++            if (owned != nullptr) {
++                ring_buft = owned;
++            } else {
++                static bool warned = false;
++                if (!warned) {
++                    warned = true;
++                    LLAMA_LOG_WARN("%s: LLAMA_LOAD_RING=owned|sync asked for the owned host shape and this "
++                                    "backend has none (POSIX only); the ring keeps the driver's pinned pool\n", func);
++                }
++            }
++        }
++
++        // Diagnostic arm `spare`: build the ring exactly as `pool` does -- host buffers, events, a second device
++        // backend -- then tear it all down without uploading a byte, so "the ring's construction" is told apart
++        // from "its uploads".  The vectors stay empty, so the caller's own cleanup is a no-op.
++        if (ring_shape == LLAMA_LOAD_RING_SPARE) {
++            std::vector<ggml_backend_buffer_t> spare_bufs;
++            std::vector<ggml_backend_event_t>  spare_events;
++            for (size_t idx = 0; idx < n_buffers; ++idx) {
++                auto * b = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
++                if (b == nullptr) { break; }
++                spare_bufs.emplace_back(b);
++                auto * ev = ggml_backend_event_new(dev);
++                if (ev == nullptr) { break; }
++                spare_events.emplace_back(ev);
++            }
++            ggml_backend_t spare_backend = ggml_backend_dev_init(dev, nullptr);
++            LLAMA_LOG_INFO("%s: async upload ring: SPARE arm -- %zu slot(s) of %.2f MiB built from the %s host "
++                           "shape and freed unused (%s backend)\n", func, spare_bufs.size(),
++                    (double) buffer_size / 1048576.0, ggml_backend_buft_name(host_buft),
++                    spare_backend != nullptr ? "live" : "no");
++            for (auto * ev : spare_events) { ggml_backend_event_free(ev); }
++            for (auto * b  : spare_bufs)   { ggml_backend_buffer_free(b); }
++            if (spare_backend != nullptr)  { ggml_backend_free(spare_backend); }
++            return nullptr;
++        }
++
+         // If the backend is supported, create pinned memory buffers and events for synchronisation.
+         for (size_t idx = 0; idx < n_buffers; ++idx) {
+-            auto * buf_host = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
++            auto * buf_host = ggml_backend_buft_alloc_buffer(ring_buft, buffer_size);
+ 
+             if (!buf_host) {
+                 LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
+@@ -2297,6 +2418,11 @@ bool llama_model_loader::load_all_data(
+             events.emplace_back(event);
+         }
+ 
++        // the arm's non-vacuity line: WHICH shape the ring really came from (an arm that silently took the
++        // driver's pool must not read as an owned arm)
++        LLAMA_LOG_INFO("%s: async upload ring: %zu slot(s) of %.2f MiB from the %s host shape\n", func, n_buffers,
++                (double) buffer_size / 1048576.0, ggml_backend_buft_name(ring_buft));
++
+         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+         if (!backend) {
+             LLAMA_LOG_DEBUG("%s: failed to initialize backend for device %s for async uploads\n", func,
+@@ -2488,8 +2614,19 @@ bool llama_model_loader::load_all_data(
+                         // Wait for previous upload to complete before reusing buffer
+                         ggml_backend_event_synchronize(events[buffer_idx]);
+ 
+-                        // Read aligned chunk from file
+-                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
++                        // Read aligned chunk from file.  The `bounced` arm reads into a throwaway buffer and copies
++                        // into the ring slot, i.e. exactly what a BUFFERED `pread` makes the kernel do -- the slot
++                        // page is then CPU-written, which is the one thing `O_DIRECT` never does.
++                        if (llama_load_ring_shape_get() == LLAMA_LOAD_RING_BOUNCED) {
++                            static std::vector<char> bounce;
++                            if (bounce.size() < read_size) {
++                                bounce.resize(read_size);
++                            }
++                            file->read_raw_unsafe(bounce.data(), read_size);
++                            memcpy(reinterpret_cast<void *>(ptr_dest_aligned), bounce.data(), read_size);
++                        } else {
++                            file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
++                        }
+ 
+                         // Calculate actual data portion (excluding alignment padding)
+                         uintptr_t ptr_data = ptr_dest_aligned;
+@@ -2507,9 +2644,24 @@ bool llama_model_loader::load_all_data(
+                         }
+ 
+                         // Async upload actual data to GPU
+-                        ggml_backend_tensor_set_async(upload_backend, cur,
+-                                                      reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
+-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
++                        if (llama_load_ring_shape_get() == LLAMA_LOAD_RING_SYNC) {
++                            // diagnostic arm `sync`: the same pages, a BLOCKING upload (one per chunk), so an
++                            // async-submission effect is told apart from everything the ring does
++                            ggml_backend_tensor_set(cur, reinterpret_cast<void *>(ptr_data),
++                                                    data_read, data_to_copy);
++                        } else if (llama_load_ring_shape_get() == LLAMA_LOAD_RING_SYNCSTREAM) {
++                            // diagnostic arm `syncstream`: the async API, but waited for immediately, so no copy
++                            // is ever in flight while the host reads the next chunk -- the API's asynchrony
++                            // without its overlap
++                            ggml_backend_tensor_set_async(upload_backend, cur,
++                                                          reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
++                            ggml_backend_event_record(events[buffer_idx], upload_backend);
++                            ggml_backend_event_synchronize(events[buffer_idx]);
++                        } else {
++                            ggml_backend_tensor_set_async(upload_backend, cur,
++                                                          reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
++                            ggml_backend_event_record(events[buffer_idx], upload_backend);
++                        }
+ 
+                         data_read += data_to_copy;
+                         bytes_read += read_size;
+-- 
+2.56.1
+
