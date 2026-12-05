@@ -86,7 +86,9 @@ and built by gate 47.
 | gate | result |
 |---|---|
 | `scripts/gate-uma-experts.sh` (the change's gate) | **PASS 60/60, 0 failures** -- every arm one text `575 chars sha=4f29f1e4a4d6`, `ram` (123.4 GiB of weights, `-lme 60`) completes `570 chars sha=4cc5ad1b40a4`, `nolme` refuses; the new `lazyon`/`lazyoff` pair reads 20005.1 MiB resident with a 10986.6 MiB on-demand note against `lazyoff`'s 30991.7 MiB (the sum matches to the printed digit), one text; the pre-fix binary fails the three arithmetic checks (it prints no note at all) |
-| the issue's own arms (26 GiB ceiling, 8 MiB lock) | **both pre-fix refusals reproduced** (`weights 31558.1 MiB`, `shortfall 7596.5 MiB`; then the streaming check with the `-lme` advice), **both arms run on the fixed build** with text `0a6147fd1039`; `-lzm off`/`mlock` still refuse at that ceiling, which is the correct answer |
+| the issue's own arms (26 GiB ceiling, 8 MiB lock) | **both pre-fix refusals reproduced** (`weights 31558.1 MiB`, `shortfall 7596.5 MiB`; then the streaming check with the `-lme` advice), **both arms run on the fixed build** with text `0a6147fd1039`; `-lzm off`/`mlock` still refuse at that ceiling, which is the correct answer, and so does `-lzm auto`, which
+resolves to `off` on an iGPU under the default `--load-mode auto` (it reads 30991.7 MiB) -- the exclusion is
+what the mode really does, not what the operator typed |
 | `scripts/gate-prefill-logits.sh` | **PASS**: mean KLD **0.000000**, same-top-p **99.990 %** (base `rocm-10.2.0-gfx1151`, candidate build `79a21bc99`) |
 | `scripts/validate-set.sh` | **PASS** -- strict fresh-tarball apply of 20 default + 2 optional patches, tree `8e6694368`, optional trees re-derived, Windows portability 2131 files, credit 38 handles / 78 rows / **0 debt**, rung file sets **0 unexplained** (files 2171, defines 217, envs 563, options 13 -- all unchanged), system-header closure OK, tree hygiene OK, closure **0 violations** |
 | `scripts/check-gen-docs.sh` | **PASS** (`llama-gen-docs`, tip `79a21bc99`; no option added, so the three generated docs do not move) |
@@ -107,6 +109,9 @@ expand something it could have), it lands in the host row rather than the device
 reporter's shape: with `-ngl`/`-c` unset at the same ceiling the fit projects 43928 MiB against 121465 MiB free and
 changes nothing.  Fixing it means exposing per-tensor residency to `common/fit.cpp`, which is a design change, not a
 rider on a bug fix.
+
+**Closed.**  The reporter was answered on the issue with the numbers above (including the `-lzm auto` caveat)
+once r434 was tagged and the fork branch re-pushed, and #435 was closed as completed.
 
 **Credit** `CONTRIBUTORS.md`: @wouldntyouknow, blocks `0012`/`0015`, issue #435, `register` (the layer-block form;
 `patches/README.md`'s block notes carry the issue, which is what `check-credit.sh` checks).
