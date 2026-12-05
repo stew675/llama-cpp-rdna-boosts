@@ -166,7 +166,7 @@ host ranges and do a small copy with a **kernel through the device alias** inste
 three scheduler bits (`GGML_SCHED_FASTXFER`: skip 0-byte split inputs, fence instead of a full backend sync, batch a
 CPU split's D2H inputs).  Measured here on gfx1201 / ROCm 10.2.0 (1 x R9700, 2026-12-05):
 
-| measurement (16 KiB unless stated) | this box | the reporter's (Windows, gfx1100) |
+| measurement (the size is in the row: 4 KiB is the round-trip/enqueue arm, 16 KiB the shape arm) | this box | the reporter's (Windows, gfx1100) |
 |---|---|---|
 | one CPU-layer round trip: H2D + a small kernel + D2H, synced per iteration | **28.8 us** with DMA copies, 32.0 us with copy kernels through the alias, 27.9 us with no transfer | 331 us / 245 us / 232 us |
 | the marginal cost of the transfer alone | **0.98 us** (DMA) vs 4.14 us (copy kernel), 4 KiB | ~33 us per copy (40-70 us in their first measurement) |
