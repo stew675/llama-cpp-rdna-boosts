@@ -1,0 +1,91 @@
+From 581a1e7e6b4c6e98cac200d72ef3880f85a684e2 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Thu, 3 Dec 2026 16:39:27 -0800
+Subject: [PATCH 5/5] ggml-cuda: pad gfx1100 GEMV grids past the full-load
+ dispatch stall
+
+On the 7900 XTX (48 WGPs = 3072 wave32 slots) a launch whose total wave count lies in [slots - 32, slots] waits
+~10 us before it runs.  Q8_0 mmvq at K 2304: 380-384 rows of 8-warp blocks 13.4 us against 1.4-1.6 us either side,
+3056-3072 single-warp rows 12.8 us against 3.4 / 4.9 us.  The RDNA4 grid-stall rule (multiples of 256 blocks or
+65536 work-items) does not cover these sizes.
+
+ggml_cuda_rdna3_wave_stall_pad returns how many blocks take the wave count past the band; the mmvq ksplit launch adds
+them as empty blocks (the kernel already stops at nrows_loop).  Every row keeps its own dot product: bit-identical.
+Only the first full load is padded: at two loads a long-K launch loses (6144 rows, K 8192: 24.8 -> 27.6 us;
+Qwen3.8-27B's 6144-row GEMV 30.0 -> 35.5 us), at one load the padded launch was equal or faster at every K measured
+(K 2304 to 17408).  RDNA3_0 only; GGML_CUDA_RDNA3_WAVE_PAD=0: off.
+
+7900 XTX: Inkling-2-Mini (attn_rel 384 rows, attn_q / attn_gate 3072 rows) greedy shas off = on, tg128 +1.2 %;
+Qwen3.8-27B MXFP4 and gemma-4-26B-A4B tg128 unchanged.
+---
+ ggml/src/ggml-cuda/common.cuh | 38 +++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmvq.cu    |  4 ++++
+ 2 files changed, 42 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index d0cdfe686..7d9cfa732 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1787,6 +1787,44 @@ static inline size_t ggml_cuda_fattn_stage_max_bytes() {
+ // one-step pad ADDS: a grid whose x dimension is the row/tile count adds one block per extra y row, but a grid whose
+ // x dimension is a token count adds that many (issue #277, get_rows).  The pad is refused when it would land on
+ // another multiple of 256 -- launching an extra empty block row that cannot leave the condition is pure waste.
++// The gfx1100 form of the dispatch stall (measured 2026-12-03 on the 7900 XTX, 96 CUs = 3072 wave32 slots at 16 waves
++// per SIMD): a launch whose total wave count lies in the last 32 waves below one or two full loads of the GPU,
++// [k*slots - 32, k*slots] for k = 1, 2, waits ~10 us before it runs (Q8_0 GEMV, K 2304: 384 rows 13.4 us, 386 rows
++// 1.6 us; 3072 single-warp rows 12.8 us, 3074 rows 4.9 us; 3 and 4 full loads do not stall).  Padded past the band only
++// for k = 1: there the padded launch wins at every K measured (384 rows 13.6 -> 3.2 us at K 2304, 14.8 -> 5.4 us at K
++// 17408; 3072 rows equal or faster), while at k = 2 a long-K launch loses (6144 rows, K 8192: 24.8 -> 27.6 us; the
++// Qwen3.8-27B 6144-row GEMV 30.0 -> 35.5 us).  Returns how many blocks to add along x (0: none); a caller that can take
++// that many empty blocks adds them.  RDNA3_0 only (slots from the WGP count); GGML_CUDA_RDNA3_WAVE_PAD=0: off.
++static inline int ggml_cuda_rdna3_wave_stall_pad(const dim3 & grid, const dim3 & block) {
++#if defined(GGML_USE_HIP)
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA3_WAVE_PAD"); return e == nullptr || atoi(e) != 0; }();
++    if (!on) {
++        return 0;
++    }
++    const int64_t nthr = (int64_t) block.x * block.y * block.z;
++    const int64_t wpb  = (nthr + 31) / 32;
++    const int64_t gyz  = (int64_t) grid.y * grid.z;
++    const int64_t nw   = (int64_t) grid.x * gyz * wpb;
++    if (nw > 64*64) {   // past one load of any RDNA3_0 part (<= 64 WGPs): nothing to do (and no device lookup)
++        return 0;
++    }
++    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
++    if (!GGML_CUDA_CC_IS_RDNA3_0(dev.cc)) {
++        return 0;
++    }
++    // nsm is the WGP count on RDNA3 under HIP (48 on the 7900 XTX): 2 CUs x 2 SIMDs x 16 waves each
++    const int64_t slots = (int64_t) dev.nsm * 64;
++    if (nw >= slots - 32 && nw <= slots) {
++        return (int) ((slots - nw)/(wpb * gyz) + 1);
++    }
++    return 0;
++#else
++    GGML_UNUSED(grid);
++    GGML_UNUSED(block);
++    return 0;
++#endif
++}
++
+ static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & block,
+                                             const char * site = nullptr, const int64_t pad_blocks = 1) {
+ #if defined(GGML_USE_HIP)
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 1e89027ea..125575ed6 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1566,6 +1566,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                     dims.first.x++;          // the kernel stops at nrows_loop
+                     nrows_loop = nrows_x;
+                 }
++                if (const int extra = ggml_cuda_rdna3_wave_stall_pad(dims.first, dims.second)) {
++                    dims.first.x += extra;   // extra blocks: past the rows they exit at nrows_loop
++                    nrows_loop = nrows_x;
++                }
+                 mul_mat_vec_q_switch_fusion_ksplit<type, c_ncols_dst, false, false, c_rpb, c_long_k, c_small_m>(
+                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-- 
+2.53.0
+
