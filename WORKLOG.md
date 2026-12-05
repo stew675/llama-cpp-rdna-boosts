@@ -123,6 +123,11 @@ are derived from `patches/03xx-*.patch` now.  r434's own assets were regenerated
 and every patch's sha256 equal to `release.json`'s recorded value.  The workflow fix itself takes effect on the next
 tag (a tag's workflow is read from the tagged tree).
 
+**Container images.**  Built and pushed off-host by the `radiance` watcher (it polled the tag at 09:50 and reported
+`pushed` at 09:54, ROCm 10.2, the one `full` image); `scripts/build-containers.sh --verify-only` reads **PRESENT for
+all six tags** (`full-rocm-10.2`, `rocm-10.2`, `latest` and their base/release forms), every one of them
+`sha256:932fb37c561b`, i.e. the moving tags carry THIS release and not r433's digest.
+
 **Closed.**  The reporter was answered on the issue with the numbers above (including the `-lzm auto` caveat)
 once r434 was tagged and the fork branch re-pushed, and #435 was closed as completed.
 
