@@ -17,6 +17,56 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261205.008 (no release) -- `host-memory-unification`: the staged-window stall is a dispatch EPISODE (a ~77 us hole plus a ~65 us duration, bimodal on one kernel in one run); the `dio` baseline never dips (10/10); the qwen4 PLE host read is a no-op at Linux prices; x16 reads 24.7 t/s against x8's 15.1
+
+**What was asked and what came back.**  Four jobs on the campaign's next rung: the `dio`+off baseline distribution that
+the promotion target's wording depends on, issue #434's PLE discriminator, one level deeper on the quantised wait, and
+the other boxes if they were free.
+
+**1. The baseline never dips — and that does not clear the ring.**  `-lm dio` without the ring reads **15.1 t/s in
+10/10 starts** (8 new, one arm per process, same 63 015-token shape, `sha=b9fb42a81e6f` every run), against the owned
+ring's 6/8 (`PROGRESS.md` 261205.002).  So the dip is not ambient noise — but 2/8 against 0/10 is Fisher p ~ 0.18, so
+it does not attribute the dip to the ring either: the target's wording is **"unchecked below n~20, dip unattributed"**,
+and `261205.001` item 6's "no decode risk" is retired.  The dip's *value* is the buffered arm's 10.8 class, which is
+why the intermittency and the stall below may be one phenomenon.
+
+**2. The qwen4 PLE is not a floor here (and the proposed flag alone is a vacuous arm).**  A/B on
+Qwen4-35B-A3B Q8_0, 3 GPUs, `-sm layer -ts 0.2,0.4,0.4`, `-ncmoe 0` pinned **and the launched argv echoed**, `-n 64`:
+PLE table on demand from the mapping **54.6** t/s (n=6), resident host RAM **54.8** (n=3), on `ROCm0` with the graph
+`get_rows` path **52.9** (n=6), every host run above every device run, one text `sha=602b1d4798ef`.  So keeping the
+20.27 GiB table on the host is **3.1 % faster** and issue #434's +4.0 % residual at a real `-ncmoe 0` is not the PLE
+read **on this platform** (his 40-70 us handoff against ~1 us here is the same Windows/Linux line as item 2 of the
+issue-#434 entry).  The discriminator still has to run on his box.  The finding that makes the arm readable: `-ot
+per_layer_token_embd.weight=ROCm0` **alone moves nothing** (the lazy path keeps serving it from the mapping; buffer
+`CPU_Mapped`, host gather running, PLE census byte-identical) — `--lazy-mode off` is what moves it, and the moved arm
+reads **0** madvise calls and no `ple gather:` line, so the census is the non-vacuity check.
+
+**3. The wait is a dispatch EPISODE, not a kernel.**  New instrument `arms/stalldist.py` (per kernel: duration
+quantiles *and* the hole before the dispatch) over the archived pair: the same instantiation is bimodal inside one
+run (`quantize_q8_1` p10 1.7 us, p50 64.0 us), a stalled dispatch is preceded by a **~74-78 us hole** and lasts
+~**65 us**, while the healthy arm's hole before *every* kernel is a rock-steady **11.3 us**.  Kernel busy per 100 ms
+bucket is the same in both arms (~62 ms), the decode window is dominated by a continuous stream of **~2 ms H2D stage
+copies** (copy ∪ kernel 94 %), and with the KV resident both arms read **27.6 t/s** — so the async submit at load is
+not sufficient, the decode-side copy stream must exist.  **Ruled out** (single runs, readable because that pair is
+deterministic): `HSA_ENABLE_INTERRUPT=0` 10.9, `HSA_ENABLE_SDMA=0` 10.0 (worse), `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8 —
+not an interrupt-signal latency, not SDMA-engine contention, not the HDP flush.  Naming it needs a PMC/wave-level
+instrument; the aggregate median was misleading, and the U1 entry's item 7 is corrected in place.
+
+**4. The other boxes.**  `radix` (gfx1201, **PCIe 5.0 x16**) was free this time (the production server had gone, GPU
+0 %): the r434 chain + the wip patch built there, and at the identical shape it reads **24.7 t/s against this box's
+15.1** — so the staged-window decode is **link-bound** — with the owned ring **neutral** (24.6, n=3: a pilot, below
+the six-run floor).  `fingon` (gfx1100) had another session's `cmake --build` running in `~/llama-scratch` and was left
+alone; `halo` (gfx1151) is still off the network.  Radix's `rdna-boosts` was left on the canonical r434 tip; nothing
+was pushed from either box.
+
+**Nothing ships.**  No `patches/` byte, no `release.json` field, no tag: this is the campaign's records, one new
+instrument (`wip/host-memory-unification/arms/stalldist.py`) and its arm logs.  Campaign record:
+`wip/host-memory-unification/PROGRESS.md` 261205.004; `INVARIANTS.md` gains a `no release` entry with the seven facts
+and the U1 entry is corrected in place (item 7); the campaign README's §0/§3/§4/§6/§7/§8 are updated
+(§8's discriminator gains the `-lzm off` half and the census).  **The blocking finding for the promotion: with the
+baseline at 10/10 the owned ring cannot be sold as "no decode risk", and with n=8 it cannot yet be sold as a cost
+either — a target wording, not a cut; the cut stays the maintainer's and stays withheld until the mechanism is named.**
+
 ## 261205.007 (no release) -- issue #434's reporter retracts his own `-ncmoe 0` arms (a launcher re-sized the placement), so the residual is +4.0 % at a real zero and the likely carrier is the qwen4 PLE host gather
 
 **What changed in the external record.**  @Radu0120's follow-up comment (same issue) corrects his bisect: the harness

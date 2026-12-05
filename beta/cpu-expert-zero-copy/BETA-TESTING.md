@@ -69,9 +69,14 @@ Shapes to run, in this order (the first two are the author's):
 3. The same two with `GGML_MOE_HOST_OFFLOAD=0 MOE_EXPERT_CACHE_MIB=0` if the host-expert tier would otherwise
    serve the fills (that is how the author isolated the CPU split).
 4. **The PLE control** (add it if you have the time — it is the cheapest explanation of item 2): repeat the pair at
-   `-ncmoe 0` with the per-layer embedding table on the device, `-ot per_layer_token_embd.weight=ROCm0`.  A qwen4 model
-   reads that table from host memory every decode step whatever the expert placement is, so if the pair's gain
-   collapses in this arm the residual is the PLE host read and the patch's own story is complete.
+   `-ncmoe 0` with the per-layer embedding table on the device, **`-lzm off -ot
+   per_layer_token_embd.weight=ROCm0`** (the `-lzm off` is load-bearing: `-ot` alone leaves the table in the model
+   mapping and that arm proves nothing), and confirm it moved with `LLAMA_PLE_DEBUG=1 LLAMA_PLE_CENSUS=1` — the
+   `ple gather:` lines must stop and the census must read 0 calls.  A qwen4 model reads that table from host memory
+   every decode step whatever the expert placement is, so if the pair's gain collapses in this arm the residual is
+   the PLE host read and the patch's own story is complete.  **Note from the measured side (Linux/gfx1201,
+   `wip/host-memory-unification/PROGRESS.md` 261205.004): there the device table is 3.1 % SLOWER than the host one,
+   so this control's answer is platform-specific — run it on your box, not by inference from ours.**
 
 **Pin the placement, and print it.**  A launcher, a router preset or an auto-sizer can re-size `--n-cpu-moe` at spawn:
 that is exactly how the author's first `-ncmoe 0` pass came to run at 5 and 2, which cost a whole comparison.  Echo the

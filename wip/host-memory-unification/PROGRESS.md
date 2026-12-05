@@ -7,6 +7,172 @@ its own fork branch (see *Branches* below).
 Revision track: `-wip`, its own (`AGENTS.md` → *Revisions*).  A delivery revision is only taken when this lands in
 `patches/`, which is a block decision and is asked, never assumed.
 
+## 261205.004 (r434-wip) — the `dio`+off baseline never dips (10/10), the qwen4 **PLE host gather is NOT a rate floor** (moving the table onto a card costs 3.1 %), the ~65 us stall is a **dispatch EPISODE** (a ~77 us hole *and* a ~65 us duration) which needs the staged window — and the x16 box reads 24.7 t/s where x8 reads 15.1
+
+Three jobs: the baseline distribution the promotion target's wording depends on, issue #434's PLE discriminator, and one level deeper on the quantised wait.  Plus the first x16 point the campaign has.
+
+### 1. The `dio`+off baseline never dips (and that does **not** clear the ring)
+
+Same recipe as every other rate arm (dense 27B `Qwen3.8-27B-UD-Q4_K_XL`, `prose12.txt` 63 015 tokens,
+`--kv-window 8192`, `-n 64`, `-ub/-b 1024`, `HIP_VISIBLE_DEVICES=0`, greedy, no `-lv`), one arm per process,
+nothing else running:
+
+| arm | n | runs (t/s) | healthy (>= 14.5) |
+|---|---:|---|---:|
+| `-lm dio`, **no ring** (`off`) | **10** | 15.1 x 10 | **10/10** |
+| `-lm dio`, owned ring (U1) | 8 | 15.1 x 6, 13.5, 10.8 | 6/8 |
+
+**So the intermittency is NOT the tree's.**  The baseline was the one arm that could have taken the dip away from
+the ring, and it does not take it: ten starts, ten times 15.1, `sha=b9fb42a81e6f` every run.  But it does not
+*attribute* the dip either: 2/8 against 0/10 is Fisher p ~ 0.18, i.e. no separation at that n, so the honest wording
+for the promotion target is **"the owned ring's decode is unchecked below n~20, and its 2/8 dip is unattributed"** —
+not "no decode risk" (261205.001 item 6's phrase, which this retires) and not "the ring costs the rate" either.
+What it does rule out is the other reading: the dip does not come from ambient noise in the tree, so a future arm
+that quotes `dio`+owned needs its own n.
+
+The dip's *value* is the campaign's own two-class signature (10.8 = the buffered penalty, 13.5 the middle), which
+is why it is worth one more arm rather than a footnote: if the owned ring intermittently lands in the same class as
+an async submit, the intermittency and the ~65 us stall are one phenomenon with a probabilistic trigger.
+
+### 2. The PLE discriminator: on this box the host table is the FAST path
+
+Issue #434's residual is +4.0 % at a real `-ncmoe 0`, and the campaign's candidate was that a qwen4 model still pays
+a per-token **PLE / Engram host read** (`per_layer_token_embd`, 20.27 GiB over 160 003 584 rows in
+`Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf`).  A/B on that model (3 x R9700, `gfx1201`, `-sm layer -ts 0.2,0.4,0.4`,
+`-ncmoe 0` pinned and the launched argv echoed per arm, `-c 16384`, `-ub/-b 2048`,
+`prompts/prose-rdna-boosts.txt` (5246 tokens), `-n 64`, `-lm mmap`, `-ctk/-ctv q8_0`, greedy, no `-lv`,
+`ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`, `HIP_VISIBLE_DEVICES=0,1,2`):
+
+| arm | PLE table's buffer | gather path | n | runs (t/s) | text |
+|---|---|---|---:|---|---|
+| `host` (default) | `CPU_Mapped`, **on demand from the mapping** | CPU gather into the emb host tensor (`direct=1`) | 6 | 53.3, 54.7, 54.5, 54.9, 54.8, 53.3 | `sha=602b1d4798ef` |
+| `hostram` (`-lzm off`) | host RAM, resident | same CPU gather | 3 | 54.7, 54.9, 54.8 | same |
+| `dev` (`-lzm off -ot per_layer_token_embd.weight=ROCm0`) | **`ROCm0`** 20 752 MiB | graph `get_rows` on the GPU | 6 | 52.9, 53.0, 53.2, 52.9, 52.7, 52.7 | same |
+
+Every host run is above every device run (host min 53.3 > device max 53.2): **moving the PLE table onto a card
+costs 1.7 t/s (3.1 %)**.  So the PLE host read is *not* a per-token floor on this box — the per-row gather plus its
+~16 KiB H2D is cheap enough that the GPU-side `get_rows` (a scattered read of 136-byte rows out of a 20 GiB VRAM
+table, plus its own node) is the more expensive path.  `-lzm off` alone (54.8 against 54.6) shows the on-demand
+mapping costs nothing either: the table's pages are resident page cache either way.
+
+**The three arm distinctions that make this readable (and one correction to §8).**
+
+* **`-ot per_layer_token_embd.weight=ROCm0` ALONE is a VACUOUS arm.**  With `-lm mmap` (the default `auto`) the
+tensor is created through the `TENSOR_READ_LAZY` path, which serves it from the model mapping: the log still reads
+`per_layer_token_embd.weight (size = 20752 MiB) lazy read enabled`, the buffer is still `CPU_Mapped 20752.42 MiB`,
+and the PLE census is **byte-identical** to the host arm (55 276 calls / 29 076 skipped).  `-lm none` does not
+change it either.  **`--lazy-mode off` is what moves the table** (`add_resident`, then the override uploads it →
+`ROCm0 model buffer size = 20752.42 MiB` as its own buffer), so the A/B owes *two* flags, not the one §8 names.
+* **The non-vacuity check is the PLE census, and it is an exact mirror image.**  Host arms: 55 276 `madvise` calls,
+29 076 skipped, `ple gather: … direct=1` lines per ubatch.  Device arm: **0 calls, 0 skipped, zero `ple gather`
+lines** — the arch picks the gather path from the table's *buffer* (`host_gather` in `build_inp_ple`), so a census
+of 0 is what "the table really sits on the device" looks like.  A `-ot` arm without that check reads a confident
+nothing (it did, here, for the first three probes).
+* **The numeric answer survives the same box's own control**: `qwen3.6-35B-A3B` (`qwen35moe`) has **no**
+`per_layer_token_embd` tensor, and on it `-lzm off` is inert (66.2 / 66.3 default against 66.2 / 66.1, text
+`sha=e9db5cb8db0b`), so the flag itself moves nothing — the 3.1 % is the placement.
+* **Text is identical in all 15 PLE runs** (`sha=602b1d4798ef`), so the placement changes no answer.
+
+**What this does and does not say about issue #434.**  It says the +4.0 % floor at `-ncmoe 0` **cannot be the PLE
+host read on Linux/ROCm 10.2 on this hardware** — the direction is the opposite one.  It does not say his +4.0 % is
+not the PLE: his platform prices a small host handoff at 40-70 us where this box prices it at ~1 us
+(`INVARIANTS.md`, issue #434 item 1), i.e. it is the same platform line the campaign already draws, and the
+discriminator still has to be run on **his** box (with the argv echoed and the census taken).  The plain-MoE half of
+the control is structural here (a `qwen35moe` file has no such tensor at all) and remains owed as an A/B on his.
+
+### 3. The quantised wait is a DISPATCH EPISODE, not a kernel property, and it needs the staged window
+
+Re-read the archived pair (the CSVs from 261205.002 were still in `~/.cache/rdna-boosts/hmu-traces`, so nothing was
+re-run; they are pruned after summarising below, and `arms/trace-arm.sh` regenerates them) with the archived
+instruments plus one new one.
+
+**A new instrument: `arms/stalldist.py`** — per kernel family over the decode window: the duration quantiles *and*
+the hole **before** the dispatch, plus the fraction of dispatches with a copy in flight.  It separates "the kernel's
+waves wait" from "the stream is not fed", which the aggregate median in `compare-decode.py` cannot.
+
+| kernel | `pool` dur p10/p50/p90 us | `pool` hole-before p50/p90 us | `sync` dur p10/p50/p90 us | `sync` hole-before p50/p90 us |
+|---|---|---|---|---|
+| `quantize_q8_1<float> gx=17408` | 1.7 / **64.0** / 66.5 | **74.3** / 78.5 | 1.6 / 1.7 / 1.9 | 11.3 / 11.4 |
+| `gdn_conv_direct_kernel<true,128,true>` | 2.7 / **65.6** / 66.4 | **77.0** / 77.9 | 8.8 / 9.0 / 9.2 | 11.3 / 11.4 |
+| `ssm_gate_beta_fused_q8_0<1,1>` | 11.3 / **65.5** / 66.3 | **77.2** / 78.0 | 9.6 / 9.8 / 10.1 | 11.3 / 11.4 |
+| `gated_delta_net_cuda<128,…>` | 11.9 / **65.4** / 66.6 | **76.9** / 77.9 | 14.9 / 15.6 / 15.8 | 11.3 / 11.4 |
+| `rms_norm_q8_1_f32<1024,false>` | 4.8 / 5.5 / **66.4** | 15.3 / 77.8 | 7.4 / 7.7 / 7.8 | 11.3 / 11.5 |
+| `mul_mat_vec_q_ksplit<gx=54624>` | 55.0 / 67.2 / 98.6 | 77.2 / 78.2 | 56.1 / 63.1 / 97.5 | 11.3 / 11.4 |
+
+Four facts, and they are new:
+
+1. **It is bimodal within one run, on the same kernel:** `quantize_q8_1` has a p10 of 1.7 us and a p50 of 64.0 us
+   — the *same* instantiation runs at its natural 1.6 us and at ~65 us in the same decode window.  So it is not a
+   kernel, a grid shape or a launch config: it is an episode that some dispatches fall into.  (A whole-trace
+   median hides this; so does "kernel X is 14x slower".)
+2. **The episode is a PAIR:** the stalled dispatch is preceded by a ~**74-78 us hole** and lasts ~**65 us**.  In the
+   healthy arm the hole before *every* kernel is a rock-steady **11.3 us** (that is the compute stream's per-
+   dispatch launch cost) and durations are natural.  So the penalised arm's ~65 us is not "a slow kernel", it is
+   "~65 us of hole + ~65 us of dispatch" — two quantised quantities, and the hole is the larger one.
+3. **The GPU is not idle overall, and the decode is copy-bound.**  Kernel-busy per 100 ms bucket is ~62 ms in
+   **both** arms (idle ~37 ms), so nothing is bursty.  The staged window streams **2112 copies, 2048 of them
+   H2D with a median of 2045 us** (4 203 ms of copy-engine time in a 6 091 ms window; copy ∪ kernel busy = 5 741 ms
+   = 94 %).  The
+   stalled episodes sit inside that stream, and the archived "hidden fraction" moves because the window lengthens,
+   exactly as 261205.002 recorded.
+4. **The class needs the staged window — re-confirmed on this tree.**  With the KV resident (no `--kv-window`,
+   r434): async pool ring **27.6** and no ring **27.6** t/s, `sha=b9fb42a81e6f`.  So an async submit at load is
+   *not* sufficient; the decode's copy stream has to be there.  That is the constraint any named mechanism has to
+   satisfy, and it is what makes "the async submit" a trigger rather than a cause.
+
+**Ruled out this session (each one a single run, which is readable because the buffered pair is deterministic —
+`pool` 0/9 healthy, `sync` 5/5, nothing in between):**
+
+| probe (on `-lm none` + `pool`, the penalised class) | rate | verdict |
+|---|---:|---|
+| `HSA_ENABLE_INTERRUPT=0` (poll instead of interrupt) | 10.9 | **not an interrupt/signal-wake latency** |
+| `HSA_ENABLE_SDMA=0` (copies as blit kernels, not SDMA) | 10.0 | **not SDMA-engine contention** (it is worse) |
+| `HSA_ENABLE_SDMA_HDP_FLUSH=0` | 10.8 | **not the host-data-path flush** |
+| `--kv-window` off (KV resident) | 27.6 | **not reproducible without the staged copy stream** |
+
+The wait is therefore not signalled by an interrupt, not an SDMA queue artefact and not an HDP flush, and it needs
+the decode-side copy stream.  Naming it needs an instrument this session did not have (PMC/SPI per dispatch, or a
+wave-level trace); what is now *excluded* is a fair amount of the search space, and item 7 of the INVARIANTS entry is
+corrected to say so instead of "a wait, not work".
+
+### 4. The x16 box: same shape, 64 % more rate, ring neutral
+
+`radix` (gfx1201 on **PCIe 5.0 x16**, one card, otherwise the same ROCm 10.2 line; it was free this time — the
+production `llama-server` had gone and the GPU read 0 %), the same r434 chain + `arms/0001-own-ring.patch` built
+there (`build-hmu`, 7 min), same model/prompt/window/`-n 64`, `HIP_VISIBLE_DEVICES=0`:
+
+| arm | n | runs (t/s) | text |
+|---|---:|---|---|
+| `dio` + no ring | 3 | 24.7, 24.7, 24.7 | `sha=b9fb42a81e6f` |
+| `dio` + owned ring | 3 | 24.6, 24.6, 24.6 | `sha=b9fb42a81e6f` |
+
+Two points worth quoting: the **absolute rate is +64 %** over this box's 15.1 (24.7 against 15.1 at the same
+shape), which is the strongest evidence yet that the staged window's decode is **PCIe-link-bound** — and it is the
+same mechanism class that items 3's copy stream is made of.  And the owned ring is **neutral** there (n=3: no dip,
+no win — 0.1 t/s is inside the arm's own spread), so the campaign's dip has not reproduced on the link where the
+staging is cheap.  n=3 is below the six-run floor, so this is a **pilot**, not a claim; `fingon` (gfx1100) had
+another session's `cmake --build` running in `~/llama-scratch` and was not touched, and `halo` (gfx1151) is still off
+the network.
+
+### Owed (next session, in order)
+
+1. **Name the wait with an op-level or PMC instrument** (item 3): the episode is a (~77 us hole, ~65 us duration)
+   pair that needs the staged copy stream and is not interrupt/SDMA/HDP-signalled.  The next candidates are
+   `rocprofv3 --pmc` (`GRBM_COUNT`/`SPI_BUSY` per dispatch — is the GPU doing anything during the 65 us?) and a
+   wave-level trace; a `test-backend-ops perf` arm cannot reach it (a fresh process has no load-time state).
+2. **`dio`+owned to n>=20** against the 10/10 baseline, because the promotion target's wording turns on whether the
+   2/8 dip is the ring's.
+3. **The x16 box to n>=6 per arm**, and (if it comes back) the `halo` `none` anchors.
+4. **The PLE discriminator on the reporter's box** (`-lzm off -ot per_layer_token_embd.weight=ROCm0` against the
+   default, with the argv echoed and `LLAMA_PLE_CENSUS=1` to prove the placement) — the Linux answer above is a
+   *refutation on this platform*, not on his.
+
+Record: this entry; rate logs are `logs/27b-dio-off-b{1..8}.{log,samples}`, `logs/qwen4-ple-{host,hostram,dev}-*`,
+`logs/qwen4-ple-census-{host,dev}`, `logs/qwen4-ple-probe-dev{2,3}`, `logs/moe35-qwen36-*`,
+`logs/probe-HSA_*`, `logs/r434-resident-{pool,none}`; the x16 logs are on `radix` in `~/hmu-x16/` (branch
+`wip/host-mem-own-ring` at `a9e00c974`, build dir `build-hmu` — `rdna-boosts` was left on the canonical r434 tip
+`79a21bc99`, and nothing was pushed).  New instrument: [`arms/stalldist.py`](arms/stalldist.py).
+
 ## 261205.003 (r434-wip) — issue #434's follow-up: a real `-ncmoe 0` gains **+4.0 %** (not +6.5 %), the gain scales with hosted layers, and a qwen4 `-ncmoe 0` arm is **not** a zero-host-traffic arm — the PLE gather is the floor
 
 The reporter retracted his own bisect: his launcher re-sized the expert offload at spawn and overrode `--n-cpu-moe`, so
@@ -183,6 +349,12 @@ and, with the same yardstick, `-lm dio` re-measured for calibration: owned **4.7
    reproduces exactly.  Quote the delta, not the absolute.
 
 ### Owed (next session, in order)
+
+> **261205.004 answers 1 and 3 (partly) and refines 2:** the `dio`+off baseline is **10/10 at 15.1** (so the dip is
+> not the tree's, and 2/8 against 0/10 does not attribute it to the ring either); the x16 box reads **24.7** (owned
+> 24.6, n=3 — a pilot); and the ~65 us is a **dispatch episode** (a ~77 us hole *and* a ~65 us duration) that needs
+> the staged window, with `HSA_ENABLE_INTERRUPT=0`, `HSA_ENABLE_SDMA=0` and `HSA_ENABLE_SDMA_HDP_FLUSH=0` all ruled
+> out.  Item 4 (`halo`) and the `fingon` arm stay open.
 
 1. **The baseline distribution under `dio`**: `dio`+off is n=2, both 15.1.  Until it is n>=8 the *intermittent*
    penalty (`owned` dips to 10.8/13.5) cannot be attributed to the ring or to the tree — and the promotion target's

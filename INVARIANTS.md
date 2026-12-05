@@ -2654,6 +2654,10 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
    question: `-ot per_layer_token_embd.weight=ROCm0` on the same A/B, or the pair repeated at `-ncmoe 0` on a plain MoE
    with no PLE table as the negative control.  Rule: **pin `-ncmoe` and echo the launched argv for every hosted-expert
    arm** — a launcher, a router preset or `--fit`'s auto-sizing is a placement variable (`WORKLOG.md` 261205.007).
+   **Measured since (2026-12-05, `wip/host-memory-unification` entry below, item 4): on Linux/ROCm 10.2 the PLE host
+   table is the FAST path** (host 54.6 against device 52.9 t/s at `-ncmoe 0`), so the +4.0 % is not the PLE read on
+   this platform; and the arm needs `-lzm off` with the `-ot` (the `-ot` alone is vacuous) plus the PLE census as its
+   non-vacuity check.
 
 ## r434 (2026-12-05, GitHub issue #435, release r434, `WORKLOG.md` 261205.004) — a memory-fit check compares what the load makes RESIDENT, not what the FILE holds; and a kill switch that is read after a refusal cannot avoid it
 
@@ -2732,12 +2736,52 @@ Record: `WORKLOG.md` 261205.004.
    GPU page fault reaches the journal; KFD exposes only `pasid_*`.  So a DMA-source/coherency hypothesis is
    **refuted** (it would have to show slower copies), and the archived copy-engine "hidden fraction" (54.3 %
    against 64.6 %) moves as a CONSEQUENCE, not a cause.
-7. **What moves is the compute, decode only, and only the small latency-bound kernels.**  Kernel busy over the
-   decode window 3 823 ms against 2 822 ms; per-dispatch medians 64-66 us against 4-16 us (13.9x
+7. **What moves is the compute, decode only — and the aggregate median overstates what is known.**  Kernel busy
+   over the decode window 3 823 ms against 2 822 ms; per-dispatch medians 64-66 us against 4-16 us (13.9x
    `quantize_q8_1<float>`, 14.4x `fwht_cuda`, 13.9x `unary_gated_q8_1_op`, 12.0x `gdn_conv_direct`, 6.7x
    `ssm_gate_beta_fused_q8_0`, 4.2x `gated_delta_net_cuda`) while the GEMV band is 1.06-1.25x, Flash-Attention is
-   0.94x and the prefill rate is unchanged (969 against 966 t/s).  A duration that is quantised at ~65 us on every
-   instance of a small-grid kernel is a WAIT, not work; naming what it waits on is owed.
+   0.94x and the prefill rate is unchanged (969 against 966 t/s).  **Corrected by the entry below (item 3):** it is
+   not "every instance of a small-grid kernel" — the *same* kernel instantiation is bimodal within one run (p10
+   1.7 us, p50 64.0 us) and the cost is a dispatch EPISODE, a ~74-78 us hole plus a ~65 us duration.
 8. **A shape number is per platform, and on an APU the question does not exist.**  On gfx1151 (Strix Halo)
    `dio`+owned, `dio`+bounced and `dio`+off all read **10.4 t/s** at one text (`sha=5148c69c094d`) — no PCIe link and
    no separate VRAM, so a host-memory shape has nothing to change.  Do not gate an APU on a dGPU's shape result.
+
+## no release (2026-12-05, `wip/host-memory-unification`, `wip/host-memory-unification/PROGRESS.md` 261205.004) — the staged-window stall is a dispatch EPISODE (a ~77 us hole AND a ~65 us duration, bimodal on one kernel within one run), the `dio` baseline never dips, and the qwen4 PLE host read is a no-op at Linux prices
+
+1. **The `-lm dio` baseline never dips, and that does not clear the owned ring.**  Dense 27B at 63 015 tokens,
+   `--kv-window 8192`, `-n 64`, one R9700, greedy: **no ring, 10 starts, 15.1 t/s every time**
+   (`sha=b9fb42a81e6f`), against the owned ring's 6/8 (15.1 x 6, 13.5, 10.8).  So the dip is not ambient noise in
+   the tree — but 2/8 against 0/10 is Fisher p ~ 0.18, i.e. no separation either, so the promotion target's wording
+   is "unchecked below n~20, dip unattributed", never "no decode risk".  The dip's *value* is the buffered arm's
+   10.8 class, so the intermittency and the stall below may be one phenomenon.
+2. **The stall is a DISPATCH EPISODE, not a kernel property, and it needs the staged copy stream.**  With
+   `arms/stalldist.py` over the archived trace pair: the *same* instantiation is bimodal inside one run
+   (`quantize_q8_1` p10 1.7 / p50 64.0 / p90 66.5 us), a stalled dispatch is preceded by a **~74-78 us hole** and
+   lasts ~**65 us**, while in the healthy arm the hole before *every* kernel is a rock-steady **11.3 us** and
+   durations are natural.  Kernel busy per 100 ms bucket is ~62 ms in **both** arms (nothing is bursty), the decode
+   window is dominated by a continuous stream of **~2 ms H2D stage copies** (2112 copies, 2048 of them H2D at a
+   2045 us median; 4 203 ms of a 6 091 ms window, copy ∪ kernel 94 %), and with the KV resident (no `--kv-window`) both arms read **27.6 t/s** — so an
+   async submit at LOAD is not sufficient; the decode-side copy stream must exist.  Quote the episode, not
+   "kernel X is 14x slower".
+3. **What the wait is NOT**: `HSA_ENABLE_INTERRUPT=0` 10.9, `HSA_ENABLE_SDMA=0` 10.0 (worse),
+   `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8 — all in the penalised class (the buffered pair is deterministic, so one run
+   per arm is readable there: pool 0/9 healthy, sync 5/5).  So it is not an interrupt/signal-wake latency, not
+   SDMA-engine contention and not the host-data-path flush.
+4. **On qwen4 the PLE / Engram host gather is NOT a per-token rate floor at Linux prices.**  Qwen4-35B-A3B Q8_0
+   (3 x R9700, `-sm layer -ts 0.2,0.4,0.4`, `-ncmoe 0` pinned + argv echoed, `-c 16384`, 5246-token prompt,
+   `-n 64`): table **on demand from the mapping + CPU gather** 54.6 t/s (n=6), **resident host RAM** 54.8 (n=3),
+   and **on `ROCm0` with the graph `get_rows` path** 52.9 (n=6) — every host run above every device run, one text
+   (`sha=602b1d4798ef`).  Moving a 20.27 GiB table onto a card costs **3.1 %**, so issue #434's +4.0 % residual at a
+   real `-ncmoe 0` is *not* the PLE read on this platform (the same Windows/Linux line as the per-copy handoff); it
+   still has to be discriminated on the reporter's box.
+5. **A placement arm owes a census, and `-ot` alone is a vacuous arm.**  `-ot per_layer_token_embd.weight=ROCm0`
+   leaves a `TENSOR_READ_LAZY` table in the model mapping (`CPU_Mapped`, "lazy read enabled", host gather running,
+   PLE census byte-identical at 55 276 calls / 29 076 skipped) under `-lm mmap` *and* `-lm none`; `--lazy-mode off`
+   is what moves it (then the override uploads it to `ROCm0`), and the moved arm reads **0** madvise calls and no
+   `ple gather:` line at all — the arch picks the gather path from the table's buffer.  `-lzm off` alone is inert
+   (54.8), and on `qwen3.6-35B-A3B` (`qwen35moe`, which has no `per_layer_token_embd` tensor) it moves nothing
+   either (66.2/66.3 against 66.2/66.1, `sha=e9db5cb8db0b`).
+6. **The staged-window decode is PCIe-LINK-bound: x8 15.1 t/s, x16 24.7 t/s** at the same shape, model, prompt and
+   window (gfx1201 both; one card), with the owned ring **neutral** on x16 (24.6 x 3 against 24.7 x 3, one text —
+   n=3, a pilot, not a claim).  A shape number is per link, not only per platform.

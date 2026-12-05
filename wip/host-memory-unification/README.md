@@ -26,6 +26,18 @@ handle taken.  Its `-wip` numbering is its own track (`AGENTS.md` → *Revisions
 > path only (maintainer's decision), worth ~1 s of load at the same decode rate — and it must stay off for a
 > buffered (`-lm none`) windowed run, which is a measured 28 % staged-decode loss on every async shape.
 
+> **U1's promotion target is now checked on both axes it turns on (2026-12-05, [`PROGRESS.md`](PROGRESS.md)
+> 261205.004).**  Under `-lm dio` the **baseline never dips** — no ring, 10 starts, 15.1 each — so the owned ring's
+> 2/8 dip is *not* ambient noise in the tree; but 2/8 against 0/10 is Fisher p ~ 0.18, i.e. it does not attribute the
+> dip to the ring either, so the target's honest wording is **"unchecked below n~20, dip unattributed"**, never "no
+> decode risk".  On a **PCIe 5.0 x16** card the same shape reads **24.7 t/s** against this box's 15.1 (the staged
+> decode is link-bound) with the ring **neutral** (24.6, n=3 — a pilot).  And the quantised wait is a **dispatch
+> episode** — a ~77 us hole plus a ~65 us duration, bimodal *within one run on the same kernel*, present in every
+> async shape and absent without the staged copy stream — with interrupt-, SDMA- and HDP-flush-signalling now ruled
+> out.  Separately, the **qwen4 PLE host gather is not a per-token floor here**: keeping the table on the host is
+> 3.1 % FASTER than forcing it onto a card (54.6 against 52.9 t/s, 6/6 vs 6/6 separated), so issue #434's +4.0 %
+> residual is not the PLE read on this platform (README §8).
+
 ---
 
 ## 0. Why this exists (the measurement it grew out of)
@@ -121,7 +133,7 @@ So the pattern already exists **four times** under three names; the campaign is 
 
 | # | item | why it is first/later | gate / evidence it needs |
 |---|---|---|---|
-| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | **DONE 2026-12-05 — PASSES under `-lm dio` (15.1 t/s, 6/8 starts, with a ~1.0 s faster load than no ring) and the driver-pool (0/5) and pageable (0/4) shapes never pass there; FAILS under buffered `-lm none`, where the variable is the *async submission* (blocking on the same pages = 15.1, 5/5), not page provenance** (`PROGRESS.md` 261205.001, corrected by 261205.002) |
+| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | **DONE 2026-12-05 — PASSES under `-lm dio` (15.1 t/s, 6/8 starts, with a ~1.0 s faster load than no ring) and the driver-pool (0/5) and pageable (0/4) shapes never pass there; FAILS under buffered `-lm none`, where the variable is the *async submission* (blocking on the same pages = 15.1, 5/5), not page provenance** (`PROGRESS.md` 261205.001, corrected by 261205.002).  The baseline it must be read against is **`-lm dio` + no ring = 15.1 in 10/10 starts** (261205.004), so the ring's 2/8 dip is not the tree's — and 2/8 against 0/10 does not attribute it to the ring either (Fisher p ~ 0.18), so "no decode risk" is retired as the target's wording |
 | **U2** | **Load wall-time**: each shape on a 17.5 GB read, `llama-bench`-free (time the loader), 2 runs | the arm's known cost; a shape that fixes decode and doubles load may still be the right trade *if measured* | **`-lm dio` measured 3x each:** owned 3.30, pool 3.33, pageable 3.88, blocking 3.89, no-ring 4.35, `mmap` 1.91 s.  Buffered (`-lm none`, cold cache) measured: `off` 4.61/5.79, pool/owned 4.81/4.78, pageable 4.93, blocking-on-owned 4.93, bounced 4.85, and **`spare` (ring built and freed unused) 5.82** — the ring buys nothing at load there and its construction costs ~1.1 s (`PROGRESS.md` 261205.002) |
 | **U3** | **The allocator itself** (API + one implementation), with the two existing in-tree users migrated first (pool mirror, stage mirror) — they are the reference behaviour | migrating our own two users proves the API before it touches the loader | text identity + the owning blocks' gates (`gate-kv-residency.sh`, the campaign's exactness arms) |
 | **U4** | **`ggml_backend_cuda_host_buffer_type`** (the model's `ROCm_Host` tensors) | `LLAMA_DEVICE_INPUT=1` shows the 682 MiB input buffer is *not* the load-mode lever, so this is about consistency and cost, not about the 50 % | `gate-prefill-logits.sh`, same-seed text, and the MTP four axes if it moves placement |
@@ -171,6 +183,13 @@ against the `t_load_ms`-style numbers in `261205.001` — quote the per-shape **
 at the seed/`-n 64` used throughout §S3.9) and, where a kernel sees different data, `gate-prefill-logits.sh`
 (KLD 0.000000 is the exact-fallback standard).
 
+**A placement A/B owes a census, not just a rate.**  A tensor's *effective* placement is not what the flag names:
+`-ot per_layer_token_embd.weight=ROCm0` alone leaves a `TENSOR_READ_LAZY` table in the model mapping and the host
+gather running, with a byte-identical census.  The pair that really moves it is `-lzm off` **plus** the `-ot`, and
+the check that it moved is the owning gate's census (`scripts/gate-ple-advise-once.sh`'s `ple gather:`/
+`PLE advise census:` lines: 55 276 calls on the host, **0** on the device).  [`PROGRESS.md`](PROGRESS.md)
+261205.004 §2 is the worked example — three probes read a confident nothing before the census was looked at.
+
 ## 5. What "done" looks like
 
 1. Every host allocation in the delivery goes through **one** documented API, and the census check (U6) holds.
@@ -199,16 +218,30 @@ does not (6/8).
   pageable 0/4 healthy against owned 6/8, and a CPU-written slot only *sometimes* costs the rate (4/7 against 6/8 —
   no difference), so "one memcpy apart" is withdrawn.  Any arm that changes the read path and the allocation path
   at once (the r421 seed did) still cannot attribute its result to either.
+* **The stall is a DISPATCH EPISODE, and it needs the staged copy stream** (measured 2026-12-05, `PROGRESS.md`
+  261205.004 §3, with `arms/stalldist.py`).  In the penalised arm the *same* kernel instantiation is bimodal within
+  one run (`quantize_q8_1` p10 1.7 us, p50 64.0 us), and a stalled dispatch is preceded by a ~74-78 us **hole** and
+  lasts ~65 us, while the healthy arm's hole before *every* kernel is a rock-steady 11.3 us.  Kernel busy per 100 ms
+  bucket is the same in both arms (~62 ms), and the window is dominated by a continuous stream of ~2 ms H2D stage
+  copies.  With the KV resident (no `--kv-window`) both arms read 27.6 t/s, so an async submit at LOAD is not
+  sufficient — the decode-side copy stream has to exist.  Do not quote "kernel X is 14x slower": quote the episode.
+* **What the wait is NOT** (three single-run probes on the deterministic buffered pair, `PROGRESS.md` 261205.004):
+  `HSA_ENABLE_INTERRUPT=0` 10.9, `HSA_ENABLE_SDMA=0` 10.0 (worse), `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8.  So it is not
+  an interrupt/signal-wake latency, not SDMA-engine contention and not the host-data-path flush.
+* **`-lm dio` + the owned ring is not free of decode risk either.**  The baseline (no ring) never dips — 10 starts,
+  15.1 each — while the owned ring dipped in 2/8 (10.8, 13.5).  2/8 against 0/10 does not separate (Fisher
+  p ~ 0.18), so quote both numbers or neither; the dip's *value* is the buffered arm's 10.8 class, which is why the
+  two questions may be one.
 * **The mechanisms are not in the driver's command stream, the copy engine, the clocks or the page tables.**
   Measured on the deterministic buffered pair (`none`+pool against `none`+sync): the `strace -f -e trace=ioctl`
   request set and per-unit-of-work counts are identical (the diff is empty of any qualitative difference), the
   `rocprofv3` copy trace shows **the same 8 262 copies at the same durations** (mean 613 against 619 us), the GTT/
   VRAM extents, `AnonHugePages`/`VmLck`, the BO census and the clocks are identical, no GPU page fault reaches the
   journal, and KFD still exposes only `pasid_*` (no `stats`, no `evicted_ms`).  What moves is the shape of the
-  **compute**: small latency-bound kernels take a quantised ~64-66 us instead of 4-16 us (13-14x for
-  `quantize_q8_1`, `fwht_cuda`, `unary_gated_q8_1_op`) while the GEMV band and Flash-Attention are unchanged and
-  the prefill rate is identical.  The archived copy-engine "hidden fraction" (54.3 % against 64.6 %) therefore
-  moves as a CONSEQUENCE — do not read it as the cause.  Naming what the quantised wait is on is owed.
+  **compute**, and the aggregate is misleading: read the dispatch-episode bullet above (`arms/stalldist.py`) — the
+  same kernel runs at its natural 1.6-4.6 us and at ~65 us *in the same run*, while the GEMV band and
+  Flash-Attention are unchanged and the prefill rate is identical.  The archived copy-engine "hidden fraction"
+  (54.3 % against 64.6 %) therefore moves as a CONSEQUENCE — do not read it as the cause.
 * **`GGML_CUDA_ASYNC_INPUT=0` does not move either arm**, so the extra stream/queue the async path creates is not
   the lever — and the traces' differing KFD `Queue_Id`s (compute on queue 1 against 3/4, with the ~65 us quantum
   landing on the *other* stream in the healthy arm) are a fingerprint, not a cause.
@@ -234,11 +267,12 @@ does not (6/8).
 * **The promotion TARGET is decided; the cut is not.**  The maintainer confirmed on 2026-12-05 that the owned ring
   ships for the **windowed `-lm dio` path only** (`LLAMA_LOAD_RING=owned`), recorded in
   [`PROGRESS.md`](PROGRESS.md) — and that nothing is cut or applied until the campaign's investigations conclude
-  (the mechanism, the gfx1100/gfx1151/x16 arms, the buffered load times).  **State at `261205.002`: the buffered
-  load times are done, one of the three boxes gave an answer (`halo`/gfx1151, where the shape is inert), `fingon`
-  and `radix` were busy with other work (an experiment session and a production server) and the mechanism is
-  located — a quantised ~65 us stall on the small decode kernels — but not yet named.  So the investigations are
-  NOT concluded and nothing is cut.**  When it lands it is a `patches/` change
+  (the mechanism, the gfx1100/gfx1151/x16 arms, the buffered load times).  **State at `261205.004`: the buffered
+  load times are done, and of the three boxes the campaign now has two answers — `halo`/gfx1151 (the shape is inert)
+  and `radix`/x16 (24.7 t/s, ring neutral at n=3) — while `fingon`/gfx1100 is still unmeasured (another session's
+  build was running in its scratch tree).  The mechanism is **localised to a dispatch episode** (a ~77 us hole and a
+  ~65 us duration, needing the staged copy stream) but **not yet named**, and the PLE discriminator answers
+  *negatively* on this platform.  So the investigations are NOT concluded and nothing is cut.**  When it lands it is a `patches/` change
   folded into **block `0012`** (no new block number) whose hunks also touch files `0000`/`0001` own — permitted by
   the LAYER model — and the block-boundary call stays the maintainer's, never a gate outcome (`AGENTS.md` →
   *ALWAYS ask before creating a new delivery patch block*).
@@ -319,9 +353,20 @@ a per-token host read whose gathered rows must reach the device, whatever the ex
 numbers better than "a second mechanism": a constant per-token floor (the PLE traffic) plus a slope per hosted expert
 layer (the expert copies), with the pair of knobs acting on the *sync/copy shape* around both.  It is a placement
 question and it is testable cheaply, on their box and here:
-* move the table and re-run the A/B: `-ot per_layer_token_embd.weight=ROCm0` (the maintainer's own spelling for this
-  model on `radix`) — if the +4 % collapses, the residual is the PLE host read and not the expert transport;
+* move the table and re-run the A/B: **`-lzm off -ot per_layer_token_embd.weight=ROCm0`** — the `-lzm off` is load-
+  bearing, because `-ot` alone leaves a `TENSOR_READ_LAZY` table in the model mapping with the host gather still
+  running and a byte-identical census (`PROGRESS.md` 261205.004 §2) — and check the move with
+  `LLAMA_PLE_DEBUG=1 LLAMA_PLE_CENSUS=1` (`ple gather:` lines, and the census counts: host 55 276 calls, device
+  **0**); if the +4 % collapses, the residual is the PLE host read and not the expert transport;
 * or repeat the A/B at `-ncmoe 0` on a model **without** a PLE table (a plain MoE) as the negative control.
+
+**Measured here 2026-12-05 (`PROGRESS.md` 261205.004 §2): the PLE host read is NOT a floor on Linux/ROCm 10.2.**
+Keeping the table on the host is **3.1 % faster** than forcing it onto a card (54.6 against 52.9 t/s, every host run
+above every device run, one text hash), and `-lzm off` alone is inert (54.8), so the flag pair's only load-bearing
+half is the placement.  On this box the residual is therefore not the PLE — the campaign's platform line again (a
+small host handoff costs ~1 us here and 40-70 us on his).  The discriminator above still has to be run on HIS box;
+`qwen3.6-35B-A3B` (`qwen35moe`) carries no `per_layer_token_embd` tensor at all, so it is the structural negative
+control there.
 
 **A pin this added:** on any hosted-expert shape, pin `-ncmoe` **and echo the launched argv per arm**, because a
 launcher, a wrapper, a router preset or an auto-sizer (`--fit`) is a *placement* variable that can move a comparison
