@@ -254,9 +254,9 @@ fi
 # ---- 5. the kernel journal ---------------------------------------------------
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
     if "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$t0" --quiet; then
-        pass "kernel journal clean since $T0"
+        pass "kernel journal clean since $t0"
     else
-        fail "kernel journal reports a GPU fault since $T0"
+        fail "kernel journal reports a GPU fault since $t0"
     fi
 fi
 

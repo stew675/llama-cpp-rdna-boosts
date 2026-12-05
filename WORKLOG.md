@@ -19,6 +19,26 @@ otherwise look its day up in the index.
 
 
 
+## 261204.015 (r429) -- `gate-mixed-kv.sh` has never printed a verdict since r287: `set -u` and a `$T0` that was `$t0` aborted it at the fault check
+
+Found while running optional `0101`'s own gate on the r428 optional build (the r428 amendment re-cut both optional
+artifacts, so the artifact's gate was owed).  All thirteen of its arms passed -- `FLASH_ATTN_EXT` in three modes
+(7717/7717, 7693/7693, 7693/7693), the W=1..8 width purity of q8_0/q8_0 and the three mixed pairs, four text arms,
+two refusals -- and then the script died with `line 257: T0: unbound variable` and exit 1: the fault arm prints
+`$T0`, the script sets `$t0` at line 113, and `set -uo pipefail` turns the typo into a crash.  It has been there
+since the gate landed (r287, PR #312), so the gate has read red-by-crash on every run, including the r317/r287
+records that cite it -- the verdict line was never produced, only the per-arm lines above it.
+
+Fixed (`$T0` -> `$t0`), and the gate now reads **PASS: 14/14 checks** on the r428 optional build
+(`BUILD=~/llama-scratch/build-rocm-fa12`, the mixed-pair configuration the gate requires) with its kernel-journal
+arm included.  No patch, no tree and no fork branch changes with this: `release.json` keeps `.tip 96265d6dd` /
+`.tree bfcbe3ff5` and the same per-artifact hashes, and the release exists so the fixed script is what a tag
+carries.  Note for the next optional-artifact run: the gate needs a build configured with the mixed FA pairs
+(`FA_QUANTS='...;q8_0-q4_0;q8_0-q5_0;q8_0-q5_1'`) -- the default build and `gate-optional-build.sh`'s build are
+not that configuration, and the gate refuses them with the recipe rather than running vacuously.
+
+
+
 ## 261204.014 (r428) -- three more gemma4 decode fusions from PR #402: the attention tail, the V path and the next layer's input norm, each as one launch (block `0011`)
 
 **The contribution.**  PR #402 (@briansp2020) adds three default-on, bit-identical, one-token-graph fusions on
