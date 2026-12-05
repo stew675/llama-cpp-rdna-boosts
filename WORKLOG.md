@@ -19,6 +19,76 @@ otherwise look its day up in the index.
 
 
 
+## 261205.005 (r435) -- PR #432: the RDNA3_0 verify-band two-row policy extended to IQ3_S / IQ3_XXS / IQ2_S (block `0003`) -- +8.6 % batched decode at B=4, +12 % at B=8, +6.2 % MTP at draft depth 4, bit-identical
+
+**The submission.**  `@icocoon` filed six lines (`calc_rows_per_block_weight()`, `mmvq-rdna-params.cuh`) as a PR at the
+maintainer's request, on the back of issue #425's fix (which they confirmed on their box): the RDNA3_0 two-rows-per-block
+verify-band rule gives Q4_K / Q5_K / IQ4_XS / Q6_K two rows at `ncols_dst` 2..8, and leaves **IQ3_S, IQ3_XXS and
+IQ2_S** at one row — on their mostly-IQ3_S 27B those three are ~5.6 GiB of the weight bank the rule does not cover.
+They filed it as a **proposal to test**, not a win: carried since r235 across seven re-bases, `reapplied and compiled`
+every time, never measured, and they said so rather than implying a number.
+
+**Every claim checked, one corrected in each direction.**  Right: the type list the rule covers; `_vdr4_dense` exists for
+Q4_K / Q5_K / Q6_K only; rows are a row-block decomposition, so W = 1..8 stay bit-identical; the patch applies at
+`81a22ceb7` (and on the r434 tree, `git apply --check` clean).  Wrong in the safe direction: they expected "little or
+nothing" because the dense dot product is what makes the K-quant rows pay — measured **-18..-28 % per affected launch**,
+because the win is that a block reads its two weight **rows** once as well as the q8_1 columns, which that argument does
+not predict.  Wrong, and this one would have wasted the arm: their test recipe (`llama-bench` `-p`/`-n` 2..8 tokens) is
+**vacuous** — `llama-bench` decodes one token per step at every `-n`, so `ncols_dst` never leaves 1, the rule never
+fires, and the sweep reads flat in *both* arms.  The instruments that reach the band are `llama-batched-bench -npl`, an
+MTP `draft-mtp` verify batch, or `test-backend-ops perf` at `ne11` 2..8.
+
+**Op level** (`test-backend-ops perf -o MUL_MAT`, gfx1100, ROCm 10.2, the 27B's own shapes, us/call one row -> two,
+n = 2/4/8): IQ3_S `10240x5120` **30.50/42.10/65.42 -> 24.80/31.78/47.67**, `17408x5120` 49.28/70.65/111.52 ->
+40.08/52.26/80.31, `5120x17408` 49.80/69.59/114.15 -> 40.67/52.56/83.41; IQ2_S -15..-21 %; IQ3_XXS -9..-20 % (the
+weakest — its dot product is the most expensive).  `n = 1` flat in every row, as it must be.  **End to end**: UD-IQ3_S
+27B, `llama-batched-bench -npp 16 -ntg 32 -npl 1,2,4,8`, q8_0 KV, 3 rounds: **B=1 52.92 -> 52.87 (flat), B=2 94.84 ->
+96.50 (+1.7 %), B=4 153.04 -> 166.16 (+8.6 %), B=8 202.81 -> 227.21 (+12.0 %)**; MTP decode (GQS-RCO-IQ3_S-mtp,
+`-n 400`, 3 alternating rounds) **+3.3 %** at `n_max` 2 and **+6.2 %** at `n_max` 4; plain tg128 54.81 -> 54.74 and
+pp512 1128.1 -> 1132.2 (noise).
+
+**Bit-identity.**  `test-logits-width-probe RS=0` worst maxdiff **0** at P = 8 / 32 / 1024 (both builds); same-seed
+greedy text identical on both arms and both models (142 `37d23b4253ec`, 262 `746d616a4ee9`, merged-model plain and
+draft-mtp `d01f4cd4167a`); MTP draft acceptance counts identical (16/22 at `n_max` 2, 20/28 at `n_max` 4, mean len 3.86);
+`test-backend-ops test` vs CPU 72/72 OK over the new shapes.
+
+**What the review added (folded into the amendment).**  (a) The **census**, because a launch-shape rule is otherwise
+unobservable: `GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1` now also prints `MMVQ_RDNA3_WEIGHT_RPB type=.. nrows=.. cols=.. K=..
+rpb=2` for every RDNA3_0 launch that takes rpb > 1 — one MTP run on the merged 27B reads **115 lines** (21 IQ3_S, 21
+IQ3_XXS, 12 IQ2_S shapes, plus the rule's existing Q4_K/Q6_K/IQ4_XS ones, and the **1024-row floor** the guard imposes).
+(b) A comment that carries the numbers and the *corrected* mechanism (weight-row traffic, not the dense dot).
+(c) `DIAGNOSTIC.md` §43's census sentence, `patches/README.md`'s `0003` note, `INVARIANTS.md` r435,
+`benchmarks/2026-12-05-r435-rdna3-iq-two-row.md`, and the `CONTRIBUTORS.md` row (co-author).  **No new block, no
+renumbering, no new env var and no kill switch** — it is the same kind of compile-time table row as the Q4_K/Q5_K/
+IQ4_XS/Q6_K entries beside it, and the file's rows have never carried an env switch.
+
+**Release ladder** (tree `ee9b69be7`, canonical tip `122e314a3`, base `81a22ceb7` unchanged — a re-cut, not a re-base):
+
+| gate | result |
+|---|---|
+| `scripts/validate-set.sh` | **PASS** — strict fresh-tarball apply (tree `ee9b69be7`), both optional artifacts alone green (`0100 c12c70595`, `0101 ada1d1a8d`, cumulative `4edb02adf`), Windows portability 2131 files, credit 39 handles / 79 rows / 0 debt, rung file sets **0 unexplained** vs r433, system-header closure OK, tree hygiene OK, closure **0 violations** |
+| the `all` build at the tip (`~/bin/build-llama-rocm`, gfx1100 / ROCm 10.2) | **PASS** (653 files, no warnings from the changed TU) |
+| coherence, same-seed greedy text | **identical**: r434 build vs r435 build, short + 900-byte prompts, plain and MTP, merged model plain == draft-mtp; MTP acceptance counts identical |
+| `test-logits-width-probe RS=0` (the band's oracle) | **PASS** at P = 8 / 32 / 1024, worst maxdiff **0** |
+| `llama-batched-bench -npl 1,2,4,8` (the verify-width instrument) | **PASS** — B=1 unchanged, B=2/4/8 all better (the §above) |
+| `scripts/gate-prefill-logits.sh` | **PASS 0.000000 / 100.000 %** — base recorded from the r434 build (`79a21bc99`, PPL 5.9311), candidate `9447ef539` |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** — cumulative optional tree `4edb02adf`, `all` target, 622 s |
+| `scripts/check-shlib-symbols.sh` | **PASS** — 24/24 libraries resolve every symbol |
+| `scripts/check-gen-docs.sh` | **PASS** (no option moved) |
+| `scripts/check-gpu-faults.sh` | **clean** — kernel journal 100 min + the text, MTP and census logs |
+| **not run, with the reason** | the MTP four-axis protocol: no drafting, sampling or numerics change — text **and** acceptance counts are identical, and the verify-band axis is what `llama-batched-bench` measures directly.  gfx1151/gfx1201 arms: the rule is a compile-time table row gated on `MMVQ_PARAMETERS_RDNA3_0` plus a host-side census, adding no arch guard, no instantiation and no shared predicate, so it is inert there by construction (the census prints nothing).  `check-offline-tests.sh`: no option added/reordered and no upstream runtime policy replaced.  `gate-mixed-kv.sh`: the optional artifacts' bytes are unchanged (only re-based onto the new default tree) and the amendment touches no file they patch |
+
+**Re-cut artefacts.**  `patches/` (all 20 re-exported; `0003` amended — its message carries the r435 paragraph and
+`Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>`; the other 19 changed only in their `From` line,
+because the amendment re-cut the chain), `rdna-boosts-all.patch`, `release.json` (`.tip 122e314a3`, `.tree ee9b69be7`,
+optional trees `c12c70595`/`ada1d1a8d`, `optional_tree 4edb02adf`), `INVARIANTS.md` r435, `patches/README.md` `0003`,
+`CONTRIBUTORS.md`, `DIAGNOSTIC.md` §43, and `benchmarks/2026-12-05-r435-rdna3-iq-two-row.md`.
+
+**A measurement trap for the record.**  Two runs of the same 12 GiB model on one 24 GiB card OOM — and a HIP OOM at
+`llama_init_from_model` looks exactly like a change-specific abort (`failed to allocate buffer for kv cache`, then a
+core dump from the retry).  It happened once here because two arms were started from one tool call; the plain-on-merged
+model arm was re-run alone and read the same hash as the draft-mtp arm.  One GPU, one arm at a time.
+
 ## 261205.004 (r434) -- issue #435: the GTT store's fit check counted the FILE, so a Qwen4 split's on-demand PLE shard refused a 30 GiB APU; and `MOE_EXPERT_GTT=0` now removes the store's brakes
 
 **The report.**  GitHub issue #435 (`@wouldntyouknow`): Ryzen 9 7940HS / Radeon 780M (**gfx1103**, built from source

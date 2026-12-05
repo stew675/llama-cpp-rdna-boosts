@@ -1,4 +1,4 @@
-From 0fb35a8a8f990df49511538f28874b17bfbbfb10 Mon Sep 17 00:00:00 2001
+From 0b3751e19cf480c02806b55cb5cb30fca289d2ce Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -6040,7 +6040,7 @@ index 988a2ba17..e8ff3e11a 100644
      // Bit-identical: with blocks_per_row_x % n_groups == 0 every row keeps its K-blocks in the same thread group and order, and
      // the per-row warp reduction does not depend on rows per block.  GGML_CUDA_MOE_RPB_WIDE=0: off.
 diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
-index b745abffc..03546082a 100644
+index 9b68bf99f..067c5e13b 100644
 --- a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
 +++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
 @@ -49,6 +49,7 @@ static constexpr __host__ __device__ int calc_rows_per_block_override(int rows_p
@@ -6136,7 +6136,7 @@ index bab543bf2..c1fb758e4 100644
          cur = nxt; s = sn;
      }
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 4779279cc..529a46343 100644
+index 26a7c69ef..69136d25d 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -950,12 +950,16 @@ static __global__ void mul_mat_vec_q(
@@ -6164,7 +6164,7 @@ index 4779279cc..529a46343 100644
  // same nwarps and the launch's rows per block, and each row keeps its own one-warp dot product, so every row computes
  // exactly what its standalone launch does.
  template <ggml_type type, ggml_type type_b, int rows_per_block, bool long_k, bool small_m>
-@@ -1543,6 +1548,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1560,6 +1565,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              // narrow (1-warp) block for the small-M dense layers of a MoE
              // (GGML_CUDA_MMVQ_RDNA3_SMALL_M).  M is a weight dimension, so this scopes
              // to a tensor: every width of it -- and every launch of it, fused or not
@@ -6172,7 +6172,7 @@ index 4779279cc..529a46343 100644
              // different K-split orders.
              const bool long_k = ncols_x >= 4096;
              const bool small_m = table_id == MMVQ_PARAMETERS_RDNA3_0 && mmvq_rdna3_0_small_m_weight(type, nrows_x);
-@@ -1556,6 +1562,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1573,6 +1579,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                      dims.first.x = nrows_x / c_rpb;
                  }
                  // RDNA4 single-token dense decode, one row and one warp per block: the time of this launch
@@ -6180,7 +6180,7 @@ index 4779279cc..529a46343 100644
                  // 2032 rows 7.3 us, identical with the weights cache-hot, and moving the grid by one empty
                  // block moves the slowdown). A balanced grid of at most GGML_MMVQ_RDNA4_DECODE_GRID blocks
                  // walking the rows (or row pairs, see launch_ksplit) avoids it: up to -27 % at the bad sizes, and
-@@ -1614,6 +1621,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1631,6 +1638,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
  #if defined(GGML_USE_HIP)
                  constexpr int c_rpb_weight = calc_rows_per_block_weight(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA4, false, 1);
                  if constexpr (c_rpb_weight > 1) {
@@ -6188,7 +6188,7 @@ index 4779279cc..529a46343 100644
                      // RDNA3_0 Q4_K: GGML_MMVQ_RDNA3_Q4K_WEIGHT_RPB, Q6_K: 2)
                      const int rpb_w = calc_rows_per_block_weight(type, c_ncols_dst, table_id, false,
                          calc_nwarps_weight(type, c_ncols_dst, table_id, long_k, small_m));
-@@ -1629,6 +1637,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1652,6 +1660,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  }
                  // Single-token decode, two rows per block where a gfx1201 row sweep measured a steady win at every
                  // row count (not a grid-size effect, see GGML_MMVQ_RDNA4_DECODE_GRID; above that many blocks the pairs
@@ -6196,7 +6196,7 @@ index 4779279cc..529a46343 100644
                  // not long-K weights above 16384 rows, e.g. 17408-row FFN up/gate, where one row is ~1 % faster),
                  // IQ4_XS short-K from 6144 rows (below that the one-row loop is faster), Q8_0 short-K (8-warp blocks,
                  // K 640 / 2560: -19..-37 % / -4..-6 %), Q6_K long-K at 2176..3584 rows (-6..-8 %; fewer rows lose up
-@@ -1736,6 +1745,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1759,6 +1768,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
              launch_ksplit(std::integral_constant<int, 8>{});
          } break;
          // Dense rows at ncols_dst 9..16 keep the same ksplit kernel as the 2..8 band.  The RDNA4
@@ -6204,7 +6204,7 @@ index 4779279cc..529a46343 100644
          // "fallback" config (see ggml_cuda_mul_mat), so the reduction-order band 2..16 matches.
          case 9:  launch_ksplit(std::integral_constant<int, 9>{});  break;
          case 10: launch_ksplit(std::integral_constant<int, 10>{}); break;
-@@ -2117,6 +2127,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -2140,6 +2150,7 @@ void ggml_cuda_mul_mat_vec_q(
      // Quantize src1 to Q8_1 once per graph; matmuls sharing the same src1 data
      // (views of the same tensor included) reuse the buffer.  The cache identity is the
      // root's data pointer, but the buffer is filled from this tensor's pointer, so only
@@ -6212,7 +6212,7 @@ index 4779279cc..529a46343 100644
      const ggml_tensor * src1_key = src1;
      while (src1_key->view_src != nullptr && src1->data == src1_key->data) {
          src1_key = src1_key->view_src;
-@@ -2270,6 +2281,7 @@ void ggml_cuda_op_ssm_gate_beta(
+@@ -2293,6 +2304,7 @@ void ggml_cuda_op_ssm_gate_beta(
  
      // Quantize src1 to Q8_1 once per graph; reuse the same buffer as the other
      // matmuls over this input.  The cache identity is the root's data pointer, but the
@@ -6220,7 +6220,7 @@ index 4779279cc..529a46343 100644
      // the root's entry.
      const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
      const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
-@@ -2453,6 +2465,7 @@ static __global__ void ssm_conv_l2_gatebeta_fused(
+@@ -2476,6 +2488,7 @@ static __global__ void ssm_conv_l2_gatebeta_fused(
      for (int r = 0; r < 4; ++r) {
          const int col = lane + 32*r;
          const int c   = base + bidx*head_k_dim + col;
@@ -6228,7 +6228,7 @@ index 4779279cc..529a46343 100644
          // accumulate the weighted sum (identical rounding)
          float sumf = 0.0f;
          float x4[15] = { 0.0f };
-@@ -2499,6 +2512,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
+@@ -2522,6 +2535,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
  
      // Quantize src1 to Q8_1 once per graph; reuse the same buffer as the other
      // matmuls over this input.  The cache identity is the root's data pointer, but the
@@ -6236,7 +6236,7 @@ index 4779279cc..529a46343 100644
      // the root's entry.
      const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
      const size_t src1_q8_1_size = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
-@@ -2528,6 +2542,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
+@@ -2551,6 +2565,7 @@ void ggml_cuda_op_ssm_conv_l2_gatebeta(
      const int device = ggml_cuda_get_device();
      const int cc = ggml_cuda_info().devices[device].cc;
      // wip/nwarps: the alpha/beta dot products here replace the dense mmvq weight launches the
@@ -6244,7 +6244,7 @@ index 4779279cc..529a46343 100644
      const int nwarps = get_device_table_id(cc) == MMVQ_PARAMETERS_RDNA3_0
                       ? calc_nwarps_weight(GGML_TYPE_Q8_0, 1, get_device_table_id(cc), false,
                                            mmvq_rdna3_0_small_m_weight(GGML_TYPE_Q8_0, src0_alpha->ne[1]))
-@@ -2685,6 +2700,7 @@ void ggml_cuda_op_shexp_down_gate(
+@@ -2708,6 +2723,7 @@ void ggml_cuda_op_shexp_down_gate(
  
      // Quantize the swiglu to Q8_1 once per graph.  The cache identity is the root's data
      // pointer, but the buffer is filled from this tensor's pointer, so only offset-free
@@ -6252,7 +6252,7 @@ index 4779279cc..529a46343 100644
      const int64_t ne10_padded = GGML_PAD(swiglu->ne[0], MATRIX_ROW_PADDING);
      const size_t q8_1_size = swiglu->ne[3]*swiglu->ne[2] * swiglu->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
      const ggml_tensor * src1_key = swiglu;
-@@ -3163,6 +3179,7 @@ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols)
+@@ -3186,6 +3202,7 @@ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols)
  // V, K and Q projections of an attention layer) run as one ksplit launch, the rows of the others appended after the
  // largest weight.  Every row keeps its own unchanged dot product.  RDNA3_0: the launch config depends on the row count
  // only through small_m and the rows per block, which must agree for each weight and the total.  RDNA4: a row's dot
@@ -6260,7 +6260,7 @@ index 4779279cc..529a46343 100644
  // every segment must have an even row count (Qwen3-30B-A3B -1 launch per layer).
  // Returns the index offset of the last fused matmul.  GGML_CUDA_MMVQ_ROW_CONCAT=0: off; GGML_CUDA_MMVQ_ROW_CONCAT_RDNA4=0:
  // off on RDNA4 only.
-@@ -3388,6 +3405,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+@@ -3411,6 +3428,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
              // the down table may be cache-managed; resolve the weight table and the routing onto the
              // compact arena/remap exactly as the gate+up+GLU site does (a single lane, so there is no
              // MIXED state to stand down for, and the STAGED answer has already re-filled a copy a broken
@@ -6268,7 +6268,7 @@ index 4779279cc..529a46343 100644
              ggml_tensor src0_c, ids_c, gate_c;
              const ggml_tensor * mm_ids = mm_node->op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
              const moe_cache_serve_status serve = moe_cache_fusion_serve(mm_node, mm_node->src[0], nullptr,
-@@ -3675,6 +3693,7 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
+@@ -3698,6 +3716,7 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
          fusion.gate = &gate_c;
          ggml_cuda_mul_mat_vec_q(ctx, &src0_c, up->src[1], &ids_c, routed, &fusion);
      } else {

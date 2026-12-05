@@ -1299,7 +1299,10 @@ kill switch and the census is what makes an arm an observation.
 **Censuses.**  `GGML_CUDA_FUSE_TRACE=1` prints `FUSE_TRACE DEPTH_MIX_PRE n=.. B=.. Q=.. T=..`,
 `FUSE_TRACE LOOP_CTRL_MSG_VIEW ne=.. n_tok=..` and `FUSE_TRACE FILL_PAD fill=.. pad=..x..` once per process per shape
 (WARN, so `-lv 2`); `GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1` prints `MMVQ_RDNA3_TWO_ROWS nrows=.. nwarps=.. K=..` (INFO,
-`-lv 4`); and the wave-band pad prints under the existing **`GGML_CUDA_GRID_STALL_PAD_DEBUG=1`** switch (§7.4) as
+`-lv 4`) — and since r435 the same knob also prints the verify-band **weight** rule as
+`MMVQ_RDNA3_WEIGHT_RPB type=.. nrows=.. cols=.. K=.. rpb=..`, once per process per shape (the rows-per-block rule for
+Q4_K / Q5_K / IQ4_XS / Q6_K and the three IQ types; it had no observation at all before r435, and a launch-shape rule
+that stopped firing reads the same text as one that runs); and the wave-band pad prints under the existing **`GGML_CUDA_GRID_STALL_PAD_DEBUG=1`** switch (§7.4) as
 `grid-stall-pad: mmvq_rdna3_wave_pad grid=(..) block=(..): N waves of S -> +K blocks` — the same observation the
 gfx1201 pad's debug line gives.  On a gfx1100 box with Inkling-2-Mini UD-Q4_K_M a 12-token run reads 27
 `DEPTH_MIX_PRE` shapes, 3 `LOOP_CTRL_MSG_VIEW`, 1 `FILL_PAD`, 3 `MMVQ_RDNA3_TWO_ROWS` (1024/2304/3072 rows at K

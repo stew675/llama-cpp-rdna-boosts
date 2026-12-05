@@ -2676,3 +2676,37 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
    prints no note at all).
 
 Record: `WORKLOG.md` 261205.004.
+
+## r435 — the RDNA3_0 verify-band two-row policy on the three IQ types (issue #432, block `0003`)
+
+1. **The IQ types gain from the two-row block for a different reason than the K-quants, and by more.**  Q4_K / Q5_K
+   pair with a dense 32-element dot product (`vec_dot_q4_K_q8_1_vdr4_dense`); the three IQ types have no
+   `_vdr4_dense` counterpart, so the submission predicted "little or nothing" and was right about the mechanism and
+   wrong about the size: gfx1100, ROCm 10.2, the 27B's own shapes, n = 2/4/8, us/call one row -> two — IQ3_S
+   `10240x5120` **30.50/42.10/65.42 -> 24.80/31.78/47.67** (-18..-27 %), `17408x5120` 49.28/70.65/111.52 ->
+   40.08/52.26/80.31, `5120x17408` 49.80/69.59/114.15 -> 40.67/52.56/83.41; IQ2_S -18..-21 %; IQ3_XXS -9..-20 % (its
+   dot product is the most expensive of the three).  What pays is that a block reads its **two weight rows once** in
+   addition to the q8_1 columns, which the dense-dot argument does not predict.  End to end (27B UD-IQ3_S, q8_0 KV):
+   `llama-batched-bench` B=1 unchanged, **B=2 +1.9 %, B=4 +8.4 %, B=8 +10..12 %**; MTP decode **+2.5 % / +6.5 %** at
+   `n_max` 2/4; plain tg128 and pp512 unchanged.  Do not size a row-count win from the dot-product argument alone —
+   measure the launch.
+2. **`llama-bench` cannot see a `ncols_dst >= 2` rule at all.**  Its decode step is one token per step at every `-n`,
+   so the verify band (2..`MMVQ_MAX_BATCH_SIZE`) is never launched and a `-p 0 -n 2..8` sweep reads flat in *both*
+   arms — the PR's suggested test would have concluded "a wash" by construction.  The instruments that reach the band
+   are `llama-batched-bench -npl` (B = the column count), an MTP `draft-mtp` verify batch (n_max+1 = the width), and
+   `test-backend-ops perf -o MUL_MAT` at `ne11` 2..8 (this is `benchmarks/mtp-adaptive-methodology.md`'s "llama-bench
+   tg decodes 1 token/step" note applied to a launch-shape rule rather than to a MTP regression).
+3. **The rows-per-block band has a 1024-row floor, and the model arms include it.**  `launch_ksplit` only takes the
+   multi-row launch for an even row count of at least `GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS * 2`; a 27B at 1024 rows
+   (Qwen3.8-27B GQS-RCO-IQ3_S has 7 IQ3_S, 2 IQ3_XXS and 1 IQ2_S such tensors) is exactly on it, so the end-to-end MTP
+   arm above covers the floor rather than only the large shapes — no separate floor sweep is owed while it does.
+4. **A launch-shape rule needs a census, because it is bit-identical.**  `GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1` now prints
+   `MMVQ_RDNA3_WEIGHT_RPB type=.. nrows=.. cols=.. K=.. rpb=..` for every launch that really takes rpb > 1 (all
+   RDNA3_0 types, not only the new three).  Nothing in the text can tell a build whose rule stopped firing from one
+   that runs it: the review added the line rather than shipping a rule nobody can observe (`GREEDY-PURITY.md` §116's
+   r411 class, the same reason r430's items carry their censuses).
+5. **The rule is RDNA3_0-only and arch-gated in the table, so RDNA4/RDNA3_5 are inert by construction** — the census
+   prints nothing there, and the `#if defined(GGML_USE_HIP)` multi-row instantiation is unchanged (the three IQ types
+   were already instantiated for the multi-row path by RDNA4's own per-type rows, so no new kernel pair is compiled).
+
+Record: `WORKLOG.md` 261205.005, `benchmarks/2026-12-05-r435-rdna3-iq-two-row.md`.

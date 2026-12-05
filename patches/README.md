@@ -450,6 +450,24 @@ launch also calls block `0001`'s `ggml_cuda_rdna3_wave_stall_pad()` (`GGML_CUDA_
 Measured gfx1100 (7900 XTX, Inkling-2-Mini UD-Q4_K_M, 3 rounds): the two items **+3.1 %** tg128, and the whole r430
 five-item set +7.3 %.
 
+**r435 (PR #432, co-author @icocoon): the RDNA3_0 two-row verify-band policy reaches IQ3_S, IQ3_XXS and IQ2_S.**  The
+policy that gives Q4_K / Q5_K / IQ4_XS / Q6_K two rows per block at `ncols_dst` 2..`MMVQ_MAX_BATCH_SIZE` left those
+three at one row; on a mostly-IQ 27B (Qwen3.8-27B UD-IQ3_S: 127 IQ3_S, 77 IQ3_XXS, 21 IQ2_S tensors at 1024..17408
+rows) that is most of the weight bank it does not cover.  Rows are a row-block decomposition over the dst axis, so each
+row keeps its own dot product, K-split residue class and warp reduction: bit-identical (`test-logits-width-probe RS=0`
+worst maxdiff **0** at P=8/32/1024; same-seed greedy text identical in both arms on the plain and the MTP shape, MTP
+draft acceptance counts identical at `n_max` 2 and 4).  Unlike the Q4_K/Q5_K rows the win is **not** the dense
+32-element dot product (`_vdr4_dense` has no IQ counterpart) and it is much larger than "the halved y loads" predicts,
+because a block also reads its two weight rows once instead of twice: gfx1100 µs/call at n = 2/4/8, one row -> two,
+IQ3_S `10240x5120` 30.50/42.10/65.42 -> 24.80/31.78/47.67 and `17408x5120` 49.28/70.65/111.52 -> 40.08/52.26/80.31,
+IQ2_S -18..-21 %, IQ3_XXS -9..-20 %; n = 1 flat in every row as it must be.  End to end: `llama-batched-bench` (q8_0
+KV) B=1 unchanged, **B=2 +1.9 %, B=4 +8.4 %, B=8 +10..12 %**; MTP decode **+2.5 % / +6.5 %** at `n_max` 2/4; plain
+tg128 and pp512 unchanged.  The launch only takes two rows for an even row count of at least
+`GGML_MMVQ_RDNA4_WEIGHT_MIN_BLOCKS * 2`, so a 1024-row weight is the floor (the model above has one).
+`GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1` now also prints `MMVQ_RDNA3_WEIGHT_RPB type=... nrows=... cols=... K=... rpb=...`
+for every launch that really takes rpb > 1 -- a launch-shape rule that stopped firing reads the same text, which is why
+the census is owed here (the verify-band rows had no observation at all before it).
+
 **r405: the dense Q5_K VDR-4 kernel (r368) is not bit-identical, and its comment said it was.**  The integers are
 exact in both forms, but the 32-element kernel does ONE rounded `d8 * mul24(dot, scale)` per sub-block against the
 16-element form's one per half-chain, and it finishes one q8_1 block before starting the other, so the fp
