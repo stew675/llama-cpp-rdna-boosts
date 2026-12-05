@@ -1,3 +1,9 @@
+<!-- Archived: the campaign was PROMOTED into block 0011 at r428 (PR #402), so the wip/ copy is gone.  The
+     record is here: the contributor's README, the three patches as submitted, and the logs behind the 0-mismatch
+     per-call compare.  The delivery's own numbers and the promotion's changes (censuses, gate arms, the RDNA3_5
+     default) are `benchmarks/2026-12-04-gemma4-decode2-fusions.md`, `WORKLOG.md` 261204.014 and `INVARIANTS.md`
+     r428. -->
+
 # wip/gemma4-decode2-r415: cuda -- three more gemma4 decode fusions on top of #396: the attention-tail norms in one launch, the V norm in the Q / K pair launch, the next layer's input norm in the FFN-tail launch
 
 Thank you for taking #396 into r411, #397 into r413 and #417 into r415. This is #402 rebased onto r415 `edeeb9b`, as you asked: the three patches now apply straight to the release, with #396 already in it. On r415, 0002 and 0003 are the same diffs as on r382. 0001 differs only where it meets #396's FFN-tail block in `ggml-cuda-try-fuse.cu`: its hub call sits just in front of your `rms_norm3` arm, and your comment is unchanged. Every result below was re-measured on stock r415. Nothing is urgent on our side; we run these in our own build in the meantime.
