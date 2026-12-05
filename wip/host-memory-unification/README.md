@@ -178,9 +178,13 @@ release), but it is not the defect's fix and must not be sold as one.
 
 ## 7. Governance
 
-* **This is not a block decision yet.**  When it lands it is a `patches/` change that touches several blocks'
-  files at once (`0012` loader, `0014` window/mirror, `0015` pool/GTT), and the block-boundary call is the
-  maintainer's, never a gate outcome (`AGENTS.md` → *ALWAYS ask before creating a new delivery patch block*).
+* **The promotion TARGET is decided; the cut is not.**  The maintainer confirmed on 2026-12-05 that the owned ring
+  ships for the **windowed `-lm dio` path only** (`LLAMA_LOAD_RING=owned`), recorded in
+  [`PROGRESS.md`](PROGRESS.md) — and that nothing is cut or applied until the campaign's investigations conclude
+  (the mechanism, the gfx1100/gfx1151/x16 arms, the buffered load times).  When it lands it is a `patches/` change
+  folded into **block `0012`** (no new block number) whose hunks also touch files `0000`/`0001` own — permitted by
+  the LAYER model — and the block-boundary call stays the maintainer's, never a gate outcome (`AGENTS.md` →
+  *ALWAYS ask before creating a new delivery patch block*).
 * The seed arm is **the maintainer's own proposal** (recorded in `HANDOVER-LOADMODE.md` §4 and §S3.9), so there
   is no external credit owed for it; if a future arm folds in a contributor's diff, `CONTRIBUTORS.md` applies as
   usual.

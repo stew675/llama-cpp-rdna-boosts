@@ -117,6 +117,20 @@ reproduces the archive's stage-off 2x2 (`PROGRESS.md` §S3.8: 539.8 vs 539.7 ms)
    the `ROCm_Host` tensors, the lazy reader) keep their other reasons — load cost, consistency, one census — but
    they are not this defect's fix, and README §0/§5 have been corrected to say so.
 
+### Decision recorded (the maintainer, 2026-12-05) — the promotion TARGET, not a promotion
+
+**The target is confirmed: the windowed `-lm dio` path is where the owned ring ships** (`LLAMA_LOAD_RING=owned`, i.e.
+`GGML_BACKEND_HOST_SHAPE_OWNED` for the loader's upload ring, default-on for that configuration and nowhere else).
+It is recorded here as the campaign's promotion target; **nothing is cut, applied or moved into `patches/` until the
+campaign's investigations finish** — the follow-up sessions (the mechanism, the other two boxes, the buffered load
+times) are what say whether the target survives contact with `fingon`/`gfx1151`/the x16 box, and a promotion is a
+release with its own gate ladder.  When it comes, its home is **a block-`0012` amendment** (folded into the loader
+block, no new block number): the change spans files the layer set already owns — `src/llama-model-loader.cpp`
+(block `0012`'s own), `ggml/src/ggml-cuda/ggml-cuda.cu` (first added by `0001`), and
+`ggml/include/ggml-backend.h` / `ggml/src/ggml-backend-impl.h` / `ggml/src/ggml-backend.cpp` (`0000`/`0001`) — so it
+is a set of hunks added to files earlier blocks own, which is what a LAYER block is allowed to do (`AGENTS.md` →
+*Block numbering*; the closure check reads 0 as long as no earlier block's symbol is used).
+
 ### What is owed (next session, in order)
 
 1. **Name the mechanism at the driver level**, on the cleanest pair this session produced: `-lm dio` + owned

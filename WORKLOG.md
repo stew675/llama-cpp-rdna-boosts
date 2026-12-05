@@ -56,8 +56,10 @@ the candidate's README and in the `CONTRIBUTORS.md` row.
 
 **Nothing ships.**  No `patches/` change, no `release.json` field, no revision tag (this is the delivery's records and
 its `beta/` staging area only).  The promotion candidate the campaign now owns is narrow — a block-`0012` amendment
-enabling `LLAMA_LOAD_RING=owned` for the windowed `-lm dio` path, worth ~1 s of load at the same decode rate — and a
-new block or a block amendment is the maintainer's decision, so it is asked, not taken.
+enabling `LLAMA_LOAD_RING=owned` for the windowed `-lm dio` path, worth ~1 s of load at the same decode rate.
+**The maintainer confirmed the target on 2026-12-05** (the windowed `-lm dio` path and nowhere else) and ruled that
+nothing is cut or applied until the campaign's investigations conclude — so this entry moves no `patches/` byte; the
+target is recorded in `wip/host-memory-unification/PROGRESS.md` and the README's §7.
 
 
 
