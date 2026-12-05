@@ -78,6 +78,11 @@ IQ4_XS/Q6_K entries beside it, and the file's rows have never carried an env swi
 | `scripts/check-gpu-faults.sh` | **clean** — kernel journal 100 min + the text, MTP and census logs |
 | **not run, with the reason** | the MTP four-axis protocol: no drafting, sampling or numerics change — text **and** acceptance counts are identical, and the verify-band axis is what `llama-batched-bench` measures directly.  gfx1151/gfx1201 arms: the rule is a compile-time table row gated on `MMVQ_PARAMETERS_RDNA3_0` plus a host-side census, adding no arch guard, no instantiation and no shared predicate, so it is inert there by construction (the census prints nothing).  `check-offline-tests.sh`: no option added/reordered and no upstream runtime policy replaced.  `gate-mixed-kv.sh`: the optional artifacts' bytes are unchanged (only re-based onto the new default tree) and the amendment touches no file they patch |
 
+**Publishing.**  The fork branch was refreshed and force-pushed to `122e314a3` (tree `ee9b69be7`, 20 commits, checked
+by `scripts/fork-refresh.sh --build --gates --push`), the delivery tag is `v18-81a22ceb7-r435`, and the images were built
+off-host by the `radiance` watcher: `scripts/build-containers.sh --verify-only` reads **6/6 tags PRESENT** on
+`sha256:4018d688740a`, every moving tag carrying this release.
+
 **Re-cut artefacts.**  `patches/` (all 20 re-exported; `0003` amended — its message carries the r435 paragraph and
 `Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>`; the other 19 changed only in their `From` line,
 because the amendment re-cut the chain), `rdna-boosts-all.patch`, `release.json` (`.tip 122e314a3`, `.tree ee9b69be7`,
