@@ -219,6 +219,55 @@ run_arm_nofail() {
     return 0
 }
 
+# issue #439: a faked `MemAvailable`, inside a mount namespace, so the reporter's Windows memory ceiling can be
+# reproduced on ANY box.  `/proc/meminfo` is the only figure the fit arithmetic reads on Linux, so binding a file
+# over it IS the ceiling.  `unshare -r -m` (a user namespace, no root needed) is tried first; `sudo -n unshare -m`
+# is the fallback.  When neither is available the four `devpool*` arms are SKIPPED with a named reason rather than
+# passed vacuously -- a ceiling arm that silently ran at the box's real 116 GiB would prove nothing.
+MEMINFO_DIR="$KEEPOUT/meminfo"
+mkdir -p "$MEMINFO_DIR"
+FAKE_CEIL_MIB="${FAKE_CEIL_MIB:-10737}"     # the reporter's MemAvailable (issue #439: a 32 GiB BIOS carve-out)
+FAKE_TOTAL_MIB="${FAKE_TOTAL_MIB:-64310}"   # ~64 GiB of system RAM
+fake_meminfo() {   # $1 = MemAvailable in MiB, $2 = the file to write
+    awk -v avail="$(( $1 * 1024 ))" -v total="$(( FAKE_TOTAL_MIB * 1024 ))" 'BEGIN {
+        printf "MemTotal:       %d kB\nMemFree:        2000000 kB\nMemAvailable:   %d kB\n", total, avail;
+        printf "Buffers:              0 kB\nCached:          100000 kB\nSwapCached:            0 kB\n";
+        printf "Active:          1000000 kB\nInactive:         500000 kB\nUnevictable:           0 kB\nMlocked:               0 kB\n";
+        printf "SwapTotal:             0 kB\nSwapFree:              0 kB\nShmem:                 0 kB\n";
+    }' > "$2"
+}
+NS_TOOL=""
+if unshare -r -m true 2>/dev/null; then NS_TOOL="unshare -r -m";
+elif sudo -n unshare -m true 2>/dev/null; then NS_TOOL="sudo -n unshare -m"; fi
+
+# One arm under a faked ceiling.  `expect` is `load` (exit 0, a text hash) or `refuse` (non-zero, the reason in the
+# log).  Everything else matches `run_arm` so the arms are comparable.
+run_arm_meminfo() {
+    local arm="$1"; local model="$2"; local memi="$3"; local expect="$4"; local as_kb="$5"; local lock_kb="$6"; shift 6
+    local dir="$KEEPOUT/$arm"
+    mkdir -p "$dir"
+    echo "==> arm $arm (MemAvailable faked to $(awk '/MemAvailable/{printf "%.1f", $2/1024}' "$memi") MiB, expected to $expect)"
+    local lim="ulimit -l $lock_kb;"
+    [ "$as_kb" != "0" ] && lim="$lim ulimit -v $as_kb;"
+    # shellcheck disable=SC2086
+    env "$@" HIP_VISIBLE_DEVICES="$GPU" MOE_EXPERT_HEATMAP=load \
+        timeout 3600 $NS_TOOL bash -c 'mount --bind "$1" /proc/meminfo || exit 97; shift; exec "$@"' _ "$memi" \
+        bash -c "$lim exec \"\$@\"" _ "$LLAMA_CLI" -v -m "$model" -ngl 99 --fit off \
+        -f "$PROMPT_FILE" -n "$NGEN" --temp 0 --seed 42 --single-turn --no-display-prompt $LAZY_FLAG $LME_FLAG \
+        > "$dir/out.txt" 2> "$dir/err.txt"
+    local rc=$?
+    if [ "$expect" = "load" ] && [ $rc -ne 0 ]; then
+        fail "$arm: llama-cli exited $rc under a $(awk '/MemAvailable/{printf "%.1f", $2/1024}' "$memi") MiB ceiling (it must LOAD)"
+        tail -5 "$dir/err.txt" | sed 's/^/      /'
+        return 1
+    fi
+    if [ "$expect" = "refuse" ] && [ $rc -eq 0 ]; then
+        fail "$arm: llama-cli SUCCEEDED under a $(awk '/MemAvailable/{printf "%.1f", $2/1024}' "$memi") MiB ceiling (it must REFUSE)"
+        return 1
+    fi
+    return 0
+}
+
 text_hash() { python3 "$REPO_DIR/scripts/extract-generated.py" "$KEEPOUT/$1/out.txt" 2>&1; }
 census()    { grep -E "$2" "$KEEPOUT/$1/err.txt" | tail -1; }
 num()       { grep -oE "$2" "$KEEPOUT/$1/err.txt" | tail -1 | sed 's/.*[=: ]\([0-9][0-9.~ ]*\)$/\1/'; }
@@ -294,6 +343,40 @@ if ! run_arm lazyon "$MODEL_LAZY" "$LME" 0 "$LOCK_LAZY_KB" "${BASE_ENV[@]}"; the
 LAZY_FLAG="-lzm off"
 if ! run_arm lazyoff "$MODEL_LAZY" "$LME" 0 "$LOCK_LAZY_KB" "${BASE_ENV[@]}"; then exit 1; fi
 LAZY_FLAG=""
+
+# issue #439: the fit arithmetic charges each POOL for what it will hold.  A device allocation does not always cost
+# system RAM -- on a Windows/WDDM APU the frame buffer is a dedicated segment carved out at boot, so the OS's
+# MemAvailable excludes it and the CPU cannot allocate from it, while on a Linux APU a device allocation IS system
+# RAM (GTT).  The reporter's box (gfx1151, Windows, 32 GiB BIOS carve-out, MemAvailable 10737 MiB, adapter 44920
+# MiB) was refused a 33983.7 MiB model the adapter could hold.  Four arms, with the ceiling faked so the Windows
+# SHAPE is reproducible here:
+#   devpool    forced separate pool + the reporter's ceiling -> must LOAD (the fix), one text
+#   devpoolsame  forced SHARED pool + the same ceiling       -> must still REFUSE: the forced answer IS the
+#                pre-#439 arithmetic (no second binary needed), and it is the negative control
+#   devpoolspill forced separate pool + 1 GiB of RAM         -> must still REFUSE: what the device pool cannot
+#                hold spills into RAM and the host ceiling still guards it (the 2026-10-19 over-commit guard)
+#   devpoolkill  forced separate pool + MOE_EXPERT_GTT=0      -> must LOAD, one text, no GTT census
+if [ -n "$NS_TOOL" ]; then
+    fake_meminfo "$FAKE_CEIL_MIB" "$MEMINFO_DIR/ceil"
+    fake_meminfo 1024             "$MEMINFO_DIR/tight"
+    LAZY_FLAG="-lzm on"
+    LME_FLAG=""
+    run_arm_meminfo devpool "$MODEL_LAZY" "$MEMINFO_DIR/ceil" load 0 unlimited MOE_EXPERT_GTT_DEV_POOL=1
+    run_arm_meminfo devpoolsame "$MODEL_LAZY" "$MEMINFO_DIR/ceil" refuse 0 unlimited MOE_EXPERT_GTT_DEV_POOL=0
+    LAZY_FLAG="-lzm off"
+    run_arm_meminfo devpoolspill "$MODEL_LAZY" "$MEMINFO_DIR/tight" refuse 0 unlimited MOE_EXPERT_GTT_DEV_POOL=1
+    LAZY_FLAG="-lzm on"
+    run_arm_meminfo devpoolkill "$MODEL_LAZY" "$MEMINFO_DIR/ceil" load 0 unlimited MOE_EXPERT_GTT_DEV_POOL=1 MOE_EXPERT_GTT=0
+    # The reporter's OWN fourth arm: `-lme auto` on a separate pool.  It must not reach the arena at all (there is
+    # no store to be an arena of), so no backend address-shape refusal and no arena census -- one decline line.
+    LME_FLAG="-lme auto"
+    run_arm_meminfo devpoollme "$MODEL_LAZY" "$MEMINFO_DIR/ceil" load 0 unlimited MOE_EXPERT_GTT_DEV_POOL=1
+    LME_FLAG=""
+    LAZY_FLAG=""
+else
+    echo "==> arms devpool/devpoolsame/devpoolspill/devpoolkill SKIPPED: no mount namespace"
+    echo "    (unshare -r -m and sudo -n unshare -m both failed; a ceiling arm cannot be faked without one)"
+fi
 LME_FLAG="-lme 6"
 if ! run_arm budget "$MODEL" 6 "$AS_KB" "$LOCK_KB" "${BASE_ENV[@]}"; then exit 1; fi
 LME_FLAG="-lme auto"
@@ -475,6 +558,59 @@ else
     fail "lazyon '$(text_hash lazyon)' != lazyoff '$(text_hash lazyoff)'"
 fi
 
+note "issue #439: a device pool of its own (faked ceiling; arms devpool*)"
+if [ -n "$NS_TOOL" ]; then
+    DP="$KEEPOUT/devpool/err.txt"
+    hard
+    if [ -n "$(text_hash devpool)" ] && [ "$(text_hash devpool)" = "$(text_hash lazyon)" ]; then
+        ok "devpool: loads under a MemAvailable of $FAKE_CEIL_MIB MiB with a separate device pool, text $(text_hash devpool)"
+    else
+        fail "devpool: no text, or '$(text_hash devpool)' != '$(text_hash lazyon)'"
+    fi
+    # The decision has to name the pools -- a load that silently ignored its ceiling is not the fix.
+    hard
+    if grep -q 'no GTT expert store: this device' "$DP" && grep -q "pool of its own" "$DP"; then
+        ok "devpool: the census says the device pool is separate and the store has nothing to buy"
+        grep -o 'Of the model.s [0-9.]* MiB resident weights.*' "$DP" | tail -1 | sed 's/^/      /'
+    else
+        fail "devpool: no 'pool of its own' census (the two-pool arithmetic did not run)"
+    fi
+    # The pre-fix refusal must still be reachable, byte for byte, by forcing the SHARED answer.
+    hard
+    if grep -qF 'do not fit in RAM' "$KEEPOUT/devpoolsame/err.txt"; then
+        ok "devpoolsame: the forced shared-pool answer still REFUSES at the same ceiling (the pre-#439 arithmetic)"
+    else
+        fail "devpoolsame: a forced shared pool did not refuse -- the negative control is broken"
+    fi
+    # ... and the over-commit guard survives the fix: with 1 GiB of RAM the RAM-side part cannot fit either.
+    hard
+    if grep -qF 'do not fit in RAM' "$KEEPOUT/devpoolspill/err.txt" && \
+       grep -q "pool of its own" "$KEEPOUT/devpoolspill/err.txt"; then
+        ok "devpoolspill: a 1 GiB ceiling still REFUSES, and the refusal names the pool and the RAM part"
+    else
+        fail "devpoolspill: the guard did not fire under a 1 GiB ceiling (the fix would let a load over-commit)"
+    fi
+    hard
+    if [ -n "$(text_hash devpoolkill)" ] && [ "$(text_hash devpoolkill)" = "$(text_hash lazyon)" ] && \
+       ! grep -q 'GTT arena tier' "$KEEPOUT/devpoolkill/err.txt"; then
+        ok "devpoolkill: MOE_EXPERT_GTT=0 on a separate pool is silent, one text, no GTT census"
+    else
+        fail "devpoolkill: kill switch on a separate pool did not reproduce the delivery's behaviour"
+    fi
+    # `-lme auto` on a separate pool: the arena is not even attempted (no address-shape refusal, no arena census).
+    hard
+    if [ -n "$(text_hash devpoollme)" ] && [ "$(text_hash devpoollme)" = "$(text_hash lazyon)" ] && \
+       ! grep -q 'GTT arena tier' "$KEEPOUT/devpoollme/err.txt" && \
+       ! grep -q 'POSIX/mmap shape' "$KEEPOUT/devpoollme/err.txt" && \
+       grep -q 'pool of its own' "$KEEPOUT/devpoollme/err.txt"; then
+        ok "devpoollme: -lme auto on a separate pool declines the store instead of attempting an arena, one text"
+    else
+        fail "devpoollme: -lme auto on a separate pool reached the arena or lost the pool census"
+    fi
+else
+    ok "(skipped: the four devpool* arms need a mount namespace)"
+fi
+
 note "the fault arm (a failed fill must DECLINE, and must never corrupt)"
 if [ -f "$KEEPOUT/fault/err.txt" ]; then
     # NOT `takeover=0`: on this tier that counter counts the DECODE take-overs the arena serves, not the identity
@@ -645,7 +781,8 @@ fi
 
 note "GPU faults and aborts"
 if [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
-    for arm in off ref resident budget lmeauto lock pfoff fault pfverify ram cold nohb touch1 touch2 touch3; do
+    for arm in off ref resident budget lmeauto lock pfoff fault pfverify ram cold nohb touch1 touch2 touch3 \
+               devpool devpoolsame devpoolspill devpoolkill devpoollme; do
         f="$KEEPOUT/$arm/err.txt"
         [ -f "$f" ] || continue
         if grep -qE 'HSA_STATUS_ERROR_MEMORY_FAULT|MEMORY_APERTURE_VIOLATION|HIP error' "$f"; then

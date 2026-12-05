@@ -19,6 +19,111 @@ otherwise look its day up in the index.
 
 
 
+## 261205.007 (r436) -- issue #439: the GTT store's fit arithmetic charged every resident weight to system RAM, so a Windows/WDDM box with a fixed VRAM carve-out was refused a model the adapter could hold
+
+**The report.**  GitHub issue #439 (`@dolmario`): Ryzen AI Max+ 395 / Radeon 8060S (**gfx1151**), Windows 11, ROCm
+10.1 from the `rocm-sdk` wheels, release **r435**, **32 GB set as dedicated VRAM in the BIOS** on a 64 GB box.
+`llama-completion -m <Qwen4-35B-A3B UD-Q4_K_XL> -ngl 999 -fa on -c 4096` dies at load: `GTT expert store: this
+model's weights (33983.7 MiB) do not fit in RAM (10737.2 MiB available, 9663.5 MiB is the ceiling they may occupy)`
+-- while the backend reports **44920 MiB of adapter memory**.  No switch got past it: `-lzm on` re-read
+22997.1 MiB and refused the same way, `MOE_EXPERT_GTT=0` reached the *other* refusal (the streaming one), and
+`-lme auto` answered `the GTT store is a POSIX/mmap shape and needs one address for host and device`.  With a local
+patch that skips the check the model loads and answers correctly (51.5 t/s decode against Vulkan's 50.4 on the same
+file), and they sent the working patch plus the diagnosis: on WDDM the check should test what the DEVICE can hold,
+not what system RAM can.
+
+**Reproduced here, and the number that decides it.**  This box is gfx1151 on Linux, so the reporter's *ceiling* was
+reproduced rather than the box: a bind-mounted `/proc/meminfo` with `MemAvailable` = 10 737 MiB and
+`RLIMIT_MEMLOCK` unlimited (as it is on Windows) inside a mount namespace, and the same model
+(Qwen4-35B-A3B **UD-IQ4_NL**).  The pre-fix refusal reads **30991.7 MiB against a 9664.0 MiB ceiling**, i.e. the
+reporter's line with our shard's number; `-lzm on` reads 20005.1 MiB and refuses too (r434's shape).  The reason the
+ceiling is wrong is the platform: on Linux an APU's device allocation is a **GTT page**, i.e. the same system RAM
+`MemAvailable` describes, so charging every resident weight there is CORRECT and the fix must not touch it; on
+Windows/WDDM the frame buffer is a **dedicated segment** the firmware carves out at boot, which `MemAvailable`
+excludes and the CPU cannot allocate from, so charging a device-placed weight there is what refuses a load the
+adapter can hold.
+
+**The fix, in four parts (no new block).**
+
+1. **A device query, because only the backend knows.**  `ggml_backend_dev_mem_pool_separate()` + the
+   `mem_pool_separate` iface callback (block `0000`): does a weight PLACED ON THIS DEVICE come out of a pool of its
+   own?  Block `0001` answers: **true** for a discrete card's VRAM and for an integrated device under Windows/WDDM,
+   **false** for an integrated device on Linux/amdgpu (GTT).  A backend that does not answer reads as false, i.e.
+   today's assumption -- the guard-preserving direction, since the other default would let an unknown backend drop
+   the over-commit guard.
+2. **A two-pool charge with an overflow term** (block `0015`'s plan, block `0012`'s placement record).  The plan
+   charges the weights the load places on a GPU device to the device pool's free memory, and the host-placed weights
+   plus `max(0, device_placed - 90 % of device_free)` to 90 % of `MemAvailable` -- that last term is what keeps the
+   guard: a model larger than the device pool spills into RAM and is charged there.  `load_tensors` records the
+   placement it already resolved (`layer_on_device` per file weight layer, plus `output_on_device` for the output
+   layer and an appended MTP/nextn head) BEFORE the plan runs, and `weights_resident_bytes` returns the device part
+   from the same `keep` as its resident total, so the plan and the load cannot disagree about which tensors count.  A
+   weight whose placement is not known (the input embedding, the PLE/Engram table -- `dev_input` is the CPU by
+   default) is charged to the host pool: over-charging can only refuse a load.
+3. **A separate pool declines the STORE, with one line instead of two misleading ones.**  The resident tier buys
+   nothing there (a device buffer IS that pool, already resident and directly addressable) and the ARENA needs ONE
+   registered host region that host and device both address, which WDDM does not have -- so `-lme` on Windows was
+   being answered with a message about `mmap`.  The decline is the loader's now, it fires BEFORE the arena is
+   attempted (so the reporter's `-lme auto` arm gets one true line and never the address-shape refusal), and
+   `set_host_experts_umem` says the same thing instead of claiming the device's memory is a shared pool.
+   `MOE_EXPERT_GTT=0` still returns silently, byte for byte.
+4. **`MOE_EXPERT_GTT_DEV_POOL`** (diagnostic, `DIAGNOSTIC.md` §20): forces either answer, which is what makes the
+   WDDM arithmetic reachable on a UMA box (and the pre-#439 arithmetic reproducible on a WDDM one).  It is the only
+   knob this adds, and it is an A/B arm, not a policy.
+
+**What the reporter's DEFAULT arm still does, and why that is correct.**  It is still refused.  Their model keeps a
+~11 GiB PLE/Engram table on the HOST by design (`per_layer_token_embd` gets the CPU buffer type), and an 11.6 GiB
+resident total cannot fit a 9.66 GiB ceiling -- r434 reached the same conclusion for `-lzm off` on a memory-tight
+APU.  What changed is that the refusal now names the right fixes (`--lazy-mode on`, which is the arm that then
+loads; `-ot per_layer_token_embd.weight=ROCm0`; a smaller quant) instead of firing on the TOTAL against RAM.  Their
+`-lzm on` arm is the one this fixes, and their `-lme auto` arm no longer gets a platform message that reads like a
+defect.
+
+**Exactness.**  Every arm's greedy text is unchanged where nothing moved: the whole block-15 gate reads
+**575 chars sha=4f29f1e4a4d6** (`off`/`ref`/`resident`/`budget`/`lmeauto`/`lock`/`pfoff`/`pfcp`/`inplace`/`shapefit`/
+`fault`/`pfverify`), the lazy pair **610 chars sha=dd4c2604de5c**, and the new `devpool*` arms read the lazy pair's
+text.  The r434 arithmetic is untouched: `lazyon` 20005.1 MiB resident + 10986.6 MiB on demand == `lazyoff`'s
+30991.7 MiB, to the printed digit.  On the forced-separate arm at the reporter's ceiling the plan reads **19 330.2
+MiB into the device pool and 674.9 MiB into RAM** for a 20 005.1 MiB resident model; the forced-SHARED arm at the
+same ceiling reproduces the pre-fix refusal byte for byte (it IS the pre-fix code path, so no second binary is
+needed to A/B it), and a **1 GiB** ceiling still refuses -- the guard survives.
+
+**Release r436** -- `v18-81a22ceb7-r436`, base `81a22ceb7` (unchanged, no re-base), official blocks **18** + temporary
+`0300`/`0301` = 20 default, tree `b73d481023f1d3c9166913c0ab6c2bec7bb2136c`, tip `782350283`.  Four amendments inside
+existing blocks (`0000`, `0001`, `0012`, `0015`), so a consumer's apply order does not change and no block was added
+or renumbered.  The optional artifacts needed a **re-cut** this time -- `0100` appends its own iface member and
+registration to the two files issue #439 amends at the same end of the same struct, and the merge was a conflict at
+the append point only (both kept, the delivery's first); `0100` alone `a35807da4`, `0101` alone `2897e60f4`,
+cumulative `0c513306c`.
+
+**Gates (this box, gfx1151 Strix Halo, ROCm 10.2).**
+
+| gate | result |
+|---|---|
+| `scripts/gate-uma-experts.sh --quick --no-ram` (the change's gate) | **PASS 54/55**, every arm's text unchanged (`575 chars sha=4f29f1e4a4d6` on `off`/`ref`/`resident`/`budget`/`lmeauto`/`lock`/`pfoff`/`pfcp`/`inplace`/`shapefit`/`fault`/`pfverify`, `610 chars sha=dd4c2604de5c` on the lazy pair and on the four `devpool*` arms), `devpool` reading 19 330.2 MiB into the device pool against 674.9 MiB into RAM.  The one red is P4e's fill-drain census (`ref: a fill waited >= 1 ms (10)`), and it is the run's own contention: the same arm on an idle box reads `longest drain 164 us, 8 fill(s) waited >= 100 us, 0 >= 1 ms`, this run (executed beside a 16-core build) reads `2890 us, 82, 10` -- a 17x drain on identical code, and the two earlier full runs of this gate on this code path are 54/4 of 55/55 green.  Re-run on a quiet box before quoting P4e's answer again |
+| `scripts/gate-prefill-logits.sh` | **PASS**: mean KLD **0.000000**, same-top-p **99.990 %** (base `rocm-10.2.0-gfx1151`, candidate build `195580514`) |
+| `scripts/validate-set.sh` | **PASS** -- strict fresh-tarball apply of 20 default + 2 optional patches, tree `b73d48102`, both optional artifacts re-cut and strict on the new tree (`0100` -> `a35807da4`, `0101` -> `2897e60f4`, cumulative `0c513306c`), Windows portability 2131 files, credit 39 handles / 81 rows / **0 debt**, rung file sets **0 unexplained** (files 2171, defines 217, envs **563 -> 564**, options 13 -- the one new env var), system-header closure OK, tree hygiene OK, closure **0 violations** |
+| `scripts/check-gen-docs.sh` | **PASS** (`llama-gen-docs`, tip `195580514`; no option added, so the three generated docs do not move) |
+| `scripts/check-shlib-symbols.sh` | **PASS** (24 libraries in `build-rocm/bin`, every symbol resolved -- the new exported `ggml_backend_dev_mem_pool_separate` included) |
+| `scripts/gate-optional-build.sh` | **PASS** on both targets (cumulative tree `0c513306c`, `gfx1201` 722 s and `gfx1151`) |
+| `scripts/gate-mixed-kv.sh` on the optional build | **PASS on the artifact's own arms, 2 arms red and NOT this change**: `FLASH_ATTN_EXT` 7653/7653 (default), 7629/7629 (`FA_KV_MIXED=0`), 7629/7629 (`FA_KV_NATIVE=0`), the `q8_0/q8_0` greedy text arm, the QSA refusal and the kernel journal all pass.  Red: the **width-purity** probe (`q8_0/q8_0`, W=1..8 vs W=8 maxdiff 0.26) on this box's SINGLE-device `SPLIT=tensor` configuration -- the gate is written for the 3-device split it defaults to and this arm has never run on one device; the pair it probes is a diagonal one the artifact does not touch, and the comparison is width-vs-width, not K/V type.  Red: the unrelated-heads refusal arm, whose `Ling-3.0-tiny` fixture does not exist on this box.  Named, not attributed, not silently skipped |
+| the `all` build at the tip | **PASS** (`~/bin/build-llama-rocm`) |
+| `scripts/check-gpu-faults.sh` | clean (run by the UMA gate over its own arms, and by the prefill-logit gate) |
+
+Not run this release, with the reason: the MTP four-axis protocol (no decode kernel, fusion or speculator moved --
+this is the loader's memory arithmetic), `check-offline-tests.sh` (no option added or reordered in `common/arg.cpp`,
+no upstream runtime policy replaced), the per-block build walker (a bisect tool), and `gate-host-pool.sh` (the
+discrete tier's plan is untouched: the query answers true there but nothing consumes it, and `plan_gtt_expert_store`
+is IGPU-only).
+
+**Credit** `CONTRIBUTORS.md`: @dolmario, blocks `0000`/`0001`/`0012`/`0015`, issue #439, `register` (the layer-block
+form; the report, the working local patch and the diagnosis that the check should test the device are theirs).
+
+**Re-cut artefacts.**  `patches/` (all 20 re-exported; `0000`, `0001`, `0012` and `0015` changed content, the other
+sixteen differ only in their `From <sha>` line), `rdna-boosts-all.patch`, both optional artifacts (re-cut),
+`release.json`.  The re-cut tree was checked byte-for-byte against the tree the gates ran on
+(`b73d48102` before and after).
+
 ## 261205.006 (no release) -- PR #419 (model-scan): the in-engine form is declined and ported to the standalone pre-flight tool `utilities/model-scan/`, with the tail read bounded and the template half a labelled static lint
 
 **The submission.**  `@overdoingism` resubmitted the model-scan work as PR #419: `wip/model-scan/` (two

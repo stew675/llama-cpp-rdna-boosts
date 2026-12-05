@@ -1,7 +1,16 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
 **Optional artifact, not part of the delivery.  Optional block `0100`; RE-PORTED onto `r431` (2026-12-04).**
-r432 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+r436 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`b73d481023f1d3c9166913c0ab6c2bec7bb2136c`, default tip `195580514`, base `81a22ceb7`): **re-cut**, because r436
+amends `ggml/src/ggml-backend-impl.h` and `ggml/src/ggml-cuda/ggml-cuda.cu` -- the two files this artifact appends
+its own `event_elapsed_time` iface member and registration to (issue #439's `mem_pool_separate`).  `git am -3` merged
+both with a **conflict at the append point only** (two members/registrations added at the same end of the same
+struct), resolved by keeping both, the delivery's first; the artifact's own hunks are otherwise unchanged.  sha256
+`dfae0987c35df8f002b67d14f639516b6111f6540874cbe2dca6d5b6f115face`; producing tree
+`a35807da44f61f3abdff1d28c47896304b57b2a6` alone and `0c513306c6b6b72dabfb82951639fa22b967cfde` cumulative with
+`0101` (both re-derived by `scripts/validate-set.sh` check 8, and gate 47 rebuilt the cumulative tree on this cut,
+both targets).  r432 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `28abd80ee9c95c471284a6da8269950f87ba7558`, base `81a22ceb7`): no re-cut needed -- r432 amends block `0010`
 (`ggml/src/ggml-cuda/hc-mix.cu` and `tests/test-backend-ops.cpp`, the issue #433 hyper-connection work), and this
 artifact's own files are untouched.  The same patch applies **strictly** on the new tree and only the producing tree

@@ -196,6 +196,13 @@ carries (a replay op owns `src[6..9]`; the snapshot form passes `K` only), and s
 
 **Credit** @overdoingism (the in-place GLU), @slavap (the per-copy input event on this iface).
 
+**r436 — one interface addition (issue #439).**  `ggml_backend_dev_mem_pool_separate()` + the
+`mem_pool_separate` device-interface callback: does a weight PLACED ON THIS DEVICE come out of the device's
+own memory pool (memory the CPU cannot allocate from, which the platform's system-RAM figure does not
+describe)?  Declared and defaulted to "no answer = the shared pool" here, answered by block `0001`'s CUDA/HIP
+device and consumed by block `0012`'s loader arithmetic; the default is chosen so a backend nobody taught
+about pools keeps the pre-#439 charge, which is the guard-preserving direction.
+
 ### `0001` — F1 · the CUDA backend scaffolding
 *+14627 / −2588 · 90 files · absorbed r382 10 (30 %), 14 (26 %), 12 (7 %)*
 
@@ -382,6 +389,14 @@ read identical text.
 arch default of PR #397), @DanoPTT (the reports
 behind the r369 transport), @Nyshone (issue #409: the Windows `path::native()` build stop), @julianlam (issue #413:
 the duplicate device names the per-arch split introduced).
+
+**r436 — the CUDA/HIP answer (issue #439).**  `ggml_backend_cuda_device_mem_pool_separate` returns TRUE for a
+discrete device's VRAM (any platform) and for an integrated device under **Windows/WDDM**, where the BIOS/UMA
+carve-out is a dedicated frame-buffer segment; FALSE for an integrated device on **Linux/amdgpu**, whose device
+allocations are GTT pages, i.e. the same system RAM `MemAvailable` describes — counting those against a pool of
+their own would drop the over-commit guard that stops a >RAM load.  The number the loader then needs from such
+a device is its LOCAL segments' free memory, which is what `cudaMemGetInfo` already returns on Windows
+(`ggml_hip_mem_get_info` takes the smaller of HIP's and WDDM's, `wddm-mem.cu`).
 
 ### `0002` — F1 · the hybrid HIP all-reduce
 *+1679 / −6 · 3 files · absorbed r382 01 (51 %)*
@@ -980,6 +995,16 @@ per split read one hash, the dense/control arms stay inert, and the prefill-logi
 … plus 150 smaller edits: the BF16 KV cache type, `llama-cparams.h`, `llama-graph.h`, the `llama-ext` API, the
 `tests/` additions and the four delivery tests.
 
+**r436 — the loader records WHERE each weight lands (issue #439).**  The memory-fit arithmetic charges a weight to
+the pool it will occupy, so `load_tensors` now records the resolved placement before the `-lme` plan runs
+(`layer_on_device` one entry per file weight layer, plus `output_on_device` for the output layer and an appended
+MTP/nextn head), and `weights_resident_bytes` also returns the part of the RESIDENT total that will go to a GPU
+device's own pool.  Both numbers come from the same `keep`, so the plan and the load cannot disagree about which
+tensors count, and a weight whose placement is not known (the input embedding, the PLE/Engram table) is charged to
+the host pool — the conservative direction, since an over-charge can only refuse a load.  The second half
+(`host_experts_device_pool_separate`, the backend's answer) is here because this is the loader's arithmetic; block
+`0015` is its only consumer.  `INVARIANTS.md` r436, `DIAGNOSTIC.md` §20.
+
 **Knobs** `LLAMA_KV_*` (the region/window/pool surface), `GGML_CUDA_MOE_*` where the loader decides placement,
 `LLAMA_STATE_*`, `GGML_SCHED_*` where the scheduler is asked, `LLAMA_LAZY_READER_*`.
 
@@ -1199,13 +1224,15 @@ fast path now reproduces a penalty), @martino2k6 (issue #400: the `uses_dft()` o
 plus the dead-`-md` decode repro that localised `need_n_rs_seq()`).
 
 ### `0015` — F6 · the UMA GTT expert store
-*+780 / −0 · 3 files · absorbed r382 15 (13 %), 09 (5 %)*
+*+919 / −0 · 5 files · absorbed r382 15 (13 %), 09 (5 %)*
 
 | lines | file | what it is |
 |---:|---|---|
-| 639 | `src/llama-expert-gtt.cpp` | the store: one registered `mlock`ed region, the shape decision against the budget, the arena + LFRU residency, the prefill stream.  Carries `#include <stdexcept>` for the same reason as block 14's provider (issue #406) |
-| 131 | `src/llama-expert-tier.cpp` | the placement call (`plan_gtt_expert_store`) the tier asks |
-| 10 | `tools/llama-bench/llama-bench.cpp` | the bench's `-lme` plumbing |
+| 737 | `src/llama-expert-gtt.cpp` | the store: one registered `mlock`ed region, the shape decision against the budget, the arena + LFRU residency, the prefill stream, the two-pool fit arithmetic (r436).  Carries `#include <stdexcept>` for the same reason as block 14's provider (issue #406) |
+| 140 | `src/llama-expert-tier.cpp` | the placement call (`plan_gtt_expert_store`) the tier asks, and `host_experts_device_pool_separate` (r436) |
+| 32 | `ggml/src/ggml-cuda/ggml-cuda.cu` | the backend's `mem_pool_separate` predicate (r436): does a weight placed here come out of a pool of its own? |
+| 9 | `tools/llama-bench/llama-bench.cpp` | the bench's `-lme` plumbing |
+| 1 | `ggml/src/ggml-cuda/fattn.cu` | a comment correction in the MMA `ncols2` group rule |
 
 **Knobs** `-lme N|auto` (the host-expert budget, in BOTH tiers), `--host-experts pinned|pool` (deprecated
 shorthands), `MOE_EXPERT_GTT*`, `MOE_HOST_LIMIT_FRAC`, `LLAMA_HOST_MASTER_PINNED`.
@@ -1226,11 +1253,30 @@ store's open, after the lock policy could throw), which removes the sizing, the 
 keeping the over-commit refusal for a model that genuinely does not fit — that refusal now names the switch
 (`INVARIANTS.md` r434, `DIAGNOSTIC.md` §20).
 
-**Gate** `gate-uma-experts.sh` (`inplace`, `pfcp`, and since r434 the `lazyon`/`lazyoff` resident-arithmetic pair),
-`gate-host-pool.sh` (discrete), `gate-prefill-server-slots.sh`, `gate-prefill-logits.sh`.
+**r436 — the fit arithmetic charges each POOL for what it holds (issue #439, @dolmario).**  A device allocation
+is not always system RAM.  On a Linux APU it is (GTT pages, which `MemAvailable` describes), but on an integrated
+GPU under Windows/WDDM the frame buffer is a DEDICATED segment carved out at boot: the OS's available-RAM figure
+excludes it and the CPU cannot allocate from it, so a 32 GiB carve-out box reports ~10 GiB of `MemAvailable` while
+the adapter has ~44 GiB, and a 33 983.7 MiB model the adapter could hold was refused as unfittable (reported, with
+`-lme auto` answering `the GTT store is a POSIX/mmap shape` and `MOE_EXPERT_GTT=0` still refusing).  The plan now
+asks the device (`ggml_backend_dev_mem_pool_separate`, block `0000`/`0001`) and charges the weights the load places
+there to the device pool's free memory, the host-placed weights plus whatever does not fit the pool to 90 % of
+`MemAvailable` — so the over-commit guard survives (a 1 GiB ceiling still refuses) and a Linux box reads the same
+numbers as before, digit for digit.  A separate pool also DECLINES the store itself: the resident tier buys nothing
+there and the arena needs one registered host region that host and device both address, which WDDM does not have.
+`INVARIANTS.md` r436, `DIAGNOSTIC.md` §20 (`MOE_EXPERT_GTT_DEV_POOL` is the forced-answer A/B arm), and the gate's
+`devpool` / `devpoolsame` / `devpoolspill` / `devpoolkill` arms (a faked `MemAvailable` in a mount namespace, so the
+WDDM shape is reproducible anywhere).  The reporter's DEFAULT arm is still refused and that is correct: its ~11 GiB
+PLE/Engram table is host-resident by design against a 9.66 GiB ceiling (r434's own conclusion); the message now
+names `--lazy-mode on` and `-ot per_layer_token_embd.weight=ROCm0`, and the `-lzm on` arm loads at 22 997.1 MiB
+resident with ~22 GiB of it in the device pool.
+
+**Gate** `gate-uma-experts.sh` (`inplace`, `pfcp`, since r434 the `lazyon`/`lazyoff` resident-arithmetic pair, and
+since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discrete),
+`gate-prefill-server-slots.sh`, `gate-prefill-logits.sh`.
 
 **Credit** @tazmaniax (the gfx1100 `-lme`/GTT diagnosis, issue #347), @wouldntyouknow (the resident-vs-file fit
-arithmetic and the kill switch's ordering, issue #435).
+arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
 *+2381 / −68 · 108 files · absorbed r382 16 (91 %), 00 (2 %)*

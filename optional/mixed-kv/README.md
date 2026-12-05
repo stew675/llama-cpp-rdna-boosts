@@ -8,9 +8,16 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `b5f40e4c86a8318e602bcaa575f011b2b4f7e03af53b6dbd3c2695834f3c9772` (the current cut; every earlier cut is
+  `6f5110238777343d5bf8bdfecffb2296d4e8d81a787c85cee6a1251ffa15b344` (the current cut; every earlier cut is
   recorded below)
-* **r434 re-cut verification (current)**: applies strictly at the **r434** default tree
+* **r436 re-cut verification (current)**: **re-cut** at the **r436** default tree
+  `b73d481023f1d3c9166913c0ab6c2bec7bb2136c` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
+  tip `195580514`, base `81a22ceb7`) because the delivery amended `ggml/src/ggml-cuda/ggml-cuda.cu`'s device iface
+  (issue #439's `mem_pool_separate` registration, the line before this artifact's own iface work would have landed).
+  The artifact's hunks are unchanged; its producing tree is `2897e60f4f6fec9fb5f6143173c1f529fa9636f1` alone and
+  `0c513306c6b6b72dabfb82951639fa22b967cfde` cumulative with `0100` (both re-derived by `scripts/validate-set.sh`
+  check 8; gate 47 rebuilt the cumulative tree on this cut).
+* **r434 re-cut verification**: applies strictly at the **r434** default tree
   `8e669436875a9991269306d41a8c49345b6d9dcb` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
   tip `79a21bc99`, base `81a22ceb7`) with no re-cut needed and the sha256 unchanged -- r434 amends blocks `0012`
   (`src/llama-model-loader.{h,cpp}`) and `0015` (`src/llama-expert-gtt.cpp`), neither of them this artifact's files,

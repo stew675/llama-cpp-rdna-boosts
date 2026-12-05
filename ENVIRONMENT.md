@@ -651,6 +651,18 @@ the model mapping, and on a box whose page cache cannot hold the set that is the
 churns — `buffered` and `dio` are both legitimate there and the choice is page-cache room against the drive's
 O_DIRECT latency.  A pinned mapping transport on an arena prints one WARN naming the arm and the fix.
 
+**The fit arithmetic charges each pool for what it holds.**  A device allocation does not always cost system RAM.
+On a Linux APU it does: a device buffer is GTT pages, i.e. the same memory `MemAvailable` describes, so every
+resident weight is charged against 90 % of it.  On an integrated GPU under Windows the frame buffer is a
+**dedicated segment** carved out at boot, which `MemAvailable` excludes and the CPU cannot allocate from, so the
+weights the load places on the device are charged to the device's own free memory and only the host-placed ones
+(plus whatever does not fit the device pool) against RAM.  That is what lets a 34 GiB model load into a 32 GiB
+carve-out on a box reporting 10 GiB of RAM available, instead of being refused as unfittable when the adapter
+can hold it (issue #439).  The over-commit refusal is unchanged: a model that really cannot fit is still
+refused at load with the fix named, and `--lazy-mode on` / `-ot per_layer_token_embd.weight=ROCm0` are what
+the message points a PLE model at.  Nothing here is a knob; the diagnostic arm that forces either answer is
+`MOE_EXPERT_GTT_DEV_POOL` ([`DIAGNOSTIC.md`](DIAGNOSTIC.md) §20).
+
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §20.*
 
 ---

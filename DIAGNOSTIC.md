@@ -647,8 +647,21 @@ text against a build of the release that had it, plus `test-backend-ops` at the 
 | `MOE_EXPERT_GTT_PREFILL_VERIFY` | unset | **diagnostic** | Byte-compares every coalesced span against the pageable model mapping and logs the first mismatch (a shard-relative offset or an `O_DIRECT` slip shows up here and nowhere else). |
 | `MOE_EXPERT_GTT_PREFILL_FAULT` | unset | **diagnostic** | Makes every span read fail, so every window takes the per-expert source (the gate's fault arm). |
 | `MOE_EXPERT_GTT_PREFILL_DEBUG` | unset | **diagnostic** | One line per (table, ubatch): used / resident / read / arena / fallback. |
+| `MOE_EXPERT_GTT_DEV_POOL` | unset = **the backend answers** | **A/B arm** | Forces the answer to *does a weight placed on this device come out of a pool of its own?*  `1` = yes (the Windows/WDDM shape: a dedicated frame-buffer segment the CPU cannot allocate from), `0` = no (the Linux-APU shape: a device allocation IS system RAM, GTT pages).  The answer decides which pool the fit arithmetic charges each resident weight to (`plan_gtt_expert_store`, issue #439): the device-placed weights go against the device pool's free memory, and the host-placed weights plus whatever does not fit the device pool go against 90 % of `MemAvailable`.  It exists because the WDDM answer cannot be reached on a UMA box: forcing `1` reproduces the reporter's ceiling arm anywhere, and forcing `0` reproduces the pre-#439 arithmetic on a box that has a separate pool.  The automatic answer is the backend's (`ggml_backend_dev_mem_pool_separate`, block `0001`): true for a discrete card's VRAM and for an integrated device on Windows, false for an integrated device on Linux.  `scripts/gate-uma-experts.sh`'s `devpool*` arms are the four faces (load / still-refuse / still-refuse-under-1-GiB / kill-switch). |
 
 *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §20.*
+
+**What the fit arithmetic charges to which pool (issue #439).**  A weight does not always cost system RAM: on an
+integrated GPU under Windows/WDDM the frame buffer is a dedicated segment carved out at boot, so `MemAvailable`
+excludes it and the CPU cannot allocate from it (the reporter's box: 32 GiB carved out, `MemAvailable` 10 737 MiB,
+adapter 44 920 MiB, a 33 984 MiB model refused as unfittable).  So the plan charges the **device-placed** weights to
+the device pool's free memory (`cudaMemGetInfo`, which on Windows is the local segments' free) and the **host-placed**
+weights plus the device pool's overflow to the host ceiling.  On a Linux APU the backend answers that a device
+allocation IS system RAM, the device pool is 0 and the arithmetic is the pre-#439 one, digit for digit.  A separate
+pool also **declines the store itself**: the resident tier buys nothing there (a device buffer IS that pool) and the
+ARENA needs one registered host region that host and device both address, which the platform does not have.  The
+over-commit refusal is NOT weakened: what the device pool cannot hold spills into RAM and is charged there, so a model
+that really cannot run is still refused (2026-10-19: 121 GiB resident + 13 GiB swap on a 123 GiB box).
 
 ---
 

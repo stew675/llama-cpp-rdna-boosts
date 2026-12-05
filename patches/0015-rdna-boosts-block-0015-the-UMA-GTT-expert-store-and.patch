@@ -1,14 +1,15 @@
-From 3598cec0c4441d02e375f75bbc700f704aefe6bf Mon Sep 17 00:00:00 2001
+From 4fc5de69272e73604c482d1462ec3f1e6b8f1a60 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 15/19] rdna-boosts: block 0015: the UMA GTT expert store and
 
 ---
  ggml/src/ggml-cuda/fattn.cu       |   1 +
- src/llama-expert-gtt.cpp          | 654 ++++++++++++++++++++++++++++++
- src/llama-expert-tier.cpp         |  96 +++++
+ ggml/src/ggml-cuda/ggml-cuda.cu   |  32 ++
+ src/llama-expert-gtt.cpp          | 742 ++++++++++++++++++++++++++++++
+ src/llama-expert-tier.cpp         | 140 ++++++
  tools/llama-bench/llama-bench.cpp |   9 +
- 4 files changed, 760 insertions(+)
+ 5 files changed, 924 insertions(+)
 
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
 index 28decc72f..c59cc92d6 100644
@@ -22,11 +23,61 @@ index 28decc72f..c59cc92d6 100644
      // tests computed.  Both are capped by head size (upstream 786da8594).
      const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
          while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 696c2a449..e3a0235fa 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -14101,6 +14101,37 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
+     return ggml_cuda_gtt_store_lockable();
+ }
+ 
++// issue #439: does a weight placed on this device come out of a pool of its own, i.e. memory the CPU cannot
++// allocate from and the platform's system-RAM figure does not describe?
++//
++// Windows/WDDM is where this matters.  An APU's frame buffer there is a DEDICATED segment the firmware carves
++// out at boot, so the OS's available-RAM figure excludes it and the CPU cannot allocate from it -- which is
++// why a 32 GiB carve-out box reports ~10 GiB of MemAvailable while the adapter reports ~44 GiB free.  Past the
++// segment's commit limit WDDM does not refuse an allocation, it spills to the adapter's APERTURE segments, and
++// those ARE system RAM: so the number the loader needs is the LOCAL segments' free, which is exactly what
++// `cudaMemGetInfo` returns on Windows (`ggml_hip_mem_get_info` takes the smaller of HIP's and WDDM's, see
++// `wddm-mem.cu`), and the spill over it is charged to the host pool by the caller.
++//
++// Linux/amdgpu is the other way round: an APU's device allocations are GTT pages, i.e. THE SAME system RAM the
++// CPU allocates from, and `MemAvailable` describes them.  Counting them a second time against a device pool of
++// their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
++// 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
++// arithmetic.
++static bool ggml_backend_cuda_device_mem_pool_separate(ggml_backend_dev_t dev) {
++    const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
++    if (dev_ctx == nullptr) {
++        return true;
++    }
++    if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
++        return true;   // VRAM on a discrete device: never system RAM, on any platform
++    }
++#if defined(_WIN32)
++    return true;       // WDDM: a dedicated frame-buffer segment (the BIOS/UMA carve-out)
++#else
++    return false;      // GTT: the device allocation IS system RAM
++#endif
++}
++
+ static void ggml_backend_cuda_device_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes,
+         int n_tables, int64_t n_slots) {
+     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+@@ -14274,6 +14305,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+     /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
+     /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
+     /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
++    /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
+ };
+ 
+ // backend reg
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
-index 21a980524..45821c393 100644
+index 21a980524..bd9c679e7 100644
 --- a/src/llama-expert-gtt.cpp
 +++ b/src/llama-expert-gtt.cpp
-@@ -45,24 +45,678 @@ static const size_t GiB = 1024*MiB;
+@@ -45,24 +45,766 @@ static const size_t GiB = 1024*MiB;
  // are contiguous, `nb[2]` per expert), but deciding which SLOT is resident is the eviction policy's job (P3),
  // and there is no eviction this phase.  So: the hottest whole tables that fit are resident, everything else
  // keeps its layer's device buffer, and the census says so out loud rather than implying a streaming tier.
@@ -56,7 +107,7 @@ index 21a980524..45821c393 100644
 +    }
 +
 +    const bool gtt_off = gtt_store_disabled();
- 
++
 +    // `-lme` IS THE OPT-IN (maintainer decision, 2026-11-11): *"-lme turns on the arena, to allow for the
 +    // possibility to stream models that don't fit from disk for the portions that don't fit in the GTT store."*
 +    // `host_experts_limit_gib` is -1 when the flag was never given (`0` = `-lme auto`, `>0` = N GiB), so this is
@@ -67,7 +118,7 @@ index 21a980524..45821c393 100644
 +    //     RAM is REFUSED with the fix (pass `-lme`) instead of being made to run by a tier the operator did not
 +    //     ask for.  That is the `gtt_store_can_stream` flag below, and it is what keeps the arena an explicit
 +    const bool lme_given = host_experts_limit_gib >= 0;
- 
++
 +    // --- 1. the candidate set: every resident expert bank ------------------------------------------
 +    // Unlike the discrete arm there is no `-ncmoe` selection to honour (it is refused on this device), so the
 +    // candidates are all of the model's expert banks.  `ne[2] >= 2` filters a `scale`/`bias` side vector.
@@ -206,12 +257,58 @@ index 21a980524..45821c393 100644
 +    // `off` still count it in full, because those modes make it resident.  An MTP/nextn head the load does
 +    // not ask for is not counted either (it is skipped, not read).
 +    size_t weights_on_demand = 0;
-+    const size_t weights_total = weights_resident_bytes(n_layer_trunk, &weights_on_demand);
++    size_t weights_on_device = 0;
++    const size_t weights_total = weights_resident_bytes(n_layer_trunk, &weights_on_demand, &weights_on_device);
 +    const std::string on_demand_note = weights_on_demand == 0
 +        ? std::string()
 +        : format("  (of which %.1f MiB is read on demand from the model mapping and is NOT resident)\n",
 +                 (double) weights_on_demand / mib);
+ 
++    // issue #439: WHICH POOL PAYS.  A device allocation does not always cost system RAM.  On a Windows/WDDM
++    // APU the frame buffer is a DEDICATED segment carved out of the RAM at boot: the OS's MemAvailable excludes
++    // it, the CPU cannot allocate from it, and an allocation past its commit limit spills to the adapter's
++    // aperture segments -- i.e. back into system RAM, slowly.  So the honest arithmetic is per pool:
++    //   * the device-placed weights are charged to the device pool (`free`, which on Windows is the LOCAL
++    //     segments' free: `cudaMemGetInfo` takes the smaller of HIP's and WDDM's figures);
++    //   * whatever does not fit there spills into RAM, and together with the host-placed weights it must fit
++    //     the host ceiling -- the same 90 % of MemAvailable that was already there, so the over-commit guard
++    //     survives (an unchecked APU load went to 121 GiB resident + 13 GiB swap on a 123 GiB box, 2026-10-19);
++    //   * on a Linux APU a device allocation IS system RAM (GTT pages), the backend says so, the device pool is
++    //     0 and the two terms collapse back to exactly today's arithmetic, digit for digit.
++    // Measured shape behind it (issue #439, Windows, gfx1151): 32 GiB BIOS carve-out, MemAvailable 10 737 MiB,
++    // adapter 44 920 MiB free for a 33 984 MiB model -- refused as unfittable while the device held it.
++    size_t dev_pool_free     = 0;
++    bool   dev_pool_separate = false;
++    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        if (d == nullptr || ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
++            continue;
++        }
++        if (!host_experts_device_pool_separate(d)) {
++            continue;
++        }
++        size_t dev_free = 0;
++        size_t dev_total = 0;
++        ggml_backend_dev_memory(d, &dev_free, &dev_total);
++        if (dev_free > 0) {
++            dev_pool_free    += dev_free;
++            dev_pool_separate = true;
++        }
++    }
++    // The same 10 % reservation the host ceiling keeps: the pool has to hold the compute buffers and the KV
++    // cache too, and they are sized later from what the weights left behind.
++    const size_t dev_pool_cap  = dev_pool_free - dev_pool_free / 10;
++    const size_t weights_dev   = std::min(weights_total, weights_on_device);
++    const size_t weights_host  = weights_total - weights_dev;
++    const size_t weights_spill = weights_dev > dev_pool_cap ? weights_dev - dev_pool_cap : 0;
++    // what system RAM must hold: the host-placed weights plus the device pool's overflow
++    const size_t weights_charged = weights_host + weights_spill;
 +    const size_t fit_cap_now = avail > 0 ? avail - avail / 10 : 0;
++    const std::string pool_note = !dev_pool_separate
++        ? std::string()
++        : format("  (of which %.1f MiB is placed in the device's OWN pool, %.1f MiB free, and %.1f MiB with it "
++                 "cannot be: that part has to live in RAM\n", (double) weights_dev / mib, (double) dev_pool_free / mib,
++                 (double) (weights_host + weights_spill) / mib);
 +    const char * arena_env   = getenv("MOE_EXPERT_GTT_ARENA");
 +    // Tri-state (maintainer decision, 2026-11-11): unset = the SHAPE FOLLOWS THE BUDGET, `=1` forces the arena,
 +    // `=0` forces placement.  A fixed A/B arm must pin it -- the default depends on the model and on `-lme`.
@@ -264,7 +361,7 @@ index 21a980524..45821c393 100644
 +        // matters: **can this model run without a locked store at all?**  Weights may occupy at most 90 % of
 +        // MemAvailable (the same 10 % reserve the `-lme` argv check applies); whatever exceeds that is the
 +        // minimum the GTT store has to hold, because on an APU there is nowhere else for it to live.
-+        const size_t weights   = weights_total;
++        const size_t weights   = weights_charged;   // issue #439: the part that has to live in RAM
 +        const size_t fit_cap   = fit_cap_now;
 +        const size_t shortfall = weights > fit_cap ? weights - fit_cap : 0;
 +        const size_t honour    = std::min(lockable, padded_total + head_padded);   // what the limit still lets us lock+place
@@ -329,6 +426,7 @@ index 21a980524..45821c393 100644
 +                "locked.\n"
 +                "  weights             %.1f MiB\n"
 +                "%s"
++                "%s"
 +                "  MemAvailable        %.1f MiB  (90%% of it is %.1f MiB: the ceiling the weights may occupy)\n"
 +                "  shortfall           %.1f MiB  must live in the GTT store for this model to run at all\n"
 +                "  asked for           %.1f MiB  (%s)\n"
@@ -337,7 +435,7 @@ index 21a980524..45821c393 100644
 +                "A registered-only GTT store is RECLAIMABLE under memory pressure -- the kernel swaps parts of it "
 +                "and the next GPU read stalls 12-37x while the driver faults them back (measured, "
 +                "wip/apu-expert-gtt/MEASUREMENTS.md §15) -- so it cannot be what makes this model fit.%s  %s",
-+                (double) weights / mib, on_demand_note.c_str(), (double) avail / mib, (double) fit_cap / mib,
++                (double) weights / mib, on_demand_note.c_str(), pool_note.c_str(), (double) avail / mib, (double) fit_cap / mib,
 +                (double) shortfall / mib, (double) extent / mib, source.c_str(), lim.c_str(),
 +                (double) honour / mib,
 +                clamps_but_cannot_stream
@@ -437,7 +535,12 @@ index 21a980524..45821c393 100644
  
 +    // The test is the TRUNK: `extent` already carries the head's bytes on top of the budget (P3c), so comparing
 +    // the total against the trunk's own padded size would never engage the arena on a model with a head.
-+    if (!gtt_off && arena_wanted && lme_given && !store_live && extent_trunk < padded_total) {
++    //
++    // issue #439: `!dev_pool_separate` is part of the test because a device pool of its own has NO store to be an
++    // arena of: asking for one here would print the backend's address-shape refusal (`the GTT store is a POSIX/mmap
++    // shape...`) for a tier the platform cannot host, on every `-lme` load, and then fall through to the same
++    // decline below.  With the test in place the platform gets ONE line that says what happened.
++    if (!gtt_off && !dev_pool_separate && arena_wanted && lme_given && !store_live && extent_trunk < padded_total) {
 +        // Every table must be able to hold at least one slot, or the cache would serve some op from the
 +        // pageable mapping -- a fatal GPU fault on this hardware, not a slow path.  Ask for the sum of one slot
 +        // per table, and at least the arena's own floor (#319: below it the cache declines the store, so a
@@ -529,12 +632,18 @@ index 21a980524..45821c393 100644
 +    // precedent, 2026-10-19: 121 GiB resident + 13 GiB swap on a 123 GiB box, then a thrashing run).  Reaching this
 +    // point with such a model means streaming is not available, for one of exactly four reasons, and the fix differs
 +    // per reason -- so say which and refuse, before a byte is read.
-+    if (fit_cap_now == 0 || weights_total > fit_cap_now) {
++    if (fit_cap_now == 0 || weights_charged > fit_cap_now) {
 +        // #319: name the constraint that actually binds, and give the fix for THAT one.  The pre-fix chain said
 +        // "the arena is unavailable on this device" whenever the arena declined for its own size reasons, and
 +        // recommended `-lme` to an operator who had already passed it.
 +        const std::string why =
-+            gtt_off                 ? std::string("`MOE_EXPERT_GTT=0` disables the GTT expert store, which on a "
++            dev_pool_separate       ? format("this device's memory is a pool of its own (%.1f MiB free) and the "
++                                      "%.1f MiB this load places there fits it, so the %.1f MiB that has to live in "
++                                      "RAM has nowhere else to go -- and a GTT store, the only tier that could "
++                                      "stream it, is not available on this platform",
++                                      (double) dev_pool_free / mib, (double) weights_dev / mib,
++                                      (double) weights_charged / mib)
++          : gtt_off                 ? std::string("`MOE_EXPERT_GTT=0` disables the GTT expert store, which on a "
 +                                      "unified pool is the only tier that can stream the part of the expert set "
 +                                      "that does not fit")
 +          : !lme_given              ? std::string("`-lme` was not given, and the GTT arena -- the tier that streams "
@@ -550,7 +659,15 @@ index 21a980524..45821c393 100644
 +          : arena_env != nullptr    ? std::string("MOE_EXPERT_GTT_ARENA=0 asked for placement, which cannot stream")
 +          :                           std::string("the arena is unavailable on this device");
 +        const std::string fix =
-+            gtt_off              ? std::string("Remove `MOE_EXPERT_GTT=0`: it turns off the store this model needs, "
++            dev_pool_separate    ? std::string("Lower the model's RAM-side footprint: `--lazy-mode on` keeps the "
++                                      "on-demand tables in the model mapping (reclaimable page cache) instead of "
++                                      "making them resident, `-ngl`/`-tensor-split` decide how much of the model "
++                                      "the device pool has to hold at all, a table the load keeps on the host by "
++                                      "design (the PLE/Engram gather target) can be placed on the device with "
++                                      "`--override-tensor per_layer_token_embd.weight=ROCm0`, and a smaller quant "
++                                      "fits both pools.  `-lme` does not help here: it sizes the GTT store, which "
++                                      "this platform does not have.")
++          : gtt_off              ? std::string("Remove `MOE_EXPERT_GTT=0`: it turns off the store this model needs, "
 +                                      "and there is no other streaming tier on a unified pool.  Then give it a "
 +                                      "budget with `-lme N` (or `-lme auto`).")
 +          : !lme_given           ? std::string("Pass `-lme N` (N GiB of non-swappable expert memory) or `-lme auto` "
@@ -574,10 +691,32 @@ index 21a980524..45821c393 100644
 +            "%.1f MiB is the ceiling they may occupy), so the part that does not fit has to be streamed -- and "
 +            "streaming is not available here:\n"
 +            "  %s\n"
++            "%s"
 +            "  asked for           %s\n"
 +            "%s",
-+            (double) weights_total / mib, (double) avail / mib, (double) fit_cap_now / mib, why.c_str(),
-+            source.c_str(), fix.c_str()));
++            (double) weights_charged / mib, (double) avail / mib, (double) fit_cap_now / mib, why.c_str(),
++            pool_note.c_str(), source.c_str(), fix.c_str()));
++    }
+ 
++    // issue #439: a device pool of its own means this store has nothing to buy and no shape to take.  There is
++    // nothing to buy because the weights the host pool cannot hold were already charged to the device's own
++    // pool above (a device buffer IS that pool, already resident and directly addressable), and no shape to
++    // take because the store needs ONE registered host region that host and device both address -- a WDDM
++    // device allocation gets a separate device alias instead.  Decline it here, explicitly, rather than letting
++    // the backend fail to create the region (its message names the address shape, which reads like a defect).
++    if (!gtt_off && dev_pool_separate) {
++        host_experts_policy = format(
++            "no GTT expert store: this device's memory is a pool of its own (%.1f MiB free), so the resident tier "
++            "buys nothing here -- a device buffer IS that pool, already fully resident and directly addressable, "
++            "and the expert weights keep it.  The ARENA tier (the one that streams a set larger than RAM) needs "
++            "ONE registered host region that host and device both address, which this platform does not have.  "
++            "Of the model's %.1f MiB resident weights the fit arithmetic placed %.1f MiB in that pool and %.1f MiB "
++            "in RAM (%.1f MiB of them only because the pool cannot hold them).%s",
++            (double) dev_pool_free / mib, (double) weights_total / mib, (double) weights_dev / mib,
++            (double) (weights_host + weights_spill) / mib, (double) weights_spill / mib,
++            lme_given ? "  `-lme` sizes that store, so it has no effect on this platform." : "");
++        LLAMA_LOG_WARN("%s: %s\n", __func__, host_experts_policy.c_str());
++        return;
 +    }
  
 +    // The kill switch reaches here only for a model that FITS: nothing to stream, so no refusal above fired.
@@ -706,10 +845,10 @@ index 21a980524..45821c393 100644
 +}
  
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index 2792c412d..0564a1c14 100644
+index 2792c412d..a7cb512dd 100644
 --- a/src/llama-expert-tier.cpp
 +++ b/src/llama-expert-tier.cpp
-@@ -68,43 +68,139 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
+@@ -68,43 +68,183 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
  // becomes the pool budget rather than the whole set -- which is what lets a model whose expert set does
  // not fit in RAM run at all (the page cache is reclaimable; the pool is the only pinned tier).
  ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev_t dev, const std::string & name) const {
@@ -773,6 +912,27 @@ index 2792c412d..0564a1c14 100644
 +    return out;
  }
  
++// issue #439: does a weight placed on `dev` come out of a pool of its own?  The backend answers (a discrete
++// card's VRAM, a Windows/WDDM frame-buffer segment: yes; a Linux APU's GTT, which IS system RAM: no), and
++// `MOE_EXPERT_GTT_DEV_POOL` is the A/B arm -- `1` forces "a pool of its own" and `0` forces "the same pool
++// as RAM", so the WDDM arithmetic can be exercised on a UMA box and the answer it gives on a shared pool can be
++// reproduced on one that has a separate pool (DIAGNOSTIC.md section 20).  Read once per process, like every other
++// load-time arm.  It lives HERE, with `host_experts_available_bytes`, because the memory-fit arithmetic that asks
++// it is the loader's (block 12): the GTT store's plan (block 15) is only a consumer.
++bool host_experts_device_pool_separate(ggml_backend_dev_t dev) {
++    static const int forced = [] {
++        const char * e = getenv("MOE_EXPERT_GTT_DEV_POOL");
++        if (e == nullptr) {
++            return -1;
++        }
++        return atoi(e) != 0 ? 1 : 0;
++    }();
++    if (forced >= 0) {
++        return forced != 0;
++    }
++    return ggml_backend_dev_mem_pool_separate(dev);
++}
++
 +// `blk.12.ffn_gate_exps.weight` -> 12, or -1.
  int host_expert_layer_of(const std::string & name) {
 +    int layer = -1;
@@ -802,14 +962,37 @@ index 2792c412d..0564a1c14 100644
 +            return e == nullptr || atoi(e) != 0;
 +        }();
 +        if (gtt_on) {
-+            LLAMA_LOG_WARN("%s: this device's memory is a SHARED host/device pool (an integrated GPU), so "
-+                           "host-resident MoE experts are refused: the weights and host RAM are one pool, and the "
-+                           "expert staging tier is not available there (it would read a page the GPU cannot "
-+                           "address).  All expert weights stay on their layer's device; `-ncmoe`/`-cmoe` and "
-+                           "a CPU `--override-tensor` for `*_exps.*` are ignored on such a device.  `-lme` is "
-+                           "not: it sizes the registered GTT EXPERT STORE (registered host memory the GPU reads "
-+                           "in place, spent on the hottest expert tables), and MOE_EXPERT_GTT=0 disables it.\n",
-+                           __func__);
++            // issue #439: `-lme` sizes the GTT STORE, and a device that gives a device allocation a pool of its
++            // own (a Windows/WDDM dedicated segment) has no such store -- the store needs ONE registered host
++            // region that host and device both address.  Saying "it sizes the GTT expert store" there would
++            // promise a tier the load cannot have.
++            bool separate_pool = false;
++            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
++                ggml_backend_dev_t d = ggml_backend_dev_get(i);
++                if (d != nullptr && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
++                        host_experts_device_pool_separate(d)) {
++                    separate_pool = true;
++                    break;
++                }
++            }
++            if (separate_pool) {
++                LLAMA_LOG_WARN("%s: this device is an integrated GPU whose memory is a POOL OF ITS OWN (a "
++                               "dedicated segment the CPU cannot allocate from), so host-resident MoE experts "
++                               "are refused -- the tier that serves a host master is denied on an integrated "
++                               "device, and every weight stays on the device, in the pool this model's bytes "
++                               "belong in.  `-lme` sizes the registered GTT EXPERT STORE, which this platform does "
++                               "not have (its region needs one address for host and device), so `-lme` has no "
++                               "effect here.\n", __func__);
++            } else {
++                LLAMA_LOG_WARN("%s: this device's memory is a SHARED host/device pool (an integrated GPU), so "
++                               "host-resident MoE experts are refused: the weights and host RAM are one pool, and the "
++                               "expert staging tier is not available there (it would read a page the GPU cannot "
++                               "address).  All expert weights stay on their layer's device; `-ncmoe`/`-cmoe` and "
++                               "a CPU `--override-tensor` for `*_exps.*` are ignored on such a device.  `-lme` is "
++                               "not: it sizes the registered GTT EXPERT STORE (registered host memory the GPU reads "
++                               "in place, spent on the hottest expert tables), and MOE_EXPERT_GTT=0 disables it.\n",
++                               __func__);
++            }
          } else {
 +            LLAMA_LOG_WARN("%s: this device's memory is a SHARED host/device pool (an integrated GPU), so "
 +                           "host-resident MoE experts are refused: the weights and host RAM are one pool, and the "

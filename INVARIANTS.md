@@ -2710,3 +2710,55 @@ Record: `WORKLOG.md` 261205.004.
    were already instantiated for the multi-row path by RDNA4's own per-type rows, so no new kernel pair is compiled).
 
 Record: `WORKLOG.md` 261205.005, `benchmarks/2026-12-05-r435-rdna3-iq-two-row.md`.
+
+## r436 — a device allocation is not always SYSTEM RAM: the fit arithmetic charges each pool for what it holds (issue #439, blocks `0000`/`0001`/`0012`/`0015`)
+
+1. **The reporter's box is the proof, and the number that decides it is not the model's size.**  gfx1151, Windows 11,
+   **32 GB set as dedicated VRAM in the BIOS**, 64 GB of RAM: the adapter reports **44 920 MiB** free and the OS
+   reports **10 737 MiB** of `MemAvailable`, because a fixed carve-out is not part of the RAM the CPU can allocate.
+   `plan_gtt_expert_store` charged every resident weight against 90 % of `MemAvailable`, so a **33 983.7 MiB** model
+   whose bytes the device could hold was refused as unfittable (`llama-completion -ngl 999 -fa on -c 4096`), and no
+   switch got past it: `MOE_EXPERT_GTT=0` still refuses (that guard is not the store's, r434), and `-lme auto` reports
+   `the GTT store is a POSIX/mmap shape and needs one address for host and device`.  With the check bypassed the model
+   loads, answers correctly and benches 51.5 t/s decode against Vulkan's 50.4 on the same file.
+2. **A weight's pool is a placement question, not a platform mood, and only the backend can answer it.**
+   `ggml_backend_dev_mem_pool_separate()` (block `0000`'s interface, block `0001`'s CUDA/HIP implementation) answers
+   *"does a weight placed on this device come out of a pool of its own?"*: **true** for a discrete card's VRAM and for
+   an integrated device under **Windows/WDDM** (a dedicated frame-buffer segment: the CPU cannot allocate from it and
+   `MemAvailable` does not describe it), **false** for an integrated device on **Linux/amdgpu**, whose device
+   allocations are **GTT pages -- the same system RAM the CPU allocates from**.  A backend that does not answer reads
+   as false, i.e. today's assumption, because the other default would let an unknown backend drop the over-commit
+   guard.  It is a DEVICE query and not a `#if defined(_WIN32)` in the loader for one practical reason: it is what
+   makes the WDDM answer reachable as an A/B arm on a UMA box (`MOE_EXPERT_GTT_DEV_POOL`).
+3. **The rule is a two-pool charge with an OVERFLOW term, and the overflow term is what keeps the guard.**
+   `weights_dev` (the resident bytes the load places on a GPU device, from the placement `load_tensors` resolved in
+   `layer_on_device`/`output_on_device`) is charged to the device pool's free memory; `weights_host` plus
+   `max(0, weights_dev - 90 % dev_free)` is charged to 90 % of `MemAvailable`, and THAT is what the refusal compares.
+   Without the split, `-ngl 0`/`-ngl N` on a 44 GiB adapter would pass a 34 GiB model as "fits" while 27 GiB of it
+   lands in the host pool; without the overflow term a model larger than the device pool would pass a pool it cannot
+   fill.  A non-layer weight (the input embedding, the PLE/Engram table -- `dev_input` is the CPU by default) is
+   charged to the HOST pool: over-charging can only refuse a load, which is the safe direction.
+4. **A separate pool also declines the STORE, and with one line instead of two misleading ones.**  The resident tier
+   has nothing to buy there (a device buffer IS that pool, already resident and directly addressable) and the ARENA
+   needs ONE registered host region that host and device both address, which WDDM does not provide.  The decline is
+   the loader's now, so `-lme` on Windows is told it has no effect instead of being answered with a message about
+   `mmap`; `MOE_EXPERT_GTT=0` still returns silently, byte for byte.
+5. **On Linux the arithmetic is unchanged, digit for digit.**  The backend answers *shared*, the device pool is 0,
+   the two terms collapse to `weights_total`, and every refusal reads exactly as it did on r435 -- reproduced by
+   `MOE_EXPERT_GTT_DEV_POOL=0`, which is the pre-#439 code path and therefore the negative control (no second binary
+   is needed to A/B it).  The whole set's anchors are unmoved: dense 4B `1c5d32ac537d`, the 27B pair, the Qwen4 lazy
+   arms.
+6. **The reporter's DEFAULT arm is still refused, and that is correct rather than a leftover.**  Their model keeps a
+   ~11 GiB PLE/Engram table on the HOST by design (`per_layer_token_embd` gets the CPU buffer type), and an 11.6 GiB
+   resident total cannot fit a 9.66 GiB ceiling -- r434 accepted exactly this (`-lzm off` refuses on a memory-tight
+   APU).  What the fix changes is that the refusal now names the right fixes: `-lzm on` (the table becomes reclaimable
+   page cache, which is the arm that then loads: 22 997.1 MiB resident, ~22 GiB of it in the device pool) and
+   `-ot per_layer_token_embd.weight=ROCm0` (place the table in the pool that has room).  Neither was reachable before,
+   because the refusal fired on the TOTAL against RAM.
+7. **Not validated on Windows here, and the instrument is the forced arm.**  No Windows runner exists in this repo, so
+   the WDDM half is the backend's one-line answer plus the forced-separate arms on gfx1151 (load / still-refuse /
+   still-refuse-under-1-GiB / kill-switch, all with a faked `MemAvailable`, one text).  The reporter's own re-test is
+   the confirmation that the automatic answer is the right one there.
+
+Record: `WORKLOG.md` 261205.007 (r436); `DIAGNOSTIC.md` §20 (`MOE_EXPERT_GTT_DEV_POOL`); `ENVIRONMENT.md` §20;
+`scripts/gate-uma-experts.sh` (`devpool*`); GitHub issue #439.
