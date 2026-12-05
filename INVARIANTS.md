@@ -2768,9 +2768,14 @@ Record: `WORKLOG.md` 261205.004.
    async submit at LOAD is not sufficient; the decode-side copy stream must exist.  Quote the episode, not
    "kernel X is 14x slower".
 3. **What the wait is NOT**: `HSA_ENABLE_INTERRUPT=0` 10.9, `HSA_ENABLE_SDMA=0` 10.0 (worse),
-   `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8 — all in the penalised class (the buffered pair is deterministic, so one run
-   per arm is readable there: pool 0/9 healthy, sync 5/5).  So it is not an interrupt/signal-wake latency, not
-   SDMA-engine contention and not the host-data-path flush.
+   `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8, `GPU_MAX_HW_QUEUES=1` 10.0 (worse), `GGML_CUDA_ASYNC_INPUT=0` 10.8,
+   `HIP_FORCE_DEV_KERNARG=1` 10.8 — all in the penalised class (the buffered pair is deterministic, so one run per arm
+   is readable there: pool 0/9 healthy, sync 5/5).  So it is not an interrupt/signal-wake latency, not SDMA-engine
+   contention, not the host-data-path flush, not HW-queue interleaving/time-slicing, not the delivery's async-input
+   stream and not kernarg fetches.  **`rocprofv3 --pmc` cannot answer it either**: counter collection on this
+   toolchain works (gfx1201 collects GRBM_COUNT/SQ_WAVES, joinable per dispatch via
+   `rocpd_pmc_event.event_id = rocpd_kernel_dispatch.event_id`) but perturbs the run into a prefill-shaped execution
+   (3.5 t/s, zero decode-band dispatches), so its counters describe a different run.
 4. **On qwen4 the PLE / Engram host gather is NOT a per-token rate floor at Linux prices.**  Qwen4-35B-A3B Q8_0
    (3 x R9700, `-sm layer -ts 0.2,0.4,0.4`, `-ncmoe 0` pinned + argv echoed, `-c 16384`, 5246-token prompt,
    `-n 64`): table **on demand from the mapping + CPU gather** 54.6 t/s (n=6), **resident host RAM** 54.8 (n=3),
@@ -2787,7 +2792,9 @@ Record: `WORKLOG.md` 261205.004.
    either (66.2/66.3 against 66.2/66.1, `sha=e9db5cb8db0b`).
 6. **The staged-window decode is PCIe-LINK-bound: x8 15.1 t/s, x16 24.7 t/s** at the same shape, model, prompt and
    window (gfx1201 both; one card), with the owned ring **neutral** on x16 (24.6 x 3 against 24.7 x 3, one text —
-   n=3, a pilot, not a claim).  A shape number is per link, not only per platform.
+   n=3, a pilot, not a claim).  A shape number is per link, not only per platform.  **gfx1100 is neutral too**
+   (`fingon`, 27B UD-Q4_K_M — the file that box has, so not comparable to 15.1): no ring 6.0 x 3 against owned
+   6.0 x 3, one text (`sha=26efddc6673e`), so the R9700's 5/20 dip has not reproduced on the third arch at n=3.
 7. **On the APU the loader shape is inert in BOTH read modes** (gfx1151 Strix Halo, restored to service; same
    shape/prompt/window, one arm per process, text `sha=5148c69c094d` in all six runs): `-lm none` + `off` 10.5 x 2,
    `+ pool` 10.5 x 2, `+ sync` 10.5 x 2, beside 261205.002's `dio` trio there (`owned` 10.4, `bounced` 10.4, `off`

@@ -17,6 +17,36 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261205.010 (no release) -- the env-var space on the ~65 us episode is exhausted (six mechanisms excluded, `rocprofv3 --pmc` excluded as an instrument), and gfx1100 is neutral too
+
+**The mechanism hunt narrowed to "not this toolchain's to see", recorded so the next session does not repeat it.**
+Three more single-run probes on the deterministic buffered pair (penalised class = 10.8 t/s): `GPU_MAX_HW_QUEUES=1`
+**10.0** (one hardware queue does not restore the rate — it is slightly worse, so not HW-queue interleaving or
+time-slicing), `GGML_CUDA_ASYNC_INPUT=0` **10.8** (the delivery's async-input stream is not the carrier, re-confirmed
+on r434) and `HIP_FORCE_DEV_KERNARG=1` **10.8** (not kernarg fetches).  With the earlier `HSA_ENABLE_INTERRUPT=0`
+10.9, `HSA_ENABLE_SDMA=0` 10.0 and `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8 that is **six environment-level mechanisms**
+excluded, on top of the six driver-level ones from 261205.002.
+
+**`rocprofv3 --pmc` was tried and is the wrong instrument on this toolchain** — mechanically it works (gfx1201
+collects `GRBM_COUNT`/`SQ_WAVES`; 4 201 329 counter rows join per dispatch through `rocpd_pmc_event.event_id =
+rocpd_kernel_dispatch.event_id`, which is worth knowing if it is ever retried), but the collection turns the run into a
+different execution: its kernel mix is prefill-shaped (`mul_mat_q`, `quantize_mmq_q8_1`, `rms_norm_f32`) with **zero**
+decode-band or small-decode kernels, at **3.5 t/s** against 10.8 un-profiled.  So its counters cannot be compared with
+the trace's decode window.  The 380 MB of artifacts were summarised and pruned.  What is left is a wave-level
+instruction trace or a code bisect of the six kernels; the environment-variable space is exhausted.
+
+**gfx1100 (`fingon`) is neutral, on the file that box has.**  Chain re-cut there anyway (canonical r434 + the wip
+patch, branch `hmu/u1-fingon`, `build-hmu`, 7 min): `Qwen3.8-27B-UD-Q4_K_M` (no `Q4_K_XL` shard on that box),
+`-c 131072 --kv-window 8192 -n 64`, one text in all six runs (`sha=26efddc6673e`): **no ring 6.0 x 3 against owned
+6.0 x 3**.  So the R9700's 5/20 dip has not reproduced on the third arch at n=3 (a pilot), and the absolute 6.0 is a
+*quant + link* number — the file is a non-XL Q4_K_M on a 24 GiB card, so it is **not** a hardware comparison with this
+box's 15.1 and must not be quoted as one.
+
+**Nothing ships.**  No `patches/` byte, no `release.json` field, no tag, nothing pushed; `radix` was left alone (it was
+running another session's `scratch-tree.sh` arm and its `cmake --build`), and `fingon`'s `rdna-boosts` branch was not
+touched.  Records: `wip/host-memory-unification/PROGRESS.md` 261205.006; `INVARIANTS.md`'s 2026-12-05 entry gains the
+three exclusions, the PMC verdict and the gfx1100 point.
+
 ## 261205.009 (no release) -- at equal n the `dio` pair separates: the owned ring dips in 5/20 starts (Fisher p = 0.047) against the no-ring baseline's 0/20, and `halo` (restored) is inert in BOTH read modes
 
 **The promotion target's "same decode, ~1 s cheaper load" reading is retired, with the number that replaces it.**

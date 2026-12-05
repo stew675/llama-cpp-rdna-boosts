@@ -7,6 +7,64 @@ its own fork branch (see *Branches* below).
 Revision track: `-wip`, its own (`AGENTS.md` → *Revisions*).  A delivery revision is only taken when this lands in
 `patches/`, which is a block decision and is asked, never assumed.
 
+## 261205.006 (r434-wip) — four more mechanisms ruled out by cheap probes (`GPU_MAX_HW_QUEUES=1`, `GGML_CUDA_ASYNC_INPUT=0`, `HIP_FORCE_DEV_KERNARG=1`, and `rocprofv3 --pmc` as an instrument), and **gfx1100 is neutral too** (6.0 x 3 both arms)
+
+Continuing the mechanism hunt with the instruments that were left, and the last unmeasured box.
+
+### `rocprofv3 --pmc` is NOT the instrument on this toolchain (recorded so nobody re-tries it first)
+
+It works *mechanically*: gfx1201 collects `GRBM_COUNT` and `SQ_WAVES` (the iGPU gfx1036 is refused with "agent HW
+architecture is not supported", which is expected), 127 313 dispatches land in the SQLite store, and 4 201 329 counter
+rows join to them per dispatch through `rocpd_pmc_event.event_id ⇄ rocpd_kernel_dispatch.event_id` (that part is
+usable and is how the next session should query it if the tool is ever retried).  **What it cannot do is answer this
+question**: the collection perturbs the run so hard that the decode band is not there — the counter run's kernel mix
+is prefill-shaped (`mul_mat_q` 11 842, `quantize_mmq_q8_1` 12 033 + 11 970, `rms_norm_f32` 8 001) with **zero**
+`mul_mat_vec_q_ksplit` or `quantize_q8_1` dispatches, and the arm reads **3.5 t/s** against 10.8 un-profiled.  So a
+per-dispatch counter cannot be compared with the trace's decode window: the counter pass is a different execution.
+The plausible reason is the replay the tool performs per dispatch (each dispatch re-run for the counter group), which
+removes exactly the inter-dispatch/inter-queue structure the episode lives in.  Artifacts (68 MB `.dat` + 312 MB DB)
+were summarised and pruned; nothing is retained.
+
+### Three more hypotheses ruled out (one run each — the buffered pair is deterministic: `pool` 0/9 healthy, `sync` 5/5)
+
+| probe on `-lm none` + `pool` (the penalised class, 10.8) | rate | verdict |
+|---|---:|---|
+| `GPU_MAX_HW_QUEUES=1` | 10.0 | **not HW-queue interleaving / time-slicing** — one hardware queue not only fails to restore the rate, it is slightly worse |
+| `GGML_CUDA_ASYNC_INPUT=0` | 10.8 | the delivery's async-input stream/queue is not the carrier (re-confirmed on r434; it was measured once before) |
+| `HIP_FORCE_DEV_KERNARG=1` | 10.8 | **not kernarg fetches** over the host-mapped command path |
+
+With 261205.004's `HSA_ENABLE_INTERRUPT=0` (10.9), `HSA_ENABLE_SDMA=0` (10.0) and `HSA_ENABLE_SDMA_HDP_FLUSH=0` (10.8)
+that is **six** environment-level mechanisms excluded, plus the driver-level six from 261205.002 (ioctls, copies,
+clocks, extents, page tables, KFD).  What remains is a resource this box's toolchain cannot expose per dispatch —
+which is now the honest state of the question, and worth recording as such rather than as "a wait".
+
+### gfx1100 (`fingon`) — neutral, and on a different quant
+
+That box has no `UD-Q4_K_XL` shard, so its pair runs on **`Qwen3.8-27B-UD-Q4_K_M`** (16.5 GB, the file it has); the
+arms are therefore comparable *within* the box, not to the R9700's 15.1 class.  Chain: canonical r434 `79a21bc99` +
+`arms/0001-own-ring.patch` on branch **`hmu/u1-fingon`**, built into `build-hmu` (7 min), `HIP_VISIBLE_DEVICES=0`,
+`-c 131072 --kv-window 8192 -n 64`, one arm per process, **one text in all six runs (`sha=26efddc6673e`, 299 chars)**:
+
+| arm | n | runs (t/s) |
+|---|---:|---|
+| `dio` + no ring | 3 | 6.0, 6.0, 6.0 |
+| `dio` + owned ring | 3 | 6.0, 6.0, 6.0 |
+
+The ring is **neutral on gfx1100 in 3+3 starts** — no dip and no win, i.e. the R9700's 5/20 dip has not reproduced on
+the third arch (n=3 is a pilot, and the absolute 6.0 is a *quant + link* number: the file is a non-XL Q4_K_M on a
+24 GiB card, so it is **not** a hardware comparison with 15.1 and must not be quoted as one).
+
+### Owed
+
+1. **The episode stays unnamed**, and the instrument list is now: PMC (excluded above), a wave-level instruction
+trace, or a code bisect of the six kernels.  The env-var space is exhausted.
+2. `dio`+owned to n>=20 on gfx1100 and on x16, to say whether the dip is R9700-specific (the dev box's own link).
+3. The x16 pair to n>=6 (`radix` was building another session's `scratch-tree.sh` arm, so it was left alone).
+
+Record: this entry; logs `logs/probe2-{GPU_MAX_HW_QUEUES-1,GGML_CUDA_ASYNC_INPUT-0,HIP_FORCE_DEV_KERNARG-1}`,
+`logs/gfx1100-{off,owned}{,2,3}` (copied back from fingon; its chain is `hmu/u1-fingon` at `c920b87f3`, `rdna-boosts`
+untouched, nothing pushed).
+
 ## 261205.005 (r434-wip) — at n=20 the pair SEPARATES: the owned ring dips in 5/20 starts (Fisher p = 0.047) while the no-ring baseline dipped in 0/20 — and the APU answers in both read modes (there is no staging class there at all)
 
 Two arms taken to the campaign's six-run floor and beyond, plus the owed `halo` anchors.

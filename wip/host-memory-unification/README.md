@@ -227,9 +227,13 @@ does not (6/8).
   bucket is the same in both arms (~62 ms), and the window is dominated by a continuous stream of ~2 ms H2D stage
   copies.  With the KV resident (no `--kv-window`) both arms read 27.6 t/s, so an async submit at LOAD is not
   sufficient — the decode-side copy stream has to exist.  Do not quote "kernel X is 14x slower": quote the episode.
-* **What the wait is NOT** (three single-run probes on the deterministic buffered pair, `PROGRESS.md` 261205.004):
-  `HSA_ENABLE_INTERRUPT=0` 10.9, `HSA_ENABLE_SDMA=0` 10.0 (worse), `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8.  So it is not
-  an interrupt/signal-wake latency, not SDMA-engine contention and not the host-data-path flush.
+* **What the wait is NOT** (single-run probes on the deterministic buffered pair, `PROGRESS.md` 261205.004/.006):
+  `HSA_ENABLE_INTERRUPT=0` 10.9, `HSA_ENABLE_SDMA=0` 10.0 (worse), `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8,
+  `GPU_MAX_HW_QUEUES=1` 10.0 (worse), `GGML_CUDA_ASYNC_INPUT=0` 10.8, `HIP_FORCE_DEV_KERNARG=1` 10.8 — so it is not an
+  interrupt/signal-wake latency, not SDMA-engine contention, not the HDP flush, not HW-queue interleaving/time-slicing,
+  not the delivery's async-input stream and not kernarg fetches.  **`rocprofv3 --pmc` cannot reach it** (it works
+  mechanically but turns the run into a prefill-shaped execution at 3.5 t/s, so its counters describe a different
+  run).  The env-var space is exhausted; what is left is a wave-level trace or a code bisect.
 * **`-lm dio` + the owned ring is not free of decode risk.**  At n=20 each: the baseline (no ring) **never** dips
   (15.1 x 20) and the owned ring dips in **5/20** (14.4, 13.5, 11.9, 10.8, 10.8) — **Fisher p = 0.047** at the
   pre-declared `>= 14.5` cut.  So a ring arm owes n>=20 before it is quoted, and its price is a ~25 % per-start
@@ -264,7 +268,9 @@ does not (6/8).
   owed `none` anchors now read the same way (`off` 10.5 x 2, `pool` 10.5 x 2, `sync` 10.5 x 2, one text
   `sha=5148c69c094d`) — so neither named trigger (the async submit under a buffered read, the allocation under `dio`)
   exists there: no PCIe link and no separate VRAM means no staged copy stream to stall in.  Do not gate an APU on a
-  dGPU's shape conclusion, and do not expect either class on one.
+  dGPU's shape conclusion, and do not expect either class on one.  **`gfx1100` is neutral at this shape too**
+  (`fingon`, 27B UD-Q4_K_M — the file that box has, so *not* comparable to the 15.1 class): no ring 6.0 x 3 against
+  owned 6.0 x 3, one text — the R9700's 5/20 dip has not reproduced there at n=3.
 * An allocation change is invisible to a coherence run: a shift here moves rates, not text, so quote a rate pair
   or the overlap point, never "the text is fine" alone.
 
