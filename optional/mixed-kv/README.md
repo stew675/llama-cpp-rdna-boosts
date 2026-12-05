@@ -8,9 +8,16 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `38391491fa527fc8c21d2b540f3c364108653b8a5bc249166fe23f73f56be33c` (the current cut; every earlier cut is
+  `a978abf3cd7a794aaaf26af41ab64cfa4a5961a803c90faa332e29288e21684d` (the current cut; every earlier cut is
   recorded below)
-* **r424 re-cut verification (current)**: applies strictly at the **r424** default tree
+* **r428 re-cut verification (current)**: applies strictly at the **r428** default tree
+  `bfcbe3ff5998f6036ceac914e21b045abd82718a` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
+  tip `96265d6dd`, base `81a22ceb7`), sha256 `a978abf3cd7a794aaaf26af41ab64cfa4a5961a803c90faa332e29288e21684d`,
+  producing tree `3977e1559878a3ded50050a3ec940a966e8d976c` alone and
+  `0f379c5324a56301808d864c265830511ab91583` cumulative with `0100`.  Re-cut because block `0011` was amended
+  (PR #402); this artifact's hunks do not touch that block's files, so only context moved and the cut is
+  regenerated against the new tree (`scripts/validate-set.sh` check 8 re-verifies the trees every run).
+* **r424 re-cut verification**: applies strictly at the **r424** default tree
   `7e6c4de5edbc080c935ba50b3094b1a198f4260c` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
   tip `d3f15dad0`, base `81a22ceb7`), sha256 `38391491fa527fc8c21d2b540f3c364108653b8a5bc249166fe23f73f56be33c`,
   producing tree `01c9b1f31e8dec797e852a09d97b82dec4ccbd33` alone and

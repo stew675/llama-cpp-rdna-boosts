@@ -1126,7 +1126,7 @@ reproduction this delivery has; gfx1201 + Linux reads clean text in every visit 
 **Where it lands.**  `ggml/src/ggml-cuda/moe-expert-cache.cu` (`gather_mask_malloc` / `gather_mask_get`), block
 `0012`'s layer -- the block that owns the bitmap's allocation.  `MOE_GATHER_MASK` itself is block `0008`'s.
 
-## 39. The gemma4 decode fusions (`GGML_CUDA_FUSE_NORM3`, `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN`) — block `0011`, r411
+## 39. The gemma4 decode fusions (`GGML_CUDA_FUSE_NORM3`, `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN`, and the r428 three `GGML_CUDA_FUSE_NORM_HUB` / `GGML_CUDA_QK_DEFER_PLAIN` / `GGML_CUDA_QK_PAIR_VNORM` / `GGML_CUDA_FUSE_NORM4`) — block `0011`, r411 + r428
 
 **What they are.**  Two matchers in the fusion extension that claim a gemma4 layer's graph, both **on by default**
 because they are bit-identical to the launches they replace (the gate proves that with an exact-fallback A/B, not
@@ -1145,6 +1145,26 @@ with tolerance):
   moves the V projection and its plain norm in front of the Q chain with the other projections, which also lets the V
   projection row-concat with Q.
 
+* (r428, PR #402) `GGML_CUDA_FUSE_NORM_HUB` — `ggml_cuda_rms_norm_hub_try_fuse()` runs the attention tail as ONE
+  launch: the post-attention norm + residual `h = rms(a)*w0 + r`, the router input `(rms(h)*scale)*s`, and the two FFN
+  input norms `rms(h)*w1` / `rms(h)*w2` with their Q8_1 rows.  It is ONE switch for a structural pass and the launch:
+  the two FFN norms sit past the router and the expert chain, so `graph_optimize` first rotates those pairs behind the
+  router MUL (`NORM_HUB ORDER`), and `=0` leaves the node order stock as well as the hub out.
+* (r428, PR #402) `GGML_CUDA_QK_DEFER_PLAIN` — the plain V norm between the V and K projections is deferred behind the
+  Q chain like the Hadamard rotations, so V, K and Q project in one row-concat launch.  A reorder only: `=0` restores
+  the rotation's own order.
+* (r428, PR #402) `GGML_CUDA_QK_PAIR_VNORM` — the Q/K pair launch normalizes the raw V row itself for heads of at most
+  256 columns (one column per thread, so the partial square sum is one product) and writes both the norm's output and
+  the cache row.  The 512-wide global heads moved in the last bit and keep their standalone launch.  The fold is a
+  TEMPLATE value of the pair kernel, so a launch without it keeps the instructions it had.
+* (r428, PR #402) `GGML_CUDA_FUSE_NORM4` — `rms_norm3_f32` also runs the NEXT layer's input norm and its Q8_1 rows for
+  one row, after one more reduction.
+
+The r428 fusions are on by default for **RDNA3_0, RDNA3_5 and RDNA4** (the arches whose fused launches were compared
+byte for byte against the launches they replace, with the contributor's test-only per-call patch: 0 mismatches on
+gfx1100, gfx1151 and gfx1201); `=1` forces every arch and `=0` is off.  RDNA2, CDNA and the non-AMD backends stay off
+because nobody has compared the compiler's last-bit contraction there -- `=1` is the escape hatch for a tester.
+
 **Why they are switches and not "always on".**  Each one is a *shape* decision that a future graph change could make
 wrong silently, and each is the A/B arm the gate needs: `=0` restores the exact pre-r411 graph (the pair then takes
 the first `RMS_NORM` as K and declines on gemma4; the tail runs its four launches).  A kill switch that leaves the
@@ -1157,6 +1177,9 @@ fusion that stops matching reads the same text as one that runs):
 |---|---|---|---|
 | `GGML_CUDA_FUSE_NORM3_CENSUS` | unset = off | diagnostic | `NORM3 FUSE <out> nodes=<n> rows=<r> ncols=<c> graph=<single\|multi>`, once per output node and graph class per process.  The `graph=` term is the point: `single` is the decode graph, `multi` the verify/prefill one, and a build that fuses only one of them is a different claim. |
 | `GGML_CUDA_QK_PAIR_CENSUS` | unset = off | diagnostic | `QK_PAIR ARM <q> k=<k> skip_plain=<0\|1>`, once per Q chain per process.  `skip_plain=1` names the shape this delivery added; with the rotation on (the default) the plain V norm has already moved in front of the Q chain, so gemma4 reads `skip_plain=0` and the `skip_plain=1` path is proved with `GGML_CUDA_QK_ROTATE=0`. |
+| `GGML_CUDA_FUSE_NORM_HUB_CENSUS` | unset = off | diagnostic | `NORM_HUB FUSE <h> ncols=<n> q8_1=<a><b>` once per layer per process, and `NORM_HUB ORDER <h> from=<i> to=<j>` per graph build.  The ORDER lines are **not** deduped and must not be: they run in `graph_optimize` before the common logger is installed on the first graph, so the first graph's set is lost; count UNIQUE names (`29` on gemma-4-26B-A4B, which is what the hub also fuses). |
+| `GGML_CUDA_FUSE_NORM4_CENSUS` | unset = off | diagnostic | `NORM4 FUSE <d> ncols=<n> rows=<r> q8_1=<0\|1> graph=<single\|multi>`, once per layer per process (`27` on a layer split, `29` on a tensor split of gemma-4-26B-A4B: the "an ADD follows it" refusal sees a different node order). |
+| `GGML_CUDA_QK_PAIR_CENSUS` (extended r428) | unset = off | diagnostic | ... and `VNORM FOLD <v>`, once per layer whose V norm the pair launch takes (`25` on gemma-4-26B-A4B: the 5 global-attention layers have 512-wide heads and keep their launch).  The census line's `skip_plain=1` is now the DEFAULT decode shape on gemma4 -- the r428 deferral puts the norm behind the Q chain, where r411's rotation had moved it in front -- so a decode-inclusive run reads `30 direct + 30 plain`. |
 
 **The aliasing rule is load-bearing, and it is this block's own.**  `rms_norm3_f32` may write INTO its first norm's
 input (`dst == a`) and, with one row, into `b`; it may write exactly into the residual `r` but never partly, and never
@@ -1170,11 +1193,13 @@ between them) and each block owns its own row.  `INVARIANTS.md` r411 fact 3, `GR
 `ggml/src/ggml-cuda/ggml-cuda.cu` (the QK rotation's plain-norm term and its two-direction dependency check),
 `ggml/src/ggml-cuda/norm.cu` + `norm.cuh` (`rms_norm3_f32`, `ggml_cuda_rms_norm3_try_fuse`) — block `0011`'s layer.
 
-**Gate** `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 52): the census in both graph classes, the
-`skip_plain=1` arm, the kill switches, greedy text on gemma4 MoE + dense gemma4 + a non-gemma4 control, the census
-firing in a `-sm tensor` split too, and the prefill-logit exact-fallback point **per split** (0.000000 / 100.000 %).
-Measured win: +12.1 % tg128 on gfx1201, +5.3 % on gfx1100, +5-6 % under `draft-mtp`; neutral on gfx1151 —
-`benchmarks/2026-12-02-gemma4-decode-fusions.md`.
+**Gate** `scripts/gate-gemma4-decode-fusions.sh` (MANIFESTS gate 11): the censuses (both graph classes, and the
+r428 three), the `skip_plain=1` arm, the kill switches, eight text arms per split on gemma4 MoE + a dense gemma4 + a
+non-gemma4 control, the censuses firing in a `-sm tensor` split too, and the prefill-logit exact-fallback point **per
+split** (0.000000 / 100.000 %).  Every arm pins `MOE_EXPERT_HEATMAP=load` (§89): the sidecar is written at exit, so an
+unpinned two-process arm re-seeds the expert arena and moves the MoE kernel set.  Measured: r411 +12.1 % tg128 gfx1201
+/ +5.3 % gfx1100 / neutral gfx1151 (`benchmarks/2026-12-02-gemma4-decode-fusions.md`); r428 +13.0 % gfx1201 / +15.7 %
+gfx1100 / +3.2 % gfx1151 (`benchmarks/2026-12-04-gemma4-decode2-fusions.md`).
 
 ## 40. The NVFP4 weight-scale fold (`GGML_CUDA_MMVQ_SCALE_FOLD`) — block `0001`, r415
 

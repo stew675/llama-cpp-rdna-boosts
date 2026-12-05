@@ -2396,3 +2396,50 @@ and llama-bench on gfx1201 x2 with Inkling-2-Mini Q8_0.
    reads 744 chars on 1 device and 745 on 2 on the fixed build (identical on `prompts/code-python.txt` and
    `prompts/prose-rdna-boosts.txt`), with the expert heat map pinned off as well -- so a layer-split text oracle compares
    two spellings of ONE partition (`-ts <per-card unit counts>`), never 1 device against 2.
+
+## r428 (2026-12-04, contributor PR #402, release r428, `WORKLOG.md` 261204.014) — a "bit-identical" fold is proved per LAUNCH, not by text; a reorder that feeds a matcher is part of that matcher's switch; and a two-process gate arm on a MoE model is not deterministic until the heat map is pinned
+
+1. **The three fusions' exactness is a per-call BYTE compare, and that is the only instrument that sees it.**
+   `rms_norm_hub_f32` (the attention tail), the V-norm fold in the Q/K pair launch and the `rms_norm3` next-layer
+   norm are all *supposed* to be bit-identical, so same-seed text, perplexity and prefill logits read the same on a
+   build where they never fire AND on one where a contraction differs in the last bit.  The contributor's test-only
+   patch re-runs the separate launches on snapshotted inputs after every fused launch and compares every output and
+   Q8_1 row: 0 mismatches on gfx1100, gfx1151 and gfx1201 (203/203/175 calls at 3.5 k tokens, 667/667/575 at 30 k
+   on gfx1201; 203/203 with a q8_0 cache).  The instruments that do NOT prove it: text (a wrong last bit survives
+   96+ tokens), `test-backend-ops` (it dispatches each op against a float reference and never enters the fusion
+   dispatcher), and `llama-perplexity` to the printed digits.  A new bit-identical fusion owes this compare, or a
+   published reason it cannot be run (`GREEDY-PURITY.md` §116).
+2. **The hub's `graph_optimize` reorder is part of the hub's switch, not a separate one.**  The two FFN input norms
+   sit past the router and the expert chain, and the matcher can only see them once they are rotated behind the
+   router MUL, so `GGML_CUDA_FUSE_NORM_HUB=0` must restore the node order as well as the launch; a switch that
+   leaves the reorder running moves nodes for nothing and makes the off-arm a different graph under a name that says
+   it is stock.  A move keeps a 128-node `norm_q8_1` window for the pair it moved (the consumer check that gates the
+   reorder is the 32-node one the un-reordered graph made), so the Q8_1 decision -- and the quantizer bytes the
+   matmul reads -- is the pre-move one even when the hub declines.
+3. **A census that runs in `graph_optimize` must NOT dedupe by name.**  `NORM_HUB ORDER` prints per graph build, and
+   the first build happens before the common logger is installed, so a `std::set` dedupe swallows the whole first
+   graph's 29 lines and reads 0.  Count unique names in the grep instead; the matcher-side censuses (`NORM_HUB FUSE`,
+   `NORM4 FUSE`, `VNORM FOLD`) print at dispatch, after the logger is up, and may dedupe.
+4. **The r428 V deferral moves the plain V norm to the OTHER side of the Q chain, so the r411 gate's QK count
+   changes meaning.**  Before r428 the rotation moved the plain norm in FRONT of the Q chain, so a gemma4 decode
+   graph armed the Q/K pair with `skip_plain=0` and the `skip_plain=1` path was only reachable with
+   `GGML_CUDA_QK_ROTATE=0`.  The deferral puts it behind, so decode now arms `skip_plain=1` and a decode-inclusive
+   census reads **30 direct (multi-row) + 30 plain (decode)** -- a gate that asserts the old 30 fails on a correct
+   build.  The V-norm fold itself only takes heads of at most 256 columns (one column per thread: the partial square
+   sum is the same product however the compiler contracts it); the 512-wide global heads moved in the last bit and
+   keep their standalone launch, and the fold's value must pass an empty `asm` before the F16 cache cast or the
+   compiler folds the product into the conversion and rounds once where the standalone path rounds twice.
+5. **A two-process arm on a MoE model is not deterministic until `MOE_EXPERT_HEATMAP=load` is pinned** -- the
+   `GREEDY-PURITY.md` §89 rule, and it bit the r428 gate: the sidecar is written at exit, so a `--record` run
+   re-seeds the arena the compare run then reads, the residency selects a different MoE kernel set, and the
+   "exact-fallback" prefill-logit point read **0.001035** mean KLD once on `-sm tensor` and 0.000000 on every
+   re-run.  Every arm of `gate-gemma4-decode-fusions.sh` now pins it (the KLD arm through
+   `gate-prefill-logits.sh --pin`); an unpinned arm is a coin flip, not a measurement.
+6. **Scope: one-token graphs only.**  All three fusions require a single row, so a `-np N` batched decode is a
+   multi-row graph and they do not fire: `llama-batched-bench` reads +11.0 % at B=1, +3.3 % at B=4 and +0.3 % at B=8
+   (gemma-4-26B-A4B Q8_0, one card), and prefill is unchanged by construction (the exact-fallback prefill-logit
+   point is 0.000000 on both splits).  Quote the single-stream number, never "decode" unqualified.
+7. **gfx1151 is bit-identical too, so it is in the default set.**  The contributor gated the arch defaults to the
+   two arches they had compared (RDNA3_0, RDNA4) on the correct argument that the contraction is decided per kernel
+   and per device pass.  gfx1151 compared 0 mismatches here and measures +3.2 % tg128, so RDNA3_5 joined the
+   default; RDNA2/CDNA and the non-AMD backends stay off until someone compares them, and `=1` is the escape hatch.

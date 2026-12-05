@@ -838,12 +838,34 @@ patch in the PR — a MoE down fold reading a per-expert scale through the exper
 `a38695013` moved that scale onto the matmul operand, so the fold already arms on all 30 layers and the matcher's shape no
 longer exists (`INVARIANTS.md` r411 fact 4).
 
-**Gate** `gate-lora-fusion.sh`, `gate-fusion-alias-copy.sh`, `gate-fused-probe-splits.sh`, `gate-gdn-epi.sh`,
-`gate-norm-rows-alias.sh`, `gate-glu-inplace.sh`, `gate-gemma4-decode-fusions.sh` (the r411 pair: census in both graph
-classes and both splits, the kill switches, text on MoE/dense/control, prefill-logit exact-fallback per split).
+**r428 (PR #402, co-author @briansp2020): three more gemma4 decode fusions, all one-token graphs and all
+bit-identical.**  (a) `rms_norm_hub_f32` (`norm.cu`) runs the attention tail as ONE launch: the post-attention
+norm + residual `h = rms(a)*w0 + r`, the router input `(rms(h)*scale)*s`, and the two FFN input norms
+`rms(h)*w1` / `rms(h)*w2` with their Q8_1 rows.  The two FFN norms sit past the router and the expert chain, so a
+new `graph_optimize` pass (`NORM_HUB ORDER`) rotates those two pairs directly behind the router MUL -- only when
+every consumer sat within the 32 nodes behind its old place -- and `norm_q8_1_match` keeps a 128-node window for a
+moved pair so the Q8_1 decision (and the quantizer bytes the matmul reads) is the one the un-reordered graph made.
+`GGML_CUDA_FUSE_NORM_HUB=0` is ONE switch for the reorder and the hub.  (b) The plain V norm between the V and K
+projections is deferred behind the Q chain like the Hadamard rotations (`GGML_CUDA_QK_DEFER_PLAIN`), so V, K and Q
+project in one row-concat launch, and the pair launch normalizes the raw V row itself for heads of at most 256
+columns -- one column per thread, so the partial square sum is one product -- writing both the norm's output and
+the cache row (`GGML_CUDA_QK_PAIR_VNORM`; the 512-wide global heads moved in the last bit and keep their launch,
+and the fold is a TEMPLATE value so a non-fold pair launch is instruction-for-instruction stock's).  (c)
+`rms_norm3_f32` also runs the NEXT layer's input norm and its Q8_1 rows for one row (`GGML_CUDA_FUSE_NORM4`).
+**Defaults**: on for RDNA3_0, RDNA3_5 and RDNA4 -- the arches whose fused launches were byte-compared against the
+launches they replace, with the contributor's test-only per-call patch (0 mismatches on gfx1100/gfx1151/gfx1201)
+-- `=1` every arch, `=0` off; RDNA2/CDNA and the non-AMD backends stay off because nobody has compared a last-bit
+contraction there.  Measured r428: tg128 **+13.0 %** gfx1201, **+15.7 %** gfx1100, **+3.2 %** gfx1151, pp512 flat,
+**698 -> 499** launches/token; 1-token graphs only, so a batched (`-np 4/8`) decode sees +3.3 % / +0.3 %.  See
+`benchmarks/2026-12-04-gemma4-decode2-fusions.md`.
 
-**Credit** @Nyshone (the Q8_1 MUL fusion's view-aware reader count), @briansp2020 (the gemma4 decode fusions, PR #396 —
-`Co-authored-by` in this block's message).
+**Gate** `gate-lora-fusion.sh`, `gate-fusion-alias-copy.sh`, `gate-fused-probe-splits.sh`, `gate-gdn-epi.sh`,
+`gate-norm-rows-alias.sh`, `gate-glu-inplace.sh`, `gate-gemma4-decode-fusions.sh` (the r411 pair AND the r428
+three: every census fires and covers the same layers, each of the six switches prints nothing, eight text arms
+per split read one hash, the dense/control arms stay inert, and the prefill-logit exact-fallback per split).
+
+**Credit** @Nyshone (the Q8_1 MUL fusion's view-aware reader count), @briansp2020 (the gemma4 decode fusions, PR
+#396 and PR #402 -- `Co-authored-by` in this block's message).
 
 ### `0012` — F5 · the model/loader/graph/context seams
 *+17289 / −84 · 168 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*

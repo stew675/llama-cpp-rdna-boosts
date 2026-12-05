@@ -1,6 +1,16 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r424` (2026-12-04).**
+**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r428` (2026-12-04).**
+r428 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`bfcbe3ff5998f6036ceac914e21b045abd82718a`, default tip `96265d6dd`, base `81a22ceb7`): re-cut because block `0011`
+was amended (PR #402, three more gemma4 decode fusions) and its `ggml-cuda.cu` hunks share this artifact's file --
+the artifact still applied strictly with only context moving, and the cut is regenerated against the new tree.
+sha256 `2d6dc7e904f05b7019b16c406b43efdd4ae80853a28753d004af4f4ca8e6d450`; producing tree
+`82e90c3df80426514d6bbd5ab6fe03cab9dc9de6` alone and `0f379c5324a56301808d864c265830511ab91583` cumulative with
+`0101` (both re-verified by `scripts/validate-set.sh` check 8).  **Gate 47 (build) PASS on this cut** --
+`gate-optional-build.sh` compiled the cumulative tree `0f379c532` (`all` target, 463 s); `0101`'s own
+`gate-mixed-kv.sh` needs a build configured with the mixed FA pairs and is run separately.  r424 (18 official
+blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 r424 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `7e6c4de5edbc080c935ba50b3094b1a198f4260c`, default tip `d3f15dad0`, base `81a22ceb7`): mechanical re-cut at the new
 default tree -- r424 is the Meta backend's view-slot identity (issue #430) in `src/llama-context{,.h}`,

@@ -19,6 +19,54 @@ otherwise look its day up in the index.
 
 
 
+## 261204.014 (r428) -- three more gemma4 decode fusions from PR #402: the attention tail, the V path and the next layer's input norm, each as one launch (block `0011`)
+
+**The contribution.**  PR #402 (@briansp2020) adds three default-on, bit-identical, one-token-graph fusions on
+top of #396 (r411): (1) `rms_norm_hub_f32` runs the post-attention norm + residual, the router input and the two
+FFN input norms with their Q8_1 rows as ONE launch, with a `graph_optimize` reorder that moves those two FFN
+norms behind the router MUL so the matcher can see them; (2) the plain V norm is deferred behind the Q chain so
+V, K and Q project in one row-concat launch, and the pair launch itself normalizes the raw V row for heads of at
+most 256 columns and writes both the norm's output and the cache row; (3) `rms_norm3_f32` also runs the NEXT
+layer's input norm and its Q8_1 rows for one row.  Folded into block `0011` as an amendment; the contributor
+keeps the block's `Co-authored-by:` trailer and a `CONTRIBUTORS.md` row.
+
+**The review found the PR accurate on every claim it made, and short of the delivery's own bar in one place.**
+Re-measured here at r428, on the stock r427 build and the PR build: tg128 **+13.0 %** gfx1201 (131.08 -> 148.15),
+**+15.7 %** gfx1100 (168.99 -> 195.59), **+3.2 %** gfx1151 (52.61 -> 54.31), pp512 flat everywhere, **698 -> 499
+kernel launches per token**; the contributor's own gfx1100 +9.0 % / R9700 +7.4 % are conservative (their model is
+MXFP4, ours QAT Q4_K_XL).  Exactness: the contributor's test-only per-call byte compare reads **0 mismatches** on
+all three arches (hub 667 / norm4 667 / vfold 575 calls on gfx1201 at 30 k tokens; 203/203/175 at 3.5 k on
+gfx1100 and gfx1151, and 203/203 with a q8_0 cache), and text is byte-identical across default / switches-off /
+each switch on the MoE gemma4 (both splits), a dense gemma4, a non-gemma4 control, a q8_0 cache and the MTP head.
+**What was missing: not one non-vacuity census and no gate arm** -- a bit-identical fusion that stops firing
+reads the same text as one that runs, which is the r411 (`GREEDY-PURITY.md` §116) lesson.  Added here: `NORM_HUB
+ORDER` (the reorder, per graph build, deliberately NOT deduped because its first graph predates the common
+logger) + `NORM_HUB FUSE`, `NORM4 FUSE`, `VNORM FOLD` (under the existing `QK_PAIR_CENSUS`), and the gate arms
+that fire them, stand each of the four switches down, compare eight text arms per split, and keep the dense and
+control arms inert.
+
+**One default changed on this box's own measurement.**  The contributor gated the arch defaults to the two arches
+they had bit-compared (RDNA3_0, RDNA4).  gfx1151 was bit-compared here with their test patch (0 mismatches) and
+measures +3.2 %, so **RDNA3_5 joins the default set**; RDNA2/CDNA and the non-AMD backends stay off (`=1` is the
+escape hatch, `=0` the kill switch), because a contraction difference there is a last-bit answer change and nobody
+has compared it.  The contributor's reasoning stands for the arches it excludes.
+
+**The gate owns its own flake now.**  The first extended run read `0.001035` mean KLD on the `-sm tensor`
+prefill-logit point and 0.000000 on a re-run: the MoE expert heat-map sidecar is WRITTEN at exit, so an unpinned
+two-process arm re-seeds a different arena and selects a different MoE kernel set (`GREEDY-PURITY.md` §89).  Every
+arm of `gate-gemma4-decode-fusions.sh` now pins `MOE_EXPERT_HEATMAP=load` (the KLD arm through
+`gate-prefill-logits.sh --pin`), and the gate's own header records why.
+
+**Also in this release.**  The rung/file-set reconciliation reads 0 loss / 0 gone / 0 shrunk and 7 new (the six
+env vars and the block's new content); `validate-set.sh`, the Windows portability scan, `check-credit.sh` (32
+handles / 70 rows / 0 debt), `check-shlib-symbols.sh` (16/16), `check-gen-docs.sh`, `gate-prefill-logits.sh`
+(0.000000) and the extended `gate-gemma4-decode-fusions.sh` (27 PASS) are green, and the prefill-logit gate also
+carries the pin.  Both optional artifacts were re-cut onto the new default tree (`0100` 82e90c3df, `0101`
+3977e1559, cumulative 0f379c532) and `gate-optional-build.sh` compiles the cumulative tree.  The honest scope:
+the fusions are ONE-token graphs, so a batched decode (`-np 4/8`) is a multi-row graph and sees +3.3 % / +0.3 %
+(`llama-batched-bench`), never the single-stream number.  Record:
+[`benchmarks/2026-12-04-gemma4-decode2-fusions.md`](benchmarks/2026-12-04-gemma4-decode2-fusions.md).
+
 ## 261204.013 (r427) -- published: tag `v18-81a22ceb7-r427`, both CI workflows green, the fork branch at `bdee3b5b4`, the six image tags on one digest, and issue #420 answered and closed
 
 The r427 release commit `8bab87e5` was tagged `v18-81a22ceb7-r427` (annotated) and pushed; both of the tag's

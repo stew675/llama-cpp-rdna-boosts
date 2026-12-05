@@ -1044,11 +1044,14 @@ It is default-on because it is a fix, and it costs nothing where the problem doe
 allocation is ordinary VRAM on gfx1201 + Linux). This section exists only because the two catalogues share section
 numbers; it carries no end-user variable.
 
-## 39. (pointer) `GGML_CUDA_FUSE_NORM3`, `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN` — kill switches, not end-user variables
+## 39. (pointer) the gemma4 decode-fusion kill switches — not end-user variables
 
-Both are catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §39, together with their two census variables
-(`GGML_CUDA_FUSE_NORM3_CENSUS`, `GGML_CUDA_QK_PAIR_CENSUS`): they are the A/B and bisect arms of the two default-on
-gemma4 decode fusions (block `0011`, r411), and they exist only to turn a beneficial default **off**.  There is no
+`GGML_CUDA_FUSE_NORM3`, `GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN` (r411) and `GGML_CUDA_FUSE_NORM_HUB`,
+`GGML_CUDA_QK_DEFER_PLAIN`, `GGML_CUDA_QK_PAIR_VNORM`, `GGML_CUDA_FUSE_NORM4` (r428) are catalogued in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §39, together with their census variables (`GGML_CUDA_FUSE_NORM3_CENSUS`,
+`GGML_CUDA_QK_PAIR_CENSUS`, `GGML_CUDA_FUSE_NORM_HUB_CENSUS`, `GGML_CUDA_FUSE_NORM4_CENSUS`): they are the A/B and
+bisect arms of the default-on gemma4 decode fusions (block `0011`), and they exist only to turn a beneficial default
+**off** (or to force the r428 ones **on** on an arch whose last-bit contraction nobody has compared).  There is no
 end-user variable here — the fusions are on, they are bit-identical to the launches they replace, and a consumer never
 needs to set either.  This section exists only because the two catalogues share section numbers.
 
