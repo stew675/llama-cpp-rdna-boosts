@@ -70,13 +70,19 @@ jobs:
       - name: Assemble release assets
         run: |
           set -euo pipefail
-          tar czf patches.tar.gz patches/
+          # The tarball and the checksum list must describe the SAME set.  It shipped `patches/` only while
+          # SHA256SUMS also listed `optional/*/01xx-*.patch`, so `sha256sum -c SHA256SUMS` on an extracted
+          # tarball reported two "No such file" failures and a consumer read that as a broken release
+          # (found at r434; the optional artifacts are part of the set a consumer may apply).
+          tar czf patches.tar.gz patches/ optional/
           files=( rdna-boosts-all.patch release.json patches/*.patch )
           opt=( optional/*/01[0-9][0-9]-*.patch )
           [ -e "${opt[0]}" ] && files+=( "${opt[@]}" )
           sha256sum "${files[@]}" > SHA256SUMS
           echo "=== SHA256SUMS ==="
           cat SHA256SUMS
+          # self-check: every listed file must be readable, so a listed-but-unpacked artifact fails HERE
+          sha256sum -c SHA256SUMS
 
       - name: Create or update the GitHub Release
         env:
@@ -95,7 +101,15 @@ jobs:
           # The official range is DERIVED from the count, never written by hand: it was hardcoded `0000-0015`
           # and stayed that way through r356-r374 (blocks 0016/0017 shipped while the release note said otherwise).
           last_block=$(printf '%04d' "$((N_BLOCKS - 1))")
-          notes="llama.cpp fork point \`${BASE}\`, canonical tree \`${TREE}\`, ${N_DEFAULT} default patches: ${N_BLOCKS} official blocks \`0000-${last_block}\` (a \`v${N_BLOCKS}\` release) plus the temporary block \`0300\`.
+          # The temporary blocks are DERIVED, never hand-written: the note said "the temporary block `0300`" for
+          # fourteen releases after `0301` joined the default apply at r420, which made the note disagree with
+          # N_DEFAULT (found at r434).
+          tmp_blocks=""
+          for f in patches/03[0-9][0-9]-*.patch; do
+            tmp_blocks="${tmp_blocks}\`$(basename "$f" | cut -c1-4)\` "
+          done
+          tmp_blocks="${tmp_blocks% }"
+          notes="llama.cpp fork point \`${BASE}\`, canonical tree \`${TREE}\`, ${N_DEFAULT} default patches: ${N_BLOCKS} official blocks \`0000-${last_block}\` (a \`v${N_BLOCKS}\` release) plus the temporary block(s) ${tmp_blocks}.
 
           Apply with \`scripts/apply-all.sh\` on a fresh llama.cpp checkout at \`${BASE}\`; verify the artifacts against \`SHA256SUMS\`.  ${N_OPTIONAL} optional artifacts (\`optional/*/01xx-*.patch\`) are NOT in the default tree -- \`--include-optional\` applies them; they are not covered by the release gates.
 

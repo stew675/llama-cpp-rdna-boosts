@@ -110,6 +110,19 @@ reporter's shape: with `-ngl`/`-c` unset at the same ceiling the fit projects 43
 changes nothing.  Fixing it means exposing per-tensor residency to `common/fit.cpp`, which is a design change, not a
 rider on a bug fix.
 
+**Found and fixed while publishing (`.github/workflows/release.yml`).**  Two defects in the release packaging, both
+older than this release and neither visible in CI's own green:
+(a) `patches.tar.gz` carried `patches/` only while `SHA256SUMS` also listed `optional/*/01xx-*.patch`, so a
+consumer's `sha256sum -c SHA256SUMS` on an extracted tarball reported two "No such file" failures, i.e. a broken
+release by the only check it ships; the tarball now carries `optional/` and the assemble step verifies its own
+`SHA256SUMS` before the upload, so a listed-but-unpacked artifact fails the release instead of the consumer;
+(b) the release note's block line was hand-written and still said "plus the temporary block `0300`" fourteen releases
+after `0301` joined the default apply (at r420), which made the note disagree with `N_DEFAULT`; the temporary blocks
+are derived from `patches/03xx-*.patch` now.  r434's own assets were regenerated with the fixed recipe and re-uploaded
+(`patches.tar.gz`, `SHA256SUMS`) and its note corrected, then re-verified from a fresh download: 24/24 checksums OK
+and every patch's sha256 equal to `release.json`'s recorded value.  The workflow fix itself takes effect on the next
+tag (a tag's workflow is read from the tagged tree).
+
 **Closed.**  The reporter was answered on the issue with the numbers above (including the `-lzm auto` caveat)
 once r434 was tagged and the fork branch re-pushed, and #435 was closed as completed.
 
