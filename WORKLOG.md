@@ -17,7 +17,7 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
-## 261205.004 (no release) -- `host-memory-unification` U1: the loader's async UPLOAD is what costs a staged decode 28 %, not the shape of its pages; and issue #434's diff is staged as a `beta/` candidate
+## 261205.005 (no release) -- `host-memory-unification` U1: the loader's async UPLOAD is what costs a staged decode 28 %, not the shape of its pages; and issue #434's diff is staged as a `beta/` candidate
 
 **The campaign's deciding experiment was built and answered.**  The r421 seed arm (`LLAMA_LOAD_ANON_MLOCK`, block
 `0012`) changed two things at once — the loader's staging pages *and* it dropped the async-upload ring — and the
