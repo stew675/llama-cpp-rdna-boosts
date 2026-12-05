@@ -11,16 +11,33 @@ variable left is the *disk → RAM transport*.
 **Status: OPEN (new, 2026-12-03).**  Nothing implemented, nothing in `patches/`, no block proposed, no `TODO`
 handle taken.  Its `-wip` numbering is its own track (`AGENTS.md` → *Revisions*).
 
+> **U1 is ANSWERED (2026-12-05, [`PROGRESS.md`](PROGRESS.md) 261205.001).**  Own the pages AND keep the async
+> upload **works in the shipping windowed configuration (`-lm dio`): 15.1 t/s, the healthy rate, with a 3.30 s
+> load against the no-ring arm's 4.35 s** — and it does **not** work under a buffered `-lm none` read, where every
+> async shape reads 10.8-10.9 and only *blocking* uploads recover 15.1.  The variable that separates the two is the
+> **provenance of the slot page**: a CPU-written page used as the source of an asynchronous H2D copy keeps the
+> penalty (`-lm dio` + a userspace bounce into the same registered slot reads 12.2, against 15.1 when the device
+> wrote it).  So §0's attribution to "the loader's host staging allocation" is **wrong** — the shape is a real
+> second axis (driver pool 10.9 < pageable 13.1 < owned 15.1 under `-lm dio`) but the *first* axis is the
+> submission/`pread` shape.  U1's promotion candidate is therefore narrow and specific: a block-`0012` amendment
+> enabling `LLAMA_LOAD_RING=owned` for the windowed `-lm dio` path only (maintainer's decision).
+
 ---
 
 ## 0. Why this exists (the measurement it grew out of)
 
 The `adaptive-kv-stream-comparison` campaign found that its staged-window decode win (24.7 t/s against 15.3) was
 destroyed in the load modes that pair with the model being read into host buffers rather than mapped (16.5 t/s),
-and that the *entire* difference was the loader's host staging allocation — not the ring, not the attention read,
-not the load mode as a name.  With a 40-line arm (`LLAMA_LOAD_ANON_MLOCK`, in
+and that the *entire* difference was attributed to the loader's host staging allocation — not the ring, not the
+attention read, not the load mode as a name.  With a 40-line arm (`LLAMA_LOAD_ANON_MLOCK`, in
 `archive/work/adaptive-kv-stream-comparison`'s fork tip) every load mode reads 24.7 t/s and the copy engine's overlap with
 compute returns from 62.7 % to 86.5 %.
+
+**That arm changed TWO things at once** (the staging pages *and* it dropped the async-upload ring, because the ring
+was allocated from the driver's pool).  [`PROGRESS.md`](PROGRESS.md) 261205.001 separates them, and only one of the
+two is the defect: **the async submission over a CPU-written host page**, not the allocation's shape.  Read that
+entry before acting on any of the numbers below; §0's attribution stands corrected there and the campaign's design
+(U3-U5) keeps its other reasons but not this one.
 
 Read, in this order, and do not re-derive:
 
@@ -88,8 +105,8 @@ So the pattern already exists **four times** under three names; the campaign is 
 
 | # | item | why it is first/later | gate / evidence it needs |
 |---|---|---|---|
-| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | the §S3.9 matrix re-run in every load mode (24.7 expected) + the `overlap.py` point (≥ 86 %) + a text-hash identity across modes |
-| **U2** | **Load wall-time**: each shape on a 17.5 GB read, `llama-bench`-free (time the loader), 2 runs | the arm's known cost; a shape that fixes decode and doubles load may still be the right trade *if measured* | seconds per shape per mode, recorded |
+| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | **DONE 2026-12-05 — PASSES under `-lm dio` (15.1 t/s, load 3.30 s against 4.35 s with no ring), FAILS under buffered `-lm none` (10.9); the separating variable is the slot page's provenance** (`PROGRESS.md` 261205.001) |
+| **U2** | **Load wall-time**: each shape on a 17.5 GB read, `llama-bench`-free (time the loader), 2 runs | the arm's known cost; a shape that fixes decode and doubles load may still be the right trade *if measured* | **`-lm dio` measured 3x each:** owned 3.30, pool 3.33, pageable 3.88, blocking 3.89, no-ring 4.35, `mmap` 1.91 s.  Buffered (`-lm none`) per shape still owed (`PROGRESS.md` 261205.001 owed item 3) |
 | **U3** | **The allocator itself** (API + one implementation), with the two existing in-tree users migrated first (pool mirror, stage mirror) — they are the reference behaviour | migrating our own two users proves the API before it touches the loader | text identity + the owning blocks' gates (`gate-kv-residency.sh`, the campaign's exactness arms) |
 | **U4** | **`ggml_backend_cuda_host_buffer_type`** (the model's `ROCm_Host` tensors) | `LLAMA_DEVICE_INPUT=1` shows the 682 MiB input buffer is *not* the load-mode lever, so this is about consistency and cost, not about the 50 % | `gate-prefill-logits.sh`, same-seed text, and the MTP four axes if it moves placement |
 | **U5** | **The lazy reader** (`--lazy-mode`, `mlock_ranges`, the `-lme` hole) | the biggest surface and the least measured; it owns residency decisions the others do not | `gate-host-read-transport.sh` (`mlock-hole`/`mlock-nohole`), `gate-lora-fusion.sh`-style text identity, the lazy-mode arms of `s3/README.md`'s recipe |
@@ -122,18 +139,31 @@ at the seed/`-n 64` used throughout §S3.9) and, where a kernel sees different d
 ## 5. What "done" looks like
 
 1. Every host allocation in the delivery goes through **one** documented API, and the census check (U6) holds.
-2. Every load mode reads the same rate on the staged-window A/B (the §S3.9 matrix), with the async upload **kept**.
+2. Every load mode reads the same rate on the staged-window A/B (the §S3.9 matrix), with the async upload **kept**
+   — the U1 result says this is achievable for `-lm dio` and that a buffered mode must either block its uploads or
+   accept the loss; the delivery must not ship a mode that silently reads 28 % slower.
 3. The load wall-time per shape is recorded, and the delivery's default is the shape that wins the trade.
 4. Each migrated site carries its own gate line, and any site that did **not** migrate has its reason written
    where the site is (the KV spill is the precedent).
 5. A `DIAGNOSTIC.md`/`ENVIRONMENT.md` row for anything the shape exposes, with its default and class.
 
+**Not a done criterion any more:** "the shape is why the staged decode moves" — measured false on 2026-12-05
+(`PROGRESS.md` 261205.001).  One allocator is still worth having (load cost, one census, one place to lock and
+release), but it is not the defect's fix and must not be sold as one.
+
 ## 6. Hazards already known (do not re-learn them)
 
+* **A CPU-written host page used as the source of an asynchronous H2D copy is itself a lever** (measured
+  2026-12-05, `PROGRESS.md` 261205.001): under `-lm dio` an owned registered ring reads 15.1 t/s when the device
+  wrote the slot and 12.2 when a userspace `memcpy` did, with no other difference.  A **buffered** `pread` makes
+  the kernel write every slot page, which is why `-lm none` is at the saturated end (10.8-10.9) for every host
+  shape while `dio` orders them 10.9 (driver pool) < 13.1 (pageable) < 15.1 (owned).  Any arm that changes the
+  read path and the allocation path at once (the r421 seed did) cannot attribute its result to either.
 * **The cause is not named.**  Every HIP API and driver-ioctl call *count* is identical between the healthy and
   the crippled process (`PROGRESS.md` §S3.8), and this box exposes no KFD `evicted_ms`, so the mechanism below
-  the call line is open.  A unification argument should keep looking for it; do not let a working lever stop the
-  search (`AGENTS.md` rule 13 is the same rule).
+  the call line is open — now open one level down (page provenance), which is progress, not an answer.  A
+  unification argument should keep looking for it; do not let a working lever stop the search (`AGENTS.md` rule 13
+  is the same rule).
 * **`hipHostRegister` is not a pin** on ROCm (rocm-systems #14771 — a registered range is a GUP/userptr BO), so
   "owned + registered" is not the same as "locked": the shape needs `mlock` too, and `src/llama-expert-gtt.cpp`
   records the same finding from an earlier probe.

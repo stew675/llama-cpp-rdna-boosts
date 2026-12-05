@@ -1,0 +1,144 @@
+# `host-memory-unification` — dated progress record
+
+The campaign's scope, rung order and hazards are in [`README.md`](README.md).  This file is the dated record
+(newest first) of what was actually built and measured.  Nothing here is in `patches/`; every arm is a wip arm on
+its own fork branch (see *Branches* below).
+
+Revision track: `-wip`, its own (`AGENTS.md` → *Revisions*).  A delivery revision is only taken when this lands in
+`patches/`, which is a block decision and is asked, never assumed.
+
+## 261205.001 (r433-wip) — U1 built: the async-upload ring on pages WE own. **It passes under `-lm dio` and fails under `-lm none`, and the difference is the SLOT PAGE'S PROVENANCE, not its shape**
+
+### What was built
+
+The r421 seed arm (`LLAMA_LOAD_ANON_MLOCK`, block `0012`) proves *"own the pages, upload synchronously"* — it
+drops the loader's async-upload ring because the ring came from the driver's pinned pool, which is the shape the
+arm exists to avoid.  U1's question was the one the seed leaves open: *"own the pages AND keep the async upload"*.
+If that keeps the healthy decode, one host allocator is real; if it does not, the registration itself is poison.
+
+The design is **the shape is a buffer type, not a new allocation API** (the delivery already expresses "where does
+this memory live" that way):
+
+```
+ggml-backend.h
+    enum ggml_backend_host_shape { GGML_BACKEND_HOST_SHAPE_DRIVER, GGML_BACKEND_HOST_SHAPE_OWNED };
+    ggml_backend_dev_host_buffer_type_shape(dev, shape)   // one policy entry point
+    ggml_backend_dev_host_buffer_type_owned(dev)          // == shape(dev, OWNED)
+ggml-backend-impl.h
+    /* (optional) */ ggml_backend_buffer_type_t (*get_host_buffer_type_owned)(ggml_backend_dev_t dev);
+ggml-cuda.cu
+    ROCm_HostOwned: anon mmap + MADV_HUGEPAGE + mlock + cudaHostRegister(Portable|Mapped), per device,
+                   wrapped in `ggml_backend_cpu_buffer_from_ptr` exactly like `ROCm_Host`, freed by
+                   cudaHostUnregister + munlock + munmap.  POSIX only (Windows answers NULL).
+                   An allocation whose `cudaHostGetDevicePointer` ALIAS differs from the host pointer is REFUSED
+                   (this type publishes one address; a second one must not appear silently).
+src/llama-model-loader.cpp
+    LLAMA_LOAD_RING = off | pool | owned | pageable | sync | syncstream | bounced | spare   (wip arm)
+```
+
+`DRIVER` is `get_host_buffer_type` (today's shape) and `OWNED` is the new one, so a backend without it answers NULL
+and the caller keeps today's path.  The default is **today's shipped behaviour in both directions**: `off` when
+`LLAMA_LOAD_ANON_MLOCK` is on (which a windowed run implies), `pool` otherwise.
+
+The `LLAMA_LOAD_RING` values past `owned` are the *diagnostic* arms this session needed to tell the candidate
+mechanisms apart, and they are the reason the result below is readable at all:
+
+| arm | reads into | uploads with | isolates |
+|---|---|---|---|
+| `off` | whole-tensor staging | blocking `ggml_backend_tensor_set` | the r421 seed (no ring) |
+| `pool` | driver-pool slot | `set_tensor_async` + event | the shipped pre-r421 ring |
+| `owned` | our anon+mlock+registered slot | `set_tensor_async` + event | **U1** |
+| `pageable` | `malloc` slot | `set_tensor_async` + event | pages vs transport |
+| `sync` | our owned slot | **blocking** per chunk | asynchronous submission vs everything else |
+| `syncstream` | our owned slot | async, waited **immediately** | the API's asynchrony vs its overlap |
+| `bounced` | our owned slot, **CPU-copied** into it | async | the slot page's **provenance** (CPU-written vs device-written) |
+| `spare` | driver-pool ring built and **freed unused** | nothing | the ring's construction vs its copies |
+
+### The measurement (the §4 recipe; one arm per process, never two at once)
+
+Dense 27B `Qwen3.8-27B-UD-Q4_K_XL`, `prose12.txt` (63 015 tokens), `--kv-window 8192`, `-n 64`, `-ub/-b 1024`,
+`HIP_VISIBLE_DEVICES=0` (one R9700, gfx1201, PCIe 5.0 **x8** on this box), greedy, no `-lv` on a rate arm.
+**Text `sha=b9fb42a81e6f` (246 chars) in every arm below** — a loader change alters which bytes reach the GPU, so
+this is the arm that says it altered none.
+
+| `-lm` | ring pages | upload | decode t/s | run 2 |
+|---|---|---|---:|---:|
+| `mmap` | — (no ring) | — | **15.1** | 15.1 |
+| `none` | — (`off`) | blocking, whole tensor | **15.1** | 15.1 |
+| `none` | driver pool | async | 10.8 | 10.9 |
+| `none` | **owned** | async | **10.9** | 10.9 |
+| `none` | pageable | async | 10.8 | |
+| `none` | owned, 64 MiB slots (`LLAMA_LOAD_STAGE_MB=64`) | async | 10.8 | |
+| `none` | owned | blocking per chunk | **15.1** | |
+| `none` | owned | async, waited immediately | 10.9 | |
+| `none` | driver pool built+freed, unused (`spare`) | — | **15.1** | |
+| `dio` | — (`off`) | blocking, whole tensor | **15.1** | |
+| `dio` | **owned** | async | **15.1** | |
+| `dio` | owned | blocking per chunk | **15.1** | |
+| `dio` | pageable | async | 13.1 | |
+| `dio` | driver pool | async | 10.9 | |
+| `dio` | owned, **CPU-bounced slot** | async | **12.2** | |
+
+Resident control (no `--kv-window`, so no stage at all): `-lm none` + async pool ring **27.6**, `-lm none` + no
+ring **27.7**.  So the penalty needs the staged window; with the KV resident the load shape does not matter, which
+reproduces the archive's stage-off 2x2 (`PROGRESS.md` §S3.8: 539.8 vs 539.7 ms).
+
+### What it says
+
+1. **U1 PASSES in the shipping windowed configuration (`-lm dio`).**  Owned + async reads **15.1**, the same as
+   the seed arm and `mmap`, while the driver's pool reads 10.9 and a pageable ring 13.1.  So "own the pages AND
+   keep the async upload" is real, and one host allocator is not refuted.
+2. **It FAILS under a buffered read (`-lm none`).**  There, every async shape reads 10.8-10.9 — driver pool,
+   pageable, owned, and owned with 16x larger slots.  Only *blocking* uploads recover the rate (15.1), and so does
+   merely constructing and freeing the ring without using it.  So the trigger under `-lm none` is the asynchronous
+   submission itself, on any pages.
+3. **The variable that separates the two configurations is the slot page's PROVENANCE.**  `dio` + owned + a
+   userspace `memcpy` into the slot (so the CPU, not the device, wrote the pages being DMA'd) reads **12.2** —
+   between healthy and worst, with the same pages, the same `O_DIRECT` read, the same async API, and one extra
+   `memcpy`.  A **buffered `pread` makes the kernel write every slot page**, which is why `-lm none` sits at the
+   saturated end for all three shapes.  This is the campaign's first *named* variable below the call line
+   (README §6 said the cause was unnamed; it is now named one level down: **a CPU-dirtied host page used as the
+   source of an asynchronous H2D copy**).
+4. **The shape is a second, independent axis under `dio`**: device-written slots read 15.1 (owned) against 10.9
+   (driver pool) with pageable at 13.1.  The driver's pinned pool is the worst of the three — which is the one
+   part of the archived §S3.9 conclusion that survives intact.
+5. **Load wall time** (`-lm dio`, 17.5 GB, the `load_s` in the logs; 3 runs each where marked): owned **3.30 /
+   3.30 / 3.30 s**, driver pool 3.33 / 3.33 / 3.37, pageable 3.88 / 3.89, blocking-on-owned 3.89 / 3.90 / 3.89,
+   no ring 4.35 / 4.36 / 4.35, `mmap` 1.91.  So the async ring is worth **~0.6 s** over blocking and **~1.05 s**
+   over no-ring on this box, and the owned shape keeps all of it.
+6. **What the delivery should do with it.**  Today's windowed run implies `LLAMA_LOAD_ANON_MLOCK=1`, i.e. no ring:
+   healthy decode, 4.35 s load.  `LLAMA_LOAD_RING=owned` under `-lm dio` gives the **same 15.1 decode and 3.30 s
+   load** — a free 1.05 s, no decode risk on this configuration.  That is the promotion candidate, and it is a
+   block-`0012` amendment, i.e. the maintainer's decision (README §7).  It must NOT be turned on for a *buffered*
+   `-lm none` run: there it is a 28 % staged-decode loss (item 2).
+7. **Not the lever**: the campaign's §0 sentence attributed the 50 % to "the loader's host staging allocation".
+   The staging *shape* is now measured not to be the cause under either read mode; the r421 seed arm changed two
+   things at once (staging pages AND dropped the ring) and the archive credited the pages.  U3-U5 (the allocator,
+   the `ROCm_Host` tensors, the lazy reader) keep their other reasons — load cost, consistency, one census — but
+   they are not this defect's fix, and README §0/§5 have been corrected to say so.
+
+### What is owed (next session, in order)
+
+1. **Name the mechanism at the driver level**, on the cleanest pair this session produced: `-lm dio` + owned
+   (15.1) against `-lm dio` + bounced (12.2).  One userspace `memcpy` separates them, with no API, page-shape or
+   read-pattern difference — a far better instrument than the archive's `mmap` vs `none` pair.  Tools: the
+   archived `lm/overlap.py` engine-level point (expect the copy engine's hidden fraction to move), `strace -f -e
+   trace=ioctl` over the load, and the KFD per-process dir (which exposes no `evicted_ms` here —
+   `adaptive-kv-stream-comparison/PROGRESS.md` §S3.8).
+2. **The windowed `-lm dio` arms on `fingon` (gfx1100) and `halo` (gfx1151)**, because a shape number is per
+   platform and per link and this box is x8 (the x16 box `radix` exists for comparison).  Kill switch: none needed
+   — the arm is an env var.
+3. **U2 completed for the remaining modes** (a buffered load's wall time per shape; the O_DIRECT numbers above are
+   the ones the shipping windowed config uses).
+4. The `LLAMA_LOAD_RING` string becomes `DIAGNOSTIC.md` §… rows only if the promotion lands; today it is wip-only
+   (`ENVIRONMENT.md`/`DIAGNOSTIC.md` owe nothing while this is not in `patches/`).
+
+### Branches
+
+| what | where |
+|---|---|
+| the wip tree | fork `~/llama.cpp`, branch `wip/host-mem-own-ring` (cut from the r433 `rdna-boosts` tip) |
+| the campaign record | this repo, branch `wip/host-memory-unification` |
+| the harness | [`arms/run-arm.sh`](arms/run-arm.sh) (one arm per process, /proc sampling, rates + text hash + `load_s`) |
+
+Never applied to `patches/` and never to the fork's `rdna-boosts` from here (README §7).
