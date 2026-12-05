@@ -89,6 +89,14 @@ optional trees `c12c70595`/`ada1d1a8d`, `optional_tree 4edb02adf`), `INVARIANTS.
 core dump from the retry).  It happened once here because two arms were started from one tool call; the plain-on-merged
 model arm was re-run alone and read the same hash as the draft-mtp arm.  One GPU, one arm at a time.
 
+**Follow-up found while publishing r435: a re-run of the release workflow fixed the ASSETS but not the NOTE.**
+The "Create or update the GitHub Release" step clobbered the assets on the update path and only passed `--notes` on the
+create path, so the first tag push's body stayed in place after the corrected `release.yml` re-ran — r435 briefly
+carried a tarball that ships `optional/` beside a note that still said "the temporary block `0300`".  The update path
+now runs `gh release edit --title ... --notes "$notes"` too, and this tag's body was corrected by hand with the derived
+text.  A release note is an artifact like the others: a workflow that can rewrite one of them on a re-run has to be able
+to rewrite all of them.
+
 ## 261205.004 (r434) -- issue #435: the GTT store's fit check counted the FILE, so a Qwen4 split's on-demand PLE shard refused a 30 GiB APU; and `MOE_EXPERT_GTT=0` now removes the store's brakes
 
 **The report.**  GitHub issue #435 (`@wouldntyouknow`): Ryzen 9 7940HS / Radeon 780M (**gfx1103**, built from source
