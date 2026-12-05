@@ -2486,3 +2486,29 @@ call site, block `0001` (F1) the `ggml_cuda_rdna3_wave_stall_pad()` helper.  `re
    model-side change), as r428 did for the gemma4 fusions; RDNA2/CDNA and the non-AMD backends stay off (`=1` is the
    escape hatch).  `-sm tensor` cannot be an arm for this model: upstream refuses `LLAMA_SPLIT_MODE_TENSOR` for
    `inkling2_loop`, so the split arms are layer-split (1 GPU and 2 GPUs, text identical).
+
+## r431 (2026-12-04, issue #422 + the issue #423 measurements, release r431, `WORKLOG.md` 261204.017) — a scheduler copy tensor's `data` pointer is PASS state: the staging pipeline's repoint must be undone, and the expert cache hid the omission for a release
+
+1. **`ggml_backend_sched_copy_input` mutates a PERSISTENT tensor for the benefit of ONE pass.**  The pipeline points a
+   split input's copy tensor at its ring slot (`input_cpy->data = pipe_base + off`) so the consumer reads the staged
+   bytes in place.  The copy tensor is cached by the scheduler, keyed by (input, backend, copy slot), and is reused by
+   every later graph -- so the pointer is per-pass state that must be restored, exactly like the Meta staging path's
+   redirect restore.  `sched_pipe_unrepoint()` puts back the recorded pointer once the split's compute is ENQUEUED (the
+   launcher has read it, and a captured graph is never repointed: the repoint is gated on the capture-safe width).
+2. **The failure signature is `hipMemcpyAsync: invalid argument`, and its tell is `data` outside the tensor's own
+   buffer.**  With the pointer left in the ring, a later non-staged pass copies the expert table to `ring + expert_off`;
+   once the ring is released at decode that range is not mapped, so the upload is refused (not a segfault, and not a
+   wrong answer).  `ggml_backend_tensor_alloc` asserts placement inside the buffer at allocation, so an out-of-range
+   `data` can only have been written after allocation: the repoint is the only mutation of that field in
+   `ggml-backend.cpp`.
+3. **`pipe_cur` must be `-1` for a split the pipeline does not stage.**  It was only assigned for staged splits, so a
+   serial split read (and could repoint) the buffer a PREVIOUS split had filled.  Both lookups now refuse `-1`.
+4. **The expert cache masks this class of defect, so a gate must run with it OFF.**  With `MOE_EXPERT_CACHE_MIB` armed,
+   the take-over serves the routed op and the whole-table upload never runs; with it explicitly `0` (a documented kill
+   switch) the upload is the only path, and every build up to r430 aborted on the FIRST prefill (35B-A3B Q4_K_M
+   `-ncmoe 20` at `-p 64`, Inkling IQ3_S `-ncmoe 6`).  `gate-host-pool.sh`'s new `cacheoff` arm is the oracle: it must
+   run, must print NO `MoE expert cache (auto)` line (non-vacuity) and must give `ref`'s text byte for byte.  **A kill
+   switch that no gate exercises is a configuration nobody has run.**
+5. **The fix is inert where the transport does not exist**, which is what makes the bit-identity claim cheap: `pipe_on`
+   is false on a CPU-only build and on any backend without the stage slots, and same-seed greedy text is unchanged on
+   single-device, resident-dense and 3-GPU `-sm tensor`/`-sm layer` arms alike (measured pre/post on six arms).
