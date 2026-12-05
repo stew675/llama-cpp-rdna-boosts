@@ -12,6 +12,9 @@
 # WHAT IT CHECKS
 #   HARD  * every `@handle` named in `patches/README.md` has a row in `CONTRIBUTORS.md`;
 #         (a handle may be listed INSIDE a row's own text, which is how the register names people)
+#   HARD  * a row's `landed in` may name a BLOCK (an `NNNN` in backticks), an optional ARTIFACT, a DELIVERY-LEVEL
+#         path (`.devops/`, `.github/`, `scripts/`) or a DELIVERY-LEVEL document (`*.md`); the last two are in no
+#         patch, so their credit form is `register` only (r431, issue #423: a doc contribution)
 #   HARD  * every `landed in` block of a row exists as `patches/NNNN-*.patch`, every artifact exists as
 #         `optional/<dir>/01NN-*.patch`, and every DELIVERY-LEVEL target (`.devops/`, `scripts/`, `.github/`) exists
 #         as a file in this repo -- that form is register-only, because there is no patch commit to trailer (r400,
@@ -114,8 +117,22 @@ while IFS='|' read -r _ c_who c_what c_where c_ev c_credit _; do
             fi
             p="" ;;
         *)
-            blk=$(printf '%s' "$where" | grep -oE '`[0-9]{4}`' | head -1 | tr -d '`')
-            [ -n "$blk" ] || { bad "row $row_no ($name): 'landed in' names no block or artifact"; continue; }
+            # `|| true`: under `pipefail` a row with NO four-digit backtick would otherwise abort the whole check
+            # silently at this assignment instead of being reported (r431).
+            blk=$(printf '%s' "$where" | grep -oE '`[0-9]{4}`' | head -1 | tr -d '`' || true)
+            if [ -z "$blk" ]; then
+                # A DELIVERY-LEVEL DOCUMENT (README.md, COMMUNITY-CONFIG.md, INVARIANTS.md, ...): a contribution
+                # that produced documentation rather than code.  It is in no patch either, so `register` is the
+                # only truthful form -- the same rule as a `.devops/` change (r431, issue #423).  Only when the
+                # row names NO block: a row that says `0000` + "the `docs/build.md` row" is a block row whose
+                # path lives in the APPLIED tree, not here.
+                file=$(printf '%s' "$where" | grep -oE '[A-Za-z0-9._/-]+\.md' | head -1)
+                if [ -n "$file" ] && [ -e "$REPO_DIR/$file" ] && [ "$credit" = register ]; then
+                    p=""
+                    continue
+                fi
+                bad "row $row_no ($name): 'landed in' names no block or artifact"; continue
+            fi
             p=$(patch_for_block "$blk")
             [ -n "$p" ] || { bad "row $row_no ($name): block $blk has no patch in patches/"; continue; } ;;
     esac
