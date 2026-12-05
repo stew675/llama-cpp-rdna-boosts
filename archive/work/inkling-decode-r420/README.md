@@ -1,3 +1,10 @@
+<!-- Archived: the campaign was PROMOTED into blocks 0011 (the three Inkling decode fusions and their kernels),
+     0003 (the two RDNA3_0 mmvq items) and 0001 (the wave-band pad helper) at r430 (PR #429), so the wip/ copy is
+     gone.  The record is here: the contributor's README, the five patches as submitted, and the logs behind their
+     measurements.  The delivery's own numbers and the promotion's changes (the two censuses, the kernel's move to
+     inkling2.cu, <climits>, and the RDNA3_5 depth-mix default) are `WORKLOG.md` 261204.016, `INVARIANTS.md` r430,
+     `DIAGNOSTIC.md` §43 and `scripts/gate-inkling-decode.sh`. -->
+
 # wip/inkling-decode-r420: cuda -- Inkling 2 decode on RDNA3 / RDNA4: the depth mix with its loads up front, the loop controller reading its message in place, the sinks FILL and bias PAD in one launch, Q8_0 two rows per block and a dispatch-stall pad on gfx1100 (bit-identical)
 
 Thank you for taking #417 into r415. Your two notes on it shaped this one:

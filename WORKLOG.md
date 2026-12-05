@@ -21,7 +21,7 @@ otherwise look its day up in the index.
 
 ## 261204.016 (r430) -- PR #429: the Inkling 2 decode set (three bit-identical fusions + two RDNA3_0 launch-shape items) into blocks `0011`/`0003`/`0001` -- +11.2 % gfx1201, +7.3 % gfx1100, +1.5 % gfx1151
 
-**The contribution.**  `@briansp2020` sent five small self-contained patches (`wip/inkling-decode-r420/`): (1)
+**The contribution.**  `@briansp2020` sent five small self-contained patches (`wip/inkling-decode-r420/`, now `archive/work/inkling-decode-r420/`): (1)
 `depth_mix_pre_f32`, the decode depth mix with every lane's loads of all rows issued before any add; (2) the Inkling loop
 controller reading its cross-pass message column in place out of the depth-mix output (folding the `CONT` away); (3) a
 `FILL` followed by an independent right `PAD` (the per-layer zero attention sinks and the padded relative-bias table) as
