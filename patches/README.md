@@ -788,7 +788,7 @@ non-TQ neutrality hash) plus `gate-lora-fusion.sh` and `gate-prefill-logits.sh` 
 
 | lines | file | what it is |
 |---:|---|---|
-| 2167 | `ggml/src/ggml-cuda/hc-mix.cu` | the hyper-connection mix/combine kernels (the residual's [n_embd, hc, n_tokens] layout) |
+| 2374 | `ggml/src/ggml-cuda/hc-mix.cu` | the hyper-connection mix/combine kernels (the residual's [n_embd, hc, n_tokens] layout) |
 | 1237 | `ggml/src/ggml-cuda/indexer-topk.cu` | the lightning indexer's top-k kernels |
 | 1213 | `ggml/src/ggml-cuda/hyperconn.cu` | the hyper-connection chain's building blocks (normalize/inject/scale arms) |
 | 766 | `ggml/src/ggml-cuda/indexer-score.cu` | the indexer's score kernels |
@@ -796,12 +796,34 @@ non-TQ neutrality hash) plus `gate-lora-fusion.sh` and `gate-prefill-logits.sh` 
 | 167 | `ggml/src/ggml-cuda/lightning-indexer.cu` | the indexer's entry/dispatch |
 | 82 | `ggml/src/ggml-cuda/dsv4-hc.cu` | the dsv4 hyper-connection kernel |
 
-**Knobs** `GGML_CUDA_DISABLE_HC_*`/`GGML_CUDA_FUSE_HC_COMBINE_MIX` (the HC fusors), `GGML_CUDA_HC_BLK16_DEBUG`,
-`GGML_CUDA_HC_*_PERSIST`, `GGML_CUDA_DISABLE_IDX_RELU_SUM`, `GGML_CUDA_QSA*`.
+**Knobs** `GGML_CUDA_DISABLE_HC_*`/`GGML_CUDA_FUSE_HC_COMBINE_MIX` (the HC fusors), `GGML_CUDA_HC_UP_PRELOAD`/
+`GGML_CUDA_HC_UP_ROWS`/`GGML_CUDA_HC_UP_FUSE` (the up/collapse path), `GGML_CUDA_HC_UP_CENSUS`,
+`GGML_CUDA_HC_BLK16_DEBUG`, `GGML_CUDA_HC_*_PERSIST`, `GGML_CUDA_DISABLE_IDX_RELU_SUM`, `GGML_CUDA_QSA*`.
 
 **Notes** a hyper-connection fusion must be *equivalent* to the unfused chain per weight class (the hc-down classes
 differ), and the bf16 source cache / device `pool_stack` are shared with block `0001` — a change there owes
-`gate-hc-base-copy.sh`.  **r402 (issue #407): this block owns the conv fold's alloc deps.**  The in-place
+`gate-hc-base-copy.sh`.  **r432 (issue #433, register @mrkucuk): the fused up+collapse path admits the low rank-256
+shape, and the combine→mixer matcher steps over weight VIEWS.**  The quantize-once path, the preloaded up rows and the
+fused `hc_mix_up_collapse_q8` all required a low rank of 320 (`blocks_up == 10`), so Qwen4-35B-A3B (`blocks_up` 8,
+`rpb_up` 8) took the generic `hc_mix_up_silu_dot<8, 8>` plus a separate collapse launch, 81 mixers per decode token.
+`hc_mix_up_collapse_q8` is now templated on `(BPR, MAXI)` and instantiated 8/2 for that shape — its rpb-8 up rows reduce
+one warp per row with `lane = 4*kblock + phase`, which is its own rpb-16 reference blocks' tree, so the gates, the mixed
+row and its Q8_1 are bit-identical — and a new `hc_mix_up_collapse_q8_rows8` holds one `(row, phase)` per thread with the
+butterfly's g-levels in registers (`GGML_CUDA_HC_UP_ROWS=0` takes the templated kernel, `GGML_CUDA_HC_UP_PRELOAD=0` turns
+the shape off).  `ggml_cuda_hc_combine_mix_try_fuse` looked only at `i + 1`, but a post-#31028 GGUF stores
+`[hc_down | hc_inject]` as ONE tensor that `qwen4exp.cpp` slices with two `ggml_view_2d`, so those VIEW nodes sat between
+HC_COMBINE and HC_MIX and only the head mixer fused (1 of 80 per token); it now steps over view/no-op nodes and returns
+`k - i`, so `hc_mix_combine_rms_gamma_q8` serves 79 of 80 (`GGML_CUDA_FUSE_HC_COMBINE_MIX=0` still disables it).  Both
+rows kernels keep the butterfly in registers, so they reproduce `warp_reduce_sum<32>` only in the arms that apply the
+offsets 16,8,4,2,1 (the RDNA DPP arm and the `__shfl_xor` fallback); a `-DGGML_HIP_WARP_REDUCE_UPSTREAM` build now falls
+back to the reference-block emulation, which calls it — a latent gap on the 320 kernel before this change.
+`GGML_CUDA_HC_UP_CENSUS=1` prints one INFO line per (up kernel, `n_tokens`) actually taken: every up kernel is
+bit-identical, so an admission that silently stops matching reads the same text and the census is the only oracle for
+the decision.  Measured interleaved (3 rounds, both kill switches as the control): tg128 **+13.0 %** at depth 0 and **+11.2 %** at
+16384 on gfx1100 (7900 XTX, UD-IQ4_NL, `-ncmoe 39`), **+7.4 % / +7.3 %** on 3× gfx1201 (Q8_0, `-sm tensor`) and
+**+5.4 % / +5.1 %** on gfx1151 (Strix Halo), the matcher being +2.7 %/+1.6 %, +2.4 %/+2.2 % and +1.1 %/+1.1 % of that;
+text byte-identical to the unpatched build in every arm on all three arches and draft acceptance identical to the last
+digit (17/89, same per-position rates), and the `-npl 1,4,8` batched arm +5.3 / +15.3 / +24.5 % TG with prefill flat.  **r402 (issue #407): this block owns the conv fold's alloc deps.**  The in-place
 recurrent-state exception (`gdn_conv_dst_is_state`) is what made the fold fire on qwen4exp, and its pointer comparison
 was being asked BEFORE allocation, where every tensor of a Meta (tensor-split) buffer shares one sentinel pointer — so
 the pre-allocation matcher declined the whole match and the fold registered **no deps at all**.  `gdn_conv_check` /
@@ -811,11 +833,12 @@ SILU the kernel writes, one node after the `SSM_CONV` it elides), a compute-time
 (censused under `GGML_CUDA_CONV_DEBUG`), and the kernel's `state` loses `__restrict__` because a snapshot destination
 may BE that row.
 
-**Gate** `gate-hc-fusions.sh` (all four mix/combine arms against the unfused chain), `gate-hc-base-copy.sh`,
+**Gate** `gate-hc-fusions.sh` (all four mix/combine arms against the unfused chain, plus the up-kernel census arm and
+its `GGML_CUDA_HC_UP_PRELOAD=0` control, graded against the file's own low rank), `gate-hc-base-copy.sh`,
 `gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh` on the QSA shape.
 
 **Credit** @briansp2020 (the qwen4exp hyper-connection chain, sequence parallelism), @jstamagal (the BF16 HC abort
-report).
+report), @mrkucuk (the low-rank-256 up path, the rows8 kernel and the view-stepping combine matcher, issue #433).
 
 ### `0011` — F4 · the fusion extension
 *+4031 / −0 · 17 files · absorbed r382 10 (20 %), 12 (8 %)*

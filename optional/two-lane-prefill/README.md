@@ -1,6 +1,13 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
 **Optional artifact, not part of the delivery.  Optional block `0100`; RE-PORTED onto `r431` (2026-12-04).**
+r432 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`28abd80ee9c95c471284a6da8269950f87ba7558`, base `81a22ceb7`): no re-cut needed -- r432 amends block `0010`
+(`ggml/src/ggml-cuda/hc-mix.cu` and `tests/test-backend-ops.cpp`, the issue #433 hyper-connection work), and this
+artifact's own files are untouched.  The same patch applies **strictly** on the new tree and only the producing tree
+moves: sha256 (unchanged) `dfbb2e89d68bd0f11f7181abfef7b843c22877db2faaf9f0c9d352067ce53103`, producing tree
+`12840d04274761aa4aed7450cb678dbdedfa3a23` alone and `f5d2d671fc06504a7a4c3e420633fa72b5b85527` cumulative with
+`0101` (both re-verified by `scripts/validate-set.sh` check 8; gate 47 rebuilt the cumulative tree on this cut).
 r431 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `97ed70e88fb785471101e1d6ceada2bf51858950`, default tip `46188a79d`, base `81a22ceb7`): this cut needed a **re-port**,
 not a re-cut -- the release amends block `0012` in `ggml/src/ggml-backend.cpp` (the pipeline's staged-repoint

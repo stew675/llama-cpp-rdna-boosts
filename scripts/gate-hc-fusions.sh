@@ -179,7 +179,7 @@ def scan(path):
     """(arch, {tensor: type}) for one GGUF shard."""
     f = open(path, 'rb')
     if f.read(4) != b'GGUF':
-        return None, {}
+        return None, {}, None
     struct.unpack('<I', f.read(4))[0]
     nt, nkv = struct.unpack('<Q', f.read(8))[0], struct.unpack('<Q', f.read(8))[0]
     arch = None
@@ -187,15 +187,18 @@ def scan(path):
         k = s(f); t = struct.unpack('<I', f.read(4))[0]; val = v(f, t)
         if k == 'general.architecture': arch = val
     found = {}
+    up_ne0 = None   # the LOW RANK: hc_attn_up is [hc_lr, hc_dim], so its ne[0] is the mixer's low rank
     for _ in range(nt):
         name = s(f); nd = struct.unpack('<I', f.read(4))[0]
-        struct.unpack('<%dQ' % nd, f.read(8*nd))
+        dims = struct.unpack('<%dQ' % nd, f.read(8*nd))
         tt = struct.unpack('<I', f.read(4))[0]; struct.unpack('<Q', f.read(8))[0]
+        if name == 'blk.0.hc_attn_up.weight' and nd >= 1:
+            up_ne0 = dims[0]
         if name.startswith('blk.0.hc_attn_') and name.endswith('.weight'):
             found[name] = TN.get(tt, str(tt))
-    return arch, found
+    return arch, found, up_ne0
 
-arch, found = scan(sys.argv[1])
+arch, found, up_ne0 = scan(sys.argv[1])
 if arch != 'qwen4exp':
     print('arch=%s (not qwen4exp -- this gate does not apply)' % arch); sys.exit(0)
 if not found:
@@ -206,9 +209,10 @@ if not found:
         for cand in sorted(glob.glob(os.path.join(d, m.group(1) + '-*.gguf'))):
             if cand == sys.argv[1]:
                 continue
-            a2, f2 = scan(cand)
+            a2, f2, u2 = scan(cand)
             if f2:
                 found = f2
+                up_ne0 = u2 if u2 is not None else up_ne0
                 print('(blk.0 tensors read from %s)' % os.path.basename(cand))
                 break
 for k in sorted(found):
@@ -227,6 +231,10 @@ elif di is not None:
     print('class: FUSED-capable mixer (merged hc_attn_down_inject %s, post-#31028 layout)' % di)
 else:
     print('class: unknown (no blk.0 hc_attn_down / hc_attn_down_inject tensor)')
+if up_ne0 is not None:
+    # the mixer's low rank, i.e. what decides WHICH up kernel serves it (r432): 320 = Flash-Next, 256 =
+    # Qwen4-35B-A3B.  The census section below grades against this.
+    print('lowrank: %d' % up_ne0)
 PY
 }
 
@@ -545,6 +553,70 @@ for arm in "${ARMS[@]}"; do
         reported*) warns=$((warns+1));;
     esac
     printf '%-14s %-6s %8s %14s  %s\n' "$name" "$rc" "$chars" "$sha" "$verdict"
+done
+
+# ---- the up kernel's own census (r432, GitHub issue #433) ----------------------------------------
+# Every up kernel this op can pick is BIT-IDENTICAL to the generic silu-dot it replaces -- that is the
+# change's claim -- so no text arm (here, or in the contributor's own 32-case matrix) can see WHICH one
+# ran, and an admission that silently stops matching reads the same text.  These arms are the oracle
+# for the DECISION, not for the numbers, and they make no text claim: the census is `LLAMA_LOG_INFO`,
+# i.e. one notch above common's -lv 3, so the run is `-lv 4` and its stream is not a text stream.
+#   census      GGML_CUDA_HC_UP_CENSUS=1                   the class's own kernel must be named
+#   census_off  + GGML_CUDA_HC_UP_PRELOAD=0                 the kill switch must stand it down
+# The second arm is the non-vacuity control (it proves the line tracks the decision, not a constant).
+# A model whose up rows are neither 256 nor 320 has no expectation here and reports instead.
+LOWRANK="$(types_of "$MODEL" | sed -n 's/^lowrank: //p' | head -1)"
+census_case() { # $1 = arm name, $2 = env prefix
+    local clog="$KEEPOUT/$1.log"
+    # shellcheck disable=SC2086
+    env $2 HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" -c "$CTX" \
+        $EXTRA_ARGS -p "$PROMPT" -n "$NGEN" --seed 42 --temp 0 -lv 4 \
+        --no-display-prompt --single-turn > "$clog" 2>&1
+    echo "$?" > "$KEEPOUT/$1.rc"
+}
+echo
+echo "up kernel census (lowrank ${LOWRANK:-unknown}):"
+census_case census     "GGML_CUDA_HC_UP_CENSUS=1"
+census_case census_off "GGML_CUDA_HC_UP_CENSUS=1 GGML_CUDA_HC_UP_PRELOAD=0"
+for cname in census census_off; do
+    clog="$KEEPOUT/$cname.log"
+    crc="$(cat "$KEEPOUT/$cname.rc" 2>/dev/null || echo 1)"
+    kinds="$(sed -n 's/.*hc up: up=\([a-z0-9-]*\) nt=.*/\1/p' "$clog" | sort -u | tr '\n' ' ')"
+    # what the class owes: 256 = the low-rank-256 admission (rows8, or the reference-block emulation
+    # on a -DGGML_HIP_WARP_REDUCE_UPSTREAM build), 320 = the band path
+    if [ "$cname" = census ]; then
+        case "$LOWRANK" in
+            256) want="lowrank256-" ;;
+            320) want="band320-fused" ;;
+            *)   want="" ;;
+        esac
+        verdict="ok"
+        if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
+        elif [ -z "$kinds" ]; then verdict="FAIL (no 'hc up:' line: the census is not reachable)"
+        elif [ -n "$want" ] && ! printf '%s' "$kinds" | grep -q "$want"; then
+            verdict="FAIL (reads '${kinds% }', expected '$want' for lowrank $LOWRANK: the admission stopped matching)"
+        elif [ -z "$want" ]; then
+            verdict="reported (no expectation for lowrank ${LOWRANK:-unknown})"
+        fi
+    else
+        # the kill switch: the fused shape must be gone.  256 falls to the generic per-token kernel,
+        # 320 to the band kernel without the preloaded rows (both are bit-identical to what they replace)
+        case "$LOWRANK" in
+            256) want="silu-dot-generic" ;;
+            320) want="band320-unfused" ;;
+            *)   want="" ;;
+        esac
+        verdict="ok"
+        if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
+        elif [ -z "$kinds" ]; then verdict="FAIL (no 'hc up:' line in the kill-switch arm)"
+        elif printf '%s' "$kinds" | grep -Eq 'lowrank256-|band320-fused'; then
+            verdict="FAIL (reads '${kinds% }' with GGML_CUDA_HC_UP_PRELOAD=0: the census is not tracking the decision)"
+        elif [ -n "$want" ] && ! printf '%s' "$kinds" | grep -q "$want"; then
+            verdict="FAIL (reads '${kinds% }', expected '$want')"
+        fi
+    fi
+    case "$verdict" in FAIL*) fails=$((fails+1));; reported*) warns=$((warns+1));; esac
+    printf '%-14s %-6s %8s  %s  %s\n' "$cname" "$crc" "-" "$verdict" "[${kinds% }]"
 done
 
 echo

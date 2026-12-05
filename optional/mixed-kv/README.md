@@ -10,6 +10,12 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 * `0101-mixed-kv.patch` — the artifact.  sha256
   `b5f40e4c86a8318e602bcaa575f011b2b4f7e03af53b6dbd3c2695834f3c9772` (the current cut; every earlier cut is
   recorded below)
+* **r432 re-cut verification (current)**: applies strictly at the **r432** default tree
+  `28abd80ee9c95c471284a6da8269950f87ba7558` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, base
+  `81a22ceb7`) with no re-cut needed -- r432 amends block `0010` only (`ggml/src/ggml-cuda/hc-mix.cu`,
+  `tests/test-backend-ops.cpp`), so the sha256 is unchanged and only the producing tree moves:
+  `28324352b70c0ccccb29bc8c3eb30bc370deb75b` alone, `f5d2d671fc06504a7a4c3e420633fa72b5b85527` cumulative with
+  `0100` (re-derived by `scripts/validate-set.sh` check 8 and built by gate 47).
 * **r431 re-cut verification (current)**: applies strictly at the **r431** default tree
   `97ed70e88fb785471101e1d6ceada2bf51858950` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
   tip `46188a79d`, base `81a22ceb7`), sha256 `b5f40e4c86a8318e602bcaa575f011b2b4f7e03af53b6dbd3c2695834f3c9772`,

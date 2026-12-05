@@ -308,7 +308,7 @@ and Q8_0.  It cannot become default-on while width 1 keeps the K-split kernel: t
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_CUDA_HC_UP_FUSE` | `1` | **tuning** | `0` restores the two launches (up band, then collapse+inject); `1`/`2`/`3` fuse them into `hc_mix_up_collapse_q8` with 4/2/1 sub-blocks of 256 threads (2 is a measured tie, 3 is for occupancy experiments).  Needs the band, the pre-quantized `v`, `hc == 4`, `blocks_up == 10` (`hc_lr == 320`) and `nt <= 8`.  **Since r339 the sub-block count is only read when `GGML_CUDA_HC_UP_ROWS=0`.** |
+| `GGML_CUDA_HC_UP_FUSE` | `1` | **tuning** | `0` restores the two launches (up band, then collapse+inject); `1`/`2`/`3` fuse them into `hc_mix_up_collapse_q8` with 4/2/1 sub-blocks of 256 threads (2 is a measured tie, 3 is for occupancy experiments).  Needs the band, the pre-quantized `v`, `hc == 4`, `blocks_up == 10` (`hc_lr == 320`) or `blocks_up == 8` (`hc_lr == 256`, since r432) and `nt <= 8`.  **Since r339 the sub-block count is only read when `GGML_CUDA_HC_UP_ROWS=0`.** |
 
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §7.7.*
 

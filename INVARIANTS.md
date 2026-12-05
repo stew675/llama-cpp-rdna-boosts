@@ -2512,3 +2512,34 @@ call site, block `0001` (F1) the `ggml_cuda_rdna3_wave_stall_pad()` helper.  `re
 5. **The fix is inert where the transport does not exist**, which is what makes the bit-identity claim cheap: `pipe_on`
    is false on a CPU-only build and on any backend without the stage slots, and same-seed greedy text is unchanged on
    single-device, resident-dense and 3-GPU `-sm tensor`/`-sm layer` arms alike (measured pre/post on six arms).
+
+## r432 (2026-12-05, issue #433, release r432, `WORKLOG.md` 261205.001) — the qwen4exp up path's low rank is a DISPATCH KEY, and a merged HC weight's VIEW nodes hide a fusion from an `i + 1` matcher
+
+1. **A bit-identical fusion's admission is its own failure mode.**  `hc_mix_up_collapse_q8`'s quantize-once path
+   admitted `blocks_up == 10` (low rank 320) only, so Qwen4-35B-A3B's `blocks_up == 8` / `rpb_up == 8` silently took
+   the generic `hc_mix_up_silu_dot<8, 8>` + collapse launches — the same text, 81 extra launches per token.  Nothing
+   observed it: the delivery's own gates compared text, and the shape is worth 5-10 % of decode.  The layer changed the
+   shape's *kernel*, so the observation has to be a **census** (`GGML_CUDA_HC_UP_CENSUS=1`) or an op oracle at the
+   shape (`test-backend-ops` at 2048/4/256, 40/40 and 18/18) — neither existed before r432.
+2. **`QI8_0` is 8, not 32, so `calc_rpb(8)` is 8.**  The item geometry is `n_groups = nwarps*32*vdr/QI8_0 = 64` at
+   vdr 2; `blocks_per_row = 8 < n_groups` gives `rpb = max(ceil(64/8), 64/gcd(8,64)) = 8`.  A row's 8 Q8_0 blocks are
+   `it = 8*i + g` in ONE warp with `lane = 4*kblock + phase`, which is also how the rpb-16 reference blocks of
+   `hc_mix_up_collapse_q8` reduce them (`8*warp + g` and `8*warp + g + 64` -> rows `warp` and `warp + 8`).  That is why
+   the 8/2 instantiation is exact: same item -> thread map, same leaves `0.0f + dot`, same butterfly, same warp-0 +
+   1..7 sum.
+3. **The rows kernels' hard-coded butterfly is only the double-precision of one arm.**  Both (`_rows` for 320 and
+   `_rows8` for 256) keep the g-levels in registers and the phase levels in two lane xors, i.e. the offsets 16,8,4,2,1
+   order of the RDNA DPP arm and of the plain `__shfl_xor` fallback.  `-DGGML_HIP_WARP_REDUCE_UPSTREAM` applies
+   1,2,4,8,16 and moves the last bits, so that build must take the reference-block emulation (which calls
+   `warp_reduce_sum<32>`, i.e. the compiled arm).  The gap was latent on the 320 kernel before r432 and is now a
+   compile-time gate, not a note.
+4. **A post-#31028 merged `[hc_down | hc_inject]` tensor puts two `ggml_view_2d` nodes between HC_COMBINE and HC_MIX**,
+   so a matcher that looks at `nodes[i + 1]` fuses only the head mixer (1 of 80 per token on Qwen4-35B-A3B).  The
+   idiom is the one `hyperconn.cu`/`gated_delta_net.cu` already use: step over `ggml_cuda_is_view_or_noop()` non-empty
+   nodes and return `k - i`, so the graph loop advances past every node the fusion consumed.  The fused kernel is
+   bit-identical to the chain (`gate-hc-fusions.sh`: every HARD arm one text on this file), and
+   `GGML_CUDA_FUSE_HC_COMBINE_MIX=0` is the control.
+5. **A verifier's own arm list is a shape gate.**  32 unit cases, 1k/32k teacher-forced logits, greedy server texts and
+   a 500k-token haystack all passed on the reporter's box and none of them is a *delivery* gate: the delivery's oracle
+   for this class is the op test at the shape plus `gate-hc-fusions.sh` on a real GGUF, and the draft-acceptance line
+   (identical to the last digit, 17/89, same per-position rates) is the cheapest verify-band proof there is.
