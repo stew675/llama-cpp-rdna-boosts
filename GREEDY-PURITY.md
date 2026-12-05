@@ -3815,3 +3815,45 @@ guard is trusted on its own record rather than re-measured per change, so no gfx
 `patches/README.md` block `0003`; `TODO` #424 (closed); `scripts/gate-spec-purity.sh` (its probe + text arms are the
 gate, and they run on a 1-device gfx1151 with `--devices 0`); `benchmarks/` — the arm is small enough that its tables
 are in this entry (the numbers above are the record).
+
+## §119 — a decode rate for an A/B comes from `llama-bench` at depth (or a warmed server), **never** from `llama-cli`'s footer; the footer reads up to 27 % low depending on the loader arm, and it manufactures exactly the correlation you are looking for
+
+**Claim.**  `llama-cli`'s `[ Prompt: … | Generation: … ]` footer ( `tools/cli/cli-context.cpp:657`, from
+`predicted_per_second`) is **not** a decode-throughput measurement when the arm under test changes a host-memory or
+load path.  On 2026-12-05 a whole campaign (`wip/host-memory-unification`) was founded on it and then spent its time
+refuting its own premise; the same configuration read 10.8-11.0 t/s through the footer and **15.12 ± 0.06** through
+`llama-bench`, with the caller's arm differing only in one loader environment variable.
+
+**Rule.**  A rate that is quoted to compare two arms comes from **`llama-bench` at the depth the change serves**
+(`-p 0 -n <N> -d <depth> -r >=3`, arms interleaved), or from **`llama-server` after a warm-up prompt and a settle**.
+`llama-cli` remains the instrument for **text/hash identity** (`scripts/extract-generated.py`) and for the `-lv 4`
+censuses — i.e. for *whether the bytes changed* — and its footer may be quoted only as a smoke check, never as an A/B
+result.  A warm-up is not optional *and* `llama-cli`'s own `--warmup` does not count: it is an **empty run**
+(`common/common.h:709`), not a generation at depth.
+
+**Numbers** (gfx1201, one R9700, dense `Qwen3.8-27B-UD-Q4_K_XL`, `-lm none`, `--kv-window 8192`, depth 63 104,
+`-ctk/-ctv q8_0`, `-fa on`, greedy; the arm differs **only** in `LLAMA_LOAD_RING`):
+
+| measurement | `pool` arm | `sync` arm |
+|---|---:|---:|
+| `llama-cli -n 64` footer | 10.8-11.0 | 15.1 |
+| `llama-cli -n 256` / `-n 512` footer | 11.0 / 11.0 | — |
+| `llama-bench -n 64 -d 63104 -r 1` | **15.08** | 15.10 |
+| `llama-bench --no-warmup -r 1` / `-r 2` | **14.93 / 15.05** | — |
+| `llama-bench -n 64 -r 2` | 15.12 ± 0.06 | 15.10 ± 0.06 |
+
+Three consequences, each of which was measured rather than assumed: (a) it is **not** a warm-up transient that the
+benchmark hides — `--no-warmup` reads 14.93-15.05;  (b) it is **not** a decaying transient — the footer's low value is
+**stable over 512 tokens** (47 s);  (c) it is **not** the model, the delivery or the driver: on the founding shape
+(Flash-Next MoE, 3 GPUs `-sm tensor`, depth 63 104, window 8192) `llama-bench` reads **`mmap` 39.58 ± 0.60 /
+39.39 ± 0.57** against **`none` 39.36 ± 1.01 / 39.16 ± 0.86** (interleaved), with `dio` 38.48 and `buffered` 38.76 —
+**flat across every load mode**, where the footer-derived figure had claimed a 50 % loss.
+
+So: the footer difference is a `llama-cli` per-token path interaction with the arm, reproducible and stable, and it
+belongs to `llama-cli`; it is not a throughput property of the model, the loader or the backend.  Anything that
+"needs" the low number to exist is measuring the instrument.
+
+**Record.**  This entry; `wip/host-memory-unification/PROGRESS.md` 261205.008 (the correction and the withdrawn
+list) and its `README.md` (the restored premise, and §8's exact `llama-bench` command); `WORKLOG.md` 261205.012;
+`INVARIANTS.md`'s 2026-12-05 entry (corrected in place); the `-lv` table in `AGENTS.md` → *Verify*, corrected in the
+same change.  (§118 is the r419 MMVQ-band entry; this one takes the next free number.)

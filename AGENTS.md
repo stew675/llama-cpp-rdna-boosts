@@ -82,8 +82,10 @@ touch.
 3. **Pin `HIP_VISIBLE_DEVICES` on every multi-device arm** — it makes device *selection* explicit and
    reproducible.  (Since r401 the iGPU is no longer a load hazard: the per-arch device-table filter drops it with
    a warning, so an unpinned arm runs on the cards it can serve — `INVARIANTS.md` r401.)
-4. **Throughput is not a correctness signal.** Verify with same-seed greedy text, then the gate the change
-   actually needs (`MANIFESTS.md` → Release gates). A uniform prefill shift is invisible to text.
+4. **Throughput is not a correctness signal — and a `llama-cli` rate is not a throughput measurement.** Verify with
+   same-seed greedy text, then the gate the change actually needs (`MANIFESTS.md` → Release gates). A uniform prefill
+   shift is invisible to text, and `llama-cli`'s footer reads up to 27 % low depending on the load/host arm: a rate
+   A/B comes from `llama-bench` at depth or a warmed server (`GREEDY-PURITY.md` §119).
 5. **A fresh-process comparison needs `ROCBLAS_USE_HIPBLASLT=0`** on that run only; a per-start difference is
    the library, not the change (`INVARIANTS.md`, §44).  The same rule applies to the **expert-cache state** on a
    MoE arm: pin the residency prior (`MOE_EXPERT_HEATMAP=load`), because residency selects the MoE kernel set and
@@ -437,7 +439,7 @@ a bit-identical reference under `-sm tensor` (see `INVARIANTS.md`); treat it as 
 
 | `-lv` | what it adds | use it for |
 |---|---|---|
-| **none** (the `llama-cli` default, `LOG_LEVEL_ERROR`) | errors only — the banner, generic output, the generated text | **every text/hash arm**: `scripts/extract-generated.py` needs the clean stream, and the rates come from the `[ Prompt: … \| Generation: … ]` footer |
+| **none** (the `llama-cli` default, `LOG_LEVEL_ERROR`) | errors only — the banner, generic output, the generated text | **every text/hash arm**: `scripts/extract-generated.py` needs the clean stream.  Its `[ Prompt: … \| Generation: … ]` footer is a **smoke check only, never an A/B rate** — it reads up to 27 % low depending on the load/host arm (`GREEDY-PURITY.md` §119); a decode rate comes from `llama-bench` at depth (`-p 0 -n N -d <depth> -r >=3`, arms interleaved) or a warmed server |
 | `2` | WARN: the slab line, `narrow-2 … pinned at`, the pool/sink census WARNs | a quick mechanism spot-check |
 | `3` | **`common/`'s** verbosity-3 INFO — in practice the per-slot statistics block, printed *between* streamed tokens | **nothing** — it corrupts a hash *and* adds no census, because llama's library INFO and every ggml census are one notch above it (see 2 above) |
 | `4` | `LLAMA_LOG_INFO` (`sched_reserve`, `MoE expert cache:`, `expert access:`, `takeover=`, `cold admission=`, `two-lane prefill enabled`, the spec lines) **and** ggml INFO | **every census/mechanism arm** |

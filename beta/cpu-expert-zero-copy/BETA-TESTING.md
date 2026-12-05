@@ -74,9 +74,10 @@ Shapes to run, in this order (the first two are the author's):
    mapping and that arm proves nothing), and confirm it moved with `LLAMA_PLE_DEBUG=1 LLAMA_PLE_CENSUS=1` — the
    `ple gather:` lines must stop and the census must read 0 calls.  A qwen4 model reads that table from host memory
    every decode step whatever the expert placement is, so if the pair's gain collapses in this arm the residual is
-   the PLE host read and the patch's own story is complete.  **Note from the measured side (Linux/gfx1201,
-   `wip/host-memory-unification/PROGRESS.md` 261205.004): there the device table is 3.1 % SLOWER than the host one,
-   so this control's answer is platform-specific — run it on your box, not by inference from ours.**
+   the PLE host read and the patch's own story is complete.  **Take the rate with `llama-bench`, not `llama-cli`'s
+   footer** (`GREEDY-PURITY.md` §119: the footer reads up to 27 % low depending on the loader arm), and note that this
+   control's answer is platform-specific — run it on your box, not by inference from ours (the Linux/gfx1201 arm that
+   once suggested an answer for it is withdrawn, `wip/host-memory-unification/PROGRESS.md` 261205.008).
 
 **Pin the placement, and print it.**  A launcher, a router preset or an auto-sizer can re-size `--n-cpu-moe` at spawn:
 that is exactly how the author's first `-ncmoe 0` pass came to run at 5 and 2, which cost a whole comparison.  Echo the

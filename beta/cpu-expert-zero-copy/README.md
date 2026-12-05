@@ -46,16 +46,15 @@ candidate for the +4 % floor, and the cheap discriminator is a placement change 
 A/B with the table on the device (`-ot per_layer_token_embd.weight=ROCm0`) — if the gain collapses, it is the PLE host
 read — or run the same pair at `-ncmoe 0` on a plain MoE with no PLE table as the negative control.
 
-> **Correction (measured 2026-12-05, Linux/ROCm 10.2, gfx1201): `-ot` ALONE DOES NOT MOVE THE TABLE, and on this
-> platform the host table is the FAST path.**  The spelling that moves it is **`-lzm off -ot
+> **Correction (measured 2026-12-05, Linux/ROCm 10.2, gfx1201): `-ot` ALONE DOES NOT MOVE THE TABLE.**  The spelling that moves it is **`-lzm off -ot
 > per_layer_token_embd.weight=ROCm0`** — with `-lm mmap` or `-lm none`, `-ot` alone leaves a `TENSOR_READ_LAZY` table
 > served from the model mapping (`CPU_Mapped`, "lazy read enabled", the host gather still running and the PLE census
 > byte-identical), so that arm is vacuous.  And check the move with `LLAMA_PLE_DEBUG=1 LLAMA_PLE_CENSUS=1` (`ple
-> gather:` lines stop, the census drops to 0 calls).  On 3 x R9700 with `-ncmoe 0`, `-n 64`: host **54.6** t/s (n=6)
-> against device **52.9** (n=6), every host run above every device run — so the PLE host read is *not* the floor here,
-> and the +4.0 % at a real `-ncmoe 0` on this platform is something else (a Windows-priced handoff is still possible:
-> that is what this beta test is for).  Detail: `wip/host-memory-unification/PROGRESS.md` 261205.004 §2, `INVARIANTS.md`
-> 2026-12-05.
+> gather:` lines stop, the census drops to 0 calls).  **The rate comparison that once accompanied this note is
+> withdrawn**: it was taken through `llama-cli`'s footer, which reads up to 27 % low depending on the loader arm
+> (`GREEDY-PURITY.md` §119), so whether the host or the device placement is faster on Linux is **unmeasured** — if you
+> want that number, take it with `llama-bench` on your box.  Detail: `wip/host-memory-unification/PROGRESS.md`
+> 261205.008, `INVARIANTS.md` 2026-12-05.
 
 ## Why it is not in `patches/` (read before testing)
 

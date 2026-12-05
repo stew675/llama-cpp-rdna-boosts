@@ -17,6 +17,64 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+> **SUPERSEDED by `261205.012` (same day):** every rate in this entry came from `llama-cli`'s footer, which is not a
+> decode measurement (`GREEDY-PURITY.md` §119).  The *conclusions* are withdrawn; the entry stays as the record of what
+> was measured, and with which instrument.
+
+## 261205.012 (no release) -- CORRECTION: the load-mode coupling does not exist; `llama-cli` reads up to 27 % low depending on the loader arm, and the campaign restarts from its own premise
+
+**What was wrong, and it was ours -- not the machine's.**  Four entries today (261205.008-011) and the campaign's whole
+investigation before them took their decode rates from `llama-cli`'s `[ Prompt: … | Generation: … ]` footer, with no
+warm-up at depth.  The maintainer asked the question that should have come first -- on a fully VRAM-resident model,
+how can the loader's mechanism touch decode at all, and why measure it over 64 un-warmed tokens?  Measured two ways,
+same binary, same depth (63 104), same `--kv-window 8192`, the arms differing only in `LLAMA_LOAD_RING`:
+
+| arm | `llama-cli` footer (what we quoted) | `llama-bench -n 64 -d 63104` |
+|---|---:|---:|
+| `pool` ("penalised") | 10.8-11.0 | **15.12 ± 0.06** |
+| `sync` ("healthy") | 15.1 | **15.10 ± 0.06** |
+
+It is not a warm-up transient (`llama-bench --no-warmup` reads **14.93-15.05**) and not a decaying one (`llama-cli
+-n 512` still reads 11.0, i.e. 47 s of decode): it is a stable `llama-cli` per-token interaction with the arm.  And on
+the shape that **founded** the campaign (Flash-Next MoE, 3 GPUs `-sm tensor`, depth 63 104, window 8192) `llama-bench`
+reads **every load mode the same**: `mmap` 39.58 ± 0.60 / 39.39 ± 0.57, `none` 39.36 ± 1.01 / 39.16 ± 0.86
+(interleaved), `dio` 38.48, `buffered` 38.76 -- where the source campaign had reported mapped 24.7 against non-mapped
+16.5.
+
+**So the "50 % load-mode decode loss" is not established, and everything concluded from it is withdrawn**: the two
+"triggers", the two-class rate distribution, the "25 % dip per start" and the ring's decode risk, the "quantised
+~65 us dispatch episode", the cross-box shape equalities (`halo` / `gfx1100` / `radix`), the six env-var "mechanisms
+excluded" (each judged by the footer), and the recommendation to withdraw the ring's promotion argument.
+
+**What holds** (different instruments, so the footer never touched them): the **load wall-time per host shape** (log
+timestamps -- `dio` ring-async **4.70 s** against no-ring **5.71 s**; blocking-per-chunk 3.89 s old-clock; and the ring
+built and freed unused costing **+1.1 s**), i.e. the ring buys ~1 s of load while its construction costs ~1.1 s, which
+is the argument for a **grow-only** arena;  the **per-copy latency by destination shape** (D2H into pageable 31.9 us
+against pinned 20.6 us; 16 copies batched behind one sync 5.0 us each);  the **HIP allocation invariants**
+(`hipHostRegister` is not a pin; a registered file-backed range is re-read after `MADV_PAGEOUT` and unregistering does
+not undo it; a VMM host mapping is not CPU-addressable);  and the **census** (13 transfer sites; the
+owned+locked+registered shape already implemented four times under three names).
+
+**The rule this buys** is `GREEDY-PURITY.md` **§119**: a decode rate for an A/B comes from `llama-bench` at depth (or a
+warmed server); `llama-cli` stays the text/hash and `-lv` census instrument, and its own `--warmup` is an *empty run*,
+so it does not count as one.  `AGENTS.md`'s `-lv` table and its throughput rule no longer sanction the footer for a
+rate.
+
+**The campaign is re-founded, not re-scoped.**  The premise is the maintainer's, restored in the campaign `README.md`:
+(1) remove the load-mode coupling's impact on the decode rate, and (2) achieve it by putting **every** H2D/D2H buffer
+on one known-good allocation type, so the mitigation does not depend on any cause -- the cause itself is explicitly
+optional, and the working hypothesis is a flaw in the invariants one reasonably expects of the HIP allocation API.
+Step 0 (U0) is to re-establish the problem statement with the valid instrument, on the shape **and** the box that
+motivated it (`radix`, x16); if it is flat there too, goal 1 has no object and the campaign is goal 2 (one allocation
+type) on its own merits -- uniform per-copy latency, load cost, one census, and no reliance on murky invariants.
+
+**Nothing ships.**  No `patches/` byte, no `release.json` field, no tag.  Corrected in the same change:
+`wip/host-memory-unification/README.md` (rewritten: premise, established facts, work items U0-U5, pins, hazards,
+`radix` handover), its `PROGRESS.md` (261205.008 correction, and 261205.001-.007 collapsed into one *Withdrawn*
+section that records what each still contributes), this log's four affected entries (marked *SUPERSEDED*),
+`INVARIANTS.md`'s 2026-12-05 entry (rewritten to the corrected facts, with the earlier U1 entry bannered as
+withdrawn), `GREEDY-PURITY.md` §119, and `AGENTS.md`.
+
 ## 261205.011 (no release) -- `host-memory-unification` at equal n: the ring is the axis under `dio`, the submit call is the axis under a buffered read, and **no-ring + blocking is 25/25** -- so the deliverable is a *removal*, and the campaign's direction is corrected to match its original framing
 
 **The framing was the maintainer's, and the record had drifted from it.**  The campaign's goal is (1) remove the load
@@ -59,6 +117,10 @@ Records: campaign `PROGRESS.md` 261205.007 and the README recast; `INVARIANTS.md
 per-read-mode matrix and the delivery consequence; logs `27b-dio-sync-s{1..20}`, `27b-none-sync-n{6..20}`,
 `27b-dio-spare-p{1,2}`.
 
+> **SUPERSEDED by `261205.012` (same day):** every rate in this entry came from `llama-cli`'s footer, which is not a
+> decode measurement (`GREEDY-PURITY.md` §119).  The *conclusions* are withdrawn; the entry stays as the record of what
+> was measured, and with which instrument.
+
 ## 261205.010 (no release) -- the env-var space on the ~65 us episode is exhausted (six mechanisms excluded, `rocprofv3 --pmc` excluded as an instrument), and gfx1100 is neutral too
 
 **The mechanism hunt narrowed to "not this toolchain's to see", recorded so the next session does not repeat it.**
@@ -88,6 +150,10 @@ box's 15.1 and must not be quoted as one.
 running another session's `scratch-tree.sh` arm and its `cmake --build`), and `fingon`'s `rdna-boosts` branch was not
 touched.  Records: `wip/host-memory-unification/PROGRESS.md` 261205.006; `INVARIANTS.md`'s 2026-12-05 entry gains the
 three exclusions, the PMC verdict and the gfx1100 point.
+
+> **SUPERSEDED by `261205.012` (same day):** every rate in this entry came from `llama-cli`'s footer, which is not a
+> decode measurement (`GREEDY-PURITY.md` §119).  The *conclusions* are withdrawn; the entry stays as the record of what
+> was measured, and with which instrument.
 
 ## 261205.009 (no release) -- at equal n the `dio` pair separates: the owned ring dips in 5/20 starts (Fisher p = 0.047) against the no-ring baseline's 0/20, and `halo` (restored) is inert in BOTH read modes
 
@@ -121,6 +187,10 @@ on a dGPU's shape conclusion.
 list); `INVARIANTS.md`'s `no release` entry is corrected in place (item 1 = the n=20 result, new item 7 = the APU) and
 the campaign README's §0/§3/§6 carry the corrected wording.  `radix` was left on its canonical r434 branch; its x16
 pilot (owned 24.6 x 3 against no-ring 24.7 x 3) is still too small to speak to the dip.
+
+> **SUPERSEDED by `261205.012` (same day):** every rate in this entry came from `llama-cli`'s footer, which is not a
+> decode measurement (`GREEDY-PURITY.md` §119).  The *conclusions* are withdrawn; the entry stays as the record of what
+> was measured, and with which instrument.
 
 ## 261205.008 (no release) -- `host-memory-unification`: the staged-window stall is a dispatch EPISODE (a ~77 us hole plus a ~65 us duration, bimodal on one kernel in one run); the `dio` baseline never dips (10/10); the qwen4 PLE host read is a no-op at Linux prices; x16 reads 24.7 t/s against x8's 15.1
 

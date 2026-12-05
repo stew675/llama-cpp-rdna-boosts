@@ -2092,7 +2092,7 @@ Record: this entry; `WORKLOG.md` 261203.010; `patches/README.md` block `0000`; `
    arch row that caps MMVQ below `MMVQ_MAX_BATCH_SIZE` splits the family *inside* the band and breaks
    `GREEDY-PURITY.md` invariant 1 at the base configuration (no speculator, no rollback depth).  A tuning win at a
    narrow width belongs in a band-uniform knob (`nwarps`, `rows_per_block`), never in where the boundary falls —
-   `GREEDY-PURITY.md` §118.
+   `GREEDY-PURITY.md` §119.
 3. **The two visible consequences, and their measured repair.**  `draft-mtp --spec-draft-n-max 7` now reproduces
    plain decode's text on gfx1151 (`2d33de66e433`, 3/3 runs, 77.5 t/s against `671a41dea0f2` / 75.9 t/s before), and
    `test-recurrent-state-depth` Phase A's pass band moved from `n_rs_seq` **1..5** (92 failures) to **1..7** (80
@@ -2113,7 +2113,7 @@ Record: this entry; `WORKLOG.md` 261203.010; `patches/README.md` block `0000`; `
    (2026-12-03): the guard is trusted on its own record, so no gfx1201/gfx1100 arm is owed for this or for a future
    change behind it — the reachability argument is the evidence, and a broken guard would show up on every arch at once.
 
-Record: this entry; `GREEDY-PURITY.md` §118; `WORKLOG.md` 261203.012; `patches/README.md` block `0003`;
+Record: this entry; `GREEDY-PURITY.md` §119; `WORKLOG.md` 261203.012; `patches/README.md` block `0003`;
 `TODO` #424 (closed); `archive/work/gfx1151-width-purity/README.md`.
 
 ## r421 (2026-12-04, `WORKLOG.md` 261204.001, release r421) — the overlapped KV stage is selected by the ALL-REDUCE, not by the split mode; a row-split spill is read per card in parallel
@@ -2694,6 +2694,12 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
 
 Record: `WORKLOG.md` 261205.004.
 
+> **WITHDRAWN 2026-12-05 (the same day, later): every rate in this entry came from `llama-cli`'s footer, which is not a
+> decode measurement — see the corrected entry at the end of this file and `GREEDY-PURITY.md` §119.  The stream-shape
+> facts it records (the `LLAMA_LOAD_RING` ladder, the ring's construction cost, the driver probes being identical) are
+> kept; the *rates* and every conclusion drawn from them are not evidence.  Read `wip/host-memory-unification/PROGRESS.md`
+> 261205.008 for the correction and the withdrawn list.**
+
 ## no release (2026-12-05, `wip/host-memory-unification` U1, `wip/host-memory-unification/PROGRESS.md` 261205.001, corrected by 261205.002) — two independent triggers, one per read mode: the ASYNC SUBMIT over any pages under a buffered read, and the ring's ALLOCATION under `-lm dio`; and the arm's rate is a DISTRIBUTION, so one run per arm is not a measurement
 
 1. **The r421 seed arm's attribution was wrong, and the correction is measured.**  `LLAMA_LOAD_ANON_MLOCK` (block
@@ -2747,68 +2753,38 @@ Record: `WORKLOG.md` 261205.004.
    `dio`+owned, `dio`+bounced and `dio`+off all read **10.4 t/s** at one text (`sha=5148c69c094d`) — no PCIe link and
    no separate VRAM, so a host-memory shape has nothing to change.  Do not gate an APU on a dGPU's shape result.
 
-## no release (2026-12-05, `wip/host-memory-unification`, `wip/host-memory-unification/PROGRESS.md` 261205.004) — the staged-window stall is a dispatch EPISODE (a ~77 us hole AND a ~65 us duration, bimodal on one kernel within one run), the `dio` baseline never dips, and the qwen4 PLE host read is a no-op at Linux prices
+## no release (2026-12-05, `wip/host-memory-unification`, `wip/host-memory-unification/PROGRESS.md` 261205.008, `GREEDY-PURITY.md` §119) — a `llama-cli` decode rate reads up to 27 % low depending on the load/host arm, so the campaign's whole "load-mode coupling" was an artefact of the instrument; a real instrument reads every load mode the same
 
-1. **The decoupled shape is NO RING + blocking whole-buffer upload, and that is measured at equal n (25/25).**  The
-   dip does not belong to a ring shape, a page provenance or a submit call in general — it is per read mode:
-   **buffered (`-lm none`)** the submit call decides (`sync`, owned pages blocking per chunk: **19/19** at 15.1;
-   owned/syncstream/pool/pageable, any **async**: **0/15**); **`-lm dio`** the submit call is irrelevant (`sync`
-   **14/20** against `owned` **15/20**, Fisher p = 1.0) and **the ring** is the variable (`off`, one blocking
-   whole-tensor upload: **20/20**, p = 0.02), with `spare` (ring built, registered, freed **unused**) **2/2** — so it
-   is uploading *through* the ring in chunks, not its construction or registration.  The intersection — owned pages,
-   one blocking whole-tensor upload, no ring — is **25/25** across `dio` 20/20, `none` 3/3 and `mmap` 2/2 at one text
-   (`sha=b9fb42a81e6f`).  **Consequence for the delivery:** the campaign's promotion target (owned *async* ring,
-   windowed `dio`) has no measured decode argument left and must not ship as "decoupled"; the recommendation on
-   record is to withdraw it in favour of dropping the ring (`wip/host-memory-unification/README.md` §0a/§7).
-2. **Under `-lm dio` the owned ring is NOT decode-neutral: it dips in 5/20 starts, the no-ring baseline in 0/20.**
-   Dense 27B at 63 015 tokens, `--kv-window 8192`, `-n 64`, one R9700, greedy, one arm per process, text
-   `sha=b9fb42a81e6f` in every run of both arms: **no ring, n = 20, 15.1 t/s x 20 (20/20)**; **owned ring, n = 20,
-   15.1 x 15 plus 14.4, 13.5, 11.9, 10.8, 10.8 (15/20)**.  At the pre-declared `>= 14.5` healthy cut that is
-   **Fisher p = 0.047** (p = 0.106 if the 14.4 near-miss counts as healthy), so the ring carries a **~25 % (95 % CI
-   11-47 %) chance per start of a 4.6-28.5 % decode dip** against the ~1.0 s load win — the promotion target's
-   "same decode, cheaper load" reading is retired, and two of the five dips land in the **buffered arm's 10.8
-   class**, so the dip and the staged-window stall below are probably one mechanism with a probabilistic trigger.
-   n = 8 (2/8 against 0/10, p ~ 0.18) was underpowered and said neither thing.
-2. **The stall is a DISPATCH EPISODE, not a kernel property, and it needs the staged copy stream.**  With
-   `arms/stalldist.py` over the archived trace pair: the *same* instantiation is bimodal inside one run
-   (`quantize_q8_1` p10 1.7 / p50 64.0 / p90 66.5 us), a stalled dispatch is preceded by a **~74-78 us hole** and
-   lasts ~**65 us**, while in the healthy arm the hole before *every* kernel is a rock-steady **11.3 us** and
-   durations are natural.  Kernel busy per 100 ms bucket is ~62 ms in **both** arms (nothing is bursty), the decode
-   window is dominated by a continuous stream of **~2 ms H2D stage copies** (2112 copies, 2048 of them H2D at a
-   2045 us median; 4 203 ms of a 6 091 ms window, copy ∪ kernel 94 %), and with the KV resident (no `--kv-window`) both arms read **27.6 t/s** — so an
-   async submit at LOAD is not sufficient; the decode-side copy stream must exist.  Quote the episode, not
-   "kernel X is 14x slower".
-3. **What the wait is NOT**: `HSA_ENABLE_INTERRUPT=0` 10.9, `HSA_ENABLE_SDMA=0` 10.0 (worse),
-   `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8, `GPU_MAX_HW_QUEUES=1` 10.0 (worse), `GGML_CUDA_ASYNC_INPUT=0` 10.8,
-   `HIP_FORCE_DEV_KERNARG=1` 10.8 — all in the penalised class (the buffered pair is deterministic, so one run per arm
-   is readable there: pool 0/9 healthy, sync 5/5).  So it is not an interrupt/signal-wake latency, not SDMA-engine
-   contention, not the host-data-path flush, not HW-queue interleaving/time-slicing, not the delivery's async-input
-   stream and not kernarg fetches.  **`rocprofv3 --pmc` cannot answer it either**: counter collection on this
-   toolchain works (gfx1201 collects GRBM_COUNT/SQ_WAVES, joinable per dispatch via
-   `rocpd_pmc_event.event_id = rocpd_kernel_dispatch.event_id`) but perturbs the run into a prefill-shaped execution
-   (3.5 t/s, zero decode-band dispatches), so its counters describe a different run.
-4. **On qwen4 the PLE / Engram host gather is NOT a per-token rate floor at Linux prices.**  Qwen4-35B-A3B Q8_0
-   (3 x R9700, `-sm layer -ts 0.2,0.4,0.4`, `-ncmoe 0` pinned + argv echoed, `-c 16384`, 5246-token prompt,
-   `-n 64`): table **on demand from the mapping + CPU gather** 54.6 t/s (n=6), **resident host RAM** 54.8 (n=3),
-   and **on `ROCm0` with the graph `get_rows` path** 52.9 (n=6) — every host run above every device run, one text
-   (`sha=602b1d4798ef`).  Moving a 20.27 GiB table onto a card costs **3.1 %**, so issue #434's +4.0 % residual at a
-   real `-ncmoe 0` is *not* the PLE read on this platform (the same Windows/Linux line as the per-copy handoff); it
-   still has to be discriminated on the reporter's box.
-5. **A placement arm owes a census, and `-ot` alone is a vacuous arm.**  `-ot per_layer_token_embd.weight=ROCm0`
-   leaves a `TENSOR_READ_LAZY` table in the model mapping (`CPU_Mapped`, "lazy read enabled", host gather running,
-   PLE census byte-identical at 55 276 calls / 29 076 skipped) under `-lm mmap` *and* `-lm none`; `--lazy-mode off`
-   is what moves it (then the override uploads it to `ROCm0`), and the moved arm reads **0** madvise calls and no
-   `ple gather:` line at all — the arch picks the gather path from the table's buffer.  `-lzm off` alone is inert
-   (54.8), and on `qwen3.6-35B-A3B` (`qwen35moe`, which has no `per_layer_token_embd` tensor) it moves nothing
-   either (66.2/66.3 against 66.2/66.1, `sha=e9db5cb8db0b`).
-6. **The staged-window decode is PCIe-LINK-bound: x8 15.1 t/s, x16 24.7 t/s** at the same shape, model, prompt and
-   window (gfx1201 both; one card), with the owned ring **neutral** on x16 (24.6 x 3 against 24.7 x 3, one text —
-   n=3, a pilot, not a claim).  A shape number is per link, not only per platform.  **gfx1100 is neutral too**
-   (`fingon`, 27B UD-Q4_K_M — the file that box has, so not comparable to 15.1): no ring 6.0 x 3 against owned
-   6.0 x 3, one text (`sha=26efddc6673e`), so the R9700's 5/20 dip has not reproduced on the third arch at n=3.
-7. **On the APU the loader shape is inert in BOTH read modes** (gfx1151 Strix Halo, restored to service; same
-   shape/prompt/window, one arm per process, text `sha=5148c69c094d` in all six runs): `-lm none` + `off` 10.5 x 2,
-   `+ pool` 10.5 x 2, `+ sync` 10.5 x 2, beside 261205.002's `dio` trio there (`owned` 10.4, `bounced` 10.4, `off`
-   10.4).  No PCIe link and no separate VRAM means no staged copy stream to stall in, so **both** named triggers —
-   the async submit under a buffered read and the allocation under `dio` — are dGPU-LINK phenomena, not loader
-   properties.  Never gate an APU on a dGPU's shape conclusion.
+1. **`llama-cli`'s footer is not a decode measurement for a host-path A/B.**  Same binary, same depth (63 104),
+   same `--kv-window 8192`, same `-ctk/-ctv q8_0`, the arm differing only in `LLAMA_LOAD_RING`: the footer reads
+   **10.8-11.0** (`pool`) against **15.1** (`sync`), while `llama-bench -n 64 -d 63104` reads **15.12 ± 0.06** against
+   **15.10 ± 0.06**.  It is not a warm-up transient (`llama-bench --no-warmup` reads 14.93-15.05) and not a decaying
+   one (`llama-cli -n 512` still reads 11.0, i.e. 47 s of decode): it is a stable `llama-cli` per-token interaction
+   with the arm.  **Rule: a decode rate for an A/B comes from `llama-bench` at depth (or a warmed server); `llama-cli`
+   is the text/hash and `-lv` census instrument.**  `llama-cli --warmup` does not count — it is an empty run.
+2. **With a valid instrument the load-mode coupling does not exist on this box, and the campaign's founding claim does
+   not reproduce.**  Dense 27B: the two ring arms are 15.12 against 15.10.  Flash-Next MoE, 3 GPUs `-sm tensor`, depth
+   63 104, window 8192, `llama-bench` interleaved: `mmap` **39.58 ± 0.60 / 39.39 ± 0.57**, `none` **39.36 ± 1.01 /
+   39.16 ± 0.86**, `dio` 38.48, `buffered` 38.76 — flat, where the source campaign had reported mapped 24.7 against
+   non-mapped 16.5.  So a "50 % load-mode decode loss" is **not established on this hardware**; it must be re-taken
+   (U0) on the shape and the box that motivated it before anything is built against it.
+3. **Every conclusion of 2026-12-05 that rested on those rates is withdrawn**, and the delivery records now say so:
+   the two "triggers", the two-class distribution, the "25 % dip per start" and the ring's decode risk, the
+   "quantised ~65 us dispatch episode", the cross-box shape equalities (`halo`/`gfx1100`/`radix`), and the six
+   env-var "exclusions" (each judged by the footer).  The campaign's *promotion-target* recommendation is retracted
+   with them.
+4. **What still holds, because it never used that instrument**: the **load wall-time** per host shape (log
+   timestamps): `dio` ring-async **4.70 s** against no-ring **5.71 s**, blocking-per-chunk 3.89 s (old clock), and the
+   ring **built and freed unused** costing **+1.1 s** — i.e. the ring buys ~1 s of load and its construction costs
+   ~1.1 s, so one unified host shape has to be **grow-only**;  the **per-copy latency by destination shape** (D2H
+   pageable 31.9 us against pinned 20.6 us, 16 copies batched to 5.0 us each);  the **HIP allocation invariants**
+   (`hipHostRegister` is not a pin, a registered file-backed range is re-read after `MADV_PAGEOUT` and unregister does
+   not undo it, a VMM host mapping is not CPU-addressable);  and the census (13 transfer sites, the
+   owned+locked+registered shape already implemented four times).
+5. **`rocprofv3 --pmc` stays ruled out as an instrument** (it perturbs the run into a prefill-shaped execution at
+   3.5 t/s, so its per-dispatch counters describe a different run) — that is a property of the tool, not a footer
+   claim.
+6. **The lesson is a measurement rule, not a finding**: a campaign whose premise is "X changes the rate" must first
+   show that its instrument can see X at all; two instruments that disagree by 27 % mean one of them is measuring
+   something else.  Written up as `GREEDY-PURITY.md` §119, and `AGENTS.md`'s `-lv` table no longer sanctions the
+   footer for rates.
