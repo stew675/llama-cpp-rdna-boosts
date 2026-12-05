@@ -19,6 +19,53 @@ otherwise look its day up in the index.
 
 
 
+## 261205.006 (no release) -- PR #419 (model-scan): the in-engine form is declined and ported to the standalone pre-flight tool `utilities/model-scan/`, with the tail read bounded and the template half a labelled static lint
+
+**The submission.**  `@overdoingism` resubmitted the model-scan work as PR #419: `wip/model-scan/` (two
+`git am` patches, scans off by default) and `upstream/model-scan/` (the same code cut against
+`ggml-org/llama.cpp` `75d911fff`, scans on by default).  It refuses a GGUF holding bytes after its data
+section, non-zero padding, or encoded metadata, and a chat template that injects commands.  Nothing in
+`patches/` is touched by it.
+
+**What reproduced here.**  Both wip patches `git am` cleanly on the r435 tip (`122e314a3`, offsets only), the
+ROCm `all` build is clean, and `test-model-scan` / `test-chat` / `test-chat-template` / `test-gguf`
+pass.  Same-seed greedy text (Qwen3.5-4B Q8_0, 1 GPU, temp 0) is identical with the scans on and off
+(`7e6229b260f6`).  The corpus is clean: **122 GGUFs parse with 0 findings** (the three `StewFP8`
+experiments are non-contiguous and the loader refuses them too), 75 embedded templates and the 19 262-byte
+`qwen-chat-template.jinja` lint clean, and the scan costs **+8.8-11.0 ms on a 17.5 ms header parse plus
+1.3-1.5 ms of template scan** -- inside the submission's own band.  The upstream form applies to
+`75d911fff` with the claimed applied tree `1cf21959` and passes its CPU tests; its scan code is
+line-for-line the wip form's.  The Malspark 2026-11-27 report it cites is real and matches.
+
+**Why it is not integrated in the engine.**  Two measured problems and one placement decision.
+(a) The tail rule read a trailing run of zeros to EOF: a 2 GiB zero tail costs **0.59 s** here, on a load
+that would otherwise not read the tail at all -- an attacker-controlled stall.  (b) The template half is
+a sample of a program's input space: a 336-byte template that assembles the command from fragments and
+only injects when `messages|length > 1` passes the engine's scan and renders a real forged system
+directive in a normal two-message chat (the probes are one message).  (c) A rule tweak in the engine
+means new `ggml`/`llama`/`mtmd` public API and a re-cut of the whole delivery; a script owns the same
+rules with no ABI and no release coupling.  The maintainer's decision: **decline the in-engine form, and
+port the work to a standalone pre-flight tool** so the contributor's rules and fixtures are used rather
+than dropped.
+
+**What shipped.**  [`utilities/model-scan/`](../utilities/model-scan/README.md) -- Python 3, stdlib only:
+the ported file rules, the tail **bounded at 1 MiB** (a longer tail is a finding whatever it holds: the gap
+is the tell, and `--trust-tail` demotes it), split-series expansion, `--json`, `--corpus`, an opt-in
+**static** template lint behind an explicit banner, `selftest.py` (every fixture built in a temp dir,
+including the two cases the lint is expected to MISS), and `scan-then-run` as a pre-load wrapper.  Measured
+on this box: **122 clean / 0 findings / 3 UNKNOWN, max trailing zeros 14 bytes** over 122 GGUFs + 7 split
+parts, 0.27 s and ~64 MiB RSS per model (125 files in 22 s), 84 `models/templates` + the local custom
+template clean.  Credit is in `CONTRIBUTORS.md` (**register**) and the tool's README.
+
+**No delivery change.**  No block, no `patches/` change, no `release.json` regeneration, no gate (nothing
+in `patches/` moves and no check reads `utilities/`), and therefore no revision tag: this is an `r435`-era
+record, not a release.  The PR is answered on GitHub with the measurements, the two blockers, the port,
+the two corrections the submission needs (upstream's `AGENTS.md` at `75d911fff` **allows** AI-generated
+code and requires `Assisted-by:`, not the `Co-authored-by:` its commits carry; and a new option owes the
+three generated `tools/*/README.md`), and the request that the author review the port and propose the
+load-time hook its README specifies.
+
+
 ## 261205.005 (r435) -- PR #432: the RDNA3_0 verify-band two-row policy extended to IQ3_S / IQ3_XXS / IQ2_S (block `0003`) -- +8.6 % batched decode at B=4, +12 % at B=8, +6.2 % MTP at draft depth 4, bit-identical
 
 **The submission.**  `@icocoon` filed six lines (`calc_rows_per_block_weight()`, `mmvq-rdna-params.cuh`) as a PR at the

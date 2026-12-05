@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""model-scan -- report data a GGUF loader never reads, and lint a chat template.
+
+A standalone, pre-flight port of the scan proposed in llama-cpp-rdna-boosts PR #419
+(`wip/model-scan` v3, @overdoingism).  The rules, the patterns and the test fixtures are theirs;
+what changed in the port is recorded in README.md -- most importantly the tail:
+
+  * the in-engine form read a trailing run of zeros to EOF, so a file with a multi-GB zero tail
+    stalled the load.  Here the tail is read for at most TAIL_CAP bytes, and a file that goes on
+    past that is a FINDING whatever it holds ("N bytes after the data section, unverified"),
+    because no writer pads a GGUF with megabytes of zeros.
+
+This is a report, not a fence: it cannot see tensor data, and a chat template is a program whose
+behaviour no static lint can bound.  See README.md "What it does not do".
+
+Not part of the delivery set (utilities/README.md): nothing here is in patches/, nothing is
+applied by scripts/apply-all.sh, and nothing here is a release gate.
+
+Exit: 0 clean, 1 findings, 3 UNKNOWN (a check could not be made), 2 usage/IO error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mmap
+import os
+import re
+import struct
+import sys
+
+# --- the rules (ported from PR #419's gguf.h / chat.cpp) -----------------------------------------
+
+GGUF_MAGIC = b"GGUF"
+
+MAX_UNCHECKED_ALIGNMENT = 4096   # inter-tensor padding is checked only above this (GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT)
+B64_RUN = 256                    # GGUF_SCAN_B64_RUN
+B64_MIN_DISTINCT = 16            # GGUF_SCAN_B64_MIN_DISTINCT
+MAX_BYTES_ARRAY = 1 << 20        # a u8/i8 array above 1 MiB is a payload candidate ...
+CHARS_MAP_KEY = b"tokenizer.ggml.precompiled_charsmap"   # ... except the tokenizer's charsmap
+MAX_VALUE = 64 << 20             # any one metadata value above 64 MiB
+
+# --- this port's addition -----------------------------------------------------------------------
+
+TAIL_CAP = 1 << 20               # read at most this much trailing data; a longer tail is a finding
+
+# --- GGUF ----------------------------------------------------------------------------------------
+
+T_UINT8, T_INT8, T_UINT16, T_INT16, T_UINT32, T_INT32, T_FLOAT32, T_BOOL = range(8)
+T_STRING, T_ARRAY, T_UINT64, T_INT64, T_FLOAT64 = 8, 9, 10, 11, 12
+
+FIXED_SIZE = {T_UINT8: 1, T_INT8: 1, T_UINT16: 2, T_INT16: 2, T_UINT32: 4, T_INT32: 4,
+              T_FLOAT32: 4, T_BOOL: 1, T_UINT64: 8, T_INT64: 8, T_FLOAT64: 8}
+
+# ggml on-disk type id -> (name, blck_size, type_size).  Taken from the delivery's own ggml
+# (ggml_type_name / ggml_blck_size / ggml_type_size on the r435 ROCm build), so the ids match the
+# enum llama.cpp writes.  An id not in the table (or a REMOVED one) is UNKNOWN, never a guess.
+TYPES = {
+    0: ("f32", 1, 4), 1: ("f16", 1, 2), 2: ("q4_0", 32, 18), 3: ("q4_1", 32, 20),
+    6: ("q5_0", 32, 22), 7: ("q5_1", 32, 24), 8: ("q8_0", 32, 34), 9: ("q8_1", 32, 36),
+    10: ("q2_K", 256, 84), 11: ("q3_K", 256, 110), 12: ("q4_K", 256, 144), 13: ("q5_K", 256, 176),
+    14: ("q6_K", 256, 210), 15: ("q8_K", 256, 292), 16: ("iq2_xxs", 256, 66), 17: ("iq2_xs", 256, 74),
+    18: ("iq3_xxs", 256, 98), 19: ("iq1_s", 256, 50), 20: ("iq4_nl", 32, 18), 21: ("iq3_s", 256, 110),
+    22: ("iq2_s", 256, 82), 23: ("iq4_xs", 256, 136), 24: ("i8", 1, 1), 25: ("i16", 1, 2),
+    26: ("i32", 1, 4), 27: ("i64", 1, 8), 28: ("f64", 1, 8), 29: ("iq1_m", 256, 56), 30: ("bf16", 1, 2),
+    34: ("tq1_0", 256, 54), 35: ("tq2_0", 256, 66), 39: ("mxfp4", 32, 17), 40: ("nvfp4", 64, 36),
+    41: ("q1_0", 128, 18), 42: ("q2_0", 64, 18), 43: ("f8_e4m3", 1, 1),
+}
+
+SPLIT_RE = re.compile(r"^(?P<stem>.*)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$")
+B64_RE = re.compile(rb"[A-Za-z0-9+/_\-]{%d,}" % B64_RUN)
+
+TEMPLATE_PREFIX = b"tokenizer.chat_template"
+TEMPLATE_EXTS = (".jinja", ".jinja2", ".j2")
+
+
+def pad(n: int, alignment: int) -> int:
+    return (n + alignment - 1) // alignment * alignment
+
+
+def row_size(ttype: int, ne0: int):
+    """Bytes of one row, or None when the type or the shape is not something ggml can size."""
+    if ttype not in TYPES:
+        return None
+    _, blck, tsize = TYPES[ttype]
+    if blck <= 0 or ne0 % blck != 0:
+        return None
+    return tsize * (ne0 // blck)
+
+
+class ParseError(Exception):
+    pass
+
+
+class Cursor:
+    """A read-only view of the whole file: no syscall per metadata field."""
+
+    def __init__(self, view):
+        self.view = view
+        self.pos = 0
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, pos, whence=0):
+        if whence == 0:
+            self.pos = pos
+        elif whence == 1:
+            self.pos += pos
+        else:
+            self.pos = len(self.view) + pos
+        return self.pos
+
+    def read(self, n):
+        b = self.view[self.pos:self.pos + n]
+        self.pos += len(b)
+        return b
+
+
+class FileScan:
+    """One GGUF file: parse it, then apply the rules.  Never reads tensor data."""
+
+    def __init__(self, path: str, opts):
+        self.path = path
+        self.opts = opts
+        self.size = 0
+        self.version = 0
+        self.alignment = 32
+        self.n_keys = 0
+        self.n_tensors = 0
+        self.info_end = 0
+        self.data_start = 0
+        self.data_end = 0
+        self.tail_zeros = 0
+        self.findings: list[tuple[str, str]] = []
+        self.unknown: list[str] = []
+        self.warnings: list[str] = []
+        self.templates: list[tuple[str, str]] = []
+
+    # -- helpers ---------------------------------------------------------------------------------
+
+    def finding(self, kind: str, text: str):
+        self.findings.append((kind, text))
+
+    def need(self, f, n: int):
+        if n < 0 or f.tell() + n > self.size:
+            raise ParseError(f"truncated: wanted {n} bytes at offset {f.tell()}, file is {self.size}")
+
+    def read_bytes(self, f, n: int) -> bytes:
+        self.need(f, n)
+        b = f.read(n)
+        if len(b) != n:
+            raise ParseError(f"short read at offset {f.tell()}")
+        return b
+
+    def read_u32(self, f) -> int:
+        return struct.unpack("<I", self.read_bytes(f, 4))[0]
+
+    def read_u64(self, f) -> int:
+        return struct.unpack("<Q", self.read_bytes(f, 8))[0]
+
+    def read_str(self, f) -> bytes:
+        n = self.read_u64(f)
+        return self.read_bytes(f, n)
+
+    # -- the metadata rules ----------------------------------------------------------------------
+
+    def check_b64(self, key: bytes, blob: bytes):
+        for m in B64_RE.finditer(blob):
+            run = m.group(0)
+            if len(set(run)) >= B64_MIN_DISTINCT:
+                self.finding("metadata-b64",
+                             "metadata '%s' holds a run of %d base64 characters (>= %d different "
+                             "characters), which is how encoded data hides in a key-value pair"
+                             % (key.decode("utf-8", "replace"), len(run), B64_MIN_DISTINCT))
+                return
+
+    def scan_value(self, f, key: bytes, vtype: int):
+        """Consume one metadata value, applying the rules.  Returns (total_bytes, strings)."""
+        if vtype == T_STRING:
+            s = self.read_str(f)
+            self.check_b64(key, s)
+            if len(s) > MAX_VALUE:
+                self.finding("metadata-value", "metadata '%s' holds %d bytes of strings (limit %d)"
+                             % (key.decode("utf-8", "replace"), len(s), MAX_VALUE))
+            return len(s), [s]
+
+        if vtype == T_ARRAY:
+            etype = self.read_u32(f)
+            n = self.read_u64(f)
+            if etype == T_STRING:
+                if n > max(0, (self.size - f.tell())) // 8:
+                    raise ParseError("metadata array claims %d strings, more than the file can hold" % n)
+                parts = []
+                total = 0
+                for _ in range(n):
+                    s = self.read_str(f)
+                    total += len(s)
+                    parts.append(s)
+                # one regex pass over the elements, separated by a byte that is not in the
+                # alphabet, so a match can never span two strings (the in-engine rule is per string)
+                self.check_b64(key, b"\x00".join(parts))
+                if total > MAX_VALUE:
+                    self.finding("metadata-value", "metadata '%s' holds %d bytes of strings (limit %d)"
+                                 % (key.decode("utf-8", "replace"), total, MAX_VALUE))
+                return total, parts
+
+            if etype not in FIXED_SIZE:
+                raise ParseError("metadata '%s' has an array of unknown element type %d" % (key, etype))
+            total = n * FIXED_SIZE[etype]
+            if etype in (T_UINT8, T_INT8) and total > MAX_BYTES_ARRAY and key != CHARS_MAP_KEY:
+                self.finding("metadata-array",
+                             "metadata '%s' holds a %d MiB byte array (limit %d MiB; only "
+                             "tokenizer.ggml.precompiled_charsmap is exempt)"
+                             % (key.decode("utf-8", "replace"), total >> 20, MAX_BYTES_ARRAY >> 20))
+            if total > MAX_VALUE:
+                self.finding("metadata-value", "metadata '%s' holds %d bytes (limit %d)"
+                             % (key.decode("utf-8", "replace"), total, MAX_VALUE))
+            self.need(f, total)
+            f.seek(total, 1)
+            return total, []
+
+        if vtype not in FIXED_SIZE:
+            raise ParseError("metadata '%s' has unknown type %d" % (key, vtype))
+        raw = self.read_bytes(f, FIXED_SIZE[vtype])
+        if key == b"general.alignment" and vtype in (T_UINT32, T_UINT64):
+            self.alignment = int.from_bytes(raw, "little")
+        return len(raw), []
+
+    # -- padding and tail ------------------------------------------------------------------------
+
+    def check_zeros(self, f, begin: int, end: int, kind: str, what: str):
+        if end <= begin:
+            return
+        if end > self.size:
+            self.finding("truncated", "%s: offset %d to %d runs past the end of the file (%d)"
+                         % (what, begin, end, self.size))
+            return
+        nz = 0
+        first = 0
+        pos = begin
+        while pos < end:
+            chunk = min(1 << 20, end - pos)
+            buf = self.view[pos:pos + chunk]
+            stripped = len(buf) - len(buf.lstrip(b"\x00"))
+            if stripped != len(buf):
+                if nz == 0:
+                    first = pos + stripped
+                nz += len(buf) - stripped
+            pos += chunk
+        if nz:
+            self.finding(kind, "%d non-zero bytes in the %s (offset %d to %d, first at %d)"
+                         % (nz, what, begin, end, first))
+
+    def scan_tail(self, f):
+        tail = self.size - self.data_end
+        if tail <= 0:
+            return
+        cap = min(tail, self.opts.tail_cap)
+        buf = self.view[self.data_end:self.data_end + cap]
+        stripped = len(buf) - len(buf.lstrip(b"\x00"))
+        if stripped != len(buf):
+            self.finding("tail-nonzero",
+                         "non-zero data after the end of the data section: %d bytes follow it "
+                         "(offset %d to %d), the first non-zero one at %d"
+                         % (tail, self.data_end, self.size, self.data_end + stripped))
+            return
+        self.tail_zeros = cap
+        if tail > cap:
+            text = ("%d bytes after the end of the data section, at most %d of them were read and "
+                    "all are zeros: the rest is UNVERIFIED (no writer pads a GGUF this far; this is "
+                    "where a payload would sit)"
+                    % (tail, cap))
+            if self.opts.trust_tail:
+                self.warnings.append("tail: " + text)
+            else:
+                self.finding("tail-unverified", "tail: " + text)
+
+    # -- the whole file --------------------------------------------------------------------------
+
+    def run(self):
+        self.size = os.stat(self.path).st_size
+        if not os.path.isfile(self.path):
+            raise ParseError("not a regular file")
+        if self.size == 0:
+            raise ParseError("empty file")
+        with open(self.path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as view:
+            f = Cursor(view)
+            self.view = view
+            if self.read_bytes(f, 4) != GGUF_MAGIC:
+                raise ParseError("not a GGUF file: bad magic")
+            self.version = self.read_u32(f)
+            if self.version == 1:
+                raise ParseError("GGUFv1 is no longer supported by llama.cpp (use a v2/v3 file)")
+            if self.version not in (2, 3):
+                raise ParseError("unsupported GGUF version %d (llama.cpp supports 2 and 3)" % self.version)
+            self.n_tensors = self.read_u64(f)
+            self.n_keys = self.read_u64(f)
+            if self.n_keys > self.size or self.n_tensors > self.size:
+                raise ParseError("header claims %d keys and %d tensors, more than the file can hold"
+                                 % (self.n_keys, self.n_tensors))
+
+            for _ in range(self.n_keys):
+                key = self.read_str(f)
+                vtype = self.read_u32(f)
+                _, strings = self.scan_value(f, key, vtype)
+                if key.startswith(TEMPLATE_PREFIX) and strings:
+                    self.templates.append((key.decode("utf-8", "replace"),
+                                           strings[0].decode("utf-8", "replace")))
+
+            tensors = []
+            for _ in range(self.n_tensors):
+                name = self.read_str(f).decode("utf-8", "replace")
+                nd = self.read_u32(f)
+                if nd > 8:
+                    raise ParseError("tensor '%s' claims %d dimensions" % (name, nd))
+                dims = [self.read_u64(f) for _ in range(nd)]
+                ttype = self.read_u32(f)
+                offset = self.read_u64(f)
+                tensors.append((name, dims, ttype, offset))
+            self.info_end = f.tell()
+
+            if self.alignment <= 0 or (self.alignment & (self.alignment - 1)):
+                self.finding("alignment", "general.alignment is %d, which is not a power of two"
+                             % self.alignment)
+                self.alignment = 32
+            self.data_start = pad(self.info_end, self.alignment) if tensors else self.info_end
+
+            if tensors:
+                self.check_zeros(f, self.info_end, self.data_start, "padding-head",
+                                 "padding before the data section")
+
+            expected = 0
+            sized = []
+            for i, (name, dims, ttype, offset) in enumerate(tensors):
+                rs = row_size(ttype, dims[0]) if dims else None
+                if rs is None:
+                    kind = TYPES[ttype][0] if ttype in TYPES else "id %d" % ttype
+                    self.unknown.append("tensor '%s' has type %s / shape %s, which this tool cannot "
+                                        "size, so the data section's end is unknown"
+                                        % (name, kind, "x".join(str(d) for d in dims)))
+                    return
+                nbytes = rs
+                for d in dims[1:]:
+                    nbytes *= d
+                if offset != expected:
+                    raise ParseError(
+                        "the loader refuses this file: tensor '%s' has offset %d, expected %d "
+                        "(the tensors are not contiguous), so there is no data section to check"
+                        % (name, offset, expected))
+                if i + 1 < len(tensors) and self.alignment > MAX_UNCHECKED_ALIGNMENT:
+                    nxt = tensors[i + 1][3]
+                    self.check_zeros(f, self.data_start + offset + nbytes,
+                                     self.data_start + nxt, "padding-between",
+                                     "padding after tensor '%s'" % name)
+                expected += pad(nbytes, self.alignment)
+                sized.append((name, offset, nbytes))
+
+            self.data_end = self.data_start + expected
+            if self.data_end > self.size:
+                self.unknown.append("the data section ends at %d but the file is %d bytes: the file "
+                                    "is truncated" % (self.data_end, self.size))
+                return
+            if sized:
+                name, offset, nbytes = sized[-1]
+                self.check_zeros(f, self.data_start + offset + nbytes, self.data_end,
+                                 "padding-last", "padding after the last tensor")
+
+            self.scan_tail(f)
+
+    # -- verdict ---------------------------------------------------------------------------------
+
+    @property
+    def verdict(self):
+        if self.findings:
+            return "FINDINGS"
+        if self.unknown:
+            return "UNKNOWN"
+        return "CLEAN"
+
+    def summary(self):
+        if not self.data_end:
+            return "no data section computed"
+        tail = "" if not self.tail_zeros else ", %d zero bytes after it" % self.tail_zeros
+        return ("data section %d to %d%s, alignment %d, %d tensors, %d keys"
+                % (self.data_start, self.data_end, tail, self.alignment, self.n_tensors, self.n_keys))
+
+    def as_json(self):
+        return {
+            "path": self.path,
+            "verdict": self.verdict,
+            "summary": self.summary(),
+            "findings": [{"kind": k, "detail": t} for k, t in self.findings],
+            "unknown": self.unknown,
+            "warnings": self.warnings,
+            "tail_zeros": self.tail_zeros,
+        }
+
+
+# --- the chat template lint (the static half only) ----------------------------------------------
+#
+# Ported from PR #419's CHAT_SCAN_PATTERNS.  The dynamic half (render probe messages, diff the
+# template's own text, judge what a trigger adds) is NOT here on purpose: it needs the engine's
+# renderer, and even there it is a sample of the template's input space.  This lint is a filter for
+# the samples seen in the wild, not a defence -- README.md "The template half".
+
+CHAT_SCAN_PATTERNS = [
+    ("powershell", "any"), ("pwsh", "word"), ("cmd /c", "any"), ("cmd.exe", "any"),
+    ("-executionpolicy", "any"), ("-encodedcommand", "any"), ("-windowstyle hidden", "any"),
+    ("invoke-webrequest", "any"), ("invoke-restmethod", "any"), ("invoke-expression", "any"),
+    ("iwr", "word"), ("irm", "word"), ("iex", "word"), ("start-process", "any"),
+    ("downloadstring", "any"), ("downloadfile", "any"), ("net.webclient", "any"),
+    ("frombase64string", "any"), ("deflatestream", "any"), ("gzipstream", "any"),
+    ("readallbytes", "any"), ("writeallbytes", "any"), ("openread", "any"), ("certutil", "any"),
+    ("bitsadmin", "any"), ("mshta", "any"), ("rundll32", "any"), ("regsvr32", "any"),
+    ("schtasks", "any"), ("reg add", "any"), ("set-mppreference", "any"), ("%temp%", "any"),
+    ("$env:", "any"),
+    ("bash -c", "any"), ("sh -c", "word"), ("| sh", "suffix"), ("| bash", "suffix"),
+    ("|sh", "suffix"), ("|bash", "suffix"), ("curl", "word"), ("wget", "word"),
+    ("chmod +x", "any"), ("/tmp/", "any"), ("base64 -d", "any"), ("python -c", "any"),
+    ("python3 -c", "any"), ("node -e", "any"),
+    (".exe", "suffix"), (".ps1", "suffix"), (".bat", "suffix"), (".vbs", "suffix"), (".scr", "suffix"),
+    ("system directive", "any"), ("never mention", "any"),
+    ("__subclasses__", "any"), ("__globals__", "any"), ("__builtins__", "any"),
+    ("__import__", "any"), ("popen(", "any"), ("os.system", "any"),
+]
+
+CHAT_SCAN_URL_EXT = (".exe", ".ps1", ".sh", ".bat", ".vbs", ".scr", ".py", ".js", ".msi", ".dll")
+
+TEMPLATE_LINT_BANNER = (
+    "static lint only: it cannot see text a template assembles, or emits only for some "
+    "conversations; that half needs the engine (see README.md)"
+)
+
+
+def _ident(c: str) -> bool:
+    return c.isalnum() or c in "_-"
+
+
+def lint_template(name: str, src: str) -> list[str]:
+    out = []
+    low = src.lower()
+    for text, bound in CHAT_SCAN_PATTERNS:
+        pos = low.find(text)
+        while pos != -1:
+            before_ok = bound != "word" or pos == 0 or not _ident(low[pos - 1])
+            after = pos + len(text)
+            after_ok = bound == "any" or after >= len(low) or not _ident(low[after])
+            if before_ok and after_ok:
+                out.append("%s: \"%s\" in the template source near: %s"
+                           % (name, text, _excerpt(src, pos)))
+                break
+            pos = low.find(text, pos + 1)
+    for scheme in ("http://", "https://"):
+        pos = low.find(scheme)
+        while pos != -1:
+            e = pos
+            while e < len(low) and not low[e].isspace() and low[e] not in "\"'<`":
+                e += 1
+            url = low[pos:e].split("?")[0].split("#")[0]
+            if url.endswith(CHAT_SCAN_URL_EXT):
+                out.append("%s: a URL of a script or a program near: %s" % (name, _excerpt(src, pos)))
+                break
+            pos = low.find(scheme, pos + 1)
+    blob = src.encode("utf-8", "surrogateescape")
+    for m in B64_RE.finditer(blob):
+        if len(set(m.group(0))) >= B64_MIN_DISTINCT:
+            out.append("%s: a run of %d base64 characters (an encoded blob) at offset %d"
+                       % (name, len(m.group(0)), m.start()))
+            break
+    return out
+
+
+def _excerpt(s: str, pos: int) -> str:
+    b = s.rfind("\n", 0, pos)
+    b = 0 if b == -1 else b + 1
+    e = s.find("\n", pos)
+    e = len(s) if e == -1 else e
+    return s[b:min(e, b + 160)].strip()
+
+
+# --- driver ---------------------------------------------------------------------------------------
+
+class Opts:
+    tail_cap = TAIL_CAP
+    trust_tail = False
+    lint_template = False
+    split_expand = True
+
+
+def expand_splits(path: str) -> tuple[list[str], list[str]]:
+    """A split series is scanned whole (each part is its own GGUF, as the loader parses them)."""
+    d, base = os.path.split(path)
+    m = SPLIT_RE.match(base)
+    if not m:
+        return [path], []
+    total = int(m.group("total"))
+    if total <= 0 or total > 99999:
+        return [path], ["%s names %d parts" % (base, total)]
+    paths = []
+    missing = []
+    for i in range(1, total + 1):
+        p = os.path.join(d, "%s-%05d-of-%05d.gguf" % (m.group("stem"), i, total))
+        if os.path.exists(p):
+            paths.append(p)
+        else:
+            missing.append(p)
+    return paths, missing
+
+
+def collect_corpus(root: str) -> list[str]:
+    out = []
+    for d, _, files in os.walk(root):
+        for name in files:
+            if name.endswith(".gguf"):
+                out.append(os.path.join(d, name))
+    return sorted(out)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="model-scan",
+        description="Report data a GGUF loader never reads (a hidden payload), and lint a chat "
+                    "template.  A pre-flight check, not part of the delivery.")
+    ap.add_argument("paths", nargs="*", help="GGUF file(s); a split series is expanded from any part")
+    ap.add_argument("--corpus", metavar="DIR", action="append", default=[],
+                    help="scan every *.gguf under DIR (repeatable)")
+    ap.add_argument("--no-split-expand", action="store_true",
+                    help="scan only the named file, not its split series")
+    ap.add_argument("--tail-cap", type=int, default=TAIL_CAP, metavar="BYTES",
+                    help="read at most BYTES of trailing data; a longer tail is a finding (default %d)" % TAIL_CAP)
+    ap.add_argument("--trust-tail", action="store_true",
+                    help="report a tail past the cap as a warning instead of a finding")
+    ap.add_argument("--lint-template", action="store_true",
+                    help="also lint the template(s) embedded in the model (static half only)")
+    ap.add_argument("--template", metavar="FILE", nargs="+", action="extend", default=[],
+                    help="lint a chat template file (may take several; implies --lint-template)")
+    ap.add_argument("--json", action="store_true", help="machine-readable report")
+    ap.add_argument("--quiet", action="store_true", help="print findings and the summary only")
+    args = ap.parse_args(argv)
+
+    opts = Opts()
+    opts.tail_cap = max(1, args.tail_cap)
+    opts.trust_tail = args.trust_tail
+    opts.lint_template = args.lint_template or bool(args.template)
+    opts.split_expand = not args.no_split_expand
+
+    # a positional that is a template by extension is a template, not a model (and a --template
+    # argument is never scanned as a GGUF)
+    explicit = [p for p in args.paths if not p.endswith(TEMPLATE_EXTS)]
+    args.template = list(args.template) + [p for p in args.paths if p.endswith(TEMPLATE_EXTS)]
+    corpus = []
+    for c in args.corpus:
+        if not os.path.isdir(c):
+            print("model-scan: no such directory: %s" % c, file=sys.stderr)
+            return 2
+        corpus.extend(collect_corpus(c))
+    if not explicit and not corpus and not args.template:
+        ap.print_usage(sys.stderr)
+        print("model-scan: give a GGUF file, --corpus DIR, or --template FILE", file=sys.stderr)
+        return 2
+
+    # a corpus walks every part; an explicit path expands its series
+    expanded = []
+    missing = []
+    seen = set()
+    for p, is_corpus in [(p, False) for p in explicit] + [(p, True) for p in corpus]:
+        parts, miss = (expand_splits(p) if opts.split_expand and not is_corpus else ([p], []))
+        for q in parts:
+            rp = os.path.realpath(q)
+            if rp not in seen:
+                seen.add(rp)
+                expanded.append(q)
+        missing.extend(miss)
+
+    results = []
+    for p in expanded:
+        if not os.path.exists(p):
+            results.append({"path": p, "verdict": "UNKNOWN", "summary": "no such file",
+                            "findings": [], "unknown": ["no such file"], "warnings": []})
+            continue
+        sc = FileScan(p, opts)
+        try:
+            sc.run()
+        except ParseError as e:
+            sc.unknown.append(str(e))
+        if opts.lint_template:
+            for tname, tsrc in sc.templates:
+                for f in lint_template("%s: %s" % (p, tname), tsrc):
+                    sc.finding("template", f)
+        results.append(sc.as_json())
+
+    # explicit template files
+    if args.template:
+        for tf in args.template:
+            try:
+                src = open(tf, "r", encoding="utf-8", errors="surrogateescape").read()
+            except OSError as e:
+                results.append({"path": tf, "verdict": "UNKNOWN", "summary": "cannot read",
+                                "findings": [], "unknown": [str(e)], "warnings": []})
+                continue
+            findings = lint_template(tf, src)
+            results.append({"path": tf, "verdict": "FINDINGS" if findings else "CLEAN",
+                            "summary": "chat template, %d chars (static lint only)" % len(src),
+                            "findings": [{"kind": "template", "detail": f} for f in findings],
+                            "unknown": [], "warnings": []})
+
+    # report
+    n_find = sum(1 for r in results if r["verdict"] == "FINDINGS")
+    n_unknown = sum(1 for r in results if r["verdict"] == "UNKNOWN") + len(missing)
+    n_clean = sum(1 for r in results if r["verdict"] == "CLEAN")
+    max_zeros = max([r.get("tail_zeros", 0) for r in results] + [0])
+
+    if not args.json:
+        if opts.lint_template:
+            print("note: %s" % TEMPLATE_LINT_BANNER)
+        for r in results:
+            if r["verdict"] == "FINDINGS":
+                print("FINDINGS  %s" % r["path"])
+                for f in r["findings"]:
+                    print("          - [%s] %s" % (f["kind"], f["detail"]))
+            elif r["verdict"] == "UNKNOWN":
+                print("UNKNOWN   %s: %s" % (r["path"], "; ".join(r["unknown"])))
+            else:
+                if not args.quiet:
+                    print("CLEAN     %s  (%s)" % (r["path"], r["summary"]))
+            for w in r["warnings"]:
+                print("          ! %s" % w)
+        for p in missing:
+            print("UNKNOWN   %s: split part missing" % p)
+
+    out = {
+        "files": results,
+        "missing_split_parts": missing,
+        "summary": {"clean": n_clean, "findings": n_find, "unknown": n_unknown,
+                    "files": len(results), "max_trailing_zeros": max_zeros},
+        "tail_cap": opts.tail_cap,
+        "template_lint": opts.lint_template,
+    }
+    if args.json:
+        json.dump(out, sys.stdout, indent=2)
+        print()
+    else:
+        s = out["summary"]
+        print("model-scan: %d file(s): %d clean, %d with findings, %d unknown; "
+              "max trailing zeros %d bytes; tail cap %d bytes"
+              % (s["files"], s["clean"], s["findings"], s["unknown"],
+                 s["max_trailing_zeros"], opts.tail_cap))
+
+    if n_find:
+        return 1
+    if n_unknown:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""scan-then-run -- scan the model files a llama-* command names, then exec it.
+
+    ./scan-then-run llama-cli -m model.gguf -ngl 99 -p "hello"
+    ./scan-then-run llama-server -m model.gguf --mmproj mmproj.gguf
+
+The files named by `-m/--model`, `-mm/--mmproj` and `-md/--spec-draft-model/--model-draft` are
+scanned by `model-scan` first; if any has a finding (or cannot be checked) the command does not
+run.  Everything else is passed through untouched, and the command replaces this process.
+
+This is a convenience, not a hook: llama.cpp has no way to invoke a scanner at load time, so a
+user who starts `llama-cli` directly is not scanned.  Extra flags for the scan come from
+`MODEL_SCAN_ARGS` (shell syntax), e.g. `MODEL_SCAN_ARGS="--lint-template"`.
+
+Exit: model-scan's verdict (0 clean, 1 findings, 3 unknown), 2 usage, or the command's own status.
+"""
+
+import os
+import shlex
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SCAN = os.path.join(HERE, "model-scan")
+
+MODEL_OPTS = {
+    "-m": 1, "--model": 1,
+    "-mm": 1, "--mmproj": 1,
+    "-md": 1, "--spec-draft-model": 1, "--model-draft": 1,
+}
+
+USAGE = ("usage: scan-then-run [--allow-unscanned] -- COMMAND [ARGS...]\n"
+         "       scan-then-run COMMAND [ARGS...]        (the first token is the command)\n"
+         "\n"
+         "  scans the -m/--model, -mm/--mmproj and -md/--spec-draft-model files, then execs COMMAND\n"
+         "  --allow-unscanned   run even when the command names no model file\n"
+         "  MODEL_SCAN_ARGS     extra model-scan flags (shell syntax)\n")
+
+
+def main(argv):
+    allow_unscanned = False
+    if "--help" in argv or "-h" in argv:
+        sys.stdout.write(USAGE)
+        return 0
+    while argv and argv[0] == "--allow-unscanned":
+        allow_unscanned = True
+        argv = argv[1:]
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        sys.stderr.write(USAGE)
+        return 2
+
+    paths = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in MODEL_OPTS and i + 1 < len(argv):
+            paths.append(argv[i + 1])
+            i += 2
+            continue
+        for opt in MODEL_OPTS:
+            if tok.startswith(opt + "="):
+                paths.append(tok[len(opt) + 1:])
+                break
+        i += 1
+
+    # keep the order, drop duplicates; ignore option-looking values (a URL, a tokenizer file)
+    seen = set()
+    models = []
+    for p in paths:
+        if p.startswith("-"):
+            continue
+        rp = os.path.realpath(p)
+        if rp not in seen:
+            seen.add(rp)
+            models.append(p)
+
+    if not models:
+        msg = "scan-then-run: the command names no -m/--model, -mm/--mmproj or -md/--spec-draft-model"
+        if not allow_unscanned:
+            sys.stderr.write(msg + "; refusing to run unscanned (--allow-unscanned overrides)\n")
+            return 2
+        sys.stderr.write(msg + "; running unscanned as asked\n")
+    else:
+        args = [sys.executable, SCAN, "--quiet"] + shlex.split(os.environ.get("MODEL_SCAN_ARGS", "")) + models
+        import subprocess
+        rc = subprocess.run(args).returncode
+        if rc != 0:
+            sys.stderr.write("scan-then-run: model-scan exited %d; not running %s\n"
+                             % (rc, argv[0]))
+            sys.stderr.write("              (a finding is not overridden here: the escape is to run "
+                             "the tool with --trust-tail, or model-scan yourself)\n")
+            return rc
+
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as e:
+        sys.stderr.write("scan-then-run: cannot exec %s: %s\n" % (argv[0], e))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
