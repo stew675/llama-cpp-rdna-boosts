@@ -1076,3 +1076,12 @@ KV cache slot as its own layer.  A model that repeats a layer set over shared we
 `metis16`) then puts every weight on the card that received the low half of the slots.  Every architecture that visits
 each layer once is unaffected by either arm, and the variable is read once at model load.  This section exists only
 because the two catalogues share section numbers.
+
+## 43. (pointer) the r430 Inkling decode switches — diagnostics, not end-user variables
+
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §43: `GGML_CUDA_DEPTH_MIX_PRE` (unset = on for RDNA3_0/RDNA3_5/RDNA4,
+`=1` every arch, `=0` off), `GGML_CUDA_LOOP_CTRL_MSG_VIEW`, `GGML_CUDA_FUSE_FILL_PAD` (RDNA3_0-only
+`GGML_MMVQ_RDNA3_TWO_ROWS`, `GGML_CUDA_RDNA3_WAVE_PAD`).  Every one of them disables a default-on, bit-identical
+decode item (or forces the depth mix onto an arch whose default is off), so none is needed to run the delivery; the
+censuses (`GGML_CUDA_FUSE_TRACE`, `GGML_MMVQ_RDNA3_TWO_ROWS_TRACE`, `GGML_CUDA_GRID_STALL_PAD_DEBUG`) are what proves
+an arm took one.  This section exists only because the two catalogues share section numbers.

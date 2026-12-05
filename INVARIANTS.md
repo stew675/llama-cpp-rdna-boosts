@@ -2443,3 +2443,46 @@ and llama-bench on gfx1201 x2 with Inkling-2-Mini Q8_0.
    two arches they had compared (RDNA3_0, RDNA4) on the correct argument that the contraction is decided per kernel
    and per device pass.  gfx1151 compared 0 mismatches here and measures +3.2 % tg128, so RDNA3_5 joined the
    default; RDNA2/CDNA and the non-AMD backends stay off until someone compares them, and `=1` is the escape hatch.
+
+## r430 (2026-12-04, `WORKLOG.md` 261204.016) — the Inkling 2 decode set (PR #429): +11.2 % gfx1201 / +7.3 % gfx1100 / +1.5 % gfx1151, bit-identical, and the two mmvq items are RDNA3_0-only
+
+**Changed.**  Three blocks take an amendment (no new block, no renumbering): block `0011` (F4) carries the three Inkling
+fusions and the two Inkling kernels they call, block `0003` (F2) the RDNA3_0 two-rows-per-block rule plus the wave-pad
+call site, block `0001` (F1) the `ggml_cuda_rdna3_wave_stall_pad()` helper.  `release.json` `.tip f57597c2b` /
+`.tree 59fe2968e`.
+
+1. **The depth mix is bit-identical, not merely equivalent.**  `depth_mix_pre_f32` issues every lane's loads of all
+   rows before it adds them; the per-lane order, the warp/block sums and the softmax are the original kernel's.  A
+   test-only per-call byte compare (`GGML_CUDA_DEPTH_MIX_CMP`, both kernels, host `memcmp` on `ctx.stream()`) read
+   **0 mismatches over 3097 calls** on gfx1201 (B 1-4, Q 1/3/4, T 1-8), with a plain-vs-plain control at **0 over
+   1193** — the control is what makes the number mean anything (a legacy-stream `cudaMemcpy` does NOT order against a
+   non-blocking `ctx.stream()`, and a test that reads early reports every arm as different).
+2. **The win is per arch and larger than the submission's own figures.**  gfx1201 (R9700, Inkling-2-Mini **Q8_0**,
+   `-fa 1 -ub 2048`, 3 alternating rounds): tg128 **41.28 -> 45.89 t/s (+11.2 %)** with pp512 flat (1831 -> 1823,
+   inside noise); the submission measured +4.3 % (Q8_K_XL) / +7.0 % (IQ4_XS) on its own R9700.  gfx1100 (7900 XTX,
+   **UD-Q4_K_M**, 3 rounds): **55.82 -> 59.90 (+7.3 %)**, of which the two mmvq items are **+3.1 %** (58.09 with them
+   off) — the submission's +7.6 % total / +3.7 % / +1.2 % reproduce in magnitude.  gfx1151: the depth mix alone is
+   **+1.5 %** (28.14 -> 28.56) and `0002`+`0003` **+0.6 %**.
+3. **A sub-Q8 Inkling quant is required to measure `0004`/`0005` on a 24 GiB card, and that is what hid them.**  With
+   Inkling-2-Mini **Q8_0** (26 GiB, so a 7900 XTX cannot hold it) the whole dense stack is Q8_0 and the row concat
+   stacks it into one ~201k-row launch, so neither item fires; with the UD-Q4_K_M file the Q8_0 tensors are the
+   attention projections (1024/2304/3072 rows at K 2304/3072) and both fire (3 `MMVQ_RDNA3_TWO_ROWS` shapes, 576
+   wave-pad lines at `grid=(384,1,1) block=(32,8,1): 3072 waves of 3072`).  An RDNA3_0 arm that reads 0 census lines is
+   therefore a statement about the **quant**, not about the rule.
+4. **The gfx1100 wave-band pad is NOT the r413 arch default coming back.**  r413 (`PR #397`, the same submitter) made
+   the *multiple-of-256* pad RDNA4-only on a measured gfx1100 cost (an extra block is a tail round: 196608 blocks
+   18.6 -> 20.9 us).  The new helper is a different rule — `[slots-32, slots]` waves at one full load, first load only,
+   RDNA3_0 only — and it wins where it fires; the two coexist (`GGML_CUDA_GRID_STALL_PAD` still unset-pads RDNA4 only).
+5. **Both RDNA3_0 items are invisible without a census, and both now have one.**  They move a launch shape and fuse
+   nothing, so their rows are bit-identical either way: `MMVQ_RDNA3_TWO_ROWS_TRACE=1` (`-lv 4`) and the existing
+   `GGML_CUDA_GRID_STALL_PAD_DEBUG=1` are the only observation, and the gate asserts the census **both ways** — a
+   gfx1100 box must fire them, any other arch must not (they are `table_id`/arch-gated).
+6. **The three fusions needed one adjustment each to meet the delivery's bar**, all folded into the amendment: the two
+   RDNA3_0 items got their censuses (the submission shipped them without any), `INT_MAX` got its `<climits>`, and the
+   `FILL`+`PAD` kernel moved out of the arm TU (`ggml-cuda-try-fuse.cu`) into `inkling2.cu` beside the kernels it
+   belongs with — F4 is "arms only", and a raw `<<<>>>` launch in the dispatcher TU bypassed the delivery's
+   `ggml_cuda_kernel_launch` harness.
+7. **RDNA3_5 joins the depth mix's default set on this delivery's own measurement** (+1.5 %, text identical, no
+   model-side change), as r428 did for the gemma4 fusions; RDNA2/CDNA and the non-AMD backends stay off (`=1` is the
+   escape hatch).  `-sm tensor` cannot be an arm for this model: upstream refuses `LLAMA_SPLIT_MODE_TENSOR` for
+   `inkling2_loop`, so the split arms are layer-split (1 GPU and 2 GPUs, text identical).

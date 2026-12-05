@@ -355,6 +355,18 @@ elided the dense SWIGLU output, and the few-row kernel then read a tensor nobody
 `ggml_cuda_should_use_mmq_few()` term, placed where the dispatch computes it (after `mmf`, before the MMVQ dense-band
 promotion); default-neutral unless a `03xx`/env arm turns the few-row path on.
 
+**r430 (PR #429, co-author @briansp2020): the gfx1100 wave-band pad.**  A *second* pad helper beside
+`ggml_cuda_grid_stall_pad`, not a change to it: `ggml_cuda_rdna3_wave_stall_pad()` detects the narrow band of launch
+shapes where a **gfx1100** dispatch waits ~10 us before it runs — a total wave count in `[slots - 32, slots]` at ONE
+full load of the part (a 7900 XTX is 48 WGPs = 3072 wave32 slots, so e.g. a 384-row 8-warp mmvq block is exactly
+3072 waves, measured 13.4 us against 1.4-1.6 us either side) — and returns the empty blocks that take the launch past
+the band.  `0003`'s mmvq ksplit launch adds them.  It is **not** the r413 arch default returning: that pad is a
+multiple-of-256 rule and its gfx1100 cost is a tail round (see the r413 note above), while this one is off on every
+arch except RDNA3_0, pads only the FIRST full load (at two loads a long-K launch loses — 6144 rows at K 8192 reads
+24.8 -> 27.6 us) and moves no arithmetic.  `GGML_CUDA_RDNA3_WAVE_PAD=0`; the decision prints under the same
+`GGML_CUDA_GRID_STALL_PAD_DEBUG=1` switch as the gfx1201 pad, because a launch-shape pad that stopped firing would
+read identical text.
+
 **Gate** `gate-stage-keepup.sh` (the carve/probe and the declined arm), `gate-graph-replay-width.sh`,
 `gate-node-budget.sh`, `check-shlib-symbols.sh`, `check-gpu-faults.sh`, `gate-prefill-logits.sh` where a kernel moved.
 
@@ -416,6 +428,19 @@ table ids are the delivery's **own** (`mmvq.cuh`, `mmvq-rdna.cuh`), so an upstre
 table rather than upstream's table being taken (`TRAPS.md` T-1): the 261130 re-base added upstream's
 `MMVQ_PARAMETERS_RDNA1` row (upstream `e3c3f666a`, one warp per block at `ncols=1` on gfx101x/103x) here, beside
 `MMVQ_PARAMETERS_NAVI21`, in the enum *and* in the host-side selector.
+
+**r430 (PR #429, co-author @briansp2020): the two-rows-per-block rule reaches RDNA3_0, and a gfx1100 launch takes the
+wave-band pad.**  The RDNA4 rule for a short-K Q8_0 single-token GEMV (two rows per block, rows independent so
+bit-identical) now applies on RDNA3_0 too, up to 4096 rows and NOT for a dense GLU gate/up launch (`fusion.gate`),
+which keeps one row per block — the shapes it was measured on are Inkling 2's 1024/2304/3072-row Q8_0 projections at
+K 2304/3072.  Because the row concat predicts the launcher's rows per block from the CONCATENATED row count, a Q8_0
+concat of 1024..4096 rows now needs every segment even as well (a 2-row block must not straddle a segment boundary),
+exactly as RDNA4 already required.  `GGML_MMVQ_RDNA3_TWO_ROWS=0` (both the launcher and the row concat read it), and
+`GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1` prints `MMVQ_RDNA3_TWO_ROWS nrows=... nwarps=... K=...` once per process per shape
+(INFO, `-lv 4`) — neither item changes a byte, so the census is the only observation that an arm ran it.  The ksplit
+launch also calls block `0001`'s `ggml_cuda_rdna3_wave_stall_pad()` (`GGML_CUDA_RDNA3_WAVE_PAD=0`).
+Measured gfx1100 (7900 XTX, Inkling-2-Mini UD-Q4_K_M, 3 rounds): the two items **+3.1 %** tg128, and the whole r430
+five-item set +7.3 %.
 
 **r405: the dense Q5_K VDR-4 kernel (r368) is not bit-identical, and its comment said it was.**  The integers are
 exact in both forms, but the 32-element kernel does ONE rounded `d8 * mul24(dot, scale)` per sub-block against the
@@ -814,6 +839,26 @@ to the kernel (block `0007`) and returns `n - 1 + nk + nv`, skipping the two `SE
 Inkling arm, `l2_clip` unchanged).  `GGML_CUDA_L2_CLIP_KV=0`; `GGML_CUDA_FUSE_TRACE=1` prints
 `FUSE_TRACE L2_CLIP_KV row_len=<n> n_tok=<t>` once per shape (WARN, so `-lv 2`) — the non-vacuity proof for a
 bit-identical fusion (`DIAGNOSTIC.md` §41).
+
+**r430 (PR #429, co-author @briansp2020): three Inkling 2 decode fusions, plus the two Inkling kernels they call.**
+All bit-identical, all of the "silently dead" class, so each carries a `GGML_CUDA_FUSE_TRACE` line:
+(1) `depth_mix_pre_f32` (`inkling2.cu`) is `depth_mix_f32` with every lane's loads of all rows issued before any add —
+same lanes, same per-lane order, same warp/block sums, same softmax — used for `T <= 8` (decode and verify; prefill
+keeps the plain kernel).  Verified by a per-call byte compare on gfx1201 over 3097 calls (B 1-4, Q 1/3/4, T 1-8):
+**0 mismatches**, with a plain-vs-plain control at 0 (`WORKLOG.md` 261204.016).  `GGML_CUDA_DEPTH_MIX_PRE`: unset =
+RDNA3_0/RDNA3_5/RDNA4, `=1` every arch, `=0` off — RDNA3_5 joined on this delivery's own measurement (+1.5 % tg128 on
+gfx1151), as r428 did for the gemma4 fusions; RDNA2/CDNA and the non-AMD backends keep stock behaviour (a contraction
+difference there is a last-bit answer change nobody has compared).
+(2) The loop controller reads its cross-pass message **in place** out of the depth-mix output (`[Q, n, T]`, a `[1, n, T]`
+F32 column with element and token strides), folding the `CONT` into the fused launch and declining on a second reader,
+a graph output, a non-column view, or an overlap with the gate/down or the output.  `GGML_CUDA_LOOP_CTRL_MSG_VIEW=0`.
+(3) A `FILL` followed, past views only, by an independent right `PAD` — Inkling's per-layer zero attention sinks and its
+padded relative-bias table — runs as one kernel (`ggml_cuda_op_fill_pad`, `inkling2.cu`) that writes the constant as
+`fill_kernel` does and the copy and zeros as `pad_f32` does.  `GGML_CUDA_FUSE_FILL_PAD=0`.
+**The layer note:** F4 is "arms only, no kernels", and these two kernels sit in `inkling2.cu` beside the other Inkling
+kernels the arms call — one caller each, and block closure is unaffected (0011 references only `<= 0011` symbols).
+Measured: gfx1201 (R9700, Inkling-2-Mini Q8_0) tg128 **+11.2 %** (41.28 -> 45.89) with pp512 flat; gfx1100 +4.1 % for
+these three with `0003`'s items off; gfx1151 +1.5 % for the depth mix alone.  Gate `scripts/gate-inkling-decode.sh`.
 
 **Notes** a fusion that pre-dispatches a node must not change the graph's results: the deliverable is
 equivalence-to-the-unfused-chain, and a fusion that makes another node read a fused intermediate owes the

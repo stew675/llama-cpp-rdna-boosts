@@ -19,6 +19,87 @@ otherwise look its day up in the index.
 
 
 
+## 261204.016 (r430) -- PR #429: the Inkling 2 decode set (three bit-identical fusions + two RDNA3_0 launch-shape items) into blocks `0011`/`0003`/`0001` -- +11.2 % gfx1201, +7.3 % gfx1100, +1.5 % gfx1151
+
+**The contribution.**  `@briansp2020` sent five small self-contained patches (`wip/inkling-decode-r420/`): (1)
+`depth_mix_pre_f32`, the decode depth mix with every lane's loads of all rows issued before any add; (2) the Inkling loop
+controller reading its cross-pass message column in place out of the depth-mix output (folding the `CONT` away); (3) a
+`FILL` followed by an independent right `PAD` (the per-layer zero attention sinks and the padded relative-bias table) as
+one launch; (4) the RDNA4 two-rows-per-block Q8_0 rule extended to RDNA3_0, with the row concat's even-segment
+condition; (5) `ggml_cuda_rdna3_wave_stall_pad()`, the narrow gfx1100 wave-band pad.  Folded as amendments to the layer
+blocks that own the code -- **no new block, no renumbering** (the maintainer's decision): the three fusions and their
+kernels into `0011`, the two mmvq items into `0003`, the pad helper into `0001`.  All five apply ALONE and stacked on
+r429's tree.
+
+**Every claim re-measured here, and the headline is bigger than the submission's.**  gfx1201 (R9700, Inkling-2-Mini
+**Q8_0**, `-fa 1 -ub 2048`, 3 alternating rounds): tg128 **41.28 -> 45.89 t/s (+11.2 %)**, pp512 flat (1831 -> 1823,
+noise); the submission read +4.3 % (Q8_K_XL) / +7.0 % (IQ4_XS) on its own R9700.  gfx1100 (7900 XTX, **UD-Q4_K_M**,
+which the maintainer fetched when the 26 GiB Q8_0 file would not fit 24 GiB): **55.82 -> 59.90 (+7.3 %)**, of which the
+two mmvq items are **+3.1 %**; the submission's +7.6 % / +3.7 % / +1.2 % reproduce in magnitude.  gfx1151: the depth
+mix alone **+1.5 %** (28.14 -> 28.56) and `0002`+`0003` **+0.6 %**, so **RDNA3_5 joins the depth mix's default set** on
+this delivery's own measurement (the r428 precedent).
+
+**Exactness.**  The one claim the submission could not show was the depth mix's bit-identity (it says its per-call
+compare "is not in these logs"), so a test-only per-call byte compare was written for the review: both kernels into two
+buffers, host `memcmp` on `ctx.stream()` -- **3097 calls, 0 mismatches** on gfx1201 (B 1-4, Q 1/3/4, T 1-8), with a
+**plain-vs-plain control at 0 over 1193** (the control is what makes the number readable: a synchronous `cudaMemcpy`
+on the legacy stream does not order against a non-blocking `ctx.stream()`, and a first attempt that used one reported
+every arm as different).  Text: identical across default / each switch off / all five off on Inkling (Q8_0 on gfx1201,
+Q4_K_M on gfx1100, Q8_0 on gfx1151), on gemma-4-26B-A4B and Qwen3.8-27B (gfx1201 and gfx1100), on a 5246-token prompt,
+and on Inkling at 1 GPU and 2 GPUs `-sm layer` (373/378 chars; `-sm tensor` is refused by upstream for `inkling2_loop`,
+so the split arm is the layer split).  Op level: `DEPTH_MIX` 22/22, `LOOP_CTRL` 4/4, `PAD` 37/37, `FILL` 10/10 on every
+box.
+
+**What the review added (all folded into the amendment).**  (a) **Censuses for the two RDNA3_0 items** -- the submission
+shipped them with none, saying so for `0004`, which leaves a rule that stopped firing reading the same text; they now
+print under `GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1` and the existing `GGML_CUDA_GRID_STALL_PAD_DEBUG=1`.  (b) The
+`FILL`+`PAD` **kernel moved out of `ggml-cuda-try-fuse.cu`** (F4 is "arms only, no kernels", and a raw `<<<>>>` launch
+in the dispatcher TU bypassed `ggml_cuda_kernel_launch`) into `inkling2.cu` as `ggml_cuda_op_fill_pad()`.  (c)
+`INT_MAX` got its `<climits>` (an MSVC build hazard; `validate-set.sh`'s system-header check is what would have caught
+it on a clang box only by luck).  (d) The **correction of one claim**: the PR says #397/r413 "made the pad RDNA4-only
+and dropped the gfx1100 case without noticing" -- r413 was the same submitter's PR, folded deliberately on a measured
+gfx1100 cost (an extra block is a tail round), and the new helper is a different, narrower rule.  The block message
+says so.  (e) The five new variables are catalogued (`DIAGNOSTIC.md` §43, `ENVIRONMENT.md` §43 pointer), the
+`GGML_CUDA_MMVQ_ROW_CONCAT` row gained the RDNA3_0 even-segment condition, `patches/README.md` has the three block
+notes, and `CONTRIBUTORS.md`/the block messages carry the co-authorship.
+
+**A measurement trap worth recording.**  With Inkling-2-Mini **Q8_0** on gfx1100 neither RDNA3_0 item fires at all (0
+census lines): the whole dense stack is Q8_0 and the row concat stacks it into one ~201k-row launch, so the rule's
+1024..4096-row window never matches (a probe showed the only Q8_0 single-column launch was 201024 rows).  With the
+UD-Q4_K_M file the Q8_0 tensors are the attention projections (1024/2304/3072 rows at K 2304/3072) and both fire: 3
+`MMVQ_RDNA3_TWO_ROWS` shapes and 576 `mmvq_rdna3_wave_pad` lines at `grid=(384,1,1) block=(32,8,1): 3072 waves of
+3072`.  **A zero-census RDNA3_0 arm is a statement about the quant, not about the rule** -- and the gate's D section
+needs a sub-Q8 file for that reason.  (The first Q4_K_M delivery to fingon was a truncated/stitched 16.6 GB file whose
+sha256 did not match HF's; the empty generation it produced is what gave it away, and the gate's arm was re-run on the
+verified file.)
+
+**Release ladder** (tree `59fe2968e`, canonical tip `f57597c2b`, base `81a22ceb7` unchanged -- a re-cut, not a
+re-base):
+
+| gate | result |
+|---|---|
+| `scripts/validate-set.sh` | **PASS** -- strict fresh-tarball apply (tree `59fe2968e`), both optional artifacts re-cut and alone/cumulative green (`0100 1b0a06fa`, `0101 29e7f5e3`, cumulative `63b9f142e`), Windows portability 2124 files, credit 35 handles / 71 rows / 0 debt, rung file sets **0 unexplained** (blocks 22->22, files 2162->2164, envs 556->562, **6 new**), system-header closure OK, tree hygiene OK, closure **0 violations** |
+| `scripts/gate-inkling-decode.sh` (gate 56, the change's gate) | **PASS on all three boxes** -- gfx1201: 5 text arms one hash, census 27/3/1, control 0/0/0, op oracle 22/22 + 4/4 + 37/37 + 10/10, RDNA3_0 items inert, journal clean; gfx1100: 6 text arms `189 chars sha=ae21fc72ff36`, **two-row 3 + wave-pad 576 lines**, text identical with both off; gfx1151: 5+1 arms one hash, RDNA3_0 items inert |
+| `scripts/gate-grid-stall-pad.sh` (gate 23) | **PASS** (the new helper is a second mechanism; the gfx1201 pad's own default is untouched) |
+| `scripts/gate-prefill-logits.sh` | **PASS 0.000000 / 100.000 %** -- base recorded from the r429 build (`96265d6dd`), candidate `f57597c2b`; journal and logs clean |
+| `scripts/gate-optional-build.sh` (gate 47) | **PASS** -- cumulative optional tree `63b9f142e`, `all` target, 420 s |
+| the `all` build at the tip (`~/bin/build-llama-rocm`) | **PASS** |
+| `scripts/check-shlib-symbols.sh` | **PASS** -- 16/16 libraries resolve every symbol |
+| `scripts/check-gen-docs.sh` | **PASS** (no option moved) |
+| coherence, same-seed greedy text | Inkling one hash per box (see the gate above); gemma-4-26B-A4B and Qwen3.8-27B unchanged on gfx1201 and gfx1100; Inkling layer-split 1 and 2 GPUs unchanged |
+| gfx1100 regression (the two RDNA3_0 items touch the shared mmvq path) | gemma-4-26B-A4B QAT Q4_K_XL tg128 **169.50 -> 168.93 (-0.34 %, every pair)**, Qwen3.8-27B NVFP4 **+0.2 %** (neutral) -- the submission's own -0.3 % reproduces; accepted as measured |
+| **not run, with the reason** | `check-offline-tests.sh` (gate 49): no option added/reordered and no upstream runtime policy replaced.  The MTP four-axis protocol: no drafting, sampling or numerics change -- every arm is bit-identical by construction and by measurement.  `-sm tensor` arms for Inkling: upstream refuses `LLAMA_SPLIT_MODE_TENSOR` for `inkling2_loop` |
+
+**Re-cut artefacts.**  `patches/` (all 20 re-exported; `0001`, `0003` and `0011` amended -- their messages carry the
+r430 paragraphs and `Co-authored-by: bsp2020 <bsp2020@gmail.com>`), `rdna-boosts-all.patch`, both optional artifacts
+re-cut onto the new tree, `release.json` (`.tip f57597c2b`, `.tree 59fe2968e`, `optional_tree 63b9f142e`),
+`DIAGNOSTIC.md` §43 + `ENVIRONMENT.md` §43, `INVARIANTS.md` r430, `patches/README.md` blocks `0011`/`0003`/`0001`,
+`CONTRIBUTORS.md` (one row, `co-author`), `MANIFESTS.md` gate 56, `scripts/README.md`, `AGENTS.md`'s gate table, and
+`scripts/gate-inkling-decode.sh`.
+
+
+
+
 ## 261204.015 (r429) -- `gate-mixed-kv.sh` has never printed a verdict since r287: `set -u` and a `$T0` that was `$t0` aborted it at the fault check
 
 Found while running optional `0101`'s own gate on the r428 optional build (the r428 amendment re-cut both optional

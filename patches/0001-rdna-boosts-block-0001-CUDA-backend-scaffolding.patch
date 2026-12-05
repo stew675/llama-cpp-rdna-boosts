@@ -1,7 +1,19 @@
-From 247399f525e503351bc5ac02b46c34817e7c67b4 Mon Sep 17 00:00:00 2001
+From 3ff0312a3c809bb6dca6c1c4498b4da525b689e6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/19] rdna-boosts: block 0001: CUDA backend scaffolding:
+
+Co-authored-by: bsp2020 <bsp2020@gmail.com>
+
+r430 (PR #429, @briansp2020): the gfx1100 wave-band dispatch pad.  `ggml_cuda_rdna3_wave_stall_pad()` detects the narrow
+band of launch shapes where a gfx1100 dispatch waits ~10 us before it runs -- a wave count in `[slots - 32, slots]` at
+ONE full load of the part (7900 XTX: 48 WGPs = 3072 wave32 slots; a 384-row 8-warp mmvq block reads 3072 waves) -- and
+returns the empty blocks that take the launch past the band.  The mmvq ksplit launch (block `0003`) adds them.  This is
+a DIFFERENT mechanism from the gfx1201 multiple-of-256 pad above, which r413 made RDNA4-only on its own measured
+gfx1100 cost (an extra block is a tail round there): this one is off on every arch except RDNA3_0, pads only the first
+full load (at two loads a long-K launch loses: 6144 rows x K 8192 24.8 -> 27.6 us), and moves no arithmetic.  The
+decision prints under the same `GGML_CUDA_GRID_STALL_PAD_DEBUG` switch as the gfx1201 pad, because a launch-shape pad
+that stopped firing would read identical text -- the census is the only observation.
 
 Co-authored-by: bsp2020 <bsp2020@gmail.com>
 ---
@@ -22,7 +34,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cpu/repack.cpp                  |    3 +
  ggml/src/ggml-cpu/spacemit/ime.cpp            |    1 +
  ggml/src/ggml-cuda/allreduce-hip.cu           |    1 +
- ggml/src/ggml-cuda/common.cuh                 | 1450 +++++
+ ggml/src/ggml-cuda/common.cuh                 | 1499 +++++
  ggml/src/ggml-cuda/cpy-batch.cu               |  116 +
  ggml/src/ggml-cuda/cpy-batch.cuh              |   10 +
  ggml/src/ggml-cuda/cpy.cu                     |   96 +
@@ -105,7 +117,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-model.h                             |    2 +
  src/models/qwen4exp.cpp                       |    1 +
  tests/test-backend-ops.cpp                    |   12 +
- 100 files changed, 13900 insertions(+), 23 deletions(-)
+ 100 files changed, 13949 insertions(+), 23 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
@@ -1680,7 +1692,7 @@ index 000000000..e2752ff02
 @@ -0,0 +1 @@
 +ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 71c228db1..d76abfeed 100644
+index 71c228db1..eedca58ef 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -1,4 +1,5 @@
@@ -2010,7 +2022,7 @@ index 71c228db1..d76abfeed 100644
  
  // backend interface
  
-@@ -1413,12 +1615,179 @@ struct ggml_tensor_extra_gpu {
+@@ -1413,12 +1615,228 @@ struct ggml_tensor_extra_gpu {
  struct ggml_cuda_graph;
  struct ggml_cuda_stream_context;
  
@@ -2109,6 +2121,55 @@ index 71c228db1..d76abfeed 100644
 +// one-step pad ADDS: a grid whose x dimension is the row/tile count adds one block per extra y row, but a grid whose
 +// x dimension is a token count adds that many (issue #277, get_rows).  The pad is refused when it would land on
 +// another multiple of 256 -- launching an extra empty block row that cannot leave the condition is pure waste.
++// The gfx1100 form of the dispatch stall (measured 2026-12-03 on the 7900 XTX, 96 CUs = 3072 wave32 slots at 16 waves
++// per SIMD): a launch whose total wave count lies in the last 32 waves below one or two full loads of the GPU,
++// [k*slots - 32, k*slots] for k = 1, 2, waits ~10 us before it runs (Q8_0 GEMV, K 2304: 384 rows 13.4 us, 386 rows
++// 1.6 us; 3072 single-warp rows 12.8 us, 3074 rows 4.9 us; 3 and 4 full loads do not stall).  Padded past the band only
++// for k = 1: there the padded launch wins at every K measured (384 rows 13.6 -> 3.2 us at K 2304, 14.8 -> 5.4 us at K
++// 17408; 3072 rows equal or faster), while at k = 2 a long-K launch loses (6144 rows, K 8192: 24.8 -> 27.6 us; the
++// Qwen3.8-27B 6144-row GEMV 30.0 -> 35.5 us).  Returns how many blocks to add along x (0: none); a caller that can take
++// that many empty blocks adds them.  RDNA3_0 only (slots from the WGP count); GGML_CUDA_RDNA3_WAVE_PAD=0: off.
++static inline int ggml_cuda_rdna3_wave_stall_pad(const dim3 & grid, const dim3 & block) {
++#if defined(GGML_USE_HIP)
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA3_WAVE_PAD"); return e == nullptr || atoi(e) != 0; }();
++    if (!on) {
++        return 0;
++    }
++    const int64_t nthr = (int64_t) block.x * block.y * block.z;
++    const int64_t wpb  = (nthr + 31) / 32;
++    const int64_t gyz  = (int64_t) grid.y * grid.z;
++    const int64_t nw   = (int64_t) grid.x * gyz * wpb;
++    if (nw > 64*64) {   // past one load of any RDNA3_0 part (<= 64 WGPs): nothing to do (and no device lookup)
++        return 0;
++    }
++    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
++    if (!GGML_CUDA_CC_IS_RDNA3_0(dev.cc)) {
++        return 0;
++    }
++    // nsm is the WGP count on RDNA3 under HIP (48 on the 7900 XTX): 2 CUs x 2 SIMDs x 16 waves each
++    const int64_t slots = (int64_t) dev.nsm * 64;
++    if (nw >= slots - 32 && nw <= slots) {
++        const int extra = (int) ((slots - nw)/(wpb * gyz) + 1);
++        // GGML_CUDA_GRID_STALL_PAD_DEBUG=1 (the same switch as the gfx1201 pad): this band pad changes no arithmetic, so
++        // the line is the only observation that an arm took it.
++        static const bool debug = [] {
++            const char * e = getenv("GGML_CUDA_GRID_STALL_PAD_DEBUG");
++            return e != nullptr && atoi(e) != 0;
++        }();
++        if (debug) {
++            GGML_LOG_INFO("grid-stall-pad: mmvq_rdna3_wave_pad grid=(%u,%u,%u) block=(%u,%u,%u): %lld waves of %lld -> +%d blocks\n",
++                          grid.x, grid.y, grid.z, block.x, block.y, block.z, (long long) nw, (long long) slots, extra);
++        }
++        return extra;
++    }
++    return 0;
++#else
++    GGML_UNUSED(grid);
++    GGML_UNUSED(block);
++    return 0;
++#endif
++}
++
 +static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & block,
 +                                            const char * site = nullptr, const int64_t pad_blocks = 1) {
 +#if defined(GGML_USE_HIP)
@@ -2190,7 +2251,7 @@ index 71c228db1..d76abfeed 100644
      cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-@@ -1429,11 +1798,21 @@ struct ggml_backend_cuda_context {
+@@ -1429,11 +1847,21 @@ struct ggml_backend_cuda_context {
  
      int curr_stream_no = 0;
  
@@ -2212,7 +2273,7 @@ index 71c228db1..d76abfeed 100644
  
      // Check if any CUDA graph is enabled for this context (used by kernels that need to know
      // if graphs are in use without having access to the specific graph key)
-@@ -1445,12 +1824,810 @@ struct ggml_backend_cuda_context {
+@@ -1445,12 +1873,810 @@ struct ggml_backend_cuda_context {
  
      explicit ggml_backend_cuda_context(int device);
  
@@ -3023,7 +3084,7 @@ index 71c228db1..d76abfeed 100644
          if (streams[device][stream] == nullptr) {
              ggml_cuda_set_device(device);
              CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
-@@ -1458,6 +2635,7 @@ struct ggml_backend_cuda_context {
+@@ -1458,6 +2684,7 @@ struct ggml_backend_cuda_context {
          return streams[device][stream];
      }
  
@@ -3031,7 +3092,7 @@ index 71c228db1..d76abfeed 100644
  
      ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
  
-@@ -1496,6 +2674,121 @@ struct ggml_backend_cuda_context {
+@@ -1496,6 +2723,121 @@ struct ggml_backend_cuda_context {
      // pool
      std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
  
@@ -3153,7 +3214,7 @@ index 71c228db1..d76abfeed 100644
      static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
  
      ggml_cuda_pool & pool(int device) {
-@@ -1510,8 +2803,51 @@ struct ggml_backend_cuda_context {
+@@ -1510,8 +2852,51 @@ struct ggml_backend_cuda_context {
      }
  };
  
@@ -3205,7 +3266,7 @@ index 71c228db1..d76abfeed 100644
                                     const ggml_tensor * ffn_gate_bias = nullptr);
  
  struct ggml_cuda_mm_fusion_args_host {
-@@ -1520,12 +2856,34 @@ struct ggml_cuda_mm_fusion_args_host {
+@@ -1520,12 +2905,34 @@ struct ggml_cuda_mm_fusion_args_host {
      const ggml_tensor * gate_bias = nullptr;
      const ggml_tensor * x_scale = nullptr;
      const ggml_tensor * gate_scale = nullptr;
@@ -3240,7 +3301,7 @@ index 71c228db1..d76abfeed 100644
  };
  struct ggml_cuda_mm_fusion_args_device {
      const void * x_bias = nullptr;
-@@ -1533,18 +2891,70 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -1533,18 +2940,70 @@ struct ggml_cuda_mm_fusion_args_device {
      const void * gate_bias = nullptr;
      const void * x_scale = nullptr;
      const void * gate_scale = nullptr;
@@ -3311,7 +3372,7 @@ index 71c228db1..d76abfeed 100644
  
      // size_t shmem
      ggml_cuda_kernel_launch_params(const dim3& block_nums_, const dim3& block_dims_, const size_t shmem_, const cudaStream_t stream_)
-@@ -1606,3 +3016,43 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
+@@ -1606,3 +3065,43 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
      kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
      CUDA_CHECK(cudaGetLastError());
  }

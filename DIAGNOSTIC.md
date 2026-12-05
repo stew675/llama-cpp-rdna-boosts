@@ -1272,3 +1272,38 @@ placement unit and one `load_tensors: slot N reads weights layer M on device D` 
 `scripts/gate-loop-layer-split.sh` (gate 55) parses.  The model-buffer sizes in the same log (`ROCm0/ROCm1 model
 buffer size = ... MiB`) are the byte-level statement: a default 50:50 split of two identical cards is ~50/50 with the
 fix and 25.6 GiB vs 0.5 GiB without it.
+
+## 43. The Inkling 2 decode items (`GGML_CUDA_DEPTH_MIX_PRE`, `GGML_CUDA_LOOP_CTRL_MSG_VIEW`, `GGML_CUDA_FUSE_FILL_PAD`, `GGML_MMVQ_RDNA3_TWO_ROWS`, `GGML_CUDA_RDNA3_WAVE_PAD`) — block `0011` + `0003` + `0001`, r430
+
+**What they are.**  Three decode fusions on the Inkling 2 chain and two RDNA3_0 launch-shape items, all **bit-identical**
+by construction: `depth_mix_pre_f32` issues every lane's loads of all rows before it adds them (same lanes, same order,
+same sums); the loop controller reads its cross-pass message column in place out of the depth-mix output instead of
+reading a `CONT` copy of it; a `FILL` followed by an independent right `PAD` runs as one kernel; the RDNA4
+two-rows-per-block Q8_0 GEMV rule reaches RDNA3_0 (rows are independent); and a gfx1100 launch in the last 32 waves
+below one full load takes empty blocks past the dispatch stall.
+
+**Why switches, and why censuses.**  Bit-identical means a matcher that stopped matching, or a rule that stopped
+firing, reads the SAME text as one that runs — the r411 class (`GREEDY-PURITY.md` §116).  So each item has exactly one
+kill switch and the census is what makes an arm an observation.
+
+| variable | default | class | what it is / what `=0` restores |
+|---|---|---|---|
+| `GGML_CUDA_DEPTH_MIX_PRE` | unset = **RDNA3_0, RDNA3_5, RDNA4**; `=1` every arch; `=0` off | force-on / **kill-switch** | the preloading depth mix for `T <= 8` (decode and verify; prefill keeps `depth_mix_f32`).  `=1` on an arch whose default is off is the A/B arm; RDNA2/CDNA and the non-AMD backends stay off because a contraction difference there is a last-bit answer change nobody has compared. |
+| `GGML_CUDA_LOOP_CTRL_MSG_VIEW` | unset / `1` = on | **kill-switch** | `0` restores the `CONT` copy: the message is read from a contiguous copy of the depth-mix column instead of through the view's element/token strides (one extra launch per controller). |
+| `GGML_CUDA_FUSE_FILL_PAD` | unset / `1` = on | **kill-switch** | `0` restores the two launches (`fill_kernel` then `pad_f32`). |
+| `GGML_MMVQ_RDNA3_TWO_ROWS` | unset / `1` = on, **RDNA3_0 only** | **kill-switch** | the two-rows-per-block rule for a short-K Q8_0 single-token GEMV on RDNA3_0 (up to 4096 rows, never a dense GLU gate/up launch).  The launcher **and** the row concat read it, so a concat's even-segment condition and the launch it predicts cannot disagree.  Inert on every other arch (`constexpr` table id). |
+| `GGML_CUDA_RDNA3_WAVE_PAD` | unset / `1` = on, **RDNA3_0 only** | **kill-switch** | `0` restores the unpadded ksplit launch.  The band is `[slots - 32, slots]` waves at ONE full load of the part (a 7900 XTX is 48 WGPs = 3072 wave32 slots) and only the first load is padded: at two loads a long-K launch loses (6144 rows at K 8192: 24.8 -> 27.6 us).  A different mechanism from `GGML_CUDA_GRID_STALL_PAD` (§7.4), which stays RDNA4-only. |
+
+**Censuses.**  `GGML_CUDA_FUSE_TRACE=1` prints `FUSE_TRACE DEPTH_MIX_PRE n=.. B=.. Q=.. T=..`,
+`FUSE_TRACE LOOP_CTRL_MSG_VIEW ne=.. n_tok=..` and `FUSE_TRACE FILL_PAD fill=.. pad=..x..` once per process per shape
+(WARN, so `-lv 2`); `GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1` prints `MMVQ_RDNA3_TWO_ROWS nrows=.. nwarps=.. K=..` (INFO,
+`-lv 4`); and the wave-band pad prints under the existing **`GGML_CUDA_GRID_STALL_PAD_DEBUG=1`** switch (§7.4) as
+`grid-stall-pad: mmvq_rdna3_wave_pad grid=(..) block=(..): N waves of S -> +K blocks` — the same observation the
+gfx1201 pad's debug line gives.  On a gfx1100 box with Inkling-2-Mini UD-Q4_K_M a 12-token run reads 27
+`DEPTH_MIX_PRE` shapes, 3 `LOOP_CTRL_MSG_VIEW`, 1 `FILL_PAD`, 3 `MMVQ_RDNA3_TWO_ROWS` (1024/2304/3072 rows at K
+2304/3072) and 576 wave-pad lines (e.g. `grid=(384,1,1) block=(32,8,1): 3072 waves of 3072`).
+
+**Gate** `scripts/gate-inkling-decode.sh`: one text across the switches, every census firing in the default arm and
+suppressed by its own switch, the non-Inkling control inert, `test-backend-ops` `DEPTH_MIX`/`LOOP_CTRL`/`PAD`/`FILL`
+against the CPU backend, and the arch split asserted BOTH ways (a gfx1100 box must fire the two RDNA3_0 items, any
+other arch must not).
