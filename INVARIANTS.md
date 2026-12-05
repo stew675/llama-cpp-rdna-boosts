@@ -2676,3 +2676,55 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
    prints no note at all).
 
 Record: `WORKLOG.md` 261205.004.
+
+## no release (2026-12-05, `wip/host-memory-unification` U1, `wip/host-memory-unification/PROGRESS.md` 261205.001, corrected by 261205.002) — two independent triggers, one per read mode: the ASYNC SUBMIT over any pages under a buffered read, and the ring's ALLOCATION under `-lm dio`; and the arm's rate is a DISTRIBUTION, so one run per arm is not a measurement
+
+1. **The r421 seed arm's attribution was wrong, and the correction is measured.**  `LLAMA_LOAD_ANON_MLOCK` (block
+   `0012`) changed TWO things at once: it moved the loader's staging to anon `mmap` + `MADV_HUGEPAGE` + `mlock`, and
+   it dropped the async-upload ring (the ring was allocated from the driver's pinned pool).  Separating them on the
+   dense 27B (`Qwen3.8-27B-UD-Q4_K_XL`, 63 015-token prompt, `--kv-window 8192`, `-n 64`, `-ub/-b 1024`, one R9700
+   gfx1201 on a PCIe 5.0 x8 link, text `sha=b9fb42a81e6f` in every arm): under a buffered read `-lm none` a ring on
+   our own registered pages reads 10.8-10.9 (3/3), the driver's pool 10.8-10.9 (9/9) and a pageable `malloc` ring
+   10.8 (3/3), while **no ring** reads 15.1 and **the SAME owned pages with a BLOCKING per-chunk upload read 15.1
+   five times out of five**.  `syncstream` (async, waited immediately, so no overlap is claimed) is 10.8 (3/3).  So
+   under `-lm none` the trigger is the asynchronous submission itself, on any pages — and neither the pages, the
+   overlap, nor the pread is the variable.
+2. **Blocking alone is not the cure: blocking over LOCKED pages is.**  The pre-r421 default staging (a pageable
+   CPU-buft block, no ring, blocking whole-tensor uploads) reads 10.8, so *pageable source pages* and *an async
+   submit* are each sufficient to cost the staged decode ~28 %, on the same box, prompt and text hash.
+3. **Under `-lm dio` the ring's ALLOCATION is the axis, and the delivery's two alternative shapes are the ones that
+   lose.**  With n runs per arm: driver pool **0/5** healthy (10.8 x 4, 10.9), pageable ring **0/4** (10.8, 10.8,
+   12.4, 13.1), **owned registered ring 6/8** (15.1 x 6, 13.5, 10.8), no ring 2/2 at 15.1.  Load wall time with one
+   clock (`-lv 4`, `server_run_i: model loaded`, `-n 1`): owned **4.70/4.72 s**, no ring **5.71/5.72 s** — the same
+   ~1.0 s ring win the earlier record quotes as 3.30 against 4.35, on a yardstick that excludes ~1.40 s of context
+   and stage-mirror setup.  Quote the delta, not the absolute.
+4. **The `dio` owned-vs-bounced "one memcpy apart" pair is withdrawn: those are overlapping distributions.**  With n
+   runs, owned is 6/8 and a CPU-bounced slot 4/7 — not a difference (Fisher p ~ 0.6), and the archived "15.1 against
+   12.2" was one sample from each.  Rule: **an arm's rate here is a two-class distribution (15.1 against
+   10.8-13.5, nothing between), so quote n and the healthy count, and never call two arms different from a single
+   run each.**  Six runs is the floor for a claim.
+5. **The penalty needs the staged window.**  With the KV resident (no `--kv-window`) the async ring and no ring read
+   **27.6 / 27.7 t/s** — identical — which reproduces the archive's stage-off 2x2.  So the shipped defaults are
+   currently in the right state by construction (a windowed run implies `LLAMA_LOAD_ANON_MLOCK=1`, i.e. no ring, and
+   a resident run's ring is inert); do NOT "restore" the async ring for a **buffered** windowed run — that is a 28 %
+   staged-decode loss — and if the owned ring is enabled for the windowed `-lm dio` path (the promotion candidate)
+   it must stay off for `-lm none`.
+6. **The mechanism is NOT in the loader's transport, and the probes that could have named it are all identical.**
+   On the deterministic buffered pair (`none`+driver pool 10.5 under the profiler against `none`+blocking 14.2):
+   `strace -f -tt -e trace=ioctl` shows the same request set and the same per-unit-of-work counts (only the number
+   of `WAIT_EVENTS`/`SET_EVENT` scales with the tokens completed); the `rocprofv3` copy trace shows **8 262 copies
+   in both arms at the same durations** (mean 613 against 619 us, median 148 against 156), load and decode alike;
+   GTT/VRAM extents, `AnonHugePages`/`VmLck`, the `amdgpu_gem_info`/`vm_info` census and the clocks
+   (`amdgpu_pm_info`: mclk 1258 / sclk 3451 in the slow arm against 1258 / 3245 in the fast one) are identical; no
+   GPU page fault reaches the journal; KFD exposes only `pasid_*`.  So a DMA-source/coherency hypothesis is
+   **refuted** (it would have to show slower copies), and the archived copy-engine "hidden fraction" (54.3 %
+   against 64.6 %) moves as a CONSEQUENCE, not a cause.
+7. **What moves is the compute, decode only, and only the small latency-bound kernels.**  Kernel busy over the
+   decode window 3 823 ms against 2 822 ms; per-dispatch medians 64-66 us against 4-16 us (13.9x
+   `quantize_q8_1<float>`, 14.4x `fwht_cuda`, 13.9x `unary_gated_q8_1_op`, 12.0x `gdn_conv_direct`, 6.7x
+   `ssm_gate_beta_fused_q8_0`, 4.2x `gated_delta_net_cuda`) while the GEMV band is 1.06-1.25x, Flash-Attention is
+   0.94x and the prefill rate is unchanged (969 against 966 t/s).  A duration that is quantised at ~65 us on every
+   instance of a small-grid kernel is a WAIT, not work; naming what it waits on is owed.
+8. **A shape number is per platform, and on an APU the question does not exist.**  On gfx1151 (Strix Halo)
+   `dio`+owned, `dio`+bounced and `dio`+off all read **10.4 t/s** at one text (`sha=5148c69c094d`) — no PCIe link and
+   no separate VRAM, so a host-memory shape has nothing to change.  Do not gate an APU on a dGPU's shape result.

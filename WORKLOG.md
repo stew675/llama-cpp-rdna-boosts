@@ -17,6 +17,52 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261205.006 (no release) -- `host-memory-unification`: the U1 pair is a DISTRIBUTION, not a pair; the buffered lever is the ASYNC SUBMIT (not page provenance); every driver-level probe is identical and only the small decode kernels move
+
+**The campaign's first conclusion does not survive its own instrument, and the correction is measured.**  Re-running
+each loader arm N times on the same box (dense 27B, 63 015 tokens, `--kv-window 8192`, `-n 64`, one R9700 gfx1201,
+text `sha=b9fb42a81e6f` in every arm) turns the recorded "15.1 against 12.2, one memcpy apart" into two overlapping
+distributions: `-lm dio` + the owned ring is 6/8 healthy and `-lm dio` + a CPU-bounced slot 4/7 — not a difference.
+The rate here is a two-class distribution (15.1 against 10.8-13.5, nothing in between), so a single run per arm is
+not a measurement; the pin is now "quote n and the healthy count, six runs minimum".
+
+**What does separate, deterministically:**
+
+* **buffered (`-lm none`): the ASYNC SUBMISSION is the lever, not the pages.**  The same owned, `mlock`ed,
+  registered pages read **15.1 five times out of five with a blocking per-chunk upload** and **10.8 three times out of
+  three with `set_tensor_async`** — and `syncstream` (async, waited immediately) is 10.8 too, so the overlap is not
+  the variable either.  The pre-r421 default staging (pageable, no ring, blocking) is 10.8, so *pageable pages* and
+  *an async submit* are each sufficient on their own.
+* **`-lm dio`: the ring's ALLOCATION.**  The driver's pinned pool is **0/5** healthy and a pageable ring **0/4**,
+  against an owned registered ring 6/8 — so the promotion target keeps its justification (the shapes the delivery
+  could otherwise use are the ones that lose), on a better argument than "the pages win".
+
+**The mechanism is below the call line and every probe is identical**: the `strace -f -e trace=ioctl` diff over the
+load and the run is empty of any qualitative difference (same requests, same per-unit-of-work counts); the
+`rocprofv3` copy trace shows **the same 8 262 copies at the same durations** in both arms; GTT/VRAM, THP, `VmLck`,
+the BO/VM census and the clocks are identical; no GPU page fault reaches the journal; KFD still exposes only
+`pasid_*`.  That **refutes the DMA-source/coherency hypothesis** (it would have to show slower copies) and makes the
+archived copy-engine "hidden fraction" (54.3 % against 64.6 %) a consequence.  What moves is the compute, decode
+only: a class of small latency-bound kernels takes a quantised **~64-66 us instead of 4-16 us** (13-14x for
+`quantize_q8_1`, `fwht_cuda`, `unary_gated_q8_1_op`; 12x `gdn_conv_direct`) while the GEMV band, Flash-Attention and
+the prefill rate are unchanged.  `GGML_CUDA_ASYNC_INPUT=0` moves neither arm, so the extra stream is not it.
+
+**Cross-box.**  `halo` (gfx1151 APU): the shape is **inert** — `dio`+owned, `dio`+bounced and `dio`+off all read
+**10.4 t/s** at one text (no PCIe link, no separate VRAM).  `fingon` (gfx1100) and `radix` (x16) were **not
+measurable**: another session was mid-experiment on fingon's checkout and build dir, and a production
+`llama-server` is resident on radix's card (its chain was also re-cut to r434 by that session mid-build).  **U2's
+buffered load times are now recorded**: the ring buys nothing at load under a buffered read (4.8 s against 4.6-5.8
+no-ring) and its construction alone costs ~1.1 s (`spare` 5.82); the `dio` win reproduces as a ~1.0 s delta on a
+yardstick that includes ~1.40 s the earlier numbers excluded.
+
+**Nothing ships.**  No `patches/` change, no `release.json` field, no tag: this is the campaign's records, its
+instrument harness (`wip/host-memory-unification/arms/trace-arm.sh`, `compare-decode.py`, the clock/`gem`/`vm`
+probes in `run-arm.sh`) and its arm logs.  Both repos were **rebased onto r434** first (`origin/main` `099194c9`;
+fork tree `8e6694368` = r434 + the wip patch, branch `wip/host-mem-own-ring`, the old r433-based chain kept as
+`wip/host-mem-own-ring-r433`), and the key arms re-read unchanged on the r434 tree.  Campaign record:
+`wip/host-memory-unification/PROGRESS.md` 261205.002; `INVARIANTS.md`'s `no release` entry for this date is
+corrected in place (item 3 withdrawn) and gains the probe, distribution and APU facts.
+
 ## 261205.005 (no release) -- `host-memory-unification` U1: the loader's async UPLOAD is what costs a staged decode 28 %, not the shape of its pages; and issue #434's diff is staged as a `beta/` candidate
 
 **The campaign's deciding experiment was built and answered.**  The r421 seed arm (`LLAMA_LOAD_ANON_MLOCK`, block

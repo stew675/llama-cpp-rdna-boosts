@@ -11,16 +11,20 @@ variable left is the *disk → RAM transport*.
 **Status: OPEN (new, 2026-12-03).**  Nothing implemented, nothing in `patches/`, no block proposed, no `TODO`
 handle taken.  Its `-wip` numbering is its own track (`AGENTS.md` → *Revisions*).
 
-> **U1 is ANSWERED (2026-12-05, [`PROGRESS.md`](PROGRESS.md) 261205.001).**  Own the pages AND keep the async
-> upload **works in the shipping windowed configuration (`-lm dio`): 15.1 t/s, the healthy rate, with a 3.30 s
-> load against the no-ring arm's 4.35 s** — and it does **not** work under a buffered `-lm none` read, where every
-> async shape reads 10.8-10.9 and only *blocking* uploads recover 15.1.  The variable that separates the two is the
-> **provenance of the slot page**: a CPU-written page used as the source of an asynchronous H2D copy keeps the
-> penalty (`-lm dio` + a userspace bounce into the same registered slot reads 12.2, against 15.1 when the device
-> wrote it).  So §0's attribution to "the loader's host staging allocation" is **wrong** — the shape is a real
-> second axis (driver pool 10.9 < pageable 13.1 < owned 15.1 under `-lm dio`) but the *first* axis is the
-> submission/`pread` shape.  U1's promotion candidate is therefore narrow and specific: a block-`0012` amendment
-> enabling `LLAMA_LOAD_RING=owned` for the windowed `-lm dio` path only (maintainer's decision).
+> **U1 is ANSWERED (2026-12-05, [`PROGRESS.md`](PROGRESS.md) 261205.001, corrected and extended by
+> 261205.002).**  Own the pages AND keep the async upload **works in the shipping windowed configuration
+> (`-lm dio`): 15.1 t/s, the healthy rate, with a ~1.0 s faster load than the no-ring arm** — and it does **not**
+> work under a buffered `-lm none` read, where every async shape reads 10.8-10.9 and only *blocking* uploads
+> recover 15.1.  Two corrections since the first pass: (a) those arms are **distributions, not a pair** — with n
+> runs, `dio`+owned is 6/8 healthy and `dio`+bounced 4/7, so the "one memcpy apart" reading is withdrawn; (b) under
+> a buffered read the separating variable is the **asynchronous submission**, not the slot page's provenance (`sync`
+> — the same owned pages, blocking — reads 15.1 five times out of five, `syncstream` — same pages, async but waited
+> immediately — 10.8 three times out of three).  What survives from the first pass is the shape axis under `-lm
+> dio`: the driver's pool is **0/5** healthy and a pageable ring **0/4**, against an owned registered ring 6/8 — so
+> §0's attribution to "the loader's host staging allocation" is still **wrong**, and U1's promotion candidate is
+> still narrow and specific: a block-`0012` amendment enabling `LLAMA_LOAD_RING=owned` for the windowed `-lm dio`
+> path only (maintainer's decision), worth ~1 s of load at the same decode rate — and it must stay off for a
+> buffered (`-lm none`) windowed run, which is a measured 28 % staged-decode loss on every async shape.
 
 ---
 
@@ -34,10 +38,22 @@ attention read, not the load mode as a name.  With a 40-line arm (`LLAMA_LOAD_AN
 compute returns from 62.7 % to 86.5 %.
 
 **That arm changed TWO things at once** (the staging pages *and* it dropped the async-upload ring, because the ring
-was allocated from the driver's pool).  [`PROGRESS.md`](PROGRESS.md) 261205.001 separates them, and only one of the
-two is the defect: **the async submission over a CPU-written host page**, not the allocation's shape.  Read that
-entry before acting on any of the numbers below; §0's attribution stands corrected there and the campaign's design
-(U3-U5) keeps its other reasons but not this one.
+was allocated from the driver's pool).  [`PROGRESS.md`](PROGRESS.md) 261205.001 separates them and 261205.002
+measures them with n runs per arm; the answer is **two independent triggers, one per read mode**, and neither one is
+the allocation's *speed*:
+
+* **buffered read (`-lm none`)**: the **asynchronous submission** is the lever.  The same owned, locked,
+  registered pages read **15.1 five times out of five when the upload is blocking** and **10.8 three times out of
+  three when it is `set_tensor_async`** — and also 10.8 when it is async but waited for immediately, so neither the
+  overlap nor the pages is the variable.  The pre-r421 default staging (pageable `malloc`, no ring, blocking) is
+  10.8 too, so *blocking over pageable pages* is not the cure either.
+* **`O_DIRECT` read (`-lm dio`)**: the **ring's allocation** is the lever, and the delivery's own two shapes are the
+  ones that lose — the driver's pinned pool is **0/5** healthy and a pageable ring **0/4**, against an owned
+  registered ring at 6/8.  Here a CPU-written slot only *sometimes* costs the rate, so do not quote "one memcpy
+  apart" (that pair is 6/8 against 4/7 — no difference).
+
+Read both entries before acting on any of the numbers below; §0's attribution stands corrected there, and the
+campaign's design (U3-U5) keeps its other reasons (load cost, one census, one place to lock) but not this one.
 
 Read, in this order, and do not re-derive:
 
@@ -105,8 +121,8 @@ So the pattern already exists **four times** under three names; the campaign is 
 
 | # | item | why it is first/later | gate / evidence it needs |
 |---|---|---|---|
-| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | **DONE 2026-12-05 — PASSES under `-lm dio` (15.1 t/s, load 3.30 s against 4.35 s with no ring), FAILS under buffered `-lm none` (10.9); the separating variable is the slot page's provenance** (`PROGRESS.md` 261205.001) |
-| **U2** | **Load wall-time**: each shape on a 17.5 GB read, `llama-bench`-free (time the loader), 2 runs | the arm's known cost; a shape that fixes decode and doubles load may still be the right trade *if measured* | **`-lm dio` measured 3x each:** owned 3.30, pool 3.33, pageable 3.88, blocking 3.89, no-ring 4.35, `mmap` 1.91 s.  Buffered (`-lm none`) per shape still owed (`PROGRESS.md` 261205.001 owed item 3) |
+| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | **DONE 2026-12-05 — PASSES under `-lm dio` (15.1 t/s, 6/8 starts, with a ~1.0 s faster load than no ring) and the driver-pool (0/5) and pageable (0/4) shapes never pass there; FAILS under buffered `-lm none`, where the variable is the *async submission* (blocking on the same pages = 15.1, 5/5), not page provenance** (`PROGRESS.md` 261205.001, corrected by 261205.002) |
+| **U2** | **Load wall-time**: each shape on a 17.5 GB read, `llama-bench`-free (time the loader), 2 runs | the arm's known cost; a shape that fixes decode and doubles load may still be the right trade *if measured* | **`-lm dio` measured 3x each:** owned 3.30, pool 3.33, pageable 3.88, blocking 3.89, no-ring 4.35, `mmap` 1.91 s.  Buffered (`-lm none`, cold cache) measured: `off` 4.61/5.79, pool/owned 4.81/4.78, pageable 4.93, blocking-on-owned 4.93, bounced 4.85, and **`spare` (ring built and freed unused) 5.82** — the ring buys nothing at load there and its construction costs ~1.1 s (`PROGRESS.md` 261205.002) |
 | **U3** | **The allocator itself** (API + one implementation), with the two existing in-tree users migrated first (pool mirror, stage mirror) — they are the reference behaviour | migrating our own two users proves the API before it touches the loader | text identity + the owning blocks' gates (`gate-kv-residency.sh`, the campaign's exactness arms) |
 | **U4** | **`ggml_backend_cuda_host_buffer_type`** (the model's `ROCm_Host` tensors) | `LLAMA_DEVICE_INPUT=1` shows the 682 MiB input buffer is *not* the load-mode lever, so this is about consistency and cost, not about the 50 % | `gate-prefill-logits.sh`, same-seed text, and the MTP four axes if it moves placement |
 | **U5** | **The lazy reader** (`--lazy-mode`, `mlock_ranges`, the `-lme` hole) | the biggest surface and the least measured; it owns residency decisions the others do not | `gate-host-read-transport.sh` (`mlock-hole`/`mlock-nohole`), `gate-lora-fusion.sh`-style text identity, the lazy-mode arms of `s3/README.md`'s recipe |
@@ -128,9 +144,21 @@ cd ~/llama-cpp-rdna-boosts/archive/work/adaptive-kv-stream-comparison/lm
 python3 overlap.py <kernel.csv> <copy.csv>    # the engine-level point: 86 % hidden or it is not fixed
 ```
 
-Pins: `HIP_VISIBLE_DEVICES`, one arm at a time, **no `-lv` on a rate arm**, two runs within 2 %, `-n 64` at
-63 015 tokens for the dense 27B, and `ROCBLAS_USE_HIPBLASLT=0` for a fresh-process A/B.  For the Flash-Next MoE
-shape add the source campaign's six pins (`s3/README.md`) — the heatmap sidecar `chmod 444` among them.
+Pins: `HIP_VISIBLE_DEVICES`, one arm at a time, **no `-lv` on a rate arm**, `-n 64` at 63 015 tokens for the
+dense 27B, and `ROCBLAS_USE_HIPBLASLT=0` for a fresh-process A/B.  For the Flash-Next MoE shape add the source
+campaign's six pins (`s3/README.md`) — the heatmap sidecar `chmod 444` among them.
+
+**One pin is new and it overrides "two runs within 2 %": an arm is a DISTRIBUTION, and this A/B's two classes are
+15.1 t/s and 10.8-13.5 t/s with nothing in between, so a single run per arm is not a measurement.**  Quote `n` and
+the number of healthy starts (>= 14.5 t/s = 15.1) per arm, and only call two arms different when the healthy counts
+separate (`dio`+owned 6/8 against `dio`+bounced 4/7 is *not* a difference; `dio`+owned 6/8 against `dio`+pool 0/5
+is).  Six runs is the floor for a claim; a pair of single runs is how `261205.001`'s withdrawn provenance reading
+was produced.
+
+**`load_s` is only readable on a `-lv` arm.**  The log carries no per-line timestamps without `-lv`, so a rate arm
+prints `load_s=?` (the harness's own note says so); a load-time arm is `-lv 4, -n 1` and reads the
+`server_run_i: model loaded` timestamp.  That clock includes context + KV stage-mirror setup, which is **+1.40 s**
+against the `t_load_ms`-style numbers in `261205.001` — quote the per-shape **delta**, never the absolute.
 
 **A rate is not the claim** for any arm that changes what bytes reach the GPU: the text hash (`sha=d9abefe5f103`
 at the seed/`-n 64` used throughout §S3.9) and, where a kernel sees different data, `gate-prefill-logits.sh`
@@ -140,30 +168,43 @@ at the seed/`-n 64` used throughout §S3.9) and, where a kernel sees different d
 
 1. Every host allocation in the delivery goes through **one** documented API, and the census check (U6) holds.
 2. Every load mode reads the same rate on the staged-window A/B (the §S3.9 matrix), with the async upload **kept**
-   — the U1 result says this is achievable for `-lm dio` and that a buffered mode must either block its uploads or
-   accept the loss; the delivery must not ship a mode that silently reads 28 % slower.
+   if it can be — U1 says it can for `-lm dio` (owned ring, 6/8 healthy) and **cannot for a buffered read**: there
+   every async shape is 10.8-10.9 and only a *blocking* upload over locked pages recovers 15.1, so a buffered
+   windowed mode must block its uploads.  The delivery must not ship a mode that silently reads 28 % slower.
 3. The load wall-time per shape is recorded, and the delivery's default is the shape that wins the trade.
 4. Each migrated site carries its own gate line, and any site that did **not** migrate has its reason written
    where the site is (the KV spill is the precedent).
 5. A `DIAGNOSTIC.md`/`ENVIRONMENT.md` row for anything the shape exposes, with its default and class.
 
 **Not a done criterion any more:** "the shape is why the staged decode moves" — measured false on 2026-12-05
-(`PROGRESS.md` 261205.001).  One allocator is still worth having (load cost, one census, one place to lock and
-release), but it is not the defect's fix and must not be sold as one.
+(`PROGRESS.md` 261205.001/261205.002).  One allocator is still worth having (load cost, one census, one place to
+lock and release), but it is not the defect's fix and must not be sold as one.  What *is* now a done criterion is
+the one the promotion target turns on: **a shape is only a candidate if it does not make the decode slower than no
+ring at all**, which under `-lm dio` the driver's pool and a pageable ring both do (0/5, 0/4) and the owned ring
+does not (6/8).
 
 ## 6. Hazards already known (do not re-learn them)
 
-* **A CPU-written host page used as the source of an asynchronous H2D copy is itself a lever** (measured
-  2026-12-05, `PROGRESS.md` 261205.001): under `-lm dio` an owned registered ring reads 15.1 t/s when the device
-  wrote the slot and 12.2 when a userspace `memcpy` did, with no other difference.  A **buffered** `pread` makes
-  the kernel write every slot page, which is why `-lm none` is at the saturated end (10.8-10.9) for every host
-  shape while `dio` orders them 10.9 (driver pool) < 13.1 (pageable) < 15.1 (owned).  Any arm that changes the
-  read path and the allocation path at once (the r421 seed did) cannot attribute its result to either.
-* **The cause is not named.**  Every HIP API and driver-ioctl call *count* is identical between the healthy and
-  the crippled process (`PROGRESS.md` §S3.8), and this box exposes no KFD `evicted_ms`, so the mechanism below
-  the call line is open — now open one level down (page provenance), which is progress, not an answer.  A
-  unification argument should keep looking for it; do not let a working lever stop the search (`AGENTS.md` rule 13
-  is the same rule).
+* **There are TWO triggers, one per read mode, and neither is the transport's speed** (measured 2026-12-05,
+  `PROGRESS.md` 261205.002).  Under a **buffered** read the lever is the **asynchronous submission** (`set_tensor_async`
+  over the same owned pages 10.8 x 3, blocking 15.1 x 5, async-waited-immediately 10.8 x 3; the pre-r421 pageable
+  staging + blocking is 10.8 as well).  Under **`-lm dio`** the lever is the **allocation**: driver pool 0/5 and
+  pageable 0/4 healthy against owned 6/8, and a CPU-written slot only *sometimes* costs the rate (4/7 against 6/8 —
+  no difference), so "one memcpy apart" is withdrawn.  Any arm that changes the read path and the allocation path
+  at once (the r421 seed did) still cannot attribute its result to either.
+* **The mechanisms are not in the driver's command stream, the copy engine, the clocks or the page tables.**
+  Measured on the deterministic buffered pair (`none`+pool against `none`+sync): the `strace -f -e trace=ioctl`
+  request set and per-unit-of-work counts are identical (the diff is empty of any qualitative difference), the
+  `rocprofv3` copy trace shows **the same 8 262 copies at the same durations** (mean 613 against 619 us), the GTT/
+  VRAM extents, `AnonHugePages`/`VmLck`, the BO census and the clocks are identical, no GPU page fault reaches the
+  journal, and KFD still exposes only `pasid_*` (no `stats`, no `evicted_ms`).  What moves is the shape of the
+  **compute**: small latency-bound kernels take a quantised ~64-66 us instead of 4-16 us (13-14x for
+  `quantize_q8_1`, `fwht_cuda`, `unary_gated_q8_1_op`) while the GEMV band and Flash-Attention are unchanged and
+  the prefill rate is identical.  The archived copy-engine "hidden fraction" (54.3 % against 64.6 %) therefore
+  moves as a CONSEQUENCE — do not read it as the cause.  Naming what the quantised wait is on is owed.
+* **`GGML_CUDA_ASYNC_INPUT=0` does not move either arm**, so the extra stream/queue the async path creates is not
+  the lever — and the traces' differing KFD `Queue_Id`s (compute on queue 1 against 3/4, with the ~65 us quantum
+  landing on the *other* stream in the healthy arm) are a fingerprint, not a cause.
 * **`hipHostRegister` is not a pin** on ROCm (rocm-systems #14771 — a registered range is a GUP/userptr BO), so
   "owned + registered" is not the same as "locked": the shape needs `mlock` too, and `src/llama-expert-gtt.cpp`
   records the same finding from an earlier probe.
@@ -172,7 +213,12 @@ release), but it is not the defect's fix and must not be sold as one.
 * **Registered *file-backed* `MAP_SHARED`** ranges are re-read from disk after `MADV_PAGEOUT` (#14771).  Do not
   register a mapping of the GGUF and call it pinned.
 * **`hipHostMalloc` is not free**: 2.2 s allocate + 1.1 s free of a ~10 s load on gfx1201 (the pinned-upload-cache
-  comment), so a shape change is a *load-time* change as well as a decode-time one.
+  comment), so a shape change is a *load-time* change as well as a decode-time one.  Measured on the `spare` arm
+  (the 4 x 4 MiB ring built and freed unused, then the ordinary whole-tensor path): **~1.1 s slower than no ring at
+  all** under a buffered read (`PROGRESS.md` 261205.002).
+* **A shape number is per platform and per link, and on an APU the question does not exist.**  On `halo`
+  (gfx1151, Strix Halo) `dio`+owned, `dio`+bounced and `dio`+off all read **10.4 t/s** at one text — no PCIe link,
+  no separate VRAM, nothing for a host-memory shape to change.  Do not gate an APU on a dGPU's shape conclusion.
 * An allocation change is invisible to a coherence run: a shift here moves rates, not text, so quote a rate pair
   or the overlap point, never "the text is fine" alone.
 
@@ -181,7 +227,11 @@ release), but it is not the defect's fix and must not be sold as one.
 * **The promotion TARGET is decided; the cut is not.**  The maintainer confirmed on 2026-12-05 that the owned ring
   ships for the **windowed `-lm dio` path only** (`LLAMA_LOAD_RING=owned`), recorded in
   [`PROGRESS.md`](PROGRESS.md) — and that nothing is cut or applied until the campaign's investigations conclude
-  (the mechanism, the gfx1100/gfx1151/x16 arms, the buffered load times).  When it lands it is a `patches/` change
+  (the mechanism, the gfx1100/gfx1151/x16 arms, the buffered load times).  **State at `261205.002`: the buffered
+  load times are done, one of the three boxes gave an answer (`halo`/gfx1151, where the shape is inert), `fingon`
+  and `radix` were busy with other work (an experiment session and a production server) and the mechanism is
+  located — a quantised ~65 us stall on the small decode kernels — but not yet named.  So the investigations are
+  NOT concluded and nothing is cut.**  When it lands it is a `patches/` change
   folded into **block `0012`** (no new block number) whose hunks also touch files `0000`/`0001` own — permitted by
   the LAYER model — and the block-boundary call stays the maintainer's, never a gate outcome (`AGENTS.md` →
   *ALWAYS ask before creating a new delivery patch block*).
