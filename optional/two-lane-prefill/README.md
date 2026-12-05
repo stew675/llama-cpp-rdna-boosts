@@ -1,6 +1,17 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**Optional artifact, not part of the delivery.  Optional block `0100`; RE-CUT onto `r428` (2026-12-04).**
+**Optional artifact, not part of the delivery.  Optional block `0100`; RE-PORTED onto `r431` (2026-12-04).**
+r431 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`97ed70e88fb785471101e1d6ceada2bf51858950`, default tip `46188a79d`, base `81a22ceb7`): this cut needed a **re-port**,
+not a re-cut -- the release amends block `0012` in `ggml/src/ggml-backend.cpp` (the pipeline's staged-repoint
+restore), i.e. the scheduler region this artifact's own hunks sit in, so the artifact's patch no longer applied to
+the new tree.  It merged with `git apply --3way` and **no conflict** (the `pipe_ent` struct's context is what moved),
+the artifact's own hunks are unchanged, and the cut is regenerated against the new tree.  sha256
+`dfbb2e89d68bd0f11f7181abfef7b843c22877db2faaf9f0c9d352067ce53103`; producing tree
+`970a15a36f475ed23b8b58d97e06788f6aa5d489` alone and `9ebf8ba3d65e1340d0511fd7573a7ee3bad84bf4` cumulative with
+`0101` (both re-verified by `scripts/validate-set.sh` check 8).  Gate 47 (build) is owed on this cut -- the
+artifact's `copy_input` hunks and the delivery's reject change the same function -- and is run before the next
+promotion attempt.  r428 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 r428 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `bfcbe3ff5998f6036ceac914e21b045abd82718a`, default tip `96265d6dd`, base `81a22ceb7`): re-cut because block `0011`
 was amended (PR #402, three more gemma4 decode fusions) and its `ggml-cuda.cu` hunks share this artifact's file --

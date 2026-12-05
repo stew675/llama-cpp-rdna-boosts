@@ -72,12 +72,12 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +718 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +5973 / −69 | 16 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +4031 | 17 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext` | +17182 / −84 | 168 | old 09 13 %, 12 30 %, 00 24 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore | +17467 / −100 | 169 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +1519 / −81 | 9 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +6906 / −82 | 42 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +780 | 3 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, and the Meta backend's per-context view slot | +2380 / −72 | 108 | old 16 91 %, 00 2 % |
-| `0017` | F6/F7 | the CLI/args surface, the two catalogues and the three generated docs | +530 / −47 | 7 | old 12 6 %, 03 8 % |
+| `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +791 / −7 | 16 | old 12 6 %, 03 8 % |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +108 / −11 | 11 | old 0300 100 % |
 | `0301` | F0/F1 | **TEMPORARY**: the Qwen4 model family (upstream PR #33626), deleted at the next re-base | +462 / −17 | 9 | upstream 100 % |
 
@@ -913,7 +913,7 @@ per split read one hash, the dense/control arms stay inert, and the prefill-logi
 #396 and PR #402 -- `Co-authored-by` in this block's message).
 
 ### `0012` — F5 · the model/loader/graph/context seams
-*+17289 / −84 · 168 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+*+17467 / −100 · 169 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -925,6 +925,7 @@ per split read one hash, the dense/control arms stay inert, and the prefill-logi
 | 675+396 | `src/llama-kv-region.cpp`, `src/llama-kv-park.cpp` | the region provider and the parking TU (split out of `llama-kv-cache.cpp` by the restructure) |
 | 527 | `src/llama-model-loader.cpp` | the loader hook: the host-expert placement, `mlock`, the lazy reader's registration |
 | 350 | `ggml/src/ggml-backend-meta.cpp` | the Meta backend's context-side seams |
+| 62 | `ggml/src/ggml-backend.cpp` | the scheduler's **staged-repoint restore** (r431): the pipeline points a split input's copy tensor into the ring for the pass that consumes it, and puts the pointer back once that compute is enqueued |
 | 329+306 | `src/llama-lazy-reader.cpp`, `src/llama-state-pipe.cpp` | the managed lazy reader and the pipelined state save/restore |
 
 … plus 150 smaller edits: the BF16 KV cache type, `llama-cparams.h`, `llama-graph.h`, the `llama-ext` API, the
@@ -933,7 +934,15 @@ per split read one hash, the dense/control arms stay inert, and the prefill-logi
 **Knobs** `LLAMA_KV_*` (the region/window/pool surface), `GGML_CUDA_MOE_*` where the loader decides placement,
 `LLAMA_STATE_*`, `GGML_SCHED_*` where the scheduler is asked, `LLAMA_LAZY_READER_*`.
 
-**Notes** this is the seam layer, so it carries the largest file set after the FA instances.  A `ctx_other` is the
+**Notes** this is the seam layer, so it carries the largest file set after the FA instances.  **The staged repoint
+is restored** (r431): `ggml_backend_sched_copy_input` repoints a split input's copy tensor at the staging ring slot
+so the consumer reads the staged bytes in place, and that tensor is a PERSISTENT scheduler tensor -- left repointed,
+the next pass that does not stage that table uploaded into the ring's address instead of the tensor's own buffer
+(outside the buffer's allocation, once the ring is released at decode).  `sched_pipe_unrepoint()` puts the recorded
+pointer back when the split's compute is enqueued, and `pipe_cur` is `-1` for a split the pipeline does not stage so
+a serial split can neither read nor repoint a buffer another split filled.  It was masked by the expert cache (the
+take-over serves the routed op, so the copy never runs) and reachable with `MOE_EXPERT_CACHE_MIB=0`: the first
+prefill of a host-expert model aborted with `hipMemcpyAsync: invalid argument`.  `WORKLOG.md` 261204.017.  A `ctx_other` is the
 constructor's adoption rule; a draft context with its own cache is not this layer's.  The delivery's four tests
 (`test-kv-cache`, `test-fp8-kv`, `test-arg-parser`, `test-llama-context`) are never exempt from
 `check-offline-tests.sh`.  **The gather's used-expert bitmap is allocated here** (r407, issue #398, @DanoPTT): the
@@ -1199,7 +1208,7 @@ IQ3_S + external shared MTP head shape keeps plain == `draft-mtp` (`176 chars sh
 @overdoingism (the tool-text protection).
 
 ### `0017` — F6/F7 · the CLI/args surface and the catalogues
-*+530 / −47 · 7 files · absorbed r382 12 (6 %), 03 (8 %)*
+*+791 / −7 · 16 files · absorbed r382 12 (6 %), 03 (8 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -1207,9 +1216,14 @@ IQ3_S + external shared MTP head shape keeps plain == `draft-mtp` (`176 chars sh
 | 114 | `tools/llama-bench/llama-bench.cpp` | the bench's surface for the delivery's knobs |
 | 19+12 | `tools/cli/README.md`, `tools/completion/README.md` | **generated** from `common/arg.cpp` (`llama-gen-docs`) |
 | 8+2+1 | `docs/speculative.md`, `docs/multi-gpu.md`, `docs/build.md` | upstream docs that mention a delivery option (`docs/build.md`'s `GGML_CUDA_FA_QUANTS` row carries the r401 pair default: `0000` owns the CMake line, this block re-adds the row) |
+| 127 | `common/preset.cpp`, `common/preset.h` | the router preset reader: the repeated-key admission, the `env` merge and the round trip |
+| 100+1 | `tests/test-preset.cpp`, `tests/CMakeLists.txt` | the preset reader's own test (repeated keys, the per-variable cascade, the round trip, the refusals) |
+| 38+3+1 | `tools/server/server-models.cpp`, `.h`, `server-models-sched.cpp` | `apply_env`: the preset's entries applied to the child's environment (the measure child included) |
+| 17 | `tools/server/README.md` | the `env` preset option, its syntax and the security rule |
 
 **Knobs** the whole user-facing surface: `--kv-window`, `--kv-attendance-pool`, `--spec-draft-*`, `--host-experts`,
-`-lme`, `--cache-idle-slots`, `-of/--optional-features`, `--lazy-mode`, `--load-mode`, …
+`-lme`, `--cache-idle-slots`, `-of/--optional-features`, `--lazy-mode`, `--load-mode`, … and the **preset-only**
+keys (`load-on-startup`, `stop-timeout`, `dedup-cache-models`, and since r431 `env`).
 
 **Notes** the three generated docs are **generated**: a block that adds or changes an option owes a regeneration, and
 it is folded into the last *official* block that touches `common/arg.cpp` — never into a `03xx` block, which is dropped.  A
@@ -1219,7 +1233,15 @@ exists for.
 **Gate** `check-gen-docs.sh`, `check-offline-tests.sh` (the default set on a CPU-only test build, then upstream's
 `ctest`).
 
-**Credit** @briansp2020 (the `-of`/`--optional-features` tag layer).
+**Preset-only `env`** (r431, issue #422): a router preset section may set the child process's environment
+(`env = NAME=VALUE`, repeated; `env = !NAME` removes an inherited variable), merged per VARIABLE between `[*]` and the
+model's section, applied to the instance *and* to the memory-measure child, and refused in a `preset.ini` that came
+from an HF repo (a remote file must not be able to set `LD_PRELOAD` in every child).  It is preset-only -- never a
+CLI argument -- and a program that cannot re-exec itself (single-model mode, the system `config.ini`) ignores it with
+a WARN.  `WORKLOG.md` 261204.017.
+
+**Credit** @briansp2020 (the `-of`/`--optional-features` tag layer); @mjohanning99 and @kapitalmouse (the `env`
+preset option end to end, issue #422).
 
 ### `0301` — TEMPORARY, the Qwen4 model family
 *+462 / −17 · 9 files · upstream PR #33626 (squashed upstream as `74e7f4465`)*

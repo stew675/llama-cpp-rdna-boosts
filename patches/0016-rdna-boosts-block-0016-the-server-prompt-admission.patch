@@ -1,4 +1,4 @@
-From 0930b2813d28e557dee96225cabbe82b72b32b80 Mon Sep 17 00:00:00 2001
+From f48a99ca9b871665784054a3033bb29e60cf125e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -16,7 +16,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  ggml/src/ggml-alloc.c                         |    3 +
  ggml/src/ggml-backend-impl.h                  |   11 +
  ggml/src/ggml-backend-meta.cpp                |   53 +-
- ggml/src/ggml-backend.cpp                     |   21 +
+ ggml/src/ggml-backend.cpp                     |   20 +
  ggml/src/ggml-cuda/allreduce-hip.cu           |    2 +
  ggml/src/ggml-cuda/common.cuh                 |    7 +
  ggml/src/ggml-cuda/cpy.cu                     |    1 +
@@ -112,7 +112,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  117 ++
  tools/server/server-slot-sched.h              |   35 +
  .../tests/unit/test_kv_keep_only_active.py    |   50 +
- 108 files changed, 3507 insertions(+), 208 deletions(-)
+ 108 files changed, 3506 insertions(+), 208 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index 1d13e0a99..dcb97a6ed 100644
@@ -673,7 +673,7 @@ index 4108556c8..b4a7b64e0 100644
              all = false;
              break;
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 20b69e3f7..dff67474f 100644
+index 41f96afbc..4db1ac30d 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -495,6 +495,7 @@ size_t ggml_backend_dev_slab_stage_slots(ggml_backend_dev_t dev) {
@@ -692,15 +692,7 @@ index 20b69e3f7..dff67474f 100644
      // null dereference in `ggml_cuda_mul_mat_q`.
      if (buffer == NULL) {
          return GGML_BACKEND_BUFFER_USAGE_ANY;
-@@ -1664,6 +1666,7 @@ struct ggml_backend_sched {
-     int64_t tr_gather_bpt;                         // 0 = nothing measured yet
-     int64_t tr_gather_tok;                         // the width it was measured at (a sample is kept only when WIDER)
-     int64_t tr_read0;                              // the gather-read counter at the start of this graph (-1 = n/a)
-+    bool    tr_gathered_cur;                       // this graph let the gather take an offloaded expert table
-     struct pipe_ent { struct ggml_tensor * dst; size_t off; size_t size; } pipe_ent[GGML_SCHED_PIPE_MAX_BUFS][64];
-     bool    stage_enabled;
-     // wip/moe-expert-cache: device-side expert gather for offloaded `MUL_MAT_ID` uploads (0 = off, 1 = pool-backed
-@@ -2524,6 +2527,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2531,6 +2533,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                 src->buffer != NULL && ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                          // The copy of these expert weights was created for a consumer in an earlier
                          // split.  That split staged only the experts its own routing selected (or let
@@ -708,7 +700,7 @@ index 20b69e3f7..dff67474f 100644
                          // (e.g. the qwen4exp unmasked MTP export, which recomputes the last layer's FFN
                          // on every row) would read experts that were never staged.  Register the
                          // weights as an input of this split as well, so they are staged again for
-@@ -2948,6 +2952,7 @@ static bool sched_pipe_on(void) {
+@@ -2955,6 +2958,7 @@ static bool sched_pipe_on(void) {
  
  // The buffer COUNT.  wip/flash-next-prefill: it is NOT a free-VRAM decision.  The buffers live INSIDE the slab
  // (the transport region is a carve in the slab's work band, released at every prefill -> decode transition), so
@@ -716,7 +708,7 @@ index 20b69e3f7..dff67474f 100644
  // construction knows nothing about the arena, which is sized later (`MoE expert cache (auto): arena ...
  // residency`).  Three buffers are ~2 % faster at prefill than two, but the third one's set hurts decode badly
  // when the arena cannot hold a good working set.
-@@ -3043,6 +3048,7 @@ static int sched_pipe_split_set(ggml_backend_sched_t sched, struct ggml_backend_
+@@ -3050,6 +3054,7 @@ static int sched_pipe_split_set(ggml_backend_sched_t sched, struct ggml_backend_
              continue;
          }
          // TODO #133: an expert table the cache serves IN PLACE at this width must not be staged either -- the
@@ -724,7 +716,7 @@ index 20b69e3f7..dff67474f 100644
          // whole-table re-copy out of VRAM that nothing reads (measured before the guard: 61 GiB for a
          // 3049-token prompt on a 100 %-resident arena, serialised against the compute, which left 3-GPU prefill
          // SLOWER than 1-GPU).  All-or-nothing per split, exactly like the gather above: a merged routed-MoE
-@@ -3353,6 +3359,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+@@ -3396,6 +3401,7 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
          return false;   // the first wide ubatch has nothing to overlap the fill with: gather this one
      }
      const double exposed = (double) (host_bytes - covered);
@@ -732,7 +724,7 @@ index 20b69e3f7..dff67474f 100644
      // scheduler knows what that gather actually reads per token on THIS box, shape and prompt -- so the transport is
      // decided by comparing it against what a staged whole-table fill has to move, `(host - covered)` per ubatch:
      //
-@@ -3430,6 +3437,7 @@ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched) {
+@@ -3473,6 +3479,7 @@ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched) {
              }
          }
          // Two measured crossover points (issue #50 WIP): ~14.5 GB/s (PCIe5 x4) crosses between 1024
@@ -740,7 +732,7 @@ index 20b69e3f7..dff67474f 100644
          // first-order slope; GGML_SCHED_STAGE_MIN_TOKENS overrides it.
          const double t = 1536.0 - 132.0*(double(bw) - 14.5);
          // Floor the gate above the widest verify batch (16), so a decode/verify batch can never stage
-@@ -3532,6 +3540,7 @@ struct ggml_backend_sched_copy_state {
+@@ -3575,6 +3582,7 @@ struct ggml_backend_sched_copy_state {
  };
  
  // Copy one split input to the split backend.  Expert inputs of a host-resident routed
@@ -748,7 +740,7 @@ index 20b69e3f7..dff67474f 100644
  // then used-expert pruning); upstream #29943 moved the pruning to llama_context::
  // sched_copy_experts, but the delivery keeps it here so the scheduler stays cache-aware
  // and upstream's llama_moe_cache (behind --moe-cache-mib) stays dormant.
-@@ -3663,6 +3672,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3710,6 +3718,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                  // unmasked MTP export.  Either consumer's routing is not enough: the tail's
                  // ids are empty (nothing is staged) and the export's ids are computed by
                  // this very split (not ready at staging time, so they cannot drive a pruned
@@ -756,7 +748,7 @@ index 20b69e3f7..dff67474f 100644
                  // general input path copy the whole table for every consumer.
                  node_n_consumers++;
                  if (node == nullptr) {
-@@ -3674,6 +3684,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3721,6 +3730,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          // arena with its own routing ids.  Take the input over BEFORE the ids readback so the
          // readback, the full device synchronize it forces, the used-expert pruning and the copy
          // are all skipped.
@@ -764,7 +756,7 @@ index 20b69e3f7..dff67474f 100644
          // TODO #133: NO band restriction.  It used to be decode/verify only, on the assumption that
          // prefill needs the scheduler's staged copy -- but an IDENTITY table (slot == expert, every
          // expert resident) is served from the arena with the raw ids at ANY width, and the staged copy
-@@ -3902,6 +3913,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3949,6 +3959,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
              // ... but not for one above the snapshot limit that is not a weight: see
              // sched_async_large_host_input().  Above the limit the backend reads the caller's live pointer in
              // place, and a CPU split's output (40 MiB of token embeddings per 2048-token ubatch) is rewritten in
@@ -772,7 +764,7 @@ index 20b69e3f7..dff67474f 100644
              // every host input.
              const bool host_large = ggml_nbytes(input_cpy) > GGML_BACKEND_ASYNC_SNAPSHOT_MAX &&
                  input->buffer != NULL &&
-@@ -4061,6 +4073,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4108,6 +4119,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
      sched_moe_register_tables(sched, splits);
      sched->pipe_wide_cur = false;
      sched->tr_gathered_cur = false;
@@ -780,7 +772,7 @@ index 20b69e3f7..dff67474f 100644
      // selector's fallback (`GGML_SCHED_STAGE_EXPOSE_US`) has a MEASURED alternative on every wide graph that let the
      // gather work.  A snapshot of a counter is immune to the warm-up bias a wall-clock sample would carry.
      sched->tr_read0 = sched_gather_read(sched);
-@@ -4086,6 +4099,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4133,6 +4145,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
      // The list holds one entry per split that carries a stageable host-weight set, and a split is one layer's
      // routed tables, so its ceiling is ~(host-expert MoE layers x roles that do not fuse): the deepest shape
      // measured is Flash-Next at 144 (48 layers x 3) and 122B-A10B at 120.  A shape past the cap loses the pipeline
@@ -788,7 +780,7 @@ index 20b69e3f7..dff67474f 100644
      // which is why filling it warns once instead of being silent.  The array is 2 KiB of stack in a function that
      // already had 1 KiB.
      int  pipe_host[512];
-@@ -4134,6 +4148,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4181,6 +4194,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          // decode steps included, still carries the routed expert table as a host-weight input).  The staging width
          // gate is the same predicate that decides whether a split is staged at all, so "no split in this graph is
          // wide enough to stage" IS the decode-only case.  Give the buffers back to the slab there, so the arena can
@@ -796,7 +788,7 @@ index 20b69e3f7..dff67474f 100644
          if (sched->pipe_held) {
              int64_t widest = 0;
              for (int i = 0; i < sched->n_splits; i++) {
-@@ -4340,6 +4355,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4401,6 +4415,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
      // the routing touches essentially every expert of a table), so a narrow graph's per-token figure is the largest
      // one and says nothing about a wide ubatch -- the sample is therefore taken from the WIDEST graph so far, which
      // is also the width the decision is made at in a steady prefill.  Only a graph that actually let the gather
@@ -804,7 +796,7 @@ index 20b69e3f7..dff67474f 100644
      //
      // issue #388: at the widest width the sample is the MINIMUM, not the latest.  The reporter's fresh-start
      // sequence reads 1.49 MB/tok on the first visit and 0.14-0.18 on the other fifteen, i.e. one cold sample put
-@@ -4434,11 +4450,16 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -4495,11 +4510,16 @@ ggml_backend_sched_t ggml_backend_sched_new(
          // defaulted ON at r26: with a single graph copy the full synchronize ran thousands of times per
          // offloaded prefill pass (5.2 s at `-ub 8192`, 861 -> 1072 t/s once the events are created).
          //

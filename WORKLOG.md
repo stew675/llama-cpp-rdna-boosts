@@ -19,6 +19,110 @@ otherwise look its day up in the index.
 
 
 
+## 261204.017 (r431) -- issue #422's per-model `env` in a router preset (block `0017`), the staged-repoint restore the #423 measurements found (block `0012`), and the Inkling 2 Mini community config (issue #423)
+
+**Issue #422 -- per-model environment in the router (`env` preset option).**  `@mjohanning99` and `@kapitalmouse`
+submitted it as two self-contained patches (issue #422): the `env` option end to end, and the refusal of `env`
+in a preset.ini downloaded from an HF repo.  Folded into **block `0017`** (the CLI/args surface + the generated
+docs, F6/F7) as one amendment, no new block: the option is defined in `common/arg.cpp`, read by
+`common/preset.cpp`, applied by `tools/server/server-models.{cpp,h}` and `server-models-sched.cpp`, and pinned by
+`tests/test-preset.cpp` (a new upstream-style test, `ctest -R test-preset` green).
+
+* A preset section may carry `env = NAME=VALUE` repeated; the entries are packed into one pseudo-option
+  (`__PRESET_ENV`) and unpacked before a child is spawned, so one router runs models with different `GGML_*`
+  settings.  `env = !NAME` removes an inherited variable, `env = NAME=` sets it empty, `[*]` and a model section
+  merge **per variable** (the model wins), and `to_ini()` writes one line per entry so `GET /models` shows what a
+  model will run with.  The router's own `LLAMA_SERVER_ROUTER_PORT`/`LLAMA_SERVER_ROLE` are refused, as are
+  malformed names; every other preset option stays single-valued (a key defined twice in one section is now
+  refused at load instead of silently taking the last value).
+* A preset.ini that came from a Hugging Face repo may not carry `env` **at all** -- a remote file could otherwise
+  set `LD_PRELOAD` in every child.
+* The maintainer's additions: an `env` line that reaches a program which cannot re-exec itself (single-model mode,
+  the system `config.ini`) is **ignored with a WARN** instead of silently doing nothing, and `tools/server/README.md`
+  documents the option (including that the entries are echoed by `GET /models`, so no secrets).  No variable is
+  added to `ENVIRONMENT.md`/`DIAGNOSTIC.md`: `env` is a preset key, not an environment variable.
+* Verified end to end on the router: a three-section preset applied to a live child (`/proc/<pid>/environ` carries
+  the global value, the model's override, the empty value, and has the `!NAME` variable removed), the cascade and
+  the round trip by the unit test, `check-gen-docs.sh` clean (preset-only args are not in the generated tables).
+
+**Found while measuring for issue #423, fixed in the same release (block `0012`): the pipeline's staged repoint
+was never undone.**  `ggml_backend_sched_copy_input` points a split input's copy tensor into the staging ring for
+the pass that consumes it, and nothing put the pointer back: the copy tensor is a PERSISTENT scheduler tensor, so
+the next pass that does **not** stage that table copied into the ring's address -- outside the tensor's own buffer
+-- and the upload failed (`hipMemcpyAsync: invalid argument`) or landed in a slot being filled for another table.
+The entry now records the pointer it overwrote and `sched_pipe_unrepoint()` restores it once the split's compute is
+ENQUEUED; `pipe_cur` is -1 for a split the pipeline does not stage, so a serial split can neither read nor repoint
+a buffer that another split filled.
+
+* Reachable in a documented configuration: `MOE_EXPERT_CACHE_MIB=0` (the cache-off kill switch) with host experts
+  aborted on the FIRST prefill -- 35B-A3B Q4_K_M `-ncmoe 20 -p 64/-p 512` and Inkling IQ3_S `-ncmoe 6`, on every
+  build up to r430.  The default (auto arena) masked it because the take-over serves the routed op and the copy
+  never runs, which is why no gate saw it: none of them disables the cache.
+* Verified: the crash arm now runs (pp512 1345 t/s, `tg64` 35.5), the default configuration is **bit-identical and
+  speed-identical** -- the same-seed greedy text on Inkling IQ3_S `-ncmoe 6`, 35B-A3B `-ncmoe 20` at `-ub 2048` and
+  `-ub 512`, a resident dense 4B, and a 3-GPU `-sm tensor` and `-sm layer` split (every hash unchanged); 53.23
+  against 53.30 t/s and 105.85 against 105.80.
+* A regression arm ships with this release: `gate-host-pool.sh` gains **`cacheoff`**
+  (`MOE_EXPERT_CACHE_MIB=0`), which must run without a fault, must print **no** expert-cache arena line (the
+  non-vacuity check -- with the switch ignored the arm would be the cache-on path again) and must give `ref`'s
+  text byte for byte.  The delivery's gates never disabled the cache before this, which is why nothing saw it.
+
+**Issue #423 -- the Inkling 2 Mini community config, and why the reported grid read as it did.**
+`COMMUNITY-CONFIG.md` gains a per-shape section for `inkling2_loop` (GSQ-RCO IQ3_S, 10.63 GiB) measured here on one
+R9700, gfx1201, ROCm 10.2 (`-t 8`, `-b/-ub 2048`, `-p 512 -n 128 -r 2`):
+
+| arm | device (ctx 4096) | host experts | pp512 | tg128 | tg128 @ d16k |
+|---|---:|---:|---:|---:|---:|
+| resident | 10001 MiB | 0 | 1817 | 56.9 | 51.7 |
+| `-ncmoe 6` (last 6 = the non-looping tail) | 7591 MiB | 2410 MiB | 1783 | 53.2 | 48.3 |
+| `LLAMA_HOST_EXPERTS_FROM_END=0 -ncmoe 6` (first 6) | 8300 MiB | 1701 MiB | 1779 | 53.3 | 43.1 |
+| `-ncmoe 7` | 7161 MiB | 2840 MiB | 1590 | 18.3 | |
+| `-ncmoe 8` | 6771 MiB | 3230 MiB | 1460 | 11.7 | |
+| `-ncmoe 12` | 5141 MiB | 4860 MiB | 1065 | 4.7 | |
+| `-ot '[18|19|20-24].ffn_(up|down|gate)_exps=CPU'` (the same 6 layers, CPU backend) | | 2551 MiB | | 9.2 | |
+
+The rules the section states: the host-expert TIER is worth **5.8x** decode over an `-ot ...=CPU` override of the
+same layers (the override hands the routed op to the CPU backend); `-ncmoe` counts weight layers and takes the last
+N, and only the non-looping groups (0-5, 18-23) are cheap to host, so **N <= 6** -- the looped weight layers 6-17
+are visited three times per token and `-ncmoe 7` costs 53.2 -> 18.3 t/s.
+
+The reporter's anomaly is that pattern family, not a kernel defect: `-ot` compiles to `std::regex_search`, an
+**unanchored** match, and `[0-5]` is a character class, so `[0-5].ffn_(up|down|gate)_exps` hosts **16** layers
+(0-5, 10-15, 20-23, 2642 MiB -- the same bytes the report quoted for "first 6"), six of them looped; `[0-9]` matches
+**all 24** (4100 MiB, the report's "first 10"); and `[19|20-24]` is 5 layers, not 6.  Nothing reproduced here: on
+this box those arms are monotone and the [0-5] arm's 9.2 t/s is simply what 16 hosted layers cost.  The section
+documents the trap and the anchored spelling (`blk\.(0|1)\.`).
+
+**Release r431** -- `v18-81a22ceb7-r431`, base `81a22ceb7`, official blocks unchanged at **18** (+ the temporary
+`0300`/`0301` = 20 default), tree `97ed70e88`, tip `46188a79d`.  Both amendments are inside existing blocks (**no
+new block, no renumbering**, the maintainer's decision), so a consumer's apply order does not change.  The optional
+artifacts were re-cut onto the new tree: `0100` needed a **re-port**, not a re-cut -- its `ggml-backend.cpp` hunks
+share the scheduler region this release corrects -- `sha256 dfbb2e89d`, tree `970a15a36` alone / `9ebf8ba3d`
+cumulative; `0101` re-cut mechanically (`b5f40e4c8`, tree `b9f81f981`).  `scripts/validate-set.sh` green (checksums,
+fresh-tarball strict apply, file-set reconciliation 2171 files / 215 defines, credit register, closure 0).
+
+**Gates (this box, gfx1201, ROCm 10.2).**
+
+| gate | result |
+|---|---|
+| coherence (same-seed greedy text, pre/post) | **identical** on 4 single-device arms (Inkling IQ3_S `-ncmoe 6` 141 chars `e15b8efb94c7`, 35B-A3B `-ncmoe 20` at `-ub 2048` and `-ub 512` 139 chars `e2dde701fc04`, dense 4B `d2ffb97ccb76`) and on 3-GPU `-sm tensor` and `-sm layer` (`e2dde701fc04` both) |
+| `validate-set.sh` | PASS (base 81a22ceb7, 18 + 2 = 20 default, 2 optional, tree `97ed70e8`) |
+| `check-gen-docs.sh` | PASS |
+| `check-offline-tests.sh` (49) | RED on the two PRE-EXISTING failures only -- `test-quant-type-selection` (`TODO` #414) and `test-llama-context`'s `rollback`/`replay` group (`TODO` #425), the same set r421/r422/r430 recorded, plus the four environment-exempt ones.  No new failure; `test-preset` (new) and `test-arg-parser` pass |
+| `gate-host-pool.sh` (21) | **PASS 61/61**, including the NEW `cacheoff` arm (text `83d058e8af9c` == `ref`, no arena line) |
+| `gate-stage-keepup.sh` | **PASS** (12 checks; all three arms one text `bfe4242c6a53`) |
+| `gate-prefill-logits.sh` | **PASS**: mean KLD 0.000000, same-top-p 100.000 % |
+| `gate-optional-build.sh` (47) | **PASS** (cumulative optional tree `9ebf8ba3d`, `all` target -- owed because the `0100` re-cut edits the function block `0012` now corrects) |
+| the `all` build at the tip | PASS |
+| `check-shlib-symbols.sh` | PASS (16 libraries, every symbol resolved) |
+| `check-gpu-faults.sh` | clean (run by `gate-host-pool.sh` and `gate-prefill-logits.sh` over their own arms) |
+
+Not re-run this release, with the reason: the MTP four-axis protocol and `gate-spec-*` (no drafting, sampling or
+numerics change -- the scheduler fix restores a host-side pointer and moves no value), `gate-loop-layer-split.sh`
+(the repeated-layer placement is untouched; the Inkling arms above run it), and the per-arch arms on gfx1100/gfx1151
+(the change is inert without the HIP staging transport -- `sched->pipe_on` is false everywhere else, and the same-seed
+text is unchanged on every arm here).
+
 ## 261204.016 (r430) -- PR #429: the Inkling 2 decode set (three bit-identical fusions + two RDNA3_0 launch-shape items) into blocks `0011`/`0003`/`0001` -- +11.2 % gfx1201, +7.3 % gfx1100, +1.5 % gfx1151
 
 **The contribution.**  `@briansp2020` sent five small self-contained patches (`wip/inkling-decode-r420/`, now `archive/work/inkling-decode-r420/`): (1)

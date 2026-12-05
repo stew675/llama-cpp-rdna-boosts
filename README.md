@@ -83,7 +83,8 @@ bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 19 default bl
 - Every environment variable, with its default and class: [`ENVIRONMENT.md`](ENVIRONMENT.md) (the knobs)
   and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) (the switches, A/B arms and diagnostics)
 - **Running a model bigger than your VRAM on one card** (`-ncmoe` + the MoE expert cache, with the
-  measured config tables and the measurement method): [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md)
+  measured config tables and the measurement method, including the looping `inkling2_loop` shape where only
+  the non-looping layers are worth hosting): [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md)
 - What changed recently: [`WORKLOG.md`](WORKLOG.md) (today's entries at the top, the index of earlier days at
   the end)
 - Current status and validation: [`release.json`](release.json) (source of truth) and [`MANIFESTS.md`](MANIFESTS.md)
@@ -152,7 +153,7 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 ├── ENVIRONMENT.md         # the end-user env vars (opt-in/tuning/options), with default and class
 ├── DIAGNOSTIC.md          # the kill-switches, A/B arms, test hooks and diagnostics
 ├── CONTAINERS.md          # the ROCm container images + the off-host build watcher
-├── COMMUNITY-CONFIG.md    # running a model bigger than VRAM (`-ncmoe` + the expert cache)
+├── COMMUNITY-CONFIG.md    # running a model bigger than VRAM (`-ncmoe` + the expert cache; per-shape tables)
 ├── CONTRIBUTORS.md        # the credit register: who owns what (co-authored-by / reported-by per block)
 ├── NOTICE                 # licence scope of the applied tree (block 03's Apache-2.0 kernels)
 ├── rdna-boosts-all.patch  # convenience: the entire 20-patch default net as ONE patch

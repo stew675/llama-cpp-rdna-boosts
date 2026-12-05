@@ -8,9 +8,16 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `a978abf3cd7a794aaaf26af41ab64cfa4a5961a803c90faa332e29288e21684d` (the current cut; every earlier cut is
+  `b5f40e4c86a8318e602bcaa575f011b2b4f7e03af53b6dbd3c2695834f3c9772` (the current cut; every earlier cut is
   recorded below)
-* **r428 re-cut verification (current)**: applies strictly at the **r428** default tree
+* **r431 re-cut verification (current)**: applies strictly at the **r431** default tree
+  `97ed70e88fb785471101e1d6ceada2bf51858950` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
+  tip `46188a79d`, base `81a22ceb7`), sha256 `b5f40e4c86a8318e602bcaa575f011b2b4f7e03af53b6dbd3c2695834f3c9772`,
+  producing tree `b9f81f981d60a60fb62cbbf3f7f80dffb1ad741d` alone and
+  `9ebf8ba3d65e1340d0511fd7573a7ee3bad84bf4` cumulative with `0100`.  Re-cut because r431 amends blocks `0012` and
+  `0017`; this artifact's hunks touch neither block's files, so it applied strictly and only context moved
+  (`scripts/validate-set.sh` check 8 re-verifies the trees every run).  Gate 47 (build) is owed on this cut.
+* **r428 re-cut verification**: applies strictly at the **r428** default tree
   `bfcbe3ff5998f6036ceac914e21b045abd82718a` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
   tip `96265d6dd`, base `81a22ceb7`), sha256 `a978abf3cd7a794aaaf26af41ab64cfa4a5961a803c90faa332e29288e21684d`,
   producing tree `3977e1559878a3ded50050a3ec940a966e8d976c` alone and

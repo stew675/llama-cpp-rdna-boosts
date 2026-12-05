@@ -1,11 +1,15 @@
-# Running an oversized Q8_0 MoE on a single card — a reproducible config guide
+# Community configurations — running an oversized MoE on one card, reproducibly
 
-**Audience:** someone with one RDNA4 card (this was measured on a single R9700 / gfx1201, ROCm 7.14.1)
-and a model + KV cache that does **not** fit in VRAM, so some MoE layers must be offloaded.
+**Audience:** someone with one RDNA card (the measurements are from a single R9700 / gfx1201, ROCm 10.2 for
+the Inkling 2 Mini section and 7.14.1 for the older Qwen tables) and a model + KV cache that does **not** fit
+in VRAM, so some MoE layers must be offloaded.
 
 **Scope:** the decode-side MoE expert cache (campaign record: `archive/work/moe-expert-cache/`).  `MOE_EXPERT_CACHE_MIB` arms a
 persistent per-device VRAM cache of the hot experts; `-ncmoe N` decides how many MoE layers' experts
-live in the host pool.  All numbers below are single-GPU unless stated.
+live in the host pool.  All numbers below are single-GPU unless stated.  The sections are per SHAPE:
+the oversized dense-stack MoEs (Qwen3.6-35B-A3B, qwen4exp), and
+[the looping MoE](#a-looping-moe-on-a-small-card--inkling-2-mini-gsq-rco-iq3_s-106-gib) (Inkling 2 Mini),
+whose shared repeat layers change which layers are cheap to host.
 
 **Building it:** which KV cache types (`-ctk`/`-ctv`) your build reads natively is a **compile-time** choice,
 and it changes decode speed at depth by up to 22 % on the small quants.  See
@@ -103,6 +107,80 @@ decode.  The gather is neutral for Q8_0 at every width (272 MiB tables, above th
 | 16 | 16384 | 1753 | 81.8 |
 | 24 | 12288 | 1326 | 78.1 |
 
+## A looping MoE on a small card — Inkling 2 Mini GSQ-RCO IQ3_S (10.6 GiB)
+
+Measured 2026-12-04 on **one R9700 (gfx1201, 32 GiB)**, ROCm 10.2, `-t 8`, `-b 2048 -ub 2048`,
+`llama-bench -p 512 -n 128 -r 2`.  The model is
+`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_S` (26.07 B params, **10.63 GiB**), arch `inkling2_loop`.
+
+**The shape is what makes this model different:** it has **24 weight layers** but 48 attention-cache
+slots, because layers **6-17 run three times each** over their shared weights.  A weight layer that is
+hosted in the first group (0-5) or the last group (18-23) is visited once per token; one in 6-17 is
+visited **three times**.  That single fact decides this model's configuration.
+
+### Use `-ncmoe`, not `-ot ...=CPU`, for the expert bank
+
+Same six layers (18-23), same bytes, two placements -- and a **5.8x** decode difference:
+
+| placement | tg128 | note |
+|---|---:|---|
+| resident (no offload) | 56.9 | the model fits the 32 GiB card |
+| `-ncmoe 6` | **53.2** | the host-expert tier: the device reads the tier, the op stays on the GPU |
+| `-ot '[18\|19\|20-24].ffn_(up\|down\|gate)_exps=CPU'` | 9.2 | `-ot ...=CPU` hands the routed op to the **CPU backend**, so every token's MoE is computed on the host |
+
+`-ncmoe` engages the delivery's host-expert tier (pinned pool + device gather + expert-cache arena,
+`ENVIRONMENT.md` §1); an `-ot ...=CPU` override lands the table in host memory **without** it.  An expert
+bank belongs on `-ncmoe`, `-cmoe` or `-lme`.
+
+### `-ncmoe` counts weight layers and takes the LAST N (N <= 6 here)
+
+`-ncmoe N` hosts the experts of the last N **weight** layers (`LLAMA_HOST_EXPERTS_FROM_END=0` restores
+upstream's first-N placement; both count weight layers, not cache slots -- issue #420).  Non-looping
+layers are 0-5 and **18-23**, so `N <= 6` stays inside one non-looping group and `N = 7` reaches looped
+weight layer 17:
+
+| arm | device weights (ctx 4096) | host experts | pp512 | tg128 | pp512 @ d16k | tg128 @ d16k |
+|---|---:|---:|---:|---:|---:|---:|
+| resident | 10001 MiB | 0 | 1817 | 56.9 | 1225 | 51.7 |
+| `-ncmoe 2` | 9181 MiB | 820 MiB | 1785 | 53.3 | | |
+| `-ncmoe 4` | 8290 MiB | 1711 MiB | 1774 | 53.2 | | |
+| **`-ncmoe 6`** | **7591 MiB** | **2410 MiB** | **1783** | **53.2** | **1197** | **48.3** |
+| `LLAMA_HOST_EXPERTS_FROM_END=0 -ncmoe 6` (first 6) | 8300 MiB | 1701 MiB | 1779 | 53.3 | 1206 | 43.1 |
+| `-ncmoe 7` | 7161 MiB | 2840 MiB | 1590 | **18.3** | | |
+| `-ncmoe 8` | 6771 MiB | 3230 MiB | 1460 | 11.7 | | |
+| `-ncmoe 12` | 5141 MiB | 4860 MiB | 1065 | 4.7 | | |
+
+**`-ncmoe 6` is the maximum worth using, and the CLI default placement (the last 6) is the better half**:
+it frees 2.4 GiB of the card and keeps 93 % of the resident decode, while the first 6 frees 1.7 GiB and
+costs 17 % of the deep decode (43.1 against 48.3).  Past 6 the looped layers land on the host and decode
+falls off a cliff -- 18.3 t/s at 7, because those weights are read three times per token.  If you need
+more than 2.4 GiB back, take it from the context or the quant, not from layers 6-17.
+
+**So:** a card that holds 10.0 GiB of weights (plus KV and compute) runs the file resident; a card that
+cannot runs it at **`-ncmoe 6`**, which is **8325 MiB of device memory in total at `-c 4096`** (7591 model
++ 371 KV + 362 compute) at ~53 t/s decode -- an 8 GiB card is ~130 MiB short at that context and fits at a
+smaller one, a 12 GiB card is comfortable.  That is the point of this section.  `--fit` reserves the host
+set before it sizes the context (946 MiB of margin over the 2410 MiB of host experts on this arm), so
+`-c`/`--fit` and the tier do not fight.
+
+### The `-ot` pattern trap (this pattern family over-matches)
+
+`-ot` patterns are **`std::regex_search`, i.e. unanchored substring matches**.  `[0-5]` is a
+*character class*, not a range of layer numbers, so
+`[0-5].ffn_(up|down|gate)_exps=CPU` also matches `blk.10`, `blk.15`, `blk.20`...  Measured on this file:
+
+| pattern | layers actually matched | host bytes | tg128 |
+|---|---|---:|---:|
+| `[0-5].ffn_(up\|down\|gate)_exps` | **0-5, 10-15, 20-23** (16 layers) | 2642 MiB | 9.2 |
+| `[0]` (one character!) | 0, 10, 20 (3 layers) | 456 MiB | |
+| `[0-9].ffn_(up\|down\|gate)_exps` | **all 24** | 4100 MiB | 5.1 (`tg64`) |
+| `[18\|19\|20-24].ffn_(up\|down\|gate)_exps` | 18-23 (6 layers) | 2551 MiB | 9.2 |
+| `blk\.(0\|1)\.ffn_(up\|down\|gate)_exps` | 0-1 (2 layers) | 182 MiB | |
+
+Anchor the pattern (`blk\.(0|1)\.`) if you must use `-ot` at all -- and remember the CPU-backend cost
+above.  The `[0-5]` arm is what produced a reported "first six layers" decode of 5.2 t/s: it hosted
+16 layers, six of them looped.
+
 ## The qwen4exp point — Qwen3.8-Flash-Next IQ4_NL (100 GB) on one R9700
 
 `-ngl 99 -ncmoe 48 -sm layer -fa 1 --lazy-mode off --load-mode none -t 8`, `MIB=12288`:
@@ -135,6 +213,11 @@ MQ8=/llm/models/Qwen3.6/35B-A3B/Q8_0/Qwen3.6-35B-A3B-Q8_0.gguf
 HIP_VISIBLE_DEVICES=0 MOE_EXPERT_CACHE_MIB=8192 MOE_EXPERT_CACHE_DEVMAP=1 \
   $BIN -m "$MQ8" -ngl 99 -ncmoe 20 -sm layer -fa 1 -ctk q8_0 -ctv q8_0 -t 8 \
        -p 8192 -n 1024 -d 131072 -b 4096 -ub 4096 -r 1
+
+# Inkling 2 Mini IQ3_S on a card that does not hold it (the looping MoE; -ncmoe 6 = the non-looping tail):
+INK=/llm/models/Inkling-2-Mini/GSQ-RCO/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
+HIP_VISIBLE_DEVICES=0 $BIN -m "$INK" -ngl 99 -ncmoe 6 -fa 1 -t 8 \
+     -b 2048 -ub 2048 -p 512 -n 128 -d 0,16384 -r 2
 
 # qwen4exp (PLE fully in RAM, gather automatic):
 IQ4=/llm/models/Qwen3.8/Flash-Next/IQ4_NL/Qwen3.8-Flash-Next-IQ4_NL-PROJFIX-00001-of-00009.gguf

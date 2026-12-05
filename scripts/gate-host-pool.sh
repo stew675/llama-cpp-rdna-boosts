@@ -72,6 +72,12 @@
 #                                                indistinguishable from SINK=0; r295 asserts that shape only
 #                                                when the census shows NO expressible pool, and always
 #                                                requires a retirement to be paid for by a landed demote)
+#     cacheoff MOE_EXPERT_CACHE_MIB=0            (r431: the expert cache's kill switch.  With the cache OFF the
+#                                                scheduler's whole-table upload of a host expert table really
+#                                                runs -- with it on, the take-over serves the routed op and the
+#                                                upload never happens, which is how the pipeline's staged-repoint
+#                                                bug (issue #427) stayed invisible.  The arm must run without a
+#                                                fault, print NO arena line (non-vacuity) and give ref's text)
 #     pin0    MOE_HOST_POOL_PIN=0                (r233: the kill switch closes the pinned tier from the start
 #                                                on ANY platform -- the state a Windows box stuck on the
 #                                                driver-shipped HIP runtime can run in, issue #278.  No pool
@@ -367,6 +373,13 @@ kld_mixture() {
 
 # ---- the arms ---------------------------------------------------------------------------------------
 run_arm ref || exit 2
+# r431: the CACHE-OFF arm (`MOE_EXPERT_CACHE_MIB=0`, the documented kill switch).  With the cache on, the
+# take-over serves the routed op and the scheduler's whole-table upload never runs -- which is how the pipeline's
+# staged-repoint bug stayed invisible: with the cache OFF that upload runs, into a copy tensor the pipeline had
+# left pointed at the staging ring, and the prefill aborted (`hipMemcpyAsync: invalid argument`, issue #427).
+# The arm must run, must not fault, must print no arena line (non-vacuity: the cache really was off) and must
+# produce ref's text.
+run_arm cacheoff MOE_EXPERT_CACHE_MIB=0 || exit 2
 # r277: the PLACEMENT read queue.  `qd1` is the same arm at depth 1 (the pre-r277 one-read-at-a-time
 # transport) and `bulkbuf` is the same arm with the placement reads buffered through the page cache; both must
 # generate ref's text byte for byte, and the census below must show the queue was really the path taken.
@@ -383,7 +396,7 @@ run_arm pin0    MOE_HOST_POOL_PIN=0          || exit 2
 run_arm_split tsplit        MOE_HOST_POOL_SINK=1 || exit 2
 run_arm_split tsplitnosink MOE_HOST_POOL_SINK=0 || exit 2
 
-for a in ref dio nodisk fail late sink sinkfail pinlate pin0 tsplit tsplitnosink qd1 bulkbuf; do text_only "$a"; done
+for a in ref dio nodisk fail late sink sinkfail pinlate pin0 tsplit tsplitnosink qd1 bulkbuf cacheoff; do text_only "$a"; done
 
 REF_HASH="$(text_hash ref)"
 echo "==> text: ref $(text_hash ref)"
@@ -400,7 +413,7 @@ echo "==> text: ref $(text_hash ref)"
 # assertion is the wrong instrument for a mixed state while it is the right one for the WHOLESALE arms (which
 # are bit-exact and still FAIL here if they diverge).  The mixture's own requirement is the HARD logit check
 # below, plus the mixture being real (get_ok > 0, decline_all > 0, a pre-latch pool serving).
-for a in dio nodisk fail late sink sinkfail pinlate pin0 qd1 bulkbuf; do
+for a in dio nodisk fail late sink sinkfail pinlate pin0 qd1 bulkbuf cacheoff; do
     hard
     if [ "$(text_hash "$a")" = "$REF_HASH" ] && [ -s "$KEEPOUT/$a/text.txt" ]; then
         ok "$a text == ref ($(text_hash "$a"))"
@@ -415,6 +428,16 @@ for a in dio nodisk fail late sink sinkfail pinlate pin0 qd1 bulkbuf; do
         sed 's/^/      /' "$KEEPOUT/$a/text.txt" | head -5
     fi
 done
+
+# r431: the cache-off arm is non-vacuous only if the cache really was off -- the cache-on arm prints the arena
+# line (`MoE expert cache (auto): arena ...`), an explicit 0 prints none.  Without this the arm would pass on a
+# box where the switch was ignored, which is the state the staged-repoint bug hid in.
+hard
+if grep -q 'MoE expert cache (auto)' "$KEEPOUT/cacheoff/err.txt"; then
+    fail "cacheoff: the expert cache was still ARMED (MOE_EXPERT_CACHE_MIB=0 ignored) -- the arm is vacuous"
+else
+    ok "cacheoff: no expert-cache arena was allocated (the kill switch took effect)"
+fi
 
 # ---- HARD: the MID-RUN MIXTURE is logit-equivalent (issue #282, r299) ---------------------------
 # `pinlate`'s text is not a criterion (see above); the logits are.  This is the check that catches a mixture

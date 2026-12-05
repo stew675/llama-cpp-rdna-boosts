@@ -1,20 +1,49 @@
-From 02fc47c668a25828eb963a47697b33a63b685011 Mon Sep 17 00:00:00 2001
+From 1a613c4e2680379248454fd31d62604e2b848164 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:56 -0600
 Subject: [PATCH 17/19] rdna-boosts: block 0017: the CLI/args surface, the two
 
+r431 (issue #422): a preset section may now set the environment of the child process that serves that
+model, so one router can run models that need different GGML_* settings.  Contributed by @mjohanning99
+(the `env` option end to end: the INI reader, the packing and the child spawn) and @kapitalmouse
+(validation and the bug fix); both patches come from issue #422, their authorship is recorded in
+CONTRIBUTORS.md.
+
+* `env = NAME=VALUE` may be repeated.  The entries are kept in one pseudo-option value (`__PRESET_ENV`) and
+  unpacked when the child is spawned; `env = !NAME` removes an inherited variable and `env = NAME=` sets it
+  to the empty string.  The `[*]` section and a model section merge per VARIABLE (the model wins), and
+  `to_ini()` writes the entries back one per line, so `GET /models` shows what a model will run with.
+* every other option stays single-valued: a key defined twice in one section is refused at load instead of
+  silently taking the last value.
+* malformed entries, and the router's own `LLAMA_SERVER_ROUTER_PORT` / `LLAMA_SERVER_ROLE`, are refused at
+  load.  The environment also reaches the memory-measure child, because it can change the memory a model
+  needs.
+* a preset.ini DOWNLOADED from an HF repo (the `-hf <repo>` preset form) may not carry `env` at all: a remote
+  file could otherwise set `LD_PRELOAD` in every child.
+* `tests/test-preset.cpp` pins the reader (the repeated keys, the per-variable cascade, the round trip and the
+  refusals); an `env` line that reaches a program which cannot re-exec itself is ignored with a warning.
 ---
- common/arg.cpp                    | 374 ++++++++++++++++++++++++++++++
- docs/build.md                     |   1 +
- docs/multi-gpu.md                 |   2 +
- docs/speculative.md               |   8 +
- tools/cli/README.md               |  19 ++
- tools/completion/README.md        |  12 +
- tools/llama-bench/llama-bench.cpp | 116 +++++++++
- 7 files changed, 532 insertions(+)
+ common/arg.cpp                       | 380 +++++++++++++++++++++++++++
+ common/arg.h                         |   1 +
+ common/preset.cpp                    |  99 ++++++-
+ common/preset.h                      |   4 +
+ docs/build.md                        |   1 +
+ docs/multi-gpu.md                    |   2 +
+ docs/speculative.md                  |   8 +
+ tests/CMakeLists.txt                 |   1 +
+ tests/test-preset.cpp                | 100 +++++++
+ tools/cli/README.md                  |  19 ++
+ tools/completion/README.md           |  12 +
+ tools/llama-bench/llama-bench.cpp    | 116 ++++++++
+ tools/server/README.md               |  17 ++
+ tools/server/server-models-sched.cpp |   1 +
+ tools/server/server-models.cpp       |  34 +++
+ tools/server/server-models.h         |   3 +
+ 16 files changed, 791 insertions(+), 7 deletions(-)
+ create mode 100644 tests/test-preset.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index e21262495..8691b6cc5 100644
+index e21262495..4677d7665 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -349,6 +349,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
@@ -507,6 +536,207 @@ index e21262495..8691b6cc5 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
+@@ -4860,6 +5234,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+         [](common_params &, const std::string &) { /* unused */ }
+     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+ 
++    args.push_back(common_arg(
++        {"env"}, "NAME=VALUE",
++        "in server router mode, set an environment variable for this model's instance (may be repeated; '!NAME' removes an inherited variable)",
++        [](common_params &, const std::string &) { /* unused */ }
++    ).set_env(COMMON_ARG_PRESET_ENV).set_preset_only());
++
+     // args.push_back(common_arg(
+     //     {"pin"},
+     //     "in server router mode, do not unload this model if models_max is exceeded",
+diff --git a/common/arg.h b/common/arg.h
+index 21c092449..41fc77cbc 100644
+--- a/common/arg.h
++++ b/common/arg.h
+@@ -14,6 +14,7 @@
+ #define COMMON_ARG_PRESET_LOAD_ON_STARTUP    "__PRESET_LOAD_ON_STARTUP"
+ #define COMMON_ARG_PRESET_STOP_TIMEOUT       "__PRESET_STOP_TIMEOUT"
+ #define COMMON_ARG_PRESET_DEDUP_CACHE_MODELS "__PRESET_DEDUP_CACHE_MODELS"
++#define COMMON_ARG_PRESET_ENV                "__PRESET_ENV"
+ 
+ //
+ // CLI argument parsing
+diff --git a/common/preset.cpp b/common/preset.cpp
+index 3d90c242a..ca9d14735 100644
+--- a/common/preset.cpp
++++ b/common/preset.cpp
+@@ -8,6 +8,7 @@
+ #include <sstream>
+ #include <filesystem>
+ #include <regex>
++#include <algorithm>
+ 
+ static std::string rm_leading_dashes(const std::string & str) {
+     size_t pos = 0;
+@@ -34,6 +35,56 @@ static std::string canonical_tag(const std::string & tag) {
+     return upper;
+ }
+ 
++static bool is_env_opt(const common_arg & opt) {
++    return opt.env && strcmp(opt.env, COMMON_ARG_PRESET_ENV) == 0;
++}
++
++static std::vector<std::string> split_env_entries(const std::string & value) {
++    std::vector<std::string> out;
++    for (const auto & e : string_split<std::string>(value, '\n')) {
++        if (!e.empty()) {
++            out.push_back(e);
++        }
++    }
++    return out;
++}
++
++// name of an env entry: "NAME=VALUE" sets NAME, "!NAME" removes it; throws if malformed
++static std::string env_entry_name(const std::string & entry) {
++    const bool   remove = !entry.empty() && entry[0] == '!';
++    const size_t eq     = entry.find('=');
++    std::string  name   = remove ? entry.substr(1) : entry.substr(0, eq);
++    bool ok = !name.empty() && (remove ? eq == std::string::npos : eq != std::string::npos);
++    for (size_t i = 0; ok && i < name.size(); i++) {
++        const char c = name[i];
++        ok = c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9');
++    }
++    if (!ok) {
++        throw std::runtime_error(string_format("invalid env entry '%s', expected NAME=VALUE or !NAME", entry.c_str()));
++    }
++    return name;
++}
++
++// merge two newline-separated env lists; an entry in `added` replaces the one with the same name in `base`
++static std::string merge_env_entries(const std::string & base, const std::string & added) {
++    std::vector<std::string> out = split_env_entries(base);
++    for (const auto & e : split_env_entries(added)) {
++        const std::string name = env_entry_name(e);
++        auto it = std::find_if(out.begin(), out.end(), [&](const std::string & o) { return env_entry_name(o) == name; });
++        if (it != out.end()) {
++            *it = e;
++        } else {
++            out.push_back(e);
++        }
++    }
++    return string_join(out, "\n");
++}
++
++std::vector<std::string> common_preset::get_env_entries() const {
++    std::string value;
++    return get_option(COMMON_ARG_PRESET_ENV, value) ? split_env_entries(value) : std::vector<std::string>();
++}
++
+ std::vector<std::string> common_preset::to_args(const std::string & bin_path) const {
+     std::vector<std::string> args;
+ 
+@@ -83,6 +134,12 @@ std::string common_preset::to_ini() const {
+ 
+     ss << "[" << name << "]\n";
+     for (const auto & [opt, value] : options) {
++        if (is_env_opt(opt)) {
++            for (const auto & e : split_env_entries(value)) {
++                ss << rm_leading_dashes(opt.args.back()) << " = " << e << "\n";
++            }
++            continue;
++        }
+         auto espaced_value = value;
+         string_replace_all(espaced_value, "\n", "\\\n");
+         ss << rm_leading_dashes(opt.args.back()) << " = ";
+@@ -135,7 +192,12 @@ bool common_preset::get_option(const std::string & env, std::string & value) con
+ 
+ void common_preset::merge(const common_preset & other) {
+     for (const auto & [opt, val] : other.options) {
+-        options[opt] = val; // overwrite existing options
++        auto it = options.find(opt);
++        if (is_env_opt(opt) && it != options.end()) {
++            it->second = merge_env_entries(it->second, val); // per variable, not the whole list
++        } else {
++            options[opt] = val; // overwrite existing options
++        }
+     }
+ }
+ 
+@@ -146,6 +208,13 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
+                 continue;
+             }
+         }
++        if (is_env_opt(opt)) {
++            // `env` is applied by the router to a child's ENVIRONMENT, never to params.  A program that applies a
++            // preset to its own params (single-model mode, the system config.ini) cannot change its environment
++            // after it started, so say so instead of accepting the line and silently doing nothing.
++            LOG_WRN("preset option 'env' is only applied to a router's child processes, ignoring it here\n");
++            continue;
++        }
+         // apply each option to params
+         if (opt.handler_string) {
+             opt.handler_string(params, val);
+@@ -167,8 +236,10 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
+     }
+ }
+ 
+-static std::map<std::string, std::map<std::string, std::string>> parse_ini_from_file(const std::filesystem::path & path) {
+-    std::map<std::string, std::map<std::string, std::string>> parsed;
++// keys of a section in file order; repeated keys are kept so load_from_ini
++// can admit them for "env" and refuse them for every other option
++static std::map<std::string, std::vector<std::pair<std::string, std::string>>> parse_ini_from_file(const std::filesystem::path & path) {
++    std::map<std::string, std::vector<std::pair<std::string, std::string>>> parsed;
+ 
+     if (!std::filesystem::exists(path)) {
+         throw std::runtime_error("preset file does not exist: " + path.string());
+@@ -240,7 +311,7 @@ static std::map<std::string, std::map<std::string, std::string>> parse_ini_from_
+             const std::string key = std::string(node.text);
+             current_key = key;
+         } else if (node.tag == "value" && !current_key.empty() && !current_section.empty()) {
+-            parsed[current_section][current_key] = std::string(node.text);
++            parsed[current_section].emplace_back(current_key, std::string(node.text));
+             current_key.clear();
+         }
+     });
+@@ -316,10 +387,24 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path
+             }
+             if (key_to_opt.find(key) != key_to_opt.end()) {
+                 const auto & opt = key_to_opt.at(key);
+-                if (is_bool_arg(opt)) {
+-                    preset.options[opt] = parse_bool_arg(opt, key, value);
++                if (is_env_opt(opt)) {
++                    try {
++                        preset.options[opt] = merge_env_entries(preset.options[opt], value);
++                    } catch (const std::exception & e) {
++                        throw std::runtime_error(string_format("%s in preset '%s'", e.what(), preset.name.c_str()));
++                    }
+                 } else {
+-                    preset.options[opt] = value;
++                    if (preset.options.count(opt)) {
++                        // "env" is the only option that may be defined repeatedly in one section
++                        throw std::runtime_error(string_format(
++                            "option '%s' is defined multiple times in preset '%s'",
++                            key.c_str(), preset.name.c_str()));
++                    }
++                    if (is_bool_arg(opt)) {
++                        preset.options[opt] = parse_bool_arg(opt, key, value);
++                    } else {
++                        preset.options[opt] = value;
++                    }
+                 }
+                 LOG_DBG("accepted option: %s = %s\n", key.c_str(), preset.options[opt].c_str());
+             } else if (ignore_unknown_keys) {
+diff --git a/common/preset.h b/common/preset.h
+index e03d186f1..9833c68ea 100644
+--- a/common/preset.h
++++ b/common/preset.h
+@@ -39,7 +39,11 @@ struct common_preset {
+     // get option value by its env variable, return false if not found
+     bool get_option(const std::string & env, std::string & value) const;
+ 
++    // entries of the preset-only "env" option, in order: "NAME=VALUE" sets NAME, "!NAME" removes it
++    std::vector<std::string> get_env_entries() const;
++
+     // merge another preset into this one, overwriting existing options
++    // (the "env" option is merged per variable instead)
+     void merge(const common_preset & other);
+ 
+     // apply preset options to common_params
 diff --git a/docs/build.md b/docs/build.md
 index 08a2e43db..e5fcfbd20 100644
 --- a/docs/build.md
@@ -572,6 +802,124 @@ index 1c3355f1b..84ca366cf 100644
  | `ngram-cache` | Use n-gram cache lookup |
  | `ngram-simple` | Use simple n-gram pattern matching |
  | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 62d73d255..9b94181f4 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -383,6 +383,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
+ 
+ llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
++llama_build_and_test(test-preset.cpp  LABEL behavior)
+ llama_build_and_test(test-speculative-adaptive.cpp)
+ llama_build_and_test(test-spec-type-exclusion.cpp  LABEL behavior)
+ llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
+diff --git a/tests/test-preset.cpp b/tests/test-preset.cpp
+new file mode 100644
+index 000000000..11ef9f8c4
+--- /dev/null
++++ b/tests/test-preset.cpp
+@@ -0,0 +1,100 @@
++// the preset-only "env" option: repeated keys, per-variable cascade, INI output
++#include "preset.h"
++
++#undef NDEBUG
++#include <cassert>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <vector>
++
++static std::filesystem::path write_ini(const std::string & name, const std::string & contents) {
++    const auto path = std::filesystem::temp_directory_path() / name;
++    std::ofstream(path) << contents;
++    return path;
++}
++
++static bool throws_on_load(const common_preset_context & ctx, const std::string & contents) {
++    const auto path = write_ini("test-preset-bad.ini", contents);
++    common_preset global;
++    bool threw = false;
++    try {
++        ctx.load_from_ini(path, global);
++    } catch (const std::exception &) {
++        threw = true;
++    }
++    std::filesystem::remove(path);
++    return threw;
++}
++
++int main() {
++    common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
++
++    const auto path = write_ini("test-preset-env.ini",
++        "[*]\n"
++        "env = GGML_A=global\n"
++        "env = GGML_B=global\n"
++        "\n"
++        "[dense]\n"
++        "env = GGML_A=q8ce\n"
++        "env = GGML_C=0\n"
++        "env = GGML_C=1\n"
++        "ctk = q8_0\n"
++        "\n"
++        "[moe]\n"
++        "env = !GGML_B\n"
++        "env = GGML_D=x=y\n"
++        "\n"
++        "[plain]\n"
++        "ctk = f16\n");
++
++    common_preset global;
++    common_presets presets = ctx.load_from_ini(path, global);
++    std::filesystem::remove(path);
++
++    // repeated keys are kept, a repeated name keeps the last value
++    assert(global.get_env_entries() == std::vector<std::string>({"GGML_A=global", "GGML_B=global"}));
++    assert(presets.at("dense").get_env_entries() == std::vector<std::string>({"GGML_A=q8ce", "GGML_C=1"}));
++
++    // other options are untouched
++    std::string val;
++    assert(presets.at("dense").get_option("LLAMA_ARG_CACHE_TYPE_K", val) && val == "q8_0");
++
++    // the global section is merged per variable, the model wins
++    presets = ctx.cascade(global, presets);
++    assert(presets.at("dense").get_env_entries() == std::vector<std::string>({"GGML_A=q8ce", "GGML_B=global", "GGML_C=1"}));
++    assert(presets.at("moe").get_env_entries() == std::vector<std::string>({"GGML_A=global", "!GGML_B", "GGML_D=x=y"}));
++    assert(presets.at("plain").get_env_entries() == std::vector<std::string>({"GGML_A=global", "GGML_B=global"}));
++
++    // env never becomes a command-line argument
++    for (const auto & arg : presets.at("dense").to_args()) {
++        assert(arg.find("GGML_") == std::string::npos);
++    }
++
++    // one INI line per entry, and the INI reads back the same
++    const std::string ini = presets.at("dense").to_ini();
++    assert(ini.find("env = GGML_A=q8ce\nenv = GGML_B=global\nenv = GGML_C=1\n") != std::string::npos);
++    const auto path2 = write_ini("test-preset-roundtrip.ini", ini);
++    common_preset global2;
++    const common_presets back = ctx.load_from_ini(path2, global2);
++    std::filesystem::remove(path2);
++    assert(back.at("dense").get_env_entries() == presets.at("dense").get_env_entries());
++
++    // malformed entries are refused
++    assert(throws_on_load(ctx, "[m]\nenv = NOEQUALS\n"));
++    assert(throws_on_load(ctx, "[m]\nenv = =value\n"));
++    assert(throws_on_load(ctx, "[m]\nenv = 1BAD=x\n"));
++    assert(throws_on_load(ctx, "[m]\nenv = BAD-NAME=x\n"));
++    assert(throws_on_load(ctx, "[m]\nenv = !NAME=x\n"));
++    assert(!throws_on_load(ctx, "[m]\nenv = EMPTY=\n"));
++
++    // "env" is the only option that may be defined repeatedly in a section
++    assert(throws_on_load(ctx, "[m]\nctk = f16\nctk = q8_0\n"));
++    assert(throws_on_load(ctx, "[m]\nctx-size = 4096\nLLAMA_ARG_CTX_SIZE = 8192\n"));
++    assert(!throws_on_load(ctx, "[*]\nctk = f16\n[m]\nctk = q8_0\n")); // different sections are fine
++    assert(!throws_on_load(ctx, "[m]\nversion = 1\nversion = 2\n"));   // version is skipped
++
++    printf("test-preset: ok\n");
++    return 0;
++}
 diff --git a/tools/cli/README.md b/tools/cli/README.md
 index 77c5933a3..97e505f97 100644
 --- a/tools/cli/README.md
@@ -1084,6 +1432,119 @@ index 1c9325078..26a4e3a23 100644
          fields.emplace_back("test");
          fields.emplace_back("t/s");
  
+diff --git a/tools/server/README.md b/tools/server/README.md
+index 77a69cc2c..66375dfd3 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -2200,6 +2200,23 @@ We also offer additional options that are exclusive to presets (these aren't tre
+ - `load-on-startup` (boolean): Controls whether the model loads automatically when the server starts. Only applies at startup: if the model list is reloaded later (for example after editing the preset file), a newly added model is listed but not loaded
+ - `stop-timeout` (int, seconds): After requested unload, wait for this many seconds before forcing termination (default: 10)
+ - `dedup-cache-models` (boolean): When the preset uses `hf-repo` pointing to a model that is already downloaded, hide the corresponding cached model entry from `GET /models` (the preset entry remains visible). Set it in the `[*]` section to apply to all presets.
++- `env` (may be repeated): an environment variable for the child process that serves this model. `env = NAME=VALUE` sets it, `env = NAME=` sets it to the empty string, and `env = !NAME` removes a variable inherited from the router. Entries accumulate instead of overriding each other, and the `[*]` section's entries are merged per variable with the model's own (a model section wins). The variables are applied before the child starts, so a model can run with a different set of `GGML_*` settings, and they reach the child the router spawns to measure a model's memory as well as the instance itself.
++
++  ```ini
++  [*]
++  env = GGML_CUDA_ALLREDUCE=hybrid
++
++  [Qwen3.8-27B]
++  hf = some/repo:Q4_K_XL
++  env = GGML_CUDA_ALLREDUCE=q8ce   ; override the global value for this model only
++  ctk = q8_0
++  ctv = q8_0
++
++  [Qwen3.6-35B-A3B]
++  env = !GGML_CUDA_ALLREDUCE      ; inherit nothing, i.e. the built-in default
++  ```
++
++  `env` is preset-only: it is not a command-line argument, and a single-model server cannot apply it to itself (a warning is logged if it appears in a config file that is read by anything other than the router). The router's own `LLAMA_SERVER_ROUTER_PORT`/`LLAMA_SERVER_ROLE` variables are reserved and are refused. A `preset.ini` downloaded from a Hugging Face repo (the `--models-preset` form of `-hf repo`) may not carry `env` at all: a remote preset could otherwise set `LD_PRELOAD` in every child. Note that the entries are part of the preset, so they are visible in the `GET /models` output; do not put secrets in them.
+ 
+ ### Routing requests
+ 
+diff --git a/tools/server/server-models-sched.cpp b/tools/server/server-models-sched.cpp
+index 08c1c4c57..37ebb805e 100644
+--- a/tools/server/server-models-sched.cpp
++++ b/tools/server/server-models-sched.cpp
+@@ -420,6 +420,7 @@ void server_models_sched::measure_next() {
+         std::vector<std::string> child_args = meta.args;
+         child_args.push_back("--offline");
+         std::vector<std::string> child_env = models.base_env;
++        meta.apply_env(child_env); // the env can change the memory a model needs
+         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(models.base_params.port));
+         child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_MEASURE));
+ 
+diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
+index a8077bd71..a43b332bc 100644
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -576,6 +576,22 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
+     env.push_back(key + "=" + value);
+ }
+ 
++void server_model_meta::apply_env(std::vector<std::string> & env) const {
++    for (const auto & e : preset.get_env_entries()) {
++        if (e[0] == '!') {
++            const std::string key = e.substr(1);
++            env.erase(std::remove_if(env.begin(), env.end(), [&](const std::string & s) {
++                return s.rfind(key + "=", 0) == 0;
++            }), env.end());
++            SRV_INF("  env: unset %s\n", key.c_str());
++        } else {
++            const size_t eq = e.find('=');
++            set_child_env(env, e.substr(0, eq), e.substr(eq + 1));
++            SRV_INF("  env: %s\n", e.c_str());
++        }
++    }
++}
++
+ // where the unfinished downloads are remembered, inside the model cache
+ static std::string unfinished_downloads_path() {
+     return hf_cache::get_cache_path() + "/unfinished-downloads.json";
+@@ -787,6 +803,21 @@ void server_models::load_models() {
+         preset.merge(base_preset);
+     }
+ 
++    // the router sets these itself in every child
++    for (const auto & [name, preset] : final_presets) {
++        // a downloaded preset.ini must not reach the children's environment (LD_PRELOAD and the like)
++        if (!base_params.models_preset_hf.empty() && !preset.get_env_entries().empty()) {
++            throw std::runtime_error(string_format("env in preset '%s' is not accepted from the HF repo '%s'",
++                name.c_str(), base_params.models_preset_hf.c_str()));
++        }
++        for (const auto & e : preset.get_env_entries()) {
++            const std::string key = e[0] == '!' ? e.substr(1) : e.substr(0, e.find('='));
++            if (key == SERVER_ENV_ROUTER_PORT || key == SERVER_ENV_CHILD_ROLE) {
++                throw std::runtime_error(string_format("env '%s' in preset '%s' is reserved for the router", key.c_str(), name.c_str()));
++            }
++        }
++    }
++
+     auto get_source = [&](const std::string & name) {
+         return source_map.count(name) ? source_map.at(name) : SERVER_MODEL_SOURCE_PRESET;
+     };
+@@ -1245,6 +1276,9 @@ void server_models::load(const std::string & name, const load_options & opts) {
+ 
+         std::vector<std::string> child_args = inst.meta.args; // copy
+         std::vector<std::string> child_env  = base_env; // copy
++        if (opts.role == SERVER_ROLE_INSTANCE) {
++            inst.meta.apply_env(child_env);
++        }
+         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
+ 
+         if (opts.role == SERVER_ROLE_DOWNLOAD) {
+diff --git a/tools/server/server-models.h b/tools/server/server-models.h
+index fa5322ad8..7374be8f2 100644
+--- a/tools/server/server-models.h
++++ b/tools/server/server-models.h
+@@ -110,6 +110,9 @@ struct server_model_meta {
+ 
+     void update_args(common_preset_context & ctx_presets, std::string bin_path);
+     void update_caps(const common_params & base);
++
++    // apply the preset's env entries to a child environment
++    void apply_env(std::vector<std::string> & env) const;
+ };
+ 
+ // a download that never finished: the tag it was asked under, the sidecar kinds it
 -- 
 2.56.1
 

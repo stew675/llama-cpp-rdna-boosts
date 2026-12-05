@@ -12,7 +12,7 @@ index c454f6bb3..e71880dbb 100644
      fit.h
      file-lock.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 7b9db4263..644643d9a 100644
+index 7b9db4263..bbc219b17 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -349,9 +349,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
@@ -554,6 +554,31 @@ index 7b9db4263..644643d9a 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
+@@ -4883,6 +5242,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+         [](common_params &, const std::string &) { /* unused */ }
+     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+ 
++    args.push_back(common_arg(
++        {"env"}, "NAME=VALUE",
++        "in server router mode, set an environment variable for this model's instance (may be repeated; '!NAME' removes an inherited variable)",
++        [](common_params &, const std::string &) { /* unused */ }
++    ).set_env(COMMON_ARG_PRESET_ENV).set_preset_only());
++
+     // args.push_back(common_arg(
+     //     {"pin"},
+     //     "in server router mode, do not unload this model if models_max is exceeded",
+diff --git a/common/arg.h b/common/arg.h
+index 21c092449..41fc77cbc 100644
+--- a/common/arg.h
++++ b/common/arg.h
+@@ -14,6 +14,7 @@
+ #define COMMON_ARG_PRESET_LOAD_ON_STARTUP    "__PRESET_LOAD_ON_STARTUP"
+ #define COMMON_ARG_PRESET_STOP_TIMEOUT       "__PRESET_STOP_TIMEOUT"
+ #define COMMON_ARG_PRESET_DEDUP_CACHE_MODELS "__PRESET_DEDUP_CACHE_MODELS"
++#define COMMON_ARG_PRESET_ENV                "__PRESET_ENV"
+ 
+ //
+ // CLI argument parsing
 diff --git a/common/common.cpp b/common/common.cpp
 index b009d460d..dcb97a6ed 100644
 --- a/common/common.cpp
@@ -3207,6 +3232,182 @@ index c943b93f3..3256660fc 100644
              }
          }
          if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+diff --git a/common/preset.cpp b/common/preset.cpp
+index 3d90c242a..ca9d14735 100644
+--- a/common/preset.cpp
++++ b/common/preset.cpp
+@@ -8,6 +8,7 @@
+ #include <sstream>
+ #include <filesystem>
+ #include <regex>
++#include <algorithm>
+ 
+ static std::string rm_leading_dashes(const std::string & str) {
+     size_t pos = 0;
+@@ -34,6 +35,56 @@ static std::string canonical_tag(const std::string & tag) {
+     return upper;
+ }
+ 
++static bool is_env_opt(const common_arg & opt) {
++    return opt.env && strcmp(opt.env, COMMON_ARG_PRESET_ENV) == 0;
++}
++
++static std::vector<std::string> split_env_entries(const std::string & value) {
++    std::vector<std::string> out;
++    for (const auto & e : string_split<std::string>(value, '\n')) {
++        if (!e.empty()) {
++            out.push_back(e);
++        }
++    }
++    return out;
++}
++
++// name of an env entry: "NAME=VALUE" sets NAME, "!NAME" removes it; throws if malformed
++static std::string env_entry_name(const std::string & entry) {
++    const bool   remove = !entry.empty() && entry[0] == '!';
++    const size_t eq     = entry.find('=');
++    std::string  name   = remove ? entry.substr(1) : entry.substr(0, eq);
++    bool ok = !name.empty() && (remove ? eq == std::string::npos : eq != std::string::npos);
++    for (size_t i = 0; ok && i < name.size(); i++) {
++        const char c = name[i];
++        ok = c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9');
++    }
++    if (!ok) {
++        throw std::runtime_error(string_format("invalid env entry '%s', expected NAME=VALUE or !NAME", entry.c_str()));
++    }
++    return name;
++}
++
++// merge two newline-separated env lists; an entry in `added` replaces the one with the same name in `base`
++static std::string merge_env_entries(const std::string & base, const std::string & added) {
++    std::vector<std::string> out = split_env_entries(base);
++    for (const auto & e : split_env_entries(added)) {
++        const std::string name = env_entry_name(e);
++        auto it = std::find_if(out.begin(), out.end(), [&](const std::string & o) { return env_entry_name(o) == name; });
++        if (it != out.end()) {
++            *it = e;
++        } else {
++            out.push_back(e);
++        }
++    }
++    return string_join(out, "\n");
++}
++
++std::vector<std::string> common_preset::get_env_entries() const {
++    std::string value;
++    return get_option(COMMON_ARG_PRESET_ENV, value) ? split_env_entries(value) : std::vector<std::string>();
++}
++
+ std::vector<std::string> common_preset::to_args(const std::string & bin_path) const {
+     std::vector<std::string> args;
+ 
+@@ -83,6 +134,12 @@ std::string common_preset::to_ini() const {
+ 
+     ss << "[" << name << "]\n";
+     for (const auto & [opt, value] : options) {
++        if (is_env_opt(opt)) {
++            for (const auto & e : split_env_entries(value)) {
++                ss << rm_leading_dashes(opt.args.back()) << " = " << e << "\n";
++            }
++            continue;
++        }
+         auto espaced_value = value;
+         string_replace_all(espaced_value, "\n", "\\\n");
+         ss << rm_leading_dashes(opt.args.back()) << " = ";
+@@ -135,7 +192,12 @@ bool common_preset::get_option(const std::string & env, std::string & value) con
+ 
+ void common_preset::merge(const common_preset & other) {
+     for (const auto & [opt, val] : other.options) {
+-        options[opt] = val; // overwrite existing options
++        auto it = options.find(opt);
++        if (is_env_opt(opt) && it != options.end()) {
++            it->second = merge_env_entries(it->second, val); // per variable, not the whole list
++        } else {
++            options[opt] = val; // overwrite existing options
++        }
+     }
+ }
+ 
+@@ -146,6 +208,13 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
+                 continue;
+             }
+         }
++        if (is_env_opt(opt)) {
++            // `env` is applied by the router to a child's ENVIRONMENT, never to params.  A program that applies a
++            // preset to its own params (single-model mode, the system config.ini) cannot change its environment
++            // after it started, so say so instead of accepting the line and silently doing nothing.
++            LOG_WRN("preset option 'env' is only applied to a router's child processes, ignoring it here\n");
++            continue;
++        }
+         // apply each option to params
+         if (opt.handler_string) {
+             opt.handler_string(params, val);
+@@ -167,8 +236,10 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
+     }
+ }
+ 
+-static std::map<std::string, std::map<std::string, std::string>> parse_ini_from_file(const std::filesystem::path & path) {
+-    std::map<std::string, std::map<std::string, std::string>> parsed;
++// keys of a section in file order; repeated keys are kept so load_from_ini
++// can admit them for "env" and refuse them for every other option
++static std::map<std::string, std::vector<std::pair<std::string, std::string>>> parse_ini_from_file(const std::filesystem::path & path) {
++    std::map<std::string, std::vector<std::pair<std::string, std::string>>> parsed;
+ 
+     if (!std::filesystem::exists(path)) {
+         throw std::runtime_error("preset file does not exist: " + path.string());
+@@ -240,7 +311,7 @@ static std::map<std::string, std::map<std::string, std::string>> parse_ini_from_
+             const std::string key = std::string(node.text);
+             current_key = key;
+         } else if (node.tag == "value" && !current_key.empty() && !current_section.empty()) {
+-            parsed[current_section][current_key] = std::string(node.text);
++            parsed[current_section].emplace_back(current_key, std::string(node.text));
+             current_key.clear();
+         }
+     });
+@@ -316,10 +387,24 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path
+             }
+             if (key_to_opt.find(key) != key_to_opt.end()) {
+                 const auto & opt = key_to_opt.at(key);
+-                if (is_bool_arg(opt)) {
+-                    preset.options[opt] = parse_bool_arg(opt, key, value);
++                if (is_env_opt(opt)) {
++                    try {
++                        preset.options[opt] = merge_env_entries(preset.options[opt], value);
++                    } catch (const std::exception & e) {
++                        throw std::runtime_error(string_format("%s in preset '%s'", e.what(), preset.name.c_str()));
++                    }
+                 } else {
+-                    preset.options[opt] = value;
++                    if (preset.options.count(opt)) {
++                        // "env" is the only option that may be defined repeatedly in one section
++                        throw std::runtime_error(string_format(
++                            "option '%s' is defined multiple times in preset '%s'",
++                            key.c_str(), preset.name.c_str()));
++                    }
++                    if (is_bool_arg(opt)) {
++                        preset.options[opt] = parse_bool_arg(opt, key, value);
++                    } else {
++                        preset.options[opt] = value;
++                    }
+                 }
+                 LOG_DBG("accepted option: %s = %s\n", key.c_str(), preset.options[opt].c_str());
+             } else if (ignore_unknown_keys) {
+diff --git a/common/preset.h b/common/preset.h
+index e03d186f1..9833c68ea 100644
+--- a/common/preset.h
++++ b/common/preset.h
+@@ -39,7 +39,11 @@ struct common_preset {
+     // get option value by its env variable, return false if not found
+     bool get_option(const std::string & env, std::string & value) const;
+ 
++    // entries of the preset-only "env" option, in order: "NAME=VALUE" sets NAME, "!NAME" removes it
++    std::vector<std::string> get_env_entries() const;
++
+     // merge another preset into this one, overwriting existing options
++    // (the "env" option is merged per variable instead)
+     void merge(const common_preset & other);
+ 
+     // apply preset options to common_params
 diff --git a/common/sampling.cpp b/common/sampling.cpp
 index 078bfd984..f29693d65 100644
 --- a/common/sampling.cpp
@@ -11849,7 +12050,7 @@ index c3bc92679..bda222197 100644
      ggml_backend_load_best("rpc",      silent, dir_path);
      ggml_backend_load_best("sycl",     silent, dir_path);
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 9a12391bb..dff67474f 100644
+index 9a12391bb..4db1ac30d 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -21,9 +21,23 @@
@@ -12316,7 +12517,7 @@ index 9a12391bb..dff67474f 100644
      struct ggml_tensor ** graph_inputs;
      int n_graph_inputs;
      int graph_inputs_capacity;
-@@ -1249,6 +1636,45 @@ struct ggml_backend_sched {
+@@ -1249,6 +1636,51 @@ struct ggml_backend_sched {
  
      bool op_offload;
  
@@ -12351,7 +12552,13 @@ index 9a12391bb..dff67474f 100644
 +    int64_t tr_gather_tok;                         // the width it was measured at (a sample is kept only when WIDER)
 +    int64_t tr_read0;                              // the gather-read counter at the start of this graph (-1 = n/a)
 +    bool    tr_gathered_cur;                       // this graph let the gather take an offloaded expert table
-+    struct pipe_ent { struct ggml_tensor * dst; size_t off; size_t size; } pipe_ent[GGML_SCHED_PIPE_MAX_BUFS][64];
++    // `orig` is the copy tensor's OWN data pointer, recorded when a staged split repoints `dst` into the ring
++    // buffer and put back once that split's compute has been ENQUEUED (`sched_pipe_unrepoint`).  A copy tensor is
++    // a PERSISTENT scheduler tensor: left repointed, the next pass that does not stage this input copies into the
++    // ring buffer's address instead of its own buffer -- which is outside that buffer's allocation as soon as the
++    // ring is released at decode, so the copy fails (hipMemcpyAsync: invalid argument) or lands in a slot another
++    // table is being filled into (issue #427).
++    struct pipe_ent { struct ggml_tensor * dst; size_t off; size_t size; void * orig; } pipe_ent[GGML_SCHED_PIPE_MAX_BUFS][64];
 +    bool    stage_enabled;
 +    // wip/moe-expert-cache: device-side expert gather for offloaded `MUL_MAT_ID` uploads (0 = off, 1 = pool-backed
 +    // tables above the cache band (default), 2 = force).  `GGML_SCHED_DEVGATHER`.
@@ -12362,7 +12569,7 @@ index 9a12391bb..dff67474f 100644
      int debug;
  
      // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
-@@ -1349,6 +1775,19 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
+@@ -1349,6 +1781,19 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
  #endif
  
  // returns the backend that should be used for the node based on the current locations
@@ -12382,7 +12589,7 @@ index 9a12391bb..dff67474f 100644
  static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
      // assign pre-allocated nodes to their backend
      int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
-@@ -1389,6 +1828,15 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+@@ -1389,6 +1834,15 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
      // skip FLASH_ATTN_EXT since the sinks tensor is too small to choose a based based on it
      allow = allow && tensor->op != GGML_OP_FLASH_ATTN_EXT;
  
@@ -12398,7 +12605,7 @@ index 9a12391bb..dff67474f 100644
      if (allow) {
          for (int i = 0; i < GGML_MAX_SRC; i++) {
              const struct ggml_tensor * src = tensor->src[i];
-@@ -1399,7 +1847,22 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+@@ -1399,7 +1853,22 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                  int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                  // check if a backend with higher prio wants to offload the op
                  if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
@@ -12421,7 +12628,7 @@ index 9a12391bb..dff67474f 100644
                          if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                              SET_CAUSE(tensor, "1.off");
                              return b;
-@@ -1465,6 +1928,18 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
+@@ -1465,6 +1934,18 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
      }
  }
  
@@ -12440,7 +12647,7 @@ index 9a12391bb..dff67474f 100644
  static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {
      ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
      ggml_backend_buffer_type_t buft = NULL;
-@@ -1483,6 +1958,21 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
+@@ -1483,6 +1964,21 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
          }
      }
  
@@ -12462,7 +12669,7 @@ index 9a12391bb..dff67474f 100644
      return buft != NULL && ggml_backend_supports_buft(sched->backends[backend_id], buft);
  }
  
-@@ -1494,6 +1984,55 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
+@@ -1494,6 +1990,55 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
  }
  
  // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
@@ -12518,7 +12725,7 @@ index 9a12391bb..dff67474f 100644
  void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
      // reset splits
      sched->n_splits = 0;
-@@ -1693,6 +2232,86 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1693,6 +2238,86 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
          }
      }
  
@@ -12605,7 +12812,7 @@ index 9a12391bb..dff67474f 100644
      // pass 4: assign backends to remaining src from dst and view_src
      for (int i = 0; i < graph->n_nodes; i++) {
          struct ggml_tensor * node = graph->nodes[i];
-@@ -1741,7 +2360,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1741,7 +2366,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
          split->i_start = 0;
          split->n_inputs = 0;
          int cur_backend_id = split->backend_id;
@@ -12617,7 +12824,7 @@ index 9a12391bb..dff67474f 100644
          for (; i < graph->n_nodes; i++) {
              struct ggml_tensor * node = graph->nodes[i];
  
-@@ -1756,7 +2378,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1756,7 +2384,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
              // check if we should start a new split based on the sources of the current node
              // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
              bool need_new_split = false;
@@ -12633,7 +12840,7 @@ index 9a12391bb..dff67474f 100644
                  for (int j = 0; j < GGML_MAX_SRC; j++) {
                      struct ggml_tensor * src = node->src[j];
                      if (src == NULL) {
-@@ -1767,7 +2396,74 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1767,7 +2402,74 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                      if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                          int src_backend_id = tensor_backend_id(src);
                          if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
@@ -12708,7 +12915,7 @@ index 9a12391bb..dff67474f 100644
                              break;
                          }
                      }
-@@ -1792,8 +2488,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1792,8 +2494,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                  split->i_start = i;
                  split->n_inputs = 0;
                  cur_backend_id = node_backend_id;
@@ -12718,7 +12925,7 @@ index 9a12391bb..dff67474f 100644
  
              // find inputs that are not on the same backend
              for (int j = 0; j < GGML_MAX_SRC; j++) {
-@@ -1816,6 +2512,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1816,6 +2518,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                              if (sched->n_copies > 1) {
                                  ggml_set_input(tensor_copy);
                                  ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
@@ -12727,7 +12934,7 @@ index 9a12391bb..dff67474f 100644
                              }
                              tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
                              SET_CAUSE(tensor_copy, "4.cpy");
-@@ -1825,6 +2523,29 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1825,6 +2529,29 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                              ggml_backend_sched_split_inputs_grow(split);
                          }
                          split->inputs[n_inputs] = src;
@@ -12757,7 +12964,7 @@ index 9a12391bb..dff67474f 100644
                      }
                      // inputs of nodes that are not computed (e.g. the unselected branches of ggml_build_forward_select)
                      // stay in the split so that the allocation does not change, but they do not need to be copied
-@@ -1926,6 +2647,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1926,6 +2653,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
              return t;
          },
          /* .user_data     = */ &opt_state,
@@ -12768,7 +12975,7 @@ index 9a12391bb..dff67474f 100644
      };
  
      for (int i = 0; i < sched->n_splits; i++) {
-@@ -2131,15 +2856,49 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2131,15 +2862,49 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
              }
          }
  
@@ -12824,7 +13031,7 @@ index 9a12391bb..dff67474f 100644
          }
          if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
              GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-@@ -2150,16 +2909,664 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2150,16 +2915,700 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
      return true;
  }
  
@@ -13029,13 +13236,48 @@ index 9a12391bb..dff67474f 100644
 +}
 +
 +// Is this input one of the entries the CURRENT pipeline buffer holds?  Returns the offset, or (size_t) -1.
++// `pipe_cur` is -1 for a split the pipeline does not stage, so a split that takes the serial upload can never be
++// served from -- or repointed into -- a buffer a previous split filled.
 +static size_t sched_pipe_entry_off(ggml_backend_sched_t sched, const struct ggml_tensor * input_cpy) {
++    if (sched->pipe_cur < 0) {
++        return (size_t) -1;
++    }
 +    for (int k = 0; k < sched->pipe_n_ent[sched->pipe_cur]; k++) {
 +        if (sched->pipe_ent[sched->pipe_cur][k].dst == input_cpy) {
 +            return sched->pipe_ent[sched->pipe_cur][k].off;
 +        }
 +    }
 +    return (size_t) -1;
++}
++
++// the entry itself, so a repoint can remember the pointer it overwrote
++static auto sched_pipe_entry(ggml_backend_sched_t sched, int buf, const struct ggml_tensor * input_cpy) {
++    using pipe_ent_t = std::remove_reference_t<decltype(sched->pipe_ent[0][0])>;
++    if (buf < 0 || buf >= GGML_SCHED_PIPE_MAX_BUFS) {
++        return (pipe_ent_t *) NULL;
++    }
++    for (int k = 0; k < sched->pipe_n_ent[buf]; k++) {
++        if (sched->pipe_ent[buf][k].dst == input_cpy) {
++            return &sched->pipe_ent[buf][k];
++        }
++    }
++    return (pipe_ent_t *) NULL;
++}
++
++// Put back every data pointer this buffer's repointed inputs had before the split consumed them.  Called with the
++// split's compute ENQUEUED: the launcher has already read `dst->data` to build its arguments, and a captured graph
++// cannot have been repointed (the repoint is gated on the capture-safe width), so nothing reads the ring address
++// after this point.  Without it the tensor stays pointed into the ring for every later pass (issue #427).
++static void sched_pipe_unrepoint(ggml_backend_sched_t sched, int buf) {
++    if (buf < 0 || buf >= GGML_SCHED_PIPE_MAX_BUFS) {
++        return;
++    }
++    for (int k = 0; k < sched->pipe_n_ent[buf]; k++) {
++        if (sched->pipe_ent[buf][k].orig != NULL) {
++            sched->pipe_ent[buf][k].dst->data = sched->pipe_ent[buf][k].orig;
++            sched->pipe_ent[buf][k].orig      = NULL;
++        }
++    }
 +}
 +
 +// Fill one buffer with a split's host-weight set: the wait on the buffer's FREE event first (the split that
@@ -13111,6 +13353,7 @@ index 9a12391bb..dff67474f 100644
 +        sched->pipe_ent[buf][k].dst  = input_cpy;
 +        sched->pipe_ent[buf][k].off  = off;
 +        sched->pipe_ent[buf][k].size = size;
++        sched->pipe_ent[buf][k].orig = NULL;
 +        k++;
 +        off += (size + 255u) & ~(size_t) 255u;
 +    }
@@ -13499,7 +13742,7 @@ index 9a12391bb..dff67474f 100644
      ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
      struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
  
-@@ -2173,7 +3580,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2173,7 +3622,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          }
      }
  
@@ -13516,7 +13759,7 @@ index 9a12391bb..dff67474f 100644
      ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
      if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
              ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-@@ -2182,7 +3597,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2182,7 +3639,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          return true;
      }
  
@@ -13526,7 +13769,7 @@ index 9a12391bb..dff67474f 100644
          // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
          if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
              ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-@@ -2191,30 +3607,357 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2191,30 +3649,361 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          }
          ggml_backend_tensor_copy(input, input_cpy);
          return false;
@@ -13549,6 +13792,10 @@ index 9a12391bb..dff67474f 100644
 +            if (pipe_off != (size_t) -1 && sched_stage_batch_tokens(split) > SCHED_STAGE_CAPTURE_SAFE_TOKENS) {
 +                const int b = sched->pipe_cur;
 +                ggml_backend_event_wait(split_backend, sched_stage_ev(sched, sched->pipe_backend[b], b, true));
++                auto ent = sched_pipe_entry(sched, b, input_cpy);
++                if (ent != NULL && ent->orig == NULL) {
++                    ent->orig = input_cpy->data;   // restored once this split's compute is enqueued
++                }
 +                input_cpy->data = (char *) sched->pipe_base[b] + pipe_off;
 +                return false;
 +            }
@@ -13903,7 +14150,7 @@ index 9a12391bb..dff67474f 100644
      }
      return false;
  }
-@@ -2280,17 +4023,241 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2280,17 +4069,244 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  }
  
@@ -14125,13 +14372,16 @@ index 9a12391bb..dff67474f 100644
  
 +        split->stage_ok = false;
 +        if (sched->pipe_on) {
-+            // which pipeline buffer this split consumes (the input loop below reads `pipe_cur`)
++            // which pipeline buffer this split consumes (the input loop below reads `pipe_cur`; -1 = this split
++            // is not staged, so it must not read or repoint a buffer that another split's set fills)
 +            pipe_k = -1;
 +            for (int h = 0; h < pipe_n_host; h++) {
 +                if (pipe_host[h] == split_id) { pipe_k = h; break; }
 +            }
 +            if (pipe_k >= 0) {
 +                sched->pipe_cur = pipe_k % sched->pipe_n_buf;
++            } else {
++                sched->pipe_cur = -1;
 +            }
 +        } else if (sched->stage_enabled && split_backend->iface.stage_input != NULL) {
 +            // A backend-owned staged transport (the Meta backend under `-sm tensor`): it has no pipeline and no
@@ -14145,7 +14395,7 @@ index 9a12391bb..dff67474f 100644
          // ensure the previous split's async work has completed before we start
          // this split, the allocator may have reused buffer regions across splits
          if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-@@ -2307,7 +4274,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2307,7 +4323,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id];
              if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
@@ -14154,7 +14404,7 @@ index 9a12391bb..dff67474f 100644
              }
          }
          // the host data of async copies can be overwritten by later splits or by the user after this function returns
-@@ -2319,8 +4286,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2319,13 +4335,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          ggml_backend_sched_prefetch_inputs(sched, split_id);
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id];
@@ -14166,10 +14416,35 @@ index 9a12391bb..dff67474f 100644
              }
          }
  
-@@ -2363,6 +4332,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
++        // The pipeline's repointed inputs keep the ring address only until this split's compute is enqueued
++        // (`sched_pipe_unrepoint` documents why that is enough); `pipe_cur` is the buffer this split consumes.
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++            if (sched->pipe_on) {
++                sched_pipe_unrepoint(sched, sched->pipe_cur);
++            }
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
              }
-         }
+@@ -2349,6 +4372,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
+                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                 if (ec != GGML_STATUS_SUCCESS) {
++                    if (sched->pipe_on) {
++                        sched_pipe_unrepoint(sched, sched->pipe_cur);
++                    }
+                     return ec;
+                 }
+ 
+@@ -2361,6 +4387,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+                 j0 = j1;
+             }
++            if (sched->pipe_on) {
++                sched_pipe_unrepoint(sched, sched->pipe_cur);
++            }
++        }
++
 +        // PIPELINE: this split's buffer is released once its compute is ENQUEUED (the event fires when the
 +        // kernels have actually read it), and the fill for split k+2 goes into that same buffer straight away --
 +        // it waits on the event on the copy stream, so it cannot overtake the consumer.
@@ -14179,12 +14454,10 @@ index 9a12391bb..dff67474f 100644
 +            if (pipe_k + sched->pipe_n_buf < pipe_n_host) {
 +                sched_pipe_issue(sched, &splits[pipe_host[pipe_k + sched->pipe_n_buf]], b);
 +            }
-+        }
-+
+         }
+ 
          // record the event of this split
-         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
-@@ -2371,6 +4351,35 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2371,6 +4411,35 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          prev_backend_id = split_backend_id;
      }
  
@@ -14220,7 +14493,7 @@ index 9a12391bb..dff67474f 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -2387,14 +4396,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2387,14 +4456,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
  
@@ -14237,7 +14510,7 @@ index 9a12391bb..dff67474f 100644
      sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
  
      sched->n_backends = n_backends;
-@@ -2436,6 +4445,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2436,6 +4505,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
          ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
          sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
  
@@ -14260,7 +14533,7 @@ index 9a12391bb..dff67474f 100644
          if (sched->n_copies > 1) {
              for (int c = 0; c < sched->n_copies; c++) {
                  sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
-@@ -2445,6 +4470,104 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2445,6 +4530,104 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
      sched->op_offload = op_offload;
@@ -14365,7 +14638,7 @@ index 9a12391bb..dff67474f 100644
  
      ggml_backend_sched_reset(sched);
  
-@@ -2460,6 +4583,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2460,6 +4643,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -14379,7 +14652,7 @@ index 9a12391bb..dff67474f 100644
      }
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
-@@ -2526,6 +4656,17 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
+@@ -2526,6 +4716,17 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
      return true;
  }
  
@@ -14397,7 +14670,7 @@ index 9a12391bb..dff67474f 100644
  bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
      GGML_ASSERT(sched);
      GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
-@@ -2563,6 +4704,8 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+@@ -2563,6 +4764,8 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
          }
      }
  
@@ -14406,7 +14679,7 @@ index 9a12391bb..dff67474f 100644
      return ggml_backend_sched_compute_splits(sched);
  }
  
-@@ -2570,6 +4713,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+@@ -2570,6 +4773,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      for (int i = 0; i < sched->n_backends; i++) {
          ggml_backend_synchronize(sched->backends[i]);
@@ -14417,7 +14690,7 @@ index 9a12391bb..dff67474f 100644
      }
      if (!sched->is_alloc) {
          // if the graph is not already allocated, always use copy 0 after a synchronization
-@@ -2657,6 +4804,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
+@@ -2657,6 +4864,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
  bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
      switch (op) {
          case GGML_OP_FLASH_ATTN_EXT:
@@ -14426,7 +14699,7 @@ index 9a12391bb..dff67474f 100644
          case GGML_OP_MUL_MAT:
          case GGML_OP_MUL_MAT_ID:
          case GGML_OP_CUMSUM:
-@@ -2972,6 +5121,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
+@@ -2972,6 +5181,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -14434,7 +14707,7 @@ index 9a12391bb..dff67474f 100644
  };
  
  static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
-@@ -2989,6 +5139,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
+@@ -2989,6 +5199,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -14442,7 +14715,7 @@ index 9a12391bb..dff67474f 100644
  };
  
  // CPU backend buffer type
-@@ -3035,6 +5186,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
+@@ -3035,6 +5246,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
@@ -14452,7 +14725,7 @@ index 9a12391bb..dff67474f 100644
          },
          /* .device  = */ NULL, // FIXME ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
          /* .context = */ NULL,
-@@ -3060,6 +5214,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
+@@ -3060,6 +5274,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
@@ -159080,7 +159353,7 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 46fd38d5f..62d73d255 100644
+index 46fd38d5f..9b94181f4 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -180,6 +180,11 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -159131,16 +159404,17 @@ index 46fd38d5f..62d73d255 100644
  llama_build(test-fusion.cpp)
  
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
-@@ -356,6 +383,8 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+@@ -356,6 +383,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
++llama_build_and_test(test-preset.cpp  LABEL behavior)
 +llama_build_and_test(test-speculative-adaptive.cpp)
 +llama_build_and_test(test-spec-type-exclusion.cpp  LABEL behavior)
  llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
  llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
  # the test serves its repos from an httplib server, and the library links it privately
-@@ -374,6 +403,7 @@ endif()
+@@ -374,6 +404,7 @@ endif()
  llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
  
  llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -163010,6 +163284,112 @@ index 000000000..f6b7e9880
 +    fprintf(stderr, "%s\n", ok ? "PASS" : "FAIL");
 +    return ok ? 0 : 1;
 +}
+diff --git a/tests/test-preset.cpp b/tests/test-preset.cpp
+new file mode 100644
+index 000000000..11ef9f8c4
+--- /dev/null
++++ b/tests/test-preset.cpp
+@@ -0,0 +1,100 @@
++// the preset-only "env" option: repeated keys, per-variable cascade, INI output
++#include "preset.h"
++
++#undef NDEBUG
++#include <cassert>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <vector>
++
++static std::filesystem::path write_ini(const std::string & name, const std::string & contents) {
++    const auto path = std::filesystem::temp_directory_path() / name;
++    std::ofstream(path) << contents;
++    return path;
++}
++
++static bool throws_on_load(const common_preset_context & ctx, const std::string & contents) {
++    const auto path = write_ini("test-preset-bad.ini", contents);
++    common_preset global;
++    bool threw = false;
++    try {
++        ctx.load_from_ini(path, global);
++    } catch (const std::exception &) {
++        threw = true;
++    }
++    std::filesystem::remove(path);
++    return threw;
++}
++
++int main() {
++    common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
++
++    const auto path = write_ini("test-preset-env.ini",
++        "[*]\n"
++        "env = GGML_A=global\n"
++        "env = GGML_B=global\n"
++        "\n"
++        "[dense]\n"
++        "env = GGML_A=q8ce\n"
++        "env = GGML_C=0\n"
++        "env = GGML_C=1\n"
++        "ctk = q8_0\n"
++        "\n"
++        "[moe]\n"
++        "env = !GGML_B\n"
++        "env = GGML_D=x=y\n"
++        "\n"
++        "[plain]\n"
++        "ctk = f16\n");
++
++    common_preset global;
++    common_presets presets = ctx.load_from_ini(path, global);
++    std::filesystem::remove(path);
++
++    // repeated keys are kept, a repeated name keeps the last value
++    assert(global.get_env_entries() == std::vector<std::string>({"GGML_A=global", "GGML_B=global"}));
++    assert(presets.at("dense").get_env_entries() == std::vector<std::string>({"GGML_A=q8ce", "GGML_C=1"}));
++
++    // other options are untouched
++    std::string val;
++    assert(presets.at("dense").get_option("LLAMA_ARG_CACHE_TYPE_K", val) && val == "q8_0");
++
++    // the global section is merged per variable, the model wins
++    presets = ctx.cascade(global, presets);
++    assert(presets.at("dense").get_env_entries() == std::vector<std::string>({"GGML_A=q8ce", "GGML_B=global", "GGML_C=1"}));
++    assert(presets.at("moe").get_env_entries() == std::vector<std::string>({"GGML_A=global", "!GGML_B", "GGML_D=x=y"}));
++    assert(presets.at("plain").get_env_entries() == std::vector<std::string>({"GGML_A=global", "GGML_B=global"}));
++
++    // env never becomes a command-line argument
++    for (const auto & arg : presets.at("dense").to_args()) {
++        assert(arg.find("GGML_") == std::string::npos);
++    }
++
++    // one INI line per entry, and the INI reads back the same
++    const std::string ini = presets.at("dense").to_ini();
++    assert(ini.find("env = GGML_A=q8ce\nenv = GGML_B=global\nenv = GGML_C=1\n") != std::string::npos);
++    const auto path2 = write_ini("test-preset-roundtrip.ini", ini);
++    common_preset global2;
++    const common_presets back = ctx.load_from_ini(path2, global2);
++    std::filesystem::remove(path2);
++    assert(back.at("dense").get_env_entries() == presets.at("dense").get_env_entries());
++
++    // malformed entries are refused
++    assert(throws_on_load(ctx, "[m]\nenv = NOEQUALS\n"));
++    assert(throws_on_load(ctx, "[m]\nenv = =value\n"));
++    assert(throws_on_load(ctx, "[m]\nenv = 1BAD=x\n"));
++    assert(throws_on_load(ctx, "[m]\nenv = BAD-NAME=x\n"));
++    assert(throws_on_load(ctx, "[m]\nenv = !NAME=x\n"));
++    assert(!throws_on_load(ctx, "[m]\nenv = EMPTY=\n"));
++
++    // "env" is the only option that may be defined repeatedly in a section
++    assert(throws_on_load(ctx, "[m]\nctk = f16\nctk = q8_0\n"));
++    assert(throws_on_load(ctx, "[m]\nctx-size = 4096\nLLAMA_ARG_CTX_SIZE = 8192\n"));
++    assert(!throws_on_load(ctx, "[*]\nctk = f16\n[m]\nctk = q8_0\n")); // different sections are fine
++    assert(!throws_on_load(ctx, "[m]\nversion = 1\nversion = 2\n"));   // version is skipped
++
++    printf("test-preset: ok\n");
++    return 0;
++}
 diff --git a/tests/test-recurrent-state-depth.cpp b/tests/test-recurrent-state-depth.cpp
 new file mode 100644
 index 000000000..6bf4743b0
@@ -164270,7 +164650,7 @@ index 981599de0..86de6a4a7 100644
          fields.emplace_back("t/s");
  
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 62cc57551..77a69cc2c 100644
+index 62cc57551..66375dfd3 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -34,6 +34,7 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -164365,6 +164745,30 @@ index 62cc57551..77a69cc2c 100644
  | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
  | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
  | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
+@@ -2189,6 +2200,23 @@ We also offer additional options that are exclusive to presets (these aren't tre
+ - `load-on-startup` (boolean): Controls whether the model loads automatically when the server starts. Only applies at startup: if the model list is reloaded later (for example after editing the preset file), a newly added model is listed but not loaded
+ - `stop-timeout` (int, seconds): After requested unload, wait for this many seconds before forcing termination (default: 10)
+ - `dedup-cache-models` (boolean): When the preset uses `hf-repo` pointing to a model that is already downloaded, hide the corresponding cached model entry from `GET /models` (the preset entry remains visible). Set it in the `[*]` section to apply to all presets.
++- `env` (may be repeated): an environment variable for the child process that serves this model. `env = NAME=VALUE` sets it, `env = NAME=` sets it to the empty string, and `env = !NAME` removes a variable inherited from the router. Entries accumulate instead of overriding each other, and the `[*]` section's entries are merged per variable with the model's own (a model section wins). The variables are applied before the child starts, so a model can run with a different set of `GGML_*` settings, and they reach the child the router spawns to measure a model's memory as well as the instance itself.
++
++  ```ini
++  [*]
++  env = GGML_CUDA_ALLREDUCE=hybrid
++
++  [Qwen3.8-27B]
++  hf = some/repo:Q4_K_XL
++  env = GGML_CUDA_ALLREDUCE=q8ce   ; override the global value for this model only
++  ctk = q8_0
++  ctv = q8_0
++
++  [Qwen3.6-35B-A3B]
++  env = !GGML_CUDA_ALLREDUCE      ; inherit nothing, i.e. the built-in default
++  ```
++
++  `env` is preset-only: it is not a command-line argument, and a single-model server cannot apply it to itself (a warning is logged if it appears in a config file that is read by anything other than the router). The router's own `LLAMA_SERVER_ROUTER_PORT`/`LLAMA_SERVER_ROLE` variables are reserved and are refused. A `preset.ini` downloaded from a Hugging Face repo (the `--models-preset` form of `-hf repo`) may not carry `env` at all: a remote preset could otherwise set `LD_PRELOAD` in every child. Note that the entries are part of the preset, so they are visible in the `GET /models` output; do not put secrets in them.
+ 
+ ### Routing requests
+ 
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
 index 18564b6e4..a30d9d67f 100644
 --- a/tools/server/server-common.cpp
@@ -166197,6 +166601,91 @@ index 7a234a6f5..6bf447bda 100644
          if (!prompt.is_string()) {
              throw std::runtime_error("for mtmd, input prompt must be a string.");
          }
+diff --git a/tools/server/server-models-sched.cpp b/tools/server/server-models-sched.cpp
+index 08c1c4c57..37ebb805e 100644
+--- a/tools/server/server-models-sched.cpp
++++ b/tools/server/server-models-sched.cpp
+@@ -420,6 +420,7 @@ void server_models_sched::measure_next() {
+         std::vector<std::string> child_args = meta.args;
+         child_args.push_back("--offline");
+         std::vector<std::string> child_env = models.base_env;
++        meta.apply_env(child_env); // the env can change the memory a model needs
+         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(models.base_params.port));
+         child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_MEASURE));
+ 
+diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
+index a8077bd71..a43b332bc 100644
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -576,6 +576,22 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
+     env.push_back(key + "=" + value);
+ }
+ 
++void server_model_meta::apply_env(std::vector<std::string> & env) const {
++    for (const auto & e : preset.get_env_entries()) {
++        if (e[0] == '!') {
++            const std::string key = e.substr(1);
++            env.erase(std::remove_if(env.begin(), env.end(), [&](const std::string & s) {
++                return s.rfind(key + "=", 0) == 0;
++            }), env.end());
++            SRV_INF("  env: unset %s\n", key.c_str());
++        } else {
++            const size_t eq = e.find('=');
++            set_child_env(env, e.substr(0, eq), e.substr(eq + 1));
++            SRV_INF("  env: %s\n", e.c_str());
++        }
++    }
++}
++
+ // where the unfinished downloads are remembered, inside the model cache
+ static std::string unfinished_downloads_path() {
+     return hf_cache::get_cache_path() + "/unfinished-downloads.json";
+@@ -787,6 +803,21 @@ void server_models::load_models() {
+         preset.merge(base_preset);
+     }
+ 
++    // the router sets these itself in every child
++    for (const auto & [name, preset] : final_presets) {
++        // a downloaded preset.ini must not reach the children's environment (LD_PRELOAD and the like)
++        if (!base_params.models_preset_hf.empty() && !preset.get_env_entries().empty()) {
++            throw std::runtime_error(string_format("env in preset '%s' is not accepted from the HF repo '%s'",
++                name.c_str(), base_params.models_preset_hf.c_str()));
++        }
++        for (const auto & e : preset.get_env_entries()) {
++            const std::string key = e[0] == '!' ? e.substr(1) : e.substr(0, e.find('='));
++            if (key == SERVER_ENV_ROUTER_PORT || key == SERVER_ENV_CHILD_ROLE) {
++                throw std::runtime_error(string_format("env '%s' in preset '%s' is reserved for the router", key.c_str(), name.c_str()));
++            }
++        }
++    }
++
+     auto get_source = [&](const std::string & name) {
+         return source_map.count(name) ? source_map.at(name) : SERVER_MODEL_SOURCE_PRESET;
+     };
+@@ -1245,6 +1276,9 @@ void server_models::load(const std::string & name, const load_options & opts) {
+ 
+         std::vector<std::string> child_args = inst.meta.args; // copy
+         std::vector<std::string> child_env  = base_env; // copy
++        if (opts.role == SERVER_ROLE_INSTANCE) {
++            inst.meta.apply_env(child_env);
++        }
+         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
+ 
+         if (opts.role == SERVER_ROLE_DOWNLOAD) {
+diff --git a/tools/server/server-models.h b/tools/server/server-models.h
+index fa5322ad8..7374be8f2 100644
+--- a/tools/server/server-models.h
++++ b/tools/server/server-models.h
+@@ -110,6 +110,9 @@ struct server_model_meta {
+ 
+     void update_args(common_preset_context & ctx_presets, std::string bin_path);
+     void update_caps(const common_params & base);
++
++    // apply the preset's env entries to a child environment
++    void apply_env(std::vector<std::string> & env) const;
+ };
+ 
+ // a download that never finished: the tag it was asked under, the sidecar kinds it
 diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
 index 75daebb0d..e59c6e063 100644
 --- a/tools/server/server-queue.cpp
