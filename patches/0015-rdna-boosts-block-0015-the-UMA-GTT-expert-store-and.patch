@@ -1,14 +1,14 @@
-From 67072149a569eeb7b57a73320c2b18159c19c9cf Mon Sep 17 00:00:00 2001
+From aba31191395872dc6964e0c2633ab593f17917e3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 15/19] rdna-boosts: block 0015: the UMA GTT expert store and
 
 ---
  ggml/src/ggml-cuda/fattn.cu       |   1 +
- src/llama-expert-gtt.cpp          | 619 ++++++++++++++++++++++++++++++
+ src/llama-expert-gtt.cpp          | 654 ++++++++++++++++++++++++++++++
  src/llama-expert-tier.cpp         |  96 +++++
  tools/llama-bench/llama-bench.cpp |   9 +
- 4 files changed, 725 insertions(+)
+ 4 files changed, 760 insertions(+)
 
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
 index 28decc72f..c59cc92d6 100644
@@ -23,20 +23,39 @@ index 28decc72f..c59cc92d6 100644
      const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
          while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
-index 21a980524..5e82bce9f 100644
+index 21a980524..45821c393 100644
 --- a/src/llama-expert-gtt.cpp
 +++ b/src/llama-expert-gtt.cpp
-@@ -46,23 +46,642 @@ static const size_t GiB = 1024*MiB;
+@@ -45,24 +45,678 @@ static const size_t GiB = 1024*MiB;
+ // are contiguous, `nb[2]` per expert), but deciding which SLOT is resident is the eviction policy's job (P3),
  // and there is no eviction this phase.  So: the hottest whole tables that fit are resident, everything else
  // keeps its layer's device buffer, and the census says so out loud rather than implying a streaming tier.
++// `MOE_EXPERT_GTT=0` is a KILL SWITCH, so it has to remove every brake the STORE adds -- the sizing, the lock
++// policy and the arena, not only the open at the bottom of `plan_gtt_expert_store`.  A switch that can only be
++// read after a refusal has fired cannot avoid that refusal (issue #435: on a 30 GiB APU the lock policy threw
++// before the `store_buft == nullptr` arm was ever reached, so `MOE_EXPERT_GTT=0` changed nothing and the load
++// still failed).  It does NOT remove this function's other job -- refusing a load that cannot fit and has
++// nowhere to stream from, because that is what stops an over-commit (measured 2026-10-19: 121 GiB resident +
++// 13 GiB swap on a 123 GiB box) -- and turning the store off is exactly the configuration in which a >RAM model
++// has nowhere to stream.  Read once per process, like every other load-time arm.
++static bool gtt_store_disabled() {
++    static const bool off = [] {
++        const char * e = getenv("MOE_EXPERT_GTT");
++        return e != nullptr && atoi(e) == 0;
++    }();
++    return off;
++}
++
  void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
 +    // Today's state and today's message, so `MOE_EXPERT_GTT=0` reproduces the log byte for byte.
 +    host_experts_policy = "shared host/device memory pool (integrated GPU): no host expert tensors";
- 
++
 +    // register the GTT store either: that would make the fit pass commit the very memory it is trying to measure,
 +    if (no_alloc) {
 +        return;
 +    }
++
++    const bool gtt_off = gtt_store_disabled();
  
 +    // `-lme` IS THE OPT-IN (maintainer decision, 2026-11-11): *"-lme turns on the arena, to allow for the
 +    // possibility to stream models that don't fit from disk for the portions that don't fit in the GTT store."*
@@ -174,16 +193,24 @@ index 21a980524..5e82bce9f 100644
 +        source += format(", clamped to 90%% of MemAvailable (%.1f MiB)", (double) budget / mib);
 +    }
  
-+    // The weights' own footprint, the ceiling they may occupy, and the SHAPE decision that follows from it.  All
-+    // three are computed once here because the LOCK policy below reasons about the same numbers: a model whose
-+    // weights exceed 90 % of MemAvailable has a shortfall that must live somewhere else, and on an APU the only
-+    // thing below RAM is the page cache.
-+    size_t weights_total = 0;
-+    for (const auto & kv : weights_map) {
-+        if (kv.second.tensor != nullptr) {
-+            weights_total += ggml_nbytes(kv.second.tensor);
-+        }
-+    }
++    // The weights' own RESIDENT footprint, the ceiling they may occupy, and the SHAPE decision that follows
++    // from it.  All three are computed once here because the LOCK policy below reasons about the same numbers:
++    // a model whose weights exceed 90 % of MemAvailable has a shortfall that must live somewhere else, and on
++    // an APU the only thing below RAM is the page cache.
++    //
++    // RESIDENT, not on disk (issue #435): a tensor the arch marks TENSOR_READ_LAZY under a lazy mode that
++    // really reads its rows on demand is served from the read-only model mapping, so its pages are
++    // reclaimable page cache and it must not be charged against the ceiling.  The Qwen4 shard that carries
++    // only `per_layer_token_embd.weight` (10.7 GiB of a 25.5 GiB model) made both refusals fire on a 30 GiB
++    // APU: the model runs in 14.7 GiB, with under a GiB of that table ever resident.  `mlock`/`mlockr` and
++    // `off` still count it in full, because those modes make it resident.  An MTP/nextn head the load does
++    // not ask for is not counted either (it is skipped, not read).
++    size_t weights_on_demand = 0;
++    const size_t weights_total = weights_resident_bytes(n_layer_trunk, &weights_on_demand);
++    const std::string on_demand_note = weights_on_demand == 0
++        ? std::string()
++        : format("  (of which %.1f MiB is read on demand from the model mapping and is NOT resident)\n",
++                 (double) weights_on_demand / mib);
 +    const size_t fit_cap_now = avail > 0 ? avail - avail / 10 : 0;
 +    const char * arena_env   = getenv("MOE_EXPERT_GTT_ARENA");
 +    // Tri-state (maintainer decision, 2026-11-11): unset = the SHAPE FOLLOWS THE BUDGET, `=1` forces the arena,
@@ -232,7 +259,7 @@ index 21a980524..5e82bce9f 100644
 +    size_t extent_trunk = std::min(budget, padded_total);
 +    size_t extent       = extent_trunk + head_padded;
  
-+    if (extent > lockable) {
++    if (!gtt_off && extent > lockable) {
 +        // The store cannot be locked as asked.  Two questions decide what happens, and the second is the one that
 +        // matters: **can this model run without a locked store at all?**  Weights may occupy at most 90 % of
 +        // MemAvailable (the same 10 % reserve the `-lme` argv check applies); whatever exceeds that is the
@@ -274,8 +301,9 @@ index 21a980524..5e82bce9f 100644
 +            // optimisation, not a lifeline -- decline it and keep today's behaviour.
 +            LLAMA_LOG_WARN("%s: no GTT expert store: %s resolves to %.1f MiB and RLIMIT_MEMLOCK is %s.  This model "
 +                           "fits in RAM without it (weights %.1f MiB of %.1f MiB MemAvailable), so the expert "
-+                           "weights keep their layer's device buffer.  %s\n", __func__, source.c_str(),
-+                           (double) extent / mib, lim.c_str(), (double) weights / mib, (double) avail / mib, advice);
++                           "weights keep their layer's device buffer.  %s%s\n", __func__, source.c_str(),
++                           (double) extent / mib, lim.c_str(), (double) weights / mib, (double) avail / mib,
++                           on_demand_note.c_str(), advice);
 +            return;
 +        }
 +        if (shortfall == 0) {
@@ -300,6 +328,7 @@ index 21a980524..5e82bce9f 100644
 +                "GTT expert store: this model cannot run with an unlocked store, and the store cannot be "
 +                "locked.\n"
 +                "  weights             %.1f MiB\n"
++                "%s"
 +                "  MemAvailable        %.1f MiB  (90%% of it is %.1f MiB: the ceiling the weights may occupy)\n"
 +                "  shortfall           %.1f MiB  must live in the GTT store for this model to run at all\n"
 +                "  asked for           %.1f MiB  (%s)\n"
@@ -308,8 +337,9 @@ index 21a980524..5e82bce9f 100644
 +                "A registered-only GTT store is RECLAIMABLE under memory pressure -- the kernel swaps parts of it "
 +                "and the next GPU read stalls 12-37x while the driver faults them back (measured, "
 +                "wip/apu-expert-gtt/MEASUREMENTS.md §15) -- so it cannot be what makes this model fit.%s  %s",
-+                (double) weights / mib, (double) avail / mib, (double) fit_cap / mib, (double) shortfall / mib,
-+                (double) extent / mib, source.c_str(), lim.c_str(), (double) honour / mib,
++                (double) weights / mib, on_demand_note.c_str(), (double) avail / mib, (double) fit_cap / mib,
++                (double) shortfall / mib, (double) extent / mib, source.c_str(), lim.c_str(),
++                (double) honour / mib,
 +                clamps_but_cannot_stream
 +                    ? "\n  And even a LOCKED store of that size would not make it runnable: streaming is opted in BY "
 +                      "`-lme`, so without a budget the store this clamp could buy is a placement tier -- the "
@@ -319,7 +349,7 @@ index 21a980524..5e82bce9f 100644
 +                !gtt_store_can_stream ? advice : advice_need.c_str()));
 +        }
 +    }
-+    if (extent < 4096) {
++    if (!gtt_off && extent < 4096) {
 +        LLAMA_LOG_WARN("%s: no GTT expert store: the %.1f MiB budget (from %s) is smaller than a page\n",
 +                       __func__, (double) extent / mib, source.c_str());
 +        return;
@@ -407,7 +437,7 @@ index 21a980524..5e82bce9f 100644
  
 +    // The test is the TRUNK: `extent` already carries the head's bytes on top of the budget (P3c), so comparing
 +    // the total against the trunk's own padded size would never engage the arena on a model with a head.
-+    if (arena_wanted && lme_given && !store_live && extent_trunk < padded_total) {
++    if (!gtt_off && arena_wanted && lme_given && !store_live && extent_trunk < padded_total) {
 +        // Every table must be able to hold at least one slot, or the cache would serve some op from the
 +        // pageable mapping -- a fatal GPU fault on this hardware, not a slow path.  Ask for the sum of one slot
 +        // per table, and at least the arena's own floor (#319: below it the cache declines the store, so a
@@ -504,7 +534,10 @@ index 21a980524..5e82bce9f 100644
 +        // "the arena is unavailable on this device" whenever the arena declined for its own size reasons, and
 +        // recommended `-lme` to an operator who had already passed it.
 +        const std::string why =
-+            !lme_given              ? std::string("`-lme` was not given, and the GTT arena -- the tier that streams "
++            gtt_off                 ? std::string("`MOE_EXPERT_GTT=0` disables the GTT expert store, which on a "
++                                      "unified pool is the only tier that can stream the part of the expert set "
++                                      "that does not fit")
++          : !lme_given              ? std::string("`-lme` was not given, and the GTT arena -- the tier that streams "
 +                                      "the part of the expert set that does not fit -- is opted in BY `-lme`")
 +          : store_live              ? std::string("a GTT expert store is already live in this process (a second "
 +                                      "model), and it is not this load's to size")
@@ -517,7 +550,10 @@ index 21a980524..5e82bce9f 100644
 +          : arena_env != nullptr    ? std::string("MOE_EXPERT_GTT_ARENA=0 asked for placement, which cannot stream")
 +          :                           std::string("the arena is unavailable on this device");
 +        const std::string fix =
-+            !lme_given           ? std::string("Pass `-lme N` (N GiB of non-swappable expert memory) or `-lme auto` "
++            gtt_off              ? std::string("Remove `MOE_EXPERT_GTT=0`: it turns off the store this model needs, "
++                                      "and there is no other streaming tier on a unified pool.  Then give it a "
++                                      "budget with `-lme N` (or `-lme auto`).")
++          : !lme_given           ? std::string("Pass `-lme N` (N GiB of non-swappable expert memory) or `-lme auto` "
 +                                      "to opt into the GTT arena, which streams the remainder from the file-backed "
 +                                      "page cache; `-lme auto` sizes it to whatever RAM and RLIMIT_MEMLOCK allow.  "
 +                                      "Without a budget this load would place the unplaced experts as device "
@@ -544,6 +580,13 @@ index 21a980524..5e82bce9f 100644
 +            source.c_str(), fix.c_str()));
 +    }
  
++    // The kill switch reaches here only for a model that FITS: nothing to stream, so no refusal above fired.
++    // Return silently -- `MOE_EXPERT_GTT=0` must add no line to the load log -- and let every expert weight keep
++    // its layer's device buffer, which on a unified pool is the same host RAM already fully resident.
++    if (gtt_off) {
++        return;
++    }
+ 
 +    // --- 3. open the GTT store, once, before any tensor is placed ---------------------------------------
 +    ggml_backend_buffer_type_t store_buft = nullptr;
 +    ggml_backend_dev_t         store_dev  = nullptr;
@@ -559,16 +602,9 @@ index 21a980524..5e82bce9f 100644
 +        }
 +    }
 +    if (store_buft == nullptr) {
-+        // Nothing to say when the operator turned the GTT store off: that path must be byte-identical to the
-+        // behaviour before this phase, including its log.
-+        static const bool gtt_off = [] {
-+            const char * e = getenv("MOE_EXPERT_GTT");
-+            return e != nullptr && atoi(e) == 0;
-+        }();
-+        if (!gtt_off) {
-+            LLAMA_LOG_WARN("%s: no GTT expert store on this device; the expert weights keep their layer's "
-+                           "device buffer\n", __func__);
-+        }
++        // The kill switch returned above, so this line is only for a device that offers no store at all.
++        LLAMA_LOG_WARN("%s: no GTT expert store on this device; the expert weights keep their layer's "
++                       "device buffer\n", __func__);
 +        return;
 +    }
  

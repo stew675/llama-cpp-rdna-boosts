@@ -143500,10 +143500,10 @@ index c71582a3c..b3c6a00c1 100644
      bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
 new file mode 100644
-index 000000000..8367a25e3
+index 000000000..34055fcdd
 --- /dev/null
 +++ b/src/llama-expert-gtt.cpp
-@@ -0,0 +1,702 @@
+@@ -0,0 +1,737 @@
 +// The UMA GTT EXPERT STORE -- block 15's placement (`-lme` on an APU sizes a registered GTT region holding
 +// the expert set, with an arena fallback below the budget).
 +//
@@ -143551,6 +143551,22 @@ index 000000000..8367a25e3
 +// are contiguous, `nb[2]` per expert), but deciding which SLOT is resident is the eviction policy's job (P3),
 +// and there is no eviction this phase.  So: the hottest whole tables that fit are resident, everything else
 +// keeps its layer's device buffer, and the census says so out loud rather than implying a streaming tier.
++// `MOE_EXPERT_GTT=0` is a KILL SWITCH, so it has to remove every brake the STORE adds -- the sizing, the lock
++// policy and the arena, not only the open at the bottom of `plan_gtt_expert_store`.  A switch that can only be
++// read after a refusal has fired cannot avoid that refusal (issue #435: on a 30 GiB APU the lock policy threw
++// before the `store_buft == nullptr` arm was ever reached, so `MOE_EXPERT_GTT=0` changed nothing and the load
++// still failed).  It does NOT remove this function's other job -- refusing a load that cannot fit and has
++// nowhere to stream from, because that is what stops an over-commit (measured 2026-10-19: 121 GiB resident +
++// 13 GiB swap on a 123 GiB box) -- and turning the store off is exactly the configuration in which a >RAM model
++// has nowhere to stream.  Read once per process, like every other load-time arm.
++static bool gtt_store_disabled() {
++    static const bool off = [] {
++        const char * e = getenv("MOE_EXPERT_GTT");
++        return e != nullptr && atoi(e) == 0;
++    }();
++    return off;
++}
++
 +void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
 +    // Today's state and today's message, so `MOE_EXPERT_GTT=0` reproduces the log byte for byte.
 +    host_experts_policy = "shared host/device memory pool (integrated GPU): no host expert tensors";
@@ -143561,6 +143577,8 @@ index 000000000..8367a25e3
 +    if (no_alloc) {
 +        return;
 +    }
++
++    const bool gtt_off = gtt_store_disabled();
 +
 +    // `-lme` IS THE OPT-IN (maintainer decision, 2026-11-11): *"-lme turns on the arena, to allow for the
 +    // possibility to stream models that don't fit from disk for the portions that don't fit in the GTT store."*
@@ -143700,16 +143718,24 @@ index 000000000..8367a25e3
 +        source += format(", clamped to 90%% of MemAvailable (%.1f MiB)", (double) budget / mib);
 +    }
 +
-+    // The weights' own footprint, the ceiling they may occupy, and the SHAPE decision that follows from it.  All
-+    // three are computed once here because the LOCK policy below reasons about the same numbers: a model whose
-+    // weights exceed 90 % of MemAvailable has a shortfall that must live somewhere else, and on an APU the only
-+    // thing below RAM is the page cache.
-+    size_t weights_total = 0;
-+    for (const auto & kv : weights_map) {
-+        if (kv.second.tensor != nullptr) {
-+            weights_total += ggml_nbytes(kv.second.tensor);
-+        }
-+    }
++    // The weights' own RESIDENT footprint, the ceiling they may occupy, and the SHAPE decision that follows
++    // from it.  All three are computed once here because the LOCK policy below reasons about the same numbers:
++    // a model whose weights exceed 90 % of MemAvailable has a shortfall that must live somewhere else, and on
++    // an APU the only thing below RAM is the page cache.
++    //
++    // RESIDENT, not on disk (issue #435): a tensor the arch marks TENSOR_READ_LAZY under a lazy mode that
++    // really reads its rows on demand is served from the read-only model mapping, so its pages are
++    // reclaimable page cache and it must not be charged against the ceiling.  The Qwen4 shard that carries
++    // only `per_layer_token_embd.weight` (10.7 GiB of a 25.5 GiB model) made both refusals fire on a 30 GiB
++    // APU: the model runs in 14.7 GiB, with under a GiB of that table ever resident.  `mlock`/`mlockr` and
++    // `off` still count it in full, because those modes make it resident.  An MTP/nextn head the load does
++    // not ask for is not counted either (it is skipped, not read).
++    size_t weights_on_demand = 0;
++    const size_t weights_total = weights_resident_bytes(n_layer_trunk, &weights_on_demand);
++    const std::string on_demand_note = weights_on_demand == 0
++        ? std::string()
++        : format("  (of which %.1f MiB is read on demand from the model mapping and is NOT resident)\n",
++                 (double) weights_on_demand / mib);
 +    const size_t fit_cap_now = avail > 0 ? avail - avail / 10 : 0;
 +    const char * arena_env   = getenv("MOE_EXPERT_GTT_ARENA");
 +    // Tri-state (maintainer decision, 2026-11-11): unset = the SHAPE FOLLOWS THE BUDGET, `=1` forces the arena,
@@ -143759,7 +143785,7 @@ index 000000000..8367a25e3
 +    size_t extent_trunk = std::min(budget, padded_total);
 +    size_t extent       = extent_trunk + head_padded;
 +
-+    if (extent > lockable) {
++    if (!gtt_off && extent > lockable) {
 +        // The store cannot be locked as asked.  Two questions decide what happens, and the second is the one that
 +        // matters: **can this model run without a locked store at all?**  Weights may occupy at most 90 % of
 +        // MemAvailable (the same 10 % reserve the `-lme` argv check applies); whatever exceeds that is the
@@ -143802,8 +143828,9 @@ index 000000000..8367a25e3
 +            // optimisation, not a lifeline -- decline it and keep today's behaviour.
 +            LLAMA_LOG_WARN("%s: no GTT expert store: %s resolves to %.1f MiB and RLIMIT_MEMLOCK is %s.  This model "
 +                           "fits in RAM without it (weights %.1f MiB of %.1f MiB MemAvailable), so the expert "
-+                           "weights keep their layer's device buffer.  %s\n", __func__, source.c_str(),
-+                           (double) extent / mib, lim.c_str(), (double) weights / mib, (double) avail / mib, advice);
++                           "weights keep their layer's device buffer.  %s%s\n", __func__, source.c_str(),
++                           (double) extent / mib, lim.c_str(), (double) weights / mib, (double) avail / mib,
++                           on_demand_note.c_str(), advice);
 +            return;
 +        }
 +        if (shortfall == 0) {
@@ -143830,6 +143857,7 @@ index 000000000..8367a25e3
 +                "GTT expert store: this model cannot run with an unlocked store, and the store cannot be "
 +                "locked.\n"
 +                "  weights             %.1f MiB\n"
++                "%s"
 +                "  MemAvailable        %.1f MiB  (90%% of it is %.1f MiB: the ceiling the weights may occupy)\n"
 +                "  shortfall           %.1f MiB  must live in the GTT store for this model to run at all\n"
 +                "  asked for           %.1f MiB  (%s)\n"
@@ -143838,8 +143866,9 @@ index 000000000..8367a25e3
 +                "A registered-only GTT store is RECLAIMABLE under memory pressure -- the kernel swaps parts of it "
 +                "and the next GPU read stalls 12-37x while the driver faults them back (measured, "
 +                "wip/apu-expert-gtt/MEASUREMENTS.md §15) -- so it cannot be what makes this model fit.%s  %s",
-+                (double) weights / mib, (double) avail / mib, (double) fit_cap / mib, (double) shortfall / mib,
-+                (double) extent / mib, source.c_str(), lim.c_str(), (double) honour / mib,
++                (double) weights / mib, on_demand_note.c_str(), (double) avail / mib, (double) fit_cap / mib,
++                (double) shortfall / mib, (double) extent / mib, source.c_str(), lim.c_str(),
++                (double) honour / mib,
 +                clamps_but_cannot_stream
 +                    ? "\n  And even a LOCKED store of that size would not make it runnable: streaming is opted in BY "
 +                      "`-lme`, so without a budget the store this clamp could buy is a placement tier -- the "
@@ -143849,7 +143878,7 @@ index 000000000..8367a25e3
 +                !gtt_store_can_stream ? advice : advice_need.c_str()));
 +        }
 +    }
-+    if (extent < 4096) {
++    if (!gtt_off && extent < 4096) {
 +        LLAMA_LOG_WARN("%s: no GTT expert store: the %.1f MiB budget (from %s) is smaller than a page\n",
 +                       __func__, (double) extent / mib, source.c_str());
 +        return;
@@ -143941,7 +143970,7 @@ index 000000000..8367a25e3
 +
 +    // The test is the TRUNK: `extent` already carries the head's bytes on top of the budget (P3c), so comparing
 +    // the total against the trunk's own padded size would never engage the arena on a model with a head.
-+    if (arena_wanted && lme_given && !store_live && extent_trunk < padded_total) {
++    if (!gtt_off && arena_wanted && lme_given && !store_live && extent_trunk < padded_total) {
 +        // Every table must be able to hold at least one slot, or the cache would serve some op from the
 +        // pageable mapping -- a fatal GPU fault on this hardware, not a slow path.  Ask for the sum of one slot
 +        // per table, and at least the arena's own floor (#319: below it the cache declines the store, so a
@@ -144040,7 +144069,10 @@ index 000000000..8367a25e3
 +        // "the arena is unavailable on this device" whenever the arena declined for its own size reasons, and
 +        // recommended `-lme` to an operator who had already passed it.
 +        const std::string why =
-+            !lme_given              ? std::string("`-lme` was not given, and the GTT arena -- the tier that streams "
++            gtt_off                 ? std::string("`MOE_EXPERT_GTT=0` disables the GTT expert store, which on a "
++                                      "unified pool is the only tier that can stream the part of the expert set "
++                                      "that does not fit")
++          : !lme_given              ? std::string("`-lme` was not given, and the GTT arena -- the tier that streams "
 +                                      "the part of the expert set that does not fit -- is opted in BY `-lme`")
 +          : store_live              ? std::string("a GTT expert store is already live in this process (a second "
 +                                      "model), and it is not this load's to size")
@@ -144053,7 +144085,10 @@ index 000000000..8367a25e3
 +          : arena_env != nullptr    ? std::string("MOE_EXPERT_GTT_ARENA=0 asked for placement, which cannot stream")
 +          :                           std::string("the arena is unavailable on this device");
 +        const std::string fix =
-+            !lme_given           ? std::string("Pass `-lme N` (N GiB of non-swappable expert memory) or `-lme auto` "
++            gtt_off              ? std::string("Remove `MOE_EXPERT_GTT=0`: it turns off the store this model needs, "
++                                      "and there is no other streaming tier on a unified pool.  Then give it a "
++                                      "budget with `-lme N` (or `-lme auto`).")
++          : !lme_given           ? std::string("Pass `-lme N` (N GiB of non-swappable expert memory) or `-lme auto` "
 +                                      "to opt into the GTT arena, which streams the remainder from the file-backed "
 +                                      "page cache; `-lme auto` sizes it to whatever RAM and RLIMIT_MEMLOCK allow.  "
 +                                      "Without a budget this load would place the unplaced experts as device "
@@ -144080,6 +144115,13 @@ index 000000000..8367a25e3
 +            source.c_str(), fix.c_str()));
 +    }
 +
++    // The kill switch reaches here only for a model that FITS: nothing to stream, so no refusal above fired.
++    // Return silently -- `MOE_EXPERT_GTT=0` must add no line to the load log -- and let every expert weight keep
++    // its layer's device buffer, which on a unified pool is the same host RAM already fully resident.
++    if (gtt_off) {
++        return;
++    }
++
 +    // --- 3. open the GTT store, once, before any tensor is placed ---------------------------------------
 +    ggml_backend_buffer_type_t store_buft = nullptr;
 +    ggml_backend_dev_t         store_dev  = nullptr;
@@ -144095,16 +144137,9 @@ index 000000000..8367a25e3
 +        }
 +    }
 +    if (store_buft == nullptr) {
-+        // Nothing to say when the operator turned the GTT store off: that path must be byte-identical to the
-+        // behaviour before this phase, including its log.
-+        static const bool gtt_off = [] {
-+            const char * e = getenv("MOE_EXPERT_GTT");
-+            return e != nullptr && atoi(e) == 0;
-+        }();
-+        if (!gtt_off) {
-+            LLAMA_LOG_WARN("%s: no GTT expert store on this device; the expert weights keep their layer's "
-+                           "device buffer\n", __func__);
-+        }
++        // The kill switch returned above, so this line is only for a device that offers no store at all.
++        LLAMA_LOG_WARN("%s: no GTT expert store on this device; the expert weights keep their layer's "
++                       "device buffer\n", __func__);
 +        return;
 +    }
 +
@@ -151749,7 +151784,7 @@ index 39715bfc3..d8b4f8b06 100644
  
  private:
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 83c8c042b..8b6058124 100644
+index 83c8c042b..1dca5c258 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -10,10 +10,73 @@
@@ -151926,8 +151961,15 @@ index 83c8c042b..8b6058124 100644
  
      if (!fname.empty()) {
          // Load the main GGUF
-@@ -1187,9 +1309,11 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
-         return false;
+@@ -1182,42 +1304,244 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
+     return ggml_backend_dev_buffer_type(cpu_dev);
+ }
+ 
+-bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
++llama_model_loader::lazy_read::whole_t llama_model_loader::lazy_read::whole_gate(enum llama_lazy_mode mode, const ggml_tensor * t) {
+     if (mode == LLAMA_LAZY_MODE_OFF) {
+-        return false;
++        return whole_t::off_or_pin;
      }
  
 -    // do not lazy-read small tensors, it has significant overhead and is not worth it
@@ -151936,11 +151978,50 @@ index 83c8c042b..8b6058124 100644
 +    // table weighs, so it behaves like ON here (no 4 GiB threshold).
      constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
 -    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
+-        return false;
 +    if (mode == LLAMA_LAZY_MODE_AUTO && ggml_nbytes(t) <= auto_min_size) {
-         return false;
++        return whole_t::small;
      }
  
-@@ -1200,24 +1324,125 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+     if (!llama_mmap::SUPPORTED) {
+-        LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
+-                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+-        return false;
++        return whole_t::no_mmap;
++    }
++
++    // `mlock`/`mlockr` keep the mapped data path but make the table RESIDENT: every page is populated and
++    // pinned.  That is a residency guarantee, not an on-demand read, so the fit arithmetic charges it in
++    // full (the bytes are non-swappable, which is exactly what the store's lock policy is about).
++    if (mode == LLAMA_LAZY_MODE_MLOCK || mode == LLAMA_LAZY_MODE_MLOCKR) {
++        return whole_t::off_or_pin;
++    }
++
++    return whole_t::no;
++}
++
++size_t llama_model_loader::lazy_read::resident_bytes(const ggml_tensor * t, bool arch_on_demand) const {
++    if (!arch_on_demand || whole_gate(mode, t) != whole_t::no) {
++        return ggml_nbytes(t);
++    }
++    // A managed reader never materialises the table: it caches rows in a fixed-size host buffer, so the
++    // cost is its budget and not the table.  (The managed reader is wired for qwen4exp's PLE table; on an
++    // arch that reads the mapping directly this charges its budget where nothing is resident, which is the
++    // safe direction -- an under-count is what lets a load over-commit.)
++    return std::min(managed_budget, ggml_nbytes(t));
++}
++
++bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
++    switch (whole_gate(mode, t)) {
++        case whole_t::no:
++            break;
++        case whole_t::no_mmap:
++            LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
++                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
++            return false;
++        case whole_t::off_or_pin:
++        case whole_t::small:
++            return false;
      }
  
      if (w) {
@@ -151991,6 +152072,73 @@ index 83c8c042b..8b6058124 100644
 +
 +    LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) excluded from the load-time prefetch\n",
 +            __func__, name.c_str(), ggml_nbytes(w.tensor)/1024/1024);
++}
++
++// The per-layer token embedding table (the PLE / Engram gather target) an arch reads ON DEMAND, i.e.
++// `src/models/<arch>.cpp` creates it with TENSOR_READ_LAZY.  A NAME is not enough to decide it: gemma3n
++// builds the same `per_layer_token_embd.weight` as a whole resident table (gemma3n.cpp passes no flag),
++// so a name-only test would UNDER-count a resident multi-GiB table -- the dangerous direction, because
++// the fit ceiling would then be under-estimated and the load over-commits.  The arches here are exactly
++// the TENSOR_READ_LAZY call sites; a new one is caught by the warning in `create_tensor` (its bytes are
++// then counted as resident, which is the conservative answer).
++static bool arch_reads_ple_on_demand(enum llm_arch arch, const std::string & name) {
++    if (name != "per_layer_token_embd.weight") {
++        return false;
++    }
++    switch (arch) {
++        case LLM_ARCH_DEEPSEEK41:     // all Engram tables in one lazily read tensor
++        case LLM_ARCH_GEMMA4:
++        case LLM_ARCH_GEMMA4_ASSISTANT:
++        case LLM_ARCH_HY_V4_FLASH:    // 118 GiB at the full size: only the rows a batch hashes to
++        case LLM_ARCH_QWEN4EXP:
++            return true;
++        default:
++            return false;
++    }
++}
++
++size_t llama_model_loader::weights_resident_bytes(int n_layer_trunk, size_t * on_demand) const {
++    // A tensor read on demand is NOT part of this load's footprint: its rows come from the read-only model
++    // mapping, so its pages are reclaimable page cache (measured: ~0.6 GiB of a 10.7 GiB Qwen4 PLE shard
++    // resident after a session).  Everything else is charged in full; `lazy_read::resident_bytes` owns that
++    // cascade and shares its gates with the load path.
++    //
++    // The appended MTP/nextn head (`blk.<n_layer>` and up) is the other half of "count what is loaded, not
++    // what is in the file": unless the load asked for it (`--mtp`, or a speculator, which sets `load_mtp`),
++    // the arch creates those tensors with TENSOR_SKIP, so their bytes are never read.  A STANDALONE drafter
++    // FILE has no trunk at all (every block is head), and there the uniform arithmetic stays -- excluding the
++    // only tensors a file has would switch the fit check off, which is how an unchecked APU load went to
++    // 121 GiB resident + 13 GiB swap (2026-10-19).
++    const enum llm_arch arch = get_arch();
++    bool head_is_skipped = false;
++    if (!load_mtp && n_layer_trunk > 0) {
++        for (const auto & kv : weights_map) {
++            const int il = host_expert_layer_of(kv.first);
++            if (il >= 0 && il < n_layer_trunk) {
++                head_is_skipped = true;   // a trunk exists, so blocks past it are a head this load skips
++                break;
++            }
++        }
++    }
++    size_t resident  = 0;
++    size_t reclaim   = 0;
++    for (const auto & kv : weights_map) {
++        const ggml_tensor * t = kv.second.tensor;
++        if (t == nullptr) {
++            continue;
++        }
++        if (head_is_skipped && host_expert_layer_of(kv.first) >= n_layer_trunk) {
++            continue;
++        }
++        const size_t nbytes = ggml_nbytes(t);
++        const size_t keep   = lazy.resident_bytes(t, arch_reads_ple_on_demand(arch, kv.first));
++        resident += keep;
++        reclaim  += nbytes - keep;
++    }
++    if (on_demand != nullptr) {
++        *on_demand = reclaim;
++    }
++    return resident;
 +}
 +
 +// wip/fit-slab-accounting: account a host-resident MoE expert tensor's bytes per REAL device, so the
@@ -152071,7 +152219,7 @@ index 83c8c042b..8b6058124 100644
  
          auto it = ctx_map.find(key);
          if (it == ctx_map.end()) {
-@@ -1272,9 +1497,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1272,9 +1596,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // skip unused tensors
@@ -152085,7 +152233,7 @@ index 83c8c042b..8b6058124 100644
  
              size_data -= nbytes;
              n_created++;
-@@ -1370,7 +1597,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1370,7 +1696,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          const buft_list_t * buft_list;
          switch (info.layer) {
              case LLM_TENSOR_LAYER_INPUT:
@@ -152097,7 +152245,7 @@ index 83c8c042b..8b6058124 100644
                  break;
              case LLM_TENSOR_LAYER_OUTPUT:
                  buft_list = buft_list_output;
-@@ -1385,15 +1615,118 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1385,15 +1714,118 @@ struct ggml_tensor * llama_model_loader::create_tensor(
  
          ggml_backend_buffer_type_t buft = nullptr;
  
@@ -152220,7 +152368,7 @@ index 83c8c042b..8b6058124 100644
                          if (use_mmap) {
                              static std::once_flag once;
                              std::call_once(once, [] {
-@@ -1413,6 +1746,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1413,6 +1845,40 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              }
          }
  
@@ -152261,7 +152409,7 @@ index 83c8c042b..8b6058124 100644
          if (!buft) {
              buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
              if (!buft) {
-@@ -1421,8 +1788,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1421,8 +1887,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // avoid using a host buffer when using mmap
@@ -152277,7 +152425,7 @@ index 83c8c042b..8b6058124 100644
              auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
              if (!cpu_dev) {
                  throw std::runtime_error("no CPU backend found");
-@@ -1448,7 +1821,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1448,7 +1920,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      };
  
      if (files.empty()) {
@@ -152291,7 +152439,7 @@ index 83c8c042b..8b6058124 100644
              return nullptr;
          }
          ggml_type type = GGML_TYPE_F32;
-@@ -1484,7 +1862,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1484,7 +1961,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          ggml_set_name(&t_meta, tn.str().c_str());
  
          ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
@@ -152306,7 +152454,7 @@ index 83c8c042b..8b6058124 100644
          ggml_context * ctx = ctx_for_buft(buft);
          ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
          ggml_set_name(ret, tn.str().c_str());
-@@ -1497,9 +1881,22 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1497,9 +1980,34 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          return NULL;
      }
  
@@ -152328,10 +152476,22 @@ index 83c8c042b..8b6058124 100644
 +            lazy.add_resident(tn.str(), *w);
 +            is_resident = true;
 +        }
++
++        // The memory-fit arithmetic has to know about every on-demand table BEFORE it runs (it decides what
++        // may stay in the mapping, and it runs before the arch creates a tensor), so it asks by ARCH and
++        // name -- `arch_reads_ple_on_demand`.  A marking that predicate does not know is still counted as
++        // resident, which is the safe direction, but it makes a >RAM load look bigger than it is: say so
++        // once so a new arch's table is not silently over-counted (issue #435 is the other half of this).
++        if (!arch_reads_ple_on_demand(get_arch(), tn.str())) {
++            LLAMA_LOG_WARN("%s: tensor %s (size = %zu MiB) is marked TENSOR_READ_LAZY but the resident-weight "
++                           "arithmetic does not know this arch's table, so its whole size is counted against the "
++                           "memory ceiling (add it to `arch_reads_ple_on_demand`)\n",
++                           __func__, tn.str().c_str(), ggml_nbytes(cur)/1024/1024);
++        }
      }
  
      ggml_tensor t_meta = *cur;
-@@ -1522,6 +1919,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1522,6 +2030,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      if (buft == nullptr) {
          return nullptr;
      }
@@ -152342,7 +152502,7 @@ index 83c8c042b..8b6058124 100644
  
      ggml_context * ctx = ctx_for_buft(buft);
  
-@@ -1588,9 +1989,23 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1588,9 +2100,23 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
      }
  }
  
@@ -152367,7 +152527,7 @@ index 83c8c042b..8b6058124 100644
          mappings.reserve(files.size());
          mmaps_used.reserve(files.size());
          for (uint32_t idx = 0; idx < files.size(); idx++) {
-@@ -1607,11 +2022,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1607,11 +2133,14 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                  }
              }
  
@@ -152384,7 +152544,7 @@ index 83c8c042b..8b6058124 100644
              if (mlock_mmaps) {
                  std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
                  mlock_mmap->init(mapping->addr());
-@@ -1627,6 +2045,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+@@ -1627,6 +2156,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
      }
  }
  
@@ -152398,7 +152558,7 @@ index 83c8c042b..8b6058124 100644
  using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
  
  // merge a list of [first, last) ranges into a sorted, non-overlapping list
-@@ -1744,10 +2169,12 @@ bool llama_model_loader::load_all_data(
+@@ -1744,10 +2280,12 @@ bool llama_model_loader::load_all_data(
      }
      GGML_ASSERT(size_data != 0 && "call init_mappings() first");
  
@@ -152413,7 +152573,7 @@ index 83c8c042b..8b6058124 100644
      constexpr size_t n_buffers = 4;
  
      size_t alignment = 1;
-@@ -1755,8 +2182,17 @@ bool llama_model_loader::load_all_data(
+@@ -1755,8 +2293,17 @@ bool llama_model_loader::load_all_data(
          alignment = std::max(file->read_alignment(), alignment);
      }
  
@@ -152433,7 +152593,7 @@ index 83c8c042b..8b6058124 100644
  
      std::vector<ggml_backend_buffer_t> host_buffers;
      std::vector<ggml_backend_event_t> events;
-@@ -1766,6 +2202,11 @@ bool llama_model_loader::load_all_data(
+@@ -1766,6 +2313,11 @@ bool llama_model_loader::load_all_data(
          if (use_mmap || check_tensors) {
              return nullptr;
          }
@@ -152445,7 +152605,7 @@ index 83c8c042b..8b6058124 100644
          // When not using mmaped io use async uploads from pinned memory to GPU memory.
          // First determine if the backend supports the necessary features for async uploads.
          auto * buf = bufs.empty() ? nullptr : bufs[0];
-@@ -1782,6 +2223,21 @@ bool llama_model_loader::load_all_data(
+@@ -1782,6 +2334,21 @@ bool llama_model_loader::load_all_data(
              return nullptr;
          }
  
@@ -152467,7 +152627,7 @@ index 83c8c042b..8b6058124 100644
          if (buft != ggml_backend_dev_buffer_type(dev)) {
              LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                  ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-@@ -1797,6 +2253,21 @@ bool llama_model_loader::load_all_data(
+@@ -1797,6 +2364,21 @@ bool llama_model_loader::load_all_data(
          }
  
          auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
@@ -152489,7 +152649,7 @@ index 83c8c042b..8b6058124 100644
          if (!host_buft) {
              LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
                  ggml_backend_dev_name(dev));
-@@ -1805,16 +2276,16 @@ bool llama_model_loader::load_all_data(
+@@ -1805,16 +2387,16 @@ bool llama_model_loader::load_all_data(
  
          // If the backend is supported, create pinned memory buffers and events for synchronisation.
          for (size_t idx = 0; idx < n_buffers; ++idx) {
@@ -152510,7 +152670,7 @@ index 83c8c042b..8b6058124 100644
  
              auto * event = ggml_backend_event_new(dev);
              if (!event) {
-@@ -1864,6 +2335,8 @@ bool llama_model_loader::load_all_data(
+@@ -1864,6 +2446,8 @@ bool llama_model_loader::load_all_data(
      // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
      // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
      ggml_backend_buffer_ptr read_buf;
@@ -152519,7 +152679,7 @@ index 83c8c042b..8b6058124 100644
      for (struct ggml_tensor * cur : tensors) {
          const auto * weight = get_weight(ggml_get_name(cur));
          if (weight == nullptr) {
-@@ -1879,7 +2352,20 @@ bool llama_model_loader::load_all_data(
+@@ -1879,7 +2463,20 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  
@@ -152541,7 +152701,7 @@ index 83c8c042b..8b6058124 100644
  
          if (from_mapping) {
              const auto & mapping = mappings.at(weight->idx);
-@@ -1908,21 +2394,70 @@ bool llama_model_loader::load_all_data(
+@@ -1908,21 +2505,70 @@ bool llama_model_loader::load_all_data(
                  // locking a lazy tensor would fault all of it in, which is what lazy avoids
                  if (lmlocks && !lazy.has(cur)) {
                      const auto & lmlock = lmlocks->at(weight->idx);
@@ -152617,7 +152777,7 @@ index 83c8c042b..8b6058124 100644
                  if (check_tensors) {
                      validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                          return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
-@@ -1991,16 +2526,32 @@ bool llama_model_loader::load_all_data(
+@@ -1991,16 +2637,32 @@ bool llama_model_loader::load_all_data(
                      const size_t buf_size       = read_size + align - 1;
  
                      // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
@@ -152658,7 +152818,7 @@ index 83c8c042b..8b6058124 100644
                      file->seek(aligned_offset, SEEK_SET);
                      file->read_raw_unsafe(read_dst, read_size);
  
-@@ -2013,9 +2564,34 @@ bool llama_model_loader::load_all_data(
+@@ -2013,9 +2675,34 @@ bool llama_model_loader::load_all_data(
              }
          }
  
@@ -152693,7 +152853,7 @@ index 83c8c042b..8b6058124 100644
      // free temporary resources used for async uploads
      for (auto * event : events) {
          ggml_backend_event_synchronize(event);
-@@ -2044,11 +2620,20 @@ bool llama_model_loader::load_all_data(
+@@ -2044,11 +2731,20 @@ bool llama_model_loader::load_all_data(
          // unmap offloaded tensors and metadata
          if (use_mmap) {
              for (uint32_t idx = 0; idx < mappings.size(); idx++) {
@@ -152719,7 +152879,7 @@ index 83c8c042b..8b6058124 100644
              }
          }
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index e2db7395b..d2eac5e93 100644
+index e2db7395b..51a46e80b 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -19,6 +19,18 @@
@@ -152925,7 +153085,7 @@ index e2db7395b..d2eac5e93 100644
      bool check_tensors;
      bool no_alloc;
      bool load_mtp;
-@@ -89,18 +269,57 @@ struct llama_model_loader {
+@@ -89,18 +269,70 @@ struct llama_model_loader {
          // set by the caller before the create_tensor() calls
          enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
  
@@ -152938,6 +153098,19 @@ index e2db7395b..d2eac5e93 100644
          // pass w to also record it, or nullptr to only ask
          bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
  
++        // The bytes of a tensor the ARCH marks TENSOR_READ_LAZY that this load really holds RESIDENT --
++        // the number a memory-fit calculation must compare against the ceiling, NOT the tensor's size on
++        // disk.  Read row by row from the read-only model mapping it costs nothing here (those pages are
++        // reclaimable page cache: the kernel keeps the rows a batch hashes to and drops the rest); the
++        // managed reader's fixed-size row cache costs `managed_budget`; and `off` / `mlock` / `mlockr`
++        // make the whole table resident (read into RAM, or populated and pinned), so they charge it in
++        // full.  `arch_on_demand` is the ARCH's marking (a name alone is not enough: gemma3n stores a
++        // whole resident `per_layer_token_embd.weight` where gemma4 marks it lazy).
++        //
++        // It shares `whole_gate()` with add(), so the plan that decides what stays resident and the load
++        // that decides what to read row by row cannot disagree -- a mode or threshold change moves both.
++        size_t resident_bytes(const ggml_tensor * t, bool arch_on_demand) const;
++
 +        // record the on-disk range of a tensor whose data is loaded on demand by
 +        // other means (the managed lazy reader). Unlike add(), this does not
 +        // consult the lazy mode or the tensor size: the range must be excluded
@@ -152984,10 +153157,21 @@ index e2db7395b..d2eac5e93 100644
          const llama_mmap::ranges & for_file(uint32_t idx) const {
              static const llama_mmap::ranges none;
  
-@@ -112,8 +331,14 @@ struct llama_model_loader {
+@@ -112,8 +344,25 @@ struct llama_model_loader {
          static ggml_backend_buffer_type_t buft();
  
      private:
++        // Does `add()` decline a TENSOR_READ_LAZY tensor, i.e. load the whole table into RAM instead of
++        // reading its rows on demand?  Shared with `resident_bytes()`, so the two cannot drift apart.
++        enum class whole_t {
++            no,          // it IS read on demand
++            off_or_pin,  // `off` (resident by request) or `mlock`/`mlockr` (populated and pinned)
++            small,       // AUTO stays whole below its size threshold: an on-demand read of a small table
++                         // is overhead, not a saving
++            no_mmap,     // the rows come from the model mapping, and there is no mapping on this platform
++        };
++        static whole_t whole_gate(enum llama_lazy_mode mode, const ggml_tensor * t);
++
 +        // ranges excluded from the load-time prefetch (lazy and managed-reader tables)
          std::map<uint32_t, llama_mmap::ranges> ranges;
          std::set<std::string>                  tensors;
@@ -152999,7 +153183,7 @@ index e2db7395b..d2eac5e93 100644
      } lazy;
  
      llama_files files;
-@@ -125,6 +350,19 @@ struct llama_model_loader {
+@@ -125,6 +374,19 @@ struct llama_model_loader {
      std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
      std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
      const llama_model_tensor_buft_override * tensor_buft_overrides;
@@ -153019,7 +153203,7 @@ index e2db7395b..d2eac5e93 100644
  
      gguf_context_ptr metadata_ptr;
      struct gguf_context * metadata; // either metadata_ptr.get() or externally set
-@@ -137,7 +375,14 @@ struct llama_model_loader {
+@@ -137,7 +399,14 @@ struct llama_model_loader {
  
      size_t size_done = 0;
      size_t size_data = 0;
@@ -153035,7 +153219,7 @@ index e2db7395b..d2eac5e93 100644
  
      // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
      struct ggml_backend_buft_comparator {
-@@ -146,10 +391,11 @@ struct llama_model_loader {
+@@ -146,10 +415,11 @@ struct llama_model_loader {
          }
      };
  
@@ -153048,7 +153232,7 @@ index e2db7395b..d2eac5e93 100644
      };
  
      struct ctx_key_comparator {
-@@ -157,7 +403,21 @@ struct llama_model_loader {
+@@ -157,7 +427,21 @@ struct llama_model_loader {
              if (lhs.lazy != rhs.lazy) {
                  return lhs.lazy < rhs.lazy;
              }
@@ -153071,7 +153255,7 @@ index e2db7395b..d2eac5e93 100644
          }
      };
  
-@@ -181,9 +441,13 @@ struct llama_model_loader {
+@@ -181,9 +465,13 @@ struct llama_model_loader {
          std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
          FILE * file,
          llama_load_mode load_mode,
@@ -153085,7 +153269,25 @@ index e2db7395b..d2eac5e93 100644
          const llama_model_kv_override * param_overrides_p,
          const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
  
-@@ -255,6 +519,9 @@ struct llama_model_loader {
+@@ -222,6 +510,17 @@ struct llama_model_loader {
+ 
+     enum llm_arch get_arch() const;
+ 
++    // The resident part of the weights this load will hold, and, into `on_demand`, the part that is a
++    // TENSOR_READ_LAZY table under a lazy mode that really reads its rows on demand (so it stays in the
++    // read-only model mapping and is reclaimable page cache rather than RAM).  `resident + on_demand` is the
++    // file's weight total minus a skipped MTP/nextn head.  The memory-fit arithmetic wants the RESIDENT
++    // number: issue #435, a Qwen4 split whose shard 2 is 10.7 GiB of `per_layer_token_embd.weight`, was refused
++    // on a 30 GiB APU because the fit ceiling was compared against the file size.  The plan runs BEFORE the arch
++    // creates a tensor, so the arch's marking is asked by name here (`arch_reads_ple_on_demand` in the .cpp), not
++    // read back from `lazy.tensors`; `n_layer_trunk` is the caller's (`plan_host_expert_placement`'s`) trunk
++    // bound, the same one the `-ncmoe` tail uses.
++    size_t weights_resident_bytes(int n_layer_trunk, size_t * on_demand = nullptr) const;
++
+     const llama_tensor_weight * get_weight(const char * name) const;
+ 
+     const llama_tensor_weight & require_weight(const char * name) const;
+@@ -255,6 +554,9 @@ struct llama_model_loader {
      // data that this context never reads (lazy tensors, -cmoe tensors, ...)
      std::vector<mapping_range> get_mapping_ranges(uint32_t idx, ggml_context * ctx) const;
  

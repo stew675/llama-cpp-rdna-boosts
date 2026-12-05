@@ -2641,3 +2641,38 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
    (~1 per graph on shapes with an empty routing tensor), each a `set_tensor_async` of size 0 into the ring: an
    enqueue of nothing.  They are inert on the compute side (nothing to copy), so skipping them is a safe cleanup; it is
    NOT a fix for issue #434 (the reporter's `GGML_SCHED_FASTXFER` bit 1) and it is not shipped by this entry.
+
+## r434 (2026-12-05, GitHub issue #435, release r434, `WORKLOG.md` 261205.004) — a memory-fit check compares what the load makes RESIDENT, not what the FILE holds; and a kill switch that is read after a refusal cannot avoid it
+
+1. **The GTT store's fit arithmetic summed `weights_map`, i.e. the file.**  A tensor the arch marks
+   `TENSOR_READ_LAZY` under a mode that really reads its rows on demand is served from the read-only model
+   mapping, so its pages are *reclaimable page cache* and belong to neither `weights_total` nor the shortfall it
+   feeds.  Measured on a 26 GiB ceiling + 8 MiB `RLIMIT_MEMLOCK` (the reporter's 30 GiB box, scaled: Qwen4-35B-A3B
+   UD-IQ4_NL, whose shard 2 is `per_layer_token_embd.weight` alone): the file's weights read **31558.1 MiB** and
+   both refusals fire (the lock policy's `shortfall 7596.5 MiB`, and `weights_total > fit_cap_now` when the store is
+   off), while the RESIDENT total is **20005.1 MiB of 23961.6 MiB** (10986.6 MiB on demand + 566.4 MiB of
+   `blk.40.*`, an in-file MTP head the load did not ask for) and the load runs.  Text is byte-identical to the
+   unconstrained arm and to the r433 build (`651 chars sha=0a6147fd1039`), and the dense 4B anchor
+   (`1c5d32ac537d`) is unchanged.
+2. **The exclusion is MODE-gated, never name-gated.**  `off` (read into RAM) and `mlock`/`mlockr` (populated and
+   pinned) make the whole table resident, and both must still be charged in full: at the same 26 GiB ceiling they
+   read 30991.7 MiB and refuse, which is correct because 30.9 GiB cannot fit 23.96 GiB.  A NAME alone is not the
+   predicate either -- gemma3n builds the same `per_layer_token_embd.weight` as a whole resident table while
+   gemma4/deepseek41/hy_v4_flash/qwen4exp mark it lazy -- so the arch is asked, and a marking the predicate does not
+   know is counted as resident (the safe direction) with one warning.
+3. **A kill switch has to be read where its own brakes are applied.**  `MOE_EXPERT_GTT=0` was consulted only at the
+   store's open, which is *after* the lock policy that can throw, so `=0` changed nothing on the reporter's box and
+   the load still failed.  Reading it at the top of the plan removes the sizing, the lock policy and the arena; it
+   does NOT remove the over-commit refusal for a model whose resident weights do not fit and that has nowhere to
+   stream from (that guard is not a property of the store: 2026-10-19 measured 121 GiB resident + 13 GiB swap), and
+   the refusal then names the switch as the reason instead of advising `-lme`.
+4. **An in-file MTP/nextn head the load does not ask for is skipped, not read.**  With `load_mtp` false and a trunk
+   present, `blk.<n_layer>` and up are `TENSOR_SKIP`, so 566.4 MiB of this file was still counted.  The exclusion
+   is keyed on a trunk existing (a STANDALONE drafter file is all head, and excluding the only tensors a file has
+   would switch the fit check off) and on `load_mtp` (a `--mtp`/speculator load really reads it).
+5. **The excluded bytes are PRINTED.**  The decline/refusal lines carry `(of which X MiB is read on demand from the
+   model mapping and is NOT resident)`, which is what makes the arithmetic checkable from a log: `lazyon`'s
+   `weights` + its note == `lazyoff`'s `weights` (the gate's `lazyon`/`lazyoff` pair, issue #435; the pre-fix binary
+   prints no note at all).
+
+Record: `WORKLOG.md` 261205.004.

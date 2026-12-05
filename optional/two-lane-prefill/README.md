@@ -144,7 +144,13 @@ are in the PRs; this file records what *this repo* verified, what it measures he
 * `0100-two-lane-prefill.patch` — the artifact.  sha256
   `420c9fd1d0e0524ac5647e70138e59b5e4bf285c501457fcd8afc7900b4eeeb9` (the r369 PORT; every earlier cut is
   recorded below)
-* **r433 re-cut verification (current)**: applies strictly at the r433 default tree `f7786681a90d0de15eac29d181be97a82e4645a6` (18 official
+* **r434 re-cut verification (current)**: applies strictly at the r434 default tree
+  `8e669436875a9991269306d41a8c49345b6d9dcb` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
+  tip `79a21bc99`), sha256 unchanged (`dfbb2e89d68bd0f11f7181abfef7b843c22877db2faaf9f0c9d352067ce53103`).  r434
+  amends blocks `0012` (`src/llama-model-loader.{h,cpp}`) and `0015` (`src/llama-expert-gtt.cpp`), neither of them
+  this artifact's files, so only the producing tree moves: `2553b43ecd6b9acc2ba27d53688d167583645fff` alone,
+  `81777b081f20e89b8976fa038990fc3266beaa36` cumulative with `0101` (`scripts/validate-set.sh` check 8).
+* **r433 re-cut verification**: applies strictly at the r433 default tree `f7786681a90d0de15eac29d181be97a82e4645a6` (18 official
   blocks `0000`-`0017` + temporary `0300` + `0301`, default tip `22fef3835`), sha256 unchanged
   (`dfbb2e89d68bd0f11f7181abfef7b843c22877db2faaf9f0c9d352067ce53103`) -- r433 amends blocks `0000`
   (`ggml/CMakeLists.txt`, the FA pair default) and `0017` (`docs/build.md`), neither of them this artifact's

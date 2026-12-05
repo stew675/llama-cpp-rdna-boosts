@@ -32,7 +32,17 @@
 #                                                   fills, there is no in-place cold read on an APU), so all three
 #                                                   must be identical -- the arm asserts that documented no-op
 #     lmeauto  -lme auto                            in the fitting band: 0 evictions, and the census names `auto`
-#     kill     MOE_EXPERT_GTT=0                     the kill switch reproduces the delivery's log and text
+#     kill     MOE_EXPERT_GTT=0                     the kill switch reproduces the delivery's log and text, and it
+#                                                   removes the STORE's brakes: a load that fits once the store is
+#                                                   out of the way must not be refused by the lock policy
+#     lazyon   MODEL_LAZY, `-lzm on`, 8 MiB lock    issue #435: the fit arithmetic counts what a load makes RESIDENT,
+#     lazyoff  the same model, `-lzm off`             not the FILE.  Qwen4's split carries its 10.7 GiB PLE table in
+#                                                   a shard of its own; read on demand it is reclaimable page cache,
+#                                                   so `lazyon`'s reported resident weights PLUS its on-demand note
+#                                                   must equal `lazyoff`'s reported weights (which really are resident
+#                                                   in full), and the two modes must read one text.  The pre-#435
+#                                                   build prints no note at all (it charged the whole table), and on a
+#                                                   30 GiB box that made the load refuse outright.
 #     fault    MOE_HOST_POOL_FILL_FAULT=1           every demand source fails: the fill must DECLINE (takeover == 0)
 #              + MOE_EXPERT_GTT_PREFILL_FAULT=1     and every coalesced prefill span fails: the per-expert source
 #                                                   serves it.  Correct text, no GPU fault, no abort
@@ -98,6 +108,9 @@
 #                because the default then resolved to a 2026-11-12 campaign build, TODO #357).)
 #   MODEL       (default Qwen3.6-35B-A3B Q4_K_M: an 18.2 GiB expert set against a 4 GiB store)
 #   MODEL_RAM   (default the 122B-A10B Q8_0 shard 1: 123.4 GiB of weights on a 123 GiB box)
+#   MODEL_LAZY  (default the Qwen4-35B-A3B UD-IQ4_NL shard 1; its shard 2 is the PLE table alone, ~10.7 GiB)
+#   LOCK_LAZY_KB (default 8192 = 8 MiB, the distro RLIMIT_MEMLOCK the issue was filed under: small enough that the
+#                lock policy cannot buy a single expert table, so it declines and PRINTS the weight arithmetic)
 #   LME         (default 4: GiB of GTT store, small enough that the arena really evicts)
 #   LME_BIG     (default 20: big enough for the whole set -> placement)
 #   GPU         (default 0)          NGEN (default 20)      PROMPT_FILE (default prompts/code-python.txt: 533
@@ -112,6 +125,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
 MODEL="${MODEL:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-Q4_K_M.gguf}"
 MODEL_RAM="${MODEL_RAM:-/llm/models/Qwen3.5/122B-A10B/Q8_0/Qwen3.5-122B-A10B-Q8_0-00001-of-00004.gguf}"
+MODEL_LAZY="${MODEL_LAZY:-/llm/models/Qwen4/35B-A3B/IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf}"
+LOCK_LAZY_KB="${LOCK_LAZY_KB:-8192}"
 LME="${LME:-4}"
 LME_BIG="${LME_BIG:-20}"
 GPU="${GPU:-0}"
@@ -139,11 +154,15 @@ done
 
 [ -x "$LLAMA_CLI" ]     || { echo "ERROR: no llama-cli at $LLAMA_CLI (set LLAMA_CLI; this gate needs the tree WITH the block-15 GTT store)" >&2; exit 2; }
 [ -f "$MODEL" ]         || { echo "ERROR: no model at $MODEL" >&2; exit 2; }
+[ -f "$MODEL_LAZY" ]    || { echo "ERROR: no model at $MODEL_LAZY (set MODEL_LAZY; the lazy arm needs a model with a PLE/Engram table)" >&2; exit 2; }
 [ -f "$PROMPT_FILE" ]   || { echo "ERROR: no prompt file at $PROMPT_FILE" >&2; exit 2; }
 case "$AS_KB" in ''|*[!0-9]*) echo "ERROR: AS_KB must be '0' or a number of KiB" >&2; exit 2 ;; esac
 
 GATE_SINCE_TS="$(date -d '-1 second' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
 export LD_LIBRARY_PATH="$(rocm_ld_library_path)"
+
+# `--lazy-mode` is a CLI option, not an env var: the lazy arms below pass it here so `run_arm` stays one shape.
+LAZY_FLAG="${LAZY_FLAG:-}"
 
 # The ANCHOR: which binary this run certifies.  A census assertion cannot fail on a stale build -- it reads a
 # run that predates the print it asserts and reports it as a mechanism defect -- so the binary names itself.
@@ -172,7 +191,7 @@ run_arm() {
     env "$@" HIP_VISIBLE_DEVICES="$GPU" MOE_EXPERT_HEATMAP=load \
         timeout 3600 "${wrap[@]}" "$LLAMA_CLI" -v -m "$model" -ngl 99 --fit off \
         -f "$PROMPT_FILE" -n "$NGEN" --temp 0 --seed 42 --single-turn --no-display-prompt \
-        $LME_FLAG > "$dir/out.txt" 2> "$dir/err.txt"
+        $LAZY_FLAG $LME_FLAG > "$dir/out.txt" 2> "$dir/err.txt"
     local rc=$?
     if [ $rc -ne 0 ]; then
         fail "$arm: llama-cli exited $rc"
@@ -222,6 +241,11 @@ pf_read()   { grep -oE '\| read [0-9.]+ MiB' "$KEEPOUT/$1/err.txt" | tail -1 | g
 pf_fallback_mib() { grep -oE 'pageable-master fallback: [0-9]+ ranges, [0-9.]+ MiB' "$KEEPOUT/$1/err.txt" | tail -1 | grep -oE '[0-9.]+ MiB' | grep -oE '[0-9.]+'; }
 # the lock clamp (the store is mlocked, so RLIMIT_MEMLOCK is a real ceiling)
 lock_clamped() { grep -cE 'clamp|could honour|RLIMIT_MEMLOCK|below the cache' "$KEEPOUT/$1/err.txt"; }
+# issue #435: `<line> This model fits in RAM without it (weights <W> MiB of <A> MiB MemAvailable)` plus, when part of
+# the file is read on demand, `(of which <D> MiB is read on demand from the model mapping and is NOT resident)`.  A
+# `-lzm off` arm prints W with no note: there the whole table is loaded, so W + D must equal that W.
+ws_resident() { grep -oE 'weights [0-9.]+ MiB of' "$KEEPOUT/$1/err.txt" | tail -1 | grep -oE '[0-9.]+'; }
+ws_ondemand() { grep -oE 'of which [0-9.]+ MiB is read on demand' "$KEEPOUT/$1/err.txt" | tail -1 | grep -oE '[0-9.]+'; }
 pf_spans()  { grep -oE 'in [0-9]+ coalesced span' "$KEEPOUT/$1/err.txt" | tail -1 | grep -oE '[0-9]+'; }
 pf_declined(){ grep -oE 'declined [0-9]+' "$KEEPOUT/$1/err.txt" | tail -1 | sed 's/declined //'; }
 # TODO #317: `GTT prefill in place: <calls> call(s) x <tables> table(s), <admits> slot admission(s) (<land> into a
@@ -260,6 +284,16 @@ if ! run_arm resident "$MODEL" "$LME_BIG" 0 unlimited "${BASE_ENV[@]}"; then exi
 # ... and an arm that CANNOT lock its request must CLAMP (and say so), not silently honour it.
 LME_FLAG="-lme 6"
 run_arm lock "$MODEL" 6 "$AS_KB" 1048576 "${BASE_ENV[@]}"
+# issue #435: the fit arithmetic counts what a load makes RESIDENT.  An 8 MiB RLIMIT_MEMLOCK against `-lme 4` cannot
+# buy one expert table, so the lock policy declines and prints the weights it compared -- the only place the
+# resident total is visible on a box where the model FITS.  Read on demand, the PLE shard is reclaimable page cache;
+# `-lzm off` makes it resident in full, so the two arms' numbers must differ by exactly the note.
+LME_FLAG="-lme $LME"
+LAZY_FLAG="-lzm on"
+if ! run_arm lazyon "$MODEL_LAZY" "$LME" 0 "$LOCK_LAZY_KB" "${BASE_ENV[@]}"; then exit 1; fi
+LAZY_FLAG="-lzm off"
+if ! run_arm lazyoff "$MODEL_LAZY" "$LME" 0 "$LOCK_LAZY_KB" "${BASE_ENV[@]}"; then exit 1; fi
+LAZY_FLAG=""
 LME_FLAG="-lme 6"
 if ! run_arm budget "$MODEL" 6 "$AS_KB" "$LOCK_KB" "${BASE_ENV[@]}"; then exit 1; fi
 LME_FLAG="-lme auto"
@@ -396,6 +430,49 @@ if [ "$(lock_clamped lock)" -gt 0 ]; then
     ok "lock: an 1 GiB RLIMIT_MEMLOCK CLAMPS the store and the log says so (the lock policy is real)"
 else
     fail "lock: -lme 6 under a 1 GiB RLIMIT_MEMLOCK did not report a clamp"
+fi
+
+note "issue #435: the fit arithmetic counts RESIDENT weights, not the file"
+RW="$(ws_resident lazyon)"; OW="$(ws_ondemand lazyon)"; FW="$(ws_resident lazyoff)"
+hard
+if [ -n "$RW" ] && [ -n "$OW" ]; then
+    ok "lazyon (-lzm on): weights $RW MiB resident, of which $OW MiB is read on demand"
+else
+    fail "lazyon: no resident/on-demand pair in the log (resident='${RW:-}' on-demand='${OW:-}') -- the weights line is what the fix is graded on"
+fi
+hard
+if [ -n "$FW" ]; then
+    ok "lazyoff (-lzm off): weights $FW MiB resident (the whole table IS loaded in this mode)"
+else
+    fail "lazyoff: no weight line (the lock policy did not decline and print it)"
+fi
+# The arithmetic, and it is the whole claim: what `on` excludes is exactly the difference from `off`.
+hard
+if [ -n "$RW" ] && [ -n "$OW" ] && [ -n "$FW" ] && \
+   awk "BEGIN{d = $RW + $OW - $FW; exit !(d < 0.5 && d > -0.5)}"; then
+    ok "lazyon + note == lazyoff ($RW + $OW == $FW MiB): the on-demand table is exactly what was excluded"
+else
+    fail "lazyon + note != lazyoff (${RW:-?} + ${OW:-?} != ${FW:-?} MiB): the resident arithmetic is not the file minus the on-demand table"
+fi
+# ... and it is the PLE shard, not a rounding artefact (the shard is ~10.7 GiB).
+hard
+if [ -n "$OW" ] && awk "BEGIN{exit !($OW > 8000)}"; then
+    ok "lazyon: $OW MiB excluded -- the PLE shard, not a small tensor"
+else
+    fail "lazyon: on-demand bytes '${OW:-}' are not the PLE shard (> 8000 MiB expected)"
+fi
+# `off` makes the table resident, so it must NOT carry the note.
+hard
+if [ -z "$(ws_ondemand lazyoff)" ]; then
+    ok "lazyoff: no on-demand note (nothing is excluded when the table is loaded in full)"
+else
+    fail "lazyoff: the on-demand note fired under -lzm off ($(ws_ondemand lazyoff) MiB) -- the mode gate is not applied"
+fi
+hard
+if [ "$(text_hash lazyon)" = "$(text_hash lazyoff)" ]; then
+    ok "lazyon == lazyoff text ($(text_hash lazyon)): where the rows come from changes no token"
+else
+    fail "lazyon '$(text_hash lazyon)' != lazyoff '$(text_hash lazyoff)'"
 fi
 
 note "the fault arm (a failed fill must DECLINE, and must never corrupt)"

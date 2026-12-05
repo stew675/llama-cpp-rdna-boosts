@@ -1064,6 +1064,16 @@ the attention-device probe, `-ngl`/`-ts` in weight units, and the kill-switch ar
 `check-offline-tests.sh` (whose `test-recurrent-state-depth` Phase C is the moved-cell bound's only oracle; it needs
 CPU **and** a multi-device `-sm tensor` arm, because `llama-cli` never rolls back — r412).
 
+**r434 — the memory-fit arithmetic counts what a load makes RESIDENT (issue #435).**  `weights_resident_bytes()` is
+the number every fit check compares against a ceiling: a `TENSOR_READ_LAZY` table the lazy mode really reads row by
+row costs nothing (its pages are the model mapping's reclaimable page cache), the managed reader costs its
+`LLAMA_LAZY_BUF_MB` buffer, and `off`/`mlock`/`mlockr` cost the whole table because they make it resident; an
+in-file MTP/nextn head the load does not ask for is skipped, so it is not charged either.  The mode/size/platform
+gates are shared with `lazy_read::add()` (`whole_gate`), so the plan that decides what stays resident and the load
+that decides what to read row by row cannot drift.  The arch is asked, not the name: gemma3n stores a whole
+resident `per_layer_token_embd.weight` where gemma4/deepseek41/hy_v4_flash/qwen4exp mark it lazy, and a marking the
+predicate does not know is counted as resident (the safe direction) with one warning.  `INVARIANTS.md` r434.
+
 **Credit** @briansp2020 (Windows host memory, the batched state copy's destination), @slavap (the per-copy input
 event), @autopeasant (the offline ctest sweep), @overdoingism (the recurrent moved-cell rollback bound, PR #414; the
 host PLE WILLNEED-once marks, PR #427), @mjohanning99 (the repeated-layer layer split, issue #420).
@@ -1188,10 +1198,21 @@ one `pread` on a miss), and a model whose weights do not fit RAM is refused at l
 swap.  The store/arena is **inert on a discrete GPU by measurement**, so `gate-uma-experts.sh` cannot pass on one —
 run `gate-host-pool.sh` there instead.
 
-**Gate** `gate-uma-experts.sh` (`inplace`, `pfcp`), `gate-host-pool.sh` (discrete), `gate-prefill-server-slots.sh`,
-`gate-prefill-logits.sh`.
+**r434 — the fit arithmetic counts the RESIDENT weights, and the kill switch removes the store's brakes (issue
+#435, @wouldntyouknow).**  `weights_total` came from `weights_map`, i.e. the FILE, so a Qwen4 split whose shard 2 is
+10.7 GiB of `per_layer_token_embd.weight` read as 31558.1 MiB against a 23961.6 MiB ceiling on a 30 GiB APU and
+both refusals fired; it is now 20005.1 MiB resident + 10986.6 MiB read on demand, and an in-file MTP head the load
+did not ask for is not charged either.  The excluded bytes are printed on the decline/refusal lines, so the
+arithmetic is checkable from a log.  `MOE_EXPERT_GTT=0` is read at the top of the plan (it was read only at the
+store's open, after the lock policy could throw), which removes the sizing, the lock policy and the arena while
+keeping the over-commit refusal for a model that genuinely does not fit — that refusal now names the switch
+(`INVARIANTS.md` r434, `DIAGNOSTIC.md` §20).
 
-**Credit** @tazmaniax (the gfx1100 `-lme`/GTT diagnosis, issue #347).
+**Gate** `gate-uma-experts.sh` (`inplace`, `pfcp`, and since r434 the `lazyon`/`lazyoff` resident-arithmetic pair),
+`gate-host-pool.sh` (discrete), `gate-prefill-server-slots.sh`, `gate-prefill-logits.sh`.
+
+**Credit** @tazmaniax (the gfx1100 `-lme`/GTT diagnosis, issue #347), @wouldntyouknow (the resident-vs-file fit
+arithmetic and the kill switch's ordering, issue #435).
 
 ### `0016` — F6 · the server
 *+2381 / −68 · 108 files · absorbed r382 16 (91 %), 00 (2 %)*

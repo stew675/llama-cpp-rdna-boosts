@@ -639,7 +639,7 @@ text against a build of the release that had it, plus `test-backend-ops` at the 
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `MOE_EXPERT_GTT` | `1` | **kill-switch** | `0` = no GTT store at all: the previous behaviour and log, byte for byte. |
+| `MOE_EXPERT_GTT` | `1` | **kill-switch** | `0` = no GTT store at all: the previous behaviour and log, byte for byte.  It removes every brake the STORE adds, not only its open: the sizing, the lock policy (`RLIMIT_MEMLOCK`) and the arena are all skipped, so it cannot be reached by a refusal that fires before the store is opened (r434, issue #435).  The one check it does not remove is the over-commit refusal for a model whose RESIDENT weights do not fit RAM and that has nowhere to stream from, which then names this switch as the reason. |
 | `MOE_EXPERT_GTT_RO` | `1` | **kill-switch** | `0` registers the region writable instead of `ReadOnly` (a large measured loss). |
 | `MOE_EXPERT_GTT_MLOCK` | `1` | **kill-switch** | `0` = do not `mlock`.  A registered-only region is RECLAIMABLE: under pressure the kernel splits its huge pages and swaps parts out, and the next GPU read stalls badly while the driver faults them back.  Diagnostic/bisection only. |
 | `MOE_EXPERT_GTT_PREFILL` | `1` | **kill-switch** | `0` = the per-expert used-expert copy for the prefill band instead of the streaming read. |

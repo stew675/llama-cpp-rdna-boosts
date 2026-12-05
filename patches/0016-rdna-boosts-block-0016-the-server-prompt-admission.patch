@@ -1,4 +1,4 @@
-From 523e2196b08554dec0092f070f2267e6d4fdb32e Mon Sep 17 00:00:00 2001
+From 0fb35a8a8f990df49511538f28874b17bfbbfb10 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -93,7 +93,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  src/llama-memory.h                            |    2 +
  src/llama-mmap.h                              |    1 +
  src/llama-model-loader.cpp                    |   15 +
- src/llama-model-loader.h                      |   14 +
+ src/llama-model-loader.h                      |   13 +
  src/llama-model.cpp                           |   18 +-
  src/llama-model.h                             |    2 +
  src/llama-state-pipe.cpp                      |    1 +
@@ -112,7 +112,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  117 ++
  tools/server/server-slot-sched.h              |   35 +
  .../tests/unit/test_kv_keep_only_active.py    |   50 +
- 108 files changed, 3506 insertions(+), 208 deletions(-)
+ 108 files changed, 3505 insertions(+), 208 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index 1d13e0a99..dcb97a6ed 100644
@@ -7892,10 +7892,10 @@ index 5f824e259..b3c6a00c1 100644
                                //  the replay engine is reachable through LLAMA_RS_REPLAY=1, TODO #401)
      uint32_t n_outputs_max;   // max outputs supported by the context
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
-index 5e82bce9f..8367a25e3 100644
+index 45821c393..34055fcdd 100644
 --- a/src/llama-expert-gtt.cpp
 +++ b/src/llama-expert-gtt.cpp
-@@ -49,7 +49,9 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -65,7 +65,9 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
      // Today's state and today's message, so `MOE_EXPERT_GTT=0` reproduces the log byte for byte.
      host_experts_policy = "shared host/device memory pool (integrated GPU): no host expert tensors";
  
@@ -7905,7 +7905,7 @@ index 5e82bce9f..8367a25e3 100644
      if (no_alloc) {
          return;
      }
-@@ -63,6 +65,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -81,6 +83,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
      //   * but the ARENA never engages, and therefore nothing may be streamed: a model whose weights do not fit in
      //     RAM is REFUSED with the fix (pass `-lme`) instead of being made to run by a tier the operator did not
      //     ask for.  That is the `gtt_store_can_stream` flag below, and it is what keeps the arena an explicit
@@ -7913,7 +7913,7 @@ index 5e82bce9f..8367a25e3 100644
      const bool lme_given = host_experts_limit_gib >= 0;
  
      // --- 1. the candidate set: every resident expert bank ------------------------------------------
-@@ -106,6 +109,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -124,6 +127,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
          // 2026-11-11): the head is metadata overhead read on every draft step, so `-lme N` does not get to trade
          // it away, and its bytes sit on top of that budget rather than inside it.
          if (n_layer_trunk > 0 && c.layer >= n_layer_trunk) {
@@ -7921,7 +7921,7 @@ index 5e82bce9f..8367a25e3 100644
              // part of the expert set at all -- counting them would spend store (and a GGUF read) on tensors no
              // graph will ever touch.  This is also what makes the "whole set" carve the trunk's own set.
              if (load_mtp) {
-@@ -226,6 +230,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -252,6 +256,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
      // (one slot per expert table) is the hardware minimum, not the tier's minimum: the cache declines a store
      // below its own floor (`moe_cache_gtt_arena_floor`, 2 GiB), and below it the arena can serve no table at
      // all.  Testing `arena_min` alone let a clamp land in [arena_min, floor): the loader took it as a
@@ -7929,7 +7929,7 @@ index 5e82bce9f..8367a25e3 100644
      // was refused with "the arena is unavailable on this device" plus the advice to pass `-lme` -- which the
      // operator had already done.  One number for both tests, so the refusal can only fire when the tier truly
      // cannot engage.
-@@ -267,6 +272,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -293,6 +298,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
          const std::string lim  = lockable == SIZE_MAX ? "unlimited" : format("%.1f MiB", (double) lockable / mib);
          // Whether a store that fits can make a >RAM model RUNNABLE.  Today it cannot: the GTT store is a static
          // placement with no eviction (P3) and no streaming fill (P4/P5), so the experts that do not fit still
@@ -7937,7 +7937,7 @@ index 5e82bce9f..8367a25e3 100644
          // 13 GiB swap on a 123 GiB box (2026-10-19).  So a model that cannot fit is refused rather than left to
          // thrash.  P3/P4 flip this to true, and the clamp branch below becomes reachable.
          // P3/P4/P5 have landed, so a LOCKED store CAN stream -- and that is what makes a set larger than RAM
-@@ -295,6 +301,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -322,6 +328,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
              return;
          }
          if (shortfall == 0) {
@@ -7945,7 +7945,7 @@ index 5e82bce9f..8367a25e3 100644
              LLAMA_LOG_WARN("%s: %s resolves to %.1f MiB but RLIMIT_MEMLOCK is %s; clamping the GTT store to %.1f "
                             "MiB (this model fits in RAM anyway, so this is an optimisation).  %s\n", __func__,
                             source.c_str(), (double) extent / mib, lim.c_str(), (double) honour / mib, advice);
-@@ -312,6 +319,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -339,6 +346,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
              source += format(", clamped to RLIMIT_MEMLOCK (%.1f MiB)", (double) lockable / mib);
          } else {
              // (c) it cannot be honoured and the model cannot run without it: REFUSE, before a byte is read.
@@ -7953,7 +7953,7 @@ index 5e82bce9f..8367a25e3 100644
              throw std::runtime_error(format(
                  "GTT expert store: this model cannot run with an unlocked store, and the store cannot be "
                  "locked.\n"
-@@ -370,11 +378,14 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -399,11 +407,14 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
      //
      // A second model is a normal shape, not an edge case: the MTP head can be a SEPARATE model file (Flash-Next's
      // `mtp-...-shared-*.gguf`: one qwen4exp nextn block, 3 expert tables, 2.6 GiB), and llama-bench reloads the
@@ -7968,7 +7968,7 @@ index 5e82bce9f..8367a25e3 100644
      //     fail-soft decline the code used to claim.
      // So: place within what is actually FREE, and decline cleanly (the weights keep their layer's device buffer,
      // which on UMA is the same host RAM and is already fully resident) when that is not a whole table.
-@@ -391,6 +402,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -420,6 +431,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
      }
      const bool store_live = live_free != SIZE_MAX;
      if (store_live) {
@@ -7976,7 +7976,7 @@ index 5e82bce9f..8367a25e3 100644
          size_t smallest_table = padded_total;
          for (const auto & c : cands) {
              smallest_table = std::min(smallest_table, GGML_PAD(c.nbytes + 4096, 4096));
-@@ -458,6 +470,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -487,6 +499,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
                  // COPied into RAM, and the whole design is "the mapping is the source of truth, the arena is
                  // the resident subset".  A `--load-mode` that would copy the expert tensors instead (the AUTO
                  // default on an iGPU -- `caps.mmap_support` is false for an IGPU device, so AUTO resolves to
@@ -7984,7 +7984,7 @@ index 5e82bce9f..8367a25e3 100644
                  // placement fills the store from the GGUF and never reads a master.  Mapping the file is NOT by
                  // itself enough (issue #347): `use_mmap` only decides how bytes are READ, so the tensors still
                  // took the allocating branch below until the hole set recorded them (measured +18 662 MiB of
-@@ -512,6 +525,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -541,6 +554,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
      }
  
      // Placement keeps every expert the store does not hold as its layer's DEVICE allocation, so it cannot serve a
@@ -7992,7 +7992,7 @@ index 5e82bce9f..8367a25e3 100644
      // precedent, 2026-10-19: 121 GiB resident + 13 GiB swap on a 123 GiB box, then a thrashing run).  Reaching this
      // point with such a model means streaming is not available, for one of exactly four reasons, and the fix differs
      // per reason -- so say which and refuse, before a byte is read.
-@@ -618,6 +632,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
+@@ -653,6 +667,7 @@ void llama_model_loader::plan_gtt_expert_store(int n_layer_trunk) {
          });
      }
  
@@ -8497,7 +8497,7 @@ index 23d95bedd..d8b4f8b06 100644
      // fits at all (TODO #333).  Granularity-aligned outwards, like grow_to(); the two modes are not mixed
      // on one object.  `size()` is the pinned byte count in both modes.
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 96390c4ce..8b6058124 100644
+index 56b73da35..1dca5c258 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -636,6 +636,7 @@ llama_model_loader::llama_model_loader(
@@ -8525,7 +8525,7 @@ index 96390c4ce..8b6058124 100644
              // at a sub-complement budget (the coalesced buffered read, 821-875 t/s against 631-663 for O_DIRECT
              // at `-lme 12`).
              transport = 1;   // POOL_TR_FILE
-@@ -1713,6 +1717,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1812,6 +1816,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                                  if (hb == nullptr || hb == ggml_backend_cpu_buffer_type()) {
                                      continue;
                                  }
@@ -8533,7 +8533,7 @@ index 96390c4ce..8b6058124 100644
                                      buft = hb;
                                      break;
                                  }
-@@ -1884,6 +1889,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1983,6 +1988,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          is_lazy = lazy.add(tn.str(), cur, w);
  
          // an explicit `--lazy-mode off` overrides the mmap-backed buffer for these tensors, so
@@ -8541,7 +8541,7 @@ index 96390c4ce..8b6058124 100644
          // PLE/engram table is still read into host RAM.  Only the explicit OFF does this: AUTO
          // below its 4 GiB threshold stays on the normal (mapped) path, so default loads do not
          // change.
-@@ -1994,6 +2000,8 @@ static bool llama_load_release_mmap() {
+@@ -2105,6 +2111,8 @@ static bool llama_load_release_mmap() {
  
  void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
      // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
@@ -8550,7 +8550,7 @@ index 96390c4ce..8b6058124 100644
      // the pool's transport), not whether the host experts have a home that costs no RAM.  The mapping is built with
      // `prefetch_size == 0` below (the `use_mmap` term), i.e. no MAP_POPULATE and no MADV_WILLNEED, so it costs
      // address space and no pages; its pages are only touched by a fill that chooses the `map` transport.
-@@ -2176,6 +2184,7 @@ bool llama_model_loader::load_all_data(
+@@ -2287,6 +2295,7 @@ bool llama_model_loader::load_all_data(
  
      // Buffer size: balance between memory usage and I/O efficiency.  `n_buffers` slots are
      // allocated (4), so the staging ring holds n_buffers * buffer_size of pinned host memory.
@@ -8558,7 +8558,7 @@ index 96390c4ce..8b6058124 100644
      // 1 MiB 15.7 s, 2 MiB 13.7, 4 MiB 13.7, 8 MiB 14.8, 32 MiB 16.3, 64 MiB 16.8); larger slots
      // scale better on faster disks at 4x the pinned footprint.  LLAMA_LOAD_STAGE_MB overrides.
      static const size_t stage_size = [] {
-@@ -2228,6 +2237,7 @@ bool llama_model_loader::load_all_data(
+@@ -2339,6 +2348,7 @@ bool llama_model_loader::load_all_data(
          // stream, behind that chunk's queued copies.  So `set_tensor_async`'s "source outlives the
          // copies" precondition holds here by construction, not by luck.
          // (The old `ggml_backend_dev_is_meta(dev) -> nullptr` bail predated that and forced the
@@ -8566,7 +8566,7 @@ index 96390c4ce..8b6058124 100644
          if (buft != ggml_backend_dev_buffer_type(dev)) {
              LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                  ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-@@ -2345,7 +2355,9 @@ bool llama_model_loader::load_all_data(
+@@ -2456,7 +2466,9 @@ bool llama_model_loader::load_all_data(
          // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
          // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
          // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
@@ -8576,7 +8576,7 @@ index 96390c4ce..8b6058124 100644
          // through to the staging path (a memcpy into the slot -- correct, just not the measured arm).
          const std::string store_name = ggml_get_name(cur) != nullptr ? ggml_get_name(cur) : "";
          const bool store_fill = host_expert_is_store(store_name) &&
-@@ -2386,6 +2398,7 @@ bool llama_model_loader::load_all_data(
+@@ -2497,6 +2509,7 @@ bool llama_model_loader::load_all_data(
                      if (hole) {
                          // TODO #333: the `-lme` budget is the operator's explicit reservation, and a hole is a
                          // host-expert tensor DELIBERATELY left in the pageable model mapping -- pinning it here
@@ -8584,7 +8584,7 @@ index 96390c4ce..8b6058124 100644
                          // pin therefore does not apply to the hole set: the GPU reads those bytes through the
                          // pinned pool (or the per-table bounce ring), which wires only what it serves, and the
                          // rest stays reclaimable page cache.  One line, once per process: the two flags now
-@@ -2410,10 +2423,12 @@ bool llama_model_loader::load_all_data(
+@@ -2521,10 +2534,12 @@ bool llama_model_loader::load_all_data(
                      }
                  }
  
@@ -8598,7 +8598,7 @@ index 96390c4ce..8b6058124 100644
                  // which starves a memory-constrained host.  `madvise(MADV_DONTNEED)` is not enough
                  // here -- the ROCm runtime re-faults the pages on the next pageable H2D copy -- so the
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index 1dcead587..d2eac5e93 100644
+index dd95db748..51a46e80b 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -113,7 +113,10 @@ struct llama_model_loader {
@@ -8657,7 +8657,7 @@ index 1dcead587..d2eac5e93 100644
          size_t managed_budget = 0;
  
          // decide whether this tensor is read lazily
-@@ -272,13 +281,16 @@ struct llama_model_loader {
+@@ -285,13 +294,16 @@ struct llama_model_loader {
          // record the on-disk range of a tensor whose data is loaded on demand by
          // other means (the managed lazy reader). Unlike add(), this does not
          // consult the lazy mode or the tensor size: the range must be excluded
@@ -8674,7 +8674,7 @@ index 1dcead587..d2eac5e93 100644
          void add_resident(const std::string & name, const llama_tensor_weight & w);
  
          // --lazy-mode mlock: pull every recorded table into the page cache and pin it.  Must be
-@@ -295,6 +307,7 @@ struct llama_model_loader {
+@@ -308,6 +320,7 @@ struct llama_model_loader {
  
          bool any() const {
              // a `--lazy-mode mlock` range is deliberately not in `ranges` (no MADV_RANDOM), so the
@@ -8682,14 +8682,6 @@ index 1dcead587..d2eac5e93 100644
              return !ranges.empty() || !tensors.empty();
          }
  
-@@ -318,6 +331,7 @@ struct llama_model_loader {
-         static ggml_backend_buffer_type_t buft();
- 
-     private:
-+        // ranges excluded from the load-time prefetch (lazy and managed-reader tables)
-         std::map<uint32_t, llama_mmap::ranges> ranges;
-         std::set<std::string>                  tensors;
-         // tensors read into a private host buffer (not served from the mapping)
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 2d0bc34dd..1a42c8083 100644
 --- a/src/llama-model.cpp

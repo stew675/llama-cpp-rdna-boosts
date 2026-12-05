@@ -19,6 +19,104 @@ otherwise look its day up in the index.
 
 
 
+## 261205.004 (r434) -- issue #435: the GTT store's fit check counted the FILE, so a Qwen4 split's on-demand PLE shard refused a 30 GiB APU; and `MOE_EXPERT_GTT=0` now removes the store's brakes
+
+**The report.**  GitHub issue #435 (`@wouldntyouknow`): Ryzen 9 7940HS / Radeon 780M (**gfx1103**, built from source
+with `-DGPU_TARGETS=gfx1103`), 30 GiB RAM on a UMA box (512 MiB carve-out, 26 GiB GTT), ROCm 10.2, `ulimit -l` at the
+distro default of **8 MiB**, release **r432**.  Qwen4-35B-A3B split in two: shard 1 is the model (881 tensors,
+14.16 GiB), shard 2 is `per_layer_token_embd.weight` alone (10.73 GiB).  `llama-cli -ngl 99 -lzm on -fa on -c 4096
+-p "The capital of France is" -n 20 --seed 42 --temp 0` dies at load: `GTT expert store: this model cannot run with an
+unlocked store` with **weights 25485.3 MiB**, MemAvailable 20062.1 MiB, the 90 % ceiling 18055.9 MiB, **shortfall
+7429.4 MiB**, RLIMIT_MEMLOCK 8.0 MiB.  `MOE_EXPERT_GTT=0 MOE_EXPERT_GTT_MLOCK=0` only moves it to the *next*
+refusal (`this model's weights ... do not fit in RAM ... streaming is not available here`).  Upstream Vulkan loads
+the same files in ~14.7 GiB of GTT with ~0.6 GiB of the PLE shard resident.  They also sent the diagnosis and a
+working local fix: `plan_gtt_expert_store` sums every tensor in `weights_map`, the `TENSOR_READ_LAZY` PLE table
+included, and `MOE_EXPERT_GTT=0` is only consulted after the lock policy has already thrown.  Their numbers with the
+fix (gfx1103, `llama-bench -lzm on -fa 1`, 3 reps, against upstream Vulkan b12977): **pp512 469 vs 345, pp2048 500 vs
+357, tg128 28.1 vs 24.7**, seeded output identical.
+
+**Reproduced here, exactly.**  This box is gfx1151 (Strix Halo, 123 GiB), so the reporter's ceiling was reproduced
+rather than the box: a bind-mounted `/proc/meminfo` with `MemAvailable` = 26 GiB inside a mount namespace, plus
+`ulimit -l 8192`, and the same model (Qwen4-35B-A3B **UD-IQ4_NL**: shard 1 20.1 GiB, shard 2 the 10.73 GiB PLE
+table).  Pre-fix, **both** report paths fire: the lock policy reads `weights 31558.1 MiB`, ceiling 23961.6 MiB,
+`shortfall 7596.5 MiB`, and with the store switched off the streaming check refuses with the wrong advice
+(`-lme` was not given, which the operator would have passed).  Post-fix the same binary reports **20005.1 MiB
+resident of 23961.6 MiB** with `(of which 10986.6 MiB is read on demand ... and is NOT resident)`, declines the store
+(the correct branch: the model fits, so the tier is an optimisation) and runs.  The 566.4 MiB between the old and new
+resident total is `blk.40.*`, an in-file MTP/nextn head the default load skips.
+
+**The fix, in two halves plus one found on the way.**
+
+1. **The fit arithmetic counts what a load makes RESIDENT, not the file** (block `0012`'s loader, consumed by block
+   `0015`'s plan).  `weights_resident_bytes()` asks a mode cascade that `lazy_read::add()` shares (`whole_gate`), so
+   the plan that decides what stays resident and the load that decides what to read row by row cannot drift: `on`/`auto`
+   charge a `TENSOR_READ_LAZY` table 0 (its rows come from the read-only model mapping, i.e. reclaimable page cache),
+   the managed reader charges its `LLAMA_LAZY_BUF_MB` buffer, and `off`/`mlock`/`mlockr` charge the whole table
+   because they make it resident (measured: at the same ceiling both read 30991.7 MiB and still refuse, which is
+   correct, because 30.9 GiB really cannot fit 23.96 GiB).  The arch is asked, not the name: gemma3n builds the same
+   `per_layer_token_embd.weight` as a whole resident table, so a name-only test would UNDER-count it, the dangerous
+   direction; a marking the predicate does not know is counted as resident with one warning.  The excluded bytes are
+   printed on the decline/refusal lines, which is what makes the arithmetic checkable from a log.
+2. **`MOE_EXPERT_GTT=0` removes every brake the STORE adds** (kept after asking: the maintainer's call was to keep
+   this half).  It was read only at the store's open, so it could not avoid a lock-policy refusal that fires first.
+   It is now read at the top of the plan and removes the sizing, the lock policy and the arena.  It does **not**
+   remove the over-commit refusal for a model whose resident weights do not fit and that has nowhere to stream from
+   (that guard is not a property of the store: 2026-10-19 measured 121 GiB resident + 13 GiB swap on a 123 GiB box),
+   and that refusal now names the switch instead of advising `-lme`.
+3. **An in-file MTP/nextn head the load does not ask for is not charged either** (same class, found while reading the
+   same loop): with `load_mtp` false and a trunk present, `blk.<n_layer>` and up are `TENSOR_SKIP`.  Guarded on a
+   trunk existing, because a STANDALONE drafter file is all head and excluding the only tensors a file has would
+   switch the fit check off.
+
+**Exactness.**  Same-seed greedy text, `prompts/code-python.txt`, `-n 32`: **`651 chars sha=0a6147fd1039`** on the
+ceiling arm (`-lzm on`), the `off` arm, the `MOE_EXPERT_GTT=0 MOE_EXPERT_GTT_MLOCK=0` arm, the unconstrained arm, and
+the **r433 build** at full memory.  The dense anchor `Qwen3.5-4B Q8_0` reads **`1c5d32ac537d`**, unchanged.  The lazy
+arm's gate text is `610 chars sha=dd4c2604de5c` and `lazyon == lazyoff`.
+
+**Release r434** -- `v18-81a22ceb7-r434`, base `81a22ceb7` (unchanged, no re-base), official blocks **18** + temporary
+`0300`/`0301` = 20 default, tree `8e669436875a9991269306d41a8c49345b6d9dcb`, tip `79a21bc99`.  Two amendments inside
+existing blocks (`0012`, `0015`), so a consumer's apply order does not change and no block was added or renumbered.
+The optional artifacts were **not** re-cut (neither touches `llama-model-loader.*` or `llama-expert-gtt.cpp`), so
+their sha256 is unchanged while the trees they produce move with the default tree: `0100` alone `2553b43ec`, `0101`
+alone `5a0fc0110`, cumulative `81777b081f20e89b8976fa038990fc3266beaa36`, all re-derived by `validate-set.sh` check 8
+and built by gate 47.
+
+**Gates (this box, gfx1151 Strix Halo, ROCm 10.2).**
+
+| gate | result |
+|---|---|
+| `scripts/gate-uma-experts.sh` (the change's gate) | **PASS 60/60, 0 failures** -- every arm one text `575 chars sha=4f29f1e4a4d6`, `ram` (123.4 GiB of weights, `-lme 60`) completes `570 chars sha=4cc5ad1b40a4`, `nolme` refuses; the new `lazyon`/`lazyoff` pair reads 20005.1 MiB resident with a 10986.6 MiB on-demand note against `lazyoff`'s 30991.7 MiB (the sum matches to the printed digit), one text; the pre-fix binary fails the three arithmetic checks (it prints no note at all) |
+| the issue's own arms (26 GiB ceiling, 8 MiB lock) | **both pre-fix refusals reproduced** (`weights 31558.1 MiB`, `shortfall 7596.5 MiB`; then the streaming check with the `-lme` advice), **both arms run on the fixed build** with text `0a6147fd1039`; `-lzm off`/`mlock` still refuse at that ceiling, which is the correct answer |
+| `scripts/gate-prefill-logits.sh` | **PASS**: mean KLD **0.000000**, same-top-p **99.990 %** (base `rocm-10.2.0-gfx1151`, candidate build `79a21bc99`) |
+| `scripts/validate-set.sh` | **PASS** -- strict fresh-tarball apply of 20 default + 2 optional patches, tree `8e6694368`, optional trees re-derived, Windows portability 2131 files, credit 38 handles / 78 rows / **0 debt**, rung file sets **0 unexplained** (files 2171, defines 217, envs 563, options 13 -- all unchanged), system-header closure OK, tree hygiene OK, closure **0 violations** |
+| `scripts/check-gen-docs.sh` | **PASS** (`llama-gen-docs`, tip `79a21bc99`; no option added, so the three generated docs do not move) |
+| `scripts/check-shlib-symbols.sh` | **PASS** (24 libraries in `build-rocm/bin`, every symbol resolved) |
+| the `all` build at the tip | **PASS** |
+| `scripts/check-gpu-faults.sh` | clean (run by the UMA gate over its own arms, and by the prefill-logit gate) |
+
+Not run this release, with the reason: the MTP four-axis protocol (no decode kernel, fusion or speculator moved; the
+paths this change can reach are the two refusals, and every arm's text is identical), `check-offline-tests.sh` (no
+option added or reordered in `common/arg.cpp` and no upstream runtime policy replaced), the per-block build walker (a
+bisect tool), and `gate-host-pool.sh` (the discrete tier's plan is untouched: `host_experts_total_bytes` is built from
+the `exps` tensors only and has no fit-total comparison).
+
+**Named, not fixed: the `--fit` pass still charges the PLE table in full.**  The fit's own model measurement is a
+`no_alloc` probe load, where the marked table is created under the lazy reader's CPU buffer type and therefore reads
+as its full 10.7 GiB in the fit's host row.  That estimate is **conservative** (it can only make the fit decline to
+expand something it could have), it lands in the host row rather than the device row, and it moved no decision on the
+reporter's shape: with `-ngl`/`-c` unset at the same ceiling the fit projects 43928 MiB against 121465 MiB free and
+changes nothing.  Fixing it means exposing per-tensor residency to `common/fit.cpp`, which is a design change, not a
+rider on a bug fix.
+
+**Credit** `CONTRIBUTORS.md`: @wouldntyouknow, blocks `0012`/`0015`, issue #435, `register` (the layer-block form;
+`patches/README.md`'s block notes carry the issue, which is what `check-credit.sh` checks).
+
+**Re-cut artefacts.**  `patches/` (all 20 re-exported; `0012` and `0015` changed content, the other eighteen differ
+only in their `From <sha>` line), `rdna-boosts-all.patch`, `release.json`.  Two rebase conflicts, both the same
+one-line comment `0016` contributes to `llama-model-loader.h`'s `private:` block, resolved by keeping it beside the
+new `whole_t` enum; the re-cut tree was then checked byte-for-byte against the tree the gates ran on
+(`8e6694368` before and after).
+
 ## 261205.003 (no release) -- the Windows small-copy tax is a PLATFORM cost, not a portable one: nothing ships, the regime and the host-memory shape go to the `host-memory-unification` campaign
 
 **The report.**  GitHub issue #434 (`@Radu0120`): r421, native Windows HIP (TheRock 10.3), RX 7900 XTX / gfx1100,
