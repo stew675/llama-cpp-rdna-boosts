@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 29 Nov 2026 08:01:54 -0800
+Subject: [PATCH 3/3] ggml-cuda: gemma4 FFN tail -- the next layer's input norm
+ (+ Q8_1) in the rms_norm3 launch
+
+Behind rms_norm3's output (the layer output) the next layer starts with RMS_NORM(out) MUL(attn_norm), whose
+rms_norm_q8_1 launch feeds the V / K / Q GEMV.  For one row, rms_norm3_f32 now also runs that norm after one
+more reduction: the square sum of the same values in the same order (the output passes an empty asm), then
+rms_norm_q8_1_f32<1024>'s per-column quantize, writing the Q8_1 rows only where ggml_cuda_norm_q8_1_try_fuse
+would.  Its output is written after every read of a, b and r, so it must only stay clear of the layer output,
+the weights and the scale.
+
+gemma-4-26B-A4B MXFP4_MOE decode, 7900 XTX, on top of the V path: 505 -> 476 launches per token, tg128 136.5 ->
+138.3 (+1.4 %).
+GGML_CUDA_FUSE_NORM4: unset = RDNA3_0 and RDNA4 (bit-compared there), 1 = every arch, 0 = off.
+---
+ ggml/src/ggml-cuda/norm.cu | 103 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 100 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index 33d25a0721..b35de97143 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -1903,7 +1903,9 @@ template <int block_size>
+ static __global__ void rms_norm3_f32(const float * a, const float * b, const float * r,
+                                      const float * m1, const float * m2, const float * m3, const float * s, float * dst,
+                                      const int ncols, const int64_t sa, const int64_t sb, const int64_t sr,
+-                                     const float eps1, const float eps2, const float eps3) {
++                                     const float eps1, const float eps2, const float eps3,
++                                     const float * w4 = nullptr, float * d4 = nullptr, block_q8_1 * y4 = nullptr,
++                                     const float eps4 = 0.0f) {
+     ggml_cuda_pdl_lc();
+     const int row = blockIdx.x;
+     const int tid = threadIdx.x;
+@@ -1962,7 +1964,50 @@ static __global__ void rms_norm3_f32(const float * a, const float * b, const flo
+                 asm volatile("" : "+v"(v));
+                 v = v * s[0];
+             }
++            asm volatile("" : "+v"(v));
+             dst[col] = v;
++            y[k] = v;
++        }
++    }
++    if (w4 == nullptr) {
++        return;
++    }
++    // The next layer's input norm on this output (one row, ggml_cuda_rms_norm3_try_fuse): rms_norm_q8_1_f32<1024>'s code
++    // (the same square sum over the same values in the same order, then its per-column quantize: warp w owns the
++    // 32-element block at tid + k*block_size), so its output and Q8_1 rows are those of its own launch.
++    float t4 = 0.0f;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const int col = tid + k*block_size;
++        if (col < ncols) {
++            t4 += y[k] * y[k];
++        }
++    }
++    t4 = block_reduce<block_reduce_method::SUM, block_size>(t4, s_sum);
++    __syncthreads();
++    const float mean4  = t4 / ncols;
++    const float scale4 = rsqrtf(mean4 + eps4);
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const int col = tid + k*block_size;
++        if (col < ncols) {
++            const float xi = scale4 * y[k] * w4[col];
++            d4[col] = xi;
++            if (y4 == nullptr) {
++                continue;
++            }
++            const int ib   = col / QK8_1;
++            const int lane = col % QK8_1;
++            float amax = fabsf(xi);
++            float sum  = xi;
++            amax = warp_reduce_max(amax);
++            sum  = warp_reduce_sum(sum);
++            const float dq = amax / 127.0f;
++            const int8_t q = amax == 0.0f ? 0 : roundf(xi / dq);
++            y4[ib].qs[lane] = q;
++            if (lane == 0) {
++                y4[ib].ds = make_half2(dq, sum);
++            }
+         }
+     }
+ }
+@@ -2079,13 +2124,65 @@ int ggml_cuda_rms_norm3_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
+     memcpy(&eps2, n[2]->op_params, sizeof(float));
+     memcpy(&eps3, n[5]->op_params, sizeof(float));
+     const auto row_stride = [](const ggml_tensor * t) { return (int64_t) (t->nb[1] / sizeof(float)); };
++    // The next layer's input norm RMS_NORM(out) MUL(w4) right behind, one row (norm4): computed in the same launch after
++    // a last reduction, with the Q8_1 rows its matmul would read when ggml_cuda_norm_q8_1_try_fuse would write them.
++    // d4 is written after every read of a, b and r, so only out, the weights and the scale are off limits to it.
++    // GGML_CUDA_FUSE_NORM4: unset = RDNA3_0 and RDNA4 (bit-compared there), 1 = every arch, 0 = off.
++    static const int norm4_mode = [] { const char * e = getenv("GGML_CUDA_FUSE_NORM4"); return e == nullptr ? -1 : atoi(e); }();
++    const int  cc4 = ggml_cuda_info().devices[ctx.device].cc;
++    const bool norm4_on = norm4_mode >= 0 ? norm4_mode != 0 : GGML_CUDA_CC_IS_RDNA3_0(cc4) || GGML_CUDA_CC_IS_RDNA4(cc4);
++    const ggml_tensor * w4 = nullptr;
++    const ggml_tensor * d4 = nullptr;
++    block_q8_1 * y4 = nullptr;
++    float eps4 = 0.0f;
++    const int i4 = i + count;
++    if (norm4_on && nrows == 1 && ncols % QK8_1 == 0 && i4 + 2 <= cgraph->n_nodes &&
++            cgraph->nodes[i4]->op == GGML_OP_RMS_NORM && cgraph->nodes[i4]->src[0] == out &&
++            cgraph->nodes[i4 + 1]->op == GGML_OP_MUL && cgraph->nodes[i4 + 1]->src[0] == cgraph->nodes[i4] &&
++            cgraph->nodes[i4]->type == GGML_TYPE_F32 && cgraph->nodes[i4 + 1]->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(cgraph->nodes[i4 + 1]) && ggml_are_same_shape(cgraph->nodes[i4 + 1], a) &&
++            w_ok(cgraph->nodes[i4 + 1]->src[1]) &&
++            // an ADD on the norm right behind it would lose its RMS_NORM MUL ADD launch (and that launch's fma)
++            !(i4 + 2 < cgraph->n_nodes && cgraph->nodes[i4 + 2]->op == GGML_OP_ADD &&
++              (cgraph->nodes[i4 + 2]->src[0] == cgraph->nodes[i4 + 1] || cgraph->nodes[i4 + 2]->src[1] == cgraph->nodes[i4 + 1]))) {
++        const auto overlap2 = [](const ggml_tensor * x, const ggml_tensor * t) {
++            const char * x0 = (const char *) x->data;
++            const char * t0 = (const char *) t->data;
++            return x0 < t0 + ggml_nbytes(t) && t0 < x0 + ggml_nbytes(x);
++        };
++        const ggml_op ops4[2] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
++        const int out4 = i4 + 1;
++        const ggml_tensor * d4c = cgraph->nodes[i4 + 1];
++        const ggml_tensor * w4c = d4c->src[1];
++        float e4;
++        memcpy(&e4, cgraph->nodes[i4]->op_params, sizeof(float));
++        if (ggml_can_fuse_subgraph(cgraph, i4, 2, ops4, &out4, 1) && e4 >= 0.0f &&
++                !overlap(d4c) && !overlap(w4c) && !overlap2(d4c, m1) && !overlap2(d4c, m2) && !overlap2(d4c, m3) && !overlap2(d4c, w4c) &&
++                (count != 9 || !overlap2(d4c, other(n[8], n[7])))) {
++            w4 = w4c;
++            d4 = d4c;
++            eps4 = e4;
++            if (norm_q8_1_match(cgraph, i4)) {
++                const int64_t ne10_padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
++                const size_t  q8_1_size   = ne10_padded * sizeof(block_q8_1)/QK8_1;
++                bool existed = true;
++                ctx.q8_1_cache_get(d4, ctx.curr_stream_no, q8_1_size, ncols, 1, 1, 1, ncols, ncols, ncols, existed);
++                if (!existed) {
++                    bool found = false;
++                    y4 = (block_q8_1 *) ctx.q8_1_cache_get(d4, ctx.curr_stream_no, q8_1_size, ncols, 1, 1, 1, ncols, ncols, ncols, found);
++                    GGML_ASSERT(found);
++                }
++            }
++        }
++    }
+     const dim3 blocks_num((unsigned) nrows, 1, 1);
+     const ggml_cuda_kernel_launch_params lp{ blocks_num, dim3(1024, 1, 1), 32 * sizeof(float), ctx.stream() };
+     ggml_cuda_kernel_launch(rms_norm3_f32<1024>, lp,
+         (const float *) a->data, (const float *) b->data, (const float *) rr->data,
+         (const float *) m1->data, (const float *) m2->data, (const float *) m3->data, s, (float *) n[count - 1]->data,
+-        (int) ncols, row_stride(a), row_stride(b), row_stride(rr), eps1, eps2, eps3);
+-    return count - 1;
++        (int) ncols, row_stride(a), row_stride(b), row_stride(rr), eps1, eps2, eps3,
++        w4 != nullptr ? (const float *) w4->data : nullptr, d4 != nullptr ? (float *) d4->data : nullptr, y4, eps4);
++    return w4 != nullptr ? count + 1 : count - 1;
+ }
+ 
+ // gemma4's attention tail, 1 token (one block): the post-attention norm and residual add, then the three norms that read
+-- 
+2.53.0
+

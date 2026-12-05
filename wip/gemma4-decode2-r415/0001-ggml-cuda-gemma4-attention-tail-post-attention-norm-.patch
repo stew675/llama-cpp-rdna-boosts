@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 29 Nov 2026 13:40:46 -0800
+Subject: [PATCH 1/3] ggml-cuda: gemma4 attention tail -- post-attention norm +
+ residual and the three norms of its output in one launch
+
+For 1-token graphs, rms_norm_hub_f32 computes h = rms(a) * w0 + r (attn_post_norm + residual), the router input
+(rms(h) * scale) * s, and the two FFN input norms rms(h) * w1 / rms(h) * w2 with their Q8_1 rows for the
+expert / shared matmuls: five launches (the norm+add, the router RMS_NORM+SCALE, its k_bin_bcast MUL, two
+rms_norm_q8_1) become one.  Each piece is the code of the launch it replaces (scalar wide rms_norm_f32 at block
+1024, k_bin_bcasts product, rms_norm_q8_1_f32s quantize), so the output is bit-identical.
+
+graph_optimize moves the two FFN input norm pairs, which sit past the router and the expert chain, directly
+behind the router MUL, only when every consumer of each sat within the 32 nodes behind its old place; such a
+moved pair keeps a 128-node consumer window in norm_q8_1_match, so the Q8_1 decision (and with it the quantizer
+whose bytes the matmul reads) is the same as before the move even when the hub declines.  For that, the consumer
+check of ggml_cuda_norm_q8_1_try_fuse is split out unchanged as norm_q8_1_match, with the window as a parameter.
+
+gemma-4-26B-A4B MXFP4_MOE decode, 7900 XTX, r382 + #396: 668 -> 555 launches per token, tg128 123.8 -> 129.9
+(+4.9 %).
+GGML_CUDA_FUSE_NORM_HUB unset: RDNA3_0 and RDNA4 (the archs whose outputs were compared bit for bit with the separate
+launches); =1: every arch; =0: off (no reorder, no hub).
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |   6 +
+ ggml/src/ggml-cuda/ggml-cuda.cu          |  62 +++++
+ ggml/src/ggml-cuda/norm.cu               | 274 ++++++++++++++++++++++-
+ ggml/src/ggml-cuda/norm.cuh              |   5 +
+ 4 files changed, 338 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 2780ff6d9d..ab466a04e1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -3195,6 +3195,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return n_mwr;
+     }
+ 
++    // gemma4's attention tail: the post-attention norm + residual and the three norms of its output in one launch
++    // (norm.cu; graph_optimize puts the two FFN input norms behind the router norm). GGML_CUDA_FUSE_NORM_HUB=0: off.
++    if (const int n_hub = ggml_cuda_rms_norm_hub_try_fuse(*cuda_ctx, cgraph, i)) {
++        return n_hub;
++    }
++
+     // gemma4's FFN tail: three chained norms (+ the layer scale) in one launch (norm.cu).  Ahead of the verify band's
+     // ADD+RMS_NORM->q8_1 arm below, which would otherwise take the last residual ADD of this chain and leave the three
+     // norms as separate launches.  GGML_CUDA_FUSE_NORM3=0: off.
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 684b2fc016..e72b16be43 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -10836,6 +10836,68 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+             i = j + 2;
+         }
+ 
++        // gemma4's attention tail, 1-token graphs: RMS_NORM MUL ADD -> h, then the router input RMS_NORM(h) SCALE MUL, and
++        // later, past the router and the expert chain, the two FFN input norms RMS_NORM(h) MUL(w) that read only h and a
++        // weight.  Move those two pairs directly behind the router MUL, so ggml_cuda_rms_norm_hub_try_fuse can take all
++        // five norms in one launch.  The same nodes, earlier: results are bit-identical.  Structural only.
++        // GGML_CUDA_FUSE_NORM_HUB=0: off.
++        for (int i = 2; ggml_cuda_norm_hub_on() && !ggml_cuda_rms_norm_vec() && i + 4 < cgraph->n_nodes; ++i) {
++            ggml_tensor ** n = cgraph->nodes;
++            const ggml_tensor * h = n[i];
++            if (h->op != GGML_OP_ADD || h->type != GGML_TYPE_F32 || ggml_nrows(h) != 1 ||
++                    n[i - 1]->op != GGML_OP_MUL || n[i - 2]->op != GGML_OP_RMS_NORM ||
++                    n[i + 1]->op != GGML_OP_RMS_NORM || n[i + 1]->src[0] != h ||
++                    n[i + 2]->op != GGML_OP_SCALE || n[i + 2]->src[0] != n[i + 1] ||
++                    n[i + 3]->op != GGML_OP_MUL || (n[i + 3]->src[0] != n[i + 2] && n[i + 3]->src[1] != n[i + 2])) {
++                continue;
++            }
++            const int end = std::min(cgraph->n_nodes - 1, i + 96);
++            int pj[2];
++            int np = 0;
++            bool ok = true;
++            for (int j = i + 4; ok && np < 2 && j < end; ++j) {
++                const ggml_tensor * t = n[j];
++                if (t->op == GGML_OP_RMS_NORM && t->src[0] == h && n[j + 1]->op == GGML_OP_MUL && n[j + 1]->src[0] == t &&
++                        n[j + 1]->src[1]->op == GGML_OP_NONE) {
++                    pj[np++] = j;
++                    ++j;
++                    continue;
++                }
++                // nothing in between may write h in place
++                ok = !(t->view_src == h && !ggml_cuda_is_view_or_noop(t));
++            }
++            // every consumer of a moved pair must sit within the 32 nodes behind its old place (so norm_q8_1_match sees the
++            // same consumers there as with the hub off) and within GGML_CUDA_NORM_HUB_WINDOW of its new place
++            for (int p = 0; ok && p < np; ++p) {
++                const ggml_tensor * mul = n[pj[p] + 1];
++                for (int k = pj[p] + 2; ok && k < cgraph->n_nodes; ++k) {
++                    const ggml_tensor * t = n[k];
++                    const ggml_tensor * s1 = t->src[1];
++                    while (s1 != nullptr && s1->view_src != nullptr) {
++                        s1 = s1->view_src;
++                    }
++                    bool uses = s1 == mul;
++                    for (int q = 0; q < GGML_MAX_SRC && !uses; ++q) {
++                        const ggml_tensor * s = t->src[q];
++                        while (s != nullptr && s->view_src != nullptr) {
++                            s = s->view_src;
++                        }
++                        uses = s == mul;
++                    }
++                    if (uses) {
++                        ok = k < pj[p] + 32 && k < i + 4 + 2*p + GGML_CUDA_NORM_HUB_WINDOW;
++                    }
++                }
++            }
++            if (!ok || np != 2) {
++                continue;
++            }
++            // rotate pair 0 to i + 4, then pair 1 to i + 6
++            std::rotate(n + i + 4, n + pj[0], n + pj[0] + 2);
++            std::rotate(n + i + 6, n + pj[1], n + pj[1] + 2);
++            i += 7;
++        }
++
+         // TQ1_0 / TQ2_0, 1-token graphs, attention without a Q norm (Llama, BitNet): the model graph runs the Q projection and
+         // its RESHAPE + ROPE before the V and K projections over the same input, so the decode fusion
+         // (ggml_cuda_tq_try_fuse) could take only V and K.  Move the V / K projections (MUL_MAT + the RESHAPE / VIEW of
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index 6a1a474dd6..33d25a0721 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -1679,19 +1679,41 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+     return 0;
+ }
+ 
+-// rms_norm + norm-weight MUL whose output feeds an mmvq matmul: fold the Q8_1 quantize into the norm
+-// kernel and pre-fill the matmul quantize cache.  GGML_CUDA_DISABLE_NORM_Q8_1=1 turns it off.
+-int ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++// RMS_NORM at node i is one of the two FFN input norms that graph_optimize moved behind gemma4's router norm
++// (ggml-cuda.cu, the norm hub reorder): RMS_NORM(h) SCALE MUL [RMS_NORM(h) MUL] then this one, h = its input.
++static bool norm_hub_moved_pair(const ggml_cgraph * cgraph, int i) {
++    ggml_tensor * const * n = cgraph->nodes;
++    const ggml_tensor * h = n[i]->src[0];
++    const auto router_end_at = [&](int k) {   // n[k] is the router MUL
++        return k >= 2 && n[k]->op == GGML_OP_MUL && n[k - 1]->op == GGML_OP_SCALE && n[k - 2]->op == GGML_OP_RMS_NORM &&
++               n[k - 2]->src[0] == h && n[k - 1]->src[0] == n[k - 2];
++    };
++    if (!ggml_cuda_norm_hub_on() || h == nullptr || h->op != GGML_OP_ADD) {
++        return false;
++    }
++    return router_end_at(i - 1) ||
++           (i >= 2 && n[i - 2]->op == GGML_OP_RMS_NORM && n[i - 2]->src[0] == h && n[i - 1]->op == GGML_OP_MUL &&
++            n[i - 1]->src[0] == n[i - 2] && router_end_at(i - 3));
++}
++
++// RMS_NORM, MUL at node i with a quantized-GEMV consumer within `window` nodes (the condition of
++// ggml_cuda_norm_q8_1_try_fuse; 32, or GGML_CUDA_NORM_HUB_WINDOW for a pair the norm hub reorder moved)
++static bool norm_q8_1_match(const ggml_cgraph * cgraph, int i, int window = 32) {
+     static const bool disable_norm_q8_1 = [] { const char * e = getenv("GGML_CUDA_DISABLE_NORM_Q8_1"); return e != nullptr && std::atoi(e); }();
+-    ggml_tensor * node = cgraph->nodes[i];
++    const ggml_tensor * node = cgraph->nodes[i];
+     if (disable_norm_q8_1 || node->op != GGML_OP_RMS_NORM || i + 1 >= cgraph->n_nodes) {
+-        return 0;
++        return false;
++    }
++    // the reorder moved this pair only if all its consumers sat within the 32 nodes behind its old place, so the
++    // wider window sees the same consumers (and gives the same answer) as before the move
++    if (norm_hub_moved_pair(cgraph, i)) {
++        window = GGML_CUDA_NORM_HUB_WINDOW;
+     }
+     const ggml_tensor * mul = cgraph->nodes[i + 1];
+     if (mul->op != GGML_OP_MUL || mul->src[0] != node) {
+         return 0;
+     }
+-    const int scan_end = std::min(cgraph->n_nodes, i + 32);
++    const int scan_end = std::min(cgraph->n_nodes, i + window);
+     for (int j = i + 2; j < scan_end; ++j) {
+         const ggml_tensor * n = cgraph->nodes[j];
+         const ggml_tensor * n_src1 = n->src[1];
+@@ -1707,11 +1729,20 @@ int ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
+                 node->ne[0] % QK8_1 == 0 &&
+                 ggml_cuda_should_fuse_mul_mat_vec_q(n, true) &&
+                 mmid_single) {
+-            ggml_cuda_op_rms_norm_q8_1(ctx, node, mul);
+-            return 1;
++            return true;
+         }
+     }
+-    return 0;
++    return false;
++}
++
++// rms_norm + norm-weight MUL whose output feeds an mmvq matmul: fold the Q8_1 quantize into the norm
++// kernel and pre-fill the matmul quantize cache.  GGML_CUDA_DISABLE_NORM_Q8_1=1 turns it off.
++int ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    if (!norm_q8_1_match(cgraph, i)) {
++        return 0;
++    }
++    ggml_cuda_op_rms_norm_q8_1(ctx, cgraph->nodes[i], cgraph->nodes[i + 1]);
++    return 1;
+ }
+ // Pair of L2 norms over two views of the same tensor (the SSM conv output q/k slices).  The view
+ // source is an external compute tensor, so the subgraph helper cannot express the pattern.
+@@ -2056,3 +2087,228 @@ int ggml_cuda_rms_norm3_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
+         (int) ncols, row_stride(a), row_stride(b), row_stride(rr), eps1, eps2, eps3);
+     return count - 1;
+ }
++
++// gemma4's attention tail, 1 token (one block): the post-attention norm and residual add, then the three norms that read
++// its output h (the router input and the two FFN input norms), in one launch:
++//   h  = rms(a) * w0 + r
++//   d0 = (rms(h) * scale_r) * s                        (RMS_NORM, SCALE, MUL: the router input)
++//   d1 = rms(h) * w1,  d2 = rms(h) * w2               (+ their Q8_1 rows for the expert / shared matmuls, as rms_norm_q8_1)
++// Each piece is the code of the launch it replaces: the scalar wide form of rms_norm_f32 (block 1024, per-thread column
++// order, block_reduce, expressions) for h and for rms(h) * scale_r, k_bin_bcast's product for d0, and rms_norm_q8_1_f32's
++// per-column quantize (warp w owns the 32-element block at tid + k*1024) for d1 / d2.  The three norms of h share one
++// square sum: their reductions are the same code over the same values.  h and the router value pass through an empty asm
++// so the compiler cannot contract them differently from the separate launches, which read them from memory.
++// Bit-identical to those launches.  ncols <= 4*block_size, ncols % QK8_1 == 0.
++template <int block_size>
++static __global__ void rms_norm_hub_f32(const float * a, const float * r, const float * w0, const float * s,
++                                        const float * w1, const float * w2, float * h, float * d0, float * d1, float * d2,
++                                        block_q8_1 * y1, block_q8_1 * y2, const int ncols,
++                                        const float eps0, const float epsr, const float scale_r, const float eps1, const float eps2) {
++    ggml_cuda_pdl_lc();
++    const int tid = threadIdx.x;
++    extern __shared__ float s_sum[];
++    ggml_cuda_pdl_sync();
++
++    float t0 = 0.0f;
++    for (int col = tid; col < ncols; col += block_size) {
++        const float xi = a[col];
++        t0 += xi * xi;
++    }
++    t0 = block_reduce<block_reduce_method::SUM, block_size>(t0, s_sum);
++    __syncthreads();
++    const float mean0  = t0 / ncols;
++    const float scale0 = rsqrtf(mean0 + eps0);
++
++    float y[4];
++    float t1 = 0.0f;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const int col = tid + k*block_size;
++        if (col < ncols) {
++            float v = scale0 * a[col] * w0[col] + r[col];
++            asm volatile("" : "+v"(v));
++            h[col] = v;
++            y[k]   = v;
++            t1 += v * v;
++        }
++    }
++    t1 = block_reduce<block_reduce_method::SUM, block_size>(t1, s_sum);
++    __syncthreads();
++    const float mean1 = t1 / ncols;
++    const float sr    = rsqrtf(mean1 + epsr);
++    const float s1    = rsqrtf(mean1 + eps1);
++    const float s2    = rsqrtf(mean1 + eps2);
++
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const int col = tid + k*block_size;
++        if (col < ncols) {
++            float v = scale_r * (sr * y[k]);
++            asm volatile("" : "+v"(v));
++            d0[col] = v * s[col];
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const float * w  = j == 0 ? w1 : w2;
++        float       * d  = j == 0 ? d1 : d2;
++        block_q8_1  * yq = j == 0 ? y1 : y2;
++        const float   sc = j == 0 ? s1 : s2;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int col = tid + k*block_size;
++            if (col < ncols) {
++                const float xi = sc * y[k] * w[col];
++                d[col] = xi;
++                if (yq == nullptr) {
++                    continue;
++                }
++                const int ib   = col / QK8_1;
++                const int lane = col % QK8_1;
++                float amax = fabsf(xi);
++                float sum  = xi;
++                amax = warp_reduce_max(amax);
++                sum  = warp_reduce_sum(sum);
++                const float dq = amax / 127.0f;
++                const int8_t q = amax == 0.0f ? 0 : roundf(xi / dq);
++                yq[ib].qs[lane] = q;
++                if (lane == 0) {
++                    yq[ib].ds = make_half2(dq, sum);
++                }
++            }
++        }
++    }
++}
++
++// Unset: RDNA3_0 and RDNA4, the archs whose hub outputs were compared bit for bit against the separate launches (whether
++// the compiler contracts a square into the accumulation or the first shuffle add is decided per kernel and per device
++// pass, so another arch needs its own compare); 1: every arch; 0: off.  Asks the current device (the graph_optimize pass
++// sets it).
++bool ggml_cuda_norm_hub_on() {
++    static const int mode = [] { const char * e = getenv("GGML_CUDA_FUSE_NORM_HUB"); return e == nullptr ? -1 : atoi(e); }();
++    if (mode >= 0) {
++        return mode != 0;
++    }
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    return GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
++}
++
++// The attention tail of gemma4 (see rms_norm_hub_f32) at node i, as graph_optimize orders it (ggml_cuda_norm_hub_order):
++// RMS_NORM(a) MUL(w0) ADD(r) -> h, RMS_NORM(h) SCALE MUL(s), RMS_NORM(h) MUL(w1), RMS_NORM(h) MUL(w2), one token.
++// Returns the number of nodes to skip, 0 when it does not match.  GGML_CUDA_FUSE_NORM_HUB: see ggml_cuda_norm_hub_on.
++int ggml_cuda_rms_norm_hub_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    if (!ggml_cuda_norm_hub_on() || i + 10 > cgraph->n_nodes || ggml_cuda_rms_norm_vec()) {
++        return 0;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_op ops[10] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_MUL,
++                              GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL };
++    for (int k = 0; k < 10; ++k) {
++        if (n[k]->op != ops[k] || n[k]->type != GGML_TYPE_F32) {
++            return 0;
++        }
++    }
++    const auto other = [](const ggml_tensor * op, const ggml_tensor * t) -> const ggml_tensor * {
++        return op->src[0] == t ? op->src[1] : (op->src[1] == t ? op->src[0] : nullptr);
++    };
++    const ggml_tensor * a  = n[0]->src[0];
++    const ggml_tensor * w0 = other(n[1], n[0]);
++    const ggml_tensor * rr = other(n[2], n[1]);
++    const ggml_tensor * hh = n[2];
++    const ggml_tensor * st = other(n[5], n[4]);
++    // the two FFN norms as rms_norm_q8_1 takes them: the weight is the MUL's src[1]
++    if (w0 == nullptr || rr == nullptr || st == nullptr || n[3]->src[0] != hh || n[4]->src[0] != n[3] ||
++            n[6]->src[0] != hh || n[7]->src[0] != n[6] || n[8]->src[0] != hh || n[9]->src[0] != n[8]) {
++        return 0;
++    }
++    const ggml_tensor * w1 = n[7]->src[1];
++    const ggml_tensor * w2 = n[9]->src[1];
++    const int64_t ncols = a->ne[0];
++    const auto vec_ok = [&](const ggml_tensor * t) {
++        return t->type == GGML_TYPE_F32 && t->ne[0] == ncols && ggml_nrows(t) == 1 && ggml_is_contiguous(t);
++    };
++    if (ncols < 1024 || ncols > 4*1024 || ncols % QK8_1 != 0 || !vec_ok(a) || !vec_ok(rr) ||
++            !vec_ok(w0) || !vec_ok(st) || !vec_ok(w1) || !vec_ok(w2)) {
++        return 0;
++    }
++    for (int k = 0; k < 10; ++k) {
++        if (!vec_ok(n[k])) {
++            return 0;
++        }
++    }
++    float scale_r, bias_r;
++    memcpy(&scale_r, (const float *) n[4]->op_params + 0, sizeof(float));
++    memcpy(&bias_r,  (const float *) n[4]->op_params + 1, sizeof(float));
++    if (bias_r != 0.0f) {
++        return 0;
++    }
++    // no operand may be one of the fused nodes
++    for (const ggml_tensor * t : { a, w0, rr, st, w1, w2 }) {
++        for (int k = 0; k < 10; ++k) {
++            if (t == n[k]) {
++                return 0;
++            }
++        }
++    }
++    const int outs[4] = { i + 2, i + 5, i + 7, i + 9 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 10, ops, outs, 4)) {
++        return 0;
++    }
++    // Aliasing: a and r are read in full before the second block_reduce, and h[col] is written by the thread that read
++    // a[col] and r[col], so h may be a or r exactly but must not overlap them otherwise; d0..d2 are written after that
++    // reduction (from registers and the weights), so only the weights and the other outputs are off limits to them.
++    const auto overlap = [](const ggml_tensor * x, const ggml_tensor * t) {
++        const char * x0 = (const char *) x->data;
++        const char * t0 = (const char *) t->data;
++        return x0 < t0 + ggml_nbytes(t) && t0 < x0 + ggml_nbytes(x);
++    };
++    const ggml_tensor * d0 = n[5];
++    const ggml_tensor * d1 = n[7];
++    const ggml_tensor * d2 = n[9];
++    if ((overlap(hh, a) && hh->data != a->data) || (overlap(hh, rr) && hh->data != rr->data)) {
++        return 0;
++    }
++    for (const ggml_tensor * x : { hh, d0, d1, d2 }) {
++        for (const ggml_tensor * w : { w0, st, w1, w2 }) {
++            if (overlap(x, w)) {
++                return 0;
++            }
++        }
++    }
++    if (overlap(hh, d0) || overlap(hh, d1) || overlap(hh, d2) || overlap(d0, d1) || overlap(d0, d2) || overlap(d1, d2)) {
++        return 0;
++    }
++    // the Q8_1 rows, where rms_norm_q8_1 would write them: only for a norm whose matmul consumer would take them, and
++    // only when nobody quantized that tensor yet (the single path then runs the plain norm, so do we)
++    const int64_t ne10_padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
++    const size_t  q8_1_size   = ne10_padded * sizeof(block_q8_1)/QK8_1;
++    const bool want[2] = { norm_q8_1_match(cgraph, i + 6), norm_q8_1_match(cgraph, i + 8) };
++    const ggml_tensor * dq[2] = { d1, d2 };
++    bool existed[2] = { true, true };
++    for (int j = 0; j < 2; ++j) {
++        if (want[j]) {
++            ctx.q8_1_cache_get(dq[j], ctx.curr_stream_no, q8_1_size, ncols, 1, 1, 1, ncols, ncols, ncols, existed[j]);
++        }
++    }
++    block_q8_1 * yq[2] = { nullptr, nullptr };
++    for (int j = 0; j < 2; ++j) {
++        if (!existed[j]) {
++            bool found = false;
++            yq[j] = (block_q8_1 *) ctx.q8_1_cache_get(dq[j], ctx.curr_stream_no, q8_1_size, ncols, 1, 1, 1,
++                                                      ncols, ncols, ncols, found);
++            GGML_ASSERT(found);
++        }
++    }
++    float eps0, epsr, eps1, eps2;
++    memcpy(&eps0, n[0]->op_params, sizeof(float));
++    memcpy(&epsr, n[3]->op_params, sizeof(float));
++    memcpy(&eps1, n[6]->op_params, sizeof(float));
++    memcpy(&eps2, n[8]->op_params, sizeof(float));
++    const ggml_cuda_kernel_launch_params lp{ dim3(1, 1, 1), dim3(1024, 1, 1), 32 * sizeof(float), ctx.stream() };
++    ggml_cuda_kernel_launch(rms_norm_hub_f32<1024>, lp,
++        (const float *) a->data, (const float *) rr->data, (const float *) w0->data, (const float *) st->data,
++        (const float *) w1->data, (const float *) w2->data,
++        (float *) hh->data, (float *) d0->data, (float *) d1->data, (float *) d2->data, yq[0], yq[1],
++        (int) ncols, eps0, epsr, scale_r, eps1, eps2);
++    return 9;
++}
+diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
+index 7d72ccd725..6b7767f7d8 100644
+--- a/ggml/src/ggml-cuda/norm.cuh
++++ b/ggml/src/ggml-cuda/norm.cuh
+@@ -22,6 +22,11 @@ void ggml_cuda_op_rms_norm_scale_pair_fused(ggml_backend_cuda_context & ctx, ggm
+ 
+ int ggml_cuda_rms_norm3_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ 
++bool ggml_cuda_norm_hub_on();
++// consumer window of an FFN input norm the hub reorder moved (norm_q8_1_match): the reorder keeps every consumer in it
++#define GGML_CUDA_NORM_HUB_WINDOW 128
++int  ggml_cuda_rms_norm_hub_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
++
+ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
+                                      ggml_tensor *               dst,
+                                      ggml_tensor *               mul_tensor,
+-- 
+2.53.0
+

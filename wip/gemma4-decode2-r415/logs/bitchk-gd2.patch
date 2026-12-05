@@ -1,0 +1,246 @@
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index daf48af3e2..67c9a8897b 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -1,4 +1,19 @@
+ #include "norm.cuh"
++#include "binbcast.cuh"
++
++#include <vector>
++#include <cstdlib>
++struct bitchk_stat { const char * name; long compared = 0, skipped = 0, bad = 0; int printed = 0;
++    void report() const { fprintf(stderr, "BITCHK %s compared=%ld skipped=%ld bad=%ld\n", name, compared, skipped, bad); } };
++static bool bitchk_cmp(bitchk_stat & st, const char * what, const void * dev_a, const void * dev_b, size_t n) {
++    std::vector<unsigned char> a(n), b(n);
++    CUDA_CHECK(cudaMemcpy(a.data(), dev_a, n, cudaMemcpyDeviceToHost));
++    CUDA_CHECK(cudaMemcpy(b.data(), dev_b, n, cudaMemcpyDeviceToHost));
++    size_t nb = 0, first = 0;
++    for (size_t i = 0; i < n; ++i) { if (a[i] != b[i]) { if (!nb) first = i; ++nb; } }
++    if (nb && st.printed++ < 20) { fprintf(stderr, "BITCHK %s MISMATCH %s: %zu of %zu bytes, first at %zu\n", st.name, what, nb, n, first); }
++    return nb == 0;
++}
+ #include "convert.cuh"
+ #include "mmb.cuh"
+ #include "mmvq.cuh"
+@@ -2009,11 +2024,44 @@ int ggml_cuda_rms_norm3_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
+     }
+     const dim3 blocks_num((unsigned) nrows, 1, 1);
+     const ggml_cuda_kernel_launch_params lp{ blocks_num, dim3(1024, 1, 1), 32 * sizeof(float), ctx.stream() };
++    static const bool chk4 = getenv("GGML_CUDA_BITCHK") != nullptr;
++    static char * snap4 = nullptr;
++    const bool do4 = chk4 && w4 != nullptr;
++    if (do4) {
++        if (!snap4) { CUDA_CHECK(cudaMalloc(&snap4, 1 << 22)); }
++        CUDA_CHECK(cudaMemcpyAsync(snap4,             a->data,  ncols*4, cudaMemcpyDeviceToDevice, ctx.stream()));
++        CUDA_CHECK(cudaMemcpyAsync(snap4 + (1 << 18), b->data,  ncols*4, cudaMemcpyDeviceToDevice, ctx.stream()));
++        CUDA_CHECK(cudaMemcpyAsync(snap4 + (2 << 18), rr->data, ncols*4, cudaMemcpyDeviceToDevice, ctx.stream()));
++    }
+     ggml_cuda_kernel_launch(rms_norm3_f32<1024>, lp,
+         (const float *) a->data, (const float *) b->data, (const float *) rr->data,
+         (const float *) m1->data, (const float *) m2->data, (const float *) m3->data, s, (float *) n[count - 1]->data,
+         (int) ncols, row_stride(a), row_stride(b), row_stride(rr), eps1, eps2, eps3,
+         w4 != nullptr ? (const float *) w4->data : nullptr, d4 != nullptr ? (float *) d4->data : nullptr, y4, eps4);
++    if (do4) {
++        static bitchk_stat st{"norm4"};
++        static bool reg = false;
++        if (!reg) { reg = true; atexit([] { st.report(); }); }
++        char * o3 = snap4 + (3 << 18);   // norm3 alone
++        char * o4 = snap4 + (4 << 18);   // the input norm's F32
++        char * q4 = snap4 + (5 << 18);   // its Q8_1
++        ggml_cuda_kernel_launch(rms_norm3_f32<1024>, lp, (const float *) snap4, (const float *) (snap4 + (1 << 18)),
++            (const float *) (snap4 + (2 << 18)), (const float *) m1->data, (const float *) m2->data, (const float *) m3->data, s,
++            (float *) o3, (int) ncols, (int64_t) ncols, (int64_t) ncols, (int64_t) ncols, eps1, eps2, eps3,
++            (const float *) nullptr, (float *) nullptr, (block_q8_1 *) nullptr, 0.0f);
++        const int64_t ne10_padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
++        rms_norm_q8_1_cuda((const float *) o3, (float *) o4, (block_q8_1 *) q4, (const float *) w4->data,
++                           (int) ncols, 1, 1, 1, ncols, ncols, ncols, 0, (int) ne10_padded, eps4, ctx.stream());
++        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++        bool ok = bitchk_cmp(st, "out3", n[count - 1]->data, o3, ncols*4);
++        ok = bitchk_cmp(st, "d4", d4->data, o4, ncols*4) && ok;
++        if (y4 != nullptr) {
++            ok = bitchk_cmp(st, "q4", y4, q4, ncols / QK8_1 * sizeof(block_q8_1)) && ok;
++        }
++        st.compared++;
++        st.bad += !ok;
++        if (st.compared % 2000 == 0) { st.report(); }
++    }
+     return w4 != nullptr ? count + 1 : count - 1;
+ }
+ 
+@@ -2233,11 +2281,67 @@ int ggml_cuda_rms_norm_hub_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+     memcpy(&epsr, n[3]->op_params, sizeof(float));
+     memcpy(&eps1, n[6]->op_params, sizeof(float));
+     memcpy(&eps2, n[8]->op_params, sizeof(float));
++    // bitchk: the hub may write over a / rr (hh in place, d* aliasing): snapshot both inputs before the launch
++    static const bool chk_hub = getenv("GGML_CUDA_BITCHK") != nullptr;
++    static char * hub_snap = nullptr;
++    if (chk_hub) {
++        if (!hub_snap) { CUDA_CHECK(cudaMalloc(&hub_snap, 2 * 4 * 4096)); }
++        CUDA_CHECK(cudaMemcpyAsync(hub_snap,            a->data,  ncols * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
++        CUDA_CHECK(cudaMemcpyAsync(hub_snap + 4 * 4096, rr->data, ncols * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
++    }
+     const ggml_cuda_kernel_launch_params lp{ dim3(1, 1, 1), dim3(1024, 1, 1), 32 * sizeof(float), ctx.stream() };
+     ggml_cuda_kernel_launch(rms_norm_hub_f32<1024>, lp,
+         (const float *) a->data, (const float *) rr->data, (const float *) w0->data, (const float *) st->data,
+         (const float *) w1->data, (const float *) w2->data,
+         (float *) hh->data, (float *) d0->data, (float *) d1->data, (float *) d2->data, yq[0], yq[1],
+         (int) ncols, eps0, epsr, scale_r, eps1, eps2);
++    static const bool chk = getenv("GGML_CUDA_BITCHK") != nullptr;
++    if (chk) {
++        static bitchk_stat st{"hub"};
++        static bool reg = false;
++        if (!reg) { reg = true; atexit([] { st.report(); }); }
++        {
++            static char * scr = nullptr;
++            if (!scr) { CUDA_CHECK(cudaMalloc(&scr, 1 << 22)); }
++            const size_t vb = GGML_PAD(ncols * sizeof(float), 256);
++            // the reference reads the snapshots of a and rr (the hub may have written over them)
++            ggml_tensor a_s  = *a;    a_s.data  = hub_snap;
++            ggml_tensor rr_s = *rr;   rr_s.data = hub_snap + 4 * 4096;
++            ggml_tensor n0c  = *n[0]; n0c.src[0] = &a_s;
++            ggml_tensor n1c  = *n[1];
++            for (int s = 0; s < 2; ++s) { if (n1c.src[s] == n[0]) { n1c.src[s] = &n0c; } }
++            ggml_tensor t2 = *n[2]; t2.data = scr;
++            for (int s = 0; s < 2; ++s) {
++                if (t2.src[s] == n[1]) { t2.src[s] = &n1c; } else if (t2.src[s] == rr) { t2.src[s] = &rr_s; }
++            }
++            ggml_cuda_op_rms_norm_fused_add(ctx, &n0c, &n1c, &t2);
++            ggml_tensor t3 = *n[3]; t3.src[0] = &t2;
++            ggml_tensor t4 = *n[4]; t4.src[0] = &t3; t4.data = scr + vb;
++            ggml_cuda_op_rms_norm_scale_fused(ctx, &t3, &t4);
++            ggml_tensor t5 = *n[5]; t5.data = scr + 2*vb;
++            for (int s = 0; s < 2; ++s) { if (t5.src[s] == n[4]) { t5.src[s] = &t4; } }
++            ggml_cuda_op_mul(ctx, &t5);
++            block_q8_1 * yr[2] = { (block_q8_1 *) (scr + 5*vb), (block_q8_1 *) (scr + 5*vb + GGML_PAD(q8_1_size, 256)) };
++            const ggml_tensor * ws[2] = { w1, w2 };
++            const float eps12[2] = { eps1, eps2 };
++            for (int j = 0; j < 2; ++j) {
++                rms_norm_q8_1_cuda((const float *) t2.data, (float *) (scr + (3 + j)*vb), yr[j], (const float *) ws[j]->data,
++                                   (int) ncols, 1, 1, 1, ncols, ncols, ncols, 0, (int) ne10_padded, eps12[j], ctx.stream());
++            }
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            bool ok = bitchk_cmp(st, "h", hh->data, t2.data, ncols*4);
++            ok = bitchk_cmp(st, "router", d0->data, t5.data, ncols*4) && ok;
++            ok = bitchk_cmp(st, "d1", d1->data, scr + 3*vb, ncols*4) && ok;
++            ok = bitchk_cmp(st, "d2", d2->data, scr + 4*vb, ncols*4) && ok;
++            for (int j = 0; j < 2; ++j) {
++                if (yq[j] != nullptr) {
++                    ok = bitchk_cmp(st, j == 0 ? "q8_1" : "q8_2", yq[j], yr[j], ncols / QK8_1 * sizeof(block_q8_1)) && ok;
++                }
++            }
++            st.compared++;
++            st.bad += !ok;
++            if (st.compared % 2000 == 0) { st.report(); }
++        }
++    }
+     return 9;
+ }
+diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
+index edd60fc572..cb0d13567c 100644
+--- a/ggml/src/ggml-cuda/rope.cu
++++ b/ggml/src/ggml-cuda/rope.cu
+@@ -1,4 +1,19 @@
+ #include "convert.cuh"
++#include "norm.cuh"
++
++#include <vector>
++#include <cstdlib>
++struct bitchk_stat { const char * name; long compared = 0, skipped = 0, bad = 0; int printed = 0;
++    void report() const { fprintf(stderr, "BITCHK %s compared=%ld skipped=%ld bad=%ld\n", name, compared, skipped, bad); } };
++static bool bitchk_cmp(bitchk_stat & st, const char * what, const void * dev_a, const void * dev_b, size_t n) {
++    std::vector<unsigned char> a(n), b(n);
++    CUDA_CHECK(cudaMemcpy(a.data(), dev_a, n, cudaMemcpyDeviceToHost));
++    CUDA_CHECK(cudaMemcpy(b.data(), dev_b, n, cudaMemcpyDeviceToHost));
++    size_t nb = 0, first = 0;
++    for (size_t i = 0; i < n; ++i) { if (a[i] != b[i]) { if (!nb) first = i; ++nb; } }
++    if (nb && st.printed++ < 20) { fprintf(stderr, "BITCHK %s MISMATCH %s: %zu of %zu bytes, first at %zu\n", st.name, what, nb, n, first); }
++    return nb == 0;
++}
+ #include "fwht.cuh"
+ #include "ggml-cuda/common.cuh"
+ #include "ggml.h"
+@@ -1522,12 +1537,80 @@ void ggml_cuda_op_rms_norm_mul_rope_qk_pair(ggml_backend_cuda_context & ctx,
+     if (k_set_rows->type == GGML_TYPE_F16) {
+         rmr_args<half> k;
+         ggml_cuda_op_rms_norm_mul_rope_fused(ctx, k_norm, k_mul, k_rope, k_set_rows, nullptr, nullptr, v_set_rows, &k);
+-        fold_v(k);
+-        launch(k);
++        static const bool chk = getenv("GGML_CUDA_BITCHK") != nullptr;
++        static bitchk_stat st{"vfold"};
++        static bool reg = false;
++        if (chk && !reg) { reg = true; atexit([] { st.report(); }); }
++        if (chk && v_norm != nullptr && v_norm->data == v_norm->src[0]->data) {
++            st.skipped++;
++        } else if (chk && v_norm != nullptr) {
++            // reference: the standalone V norm, then the unfolded pair (reads the V row from the norm's output)
++            ggml_cuda_op_rms_norm(ctx, const_cast<ggml_tensor *>(v_norm));
++            launch(k);
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            const ggml_tensor * ts[4] = { q_rope, k_set_rows, v_set_rows, v_norm };
++            std::vector<std::vector<char>> ref(4);
++            for (int t = 0; t < 4; ++t) {
++                ref[t].resize(ggml_nbytes(ts[t]));
++                CUDA_CHECK(cudaMemcpy(ref[t].data(), ts[t]->data, ref[t].size(), cudaMemcpyDeviceToHost));
++            }
++            static char * scr = nullptr;
++            static size_t scr_n = 0;
++            fold_v(k);
++            launch(k);
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            bool ok = true;
++            const char * nm[4] = { "q", "kcache", "vcache", "vnorm" };
++            for (int t = 0; t < 4; ++t) {
++                if (scr_n < ref[t].size()) { if (scr) { CUDA_CHECK(cudaFree(scr)); } scr_n = ref[t].size(); CUDA_CHECK(cudaMalloc(&scr, scr_n)); }
++                CUDA_CHECK(cudaMemcpy(scr, ref[t].data(), ref[t].size(), cudaMemcpyHostToDevice));
++                ok = bitchk_cmp(st, nm[t], ts[t]->data, scr, ref[t].size()) && ok;
++            }
++            st.compared++;
++            st.bad += !ok;
++            if (st.compared % 2000 == 0) { st.report(); }
++        } else {
++            fold_v(k);
++            launch(k);
++        }
+     } else {
+         rmr_args<float> k;
+         ggml_cuda_op_rms_norm_mul_rope_fused(ctx, k_norm, k_mul, k_rope, k_set_rows, nullptr, nullptr, v_set_rows, &k);
+-        fold_v(k);
+-        launch(k);
++        static const bool chk = getenv("GGML_CUDA_BITCHK") != nullptr;
++        static bitchk_stat st{"vfold"};
++        static bool reg = false;
++        if (chk && !reg) { reg = true; atexit([] { st.report(); }); }
++        if (chk && v_norm != nullptr && v_norm->data == v_norm->src[0]->data) {
++            st.skipped++;
++        } else if (chk && v_norm != nullptr) {
++            // reference: the standalone V norm, then the unfolded pair (reads the V row from the norm's output)
++            ggml_cuda_op_rms_norm(ctx, const_cast<ggml_tensor *>(v_norm));
++            launch(k);
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            const ggml_tensor * ts[4] = { q_rope, k_set_rows, v_set_rows, v_norm };
++            std::vector<std::vector<char>> ref(4);
++            for (int t = 0; t < 4; ++t) {
++                ref[t].resize(ggml_nbytes(ts[t]));
++                CUDA_CHECK(cudaMemcpy(ref[t].data(), ts[t]->data, ref[t].size(), cudaMemcpyDeviceToHost));
++            }
++            static char * scr = nullptr;
++            static size_t scr_n = 0;
++            fold_v(k);
++            launch(k);
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            bool ok = true;
++            const char * nm[4] = { "q", "kcache", "vcache", "vnorm" };
++            for (int t = 0; t < 4; ++t) {
++                if (scr_n < ref[t].size()) { if (scr) { CUDA_CHECK(cudaFree(scr)); } scr_n = ref[t].size(); CUDA_CHECK(cudaMalloc(&scr, scr_n)); }
++                CUDA_CHECK(cudaMemcpy(scr, ref[t].data(), ref[t].size(), cudaMemcpyHostToDevice));
++                ok = bitchk_cmp(st, nm[t], ts[t]->data, scr, ref[t].size()) && ok;
++            }
++            st.compared++;
++            st.bad += !ok;
++            if (st.compared % 2000 == 0) { st.report(); }
++        } else {
++            fold_v(k);
++            launch(k);
++        }
+     }
+ }
