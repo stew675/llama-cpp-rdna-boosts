@@ -1,12 +1,25 @@
 # Unified host-side buffer/memory management (H2D/D2H + weight loading)
 
-**One sentence:** the delivery allocates host-side memory **four different ways** — the driver's pinned pool
+**What this campaign is for, stated as the goal it was set (the maintainer's framing, 2026-12-05).**  Two things, in
+this order, and **neither of them is "find the cause"**:
+
+1. **Remove the load-mode coupling's impact on the settled decode rate.**  The KV-window campaign showed a fixed
+   decode shape reading 24.7 t/s in one load mode and 16.5 in another — i.e. *how bytes come off disk changes how
+   fast the model then runs*.  That coupling should not exist, and its size is measured here as a two-class split
+   (15.1 t/s against 10.8-13.5, nothing between).
+2. **Decouple it by construction**: put **every** buffer involved in an H2D or D2H transfer on one known-good
+   allocation type — pinned, lowest per-copy latency, highest bandwidth — so that the mitigation does not depend on
+   knowing why the coupling exists.  If the coupling then disappears, the cause is a *documentation* question and may
+   be left uninvestigated.
+
+The delivery currently allocates host-side memory **four different ways** — the driver's pinned pool
 (`hipHostMalloc`), a `malloc`'d CPU-buft staging block, an anonymous `mmap` + `MADV_HUGEPAGE` + `mlock` range
-registered with `hipHostRegister`, and a VMM `cuMemCreate(HOST)` mapping — and the choice of shape has been
-measured to change **decode throughput by 50 %** on a path that never touches those buffers
-(`archive/work/adaptive-kv-stream-comparison` `PROGRESS.md` §S3.9).  This campaign makes the shape a **first-class,
-single allocator**, so that a caller asks for "host memory the device can read" and gets one policy; the only
-variable left is the *disk → RAM transport*.
+registered with `hipHostRegister`, and a VMM `cuMemCreate(HOST)` mapping — so "one known-good type" means naming that
+type once, migrating every site to it, and proving the result with an **invariance** test rather than an explanation.
+
+**The rest of this file has been re-read against that goal on 2026-12-05 and §0a restates it with the corrections the
+measurements forced; read §0a before the work items, and read the work items as the implementation, not as a
+mechanism hunt.**
 
 **Status: OPEN (new, 2026-12-03).**  Nothing implemented, nothing in `patches/`, no block proposed, no `TODO`
 handle taken.  Its `-wip` numbering is its own track (`AGENTS.md` → *Revisions*).
@@ -39,6 +52,51 @@ handle taken.  Its `-wip` numbering is its own track (`AGENTS.md` → *Revisions
 > out.  Separately, the **qwen4 PLE host gather is not a per-token floor here**: keeping the table on the host is
 > 3.1 % FASTER than forcing it onto a card (54.6 against 52.9 t/s, 6/6 vs 6/6 separated), so issue #434's +4.0 %
 > residual is not the PLE read on this platform (README §8).
+
+---
+
+## 0a. What is measured about the coupling (2026-12-05) — two axes, and the one shape that has never dipped
+
+The campaign began by attributing the coupling to the loader's host **staging allocation**.  That attribution is
+wrong, and the shape of the correction is what the implementation has to be built on.
+
+**Axis 1 — the allocation.**  Under `-lm dio` the shape decides *which class you land in*: the driver's pinned pool
+is **0/5** healthy, a pageable `malloc` ring **0/4**, an owned `mmap`+THP+`mlock`+`hipHostRegister` ring 6/8-15/20 —
+and the baseline with **no ring at all** is **20/20**.  So "pinned" is not the discriminator
+(`hipHostMalloc` *is* pinned and is the worst shape measured), and **pageable staging is a penalty of its own**
+(the pre-r421 CPU-buft staging + blocking read 10.8 under `-lm none`).
+
+**Axis 2 — the ring, and the submit call — and it depends on the READ MODE, which is why the implementation needs
+both rules.**  Under a buffered read (`-lm none`) the **submit mode decides, deterministically**: `sync` (owned pages,
+blocking per chunk) **19/19** at 15.1 against `owned`/`syncstream`/`pool`/`pageable` (any async) **0/15**.  Under
+`-lm dio` the submit mode **stops mattering** and the **ring itself** is the risk: `owned` (async) **15/20** and
+`sync` (blocking) **14/20** are indistinguishable (Fisher p = 1.0), while `off` (no ring, one blocking whole-tensor
+upload) is **20/20** (p = 0.02 against `sync`) — and `spare` (the ring built, registered and freed **unused**, then
+the ordinary path) is **2/2**, so it is *uploading through* the ring that carries the risk, not its construction or
+its registration.
+
+**What has never dipped, in any start, in either read mode:** owned pages + **one blocking whole-tensor upload, no
+ring** — `dio`+`off` **20/20**, `none`+`off` **3/3**, `mmap` 15.1 x 2 (**25 starts, all healthy**).  Under `dio` every
+ring shape (any provenance, either submit mode) has dipped at 25-30 % per start; under `none` only the async ones
+dip.  So the safe shape is the intersection: no ring, blocking, whole buffer — and it is safe **because it is
+measured**, not because the state behind the dip is understood.  **That is the measured basis for the implementation**, and it is
+independent of the fact that nobody can name the state behind the dip (twelve mechanisms excluded, `PROGRESS.md`
+261205.004/.006).
+
+**So the deliverable is one allocator plus one submission rule:** a single owned arena (`mmap` + THP + `mlock` +
+`hipHostRegister`, page-aligned, grow-only — its construction is not free, `spare` cost ~1.1 s) that every H2D/D2H
+site draws from, and **blocking, whole-buffer submission** wherever a whole buffer is available.  The async ring is
+**not** part of the safe shape until the dip is either named or shown not to exist at n>=20 under the mode in
+question; the ~1.0 s it saves at load is the measured price of decoupling, and that is a trade to state, not hide.
+
+**The four murky HIP invariants this campaign exists to stop depending on** (three were already in-tree knowledge,
+the fourth is this campaign's): (a) `hipHostRegister` alone does **not** pin — the shape needs `mlock` too
+(rocm-systems #14771); (b) a registered **file-backed `MAP_SHARED`** range is re-read after `MADV_PAGEOUT`, so a
+mapping of the GGUF is never "pinned"; (c) a **VMM `cuMemCreate(HOST)`** mapping is not CPU addressable, which is why
+the KV spill cannot join; (d) **the choice of submit call leaves process-level state that changes later decode** —
+async-ever-used is the penalised class, blocking is healthy, waited-immediately async is still penalised, and
+`GPU_MAX_HW_QUEUES`/`HSA_ENABLE_INTERRUPT`/`HSA_ENABLE_SDMA`/the HDP flush do not undo it.  Nothing in the API says
+(d); avoiding it means never taking the async path in a windowed run.
 
 ---
 
@@ -135,9 +193,10 @@ So the pattern already exists **four times** under three names; the campaign is 
 
 | # | item | why it is first/later | gate / evidence it needs |
 |---|---|---|---|
-| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | **DONE 2026-12-05 — PASSES under `-lm dio` (15.1 t/s, 6/8 starts, with a ~1.0 s faster load than no ring) and the driver-pool (0/5) and pageable (0/4) shapes never pass there; FAILS under buffered `-lm none`, where the variable is the *async submission* (blocking on the same pages = 15.1, 5/5), not page provenance** (`PROGRESS.md` 261205.001, corrected by 261205.002).  The baseline it must be read against is **`-lm dio` + no ring = 15.1 in 20/20 starts** (261205.004/.005) against the ring's **15/20** (five dips, Fisher p = 0.047) — so "no decode risk" is retired and replaced by "a ~25 % chance of a 4.6-28.5 % dip per start, in exchange for ~1 s of load" |
+| **U0** | **The decoupled shape**: one owned arena (`mmap`+THP+`mlock`+`hipHostRegister`, page-aligned, grow-only) serving **every** H2D/D2H site, with **blocking whole-buffer submission** and **no async ring** in a windowed run | **this is the deliverable** (§0a).  It is the only combination that has never dipped (23/23 starts across both read modes), it needs no explanation of the cause, and it is enforceable by one rule in the loader plus the census check | the **invariance gate** (§5 item 2): the settled decode rate must be the same class in every load mode, at n>=6 per mode, with text identity; load wall-time quoted per mode (the ~1.0 s the ring saves is the stated price) |
+| **U1** | **Keep the async upload, own the pages** (the shape experiment): the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **DONE 2026-12-05 — it is now a FINDING, not the deciding experiment.**  It proved "own the pages AND keep the async upload" is *possible* (15.1 under `dio`), and it proved it is **not safe**: the async ring dips 15/20 and the blocking ring 14/20 against the no-ring baseline's 20/20, so the ring is **not** in the safe shape (U0) and its ~1.0 s load win is the price of decoupling | n>=20 per arm at the §4 recipe, one text per arm, and the class counts quoted — a ring arm is not readable at n=8 (`PROGRESS.md` 261205.001/.002/.004/.005) |
 | **U2** | **Load wall-time**: each shape on a 17.5 GB read, `llama-bench`-free (time the loader), 2 runs | the arm's known cost; a shape that fixes decode and doubles load may still be the right trade *if measured* | **`-lm dio` measured 3x each:** owned 3.30, pool 3.33, pageable 3.88, blocking 3.89, no-ring 4.35, `mmap` 1.91 s.  Buffered (`-lm none`, cold cache) measured: `off` 4.61/5.79, pool/owned 4.81/4.78, pageable 4.93, blocking-on-owned 4.93, bounced 4.85, and **`spare` (ring built and freed unused) 5.82** — the ring buys nothing at load there and its construction costs ~1.1 s (`PROGRESS.md` 261205.002) |
-| **U3** | **The allocator itself** (API + one implementation), with the two existing in-tree users migrated first (pool mirror, stage mirror) — they are the reference behaviour | migrating our own two users proves the API before it touches the loader | text identity + the owning blocks' gates (`gate-kv-residency.sh`, the campaign's exactness arms) |
+| **U3** | **The allocator itself** (API + one implementation), with the two existing in-tree users migrated first (pool mirror, stage mirror) — they are the reference behaviour | **it is the deliverable's implementation** (U0), not a tidy-up: "every transfer buffer is the known-good type" is only true if there is one type, and the arena must be grow-only because construction is not free | text identity + the owning blocks' gates (`gate-kv-residency.sh`, the campaign's exactness arms) |
 | **U4** | **`ggml_backend_cuda_host_buffer_type`** (the model's `ROCm_Host` tensors) | `LLAMA_DEVICE_INPUT=1` shows the 682 MiB input buffer is *not* the load-mode lever, so this is about consistency and cost, not about the 50 % | `gate-prefill-logits.sh`, same-seed text, and the MTP four axes if it moves placement |
 | **U5** | **The lazy reader** (`--lazy-mode`, `mlock_ranges`, the `-lme` hole) | the biggest surface and the least measured; it owns residency decisions the others do not | `gate-host-read-transport.sh` (`mlock-hole`/`mlock-nohole`), `gate-lora-fusion.sh`-style text identity, the lazy-mode arms of `s3/README.md`'s recipe |
 | **U6** | **The census as a check**: a script that fails when a new host allocation appears outside the allocator | the only way "unified" stays true | a `scripts/check-*.sh`-shaped check, wired into `validate-set.sh` only when this lands |
@@ -195,18 +254,23 @@ the check that it moved is the owning gate's census (`scripts/gate-ple-advise-on
 ## 5. What "done" looks like
 
 1. Every host allocation in the delivery goes through **one** documented API, and the census check (U6) holds.
-2. Every load mode reads the same rate on the staged-window A/B (the §S3.9 matrix), with the async upload **kept**
-   if it can be — U1 says it can for `-lm dio` (owned ring, 6/8 healthy) and **cannot for a buffered read**: there
-   every async shape is 10.8-10.9 and only a *blocking* upload over locked pages recovers 15.1, so a buffered
-   windowed mode must block its uploads.  The delivery must not ship a mode that silently reads 28 % slower.
+2. **The invariance gate (the primary criterion, and it does not need the cause):** for one fixed decode shape the
+   **settled decode rate is the same class in every load mode** — `mmap`, `none`, `buffered`, `dio`, `mlock` — at
+   n>=6 per mode, with text identity and the load wall-time quoted per mode.  Today it is not (`none`+async 10.8 x 9,
+   `dio`+pool 10.8 x 5, `dio`+owned 15/20, `dio`+sync 14/20, against `mmap`/`none`+off/`dio`+off all healthy), and
+   after the migration it must be.  Include one arm per read-mode family plus the resident (no-window) control, and
+   re-run it whenever a new transfer site is added — that is what U6 is for.  An invariance test proves invariance
+   for the modes it covers; say so rather than claiming more.
 3. The load wall-time per shape is recorded, and the delivery's default is the shape that wins the trade.
 4. Each migrated site carries its own gate line, and any site that did **not** migrate has its reason written
    where the site is (the KV spill is the precedent).
 5. A `DIAGNOSTIC.md`/`ENVIRONMENT.md` row for anything the shape exposes, with its default and class.
 
-**Not a done criterion any more:** "the shape is why the staged decode moves" — measured false on 2026-12-05
-(`PROGRESS.md` 261205.001/261205.002).  One allocator is still worth having (load cost, one census, one place to
-lock and release), but it is not the defect's fix and must not be sold as one.  What *is* now a done criterion is
+**Not a done criterion, and never was the goal:** naming the cause.  The coupling is measured, the shape that avoids it
+is measured, and the state behind the dip is not named (twelve mechanisms excluded, `PROGRESS.md` 261205.004/.006).
+That is an acceptable end state for this campaign: the implementation is free of the coupling **by measurement**, and
+the cause stays a documentation question.  What is *not* acceptable is shipping a ring and calling the result
+decoupled when 6 of 20 starts read in the penalised class.  What *is* now a done criterion is
 the one the promotion target turns on: **a shape is only a candidate if it does not make the decode slower than no
 ring at all**, which under `-lm dio` the driver's pool and a pageable ring both do (0/5, 0/4) and the owned ring
 does not (6/8).
@@ -275,6 +339,14 @@ does not (6/8).
   or the overlap point, never "the text is fine" alone.
 
 ## 7. Governance
+
+> **RECOMMENDATION, 2026-12-05 (needs the maintainer's decision — the target was the maintainer's, so it is not
+> withdrawn here): WITHDRAW the owned-async-ring promotion target.**  Its measured basis has gone: the async ring
+> no longer has a decode argument (15/20 against a 20/20 baseline), the blocking ring is indistinguishable from it
+> (`dio`+`sync` 14/20, Fisher p = 1.0), and the shape that never dips is **no ring at all** (23/23).  So
+> `LLAMA_LOAD_RING=owned` would buy ~1.0 s of load and sell a ~30 % chance per start of a 4.6-28.5 % decode dip.
+> The replacement candidate is U0 (§0a/§3), which is a *removal* (drop the ring, keep blocking whole-buffer
+> uploads over the owned arena) rather than an enablement.
 
 * **The promotion TARGET is decided; the cut is not.**  The maintainer confirmed on 2026-12-05 that the owned ring
   ships for the **windowed `-lm dio` path only** (`LLAMA_LOAD_RING=owned`), recorded in

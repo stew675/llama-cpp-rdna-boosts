@@ -7,6 +7,67 @@ its own fork branch (see *Branches* below).
 Revision track: `-wip`, its own (`AGENTS.md` → *Revisions*).  A delivery revision is only taken when this lands in
 `patches/`, which is a block decision and is asked, never assumed.
 
+## 261205.007 (r434-wip) — the ring matrix at equal n: the submit mode is the axis under a buffered read and **the ring itself** is the axis under `dio`; **no-ring + blocking is 25/25** — which flips the campaign's deliverable from "promote the owned ring" to "drop the ring" (README §0a, the corrected direction)
+
+The maintainer's framing for the campaign was two goals, and **neither is "find the cause"**: (1) remove the load
+mode's impact on the settled decode rate, (2) do it by putting every H2D/D2H buffer on one known-good pinned type, so
+the mitigation does not depend on why the coupling exists.  Under that framing the deciding question was never the
+mechanism — it was **which shape has no dip**, at n that can answer it.  This entry is that answer, and the campaign
+README has been re-read and recast against it (§0/§0a/§3/§5/§7; the mechanism is now documentation, not a work item).
+
+### The matrix (one arm per process, dense 27B, 63 015 tokens, `--kv-window 8192`, `-n 64`, `HIP_VISIBLE_DEVICES=0`,
+greedy, no `-lv`; **`sha=b9fb42a81e6f` in every run of every arm below**)
+
+| read mode | ring / upload | n | healthy (>= 14.5) | notes |
+|---|---|---:|---:|---|
+| `dio` | **none** (one blocking whole-tensor upload) | **20** | **20/20** | the baseline |
+| `dio` | owned, **blocking** per 4 MiB chunk (`sync`) | **20** | **14/20** | dips 10.8, 12.1, 13.5, 13.7, 13.8, 14.7 |
+| `dio` | owned, async (`owned`) | 20 | 15/20 | dips 10.8, 10.8, 11.9, 13.5, 14.4 |
+| `dio` | ring built + registered, **freed unused** (`spare`) | 2 | **2/2** | 15.1, 15.1 |
+| `dio` | driver's pinned pool, async (`pool`) | 5 | 0/5 | |
+| `dio` | pageable ring, async | 4 | 0/4 | |
+| `none` | owned, **blocking** per chunk (`sync`) | **19** | **19/19** | every one 15.1 |
+| `none` | owned / syncstream / pool / pageable (any **async**) | 15 | **0/15** | 10.8-10.9 |
+| `none` | **none** (owned staging, blocking whole tensor) | 3 | 3/3 | |
+| `none` | ring built and freed unused (`spare`) | 1 | 1/1 | |
+| `mmap` | (mapped, no ring) | 2 | 2/2 | |
+
+### What it says
+
+1. **The two axes are per-read-mode, and that is the whole design constraint.**  Under a **buffered** read the
+   variable is the **submit call** (`sync` 19/19 against any async 0/15 — deterministic).  Under **`dio`** the submit
+   call is irrelevant (`sync` 14/20 against `owned` 15/20, **Fisher p = 1.0**) and the variable is **the ring**:
+   `off` is 20/20 (p = 0.02 against `sync`), and `spare` proves it is not the ring's *construction* or *registration*
+   (2/2 clean) but **uploading through it in chunks**.
+2. **The only shape with no dip in either mode is no ring at all**: owned pages + one blocking whole-tensor upload —
+   **25/25 starts** across `dio` (20), `none` (3) and `mmap` (2).  That is the decoupled shape, and it is *measured*
+   rather than explained.
+3. **So the deliverable is a removal, not an enablement.**  The campaign's promotion target (the owned **async** ring
+   for windowed `dio`) has lost its basis: async and blocking rings cannot be told apart, and both carry a ~30 %
+   per-start chance of a 4.6-28.5 % decode dip against a 20/20 baseline.  `README.md` §7 now carries a **recommendation
+   to withdraw that target** and to replace it with U0 (one owned arena, blocking whole-buffer submission, no ring) —
+   flagged as the maintainer's decision, not taken here.
+4. **The price is stated, not hidden.**  At `-lm dio` the ring saved ~1.0 s of load (owned 4.70 s against no-ring
+   5.71 s on the `-lv 4` clock, 261205.002).  Decoupling therefore costs ~1.0 s of a ~5 s load until the dip is
+   either named or shown not to exist in the ring path — and that is the honest trade the target must quote.
+5. **The campaign's original premise is refined rather than dropped.**  "Unify on the shape that is guaranteed pinned"
+   is right in direction and needs two corrections: `hipHostMalloc` **is** pinned and is the worst shape measured
+   (0/5), so the type is specifically *owned + `mlock` + registered + page-aligned*; and the unified shape must also
+   carry a **submission rule** (blocking, whole-buffer), because the allocation alone does not decouple.
+
+### Owed
+
+1. The **invariance gate** as a runnable check (README §5 item 2): one fixed decode shape across `mmap`/`none`/
+   `buffered`/`dio`/`mlock` at n>=6, same class in every mode, plus the resident control.  Most arms exist; it wants
+   assembling into a script with the class-count predicate.
+2. **U0's own implementation** (one arena + the loader rule + the census), which is the next real work and is a
+   `patches/` decision (a block-`0012` amendment), so it is asked before it is cut.
+3. The dip's *state* stays unnamed (12 mechanisms excluded) and is now explicitly **optional**: it is documentation.
+
+Record: this entry; logs `logs/27b-dio-sync-s{1..20}`, `logs/27b-none-sync-n{6..20}` (+ the earlier `27b-none-sync*`),
+`logs/27b-dio-spare-p{1,2}`; README §0/§0a/§3/§5/§7 recast.  Nothing in `patches/`, `release.json` or a tag; nothing
+pushed.
+
 ## 261205.006 (r434-wip) — four more mechanisms ruled out by cheap probes (`GPU_MAX_HW_QUEUES=1`, `GGML_CUDA_ASYNC_INPUT=0`, `HIP_FORCE_DEV_KERNARG=1`, and `rocprofv3 --pmc` as an instrument), and **gfx1100 is neutral too** (6.0 x 3 both arms)
 
 Continuing the mechanism hunt with the instruments that were left, and the last unmeasured box.

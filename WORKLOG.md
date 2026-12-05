@@ -17,6 +17,48 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261205.011 (no release) -- `host-memory-unification` at equal n: the ring is the axis under `dio`, the submit call is the axis under a buffered read, and **no-ring + blocking is 25/25** -- so the deliverable is a *removal*, and the campaign's direction is corrected to match its original framing
+
+**The framing was the maintainer's, and the record had drifted from it.**  The campaign's goal is (1) remove the load
+mode's impact on the settled decode rate, (2) by putting every H2D/D2H buffer on one known-good pinned type -- with the
+cause of the coupling explicitly *optional*, to be named later or never.  The campaign record had turned "name the
+mechanism" into the deciding item.  It is now recast (campaign `README.md` §0/§0a/§3/§5/§7): **the implementation is
+the deliverable, the cause is documentation**, and the acceptance criterion is an **invariance gate** (the settled
+decode rate must be the same class in every load mode), not an explanation.
+
+**The equal-n matrix that decides it** (dense 27B, 63 015 tokens, `--kv-window 8192`, `-n 64`, one R9700, one arm per
+process, `sha=b9fb42a81e6f` everywhere):
+
+| read mode | ring / upload | n | healthy |
+|---|---|---:|---:|
+| `dio` | **no ring**, one blocking whole-tensor upload | **20** | **20/20** |
+| `dio` | owned ring, **blocking** per chunk (`sync`) | **20** | **14/20** |
+| `dio` | owned ring, async (`owned`) | 20 | 15/20 |
+| `dio` | ring built+registered, **freed unused** (`spare`) | 2 | **2/2** |
+| `dio` | driver pool / pageable ring, async | 5 / 4 | 0/5, 0/4 |
+| `none` | owned ring, **blocking** per chunk (`sync`) | **19** | **19/19** |
+| `none` | any **async** shape | 15 | **0/15** |
+
+* **Under `dio` the submit call is not the variable**: `sync` 14/20 against `owned` 15/20 (Fisher p = 1.0), while
+  no-ring is 20/20 (p = 0.02).  `spare` being 2/2 localises it to **uploading through the ring in chunks**, not to
+  the ring's construction or registration.
+* **Under a buffered read the submit call IS the variable**, deterministically: blocking 19/19, any async 0/15.
+* **The only shape with no dip in either mode** is owned pages + one blocking whole-tensor upload + **no ring**:
+  **25/25** starts across `dio`, `none` and `mmap`.  Price: ~1.0 s of a ~5 s `dio` load (the ring's overlap win).
+
+**What that does to the campaign's own promotion target.**  The target was the owned **async** ring for windowed
+`-lm dio`.  It has no measured decode argument left (async and blocking rings are indistinguishable, both ~30 % per
+start at risk against a 20/20 baseline), so `README.md` §7 now carries a **recommendation to withdraw it** in favour of
+U0 (drop the ring; one owned arena; blocking whole-buffer submission) -- flagged as **the maintainer's decision**, not
+taken here.  The campaign's premise is refined rather than dropped: `hipHostMalloc` *is* pinned and is the worst shape
+measured, so the known-good type is specifically *owned + `mlock` + registered + page-aligned*, and it needs a
+**submission rule** alongside it, because the allocation alone does not decouple.
+
+**Nothing ships.**  No `patches/` byte, no `release.json` field, no tag, nothing pushed; every box left as found.
+Records: campaign `PROGRESS.md` 261205.007 and the README recast; `INVARIANTS.md`'s 2026-12-05 entry gains the
+per-read-mode matrix and the delivery consequence; logs `27b-dio-sync-s{1..20}`, `27b-none-sync-n{6..20}`,
+`27b-dio-spare-p{1,2}`.
+
 ## 261205.010 (no release) -- the env-var space on the ~65 us episode is exhausted (six mechanisms excluded, `rocprofv3 --pmc` excluded as an instrument), and gfx1100 is neutral too
 
 **The mechanism hunt narrowed to "not this toolchain's to see", recorded so the next session does not repeat it.**

@@ -2749,7 +2749,18 @@ Record: `WORKLOG.md` 261205.004.
 
 ## no release (2026-12-05, `wip/host-memory-unification`, `wip/host-memory-unification/PROGRESS.md` 261205.004) — the staged-window stall is a dispatch EPISODE (a ~77 us hole AND a ~65 us duration, bimodal on one kernel within one run), the `dio` baseline never dips, and the qwen4 PLE host read is a no-op at Linux prices
 
-1. **Under `-lm dio` the owned ring is NOT decode-neutral: it dips in 5/20 starts, the no-ring baseline in 0/20.**
+1. **The decoupled shape is NO RING + blocking whole-buffer upload, and that is measured at equal n (25/25).**  The
+   dip does not belong to a ring shape, a page provenance or a submit call in general — it is per read mode:
+   **buffered (`-lm none`)** the submit call decides (`sync`, owned pages blocking per chunk: **19/19** at 15.1;
+   owned/syncstream/pool/pageable, any **async**: **0/15**); **`-lm dio`** the submit call is irrelevant (`sync`
+   **14/20** against `owned` **15/20**, Fisher p = 1.0) and **the ring** is the variable (`off`, one blocking
+   whole-tensor upload: **20/20**, p = 0.02), with `spare` (ring built, registered, freed **unused**) **2/2** — so it
+   is uploading *through* the ring in chunks, not its construction or registration.  The intersection — owned pages,
+   one blocking whole-tensor upload, no ring — is **25/25** across `dio` 20/20, `none` 3/3 and `mmap` 2/2 at one text
+   (`sha=b9fb42a81e6f`).  **Consequence for the delivery:** the campaign's promotion target (owned *async* ring,
+   windowed `dio`) has no measured decode argument left and must not ship as "decoupled"; the recommendation on
+   record is to withdraw it in favour of dropping the ring (`wip/host-memory-unification/README.md` §0a/§7).
+2. **Under `-lm dio` the owned ring is NOT decode-neutral: it dips in 5/20 starts, the no-ring baseline in 0/20.**
    Dense 27B at 63 015 tokens, `--kv-window 8192`, `-n 64`, one R9700, greedy, one arm per process, text
    `sha=b9fb42a81e6f` in every run of both arms: **no ring, n = 20, 15.1 t/s x 20 (20/20)**; **owned ring, n = 20,
    15.1 x 15 plus 14.4, 13.5, 11.9, 10.8, 10.8 (15/20)**.  At the pre-declared `>= 14.5` healthy cut that is
