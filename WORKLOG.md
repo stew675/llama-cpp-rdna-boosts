@@ -17,6 +17,39 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261205.009 (no release) -- at equal n the `dio` pair separates: the owned ring dips in 5/20 starts (Fisher p = 0.047) against the no-ring baseline's 0/20, and `halo` (restored) is inert in BOTH read modes
+
+**The promotion target's "same decode, ~1 s cheaper load" reading is retired, with the number that replaces it.**
+Both arms of the U1 pair taken past the six-run floor (dense 27B, 63 015 tokens, `--kv-window 8192`, `-n 64`, one
+R9700, one arm per process, `sha=b9fb42a81e6f` in every run of both): **no ring, n=20, 15.1 t/s x 20 (20/20)**;
+**owned ring, n=20, 15.1 x 15 plus 14.4, 13.5, 11.9, 10.8, 10.8 (15/20)**.  At the *pre-declared* `>= 14.5` healthy
+cut (261205.002's own rule) that is **Fisher p = 0.047** -- and p = 0.106 if the 14.4 near-miss counts as healthy, so
+the separation sits on the bar rather than far past it.  What is not marginal is the *shape* of the dips: **two of the
+five are 10.8, the fully-penalised buffered class (-28.5 %)**, and the baseline produced nothing at or below 13.5 in 20
+starts.  So the ring is **not decode-neutral**: it buys ~1.0 s of load with a **~25 % (95 % CI 11-47 %) chance per
+start of a 4.6-28.5 % decode dip**.  This is the answer the previous session's n=8 could not give in either direction
+(2/8 against 0/10, p ~ 0.18).
+
+**The consequence is for the campaign, not for a release.**  The maintainer's target decision (owned ring, windowed
+`-lm dio` only, nothing cut until the investigations conclude) stands untouched; what changes is that the target can
+no longer be *justified* by "same decode", and **naming the ~65 us episode is now the top owed item rather than the
+third** -- because the dips land in the buffered arm's class, the intermittency and the episode are most likely one
+mechanism with a probabilistic trigger, and only naming it can say whether fixing the wait removes both.
+
+**`halo` came back and answers the owed APU anchors -- inert in both directions.**  Same shape/prompt/window, fresh
+box, one arm per process, one text in all six runs (`sha=5148c69c094d`, 282 chars): `-lm none` + `off` **10.5 x 2**,
+`+ pool` (the buffered default) **10.5 x 2**, `+ sync` (the dev box's 15.1 arm) **10.5 x 2** -- beside the earlier
+`dio` trio there (`owned` 10.4, `bounced` 10.4, `off` 10.4).  So **neither named trigger exists on the APU under either
+read mode**: no PCIe link and no separate VRAM means no staged copy stream to stall in.  Both classes are dGPU-LINK
+phenomena, not loader properties -- the campaign's second cross-box answer, and the one that says never to gate an APU
+on a dGPU's shape conclusion.
+
+**Nothing ships.**  No `patches/` byte, no `release.json` field, no tag, nothing pushed.  Campaign record:
+`wip/host-memory-unification/PROGRESS.md` 261205.005 (with a forward pointer in 261205.004 §1 and in 261205.002's owed
+list); `INVARIANTS.md`'s `no release` entry is corrected in place (item 1 = the n=20 result, new item 7 = the APU) and
+the campaign README's §0/§3/§6 carry the corrected wording.  `radix` was left on its canonical r434 branch; its x16
+pilot (owned 24.6 x 3 against no-ring 24.7 x 3) is still too small to speak to the dip.
+
 ## 261205.008 (no release) -- `host-memory-unification`: the staged-window stall is a dispatch EPISODE (a ~77 us hole plus a ~65 us duration, bimodal on one kernel in one run); the `dio` baseline never dips (10/10); the qwen4 PLE host read is a no-op at Linux prices; x16 reads 24.7 t/s against x8's 15.1
 
 **What was asked and what came back.**  Four jobs on the campaign's next rung: the `dio`+off baseline distribution that

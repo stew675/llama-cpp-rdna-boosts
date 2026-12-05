@@ -27,10 +27,12 @@ handle taken.  Its `-wip` numbering is its own track (`AGENTS.md` → *Revisions
 > buffered (`-lm none`) windowed run, which is a measured 28 % staged-decode loss on every async shape.
 
 > **U1's promotion target is now checked on both axes it turns on (2026-12-05, [`PROGRESS.md`](PROGRESS.md)
-> 261205.004).**  Under `-lm dio` the **baseline never dips** — no ring, 10 starts, 15.1 each — so the owned ring's
-> 2/8 dip is *not* ambient noise in the tree; but 2/8 against 0/10 is Fisher p ~ 0.18, i.e. it does not attribute the
-> dip to the ring either, so the target's honest wording is **"unchecked below n~20, dip unattributed"**, never "no
-> decode risk".  On a **PCIe 5.0 x16** card the same shape reads **24.7 t/s** against this box's 15.1 (the staged
+> 261205.004/.005).**  At equal n under `-lm dio` the pair **separates**: no ring **20/20** at 15.1 t/s, owned ring
+> **15/20** with five dips (14.4, 13.5, 11.9, 10.8, 10.8) — **Fisher p = 0.047** at the pre-declared `>= 14.5` cut
+> (0.106 if the 14.4 near-miss counts as healthy).  So the ring is **not decode-neutral**: it buys the ~1 s load win
+> with a **~25 % chance per start of a 4.6-28.5 % decode dip**, and two of the five dips land in the buffered arm's
+> 10.8 class, so the dip and the staged-window stall are probably one mechanism.  The target may be quoted only with
+> that number, never as "same decode".  On a **PCIe 5.0 x16** card the same shape reads **24.7 t/s** against this box's 15.1 (the staged
 > decode is link-bound) with the ring **neutral** (24.6, n=3 — a pilot).  And the quantised wait is a **dispatch
 > episode** — a ~77 us hole plus a ~65 us duration, bimodal *within one run on the same kernel*, present in every
 > async shape and absent without the staged copy stream — with interrupt-, SDMA- and HDP-flush-signalling now ruled
@@ -133,7 +135,7 @@ So the pattern already exists **four times** under three names; the campaign is 
 
 | # | item | why it is first/later | gate / evidence it needs |
 |---|---|---|---|
-| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | **DONE 2026-12-05 — PASSES under `-lm dio` (15.1 t/s, 6/8 starts, with a ~1.0 s faster load than no ring) and the driver-pool (0/5) and pageable (0/4) shapes never pass there; FAILS under buffered `-lm none`, where the variable is the *async submission* (blocking on the same pages = 15.1, 5/5), not page provenance** (`PROGRESS.md` 261205.001, corrected by 261205.002).  The baseline it must be read against is **`-lm dio` + no ring = 15.1 in 10/10 starts** (261205.004), so the ring's 2/8 dip is not the tree's — and 2/8 against 0/10 does not attribute it to the ring either (Fisher p ~ 0.18), so "no decode risk" is retired as the target's wording |
+| **U1** | **Keep the async upload, own the pages**: the loader's ring allocated as anon+THP+`mlock` + `hipHostRegister` | **the deciding experiment** — it is the one thing that says whether "one allocator" is real or whether the driver's pool is unusable in some process states | **DONE 2026-12-05 — PASSES under `-lm dio` (15.1 t/s, 6/8 starts, with a ~1.0 s faster load than no ring) and the driver-pool (0/5) and pageable (0/4) shapes never pass there; FAILS under buffered `-lm none`, where the variable is the *async submission* (blocking on the same pages = 15.1, 5/5), not page provenance** (`PROGRESS.md` 261205.001, corrected by 261205.002).  The baseline it must be read against is **`-lm dio` + no ring = 15.1 in 20/20 starts** (261205.004/.005) against the ring's **15/20** (five dips, Fisher p = 0.047) — so "no decode risk" is retired and replaced by "a ~25 % chance of a 4.6-28.5 % dip per start, in exchange for ~1 s of load" |
 | **U2** | **Load wall-time**: each shape on a 17.5 GB read, `llama-bench`-free (time the loader), 2 runs | the arm's known cost; a shape that fixes decode and doubles load may still be the right trade *if measured* | **`-lm dio` measured 3x each:** owned 3.30, pool 3.33, pageable 3.88, blocking 3.89, no-ring 4.35, `mmap` 1.91 s.  Buffered (`-lm none`, cold cache) measured: `off` 4.61/5.79, pool/owned 4.81/4.78, pageable 4.93, blocking-on-owned 4.93, bounced 4.85, and **`spare` (ring built and freed unused) 5.82** — the ring buys nothing at load there and its construction costs ~1.1 s (`PROGRESS.md` 261205.002) |
 | **U3** | **The allocator itself** (API + one implementation), with the two existing in-tree users migrated first (pool mirror, stage mirror) — they are the reference behaviour | migrating our own two users proves the API before it touches the loader | text identity + the owning blocks' gates (`gate-kv-residency.sh`, the campaign's exactness arms) |
 | **U4** | **`ggml_backend_cuda_host_buffer_type`** (the model's `ROCm_Host` tensors) | `LLAMA_DEVICE_INPUT=1` shows the 682 MiB input buffer is *not* the load-mode lever, so this is about consistency and cost, not about the 50 % | `gate-prefill-logits.sh`, same-seed text, and the MTP four axes if it moves placement |
@@ -228,10 +230,11 @@ does not (6/8).
 * **What the wait is NOT** (three single-run probes on the deterministic buffered pair, `PROGRESS.md` 261205.004):
   `HSA_ENABLE_INTERRUPT=0` 10.9, `HSA_ENABLE_SDMA=0` 10.0 (worse), `HSA_ENABLE_SDMA_HDP_FLUSH=0` 10.8.  So it is not
   an interrupt/signal-wake latency, not SDMA-engine contention and not the host-data-path flush.
-* **`-lm dio` + the owned ring is not free of decode risk either.**  The baseline (no ring) never dips — 10 starts,
-  15.1 each — while the owned ring dipped in 2/8 (10.8, 13.5).  2/8 against 0/10 does not separate (Fisher
-  p ~ 0.18), so quote both numbers or neither; the dip's *value* is the buffered arm's 10.8 class, which is why the
-  two questions may be one.
+* **`-lm dio` + the owned ring is not free of decode risk.**  At n=20 each: the baseline (no ring) **never** dips
+  (15.1 x 20) and the owned ring dips in **5/20** (14.4, 13.5, 11.9, 10.8, 10.8) — **Fisher p = 0.047** at the
+  pre-declared `>= 14.5` cut.  So a ring arm owes n>=20 before it is quoted, and its price is a ~25 % per-start
+  risk of losing up to 28.5 % of decode.  Two of the five dips are the buffered arm's 10.8 class, which is why the
+  intermittency and the ~65 us episode may be one mechanism.
 * **The mechanisms are not in the driver's command stream, the copy engine, the clocks or the page tables.**
   Measured on the deterministic buffered pair (`none`+pool against `none`+sync): the `strace -f -e trace=ioctl`
   request set and per-unit-of-work counts are identical (the diff is empty of any qualitative difference), the
@@ -256,9 +259,12 @@ does not (6/8).
   comment), so a shape change is a *load-time* change as well as a decode-time one.  Measured on the `spare` arm
   (the 4 x 4 MiB ring built and freed unused, then the ordinary whole-tensor path): **~1.1 s slower than no ring at
   all** under a buffered read (`PROGRESS.md` 261205.002).
-* **A shape number is per platform and per link, and on an APU the question does not exist.**  On `halo`
-  (gfx1151, Strix Halo) `dio`+owned, `dio`+bounced and `dio`+off all read **10.4 t/s** at one text — no PCIe link,
-  no separate VRAM, nothing for a host-memory shape to change.  Do not gate an APU on a dGPU's shape conclusion.
+* **A shape number is per platform and per link, and on an APU the question does not exist — in BOTH read modes.**
+  On `halo` (gfx1151, Strix Halo) `dio`+owned, `dio`+bounced and `dio`+off all read **10.4 t/s** at one text, and the
+  owed `none` anchors now read the same way (`off` 10.5 x 2, `pool` 10.5 x 2, `sync` 10.5 x 2, one text
+  `sha=5148c69c094d`) — so neither named trigger (the async submit under a buffered read, the allocation under `dio`)
+  exists there: no PCIe link and no separate VRAM means no staged copy stream to stall in.  Do not gate an APU on a
+  dGPU's shape conclusion, and do not expect either class on one.
 * An allocation change is invisible to a coherence run: a shift here moves rates, not text, so quote a rate pair
   or the overlap point, never "the text is fine" alone.
 

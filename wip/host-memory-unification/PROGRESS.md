@@ -7,11 +7,82 @@ its own fork branch (see *Branches* below).
 Revision track: `-wip`, its own (`AGENTS.md` → *Revisions*).  A delivery revision is only taken when this lands in
 `patches/`, which is a block decision and is asked, never assumed.
 
+## 261205.005 (r434-wip) — at n=20 the pair SEPARATES: the owned ring dips in 5/20 starts (Fisher p = 0.047) while the no-ring baseline dipped in 0/20 — and the APU answers in both read modes (there is no staging class there at all)
+
+Two arms taken to the campaign's six-run floor and beyond, plus the owed `halo` anchors.
+
+### The `dio` pair at equal n — the ring's dip is real
+
+Same recipe as 261205.004 §1 (dense 27B, `prose12.txt` 63 015 tokens, `--kv-window 8192`, `-n 64`, `-ub/-b 1024`,
+`HIP_VISIBLE_DEVICES=0`, greedy, no `-lv`, one arm per process, nothing else running; text `sha=b9fb42a81e6f` in
+**every** run of both arms):
+
+| arm | n | runs (t/s) | healthy (>= 14.5) | dips |
+|---|---:|---|---:|---|
+| `-lm dio`, **no ring** (`off`) | **20** | 15.1 x 20 | **20/20** | **none** |
+| `-lm dio`, owned ring (U1) | **20** | 15.1 x 15, 14.4, 13.5, 11.9, 10.8, 10.8 | **15/20** | **5/20 (25 %, 95 % CI 11-47 %)** |
+
+* **The baseline never enters the dip class in 20 starts** (0/20 at or below 13.5); the ring does so five times.
+  At the pre-declared `>= 14.5` cut (261205.002's own rule, declared before this arm existed) that is **Fisher
+  p = 0.047**.  Counting the 14.4 as healthy — it is a near-miss, 4.6 % down — gives 16/20 against 20/20,
+  **p = 0.106**.  So the separation sits on the conventional bar rather than far past it, and the load-bearing part
+  is the *shape* of the dips, not the count: **two of the five are 10.8, the buffered arm's fully-penalised class
+  (−28.5 %)**, which the baseline never produced once.
+* **This retires the promotion target's "same decode, 1 s cheaper load" reading** and replaces it with a measured
+  trade: **~1 in 4 starts loses 4.6-28.5 % of decode**, in exchange for the ~1.0 s load win (261205.002 §U2).  It is
+  not a rollback of U1 — the ring still reads 15.1 in 15/20 and the shape axis under `dio` is untouched — but the
+  target can no longer be quoted as free, and a promotion would have to ship it with that number or not at all.
+* **The dip values are the buffered arm's classes.**  10.8 x 2, 11.9, 13.5, 14.4 — the same spread
+  `-lm none` produces between its two classes (`pool` 10.8, `owned` 10.8, pageable 12.4/13.1).  That is the strongest
+  hint yet that the ring's intermittent dip and the async-submit penalty of 261205.002 are **one mechanism with a
+  probabilistic trigger** rather than two: the same ~65 us dispatch episode, entered sometimes instead of always.
+  Naming the episode (261205.004 §3, owed) is therefore also what would explain — and maybe remove — the dip.
+* The x16 pilot is unchanged and still too small to speak to this: `radix` owned 24.6 x 3 against no-ring 24.7 x 3.
+
+### `halo` (gfx1151, Strix Halo APU) — restored to service, and the answer is inert in BOTH read modes
+
+The owed `none` anchors, same shape as the rest of the campaign (`-n 64`, `--kv-window 8192`,
+`HIP_VISIBLE_DEVICES=0`, one arm per process), fresh box, nothing else running, **text `sha=5148c69c094d` (282 chars)
+in all six runs**:
+
+| `-lm none` arm | n | runs (t/s) |
+|---|---:|---|
+| `off` — no ring | 2 | 10.5, 10.5 |
+| `pool` — driver pool / async (the `-lm none` default shape) | 2 | 10.5, 10.5 |
+| `sync` — owned pages / blocking (the dev box's 15.1 arm) | 2 | 10.5, 10.5 |
+
+with 261205.002's `dio` trio on the same box remembered beside it: `owned` 10.4, `bounced` 10.4, `off` 10.4.
+
+**So on this APU there is no loader-shape effect in either direction and under either read mode** — 10.4-10.5 t/s
+for every shape, one text — which is the answer §6's APU hazard predicts (no PCIe link, no separate VRAM: nothing
+for a host-memory shape to change, and no staged copy stream to stall in).  Both triggers the campaign has named
+(**the async submit** under a buffered read, **the allocation** under `dio`) are therefore **dGPU-link phenomena**,
+not loader properties, and no part of the delivery may be gated on an APU.  Owed-halo item closed; the logs are now
+in this repo (`logs/halo-none-*`).
+
+### What this changes and what is owed
+
+1. **The promotion target's wording, again and now for the last time:** "windowed `-lm dio` only, ~1 s cheaper
+   load, and a ~25 % chance of a 4.6-28.5 % decode dip per start".  Nothing is cut (the maintainer's decision
+   stands, and the investigations are not concluded); but a promotion that quotes only the load win would be wrong.
+2. **Naming the episode is now the top item, not the third one** — it is the only thing that can say whether the
+   dip is removable (if it is the same wait, fixing the wait removes both) or is intrinsic to the owned-ring shape.
+3. The `fingon` (gfx1100) arm is the last box, and it wants the ring arm specifically (does a different arch dip?).
+
+Record: this entry; `logs/27b-dio-off-c{9..18}` (the 10 added baseline runs, all 15.1), `logs/27b-dio-owned-e{5..16}`
+(the 12 added ring runs), `logs/halo-none-{off,pool,sync}-r{1,2}` (copied back from halo; the box is on the canonical
+r434 tree `79a21bc99` + the U1 patch, tree `c87c4b5d`, i.e. the same tree as this box's wip build).
+
 ## 261205.004 (r434-wip) — the `dio`+off baseline never dips (10/10), the qwen4 **PLE host gather is NOT a rate floor** (moving the table onto a card costs 3.1 %), the ~65 us stall is a **dispatch EPISODE** (a ~77 us hole *and* a ~65 us duration) which needs the staged window — and the x16 box reads 24.7 t/s where x8 reads 15.1
 
 Three jobs: the baseline distribution the promotion target's wording depends on, issue #434's PLE discriminator, and one level deeper on the quantised wait.  Plus the first x16 point the campaign has.
 
 ### 1. The `dio`+off baseline never dips (and that does **not** clear the ring)
+
+> **Both arms taken to n=20 in 261205.005:** the baseline is **20/20** and the ring **15/20** (five dips, two of
+them the buffered 10.8 class), i.e. **Fisher p = 0.047** at the pre-declared `>= 14.5` cut — so the dip *is*
+separated from the baseline at equal n, and the ring is not decode-neutral.  The 10-against-8 reading below is the
+same data before the extra runs; read it as the path, not as the answer.
 
 Same recipe as every other rate arm (dense 27B `Qwen3.8-27B-UD-Q4_K_XL`, `prose12.txt` 63 015 tokens,
 `--kv-window 8192`, `-n 64`, `-ub/-b 1024`, `HIP_VISIBLE_DEVICES=0`, greedy, no `-lv`), one arm per process,
@@ -350,8 +421,9 @@ and, with the same yardstick, `-lm dio` re-measured for calibration: owned **4.7
 
 ### Owed (next session, in order)
 
-> **261205.004 answers 1 and 3 (partly) and refines 2:** the `dio`+off baseline is **10/10 at 15.1** (so the dip is
-> not the tree's, and 2/8 against 0/10 does not attribute it to the ring either); the x16 box reads **24.7** (owned
+> **261205.004/.005 answer 1 and 3 (partly) and refine 2:** the `dio`+off baseline is **20/20 at 15.1** against the
+> owned ring's **15/20** (Fisher p = 0.047 at the `>= 14.5` cut), so the dip is not the tree's *and* it is the
+> ring's; the x16 box reads **24.7** (owned
 > 24.6, n=3 — a pilot); and the ~65 us is a **dispatch episode** (a ~77 us hole *and* a ~65 us duration) that needs
 > the staged window, with `HSA_ENABLE_INTERRUPT=0`, `HSA_ENABLE_SDMA=0` and `HSA_ENABLE_SDMA_HDP_FLUSH=0` all ruled
 > out.  Item 4 (`halo`) and the `fingon` arm stay open.

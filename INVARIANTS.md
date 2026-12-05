@@ -2749,12 +2749,15 @@ Record: `WORKLOG.md` 261205.004.
 
 ## no release (2026-12-05, `wip/host-memory-unification`, `wip/host-memory-unification/PROGRESS.md` 261205.004) — the staged-window stall is a dispatch EPISODE (a ~77 us hole AND a ~65 us duration, bimodal on one kernel within one run), the `dio` baseline never dips, and the qwen4 PLE host read is a no-op at Linux prices
 
-1. **The `-lm dio` baseline never dips, and that does not clear the owned ring.**  Dense 27B at 63 015 tokens,
-   `--kv-window 8192`, `-n 64`, one R9700, greedy: **no ring, 10 starts, 15.1 t/s every time**
-   (`sha=b9fb42a81e6f`), against the owned ring's 6/8 (15.1 x 6, 13.5, 10.8).  So the dip is not ambient noise in
-   the tree — but 2/8 against 0/10 is Fisher p ~ 0.18, i.e. no separation either, so the promotion target's wording
-   is "unchecked below n~20, dip unattributed", never "no decode risk".  The dip's *value* is the buffered arm's
-   10.8 class, so the intermittency and the stall below may be one phenomenon.
+1. **Under `-lm dio` the owned ring is NOT decode-neutral: it dips in 5/20 starts, the no-ring baseline in 0/20.**
+   Dense 27B at 63 015 tokens, `--kv-window 8192`, `-n 64`, one R9700, greedy, one arm per process, text
+   `sha=b9fb42a81e6f` in every run of both arms: **no ring, n = 20, 15.1 t/s x 20 (20/20)**; **owned ring, n = 20,
+   15.1 x 15 plus 14.4, 13.5, 11.9, 10.8, 10.8 (15/20)**.  At the pre-declared `>= 14.5` healthy cut that is
+   **Fisher p = 0.047** (p = 0.106 if the 14.4 near-miss counts as healthy), so the ring carries a **~25 % (95 % CI
+   11-47 %) chance per start of a 4.6-28.5 % decode dip** against the ~1.0 s load win — the promotion target's
+   "same decode, cheaper load" reading is retired, and two of the five dips land in the **buffered arm's 10.8
+   class**, so the dip and the staged-window stall below are probably one mechanism with a probabilistic trigger.
+   n = 8 (2/8 against 0/10, p ~ 0.18) was underpowered and said neither thing.
 2. **The stall is a DISPATCH EPISODE, not a kernel property, and it needs the staged copy stream.**  With
    `arms/stalldist.py` over the archived trace pair: the *same* instantiation is bimodal inside one run
    (`quantize_q8_1` p10 1.7 / p50 64.0 / p90 66.5 us), a stalled dispatch is preceded by a **~74-78 us hole** and
@@ -2785,3 +2788,9 @@ Record: `WORKLOG.md` 261205.004.
 6. **The staged-window decode is PCIe-LINK-bound: x8 15.1 t/s, x16 24.7 t/s** at the same shape, model, prompt and
    window (gfx1201 both; one card), with the owned ring **neutral** on x16 (24.6 x 3 against 24.7 x 3, one text —
    n=3, a pilot, not a claim).  A shape number is per link, not only per platform.
+7. **On the APU the loader shape is inert in BOTH read modes** (gfx1151 Strix Halo, restored to service; same
+   shape/prompt/window, one arm per process, text `sha=5148c69c094d` in all six runs): `-lm none` + `off` 10.5 x 2,
+   `+ pool` 10.5 x 2, `+ sync` 10.5 x 2, beside 261205.002's `dio` trio there (`owned` 10.4, `bounced` 10.4, `off`
+   10.4).  No PCIe link and no separate VRAM means no staged copy stream to stall in, so **both** named triggers —
+   the async submit under a buffered read and the allocation under `dio` — are dGPU-LINK phenomena, not loader
+   properties.  Never gate an APU on a dGPU's shape conclusion.
