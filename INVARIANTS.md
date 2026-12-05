@@ -2596,3 +2596,48 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
    from the CURRENT `patches/` at `release.json.base` (`git checkout <base>` + `scripts/apply-all.sh`), never
    continue from the chain a previous session left; and read the rung check's `defines`/`envs` counts, not just
    its final OK.
+
+## r434 (2026-12-05, issue #434, `WORKLOG.md` 261205.003) — a small host<->device copy costs what the PLATFORM charges for the handoff, and on Linux that is the destination's host-memory SHAPE; the ring's snapshot-at-issue contract is a scheduler fact nothing in the interface can state
+
+1. **The reporter's number is a platform number, and it does not reproduce here.**  Issue #434 (Windows HIP, TheRock
+   10.3, RX 7900 XTX / gfx1100) measures 40-70 us of copy-engine handoff per small copy: one CPU-layer round trip
+   (H2D + a small kernel + D2H, synced per iteration) is **331 us** with DMA copies, 245 us with copy KERNELS through a
+   pinned host range's device alias, and 232 us with no transfer at all.  Measured on gfx1201 / ROCm 10.2.0
+   (1 x R9700, 2026-12-05) the same round trip is **28.8 us** (DMA) / 32.0 us (kernel) / 27.9 us (no transfer) at
+   4 KiB, i.e. the marginal cost of the transfer is **0.98 us** with DMA and **4.14 us** with a kernel copy, and the
+   enqueue-only cost of two back-to-back copies is 5.9 us (DMA) against 11.7 us (kernel).  So on Linux the copy engine
+   IS the cheapest transport for a small copy, and the kernel-through-the-alias arm is a ~4x regression on the copy
+   itself.  **A shape or transport conclusion never transfers across the Windows/Linux line**: say which platform a
+   per-copy number came from (`ENVIRONMENT.md`/`DIAGNOSTIC.md` numbers and the campaign records alike).
+2. **What DOES transfer is the host-memory shape of the DESTINATION.**  Same box, 16 KiB: a D2H into a PINNED
+   destination is 20.6 us and into a PAGEABLE one (`malloc`, i.e. what the CPU buft is) 31.9 us, +11.3 us per copy;
+   H2D is neutral (pageable 19.5 vs pinned 18.9); a bounce (DMA into the pinned chunk, sync, host memcpy) is 19.2 us;
+   and 16 copies batched into pinned slots behind ONE sync, then memcpy'd out, are **5.0 us per copy**.  This is the
+   same lever `wip/host-memory-unification` owns at bulk size (its §S3.9 arm moves staged decode 16.5 -> 24.7 t/s and
+   the copy overlap 62.7 % -> 86.5 % by changing only the loader's host allocation), and issue #434 is its
+   **latency-bound regime**: a handful of KiB per decoded token, per hosted layer, where per-copy overhead and the
+   destination's residency dominate and bandwidth does not matter.  A shape that wins the bulk number can lose this
+   one (dropping the async-upload ring is exactly that trade).
+3. **The async D2H read is the one site in the tree with NO shape policy.**  `ggml_backend_cuda_get_tensor_async`
+   (the prefetch a CPU split's input arrives through) is a bare `cudaMemcpyAsync` D2H, with no bounce and no residency
+   rule, while its synchronous neighbours (`ggml_backend_cuda_buffer_get_tensor`, `ggml_cuda_rows_to_host` with
+   `sync = true`) have bounced through the per-device pin chunk since `GGML_CUDA_BOUNCE_MIN` (the r-`bounce` finding:
+   a pageable host copy runs at ~2 GB/s, and a small one still costs ~25 us 1-D / ~57 us 2-D on gfx1201).  It is the
+   one place where a pageable destination is the DEFAULT, so it is where item 2's +11.3 us is paid.  Owed to the
+   campaign, not fixed here (`wip/host-memory-unification/README.md` §8.2, U7).
+4. **The async-upload ring SNAPSHOTS a host source at issue, and the scheduler pays a full drain because nothing says
+   so.**  `ggml_backend_cuda_set_tensor_async`'s ring path memcpys the caller's bytes into its slot BEFORE it returns
+   (which is why the fast host-input path is safe at all), but the backend interface cannot express that, so the
+   scheduler's only safe reading of `caps.fast_async_host_input` is upstream's conservative one: the input copy
+   reports a pending host read and the caller runs `ggml_backend_synchronize(split_backend)`.  Measured on
+   `-ncmoe 8` (Qwen3.6-35B-A3B Q3_K_M, 1 GPU): **2 full drains per decoded token**, 133 of them and **539 ms of host
+   time across a 64-token decode** — and **0.0 % end to end** (`llama-bench` tg128 105.39 +- 0.43 against
+   105.42 +- 0.58 t/s; pp512 4871 +- 213 against 4915 +- 197, both inside each other's interval) because the GPU is the
+   limit on this box and the host simply waits somewhere else.  Do NOT "fix" that by dropping the drain: the r90
+   defect class is exactly a source rewritten while a copy still reads it.  The fix is an interface statement of the
+   contract (a capability the backend can answer, plus the synchronous fallback when its ring cannot be armed), and it
+   belongs to the campaign's U7 — where the ring is being re-shaped, so the contract must survive the re-shape.
+5. **Zero-byte split inputs are real and currently paid for.**  33 of them in a 32-token `-ncmoe 8` decode
+   (~1 per graph on shapes with an empty routing tensor), each a `set_tensor_async` of size 0 into the ring: an
+   enqueue of nothing.  They are inert on the compute side (nothing to copy), so skipping them is a safe cleanup; it is
+   NOT a fix for issue #434 (the reporter's `GGML_SCHED_FASTXFER` bit 1) and it is not shipped at r434.

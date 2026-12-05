@@ -19,6 +19,59 @@ otherwise look its day up in the index.
 
 
 
+## 261205.003 (no release) -- the Windows small-copy tax is a PLATFORM cost, not a portable one: nothing ships, the regime and the host-memory shape go to the `host-memory-unification` campaign
+
+**The report.**  GitHub issue #434 (`@Radu0120`): r421, native Windows HIP (TheRock 10.3), RX 7900 XTX / gfx1100,
+Qwen4-35B-A3B UD-IQ4_XS on one card, the stock `--n-cpu-moe N` path.  Per decoded token, per CPU-expert layer, two small
+D2H copies feed the CPU split and one small H2D returns its output, and on Windows HIP every small copy pays ~40-70 us
+of copy-engine handoff on top of the stream round trip: their micro-bench of one CPU-layer round trip reads 331 us with
+DMA copies, 245 us with the copies done by a KERNEL through a pinned host range's device alias, and 232 us with no
+transfer at all.  Their patch is two opt-in knobs, 183 lines over two files: `GGML_CUDA_ZC` (small copies through the
+alias as a kernel) and `GGML_SCHED_FASTXFER` (skip 0-byte split inputs; fence async host-read inputs with an event
+instead of a full backend sync; batch a CPU split's D2H inputs and sync once), +9 % decode at `-ncmoe 3` on 32k and
++6 % at `-ncmoe 0` with a draft, text byte-identical in every arm.
+
+**What reproduces here, and what does not.**  The reporter's diagnosis is right and its *shape* is not the one their
+patch names (`INVARIANTS.md` r434 has the table and the pins; gfx1201 / ROCm 10.2.0, 1 x R9700, 2026-12-05):
+
+1. **The handoff does not reproduce on Linux.**  The same round trip is 28.8 us (DMA) / 32.0 us (kernel) / 27.9 us (no
+   transfer) at 4 KiB, so the marginal transfer cost is 0.98 us with DMA and 4.14 us with a kernel copy, and two
+   enqueued copies cost 5.9 us against 11.7 us.  Porting the `GGML_CUDA_ZC` arm would therefore be a ~4x regression on
+   the copy it accelerates, on every Linux arm the delivery validates.  `GGML_CUDA_ZC`'s H2D half already ships in the
+   delivery and has since the async-input ring: a pinned ring, its device alias, and ONE batch copy kernel for up to 64
+   uploads (`ggml_cuda_ain_batch_kernel`, `GGML_CUDA_ASYNC_INPUT_BATCH`, default on) is the same trick in its batched
+   form.  The reporter's box is the one to ask whether that path arms there at all (`-lv 4` prints `device ring:
+   batched graph-input uploads on` when `cudaHostGetDevicePointer` works).
+2. **The shape does transfer, and it is the campaign's.**  16 KiB, same box: a D2H into pinned host memory is 20.6 us
+   against 31.9 us into pageable (`malloc`) host memory, and 16 copies batched into pinned slots behind one sync are
+   5.0 us each.  That is `wip/host-memory-unification`'s lever in its latency-bound regime, and the campaign's §1 census
+   had no row for it: `ggml_backend_cuda_get_tensor_async` is a bare `cudaMemcpyAsync` with no bounce and no residency
+   rule, the one site where a pageable destination is the default, while its synchronous neighbours have bounced
+   through the pin chunk since `GGML_CUDA_BOUNCE_MIN`.
+3. **Their scheduler bits are measurable here and are not worth an ordering change at r432.**  The 0-byte inputs are
+   real (33 in a 32-token `-ncmoe 8` decode).  The full backend synchronize is real too and bigger than expected: 2 per
+   decoded token, 133 of them and 539 ms of host time across a 64-token decode, because our async-upload ring
+   snapshots a host source at issue and nothing in the backend interface can say so, so the scheduler is right to be
+   conservative.  Removing the drain was implemented and measured: **0.0 % end to end** (tg128 105.39 +- 0.43 against
+   105.42 +- 0.58 t/s, pp512 4871 +- 213 against 4915 +- 197) because the GPU is the limit and the host waits elsewhere.
+   A full-stream drain removed for a host that then waits on the same GPU is not a fix, and an ordering change in the
+   hottest scheduler path is not worth a 0.0 % arm on this box.  It is recorded as the campaign's U7, where the ring
+   is being re-shaped and the contract has to survive.
+
+**Decision (the maintainer, 2026-12-05):** the campaign is the fix and it is already planned; nothing from issue #434
+enters `patches/` at this point.  What the issue changes is the campaign, not the delivery: `wip/host-memory-unification/`
+gains a second regime (latency-bound small copies, with the table above), a census row and a rung (**U7**) for the D2H
+read direction, the platform axis (a Windows conclusion does not transfer, and the two Windows boxes we can reach are
+how an arm gets measured there), and the ring's **snapshot-at-issue** contract as a constraint on U1.  The reporter's
+patch stays Windows-local; if they attach the diff it becomes a `beta/` candidate for those two boxes (never in the
+default apply), not a block.  `wip/CAMPAIGNS.md`'s row and `CONTRIBUTORS.md` are updated, and no `release.json` field
+moves: this entry is documents only.  It was cut on the r432 tree and pushed after the r433 release above (which a
+second host cut from the same r432 base for the KV-type campaign), so its r432-era statements hold and its revision tag
+is `r434`, the next delivery revision, not `r433`.
+
+**Owed.**  U7 in the campaign (the read direction's shape policy and the contract's interface statement); a reply to
+the reporter with the numbers above and the campaign pointer; and, if they attach the diff, a `beta/` staging pass.
+
 ## 261205.002 (r433) -- the FA pair set is cut to the types that earn a pair: q4_1 and q5_0 dropped on a size/speed/quality measurement, and the band's fetch-ahead cannot rescue iq4_nl (REFUTED)
 
 **Why.**  The delivery had compiled **nine** diagonal `GGML_CUDA_FA_QUANTS` pairs since r404 (and the container
