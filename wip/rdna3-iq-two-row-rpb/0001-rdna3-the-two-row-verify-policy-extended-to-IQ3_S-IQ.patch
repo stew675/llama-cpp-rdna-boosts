@@ -1,0 +1,66 @@
+From 908d5019f50565353247111a7d05f9a6372d9274 Mon Sep 17 00:00:00 2001
+From: icocoon <17640822+icocoon@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:07:48 +0800
+Subject: [PATCH] rdna3: the two-row verify policy extended to IQ3_S / IQ3_XXS /
+ IQ2_S on the RDNA3_0 weight table
+
+`calc_rows_per_block_weight()` gives the RDNA3_0 (gfx1100) two-row policy to
+Q4_K, Q5_K, IQ4_XS and Q6_K and leaves the three IQ types at one row.  This adds
+them to the same rule.  It is an extension of an existing rule, not a new one.
+
+Rows are a row-block decomposition: the split is across the dst (column) axis, so
+each row keeps its own dot product and the arithmetic is unchanged -- the same
+argument the Q4_K / Q5_K / Q6_K branches above rest on.  W = 1..8 stay
+bit-identical.
+
+Two things the reader should not have to find out the hard way:
+
+* The upstream comment on this rule says the two-row policy is worth having
+  because it pairs with a dense 32-element dot product
+  (`vec_dot_q4_K_q8_1_vdr4_dense`).  `vecdotq.cuh` has `_vdr4_dense` for Q4_K,
+  Q5_K and Q6_K ONLY -- there is no dense counterpart for IQ3_S, IQ3_XXS or
+  IQ2_S.  Whatever the multi-row block gains from that kernel is therefore NOT
+  available here; what is left is the halved y loads and warp reductions per
+  wave, which is a smaller effect and may be none at all.
+* More rows is not monotonic.  The Q6_K comment above records that 4 rows is
+  slower than 2 on two of the three shapes it names.
+
+*** I have no A/B measurement for this change. ***  It has been carried locally
+on a 7900 XTX (gfx1100, ROCm 10.1, Windows) since r235 across seven re-bases,
+and every one of those was re-applied-and-compiled, never measured on its own.
+So this patch is a proposal to TEST, not a measured win.  If the sweep below
+says it is a wash or a loss, the right outcome is to close this and leave the
+three types at one row -- I would rather delete a local patch than carry a
+number nobody has checked.
+
+A cheap first cut is type-restricted `llama-bench` on gfx1100, IQ3_S alone,
+`-p` / `-n` across 2..8 tokens, RPB 2 vs RPB 1, both arms from the same tree
+with only this hunk reverted.  IQ3_S is the type to start with: the ordering
+is the one a 27B mostly-IQ3_S quant actually uses.
+
+The motivating model is a 27B where the three types are ~5.6 GiB of the weights
+(172 + 32 + 21 tensors), which is why it was worth carrying at all.
+
+---
+ ggml/src/ggml-cuda/mmvq-rdna-params.cuh | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
+index 0354608..97de44d 100644
+--- a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
++++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
+@@ -97,6 +97,12 @@ static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type ty
+     if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q6_K && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+         return 2;
+     }
++    // the IQ types the rule above leaves at one row; a mostly-IQ3_S 27B is where this matters
++    // rows are a row-block decomposition, so each row's dot product is unchanged (bit-identical)
++    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE &&
++            (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S)) {
++        return 2;
++    }
+     if (table_id == MMVQ_PARAMETERS_RDNA4 && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+         // Multi-row blocks only pay off for one-wave blocks: the 8-wave Q8_0 short-K block
+         // (calc_nwarps_weight) was measured slower at every row count (K = 2880, 8 tokens:
+-- 
+2.56.0.windows.4.niugit
