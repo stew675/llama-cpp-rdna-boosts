@@ -2543,3 +2543,56 @@ call site, block `0001` (F1) the `ggml_cuda_rdna3_wave_stall_pad()` helper.  `re
    a 500k-token haystack all passed on the reporter's box and none of them is a *delivery* gate: the delivery's oracle
    for this class is the op test at the shape plus `gate-hc-fusions.sh` on a real GGUF, and the draft-acceptance line
    (identical to the last digit, 17/89, same per-position rates) is the cheapest verify-band proof there is.
+
+## r433 (2026-12-05, the KV-type campaign, release r433, `WORKLOG.md` 261205.002) — a KV cache type is chosen on measured quality-per-byte at DEPTH, and its KLD grows faster the coarser it is
+
+The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decision it supports is r433's cut of
+`GGML_CUDA_FA_QUANTS` from nine diagonal pairs to seven (`q4_1`, `q5_0` dropped).
+
+1. **A KV-type comparison at short context ranks nothing.**  Same build, same 16,374 scored tokens, only the
+   cache depth changed (mean KLD vs an f16-cache base, Qwen3.5-4B Q8_0 / wikitext): q4_0 0.00614 at 2k ->
+   **0.01138** at 16k (**+85 %**), iq4_nl 0.00589 -> 0.00743 (+26 %), q8_0 0.00077 -> 0.00092 (+19 %).  The
+   divergence compounds with depth and compounds *faster for the coarser types*, so a near-tie at a short
+   cache (iq4_nl vs q4_0 are within 4 % at 2k) is not a tie at long context (35 % apart at 16k).  Measure at
+   the depth the user runs; `gate-prefill-logits.sh --kv` recorded at `-c 512` cannot rank cache types.
+2. **Perplexity is noise-limited for this class; KLD is the instrument.**  At 65,536 scored tokens on a 4B the
+   PPL standard error is +-0.18 and every type lands within 0.5 % of f16; an earlier pass of this campaign on
+   PPL alone read `iq4_nl` as the *worst* 4-bit type, and the KLD contradicts it (it is the best at 4.5 bpw).
+   A type ranking needs `llama-perplexity --kl-divergence --kl-divergence-base <f16 base>`, not PPL.
+3. **The quality ordering is not monotone in bits, and the codebook matters.**  At 16k depth: iq4_nl (4.5 bpw)
+   0.00743 < q4_1 (5.0) 0.00998 and < q4_0 (4.5) 0.01138, i.e. the non-linear 16-entry codebook beats a linear
+   scale at equal or fewer bytes; q5_0 (5.5) 0.00596 is beaten by q5_1 (6.0) 0.00278; f8_e4m3 (8.0) 0.00285 is
+   q5_1's quality at 33 % more memory.  `bf16` is **not** lossless (0.00081, = q8_0's 0.00092 at 1.9x the bytes).
+4. **Decode speed at depth is not monotone in bits either — kernel coverage decides.**  27B Q4_K_M, 2 GPUs
+   `-sm tensor`, tg128 @ d98304: q8_0 **27.73** > q4_1 27.49 ~ q4_0 27.43 > q5_1 26.60 > q5_0 25.98 > iq4_nl
+   25.22 > f16 25.04.  q8_0 is fastest because it is the only pair with the band's `fetch-ahead` variant
+   compiled (3 TUs); among the rest the order tracks dequant cost (q4_0's linear scale < iq4_nl's codebook).
+   Every quantised type beats f16 at depth (smaller footprint = less DRAM traffic); at d0 all seven are
+   33.7-34.1 t/s, so a short-context speed benchmark distinguishes nothing either.
+5. **The band's fetch-ahead payoff tracks BYTES PER KV ROW, so it cannot fix a 4.5-bpw type.**
+   `archive/work/fa-band-fetch-ahead-quant/` widened it to iq4_nl (3 TUs, symbols verified) and measured
+   **+1.1 %** (25.46 +- 0.01 against 25.18 +- 0.02, interleaved `-r 5`, text byte-identical, prefill flat).
+   q8_0's rows are 272 B against 144 B for a 4.5-bpw type, so q8_0 has 1.9x the bytes to overlap and its kernel
+   is latency-bound (the variant was ~13 % there) while the 4.5-bpw kernel is dequant/issue-bound.  Widening a
+   variant predicate is not a way to close a dequant gap; q4_0 (also 144 B rows) would gain the same ~1 %.
+6. **The pair set is a compile-and-file cost, not a VRAM cost, and changing it is a full-backend rebuild.**
+   gfx1201-only, same box/command set: 220 -> **172** FA template TUs and 363 -> **315** `ggml-cuda` TUs,
+   `libggml-hip.so` 641.0 -> **505.6 MB** (the image's five pairs read 401.9 MB), a clean build 7m47s / 118 min
+   CPU.  The per-pair `GGML_CUDA_FA_<K>_<V>` defines are `add_compile_definitions` (target-global), so *any*
+   change to `GGML_CUDA_FA_QUANTS` invalidates ccache for every backend TU, not just the FA ones — decide the set
+   once, and never iterate it to compare arms.
+7. **A dropped pair is still the r404 class for whoever uses it, which is why the cut stops where a measurement
+   does.**  r433 drops only the two types that are dominated on every axis (`q4_1`: 11 % more KV than iq4_nl for
+   a 34 % higher KLD, no speed difference; `q5_0`: beaten by q5_1 on size, quality and 2.4 % decode).  An
+   uncompiled pair costs the F16-staging fallback (-22.4 % decode at d98304 on the issue-#412 shape), so the
+   pairs a consumer has a reason to pick stay compiled even when a sibling is better.
+8. **The working `~/llama.cpp` chain can be OLDER than the delivery repo, and exporting from it silently drops
+   the previous release's amendments.**  The r433 cut was first exported from a chain still at r431 (the box had
+   been measuring on it while `main` moved to r432), and the result lost r432's block-0010 amendment (`HC_UP_FUSE_K1`,
+   `HC_UP_ROWS8`, `GGML_CUDA_HC_UP_CENSUS`, and 8 lines of its `test-backend-ops.cpp` hunk) while the *tree*
+   check still passed, because the canonical apply and the working chain agreed with each other.  The file-set
+   reconciliation (`check-rung-file-sets.py`, gate 38) was the only thing that saw it — `3 LOSS + 1 SHRUNK` —
+   which is exactly the class it was built for.  **Rule:** before amending a block, rebuild the working chain
+   from the CURRENT `patches/` at `release.json.base` (`git checkout <base>` + `scripts/apply-all.sh`), never
+   continue from the chain a previous session left; and read the rung check's `defines`/`envs` counts, not just
+   its final OK.

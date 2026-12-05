@@ -19,6 +19,70 @@ otherwise look its day up in the index.
 
 
 
+## 261205.002 (r433) -- the FA pair set is cut to the types that earn a pair: q4_1 and q5_0 dropped on a size/speed/quality measurement, and the band's fetch-ahead cannot rescue iq4_nl (REFUTED)
+
+**Why.**  The delivery had compiled **nine** diagonal `GGML_CUDA_FA_QUANTS` pairs since r404 (and the container
+five) -- chosen on the image's size budget and on issue #412's depth-loss alarm, never on a measurement of the
+*types themselves*.  This entry settles it with one: bytes, decode speed at depth, and logit divergence per KV
+cache type, on this box (`benchmarks/2026-12-05-kv-type-size-speed-quality.md` carries the tables and the
+protocols).
+
+**What was measured** (Qwen3.5-4B Q8_0 / wikitext, 16,374 scored tokens, mean KLD against a `-ctk f16` base of
+the same build, at two cache depths; 27B Q4_K_M on 2 x R9700 `-sm tensor` for speed):
+
+| type | bpw | mean KLD @2k | @16k | tg128 @d98304 |
+|---|---:|---:|---:|---:|
+| q8_0 | 8.5 | 0.000772 | 0.000920 | **27.73** |
+| q5_1 | 6.0 | 0.002067 | 0.002779 | 26.60 |
+| iq4_nl | 4.5 | 0.005893 | 0.007427 | 25.22 |
+| q4_1 | 5.0 | -- | 0.009983 | 27.49 |
+| q5_0 | 5.5 | -- | 0.005957 | 25.98 |
+| q4_0 | 4.5 | 0.006136 | 0.011377 | 27.43 |
+| f16 | 16 | 0 | 0 | 25.04 |
+
+Three findings drove the cut: (1) divergence **compounds with depth and faster for the coarser types**
+(q4_0 +85 % from 2k to 16k, iq4_nl +26 %, q8_0 +19 %); (2) **iq4_nl beats q4_0 at identical size** and the gap
+widens with depth (+35 % at 16k), so the 4.5-bpw choice is a quality choice, not a wash; (3) **q4_1 and q5_0 are
+dominated** -- q4_1 carries 11 % more KV than iq4_nl for a 34 % higher KLD at the same speed, q5_0 is beaten by
+q5_1 on size, quality *and* 2.4 % decode.  PPL was tried first and is noise-limited at this class (+-0.18 at 65k
+tokens); it mis-ranked iq4_nl, and the KLD is the number that stands (`INVARIANTS.md` r433).
+
+**The refuted follow-up.**  `archive/work/fa-band-fetch-ahead-quant/` tested whether iq4_nl's -8 % decode at 98k
+was a missing kernel variant (the band's `fetch-ahead` was instantiated for q8_0 only).  Prototype: a pair
+predicate replacing the hard-coded `Q8_0` in `fattn-mma-f16.cuh` plus 3 iq4_nl TUs, symbols verified in the
+`.so`.  Result **+1.1 %** (25.46 +- 0.01 against 25.18 +- 0.02, interleaved `-r 5`, text byte-identical,
+prefill flat): the variant hides DRAM latency for raw K/V bytes, so it pays where rows are large (q8_0 272 B,
+~13 %) and not where the kernel is dequant-bound (144 B, ~1 %).  Reverted; closing that gap needs a cheaper
+iq4_nl dequant, not a variant toggle.
+
+**The change.**  Block `0000` (`ggml/CMakeLists.txt`'s default) is now the **seven** pairs
+`q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3`, with the reason in a comment
+beside it; block `0017` re-adds the matching `docs/build.md` row.  Both dropped pairs keep every instance TU in
+the tree (`-DGGML_CUDA_FA_QUANTS=q4_1-q4_1` restores them) and degrade to the documented F16-staging fallback
+with a one-time warning -- verified: a `-ctk q4_1 -ctv q4_1` run prints the tile dispatcher's warning at `-lv 2`
+and generates normally.  The image's five-pair set is unchanged (`CONTAINERS.md`, `.devops/rdna-rocm.Dockerfile`
+comments updated to the new source set).  The r404 rule stands and is why the cut stops at two.
+
+**Trap hit and recorded.**  The first export was cut from a `~/llama.cpp` chain still at r431 (the box had been
+measuring on it while `main` moved to r432), so it silently dropped r432's block-0010 amendment -- `HC_UP_FUSE_K1`,
+`HC_UP_ROWS8`, `GGML_CUDA_HC_UP_CENSUS` and 8 lines of its `test-backend-ops.cpp` hunk -- while the tree check
+passed, because canonical apply and working chain agreed with each other.  **Gate 38 (`check-rung-file-sets.py`)
+was the only thing that saw it** (`3 LOSS + 1 SHRUNK`); the chain was rebuilt from the current `patches/` at the
+base and the cut redone.  `INVARIANTS.md` r433 item 8.
+
+**Build cost** (gfx1201-only, same box/command set): **220 -> 172** FA template TUs, **363 -> 315** `ggml-cuda`
+TUs, `libggml-hip.so` **641.0 -> 505.6 MB** (401.9 MB at the image's five), a clean `~/bin/build-llama-rocm`
+7m47s / 118 min CPU.  The per-pair defines are target-global, so any change to the set invalidates ccache for
+the whole backend -- a set decision is made once, not iterated.
+
+**Verification.**  `release.json` regenerated (`v18-81a22ceb7-r433`, tip `22fef3835`, tree
+`f7786681a90d0de15eac29d181be97a82e4645a6`, optional tree `addb58c2099969ca1371bdcda70a37b3c08117c5`);
+`scripts/validate-set.sh` green (both optional artifacts still apply strictly on the new tree with their
+sha256 unchanged, and check 8 re-verified their new trees); `scripts/check-rung-file-sets.py` 0 unexplained
+(217 defines, 563 envs, 13 options preserved); block closure CLOSED; `check-shlib-symbols.sh` OK on all 16
+libraries of the new build.
+
+
 ## 261205.001 (r432) -- issue #433: the qwen4exp fused up+collapse path takes low rank 256, and combine→mixer steps over weight VIEW nodes -- +13.0 % gfx1100, +7.4 % gfx1201, +5.4 % gfx1151 decode
 
 **The contribution.**  `@mrkucuk` filed issue #433 with both halves as one patch against r423, already bit-exact on

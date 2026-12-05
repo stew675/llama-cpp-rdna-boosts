@@ -194,17 +194,20 @@ COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 # backend registry per architecture, so a server can mix architectures.  Nothing else in the build differs:
 # the executables are shared libraries' thin surfaces (`libllama`, `libllama-server-impl`, ...) and do not
 # link the backend at all (`GGML_BACKEND_DL=ON` dlopens it), so only the `ggml-hip` target is rebuilt per arch.
-# ---- FLASH-ATTENTION K/V PAIRS: FIVE IN THE IMAGE, NINE FROM SOURCE (r404) --------
+# ---- FLASH-ATTENTION K/V PAIRS: FIVE IN THE IMAGE, SEVEN FROM SOURCE (r433) --------
 # The image pins its own pair set, and it is a DIFFERENT set from the source default on purpose.  A source
-# build compiles the nine diagonal pairs (`ggml/CMakeLists.txt`'s default: f16, bf16, q8_0, q5_1, q5_0, q4_1,
-# q4_0, iq4_nl, f8_e4m3), because an end user's KV cache type is their choice and a missing pair costs them
+# build compiles the seven diagonal pairs (`ggml/CMakeLists.txt`'s default: f16, bf16, q8_0, q5_1, q4_0,
+# iq4_nl, f8_e4m3 -- r433 dropped q4_1 and q5_0 on a measurement, and both stay one flag away), because an
+# end user's KV cache type is their choice and a missing pair costs them
 # the f16-staging fallback on EVERY attention op -- measured at 2 x R9700, `-sm tensor`, 27B Q4_K_M, q4_0
 # cache: -22.4 % decode at d98304 (32.16 against 41.47 t/s) and flat (38.72) on f16, i.e. a depth-growing
-# decode loss that a source default must not hand to a q4_0 user.  The IMAGE cannot afford nine: each arch
-# library carries every instance, and the 2 GiB link floor leaves 4-5 arches where nine pairs cost 422 HIP TUs
-# against 267 (`INVARIANTS.md` r401/r404).  So the image keeps the five pairs that cover the caches its own
-# docs recommend (f16, bf16, q8_0, q5_1, f8_e4m3) and documents the fallback for the other four
-# (`CONTAINERS.md`).  A build argument would let one image differ from the next silently, so the value is here.
+# decode loss that a source default must not hand to a q4_0 user.  The IMAGE cannot afford the source set:
+# each arch library carries every instance, and the 2 GiB link floor leaves 4-5 arches where nine pairs cost
+# 422 HIP TUs against 267 at the five (`INVARIANTS.md` r401/r404); the seven-pair source default sits between
+# them (`libggml-hip.so` 505.6 MB against 641.0 at nine and 401.9 at five).  So the image keeps the five
+# pairs that cover the caches its own docs recommend (f16, bf16, q8_0, q5_1, f8_e4m3) and documents the
+# fallback for the others (`CONTAINERS.md`).  A build argument would let one image differ from the next
+# silently, so the value is here.
 RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
     set -eu; \
     FA_QUANTS_IMAGE='q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3'; \

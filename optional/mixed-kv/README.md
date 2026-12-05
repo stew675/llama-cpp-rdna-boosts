@@ -10,7 +10,15 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 * `0101-mixed-kv.patch` — the artifact.  sha256
   `b5f40e4c86a8318e602bcaa575f011b2b4f7e03af53b6dbd3c2695834f3c9772` (the current cut; every earlier cut is
   recorded below)
-* **r432 re-cut verification (current)**: applies strictly at the **r432** default tree
+* **r433 re-cut verification (current)**: applies strictly at the **r433** default tree
+  `f7786681a90d0de15eac29d181be97a82e4645a6` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, base
+  `81a22ceb7`) with no re-cut needed and the sha256 unchanged -- r433 amends blocks `0000`
+  (`ggml/CMakeLists.txt`'s `GGML_CUDA_FA_QUANTS` default) and `0017` (`docs/build.md`), neither of them this
+  artifact's files, so only the producing tree moves: `1d2e5a3cab97fb00866c9ee89cc34e7a17b5b4e3` alone,
+  `addb58c2099969ca1371bdcda70a37b3c08117c5` cumulative with `0100` (re-derived by `scripts/validate-set.sh`
+  check 8; gate 47's build was NOT re-run on this cut -- the artifact's hunks are untouched, so the r421 PASS
+  carries).
+* **r432 re-cut verification**: applies strictly at the **r432** default tree
   `28abd80ee9c95c471284a6da8269950f87ba7558` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, base
   `81a22ceb7`) with no re-cut needed -- r432 amends block `0010` only (`ggml/src/ggml-cuda/hc-mix.cu`,
   `tests/test-backend-ops.cpp`), so the sha256 is unchanged and only the producing tree moves:

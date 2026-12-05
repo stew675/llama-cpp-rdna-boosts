@@ -165,16 +165,19 @@ each on a 32-core box, ~390 MB each in the image).  The recipe is proven on a bo
 *first* and only then handed to the worker (see "Offload the image build to a worker"); `--arch gfx1201` is
 the fast local smoke.
 
-### Flash-attention KV-cache quantisation: nine pairs from source, five in the image
+### Flash-attention KV-cache quantisation: seven pairs from source, five in the image
 
 `GGML_CUDA_FA_QUANTS` (`ggml/CMakeLists.txt`) is the compile-time list of `<type_K>-<type_V>` pairs the FA
 kernels are instantiated for.  **A pair that is not compiled is not a refusal: both operands are staged to
 f16 and the attention runs on the f16 path** (correct, and slower at depth).
 
-**A source build (r404, and as before r401) compiles all nine diagonal pairs** -- `f16`, `bf16`, `q8_0`,
-`q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, `f8_e4m3` -- so any KV cache type a consumer picks is read
+**A source build (r433; nine from r404 to r432) compiles seven diagonal pairs** -- `f16`, `bf16`, `q8_0`,
+`q5_1`, `q4_0`, `iq4_nl`, `f8_e4m3` -- so every KV cache type a consumer has a reason to pick is read
 natively.  That is the `ggml/CMakeLists.txt` default: the pair set belongs to the user's `-ctk`/`-ctv`
-choice, not to the packaging.
+choice, not to the packaging.  r433 dropped `q4_1` and `q5_0` **on a measurement, not a size budget**: at
+4.5-6.0 bpw neither earns a pair (`q4_1` carries 11 % more KV than `iq4_nl` for a 34 % higher mean KLD at
+16k depth and no speed difference; `q5_0` is beaten by `q5_1` on size, quality and decode speed), and both
+stay one `-DGGML_CUDA_FA_QUANTS=` away -- `benchmarks/2026-12-05-kv-type-size-speed-quality.md`.
 
 **The published images ship five of them** (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`), pinned by
 `-DGGML_CUDA_FA_QUANTS=` in `.devops/rdna-rocm.Dockerfile`'s build stage.  The reason is the image's own
@@ -186,7 +189,8 @@ the f16-staging fallback, and the dispatcher says so once per type
 `q8_0` (`-ctk q8_0 -ctv q8_0`) and `q5_1` are the fast quantised choices in an image, and `f16`/`bf16` the
 reference ones.
 
-**The fallback is a decode loss that grows with depth, and that is why the source default keeps nine.**
+**The fallback is a decode loss that grows with depth, and that is why the source default keeps a pair for
+every cache type a consumer has a reason to pick.**
 Measured 2026-12-02 (r404, issue #412), 2 x R9700 gfx1201, `-sm tensor`, `ROCm 10.2`, 27B Q4_K_M,
 `llama-bench -p 512 -n 128 -r 2`, the same build with and without `q4_0-q4_0` compiled:
 
@@ -202,8 +206,9 @@ source build that dropped it would be handing a q4_0 user a 22 % decode loss wit
 memory gain either: the f16 staging scratch says the opposite.  Measured on 1 GPU, Qwen3.5-4B Q8_0,
 `-c 65536`, `-ctk/-ctv q4_0`, the compute buffer reads **69.70 MiB** on a build with `q4_0-q4_0` and
 **342.40 MiB** without it (+272.7 MiB, peak VRAM 5.59 against 5.87 GiB).  The compiled pair set itself costs no
-VRAM: the instances sit in the `.so`'s device bundle (401.9 MB at five pairs, 641.0 MB at nine) and load on
-demand.
+VRAM: the instances sit in the `.so`'s device bundle and load on demand: **401.9 MB at five pairs, 641.0 MB at
+nine** (r404), and **505.6 MB at the seven-pair r433 default** (gfx1201-only build).  The pairs r433 dropped
+are the two whose removal costs least: they are the ones a consumer has no measured reason to choose.
 
 Both sets are one flag away, in either direction:
 

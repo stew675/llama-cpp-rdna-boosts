@@ -145,10 +145,10 @@ dispatch tables — consistency only, never behaviour).
 
 **Knobs** `GGML_GLU_INPLACE` (the in-place rule), `GGML_SCHED_EVENTS`/`GGML_SCHED_COPY_EVENT` (per-copy events — **`GGML_SCHED_EVENTS` is RETIRED in the fork tree** (`8b9a7f94c`, the maintainer's D103 ruling: the events are created only at `n_copies > 1`, measured neutral at `n_copies == 1`); this block still carries it until the next re-cut drops it, `WORKLOG.md` 261130.014, `DIAGNOSTIC.md` §2),
 `GGML_META_*` (the Meta backend's cache/segment arms), `LLAMA_SEQPAR*` (sequence-parallel splits), and the
-**build-time** `GGML_CUDA_FA_QUANTS` — this block owns `ggml/CMakeLists.txt`'s default, which is the **nine
-diagonal K/V pairs** `q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3`
-(upstream's set plus `q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`), so a **source build reads every KV cache type a
-consumer can pass to `-ctk`/`-ctv` natively**.  This block also declares the two **RDNA3_0 reproducibility escapes**
+**build-time** `GGML_CUDA_FA_QUANTS` — this block owns `ggml/CMakeLists.txt`'s default, which is the **seven
+diagonal K/V pairs** `q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3`
+(upstream's set plus `q4_0`, `q5_1` and `iq4_nl`), so a **source build reads every KV cache type a consumer
+should pass to `-ctk`/`-ctv` natively**.  This block also declares the two **RDNA3_0 reproducibility escapes**
 (`GGML_HIP_RDNA3_Q5K_DENSE_VDR2`, `GGML_HIP_FA_RDNA3_Q256_REG`, both default OFF; `0001` turns them into compile
 definitions and `0003`/`0004` consume them) — the foundation owns the option list and the feature blocks own the
 choice, so a reader finds the switch and its `#if` one hop apart (`ENVIRONMENT.md` §14, issues #401/#403).  r401 cut this default to five for the image's size budget and
@@ -156,10 +156,18 @@ r404 put it back: a pair that is not compiled costs the **f16-staging fallback**
 measured **-22.4 % decode at d98304** with a q4_0 27B cache (and flat on f16), i.e. a depth-growing loss handed
 to a user whose only mistake was a legitimate quantised cache (issue #412, reported by
 [@En3Tho](https://github.com/En3Tho) on a 2x RX 9070 XT `-sm tensor` 27B shape; `INVARIANTS.md` r404,
-`benchmarks/2026-12-02-issue-412-fa-pair-fallback.md`).  The
+`benchmarks/2026-12-02-issue-412-fa-pair-fallback.md`).  **r433 drops `q4_1` and `q5_0` from that default, on a
+measurement rather than a size budget**: at 4.5-6.0 bpw neither earns its pair — `q4_1` carries 11 % more KV
+than `iq4_nl` for a **34 % higher mean KLD at 16k depth** and no speed difference, and `q5_0` is **beaten by
+`q5_1` on all three axes** (smaller, better quality, 2.4 % faster decode at d98304).  The other four
+(`q4_0`, `q5_1`, `q8_0`, `iq4_nl`) are the ones with a distinct point on the size/quality curve;
+`benchmarks/2026-12-05-kv-type-size-speed-quality.md` carries the tables.  The r404 rule still holds and is
+why the cut stops there: a dropped pair is a depth-growing decode loss for whoever uses it, so the pairs that
+remain are the ones a consumer has a reason to pick.  Both dropped pairs keep every instance TU in the tree
+(one `-DGGML_CUDA_FA_QUANTS=...` restores them).  The
 **container** keeps the five-pair set: it is pinned in `.devops/rdna-rocm.Dockerfile`
 (`FA_QUANTS_IMAGE`), where the arch-library size budget actually lives — `CONTAINERS.md` ->
-"Flash-attention KV-cache quantisation: nine pairs from source, five in the image".  So the divergence is
+"Flash-attention KV-cache quantisation: seven pairs from source, five in the image".  So the divergence is
 packaging, one line each, and `0004` carries the instances and the dispatch.
 
 **Notes** every later block may reference this one; nothing here may reference a later layer.  A KV-cache type, an
@@ -513,10 +521,10 @@ generated instance (`generate_cu_files.py` is mode 755 and part of the tree; a m
 
 **Notes** the FA family is where a shape decision costs the most: the band is only taken where its work gate says it
 pays, the GQA-6 fold is a dedicated kernel copy (re-sync it whenever the tile kernel changes), and a KV pair the
-kernels do not stage must not be reserved for (`--fit`).  **r401 narrows only what the DEFAULT build COMPILES**
-(`GGML_CUDA_FA_QUANTS`, owned by `0000`): every instance TU for the four dropped pairs stays in the tree, so
-`-DGGML_CUDA_FA_QUANTS=...` and `=all` still reach them.  Do not confuse that with the emitted-file prune in
-`TODO` #411, which is not done and is not a build-time win.  Greedy text is a per-device-count reference here.  The
+kernels do not stage must not be reserved for (`--fit`).  **r401 and r433 narrow only what the DEFAULT build
+COMPILES** (`GGML_CUDA_FA_QUANTS`, owned by `0000`): every instance TU for the six pairs they dropped stays in
+the tree, so `-DGGML_CUDA_FA_QUANTS=...` and `=all` still reach them.  Do not confuse that with the emitted-file
+prune in `TODO` #411, which is not done and is not a build-time win.  Greedy text is a per-device-count reference here.  The
 derived kq mask's readers in this block name their slots through `GGML_FA_EXT_SRC_KQ_DERIVED_*` (declared by
 `0000`) — never a literal index, or a later upstream slot silently becomes the mask (D101).  An indexed-bias
 carrying `FLASH_ATTN_EXT` is **declined** by the chooser and runs on upstream's CPU reference: the delivery does
@@ -1238,7 +1246,7 @@ IQ3_S + external shared MTP head shape keeps plain == `draft-mtp` (`176 chars sh
 | 374 | `common/arg.cpp` | every delivery option: one `add_opt()` line plus one handler call into a delivery TU (the `-of`/`--optional-features` tag table included) |
 | 114 | `tools/llama-bench/llama-bench.cpp` | the bench's surface for the delivery's knobs |
 | 19+12 | `tools/cli/README.md`, `tools/completion/README.md` | **generated** from `common/arg.cpp` (`llama-gen-docs`) |
-| 8+2+1 | `docs/speculative.md`, `docs/multi-gpu.md`, `docs/build.md` | upstream docs that mention a delivery option (`docs/build.md`'s `GGML_CUDA_FA_QUANTS` row carries the r401 pair default: `0000` owns the CMake line, this block re-adds the row) |
+| 8+2+1 | `docs/speculative.md`, `docs/multi-gpu.md`, `docs/build.md` | upstream docs that mention a delivery option (`docs/build.md`'s `GGML_CUDA_FA_QUANTS` row carries the r433 pair default: `0000` owns the CMake line, this block re-adds the row) |
 | 127 | `common/preset.cpp`, `common/preset.h` | the router preset reader: the repeated-key admission, the `env` merge and the round trip |
 | 100+1 | `tests/test-preset.cpp`, `tests/CMakeLists.txt` | the preset reader's own test (repeated keys, the per-variable cascade, the round trip, the refusals) |
 | 38+3+1 | `tools/server/server-models.cpp`, `.h`, `server-models-sched.cpp` | `apply_env`: the preset's entries applied to the child's environment (the measure child included) |
