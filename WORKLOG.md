@@ -100,7 +100,10 @@ the release's prefill-logit point is bit-identical.
 existing block, so a consumer's apply order does not change.  The optional artifacts were **not** re-cut (r432 touches
 neither one's files): both still apply strictly on the new tree, so their sha256 is unchanged and only the producing
 trees move -- `0100` alone `12840d042`, `0101` alone `28324352b`, cumulative `f5d2d671f`, all re-derived by
-`validate-set.sh` check 8 and the cumulative tree built by gate 47.
+`validate-set.sh` check 8 and the cumulative tree built by gate 47.  **The container images were built off-host by
+the worker** (`radiance`), and `scripts/build-containers.sh --verify-only` reads `PRESENT` for all six tags
+(`full-rocm-10.2`, `rocm-10.2`, `latest` and their base/release forms), every one of them `sha256:a051ebff34bf`, i.e.
+the moving tags carry THIS release.  Tier 1 CI is green on the tag (both the Validate and Release workflows).
 
 **Gates (this box, gfx1201, ROCm 10.2, unless a box is named).**
 
