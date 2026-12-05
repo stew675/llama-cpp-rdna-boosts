@@ -32,7 +32,7 @@ instead of a full backend sync; batch a CPU split's D2H inputs and sync once), +
 +6 % at `-ncmoe 0` with a draft, text byte-identical in every arm.
 
 **What reproduces here, and what does not.**  The reporter's diagnosis is right and its *shape* is not the one their
-patch names (`INVARIANTS.md` r434 has the table and the pins; gfx1201 / ROCm 10.2.0, 1 x R9700, 2026-12-05):
+patch names (`INVARIANTS.md`'s `no release` entry of this date has the table and the pins; gfx1201 / ROCm 10.2.0, 1 x R9700, 2026-12-05):
 
 1. **The handoff does not reproduce on Linux.**  The same round trip is 28.8 us (DMA) / 32.0 us (kernel) / 27.9 us (no
    transfer) at 4 KiB, so the marginal transfer cost is 0.98 us with DMA and 4.14 us with a kernel copy, and two
@@ -66,8 +66,9 @@ how an arm gets measured there), and the ring's **snapshot-at-issue** contract a
 patch stays Windows-local; if they attach the diff it becomes a `beta/` candidate for those two boxes (never in the
 default apply), not a block.  `wip/CAMPAIGNS.md`'s row and `CONTRIBUTORS.md` are updated, and no `release.json` field
 moves: this entry is documents only.  It was cut on the r432 tree and pushed after the r433 release above (which a
-second host cut from the same r432 base for the KV-type campaign), so its r432-era statements hold and its revision tag
-is `r434`, the next delivery revision, not `r433`.
+second host cut from the same r432 base for the KV-type campaign), so its r432-era statements hold; it claims **no
+revision tag**, because nothing in the delivery moved and a revision number must not be spent on documents.  Its
+engineering record is `INVARIANTS.md`'s `no release` entry of the same date.
 
 **Owed.**  U7 in the campaign (the read direction's shape policy and the contract's interface statement); a reply to
 the reporter with the numbers above and the campaign pointer; and, if they attach the diff, a `beta/` staging pass.

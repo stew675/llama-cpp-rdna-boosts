@@ -2597,7 +2597,7 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
    continue from the chain a previous session left; and read the rung check's `defines`/`envs` counts, not just
    its final OK.
 
-## r434 (2026-12-05, issue #434, `WORKLOG.md` 261205.003) — a small host<->device copy costs what the PLATFORM charges for the handoff, and on Linux that is the destination's host-memory SHAPE; the ring's snapshot-at-issue contract is a scheduler fact nothing in the interface can state
+## no release (2026-12-05, issue #434, `WORKLOG.md` 261205.003) — a small host<->device copy costs what the PLATFORM charges for the handoff, and on Linux that is the destination's host-memory SHAPE; the ring's snapshot-at-issue contract is a scheduler fact nothing in the interface can state
 
 1. **The reporter's number is a platform number, and it does not reproduce here.**  Issue #434 (Windows HIP, TheRock
    10.3, RX 7900 XTX / gfx1100) measures 40-70 us of copy-engine handoff per small copy: one CPU-layer round trip
@@ -2640,4 +2640,4 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
 5. **Zero-byte split inputs are real and currently paid for.**  33 of them in a 32-token `-ncmoe 8` decode
    (~1 per graph on shapes with an empty routing tensor), each a `set_tensor_async` of size 0 into the ring: an
    enqueue of nothing.  They are inert on the compute side (nothing to copy), so skipping them is a safe cleanup; it is
-   NOT a fix for issue #434 (the reporter's `GGML_SCHED_FASTXFER` bit 1) and it is not shipped at r434.
+   NOT a fix for issue #434 (the reporter's `GGML_SCHED_FASTXFER` bit 1) and it is not shipped by this entry.
