@@ -1,0 +1,360 @@
+From ee046485c3ceb8d006ecff98605688dde7ae6e56 Mon Sep 17 00:00:00 2001
+From: radu0120 <radu0120@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:43:33 +0100
+Subject: [PATCH] ggml: zero-copy small host<->device copies for CPU expert
+ layers
+
+With --n-cpu-moe on Windows HIP, every CPU expert layer costs two small
+D2H copies and one H2D copy per token, and each small DMA copy pays
+~40-70 us of copy-engine handoff on top of the stream round trip. A copy
+kernel that reads/writes the pinned host buffer through its device alias
+costs about one kernel launch instead. Both knobs default off.
+
+- GGML_CUDA_ZC (ggml-cuda.cu): bit 1 = D2H into a registered pinned host
+  buffer by kernel (get_tensor, get_tensor_async); bit 2 = H2D keeps the
+  async-input ring snapshot but launches the copy kernel at once on the
+  compute stream. GGML_CUDA_ZC_MAX caps the size (default 1 MiB).
+- GGML_SCHED_FASTXFER (ggml-backend.cpp): bit 1 = skip 0-byte inputs;
+  bit 2 = fence async host-read inputs with an event instead of a full
+  backend sync; bit 4 = batch a CPU split's D2H inputs, sync once.
+
+Qwen4-35B-A3B IQ4_XS, RX 7900 XTX, GGML_MOE_HOST_OFFLOAD=0,
+GGML_CUDA_ZC=3 GGML_SCHED_FASTXFER=7, greedy output identical:
+32k o3 89 -> 97-99 t/s, 32k o0 MTP n1 122 -> 129, 262k o7 MTP n1 ~97.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend.cpp       |  79 ++++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu | 108 +++++++++++++++++++++++++++++++-
+ 2 files changed, 183 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 4db1ac30d..e49d65baa 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1701,6 +1701,13 @@ struct ggml_backend_sched {
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    // GGML_SCHED_FASTXFER bit 2: an async H2D from host memory is fenced by an event instead of a host
++    // synchronize; the fence is waited before the host next writes host memory (a CPU split, a host-weight
++    // pass) and before compute_splits returns to the caller.
++    ggml_backend_event_t hr_fence      [GGML_SCHED_MAX_BACKENDS];
++    bool                 hr_fence_tried[GGML_SCHED_MAX_BACKENDS];
++    bool                 hr_pending    [GGML_SCHED_MAX_BACKENDS];
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -3538,6 +3545,18 @@ static bool sched_shared_copy_event(void) {
+     return shared;
+ }
+ 
++// GGML_SCHED_FASTXFER bitmask (default 0 = upstream behaviour):
++//   1 = skip a 0-byte split input (it forced a full stream sync to copy nothing)
++//   2 = fence an async host->device input copy with an event instead of synchronizing the split backend
++//   4 = batch device->host inputs of a CPU split: queue get_tensor_async on the source stream, sync once
++static int sched_fastxfer(void) {
++    static const int v = [] {
++        const char * e = GGML_ENV_STR("GGML_SCHED_FASTXFER");
++        return e != nullptr ? atoi(e) : 0;
++    }();
++    return v;
++}
++
+ static bool sched_sync_graph_inputs(void) {
+     static const bool enabled = [] {
+         const char * e = GGML_ENV_STR("GGML_SCHED_SYNC_GRAPH_INPUTS");
+@@ -3576,6 +3595,8 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+ // Per-scheduler state for the copy helper below (the ids readback cache: consecutive
+ // expert inputs of one split, e.g. a merged gate/up pair, share the routing ids).
+ struct ggml_backend_sched_copy_state {
++    ggml_backend_t d2h[4] = {nullptr, nullptr, nullptr, nullptr}; // FASTXFER 4: source backends with queued D2H
++    int n_d2h = 0;
+     ggml_tensor * prev_ids_tensor = nullptr;
+     std::vector<int32_t> ids;
+     std::vector<ggml_bitset_t> used_ids;
+@@ -3604,6 +3625,16 @@ static ggml_backend_event_t ggml_backend_sched_next_copy_event(ggml_backend_sche
+     return ev;
+ }
+ 
++// GGML_SCHED_FASTXFER bit 2: wait for every outstanding host-read fence
++static void sched_hr_fence_flush(ggml_backend_sched_t sched) {
++    for (int b = 0; b < sched->n_backends; b++) {
++        if (sched->hr_pending[b]) {
++            ggml_backend_event_synchronize(sched->hr_fence[b]);
++            sched->hr_pending[b] = false;
++        }
++    }
++}
++
+ // returns true if the copy is reading asynchronously from host memory; the caller must then synchronize the
+ // split backend before that host memory is reused (upstream 62d6c8cb3, D103)
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input, ggml_backend_sched_copy_state & st) {
+@@ -3612,6 +3643,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+ 
++    if ((sched_fastxfer() & 1) && ggml_nbytes(input) == 0) {
++        return false;
++    }
++
+     // read before the previous split, wait for the copy only
+     if (split == &sched->splits[sched->prefetch_split]) {
+         for (int i = 0; i < sched->n_prefetched; i++) {
+@@ -3981,6 +4016,18 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+             // re-records the shared event and re-binds this wait to it, so independent copies serialize
+             // against each other.  With an event per copy nothing is ever re-bound.  A backend without
+             // events (CPU, the meta backend) keeps the old path.
++            if ((sched_fastxfer() & 4) && st.n_d2h < 4 && input_backend != split_backend &&
++                ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
++                input_cpy->buffer != NULL && ggml_backend_buffer_is_host(input_cpy->buffer) &&
++                input_buf != NULL && !ggml_backend_buffer_is_host(input_buf) &&
++                input_backend->iface.get_tensor_async != NULL) {
++                // stream-ordered after the kernels that produce it; the caller synchronizes each source once
++                ggml_backend_tensor_get_async(input_backend, input, input_cpy->data, 0, ggml_nbytes(input));
++                bool seen = false;
++                for (int i = 0; i < st.n_d2h; i++) { seen |= st.d2h[i] == input_backend; }
++                if (!seen) { st.d2h[st.n_d2h++] = input_backend; }
++                return false;
++            }
+             bool copied = false;
+             const int input_backend_id = ggml_backend_sched_backend_id(sched, input_backend);
+             if (!sched_shared_copy_event() && input_backend_id >= 0 && split_backend->iface.cpy_tensor_async_nowait != NULL &&
+@@ -4319,6 +4366,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+         // copy the input tensors to the split backend
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
++        if ((sched_fastxfer() & 2) &&
++            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            sched_hr_fence_flush(sched);   // a CPU split writes host memory an in-flight H2D may still read
++        }
+         bool host_read_pending = false;
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id];
+@@ -4326,9 +4377,29 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input, st);
+             }
+         }
++        if (st.n_d2h > 0) {
++            for (int i = 0; i < st.n_d2h; i++) {
++                ggml_backend_synchronize(st.d2h[i]);
++            }
++            st.n_d2h = 0;
++        }
+         // the host data of async copies can be overwritten by later splits or by the user after this function returns
+         if (host_read_pending) {
+-            ggml_backend_synchronize(split_backend);
++            bool fenced = false;
++            if (sched_fastxfer() & 2) {
++                if (!sched->hr_fence_tried[split_backend_id]) {
++                    sched->hr_fence_tried[split_backend_id] = true;
++                    sched->hr_fence[split_backend_id] = ggml_backend_event_new(ggml_backend_get_device(split_backend));
++                }
++                if (sched->hr_fence[split_backend_id] != NULL) {
++                    ggml_backend_event_record(sched->hr_fence[split_backend_id], split_backend);
++                    sched->hr_pending[split_backend_id] = true;
++                    fenced = true;
++                }
++            }
++            if (!fenced) {
++                ggml_backend_synchronize(split_backend);
++            }
+         }
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+@@ -4338,6 +4409,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             // D10: upstream's "do not upload an input that is not read" now gates the host-weight pass too,
+             // so the host-expert staging runs only for a weight the graph actually reads.
+             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
++                sched_hr_fence_flush(sched);
+                 ggml_backend_sched_copy_input(sched, split, input, st);
+             }
+         }
+@@ -4643,6 +4715,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+             ggml_backend_event_free(sched->events[b][c]);
+         }
+         ggml_backend_event_free(sched->prefetch_events[b]);
++        ggml_backend_event_free(sched->hr_fence[b]);
+         for (int e = 0; e < GGML_SCHED_COPY_EVENTS; e++) {
+             ggml_backend_event_free(sched->copy_events[b][e]);
+         }
+@@ -4766,7 +4839,9 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+ 
+     // wip/moe-expert-cache: the routed expert tables read the cache arena, so no calibration pass is
+     // needed here.
+-    return ggml_backend_sched_compute_splits(sched);
++    const enum ggml_status status = ggml_backend_sched_compute_splits(sched);
++    sched_hr_fence_flush(sched);   // the caller may overwrite its host inputs once this returns
++    return status;
+ }
+ 
+ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8e3cda41d..84dc67aa4 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2202,6 +2202,83 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
++// GGML_CUDA_ZC (bitmask, default 0): small copies between device memory and a pinned ggml host buffer
++// (ROCm_Host / CUDA_Host) are done by a copy KERNEL that reads/writes the host memory through its device alias,
++// instead of a DMA-engine copy.  On Windows HIP a small DMA copy costs ~40-70 us of engine handoff on top of the
++// kernel round trip; a zero-copy kernel costs about one kernel launch (xfer bench: CPU-layer round trip 331 us
++// DMA vs 245 us zero-copy vs 232 us with no transfer at all).
++//   1 = device -> host (a CPU split's inputs: get_tensor and get_tensor_async)
++//   2 = host -> device (set_tensor_async: still snapshotted into the ring, but copied at once on the compute stream)
++// GGML_CUDA_ZC_MAX = the largest copy done this way (bytes, default 1 MiB).
++static int ggml_cuda_zc_mode() {
++    static const int v = [] { const char * e = getenv("GGML_CUDA_ZC"); return e ? atoi(e) : 0; }();
++    return v;
++}
++static size_t ggml_cuda_zc_max() {
++    static const size_t v = [] { const char * e = getenv("GGML_CUDA_ZC_MAX"); return e ? (size_t) atoll(e) : (size_t) (1u << 20); }();
++    return v;
++}
++struct ggml_cuda_zc_range { char * host; char * dev; size_t size; };
++static std::mutex                      g_zc_mtx;
++static std::vector<ggml_cuda_zc_range> g_zc_ranges;
++static void ggml_cuda_zc_register(void * host, size_t size) {
++    if (ggml_cuda_zc_mode() == 0 || host == nullptr) {
++        return;
++    }
++    void * dev = nullptr;
++    if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess || dev == nullptr) {
++        (void) cudaGetLastError();
++        return;
++    }
++    std::lock_guard<std::mutex> lock(g_zc_mtx);
++    g_zc_ranges.push_back({ (char *) host, (char *) dev, size });
++}
++static void ggml_cuda_zc_unregister(void * host) {
++    std::lock_guard<std::mutex> lock(g_zc_mtx);
++    for (size_t i = 0; i < g_zc_ranges.size(); i++) {
++        if (g_zc_ranges[i].host == (char *) host) {
++            g_zc_ranges.erase(g_zc_ranges.begin() + i);
++            return;
++        }
++    }
++}
++// the device alias of [ptr, ptr+size) when it lies inside one registered pinned buffer, else nullptr
++static char * ggml_cuda_zc_dev(const void * ptr, size_t size, int bit) {
++    if (!(ggml_cuda_zc_mode() & bit) || size == 0 || size > ggml_cuda_zc_max()) {
++        return nullptr;
++    }
++    const char * p = (const char *) ptr;
++    std::lock_guard<std::mutex> lock(g_zc_mtx);
++    for (const auto & r : g_zc_ranges) {
++        if (p >= r.host && p + size <= r.host + r.size) {
++            return r.dev + (p - r.host);
++        }
++    }
++    return nullptr;
++}
++static __global__ void ggml_cuda_zc_copy_kernel(char * __restrict__ d, const char * __restrict__ s, size_t n) {
++    const size_t stride = (size_t) gridDim.x * blockDim.x;
++    if ((((uintptr_t) d) | ((uintptr_t) s) | n) % 16 == 0) {
++        for (size_t k = 16 * ((size_t) blockIdx.x * blockDim.x + threadIdx.x); k < n; k += 16 * stride) {
++            *(int4 *) (d + k) = *(const int4 *) (s + k);
++        }
++    } else {
++        for (size_t k = (size_t) blockIdx.x * blockDim.x + threadIdx.x; k < n; k += stride) {
++            d[k] = s[k];
++        }
++    }
++}
++static void ggml_cuda_zc_copy(void * dst, const void * src, size_t n, cudaStream_t stream) {
++    const unsigned int nb = (unsigned int) std::min<size_t>(64, std::max<size_t>(1, (n + 4095) / 4096));
++    ggml_cuda_zc_copy_kernel<<<nb, 256, 0, stream>>>((char *) dst, (const char *) src, n);
++    CUDA_CHECK(cudaGetLastError());
++    static int logged = 0;
++    if (logged++ == 0) {
++        GGML_LOG_INFO("%s: zero-copy small host<->device copies on (GGML_CUDA_ZC=%d, max %zu B)\n", __func__,
++                      ggml_cuda_zc_mode(), ggml_cuda_zc_max());
++    }
++}
++
+ // GGML_CUDA_ASYNC_INPUT=1: graph inputs (small host -> device writes into a compute buffer) are staged through a
+ // per-device pinned ring and copied asynchronously on cudaStreamPerThread (the stream the synchronous path uses, so a
+ // later get_tensor stays ordered after it); an event is recorded per copy and the next graph makes its compute stream
+@@ -2473,7 +2550,7 @@ static void ggml_cuda_async_input_drain(int device) {
+     }
+ }
+ 
+-static bool ggml_cuda_async_input_set(int device, void * dst, const void * src, size_t size) {
++static bool ggml_cuda_async_input_set(int device, void * dst, const void * src, size_t size, cudaStream_t now = nullptr) {
+     ggml_cuda_async_input_dev & d = g_async_input[device];
+     std::lock_guard<std::mutex> lock(d.mtx);
+     ggml_cuda_async_input_origin & o = ggml_cuda_async_input_origin_locked(d, device);
+@@ -2509,6 +2586,20 @@ static bool ggml_cuda_async_input_set(int device, void * dst, const void * src,
+     char * slot = d.ring + d.head;
+     d.head += need;
+     memcpy(slot, src, size);
++    if (now != nullptr && d.ring_dev != nullptr) {
++        // GGML_CUDA_ZC & 2: unless a queued upload targets the same bytes (then keep the queue order)
++        char * const dc = (char *) dst;
++        bool overlap = false;
++        for (const auto & kv : d.origins) {
++            for (const auto & e : kv.second.q) {
++                overlap |= dc < e.dst + e.size && e.dst < dc + size;
++            }
++        }
++        if (!overlap) {
++            ggml_cuda_zc_copy(dc, d.ring_dev + (slot - d.ring), size, now);
++            return true;
++        }
++    }
+     if (d.ring_dev != nullptr && size <= 0xffffffffu) {
+         char * const dc = (char *) dst;
+         for (const auto & e : o.q) {
+@@ -2744,6 +2835,11 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+         }
+         return;
+     }
++    if (char * hd = ggml_cuda_zc_dev(data, size, 1)) {
++        ggml_cuda_zc_copy(hd, (const char *) tensor->data + offset, size, cudaStreamPerThread);
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++        return;
++    }
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+@@ -7567,6 +7663,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+ }
+ 
+ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
++    ggml_cuda_zc_unregister(buffer->context);
+     CUDA_CHECK(cudaFreeHost(buffer->context));
+ }
+ 
+@@ -7616,6 +7713,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
+     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+     buffer->buft = buft;
+     buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
++    ggml_cuda_zc_register(ptr, size);
+ 
+     return buffer;
+ }
+@@ -10097,7 +10195,8 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+         // the ring is per device, and the meta (tensor-split) backend forwards set_tensor_async per child,
+         // so do not assume the caller left this backend's device current
+         ggml_cuda_set_device(cuda_ctx->device);
+-        if (ggml_cuda_async_input_set(cuda_ctx->device, (char *) tensor->data + offset, data, size)) {
++        if (ggml_cuda_async_input_set(cuda_ctx->device, (char *) tensor->data + offset, data, size,
++                                      (ggml_cuda_zc_mode() & 2) && size <= ggml_cuda_zc_max() ? cuda_ctx->stream() : nullptr)) {
+             return;
+         }
+     }
+@@ -10154,6 +10253,11 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+     GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft) && "unsupported buffer type");
+     ggml_cuda_async_input_drain(cuda_ctx->device);
+ 
++    if (char * hd = ggml_cuda_zc_dev(data, size, 1)) {
++        ggml_cuda_set_device(cuda_ctx->device);
++        ggml_cuda_zc_copy(hd, (const char *) tensor->data + offset, size, cuda_ctx->stream());
++        return;
++    }
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 

@@ -17,6 +17,49 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261205.004 (no release) -- `host-memory-unification` U1: the loader's async UPLOAD is what costs a staged decode 28 %, not the shape of its pages; and issue #434's diff is staged as a `beta/` candidate
+
+**The campaign's deciding experiment was built and answered.**  The r421 seed arm (`LLAMA_LOAD_ANON_MLOCK`, block
+`0012`) changed two things at once — the loader's staging pages *and* it dropped the async-upload ring — and the
+record credited the pages.  U1 separates them: a `ROCm_HostOwned` host buffer type (anon `mmap` + `MADV_HUGEPAGE` +
+`mlock` + `cudaHostRegister(Portable|Mapped)`, per device, POSIX only, no-UVA-alias refused) exposed through one policy
+entry point (`ggml_backend_dev_host_buffer_type_shape()` / `_owned()`), and a `LLAMA_LOAD_RING` diagnostic arm in the
+loader with eight values (`off`/`pool`/`owned`/`pageable`/`sync`/`syncstream`/`bounced`/`spare`) so the candidate
+mechanisms could be told apart.  Measured on the dense 27B at 63 015 tokens with the staged window, one arm per
+process, text `sha=b9fb42a81e6f` in every arm:
+
+* `-lm none` (buffered): driver pool 10.8, pageable 10.8, **owned 10.9**, owned with 64 MiB slots 10.8 — and **15.1**
+  with blocking per-chunk uploads, with no ring, and with a ring built and freed unused.  So there the trigger is the
+  asynchronous submission itself, on any pages.
+* `-lm dio` (O_DIRECT): driver pool **10.9**, pageable **13.1**, **owned 15.1** (= the no-ring and `mmap` rates), and
+  `mmap` 15.1.  So there the shape IS a second axis and U1's thesis holds.
+* The separating variable is the **slot page's provenance**: `dio` + owned + a userspace `memcpy` into the slot (so
+  the CPU wrote the pages the DMA reads) reads **12.2** against 15.1 when `O_DIRECT` let the device write them.  A
+  buffered `pread` makes the kernel write every slot page, which is why `-lm none` saturates.
+* Load wall time (`dio`, 17.5 GB, 3 runs each): owned **3.30 s**, pool 3.33, pageable 3.88, blocking 3.89, no ring
+  4.35, `mmap` 1.91.  The async ring is worth ~0.6-1.05 s and the owned shape keeps all of it.
+* Resident control (no window): async ring 27.6, no ring 27.7 — the penalty needs the staged window, which reproduces
+  the archive's stage-off 2x2 and means today's defaults are in the right state by construction.
+
+Record: `wip/host-memory-unification/PROGRESS.md` 261205.001 (the full arm table, the load times and what is owed);
+the campaign README's §0 attribution and §5 done-criteria are corrected there and in `INVARIANTS.md`'s `no release`
+entry of this date; `wip/CAMPAIGNS.md`'s row is updated.  The wip tree is the fork branch `wip/host-mem-own-ring`
+(committed, not pushed); the delivery repo's work is on branch `wip/host-memory-unification`.
+
+**Issue #434's diff, staged.**  The reporter attached the 183-line two-knob patch; it **applied unchanged** to the
+r433 tree (it was cut against r421 `f06ae95`), **builds**, and reads one greedy text at both ends of the knob range,
+so it is now `beta/cpu-expert-zero-copy/` — their `From:` line and their `Co-authored-by:` intact (their
+`kv-stage-linux-guard` suggestion needs no candidate: the delivery has had that guard since the issue #426 fix) —
+with a `BETA-TESTING.md` arm ladder that says what the beta has to measure (no single knob carries the win; the pair
+is the arm; a Linux rate is a neutrality check, never a win).  Their follow-up comment's own numbers are recorded in
+the candidate's README and in the `CONTRIBUTORS.md` row.
+
+**Nothing ships.**  No `patches/` change, no `release.json` field, no revision tag (this is the delivery's records and
+its `beta/` staging area only).  The promotion candidate the campaign now owns is narrow — a block-`0012` amendment
+enabling `LLAMA_LOAD_RING=owned` for the windowed `-lm dio` path, worth ~1 s of load at the same decode rate — and a
+new block or a block amendment is the maintainer's decision, so it is asked, not taken.
+
+
 
 
 ## 261205.004 (r434) -- issue #435: the GTT store's fit check counted the FILE, so a Qwen4 split's on-demand PLE shard refused a 30 GiB APU; and `MOE_EXPERT_GTT=0` now removes the store's brakes
