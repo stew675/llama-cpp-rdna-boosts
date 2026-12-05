@@ -7,6 +7,35 @@ its own fork branch (see *Branches* below).
 Revision track: `-wip`, its own (`AGENTS.md` → *Revisions*).  A delivery revision is only taken when this lands in
 `patches/`, which is a block decision and is asked, never assumed.
 
+## 261205.003 (r434-wip) — issue #434's follow-up: a real `-ncmoe 0` gains **+4.0 %** (not +6.5 %), the gain scales with hosted layers, and a qwen4 `-ncmoe 0` arm is **not** a zero-host-traffic arm — the PLE gather is the floor
+
+The reporter retracted his own bisect: his launcher re-sized the expert offload at spawn and overrode `--n-cpu-moe`, so
+the arms he reported as `-ncmoe 0` ran at **5** (MTP) and **2** (no MTP).  At a real 0, with the launched argv checked
+per arm and one greedy hash across all 17 runs: the two-knob pair gains **+4.0 % warm** (144.0 -> 149.7 t/s, two
+all-off passes within 0.6 t/s) and **+3.5 %** without MTP; single knobs are flat (`ZC=1` +0.9 % is the only one above
+his noise); and the gain **scales with the hosted layers — +4.0 % / ~+6.5 % / ~+11 % at `-ncmoe` 0 / 2 / 5**.  He
+withdraws the MTP-vs-no-MTP inference, so `README.md` §8's "one open question" is now answered in the direction of the
+confound §8 itself named, and the commit message's `122 -> 129` is unverified.
+
+**Why zero hosted experts is still not zero host traffic (the campaign's own angle, and it fits better than "a second
+mechanism").**  A qwen4 model reads its `per_layer_token_embd` (**PLE** / Engram) table **on demand from host memory**,
+and decode steps keep the per-row path — `gate-ple-advise-once.sh`'s default arm exists precisely because a box that
+serves that table from VRAM makes the arm vacuous.  So the reporter's `-ncmoe 0` arm still pays a per-token host read
+whose gathered rows must reach the device: a **constant floor** under the per-hosted-layer **slope**.  That is the same
+mechanism this campaign's §8 wedge is about (the host-memory *shape*, and the D2H read direction that has no policy at
+all today — U7), and it makes the residual a *placement* question rather than a new patch: repeat the A/B with
+`-ot per_layer_token_embd.weight=ROCm0` (if the +4 % collapses, it is the PLE host read), or run the pair at
+`-ncmoe 0` on a plain MoE with no PLE table as the negative control.  Neither arm has been run yet — it is owed, and it
+is cheap.
+
+**What this changes here: nothing technical, and one pin.**  The next rung order is unchanged (the `dio`+off baseline
+distribution, the quantised ~65 us decode wait, the other boxes, and the PLE discriminator above, which is now the
+cheapest open question in the campaign).  The pin: on any hosted-expert shape **pin `-ncmoe` and echo the launched argv
+per arm** — a launcher, a router preset or `--fit`'s auto-sizing is a placement variable.  Records corrected in the same
+change: `CONTRIBUTORS.md`'s @Radu0120 row (which also still claimed the diff was not staged), `README.md` §8 and §4, the
+beta candidate's `README.md`/`BETA-TESTING.md` (they gain the PLE control arm), `INVARIANTS.md`'s issue-#434 entry
+(item 6) and `WORKLOG.md` 261205.007.
+
 ## 261205.002 (r434-wip) — the pair is a DISTRIBUTION, not a pair: under a buffered read the lever is the ASYNC SUBMISSION (not the slot page's provenance), every driver-level probe is identical, and only the small latency-bound decode kernels move
 
 Two jobs in this pass: name the mechanism on the "cleanest pair this campaign has produced" (`-lm dio` +

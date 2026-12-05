@@ -17,6 +17,36 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261205.007 (no release) -- issue #434's reporter retracts his own `-ncmoe 0` arms (a launcher re-sized the placement), so the residual is +4.0 % at a real zero and the likely carrier is the qwen4 PLE host gather
+
+**What changed in the external record.**  @Radu0120's follow-up comment (same issue) corrects his bisect: the harness
+that launched his arms re-sized the expert offload at spawn and overrode `--n-cpu-moe`, so the MTP arms ran at
+**`-ncmoe 5`** and the two no-MTP arms at **2** — not 0.  Re-run at a real 0 (he checked the launched argv for every
+arm; one greedy hash across all 17 runs, MTP accepting 675/823 drafts in each MTP arm): the two-knob pair gains
+**+4.0 % warm** (144.0 -> 149.7 t/s, two all-off passes agreeing to within 0.6) and **+3.5 %** without MTP; single knobs
+stay flat (`ZC=1` +0.9 % is the only one above his noise); and the gain **scales with the hosted layers, +4.0 % / ~+6.5 %
+/ ~+11 % at 0 / 2 / 5**.  He withdraws the MTP-vs-no-MTP inference (that was the placement difference, not speculation)
+and marks the commit message's `122 -> 129` unverified, since it came through the same harness.
+
+**The campaign's user-supplied angle: the PLE gather is why zero hosted experts is still not zero host traffic.**  On
+qwen4exp/qwen4moe the `per_layer_token_embd` (PLE / Engram) table is read **on demand from a host-resident table**, and
+decode steps keep the per-row path (`gate-ple-advise-once.sh`'s default arm exists precisely because a box that serves
+that table from VRAM is a *vacuous* arm).  So a qwen4 arm at `-ncmoe 0` still pays a per-token host read whose gathered
+rows must reach the device — a constant floor under the per-hosted-layer slope, which is a better fit to his numbers
+than "a second mechanism", and which the campaign's §8 wedge (host-memory SHAPE, and the D2H read direction it has no
+policy for) is already the right owner of.  It is cheap to discriminate and it is a **placement** change, not a new
+patch: `-ot per_layer_token_embd.weight=ROCm0` on the reporter's box, or the same pair at `-ncmoe 0` on a plain MoE with
+no PLE table as the negative control.
+
+**What it costs the delivery: nothing, and one pin.**  Five sites quoted the superseded numbers and are corrected in the
+same change (`CONTRIBUTORS.md`'s @Radu0120 row — which also still said the diff was "not staged"; it is,
+`beta/cpu-expert-zero-copy/` — the campaign README §8 and its pins, and the candidate's `README.md` +
+`BETA-TESTING.md`, which gains the PLE control arm and the instruction to echo the launched argv).  The pin for every
+future hosted-expert arm: **pin `-ncmoe` and print the launched argv**, because a launcher, a router preset or
+`--fit`'s auto-sizing is a placement variable that can move a comparison without touching the flags you set.  The
+candidate's patch bytes are unchanged, so it is not re-cut and no gate is re-run; `INVARIANTS.md`'s `no release` entry
+for issue #434 gains the fact as item 6.  **Nothing ships: no `patches/` byte, no `release.json` field, no tag.**
+
 ## 261205.006 (no release) -- `host-memory-unification`: the U1 pair is a DISTRIBUTION, not a pair; the buffered lever is the ASYNC SUBMIT (not page provenance); every driver-level probe is identical and only the small decode kernels move
 
 **The campaign's first conclusion does not survive its own instrument, and the correction is measured.**  Re-running
@@ -241,7 +271,9 @@ DMA copies, 245 us with the copies done by a KERNEL through a pinned host range'
 transfer at all.  Their patch is two opt-in knobs, 183 lines over two files: `GGML_CUDA_ZC` (small copies through the
 alias as a kernel) and `GGML_SCHED_FASTXFER` (skip 0-byte split inputs; fence async host-read inputs with an event
 instead of a full backend sync; batch a CPU split's D2H inputs and sync once), +9 % decode at `-ncmoe 3` on 32k and
-+6 % at `-ncmoe 0` with a draft, text byte-identical in every arm.
++6 % at `-ncmoe 0` with a draft, text byte-identical in every arm.  *(The `-ncmoe` figures in this paragraph are
+**superseded** by the reporter's follow-up comment, `261205.007`: his launcher had re-sized the expert offload, so the
+arms he believed were at 0 ran at 5 and 2, and at a real 0 the pair gains +4.0 %.)*
 
 **What reproduces here, and what does not.**  The reporter's diagnosis is right and its *shape* is not the one their
 patch names (`INVARIANTS.md`'s `no release` entry of this date has the table and the pins; gfx1201 / ROCm 10.2.0, 1 x R9700, 2026-12-05):

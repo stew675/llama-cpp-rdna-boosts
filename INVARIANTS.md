@@ -2641,6 +2641,19 @@ The evidence is `benchmarks/2026-12-05-kv-type-size-speed-quality.md`; the decis
    (~1 per graph on shapes with an empty routing tensor), each a `set_tensor_async` of size 0 into the ring: an
    enqueue of nothing.  They are inert on the compute side (nothing to copy), so skipping them is a safe cleanup; it is
    NOT a fix for issue #434 (the reporter's `GGML_SCHED_FASTXFER` bit 1) and it is not shipped by this entry.
+6. **A `-ncmoe 0` arm on a qwen4 model is not a zero-host-traffic arm, and the reporter's own `-ncmoe 0` numbers were
+   never at 0.**  Two facts, both needed before anyone explains the residual: (a) his launcher re-sized the expert
+   offload at spawn and overrode `--n-cpu-moe`, so the arms he reported as `-ncmoe 0` ran at **5** (MTP) and **2**
+   (no MTP) — at a real 0 the two-knob pair gains **+4.0 % warm** (144.0 -> 149.7, +3.5 % without MTP), single knobs
+   are flat, and the gain scales with the hosted layers (+4.0 / ~+6.5 / ~+11 % at 0 / 2 / 5), which supersedes the
+   `+9 % at -ncmoe 3 / +6 % at -ncmoe 0` of items 1-2 and withdraws the MTP-vs-no-MTP reading; (b) on
+   qwen4exp/qwen4moe the `per_layer_token_embd` (PLE / Engram) table is read **on demand from a host-resident table**
+   and decode steps keep the per-row path (`scripts/gate-ple-advise-once.sh`'s default arm exists because a box that
+   serves that table from VRAM is a vacuous arm), so a qwen4 arm at `-ncmoe 0` still pays a per-token host read whose
+   gathered rows must reach the device.  That is the leading candidate for the +4 % floor and it is a *placement*
+   question: `-ot per_layer_token_embd.weight=ROCm0` on the same A/B, or the pair repeated at `-ncmoe 0` on a plain MoE
+   with no PLE table as the negative control.  Rule: **pin `-ncmoe` and echo the launched argv for every hosted-expert
+   arm** — a launcher, a router preset or `--fit`'s auto-sizing is a placement variable (`WORKLOG.md` 261205.007).
 
 ## r434 (2026-12-05, GitHub issue #435, release r434, `WORKLOG.md` 261205.004) — a memory-fit check compares what the load makes RESIDENT, not what the FILE holds; and a kill switch that is read after a refusal cannot avoid it
 

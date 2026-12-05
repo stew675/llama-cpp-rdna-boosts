@@ -29,11 +29,22 @@ Two opt-in bitmask knobs, **both default 0 = upstream behaviour** (so a default 
   `compute_splits` returns; bit 4 batches a CPU split's D2H inputs (`get_tensor_async` per input, one sync each).
 
 The author's Windows HIP measurement (RX 7900 XTX, Qwen4-35B-A3B UD-IQ4_XS, `--n-cpu-moe`, greedy, identical output
-hash in every arm, MTP accepting 671/828 drafts in every MTP arm): **no single knob explains the gain** (each lands
-within ±3 % of off, the same as the run-to-run spread), **the pair is super-additive at about +11 % warm** (`ZC=3
-FASTXFER=7` 115.6 against 104.2 averaged over two passes, the repeat held), and it is still +6.5 % **without**
-speculation.  Their reading is two serial per-token stalls — the copy-engine handoff on the copy itself, and the
-full backend drain around it — of which removing either one leaves the other on the critical path.
+hash in every arm, MTP accepting 675/823 drafts in every MTP arm).  **Read every number placement-indexed, and pin
+`-ncmoe` when you repeat it**: their first pass was launched by a harness that re-sized the expert offload at spawn and
+overrode `--n-cpu-moe` (the MTP arms ran at 5, the no-MTP ones at 2).  At a real placement, in his own second pass:
+**no single knob explains the gain** (`ZC=1` +0.9 % is the only one above his ~0.6 t/s noise, `FASTXFER` bits flat),
+**only the pair moves** (`ZC=3 FASTXFER=7`), and **the gain scales with the hosted layers: +4.0 % at `-ncmoe 0`
+(144.0 -> 149.7 warm), ~+6.5 % at 2, ~+11 % at 5** — the earlier "+6.5 % without speculation" compared two different
+placements and is withdrawn by its author.  His reading is two serial per-token stalls — the copy-engine handoff on
+the copy itself, and the full backend drain around it — of which removing either one leaves the other on the critical
+path; he has since dropped the MTP/logits-readback argument that used to support it.
+
+**Why a `-ncmoe 0` arm still gains, and what to test first.**  A qwen4 model is never a zero-host-traffic model: its
+`per_layer_token_embd` (PLE / Engram) table is read **on demand from a host-resident table** and every decode step
+gathers rows from it, so `-ncmoe 0` removes the *expert* traffic and leaves the PLE read in place.  That is the leading
+candidate for the +4 % floor, and the cheap discriminator is a placement change rather than a new patch: repeat the
+A/B with the table on the device (`-ot per_layer_token_embd.weight=ROCm0`) — if the gain collapses, it is the PLE host
+read — or run the same pair at `-ncmoe 0` on a plain MoE with no PLE table as the negative control.
 
 ## Why it is not in `patches/` (read before testing)
 

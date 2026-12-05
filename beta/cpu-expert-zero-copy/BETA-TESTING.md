@@ -62,10 +62,21 @@ author's own single-knob arms move by the same ±3 % as the run-to-run spread, s
 Shapes to run, in this order (the first two are the author's):
 
 1. `--n-cpu-moe 3` (a host layer to feed), 32k context.
-2. `-ncmoe 0` **with** a draft (`--spec-type draft-mtp --spec-draft-n-max 1`) — the author's residual: this arm
-   gained +6.5 % before any speculation was involved and nobody has explained which copies carry it.
+2. `-ncmoe 0` **with** a draft (`--spec-type draft-mtp --spec-draft-n-max 1`) — the author's residual.  Expect about
+   **+4.0 %**, not the +6.5 % an earlier revision of this file quoted: that figure came from an arm his harness had
+   actually launched at `-ncmoe 2` (see the note below).  At a real 0 the pair still gains, and the author has not
+   traced which copies carry it.
 3. The same two with `GGML_MOE_HOST_OFFLOAD=0 MOE_EXPERT_CACHE_MIB=0` if the host-expert tier would otherwise
    serve the fills (that is how the author isolated the CPU split).
+4. **The PLE control** (add it if you have the time — it is the cheapest explanation of item 2): repeat the pair at
+   `-ncmoe 0` with the per-layer embedding table on the device, `-ot per_layer_token_embd.weight=ROCm0`.  A qwen4 model
+   reads that table from host memory every decode step whatever the expert placement is, so if the pair's gain
+   collapses in this arm the residual is the PLE host read and the patch's own story is complete.
+
+**Pin the placement, and print it.**  A launcher, a router preset or an auto-sizer can re-size `--n-cpu-moe` at spawn:
+that is exactly how the author's first `-ncmoe 0` pass came to run at 5 and 2, which cost a whole comparison.  Echo the
+**launched argv** for every arm, quote the **warm** run (his cold-vs-warm spread is ~7 t/s while two all-off passes
+agreed to within 0.6), and state your `-ncmoe` next to every rate you report.
 
 **Report, per arm:** decode t/s (two runs), the greedy text hash, and any `-lv 4` census lines the patch prints
 (`zero-copy small host<->device copies on (GGML_CUDA_ZC=…, max … B)`; `device ring: batched graph-input uploads on`).

@@ -155,6 +155,13 @@ separate (`dio`+owned 6/8 against `dio`+bounced 4/7 is *not* a difference; `dio`
 is).  Six runs is the floor for a claim; a pair of single runs is how `261205.001`'s withdrawn provenance reading
 was produced.
 
+**On a hosted-expert (`-ncmoe`) shape, pin the placement and print it.**  Echo the launched argv per arm: a launcher,
+a router preset or `--fit`'s auto-sizing can re-size the expert offload at spawn, and an arm that "ran at `-ncmoe 0`"
+without that check is how issue #434's reporter lost a whole comparison (his `-ncmoe 0` arms were at 5 and 2;
+`PROGRESS.md` 261205.002, README §8).  And on a qwen4exp/qwen4moe model, remember the **PLE table is host-resident by
+default and every decode step gathers from it** — so a `-ncmoe 0` arm is "no *expert* host traffic", never "no host
+traffic".
+
 **`load_s` is only readable on a `-lv` arm.**  The log carries no per-line timestamps without `-lv`, so a rate arm
 prints `load_s=?` (the harness's own note says so); a load-time arm is `-lv 4, -n 1` and reads the
 `server_run_i: model loaded` timestamp.  That clock includes context + KV stage-mirror setup, which is **+1.40 s**
@@ -294,11 +301,32 @@ Three things this adds.  None of them changes the rung order (U1 is still the de
      split on every host-offload shape (worth more on a platform where that drain is waiting on a slow copy).  The
      interface change that makes it expressible belongs to U7.
 
-**One open question from their table.**  Their `-ncmoe 0` arm (no CPU experts at all, so no host layer to feed) read
-122 -> 129 t/s with both knobs on, which neither their patch nor this analysis explains: with the CPU split gone, the
-scheduler bits have no host input to fence and the transport bits have almost nothing to move.  Either a second
-mechanism is in there (a 0-byte input per graph, a batch of the output read) or the arm has a confound; it needs their
-own bisect, one knob at a time, on the arm where it appears.
+**The `-ncmoe 0` question, and why it is not a "no host traffic" arm (2026-12-05, their follow-up comment).**  Their
+earlier `-ncmoe 0` arms were never at 0: their launcher re-sized the expert offload at spawn and overrode
+`--n-cpu-moe`, so the MTP arms ran at **5** and the two no-MTP arms at **2**.  Re-run at a real 0 (same text hash
+across all 17 runs, MTP accepting 675/823 drafts in every arm): the pair gains **+4.0 % warm** (144.0 -> 149.7 t/s;
++3.5 % without MTP), single knobs stay flat (`ZC=1` +0.9 % is the only one above their ~0.6 t/s noise), and the gain
+**scales with hosted layers: +4.0 % / ~+6.5 % / ~+11 % at 0 / 2 / 5**.  They also withdraw the MTP-vs-no-MTP inference
+(that was the placement difference, not speculation), so **do not cite the logits-readback argument**; U7's rationale
+rests on our own D2H shape measurement above, not on theirs.  The `122 -> 129` in the commit message is unverified
+(same harness).
+
+What remains at a real `-ncmoe 0` is **+4 %, and the leading candidate is the PLE (Engram) gather, not the experts**:
+on qwen4exp/qwen4moe the `per_layer_token_embd` table is read **on demand from a host-resident table** (that is what
+`gate-ple-advise-once.sh`'s default arm pins: "nothing forces the placement, so a box that serves it from VRAM fails
+the non-vacuity check"), and **decode steps keep the per-row `madvise` path** — so a qwen4 arm at `-ncmoe 0` still has
+a per-token host read whose gathered rows must reach the device, whatever the expert placement is.  That fits their
+numbers better than "a second mechanism": a constant per-token floor (the PLE traffic) plus a slope per hosted expert
+layer (the expert copies), with the pair of knobs acting on the *sync/copy shape* around both.  It is a placement
+question and it is testable cheaply, on their box and here:
+* move the table and re-run the A/B: `-ot per_layer_token_embd.weight=ROCm0` (the maintainer's own spelling for this
+  model on `radix`) — if the +4 % collapses, the residual is the PLE host read and not the expert transport;
+* or repeat the A/B at `-ncmoe 0` on a model **without** a PLE table (a plain MoE) as the negative control.
+
+**A pin this added:** on any hosted-expert shape, pin `-ncmoe` **and echo the launched argv per arm**, because a
+launcher, a wrapper, a router preset or an auto-sizer (`--fit`) is a *placement* variable that can move a comparison
+without touching the flags you think you set.  Their `-ncmoe 5`-against-`-ncmoe 2` mix is exactly the "two things at
+once" class this campaign's own pins exist for.
 
 **What this does NOT add:** no new allocation site, no transport change, nothing applied to `patches/`.  The reporter's
 patch is not shipped and not staged: it is theirs to keep locally, and if they attach the diff it becomes a `beta/`
