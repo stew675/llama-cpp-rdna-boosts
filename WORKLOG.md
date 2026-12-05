@@ -74,7 +74,7 @@ acceptance is identical to the last digit** (`0.19101 (17 accepted / 89 generate
 unchanged.  The census proves each kernel really ran (`lowrank256-rows8` at nt 1,2,3,4,5,7,8; `lowrank256-emulated`
 with `UP_ROWS=0`; `silu-dot-generic` with `PRELOAD=0`).
 
-**Speed (interleaved, 3 rounds, `-r 5`; the control is the same binary with both switches off).**  `tg128`, medians;
+**Speed (interleaved, 3 rounds, `-r 5` (`-r 3` on gfx1151); the control is the same binary with both switches off).**  `tg128`, medians;
 A = default, B = `GGML_CUDA_HC_UP_PRELOAD=0` (matcher only), C = B plus `GGML_CUDA_FUSE_HC_COMBINE_MIX=0` (pre-r432):
 
 | box / shape | depth | A | B | C | A vs C |
