@@ -39,6 +39,18 @@ were avoidable in kind, not in degree:
    parallelism each step allows.  `AGENTS.md` gets the summary, the gate-47 wording in its optional-artifact row
    ("one BUILD, never a second gate ladder"), and a pointer to the section.
 
+3. **The promotion mechanics are documented and TODO #441 tracks the tool.**  Folding a contribution into the
+   blocks was hand-rolled a third time (r437, r440, r441) at ~40 min of mechanics, and two hand runs were wasted on
+   it this cycle (a `git apply` whose stale index made `git commit --amend` commit nothing, and a first placement
+   rule that put the merged `ssm_beta_alpha` fold's hunks in block `0010` where block `0011`'s patch rewrites them).
+   `MANIFESTS.md` -> **Promotion re-cut** now carries the 5-step recipe those three runs converged on (rebase the
+   input onto the tip FIRST, split, place by the block that owns the line, `git add -A` + author-date committer,
+   verify the tip tree, then re-cut the optional artifacts before the first `validate-set.sh`) with r441's own
+   `hunk -> rung` table as the worked example.  A `promote-patch.py` was attempted twice in this session and
+   deleted rather than shipped: automatic placement is unsafe for the reason above (a hunk's text can match an
+   EARLY rung that a LATER block's patch rewrites), so the tool's useful scope is "take the placement table as
+   input, own the mechanics" -- `TODO.md` #441 has that scope and its acceptance test.
+
 Recorded so the next cycle can be judged against it: a decode-sized release should be **~35-45 min** on this box
 with that order.  The r441 assessment itself (four patches, three model classes, three arches, requants) is a
 *review* cost and is not part of the cycle -- but the ub-1 point it ran was, and that is what the guard removes.

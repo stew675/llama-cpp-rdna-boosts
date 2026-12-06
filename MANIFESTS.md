@@ -1445,6 +1445,44 @@ A decode-sized change on this box is ~35-45 min of wall clock with the rules abo
 (the four hours spent on r441's assessment are the *review*, not the cycle: four model classes, requants it did
 not need, and one un-budgeted ub-1 point that ran 8 minutes for a number the canonical point already gave).
 
+### Promotion re-cut (folding a contribution into the blocks)
+
+A promotion moves an external patch's hunks into the blocks that own the lines they edit.  It is the one part of
+a release that cannot be written down as "run script X" yet: which block owns a hunk is a review judgement, and
+the mechanical half was hand-rolled on r437, r440 and r441 (r440's WORKLOG records an attempt that had to be
+abandoned for attribute churn).  This is the procedure that produced a tree-verified chain on all three, in
+5 steps and ~15 minutes of mechanics:
+
+1. **Rebase the input onto the release tip first**, in a scratch branch: `git checkout -B pr <tip> && git am -3
+   <the contributor's patches>` then `git diff <tip>..HEAD > /tmp/promo.diff`.  Do NOT feed the contributor's
+   patches straight in: they are cut against *their* base (r434 on r441), so their hunk context is older than the
+   rung they belong to and a 3-way apply "succeeds" at a rung it does not belong to, after which the next block
+   patch conflicts.  The rebased diff's context is the release tree's, which is what the rungs hold.
+2. **Split `/tmp/promo.diff` into one patch per hunk** (file header + one `@@` block each, numbered `h001...` in
+   file order) and write the placement table by inspection: for each hunk, the block whose commit first contains
+   the line it edits (`git log --oneline -S'<a nearby symbol>' --reverse <base>..<tip>` answers it in one
+   command).  r441's table for reference: `h005..h025,h029..h036,h053 -> 0010` (the BF16 mixer + the hc
+   shared-expert fold), `h001,h002,h032,h034,h037..h041 -> 0011` (the merged `ssm_beta_alpha` fold's mmvq
+   machinery + the dispatcher hook), `h042..h052 -> 0012` (the PLE conv matcher's current shape + the
+   `qwen4exp.cpp` gate), `h003,h004 -> 0016` (`graph_optimize`'s alloc-dep loop is introduced there).
+3. **Rebuild the chain from `patches/` at `--base`, in a throwaway worktree**, and after each block's `git am`:
+   apply the hunks whose block is that rung (**`git add -A` first -- `git apply` leaves the index stale and
+   `git commit --amend` then commits nothing, which shows up as the next `git am` failing "does not match
+   index"**), and amend with `GIT_COMMITTER_DATE="$(git log -1 --format=%aI)"` and the series identity
+   (`apply-all.sh`'s rule: the committer is the series author, the committer date is the author date).  A hunk
+   whose own rung refuses it is retried at each later rung and the landing rung is reported, never dropped.
+4. **Verify the tip tree** equals "the release tip with the same rebased diff applied" (`git apply` of
+   `/tmp/promo.diff` on the release tip in another worktree).  A mismatch means a hunk landed at the wrong rung.
+5. `scripts/make-patches.sh <worktree> <base> <new-tip>` -> `scripts/make-release.sh --tip <new-tip> --tree
+   <new-tree> ...` (re-cut the optional artifacts in the same pass, before the first `validate-set.sh`) ->
+   `scripts/validate-set.sh` -> `scripts/check-block-closure.py` (a promotion must not grow its reading) ->
+   `scripts/check-rung-file-sets.py --old <previous tag>` (expect `0 unexplained`, N new).
+
+A tool for steps 2-4 is worth writing (`TODO.md`); the blocker is that "the earliest rung whose text the hunk
+matches" is *not* a safe automatic rule -- it is often a rung a later block's patch rewrites, and the chain then
+stops applying.  Both automation attempts on r441 hit exactly that, which is why the placement stays a review
+judgement and the mechanics are the documented recipe above.
+
 ## Verification per block
 
 The per-block command is a *targeted* check for a block's own surface; the release gates above still run

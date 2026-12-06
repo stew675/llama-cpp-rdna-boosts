@@ -968,3 +968,23 @@ device, so a summed ceiling big enough for the new split would pass the defect t
 r308-era) and the GSQ file's `fusedmixer` values (kept in the gate's history block).  Each belongs to a file the
 gate no longer defaults to and needs `SOFT_EXPECT` to run; re-deriving them would be a re-anchor of a shape nothing
 runs, so they are recorded as owed for the day one is pointed at.
+
+### #441 — a `promote-patch.py` tool for folding a contribution into the blocks (the mechanics, not the judgement)
+
+**What it is.**  Promotion is the one release step still done by hand: split the contributor's rebased diff into
+hunks, place each hunk in the block that owns the line it edits, `git add -A` + amend with the committer date
+stamped from the author date, and verify the tip tree.  r437, r440 and r441 each re-derived it (~40 min of
+mechanics per promotion, plus one abandoned attempt at r440 and two wasted runs at r441).  `MANIFESTS.md` ->
+*Promotion re-cut* now carries the recipe; a script that executes steps 3-4 (given the placement table) would
+remove the rest.
+
+**Why it is not written yet.**  Two automation attempts on r441 failed on the same thing: "the earliest rung whose
+text the hunk matches" is *not* a safe automatic rule -- the merged `ssm_beta_alpha` fold's hunks match block
+`0010`'s text, but placing them there makes block `0011`'s patch stop applying (it rewrites the same region), so
+the chain has to be rebuilt by hand-verified placement.  A useful tool therefore takes the placement table as
+input (the judgement) and owns only the mechanics: split, order, late-fallback, determinism, tree verification,
+and the `hunk -> rung` table for the block notes.  The failed `--check` runs are in this entry's WORKLOG.
+
+**Acceptance.**  Fed r441's own table it reproduces tree `d16de8fc` byte for byte, and its placement table matches
+the shipped `patches/README.md` notes.
+
