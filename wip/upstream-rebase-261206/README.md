@@ -251,11 +251,13 @@ if the hop is a structural stop → record. [`PROCEDURE.md`](PROCEDURE.md) is th
   the trap (`AGENTS.md` → *Verify*);
 * everything that can block goes inside `timeout`.
 
-**Validation scope during the climb.** A hop owes: the `all` build at the union tip, the coherence
-(coherence = same-seed greedy text against the previous hop's tree), and the guard. The **full release
-gate ladder is owed once, at the final re-cut** (`MANIFESTS.md` → *Release gates*), not per hop — with one
-exception: a hop that changes a spine area listed in `AGENTS.md` → *Pick the gate for what you changed*
-runs that named gate in the hop, because a defect carried four hops is four hops of wasted work.
+**Validation scope during the climb.** A hop owes: the `all` build at the union tip, the coherence arm
+(same-seed greedy text against the previous hop's tree), the guard, and — **the maintainer's direction of
+2026-12-06 — THE PER-HOP GATE LADDER, at the end of every hop, starting at the end of HOP-1.**  It used to
+be "once, at the final re-cut"; a defect carried four hops is four hops of wasted work, and a hop's own
+failure is only attributable while the hop is the only suspect.  `PROCEDURE.md` §5.1 is the ladder (the
+cheap arms first, the exclusive ones last), and every PASS is recorded with `scripts/gate-evidence.sh
+record --tree <tree>` so a later release re-runs only what the tree still owes.
 
 ---
 

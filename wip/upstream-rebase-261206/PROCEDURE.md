@@ -163,7 +163,11 @@ pair TU must lose its 12 instances, and deleting a never-reachable `f8_e4m3` til
 
 ---
 
-## 5. Build and coherence (every hop)
+## 5. Build, coherence, and THE PER-HOP LADDER (every hop)
+
+**The maintainer's direction (2026-12-06): the gate ladder runs at the end of EVERY hop, starting at the end
+of HOP-1.**  It used to be "once, at the final re-cut".  So a hop closes on a green ladder, not just a green
+build -- and the hop's own failures are found while the hop is still the only suspect.
 
 ```bash
 cd ~/llama.cpp && ~/bin/build-llama-rocm        # the `all` profile; 6-10 min cold, ~10 s warm
@@ -189,6 +193,35 @@ not at the end.
 **`ROCBLAS_USE_HIPBLASLT=0` on a fresh-process comparison**, and pin the MoE expert-cache prior
 (`MOE_EXPERT_HEATMAP=load`) on a MoE arm — otherwise the comparison is measuring the library or the
 residency prior, not the hop (`INVARIANTS.md` §44; `GREEDY_PURITY` §89).
+
+### 5.1 The per-hop ladder (all of it, every hop, in this order)
+
+The cheap arms first, the exclusive ones last (`MANIFESTS.md` → *Release cycle: order, concurrency and
+cost* is the same reasoning at release scale).
+
+| # | arm | when | pass |
+|---|---|---|---|
+| 1 | `scripts/validate-set.sh` | **only when the hop re-cut the set** (a structural stop) | exit 0 |
+| 2 | coherence: same-seed greedy text vs the previous hop's hash | always | identical, or `MOVED` + the gate that sanctioned it |
+| 3 | `scripts/gate-prefill-logits.sh` (the canonical point) | always | mean KLD <= 0.005, same-top-p >= 98 % — **against the EXISTING base; never `--record` to clear a red gate** |
+| 4 | `./build/bin/test-backend-ops -o FLASH_ATTN_EXT` | always | no failures |
+| 5 | the gate(s) `AGENTS.md` → *Pick the gate for what you changed* names for what the hop actually touched | when the hop touched such an area | that gate's own criteria |
+| 6 | the cross-arch text arms: `ssh fingon` (gfx1100) and `ssh halo` (gfx1151) | when the hop touches a kernel an RDNA3_0/RDNA3_5 row selects, or a default-on path | one text across arches, or the documented per-arch difference |
+| 7 | `scripts/check-gpu-faults.sh` on the hop's logs | always | no real GPU fault |
+
+**Record each PASS as evidence about the TREE**, not about the hop:
+
+```bash
+scripts/gate-evidence.sh record --tree <carry tip tree> --gate <gate> --verdict PASS --note "..."
+```
+
+Then `scripts/gate-evidence.sh check --tree <tree> --gate ...` answers "what does this tree still owe",
+which is how a later release avoids re-buying the review's evidence.
+
+**A failure at any arm stops the hop.** Attribute it before fixing it: if the arm also fails on the
+*previous* hop's tree (rebuild it in the scratch tree, `scripts/scratch-tree.sh state <rev>`), the hop did
+not cause it — say so in the ledger and decide separately. Do not "fix forward" a failure you have not
+attributed.
 
 ---
 
@@ -260,7 +293,8 @@ names the retirement for **this** transition. The `0301` retirement is such a ro
 - [ ] the `all` build succeeds at the carry tip
 - [ ] the coherence arm's text hash is recorded (`text: <sha256>`, or `MOVED: <why>` with the gate that
       sanctioned it)
-- [ ] any spine gate named by `AGENTS.md` → *Pick the gate for what you changed* ran, with its verdict
+- [ ] **the per-hop ladder (§5.1) is complete and green**, each PASS recorded with `gate-evidence.sh record`
+      against the carry tip's tree
 - [ ] if the hop was a structural stop: `set` tree == `carry` tree, `validate-set.sh` green,
       `check-rung-file-sets.py` green or explained by a decision row
 - [ ] `LEDGER.md` row complete · `HANDOFF.md` rewritten · `WORKLOG.md` entry added

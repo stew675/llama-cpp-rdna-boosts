@@ -137,6 +137,28 @@ resolution: the choice is the delivery's graph shape, and upstream's simplificat
 **Proof owed at HOP-10.** D203.1 and D203.2 each: the two-tree A/B with its numbers in the ledger, the MTP
 four-axis protocol, and same-seed greedy text. `gate-ple-conv.sh` for `7dca4a8da`, with the fold still firing.
 
+## D204 · The gate ladder runs at the end of every hop, starting at the end of HOP-1
+
+**Status:** DECIDED — the maintainer's direction, 2026-12-06.
+**Affects:** `PROCEDURE.md` §5.1, `README.md` §5, `LEDGER.md`, every hop from HOP-1 on.
+
+**The situation.** The campaign was opened with the final re-cut as the only place the full ladder ran, plus
+a spine gate inside a hop when the hop changed a spine area.  That keeps the climb cheap but it means a
+defect can travel several hops before it is seen, and by then it is no longer attributable to one hop.
+
+**Decision.** **Every hop closes on a green gate ladder**, from HOP-1 on.  `PROCEDURE.md` §5.1 is the
+ladder: `validate-set.sh` (only on a re-cut), the coherence arm, the canonical `gate-prefill-logits.sh`
+point, the `FLASH_ATTN_EXT` op matrix, the gate(s) `AGENTS.md` names for what the hop touched, the
+cross-arch text arms on `fingon` (gfx1100) / `halo` (gfx1151) when the hop touches a kernel those rows
+select, and `check-gpu-faults.sh` — cheap arms first, exclusive ones last.
+
+**Every PASS is recorded against the TREE**, not the hop (`scripts/gate-evidence.sh record --tree <tree>`),
+so a later release re-runs only what the tree still owes rather than re-buying the ladder.
+
+**Consequence for the first session:** r443 shipped without its hardware ladder, so **r443's debt is step 1
+of the next session, before HOP-1 is carried** — a failure after the carry would otherwise be ambiguous
+between r443 and the hop.  `LEDGER.md` → *r443 gate debt* is the checklist.
+
 ---
 
 ## Open questions raised at campaign open

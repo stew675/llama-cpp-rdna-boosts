@@ -2,6 +2,10 @@
 
 The record of the climb. A hop is closed only when its row is complete (`PROCEDURE.md` §8).
 
+**Policy (the maintainer's direction, 2026-12-06): the gate ladder runs at the end of EVERY hop,
+starting at the end of HOP-1** -- see `PROCEDURE.md` §5.1.  Every PASS is recorded against the TREE
+(`scripts/gate-evidence.sh record --tree <tree>`), so a later release re-runs only what the tree owes.
+
 **Columns.** `guard` = `preserve.py`'s verdict (`PASS` / `LOST:n`). `coherence` = the same-seed greedy text
 hash versus the previous hop's tree, or `MOVED` + the gate that sanctioned the move. `re-cut` = `–` (the
 hop was not a structural stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ran
@@ -10,7 +14,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | hop | carry range | commits | carry tree | guard | build | coherence | re-cut | gates | status |
 |---|---|---|---|---|---|---|---|---|---|
 | **HOP-0** | baseline `90075cb0a` (r443) | – | `947a2145` | PASS (baseline) | warm | reference | – | – | **DONE** 2026-12-06 |
-| HOP-1 | `81a22ceb7..e89795bf7` | 21 | | | | | – | | open (carry from the **r443** tip) |
+| HOP-1 | `81a22ceb7..e89795bf7` | 21 | | | | | – | per-hop ladder (`PROCEDURE.md` §5.1) | open (carry from the **r443** tip; r443's debt first) |
 | HOP-2 | `e89795bf7..8f24c2288` | 10 | | | | | – | `gate-node-budget`, `gate-kv-residency`, `gate-ple-conv` | open |
 | HOP-3 | `8f24c2288..6d0716cff` | 13 | | | | | – | | open |
 | HOP-4 | `6d0716cff..92f76e5c5` | 9 | | | | | checkpoint | `gate-prefill-logits --family-switch`, `test-backend-ops -o FLASH_ATTN_EXT` | open |
@@ -49,15 +53,20 @@ the coherence hash and the build.
 | wholesale-merge conflicts | 28 content + 1 modify/delete (`ggml/src/ggml-cuda/fusion.cu`) |
 | `~/llama.cpp` at open | branch `rdna-boosts`, tip `97fade180`, working tree **clean** |
 
-**Guard baseline** (`preserve.py --before 81a22ceb7 97fade180 --after 81a22ceb7 97fade180`, exit 0):
+**Guard baseline, re-measured at r443** (`preserve.py --before 81a22ceb7 90075cb0a --after 81a22ceb7
+90075cb0a`, exit 0):
 
-| surface | count |
-|---|---|
-| FA quant instances | 13 697 |
-| files the delivery adds | 1 952 |
-| CLI options added | 13 |
-| `#define` names added | 171 |
-| environment variables read | 529 |
+| surface | r443 (use this) | r442 (superseded) |
+|---|---|---|
+| FA quant instances | **7 709** | 13 697 |
+| files the delivery adds | **1 169** | 1 952 |
+| CLI options added | 13 | 13 |
+| `#define` names added | 171 | 171 |
+| environment variables read | 529 | 529 |
+
+The drop is r443's own work: 876 unselectable tile instances plus the `q4_1`/`q5_0` pairs across all four
+families.  **The "UNREACHABLE dead weight" block the guard used to print (876 tile instances) no longer
+appears** — that is the point of having done it before climbing.
 
 **Pre-existing dead weight reported by the guard: 876 FA tile instances** (`tile:dkq112-dv112:bf16:f16`
 class) that are unreachable at *every* point — never connected before or after. They are **not** a loss
@@ -91,6 +100,44 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli \
 |---|---|
 | text sha256 | _to be filled at the first session that builds_ |
 | device count / split | 3 GPU, `-sm tensor` |
+
+---
+
+## r443 gate debt — DUE AT THE START OF THE NEXT SESSION, BEFORE HOP-1 IS CARRIED
+
+`release.json` is `v18-81a22ceb7-r443` (tip `90075cb0a`, tree `947a2145`) and the set-level validator is
+green, but **the hardware ladder was not run**, so r443 is **not tagged**.  These arms validate the tree the
+climb starts from; run them **first**, so a later failure is attributable to a hop and not to r443.
+
+Check each off here, and record its PASS against the **tree** with
+`scripts/gate-evidence.sh record --tree 947a214520b899e70bb085fd06f68257e1643c6f --gate <name> --verdict PASS --note "..."`.
+
+| # | arm | command | pass | verdict |
+|---|---|---|---|---|
+| 1 | **FA op matrix** | `~/llama.cpp/build-rocm/bin/test-backend-ops -o FLASH_ATTN_EXT` | every case passes vs the CPU reference.  This is the arm that matters most for r443: the **`q4_1` / `q5_0`** cases must still PASS (they take the F16 staging path — a support/fallback check, not a kernel), and the **`f8_e4m3`** cases must still PASS (served by vec/mma, since the tile family no longer has an f8 instance) | owed |
+| 2 | **prefill logits** | `./scripts/gate-prefill-logits.sh` | mean KLD <= 0.005 and same-top-p >= 98 % **against the existing base** in `~/.cache/rdna-boosts/gates`.  A by-construction-identical change should read **0.000000 / 100.000 %**.  **Never `--record` to clear it** | owed |
+| 3 | **padded GQA-6 fold** | `./scripts/gate-gqa6-fold.sh` | the fold fires by default and not in its kill-switch arm, both text arms identical, `FLASH_ATTN_EXT` at `hsk=256 nr23=[6,1]` in both, the decode-width `--kv q8_0 --ub 1` KLD point green, and **on RDNA4 the arm is refused (no census)** | owed |
+| 4 | **mixed K/V (the changed artifact)** | build the mixed config first, then `./scripts/gate-mixed-kv.sh` | see the note below — 0101 changed, so its arms must be re-read, not re-run blind | owed |
+| 5 | **`q4_1` / `q5_0` staging text** | `HIP_VISIBLE_DEVICES=0 ./build/bin/llama-cli -m <4B> -ngl 99 -ctk q4_1 -ctv q4_1 -p "The capital of France is" -n 20 --seed 42 --temp 0 --no-display-prompt --single-turn`, and again with `q5_0` | coherent text, no abort, and the **`no FlashAttention tile kernel compiled ... converting K and V to f16`** warning in the log (that warning is the non-vacuity check — without it the arm proved nothing about the retired path).  No historical hash exists for these configs (they were never compiled by default), so the criteria are coherence + the warning + arm 1's numeric check | owed |
+| 6 | **cross-arch text** | `ssh fingon` (gfx1100) and `ssh halo` (gfx1151) | the same coherence arm reads one text on each box; a per-arch difference must be the documented one.  Cheap and decisive: r443 removes instances, so any cross-arch text difference would mean a wrong instance was removed | owed |
+
+**Arm 4 detail.**  `gate-mixed-kv.sh` needs a build that COMPILES the mixed pairs, or its arms are vacuous.
+With r443 the pair list is `q8_0-q4_0` and `q8_0-q5_1` (`q8_0-q5_0` is gone — `q5_0` is retired, and 0101's
+`FATTN_TILE_MIXED_CASE(Q5_0)` went with it):
+
+```sh
+EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_1' \
+  BUILD_DIR=build-rocm-fa12 ~/bin/build-llama-rocm
+```
+
+Build that on the **optional-applied** tree (`scripts/apply-all.sh --include-optional-all`), which is the
+tree `~/llama-scratch/build-rocm-optional` already holds (optional tree `1f831c3b`).  **Re-read the gate's
+arm list before running it**: it was written when `q5_0` was the third mixed V type, so any arm that names
+it must be dropped or it will fail for the wrong reason.
+
+**Also owed but not a ladder arm:** the r443 **coherence hash**.  Nothing was compared at r443 (no r442
+binary was kept), so the first text arm of the next session **establishes** the reference.  Record it in the
+HOP-1 row and compare every later hop against it.
 
 ---
 
