@@ -177,6 +177,16 @@ def show(repo, rev, path):
     return None if p.returncode != 0 else p.stdout
 
 
+def show_bytes(repo, rev, path):
+    p = subprocess.run(["git", "-C", repo, "show", f"{rev}:{path}"], capture_output=True)
+    return None if p.returncode != 0 else p.stdout
+
+
+def exists_at(repo, rev, path):
+    return subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{rev}:{path}"],
+                          capture_output=True).returncode == 0
+
+
 def tree_files(repo, rev):
     out = git(repo, "ls-tree", "-r", "--name-only", rev)
     return [f for f in out.split("\n") if f]
@@ -313,15 +323,18 @@ def build_entries(path, final_text, base_text, add_owner, del_block, del_from_ch
     return entries, adds_by_line
 
 
-def diff_hunks(repo, base, tip, path):
-    """The path's hunks as (old_start, old_count, new_start, new_count), 1-based, from git's own diff."""
-    d = git(repo, "diff", "-U0", "--no-renames", "--no-color", base, tip, "--", path)
+def diff_hunks(base_lines, final_lines):
+    """The changed regions as (old_start, old_count, new_start, new_count), 1-based, contiguously ordered.
+
+    This is difflib rather than `git diff <revs> -- path`: a per-path rev diff can emit TWO file sections for
+    one path (a rename shows the old side as a deletion and the new side as an insertion), and interleaving
+    their hunks silently misaligns every later line of the file -- measured as duplicated lines in the rebuilt
+    tip.  Opcodes cannot misalign: each base line and each final line belongs to exactly one of them."""
     out = []
-    for line in d.split("\n"):
-        m = re.match(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', line)
-        if m:
-            out.append((int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1,
-                        int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1))
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, base_lines, final_lines, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        out.append((i1 + 1, i2 - i1, j1 + 1, j2 - j1))
     return out
 
 
@@ -399,7 +412,7 @@ def deletion_closure(entries, base_text):
 
 
 def order_of(b):
-    return BLOCK_ORDER.get(b, 10 ** 6)
+    return b if isinstance(b, int) else BLOCK_ORDER.get(b, 10 ** 6)
 
 
 def structural_closure(entries):
@@ -432,10 +445,7 @@ def main():
     ap.add_argument("--max-rounds", type=int, default=12)
     a = ap.parse_args()
 
-    temp_owner = {}
-    for spec in a.temp_owner:
-        p, b = spec.rsplit("=", 1)
-        temp_owner[p] = int(b)
+    temp_owner = {}      # path -> block id, resolved to its rung ordinal once the chain is known
 
     global BASE_COMMITS
     tip_sha = git(a.repo, "rev-parse", a.tip).strip()
@@ -445,6 +455,14 @@ def main():
 
     chain = [l.split(" ", 1) for l in git(a.repo, "log", "--first-parent", "--reverse", "--format=%H %s",
                                           f"{base_sha}..{tip_sha}").strip().split("\n") if l]
+    all_ids = [re.match(r'rdna-boosts: block (\d{4}):', subj).group(1) for _, subj in chain
+               if re.match(r'rdna-boosts: block (\d{4}):', subj)]
+    ORD = {b: i + 1 for i, b in enumerate(all_ids)}
+    for spec in a.temp_owner:
+        p, b = spec.rsplit("=", 1)
+        if b not in ORD:
+            raise SystemExit(f"error: --temp-owner {p}={b}: {b} is not a block of this chain ({sorted(ORD)})")
+        temp_owner[p] = ORD[b]
     commit_to_block = {}
     blocks = []          # [(block_id, sha, subject, body)]
     temp_shas = []
@@ -453,8 +471,8 @@ def main():
         if not m:
             temp_shas.append(sha)
             continue
-        blk = int(m.group(1))
-        commit_to_block[sha] = blk
+        blk = m.group(1)
+        commit_to_block[sha] = ORD[blk]
         commit_to_block[sha[:7]] = blk
         blocks.append(blk)
     for sha in temp_shas:
@@ -463,7 +481,7 @@ def main():
     if not commit_to_block.get(tip_sha):
         for sha in temp_shas:
             commit_to_block[sha] = "TEMP"      # resolved per path below
-    order = {b: i for i, b in enumerate(blocks)}
+    order = {b: i + 1 for i, b in enumerate(blocks)}   # block id -> rung ordinal (0300 is 19, not 300)
     global BLOCK_ORDER
     BLOCK_ORDER = order
     print(f"chain: {len(blocks)} block commit(s) + {len(temp_shas)} fold-in commit(s); base {base_sha[:9]} tip {tip_sha[:9]}")
@@ -499,7 +517,7 @@ def main():
         m = re.match(r'rdna-boosts: block (\d{4}):', subj)
         if not m:
             continue
-        blk = int(m.group(1))
+        blk = ORD[m.group(1)]
         parent = git(a.repo, "rev-parse", f"{sha}^").strip()
         d = git(a.repo, "diff", "-U0", "--no-renames", "--no-color", parent, sha)
         cur_path = None
@@ -546,14 +564,35 @@ def main():
 
 
     # ---- ownership per file
-    files = {}   # path -> (entries, adds_by_line, ok)
+    files = {}   # path -> (entries, adds_by_line, final_text)
+    raw_files = {}   # path -> [content(bytes) or None, first_block_present, first_block_absent]
+    no_eol = set()
     skipped_oracle = []      # the TIP version does not balance: ownership cannot fix it
     unfixable = set()
     print(f"reading ownership ({len(all_files)} path(s)) ...", flush=True)
     for n_done, path in enumerate(all_files):
-        if not is_text(path):
+        in_tip = path in tip_files
+        in_base = path in base_files
+        blob = show_bytes(a.repo, tip_sha, path) if in_tip else None
+        if blob is not None and (not is_text(path) or b"\0" in blob[:8192]):
+            # not line-oriented: copy the bytes verbatim at the rung where the chain first carries the path,
+            # and drop them at the rung where it stops.  No lexing, no ownership, no line joining.
+            create = None
+            for sha, subj in chain:
+                m = re.match(r'rdna-boosts: block (\d{4}):', subj)
+                if m and exists_at(a.repo, sha, path):
+                    create = ORD[m.group(1)]
+                    break
+            gone = None
+            if not in_tip:
+                for sha, subj in chain:
+                    m = re.match(r'rdna-boosts: block (\d{4}):', subj)
+                    if m and not exists_at(a.repo, sha, path):
+                        gone = ORD[m.group(1)]
+                        break
+            raw_files[path] = [blob, create, gone]
             continue
-        final_text = show(a.repo, tip_sha, path) if path in tip_files else None
+        final_text = show(a.repo, tip_sha, path) if in_tip else None
         base_text = show(a.repo, base_sha, path) if path in base_files else None
         if final_text is None and base_text is None:
             continue
@@ -581,20 +620,29 @@ def main():
                 if not m:
                     continue
                 if path not in tree_files(a.repo, sha):
-                    dblock = int(m.group(1))
+                    dblock = ORD[m.group(1)]
                     break
             if dblock is None:
                 raise SystemExit(f"error: {path}: deleted but no block deletes it")
         try:
             delmap = {i + 1: b for i, b in dels.get(path, {}).items()}
-            dh = diff_hunks(a.repo, base_sha, tip_sha, path) if final_text is not None and base_text is not None else []
+            dh = (diff_hunks(split_keep_eol(base_text), split_keep_eol(final_text))
+                  if final_text is not None and base_text is not None else [])
             entries, adds = build_entries(path, final_text, base_text, add_owner, dblock, delmap, dh)
         except KeyError as e:
             raise SystemExit(f"error: {path}: no owner for final line {e} (blame gave {len(add_owner)} lines, "
                              f"file has {len(final_text.split(chr(10))) if final_text else 0})")
+        if final_text is not None and not final_text.endswith("\n"):
+            no_eol.add(path)
         files[path] = (entries, adds, final_text)
         if (n_done + 1) % 100 == 0:
             print(f"  {n_done + 1}/{len(all_files)} path(s), {time.monotonic() - t0:.0f}s", flush=True)
+
+    dbg = os.environ.get("RECUT_DEBUG_PATH")
+    if dbg and dbg in files:
+        print(f"DEBUG {dbg}: final_text={'yes' if files[dbg][2] is not None else 'NO'}")
+        for e in files[dbg][0][:12]:
+            print(f"    {e.kind:3s} blk={e.blk} present@20={e.present(20)} {e.text[:50]!r}")
 
     if not a.no_repair:
         for path, (entries, adds, final_text) in files.items():
@@ -672,7 +720,7 @@ def main():
                 if culprit.blk == 0 or p.blk == 0:
                     tgt = 0
                 else:
-                    tgt = min(culprit.blk, p.blk, key=lambda b: order.get(b, 10 ** 6))
+                    tgt = min(culprit.blk, p.blk)     # both are rung ordinals
                 if culprit.blk != tgt:
                     culprit.blk = tgt
                     moved += 1
@@ -714,7 +762,7 @@ def main():
         bad = []
         if bad:
             total_bad += len(bad)
-            print(f"  rung {blocks[K - 1]:04d}: {len(bad)} file(s) still unbalanced")
+            print(f"  rung {blocks[K - 1]}: {len(bad)} file(s) still unbalanced")
             for path, b in bad[:4]:
                 print(f"      {path}: {b}")
     print(f"scan: {total_bad} unbalanced (rung, file) version(s); "
@@ -731,19 +779,36 @@ def main():
     if git(out, "rev-parse", "--verify", f"{base_sha}^{{commit}}", check=False).strip() == "":
         raise SystemExit(f"error: {out} does not carry the base commit {base_sha}")
 
-    files_by_block = [(int(m.group(1)), sha) for sha, subj in chain
+    files_by_block = [(m.group(1), sha) for sha, subj in chain
                       for m in [re.match(r'rdna-boosts: block (\d{4}):', subj)] if m]
     prev = base_sha
     for K, (blk, sha) in enumerate(files_by_block, 1):
         ents = present_entries(K)
-        want = {path: "\n".join(e.text for e in elist) + "\n" for path, elist in ents.items()}
+        # a path with NO line present at this rung does not exist at this rung (a file the delivery deletes
+        # keeps its base content up to the block that deletes it, then goes away -- it is not "an empty file")
+        want = {path: "\n".join(e.text for e in elist) + ("" if path in no_eol else "\n")
+                for path, elist in ents.items() if elist}
+        raw_now = {}
+        for path, (blob, create, gone) in raw_files.items():
+            if create is None or create > K:
+                continue
+            if gone is not None and K >= gone:
+                continue
+            raw_now[path] = blob
         # materialise `prev` into the index/worktree, then make the worktree equal `want`
         subprocess.run(["git", "-C", out, "read-tree", "--reset", "-u", git(out, "rev-parse", prev).strip()], check=True)
-        have = set(tree_files(out, "HEAD")) if False else set(git(out, "ls-files").split())
-        for path in sorted(have - set(want)):
+        have = set(git(out, "ls-files").split())
+        for path in sorted(have - set(want) - set(raw_now)):
             fp = os.path.join(out, path)
             if os.path.exists(fp):
                 os.remove(fp)
+        for path, blob in raw_now.items():
+            fp = os.path.join(out, path)
+            os.makedirs(os.path.dirname(fp) or ".", exist_ok=True)
+            cur = open(fp, "rb").read() if os.path.isfile(fp) else None
+            if cur != blob:
+                with open(fp, "wb") as fh:
+                    fh.write(blob)
         for path, text in want.items():
             fp = os.path.join(out, path)
             os.makedirs(os.path.dirname(fp) or ".", exist_ok=True)
@@ -766,7 +831,7 @@ def main():
         subprocess.run(["git", "-C", out, "commit", "-q", "--allow-empty", "-F", "-"], input=msg, check=True,
                        env=env, text=True)
         prev = "HEAD"
-        print(f"  rung {blk:04d} written ({git(out, 'rev-parse', '--short', 'HEAD').strip()})")
+        print(f"  rung {blk} written ({git(out, 'rev-parse', '--short', 'HEAD').strip()})")
 
     # ---- verify: the final rung tree must equal the tip tree
     out_tip = git(out, "rev-parse", "HEAD").strip()
