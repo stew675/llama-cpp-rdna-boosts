@@ -21,7 +21,7 @@ otherwise look its day up in the index.
 
 ## 261205.008 (r437) -- PR #436: the GDN replay graph gets its conv fold back, the conv takes `x` as a row view of a merged qkv+z projection, and the pending-input gathers run as one launch (blocks `0012` / `0011` / `0001`)
 
-**The contribution.**  Contributor PR #436 (`@briansp2020`, `wip/gdn-replay-decode-r434/`) carried three items on the
+**The contribution.**  Contributor PR #436 (`@briansp2020`; the record is `archive/work/gdn-replay-decode-r434/`) carried three items on the
 delta-net decode graph plus a fourth that was dropped at promotion.  Accepted (all **bit-identical**):
 1. the**conv fold takes the rs_replay CONCAT form** -- r417's replay graph builds the window as
    `CONT(TRANSPOSE(GET_ROWS(history, rep_cols)))`, so the CONCAT's next node is the `SSM_CONV` itself and
