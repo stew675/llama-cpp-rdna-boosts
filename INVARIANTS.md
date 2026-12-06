@@ -2808,3 +2808,36 @@ Record: `WORKLOG.md` 261205.007 (r436); `DIAGNOSTIC.md` §20 (`MOE_EXPERT_GTT_DE
    pairs did **not** reproduce (1 958.4 / 1 958.3 / 1 959.3 vs 1 958.4 / 1 964.7 / 1 953.6).  The decode arms were
    stable to ~0.2 % over the same three pairs (+2.4 % tg128, +2.6 % MTP-3), so the noise was in the prefill arm's
    first-run state (page cache / clocks), not in the change.  Quote prefill only from alternating repeats.
+
+## r438 (2026-12-05, `TODO` #425 closed, release r438, `WORKLOG.md` 261205.009) — a REQUIRED offline test that fails deterministically on a delivery build and passes on the base IS a regression: block `0016` re-stubbed the conv-state writer block `0012` restores, and the tip is what is wrong
+
+1. **The A/B is the whole argument.**  `test-llama-context` (all 19 cases, the 154 generated models) on one CPU-only
+   test build: base `81a22ceb7` **154/154**, delivery tip r437 **148/154**, the 6 being `rollback` + `replay` on
+   `inkling2-moe`, `lfm2`, `lfm2moe`, `lfm3`, `nemotron_h`, `nemotron_h_moe`.  "Deterministic on this box" was
+   recorded at r421 as an accepted limitation; it was a regression.  A gate-49 failure is never a flake until this
+   A/B has been run.
+2. **The six are the SNAPSHOT rollback form**, not the delta-net replay form: mamba/SSM (`nemotron_h`), the LFM
+   shortconv (`lfm2`/`lfm3`), Inkling 2.  The replay whitelist (`qwen35`, `qwen4exp`, `clover-moe`, the KDA archs)
+   never reaches `build_conv_state_store` with `n_rs_seq > 0` -- which is why the delta-net port's "nothing reaches
+   it" was true for those and false for the rest.
+3. **A block is a LAYER, so a rung can lose a function the tip needs.**  r437's PR #436 restored
+   `llm_graph_context::build_conv_state_store`'s `[TAG_RECURRENT_ROLLBACK_SPLITS]` body in block `0012`'s tree;
+   block **`0016`** (the server layer) carried a hunk that deletes it again, so every rung from `0016` on --
+   including the shipped tip -- is the r417 stub.  Only the tip is ever built, so no build, gate or `validate-set`
+   check could see it.  `scripts/check-block-syntax.py` (check 13) does not catch it either: a stub is valid C++.
+   **A semantic loss needs the behavioural arm (the CPU `test-llama-context`), not the syntax scan.**
+4. **The fix keeps upstream's writer, not r437's variant.**  Block `0016`'s tree gets the base version of the
+   function (`arange` + `scale_bias` + `cast` + `SET_ROWS` per conv layer): r437's `share_slot_rev` form is block
+   `0012`'s and reads members a `0016`-rung tree does not have (compile-verified: splicing it faults on
+   `share_slot_rev` / `s_slot_rev_cache`).  The delivery's own gated shapes are on the replay whitelist, so their
+   graphs are byte-identical and no delivery measurement moves.
+5. **`TODO` #418's levers are measured, and the prune it asked for does not exist.**  The `fattn-mma-f16` tiling
+   axis is already the reachable set: every emitted `(head, ncols1, ncols2)` is selectable by
+   `switch_ncols2`/`switch_ncols1`/`switch_head_size` and every TU carries at least one reachable head, because the
+   head-size `continue` rules in `generate_cu_files.py` *are* the reachability prune.  `GGML_CPU_ALL_VARIANTS` is
+   not a free knob: upstream rejects `GGML_BACKEND_DL=ON` without it and r401's per-arch `ggml-hip` library needs
+   `GGML_BACKEND_DL` -- measured 17 objects/1.3 s (OFF pair) vs 252/91.4 s (ON pair, warm ccache), ~12 % of one
+   arch's cold HIP compile.  Record: `benchmarks/2026-12-05-build-cost-levers.md`.
+6. **A rung-level parse check is cheap enough to be a release check** (~12 s: only the files each rung changes) and
+   it must be a RATCHET with an EXCLUDED list, not a pass/fail-from-day-one: 13 files' tip versions do not balance
+   (preprocessor conditionals), and a scan that silently passed them would be an oracle that shrinks.

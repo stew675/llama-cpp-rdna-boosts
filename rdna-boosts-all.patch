@@ -145412,7 +145412,7 @@ index 21a018c8c..6e9594bd7 100644
  
                  if (*pos != '}') {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 948a02ce7..e1a12e940 100644
+index 948a02ce7..cdb024aba 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -7,12 +7,15 @@
@@ -145995,51 +145995,7 @@ index 948a02ce7..e1a12e940 100644
  }
  
  void llm_graph_context::build_conv_state_store(
-@@ -4308,36 +4495,13 @@ void llm_graph_context::build_conv_state_store(
-         return;
-     }
- 
--    // [TAG_RECURRENT_ROLLBACK_SPLITS]
--    // this logic assumes that the last (n_rs_seq + 1) tokens of a sequence in a batch are inside
--    //   the same ubatch, which `split_equal()` guarantees via its n_keep_tail argument
--    // a rollback of k tokens reads slot k, and the memory allows k < n only (see rs_max), so slots from n on are left unwritten
--    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
--    const int64_t Kw = std::min(n, K);
--
--    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
--    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
--    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
--    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
--    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
--    cb(s_slot_rev, "s_slot_rev", -1);
--
--    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
--
--    // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
--    // consecutive windows start one element apart, so they overlap
--    ggml_tensor * windows = ggml_view_4d(ctx0, conv_x,
--            n_cols, Kw, channels, n_seqs,
--            ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
--            ggml_row_size(conv_x->type, n - (Kw - 1)));
--
--    // [n_cols, slot, channel, seq] view of the cells of this ubatch
--    ggml_tensor * slots = ggml_view_4d(ctx0, s,
--            n_cols, K, channels, n_seqs,
--            (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
--            cell_offs);
--
--    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
-+    // The delta-net GDN family no longer reaches this function with a rollback depth: a non-zero
-+    // `n_rs_seq` there means the replay engine (build_conv_state_replay), whose conv history row holds the
-+    // window plus the pending columns and needs no per-slot windows.  The deleted snapshot form wrote
-+    // K = n_rs_seq + 1 rollback windows of the conv input into index-addressed slots here, with the
-+    // per-graph `s_slot_rev` constant and a SET_ROWS (TODO #401).  A depth-0 context returns above.
-+    GGML_UNUSED(n_cols);
-+    GGML_UNUSED(offs);
- }
- 
- ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
-@@ -4385,7 +4549,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
+@@ -4385,7 +4572,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
      const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
  
      auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
@@ -146048,7 +146004,7 @@ index 948a02ce7..e1a12e940 100644
  
      auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
  
-@@ -4396,7 +4560,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
+@@ -4396,7 +4583,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
      const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
  
      auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
@@ -146057,7 +146013,7 @@ index 948a02ce7..e1a12e940 100644
  
      auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
  
-@@ -4417,14 +4581,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
+@@ -4417,14 +4604,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
          inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -146074,7 +146030,7 @@ index 948a02ce7..e1a12e940 100644
      }
  
      inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-@@ -4454,14 +4618,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+@@ -4454,14 +4641,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
          inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -146091,7 +146047,7 @@ index 948a02ce7..e1a12e940 100644
      }
  
      inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-@@ -4656,6 +4820,18 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4656,6 +4843,18 @@ void llm_graph_context::build_layer_inp_dev() const {
      inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
      ggml_set_input(inp->idxs);
  
@@ -146110,7 +146066,7 @@ index 948a02ce7..e1a12e940 100644
      // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
      int64_t col = 0;
      for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-@@ -4667,9 +4843,25 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4667,9 +4866,25 @@ void llm_graph_context::build_layer_inp_dev() const {
          GGML_ASSERT(src != nullptr && "layer input tensor is null");
          GGML_ASSERT(src->ne[0] == n_embd);
  
@@ -146136,7 +146092,7 @@ index 948a02ce7..e1a12e940 100644
      }
      GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
  
-@@ -4682,15 +4874,34 @@ void llm_graph_context::build_h_nextn_dev() const {
+@@ -4682,15 +4897,34 @@ void llm_graph_context::build_h_nextn_dev() const {
          return;
      }
  

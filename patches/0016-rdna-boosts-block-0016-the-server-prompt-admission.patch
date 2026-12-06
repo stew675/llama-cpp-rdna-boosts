@@ -1,4 +1,4 @@
-From 0c2814e1f42b9de0887c5f7a9989af7489954624 Mon Sep 17 00:00:00 2001
+From 93301f9dd25c0a5cb352f316ce1d1b06096afc5c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -75,7 +75,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  src/llama-expert-gtt.cpp                      |   15 +
  src/llama-expert-tier.cpp                     |    6 +
  src/llama-ext.h                               |    1 +
- src/llama-graph.cpp                           |   58 +-
+ src/llama-graph.cpp                           |   33 +-
  src/llama-graph.h                             |    9 -
  src/llama-kv-cache.h                          |    3 +
  src/llama-kv-park.cpp                         |    1 +
@@ -112,7 +112,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  117 ++
  tools/server/server-slot-sched.h              |   35 +
  .../tests/unit/test_kv_keep_only_active.py    |   50 +
- 108 files changed, 3505 insertions(+), 208 deletions(-)
+ 108 files changed, 3504 insertions(+), 184 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index 1d13e0a99..dcb97a6ed 100644
@@ -8053,20 +8053,13 @@ index dbe0f8491..46b72576d 100644
  LLAMA_API void llama_kv_region_set_probe(bool on);
  
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index d26470104..e1a12e940 100644
+index d26470104..cdb024aba 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4495,57 +4495,13 @@ void llm_graph_context::build_conv_state_store(
-         return;
-     }
+@@ -4502,33 +4502,12 @@ void llm_graph_context::build_conv_state_store(
+     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
+     const int64_t Kw = std::min(n, K);
  
--    // [TAG_RECURRENT_ROLLBACK_SPLITS]
--    // this logic assumes that the last (n_rs_seq + 1) tokens of a sequence in a batch are inside
--    //   the same ubatch, which `split_equal()` guarantees via its n_keep_tail argument
--    // a rollback of k tokens reads slot k, and the memory allows k < n only (see rs_max), so slots from n on are left unwritten
--    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
--    const int64_t Kw = std::min(n, K);
--
 -    // the slot order {K-1, ..., 0} is identical for EVERY conv layer of a graph and never depends on
 -    // the ubatch, so it is built ONCE per (graph, device) and each layer takes its own tail
 -    // {Kw-1, ..., 0} as a view of it (a view is not a graph node).  Built per layer instead -- as
@@ -8094,33 +8087,15 @@ index d26470104..e1a12e940 100644
 -            s_slot_rev_cache[slot_rev_buft] = s_slot_rev;
 -        }
 -    }
--
--    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
--
--    // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
--    // consecutive windows start one element apart, so they overlap
--    ggml_tensor * windows = ggml_view_4d(ctx0, conv_x,
--            n_cols, Kw, channels, n_seqs,
--            ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
--            ggml_row_size(conv_x->type, n - (Kw - 1)));
--
--    // [n_cols, slot, channel, seq] view of the cells of this ubatch
--    ggml_tensor * slots = ggml_view_4d(ctx0, s,
--            n_cols, K, channels, n_seqs,
--            (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
--            cell_offs);
--
--    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
-+    // The delta-net GDN family no longer reaches this function with a rollback depth: a non-zero
-+    // `n_rs_seq` there means the replay engine (build_conv_state_replay), whose conv history row holds the
-+    // window plus the pending columns and needs no per-slot windows.  The deleted snapshot form wrote
-+    // K = n_rs_seq + 1 rollback windows of the conv input into index-addressed slots here, with the
-+    // per-graph `s_slot_rev` constant and a SET_ROWS (TODO #401).  A depth-0 context returns above.
-+    GGML_UNUSED(n_cols);
-+    GGML_UNUSED(offs);
- }
++    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
++    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
++    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
++    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
++    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
++    cb(s_slot_rev, "s_slot_rev", -1);
  
- ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
+     ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+ 
 diff --git a/src/llama-graph.h b/src/llama-graph.h
 index 9b739f3ae..224f9a075 100644
 --- a/src/llama-graph.h

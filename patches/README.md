@@ -1315,6 +1315,15 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 ### `0016` — F6 · the server
 *+2381 / −68 · 108 files · absorbed r382 16 (91 %), 00 (2 %)*
 
+> **r438 (2026-12-05, `TODO` #425): this block's tree carries `src/llama-graph.cpp`'s
+> `llm_graph_context::build_conv_state_store` writer, restored.**  The r383/r437 re-cut gave this block a hunk that
+> deleted the `[TAG_RECURRENT_ROLLBACK_SPLITS]` body block `0012` restores, so every rung from here to the tip had
+> the r417 stub -- and the six snapshot-rollback architectures (`nemotron_h`, `lfm2`, `lfm2moe`, `lfm3`,
+> `inkling2-moe`) then rolled back to a stale conv history (`test-llama-context` 148/154 against the base's 154/154).
+> The writer is the BASE version (per-layer `arange`/`scale_bias`/`cast`/`SET_ROWS`), not block `0012`'s
+> `share_slot_rev` variant, whose members a `0016`-rung tree does not have; the replay whitelist never reaches the
+> function, so no delivery measurement moves.  `INVARIANTS.md` r438, `WORKLOG.md` 261205.009.
+
 | lines | file | what it is |
 |---:|---|---|
 | 1028 | `tools/server/server-context.cpp` | the slot loop: the prompt admission pass, the KV full stop, the fair share/duty cycle, the idle-slot parking, the deferred-task wake |

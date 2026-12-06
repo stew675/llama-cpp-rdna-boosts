@@ -19,6 +19,65 @@ otherwise look its day up in the index.
 
 
 
+## 261205.009 (r438) -- TODO #425 is not a flaky test: block `0016` re-stubbed the conv-state rollback writer that block `0012` restores, and six models never round-tripped a rollback; TODO #422's instrument and repair tool land
+
+**The measurement the row never had.**  `TODO` #425 was opened on a `test-llama-context` failure that looked
+load-dependent, then corrected (r421) to "deterministic on this box, treat as an accepted limitation".  The A/B
+nobody had run is the one that decides it: the same CPU-only test build, the same 154 generated models, the same
+test source --
+
+| tree | `test-llama-context` |
+|---|---|
+| upstream base `81a22ceb7` | **154 / 154** |
+| delivery tip r437 | **148 / 154** -- `rollback` and `replay` only, on `inkling2-moe`, `lfm2`, `lfm2moe`, `lfm3`, `nemotron_h`, `nemotron_h_moe` |
+
+So it is a delivery regression, not a flake, and not an accepted limitation: the six are exactly the architectures
+on the **snapshot** rollback form (mamba/SSM, shortconv, Inkling 2) rather than the delta-net replay form.
+
+**The cause is a rung defect, not a missing feature.**  r437's PR #436 *does* restore
+`llm_graph_context::build_conv_state_store`'s `[TAG_RECURRENT_ROLLBACK_SPLITS]` body -- but only in **block
+`0012`'s** tree.  **Block `0016`** (the *server* layer, which has no business touching that function) carries a
+hunk that deletes it again, so every rung from `0016` on -- the *shipped* tip included -- is back to the r417 stub
+(`GGML_UNUSED(n_cols);`), where a rollback depth means the conv-state slots are never written and a rollback
+replays a stale conv history.  A block tree is only built at the tip, so no build, gate or release check could see
+it: this is `TODO` #422's defect class reaching the release.
+
+**The fix.**  Block `0016`'s tree keeps upstream's writer (the base version, which is what a snapshot-form rung can
+compile -- r437's `share_slot_rev` variant is block `0012`'s and depends on members a `0016`-rung tree does not
+have).  Blocks `0017`..`0301` rebase on top unchanged, so the delta is one function and the delivery's own gated
+shapes (qwen35 / qwen4exp / clover / KDA -- the replay whitelist) never reach it: their graphs are byte-identical.
+`test-llama-context` reads **154 / 154**, and the whole 19-case suite is green.
+
+**TODO #422's instrument and repair tool.**  (a) `scripts/check-block-syntax.py`, now `validate-set.sh` **check
+13**: it lexes every text file each block rung CHANGES (comments, strings, raw strings and char literals stripped)
+and fails on negative or leftover bracket nesting, as a **ratchet** (fail on growth, `BLOCK_SYNTAX_STRICT=1` =
+zero) with an explicit EXCLUDED list for files whose tip version does not balance (preprocessor conditionals), so a
+shrinking oracle is visible rather than passing silently.  It reads **422** on this set (~12 s), which is the r383
+re-cut's residue.  (b) `scripts/recut-chain.py`, the repair: per-line ownership from blame plus a provenance replay
+of the chain's own diffs, then atomic-replacement / structural-closure / bracket-pair repair, materialising the
+rungs with the original messages, authors and dates.  It is verified end to end -- the last rung's tree equals the
+input tip tree **byte for byte** -- and takes 422 -> 287 on the r436 chain.  Its residual is one class (a deletion
+that vacates a slot whose replacement lands in a later block) and it is **not applied**: it moves which block
+CREATES some files, which needs `patches/FILE-SET-RETIREMENTS.tsv` decision rows and is a block-structure call.
+`wip/block-rung-closure/README.md` is the handover (R5, the sequence, and the caveat that the repair fixes
+*syntax*, never a semantic loss like the one above).
+
+**#418's levers measured, and three of the five closed** (`benchmarks/2026-12-05-build-cost-levers.md`): the
+`fattn-mma-f16` **tiling axis is already reachability-pruned** -- every emitted `(head, ncols1, ncols2)` is
+selectable and every TU carries at least one reachable head, so no TU can be dropped (the head-size skips in
+`generate_cu_files.py` *are* the prune); `light`+`server` are already collapsed into the single published `full`
+image (r402); the runtime stage's `rocblas/library` comes from the ROCm dev base.  `GGML_CPU_ALL_VARIANTS` is
+**forced, not a choice**: upstream rejects `GGML_BACKEND_DL=ON` without it, and r401's per-arch `ggml-hip` library
+needs `GGML_BACKEND_DL` -- measured 17 objects / 1.3 s without the pair against 252 / 91.4 s with it (warm ccache),
+i.e. ~12 % of one arch's cold HIP compile for CPU portability the container needs.
+
+**What changed:** `src/llama-graph.cpp` (block `0016`), `patches/` (20 re-cut), `rdna-boosts-all.patch`,
+`optional/0100` + `optional/0101` re-cut against the new default tree, `release.json` (`.tip` `e091df00c`, tree
+`5ac23338`), `scripts/check-block-syntax.py`, `scripts/recut-chain.py`, `scripts/validate-set.sh` (check 13),
+`benchmarks/2026-12-05-build-cost-levers.md`, `wip/block-rung-closure/`, this entry.  Gates: `validate-set.sh`
+green (incl. check 13 at its ratchet), `test-llama-context` 154/154 on a CPU test build, the `all` build at the tip,
+`check-shlib-symbols.sh`.
+
 ## 261205.008 (r437) -- PR #436: the GDN replay graph gets its conv fold back, the conv takes `x` as a row view of a merged qkv+z projection, and the pending-input gathers run as one launch (blocks `0012` / `0011` / `0001`)
 
 **The contribution.**  Contributor PR #436 (`@briansp2020`; the record is `archive/work/gdn-replay-decode-r434/`) carried three items on the
