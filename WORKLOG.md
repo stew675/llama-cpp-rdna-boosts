@@ -104,6 +104,13 @@ lints clean.  *(11)* `gate-optional-build.sh` PASS (both optional artifacts on t
 `29ba73b32`, `all` target).  *(12)* `check-gpu-faults.sh` clean on all three boxes over this window, and the whole
 set builds in the `all` profile as the arm.
 
+**Release.**  `v18-81a22ceb7-r437`, canonical tree `cba2f78f1`, `release.json.tip` = `234b251ad` (the tip the
+fork's `rdna-boosts` branch carries, re-cut by `scripts/fork-refresh.sh --build --gates --push`; the gate run
+there read mean KLD 0.000000 / 100.000 % against the r436-recorded base, and the push is `782350283 -> 234b251ad`).
+The optional artifacts were re-cut onto the new tree (`0100`/`0101`, cumulative tree `29ba73b32`) and their build
+gate passes.  Container images: the worker on `radiance` builds them from the tag (`CONTAINERS.md`); verify with
+`scripts/build-containers.sh --verify-only` once it reports.
+
 Record: `patches/README.md` (blocks `0001`/`0011`/`0012`), `DIAGNOSTIC.md` §44, `ENVIRONMENT.md` §44,
 `INVARIANTS.md` r437, `AGENTS.md` (the pick-the-gate row), `CONTRIBUTORS.md`, PR #436.
 
