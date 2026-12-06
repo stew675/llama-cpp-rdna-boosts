@@ -580,7 +580,7 @@ index 21c092449..41fc77cbc 100644
  //
  // CLI argument parsing
 diff --git a/common/common.cpp b/common/common.cpp
-index b009d460d..dcb97a6ed 100644
+index b009d460d..0ce2b2057 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -685,7 +685,7 @@ index b009d460d..dcb97a6ed 100644
      llama_context_ptr context;
  
      std::vector<llama_adapter_lora_ptr> lora;
-@@ -1235,6 +1316,61 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+@@ -1235,6 +1316,67 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
      return info;
  }
  
@@ -707,19 +707,23 @@ index b009d460d..dcb97a6ed 100644
 +    // `n_ctx == 0` ("from the model") is resolved inside the estimator from the draft GGUF's own
 +    // `context_length`: estimating with 0 would UNDER-estimate the reserve, the dangerous direction.
 +    //
-+    // An MTP draft has no GGUF of its own (it runs the target's nextn layer), and its KV window only reaches
-+    // the expert arena if this reserve shrinks with it: the slab reserves `aux` BEFORE the draft context
-+    // exists, and the surplus is not handed back.  So for an MTP draft whose window is active, estimate from
-+    // the target's own metadata with the weights zeroed (they are shared) -- which is the draft's real
-+    // post-slab footprint.  Without a window the flat constant stays, so no existing run changes.
-+    // ONLY an embedded-head MTP draft (no `-md`: qwen3.5/3.6/3.8) -- that is the draft whose KV this window
-+    // can actually shrink (`create_memory`'s plain kv_cache branch).  A separate MTP draft GGUF
-+    // (qwen4exp/Flash-Next) keeps the flat constant: its context has its own geometry (and an indexer cache)
-+    // and the window does not apply to it, so deriving 48 layers of KV from the target's metadata would cut
-+    // the arena for a draft that is not windowed at all.
-+    // The window predicate is the CACHE's own geometry function, not the bare policy: with `--kv-unified` a
-+    // window can be declined for the sequence count (issue #264), and a reserve derived from a window the
-+    // cache did not take would under-charge the draft's KV.
++    // An MTP draft has no GGUF of its own (it runs the target's nextn layer), so it is estimated from the
++    // TARGET's metadata with the weights zeroed (they are shared): that is the draft's real post-slab footprint,
++    // its own layer's KV over the context (or over its KV window, when the cache takes one) plus the narrow-2
++    // compute tier plus slack.
++    //
++    // r440 (issue #440): this used to require an ACTIVE KV WINDOW, so every window-less embedded-head MTP run
++    // kept the flat `LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT` (3584 MiB) -- a constant documented as the FIELD
++    // draft's footprint, i.e. 2647 MiB of a SEPARATE draft's weights plus its KV and compute.  On an embedded
++    // head those weights are the target's, already resident and already counted in the free VRAM the slab
++    // measures, so the flat constant over-reserved 2.5 GiB of the expert arena on exactly the `-ncmoe` + MTP
++    // configuration issue #440 reports (measured 2026-12-06 on one RX 7900 XTX, gfx1100 / 24 GiB,
++    // Qwen4-35B-A3B UD-Q4_K_M, MTP n2, `-ncmoe 14 -c 32768`: arena 3042.8 MiB / 41.8 % residency at the flat
++    // constant against 5545.3 MiB / 76.2 % at the derived one, decode +9.8 %).  The window is no longer a
++    // precondition: it only SHRINKS the KV term.
++    // A DFlash draft (`-md`, a draft GGUF) is unaffected: it takes the `else` path below and is estimated from
++    // its own file's geometry.  A model that declares no `nextn_predict_layers` still declines inside the
++    // estimator (`qwen4exp` keeps its head in a separate `mtp-*.gguf`), keeping the flat constant there.
 +    //
 +    // The ubatch passed in has to be the DRAFT context's, not the target's `-ub`: `MTP_DRAFT_N_UBATCH` caps it
 +    // at 512 (TODO #42), and the window keeps `win + one batch` cells -- so reading the target's `-ub` sized the
@@ -727,14 +731,9 @@ index b009d460d..dcb97a6ed 100644
 +    // against `draft cache 51712`).  `n_batch` bounds it the same way `llama_context` does.
 +    const uint32_t n_ubatch_dft = std::min<uint32_t>(params.n_batch, common_speculative_draft_n_ubatch(params.n_ubatch));
 +
-+    uint32_t mtp_win = 0;
 +    const bool mtp_shared = params.speculative.has_mtp() &&
-+                            params.speculative.draft.mparams.path.empty() &&
-+                            llama_spec_draft_kv_cells(params.n_ctx, n_ubatch_dft,
-+                                                      (uint32_t) params.n_parallel, params.kv_unified,
-+                                                      params.speculative.draft.kv_window,
-+                                                      &mtp_win) != 0;
-+    return common_draft_reserve_estimate(
++                            params.speculative.draft.mparams.path.empty();
++    common_draft_reserve r = common_draft_reserve_estimate(
 +            mtp_shared ? params.model.path : params.speculative.draft.mparams.path,
 +            params.n_ctx,
 +            mtp_shared ? n_ubatch_dft : params.n_ubatch,
@@ -742,12 +741,19 @@ index b009d460d..dcb97a6ed 100644
 +            mtp_shared,
 +            (uint32_t) params.n_parallel, params.kv_unified,
 +            params.speculative.draft.kv_window);
++    if (r.ok) {
++        // r440: name the source in the log.  An embedded head has no draft GGUF, so printing the draft path
++        // printed `''` and left the reader unable to tell WHICH estimate the reserve came from.
++        r.note = mtp_shared ? std::string("the embedded MTP head")
++                            : ("'" + params.speculative.draft.mparams.path + "'");
++    }
++    return r;
 +}
 +
  void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
      if (!params.fit_params) {
          return;
-@@ -1243,17 +1379,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1243,17 +1385,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
      COM_TRC("%s", "fitting params to device memory ...\n");
      COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
  
@@ -771,7 +777,7 @@ index b009d460d..dcb97a6ed 100644
      }
      cparams_dft.n_rs_seq = 0;
  
-@@ -1262,6 +1400,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1262,6 +1406,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          /*.mparams      =*/ &mparams_dft,
          /*.cparams      =*/ &cparams_dft,
          /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
@@ -779,7 +785,7 @@ index b009d460d..dcb97a6ed 100644
      };
  
      common_fit_params(params.model.get_paths(), &mparams, &cparams,
-@@ -1273,7 +1412,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1273,7 +1418,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
  }
  
@@ -788,7 +794,7 @@ index b009d460d..dcb97a6ed 100644
      pimpl(new impl{}) {
      auto mparams = common_model_params_to_llama(params);
      auto cparams = common_context_params_to_llama(params);
-@@ -1286,7 +1425,6 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1286,7 +1431,6 @@ common_init_result::common_init_result(common_params & params, bool model_only)
      }
  
      pimpl->model.reset(model);
@@ -796,7 +802,7 @@ index b009d460d..dcb97a6ed 100644
      if (model_only) {
          return;
      }
-@@ -1388,7 +1526,150 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1388,7 +1532,153 @@ common_init_result::common_init_result(common_params & params, bool model_only)
          cparams.n_samplers = pimpl->samplers_seq_config.size();
      }
  
@@ -853,11 +859,14 @@ index b009d460d..dcb97a6ed 100644
 +                            __func__, (double) aux_bytes / 1048576.0);
 +                } else {
 +                    aux_bytes = context_bytes;
-+                    LOG_WRN("%s: slab draft reserve derived from '%s': draft CONTEXT %.0f MiB (kv %.0f + "
-+                            "compute %.0f + slack %.0f); the draft's %.0f MiB of weights are loaded BEFORE "
-+                            "this slab and are measured from the free VRAM instead of reserved.  The "
-+                            "reserve is headroom + this.\n",
-+                            __func__, params.speculative.draft.mparams.path.c_str(),
++                    LOG_WRN("%s: slab draft reserve derived from %s: the speculative context needs %.0f MiB "
++                            "(kv %.0f + compute %.0f + slack %.0f); its %.0f MiB of weights are loaded BEFORE "
++                            "this slab and are measured from the free VRAM instead of reserved.  The slab's "
++                            "reserve is headroom + this, so a bigger draft reserve means a SMALLER expert "
++                            "arena (see the `-ncmoe` + MTP note in ENVIRONMENT.md).\n",
++                            __func__,
++                            draft_reserve.note.empty() ? "(unknown source)"
++                                                       : draft_reserve.note.c_str(),
 +                            (double) aux_bytes / 1048576.0, (double) draft_reserve.kv / 1048576.0,
 +                            (double) draft_reserve.compute / 1048576.0, (double) draft_reserve.slack / 1048576.0,
 +                            (double) draft_reserve.weights / 1048576.0);
@@ -947,7 +956,7 @@ index b009d460d..dcb97a6ed 100644
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
          return;
-@@ -1396,6 +1677,28 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1396,6 +1686,28 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  
      pimpl->context.reset(lctx);
  
@@ -976,7 +985,7 @@ index b009d460d..dcb97a6ed 100644
      set_process_priority(params.cpuparams.priority);
  
      pimpl->threadpools.init(lctx, params);
-@@ -1405,6 +1708,14 @@ llama_model * common_init_result::model() {
+@@ -1405,6 +1717,14 @@ llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
  
@@ -991,7 +1000,7 @@ index b009d460d..dcb97a6ed 100644
  llama_context * common_init_result::context() {
      return pimpl->context.get();
  }
-@@ -1434,8 +1745,140 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1434,8 +1754,140 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -1134,7 +1143,7 @@ index b009d460d..dcb97a6ed 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -1669,6 +2112,15 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -1669,6 +2121,15 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
      }
  }
  
@@ -1150,7 +1159,7 @@ index b009d460d..dcb97a6ed 100644
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
-@@ -1688,9 +2140,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -1688,9 +2149,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -1189,7 +1198,7 @@ index b009d460d..dcb97a6ed 100644
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
      }
-@@ -1700,6 +2181,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1700,6 +2190,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -1209,7 +1218,7 @@ index b009d460d..dcb97a6ed 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -1722,7 +2216,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1722,7 +2225,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -1219,7 +1228,7 @@ index b009d460d..dcb97a6ed 100644
  
      return mparams;
  }
-@@ -1772,6 +2267,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1772,6 +2276,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -40293,10 +40302,10 @@ index 000000000..9ab7a3815
 +const struct ggml_cuda_moe_cache_ops * ggml_cuda_moe_cache_ops(void);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 new file mode 100644
-index 000000000..14e6b8b62
+index 000000000..064178fd6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-@@ -0,0 +1,2318 @@
+@@ -0,0 +1,2423 @@
 +// Movable-boundary slab (OPEN 2 / r42): the per-device VMM reserve + work/arena boundary move.
 +// Split out of ggml-cuda.cu (an upstream hub); the API is declared in ggml-cuda-vmm.h.
 +
@@ -40629,12 +40638,21 @@ index 000000000..14e6b8b62
 +// wip/slab-ring-region: the transport region the slab must carve (0 = the staging transport stays a cudaMalloc
 +// outside the slab).  Set before the slab is created from one buffer's bytes x the transport's depth.
 +static size_t g_slab_stage_region_bytes = 0;
++// r440 (issue #440): set when the transport region was YIELDED at creation because `work + arena floor + transport`
++// did not fit.  Latched so a later request (`ggml_cuda_slab_set_stage_region`, the arena settle's re-request) cannot
++// re-arm a region the device has no room for -- decoding without the expert cache costs far more than prefill
++// without the staging ring, so the region is the term that gives way (the reporter's `GGML_SCHED_STAGE=0` finding on
++// issue #117 is the same trade, made by hand).
++static bool   g_slab_stage_yielded   = false;
 +static size_t ggml_cuda_slab_up(size_t x, size_t a);   // defined below (used by the band-floor pin)
 +void ggml_cuda_slab_set_stage_region(size_t bytes) {
 +    if (bytes == g_slab_stage_region_bytes) {
 +        return;
 +    }
 +    std::lock_guard<std::mutex> lock(g_slab_mutex);
++    if (g_slab_stage_yielded) {
++        return;   // r440: the device had no room for it at creation; do not re-request it
++    }
 +    g_slab_stage_region_bytes = bytes;
 +    // wip/flash-next-prefill: the request is derived from the transport's DEPTH, and the depth is chosen when the
 +    // expert cache's arena settles -- which can be after a carve already happened (the warmup carves at the
@@ -41226,6 +41244,22 @@ index 000000000..14e6b8b62
 +    return g_slabs[device].decline_reason;
 +}
 +
++// r440 (issue #440): how much VA `ggml_cuda_slab_extend` could still map -- the reserve the model turned out not to
++// need.  `ggml_cuda_slab_extend` computes the gain from the free VRAM, so this is the bound (`size - mapped`,
++// capped by the arena limit); a caller that only wants to know whether anything is being withheld reads this.
++size_t ggml_cuda_slab_reclaimable(int device) {
++    std::lock_guard<std::mutex> lock(g_slab_mutex);
++    const ggml_cuda_slab & s = g_slabs[device];
++    if (!s.inited || s.mapped == 0) {
++        return 0;
++    }
++    const size_t lim = ggml_cuda_slab_arena_limit(s);
++    if (s.mapped >= lim) {
++        return 0;
++    }
++    return lim - s.mapped;
++}
++
 +size_t ggml_cuda_slab_chunk_size(int device) {
 +    std::lock_guard<std::mutex> lock(g_slab_mutex);
 +    const ggml_cuda_slab & s = g_slabs[device];
@@ -41355,6 +41389,79 @@ index 000000000..14e6b8b62
 +    }
 +}
 +
++// r440 (issue #440): print the WHOLE fit arithmetic, not the reserve term alone.  The reporter of issue #440 swept
++// `-ncmoe` values for hours because the failure read as "not enough VRAM for this -ncmoe" while the binding term was
++// another FEATURE's reserve (the MTP draft's 3584 MiB), and the message named only `GGML_CUDA_SLAB_RESERVE_MIB` --
++// the shape of the ladder, not the terms in it.  These lines name every term with its size and every knob with the
++// value that would have fit; the `MIN_ARENA_MIB` number is computed, not suggested.  Caller holds the mutex.
++//
++// `avail` is what the slab may claim; `w`/`min_arena`/`stage` are what it requires (0 when the failure is earlier
++// than that term: the slab cannot be created at all, or the work estimate does not fit).
++static void ggml_cuda_slab_report_fit(int device, size_t free_b, size_t total_b, size_t avail,
++                                      size_t w, size_t min_arena, size_t stage) {
++    const size_t headroom    = ggml_cuda_slab_headroom_bytes();
++    const size_t aux         = g_slab_aux_reserve_bytes;
++    const size_t reserve_mib = ggml_cuda_slab_reserve_mib(total_b);
++    const size_t reserve     = ggml_cuda_slab_reserve_bytes(total_b);
++    const bool   env_reserve = getenv("GGML_CUDA_SLAB_RESERVE_MIB") != nullptr;
++    const double MiB         = 1048576.0;
++    GGML_LOG_ERROR("%s: device %d: the movable-boundary slab cannot serve the MoE expert cache here.  FREE %.0f of "
++                   "%.0f MiB, less the reserve %zu MiB (headroom %.0f%s + draft/aux %.0f%s) leaves %s%.0f MiB.\n",
++                   __func__, device, (double) free_b / MiB, (double) total_b / MiB, reserve_mib,
++                   (double) headroom / MiB, env_reserve ? " from GGML_CUDA_SLAB_RESERVE_MIB" : "",
++                   (double) aux / MiB,
++                   aux > 0 ? ", the speculative context's reserve: see the `draft reserve` line above" : "",
++                   free_b > reserve ? "" : "NOTHING (the reserve alone exceeds the free VRAM): ",
++                   free_b > reserve ? (double) (free_b - reserve) / MiB : (double) 0);
++    if (w > 0) {
++        const size_t need = w + min_arena + stage;
++        if (stage > 0) {
++            GGML_LOG_ERROR("%s: device %d: it needs work %.0f + arena floor %.0f + transport %.0f = %.0f MiB: "
++                           "SHORT by %.0f MiB.\n", __func__, device, (double) w / MiB, (double) min_arena / MiB,
++                           (double) stage / MiB, (double) need / MiB,
++                           (double) (need > avail ? need - avail : 0) / MiB);
++        } else if (min_arena > 0) {
++            GGML_LOG_ERROR("%s: device %d: it needs work %.0f + arena floor %.0f = %.0f MiB: SHORT by %.0f MiB.\n",
++                           __func__, device, (double) w / MiB, (double) min_arena / MiB, (double) need / MiB,
++                           (double) (need > avail ? need - avail : 0) / MiB);
++        } else {
++            GGML_LOG_ERROR("%s: device %d: it needs the work buffer, %.0f MiB: SHORT by %.0f MiB.\n",
++                           __func__, device, (double) w / MiB,
++                           (double) (need > avail ? need - avail : 0) / MiB);
++        }
++    } else {
++        GGML_LOG_ERROR("%s: device %d: a mapping needs the reserve plus two %.0f MiB chunks just to EXIST.\n",
++                       __func__, device, (double) ggml_cuda_slab_chunk_bytes() / MiB);
++    }
++    // The knobs.  The work estimate and the chunk geometry follow the layout and are not knobable here.  The FLOOR
++    // is the one term an operator can spend down, so it is always named: `MOE_EXPERT_CACHE_MIB` is what a requested
++    // arena turns into a floor, and `GGML_CUDA_SLAB_MIN_ARENA_MIB` is the floor itself -- with the value that would
++    // have fitted, and a warning when that is below the shipped default (a small arena measured slower than
++    // streaming on some shapes, so it is a measure-it-yourself trade).
++    const size_t fit_floor = avail > w ? (avail - w) / MiB : 0;
++    char floor_hint[384] = "";
++    if (w > 0) {
++        if (fit_floor == 0) {
++            snprintf(floor_hint, sizeof(floor_hint),
++                     "the arena floor is NOT the binding term (the %.0f MiB work buffer alone does not fit): ",
++                     (double) w / MiB);
++        } else {
++            snprintf(floor_hint, sizeof(floor_hint), "the arena floor: MOE_EXPERT_CACHE_MIB / "
++                     "GGML_CUDA_SLAB_MIN_ARENA_MIB=%zu%s; ", fit_floor,
++                     fit_floor < min_arena / MiB
++                         ? " (BELOW the shipped floor, which exists because a small arena measured slower than "
++                           "streaming: check the plain path before taking it)"
++                         : "");
++        }
++    }
++    GGML_LOG_ERROR("%s: device %d: knobs -- %sthe draft reserve: --spec-draft-kv-window <cells> shrinks a "
++                   "derived one and MOE_EXPERT_CACHE_AUX_RESERVE_MIB overrides it; the headroom/whole reserve: "
++                   "GGML_CUDA_SLAB_HEADROOM_MIB / GGML_CUDA_SLAB_RESERVE_MIB=<MiB>; the model's own footprint: "
++                   "-ncmoe N hosts more trunk layers and frees device VRAM.  Without the slab the experts STREAM "
++                   "from the host (the stock -ncmoe path) and decode loses the cache.\n",
++                   __func__, device, floor_hint);
++}
++
 +// Reserve + map the whole slab ONCE.  `work_min` sets the initial boundary (the first work need).
 +static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t work_min) {
 +    // VMM capability first: on a device that does not report it the driver API calls below are not
@@ -41390,6 +41497,9 @@ index 000000000..14e6b8b62
 +    }
 +    const size_t reserve = ggml_cuda_slab_reserve_bytes(total_b);
 +    if (free_b <= reserve + 2 * s.chunk) {
++        // r440: nothing at all fits, so there is no `avail` to compare against -- report the terms and their knobs
++        // rather than the reason string alone (see `ggml_cuda_slab_report_fit`).
++        ggml_cuda_slab_report_fit(device, free_b, total_b, /*avail*/ 0, /*w*/ 0, /*min_arena*/ 0, /*stage*/ 0);
 +        s.declined       = true;
 +        s.decline_reason = "there is not enough free VRAM for the slab reserve plus two chunks";
 +        return false;
@@ -41397,6 +41507,7 @@ index 000000000..14e6b8b62
 +    const size_t want = (free_b - reserve) / s.chunk * s.chunk;   // (W + A), chunk-aligned
 +    const size_t w    = ggml_cuda_slab_up(work_min, s.chunk);
 +    if (w == 0 || w + s.chunk > want) {
++        ggml_cuda_slab_report_fit(device, free_b, total_b, want, w, /*min_arena*/ 0, /*stage*/ 0);
 +        s.declined       = true;
 +        s.decline_reason = "the estimated work buffer does not fit after the reserve";
 +        return false;
@@ -41414,22 +41525,25 @@ index 000000000..14e6b8b62
 +        }
 +    }
 +    const size_t min_arena = ggml_cuda_slab_min_arena_bytes();
++    // r440 (issue #440): the TRANSPORT REGION is the one term here that is a prefill throughput feature rather than
++    // the cache itself, so it is the term that gives way when the two cannot coexist.  A decode without the expert
++    // cache costs a multiple (the issue's reporter: 85.6 -> 45 t/s on a 24 GiB card); a prefill without the staging
++    // ring costs 10-15 %.  Until now the only way to make that trade was `GGML_SCHED_STAGE=0` by hand -- which is
++    // exactly what the same reporter found on issue #117 ("the 640 MiB that frees is exactly enough for the arena").
++    if (stage > 0 && want < w + min_arena + stage && want >= w + min_arena) {
++        GGML_LOG_WARN("%s: device %d: the transport region (%.0f MiB) does not fit beside the work region plus the "
++                      "%.0f MiB arena floor (%.0f MiB available), so it is YIELDED: the expert cache is worth more "
++                      "than the staging ring on this device.  Prefill will not be staged; decode keeps the arena.  "
++                      "(GGML_SCHED_STAGE=0 makes the same trade explicitly.)\n",
++                      __func__, device, (double) stage / (1024 * 1024), (double) min_arena / (1024 * 1024),
++                      (double) want / (1024 * 1024));
++        g_slab_stage_region_bytes = 0;
++        g_slab_stage_yielded      = true;
++        stage = 0;
++    }
 +    if (want < w + min_arena + stage) {
 +        s.cache_unusable = true;
-+        // TODO #96: name every knob that can make this fit, not only the reserve.  The reporter in issue
-+        // #214 had 3072 MiB available with work 768 + floor 2048 = 2816, i.e. the auto-sized ~1.6 GiB ring
-+        // hole was the binding term -- and the message named `GGML_CUDA_SLAB_RESERVE_MIB` alone.
-+        GGML_LOG_ERROR("%s: device %d: the movable-boundary slab does NOT fit the MoE expert cache here: "
-+                       "it needs the estimated work buffer (%.0f MiB) plus a %.0f MiB cache floor"
-+                       "%s (%.0f MiB), but only %.0f MiB is available after the %zu MiB reserve (free %.0f MiB of "
-+                       "%.0f MiB total).  Not using the slab; the experts will STREAM from the host (the stock "
-+                       "-ncmoe path).  Knobs, largest term first: MOE_EXPERT_CACHE_MIB / "
-+                       "GGML_CUDA_SLAB_MIN_ARENA_MIB lower the floor, and GGML_CUDA_SLAB_RESERVE_MIB lowers the "
-+                       "reserve if it is larger than the weights/KV need.\n",
-+                       __func__, device, (double) w / (1024 * 1024), (double) min_arena / (1024 * 1024),
-+                       stage > 0 ? " plus the transport region" : "", (double) stage / (1024 * 1024),
-+                       (double) want / (1024 * 1024), ggml_cuda_slab_reserve_mib(total_b),
-+                       (double) free_b / (1024 * 1024), (double) total_b / (1024 * 1024));
++        ggml_cuda_slab_report_fit(device, free_b, total_b, want, w, min_arena, stage);
 +        s.declined       = true;
 +        s.decline_reason = "there is not enough room for the work region plus the minimum expert-cache arena";
 +        return false;
@@ -48805,10 +48919,10 @@ index 000000000..5f47fce87
 +bool   ggml_cuda_vmm_region_selftest(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm.h b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
 new file mode 100644
-index 000000000..ad0d3c6df
+index 000000000..697cb99ca
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,162 @@
 +#pragma once
 +
 +#include <stddef.h>
@@ -48864,6 +48978,11 @@ index 000000000..ad0d3c6df
 +size_t ggml_cuda_slab_work_size (int device);
 +// The arena region's total size on this device (the cache sizes itself against this, not the free VRAM).
 +size_t ggml_cuda_slab_arena_total (int device);
++// r440 (issue #440): the VA the slab reserved at creation but never mapped -- what `ggml_cuda_slab_extend` would
++// hand the arena if it ran now (0 when it would gain nothing).  Reported by the cache's PRIMING sizing, which cannot
++// run the extension itself (the first wide prefill's graph does not exist yet, r74), so the withheld VRAM is
++// otherwise invisible.
++size_t ggml_cuda_slab_reclaimable (int device);
 +// Grow every slab into the VA it reserved but left unmapped, down to `GGML_CUDA_SLAB_HEADROOM_MIB` of free
 +// VRAM -- the reserve the fitting probe made the slab hold back is a guess, and this is the measured
 +// correction once the weights / KV / draft are resident.  Safe to call repeatedly (a no-op when there is
@@ -80584,10 +80703,10 @@ index 5605bf7a4..fe3084c91 100644
 +void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..0786a6890
+index 000000000..d30e6e36b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,14567 @@
+@@ -0,0 +1,14588 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -87529,6 +87648,27 @@ index 000000000..0786a6890
 +    // arena is then capped to what was reserved before the request's real memory existed.
 +    if (!g_alloc_priming) {
 +        ggml_cuda_slab_extend_all();
++    } else {
++        // r440 (issue #440): the priming sizing must NOT reclaim the reserve (the first wide prefill's graph does
++        // not exist yet -- r74's `hipGraphInstantiate` abort), so whatever the model did not need stays unmapped
++        // for the WHOLE run.  That is invisible in the arena line above and it is the difference the maintainer
++        // was working around with `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0`, so say it, with the size, once.
++        static bool noted = false;
++        if (!noted) {
++            noted = true;
++            for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++                const size_t spare = ggml_cuda_slab_reclaimable(d);
++                if (spare < ((size_t) 512 << 20)) {
++                    continue;
++                }
++                GGML_LOG_INFO("%s: device %d: %.1f MiB of the slab's reserve is NOT handed to the arena at the "
++                              "priming sizing (r74: the first wide prefill's graph does not exist yet, so the "
++                              "extension would leave it too little free VRAM).  It stays unmapped for the run; "
++                              "MOE_EXPERT_CACHE_SIZE_AT_PRIME=0 sizes after the wide layout exists and reclaims it "
++                              "in exchange for paying the arena sizing and seed on the first request.\n",
++                              __func__, d, (double) spare / 1048576.0);
++            }
++        }
 +    }
 +    // Fail-soft / --fit (§3.1 #5, issue #33): the arena is the LOWEST-priority VRAM consumer.  Size it
 +    // from what is actually free NOW - after --fit, the compute-graph reserve and the KV cache have all

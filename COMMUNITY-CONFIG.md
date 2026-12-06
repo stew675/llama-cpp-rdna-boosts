@@ -203,6 +203,43 @@ long-claimed "2-4x gather prefill win" was the corruption.  Full record: `archiv
 The prefill is PCIe-bound (~11-12 GB/s effective); the realistic target is a >= 131072-token context
 with a q8_0 KV cache, and `-b 4096 -ub 4096` (1018) is the sweet spot on this box.
 
+## Adding a speculator to a host-expert config: the draft reserve comes out of the expert arena
+
+A speculator (`--spec-type draft-mtp`, or a `-md` draft) creates its context **after** the slab, so the slab holds
+VRAM back for it before it maps the arena.  That reserve is `headroom + the draft context`, and **the draft context
+is a term in the arena's budget**: on a card where the model's experts already overflow, whether the expert cache
+exists at all can depend on the speculator.  Issue #440 is that story from a 24 GiB card: `-ncmoe 7` + MTP went
+85.6 -> 37-49 t/s because the reserve left too little for the slab, and the log did not connect the two facts.
+
+Since r440:
+
+* the slab's decline message **names the draft reserve** with its size and prints the `GGML_CUDA_SLAB_MIN_ARENA_MIB`
+  value that would have fitted, so a `-ncmoe` sweep is not the way to find out;
+* an **embedded MTP head** (no `-md`: Qwen3.5/3.6/3.8-style `nextn_predict_layers`) is charged its *context*, not
+  the flat 3584 MiB constant that includes a separate draft's weights (measured +2.5 GiB of arena, +9.8 % decode);
+* the **transport region** (the prefill staging ring) is dropped rather than the cache when only the region does not
+  fit (`GGML_SCHED_STAGE=0` makes the same trade by hand);
+* `MOE_EXPERT_CACHE_SIZE_AT_PRIME=1` (the default) leaves the reserve's unused part unmapped: it says so, with the
+  size, and `0` reclaims it for the arena at the cost of sizing + seeding on the first request.
+
+What to do when the arena does not fit beside a speculator, in order:
+
+1. **`MOE_EXPERT_CACHE_SIZE_AT_PRIME=0`** -- recovers the reserve the draft did not need (the log names the size).
+2. **`--spec-draft-kv-window <cells>`** -- shrinks the draft's KV term; it is an opt-in for a reason (`README.md`
+   block `0014`), so check the text on your own model.
+3. **`GGML_CUDA_SLAB_MIN_ARENA_MIB=<the printed value>`** -- takes a smaller arena.  It is **below the shipped
+   floor** for a reason: a small arena measured slower than streaming on some shapes, so A/B it against
+   `GGML_CUDA_SLAB=0` on your own config before keeping it.
+4. **`-ncmoe N`** -- moves whole layers' experts to the host, which frees device VRAM for the reserve.  On a
+   RAM-tight box this is a *range to probe*, not a value (pinned host experts = `N / n_layer_moe` x the expert
+   bytes, and the Windows pinned ceiling moves with free RAM -- `Gotchas`), and every layer you move also has to
+   fit in the arena to be served fast.
+5. **`GGML_CUDA_SLAB_HEADROOM_MIB`** last: the headroom is the cushion every later outside-the-slab allocation
+   draws on, so spending it on the arena is what r343's `hipGraphInstantiate` abort looks like.
+
+What is *not* a lever: `MOE_EXPERT_CACHE_SIZE_AT_PRIME` does not help when the slab was never created (there is
+nothing to extend), and `MOE_EXPERT_CACHE_MIB` only moves the floor.
+
 ## Repeat it yourself
 
 ```bash

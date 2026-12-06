@@ -2884,3 +2884,44 @@ Record: `WORKLOG.md` 261205.007 (r436); `DIAGNOSTIC.md` §20 (`MOE_EXPERT_GTT_DE
    state, which wandered for thousands of line moves per file for no gain (measured: 9 492 lines moved vs 3 739
    for the strict form, with the same residual).  Strict decrease of the file's unbalanced-rung count, candidates
    filtered by the bracket sign the rung is missing, nearest-line-first, and a single call per file.
+
+## r440 (2026-12-06, issue #440, release r440, `WORKLOG.md` 261206.002) — the slab's reserve is a term in the expert cache's fit, and a SPECULATOR is one of its terms: the arena on a card where the experts overflow depends on a feature that is not the cache
+
+Measured on one RX 7900 XTX (gfx1100, 24 560 MiB, the reporter's own card class), Qwen4-35B-A3B UD-Q4_K_M,
+`-ncmoe N -c 32768 -ctk q8_0 -ctv q8_0 -fa on -b 2048 -ub 512 --load-mode mmap`, MTP n2 where named.  One binary
+throughout: the pre-change arms are reproduced with the knob that set the old value
+(`MOE_EXPERT_CACHE_AUX_RESERVE_MIB=3584`), so no second build is needed for the A/B.
+
+1. **An embedded MTP head was charged a SEPARATE draft's weights.**  `common_draft_reserve_derive` required an
+   active `--spec-draft-kv-window` before it would derive, so a window-less embedded-head MTP run kept
+   `LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT` (3 584 MiB) — a constant whose own comment says it is *the FIELD
+   draft's footprint*, 2 647 MiB of which is draft WEIGHTS.  An embedded head runs the target's weights, which are
+   already resident, already inside the `free_b` the slab measures, and therefore charged twice.  Aux
+   3 584 -> 1 068 MiB, reserve 5.00 -> 2.54 GiB, arena **3 042.8 -> 5 545.3 MiB** (41.8 -> 76.2 % residency),
+   decode **102.9 -> 113.0 t/s (+9.8 %)**, prefill **1 231 -> 1 383 t/s (+12.4 %)**, greedy text identical
+   (`1fd947851197`, 128 tokens).  The window now only SHRINKS the KV term; a `-md` draft GGUF was never affected
+   (it takes the other branch and is estimated from its own file).
+2. **The transport region must yield to the arena, never the reverse.**  `work + arena floor + transport` failing
+   is not a reason to lose the cache: the region is a prefill throughput feature and the arena is a decode
+   multiplier.  Measured `-ncmoe 4`: the slab used to DECLINE (STREAMING, 73.4 t/s) and now yields the 640 MiB
+   region and keeps **arena 2 212.9 MiB at 98.4 % residency, 96.7 t/s (+32 %)**, same text.  This is the trade the
+   issue #440 reporter made by hand with `GGML_SCHED_STAGE=0` on issue #117, and it reproduces that arm to the MiB.
+3. **The priming sizing cannot reclaim the reserve, and after (1) what it withholds is small.**  `r74`'s
+   skip-extend is still correct (the extension runs before the first wide prefill's graph exists, which is the
+   `hipGraphInstantiate` abort), so `MOE_EXPERT_CACHE_SIZE_AT_PRIME=1` leaves the reserve's unused part unmapped for
+   the whole run: **5 545.3 -> 6 483.8 MiB** of arena (76.2 -> 89.1 %) and 112.5 -> 117.4 t/s (**+4 %**) at
+   `-ncmoe 14`.  The same comparison BEFORE (1) was 3 042.8 -> 6 483.8 MiB (a 2.1x arena), which is why the knob
+   read as mandatory on an MTP config: the withheld VRAM was mostly the double-charged draft weights, not the
+   estimate's error.  The priming sizing now prints the withheld size, so the trade is no longer invisible.
+4. **A fit failure must print the LADDER, not one knob.**  The reporter of issue #440 swept `-ncmoe` values for a
+   session because the decline named `GGML_CUDA_SLAB_RESERVE_MIB` (the shape of the ladder) while the binding term
+   was another feature's reserve.  The one-shot message now names every term with its size, marks the draft term
+   as the speculative context's, and prints the `GGML_CUDA_SLAB_MIN_ARENA_MIB` value that would have fitted
+   (computed, not suggested) — on the reporter's own arithmetic that is `1019`, the value they offered to measure.
+   A message that names one knob is a message that costs a sweep.
+5. **`-ncmoe` + MTP is a JOINT fit, and every term is an operator decision.**  Order of preference, measured or
+   mechanical: `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` (recovers the reserve's unused part), `--spec-draft-kv-window`
+   (shrinks the draft KV), `GGML_CUDA_SLAB_MIN_ARENA_MIB` (a smaller arena — below the shipped floor, so A/B it
+   against `GGML_CUDA_SLAB=0`), `-ncmoe` (less device weight bytes), and `GGML_CUDA_SLAB_HEADROOM_MIB` last (it is
+   the cushion every later outside allocation draws on: spending it is what r343's abort looks like).
+   `COMMUNITY-CONFIG.md` carries the consumer-facing version.

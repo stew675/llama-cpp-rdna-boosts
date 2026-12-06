@@ -808,6 +808,16 @@ initialises its members in DECLARATION order (`mask_heads`/`mask_padded` before 
 which silences the `-Wreorder-ctor` warning the release tree emitted at `tests/test-backend-ops.cpp:10687` -- a
 warning, no behaviour.
 
+**r440 (issue #440): the priming sizing says how much of the slab's reserve it is NOT handing to the arena.**  The
+`MOE_EXPERT_CACHE_SIZE_AT_PRIME=1` default cannot run `slab_extend` (r74: the extension would map the reserve before
+the first wide prefill's graph exists), so whatever the reserve did not need stays unmapped for the whole run and
+nothing said so -- which is why `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` read as a mandatory workaround rather than a trade.
+`alloc_all_locked` now logs the withheld size once, with the knob that reclaims it, when it is at least 512 MiB.
+Measured after the r440 reserve fix (one RX 7900 XTX, Qwen4-35B-A3B UD-Q4_K_M, MTP n2, `-ncmoe 14`): arena
+5545.3 -> 6483.8 MiB and 112.5 -> 117.4 t/s decode with `=0`, i.e. **+4 % for paying the sizing and seed on the first
+request** -- the same comparison read 3042.8 -> 6483.8 MiB before it, because the withheld VRAM was mostly the
+double-charged draft weights (`INVARIANTS.md` r440 item 3).
+
 **Gate** `gate-host-pool.sh` (13 arms incl. the fill faults and the placement read queue), `gate-moe-promise.sh`
 (a promise's lifetime), `gate-fusion-alias-copy.sh`, `gate-kv-residency.sh`'s multi-device section,
 `gate-prefill-logits.sh` on the MoE shape.
@@ -1136,6 +1146,18 @@ the attention-device probe, `-ngl`/`-ts` in weight units, and the kill-switch ar
 `check-offline-tests.sh` (whose `test-recurrent-state-depth` Phase C is the moved-cell bound's only oracle; it needs
 CPU **and** a multi-device `-sm tensor` arm, because `llama-cli` never rolls back — r412).
 
+**r440 (issue #440): the slab's fit failure prints the LADDER, and the transport region yields to the cache.**  The
+decline used to name `GGML_CUDA_SLAB_RESERVE_MIB` -- the shape of the ladder, not the terms in it -- while the binding
+term on a 24 GiB card with MTP was another FEATURE's reserve; the issue's reporter swept `-ncmoe` values for a session
+because of it.  `ggml_cuda_slab_report_fit` now prints every term with its size (free, reserve = headroom + draft/aux,
+work, arena floor, transport), marks the draft term as the speculative context's, and prints the
+`GGML_CUDA_SLAB_MIN_ARENA_MIB` value that *would* have fitted (computed from the same numbers, not suggested).  Two
+further changes ride with it: the **transport region is YIELDED** when `work + floor + transport` fails but
+`work + floor` fits (a prefill throughput feature must not cost the whole expert cache -- measured `-ncmoe 4`:
+STREAMING 73.4 t/s -> arena 2212.9 MiB at 98.4 % residency, 96.7 t/s, same text; this is the `GGML_SCHED_STAGE=0`
+trade the reporter had to make by hand on issue #117), and `ggml_cuda_slab_reclaimable()` reports the reserve the slab
+never mapped (declaration in `ggml-cuda-vmm.h`, block `0001`).  `INVARIANTS.md` r440 items 2 and 4.
+
 **r434 — the memory-fit arithmetic counts what a load makes RESIDENT (issue #435).**  `weights_resident_bytes()` is
 the number every fit check compares against a ceiling: a `TENSOR_READ_LAZY` table the lazy mode really reads row by
 row costs nothing (its pages are the model mapping's reclaimable page cache), the managed reader costs its
@@ -1215,6 +1237,19 @@ an enabled TYPE, so a target whose drafter was never attached still ran its recu
 chunked-GDN kernel + one snapshot per token) — it now answers 0 unless `has_aux()`, measured 31.9 -> 33.1 t/s against
 the 33.2 specless arm for `--spec-type draft-dflash2` with no `-md`, with every arm that does attach unchanged
 (acceptance and text identical).  `INVARIANTS.md` r406.  Credit @martino2k6.
+
+**r440 (issue #440): an embedded MTP head's draft reserve is DERIVED, not the flat 3584 MiB constant.**  The derive
+required an ACTIVE `--spec-draft-kv-window`, so every window-less embedded-head MTP run kept
+`LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT` -- a constant documented as *the FIELD draft's footprint*, 2647 MiB of which
+is a separate draft's WEIGHTS.  An embedded head runs the target's weights: they are already resident and already
+inside the `free_b` the slab measures, so the constant charged them twice and took 2.5 GiB of the expert arena on
+exactly the `-ncmoe` + MTP configuration issue #440 reports.  Measured (one RX 7900 XTX, gfx1100 / 24 GiB,
+Qwen4-35B-A3B UD-Q4_K_M, MTP n2, `-ncmoe 14 -c 32768`): aux 3584 -> 1068 MiB, arena **3042.8 -> 5545.3 MiB**
+(41.8 -> 76.2 % residency), decode **102.9 -> 113.0 t/s**, prefill **1231 -> 1383 t/s**, greedy text identical
+(`1fd947851197`).  The window now only shrinks the KV term; a `-md` draft GGUF is untouched (it is estimated from its
+own file), and a model with no `nextn_predict_layers` still declines to the flat constant inside the estimator.  The
+`slab draft reserve derived from ...` line also names its SOURCE now (it printed `''` for an embedded head, because
+there is no draft GGUF path).  `INVARIANTS.md` r440 item 1.
 
 **Notes (cont., r421 — the stage: the overlapped read of the window's spill).**  A windowed cache used to read its
 spilled prefix IN PLACE over PCIe on every step, unhidden — which is the whole of its cost.  The block now keeps a

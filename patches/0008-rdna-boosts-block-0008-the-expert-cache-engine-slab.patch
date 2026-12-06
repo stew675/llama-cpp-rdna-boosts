@@ -1,4 +1,4 @@
-From 51795ed655b9b0e6d40e717812f463fdb3e65399 Mon Sep 17 00:00:00 2001
+From d0e9784479a65b4eaf5eef09ab54da0c445f0b12 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -22,7 +22,7 @@ Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
  ggml/src/ggml-cuda/mmq.cuh                    |     1 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |     3 +
  ggml/src/ggml-cuda/mmvq.cu                    |     5 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 13017 ++++++++++++++++
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 13038 ++++++++++++++++
  ggml/src/ggml-cuda/moe-expert-cache.h         |   326 +
  ggml/src/ggml-cuda/topk-moe.cu                |    28 +-
  ggml/src/ggml-hip/CMakeLists.txt              |     1 +
@@ -32,7 +32,7 @@ Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
  src/llama-kv-region.cpp                       |    23 +
  src/llama-model-loader.h                      |    23 +
  tools/llama-bench/llama-bench.cpp             |     1 +
- 28 files changed, 14548 insertions(+), 24 deletions(-)
+ 28 files changed, 14569 insertions(+), 24 deletions(-)
  create mode 100644 src/llama-expert-gtt.cpp
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
@@ -2015,7 +2015,7 @@ index 0189eb81f..8e1f0bb23 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index dfdd6a33f..467d57c7c 100644
+index dfdd6a33f..701442150 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
 @@ -1,5 +1,98 @@
@@ -2117,7 +2117,7 @@ index dfdd6a33f..467d57c7c 100644
  int64_t ggml_hip_win_available_ram_bytes();   // GlobalMemoryStatusEx (wddm-mem.cu)
  // The adapter's SHARED (aperture) segments, all processes: what a pinned host allocation is charged
  // against on Windows, and NOT the same figure as `ggml_hip_win_available_ram_bytes()` (issue #274).
-@@ -7,46 +100,8503 @@ bool    ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib
+@@ -7,46 +100,8524 @@ bool    ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib
  // The loaded HIP runtime module (`amdhip64_7.dll`) and whether it is the Windows driver's System32 copy
  // rather than the ROCm/TheRock runtime shipped beside the binary (issue #278, r233).
  bool    ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * system_dir_out, int * version_out);
@@ -8275,6 +8275,27 @@ index dfdd6a33f..467d57c7c 100644
 +    // arena is then capped to what was reserved before the request's real memory existed.
 +    if (!g_alloc_priming) {
 +        ggml_cuda_slab_extend_all();
++    } else {
++        // r440 (issue #440): the priming sizing must NOT reclaim the reserve (the first wide prefill's graph does
++        // not exist yet -- r74's `hipGraphInstantiate` abort), so whatever the model did not need stays unmapped
++        // for the WHOLE run.  That is invisible in the arena line above and it is the difference the maintainer
++        // was working around with `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0`, so say it, with the size, once.
++        static bool noted = false;
++        if (!noted) {
++            noted = true;
++            for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++                const size_t spare = ggml_cuda_slab_reclaimable(d);
++                if (spare < ((size_t) 512 << 20)) {
++                    continue;
++                }
++                GGML_LOG_INFO("%s: device %d: %.1f MiB of the slab's reserve is NOT handed to the arena at the "
++                              "priming sizing (r74: the first wide prefill's graph does not exist yet, so the "
++                              "extension would leave it too little free VRAM).  It stays unmapped for the run; "
++                              "MOE_EXPERT_CACHE_SIZE_AT_PRIME=0 sizes after the wide layout exists and reclaims it "
++                              "in exchange for paying the arena sizing and seed on the first request.\n",
++                              __func__, d, (double) spare / 1048576.0);
++            }
++        }
 +    }
 +    // Fail-soft / --fit (§3.1 #5, issue #33): the arena is the LOWEST-priority VRAM consumer.  Size it
 +    // from what is actually free NOW - after --fit, the compute-graph reserve and the KV cache have all
@@ -10621,7 +10642,7 @@ index dfdd6a33f..467d57c7c 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -58,13 +8608,4480 @@ void moe_cache_set_host_pool(bool on) {
+@@ -58,13 +8629,4480 @@ void moe_cache_set_host_pool(bool on) {
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.

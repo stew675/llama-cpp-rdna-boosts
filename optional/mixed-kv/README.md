@@ -7,10 +7,14 @@ this `0101` optional number.  Nothing here is in `patches/`, `release.json.tree`
 never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`) or
 `--include-optional-all` applies it, on top of the verified default tree.
 
-* `0101-mixed-kv.patch` — the artifact.  sha256
-  `7fb924676706030a6021b232edf6cf0ab8107969d536c05b3069bbce06f4ce66` (the r439 cut; every earlier cut is recorded below), producing tree
-  `e5247558343d08ecce4ad08f2adbdfe1a5022d69` alone and `08d083dfda9075c7ce3593a1ce1094fac1c0d1b9` cumulative with `0100`
-* **r436 re-cut verification (current)**: **re-cut** at the **r436** default tree
+* `0101-mixed-kv.patch` -- the artifact.  sha256
+  `861400def4c93707ac98f21c286990bde16a79c88a98a93306ede477b9b54290` (the r440 cut; every earlier cut is recorded below), producing tree
+  `28161388c8b17d2605b1aba589a6fc53c6eada72` alone and `8f0f8cef9f34db5a3a0762fd833281a1a57a291a` cumulative with `0100`
+* **r440 re-cut verification (current)**: **re-cut** at the **r440** default tree
+  `91d350c750351502ee5735b09092c3c433f2c0b5` (default tip `0d2629cb7`, base `81a22ceb7`) because the default tree moved with the
+  issue #440 fix.  The artifact's own hunks are unchanged and it applies strictly: producing tree
+  `28161388c8b17d2605b1aba589a6fc53c6eada72` alone, `8f0f8cef9f34db5a3a0762fd833281a1a57a291a` cumulative with `0100`.
+* **r436 re-cut verification**: **re-cut** at the **r436** default tree
   `b73d481023f1d3c9166913c0ab6c2bec7bb2136c` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
   tip `195580514`, base `81a22ceb7`) because the delivery amended `ggml/src/ggml-cuda/ggml-cuda.cu`'s device iface
   (issue #439's `mem_pool_separate` registration, the line before this artifact's own iface work would have landed).

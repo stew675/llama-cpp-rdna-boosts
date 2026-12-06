@@ -43,6 +43,8 @@ THE ORACLE
     file that trips the character count); the scan reports those separately so a shrunk oracle is visible.
 
 USAGE
+    git clone <fork> ~/llama-recut && git -C ~/llama-recut checkout <base>    # --out-repo must EXIST, be CLEAN
+                                                                            # and carry the base commit
     ./scripts/recut-chain.py --repo ~/llama.cpp --base 81a22ceb7 --tip HEAD --out-repo ~/llama-recut
     ./scripts/recut-chain.py --check --repo ~/llama.cpp --base 81a22ceb7 --tip HEAD   # report only, no writes
 
@@ -469,7 +471,9 @@ def main():
     ap.add_argument("--repo", required=True)
     ap.add_argument("--base", required=True)
     ap.add_argument("--tip", default="HEAD")
-    ap.add_argument("--out-repo", default=None, help="the repository to write the re-cut chain into (must exist, empty)")
+    ap.add_argument("--out-repo", default=None,
+                    help="the repository to write the re-cut chain into: an EXISTING, CLEAN clone of the fork that "
+                         "carries the base commit (validated before the scan, not after it)")
     ap.add_argument("--temp-owner", action="append", default=[], metavar="PATH=NNNN")
     ap.add_argument("--no-repair", action="store_true")
     ap.add_argument("--check", action="store_true", help="report the scan only; write nothing")
@@ -485,6 +489,22 @@ def main():
     base_sha = git(a.repo, "rev-parse", a.base).strip()
     BASE_COMMITS = set(git(a.repo, "rev-list", base_sha).split())
     BASE_COMMITS |= {c[:7] for c in BASE_COMMITS}
+
+    # The OUT-REPO is validated HERE, before the ~7 minutes of blame and repair, not at the point the chain is
+    # materialised: a missing `git init` (or a dirty worktree, or a clone that does not carry the base) used to fail
+    # only after the whole scan had run, which is exactly the "seven minutes to tell me something was not what it
+    # wanted" shape an iteration aid must not have.
+    if a.out_repo is not None and not a.check:
+        out = a.out_repo
+        if not os.path.isdir(os.path.join(out, ".git")):
+            raise SystemExit(f"error: --out-repo {out} is not a git repository: `git init {out}` (or clone the fork "
+                             f"there) and commit {base_sha} into it first")
+        if git(out, "status", "--porcelain").strip():
+            raise SystemExit(f"error: --out-repo {out} has uncommitted changes; the chain is written by "
+                             f"`git read-tree`, so it must start clean")
+        if git(out, "rev-parse", "--verify", f"{base_sha}^{{commit}}", check=False).strip() == "":
+            raise SystemExit(f"error: --out-repo {out} does not carry the base commit {base_sha}; clone the fork "
+                             f"there (or fetch it) first")
 
     chain = [l.split(" ", 1) for l in git(a.repo, "log", "--first-parent", "--reverse", "--format=%H %s",
                                           f"{base_sha}..{tip_sha}").strip().split("\n") if l]

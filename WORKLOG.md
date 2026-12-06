@@ -19,6 +19,83 @@ otherwise look its day up in the index.
 
 
 
+## 261206.003 (r440) -- release **v18-81a22ceb7-r440**: the issue #440 sizing fixes (record above), folded into the four blocks that own the code, with the optional artifacts re-cut on the new tree
+
+The set is the r439 chain with the fix **amended into the four owning blocks** (`0001`, `0008`, `0012`, `0014`) by
+rebasing the four fixup commits onto them -- **default tip `0d2629cb7`, default tree
+`91d350c750351502ee5735b09092c3c433f2c0b5`**, which differs from r439's `5ac23338` in exactly the four files of the
+fix (`common/common.cpp`, `ggml-cuda-slab.cu`, `ggml-cuda-vmm.h`, `moe-expert-cache.cu`).
+
+**The recorded tip is the FORK's, not the working chain's** (`0d2629cb7`, from `scripts/fork-refresh.sh`; the working
+chain in `~/llama.cpp` carries a different commit id for the same tree `91d350c7`, because a rebase re-stamps the
+committer dates and `apply-all.sh` pins them from the author dates -- `AGENTS.md`'s four traps, (a)).
+
+**Why amend rather than `recut-chain.py` (measured, and the reason the decision is written down).**  A re-cut re-derives
+line ownership for the WHOLE chain, and on this tree it perturbs attribution it did not need to touch: the re-cut chain
+read **83** unbalanced rung versions against r439's 76 (a ratchet REGRESSION), moved 130 files/symbols, and needed
+seven new decision rows.  The amend path leaves every other block's attribution byte-identical: **76** (no growth, no
+new debt), `check-rung-file-sets.py --old v18-81a22ceb7-r439` reads **0 unexplained / 0 moved / 1 new** (the new
+`getenv("GGML_CUDA_SLAB_RESERVE_MIB")` read in the message), and the 7 rows the re-cut attempt needed were removed
+again rather than shipped as a record of churn that did not happen.  `recut-chain.py` is still the right tool when the
+CHAIN is what needs repairing (r439); for folding a fix into blocks that already exist on a chain whose attribution is
+already clean, an amend-and-rebase keeps the delivery's diff honest.
+
+`optional/` re-cut against the new default tree: `0100` tree
+`26140375` (sha256 `e98324c83b5c57c4...`), `0101` tree `28161388` (sha256 `861400def4c93707...`), cumulative `8f0f8cef`; gate 47 (`gate-optional-build.sh`) owes a PASS on
+the cumulative tree.  Neither artifact touches a file of the fix.
+
+## 261206.002 (r440) -- issue #440 fixed: an embedded MTP head's draft reserve is DERIVED (not the flat 3584 MiB), the slab's fit failure prints the ladder, and the transport region YIELDS to the expert cache
+
+**The report.**  `icocoon` on a 24 GiB RX 7900 XTX / 32 GiB RAM / Windows box, Qwen4-35B-A3B `UD-Q4_K_XL`, MTP n2:
+decode 85.6 -> 37-49 t/s, and the log showed the slab declining plus `moe_cache_disable_streaming` without ever
+connecting them.  Their ask was one clause in the log; the measurement underneath it was three defects.
+
+**Reproduced on the same card class** (this box's device 0 is an RX 7900 XTX, gfx1100, 24 560 MiB, and the free-VRAM
+numbers land within a few hundred MiB of their log), on the r439 tree with Qwen4-35B-A3B `UD-Q4_K_M` and
+`-ncmoe N -c 32768 -ctk q8_0 -ctv q8_0 -fa on -b 2048 -ub 512`, MTP n2 where named.  Their arm B is exactly
+reproduced: `-ncmoe 5` + MTP printed `keeping the flat 3584 MiB draft reserve (no draft GGUF ...)` and then
+`the movable-boundary slab was armed ... but could not be created`.
+
+**The three defects, and what each cost.**
+
+| # | defect | measurement |
+|---|---|---|
+| 1 | `common_draft_reserve_derive` required an ACTIVE `--spec-draft-kv-window` before deriving, so a window-less **embedded MTP head** kept the flat 3584 MiB constant -- which is the FIELD draft's footprint and includes **2 647 MiB of a separate draft's WEIGHTS** that an embedded head does not have (it runs the target's) | aux 3584 -> 1068 MiB, arena **3 042.8 -> 5 545.3 MiB** (41.8 -> 76.2 % residency), decode **102.9 -> 113.0 t/s (+9.8 %)**, prefill **1 231 -> 1 383 t/s (+12.4 %)**, text identical (`1fd947851197`) |
+| 2 | the decline named `GGML_CUDA_SLAB_RESERVE_MIB` -- the ladder's shape, not its terms -- so the binding term (another feature's reserve) was invisible | the message now prints free / reserve (headroom + draft/aux) / work / floor / transport and the `MIN_ARENA_MIB` value that would have fitted; on the reporter's own arithmetic that is `1019`, the number they offered to measure |
+| 3 | the **transport region** (the prefill staging ring) was a term in the fit test, so on a card with no room for both it took the whole expert cache | `-ncmoe 4`: slab DECLINED (STREAMING, 73.4 t/s) -> region yielded, **arena 2 212.9 MiB / 98.4 % residency / 96.7 t/s (+32 %)**, same text.  This is the reporter's `GGML_SCHED_STAGE=0` work-around on issue #117, now the default trade |
+
+**Also fixed while in there (the maintainer's own annoyance):** the priming sizing leaves the part of the reserve the
+model did not need unmapped for the whole run (r74: `slab_extend` before the first wide prefill's graph exists is the
+`hipGraphInstantiate` abort), and nothing said so -- which is what made `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` read as
+mandatory.  It now logs the withheld size with the knob that reclaims it.  After (1) the withheld amount is ~1 GiB
+rather than ~3.4 GiB: 5 545.3 -> 6 483.8 MiB of arena and 112.5 -> 117.4 t/s (+4 %) at `-ncmoe 14`, i.e. the knob is
+a real trade now, not a workaround for a double charge.
+
+**A/B method, worth re-using:** the pre-change arms were reproduced on the SAME binary with
+`MOE_EXPERT_CACHE_AUX_RESERVE_MIB=3584` (an explicit override of exactly the old flat constant), so no second build
+was needed and ccache/absolute-path effects cannot enter the comparison.  Every arm, including the streaming one,
+produced the identical greedy text.
+
+**Blocks:** `0014` (the draft reserve), `0012` (the slab's fit test and the transport yield), `0008` (the priming
+notice), `0001` (the `ggml_cuda_slab_reclaimable` declaration).  No new block, no renumbering.
+`INVARIANTS.md` r440, `ENVIRONMENT.md` §1.3.1, `DIAGNOSTIC.md` §1.3, `COMMUNITY-CONFIG.md` (the new
+"speculator on a host-expert config" section), `CONTRIBUTORS.md` (@icocoon, register).
+
+**Verification.**  Same-seed greedy text `1fd947851197` (128 tokens, Qwen4-35B-A3B UD-Q4_K_M) on every arm: the
+derived-reserve default, the flat-reserve control, the priming/deferred pair, the transport yield, `GGML_SCHED_STAGE=0`
+and the STREAMING arm -- so the slab/no-slab and transport on/off paths are text-identical.
+`scripts/gate-host-pool.sh --no-faults` (13 arms, Flash-Next GSQ IQ3_XXS, `-ncmoe 48`, the tensor-split arms on
+`-sm tensor`) **PASSED** with every arm on `de61b9b1bed7`.
+
+**One instrument fix, found while cutting it.**
+
+1. `scripts/recut-chain.py` validated `--out-repo` at the point the chain is MATERIALISED, i.e. after its ~7 minutes
+   of blame and repair: a missing `git init` (or a dirty worktree, or a clone without the base) failed seven minutes
+   in.  It is now validated in `main()` before the scan (measured: 44 ms to the same error), and `--help` says the
+   repo must exist, be clean and carry the base.
+   (The same session also learned something worth keeping: on a chain whose attribution is already clean, a re-cut
+   costs more than it buys.  See 261206.003.)
+
 ## 261206.001 (r439) -- TODO #422 is closed: the block-rung repair is APPLIED (option (b)), the shipped set reads 76 unparseable rung versions instead of 422, and the tip tree is byte-identical to r438's
 
 **The decision and what it cost.**  The maintainer chose option (b) at r438's close: apply the repair and accept the

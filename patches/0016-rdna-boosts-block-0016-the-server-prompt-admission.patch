@@ -1,4 +1,4 @@
-From a87a63cf362dad8eb1cb87cc3226d92e63e99b1e Mon Sep 17 00:00:00 2001
+From 8b91edb8ed1ecb4374d2dec8161d15f2192c5ee2 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -53,10 +53,10 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  46 files changed, 8550 insertions(+), 620 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
-index 9564ff895..dcb97a6ed 100644
+index f040df24f..0ce2b2057 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2216,7 +2216,6 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2225,7 +2225,6 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -1767,10 +1767,10 @@ index f025860aa..bad2db83d 100644
              need_f16_K = !tile_ok || K->type != tile_type;
              need_f16_V = !tile_ok || V->type != tile_type;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-index 52360c6eb..14e6b8b62 100644
+index 5d6fd32bc..064178fd6 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-@@ -1776,7 +1776,9 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
+@@ -1881,7 +1881,9 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
          }
          return (void *) (uintptr_t) ((char *) s.base + (run_off + run_sz - want));
      }
@@ -4921,7 +4921,7 @@ index b64a16ddf..69136d25d 100644
      }
      if constexpr (type != GGML_TYPE_NVFP4) {
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index a3d43026e..0786a6890 100644
+index 0ccdb6960..d30e6e36b 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
 @@ -268,6 +268,7 @@ struct table_t {
@@ -4948,7 +4948,7 @@ index a3d43026e..0786a6890 100644
          g_heat_write_ok = false;
      } else if (primary_readable && access(primary.c_str(), W_OK) != 0) {
          // A read-only heat map IS the freeze signal: load and seed from it, never overwrite it, and do
-@@ -7966,6 +7969,8 @@ static bool residency_audit_locked(int device) {
+@@ -7987,6 +7990,8 @@ static bool residency_audit_locked(int device) {
          }
          all += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
      }
@@ -4957,7 +4957,7 @@ index a3d43026e..0786a6890 100644
      if (cov != cov_m || all != all_m) {
          GGML_LOG_WARN("%s: dev=%d: the residency mirrors drifted from the table set (covered %.1f vs %.1f MiB, "
                        "host %.1f vs %.1f MiB) -- a `t.slots`/registration change is missing its accounting\n",
-@@ -8052,6 +8057,9 @@ int64_t moe_cache_resident_bytes(int device) {
+@@ -8073,6 +8078,9 @@ int64_t moe_cache_resident_bytes(int device) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
          return 0;
      }
@@ -4967,7 +4967,7 @@ index a3d43026e..0786a6890 100644
  bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t * gather_read) {
      if (gather_read != nullptr) {
          *gather_read = moe_cache_gather_read(device);
-@@ -8065,6 +8073,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
+@@ -8086,6 +8094,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
      // how many bytes come over the link in the steady state.  That capacity IS the device's resident expert bytes
      // (`g_arena_dev_bytes`, kept O(1) by `arena_bytes_delta`), so no second mirror is needed.  Lock-free -- see the
      // mirrors' comment.
@@ -4976,7 +4976,7 @@ index a3d43026e..0786a6890 100644
      if (covered != nullptr) { *covered = cov; }
      if (host != nullptr)    { *host    = all; }
      return all > 0;
-@@ -11139,6 +11149,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+@@ -11160,6 +11170,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
                              t.prs_n = ne;
                          }
                          t.prs_host.assign(prs_new.begin(), prs_new.end());
@@ -4984,7 +4984,7 @@ index a3d43026e..0786a6890 100644
                          t.prs_arena = (void *) t.arena;
                          t.prs_slots = t.slots;
                          if (cudaMemcpyAsync(t.prs_dev, prs_new.data(), (size_t) ne * sizeof(int32_t),
-@@ -11220,6 +11231,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+@@ -11241,6 +11252,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
                  (void) cudaGetLastError();
                  return false;
              }
@@ -4992,7 +4992,7 @@ index a3d43026e..0786a6890 100644
              t.prs_arena = (void *) t.arena;
              t.prs_slots = t.slots;
              g_prs_rebuilds++;
-@@ -11302,6 +11314,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+@@ -11323,6 +11335,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
          }
  
          // Refresh the immutable snapshot when the cache wrote since we built it, or the arena moved.
@@ -5000,7 +5000,7 @@ index a3d43026e..0786a6890 100644
          if (t.prs_dev == nullptr || t.prs_n != t.n_experts) {
              if (t.prs_dev != nullptr) {
                  (void) cudaFree(t.prs_dev);
-@@ -11536,6 +11549,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
+@@ -11557,6 +11570,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
  // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
  static void pf_read_wait(std::atomic<int> & pending) {
      pf_pool_t * P = pf_pool();
@@ -5008,7 +5008,7 @@ index a3d43026e..0786a6890 100644
          pf_job_t * job = nullptr;
          {
              std::lock_guard<std::mutex> lk(P->m);
-@@ -11549,6 +11563,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
+@@ -11570,6 +11584,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
              continue;
          }
          std::unique_lock<std::mutex> lk(P->m);
@@ -5016,7 +5016,7 @@ index a3d43026e..0786a6890 100644
              P->done.wait_for(lk, std::chrono::milliseconds(1));
          }
      }
-@@ -12695,6 +12710,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -12716,6 +12731,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
      // pool so a run without `--host-experts pool` pays nothing.
      if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
@@ -5024,7 +5024,7 @@ index a3d43026e..0786a6890 100644
          g_pool_rank_done = true;
          pool_rank_from_prefill_locked();
      }
-@@ -14440,6 +14456,8 @@ static void report_locked() {
+@@ -14461,6 +14477,8 @@ static void report_locked() {
          // One census op per (layer, role, device) table per token; integer division loses at most
          // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
          // table set (which the model teardown has already freed by the time this report runs).

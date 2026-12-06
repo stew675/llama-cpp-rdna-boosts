@@ -132,7 +132,7 @@ experts from the host.
 |---|---|---|---|
 | `GGML_CUDA_SLAB_CHUNK_MIB` | `64` | tuning | Boundary-move granularity (a power of two).  Arena *allocations* use the finer VMM granularity, so this does not waste arena. |
 | `GGML_CUDA_SLAB_RESERVE_MIB` | `headroom + the draft CONTEXT estimate` (floor `1024`) | tuning | Left OUTSIDE the slab for the weights / KV / draft / workspaces.  A **hard** constraint — ROCm will not unmap a sub-range of the slab's single mapping, so a value too small ENDS THE RUN.  An explicit value is taken **verbatim** (no `+ headroom`), which makes it the only knob that reaches the narrow-2 shortfall branch (a draft compute region that pins over arena tables instead of the spare). |
-| `GGML_CUDA_SLAB_MIN_ARENA_MIB` | `2048` | tuning | Hard cache floor: the slab is created only if it fits `work buffer + this`; otherwise it declines, logs an error, and the cache STREAMS from the host. |
+| `GGML_CUDA_SLAB_MIN_ARENA_MIB` | `2048` | tuning | Hard cache floor: the slab is created only if it fits `work buffer + this`; otherwise it declines, logs the **whole fit arithmetic**, and the cache STREAMS from the host.  Below the floor a small arena measured slower than the plain host path, so lowering it is a **measure-it-yourself** trade, and the decline message prints the value that would have fitted (r440). |
 | `GGML_CUDA_SLAB_HEADROOM_MIB` | `1408 + 128 x n_gpu` (1536 / 1664 / 1792 MiB) | tuning | How much stays free outside the slab when `slab_extend` reclaims the reserve the model did not need.  A **MiB value, not a boolean**; `0` disables the reclaim.  **Not slack**: it must cover every allocation made after that point, including ones that cannot be redirected, and it is also what `slab_extend` maps the arena's physical FROM, so spending it on anything fixed starves arena growth.  Not interchangeable with arena.  The MoE cache asks for at least `6144` when every cache table is unsplit and the tables span more than one device; an explicit value still wins.  **At the VRAM cliff, raise the headroom instead of dropping hipBLASLt.** |
 | `GGML_CUDA_POOL_MIN_FREE_MIB` | `512` when the cache holds host-expert tables, else `0` | tuning / kill-switch | The workspace pool's first attempt refuses like an OOM when it would leave less than this free, so its flush + retry runs.  The retry has no floor, so it never aborts.  `0` disables the floor. |
 | `GGML_CUDA_MIN_FREE_MIB` | unset / `0` = off | **opt-in budget** | A device-wide free-VRAM floor at the single allocation choke point: an allocation that would leave less free is refused like an OOM, so every fail-soft path above it still runs.  The knob for a card genuinely too small for the requested `-c` / `-ngl`, and the important one on Windows/WDDM, where an over-committing allocation is paged and a later access faults the device.  Inert while the slab is armed. |
@@ -141,6 +141,36 @@ experts from the host.
 | `GGML_COMPUTE_BUFFER_CHUNK_MIB` | `256` | tuning | The compute buffer is allocated in whole chunks + one spare, so growth inside the chunk is free; `0` falls back to `GGML_COMPUTE_BUFFER_MARGIN_PCT`.  Applies only when the slab is in use — and since r139 only a ***live*** slab, per device (a declined slab must not keep chunking its streaming compute buffer). |
 | `GGML_CUDA_POOL_CACHE_MB` | unset / `0` = unlimited | **opt-in tuning** | Cap on the bytes of FREED buffers the **legacy** pool keeps cached; before a new device allocation, the pool frees them (never during graph capture).  Whole-cache flush, not largest-first eviction. |
 | `GGML_CUDA_POOL_WIDE_MIN_MIB` | `1` | tuning | The smallest pool allocation redirected into the wide band. |
+
+### 1.3.1 What the slab subtracts from the arena, in the order it becomes binding (r440)
+
+The slab is created **before** the weights are all resident and before the speculative draft context exists, so it
+**reserves** VRAM for what arrives later and maps only the rest.  The terms, largest first, are the **headroom**
+(`GGML_CUDA_SLAB_HEADROOM_MIB`, what every later outside-the-slab allocation draws on), the **draft/aux reserve**
+(the speculative context's KV + narrow-2 compute + slack, `MOE_EXPERT_CACHE_AUX_RESERVE_MIB` or the derived value),
+and the **transport region** (`GGML_CUDA_SLAB_TRANSPORT_HEADROOM_CHUNKS` / §31 -- the prefill staging ring).  A
+failing fit now prints all of them with their sizes and each term's knob, and the `MIN_ARENA_MIB` value that would
+have fitted; before r440 it printed the reserve alone, which is why a `-ncmoe` sweep was the only way to find out
+that a *speculator* had taken the arena (issue #440).
+
+* **The transport region is the term that YIELDS** (r440).  The expert cache is worth a multiple of the staging
+  ring, so when `work + arena floor + transport` does not fit but `work + arena floor` does, the region is dropped
+  for the run (the same decision `GGML_SCHED_STAGE=0` makes by hand) instead of declining the cache: measured on
+  one RX 7900 XTX (gfx1100, 24 GiB), Qwen4-35B-A3B UD-Q4_K_M `-ncmoe 4` went from **STREAMING** (73.4 t/s decode) to **arena 2212.9 MiB,
+  98.4 % residency, 96.7 t/s** (+32 %) with the same greedy text.
+* **The priming sizing cannot reclaim the reserve** (`MOE_EXPERT_CACHE_SIZE_AT_PRIME=1`, the default).  The
+  extension would map that VRAM before the first wide prefill's graph exists, which is r74's
+  `hipGraphInstantiate` abort.  So whatever the reserve did not need stays unmapped for the whole run, and the
+  sizing now says so with the size (`... MiB of the slab's reserve is NOT handed to the arena at the priming
+  sizing ...`).  `MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` reclaims it and pays the arena sizing + seed on the first
+  request: measured on the same box, `-ncmoe 14` + MTP n2 goes 5545.3 -> 6483.8 MiB of arena (76.2 -> 89.1 %
+  residency) and 112.5 -> 117.4 t/s decode (+4 %).
+* **An embedded MTP head's reserve is DERIVED, not the flat 3584 MiB constant** (r440).  The flat constant is the
+  FIELD draft's footprint, 2647 MiB of which is a *separate* draft's weights; an embedded head runs the target's
+  weights, so charging them again taxed the arena by ~2.5 GiB on exactly the `-ncmoe` + MTP configuration.  On the
+  same box that was **arena 3042.8 -> 5545.3 MiB (41.8 -> 76.2 % residency), 102.9 -> 113.0 t/s decode (+9.8 %)
+  and 1231 -> 1383 t/s prefill**, same greedy text.  A `-md` draft GGUF keeps its own estimate (its geometry, its
+  weights).
 
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §1.3.*
 

@@ -1,4 +1,4 @@
-From aebb9546a43bf5779608b06f40d7a257e2057502 Mon Sep 17 00:00:00 2001
+From 8d17cb2896edc3eaf63adf813165b1be9043604e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/19] rdna-boosts: block 0014: the streamed KV: the growable
@@ -29,7 +29,7 @@ will actually draft, and each cost the target real work for a drafter that was n
 Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
 ---
  common/CMakeLists.txt                         |    2 +
- common/common.cpp                             |  502 ++-
+ common/common.cpp                             |  511 ++-
  common/common.h                               |  177 +-
  common/fit.cpp                                | 1102 +++++-
  common/fit.h                                  |    7 +
@@ -63,7 +63,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 35 files changed, 7001 insertions(+), 84 deletions(-)
+ 35 files changed, 7010 insertions(+), 84 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -79,7 +79,7 @@ index c454f6bb3..e71880dbb 100644
      fit.h
      file-lock.cpp
 diff --git a/common/common.cpp b/common/common.cpp
-index 48a9ab7cd..9564ff895 100644
+index 48a9ab7cd..f040df24f 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -184,7 +184,7 @@ index 48a9ab7cd..9564ff895 100644
      llama_context_ptr context;
  
      std::vector<llama_adapter_lora_ptr> lora;
-@@ -1235,6 +1316,61 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+@@ -1235,6 +1316,67 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
      return info;
  }
  
@@ -206,19 +206,23 @@ index 48a9ab7cd..9564ff895 100644
 +    // `n_ctx == 0` ("from the model") is resolved inside the estimator from the draft GGUF's own
 +    // `context_length`: estimating with 0 would UNDER-estimate the reserve, the dangerous direction.
 +    //
-+    // An MTP draft has no GGUF of its own (it runs the target's nextn layer), and its KV window only reaches
-+    // the expert arena if this reserve shrinks with it: the slab reserves `aux` BEFORE the draft context
-+    // exists, and the surplus is not handed back.  So for an MTP draft whose window is active, estimate from
-+    // the target's own metadata with the weights zeroed (they are shared) -- which is the draft's real
-+    // post-slab footprint.  Without a window the flat constant stays, so no existing run changes.
-+    // ONLY an embedded-head MTP draft (no `-md`: qwen3.5/3.6/3.8) -- that is the draft whose KV this window
-+    // can actually shrink (`create_memory`'s plain kv_cache branch).  A separate MTP draft GGUF
-+    // (qwen4exp/Flash-Next) keeps the flat constant: its context has its own geometry (and an indexer cache)
-+    // and the window does not apply to it, so deriving 48 layers of KV from the target's metadata would cut
-+    // the arena for a draft that is not windowed at all.
-+    // The window predicate is the CACHE's own geometry function, not the bare policy: with `--kv-unified` a
-+    // window can be declined for the sequence count (issue #264), and a reserve derived from a window the
-+    // cache did not take would under-charge the draft's KV.
++    // An MTP draft has no GGUF of its own (it runs the target's nextn layer), so it is estimated from the
++    // TARGET's metadata with the weights zeroed (they are shared): that is the draft's real post-slab footprint,
++    // its own layer's KV over the context (or over its KV window, when the cache takes one) plus the narrow-2
++    // compute tier plus slack.
++    //
++    // r440 (issue #440): this used to require an ACTIVE KV WINDOW, so every window-less embedded-head MTP run
++    // kept the flat `LLAMA_MOE_CACHE_AUX_RESERVE_MIB_DEFAULT` (3584 MiB) -- a constant documented as the FIELD
++    // draft's footprint, i.e. 2647 MiB of a SEPARATE draft's weights plus its KV and compute.  On an embedded
++    // head those weights are the target's, already resident and already counted in the free VRAM the slab
++    // measures, so the flat constant over-reserved 2.5 GiB of the expert arena on exactly the `-ncmoe` + MTP
++    // configuration issue #440 reports (measured 2026-12-06 on one RX 7900 XTX, gfx1100 / 24 GiB,
++    // Qwen4-35B-A3B UD-Q4_K_M, MTP n2, `-ncmoe 14 -c 32768`: arena 3042.8 MiB / 41.8 % residency at the flat
++    // constant against 5545.3 MiB / 76.2 % at the derived one, decode +9.8 %).  The window is no longer a
++    // precondition: it only SHRINKS the KV term.
++    // A DFlash draft (`-md`, a draft GGUF) is unaffected: it takes the `else` path below and is estimated from
++    // its own file's geometry.  A model that declares no `nextn_predict_layers` still declines inside the
++    // estimator (`qwen4exp` keeps its head in a separate `mtp-*.gguf`), keeping the flat constant there.
 +    //
 +    // The ubatch passed in has to be the DRAFT context's, not the target's `-ub`: `MTP_DRAFT_N_UBATCH` caps it
 +    // at 512 (TODO #42), and the window keeps `win + one batch` cells -- so reading the target's `-ub` sized the
@@ -226,14 +230,9 @@ index 48a9ab7cd..9564ff895 100644
 +    // against `draft cache 51712`).  `n_batch` bounds it the same way `llama_context` does.
 +    const uint32_t n_ubatch_dft = std::min<uint32_t>(params.n_batch, common_speculative_draft_n_ubatch(params.n_ubatch));
 +
-+    uint32_t mtp_win = 0;
 +    const bool mtp_shared = params.speculative.has_mtp() &&
-+                            params.speculative.draft.mparams.path.empty() &&
-+                            llama_spec_draft_kv_cells(params.n_ctx, n_ubatch_dft,
-+                                                      (uint32_t) params.n_parallel, params.kv_unified,
-+                                                      params.speculative.draft.kv_window,
-+                                                      &mtp_win) != 0;
-+    return common_draft_reserve_estimate(
++                            params.speculative.draft.mparams.path.empty();
++    common_draft_reserve r = common_draft_reserve_estimate(
 +            mtp_shared ? params.model.path : params.speculative.draft.mparams.path,
 +            params.n_ctx,
 +            mtp_shared ? n_ubatch_dft : params.n_ubatch,
@@ -241,12 +240,19 @@ index 48a9ab7cd..9564ff895 100644
 +            mtp_shared,
 +            (uint32_t) params.n_parallel, params.kv_unified,
 +            params.speculative.draft.kv_window);
++    if (r.ok) {
++        // r440: name the source in the log.  An embedded head has no draft GGUF, so printing the draft path
++        // printed `''` and left the reader unable to tell WHICH estimate the reserve came from.
++        r.note = mtp_shared ? std::string("the embedded MTP head")
++                            : ("'" + params.speculative.draft.mparams.path + "'");
++    }
++    return r;
 +}
 +
  void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
      if (!params.fit_params) {
          return;
-@@ -1243,17 +1379,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1243,17 +1385,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
      COM_TRC("%s", "fitting params to device memory ...\n");
      COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
  
@@ -270,7 +276,7 @@ index 48a9ab7cd..9564ff895 100644
      }
      cparams_dft.n_rs_seq = 0;
  
-@@ -1262,6 +1400,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1262,6 +1406,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          /*.mparams      =*/ &mparams_dft,
          /*.cparams      =*/ &cparams_dft,
          /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
@@ -278,7 +284,7 @@ index 48a9ab7cd..9564ff895 100644
      };
  
      common_fit_params(params.model.get_paths(), &mparams, &cparams,
-@@ -1273,7 +1412,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1273,7 +1418,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
  }
  
@@ -287,7 +293,7 @@ index 48a9ab7cd..9564ff895 100644
      pimpl(new impl{}) {
      auto mparams = common_model_params_to_llama(params);
      auto cparams = common_context_params_to_llama(params);
-@@ -1387,7 +1526,150 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1387,7 +1532,153 @@ common_init_result::common_init_result(common_params & params, bool model_only)
          cparams.n_samplers = pimpl->samplers_seq_config.size();
      }
  
@@ -344,11 +350,14 @@ index 48a9ab7cd..9564ff895 100644
 +                            __func__, (double) aux_bytes / 1048576.0);
 +                } else {
 +                    aux_bytes = context_bytes;
-+                    LOG_WRN("%s: slab draft reserve derived from '%s': draft CONTEXT %.0f MiB (kv %.0f + "
-+                            "compute %.0f + slack %.0f); the draft's %.0f MiB of weights are loaded BEFORE "
-+                            "this slab and are measured from the free VRAM instead of reserved.  The "
-+                            "reserve is headroom + this.\n",
-+                            __func__, params.speculative.draft.mparams.path.c_str(),
++                    LOG_WRN("%s: slab draft reserve derived from %s: the speculative context needs %.0f MiB "
++                            "(kv %.0f + compute %.0f + slack %.0f); its %.0f MiB of weights are loaded BEFORE "
++                            "this slab and are measured from the free VRAM instead of reserved.  The slab's "
++                            "reserve is headroom + this, so a bigger draft reserve means a SMALLER expert "
++                            "arena (see the `-ncmoe` + MTP note in ENVIRONMENT.md).\n",
++                            __func__,
++                            draft_reserve.note.empty() ? "(unknown source)"
++                                                       : draft_reserve.note.c_str(),
 +                            (double) aux_bytes / 1048576.0, (double) draft_reserve.kv / 1048576.0,
 +                            (double) draft_reserve.compute / 1048576.0, (double) draft_reserve.slack / 1048576.0,
 +                            (double) draft_reserve.weights / 1048576.0);
@@ -438,7 +447,7 @@ index 48a9ab7cd..9564ff895 100644
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
          return;
-@@ -1395,6 +1677,27 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1395,6 +1686,27 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  
      pimpl->context.reset(lctx);
  
@@ -466,7 +475,7 @@ index 48a9ab7cd..9564ff895 100644
  
      set_process_priority(params.cpuparams.priority);
  
-@@ -1405,7 +1708,12 @@ llama_model * common_init_result::model() {
+@@ -1405,7 +1717,12 @@ llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
  
@@ -479,7 +488,7 @@ index 48a9ab7cd..9564ff895 100644
  }
  
  llama_context * common_init_result::context() {
-@@ -1437,8 +1745,7 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1437,8 +1754,7 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -489,7 +498,7 @@ index 48a9ab7cd..9564ff895 100644
      // A WINDOWED KV run gets the loader's anon+mlock staging path BY DEFAULT (wip/adaptive-kv-stream-comparison,
      // PROGRESS.md §S3.9).  The staged transport's win is measured AWAY under a non-mapped --load-mode: `-lm
      // dio`/`mlock`/`none` read 16.5 t/s where the mapped family reads 24.7 on the x16 box, and 9.4 against 14.3
-@@ -1450,6 +1757,128 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -1450,6 +1766,128 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
      // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
      // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
      // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
@@ -618,7 +627,7 @@ index 48a9ab7cd..9564ff895 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -1684,9 +2113,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -1684,9 +2122,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
  }
  
  bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
@@ -633,7 +642,7 @@ index 48a9ab7cd..9564ff895 100644
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
-@@ -1706,9 +2140,37 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -1706,9 +2149,37 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -671,7 +680,7 @@ index 48a9ab7cd..9564ff895 100644
  
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
-@@ -1719,6 +2181,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1719,6 +2190,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -691,7 +700,7 @@ index 48a9ab7cd..9564ff895 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -1742,6 +2217,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1742,6 +2226,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
      mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -700,7 +709,7 @@ index 48a9ab7cd..9564ff895 100644
  
      return mparams;
  }
-@@ -1791,6 +2268,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1791,6 +2277,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
