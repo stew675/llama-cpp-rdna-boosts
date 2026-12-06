@@ -140,7 +140,30 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 
 ---
 
-## 3. What HOP-2 and HOP-3 established (do not re-derive)
+## 3. What the hops established (do not re-derive)
+
+### HOP-4 (the FA dispatch spine)
+
+* **Upstream #32930's mask-less MMA dispatch is IN and measured, not assumed.**  A mask-less op
+  (`!mask && head <= 256 && n_q >= 128`) now takes the AMD WMMA kernel's wide `(ncols1 = 64, ncols2 = 1)`
+  launch.  The kernel guard keeps the delivery's `DKQ > 576` head cap and takes upstream's removal of
+  `ncols2 == 1`; the chooser branch sits **after** the delivery's band-WMMA and spec-verify rules, so the
+  decode/verify-band precedence (the GREEDY-PURITY band invariant) is untouched, and it honours the delivery's
+  `GGML_CUDA_FA_WMMA_256` escape hatch.  Op-level A/B on gfx1201 (f16, `kv = nq = 5776`, mask-less):
+  **hs=72 4306 µs vs 18906 µs tile (4.39×)**, **hs=40 2947 vs 13567 (4.60×)**; the branch also fires on
+  gfx1100 and gfx1151.  `work/hop-4/fa-vision-dispatch-ab.txt`.
+* **A mask-less FA shape has NO numeric oracle on this fleet** (`TODO` #446): `test-backend-ops perf` runs the
+  vision shapes but `MODE_PERF` validates nothing, the correctness table's mask-less cases stop at `nb=65`, and
+  there is no vision encoder GGUF here.  Do not close that row on a timing A/B.
+* **The `test-backend-ops` console line for a case is `vars()`, not the constructor** — `-p` filters on it, and
+  `-o UNARY` matches nothing (the unary ops are their own op names).
+* **Upstream's Pascal DP4A mmvq row is `MMVQ_PARAMETERS_PASCAL_DP4A`, APPENDED** to the delivery's
+  `mmvq_parameter_table_id` in `mmvq.cuh` (never inserted after `GENERIC`: T-6 says never shift a value); its
+  host selector lives in `mmvq.cuh` (where the delivery moved that surface) and its `calc_*` rows in `mmvq.cu`.
+  Inert on AMD (`GGML_CUDA_CC_IS_NVIDIA`-gated).
+
+### HOP-2 / HOP-3
+
 
 * **Upstream #33322's dst strides and the delivery's HC16 producer slot both live in `unary.cu`'s strided
   kernel.**  The union keeps upstream's `nb0..nb3` threading AND `dst16`/`store_f32`, with upstream's
@@ -155,8 +178,6 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 * **`check-gen-docs.sh` reads `ok` with upstream's `repetition_penalty` alias** (`c82b79886`): the alias
   changes no generated doc, so no block owes a regeneration for it.  Re-run the check after any further
   `common/arg.cpp` option change.
-
-
 * **`7dca4a8da` (#33380) is DECLINED (D205): the delivery's PLE conv graph stands.**  Upstream's
   `im2col`+`MUL_MAT` form is not the shape `ple_conv_check()` matches, so carrying it would kill the r441
   fold on qwen4exp.  The commit is on the chain as an **empty commit with a `Declined-by:` paragraph** —
@@ -172,9 +193,9 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 * **`gate-fused-probe-splits.sh` needs `NGPU=3` on this box** for a model that does not fit one 32 GiB card.
 * **T-3 must be measured against `90075cb0a`** (the delivery set), not the previous carry tip; and
   **`patch-id` is not a resolution test** (index lines/offsets).
-* **Bundle transport still works**: `git bundle create … carry --not 90075cb0a` = **398 KB** for the whole
-  31-commit carry; `fingon`/`halo` fetch it as `hop2-check` and are on the r441 `rdna-boosts` branch with a
-  build at this tree.  Never push to the fork outside a release.
+* **Bundle transport still works**: `git bundle create … carry --not 90075cb0a` is well under 1 MB for the
+  whole 53-commit carry (398 KB at HOP-2); `fingon`/`halo` fetch it as `hop<N>-check` and stay on the r441
+  `rdna-boosts` branch.  Never push to the fork outside a release.
 
 ---
 
@@ -189,6 +210,7 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 | what | when | where |
 |---|---|---|
 | `TODO` **#444** — the `test-llama-archs` fixture abort (r414 LIFO class, second site); costs `gate-fused-probe-splits.sh` its fixture ladder, which is why that gate is recorded `REPORTED` | before any release that needs that gate green | `TODO.md` |
+| `TODO` **#446** — the mask-less many-query FA arm (upstream #32930) has a mechanism proof and a 4.4-4.6× op-level win but **no numeric arm**; needs a mask-less `nb >= 128` correctness case (a test change, so at a re-cut) or a vision/mtmd text arm | before anything is claimed about that launch's arithmetic | `TODO.md` |
 | `TODO` **#445** — the qwen4exp PLE conv: op-level A/B of the folded kernel vs upstream's `im2col` form, then a hybrid matcher or the fold's retirement | a follow-up campaign (parked by D205) | `TODO.md` |
 | `TODO` **#443** — `gate-arch-variants.sh` re-buy, deferred to the next major checkpoint; buy it in a hop that moves `ggml_backend_load_all_variants` / `ggml_backend_variant_serves` / `ggml_backend_visible_arches` / `ggml_cuda_device_served` | next major checkpoint | `TODO.md` |
 | `TODO` **#442** — gate 47 builds the optional tree but never resolves it | next touch of gate 47 | `TODO.md` |
