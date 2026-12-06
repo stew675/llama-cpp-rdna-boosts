@@ -40,9 +40,18 @@ again rather than shipped as a record of churn that did not happen.  `recut-chai
 CHAIN is what needs repairing (r439); for folding a fix into blocks that already exist on a chain whose attribution is
 already clean, an amend-and-rebase keeps the delivery's diff honest.
 
-`optional/` re-cut against the new default tree: `0100` tree
-`26140375` (sha256 `e98324c83b5c57c4...`), `0101` tree `28161388` (sha256 `861400def4c93707...`), cumulative `8f0f8cef`; gate 47 (`gate-optional-build.sh`) owes a PASS on
-the cumulative tree.  Neither artifact touches a file of the fix.
+`optional/` re-cut against the new default tree: `0100` tree `26140375` (sha256 `e98324c83b5c57c4...`), `0101`
+tree `28161388` (sha256 `861400def4c93707...`), cumulative `8f0f8cef`; **gate 47 PASS** (`all` target, 2 artifacts,
+tree `8f0f8cef`).  Neither artifact touches a file of the fix.
+
+**Published.**  Tag `v18-81a22ceb7-r440` on `c1a73e4f`; the GitHub Release carries `rdna-boosts-all.patch`,
+`patches.tar.gz`, `release.json` and `SHA256SUMS` (re-cut once: the first draft was built from the tag that still
+named the working chain's tip, so the tag was re-pushed with `.tip` = the fork's).  `scripts/fork-refresh.sh --build
+--gates --push` on a fresh clone of the fork: **`rdna-boosts` re-cut, tree `91d350c7` matches, build OK,
+`check-shlib-symbols.sh` OK (16/16 libs), pushed `0d2629cb7`**.  `scripts/build-containers.sh --verify-only`: **all 6
+tags for r440 resolve and every moving tag carries this release** (`full-rocm-10.2` `sha256:c3d0412725d3`).
+`scripts/validate-set.sh` green on the applied tree `91d350c7` (20 default + 2 optional, 76 unbalanced rung
+versions, `0 unexplained` vs r439).
 
 ## 261206.002 (r440) -- issue #440 fixed: an embedded MTP head's draft reserve is DERIVED (not the flat 3584 MiB), the slab's fit failure prints the ladder, and the transport region YIELDS to the expert cache
 
