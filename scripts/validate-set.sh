@@ -347,4 +347,23 @@ else
        or record a decision row in patches/BLOCK-CLOSURE-ALLOW.tsv."
 fi
 
+echo "==> checking that every block rung's tree parses (a construct must not be split across blocks)"
+# TODO #422: a block is a LAYER, so one TU may receive hunks from several blocks.  The failure mode that no build
+# can see: block N adds `if (x) {` and block N+3 adds the matching `}`, so every rung in between holds a file that
+# does not parse while the SHIPPED tree (the last rung) balances.  Cost: a `git am`/rebase conflict whose cause is
+# hundreds of lines away, and gate-per-block-build.sh blaming the wrong block.  RATCHET, like block closure: fail
+# only when the count GROWS; BLOCK_SYNTAX_STRICT=1 requires zero, which is the re-cut's acceptance form
+# (scripts/recut-chain.py is the repair tool -- ownership only, the tip tree cannot move).
+command -v python3 >/dev/null || fail "python3 is required by scripts/check-block-syntax.py"
+if [ "${BLOCK_SYNTAX_STRICT:-0}" = "1" ]; then
+  python3 "$REPO_DIR/scripts/check-block-syntax.py" --repo "$src" --base "HEAD~$n_default" --strict \
+    || fail "a block rung's tree does not parse (strict): a construct is split across blocks.  Re-cut with
+       scripts/recut-chain.py, or move the closing line into the block that opens the construct."
+else
+  python3 "$REPO_DIR/scripts/check-block-syntax.py" --repo "$src" --base "HEAD~$n_default" \
+    || fail "a NEW construct split across blocks was introduced (the count grew above the ratchet).
+       Re-cut with scripts/recut-chain.py, or move the closing line into the block that opens the construct
+       (TODO #422)."
+fi
+
 echo "==> OK: base $base, $n_blocks official + ${n_temporary:-0} temporary = $n_default default blocks, $n_optional optional; applied tree ${tree:-$got}"
