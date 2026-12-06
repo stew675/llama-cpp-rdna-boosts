@@ -1,0 +1,223 @@
+From f4ae96132f2e63632508c9a816cf9d2346ebf1ea Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 6 Dec 2026 11:43:06 -0800
+Subject: [PATCH] speculative: MTP draft vocab subset falls back to the full
+ head per request
+
+--spec-draft-mtp-vocab N drafts with a compact LM head of ids < N (plus control / user-defined tokens).  On Qwen4 that is
+English and code; Chinese words sit at ids 98K-148K and Cyrillic / kana / hangul above, so there almost every draft
+misses and the verify does the work: Chinese -26 %, Russian -18 % at N = 98304 (-43 % Chinese at 65535).
+
+Before each draft, the MTP drafter counts how many of the sequence's last 64 tokens (the slot's tokens so far and the
+target's last one) are outside the subset.  At 8 or more it drafts with the full head, at 2 or fewer it returns to the
+subset.  The switch is llama_set_mtp_draft_full(), which makes the context's graph params carry no subset; graph reuse
+already compares that pointer, so a flip rebuilds the draft graph once.  The text cannot change (the greedy verify
+decides it), only the acceptance.  LLAMA_MTP_VOCAB_FALLBACK=0 turns it off.
+---
+ common/arg.cpp         |  5 ++--
+ common/speculative.cpp | 65 ++++++++++++++++++++++++++++++++++++++++++
+ include/llama.h        |  5 ++++
+ src/llama-context.cpp  | 16 ++++++++++-
+ src/llama-context.h    |  2 ++
+ 5 files changed, 90 insertions(+), 3 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index bbc219b176..b86e12c629 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4529,8 +4529,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
+     add_opt(common_arg(
+         {"--spec-draft-mtp-vocab"}, "N",
+-        string_format("MTP: compute draft logits over token ids < N plus control tokens only; verification is unchanged "
+-                      "(0 = full vocabulary, default: %d)", params.speculative.draft.mtp_vocab),
++        string_format("MTP: compute draft logits over token ids < N plus control tokens only; verification is unchanged. "
++                      "A request whose recent text is mostly outside the subset drafts with the full head "
++                      "(LLAMA_MTP_VOCAB_FALLBACK=0: off) (0 = full vocabulary, default: %d)", params.speculative.draft.mtp_vocab),
+         [](common_params & params, int value) {
+             params.speculative.draft.mtp_vocab = std::max(0, value);
+         }
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index b18eb27f9a..af47cda413 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2181,6 +2181,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<int> n_last;  // [n_seq] drafts attempted in the most recent draft() call; reset once fed back
+     std::vector<common_speculative_adaptive> adaptive_ctrl; // [n_seq] per-seq adaptive depth controller
+ 
++    // Draft-vocab fallback (--spec-draft-mtp-vocab): the subset keeps ids < voc_keep (plus control / user-defined
++    // tokens), which covers English and code but not most other scripts (Qwen4: the Chinese words sit at ids 98K-148K,
++    // Cyrillic / kana / hangul above).  There nearly every draft misses and the verify does all the work, slower than
++    // the full head.  Before each draft, a sequence counts how many of its last 64 tokens (the slot's tokens so far
++    // and the target's last one) are outside the subset: at VOC_FULL_AT or more it drafts with the full head, at
++    // VOC_SUBSET_AT or fewer it returns to the subset.  The text never changes (greedy verify decides it), only the
++    // acceptance.  LLAMA_MTP_VOCAB_FALLBACK=0: off (always the subset).
++    static constexpr int VOC_WINDOW    = 64;
++    static constexpr int VOC_FULL_AT   = 8;
++    static constexpr int VOC_SUBSET_AT = 2;
++    int32_t voc_keep = 0;            // the subset's n_keep; 0 = no subset or the fallback is off
++    const llama_vocab * voc_vocab = nullptr;   // the target's: every id tested is a target token
++    std::vector<bool> voc_full;      // [n_seq] drafting with the full head
++
++    bool voc_outside(llama_token id) const {
++        return id >= voc_keep &&
++               !(llama_vocab_get_attr(voc_vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED));
++    }
++
++    void voc_update(llama_seq_id seq_id, const llama_tokens * tokens, llama_token id_last) {
++        int n_out = voc_outside(id_last) ? 1 : 0;
++        if (tokens != nullptr) {
++            const size_t n = tokens->size();
++            for (size_t k = n > VOC_WINDOW - 1 ? n - (VOC_WINDOW - 1) : 0; k < n; ++k) {
++                n_out += voc_outside((*tokens)[k]) ? 1 : 0;
++            }
++        }
++        const bool full = voc_full[seq_id] ? n_out > VOC_SUBSET_AT : n_out >= VOC_FULL_AT;
++        if (full != voc_full[seq_id]) {
++            SPC_TRC("mtp draft vocab seq %d: %s -> %s (%d of the last %d tokens outside ids < %d)\n", (int) seq_id,
++                    voc_full[seq_id] ? "full" : "subset", full ? "full" : "subset", n_out, VOC_WINDOW, voc_keep);
++            voc_full[seq_id] = full;
++        }
++    }
++
+     // issue #234: align the drafting sequences' caps so one verify ubatch covers them all, and the
+     // MoE expert-cache verify band (`band`, 0 when no arena is active) that bounds how wide that ubatch
+     // may get before the cache stops serving the routed experts from VRAM.  `band` is set by the
+@@ -2198,6 +2233,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
+ 
+         n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
++
++        {
++            const char * e = getenv("LLAMA_MTP_VOCAB_FALLBACK");
++            const bool fallback = e == nullptr || atoi(e) != 0;
++            voc_keep  = fallback ? llama_set_mtp_draft_full(ctx_dft, false) : 0;
++            voc_vocab = llama_model_get_vocab(llama_get_model(ctx_tgt));
++            voc_full.assign(n_seq, false);
++            if (voc_keep > 0) {
++                SPC_TRC("draft vocab subset ids < %d: full-head fallback on (LLAMA_MTP_VOCAB_FALLBACK=0: off)\n", voc_keep);
++            }
++        }
+         GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
+                 "MTP input row width must match the target h_nextn width");
+         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
+@@ -2370,6 +2416,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             adaptive_ctrl[seq_id].reset(this->params.n_max, this->params.n_min_adaptive, this->params.n_start);
+         }
+ 
++        // a new request starts on the subset; its first draft() decides from the prompt tail
++        if ((size_t) seq_id < voc_full.size()) {
++            voc_full[seq_id] = false;
++        }
++
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+             return;
+@@ -2719,6 +2770,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 common_sampler_reset(smpls[seq_id].get());
+             }
+ 
++            if (voc_keep > 0) {
++                voc_update(seq_id, dp.prompt, dp.id_last);
++            }
++
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+ 
+@@ -2733,6 +2788,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             align_draft_caps(drafting, n_drafting);
+         }
+ 
++        // one head per call (the subset graphs take a single output row anyway): full if any drafting sequence wants
++        // it.  Set on every call, so another drafter sharing ctx_dft cannot leave it in the wrong state.
++        if (voc_keep > 0) {
++            bool want_full = false;
++            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++                want_full = want_full || (drafting[s] && voc_full[s]);
++            }
++            llama_set_mtp_draft_full(ctx_dft, want_full);
++        }
++
+         int i = 0;
+ 
+         while (n_drafting > 0) {
+diff --git a/include/llama.h b/include/llama.h
+index e14527fa72..38c6088d2a 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1341,6 +1341,11 @@ extern "C" {
+     // chain multiple trained NextN heads. Default 0 (first head).
+     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
+ 
++    // MTP draft vocabulary subset (--spec-draft-mtp-vocab): full = true makes this context's draft graphs score with the
++    // full LM head, false with the subset again.  Returns the subset's n_keep, or 0 when the context has no subset (the
++    // call then does nothing).  The speculative MTP driver uses it to fall back per request when the text leaves the subset.
++    LLAMA_API int32_t llama_set_mtp_draft_full(struct llama_context * ctx, bool full);
++
+     // Get all nextn embeddings, mirroring llama_get_embeddings()
+     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index b1d41639de..52d3fcc9b5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2651,6 +2651,16 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
+     cparams.nextn_layer_offset = offset;
+ }
+ 
++int32_t llama_context::set_mtp_draft_full(bool full) {
++    if (!mtp_draft) {
++        return 0;
++    }
++    // the graph params carry the subset pointer (nullptr when full), and graph reuse compares it, so a flip
++    // rebuilds the draft graph once and never reuses a graph built for the other head
++    mtp_draft_full = full;
++    return mtp_draft->n_keep;
++}
++
+ void llama_context::set_causal_attn(bool value) {
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+@@ -4617,7 +4627,7 @@ llm_graph_params llama_context::graph_params(
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+         /*.w_scales    =*/ &model.w_scales,
+         /*.samplers    =*/ sampling.samplers,
+-        /*.mtp_draft   =*/ mtp_draft.get(),
++        /*.mtp_draft   =*/ mtp_draft_full ? nullptr : mtp_draft.get(),
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+         /*.res         =*/ res,
+@@ -7238,6 +7248,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
+     ctx->set_nextn_layer_offset(offset);
+ }
+ 
++int32_t llama_set_mtp_draft_full(llama_context * ctx, bool full) {
++    return ctx->set_mtp_draft_full(full);
++}
++
+ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
+     if (!ctx) {
+         return nullptr;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index ba6bee804f..11b54c0cfc 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -144,6 +144,7 @@ struct llama_context {
+     bool set_ctx_state_src(llama_context * ctx_src);
+     bool supports_state_row() const;
+     void set_nextn_layer_offset(int32_t offset);
++    int32_t set_mtp_draft_full(bool full);
+     void set_causal_attn(bool value);
+ 
+     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
+@@ -467,6 +468,7 @@ private:
+ 
+     // MTP draft vocabulary subset used by this context's graphs (nullptr = full vocabulary)
+     std::shared_ptr<const llama_mtp_draft_vocab> mtp_draft;
++    bool mtp_draft_full = false; // llama_set_mtp_draft_full: score with the full head despite the subset
+ 
+     llama_memory_ptr memory;
+     llama_moe_cache_ptr moe_cache;
+-- 
+2.53.0
+
