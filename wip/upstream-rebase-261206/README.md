@@ -92,12 +92,12 @@ point carried has disappeared. A dropped kernel goes with its `#define`; a dropp
 
 | what | where | value |
 |---|---|---|
-| the delivery set being re-based | `release.json` | **`v18-81a22ceb7-r442`**, 20 default blocks (18 official + `0300` + `0301`), tip `97fade180`, tree `8c3e722fa` |
-| the old base | `release.json.base` | **`81a22ceb7`** (2026-11-30) |
+| the delivery set being re-based | `release.json` | **`v18-81a22ceb7-r443`** (re-cut 2026-12-06, `WORKLOG.md` 261206.009), 20 default blocks (18 official + `0300` + `0301`), tip `90075cb0a`, tree `947a2145` |
+| the base that set was cut at | `release.json.base` | **`81a22ceb7`** (2026-11-30) -- unchanged by r443 |
 | the new upstream snapshot | `~/llama.cpp` `origin/master` (the personal fork's mirror of `ggml-org/llama.cpp`) | **`8e821c729`** (2026-12-06) |
 | **the upstream delta to carry** | `git log --reverse 81a22ceb7..8e821c729` | **169 commits**, 824 files, **+146 547 / −74 554** |
-| files the delivery touches | `git diff --name-only 81a22ceb7 97fade180` | **2 171** |
-| **files both sides touch** | intersection | **90** |
+| files the delivery touches | `git diff --name-only 81a22ceb7 90075cb0a` | **1 418** (2 171 before r443 retired 753 instance TUs) |
+| **files both sides touch** | intersection | **90** at r442; re-measure at r443 |
 | **upstream commits that collide** | at least one of those 90 | **92 of 169** |
 | **files that conflict in a wholesale merge** | `git merge-tree 97fade180 8e821c729` | **28 content + 1 modify/delete** |
 

@@ -10,7 +10,7 @@ authoritative and this file is stale — fix it before starting.
 | | |
 |---|---|
 | **campaign** | `wip/upstream-rebase-261206/` — re-base r442 onto the 2026-12-06 upstream snapshot |
-| **last closed hop** | **HOP-0** (baseline, 2026-12-06) |
+| **last closed hop** | **HOP-0** (baseline, 2026-12-06, re-taken at **r443** `90075cb0a`) |
 | **current hop** | **HOP-1** — *staged, not started* |
 | **HOP-1 range** | `81a22ceb7..e89795bf7` (21 commits) |
 | **upstream snapshot** | `8e821c729` — **pinned**. Re-check with `git -C ~/llama.cpp rev-parse origin/master`; if it moved, re-pin `release.json`-adjacent notes, do **not** chase it (T-42) |
@@ -23,6 +23,7 @@ cd ~/llama.cpp
 git status                                    # must be clean
 git rev-parse --abbrev-ref HEAD               # must be rebase-261206/carry
 
+git checkout -B rebase-261206/carry 90075cb0a        # the r443 tip, NOT 97fade180
 ~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/hop.sh 81a22ceb7..e89795bf7
 ```
 
@@ -33,7 +34,7 @@ Then, per `PROCEDURE.md`:
 3. §4 — the guard:
    ```bash
    ~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/preserve.py \
-       --before 81a22ceb7 97fade180 --after e89795bf7 rebase-261206/carry
+       --before 81a22ceb7 90075cb0a --after e89795bf7 rebase-261206/carry
    ```
    Baseline to compare against (HOP-0): 13 697 FA instances · 1 952 files · 13 CLI options · 171
    `#define`s · 529 env vars · 876 pre-existing unreachable tile instances. **Any `LOST` is a stop.**
@@ -90,3 +91,4 @@ Then, per `PROCEDURE.md`:
 | session | hops | outcome |
 |---|---|---|
 | 2026-12-06 | HOP-0 | campaign opened; baseline measured and guarded; HOP-1 staged |
+| 2026-12-06 | (r443, not a hop) | the delivery re-cut at `90075cb0a`: the FA instance retirement + the `0101` fix; the r442 baseline is superseded and HOP-0 re-taken |

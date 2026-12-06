@@ -9,8 +9,8 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 
 | hop | carry range | commits | carry tree | guard | build | coherence | re-cut | gates | status |
 |---|---|---|---|---|---|---|---|---|---|
-| **HOP-0** | baseline `97fade180` | – | `8c3e722fa` | PASS (baseline) | warm | reference | – | – | **DONE** 2026-12-06 |
-| HOP-1 | `81a22ceb7..e89795bf7` | 21 | | | | | – | | open |
+| **HOP-0** | baseline `90075cb0a` (r443) | – | `947a2145` | PASS (baseline) | warm | reference | – | – | **DONE** 2026-12-06 |
+| HOP-1 | `81a22ceb7..e89795bf7` | 21 | | | | | – | | open (carry from the **r443** tip) |
 | HOP-2 | `e89795bf7..8f24c2288` | 10 | | | | | – | `gate-node-budget`, `gate-kv-residency`, `gate-ple-conv` | open |
 | HOP-3 | `8f24c2288..6d0716cff` | 13 | | | | | – | | open |
 | HOP-4 | `6d0716cff..92f76e5c5` | 9 | | | | | checkpoint | `gate-prefill-logits --family-switch`, `test-backend-ops -o FLASH_ATTN_EXT` | open |
@@ -24,7 +24,17 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 
 ---
 
-## HOP-0 — baseline, verified 2026-12-06
+## HOP-0 — baseline, verified 2026-12-06 (re-taken at **r443**, `90075cb0a`)
+
+> **Re-taken at r443.**  The campaign was opened against r442 (`97fade180`, tree `8c3e722fa`), and r443 landed the
+> same day (`WORKLOG.md` 261206.009): the FA instance set is now exactly what the dispatcher can select, which removed
+> **876 instances the guard had been reporting as unreachable dead weight** and retired the `q4_1`/`q5_0` K/V types.
+> The ladder therefore starts from **`90075cb0a`** (tree `947a2145`), not `97fade180`.  The row below is the r443
+> state; the `97fade180` figures are kept only in the WORKLOG entry and in this note.
+>
+> **The guard baseline is now clean of that class:** re-running `preserve.py` at r443 no longer prints the
+> "876 UNREACHABLE" block, so a future `LOST` line is a real loss rather than noise.
+
 
 **No upstream code carried.** This row exists so every later hop has a reference point for the guard,
 the coherence hash and the build.
