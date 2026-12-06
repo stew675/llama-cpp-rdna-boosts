@@ -70,6 +70,11 @@ every delivery call site that builds the argument by POSITION — aggregate init
 `cdaf1d9e8` is an RPC `SUPPORTS_OP` addition (union), `765002119` a `k_get_rows` grid-stride fix (the delivery
 folds `GET_ROWS` — union, and `gate-lora-fusion.sh`/`gate-mvn`-style reader-count rules may apply).
 
+> **Re-cuts are now: HOP-8 only, unless the maintainer says otherwise.**  HOP-4's *checkpoint* re-cut was
+> deferred by ruling (2026-12-06: carry-only; the required HOP-8 re-cut pays the set-level obligations once).
+> HOP-7 is flagged *checkpoint* in `HOP-PLAN.md` too — **ask before cutting it** rather than assuming the
+> plan's flag still stands.
+
 ### Step 2 — the guard, then the T-3 proof (mandatory, every hop)
 
 ```bash
