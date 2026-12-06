@@ -84,8 +84,11 @@ residency prior selects a non-bit-identical kernel set).
 
 ## D203 · `qwen4exp`: the delivery's graph wins; two upstream changes are adopted on merit
 
-**Status:** OPEN — the two adoptions are agreed in direction; **each needs its measurement before it
-ships**. Maintainer's direction, 2026-12-06 (briefing item (c)).
+**Status:** DECIDED (the method) — maintainer's direction, 2026-12-06 (briefing item (c), restated the same
+day: upstream's changes have a habit of looking good initially and then performing worse, so integrate them
+onto a **second tree**, build it, and **A/B** before deciding).  Each item below is therefore **measured, not
+reviewed**.  Until its A/B is recorded here, the delivery's current form ships and upstream's change is
+**owed**, not applied.
 **Blocks:** `0010`, `0013`.
 **Upstream:** `a105b1924` (#33702), `0a069810e` (#33778), `db7654fe6` (#33786), `7dca4a8da` (#33380),
 `74e7f4465` (#33626).
@@ -98,22 +101,32 @@ upstream commits touch it. **The default is the delivery's work.**
 looks genuinely better.** Both are *additions to a shape*, not replacements of a mechanism, so the burden
 of proof is on **keeping the old form**:
 
+**The method, for both items.**  At HOP-10 the carry branch already holds upstream's `qwen4exp`, so the A/B is
+the delivery's form versus the carried form **built as two trees** (`scripts/scratch-tree.sh state`), on the
+delivery's own Qwen4-35B-A3B shape (MTP depth 3, 3 devices `-sm tensor`), with `ROCBLAS_USE_HIPBLASLT=0` on
+the fresh-process arms and the expert-cache prior pinned (`MOE_EXPERT_HEATMAP=load`) -- the two traps that
+otherwise make a fresh-process comparison measure the library or the residency prior instead of the change.
+A win for upstream is adopted **on the measurement**, not because it is upstream's; a loss is recorded here
+and the delivery's form stands.
+
 **D203.1 — `a105b1924`: MTP `eh_proj` as one matmul over all streams and tokens.**
 The delivery (`src/models/qwen4exp.cpp:1483` at `97fade180`) passes a 3-D `[2*n_embd, hc, n_tokens]`
 concat to `build_lora_mm`, which runs as `n_tokens` matmuls of `hc` columns each. Upstream reshapes to
 `[2*n_embd, hc*n_tokens]` and issues **one** matmul, then reshapes back. Same arithmetic, fewer launches,
 a wider `ne11` — i.e. a *band* change in the matmul family, so it may move which MMQ/MMVF kernel runs.
-→ **Adopt, then measure.** Owed: a decode A/B on the delivery's own Qwen4-35B-A3B shape (MTP depth 3),
-`test-logits-width-probe` at the resulting `ne11`, and the MTP four-axis protocol so draft acceptance is
-read, not assumed.
+→ **Measure, then decide.**  Owed: the two-tree decode A/B above, `test-logits-width-probe` at the resulting
+`ne11` (the reshape changes the matmul band, so it may move which MMQ/MMVF kernel runs), and the MTP
+four-axis protocol so draft acceptance is read, not assumed.
 
 **D203.2 — `0a069810e`: normalise the MTP hidden input over the full `hc*n_embd` width.**
 Upstream reports the previous per-stream norm was wrong against vLLM/SGLang and that draft acceptance
 improves on self-fed draft steps; the GGUF already stores the weight wide, so no re-conversion is needed.
 This is an **alignment/correctness fix landing on the delivery's adaptive MTP** (block `0013`), not a
 performance trade.
-→ **Adopt**, then run the MTP four-axis protocol: the target's text must not move, and the draft-acceptance
-counts are the thing that should.
+→ **Measure, then decide** -- the same two-tree A/B.  This one is a CORRECTNESS alignment against
+vLLM/SGLang, so the target's text must not move and the draft-acceptance counts are the thing that should;
+if upstream's form wins on acceptance at equal target text it is adopted, and if it does not, the delivery's
+stands and the divergence is recorded (`INVARIANTS.md`) rather than silently kept.
 
 **Not adopted without a decision:** `db7654fe6` (control vectors) and `7dca4a8da` (PLE conv simplification)
 are unions in principle, but both sit on delivery machinery — the PLE conv fold is the delivery's at r441
@@ -121,8 +134,8 @@ are unions in principle, but both sit on delivery machinery — the PLE conv fol
 fold matches**. If `7dca4a8da` makes `gate-ple-conv.sh` vacuous, that is a **stop-and-ask**, not a
 resolution: the choice is the delivery's graph shape, and upstream's simplification is applied around it.
 
-**Proof owed at HOP-10.** D203.1 and D203.2 each: the MTP four-axis protocol, same-seed greedy text, and
-the numbers in the ledger. `gate-ple-conv.sh` for `7dca4a8da`, with the fold still firing.
+**Proof owed at HOP-10.** D203.1 and D203.2 each: the two-tree A/B with its numbers in the ledger, the MTP
+four-axis protocol, and same-seed greedy text. `gate-ple-conv.sh` for `7dca4a8da`, with the fold still firing.
 
 ---
 
