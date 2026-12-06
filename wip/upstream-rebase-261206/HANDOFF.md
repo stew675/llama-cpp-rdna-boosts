@@ -71,7 +71,7 @@ Then, per `PROCEDURE.md`:
 |---|---|---|
 | HOP-0 baseline coherence hash (no build was made at open) | HOP-1 | `LEDGER.md` |
 | `0301` retirement row in `patches/FILE-SET-RETIREMENTS.tsv` | HOP-8 | with D201 |
-| D203.1 / D203.2 measurements (MTP four-axis, decode A/B, width probe) | HOP-10 | `LEDGER.md` + `TODO.md` |
+| D203.1 / D203.2 **two-tree A/B** (measure-first, per the maintainer's ruling) | HOP-10 | `DECISIONS.md` D203 + `LEDGER.md` |
 | kv_rows re-measure on RDNA **if** anyone proposes turning it on | whenever | `INVARIANTS.md` r359 stays until then |
 | 876 pre-existing unreachable FA tile instances — remove or record | a later release | `TODO.md`, if the maintainer wants it |
 
