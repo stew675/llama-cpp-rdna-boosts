@@ -3005,3 +3005,37 @@ throughout: the pre-change arms are reproduced with the knob that set the old va
 Record: `WORKLOG.md` 261206.006, `archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md`.  **The `-wip`
 suffix is deliberate: no delivery patch changed, so this session cut no release and `r442` stays free for the next
 one that does** (the label records the session's revision candidate only).
+
+## r442 (2026-12-06, contributor PR #438, release r442, `WORKLOG.md` 261206.007) — the pipeline's stage-slot events belong to the backend that OWNS the slot memory, at both ends of a slot's life (a fill's wait and a consumer's free record)
+
+1. **The pipeline's slots are per BACKEND (`stage_buffer`/`stage_upload`/`stage_wait`), but the slot INDEX is shared by
+   the graph.**  On a `-sm layer` split with an **odd depth**, slot `b` is filled alternately by the two devices'
+   backends (depth 3: the same index names X's memory, then Y's, then X's).  `sched->pipe_backend[b]` is the backend
+   of the slot's last *successful* fill -- `sched_pipe_issue` sets it only after `stage_buffer()` returns a slot --
+   so it names the other device on every second fill, and after a REFUSED fill it still names whichever device
+   filled last.  `>= 2` devices with an EVEN depth happen to map each slot to one backend; that is a parity
+   coincidence of two devices, not a property of the code.
+2. **Two defects follow, both measured on stock r441** (2 devices `-sm layer`, host-expert MoE, depth 3): (a) the
+   fill's wait named that stale/foreign backend, so it bound a **cross-device stream event** (9 in one 117-split
+   prefill) and never ordered against its own slot's last reader -- an overwrite race whose window is that reader's
+   in-flight compute; (b) the consumer recorded its FREE event on that name while the recording stream is its own, so
+   once a fill was refused on one device, `hipEventRecord` of device A's event on device B's stream aborted:
+   `ROCm error: invalid resource handle` in `ggml_backend_cuda_event_record`, at the first long prompt.
+3. **The fix names the backend that owns the slot memory at both ends** -- the fill waits on `split->backend_id`'s
+   free event, the consumer records `split_backend_id`'s -- and they are ONE contract: a slot's free event is
+   recorded by its consumer and waited on by its next filler, both on the slot's owner.  Nothing changes on one
+   device (one backend) or under `-sm tensor` (the pipeline declines for a backend that stages through
+   `stage_input`), which is why every existing arm stayed green and why the class needs its own 2-device arm.
+4. **The refusal is a DESIGNED state, not an exotic one.**  The transport region is carved per device when that
+   device's wide compute view is placed, so the pass before the placement refuses by design (the backend's own WARN
+   names that cause); the other cause is `region / depth < the split's set`.  A per-device refusal hook is NOT
+   shipped (maintainer's decision, 2026-12-06): the review reproduces the abort with a scratch-build injection and
+   `gate-stage-keepup.sh` section E pins the shape, the staging census and the text.  Do not "simplify" E to one
+   device -- every arm of it is vacuous there.
+5. **The hunks land in different blocks because the owning LINES do** (`0007` the fill helper, `0012` the record,
+   whose current form sits under `sched_pipe_unrepoint`'s comment block).  A re-cut must keep that split: moving
+   either hunk earlier lands it on a form a later block rewrites, and the fix silently disappears at the tip.
+
+Record: `WORKLOG.md` 261206.007, `scripts/gate-stage-keepup.sh` section E, `archive/work/layer-stage-event-r434/`,
+`patches/README.md` blocks `0007`/`0012`.
+

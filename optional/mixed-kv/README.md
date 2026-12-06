@@ -8,9 +8,10 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` -- the artifact.  sha256
-  `6f40252f3523da00c0d5a4113f6432833fbafcecc734f70028a26c0d8cdef405` (the r441 cut; every earlier cut is recorded below), producing tree
-  `b76a1069dfb1349857e3582b3c897dd2e79923fa` alone and `ad553062aa61857e0181b7eed9dc73b04cc8ce9b` cumulative with `0100`
-* **r441 re-cut verification (current)**: **re-cut** at the **r441** default tree
+  `bceb345b65bf24545e474b59e27c9f9e0374227d72dbf015a9c9d641a8a49490` (the r442 cut; every earlier cut is recorded below), producing tree
+  `62aee039faeeacf5557cbfc5f4067fd9b5dbc31f` alone and `24b1574988170d15989d28de4bebbf71b83efde2` cumulative with `0100`
+* **r442 re-cut verification (current)**: **re-cut** at the **r442** default tree `8c3e722fa3b52c6e08f4790977624210de7faf90` (default tip `97fade180`, base `81a22ceb7`).  This artifact touches none of the lines PR #438 edits, so it applies **strictly** and its own diff is unchanged -- the sha256 moved with the exported commit id and the re-anchored hunk offsets, and only the producing trees moved (a produced tree is `default tree + this patch`).  `scripts/validate-set.sh` check 8 re-derived `62aee039faeeacf5557cbfc5f4067fd9b5dbc31f` alone and `24b1574988170d15989d28de4bebbf71b83efde2` cumulative with `0100`, and `scripts/gate-optional-build.sh` (gate 47) built the cumulative tree.
+* **r441 re-cut verification (superseded by r442)**: **re-cut** at the **r441** default tree
   `d16de8fcad995e9dd44dc0bc9145166848aeaae6` (default tip `e2abacd0e`, base `81a22ceb7`) because the default tree moved with the
   PR #437 promotion.  The artifact's own hunks are unchanged (it applies strictly; only `index`/hunk offsets moved) and
   `scripts/validate-set.sh` check 8 re-derived both producing trees: `b76a1069dfb1349857e3582b3c897dd2e79923fa` alone,

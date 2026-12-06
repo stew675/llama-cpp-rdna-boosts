@@ -17,6 +17,81 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.007 (r442) -- release **v18-81a22ceb7-r442**: contributor PR #438 promoted into blocks `0007` / `0012` -- the pipeline's stage-slot events belong to the backend that owns the slot
+
+**Default tip `97fade180`, default tree `8c3e722fa3b52c6e08f4790977624210de7faf90`**, base unchanged (`81a22ceb7`,
+base tree `b12c13b2`).  Optional artifacts re-cut on the new tree: `0100` sha `3ede78508bad` (tree `4397f4ff`) alone, `0101` sha `bceb345b65bf` (tree `62aee039`) alone, cumulative `24b15749` -- and `0100` was a REAL reconciliation this time, not an offset
+shift (below).
+
+**What landed (contributor PR #438, `@briansp2020`; 2 hunks in `ggml/src/ggml-backend.cpp`, both amendments to
+existing blocks).**  The pipeline's ring slots are per BACKEND (`stage_buffer`/`stage_upload`/`stage_wait`) while the
+slot INDEX is shared by the graph, so on a `-sm layer` split with an **odd depth** the two devices' backends alternate
+a slot.  `sched->pipe_backend[b]` -- the backend of the slot's last *successful* fill, set only after `stage_buffer()`
+returns a slot -- therefore named the other device on every second fill, and after a REFUSED fill it still named
+whichever device filled last:
+
+1. **`0007` -- the FILL's wait** named that backend, so it bound a cross-device stream event and never ordered
+   against its own slot's last reader.  It now waits on `split->backend_id`'s free event (the backend whose slot
+   memory the fill is about to write).  Owning line: the `stage_buffer(...)` call is first introduced by this block.
+2. **`0012` -- the consumer's FREE record** named it too, while the recording stream is the consuming split's own.
+   It now records `split_backend_id`'s.  Owning line: the record's current form (under `sched_pipe_unrepoint`'s
+   comment block) is this block's; the hunk refuses at `0000`, where that form does not exist yet, and lands at the
+   first rung that accepts it -- reported, never dropped (`MANIFESTS.md` -> *Promotion re-cut*).
+
+Both hunks are one contract: a slot's free event is recorded by its consumer and waited on by its next filler, both
+on the backend that owns the slot memory.  One device (one backend) and `-sm tensor` (the pipeline declines for a
+backend that stages via `stage_input`) are unchanged, which is why every pre-existing arm stayed green.
+
+**Why the PR was accepted although it could not reproduce its own crash on stock** (it says so, and it is right):
+1. **The cross-device WAIT is live on stock r441 with no refusal at all** -- 2 devices `-sm layer`, Qwen3.6-35B-A3B
+   UD-Q4_K_M host experts (`-ncmoe 99`, `MOE_EXPERT_CACHE_MIB=2048`), depth 3: 117 staged splits and **9 fills
+   waiting on the other device's event** in one prefill (instrumented r441 census).  At an odd depth that is every
+   second fill, so the submission's "a cross-device stream wait in the normal case" understates it.
+2. **Injecting ONLY the refused-fill condition reproduces the abort on stock r441**: a scratch `h2d_stage_buffer`
+   returning NULL on device 1 (no other change) gives `ROCm error: invalid resource handle`, `current device: 1, in
+   function ggml_backend_cuda_event_record` -- the reporter's line, at the first long prompt.
+3. **Same arm with the fix**: `refused_fills=108 free_records=234 cross_device_record=0 cross_device_wait=0`, no
+   fault, text equal to `GGML_SCHED_PIPELINE=0`.
+4. **Text-neutral**: one hash on all five arms -- pristine r441 pipeline on/off, r442 pipeline on, r442 + refused
+   fill (pipeline on and off): `206 chars sha=4c86f56df048`.
+5. The refusal is a **designed** state (the transport region is carved per device when that device's wide view is
+   placed, so the pass before the placement refuses by design), not a corner case.
+
+**Not shipped, by the maintainer's decision (2026-12-06): a per-device refusal hook.**  The delivery stays
+hook-free, so the gate pins the SHAPE and the TEXT and the abort stays the review's injection.  Recorded in
+`INVARIANTS.md` r442 and in the gate's own header so the next session does not re-open it.
+
+**Gates.**  `validate-set.sh` green (tree `8c3e722fa`, 2 optional artifacts, credit, file-sets `0 unexplained / 0
+new` -- a promotion must not grow its reading, `check-block-closure` unchanged at the 2 pre-existing block-`0000`
+edges); the whole-set `all` build; `check-gen-docs.sh` and `check-shlib-symbols.sh` (21/21) on the r442 tree;
+`check-windows-*` (in `validate-set`); **gate 47** `gate-optional-build.sh` **PASS** on cumulative tree `24b15749`
+(287 TUs, and the artifact's own check: `LLAMA_PREFILL_LANES` present in the optional build, **0** in the default);
+`gate-stage-keepup.sh` **PASS** -- sections A-D unchanged (probe 19.2 / 18.7 GB/s, decline `transport_req 0.00 GiB`,
+`work=` 5120 -> 1280 MiB, evictions 3698 -> 188 MiB, one text `bfe4242c6a53`) **plus the new section E** (2 devices,
+depth 3: 117 host-weight splits at 3 buffers, one text `df3ab1a2efb8` on/off, no GPU fault); `gate-host-pool.sh` **PASS** (61/61 checks, 13 arms, one text per split -- `83d058e8af9c` on the pool arms, `e8e834bc572a` on the `tsplit` pair -- and the `pinlate` mixture arm at mean KLD `-0.000000` / same-top-p 100.000 %);
+`gate-prefill-logits.sh` mean KLD **0.000000** / same-top-p **100.000 %** on the default tree and on the
+optional-applied tree, against a base recorded the same day from the r441 build; coherence `1c5d32ac537d` on 2 and
+3 devices `-sm tensor` (identical to the r441 build and to the delivery's dense-4B anchor); `check-gpu-faults.sh`
+clean.
+
+**The optional `0100` validation the promotion owed.**  `0100-two-lane-prefill` rewrites the very block the fix
+edits, and its hunk for that region kept the OLD record line, so the re-cut needed a real two-line reconciliation
+(the fixed line plus the artifact's own `sched->pipe_host`/`sched->splits` refactor).  Verified rather than assumed:
+the re-cut tree (`4397f4ff`) differs from r441's `0100` tree (`41be250a`) by **exactly the fix's two hunks** and
+nothing else; it applies strictly; `validate-set` check 8 re-derives both optional trees and the cumulative one;
+gate 47 builds it; and on that build the artifact behaves as its record says -- default path inert on `-sm tensor`
+(3 devices 4B Q8_0 text `6541eadb9041` for lanes unset and `=2`, the arm gate naming `n_gpu = 1`), the reachable
+layout (`-sm layer -ts 1,1,1 -ot 'blk\.0\.attn_q\.weight=ROCm0' -b 2048 -ub 2048`, 35B-A3B Q8_0) engages
+(`two-lane prefill enabled (LLAMA_PREFILL_LANES)`) and reads **one** greedy text `e2dde701fc04` for lanes unset /
+`=2` -- the artifact's own recorded anchor -- with prefill 5415 -> 5993 t/s (single runs, no claim), and the
+optional-applied tree reads KLD 0.000000 on the default path.
+
+**Credit.**  `CONTRIBUTORS.md` gains a `register` row for `@briansp2020` (PR #438); no block trailer, per the
+r383 rule.  The submission's `wip/layer-stage-event-r434/` record moved **whole** to
+[`archive/work/layer-stage-event-r434/`](archive/work/layer-stage-event-r434/README.md) with its own PR banner and
+the delivery's verification; it is not kept in `wip/` as a stub.  Patch notes: `patches/README.md` blocks `0007`
+and `0012`; the class's gate row: `MANIFESTS.md` "Verification per block" + `scripts/README.md`;
+`INVARIANTS.md` r442.
 
 
 ## 261206.006 -- `TODO` #403 is CLOSED: the typed-instance port's `q8_0` prefill loss is real, reproduced on a same-day control, and localised to the GENERATED CODE (no code change, no release cut)

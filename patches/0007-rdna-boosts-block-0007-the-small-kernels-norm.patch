@@ -1,4 +1,4 @@
-From b24e232d7860f3406fad4ca1ae4f52a4b978a9f6 Mon Sep 17 00:00:00 2001
+From 6b67d7ce750194ea02a56938eef6a20e77325bc0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/19] rdna-boosts: block 0007: the small kernels: norm,
@@ -11,7 +11,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-alloc.c                         |    1 +
  ggml/src/ggml-backend-impl.h                  |   45 +
  ggml/src/ggml-backend-meta.cpp                |   19 +
- ggml/src/ggml-backend.cpp                     |    2 +
+ ggml/src/ggml-backend.cpp                     |   14 +-
  ggml/src/ggml-cpu/ops.cpp                     |    7 +
  ggml/src/ggml-cuda/CMakeLists.txt             |    1 +
  ggml/src/ggml-cuda/allreduce-hip.cu           |   38 +
@@ -96,7 +96,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  tests/test-mtp-draft-vocab.cpp                |    2 +
  tests/test-recurrent-state-depth.cpp          |  325 +++++
  tools/server/server-slot-sched.cpp            |    1 +
- 91 files changed, 7411 insertions(+), 384 deletions(-)
+ 91 files changed, 7416 insertions(+), 391 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -379,7 +379,7 @@ index 637a98f61..07ac7f52b 100644
          const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids,
      GGML_UNUSED(slice_off);
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 08a1e74a9..112ae27db 100644
+index 08a1e74a9..a44fc3838 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1591,6 +1591,7 @@ struct ggml_backend_sched {
@@ -390,10 +390,22 @@ index 08a1e74a9..112ae27db 100644
      int     pipe_backend[GGML_SCHED_PIPE_MAX_BUFS];// which backend owns each buffer (device-local!)
      int     pipe_n_ent[GGML_SCHED_PIPE_MAX_BUFS];  // entries laid out in each buffer
      int     pipe_cur;                              // buffer being consumed by the current split
-@@ -3068,6 +3069,7 @@ static bool sched_pipe_issue(ggml_backend_sched_t sched, struct ggml_backend_sch
-     const int prev_owner = (sched->pipe_held && sched->pipe_base[buf] != nullptr) ? sched->pipe_backend[buf]
-                                                                                  : split->backend_id;
-     backend->iface.stage_wait(backend, sched_stage_ev(sched, prev_owner, buf, false));
+@@ -3061,13 +3062,12 @@ static bool sched_pipe_issue(ggml_backend_sched_t sched, struct ggml_backend_sch
+         }
+         sched->pipe_size = need;
+     }
+-    // The previous consumer of this buffer must have finished reading it.  The free event lives in the array of the
+-    // backend that OWNED the buffer at that time, which on a layer split is not necessarily this filler's backend
+-    // (each backend keeps its own stage slots, and the record below still names the old owner at the moment it is
+-    // recorded).
+-    const int prev_owner = (sched->pipe_held && sched->pipe_base[buf] != nullptr) ? sched->pipe_backend[buf]
+-                                                                                 : split->backend_id;
+-    backend->iface.stage_wait(backend, sched_stage_ev(sched, prev_owner, buf, false));
++    // The previous consumer of THIS backend's slot must have finished reading it.  Each backend has its own slot
++    // memory, and every split records its own backend's free event for the slot it was assigned (see the record after
++    // the compute), so this backend's event covers its last reader -- also when the other device's fill was refused
++    // and the chain through the other device's events is broken (a serial-path consumer never waits on a copy stream).
++    backend->iface.stage_wait(backend, sched_stage_ev(sched, split->backend_id, buf, false));
 +    void * base = backend->iface.stage_buffer(backend, buf, sched->pipe_size);
      if (base == NULL) {
          if (getenv("GGML_SCHED_STAGE_SELECT_DEBUG") != nullptr) {

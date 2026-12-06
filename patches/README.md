@@ -710,6 +710,19 @@ description.
 ### `0007` — F3 · the small kernels
 *+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
 
+**r442 (contributor PR #438, @briansp2020): a pipeline fill waits on its OWN backend's slot, not on the
+buffer's previous filler.**  This block owns the scheduler's fill helper (`sched_pipe_issue`, where the ring slot
+is asked from the backend's `stage_buffer` hook), and the wait that precedes that ask named
+`sched->pipe_backend[buf]` -- the backend of the buffer's last *successful* fill.  Each backend has its own slot
+memory, but the pipeline's slot INDEX is shared, so on a **layer split with an odd depth** slot `b` is filled
+alternately by the two devices' backends and that name is the other device on every second fill: the fill bound a
+cross-device stream event and, worse, never ordered against its own slot's last reader (an overwrite race whose
+window is the consumer's in-flight compute; measured live on stock r441, 9 such waits in one 117-split prefill at
+depth 3).  The wait now names `split->backend_id` -- the backend whose slot memory this fill is about to write --
+which is also the backend that recorded that slot's free event.  Text-neutral by construction and measured so (one
+greedy hash across the pipeline-on, pipeline-off and refused-fill arms); the class's gate arm is section **E** of
+`scripts/gate-stage-keepup.sh`, and the refused-fill half is `INVARIANTS.md` r442.
+
 **r426 (GitHub issue #431): the HC16 BF16 side copy is filled on the strided unary path -- the producer that made
 HC16 corrupt a long prefill.**  This block owns `ggml_cuda_op_unary`'s HC16 producer support, and that support was
 wired into the contiguous kernel only: for a **non-contiguous** source the op reserves the producer slot
@@ -1038,7 +1051,7 @@ dropped at promotion because it never fires on the delivery's graphs (`DIAGNOSTI
 | 675+396 | `src/llama-kv-region.cpp`, `src/llama-kv-park.cpp` | the region provider and the parking TU (split out of `llama-kv-cache.cpp` by the restructure) |
 | 527 | `src/llama-model-loader.cpp` | the loader hook: the host-expert placement, `mlock`, the lazy reader's registration |
 | 350 | `ggml/src/ggml-backend-meta.cpp` | the Meta backend's context-side seams |
-| 62 | `ggml/src/ggml-backend.cpp` | the scheduler's **staged-repoint restore** (r431): the pipeline points a split input's copy tensor into the ring for the pass that consumes it, and puts the pointer back once that compute is enqueued |
+| 62 | `ggml/src/ggml-backend.cpp` | the scheduler's **staged-repoint restore** (r431): the pipeline points a split input's copy tensor into the ring for the pass that consumes it, and puts the pointer back once that compute is enqueued; and the **stage-slot free event's owner** (r442): a consuming split records ITS OWN backend's free event, never the buffer's last filler's |
 | 329+306 | `src/llama-lazy-reader.cpp`, `src/llama-state-pipe.cpp` | the managed lazy reader and the pipelined state save/restore |
 
 … plus 150 smaller edits: the BF16 KV cache type, `llama-cparams.h`, `llama-graph.h`, the `llama-ext` API, the
@@ -1068,7 +1081,19 @@ take-over serves the routed op, so the copy never runs) and reachable with `MOE_
 prefill of a host-expert model aborted with `hipMemcpyAsync: invalid argument`.  `WORKLOG.md` 261204.017.  A `ctx_other` is the
 constructor's adoption rule; a draft context with its own cache is not this layer's.  The delivery's four tests
 (`test-kv-cache`, `test-fp8-kv`, `test-arg-parser`, `test-llama-context`) are never exempt from
-`check-offline-tests.sh`.  **The gather's used-expert bitmap is allocated here** (r407, issue #398, @DanoPTT): the
+`check-offline-tests.sh`.  **The stage-slot free event belongs to the CONSUMING backend** (r442, contributor PR
+#438, @briansp2020): the event that frees a slot for the next fill was recorded on
+`sched->pipe_backend[b]` -- the backend of the buffer's last successful fill -- while the recording stream is the
+consuming split's.  `pipe_backend[]` is only set after `stage_buffer()` returns a slot, so a REFUSED fill (the
+transport region is carved per device, when that device's wide view is placed, so the pass before the placement
+refuses by design) leaves it naming the other device, and `hipEventRecord` of device A's event on device B's
+stream aborts with `ROCm error: invalid resource handle` at the first long prompt.  The record now names
+`split_backend_id`, which always owns the recording stream.  It is the other half of `0007`'s fill-wait fix and
+the two are one contract: a slot's free event is recorded by its consumer and waited on by its next filler, both
+on the backend that owns the slot memory.  Measured on the r442 tree and negative-tested on r441 with a
+scratch-build refusal injection (the delivery ships no such hook by decision, 2026-12-06); section **E** of
+`scripts/gate-stage-keepup.sh` pins the layer-split shape and its text.  **The gather's used-expert bitmap is
+allocated here** (r407, issue #398, @DanoPTT): the
 bitmap is built by one kernel and read by the next on the same stream, and on gfx1201 + Windows its contents are
 intermittently lost across that boundary while the async-input batch uploads are pending -- the gather then skips
 every row of a ROUTED expert and the prefill is NaN (~1 start in 4).  It is allocated `hipExtMallocWithFlags(...,

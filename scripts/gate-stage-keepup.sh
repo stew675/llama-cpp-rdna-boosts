@@ -43,13 +43,35 @@
 #   are bit-identical by construction (the campaign's own arms), so a text difference means the change is
 #   wrong, not that the transport changed.
 #
+#   E. THE STAGE-SLOT EVENT OWNERSHIP (r442, contributor PR #438).  Section A-D are ONE device, where a single
+#      backend owns every stage slot and the free/done events can only ever be its own.  On a LAYER split each
+#      backend has its own slot memory but the pipeline's slot INDEX is shared, so with an ODD depth (3) slot
+#      `b` is filled alternately by the two devices' backends.  The pre-r442 code recorded a consuming split's
+#      FREE event on `pipe_backend[b]` -- the backend of the buffer's last SUCCESSFUL fill -- and waited a
+#      fill on the same name, so on a layer split it (a) waited on an event of the OTHER device (a spurious
+#      serialization that also does not order against its own slot's last reader) and (b) after a REFUSED fill,
+#      recorded device A's event on device B's stream: `hipEventRecord` "invalid resource handle", at the
+#      first long prompt.  Both are fixed by naming the recording/consuming backend.
+#
+#      The arms are `-sm layer` on TWO devices, a host-expert MoE shape, depth pinned to 3 (the depth that
+#      exposes it), pipeline on and `GGML_SCHED_PIPELINE=0`.  What this section CAN see: the pipeline really
+#      ran at depth 3 with host-weight splits (non-vacuity), the pinned depth did not change an answer, and no
+#      GPU fault.  What it CANNOT see, by the maintainer's decision (2026-12-06): the refused-fill condition
+#      itself, which needs a per-device fault latch the delivery deliberately does not ship -- the review
+#      exercised it with a scratch-build injection (a refused `stage_buffer` on one device) and reproduced the
+#      abort on the pre-fix build; `INVARIANTS.md` r442 carries that record.  Do not "simplify" E to the
+#      single-device arms: on one device every arm of it is vacuous.
+#
 # USAGE
-#   scripts/gate-stage-keepup.sh            # GPU0 (or HIP_VISIBLE_DEVICES)
-#   DEV=1 scripts/gate-stage-keepup.sh      # the slow-link card: the arm this gate was written on
+#   scripts/gate-stage-keepup.sh            # GPU0 (or HIP_VISIBLE_DEVICES) for A-D, LAYER_DEV (0,2) for E
+#   DEV=1 scripts/gate-stage-keepup.sh      # the slow-link card: the arm A-D was written on
 #   KEEP=1 keeps the arms' logs.
 #
-# Model: the field Flash-Next IQ3_XXS tree (the shape every transport measurement in this delivery uses).  It
-# needs ~40 GB of RAM for the pinned pool; a box that cannot hold it must skip this gate, not shrink it.
+# Model: the field Flash-Next IQ3_XXS tree (the shape every transport measurement in this delivery uses) for
+# A-D.  It needs ~40 GB of RAM for the pinned pool; a box that cannot hold it must skip this gate, not shrink
+# it.  Section E needs a host-expert MoE model on TWO devices and REFUSES (a FAIL, not a skip) without one:
+# `LAYER_MODEL` (default the Qwen3.6-35B-A3B UD-Q4_K_M file), `LAYER_DEV` (default `0,2`), `LAYER_CACHE_MIB`
+# (default 2048 -- a fully resident table is served in place and never staged).
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -60,6 +82,15 @@ MODEL_DIR=${MODEL_DIR:-/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS}
 MODEL=${MODEL:-$MODEL_DIR/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}
 CLI=${CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}
 PROMPT=${PROMPT:-$HERE/prompts/prose-rdna-boosts.txt}
+# Section E's own shape: a host-expert MoE model under a two-device `-sm layer` split, its own devices and a
+# small expert-cache budget (a fully resident table is served IN PLACE and never staged, which would make the
+# arm vacuous).  LAYER_DEV must name TWO devices.
+LAYER_MODEL=${LAYER_MODEL:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}
+LAYER_DEV=${LAYER_DEV:-0,2}
+LAYER_CTX=${LAYER_CTX:-16384}
+LAYER_UB=${LAYER_UB:-4096}
+LAYER_GEN=${LAYER_GEN:-48}
+LAYER_CACHE_MIB=${LAYER_CACHE_MIB:-2048}
 GEN=${GEN:-24}
 CTX=${CTX:-8192}
 UB=${UB:-2048}
@@ -118,6 +149,26 @@ declined_lines()   { grep -c 'no H2D staging region is carved' "$1"; }
 text_hash() {
     local t; t=$("$HERE/scripts/extract-generated.py" "$1" 2>/dev/null)
     printf '%s' "${t##*sha=}"
+}
+
+# Section E's arm: the same two runs (text, then census), on the layer-split shape.  Depth pinned to 3 and the
+# expert cache budget small, so the pipeline really fills and the fills are per-device backend slots.
+run_layer_arm() {
+    local tag=$1; shift
+    local tlog="$OUT/$tag.text.log" clog="$OUT/$tag.log"
+    local common=(-m "$LAYER_MODEL" -sm layer -ngl 99 --n-cpu-moe 99 -c "$LAYER_CTX" -b "$LAYER_UB"
+                  -ub "$LAYER_UB" -f "$PROMPT" -n "$LAYER_GEN" --seed 42 --temp 0
+                  --single-turn --no-display-prompt)
+    env HIP_VISIBLE_DEVICES="$LAYER_DEV" MOE_EXPERT_CACHE_MIB="$LAYER_CACHE_MIB" MOE_EXPERT_HEATMAP=0 \
+        GGML_SCHED_PIPELINE_BUFS=3 "$@" timeout 600 "$CLI" "${common[@]}" > "$tlog" 2>&1
+    local trc=$?
+    env HIP_VISIBLE_DEVICES="$LAYER_DEV" MOE_EXPERT_CACHE_MIB="$LAYER_CACHE_MIB" MOE_EXPERT_HEATMAP=0 \
+        GGML_SCHED_PIPELINE_BUFS=3 "$@" timeout 600 "$CLI" "${common[@]}" -lv 4 > "$clog" 2>&1
+    local crc=$?
+    if [ $trc -ne 0 ] || [ $crc -ne 0 ]; then
+        say "  [$tag] llama-cli exit $trc/$crc (see $OUT/$tag.*.log)"
+    fi
+    printf '%s' "$tag"
 }
 
 say ""
@@ -191,6 +242,48 @@ if [ -n "$ha" ] && [ "$ha" = "$hb" ] && [ "$ha" = "$hc" ]; then
     ok "identical text across default / declined / kill-switch"
 else
     bad "the arms' text differs (the transport must not change a value)"
+fi
+
+say ""
+say "--- E. the stage-slot event ownership on a LAYER split (2 devices, depth 3, r442 / PR #438)"
+# One device cannot see this class: a single backend owns every slot, so its own event is always the right one.
+# Two devices + an ODD pinned depth + a host-expert MoE shape is the configuration that alternates the slot's
+# owner between the two backends' slot memories.
+if [ ! -s "$LAYER_MODEL" ]; then
+    bad "no layer-split model at $LAYER_MODEL (set LAYER_MODEL): a vacuous E is worse than none, so this REFUSES"
+else
+    E1=$(run_layer_arm e-on)
+    E2=$(run_layer_arm e-pipe-off GGML_SCHED_PIPELINE=0)
+    say "    model=$(basename "$LAYER_MODEL")  devices=$LAYER_DEV  depth=3 (GGML_SCHED_PIPELINE_BUFS)"
+
+    # non-vacuity: the pipeline must really have run, at the pinned depth, over host-weight splits
+    epipe=$(sed -nE 's/.*pipeline staging: ([0-9]+) host-weight split\(s\), ([0-9]+) buffer\(s\).*/\1 \2/p' "$OUT/$E1.log" | head -1)
+    enh=${epipe% *}; edepth=${epipe#* }
+    say "    pipeline census: ${enh:-?} host-weight split(s), ${edepth:-?} buffer(s)"
+    if [ -n "${enh:-}" ] && [ "${enh:-0}" -gt 0 ] && [ "${edepth:-0}" = 3 ]; then
+        ok "the pipeline staged $enh host-weight split(s) at the pinned depth 3"
+    else
+        bad "the pipeline did not stage at depth 3 (census '${epipe:-missing}'): E is vacuous on this shape"
+    fi
+    ndev=$(grep -oE 'using device (ROCm|CUDA)[0-9]+' "$OUT/$E1.log" | sort -u | wc -l)
+    [ "${ndev:-0}" -ge 2 ] && ok "the model loaded on $ndev devices (a LAYER split, not one backend)" \
+        || bad "the model loaded on ${ndev:-0} device(s): the layer-split shape was not reached"
+
+    he1=$(text_hash "$OUT/$E1.text.log"); he2=$(text_hash "$OUT/$E2.text.log")
+    say "    text: pipeline-on=$he1  pipeline-off=$he2"
+    if [ -n "$he1" ] && [ "$he1" = "$he2" ]; then
+        ok "identical text with the pipeline on and off (the transport must not change a value)"
+    else
+        bad "the pipeline changed the text ($he1 vs $he2) -- the ordering, not the transport, moved a value"
+    fi
+
+    if "$HERE/scripts/check-gpu-faults.sh" --quiet --since "1 hour ago" \
+            --log "$OUT/$E1.text.log" --log "$OUT/$E1.log" \
+            --log "$OUT/$E2.text.log" --log "$OUT/$E2.log" >/dev/null 2>&1; then
+        ok "no GPU fault in either arm (kernel journal + both logs)"
+    else
+        bad "a GPU fault was recorded during E (run scripts/check-gpu-faults.sh --since '1 hour ago' by hand)"
+    fi
 fi
 
 say ""

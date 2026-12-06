@@ -1,5 +1,20 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**r442** (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`8c3e722fa3b52c6e08f4790977624210de7faf90`, default tip `97fade180`, base `81a22ceb7`): **re-cut with a REAL
+reconciliation, the second in the artifact's history.**  r442 amends `ggml/src/ggml-backend.cpp` (PR #438: the
+pipeline's stage-slot free event now names the consuming backend) inside the very block this artifact's refactor
+rewrites, so its `git am -3` conflicted at that one record line; resolved by keeping the artifact's own
+`sched->pipe_host`/`sched->splits` spelling AND the delivery's fixed event, and verified rather than assumed: the
+producing tree differs from r441's `41be250a` by **exactly the fix's two hunks** and nothing else.  sha256
+`3ede78508bad3fec11aaf8692429a29eec2e09abf03bee37ee917ccc98f844df`; producing tree
+`4397f4ffbb2ab3c653809db3eb03f1d5fc7e59ad` alone and `24b1574988170d15989d28de4bebbf71b83efde2` cumulative with
+`0101`.  `scripts/gate-optional-build.sh` (gate 47) builds the cumulative tree and the artifact's own checks were
+re-run on that build: the default path is inert (`-sm tensor` 3-device 4B Q8_0 text `6541eadb9041` for lanes unset
+and `=2`, arm gate naming `n_gpu = 1`), the reachable layer layout engages (`two-lane prefill enabled`) and reads
+one greedy text `e2dde701fc04` for lanes unset / `=2` (the artifact's own recorded anchor), and the
+optional-applied tree reads prefill-logit KLD 0.000000 / same-top-p 100.000 %.
+
 **r441** (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `d16de8fcad995e9dd44dc0bc9145166848aeaae6`, default tip `e2abacd0e`, base `81a22ceb7`): **re-cut** on the
 PR #437 promotion tree.  This artifact patches `ggml/src/ggml-cuda/ggml-cuda.cu` and
