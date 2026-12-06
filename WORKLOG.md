@@ -17,6 +17,65 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.008 -- the 2026-12-06 re-base campaign is OPEN: r442 onto `8e821c729`, 169 commits, by ping-pong ladder (no code change, no release cut)
+
+**Campaign: [`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/README.md).**  The maintainer snapshotted
+the latest upstream into `stew675/llama.cpp`'s `master` on 2026-12-06 (`8e821c729`); this entry opens the ladder
+that carries the delivery onto it and records the measurements the plan is built on.  Nothing in `patches/`
+changed, nothing was built, and no release was cut.
+
+**The delta, measured.**  `git log --reverse 81a22ceb7..8e821c729` = **169 commits**, 824 files,
+**+146 547 / −74 554**.  The delivery touches 2 171 files against the current base, **90** of them are touched
+by upstream too, and **92 of the 169 commits** touch at least one.  A wholesale merge (`git merge-tree
+97fade180 8e821c729`) conflicts on **29 files only** — 28 content plus the one `modify/delete` on
+`ggml/src/ggml-cuda/fusion.cu`, which the delivery deleted in block `0011` when it renamed that code to
+`ggml-cuda-try-fuse.cu`.  That is materially better than the r400 climb's 146 colliding files, so the ladder
+here is about *attribution and verifiability*, not rescue; it is eleven hops
+([`HOP-PLAN.tsv`](wip/upstream-rebase-261206/HOP-PLAN.tsv), carry ranges checked to sum to 169).
+
+**The three risks the maintainer named, and what the campaign does with each.**
+
+1. **`0301` (Qwen4, upstream PR #33626) is now upstream's.** `74e7f4465` is commit #103 of the delta, byte-for-byte
+   the PR the block back-ported, and **four more `qwen4exp` commits follow it** (`7dca4a8da`, `a105b1924`,
+   `0a069810e`, `db7654fe6`).  So `0301` retires — but it is **not a plain delete**: its two `qwen4exp.cpp`
+   adaptations (the dense branch falling through to the MTP head, because the delivery creates the `nextn`
+   tensors inside `load_block` where upstream creates them outside; and the
+   `std::max<int64_t>(n_expert_used, 1)` guard on `n_ff_exp`) are ported into block `0010` first
+   (`DECISIONS.md` D201).  Checked: `conversion/qwen4exp.py` was already byte-identical, and
+   `src/llama-vocab.cpp`'s only difference is the delivery's own `_l` local renames — neither is a `0301` delta.
+2. **Two MoE caches, one name.** Upstream's `src/llama-moe-cache.cpp` grows a **pipelined direct-I/O read path**
+   (`2ed8d0971`, +471 lines) while the delivery's engine is the device-side slab
+   (`ggml/src/ggml-cuda/moe-expert-cache.*`, block `0008`).  They stay **two engines** (`D202`, `TRAPS.md` T-62);
+   the delivery's only two touches on upstream's file (`llm_split_mode_is_tensor_like` for `0300`'s relaxed
+   tensor split, and the `GGML_OP_RESHAPE` `n_used` cross-check from #33133) are re-applied on top.
+3. **`qwen4exp` — the delivery's heaviest rewrite (`+2 511 / −394`) against five upstream commits.**  The
+   delivery's graph wins by default, but two upstream changes are **adoptions on merit, not conflicts**
+   (`D203`): `a105b1924` reshapes the MTP `eh_proj` from `n_tokens` 3-D matmuls of `hc` columns into **one**
+   matmul over `hc*n_tokens` (the delivery still passes the 3-D concat at `qwen4exp.cpp:1483`), and
+   `0a069810e` normalises the MTP hidden input over the full `hc*n_embd` width (an alignment fix against
+   vLLM/SGLang with a reported draft-acceptance gain).  Both owe a measurement before they ship.
+
+**A delivery defect found while sizing the delta (recorded as `TODO` #427).** `111f42974` (#33504) fixes
+upstream's short-conv fusion, which "never matched in decode" once the recurrent states became read in place
+from the cache — the conv `past` aliases the cell, and the overlap check rejected it.  **The delivery has the
+same bug**: `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu:3153` at `97fade180` reads
+`args.run = cur_in_place || Ts <= 8 ? Ts : 1;` with no `past_is_cell`, i.e. the pre-fix form, so the Inkling 2
+short-conv fusion is dead in decode here too.  It is an *add*, not a decision, and it is text-blind — the oracle
+is the `GGML_CUDA_FUSE_TRACE` / `GGML_CUDA_CONV_DEBUG` census, not a hash (`TRAPS.md` T-60).
+
+**The guard is armed and baselined.** `tools/preserve.py` (carried from the archived 261130 campaign) runs on
+this delta: at `81a22ceb7 → 97fade180` the delivery's owned surface is **13 697 FA quant instances, 1 952 added
+files, 13 CLI options, 171 `#define`s and 529 environment variables**, exit 0.  It also reports **876 FA tile
+instances that are unreachable at every point** — pre-existing dead weight, not a loss, opened as `TODO` #428
+for a later decision (they attack the 422-vs-152 HIP TU build cost of `#418`).
+
+**State left behind.**  `~/llama.cpp` has two local branches — `rebase-261206/carry` at `97fade180` (the
+delivery tip; the ladder climbs it) and `rebase-261206/up` at `e89795bf7` (HOP-1's upstream anchor) — the
+working tree is clean, nothing was pushed, and `origin/master` was only fetched.  **HOP-1 is staged**:
+`tools/hop.sh --dry 81a22ceb7..e89795bf7` resolves 21 commits with no refusal.  The next session starts at
+[`wip/upstream-rebase-261206/HANDOFF.md`](wip/upstream-rebase-261206/HANDOFF.md) and carries HOP-1; there are
+**no open decisions blocking it**.
+
 ## 261206.007 (r442) -- release **v18-81a22ceb7-r442**: contributor PR #438 promoted into blocks `0007` / `0012` -- the pipeline's stage-slot events belong to the backend that owns the slot
 
 **Default tip `97fade180`, default tree `8c3e722fa3b52c6e08f4790977624210de7faf90`**, base unchanged (`81a22ceb7`,

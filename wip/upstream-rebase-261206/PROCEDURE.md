@@ -1,0 +1,267 @@
+# PROCEDURE — the operating manual for one hop
+
+A **hop** = (A) carry upstream commits into the delivery tree until the hop's target, (B) resolve and
+build, (C) re-cut the block set **if** the hop is a structural stop, (D) record. Then the next hop starts.
+
+This file is command-level. The *why* is [`README.md`](README.md); the hop list is
+[`HOP-PLAN.md`](HOP-PLAN.md); the scars are [`TRAPS.md`](TRAPS.md).
+
+---
+
+## 0. THE THREE QUESTIONS — ask them in this order, every time
+
+> **We are ADDING upstream's new features to the delivery. We are not replacing the delivery's features
+> with upstream's.**
+
+### Q1. Can both exist?
+
+A second matcher, a second arm, a widened signature with a default, an `if` on a condition upstream has
+no branch for, an extra table row, a new enum value, a `static_assert` guard.
+→ **UNION. Done. This is the answer for ~90 % of conflicts.**
+
+### Q2. If they cannot coexist in one translation unit — whose *behaviour* ships, and can the other's
+*capability* be added to it?
+
+Example from the last campaign: upstream adds a compact-bias input and a new `src[]` slot → the delivery's
+FA dispatch takes the slot and keeps its own loader.
+→ **DELIVERY's mechanism + upstream's new capability. One ledger line.**
+
+### Q3. If adding the capability requires deleting or disabling a delivery arm — that is a DECISION.
+
+Not a resolution. Commit nothing, add a row to [`DECISIONS.md`](DECISIONS.md), and **STOP AND ASK**
+(`AGENTS.md` rules 12/13/14). The answer may well be "measure it" — then keep both and record the owed
+A/B.
+
+### Forbidden, by name
+
+`git checkout --ours <file>` · `git checkout --theirs <file>` · a `git merge-file` whole-file take ·
+"take upstream's version and re-apply our diff" · any resolution whose justification is a *sentence*
+rather than a measurement or a `static_assert`/census proof.
+
+`--ours`/`--theirs` on a **hunk** while reading the surrounding code is fine and normal; the ban is on
+resolving a *region or file* without enumerating its differing lines.
+
+---
+
+## 1. The branches, and why there are three of them
+
+All campaign branches live in `~/llama.cpp` and are prefixed `rebase-261206/`.
+
+| branch | is | purpose |
+|---|---|---|
+| `rebase-261206/up` | a pristine upstream commit | the hop's upstream anchor (**no** delivery code) |
+| `rebase-261206/carry` | `up` + the whole delivery, as a *carry chain* | the union tree under construction; the ladder climbs this |
+| `rebase-261206/set` | `up` + the delivery **re-cut as blocks** | what a re-cut produces; equals `carry`'s tree when the re-cut is honest |
+
+**Rule:** `carry` and `set` must have the **same tree** at every hop boundary. A difference is a re-cut
+defect (`TRAPS.md` T-25) — the carry chain has upstream's commits as separate steps, the set has the
+delivery's blocks as separate steps, but the union is one tree.
+
+`~/llama.cpp`'s working checkout is the *canonical* source path — the one ccache is warm for — so work
+happens **there**, switching states, never in a new worktree (`AGENTS.md` → *Build the fork*).
+
+---
+
+## 2. Hop setup (once per hop)
+
+```bash
+cd ~/llama.cpp
+git status                       # MUST be clean; no MERGE_HEAD, no cherry-pick in progress (T-5)
+git rev-parse --abbrev-ref HEAD
+
+# 2.1 the hop's upstream point, from HOP-PLAN.md
+HOP_LAST=<sha of the hop's last upstream commit>
+git branch -f rebase-261206/up "$HOP_LAST"
+
+# 2.2 the carry branch for this hop starts at the previous hop's carry tip
+git checkout -B rebase-261206/carry <previous carry tip, or 97fade180 for HOP-1>
+
+# 2.3 what will collide in this hop (write it down in the ledger)
+git merge-tree --write-tree --name-only rebase-261206/carry "$HOP_LAST" \
+  | awk 'NR==1{next} /^$/{exit} {print}' > work/hop-<N>-conflicts.txt
+wc -l < work/hop-<N>-conflicts.txt
+```
+
+`git merge-tree` is read-only and cheap — use it to **size** a hop before committing to it, and prefer
+moving the hop boundary earlier if the conflict set is bigger than the hop's remaining session budget.
+
+---
+
+## 3. Carry the hop (the climb itself)
+
+Carry **one upstream commit at a time**. `tools/hop.sh` does this and stops at the first conflict:
+
+```bash
+wip/upstream-rebase-261206/tools/hop.sh <first>..<last>
+```
+
+It is equivalent to, for each commit in order:
+
+```bash
+git cherry-pick -x "$c"
+```
+
+and on conflict it stops, leaving the conflict for you (`git status` shows the paths).
+
+**Why one at a time, not one `git merge`:** a single merge produces the whole hop's conflict set at once,
+with upstream's intent for each hunk no longer visible. Per-commit carrying keeps each conflict attached
+to the commit that caused it, which is what makes the D1xx/D2xx classification possible. It is also what
+`trivial` hops cost — nothing.
+
+If a cherry-pick is *pure* delivery-neutral (no overlap), it applies silently. Expect the majority of the
+169 to do exactly that.
+
+### 3.1 Resolving one conflict
+
+1. **Read the whole hunk and its context**, in both parents:
+   ```bash
+   git show :2:<path> | sed -n '<a>,<b>p'   # ours   = the delivery
+   git show :3:<path> | sed -n '<a>,<b>p'   # theirs = upstream
+   ```
+2. **Enumerate** the differing lines and classify each: *added upstream capability* · *union* ·
+   *decision D2xx*.
+3. Apply Q1/Q2/Q3. Default to union.
+4. `git add <path>` then `git cherry-pick --continue` — **without editing the message** (`-x` already
+   recorded the upstream sha; the carry chain's messages are provenance, not a product).
+
+**If the resolution needs a decision →** `git cherry-pick --abort` (safe: nothing staged), write the
+`DECISIONS.md` row, ask, and move the hop boundary to just before that commit so the hop still closes.
+
+### 3.2 After every text-level merge, grep the symbols back in
+
+`git cherry-pick` can drop whole *definitions* while keeping their call sites (T-2), and it **builds
+green by luck or fails at link**. After resolving a file, grep every relocated symbol by name:
+
+```bash
+git show :2:<path> | grep -oE '^[A-Za-z_][A-Za-z0-9_]*\(' | sort -u > /tmp/ours.syms
+git show :3:<path> | grep -oE '^[A-Za-z_][A-Za-z0-9_]*\(' | sort -u > /tmp/theirs.syms
+comm -23 /tmp/ours.syms /tmp/theirs.syms   # symbols only the delivery had -- all must still exist
+```
+
+`preserve.py` catches a lost *name*; it cannot catch a lost *body* under a surviving name. This does.
+
+---
+
+## 4. The guard — run it at every hop, never skip it
+
+```bash
+cd ~/llama-cpp-rdna-boosts
+wip/upstream-rebase-261206/tools/preserve.py \
+    --before <prev upstream point> <prev carry tip> \
+    --after  <this upstream point> <this carry tip>
+```
+
+* **`LOST` → STOP.** A lost function is the signature of a replacement. Do not proceed, do not "fix it
+  later": find the hop step that dropped it (`git log -S<name> rebase-261206/carry`).
+* **`RENAMED` → not a failure, but not free.** The tool only prints it once it has proved the rename
+  reachable; a rename nothing calls is reported `LOST`, which is the point.
+* **`UNREACHABLE DEAD WEIGHT` → remove it.** It was never reachable at either point, so removing it is a
+  cleanup, not a loss — but record it in the ledger as such.
+
+The tool's own controls (documented in its header) are the reason to trust a green run: deleting one FA
+pair TU must lose its 12 instances, and deleting a never-reachable `f8_e4m3` tile TU must pass.
+
+---
+
+## 5. Build and coherence (every hop)
+
+```bash
+cd ~/llama.cpp && ~/bin/build-llama-rocm        # the `all` profile; 6-10 min cold, ~10 s warm
+```
+
+A build failure is not automatically the hop's fault — check `git log` for whether the previous carry tip
+built (`LEDGER.md` records "built: yes"). If it did not, the hop is two defects and must be split.
+
+**Coherence arm** (the delivery's standing check — same-seed greedy text must be identical to the
+previous hop's tree, on a shape the hop could plausibly move):
+
+```bash
+HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli \
+  -m /llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf \
+  -ngl 99 -sm tensor -mg 0 -p "The capital of France is" -n 20 \
+  --seed 42 --temp 0 --no-display-prompt --single-turn
+```
+
+No `-lv` on a text arm. Script the hash with `scripts/extract-generated.py` — never a `sed`/`grep` slice.
+A hop in a spine area (`AGENTS.md` → *Pick the gate for what you changed*) also runs **that gate** now,
+not at the end.
+
+**`ROCBLAS_USE_HIPBLASLT=0` on a fresh-process comparison**, and pin the MoE expert-cache prior
+(`MOE_EXPERT_HEATMAP=load`) on a MoE arm — otherwise the comparison is measuring the library or the
+residency prior, not the hop (`INVARIANTS.md` §44; `GREEDY_PURITY` §89).
+
+---
+
+## 6. Re-cut (only when the hop is a structural stop)
+
+A hop is a **structural stop** when the delivery's blocks can no longer be carried forward as hunks —
+upstream moved or deleted a file a block owns, or the block boundary itself must move. Symptoms: a
+`modify/delete` conflict, a block whose owning file no longer exists, or a conflict whose "few lines"
+resolution would cross two blocks.
+
+The re-cut is the normal release re-cut, at the hop's upstream point:
+
+```bash
+cd ~/llama-cpp-rdna-boosts
+
+# 6.1 start from the pristine upstream point, NEVER from the carry branch
+git -C ~/llama.cpp checkout -B rebase-261206/set rebase-261206/up
+bash scripts/apply-all.sh --no-push <path to ~/llama.cpp>
+#   it applies 20 blocks with strict `git am`, one commit each, and reports the tip
+
+# 6.2 resolve, block by block.  A block that refuses to apply is resolved in the SOURCE tree and
+#     re-cut -- never by hand-editing the committed .patch (AGENTS.md -> What NOT to do)
+
+# 6.3 the re-cut must reproduce the carry tree exactly
+git -C ~/llama.cpp rev-parse rebase-261206/set^{tree}
+git -C ~/llama.cpp rev-parse rebase-261206/carry^{tree}
+#   different trees => a re-cut defect (T-25), not a tolerable drift
+```
+
+Then regenerate and verify:
+
+```bash
+scripts/make-patches.sh
+scripts/make-release.sh            # do NOT hand-edit release.json
+scripts/validate-set.sh            # checksums + fresh-tarball strict apply + file-set reconciliation
+scripts/check-rung-file-sets.py    # gate 38 -- per block, against the previous release
+scripts/check-credit.sh
+```
+
+**`check-rung-file-sets.py` is the one that catches a silently shrunk block** — a block can lose a file,
+a `#define` or an option and still build, still pass its own text arm, and still reproduce the tree.
+A `LOSS`/`SHRUNK`/`GONE` finding fails unless a decision row in `patches/FILE-SET-RETIREMENTS.tsv`
+names the retirement for **this** transition. The `0301` retirement is such a row (D201).
+
+---
+
+## 7. Record the hop (mandatory, before you stop)
+
+1. **`LEDGER.md`** — append the hop row (template at the top of that file). Fill every column; "not run"
+   is a verdict only if the ledger says why.
+2. **`HANDOFF.md`** — rewrite it. The next session starts cold from that file alone.
+3. **`DECISIONS.md`** — any open question, as an open row with the exact question.
+4. **`TODO.md`** — any owed measurement or deferred item, with its `#NN`.
+5. **`WORKLOG.md`** — one dated entry at the top for the session's net result (newest first; roll the
+   previous day to `archive/worklog/` at the first entry of a new day).
+6. **Leave `~/llama.cpp` clean** — no `MERGE_HEAD`, no cherry-pick, no unmerged paths:
+   ```bash
+   git status && git rev-parse --git-path CHERRY_PICK_HEAD && git rev-parse --git-path MERGE_HEAD
+   ```
+   The last campaign was found with 10 unmerged paths, an empty `MERGE_HEAD` and a cherry-pick in
+   progress — an abandoned mid-flight resolution (T-5). Never leave that.
+
+---
+
+## 8. Per-hop exit criteria (all must hold to close a hop)
+
+- [ ] every commit in the hop's range is on `rebase-261206/carry` (`git log --oneline` diff = empty)
+- [ ] `preserve.py` exits 0, with every `RENAMED` proved reachable and every `LOST` explained or fixed
+- [ ] the `all` build succeeds at the carry tip
+- [ ] the coherence arm's text hash is recorded (`text: <sha256>`, or `MOVED: <why>` with the gate that
+      sanctioned it)
+- [ ] any spine gate named by `AGENTS.md` → *Pick the gate for what you changed* ran, with its verdict
+- [ ] if the hop was a structural stop: `set` tree == `carry` tree, `validate-set.sh` green,
+      `check-rung-file-sets.py` green or explained by a decision row
+- [ ] `LEDGER.md` row complete · `HANDOFF.md` rewritten · `WORKLOG.md` entry added
+- [ ] `~/llama.cpp` clean, no merge in progress

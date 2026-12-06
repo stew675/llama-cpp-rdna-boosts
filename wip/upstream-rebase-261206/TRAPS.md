@@ -1,0 +1,166 @@
+# TRAPS — what has already been paid for
+
+**Read this before the first carry.** Two sources:
+
+* **§A — carried forward from `archive/work/upstream-rebase-261130/TRAPS.md`.** That file is 332 lines and
+  is still the authoritative text (`T-1`…`T-51`); this file does not restate it, it says **which of them
+  this re-base will meet and where**. Everything there is binding.
+* **§B — new, specific to the `81a22ceb7 → 8e821c729` delta.** Measured 2026-12-06.
+
+The rule: **a trap that has bitten twice is recorded here, not in a session's memory.**
+
+---
+
+## §A — the carried traps, mapped onto this delta
+
+| trap | is | where it bites here |
+|---|---|---|
+| **T-1** upstream adds a row, the delivery keeps its own table | the archetype; expect the bulk of the mechanical work | `mmvq` band (#52, #148), arch/model tables (#32, #54, #72), `ggml.h` op enums (#84, #91) |
+| **T-2** a merge drops a whole *definition*, keeping its call sites | builds green by luck, or fails at link | any file with a delivery helper defined below its use — `ggml-cuda-try-fuse.cu`, `mmvq*.cu`, `facttn*.cuh` |
+| **T-3** an auto-merged hunk is semantically wrong and the build cannot see it | **read every hunk in every file both sides touched**, even auto-merged | the 90 shared files; the 28 real conflicts are the *easy* half |
+| **T-4** signature drift is where the silent bugs live | param order, `bool`→`void`, `const void*` vs `const float*` | **#55, the decision-model API refactor** — a 12-file signature pass |
+| **T-5** a half-resolved merge is the worst state to inherit | abort before staging; `reset --hard` after | every hop boundary — `PROCEDURE.md` §7.6 |
+| **T-6** positional initialisers shift when a field is inserted mid-struct | append, always; re-read every positional init | `#84` (op/subtype), `#66` (the scale-argument rename), `qwen4exp`'s model class |
+| **T-10** a gate can be VACUOUS and read green | the arm belongs to a later block, or another fusion owns the width | `gate-ple-conv.sh`, `gate-gdn-epi.sh`, `gate-hc-fusions.sh` after `#26`/`#76`/`#88` |
+| **T-20** `-lv` is chosen by the arm | text/hash arms: no `-lv`; census: `-lv 4`; **`-lv 3` is the trap** | every arm |
+| **T-21** pin `HIP_VISIBLE_DEVICES` | the iGPU is a HIP device | 3-GPU arms (`0,1,2`); the x8 pair (`0,2`) |
+| **T-23** a fresh-process comparison needs `ROCBLAS_USE_HIPBLASLT=0` | that run only | every "is it the library?" question — and this delta's `#169` reduction change |
+| **T-25** `test-backend-ops` modes: default=correctness, `perf`=timing, `support`=probes | a perf claim read from the default mode is not a measurement | `#45`'s maskless-MMA claim, `#141`'s few-row MMQ |
+| **T-26** greedy text is a per-*device-count* reference on a tensor split | judge within one device count | every coherence arm at `-sm tensor` |
+| **T-30** **a replacement is invisible to every gate** (the 8× FA loader) | the whole reason `preserve.py` exists | `#45`, `#141`, `#158`, `#167` — anything that touches a dispatch site |
+| **T-32/T-33** BF16 K/V **and** BF16 arithmetic are both required; a BF16 `src1` reaching a `const float*` kernel computes garbage silently | — | **`#68` (the BF16 `supports_op` reject)** and `#114`, `#164` |
+| **T-35/T-36** a fold/instance is an *instantiation*, not a copy; the mma instance structure is one untyped TU per shape with a runtime type-pair dispatch | — | `#45`'s maskless-MMA must go **into** the delivery's dispatch, not beside it |
+| **T-42** **the snapshot is a moving target** | pin `8e821c729` in `release.json`-adjacent notes and in `HANDOFF.md`; re-check with `git rev-parse origin/master` at the start of each session | every session start |
+| **T-43** `preserve.py`'s `--after <upstream>` must be the **ladder position**, never `master`'s tip | — | every guard run |
+| **T-44** `preserve.py` pairing can report **phantom** losses after a big upstream MOVE | — | `#84`/`#91` (a big ggml-core move), `#112` (opencl 81-file split) |
+| **T-48/T-50** a hop can drop a definition *and* can enable a kernel, both invisibly | — | after every hop |
+| **T-51** a rename hop ports with two traps: the positional initialiser it shifts, and the helper it renames | — | `#66` |
+
+---
+
+## §B — new traps, specific to this delta
+
+### T-60 · `ggml/src/ggml-cuda/fusion.cu` is a `modify/delete`, and it is the campaign's first real test
+
+The delivery **deleted** `fusion.cu` (2 593 lines) in block `0011` and moved its content to
+**`ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu`** (+4 071 lines). Upstream **modified** `fusion.cu` in two
+commits:
+
+| upstream | what it did |
+|---|---|
+| `94f17f659` (#32610) | few-row MMQ for NVFP4 — see HOP-5 #56 |
+| `111f42974` (#33504) | **allows the short-conv fusion when `past` is the state cell** |
+
+`git cherry-pick 111f42974` will therefore stop on a modify/delete conflict. **Neither `--ours` nor
+`--theirs` is a resolution.** Port the hunk into `ggml-cuda-try-fuse.cu` by hand.
+
+**And #33504 is not an upstream refactor — it is a bug fix the delivery needs.** Upstream's message says
+the fusion *never matched in decode* since the recurrent states became read in place from the cache
+(upstream issue #33424). Measured on the delivery tree at `97fade180`:
+
+```
+$ git show 97fade180:ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | grep -n 'past_is_cell\|args.run  '
+3153:    args.run          = cur_in_place || Ts <= 8 ? Ts : 1;
+```
+
+— the pre-fix form, and no `past_is_cell` anywhere. **The delivery has the same dead fusion.** Adopt it,
+then prove it with a census (the matcher decides; a matcher change moves no hash, so a text arm is
+vacuous): `GGML_CUDA_FUSE_TRACE` / `GGML_CUDA_CONV_DEBUG` must show the short-conv fusion **firing** on a
+decode shape where it previously declined.
+
+### T-61 · `0301` retires, but not by deletion alone
+
+The block's two `qwen4exp.cpp` adaptations (dense-branch fall-through to the MTP head; the
+`std::max<int64_t>(n_expert_used, 1)` guard on `n_ff_exp`) exist **because** the delivery restructured
+that file. Deleting `0301` before porting them **silently drops the shared-loop MTP head on the dense
+path**, and no gate reaches a dense Qwen4 (there is no dense Qwen4 checkpoint here — `0301`'s own message
+says so). Port first, delete second, and prove with `check-rung-file-sets.py` + a Qwen4-35B-A3B text arm.
+See `DECISIONS.md` **D201**.
+
+### T-62 · Two MoE caches with one name — never grep "moe cache" and act on it
+
+| | upstream's | the delivery's |
+|---|---|---|
+| file | `src/llama-moe-cache.cpp` (host side) | `ggml/src/ggml-cuda/moe-expert-cache.{cu,h}` (device side) |
+| what | a host expert cache with `pread` direct I/O | a device slab: in-place band, gather, take-over promise, host pool |
+| owner | upstream | block `0008` |
+| gate | — | `scripts/gate-host-pool.sh`, `gate-gather-mask.sh`, `gate-moe-promise.sh` |
+
+`2ed8d0971` (#33698) adds a **pipelined direct-I/O path to upstream's engine** (+471 lines). It must stay
+upstream's engine. The delivery touches that file in exactly two places and both must survive:
+
+1. `llm_split_mode_is_tensor_like(model.split_mode())` instead of `== LLAMA_SPLIT_MODE_TENSOR`
+   (block `0300` relaxes the tensor split);
+2. a `GGML_OP_RESHAPE` cross-check on `sel` for the #33133 upstream relaxation.
+
+Do not unify their residency policies, do not route one through the other, do not "share the loader".
+See `DECISIONS.md` **D202**.
+
+### T-63 · `qwen4exp.cpp` is touched by **seven** delivery blocks
+
+`0000, 0007, 0010, 0012, 0014, 0016, 0301` all have hunks in `src/models/qwen4exp.cpp`. Block **`0010`**
+is the one whose *label* owns it (the qwen4exp hyper-connection layer). During a re-cut, a conflict there
+must be attributed to `0010` unless the hunk is plainly iface (`0000`) or loader (`0012`) — and a hunk
+misattributed upward closes a symbol the later block needs (`scripts/recut-chain.py`'s R1/R2 repairs exist
+for exactly this; `TODO` #422 is the r383 incident).
+
+### T-64 · Upstream's file-split churn pollutes any `--stat` reasoning
+
+Three commits in this delta are pure *file moves*, and they will make a `git diff --stat` look catastrophic
+for no behavioural reason:
+
+* `d8c5a344f` **opencl: split backend implementation by operation** — **81 files**;
+* `59b716523` / `9b811bab3` / `72a780e6a` — hexagon conv kernels moved to separate files;
+* `fe` — `ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp`, `flash_attn*.comp` shader churn.
+
+Do not infer conflict severity from a diffstat. Use `CONFLICT-MAP.tsv` and `git merge-tree`.
+
+### T-65 · `supports_op` is the delivery's *capability* gate, and an upstream reject disables it silently
+
+Two upstream commits **narrow** `supports_op`:
+
+* `3fcb10c06` (#33190) — **reject BF16 inputs** for ops without a BF16 kernel (CPU, CUDA);
+* `aa6dbb713` (#33383) — reject non-contiguous `src` in `XIELU` and `LEAKY_RELU`.
+
+The delivery ships BF16 K/V *and* BF16 arithmetic across the FA and hc families, so a blanket reject
+**removes delivery paths from the graph** — and the failure mode is not a wrong number, it is a path that
+is never taken, so **no text arm on a shape that still works will see it**. Resolution is not "take
+upstream's reject": it is *upstream's reject as the fallback, with the delivery's BF16 ops in the allow
+set*, proved by `test-backend-ops -o <op> -p type_a=bf16` (the `support` mode, T-25) and
+`scripts/check-shlib-symbols.sh`. Any delivery BF16 op that cannot be proved supported is a
+**stop-and-ask**.
+
+### T-66 · A global argument rename is not a no-op where the delivery uses positional forms
+
+`800ae7e23` (#33431) renames the `mul_mat` scale arguments after their operands across ggml. Upstream's
+own call sites are named-argument or single-position, so for upstream it is textual. The delivery's MMQ/
+MMVF/MMB/MoE call sites include **aggregate and positional initialisers** where the *order* is the
+contract (T-6). Do the rename as one dedicated pass, then re-read every delivery call site that builds the
+argument by position.
+
+### T-67 · This delta contains four commits that change *which kernel* a shape takes
+
+`#45` (maskless FA → MMA on RDNA), `#56` and `#141` (few-row MMQ for NVFP4 / F8_E4M3), `#167`
+(`MUL_MAT_ID` skips slots with id −1), plus `#148` (a Vega20 MMVQ→MMQ band row). Every one of them is
+**text-blind**: the numbers are identical and only the kernel choice moved, or the choice moved in a band
+no text arm reaches. The oracle for each is a **census or an op-level probe**, never `llama-cli`:
+
+* `#45` → `gate-prefill-logits.sh --family-switch` (a dispatch change is not bit-identical even at
+  constant `ncols`: `ncols1` feeds `ntiles_x` → `blocks_per_wave` → `pick_parallel_blocks`);
+* `#56` / `#141` / `#148` → `test-logits-width-probe RS=0` on the arch, **including the 256-cell boundary**
+  (`GREEDY-PURITY` §118: a cap below `MMVQ_MAX_BATCH_SIZE` splits the family inside the decode band);
+* `#167` → `gate-gather-mask.sh` (the used-expert bitmap must report the same set).
+
+### T-68 · Do not re-derive the F8_E4M3 instance question
+
+`#141` and `#164` (metal native F8_E4M3) reopen the F8 story. The delivery's position is recorded and
+recent: the typed-instance FA port's q8_0 prefill loss was reproduced and localised (`TODO` #403), and the
+`f8_e4m3` tile instance is dead at every point (`preserve.py`'s UNREACHABLE arm). Do not reintroduce a
+never-reachable tile instance to "support" an upstream F8 change, and do not re-run a prefill A/B to
+rediscover #403 — read it.
+
+### T-69 · The MoE expert-cache **residency prior** must be pinned on every MoE A/B
+
+Residency selects the MoE kernel set and the sets are **not bit-identical** (`GREEDY-PURITY` §89). Every
+MoE arm in this campaign — especially HOP-11, which is a MoE-heavy hop — pins `MOE_EXPERT_HEATMAP=load`
+before comparing text.

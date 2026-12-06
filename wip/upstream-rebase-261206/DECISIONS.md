@@ -1,0 +1,148 @@
+# DECISIONS — the campaign's decision log
+
+Numbering is `D2xx` to keep it distinct from the archived campaign's `D101`–`D112`
+(`archive/work/upstream-rebase-261130/DECISIONS.md`).
+
+**A decision row exists because a resolution could not be made mechanically.** The maintainer decides; the
+line below records the *substance* of the decision, who made it and when — never a quotation
+(`AGENTS.md` → *Editing the docs*).
+
+**Until a row is `DECIDED`, the campaign does not proceed past the conflict it describes.** The three
+below were written on 2026-12-06, at campaign open, from the maintainer's briefing — they are the
+pre-agreed direction for the three named risk areas. Everything else opens a new row.
+
+---
+
+## D201 · `0301` retires, and its two `qwen4exp` adaptations are ported into `0010` first
+
+**Status:** DECIDED — maintainer's direction, 2026-12-06 (briefing item (a)).
+**Blocks:** `0301` (deleted), `0010` (receives the adaptations).
+**Upstream:** `74e7f4465` (#33626), plus `7dca4a8da`, `a105b1924`, `0a069810e`, `db7654fe6`.
+
+**The situation.** `0301` is the Qwen4 model family, back-ported from upstream PR #33626 because the
+delivery's fork point predated the merge. Upstream now carries it. `0301`'s own message states it is
+deleted at the next re-base. This is that re-base.
+
+**It is not a plain delete.** The delivery's `0301` carries two hand adaptations in
+`src/models/qwen4exp.cpp`, both caused by the delivery's own restructuring of that file:
+
+1. **The dense branch falls through to the MTP head.** Upstream creates the `nextn` tensors outside its
+   `load_block`, so upstream's early `return` on the dense path is safe *there*. On the delivery's model
+   class the head is created inside the block, so the same early return would **silently drop the
+   shared-loop MTP head** on a dense Qwen4.
+2. **`n_ff_exp` keeps `std::max<int64_t>(n_expert_used, 1)`.**
+
+**Decision.** Port both adaptations into block `0010` (the qwen4exp hyper-connection layer, whose label
+owns the file — `TRAPS.md` T-63), *then* delete `0301`. Add a file-set retirement row for `0301` in
+`patches/FILE-SET-RETIREMENTS.tsv`, scoped to the `81a22ceb7 → 8e821c729` transition, so
+`check-rung-file-sets.py` accepts the disappearance.
+
+**Not in doubt, and checked on 2026-12-06:** the other eight files `0301` touched are upstream's to own
+again. `conversion/qwen4exp.py` was already byte-identical between the two trees. `src/llama-vocab.cpp`'s
+only difference is the delivery's own `_l` local renames (`tokenizer_pre_l`, `type_l`, `token_str`) — not a
+`0301` difference; it will re-merge cleanly.
+
+**Proof owed at HOP-8.** (i) `check-rung-file-sets.py` green with the retirement row; (ii) a
+Qwen4-35B-A3B greedy-text arm identical to HOP-7's; (iii) `n_default` 20→19 and `n_temporary` 2→1 in
+`release.json` after the re-cut. The **dense** Qwen4 path cannot be proved here — no dense checkpoint
+exists on this box — so the fall-through port is owed a review read and recorded as an accepted
+limitation, not a test.
+
+---
+
+## D202 · Upstream's MoE cache and the delivery's MoE cache stay two engines
+
+**Status:** DECIDED — maintainer's direction, 2026-12-06 (briefing item (b)).
+**Blocks:** `0008` (the delivery's engine, unchanged), the delivery's two adaptations to upstream's file.
+**Upstream:** `2ed8d0971` (#33698), +471 lines.
+
+**The situation.** Two unrelated things now carry the name "MoE cache":
+
+| | upstream's | the delivery's |
+|---|---|---|
+| file | `src/llama-moe-cache.cpp` | `ggml/src/ggml-cuda/moe-expert-cache.{cu,h}` |
+| layer | host, generic | device, CUDA/HIP |
+| mechanism | expert upload with **pipelined direct-I/O reads** | slab + in-place band + gather + take-over promise + host pool |
+| who uses it | upstream's own `llama-context`/`llama-model` | blocks `0008`/`0015`, `-lme` placement, `gate-host-pool.sh` |
+
+**Decision.** **Keep upstream's engine whole and separate.** Do not route the delivery's expert access
+through it, do not share a residency policy, do not "unify the loader" (the delivery's MoE residency is
+`MOE_EXPERT_HEATMAP` / the host pool, and it is a *measured* policy — `GREEDY-PURITY` §89 records that the
+residency prior selects a non-bit-identical kernel set).
+
+**What must survive.** The delivery's two adaptations to `src/llama-moe-cache.cpp`:
+
+1. `llm_split_mode_is_tensor_like(model.split_mode())` in place of `== LLAMA_SPLIT_MODE_TENSOR`, because
+   block `0300` relaxes the tensor split (`-sm relaxed-tensor`, `TODO` #104);
+2. the `GGML_OP_RESHAPE` cross-check on `sel` added for the #33133 relaxation, which keeps the
+   `[n_used, n_tokens]` guarantee without re-imposing the restriction.
+
+**Proof owed at HOP-11.** `gate-host-pool.sh` and `gate-prefill-logits.sh` on a host-expert shape, plus
+`-sm relaxed-tensor` still refused/allowed as before (its own arm).
+
+---
+
+## D203 · `qwen4exp`: the delivery's graph wins; two upstream changes are adopted on merit
+
+**Status:** OPEN — the two adoptions are agreed in direction; **each needs its measurement before it
+ships**. Maintainer's direction, 2026-12-06 (briefing item (c)).
+**Blocks:** `0010`, `0013`.
+**Upstream:** `a105b1924` (#33702), `0a069810e` (#33778), `db7654fe6` (#33786), `7dca4a8da` (#33380),
+`74e7f4465` (#33626).
+
+**The situation.** `src/models/qwen4exp.cpp` is the deepest collision in the delta: the delivery rewrote
+it (`+2 511 / −394`, blocks `0010`/`0012`/`0014`/`0016`/`0007`/`0000` all have hunks there), and five
+upstream commits touch it. **The default is the delivery's work.**
+
+**But two upstream commits are not conflicts — they are things the delivery does not have, and one of them
+looks genuinely better.** Both are *additions to a shape*, not replacements of a mechanism, so the burden
+of proof is on **keeping the old form**:
+
+**D203.1 — `a105b1924`: MTP `eh_proj` as one matmul over all streams and tokens.**
+The delivery (`src/models/qwen4exp.cpp:1483` at `97fade180`) passes a 3-D `[2*n_embd, hc, n_tokens]`
+concat to `build_lora_mm`, which runs as `n_tokens` matmuls of `hc` columns each. Upstream reshapes to
+`[2*n_embd, hc*n_tokens]` and issues **one** matmul, then reshapes back. Same arithmetic, fewer launches,
+a wider `ne11` — i.e. a *band* change in the matmul family, so it may move which MMQ/MMVF kernel runs.
+→ **Adopt, then measure.** Owed: a decode A/B on the delivery's own Qwen4-35B-A3B shape (MTP depth 3),
+`test-logits-width-probe` at the resulting `ne11`, and the MTP four-axis protocol so draft acceptance is
+read, not assumed.
+
+**D203.2 — `0a069810e`: normalise the MTP hidden input over the full `hc*n_embd` width.**
+Upstream reports the previous per-stream norm was wrong against vLLM/SGLang and that draft acceptance
+improves on self-fed draft steps; the GGUF already stores the weight wide, so no re-conversion is needed.
+This is an **alignment/correctness fix landing on the delivery's adaptive MTP** (block `0013`), not a
+performance trade.
+→ **Adopt**, then run the MTP four-axis protocol: the target's text must not move, and the draft-acceptance
+counts are the thing that should.
+
+**Not adopted without a decision:** `db7654fe6` (control vectors) and `7dca4a8da` (PLE conv simplification)
+are unions in principle, but both sit on delivery machinery — the PLE conv fold is the delivery's at r441
+(`GGML_CUDA_PLE_CONV_FROM_CONCAT`, `gate-ple-conv.sh`) and a "simplified" graph can **remove the shape the
+fold matches**. If `7dca4a8da` makes `gate-ple-conv.sh` vacuous, that is a **stop-and-ask**, not a
+resolution: the choice is the delivery's graph shape, and upstream's simplification is applied around it.
+
+**Proof owed at HOP-10.** D203.1 and D203.2 each: the MTP four-axis protocol, same-seed greedy text, and
+the numbers in the ledger. `gate-ple-conv.sh` for `7dca4a8da`, with the fold still firing.
+
+---
+
+## Open questions raised at campaign open
+
+None yet. The climb opens rows as it meets them; a row that is still `OPEN` at a session end is written
+into `HANDOFF.md` as the next session's first item.
+
+---
+
+## Items that are NOT decisions (recorded here so they are not re-litigated)
+
+* **`111f42974` (#33504), the short-conv `past_is_cell` fix** — an upstream *bug fix* the delivery needs
+  too (`TRAPS.md` T-60). Adopt; no decision. The delivery's `ggml-cuda-try-fuse.cu:3153` still has the
+  pre-fix form.
+* **`5b1ba66b5` (#32520), kv_rows in the vec FA kernel** — a *capability* on a path that stays **opt-in and
+  off** (`LLAMA_KV_ROWS_DISABLE=1`; a measured loss on RDNA at every shape, `INVARIANTS.md` r359, issue
+  #365). Add it, keep it off. Not a decision — but a re-measure is owed if anyone proposes turning it on.
+* **`713fee7fb` (#33382), graph-node budget for KV rotation** — the delivery has its own budget; count
+  upstream's rotation nodes inside it. Union, no decision.
+* **`fda623ac3` (#33448), Vega20 MMVQ→MMQ band row** — Vega20 is not in the delivery's served set
+  (`GGML_CUDA_DEVICE_ARCHES`), so the row is inert here. Add for consistency; it must not perturb the RDNA
+  rows.

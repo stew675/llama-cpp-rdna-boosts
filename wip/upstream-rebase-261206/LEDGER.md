@@ -1,0 +1,106 @@
+# LEDGER — one row per hop
+
+The record of the climb. A hop is closed only when its row is complete (`PROCEDURE.md` §8).
+
+**Columns.** `guard` = `preserve.py`'s verdict (`PASS` / `LOST:n`). `coherence` = the same-seed greedy text
+hash versus the previous hop's tree, or `MOVED` + the gate that sanctioned the move. `re-cut` = `–` (the
+hop was not a structural stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ran
+(empty is only legal for a hop that touched no spine area).
+
+| hop | carry range | commits | carry tree | guard | build | coherence | re-cut | gates | status |
+|---|---|---|---|---|---|---|---|---|---|
+| **HOP-0** | baseline `97fade180` | – | `8c3e722fa` | PASS (baseline) | warm | reference | – | – | **DONE** 2026-12-06 |
+| HOP-1 | `81a22ceb7..e89795bf7` | 21 | | | | | – | | open |
+| HOP-2 | `e89795bf7..8f24c2288` | 10 | | | | | – | `gate-node-budget`, `gate-kv-residency`, `gate-ple-conv` | open |
+| HOP-3 | `8f24c2288..6d0716cff` | 13 | | | | | – | | open |
+| HOP-4 | `6d0716cff..92f76e5c5` | 9 | | | | | checkpoint | `gate-prefill-logits --family-switch`, `test-backend-ops -o FLASH_ATTN_EXT` | open |
+| HOP-5 | `92f76e5c5..800ae7e23` | 13 | | | | | – | `test-logits-width-probe RS=0` | open |
+| HOP-6 | `800ae7e23..ee4671584` | 17 | | | | | – | BF16 `supports_op` proofs, `check-shlib-symbols`, `gate-glu-inplace` | open |
+| HOP-7 | `ee4671584..45b896262` | 19 | | | | | checkpoint | `gate-inkling-decode`, `gate-ple-conv`, `gate-glu-inplace` | open |
+| HOP-8 | `45b896262..c59af87cb` | 11 | | | | | **REQUIRED** | Qwen4-35B-A3B text, `check-rung-file-sets` | open |
+| HOP-9 | `c59af87cb..230c2d5d6` | 24 | | | | | – | `check-offline-tests` (batch-limit arm) | open |
+| HOP-10 | `230c2d5d6..7258196bf` | 20 | | | | | – | MTP four-axis, `gate-ple-conv`, `gate-spec-width-band`, `gate-loop-layer-split`, `gate-spec-reuse-window` | open |
+| HOP-11 | `7258196bf..8e821c729` | 12 | | | | | **REQUIRED final** | `gate-host-pool`, `gate-gather-mask`, `gate-prefill-logits`, full ladder | open |
+
+---
+
+## HOP-0 — baseline, verified 2026-12-06
+
+**No upstream code carried.** This row exists so every later hop has a reference point for the guard,
+the coherence hash and the build.
+
+| item | value |
+|---|---|
+| delivery release | `v18-81a22ceb7-r442` |
+| delivery base / tip / tree | `81a22ceb7` / `97fade180` / `8c3e722fa3b52c6e08f4790977624210de7faf90` |
+| blocks | 20 default = 18 official (`0000`–`0017`) + `0300` + `0301`; optional `0100`, `0101` |
+| new upstream snapshot | `8e821c729` (`origin/master`, 2026-12-06) |
+| delta to carry | 169 commits, 824 files, +146 547 / −74 554 |
+| wholesale-merge conflicts | 28 content + 1 modify/delete (`ggml/src/ggml-cuda/fusion.cu`) |
+| `~/llama.cpp` at open | branch `rdna-boosts`, tip `97fade180`, working tree **clean** |
+
+**Guard baseline** (`preserve.py --before 81a22ceb7 97fade180 --after 81a22ceb7 97fade180`, exit 0):
+
+| surface | count |
+|---|---|
+| FA quant instances | 13 697 |
+| files the delivery adds | 1 952 |
+| CLI options added | 13 |
+| `#define` names added | 171 |
+| environment variables read | 529 |
+
+**Pre-existing dead weight reported by the guard: 876 FA tile instances** (`tile:dkq112-dv112:bf16:f16`
+class) that are unreachable at *every* point — never connected before or after. They are **not** a loss
+and this campaign does not owe them, but they cost compile time and prove nothing. Candidate for a
+cleanup at a later release: `TODO` row to be opened if the maintainer wants it.
+
+**Branches created at open** (`~/llama.cpp`, all local):
+
+```
+rebase-261206/carry  ->  97fade180   the delivery tip; the ladder climbs this
+rebase-261206/up     ->  81a22ceb7    the old base at open
+```
+
+**HOP-1 was then staged** (`PROCEDURE.md` §2): `rebase-261206/up` moved to HOP-1's last upstream commit
+`e89795bf7`, `rebase-261206/carry` checked out (same tree as `rdna-boosts`, so nothing changed on disk),
+and `tools/hop.sh --dry 81a22ceb7..e89795bf7` verified: **21 commits resolve, no dirty-tree refusal, no
+range refusal.** The carry itself has not been run — that is the next session's first action.
+`~/llama.cpp` is left on branch `rebase-261206/carry` at `97fade180`.
+
+**Baseline coherence hash** (the per-hop comparison point), recorded with
+`scripts/extract-generated.py`:
+
+```
+HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli \
+  -m /llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf \
+  -ngl 99 -sm tensor -mg 0 -p "The capital of France is" -n 20 \
+  --seed 42 --temp 0 --no-display-prompt --single-turn
+```
+
+| field | value |
+|---|---|
+| text sha256 | _to be filled at the first session that builds_ |
+| device count / split | 3 GPU, `-sm tensor` |
+
+---
+
+## Hop row template
+
+```markdown
+## HOP-N — <one-line outcome>
+
+| item | value |
+|---|---|
+| range | `<first>..<last>` (N commits) |
+| carry tree | `<sha>` |
+| commits that applied silently | N of M  (the rest are the conflicts below) |
+| conflicts resolved | `<file>`: <class: union / delivery+capability / D2xx> — <one line what> |
+| guard | PASS (`preserve.py --before <up> <carry> --after <up> <carry>`); `RENAMED`: <none / list + proof> |
+| build | `~/bin/build-llama-rocm` `all` — ok / <failure + cause> |
+| coherence | text `<sha256>` == HOP-(N-1) / `MOVED: <why>` + `<gate>` |
+| spine gates run | `<gate>`: `<verdict>` |
+| re-cut | `–` / `set==carry <sha>` / defect <ref> |
+| owed | <measurement> -> `TODO` #NN |
+| decided | <D2xx rows opened or closed> |
+| state left behind | branches, `~/llama.cpp` clean: yes/no |
+```
