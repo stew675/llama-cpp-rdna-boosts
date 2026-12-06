@@ -15,7 +15,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 |---|---|---|---|---|---|---|---|---|---|
 | **HOP-0** | baseline `90075cb0a` (r443) | – | `947a2145` | PASS (baseline) | warm | reference | – | – | **DONE** 2026-12-06 |
 | **HOP-1** | `81a22ceb7..e89795bf7` | 21 | `1318610e` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | per-hop ladder **7/7 green** (see §HOP-1) | **DONE** 2026-12-06 |
-| HOP-2 | `e89795bf7..8f24c2288` | 10 | | | | | – | `gate-node-budget`, `gate-kv-residency`, `gate-ple-conv` | open |
+| **HOP-2** | `e89795bf7..8f24c2288` | 10 | `19e6d743f` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green** + `gate-fused-probe-splits` REPORTED (fixture ladder pre-existing, `TODO` #444); D205 opened and decided | **DONE** 2026-12-06 |
 | HOP-3 | `8f24c2288..6d0716cff` | 13 | | | | | – | | open |
 | HOP-4 | `6d0716cff..92f76e5c5` | 9 | | | | | checkpoint | `gate-prefill-logits --family-switch`, `test-backend-ops -o FLASH_ATTN_EXT` | open |
 | HOP-5 | `92f76e5c5..800ae7e23` | 13 | | | | | – | `test-logits-width-probe RS=0` | open |
@@ -217,6 +217,60 @@ exit 2, nothing skipped); and the verification block itself against a fabricated
 the four missing commits listed, `carried -- tree` withheld).  `PROCEDURE.md` §3/§3.3 now carry the tool's
 contract and the mechanical "all commits carried" proof, so no later rung re-derives it.
 
+
+## HOP-2 — 10 commits carried; 3 unions, ONE declined commit (D205); the ladder green
+
+| item | value |
+|---|---|
+| range | `e89795bf7..8f24c2288` (10 commits, the first SPINE hop) |
+| carry tip / tree | **`89fc06088`** / **`19e6d743f62204ab5c37cbed4f7fce8098a23852`** |
+| commits applied silently | **6 of 10** (`a1973da63` RVV, `103b19e9f` webgpu, `ba16f3f8c` vulkan ROLL, `dee778bd0` grammar, `2efe7f1d4` jinja, `8f24c2288` vulkan split-K) |
+| conflicts resolved | 4: `src/llama-cparams.h` + `src/llama-context.cpp` (`713fee7fb` #33382) **union** — upstream's `kv_quantized` field and its `16*n_layer_all` term sit beside the delivery's `drop_compute_buffers`/`type_k`/`type_v` and beside `memory->graph_extra_entries()`; `ggml/src/ggml-cuda/fattn.cu` (`5b1ba66b5` #32520) **union** — upstream's `vec_rows` capability inside the delivery's own `mma_rows` gate, the delivery's `return` line kept byte-for-byte; `src/llama-kv-cache.cpp` (`ce94c097b` #32309) **delivery mechanism + upstream capability** — the delivery's `find_slot_ring()` refactor is kept and upstream's shared-cell SWA rule is ported **into `src/llama-kv-region.cpp`** (upstream's added lines in `llama-kv-cache.cpp` show as removed in the carry diff by design; 0 delivery lines missing); `7dca4a8da` (#33380) **DECLINED by D205** — empty commit, all 3 hunks enumerated and refused |
+| T-3 (line multiset) | **20 of 24 shared files byte-identical** as a delivery-line multiset (`81a22ceb7→90075cb0a` vs `8f24c2288→carry`). The 4 `DIFFERS` all read **0 delivery lines missing** except `fattn.cu` (1 = upstream's own `return` line, removed upstream by `5b1ba66b5`): `fattn.cu`, `llama-kv-cache.cpp` (upstream's lines relocated into `llama-kv-region.cpp`), `llama-arch.cpp` + `qwen4exp.cpp` (the D205 decline). Per-file presence of the delivery's own `+` lines: **0 missing** in all 6 files the hop touched. |
+| §3.2 symbol re-grep | every delivery-only identifier in the 3 union files still present (per-file `comm` + grep loop: 0 LOST); `llama-kv-region.cpp` (delivery-only file) has no stage-2 side by construction and was grepped against its own pre-hop content |
+| **patch-id nuance (new)** | `git patch-id --stable` differs for 4 of the 6 cleanly-applied commits **although their `+`/`-` content is byte-identical** — the id folds in the `index` blob hashes and hunk offsets, and those differ for any file the delivery also edits. Verified by diffing `^[+-][^+-]` content for all 10 (5 identical, 1 declined, 3 resolved); do **not** read a patch-id difference as a resolution without that diff |
+| guard | **PASS**, exit 0: 7 709 FA instances / 1 169 files / 13 options / 171 `#define`s / 529 env vars — identical to the r443 baseline, 0 LOST, 0 RENAMED. Blind spot by hand: **49** `fattn-vec-instance` TUs (unchanged; `#23` touches `fattn-vec.cuh`) |
+| build | `~/bin/build-llama-rocm` (`all`) — **ok**, twice (the hop was carried in two stages) |
+| coherence | **`sha=1c5d32ac537d`** (4B Q8_0, 3 GPU `-sm tensor`, seed 42/temp 0, no `-lv`) **== HOP-1**, measured twice (after the 4th commit and at the final tree) |
+| re-cut | **–** (not a structural stop) |
+| owed | `TODO` **#444** (`test-llama-archs` fixture abort — pre-existing, costs `gate-fused-probe-splits.sh` its fixture ladder) and `TODO` **#445** (the PLE conv hybrid-vs-retire A/B that D205 parks) |
+| decided | **D205** — `7dca4a8da` declined, the delivery's PLE conv graph stands |
+| state left behind | `rebase-261206/carry` at `89fc06088`; `rebase-261206/up` at `8f24c2288`; `~/llama.cpp` clean, no cherry-pick/merge/`hop-range`; `fingon`/`halo` restored to `rdna-boosts` (r441) with a `hop2-check` branch and a build at this tree |
+
+### The hop's ladder (`PROCEDURE.md` §5.1) — every PASS recorded against tree `19e6d743f`
+
+| # | arm | verdict | evidence |
+|---|---|---|---|
+| 1 | `validate-set.sh` | **not owed** (no re-cut) | – |
+| 2 | coherence, same-seed greedy text vs HOP-1 | **PASS** | `work/hop-2/coherence-4b-3gpu-final.log` → 100 chars `sha=1c5d32ac537d` |
+| 3 | `gate-prefill-logits.sh`, canonical point, **existing base** (no `--record`) | **PASS** | `work/hop-2/prefill-logits-canonical-final.log` → mean KLD `0.000000`, same-top-p `100.000 %`, build `89fc06088` |
+| 4 | `test-backend-ops -o FLASH_ATTN_EXT` | **PASS** | `work/hop-2/fa-opmatrix.log` → **7733/7733** (+12 over HOP-1 = upstream #32520's new kv_rows cases), 0 FAIL/NaN. Measured on tree `74f2793c0` and carried forward: **no `ggml-cuda` file differs** between that tree and `19e6d743f` |
+| 5a | `gate-node-budget` (#22) | **PASS** | `work/hop-2/gate-node-budget.log` — 4 arms (q8_0 ub2048/ub512, f16, rotation off) coherent, no budget abort; upstream's rotation term is summed **inside** the delivery's `graph_max_nodes()` |
+| 5b | `gate-kv-residency` (#25) | **PASS** | `work/hop-2/gate-kv-residency.log` — **67 PASS / 0 FAIL**, window + pool + the 2-device section, all texts byte-identical. `llama-kv-cache.cpp`/`llama-kv-region.cpp` identical to the tree measured |
+| 5c | `gate-ple-conv` (#26, the D205 baseline) | **PASS** | `work/hop-2/gate-ple-conv-baseline.log` — fold **fires** (`C=8192 T=2 H=9 K=4 dil=3`) on `0,1`/`0,1,2` tensor and `0,1,2` layer, 3 repeats per arm, bit-identical to `GGML_CUDA_DISABLE_CONV_FUSION=1`, both r441 switches inert |
+| 5d | `gate-fused-probe-splits` `--kv-unified` (#23) | **PASS on its server arms; `REPORTED` overall** | `work/hop-2/gate-fused-probe-splits-3gpu.log` (`NGPU=3`; at `NGPU=1` the box OOMs at model load — the gate's default assumes a card that fits Flash-Next IQ4_NL) — `default == rows-off` `6b0d2693c41c` (the rows form is still OFF by default), `plain == dense-always` `6b481b7729a0`, `mtp == mtp-rdna34` `981d85caf2ce`, splits 4/4 on all 7 arms, no GPU fault. **The FIXTURE ladder fails** — 9 arches abort, attributed to the HOP-1 tree (identical frames) ⇒ `TODO` #444, recorded `REPORTED` rather than `PASS` |
+| 5e | #23's own op-level oracle (not a gate) | **PASS** | `work/hop-2/fa-kvrows-vec-census.log` with `GGML_CUDA_FA_STAGE_PROBE=1`: f16 kv_rows → `MMA_F16` (unchanged), **bf16/q8_0 → `VEC`** (the new path), each 5e-4 NMSE vs CPU. Non-vacuity for the capability, which a text arm cannot give |
+| 5f | `gate-spec-purity` (#25 is a decode-path rule) | **PASS** | `work/hop-2/gate-spec-purity.log` — `plain == draft-mtp` on q8_0 **and** bf16 at 3-device `-sm tensor` |
+| 6 | cross-arch text (`fingon` gfx1100, `halo` gfx1151) | **PASS** | 9B Q8_0 1 GPU: both **`aa6691ba9089`** (== gfx1201). Plus the #23 arm on both boxes: `test-backend-ops` kv_rows 1-query-per-slice **3/3** with the same dispatch (f16→MMA, bf16/q8_0→VEC). Built from a 398 KB bundle (`hop2-check`), never pushed |
+| 7 | `check-gpu-faults.sh` | **PASS** | every hop log + the local kernel journal clean |
+
+**Why `NGPU=3` for 5d**: at the gate's default `NGPU=1` the box OOMs at model load (`a 67591.54 MiB
+device allocation failed`, `--kv-unified -c 32768` on one 32 GiB card), so the arms never start. That is a
+card-size limit, not a defect; the gate's `SPLITS_MAX` derivation is `NGPU`-aware and read 4 on every arm.
+
+### Findings this hop produced
+
+1. **D205 (decided).**  `7dca4a8da` (#33380) replaces the tap chain the r441 PLE conv fold matches with
+   `im2col` + one `MUL_MAT` over a 3-D weight; carrying it makes `GGML_CUDA_PLE_CONV_FROM_CONCAT` dead on
+   qwen4exp and `gate-ple-conv.sh` vacuous.  Proven structurally (the matcher's `ntaps == 4` /
+   `W->ne[1] == C` requirements have no counterpart in upstream's graph) and measured before the decline
+   (the fold was alive).  The maintainer's ruling: keep the delivery's graph; the hybrid/retire question is
+   `TODO` #445.
+2. **`TODO` #444 (pre-existing).**  `test-llama-archs -a <arch>` aborts for 9 fixture arches in
+   `ggml_cuda_pool_vmm::free` ← `bf16_src1_buf_del` ← `ggml_cuda_mul_mat_id`;
+   `GGML_CUDA_BF16_SRC1_CACHE=0` clears it, so it is the **r414 LIFO class at a second site**.  Attributed
+   by rebuilding and re-running the same fixture on the HOP-1 tree `d4177c5a4` — identical frames,
+   identical abort — so it is **not** this hop's and not this re-base's.
 
 ## Hop row template
 

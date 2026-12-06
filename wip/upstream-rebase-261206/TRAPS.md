@@ -195,3 +195,32 @@ decode path from HOP-1 on.  Nothing in the text arms can prove such a change cor
 says the sampled tokens did not move.  The instrument is the changed kernel's own op matrix
 (`test-backend-ops -o SOFT_MAX,SUM_ROWS`, `256/256` at HOP-1) **plus** the cross-arch text arm when the
 kernel is one every arch runs.  Do not record a bare coherence PASS for a hop whose only change is a kernel.
+
+### T-72 · `git patch-id --stable` and the T-3 multiset both lie if you feed them the wrong reference
+
+Two independent misreads, both paid for at HOP-2 (2026-12-06) and both able to cost a session:
+
+* **`patch-id` is not a resolution test.**  The id folds in each file's `index` blob hashes and its hunk
+  offsets, so a **cleanly applied** commit reads "different" whenever the delivery also edits the touched
+  files.  HOP-2: **4 of 6 clean carries** read `RESOLVED` for that reason alone, with byte-identical
+  `^[+-][^+-]` content.  Diff the content first; only a content difference is a resolution.
+* **The T-3 line-multiset check must take its LEFT side from the delivery set's tip** (`release.json.tip`),
+  never from the previous hop's carry tip: from HOP-2 on the carry tip already contains upstream's earlier
+  hops, so `base→carry_tip` is upstream's work plus the delivery's and the check reported **176 of 179**
+  files as `DIFFERS`.  With the delivery tip as the reference it read 20/24 identical, and the 4 real ones
+  each had **0 delivery-side lines missing**.  `PROCEDURE.md` §3.3 carries the corrected loop.
+
+**Grade a `DIFFERS` by the count of delivery-side (`<`) lines in the two multisets**, not by the file name:
+0 = every delivery line survived (the difference is upstream's own lines, removed upstream or relocated by a
+delivery refactor — one ledger sentence); >0 = a lost or re-expressed delivery line, and the hop stops.
+
+### T-73 · `gate-fused-probe-splits.sh` has two box-specific traps, and neither is the hop's fault
+
+* **`NGPU=1` (the default) OOMs at model load on this box** for the gate's own default model (Flash-Next
+  IQ4_NL: `a 67591.54 MiB device allocation failed` on a 32 GiB card, so no arm ever starts and every arm
+  reads "the server did not come up").  Run it with **`NGPU=3`**; its `SPLITS_MAX` derivation is `NGPU`-aware.
+* **Its FIXTURE ladder is red for a pre-existing reason** (`TODO` #444): `test-llama-archs -a <arch>` aborts
+  in `ggml_cuda_pool_vmm::free` ← `bf16_src1_buf_del` ← `ggml_cuda_mul_mat_id` for 9 arches,
+  `GGML_CUDA_BF16_SRC1_CACHE=0` clears it, and the identical abort reproduces on the HOP-1 tree — so the
+  class is the r414 LIFO rule at a second site, not the hop.  Grade the gate on its seven **server** arms and
+  record `REPORTED` with the fixture finding named; never record `PASS` for the whole gate until it is green.

@@ -17,6 +17,57 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.012 (HOP-2 of the 261206 re-base) -- 10 more upstream commits onto the carry tree: three unions, ONE commit DECLINED (D205, the qwen4exp PLE conv), the per-hop ladder green; 31 of 169 carried
+
+**No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** (no structural
+stop this hop), so this entry also records campaign progress. The campaign record is
+[`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/): [`LEDGER.md`](wip/upstream-rebase-261206/LEDGER.md)
+HOP-2 row, [`DECISIONS.md`](wip/upstream-rebase-261206/DECISIONS.md) D205 and the `work/hop-2/` logs.
+
+**The carry.** `e89795bf7..8f24c2288`, 10 commits, onto the HOP-1 tree -> carry tip **`89fc06088`**, tree
+**`19e6d743f62204ab5c37cbed4f7fce8098a23852`**. Six applied silently; **three** were unions and **one** was
+declined:
+
+* `713fee7fb` (#33382) -- upstream's `kv_quantized` cparam and its `16*n_layer_all` node-budget term are
+  added **inside** the delivery's `graph_max_nodes()`, beside `memory->graph_extra_entries()` (the two
+  accounting rules coexist; `gate-node-budget.sh` PASS on 4 arms).
+* `5b1ba66b5` (#32520) -- upstream's `kv_rows` **vec**-kernel capability is added inside the delivery's own
+  `mma_rows` gate, with the delivery's `return` line kept byte-for-byte. The path stays **opt-in and OFF**
+  (`LLAMA_KV_ROWS_DISABLE=1`, `INVARIANTS.md` r359). Non-vacuity: `GGML_CUDA_FA_STAGE_PROBE=1` reads
+  f16 -> `MMA_F16` (unchanged) and bf16/q8_0 -> **`VEC`** (the new path), each at 5e-4 NMSE vs CPU, on
+  gfx1201 **and** on `fingon`/`halo` (3/3 each).
+* `ce94c097b` (#32309) -- upstream's shared-SWA-cell reuse rule is ported **into the delivery's relocated
+  `find_slot_ring()`** (`src/llama-kv-region.cpp`); the delivery's `llama-kv-cache.cpp` refactor stands and
+  upstream's added lines there show as removed in the carry diff *by design*. `gate-kv-residency.sh` 67/0.
+* `7dca4a8da` (#33380) -- **DECLINED (D205)**.  Upstream's "simplify the PLE conv graph" replaces the 4-tap
+  `CONT`/`TRANSPOSE`/`MUL`/`ADD` chain (which r441's `ple_conv_check` matches) with `im2col` + one
+  `MUL_MAT` over a 3-D weight, so carrying it would make `GGML_CUDA_PLE_CONV_FROM_CONCAT` dead on qwen4exp
+  and `gate-ple-conv.sh` vacuous.  Measured alive before the decline (`mechanism: C=8192 T=2 H=9 K=4 dil=3`,
+  3 arms x 3 repeats, bit-identical to the unfused reference).  The commit stays on the chain as an **empty
+  commit** recording the refusal, so a later session cannot read it as missed.  The maintainer's ruling:
+  the delivery's measured code is not dropped because upstream reshaped its own; the hybrid-matcher vs
+  retire question is `TODO` **#445**.
+
+**Verification.** Guard (`preserve.py`) **PASS** at the r443 baseline counts 7 709 / 1 169 / 13 / 171 / 529,
+0 LOST, 0 RENAMED, blind spot by hand 49 `fattn-vec-instance` TUs. T-3 line multiset: 20 of 24 shared files
+byte-identical as a delivery-line multiset, the other 4 with **0 delivery lines missing** (one is upstream's
+own removed line, three are the relocate/decline by design); 0 missing in every file the hop touched. Build
+`all` ok. Coherence **`1c5d32ac537d`** == HOP-1 (twice). Ladder: prefill KLD **0.000000 / 100.000 %**
+against the *existing* base, FA matrix **7733/7733** (+12 = upstream's new kv_rows cases), node budget,
+kv-residency, spec-purity and ple-conv PASS, cross-arch 9B `aa6691ba9089` on gfx1201/gfx1100/gfx1151, GPU
+faults clean.  Every PASS is recorded against the tree with `scripts/gate-evidence.sh`.
+
+**Two findings, both recorded.**  (1) **`TODO` #444** -- `test-llama-archs -a <arch>` **aborts** for 9 fixture
+arches in `ggml_cuda_pool_vmm::free` from `bf16_src1_buf_del` inside `ggml_cuda_mul_mat_id`;
+`GGML_CUDA_BF16_SRC1_CACHE=0` clears it, so it is the **r414 LIFO class at a second site**.  Attributed to the
+HOP-1 tree (identical frames) => **pre-existing, not this re-base**.  It costs `gate-fused-probe-splits.sh` its
+fixture ladder (its seven server arms pass), which is why that gate is recorded `REPORTED`, not `PASS`.
+(2) A **tooling nuance** worth not re-deriving: `git patch-id --stable` differs for a cleanly-applied commit
+whose `+`/`-` content is byte-identical, because the id folds in the `index` blob hashes and hunk offsets --
+4 of this hop's 6 clean carries read "different" that way.  Compare the `^[+-]` content, then the patch-id.
+
+**Carried so far: 31 of 169.**  Next: HOP-3, `8f24c2288..6d0716cff` (13 commits, low-medium).
+
 ## 261206.011 (HOP-1 of the 261206 re-base) -- 21 of 169 upstream commits carried onto the r443 set: one conflict (`ggml-backend-reg.cpp`, the HRX backend) resolved as a pure union, the guard green at the r443 baseline, and the per-hop gate ladder 7/7 green with NO movement in any text hash
 
 **No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** (the climb only

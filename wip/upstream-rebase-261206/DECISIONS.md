@@ -161,6 +161,48 @@ between r443 and the hop.  `LEDGER.md` → *r443 gate debt* is the checklist.
 
 ---
 
+## D205 · `7dca4a8da` (#33380, PLE conv simplification) is DECLINED: the delivery keeps its own graph
+
+**Status:** DECIDED — the maintainer's ruling, 2026-12-06 (this session).  The delivery's PLE conv graph
+stands; upstream's simplification is not carried, and its two files are kept as the delivery's.
+**Blocks:** `0007` (the PLE conv fold, r441) and `0010`/`0012` (the qwen4exp graph).  No block moves.
+**Upstream:** `7dca4a8da` (#33380), the whole commit: 2 files, 3 hunks.
+
+**The situation.**  Upstream's commit does two things in `src/models/qwen4exp.cpp`: it loads `ple_conv1d`
+as a 3-D `[kern, 1, hc_dim]` tensor and it replaces the 4-tap `CONT(TRANSPOSE(VIEW(concat)))` →
+`MUL`/`ADD` chain with `im2col` + one `MUL_MAT` (plus `LLAMA_TENSOR_INFOS` mapping `PLE_CONV1D` to
+`GGML_OP_MUL_MAT` instead of `GGML_OP_SSM_CONV` in `src/llama-arch.cpp`).
+
+**That is exactly the shape the delivery's r441 fold matches.**  `ple_conv_check()`
+(`ggml/src/ggml-cuda/ple-conv.cu`) requires the concat, four `CONT`-of-`TRANSPOSE`-of-`VIEW` taps
+(`ntaps == 4`), four `MUL`s by per-tap weight columns, three `ADD`s, then `SILU`, and a 2-D weight
+(`W->ne[1] == C`).  Upstream's graph supplies none of them, and its 3-D weight fails the
+`W->ne[1] == C` test as well — so carrying the commit makes `GGML_CUDA_PLE_CONV_FROM_CONCAT` dead on
+qwen4exp and `gate-ple-conv.sh` vacuous.  Measured at this hop's tree (before the decline), the fold is
+alive: `gate-ple-conv.sh` PASS with `mechanism: C=8192 T=2 H=9 K=4 dil=3` on 3 device arms, 3 repeats
+per arm, bit-identical to `GGML_CUDA_DISABLE_CONV_FUSION=1`.
+
+**Decision.**  Keep the delivery's graph: `src/models/qwen4exp.cpp` (the tap loop and the 2-D
+`[kern, hc_dim]` weight) and `src/llama-arch.cpp` (the `GGML_OP_SSM_CONV` mapping) are resolved as the
+delivery's.  The commit stays on the carry chain as an **empty commit** whose message records the decline,
+so the ladder's provenance shows the commit was seen and refused rather than missed — the campaign's
+direction rule (README §0.1) is that a delivery override is presumed load-bearing and the burden of proof
+is on the removal.
+
+**Why not a hybrid now.**  Extending `ple_conv_check` to upstream's `im2col` + `MUL_MAT` form is new
+kernel work (a different fold over a materialised im2col buffer), and upstream's form has no measurement
+here.  It is **owed, not assumed**: `TODO` #445 asks for the op-level A/B (the delivery's folded kernel vs
+the im2col form on the same shape) and then either a hybrid matcher or the retirement of the fold on
+qwen4exp — a delivery-arm retirement, which is a decision of its own.
+
+**Proof.**  (i) `gate-ple-conv.sh` PASS on the post-decline tree (recorded against tree `19e6d743f` with
+`gate-evidence.sh`); (ii) the T-3 line-multiset check reads **0 delivery lines missing** in both files
+(`src/models/qwen4exp.cpp`, `src/llama-arch.cpp`) — the only difference from upstream is that upstream's
+added lines are absent, i.e. the decline itself; (iii) `preserve.py` PASS with the baseline counts
+unchanged.
+
+---
+
 ## Open questions raised at campaign open
 
 None yet. The climb opens rows as it meets them; a row that is still `OPEN` at a session end is written

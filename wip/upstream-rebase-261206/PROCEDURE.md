@@ -197,19 +197,32 @@ done
 the sha, so it always lists the whole range (`TRAPS.md` T-70).
 
 **The strongest T-3 check yet found** (HOP-1): for every file both sides touched, the delivery's own
-`+`/`-` **line multiset** must be identical whether measured `base→previous tip` or `upstream→carry`.
+`+`/`-` **line multiset** must be identical whether measured `base→<the delivery set's tip>` or
+`upstream→carry`.  **Measure the LEFT side from the release tip (`release.json.tip`), not from the previous
+hop's carry tip**: from HOP-2 on, the carry tip already contains upstream's earlier hops, so `base→carry_tip`
+is upstream's work as well and the check reads ~176 spurious `DIFFERS` (measured at HOP-2, 2026-12-06).  The
+right left-hand reference is the delivery's own set, which the climb does not change until a re-cut.
 
 ```bash
-for f in $(comm -12 <(git diff --name-only <base> <prev tip> | sort) \
-                   <(git diff --name-only <base> <upstream> | sort)); do
-    d1=$(git diff <base> <prev tip> -- "$f" | grep -E '^[+-]' | grep -v '^[+-][+-][+-]' | sort | md5sum)
-    d2=$(git diff <upstream> HEAD -- "$f" | grep -E '^[+-]' | grep -v '^[+-][+-][+-]' | sort | md5sum)
+base=<fork point>; setref=<the delivery set's tip, e.g. release.json.tip>; up=<this hop's last commit>
+for f in $(comm -12 <(git diff --name-only $base $setref | sort) \
+                   <(git diff --name-only $base $up     | sort)); do
+    d1=$(git diff $base $setref -- "$f" | grep -E '^[+-]' | grep -v '^[+-][+-][+-]' | sort | md5sum)
+    d2=$(git diff $up HEAD      -- "$f" | grep -E '^[+-]' | grep -v '^[+-][+-][+-]' | sort | md5sum)
     [ "$d1" = "$d2" ] && echo "OK      $f" || echo "DIFFERS $f"
 done
 ```
 
 A `DIFFERS` is a delivery line lost, duplicated or re-expressed by an auto-merge — read that file's hunks
-before going any further.
+before going any further.  **Grade it by counting the delivery-side (`<`) lines of the two multisets, not by
+the file name**: 0 means every delivery line survived and the difference is upstream's own lines (removed
+upstream, or relocated by a delivery refactor), which is a ledger sentence; anything above 0 is a lost or
+re-expressed delivery line and stops the hop.
+
+> **`git patch-id --stable` is not a resolution test** (§3.3 check 3).  The id folds in each file's `index`
+> blob hashes and its hunk offsets, so a **cleanly applied** commit reads "different" whenever the delivery
+> also edits the touched files (HOP-2: 4 of 6 clean carries).  Diff the `^[+-][^+-]` content of the two
+> commits first; only a content difference is a resolution.
 
 ---
 
