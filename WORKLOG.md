@@ -17,6 +17,69 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.011 (HOP-1 of the 261206 re-base) -- 21 of 169 upstream commits carried onto the r443 set: one conflict (`ggml-backend-reg.cpp`, the HRX backend) resolved as a pure union, the guard green at the r443 baseline, and the per-hop gate ladder 7/7 green with NO movement in any text hash
+
+**No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** (the climb only
+re-cuts at a structural stop), so this entry records campaign progress, not a release. The campaign record is
+[`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/): [`LEDGER.md`](wip/upstream-rebase-261206/LEDGER.md)
+HOP-1 row and the `work/hop-1/` logs.
+
+**The carry.** `81a22ceb7..e89795bf7`, 21 commits, onto the r443 delivery tree -> carry tip `d4177c5a4`, tree
+**`1318610e40cf7725fbe0023b9158c60dd20f974e`**. 20 of the 21 applied silently; exactly **one** conflicted, as
+sized beforehand: `ggml/src/ggml-backend-reg.cpp` against upstream `616c931e4` (the experimental HRX backend,
+#32700), whose two hunks add `#include "ggml-hrx.h"`, `register_backend(ggml_backend_hrx_reg())` and
+`ggml_backend_load_best("hrx", …)` **on the same line** the delivery had replaced with its own per-arch
+variant loader (`ggml_backend_load_all_variants("hip", …)`, r401). Resolution: **union** -- upstream's three
+HRX additions in, the delivery's loader and its filter order untouched, the `hrx` line placed after the hip
+line. The resolved file differs from the r443 file by exactly those added lines and nothing else. HRX is
+`GGML_HRX=OFF` by default, so the built configuration does not change.
+
+**T-3 (read every auto-merged hunk), done twice.** The 12 files both sides touched were read hunk by hunk
+(`llama-arch.cpp` +2 Clef rows, `llama-model.cpp` +2 LFM3 prism.hadamard, `models.h`/`qwen35.cpp` the Clef
+`has_lm_head()` split, and the sycl/opencl/vulkan/hexagon/test-backend-ops capability additions), and then
+checked mechanically: for **all 13** shared files the delivery's own added/removed **line multiset is identical**
+whether measured `base->r443` or `upstream->carry`, with **zero** delivery lines missing. The delivery's edits in
+the four other backends are `ggml_backend_device_i` positional initialisers whose struct upstream did not
+touch this hop (no T-6 field shift).
+
+**The guard** (`preserve.py`, `--before 81a22ceb7 90075cb0a`, `--after e89795bf7 carry`): **PASS**, exit 0,
+**7 709 FA instances / 1 169 files / 13 CLI options / 171 `#define`s / 529 environment variables — identical to
+the r443 baseline**, 0 LOST, 0 RENAMED. The untracked vec blind spot was checked by hand (49
+`fattn-vec-instance` TUs; the hop does not touch `fattn-vec.cuh`).
+
+**The per-hop ladder** (`PROCEDURE.md` §5.1, the maintainer's D204: every hop closes on a green ladder).
+`validate-set.sh` is not owed (no re-cut). Every verdict recorded against tree `1318610e` with
+`scripts/gate-evidence.sh record`:
+
+| arm | verdict |
+|---|---|
+| coherence, same-seed greedy text vs HOP-0 | **PASS** — 4B Q8_0, 3 GPU `-sm tensor`, no `-lv`: 100 chars **`sha=1c5d32ac537d`** (identical to HOP-0) |
+| `gate-prefill-logits.sh`, canonical point, existing base | **PASS** — mean KLD `0.000000`, same-top-p `100.000 %` (**no `--record`**) |
+| `test-backend-ops -o FLASH_ATTN_EXT` | **PASS** — `7721/7721` on all four backends, no `FAIL`/`NaN` |
+| the gate for what the hop touched | **PASS** — the hop's only delivery-backend change is upstream `019951ec4` (#33187, one thread per row for `soft_max`/`sum_rows` on short rows), whose op-level oracle `test-backend-ops -o SOFT_MAX,SUM_ROWS` reads **`256/256`**. `gate-arch-variants.sh` is **not** owed: the delivery's variant loader, arch filter and `ggml_backend_score()` export were not moved |
+| cross-arch text | **PASS** — 9B Q8_0, 1 GPU: gfx1201 / gfx1100 (`fingon`) / gfx1151 (`halo`) all **101 chars `sha=aa6691ba9089`** |
+| `check-gpu-faults.sh` | **PASS** — local journal and logs clean; both remote boxes clean over their arm windows |
+| `check-shlib-symbols.sh` (extra; a new registration path) | **PASS** — 16/16 libraries resolve, same count as r443 |
+
+**A tool defect this hop paid for, and fixed.** `wip/upstream-rebase-261206/tools/hop.sh --continue` was a
+**no-op stub**: its resume path looped over an empty commit list, so it printed `carried -- tree <sha>` and
+exited **0** while the cherry-pick was still pending and 10 of the 21 commits had not been carried. The pick
+was finished by hand and the rest carried with a second range; `hop.sh` is now fixed in three parts -- it
+records the hop's range in `.git/hop-range` and `--continue` completes the pick **and** carries the remainder;
+an empty pick is skipped and recorded (`skipped=<sha>`) while a pick git *refuses* (a merge commit) is
+reported and never skipped; and **`carried -- tree` is printed only after the tool has verified that every
+commit of the range carries its `-x` trailer or a skip record** (otherwise exit 2, listing what is missing).
+Verified on four throwaway repositories. `PROCEDURE.md` §3/§3.3 now carry the contract and the mechanical
+"all commits carried" proof (count + subject set + per-commit `patch-id`), and `TRAPS.md` T-70 records why
+`git log <range> --not <carry>` is never empty after a cherry-pick carry.
+
+**`gate-arch-variants.sh` is not owed by this hop** (the variant loader, its arch filter and
+`ggml_backend_score()` are byte-identical; only one `ggml_backend_load_best("hrx", …)` line was added).  The
+maintainer's ruling (2026-12-06) is to re-buy it at the **next major checkpoint**, tracked as `TODO` **#443**.
+
+**Next: HOP-2**, `e89795bf7..8f24c2288` (10 commits, the first spine hop; `HOP-PLAN.md`). 21 of 169 carried.
+
+
 ## 261206.010 (r443, amended before the tag) -- r443's owed gate ladder run GREEN, and the optional `0101` artifact's build wiring fixed: it shipped a `libggml-hip` with ten undefined tile-case symbols, so the artifact could not run at all
 
 **No default-tree change; the r443 default tree is still `947a214520b899e70bb085fd06f68257e1643c6f` (tip

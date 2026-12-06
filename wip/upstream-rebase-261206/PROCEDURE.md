@@ -80,6 +80,8 @@ git checkout -B rebase-261206/carry <previous carry tip, or 97fade180 for HOP-1>
 git merge-tree --write-tree --name-only rebase-261206/carry "$HOP_LAST" \
   | awk 'NR==1{next} /^$/{exit} {print}' > work/hop-<N>-conflicts.txt
 wc -l < work/hop-<N>-conflicts.txt
+# and the hop's COMMIT COUNT -- §3.3's verification compares against it
+git rev-list --count <previous carry tip>.."$HOP_LAST"
 ```
 
 `git merge-tree` is read-only and cheap — use it to **size** a hop before committing to it, and prefer
@@ -103,6 +105,25 @@ git cherry-pick -x "$c"
 
 and on conflict it stops, leaving the conflict for you (`git status` shows the paths).
 
+**The tool's contract (it is the whole carry — do not hand-roll a carve-up of the range):**
+
+| `hop.sh` does | so that |
+|---|---|
+| records `range=` and `start=` in `$(git rev-parse --git-dir)/hop-range` before the first pick | `--continue` knows what the hop IS; without it a resume cannot tell how much is left |
+| `--continue` completes the pending cherry-pick, then **carries the rest of the range** (skipping commits already carried, by their `-x` trailer) | one conflict does not cost a re-typed range, and the hop cannot be left half-carried |
+| treats a **genuinely empty** pick (git left `CHERRY_PICK_HEAD` and an index identical to `HEAD`) as *already on the tree*, says so, and records `skipped=<sha>` in the state file | an upstream commit the delivery absorbed earlier is a no-op, not a conflict — and it leaves no `-x` trailer, so it must be recorded for the final check |
+| **refuses** a pick git declines to start (a merge commit without `-m`, a bad patch, a missing object) and prints git's own message | it is never silently "skipped" as if it were empty |
+| **verifies the whole range before printing `carried -- tree`**: every range commit must carry its `-x` trailer or be recorded as skipped, or it exits **2** and lists what is missing | a success exit means a COMPLETE hop.  This is the HOP-1 defect (2026-12-06): the old `--continue` was a no-op that printed `carried -- tree` and exited 0 with 10 of 21 commits uncarried (`TRAPS.md` T-70) |
+| `--abort` on a conflict is safe **only before staging** a resolution; remove the state file with it (`git cherry-pick --abort && rm -f $(git rev-parse --git-dir)/hop-range`) | T-5: never inherit a half-resolved merge |
+
+**Exit codes:** `0` = the whole range carried (verified), `2` = stopped at a conflict (resolve, then
+`--continue`) **or** the range was found not fully carried, `1` = refused (dirty tree, wrong branch, no
+upstream branch, range not on it, no recorded hop to resume).
+
+**Do not verify "all commits carried" by diffing the ranges.** `git log --oneline <range> --not <carry>` is
+**never** empty after a cherry-pick carry — cherry-pick rewrites the sha.  `hop.sh` does the check for you
+in §3.3; trust it or repeat the same test.
+
 **Why one at a time, not one `git merge`:** a single merge produces the whole hop's conflict set at once,
 with upstream's intent for each hunk no longer visible. Per-commit carrying keeps each conflict attached
 to the commit that caused it, which is what makes the D1xx/D2xx classification possible. It is also what
@@ -121,11 +142,13 @@ If a cherry-pick is *pure* delivery-neutral (no overlap), it applies silently. E
 2. **Enumerate** the differing lines and classify each: *added upstream capability* · *union* ·
    *decision D2xx*.
 3. Apply Q1/Q2/Q3. Default to union.
-4. `git add <path>` then `git cherry-pick --continue` — **without editing the message** (`-x` already
-   recorded the upstream sha; the carry chain's messages are provenance, not a product).
+4. `git add <path>` then `tools/hop.sh --continue` (or `git cherry-pick --continue`) — **without editing the
+   message** (`-x` already recorded the upstream sha; the carry chain's messages are provenance, not a
+   product).
 
-**If the resolution needs a decision →** `git cherry-pick --abort` (safe: nothing staged), write the
-`DECISIONS.md` row, ask, and move the hop boundary to just before that commit so the hop still closes.
+**If the resolution needs a decision →** `git cherry-pick --abort && rm -f .git/hop-range` (safe while
+nothing is staged), write the `DECISIONS.md` row, ask, and move the hop boundary to just before that commit
+so the hop still closes.
 
 ### 3.2 After every text-level merge, grep the symbols back in
 
@@ -139,6 +162,54 @@ comm -23 /tmp/ours.syms /tmp/theirs.syms   # symbols only the delivery had -- al
 ```
 
 `preserve.py` catches a lost *name*; it cannot catch a lost *body* under a surviving name. This does.
+
+> The snippet above only catches **column-0** definitions (indented code starts with a space).  For a file
+> where the delivery's symbols are indented (a function body, a lambda, a call), use the wider form and then
+> check each hit in the resolved file:
+> ```bash
+> git show :2:<path> | grep -oE '[A-Za-z_][A-Za-z0-9_]*\(' | sort -u > /tmp/ours.syms
+> git show :3:<path> | grep -oE '[A-Za-z_][A-Za-z0-9_]*\(' | sort -u > /tmp/theirs.syms
+> comm -23 /tmp/ours.syms /tmp/theirs.syms | while read -r n; do n="${n%(}";
+>     grep -q "\b$n\b" <path> && echo "OK   $n" || echo "LOST $n"; done
+> ```
+
+### 3.3 Verify the carry — mechanically, never by eye
+
+Three checks, cheapest first.  (1) is `hop.sh`'s own exit verification; run it again yourself if you
+resumed by hand.
+
+```bash
+# 1. the count: the hop added exactly N commits (N from HOP-PLAN.tsv / `git rev-list --count <range>`)
+git rev-list --count <prev carry tip>..HEAD
+
+# 2. the subjects: the carried set is the upstream set
+diff <(git log --format=%s <range> | sort) <(git log --format=%s <prev carry tip>..HEAD | sort)
+
+# 3. the patches: only the RESOLVED commits may differ
+for c in $(git rev-list --reverse <range>); do
+    u=$(git show "$c" | git patch-id --stable | awk '{print $1}')
+    a=$(git log --format='%H %s' <prev carry tip>..HEAD | grep -F "$(git log -1 --format=%s "$c")" | head -1 | awk '{print $1}')
+    [ "$u" = "$(git show "$a" | git patch-id --stable | awk '{print $1}')" ] || echo "differs (resolved): $c"
+done
+```
+
+**FORBIDDEN:** `git log --oneline <range> --not <carry>` as an "all carried?" test.  Cherry-pick rewrites
+the sha, so it always lists the whole range (`TRAPS.md` T-70).
+
+**The strongest T-3 check yet found** (HOP-1): for every file both sides touched, the delivery's own
+`+`/`-` **line multiset** must be identical whether measured `base→previous tip` or `upstream→carry`.
+
+```bash
+for f in $(comm -12 <(git diff --name-only <base> <prev tip> | sort) \
+                   <(git diff --name-only <base> <upstream> | sort)); do
+    d1=$(git diff <base> <prev tip> -- "$f" | grep -E '^[+-]' | grep -v '^[+-][+-][+-]' | sort | md5sum)
+    d2=$(git diff <upstream> HEAD -- "$f" | grep -E '^[+-]' | grep -v '^[+-][+-][+-]' | sort | md5sum)
+    [ "$d1" = "$d2" ] && echo "OK      $f" || echo "DIFFERS $f"
+done
+```
+
+A `DIFFERS` is a delivery line lost, duplicated or re-expressed by an auto-merge — read that file's hunks
+before going any further.
 
 ---
 
@@ -288,7 +359,10 @@ names the retirement for **this** transition. The `0301` retirement is such a ro
 
 ## 8. Per-hop exit criteria (all must hold to close a hop)
 
-- [ ] every commit in the hop's range is on `rebase-261206/carry` (`git log --oneline` diff = empty)
+- [ ] every commit in the hop's range is on `rebase-261206/carry`, proved by `PROCEDURE.md` §3.3 (the count,
+      the subject set, the per-commit `patch-id`) — or by `hop.sh`'s own exit verification, which refuses to
+      print `carried` otherwise.  **Do not check this with `git log --oneline <range> --not <carry>` — it is
+      never empty after a cherry-pick carry**, because the sha is rewritten (`TRAPS.md` T-70).
 - [ ] `preserve.py` exits 0, with every `RENAMED` proved reachable and every `LOST` explained or fixed
 - [ ] the `all` build succeeds at the carry tip
 - [ ] the coherence arm's text hash is recorded (`text: <sha256>`, or `MOVED: <why>` with the gate that

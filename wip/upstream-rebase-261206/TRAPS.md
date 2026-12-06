@@ -159,8 +159,39 @@ recent: the typed-instance FA port's q8_0 prefill loss was reproduced and locali
 never-reachable tile instance to "support" an upstream F8 change, and do not re-run a prefill A/B to
 rediscover #403 — read it.
 
+### T-70 · The hop's "all commits carried" check reads FALSE if you diff the ranges — and `hop.sh --continue` used to lie about it
+
+`git log --oneline <range> --not rebase-261206/carry` is **never empty** after a cherry-pick carry: cherry-pick
+rewrites the sha, so every carried commit still looks "missing" by identity.  A session that uses it as the
+exit criterion either chases a phantom loss or waves through a real one.  Measured at HOP-1, 2026-12-06:
+
+* correct check: `git rev-list --count <prev carry tip>..HEAD` equals the hop's N, the **subject set** equals
+  the upstream range's, and per-commit `git patch-id --stable` matches (only the commits that were *resolved*
+  differ — HOP-1: 20 of 21 identical, `616c931e4` differs by its union);
+* **`tools/hop.sh --continue` was a no-op stub until HOP-1**: it set `TOTAL=0`, looped over an empty commit
+  list, printed `carried -- tree <sha>` and exited **0** with `CHERRY_PICK_HEAD` still pending — HOP-1 had
+  10 of its 21 commits silently uncarried behind a success exit.  Fixed in three parts:
+  (a) it records the hop's `range=` and `start=` in `.git/hop-range`, and `--continue` completes the pending
+  pick and then carries the **rest of the range**; (b) a genuinely empty pick (git left `CHERRY_PICK_HEAD`
+  and an index identical to `HEAD`) is skipped and recorded as `skipped=<sha>`, while a pick git *refuses*
+  to start (a merge commit without `-m`, a bad patch) is reported with git's own message and **never**
+  skipped; (c) **`carried -- tree` is now printed only after the tool verifies that every commit of the range
+  carries its `-x` trailer or a skip record — otherwise it exits 2 and lists what is missing.**  Old-format
+  runs may still be resumed by hand (`GIT_EDITOR=true git cherry-pick --continue`, then a second `hop.sh` run
+  from that commit).  `PROCEDURE.md` §3/§3.3 carry the contract.
+
+**Before believing any "carried" line, count the commits.**
+
 ### T-69 · The MoE expert-cache **residency prior** must be pinned on every MoE A/B
 
 Residency selects the MoE kernel set and the sets are **not bit-identical** (`GREEDY-PURITY` §89). Every
 MoE arm in this campaign — especially HOP-11, which is a MoE-heavy hop — pins `MOE_EXPERT_HEATMAP=load`
 before comparing text.
+
+### T-71 · A hop that carries an upstream **CUDA kernel** change is text-blind in principle — buy the op matrix
+
+`019951ec4` (#33187, one thread per row for `soft_max`/`sum_rows` on short rows) is in the delivery's default
+decode path from HOP-1 on.  Nothing in the text arms can prove such a change correct: identical text only
+says the sampled tokens did not move.  The instrument is the changed kernel's own op matrix
+(`test-backend-ops -o SOFT_MAX,SUM_ROWS`, `256/256` at HOP-1) **plus** the cross-arch text arm when the
+kernel is one every arch runs.  Do not record a bare coherence PASS for a hop whose only change is a kernel.

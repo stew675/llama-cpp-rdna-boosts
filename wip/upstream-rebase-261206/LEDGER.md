@@ -14,7 +14,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | hop | carry range | commits | carry tree | guard | build | coherence | re-cut | gates | status |
 |---|---|---|---|---|---|---|---|---|---|
 | **HOP-0** | baseline `90075cb0a` (r443) | – | `947a2145` | PASS (baseline) | warm | reference | – | – | **DONE** 2026-12-06 |
-| HOP-1 | `81a22ceb7..e89795bf7` | 21 | | | | | – | per-hop ladder (`PROCEDURE.md` §5.1) | open (**r443 debt CLOSED 2026-12-06**; carry is the next action) |
+| **HOP-1** | `81a22ceb7..e89795bf7` | 21 | `1318610e` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | per-hop ladder **7/7 green** (see §HOP-1) | **DONE** 2026-12-06 |
 | HOP-2 | `e89795bf7..8f24c2288` | 10 | | | | | – | `gate-node-budget`, `gate-kv-residency`, `gate-ple-conv` | open |
 | HOP-3 | `8f24c2288..6d0716cff` | 13 | | | | | – | | open |
 | HOP-4 | `6d0716cff..92f76e5c5` | 9 | | | | | checkpoint | `gate-prefill-logits --family-switch`, `test-backend-ops -o FLASH_ATTN_EXT` | open |
@@ -161,6 +161,62 @@ binary was kept), so the first text arm of the next session **establishes** the 
 HOP-1 row and compare every later hop against it.
 
 ---
+
+## HOP-1 — 21 commits carried; the ONE conflict resolved as a union; the per-hop ladder green
+
+| item | value |
+|---|---|
+| range | `81a22ceb7..e89795bf7` (21 commits) |
+| carry tip / tree | **`d4177c5a4`** / **`1318610e40cf7725fbe0023b9158c60dd20f974e`** |
+| commits applied silently | **20 of 21**; only `616c931e4` (HRX backend, #32700) conflicted |
+| conflicts resolved | `ggml/src/ggml-backend-reg.cpp` — **class: union (added upstream capability, nothing moved)**. Upstream's three HRX additions (`#include "ggml-hrx.h"`, `register_backend(ggml_backend_hrx_reg())`, `ggml_backend_load_best("hrx", …)`) are added; the delivery's `ggml_backend_load_all_variants("hip", …)` call and its ~240-line per-arch loader are untouched, and the `hrx` line was placed **after** the hip line (upstream's relative order preserved, the filter not reordered). The resolved file differs from the r443 delivery file by exactly those 8 added lines — `diff` of the two is the union and nothing else. |
+| T-3 (read every auto-merged hunk) | **done, and mechanical as well as read.** 12 shared files auto-merged (`docs/build.md`, `ggml/CMakeLists.txt`, hexagon/opencl/sycl/vulkan(+debug), `src/llama-arch.cpp`, `src/llama-model.cpp`, `src/models/models.h`, `src/models/qwen35.cpp`, `tests/test-backend-ops.cpp`). Upstream's hunks in each were read; and for **all 13** shared files the delivery's own added/removed **line multiset is identical** whether measured `81a22ceb7→90075cb0a` or `e89795bf7→carry` — i.e. the carry is upstream's file plus the delivery's lines, with nothing lost, duplicated or re-expressed. Per-line presence check (`+` lines of the delivery diff present in the carry file): **0 missing in all 13**. |
+| §3.2 symbol re-grep | delivery-only identifiers in `ggml-backend-reg.cpp` all present (`ggml_backend_load_all_variants`, `ggml_backend_variant_serves`, `ggml_backend_visible_arches`, `ggml_cuda_device_served`, `ggml_backend_score`) |
+| guard | **PASS**, exit 0: 7 709 FA instances / 1 169 files / 13 options / 171 `#define`s / 529 env vars — **identical to the r443 baseline**, 0 LOST, 0 RENAMED. Blind spot checked by hand: 49 `fattn-vec-instance` TUs, and the hop does not touch `fattn-vec.cuh`. |
+| build | `~/bin/build-llama-rocm` (`all`) — **ok**, warm tree (ccache). `ggml/CMakeLists.txt` gained `option(GGML_HRX … OFF)`, so the built configuration is unchanged. |
+| coherence | **`sha=1c5d32ac537d`** (4B Q8_0, 3 GPU `-sm tensor`, seed 42/temp 0, no `-lv`) **== HOP-0**. 1-GPU and cross-arch 9B `aa6691ba9089` also unchanged. |
+| re-cut | **–** (not a structural stop) |
+| owed | **nothing owed by the hop itself.** `gate-arch-variants.sh` was judged **not owed** (the variant loader is untouched) and the maintainer's ruling of 2026-12-06 defers its re-buy to the next major checkpoint — tracked as `TODO` **#443**. No delivery code dropped, no decision opened. |
+| decided | none (no D2xx row needed) |
+| state left behind | `rebase-261206/carry` at `d4177c5a4`; `rebase-261206/up` still `e89795bf7`; `~/llama.cpp` clean, no cherry-pick/merge; `fingon`/`halo` restored to `rdna-boosts` (r441) |
+
+### The hop's ladder (`PROCEDURE.md` §5.1) — every PASS recorded against tree `1318610e`
+
+| # | arm | verdict | evidence |
+|---|---|---|---|
+| 1 | `validate-set.sh` | **not owed** (no re-cut) | – |
+| 2 | coherence, same-seed greedy text vs HOP-0 | **PASS** | `work/hop-1/coherence-4b-3gpu.log` → 100 chars `sha=1c5d32ac537d` |
+| 3 | `gate-prefill-logits.sh`, canonical point, **existing base** | **PASS** | `work/hop-1/prefill-logits-canonical.log` → mean KLD `0.000000`, same-top-p `100.000 %` (candidate build `d4177c5a4`) |
+| 4 | `test-backend-ops -o FLASH_ATTN_EXT` | **PASS** | `work/hop-1/fa-opmatrix.log` → `7721/7721` on all four backends, no FAIL/NaN (identical to r443's matrix) |
+| 5 | the gate for what the hop touched | **PASS** | the hop's only delivery-backend change is upstream `019951ec4` (#33187, one thread per row for `soft_max`/`sum_rows` on short rows) → its op-level oracle `test-backend-ops -o SOFT_MAX,SUM_ROWS` = **`256/256`** (`work/hop-1/softmax-sumrows-opmatrix.log`). **`gate-arch-variants.sh` not owed**: the delivery's variant loader (`ggml_backend_load_all_variants` / `ggml_backend_variant_serves` / the `GGML_CUDA_DEVICE_ARCHES` filter) was not moved, edited or reordered — the §0.2 guard and the byte-level symbol grep above are the proof, and `ggml_backend_load_all_from_path` is not one of the symbols the AGENTS row names. |
+| 6 | cross-arch text (`fingon` gfx1100, `halo` gfx1151) | **PASS** (owed: the hop changes a default-on CUDA kernel) | 9B Q8_0, 1 GPU: gfx1201/gfx1100/gfx1151 all **101 chars `sha=aa6691ba9089`** — unchanged. Both boxes built the carry tree from a 383 KB bundle (`hop1-check`, tree `1318610e`), never pushed. |
+| 7 | `check-gpu-faults.sh` | **PASS** | local kernel journal + logs clean; `fingon`/`halo` clean over their arm windows |
+| + | `check-shlib-symbols.sh` (extra, cheap: a new backend-registration path) | **PASS** | 16/16 libraries resolve every symbol — same count as r443 |
+
+### Tool correction this hop paid for (recorded, not just fixed)
+
+`tools/hop.sh --continue` **was a no-op stub**: its resume path set `TOTAL=0` and looped over an empty
+`COMMITS`, so it printed `carried -- tree <sha>` and exited **0** while `CHERRY_PICK_HEAD` was still
+pending and **10 of HOP-1's 21 commits had not been carried**.  The failure mode is the dangerous one — a
+success exit on a half-carried hop.  This session finished that pick by hand
+(`GIT_EDITOR=true git cherry-pick --continue`, then a second `hop.sh` run for `616c931e4..e89795bf7`), so
+HOP-1 is complete; and `hop.sh` was **fixed in three parts**, because a resume alone would have left the
+same class of silent failure reachable:
+
+1. it records the hop's `range=` and `start=` in `.git/hop-range`, and `--continue` completes the pending
+   pick and then **carries the rest of the range** (skipping already-carried commits by their `-x` trailer);
+2. a genuinely **empty** pick (git left `CHERRY_PICK_HEAD` and an index identical to `HEAD`) is skipped and
+   recorded as `skipped=<sha>` — a pick git **refuses to start** (a merge commit without `-m`, a bad patch)
+   is reported with git's own message and **never** skipped;
+3. **`carried -- tree` is printed only after the tool verifies that every commit of the range carries its
+   `-x` trailer or a skip record** — otherwise it exits 2 and lists what is missing.
+
+Verified on four throwaway repositories: a clean 1-commit hop; a 3-commit hop with a conflict, a resolved
+union and an empty pick (exit 0, all recorded); a **merge commit in the range** (refused with git's message,
+exit 2, nothing skipped); and the verification block itself against a fabricated half-carried state (exit 2,
+the four missing commits listed, `carried -- tree` withheld).  `PROCEDURE.md` §3/§3.3 now carry the tool's
+contract and the mechanical "all commits carried" proof, so no later rung re-derives it.
+
 
 ## Hop row template
 

@@ -83,6 +83,9 @@ not to be done -- `archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md`).
 embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two-arm server's r369 port, CLOSED at r371-beta (WORKLOG.md 261127.023), with one wake left: the 3-device `-sm tensor` shapes and the Meta `stage_input` ring were unreachable on the box the port was verified on; `#390` the `0100` host-expert pair livelock it refuses, `#392` the credit-trailer backfill, CLOSED at r370 (WORKLOG.md 261127.021), `#389` was the `0100` port and is CLOSED at r369 (WORKLOG.md 261127.019), `#388`/`#387`/`#386`/`#385` are the r369 plumbing rows, `#383` is the tool-text protection's role-scoped limitation, `#382` its parked redesign, `#381` was block 17's owed gfx1100 arm and is CLOSED at r372 (`WORKLOG.md` 261127.025, the `fingon` gfx1100 run: 12/12 arms, NMSE exactly 0), `#380` was block 17's unverified CUDA build and is CLOSED at r400 (`WORKLOG.md` 261201.008: this delivery is AMD-only and no box here has an NVIDIA device or a CUDA toolkit, so the item could never be validated, and the r383 layer restructure moved the ternary path to block `0009` anyway) `#379` is the whole-graph reader-count cache the matchers still owe, `#378` the two-arm server's corruption under heavy load, `#377` the missing `gate-seqpar` prefill-logit base, `#376` the block-17 promotion-time fold, `#375` the cache-off page fault).  `#364`-`#372` and `#374` were issued for the block-17 follow-ups and **retracted (void) on 2026-11-23**; a number is never reused.**  `#NN` is a permanent handle: a `WORKLOG.md` entry that cites `TODO #74` still means the same
 subject after that item has closed and left this file.  The recent ones, so the sequence is auditable:
 
+* **handles `#441`-`#443` were issued 2026-12-06** (r443 and the 261206 re-base campaign): `#441` the
+  `promote-patch.py` tool, `#442` gate 47's missing symbol resolution, `#443` the `gate-arch-variants.sh`
+  re-buy deferred to the next major checkpoint (below).  The next free handle is **`#444`**.
 * **issued and retired the same day** (2026-11-16): `#337` — the attendance pool *does* engage on
   Qwen3.8-Flash-Next under `--kv-unified`, so the "cannot be exercised" premise was wrong; the arm and its
   numbers are in `archive/work/session-scheduling/`.
@@ -948,3 +951,24 @@ artifact would have no arm at all).
 **Acceptance.**  `gate-optional-build.sh` runs `scripts/check-shlib-symbols.sh` on its own build dir and FAILS on
 an undefined symbol, negative-tested against the r443 `0101` cut (`f9455b24…`), which must fail it.
 
+
+### #443 — `gate-arch-variants.sh` has not been run since r441, and the 261206 re-base defers it to a major checkpoint
+
+**What it is.**  The gate for the per-arch backend split (`ggml_backend_load_all_variants()`,
+`ggml_cuda_device_served()`, the `ggml_backend_score()` export, `GGML_CUDA_DEVICE_ARCHES`): seven arms over a
+`GGML_BACKEND_DL=ON` build plus a foreign-arch library, proving the arch filter filters, the loader does not
+regress to "best only", the plain-name fallback still works, and the device names stay unique.
+
+**Why it is owed.**  It needs a `build-dl` reconfigure + a foreign `libggml-hip` and is model-free but
+build-heavy, so it is the one AGENTS row that can go stale between releases without any text arm noticing.
+
+**State at the 261206 re-base.**  HOP-1 (2026-12-06) resolved the only `ggml-backend-reg.cpp` conflict as a
+pure **union** (upstream's three HRX additions beside the delivery's untouched variant loader, the file
+differing from r443 by exactly those added lines), so the gate was **judged not owed** for that hop — the
+loader body, the arch filter and `ggml_backend_score()` are byte-identical.  The maintainer's ruling
+(2026-12-06) is that the gate is re-bought at the **next major checkpoint** rather than per hop.
+
+**Acceptance.**  `gate-arch-variants.sh` on the current tip, arms 1-4, 6 and 7 PASS (arm 5 needs a mixed-arch
+box and is never PASSed without one), recorded with `scripts/gate-evidence.sh record --tree <tip tree>`.  Any
+hop that *does* move the variant loader (a hunk inside `ggml_backend_load_all_variants`,
+`ggml_backend_variant_serves`, `ggml_backend_visible_arches` or `ggml_cuda_device_served`) buys it in that hop.
