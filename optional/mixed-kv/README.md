@@ -8,9 +8,43 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` -- the artifact.  sha256
-  `f9455b2408f48254b1afea65aec8d4d7f7ed311596c41be9a4060c8ee4d0ba0c` (the r443 cut; every earlier cut is recorded below), producing tree
-  `733f1561826e82de29b609d54fbfb27edd6eca45` alone and `1f831c3b107492ab1a45fc7e1a3e52dd1ab64f99` cumulative with `0100`
-* **r443 re-cut verification (current)**: **re-cut** at the **r443** default tree
+  `0551cc12ae57b9d9948e59bec912a6ec79a3236d82090b2c2ce47a319ed4e994` (the r443 build-wiring cut; every earlier cut is recorded below), producing tree
+  `88f28be567a2c033dd0caa3b5dca24994cba79ec` alone and `f036207ff94918df6c6a1ea5c343dc3a68b51c60` cumulative with `0100`
+* **r443 build-wiring fix (current)**: **re-cut at the same r443 default tree**
+  `947a214520b899e70bb085fd06f68257e1643c6f` (default tip `90075cb0a`), because the r443 cut **could not run at
+  all** -- the artifact's own gate died in its first arm.  The tree did not move; only the artifact's three files
+  did.
+
+  **The defect.**  `libggml-hip` carried **ten undefined** `ggml_cuda_flash_attn_ext_tile_case<hs,dv,q8_0,{q4_0,q5_1}>`
+  symbols, so `test-backend-ops` (and any server reaching a mixed pair) aborted with `symbol lookup error` before a
+  single mixed case ran.  Two independent causes:
+
+  1. the pair's tile TUs were named `fattn-tile-instance-dkq256-dv256-q8_0-<type_v>.cu`, which the delivery's
+     `ggml_cuda_fattn_instances()` glob (`fattn-tile-instance-<type_K>-<type_V>*`) **never matches**, so they were
+     never compiled -- and `common.cmake`'s comment saying the glob picks them up was false;
+  2. they carried head 256 only, while `ggml_cuda_flash_attn_ext_tile_switch_head_size()` instantiates the whole
+     head-size switch for whatever pair it is called with.
+
+  **It was invisible to every existing check**: a shared library is *allowed* to carry undefined symbols, so the
+  tree links, `all` builds and `scripts/gate-optional-build.sh` (gate 47) reported PASS at r443.
+
+  **The fix.**  The mixed pair is now ONE TU per pair, `fattn-tile-instance-q8_0-<type_v>.cu`, carrying every head
+  size the switch names (12, the same set and the same DKQ→DV overrides the diagonal TUs carry) -- the delivery's
+  per-pair typed-instance form, and the file name the glob matches.  `fattn-tile.cu`'s mixed arm is unchanged
+  (it keeps `tile_switch_head_size`, which is now fully satisfied, so widening the pair later needs no edit here).
+
+  **Validated.**  `nm -u libggml-hip.so.1 | grep -c flash_attn_ext_tile_case` = **0**;
+  `scripts/check-shlib-symbols.sh` on the optional build green (16/16 libraries resolve); `scripts/gate-mixed-kv.sh`
+  **12/12** (three `FLASH_ATTN_EXT` arms, three width-purity pairs, three text arms, both refusals, fault scan);
+  `scripts/gate-optional-build.sh` PASS (`OPTIONAL_BUILD=PASS (2 artifacts, tree
+  f036207ff94918df6c6a1ea5c343dc3a68b51c60, all target)`); `scripts/validate-set.sh` green, check 8 re-deriving
+  `88f28be567a2c033dd0caa3b5dca24994cba79ec` alone and `f036207ff94918df6c6a1ea5c343dc3a68b51c60` cumulative with
+  `0100`.
+
+  The measurement line at r443 (the q8_0/q4_0, q5_1 rows: `7021/7021` was the pre-r443 count; this build's matrix
+  reads **7709/7709** on the default arm and **7693/7693** with `GGML_CUDA_FA_KV_MIXED=0` / `_NATIVE=0`) is the
+  first hardware run the artifact has had since r421.
+* **r443 re-cut verification (superseded by the build-wiring fix above)**: **re-cut** at the **r443** default tree
   `947a214520b899e70bb085fd06f68257e1643c6f` (default tip `90075cb0a`, base `81a22ceb7`), and this re-cut CHANGES the
   artifact, for two reasons.
 

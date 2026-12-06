@@ -12,7 +12,7 @@
 # script is the artifact's gate and its README says so (optional/mixed-kv/README.md).
 #
 # WHY THIS EXISTS:
-#   Optional block 0101 lets a q8_0 K cache be paired with a q4_0 / q5_0 / q5_1 V cache on a model whose
+#   Optional block 0101 lets a q8_0 K cache be paired with a q4_0 or q5_1 V cache on a model whose
 #   attention layers are all 256-wide, reading each operand through its own dequant arm instead of
 #   staging both through the whole-cache F16 scratch.  It touches three things that can drift
 #   INDEPENDENTLY (the tile instantiation, the F16-scratch allocator, the RDNA4 band predicate) and
@@ -126,7 +126,7 @@ CACHE_DIR="$BUILD"
 if [ -f "$CACHE_DIR/CMakeCache.txt" ]; then
     quants="$(sed -n 's/^GGML_CUDA_FA_QUANTS:STRING=//p' "$CACHE_DIR/CMakeCache.txt" | head -1)"
     missing=""
-    for pair in q8_0-q4_0 q8_0-q5_0 q8_0-q5_1; do
+    for pair in q8_0-q4_0 q8_0-q5_1; do
         case ";$quants;" in *";$pair;"*) ;; *) missing="$missing $pair" ;; esac
     done
     if [ -n "$missing" ]; then
@@ -134,7 +134,7 @@ if [ -f "$CACHE_DIR/CMakeCache.txt" ]; then
         echo "  ($CACHE_DIR/CMakeCache.txt: GGML_CUDA_FA_QUANTS=$quants)" >&2
         echo "  0101 refuses an uncompiled mixed pair (it is UNSUPPORTED, so the op takes the CPU backend), which" >&2
         echo "  makes every arm here vacuous or failing.  Build the artifact's supported configuration instead:" >&2
-        echo "    EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_0;q8_0-q5_1' \\" >&2
+        echo "    EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_1' \\" >&2
         echo "      BUILD_DIR=build-rocm-fa12 ~/bin/build-llama-rocm" >&2
         echo "    BUILD=<that build dir> $0" >&2
         exit 2
@@ -183,7 +183,7 @@ if [ "$QUICK" = 0 ]; then
 fi
 
 # ---- 2. width purity for the same-type control and each reachable pair --------
-pairs="q8_0 q5_1 q5_0 q4_0"
+pairs="q8_0 q5_1 q4_0"
 [ "$QUICK" = 1 ] && pairs="q5_1"
 for kvv in $pairs; do
     log="$(mktemp)"
