@@ -64,7 +64,6 @@ left in this file.  The r236 re-base
 | **410** | `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate tests `split_mode() != LLAMA_SPLIT_MODE_TENSOR`, so the delivery's sequence-parallel prefill declines under `-sm relaxed-tensor` even though the two modes place weights identically (`src/llama-impl.h`'s own rule says every *is this the tensor path?* check must use `llm_split_mode_is_tensor_like()`) | delivery feature / decision (block `0300`) | **OPEN -- the maintainer's call**: converting it *engages* an unvalidated delivery feature on a mode it was never measured on, so the refresh at the 261130 re-base (`archive/work/upstream-rebase-261130/`, `D108`) left it declining with a census message.  The instrument if it is to be enabled: a Flash-Next (`qwen4exp`) `-sm relaxed-tensor` arm against `-sm tensor`, same text + `gate-prefill-logits.sh` -- §410 |
 | **412** | the shapes this box validates are **not bit-reproducible run to run**: two identical fresh processes differ at the last bit (Max KLD 4.9e-5, Mean 0.000000, top-p 100 %) and eight identical `-n 512` runs landed in four text basins | correctness / instrument (delivery) | **OPEN — the MECHANISM is unnamed; the text-oracle audit was done 2026-12-01 (after r400).** The spread is pre-existing (the r385 build reads 5.3e-5 on the same probe), survives every all-reduce chain, 1 GPU, `-fa off` and the GDN switches. **Audit done:** the rule is one implementation now (`scripts/textbasin.sh`) and `gate-spec-purity.sh` is fully on it (its A/B manifests were the last single-run arms inside it); six gates still compare single runs at **>= 256 tokens** and are listed, with the per-gate decision, in the section below — each is owed its own change + run. Gates at `-n <= 200` stay single-run (measured stable). **Do not read a single-run text difference at long length as evidence** — §412 |
 | **414** | `test-quant-type-selection` FAILS (gate 49): `Qwen3.6-27B 13/33 ftype sections`, `[MXFP4_MOE] override count mismatch: listed 402, matched 306`, per-tensor `expected mxfp4, got q8_0` on `attn_qkv`/`attn_gate`/`ssm_alpha`/`ssm_beta` | policy / test alignment (delivery) | **OPEN** — decide first whether those tensors *should* be q8_0 (then regenerate the snapshot **and** document the rule in `patches/README.md` block 0003) or the dispatch over-applies an override (then fix the code); do not regenerate before the decision — §414 |
-| **416** | the RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave (`static_assert(96 % warp_size == 0)`, `160`, `224`, `nv > 1`), so the 15-arch image matrix (issue #404) died at the first `gfx908` compile | cross-arch build (delivery) | **FIXED for the compile at r400** — the assert is now on `vblock % 32` (the fast path's virtual-thread count) and the wave32 requirement stays in the launch predicate, so the 15-arch matrix builds (block 0007; the TU was compile-verified for `gfx908` first). **Owed**: a GCN **behavioural** arm (no such box here), the wave32 RDNA arches that are compiled but never run (`gfx1101`, `gfx1102`, `gfx1103`, `gfx1152`, `gfx1153`), and a sweep of the neighbour TUs for the same `warp_size`-dependent class — §416 |
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port keeps `#403`; the two rows collided and a duplicate handle cannot be sorted or referenced) |
 | **422** | **the r383 re-cut left `ggml-cuda-try-fuse.cu` brace-unbalanced in the intermediate block trees** (and, it turned out at r438, one *semantic* casualty of the same class: block `0016` re-stubbed the conv-state writer block `0012` restores, which was `TODO` #425). **The instrument has landed**: `scripts/check-block-syntax.py` (`validate-set.sh` check 13, ratchet, `BLOCK_SYNTAX_STRICT=1` = zero) reads **422** (rung, file) unparseable versions and lists the files it cannot judge; `scripts/recut-chain.py` is the repair (per-line ownership, atomic-replacement / structural-closure / bracket-pair repair) and is verified **tree-identical** end to end (it rebuilds the chain and proves the last rung's tree equals the input tip byte for byte), taking 422 -> 287. | tooling / patch structure | **OPEN -- the repair itself is queued, not applied** (the maintainer chose option (b): apply the repair and accept the file-set rows). Applying it moves which block CREATES some files, so it needs `patches/FILE-SET-RETIREMENTS.tsv` decision rows plus a fresh gate ladder; `wip/block-rung-closure/README.md` is the handover with the one residual class (R5: a pure deletion must defer to the block that lands its replacement at the same position) and the exact sequence. NOTE the repair fixes SYNTAX only -- a semantic loss like #425's needs the check that found it, which is the CPU `test-llama-context` arm |
 | **426** | **block `0301` (the Qwen4 model family, r420) must be DELETED at the next upstream re-base.**  It is in `patches/` only because the fork point (`81a22ceb7`, 2026-11-30) predates upstream's merge of PR #33626 (`74e7f4465`, 2026-12-03); a base at or after that commit carries every line of it, so keeping the block would double-apply nothing and pollute the layer set with a non-layer.  Associated follow-ups owed at that re-base: the dense (`n_expert == 0`) Qwen4 FFN path has no file here to run, so it is ported and read but never executed -- if upstream is still the only source of that path, a dense Qwen4 smoke run is owed before the delivery claims the arch; and `reasoning_effort: "off"` reached no gate arm | patch structure / cleanup (delivery) | **OPEN** -- the removal is `rm patches/0301-*.patch`, `scripts/make-patches.sh` + `scripts/make-release.sh` (`n_temporary` 2 -> 1, `n_default` 20 -> 19), then `scripts/validate-set.sh` and the `patches/README.md` note removed with the block.  `0300` (`TODO` #104) is the same shape and the two are decided in the same re-base pass -- §426 |
@@ -401,31 +400,6 @@ pass today by declining, so a change here must keep them passing while the censu
 **Re-entry.**  A *scaled* checkpoint is in the local set now (`gemma-4-26B-A4B-it-qat-UD-Q4_K_XL`, a per-expert down
 scale), so the remaining arms are measurable: the win is one fused launch per MoE layer on scaled models only.
 
-## 409. The GCN sparse tile arm is carried with no GCN box to validate it on, and one of its selection rules is width-dependent
-
-**State.**  `A255` (`bb5aacd61`, `DECISIONS.md` D109) ports upstream's GCN sparse FA tile arm into the delivery's tile
-stack and makes it **inert on RDNA by construction** — the dispatch is compiled only under `defined(GGML_USE_HIP) &&
-defined(GCN)`, so no RDNA build instantiates it at all, proved by the absent
-`ggml_cuda_flash_attn_ext_tile_shall_use_sparse` symbol in the gfx1201 `libggml-hip.so` (`TRAPS.md` T-50).  That is the
-right state for an arm this repo cannot run, but it leaves two things owed.
-
-**Owed 1 — the arm is unvalidated.**  Nothing here can execute it (no gfx906-class device), so its correctness on GCN
-rests on upstream's own CI plus the port's structural fidelity.  The rows upstream added to
-`test-backend-ops -o FLASH_ATTN_EXT` land and pass **on RDNA through the dense fallback** (7703/7703), which is a
-*compile and dispatch* check, not a sparse-kernel check.  Anyone with a GCN box owes: the same op matrix with the arm
-reachable, plus a width-probe run.
-
-**Owed 2 — the width-dependent selection is a purity question on GCN.**  `ggml_cuda_flash_attn_ext_tile_shall_use_sparse`
-returns true for `DKQ == 256 && DV == 256 && gqa_ratio == 2` when `Q->ne[1] == 1 || n_kv_max <= 2*DKQ`, i.e. a decode
-batch (W=1) and a verify batch (W=4) can take **different kernel families** — `GREEDY-PURITY.md` invariant 1's exact
-shape, and the same class as the few-row WMMA arm (`#406`) and the band impurity (`#398`).  It is *not* a defect on RDNA
-(the arm does not exist there), so it is parked rather than "fixed" blind: the fix, if GCN ever matters, is the invariant-5
-shape — select one family from W=1 so decode and verify share it — and the instrument is `test-logits-width-probe` with
-the arm reachable.
-
-**Do not** resolve this by widening either guard to make the arm testable here: the arm's kernel body is
-`#ifndef GCN -> NO_DEVICE_CODE`, so on RDNA it is an abort, not a measurement (`TRAPS.md` T-50).
-
 ## 410. `LLAMA_SEQPAR` declines under `-sm relaxed-tensor`, and enabling it is a decision, not a cleanup
 
 **State.**  `src/models/qwen4exp.cpp` decides whether the delivery's sequence-parallel prefill engages with
@@ -512,33 +486,6 @@ attention/ssm projections — then the snapshot needs regenerating **and** the r
 regeneration command is printed by the gate (`test-quant-type-selection --generate`); do not regenerate before the
 decision, because a regenerated snapshot silently blesses whatever the code does.
 
-## 416. The RDNA2 wide-block `mmvf` arms did not compile on a 64-wide wave — the compile is FIXED at r400 (the 15-arch image matrix builds); what is owed is a GCN behavioural arm (FOUND at r400 by the widened matrix)
-
-**What.** `ggml/src/ggml-cuda/mmvf.cu`'s per-instantiation `static_assert(vblock % warp_size == 0)` and
-`assert(nv > 1)` fire for the RDNA2 wide-block arms (`vblock` 96/160/224, `nv == 1`) on **wave64**, so
-`gfx908;gfx90a;gfx942;gfx950` fail to compile the tree:
-`error: static assertion failed due to requirement '96 % warp_size == 0': bad vblock`, `'160 % ...'`, `'224 % ...'`,
-`'nv > 1'` (the r400 container build, 2026-12-01, ROCm 7.14.1-full).  The blocks are valid only when
-`warp_size == 32`, which is every RDNA arch and no CDNA one.
-
-It is **not** an r400 regression: no earlier release compiled a wave64 target (r383's images were the six RDNA
-arches), so nothing had exercised it.  It is also why r400's image default is the six RDNA arches again — the
-`Dockerfile`'s comment records it, and widening the matrix back is blocked on this row.
-
-**Fixed in the same release, and how.**  The assert now states the invariant that is true on every arch —
-`static_assert(vblock % 32 == 0, ...)`, i.e. `vblock` is the fast path's VIRTUAL thread count — and the wave32
-requirement stays where it is enforced: the launch predicate, which reads the physical warp size
-(`GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32`).  Block `0007` carries it; the TU was compile-verified for `gfx908`
-on its own before the image matrix was re-run, and the 15-arch image default is back in
-`.devops/rdna-rocm.Dockerfile`.
-
-**Still owed.**  (1) A **GCN box** to run the arm: this repo has no gfx906-class device, so the compile is as far as
-validation goes here — the *behavioural* arm (a delta-net / FA model with `n_rs_seq > 0` and a decode on a wave64
-card) is the missing evidence, exactly `T-50`'s "owed, not passed".  (2) The five wave32 RDNA arches
-(`gfx1101`, `gfx1102`, `gfx1103`, `gfx1152`, `gfx1153`) are in the shipped set and compile, but no release has *run* on
-them either.  (3) Sweep `mmvf.cu`'s neighbour TUs (`mmvq.cu`, `mmq*.cu`, the BF16/WMMA arms) for the same class —
-`T-49`'s corollary says a tile that publishes a lane-0-only reduction unguarded is the same bug one level down, and
-any `warp_size`-dependent static assert is the same shape as the one fixed here.
 ## 418. Build and image cost: 422 HIP TUs against upstream's 152, redundant image targets, and no `.dockerignore`
 
 **Measured 2026-12-01.**  Both trees configured for `gfx1201` with the same flags, counted from the generated
