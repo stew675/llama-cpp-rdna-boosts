@@ -19,6 +19,80 @@ otherwise look its day up in the index.
 
 
 
+## 261206.004 (r441) -- release **v18-81a22ceb7-r441**: contributor PR #437 promoted into blocks `0010` / `0012` / `0011` / `0016` -- four bit-identical Qwen4-35B-A3B decode folds
+
+**Default tip `e2abacd0e`, default tree `d16de8fcad995e9dd44dc0bc9145166848aeaae6`**, base unchanged (`81a22ceb7`,
+base tree `b12c13b2`).  Optional artifacts re-cut on the new tree: `0100` sha `56943339…` (tree `41be250a` alone),
+`0101` sha `6f40252f…` (tree `b76a1069` alone), cumulative `ad553062` -- pure parent/offset re-cuts, both patches
+byte-identical to the r440 cut apart from ids (validate-set check 8, gate 47 builds `ad553062`).
+
+**What landed (contributor PR #437, `@briansp2020`; file-set reconciliation reads 0 unexplained / 8 new).**
+1. **`0010`** -- the BF16 `GGML_OP_HC_MIX` arm's low rank-**256** admission (`hc_mix_bf16_up_collapse` /
+   `_collapse2` take the mmvf block size as a template value; rank 320 unchanged; `n_embd >= 1024` and
+   `hc_dim % 512 == 0` in the graph gate / `supports_op` / launcher) and the **shared-expert gate folded into the
+   combine + mix** (`hc_shg_sig` recomputes the gate as the replaced launch's own 256-thread block, with
+   `GGML_CUDA_FUSE_HC_SHEXP_GATE` / `GGML_CUDA_HC_SHEXP_LOG`).  The BF16 arm's up kernel joins the r432 census
+   (`up=bf16-lowrank256` / `up=bf16-band320`, stand-down `LLAMA_HC_MIX_BF16=0`) -- **this was the PR's one real
+   gap**: the rank-256 BF16 admission is invisible in the text and was invisible in the census, i.e. exactly the
+   vacuity class the r432 census exists for.
+2. **`0012`** -- the PLE conv reads its window from the CONCAT when the conv-state CPY is the only hazard
+   (`from_concat`: the tail writer fills the whole concat before the state CPY in graph order, the allocator holds
+   it until the conv output), and **decode takes the fold** (`GGML_CUDA_PLE_CONV_MIN_T`, default 1; the old
+   `T >= 256` had no correctness reason).  A BF16 conv weight is accepted; `GGML_CUDA_PLE_CONV_FROM_CONCAT=0`
+   restores the declining matcher.  Also `qwen4exp.cpp`'s `build_hc_mix` BF16 gate (item 1's model side).
+3. **`0011`** -- the **merged `ssm_beta_alpha` gate/beta fold** (`ggml_cuda_gate_beta_merged_try_fuse`: the two
+   row halves of qwen4exp's `[K, 2H]` weight through the existing folds, Q8_0 via `ggml_cuda_op_ssm_gate_beta`
+   with the merged row count for `small_m`, BF16/F32 via `mul_mat_vec_f` with the new `gb_beta_sig` epilogue;
+   `GGML_CUDA_FUSE_GATE_BETA_MERGED`).  **This is a deviation from the agreed mapping**: `0005` was proposed, but
+   the mmvq row-scoped picker (`mmvq_rdna3_0_small_m_weight`, `-S` -> `0007`), the include block (`0008`) and the
+   `ggml_cuda_try_fuse` dispatcher hook (`0011`) all first exist at `0011`, and placing the fold earlier leaves a
+   block whose call has no matching signature.  The whole feature therefore lands in `0011` (the fusion-extension
+   layer, i.e. a dispatcher matcher), one coherent commit.
+4. **`0016`** -- the two `graph_optimize` alloc-dep registrations (shared-expert gate: inputs alive until the
+   combine; merged gate/beta: `y` alive until the SIGMOID).  `graph_optimize`'s fusion alloc-dep loop is first
+   introduced in `0016`, which is why the hunks are there rather than with their features.
+
+**Why the layer placement is where it is.**  The r383 re-cut did not keep a feature's parts together: the BF16
+launcher + combine kernels are `0010` while `build_hc_mix`'s gate is `0012`; the PLE conv matcher's current shape is
+`0012` (not `0007`); the merged fold's machinery is `0011`; the alloc-dep loop is `0016`.  Each hunk was placed in
+the block that owns the line it edits (a feature split would leave a block with an unresolved call), then
+`check-block-closure.py` re-read (2 pre-existing block-`0000` edges, inside the ratchet, unchanged from r440) and
+`check-rung-file-sets.py --old v18-81a22ceb7-r440` read **0 unexplained / 0 loss / 0 moved / 8 new**.
+
+**Gates (final tree; the scratch build IS the shipped content).**  `gate-hc-fusions.sh` **PASS on both hc
+classes** (rank-256 Q8_0 3 devices `-sm tensor`: census `lowrank256-rows8` / control `silu-dot-generic`, hard arms
+one text `426 05c06ce6270b`; rank-256 all-BF16-hc: census `bf16-lowrank256`, control silent, hard arms
+`438 d5131c94c574`, plus the new shared-expert section on both).  `gate-ple-conv.sh` (new, gate 57) **PASS**
+(`PLE_CONV_DIRECT` fires, silent on the reference, 3 repeats fused == reference, both switches inert).
+`gate-gdn-epi.sh` **PASS** (F32 arm unchanged `22bfcf93c0ab`; new `merged` arm fires
+`gate_beta_merged decode/verify q8_0` and is bit-identical at `-ub 2/4/8/512`).  `gate-fusion-alias-copy.sh`,
+`gate-lora-fusion.sh`, `test-fusion-gate-beta-multiseq` 77/77, `HC_MIX` 40/40 (gfx1201) / 52/52 (gfx1100),
+`HC_COMBINE` 20/20, `HC_COMBINE_MIX` 18/18, `check-shlib-symbols.sh` 24/24, `check-windows-portability.sh`,
+`check-windows-paths.sh`, `check-gen-docs.sh`, `gate-optional-build.sh` **PASS** (`ad553062`, all target),
+`gate-prefill-logits.sh` canonical point **PASS** (mean KLD `-0.000000` / top-p 100.000 % against a base recorded
+from the r440 build), `validate-set.sh` **GREEN**.
+
+**Bit-identity (the claim).**  `llama-perplexity --kl-divergence` at `--ub 1` and `--ub 8` on three classes --
+Qwen4-35B-A3B Q8_0 (0002/0003/0004), a rank-256 **all-BF16-hc** requant (0001+0003) and a merged-**BF16-`ssm_beta_alpha`**
+requant (0004's BF16 arm) -- reads mean KLD `-0.000000` with each arm's **max exactly equal to that model's own
+off-vs-off floor** (0.000065 / 0.000058 / 0.000069).  Text: r440 == default == each kill switch == all-off on short
+and ~2K prompts, `draft-mtp n2`, `-sm tensor` and `-sm layer`; PLE-conv arms stable over 3 repeats.  Cross-arch: the
+delivery default's text is unmoved -- gfx1100 UD-IQ4_NL `333 fbcf169a7d57` (= the r432 anchor, and the merged fold
+fires there on the RDNA3_0 `small_m` path), gfx1151 Q8_0 `331 356f123cd26e` (= the r432 anchor), Flash-Next
+GSQ-IQ3_XXS (rank 320) text identical and perf flat.
+
+**Performance (`tg128`, interleaved rounds).**  Qwen4 Q8_0 3x gfx1201 `-sm tensor` **94.97 -> 97.91 t/s (+3.1 %)**;
+the all-BF16-hc rank-256 class **76.1 -> 87.0 (+14.3 %)** on 3x gfx1201 and **107.8 -> 134.8 (+25.0 %)** on one
+gfx1100 card (`-ncmoe 24`, a Q4_K_M requant) -- against the PR's own +23.2 % for that class; Flash-Next rank 320
+flat.  The BF16 classes were measured on **requants of the local Q8_0 file** (`--tensor-type …=bf16`), because no
+Qwen4 GGUF in this fleet keeps `hc_*`/`ssm_beta_alpha` off Q8_0 (`INVARIANTS.md` r441 fact 2).
+
+**Records.**  `DIAGNOSTIC.md` §45 (+ the `ENVIRONMENT.md` pointer), `INVARIANTS.md` r441, `MANIFESTS.md` gate 57,
+`AGENTS.md`'s gate table, `patches/README.md` blocks `0010`/`0011`/`0012`/`0016`, `CONTRIBUTORS.md` (PR #437,
+`register`), the campaign record at `archive/work/qwen4-decode-r434/` (PR banner, contributor's logs kept verbatim;
+`wip/` carries no stub), `wip/CAMPAIGNS.md` banner.  New gate: `scripts/gate-ple-conv.sh`; new arms in
+`scripts/gate-hc-fusions.sh` (BF16 class + shared-expert section) and `scripts/gate-gdn-epi.sh` (`merged` family).
+
 ## 261206.003 (r440) -- release **v18-81a22ceb7-r440**: the issue #440 sizing fixes (record above), folded into the four blocks that own the code, with the optional artifacts re-cut on the new tree
 
 The set is the r439 chain with the fix **amended into the four owning blocks** (`0001`, `0008`, `0012`, `0014`) by

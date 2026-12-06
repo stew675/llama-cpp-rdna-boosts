@@ -219,6 +219,15 @@ for k in sorted(found):
     print('%-34s %s' % (k, found[k]))
 dn = found.get('blk.0.hc_attn_down.weight')
 di = found.get('blk.0.hc_attn_down_inject.weight')
+# which ARM the mixer takes: `bf16` = ggml_cuda_op_hc_mix_bf16 (BF16 hc weights), `q8` = the Q8_0 arm, `chain`
+# = the model's unfused chain (any other quant).  The census section grades against this, because the two fused
+# arms have their own up kernels and their own stand-down switches.
+if dn is not None:
+    print('mixer: %s' % ('bf16' if dn == 'BF16' else 'q8' if dn == 'Q8_0' else 'chain'))
+elif di is not None:
+    print('mixer: %s' % ('bf16' if di == 'BF16' else 'q8' if di == 'Q8_0' else 'chain'))
+else:
+    print('mixer: unknown')
 if dn is not None:
     print('class: %s mixer (%s hc_attn_down)' %
           ('FUSED' if dn in ('Q8_0', 'BF16') else 'CHAIN', dn))
@@ -555,17 +564,21 @@ for arm in "${ARMS[@]}"; do
     printf '%-14s %-6s %8s %14s  %s\n' "$name" "$rc" "$chars" "$sha" "$verdict"
 done
 
-# ---- the up kernel's own census (r432, GitHub issue #433) ----------------------------------------
+# ---- the up kernel's own census (r432, GitHub issue #433; BF16 arm r441) ---------------------------
 # Every up kernel this op can pick is BIT-IDENTICAL to the generic silu-dot it replaces -- that is the
 # change's claim -- so no text arm (here, or in the contributor's own 32-case matrix) can see WHICH one
 # ran, and an admission that silently stops matching reads the same text.  These arms are the oracle
 # for the DECISION, not for the numbers, and they make no text claim: the census is `LLAMA_LOG_INFO`,
 # i.e. one notch above common's -lv 3, so the run is `-lv 4` and its stream is not a text stream.
 #   census      GGML_CUDA_HC_UP_CENSUS=1                   the class's own kernel must be named
-#   census_off  + GGML_CUDA_HC_UP_PRELOAD=0                 the kill switch must stand it down
+#   census_off  Q8_0: + GGML_CUDA_HC_UP_PRELOAD=0          the kill switch must stand it down
+#               BF16: + LLAMA_HC_MIX_BF16=0                the model builds the CHAIN instead -> no line at all
 # The second arm is the non-vacuity control (it proves the line tracks the decision, not a constant).
 # A model whose up rows are neither 256 nor 320 has no expectation here and reports instead.
+# The BF16 arm (ggml_cuda_op_hc_mix_bf16, r441) prints `bf16-lowrank256` / `bf16-band320`; its stand-down
+# is the model switch, because no env var of the op's own declines to the chain.
 LOWRANK="$(types_of "$MODEL" | sed -n 's/^lowrank: //p' | head -1)"
+MIXER="$(types_of "$MODEL" | sed -n 's/^mixer: //p' | head -1)"
 census_case() { # $1 = arm name, $2 = env prefix
     local clog="$KEEPOUT/$1.log"
     # shellcheck disable=SC2086
@@ -574,29 +587,44 @@ census_case() { # $1 = arm name, $2 = env prefix
         --no-display-prompt --single-turn > "$clog" 2>&1
     echo "$?" > "$KEEPOUT/$1.rc"
 }
+if [ "$MIXER" = bf16 ]; then
+    CENSUS_OFF="GGML_CUDA_HC_UP_CENSUS=1 LLAMA_HC_MIX_BF16=0"
+else
+    CENSUS_OFF="GGML_CUDA_HC_UP_CENSUS=1 GGML_CUDA_HC_UP_PRELOAD=0"
+fi
 echo
-echo "up kernel census (lowrank ${LOWRANK:-unknown}):"
-census_case census     "GGML_CUDA_HC_UP_CENSUS=1"
-census_case census_off "GGML_CUDA_HC_UP_CENSUS=1 GGML_CUDA_HC_UP_PRELOAD=0"
+echo "up kernel census (mixer ${MIXER:-unknown}, lowrank ${LOWRANK:-unknown}):"
+census_case census     "GGML_CUDA_HC_UP_CENSUS=1 GGML_CUDA_HC_SHEXP_LOG=1"
+census_case census_off "$CENSUS_OFF"
 for cname in census census_off; do
     clog="$KEEPOUT/$cname.log"
     crc="$(cat "$KEEPOUT/$cname.rc" 2>/dev/null || echo 1)"
     kinds="$(sed -n 's/.*hc up: up=\([a-z0-9-]*\) nt=.*/\1/p' "$clog" | sort -u | tr '\n' ' ')"
-    # what the class owes: 256 = the low-rank-256 admission (rows8, or the reference-block emulation
-    # on a -DGGML_HIP_WARP_REDUCE_UPSTREAM build), 320 = the band path
+    # what the class owes: 256 = the low-rank-256 admission (rows8 / the BF16 rank-256 replay, or the
+    # reference-block emulation on a -DGGML_HIP_WARP_REDUCE_UPSTREAM build), 320 = the band path.  The
+    # BF16 arm has its own two names; a chain-class model builds no GGML_OP_HC_MIX at all and reports.
     if [ "$cname" = census ]; then
-        case "$LOWRANK" in
-            256) want="lowrank256-" ;;
-            320) want="band320-fused" ;;
-            *)   want="" ;;
+        case "$MIXER:$LOWRANK" in
+            bf16:256) want="bf16-lowrank256" ;;
+            bf16:320) want="bf16-band320"    ;;
+            q8:256)   want="lowrank256-"     ;;
+            q8:320)   want="band320-fused"   ;;
+            *)        want=""                ;;
         esac
         verdict="ok"
         if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
         elif [ -z "$kinds" ]; then verdict="FAIL (no 'hc up:' line: the census is not reachable)"
         elif [ -n "$want" ] && ! printf '%s' "$kinds" | grep -q "$want"; then
-            verdict="FAIL (reads '${kinds% }', expected '$want' for lowrank $LOWRANK: the admission stopped matching)"
+            verdict="FAIL (reads '${kinds% }', expected '$want' for mixer $MIXER lowrank $LOWRANK: the admission stopped matching)"
         elif [ -z "$want" ]; then
-            verdict="reported (no expectation for lowrank ${LOWRANK:-unknown})"
+            verdict="reported (no expectation for mixer ${MIXER:-unknown} lowrank ${LOWRANK:-unknown})"
+        fi
+    elif [ "$MIXER" = bf16 ]; then
+        # BF16: the stand-down is the model-level switch, so the arm takes the chain and must print NOTHING
+        verdict="ok"
+        if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
+        elif printf '%s' "$kinds" | grep -q 'bf16-'; then
+            verdict="FAIL (reads '${kinds% }' with LLAMA_HC_MIX_BF16=0: the census is not tracking the decision)"
         fi
     else
         # the kill switch: the fused shape must be gone.  256 falls to the generic per-token kernel,
@@ -618,6 +646,40 @@ for cname in census census_off; do
     case "$verdict" in FAIL*) fails=$((fails+1));; reported*) warns=$((warns+1));; esac
     printf '%-14s %-6s %8s  %s  %s\n' "$cname" "$crc" "-" "$verdict" "[${kinds% }]"
 done
+
+# ---- the qwen4exp shared-expert gate fold (r441) ------------------------------------------------
+# `ggml_cuda_hc_shexp_fold_try_fuse` DELETES the shared-expert gate's `mul_mat_vec_f` launch and recomputes
+# it inside the combine that reads its ADD, so its whole claim is bit-identity -- and a fold that silently
+# stops matching runs the launch again and reads the SAME text, which is why the census is the other half.
+# It fires only on a model whose shared-expert gate ADD is the block_out of a fused combine+mix, so a class
+# without that chain reports (both arms silent) instead of failing; a switch that does not silence it fails.
+# The `defaults` arm above already ran with the fold ON (no env), so its text is the ON side of the pair.
+SHEXP_ON_LOG="$KEEPOUT/census.log"   # the up-census arm carries GGML_CUDA_HC_SHEXP_LOG=1 too
+echo
+shexp_off_text() { HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" -c "$CTX" $EXTRA_ARGS \
+    -p "$PROMPT" -n "$NGEN" --seed 42 --temp 0 --no-display-prompt --single-turn "$@"; }
+GGML_CUDA_FUSE_HC_SHEXP_GATE=0 shexp_off_text   > "$KEEPOUT/shexp_off_text.log"   2>&1
+SHEXP_TEXT_RC=$?
+GGML_CUDA_HC_SHEXP_LOG=1 GGML_CUDA_FUSE_HC_SHEXP_GATE=0 shexp_off_text -lv 4 > "$KEEPOUT/shexp_off_census.log" 2>&1
+SHEXP_CEN_RC=$?
+shexp_on_kinds="$(sed -n 's/.*hc_shexp_fold: \([^ ]*\) .*/\1/p' "$SHEXP_ON_LOG" 2>/dev/null | sort -u | tr '\n' ' ')"
+shexp_off_kinds="$(sed -n 's/.*hc_shexp_fold: \([^ ]*\) .*/\1/p' "$KEEPOUT/shexp_off_census.log" 2>/dev/null | sort -u | tr '\n' ' ')"
+read -r sh_off_chars sh_off_sha < <(python3 "$REPO_DIR/scripts/extract-generated.py" "$KEEPOUT/shexp_off_text.log" 2>/dev/null |
+    sed -n 's/^\([0-9]*\) chars sha=\([0-9a-f]*\)$/\1 \2/p' | head -1)
+if [ "$SHEXP_TEXT_RC" -ne 0 ] || [ "$SHEXP_CEN_RC" -ne 0 ]; then
+    echo "FAIL: a shared-expert fold arm exited $( [ "$SHEXP_TEXT_RC" -ne 0 ] && echo $SHEXP_TEXT_RC || echo $SHEXP_CEN_RC )"; fails=$((fails+1))
+elif [ -n "$sh_off_sha" ] && { [ "$sh_off_sha" != "${SHA_OF[defaults]:-}" ] || [ "$sh_off_chars" != "${CHARS_OF[defaults]:-}" ]; }; then
+    echo "FAIL: GGML_CUDA_FUSE_HC_SHEXP_GATE=0 moved the text ($sh_off_chars chars $sh_off_sha) off the shipping default (${CHARS_OF[defaults]:-?} chars ${SHA_OF[defaults]:-?}) -- the fold is not bit-identical"; fails=$((fails+1))
+else
+    echo "  shexp fold off text: ${sh_off_chars:-?} chars ${sh_off_sha:-none} == the shipping default"
+fi
+if [ -n "$shexp_off_kinds" ]; then
+    echo "FAIL: GGML_CUDA_FUSE_HC_SHEXP_GATE=0 still logged 'hc_shexp_fold' [${shexp_off_kinds% }] -- the switch does not disable its fold"; fails=$((fails+1))
+elif [ -z "$shexp_on_kinds" ]; then
+    echo "  shexp fold census: reported (no 'hc_shexp_fold' line: this class has no shared-expert gate feeding a fused combine)"; warns=$((warns+1))
+else
+    echo "  shexp fold census: ok [${shexp_on_kinds% }] (silent with the switch off)"
+fi
 
 echo
 # the kernel journal, scoped to this gate's own window (#294)

@@ -1375,6 +1375,36 @@ proof.  Record: `benchmarks/2026-11-27-shexp-down-epilogue-rounding.md`.
 
 Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layout and invent failures.
 
+57. **A qwen4exp decode fold that reproduces the chain cannot be judged by its text — each one owes a census, a
+    kill switch, and run-to-run repeats on 1 and 2+ devices** (r441, contributor PR #437, blocks `0010` / `0012` /
+    `0011`, `DIAGNOSTIC.md` §45) -- `scripts/gate-ple-conv.sh` (gate 57, the PLE conv fold) plus the arms this
+    release added to `scripts/gate-hc-fusions.sh` (the shared-expert gate fold and the **BF16** up-kernel census
+    class) and to `scripts/gate-gdn-epi.sh` (its `merged` arm) and `scripts/gate-gdn-epi.sh`/`test-fusion-gate-beta-multiseq`
+    for the fold's arithmetic.  The class: four bit-identical Qwen4-35B-A3B decode items — the BF16 hc mixer at low
+    rank 256, the PLE conv reading its window from the CONCAT (and taking decode at all), the shared-expert gate
+    recomputed inside the combine that reads its ADD, and the merged `ssm_beta_alpha` gate/beta fold.
+    **The text is not the instrument.**  Each fold reproduces the unfused chain, so a matcher that silently stops
+    matching reads the same bytes (`GREEDY-PURITY.md` §116), and a bench delta is not reproducible enough to be the
+    oracle (r432's finding, applied here).  So every arm is TWO things: the mechanism line (`PLE_CONV_DIRECT`,
+    `hc_shexp_fold: …`, `gdn_epi: gate_beta_merged …`, `hc up: up=bf16-lowrank256|bf16-band320`) on the fused arm
+    and NO line of its own on the kill-switch arm (`GGML_CUDA_DISABLE_CONV_FUSION=1`,
+    `GGML_CUDA_FUSE_HC_SHEXP_GATE=0`, `GGML_CUDA_FUSE_GATE_BETA_MERGED=0`, `LLAMA_HC_MIX_BF16=0`), plus byte-identical
+    text between the two.  The PLE conv arm additionally runs **3 repeats per arm** on a single-device shape and on
+    `-sm tensor`/`-sm layer` (`MANIFESTS` gate 16's run-to-run instability class), and asserts the two r441 switches
+    are inert: `GGML_CUDA_PLE_CONV_FROM_CONCAT=0` must restore the DECLINING matcher (no line at a short prompt) and
+    `GGML_CUDA_PLE_CONV_MIN_T=256` must restore the prefill-only limit — either one that still fires makes the arm
+    vacuous.  The hc arms are graded **per hc weight class** (Q8_0 and BF16; the BF16 census line and the
+    `LLAMA_HC_MIX_BF16=0` stand-down are what make the rank-256 admission observable at all), and the merged arm
+    must be type- and shape-disjoint from the separate-weight gate/beta folds (no `gate_beta` line, no ksplit line).
+    Also owed by a re-cut of these blocks: the whole-set `all` build, `validate-set.sh`, `check-shlib-symbols.sh`,
+    `check-gen-docs.sh`, `gate-lora-fusion.sh` (a fold that drops a node's output must own every reader),
+    `gate-fusion-alias-copy.sh` (the new alloc deps are the same protection), `gate-prefill-logits.sh` (a
+    decode-band change must be bit-identical there: `--ub 1`, `--ub 4`, the canonical point), the server/MTP arms
+    (`plain == draft-mtp` on the verify widths, `llama-batched-bench -npl 1,4,8`), the same-seed text on
+    gfx1201/gfx1100/gfx1151, and `gate-optional-build.sh` plus both optional re-cuts.
+    Record: `WORKLOG.md` 261206.004, `INVARIANTS.md` r441, `DIAGNOSTIC.md` §45, `patches/README.md` blocks
+    `0010`/`0011`/`0012`/`0016`.
+
 ## Verification per block
 
 The per-block command is a *targeted* check for a block's own surface; the release gates above still run

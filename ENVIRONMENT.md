@@ -1136,3 +1136,12 @@ launch per gather).  Both disable a **bit-identical** item (the conv-over-replay
 a row view of a merged qkv+z projection — and the batched pending-input gathers), so neither is needed to run the
 delivery; the `GGML_CUDA_FUSE_TRACE` / `GGML_CUDA_CONV_DEBUG` censuses are what prove an arm took one.  This section
 exists only because the two catalogues share section numbers.
+
+## 45. (pointer) the r441 qwen4exp decode folds — diagnostics, not end-user variables
+
+Every variable this section would carry is a kill switch, a test hook or a census
+(`GGML_CUDA_PLE_CONV_FROM_CONCAT`, `GGML_CUDA_PLE_CONV_MIN_T`, `GGML_CUDA_FUSE_HC_SHEXP_GATE`,
+`GGML_CUDA_HC_SHEXP_LOG`, `GGML_CUDA_FUSE_GATE_BETA_MERGED`, and the BF16 arm's lines under the existing
+`GGML_CUDA_HC_UP_CENSUS`): they exist to disable a default-on fusion, to restore the pre-r441 matcher, or to prove
+an arm is not vacuous.  Nothing here is needed to *run* the delivery, so the catalogue entry is
+[`DIAGNOSTIC.md` §45](DIAGNOSTIC.md#45-the-qwen4exp-decode-folds) — read that before changing a default.

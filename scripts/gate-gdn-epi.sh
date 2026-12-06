@@ -28,9 +28,15 @@
 #           decode AND verify line of the arm the model's projection type belongs to --
 #             F32 model   -> `gdn_epi: gate_beta decode f32`   and `gdn_epi: gate_beta verify f32`
 #             K-quant one -> `gdn_epi: decode <type>`           and `gdn_epi: verify <type>`
-#           -- and must NOT carry the other family's lines (the two matchers are type-disjoint: an arm
-#           that logs both is a matcher bug).  The OFF arm must log no `gdn_epi:` line at all, which is
-#           what makes the lines attributable to this feature rather than to another fusion.
+#             merged      -> `gdn_epi: gate_beta_merged decode <type>` and `... verify <type>`  (r441)
+#           -- and must NOT carry another family's lines (the matchers are type- and shape-disjoint: an
+#           arm that logs two families is a matcher bug).  The OFF arm must log no line of its own
+#           family at all, which is what makes the lines attributable to this feature rather than to
+#           another fusion.
+#   The `merged` family (r441, contributor PR #437) is a qwen4exp model whose GDN beta and alpha
+#   projections are ONE `[K, 2H]` weight (`ssm_beta_alpha`): the separate-weight folds cannot see it, so
+#   `ggml_cuda_gate_beta_merged_try_fuse` runs the same launches over the two row halves.  Its stand-down
+#   is `GGML_CUDA_FUSE_GATE_BETA_MERGED=0` (back to the plain `[K, 2H]` launch).
 #   HARD  * per model and per ubatch (2, 4, 8 and 512: the ksplit verify band, its 8-token upper edge and
 #           the `ncols > MMVQ_MAX_BATCH_SIZE` mmq switch above it, where the epilogue must be INERT) the ON
 #           text is byte-identical to the OFF text.  A greedy text is the oracle because the epilogue is
@@ -61,6 +67,8 @@
 #   LLAMA_CLI     llama-cli              (default: $BUILD_DIR/bin/llama-cli)
 #   MODEL_F32     F32-ssm_alpha GDN GGUF (default: Qwen3.6-35B-A3B UD-Q4_K_M)
 #   MODEL_Q       K-quant ssm_alpha GGUF (default: Qwen3.6-35B-A3B LMStudio Q4_K_M)
+#   MODEL_MERGED  a qwen4exp GGUF whose ssm_beta_alpha is ONE [K, 2H] weight (default: the local
+#                 Qwen4-35B-A3B Q8_0 file; MERGED_ARM=0 skips it, and a box without the file reports)
 #   UB_LIST       ubatch sizes to sweep  (default: "1 2 4 8")
 #   NGEN          generated tokens       (default: 40)
 #   PROMPT        prompt string          (default: below)
@@ -75,6 +83,7 @@ BUILD_DIR="${BUILD_DIR:-$HOME/llama.cpp/build-rocm}"
 LLAMA_CLI="${LLAMA_CLI:-$BUILD_DIR/bin/llama-cli}"
 MODEL_F32="${MODEL_F32:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}"
 MODEL_Q="${MODEL_Q:-/llm/models/Qwen3.6/35B-A3B/LMStudio-Q4_K_M/Qwen3.6-35B-A3B-Q4_K_M.gguf}"
+MODEL_MERGED="${MODEL_MERGED:-/llm/models/Qwen4/35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf}"
 UB_LIST="${UB_LIST:-2 4 8 512}"
 NGEN="${NGEN:-40}"
 PROMPT="${PROMPT:-The capital of France is Paris, and the capital of Germany is Berlin. Explain, in a few sentences, why river crossings decided where the first cities of Europe were built.}"
@@ -83,6 +92,8 @@ TIME_LIMIT="${TIME_LIMIT:-1200}"
 KEEPOUT="${KEEPOUT:-$(mktemp -d)}"
 F32_ARM="${F32_ARM:-1}"
 Q_ARM="${Q_ARM:-1}"
+MERGED_ARM="${MERGED_ARM:-1}"
+GPU_MERGED="${GPU_MERGED:-}"
 
 FAULTS=1
 SELF_TEST=0
@@ -145,6 +156,8 @@ has()        { grep -q -- "$1" "$2"; }
 check_model() {   # check_model NAME MODEL FAMILY
     local name="$1" model="$2" family="$3"
     [ -f "$model" ] || { note "SKIP $name: no such model $model"; return; }
+    # the merged arm's model is a full-size GGUF (a 60 GiB Q8_0 here): let it take a multi-card pin
+    [ "$family" = merged ] && [ -n "$GPU_MERGED" ] && GPU="$GPU_MERGED"
 
     # 1. the mechanism, at the widest band in the sweep (ub 8 reaches the ksplit verify band and the
     #    mmvf band alike; ub 1 is the decode band)
@@ -153,8 +166,12 @@ check_model() {   # check_model NAME MODEL FAMILY
       timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$model" -ngl 99 -sm layer -b 8 -ub 8 \
           -p "$PROMPT" -n "$NGEN" --seed 42 --temp 0 --no-display-prompt --single-turn ) > "$on_log" 2>&1
     local off_log="$KEEPOUT/$name-mech-off.log"
+    # the stand-down of the family this model belongs to: the ksplit epilogue and the mmvf F32 arm for
+    # the separate-weight models, the merged row-half fold for the qwen4exp one
+    local off_env="GGML_CUDA_FUSE_GDN_EPI=0 GGML_CUDA_FUSE_GATE_BETA_F32=0"
+    [ "$family" = merged ] && off_env="GGML_CUDA_FUSE_GATE_BETA_MERGED=0"
     ( export HIP_VISIBLE_DEVICES="$GPU" ROCBLAS_USE_HIPBLASLT=0 GGML_CUDA_GDN_EPI_LOG=1 \
-             GGML_CUDA_FUSE_GDN_EPI=0 GGML_CUDA_FUSE_GATE_BETA_F32=0
+             $off_env
       timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$model" -ngl 99 -sm layer -b 8 -ub 8 \
           -p "$PROMPT" -n "$NGEN" --seed 42 --temp 0 --no-display-prompt --single-turn ) > "$off_log" 2>&1
     [ -s "$on_log" ] && [ -s "$off_log" ] || { fail "$name: a mechanism arm produced no log"; return; }
@@ -164,6 +181,15 @@ check_model() {   # check_model NAME MODEL FAMILY
         has "gdn_epi: gate_beta verify f32" "$on_log" || fail "$name: no 'gate_beta verify f32' line -- the F32 gate/beta fusion did not fire in the verify band"
         if has "gdn_epi: decode q" "$on_log" || has "gdn_epi: verify q" "$on_log"; then
             fail "$name: the ksplit epilogue fired on an F32 ssm_alpha model (the two matchers must be type-disjoint)"
+        fi
+    elif [ "$family" = merged ]; then
+        has "gdn_epi: gate_beta_merged decode " "$on_log" || fail "$name: no 'gate_beta_merged decode' line -- the merged ssm_beta_alpha fold did not fire (vacuous arm)"
+        has "gdn_epi: gate_beta_merged verify " "$on_log" || fail "$name: no 'gate_beta_merged verify' line -- the merged fold did not fire in the verify band"
+        if has "gdn_epi: gate_beta decode" "$on_log" || has "gdn_epi: gate_beta verify" "$on_log"; then
+            fail "$name: the separate-weight gate/beta fold fired on a MERGED ssm_beta_alpha model (the matchers must be shape-disjoint)"
+        fi
+        if has "gdn_epi: decode " "$on_log" || has "gdn_epi: verify " "$on_log"; then
+            fail "$name: the ksplit epilogue fired on a merged ssm_beta_alpha model (the matchers must be shape-disjoint)"
         fi
     else
         has "gdn_epi: decode " "$on_log" || fail "$name: no 'gdn_epi: decode' line -- the ksplit epilogue did not fire (vacuous arm)"
@@ -184,7 +210,10 @@ check_model() {   # check_model NAME MODEL FAMILY
     for ub in $UB_LIST; do
         local a b ha hb ra rb
         a="$(run_arm "$name-on-ub$ub"  "$model" "$ub" X=1)"
-        b="$(run_arm "$name-off-ub$ub" "$model" "$ub" GGML_CUDA_FUSE_GDN_EPI=0 GGML_CUDA_FUSE_GATE_BETA_F32=0)"
+        case "$family" in
+            merged) b="$(run_arm "$name-off-ub$ub" "$model" "$ub" GGML_CUDA_FUSE_GATE_BETA_MERGED=0)" ;;
+            *)      b="$(run_arm "$name-off-ub$ub" "$model" "$ub" GGML_CUDA_FUSE_GDN_EPI=0 GGML_CUDA_FUSE_GATE_BETA_F32=0)" ;;
+        esac
         if failed "$a" || failed "$b"; then
             fail "$name -ub $ub: an arm did not complete ($(echo "$a" | head -1) / $(echo "$b" | head -1))"
             continue
@@ -224,6 +253,7 @@ fi
 # ---------------------------------------------------------------------------
 [ "$F32_ARM" -eq 1 ] && check_model "f32" "$MODEL_F32" f32
 [ "$Q_ARM"   -eq 1 ] && check_model "q4k" "$MODEL_Q"   q
+[ "$MERGED_ARM" -eq 1 ] && check_model "merged" "$MODEL_MERGED" merged
 
 if [ "$FAULTS" -eq 1 ]; then
     echo "==> GPU faults"
@@ -239,5 +269,5 @@ if [ "$fails" -ne 0 ]; then
     echo "FAIL: $fails check(s) failed"
     exit 1
 fi
-echo "PASS: both arms fire in decode and in the verify band and are bit-identical to the fused-off chain at every ubatch"
+echo "PASS: every arm fires in decode and in the verify band and is bit-identical to its fused-off chain at every ubatch"
 exit 0

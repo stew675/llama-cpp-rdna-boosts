@@ -1389,3 +1389,74 @@ unreachable there in *every* band (`INVARIANTS.md` r437).  (b) gfx1151 keeps `co
 the decode/verify-band conv fold is **inert on RDNA3_5 by design**; the prefill band (`T >= 256`) is the arm that
 reaches items 1+2 there.  (c) Text identity cannot see a uniform logit shift — `scripts/gate-prefill-logits.sh` is
 that instrument, and it was run at `--ub 1`, `--ub 4` and on the merged-qkvz 3-device point.
+
+## 45. The qwen4exp decode folds: the BF16 hc mixer at low rank 256, the PLE conv from its concat (decode too), the shared-expert gate inside the combine + mix, and the merged `ssm_beta_alpha` gate / beta (`GGML_CUDA_HC_UP_CENSUS`, `GGML_CUDA_PLE_CONV_FROM_CONCAT`, `GGML_CUDA_PLE_CONV_MIN_T`, `GGML_CUDA_FUSE_HC_SHEXP_GATE`, `GGML_CUDA_HC_SHEXP_LOG`, `GGML_CUDA_FUSE_GATE_BETA_MERGED`) — blocks `0010` / `0012` / `0011`, r441
+
+**What they are.**  Four **bit-identical** Qwen4-35B-A3B decode improvements from contributor PR #437
+(`@briansp2020`), on the qwen4exp family (Qwen4, and the shapes Flash-Next shares).  Each one is a decode-band
+fusion that only matches a qwen4exp shape, so the default path on every other model is untouched.
+
+1. **The BF16 hc mixer at low rank 256** (block `0010`).  `GGML_OP_HC_MIX`'s BF16 arm replayed the unfused chain
+   only at `hc_lr == 320` (Flash-Next GSQ-RCO); Qwen4-35B-A3B is rank **256**, so a BF16-hc GGUF of it ran the
+   chain for every mix.  The up kernels `hc_mix_bf16_up_collapse` / `_collapse2` now take the mmvf block size as a
+   template value (`vblock` 160 at 320, **128** at 256, `nv` = 4 or 5 virtual warps), the second butterfly of
+   `_collapse2` has the 4-warp closed form `(w0 + w2) + (w1 + w3)`, the graph gate / `supports_op` / launcher
+   require the shapes the kernels replay (`n_embd >= 1024`, `hc_dim % 512 == 0`), and the rank-256 up launch uses
+   320 blocks (7 rows each) instead of 256 x 8.  Rank 320 launches exactly as before.  The stand-down is the
+   pre-existing model switch `LLAMA_HC_MIX_BF16=0` (the chain).
+2. **The PLE conv reads its window from the CONCAT, and decode takes it** (block `0012`).  On Qwen4-35B-A3B the
+   graph's conv-state update CPY writes the state buffer **before** the first tap, so `ple_conv_check` declined
+   (the kernel would read the new state as history).  When that is the only hazard the match is now
+   `from_concat`: the tail writer fills the whole concat at the CONCAT node (the unfused CONCAT's values, before
+   the state CPY in graph order) and the conv kernel reads its window from it, with the same zero bound.  The
+   `T >= 256` prefill-only limit had no correctness reason (the window's zero guard covers `T < H + 1`), so the
+   minimum ubatch is now `GGML_CUDA_PLE_CONV_MIN_T` (**default 1**).  A BF16 conv weight is accepted too (the
+   chain's BF16 -> F32 cast and the kernel's load are the same widening).  The allocator holds the concat until
+   the conv output is written, for **every** match (the compute pass decides the mode on its own graph).
+3. **The shared-expert gate inside the combine + mix** (block `0010`).  Qwen4's shared-expert gate
+   (`MUL_MAT(ffn_gate_inp_shexp [K,1], hc_mixed) -> SIGMOID -> MUL -> ADD(moe_out)`) ran one `mul_mat_vec_f`
+   launch per layer, and its ADD is the `block_out` that the next `HC_COMBINE` + `HC_MIX` fusion reads.  When that
+   is the case the launch is dropped: the combine kernels (template `SHG`) recompute the gate in each block as the
+   replaced launch's own 256-thread block (same float2 mad loop, warp butterfly, one slot per warp, warp 0's
+   butterfly over 8 sums and 24 zeros) and form `moe_out + shexp * sig` with contraction off.  It declines when
+   the ADD has another reader or is an output, when the replaced block is not 256 threads on wave32, when the
+   shapes broadcast, or under the BF16 hc streams (`LLAMA_HC_BLK16` / `LLAMA_HC_RES16`).
+4. **The merged `ssm_beta_alpha` gate / beta in one launch** (block `0011`).  qwen4exp merges the GDN beta and
+   alpha projections into one `[K, 2H]` weight, so the chain (MUL_MAT -> VIEW(alpha) -> ADD(dt) -> SOFTPLUS ->
+   MUL(ssm_a) -> RESHAPE, VIEW(beta) -> SIGMOID) escaped the separate-weight folds.
+   `ggml_cuda_gate_beta_merged_try_fuse` runs the existing folds over the two row halves: Q8_0 through
+   `ggml_cuda_op_ssm_gate_beta` (its `small_m` from the merged row count), BF16 / F32 through the
+   `mul_mat_vec_f` gate_beta arm with the new `gb_beta_sig` epilogue (`op_sigmoid`'s value written into the
+   SIGMOID node's tensor).  Both outputs stay materialized for the `rs_replay` store of `g` / `b`; each row is the
+   row the plain `[K, 2H]` launch computes.
+
+| variable | default | class | what `=0` (or another value) restores |
+|---|---|---|---|
+| `GGML_CUDA_PLE_CONV_FROM_CONCAT` | unset / `1` = on | **kill-switch** | the pre-r441 matcher: the state-CPY hazard declines the whole match (decode then takes no fusion). |
+| `GGML_CUDA_PLE_CONV_MIN_T` | `1` | **test hook** | `256` = the pre-r441 prefill-only limit (decode declines again). |
+| `GGML_CUDA_FUSE_HC_SHEXP_GATE` | unset / `1` = on | **kill-switch** | the shared-expert gate's own `mul_mat_vec_f` launch (the `sig_mul_add` arm), for the shapes this fold serves. |
+| `GGML_CUDA_HC_SHEXP_LOG` | unset | **census** | prints `hc_shexp_fold: <tensor> <type> tokens <n> K <k>` (INFO, so `-lv 4`) once per (band, type) when the fold runs. |
+| `GGML_CUDA_FUSE_GATE_BETA_MERGED` | unset / `1` = on | **kill-switch** | the plain `[K, 2H]` launch for a merged `ssm_beta_alpha` model. |
+| `GGML_CUDA_HC_UP_CENSUS` | unset | **census** | (pre-existing, r432) now also names the **BF16** arm: `up=bf16-lowrank256` / `up=bf16-band320` beside the Q8_0 `up=lowrank256-rows8` / `up=band320-fused` / `silu-dot-*` lines. |
+| `GGML_CUDA_GDN_EPI_LOG` | unset | **census** | (pre-existing, r304) now also prints `gdn_epi: gate_beta_merged decode\|verify <type> rows <2H> K <k> tokens <n>`, once per band. |
+
+**Why the censuses are the load-bearing half.**  Every item here reproduces the unfused chain, so **a fold that
+silently stops matching reads the same text** (the r411 class, `GREEDY-PURITY.md` §116) and a bench delta is not
+reproducible enough to be the oracle.  The two censuses plus the kill-switch arms are what make an arm an
+observation; `scripts/gate-hc-fusions.sh` (the up-kernel census + the new shared-expert section, on both the Q8_0
+and the BF16 hc classes), `scripts/gate-gdn-epi.sh` (its new `merged` arm) and `scripts/gate-ple-conv.sh` (gate
+57) are the gates.
+
+**Measured (r441 promotion, this box unless noted).**  Text and logits are byte-identical everywhere: mean KLD
+`-0.000000` at `--ub 1/4/8` on Qwen4-35B-A3B Q8_0, on a rank-256 **BF16-hc** requant and on a merged
+**BF16-`ssm_beta_alpha`** requant, each arm's max KLD equal to that model's own run-to-run floor; the delivery
+default's text is unmoved on gfx1100 (`333 fbcf169a7d57`, UD-IQ4_NL) and gfx1151 (`331 356f123cd26e`, Q8_0), both
+the r432 anchors.  `tg128`: Qwen4 Q8_0 3x gfx1201 `-sm tensor` 94.97 -> 97.91 t/s (+3.1 %); a Q4_K_M requant with
+**all** hc mixers BF16 on gfx1100 (1 card, `-ncmoe 24`) 107.8 -> 134.8 t/s (**+25.0 %**); the same class on 3x
+gfx1201 76.1 -> 87.0 (+14.3 %); Flash-Next GSQ-IQ3_XXS (rank 320) flat (68.1 -> 68.5, within spread).
+
+**What it cannot force.**  (a) A model class that does not exist in this fleet: the fleet's Qwen4 GGUFs keep
+`hc_*` and `ssm_beta_alpha` at **Q8_0**, so the BF16 arms were measured on requants of the local Q8_0 file
+(`--tensor-type hc_attn_down_inject=bf16 ...`) — an A/B on the code, not on the contributor's own GGUF.  (b) Text
+identity cannot see a uniform logit shift — `scripts/gate-prefill-logits.sh` is that instrument and is a release
+gate.

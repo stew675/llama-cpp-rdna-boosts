@@ -1,4 +1,4 @@
-From 84d071473dc96f8ca07a7d9ac678c9e62dc59d92 Mon Sep 17 00:00:00 2001
+From 117631bff40927aba14ad4288f1b714d9732dacd Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/19] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -54,23 +54,25 @@ report.
  ggml/src/ggml-cuda/fattn.cu                   |    3 +
  ggml/src/ggml-cuda/gdn-conv.cu                |   56 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    2 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |   37 +-
- ggml/src/ggml-cuda/hc-mix.cu                  | 2365 +++++++++++++++++
- ggml/src/ggml-cuda/hc-mix.cuh                 |    5 +
- ggml/src/ggml-cuda/hyperconn.cu               | 1212 +++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu               |   44 +-
+ ggml/src/ggml-cuda/hc-mix.cu                  | 2583 +++++++++++++++++
+ ggml/src/ggml-cuda/hc-mix.cuh                 |   22 +
+ ggml/src/ggml-cuda/hyperconn.cu               | 1212 ++++++++
  ggml/src/ggml-cuda/hyperconn.cuh              |   73 +
- ggml/src/ggml-cuda/indexer-score.cu           |  764 ++++++
+ ggml/src/ggml-cuda/indexer-score.cu           |  764 +++++
  ggml/src/ggml-cuda/indexer-score.cuh          |   15 +
- ggml/src/ggml-cuda/indexer-topk.cu            | 1259 +++++++++
+ ggml/src/ggml-cuda/indexer-topk.cu            | 1259 ++++++++
  ggml/src/ggml-cuda/indexer-topk.cuh           |    5 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |  189 +-
  ggml/src/ggml-cuda/mmb.cu                     |    3 +
+ ggml/src/ggml-cuda/mmvf.cu                    |   39 +-
+ ggml/src/ggml-cuda/mmvf.cuh                   |    2 +
  .../template-instances/generate_cu_files.py   |    4 +
  ggml/src/ggml-hip/CMakeLists.txt              |    1 +
  src/models/qwen4exp.cpp                       |  175 +-
- tests/test-backend-ops.cpp                    |   12 +
+ tests/test-backend-ops.cpp                    |   18 +
  tools/llama-bench/llama-bench.cpp             |    1 +
- 27 files changed, 6259 insertions(+), 45 deletions(-)
+ 29 files changed, 6532 insertions(+), 61 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index eaa4d2350..4cb320505 100644
@@ -530,7 +532,7 @@ index ee483079c..ae29a442f 100644
          const bool          is_bias  = denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
              args.norm = false;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 027d2ba54..a232fa743 100644
+index 027d2ba54..bde4912f7 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -29,9 +29,10 @@
@@ -654,7 +656,23 @@ index 027d2ba54..a232fa743 100644
  static void ggml_cuda_kv_pool_mirror_sync(ggml_backend_cuda_context * cuda_ctx) {
      ggml_cuda_async_input_drain(cuda_ctx->device);
      CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-@@ -8432,8 +8448,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -8398,11 +8414,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 op->type == GGML_TYPE_F32;
+         case GGML_OP_HC_MIX:
+             if (op->src[2]->type == GGML_TYPE_BF16) {
+-                // the BF16 arm replays the K = 320 mmvf block (hc_lr == 320); other low-ranks
+-                // take the unfused chain rather than aborting in the kernel
++                // the BF16 arm replays the mmvf block for K = hc_lr (320 or 256) at n_embd >= 1024 and
++                // hc_dim % 512 == 0 (the chain's rms and down blocks); other shapes take the unfused chain
+                 return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                     op->src[3]->type == GGML_TYPE_BF16 && op->src[0]->ne[1] == 4 &&
+-                    op->src[2]->ne[1] == 320 && op->src[3]->ne[0] == 320 &&
++                    (op->src[2]->ne[1] == 320 || op->src[2]->ne[1] == 256) && op->src[3]->ne[0] == op->src[2]->ne[1] &&
++                    op->src[0]->ne[0] >= 1024 && (op->src[0]->ne[0]*4) % 512 == 0 &&
+                     (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_BF16) &&
+                     op->type == GGML_TYPE_F32;
+             }
+@@ -8432,8 +8449,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  op->src[4] != nullptr && op->src[4]->type == op->src[6]->type &&
                  op->src[5] != nullptr && op->src[5]->type == op->src[7]->type;
          case GGML_OP_INDEXER_TOPK:
@@ -667,10 +685,10 @@ index 027d2ba54..a232fa743 100644
          case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
          case GGML_OP_OPT_STEP_ADAMW:
 diff --git a/ggml/src/ggml-cuda/hc-mix.cu b/ggml/src/ggml-cuda/hc-mix.cu
-index 3afd9db9b..d87d0e69e 100644
+index 3afd9db9b..e2b78fdca 100644
 --- a/ggml/src/ggml-cuda/hc-mix.cu
 +++ b/ggml/src/ggml-cuda/hc-mix.cu
-@@ -1,6 +1,2371 @@
+@@ -1,6 +1,2589 @@
 +// Fused hyper-connection mixer tail for qwen4exp (decode/verify band).
 +//
 +// Replaces the unfused decode chain (SCALE, SILU, MUL_MAT up, SIGMOID, MUL,
@@ -691,6 +709,8 @@ index 3afd9db9b..d87d0e69e 100644
 +// arithmetic is unchanged.
 +
 +#include "hc-mix.cuh"
++#include "mmvf.cuh"
++#include "mmb.cuh"
 +
 +#include "convert.cuh"
 +#include "quantize.cuh"
@@ -809,16 +829,54 @@ index 3afd9db9b..d87d0e69e 100644
 +    }
 +}
 +
++// The shared-expert gate of qwen4exp (MUL_MAT(w [K, 1], y) -> SIGMOID -> MUL(x, .) -> ADD(r, .) = block_out) computed in
++// the combine that reads block_out (ggml_cuda_hc_shexp_fold_try_fuse) instead of by its own mul_mat_vec_f launch: the
++// block's first 256 threads are that launch's block (block_size 256, the size its picker takes for K = 2048 on wave32)
++// for this block's token -- the same float2 mad loop over the one weight row, the warp butterfly, one slot per warp and
++// warp 0's butterfly over the 8 sums and 24 zeros (the single-column and the batched reduction are this same arithmetic,
++// each with its own butterfly instantiation) -- then mmvf_op_sigmoid's expression.  The caller forms r + x*sig with the
++// contraction off, as the sig_mul_add epilogue does.  Bit-identical to the launch it replaces.
++static __device__ __forceinline__ float hc_shg_sig(const hc_shg_args & a, const int t, float * s_part, float * s_sig) {
++    const int tid = threadIdx.x;
++    if (tid < 256) {
++        const float2 * x2 = (const float2 *) a.w;
++        const float2 * y2 = (const float2 *) a.y + (int64_t) t*a.y_stride2;
++        float sumf = 0.0f;
++#pragma unroll 4
++        for (int col2 = tid; col2 < a.ncols2; col2 += 256) {
++            const float2 tmpx = x2[col2];
++            const float2 tmpy = y2[col2];
++            ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
++            ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
++        }
++        sumf = warp_reduce_sum<32, true>(sumf);
++        if (tid % 32 == 0) {
++            s_part[tid/32] = sumf;
++        }
++    }
++    __syncthreads();
++    if (tid < 32) {
++        float v = tid < 8 ? s_part[tid] : 0.0f;
++        v = a.one_col ? warp_reduce_sum<32, true>(v) : warp_reduce_sum<32>(v);
++        if (tid == 0) {
++            *s_sig = 1.0f / (1.0f + expf(-v));
++        }
++    }
++    __syncthreads();
++    return *s_sig;
++}
++
 +// hc_combine (the residual-stream combine of the previous block) fused into the BF16 hc_mix norm that reads it: block
 +// (c, t) computes stream c of token t of the combine exactly as hc_combine_kernel does (w = 2*sigmoid(inject[c]),
 +// res + bo*w), writes it (the combine result is still the next combine's residual), and keeps the values in registers
 +// for the grouped RMSNorm + gamma, whose per-thread columns and block reduction are hc_mix_rms_gamma_quant's.  Same
 +// values, same order: bit-identical to the two kernels.  Only the in-register shape (n_embd <= 8*blockDim.x).
++template <bool SHG>   // SHG: block_out is the shared-expert gate chain's ADD, computed here (hc_shg_sig)
 +static __global__ void hc_mix_combine_rms_gamma(
 +        const float * residual, const float * block_out, const float * inject, float * comb,
 +        const float * w_norm, float * xn, const int n_embd, const int hc, const float eps,
 +        const int64_t res_stride_t, const int64_t bo_stride_t, const int64_t inject_stride_t,
-+        const int64_t comb_stride_t, const int64_t xn_stride_t) {
++        const int64_t comb_stride_t, const int64_t xn_stride_t, const hc_shg_args shg) {
 +    const int c   = blockIdx.x;
 +    const int t   = blockIdx.y;
 +    const int tid = threadIdx.x;
@@ -831,6 +889,12 @@ index 3afd9db9b..d87d0e69e 100644
 +    const float * res = residual  + (int64_t) t*res_stride_t + (int64_t) c*n_embd;
 +    const float * bo  = block_out + (int64_t) t*bo_stride_t;
 +    float       * dt  = comb      + (int64_t) t*comb_stride_t + (int64_t) c*n_embd;
++    float shg_sig = 0.0f;
++    if constexpr (SHG) {
++        __shared__ float s_shg_part[8];
++        __shared__ float s_shg_sig;
++        shg_sig = hc_shg_sig(shg, t, s_shg_part, &s_shg_sig);
++    }
 +
 +    constexpr int max_k = 8;
 +    float xr[max_k];
@@ -843,7 +907,12 @@ index 3afd9db9b..d87d0e69e 100644
 +            // an fma here too
 +            {
 +#pragma clang fp contract(off)
-+                xr[k] = res[col] + bo[col] * w;
++                if constexpr (SHG) {
++                    const float bv = shg.r[(int64_t) t*shg.r_stride + col] + shg.x[(int64_t) t*shg.x_stride + col] * shg_sig;
++                    xr[k] = res[col] + bv * w;
++                } else {
++                    xr[k] = res[col] + bo[col] * w;
++                }
 +            }
 +            dt[col] = xr[k];
 +            tmp += xr[k]*xr[k];
@@ -868,11 +937,12 @@ index 3afd9db9b..d87d0e69e 100644
 +// grouped RMSNorm + gamma exactly as hc_mix_combine_rms_gamma, then the Q8_1 quantize of xn for the down dots exactly
 +// as hc_mix_rms_gamma_quant's in-register branch (same thread -> column -> group mapping), i.e. bit-identical to
 +// hc_combine_kernel + hc_mix_rms_gamma_quant.  Needs blockDim 1024, n_embd % 32 == 0 and n_embd <= 8*1024.
++template <bool SHG>   // SHG: as hc_mix_combine_rms_gamma's
 +static __global__ void hc_mix_combine_rms_gamma_q8(
 +        const float * residual, const float * block_out, const float * inject, float * comb,
 +        const float * w_norm, float * xn, block_q8_1 * y, const int n_embd, const int hc, const float eps,
 +        const int64_t res_stride_t, const int64_t bo_stride_t, const int64_t inject_stride_t,
-+        const int64_t comb_stride_t, const int64_t xn_stride_t, const int64_t y_stride_t) {
++        const int64_t comb_stride_t, const int64_t xn_stride_t, const int64_t y_stride_t, const hc_shg_args shg) {
 +    const int c    = blockIdx.x;
 +    const int t    = blockIdx.y;
 +    const int tid  = threadIdx.x;
@@ -884,6 +954,12 @@ index 3afd9db9b..d87d0e69e 100644
 +    const float * res = residual  + (int64_t) t*res_stride_t + (int64_t) c*n_embd;
 +    const float * bo  = block_out + (int64_t) t*bo_stride_t;
 +    float       * dt  = comb      + (int64_t) t*comb_stride_t + (int64_t) c*n_embd;
++    float shg_sig = 0.0f;
++    if constexpr (SHG) {
++        __shared__ float s_shg_part[8];
++        __shared__ float s_shg_sig;
++        shg_sig = hc_shg_sig(shg, t, s_shg_part, &s_shg_sig);
++    }
 +
 +    constexpr int max_k = 8;
 +    float xr[max_k];
@@ -894,7 +970,12 @@ index 3afd9db9b..d87d0e69e 100644
 +        if (col < n_embd) {
 +            {
 +#pragma clang fp contract(off)
-+                xr[k] = res[col] + bo[col] * w;
++                if constexpr (SHG) {
++                    const float bv = shg.r[(int64_t) t*shg.r_stride + col] + shg.x[(int64_t) t*shg.x_stride + col] * shg_sig;
++                    xr[k] = res[col] + bv * w;
++                } else {
++                    xr[k] = res[col] + bo[col] * w;
++                }
 +            }
 +            dt[col] = xr[k];
 +            tmp += xr[k]*xr[k];
@@ -2002,7 +2083,7 @@ index 3afd9db9b..d87d0e69e 100644
 +
 +// ---------------------------------------------------------------------------------------------------------------
 +// BF16 hc weights (Flash-Next GSQ-RCO). The unfused decode chain for BF16 weights is
-+//   rms_norm*gamma -> mul_mat_vec_f<bf16, 256> (down, K = hc_dim) -> scale+silu -> mul_mat_vec_f_vb<bf16, 160, 4>
++//   rms_norm*gamma -> mul_mat_vec_f<bf16, 256> (down, K = hc_dim) -> scale+silu -> mul_mat_vec_f_vb<bf16, vblock, 4>
 +//   (up, K = hc_lr) -> dsv4_hc_pre (sigmoid gate, collapse) -> mul_mat_vec_f<bf16, 256> (inject, K = hc_dim),
 +// six dispatches. This replays it in three, bit for bit:
 +//   1. hc_mix_rms_gamma_quant without the quantize (xn, as for Q8_0),
@@ -2012,7 +2093,8 @@ index 3afd9db9b..d87d0e69e 100644
 +//      emulation of the 160-thread block), reading v = silu(lo/hc) as the scale+silu kernel computes it, and the
 +//      gated collapse of that column as dsv4_hc_pre_f32 computes it.
 +// The block sizes are what the mmvf launcher picks for these K (it depends on K only), so every nt in the band
-+// replays the unfused arithmetic.
++// replays the unfused arithmetic.  The up block is the smallest 32-multiple with one K iteration per thread:
++// vblock 160 for hc_lr 320 (Flash-Next), 128 for hc_lr 256 (Qwen4-35B-A3B); the kernels take it as a template value.
 +
 +template <int nt>
 +static __global__ void __launch_bounds__(256, 1) hc_mix_bf16_down_inject(
@@ -2085,14 +2167,14 @@ index 3afd9db9b..d87d0e69e 100644
 +    }
 +}
 +
-+template <int nt>
++template <int nt, int vblock>
 +static __global__ void __launch_bounds__(4*32, 1) hc_mix_bf16_up_collapse(
 +        const nv_bfloat16 * w_up, const float * lo, const float * xn, float * dst,
 +        const int n_embd, const float inv_hc,
 +        const int64_t lo_stride_t, const int64_t xn_stride_t, const int64_t dst_stride_t) {
 +    constexpr int warp_size = 32;
 +    constexpr int hc        = 4;      // one warp per stream
-+    constexpr int vblock    = 160;    // the mmvf block for K = hc_lr = 320
++    // vblock: the mmvf block for K = hc_lr (160 for 320, 128 for 256)
 +    constexpr int nv        = vblock / warp_size;
 +    constexpr int ncols2    = vblock; // K/2: exactly one K iteration per virtual thread
 +    const int lane = threadIdx.x % warp_size;
@@ -2177,7 +2259,7 @@ index 3afd9db9b..d87d0e69e 100644
 +// butterflies, and there is no block barrier between rows), then one barrier, then the collapses of all the
 +// block's (row, token) pairs in parallel instead of nt threads per row.  Bit-identical to the original.
 +#define HC_UP2_MAXR 32
-+template <int nt>
++template <int nt, int vblock>
 +static __global__ void __launch_bounds__(4*32, 1) hc_mix_bf16_up_collapse2(
 +        const nv_bfloat16 * w_up, const float * lo, const float * xn, float * dst,
 +        const int n_embd, const float inv_hc,
@@ -2185,7 +2267,7 @@ index 3afd9db9b..d87d0e69e 100644
 +        block_q8_1 * q8, int * q8_cnt, const int64_t q8_stride_t) {
 +    constexpr int warp_size = 32;
 +    constexpr int hc        = 4;      // one warp per stream
-+    constexpr int vblock    = 160;    // the mmvf block for K = hc_lr = 320
++    // vblock: the mmvf block for K = hc_lr (160 for 320, 128 for 256)
 +    constexpr int nv        = vblock / warp_size;
 +    constexpr int ncols2    = vblock; // K/2: exactly one K iteration per virtual thread
 +    const int lane = threadIdx.x % warp_size;
@@ -2261,11 +2343,11 @@ index 3afd9db9b..d87d0e69e 100644
 +                ggml_cuda_mad(sumf[v][j], tmpx1, tmpy.y);
 +            }
 +        }
-+        // The second butterfly of the original sums lane v = the warp sum of virtual warp v (v < 5) and zeros
-+        // elsewhere: its xor tree (16, 8, 4, 2, 1) reduces to ((w0 + w4) + w2) + (w1 + w3), and every lane holds
-+        // the same warp sums, so each lane computes that directly (x + 0 == x; only the sign of a zero total
-+        // could differ, and sigmoid(+-0) is the same gate).
-+        static_assert(nv == 5, "the closed-form second butterfly assumes 5 virtual warps");
++        // The second butterfly of the original sums lane v = the warp sum of virtual warp v (v < nv) and zeros
++        // elsewhere: its xor tree (16, 8, 4, 2, 1) reduces to ((w0 + w4) + w2) + (w1 + w3) for nv = 5 and to
++        // (w0 + w2) + (w1 + w3) for nv = 4, and every lane holds the same warp sums, so each lane computes that
++        // directly (x + 0 == x; only the sign of a zero total could differ, and sigmoid(+-0) is the same gate).
++        static_assert(nv == 4 || nv == 5, "the closed-form second butterfly covers 4 and 5 virtual warps");
 +#pragma unroll
 +        for (int j = 0; j < nt; ++j) {
 +            float w[nv];
@@ -2273,7 +2355,12 @@ index 3afd9db9b..d87d0e69e 100644
 +            for (int v = 0; v < nv; ++v) {
 +                w[v] = warp_reduce_sum<warp_size>(sumf[v][j]);
 +            }
-+            const float total = ((w[0] + w[4]) + w[2]) + (w[1] + w[3]);
++            float total;
++            if constexpr (nv == 5) {
++                total = ((w[0] + w[4]) + w[2]) + (w[1] + w[3]);
++            } else {
++                total = (w[0] + w[2]) + (w[1] + w[3]);
++            }
 +            if (lane == j) {
 +                s_gate[i][c][j] = total;
 +            }
@@ -2298,7 +2385,7 @@ index 3afd9db9b..d87d0e69e 100644
 +    }
 +
 +    // Q8_1 of the mixed rows for the mmvq consumers (q8 != nullptr), replacing their quantize_q8_1 launch.  The rows
-+    // of one Q8_1 block (32 consecutive rows) are spread over 32 blocks, so each block counts the rows it finished
++    // of one Q8_1 block (32 consecutive rows) are spread over several blocks, so each block counts the rows it finished
 +    // per group and the block that completes a group quantizes it, one warp per group, exactly as quantize_q8_1 does
 +    // (same 32-lane reductions, same rounding).  The finisher resets the counter for the next launch.
 +    if (q8 != nullptr) {
@@ -2342,7 +2429,8 @@ index 3afd9db9b..d87d0e69e 100644
 +    }
 +}
 +
-+static void ggml_cuda_op_hc_mix_bf16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * comb = nullptr) {
++static void ggml_cuda_op_hc_mix_bf16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * comb = nullptr,
++        const hc_shg_args * shg = nullptr) {
 +    const ggml_tensor * x        = dst->src[0];
 +    const ggml_tensor * w_norm   = dst->src[1];
 +    const ggml_tensor * w_down   = dst->src[2];
@@ -2363,12 +2451,30 @@ index 3afd9db9b..d87d0e69e 100644
 +    const int64_t out_n    = n_embd + (w_inject ? hc : 0);
 +
 +    GGML_ASSERT(n_tokens >= 1 && n_tokens <= HC_BF16_MAX_TOKENS);
-+    GGML_ASSERT(hc_lr == 320);                       // the up kernel is the K = 320 (160-thread) mmvf block
++    // the up kernel replays the mmvf block for K = hc_lr: 160 threads for 320, 128 for 256 (the HC_MIX check in supports_op)
++    GGML_ASSERT(hc_lr == 320 || hc_lr == 256);
++    // the rms block (1024) and the down block (256) are the chain's only while n_embd >= 1024 and hc_dim % 512 == 0
++    GGML_ASSERT(n_embd >= 1024 && hc_dim % 512 == 0);
 +    GGML_ASSERT(hc_dim % 2 == 0 && n_embd % 32 == 0);
 +    GGML_ASSERT(x->ne[1] == hc && x->nb[2] == hc_dim*sizeof(float));
 +    GGML_ASSERT(ggml_is_contiguous(w_down) && ggml_is_contiguous(w_up) && (w_inject == nullptr || ggml_is_contiguous(w_inject)));
 +    GGML_ASSERT(w_up->ne[0] == hc_lr && w_up->ne[1] == hc_dim);
 +    GGML_ASSERT(dst->ne[0] == out_n && dst->ne[1] == n_tokens && dst->nb[1] == out_n*sizeof(float));
++
++    // GGML_CUDA_HC_UP_CENSUS=1: one INFO line per n_tokens for THIS arm too.  The fused BF16 mixer replays the
++    // unfused chain's arithmetic, so no text arm can see which one ran and a bench delta is not reproducible
++    // enough to be the oracle (the Q8_0 arm's line in ggml_cuda_op_hc_mix_q8 has the same reasoning).  Its
++    // stand-down is the model-level LLAMA_HC_MIX_BF16=0: the chain is built instead and no line appears.
++    static const bool up_census = [] { const char * e = getenv("GGML_CUDA_HC_UP_CENSUS"); return e && std::atoi(e); }();
++    if (up_census && n_tokens >= 1 && n_tokens <= 8) {
++        static unsigned char seen[9] = {};
++        if (!seen[n_tokens - 1]) {
++            seen[n_tokens - 1] = 1;
++            GGML_LOG_INFO("hc up: up=%s nt=%d n_embd=%d hc_lr=%d\n",
++                          hc_lr == 320 ? "bf16-band320" : "bf16-lowrank256",
++                          (int) n_tokens, (int) n_embd, (int) hc_lr);
++        }
++    }
 +
 +    cudaStream_t stream = ctx.stream();
 +    ggml_cuda_pool & pool = ctx.pool();
@@ -2389,14 +2495,15 @@ index 3afd9db9b..d87d0e69e 100644
 +        const ggml_tensor * block_out = comb->src[1];
 +        const ggml_tensor * inject    = comb->src[2];
 +        const ggml_cuda_kernel_launch_params launch_params = {dim3(hc, n_tokens), dim3(1024), 0, stream};
-+        ggml_cuda_kernel_launch(hc_mix_combine_rms_gamma, launch_params,
++        ggml_cuda_kernel_launch(shg ? hc_mix_combine_rms_gamma<true> : hc_mix_combine_rms_gamma<false>, launch_params,
 +                (const float *) residual->data, (const float *) block_out->data, (const float *) inject->data,
 +                (float *) comb->data, (const float *) w_norm->data, xn, (int) n_embd, hc, eps,
 +                (int64_t) (residual->nb[2] / sizeof(float)),
 +                block_out->ne[1] == 1 ? (int64_t) 0 : (int64_t) (block_out->nb[1] / sizeof(float)),
 +                inject->ne[1]    == 1 ? (int64_t) 0 : (int64_t) (inject->nb[1]    / sizeof(float)),
-+                (int64_t) (comb->nb[2] / sizeof(float)), hc_dim);
++                (int64_t) (comb->nb[2] / sizeof(float)), hc_dim, shg ? *shg : hc_shg_args{});
 +    } else {
++        GGML_ASSERT(shg == nullptr);
 +        const ggml_cuda_kernel_launch_params launch_params = {dim3(hc, n_tokens), dim3(1024), 0, stream};
 +        ggml_cuda_kernel_launch(hc_mix_rms_gamma_quant, launch_params,
 +                (const float *) x->data, (const float *) w_norm->data, xn, (block_q8_1 *) nullptr, (int) n_embd, eps,
@@ -2450,16 +2557,20 @@ index 3afd9db9b..d87d0e69e 100644
 +        {
 +            // GGML_HC_UP_V2=0: the original row-at-a-time kernel (v2 is bit-identical)
 +            static const bool up_v2 = [] { const char * e = getenv("GGML_HC_UP_V2"); return !e || atoi(e) != 0; }();
-+            // at most 448 blocks of 4 warps (the gfx1201 grid-size stall, as mul_mat_vec_f_vb); v2: 256 blocks (flat from
-+            // 128 to 320 at n_embd 2560, slower above), at most HC_UP2_MAXR rows per block
-+            const int nblk = up_v2 ? (int) std::max<int64_t>(std::min<int64_t>(n_embd, 256), (n_embd + HC_UP2_MAXR - 1)/HC_UP2_MAXR)
++            // at most 448 blocks of 4 warps (the gfx1201 grid-size stall, as mul_mat_vec_f_vb); v2: 256 blocks at rank 320
++            // (flat from 128 to 320 at n_embd 2560, slower above), 320 at rank 256 (below), at most HC_UP2_MAXR rows per block
++            // rank 256 (Qwen4-35B-A3B, n_embd 2048): 320 blocks (7 rows each) instead of 256 x 8 -- gfx1201 2 x R9700
++            // -sm tensor tg128 113.7 -> 114.9 (255 blocks the same, 257 not: the 8-row blocks, not the grid size)
++            // (HC_UP2_MAXR rows per block at most in both: s_gate / s_fin are sized for it)
++            const int nblk = up_v2 ? (int) std::max<int64_t>(hc_lr == 256 ? 320 : std::min<int64_t>(n_embd, 256), (n_embd + HC_UP2_MAXR - 1)/HC_UP2_MAXR)
 +                                   : (int) std::min<int64_t>(n_embd, 448);
 +            const ggml_cuda_kernel_launch_params launch_params = {dim3(nblk), dim3(hc*32), 0, stream};
-+#define HC_BF16_UP(NT) do { if (up_v2) { ggml_cuda_kernel_launch(hc_mix_bf16_up_collapse2<NT>, launch_params, \
++#define HC_BF16_UP_VB(NT, VB) do { if (up_v2) { ggml_cuda_kernel_launch(hc_mix_bf16_up_collapse2<NT, VB>, launch_params, \
 +            (const nv_bfloat16 *) w_up->data, lo_c, xn_c, mixed_c, (int) n_embd, 1.0f / (float) hc, hc_lr, hc_dim, mixed_stride_t, \
 +            q8 ? q8 + t0*q8_stride_t : nullptr, q8_cnt, q8_stride_t); } else { \
-+            ggml_cuda_kernel_launch(hc_mix_bf16_up_collapse<NT>, launch_params, \
++            ggml_cuda_kernel_launch(hc_mix_bf16_up_collapse<NT, VB>, launch_params, \
 +            (const nv_bfloat16 *) w_up->data, lo_c, xn_c, mixed_c, (int) n_embd, 1.0f / (float) hc, hc_lr, hc_dim, mixed_stride_t); } } while (0)
++#define HC_BF16_UP(NT) do { if (hc_lr == 320) { HC_BF16_UP_VB(NT, 160); } else { HC_BF16_UP_VB(NT, 128); } } while (0)
 +            switch (nt_c) {
 +                case 1: HC_BF16_UP(1); break;
 +                case 2: HC_BF16_UP(2); break;
@@ -2472,13 +2583,15 @@ index 3afd9db9b..d87d0e69e 100644
 +                default: GGML_ABORT("hc_mix bf16: unexpected n_tokens %d\n", (int) nt_c);
 +            }
 +#undef HC_BF16_UP
++#undef HC_BF16_UP_VB
 +        }
 +    }
 +}
 +
 +// Q8_0 hc weights.  comb != nullptr: the HC_COMBINE whose result is x (ggml_cuda_hc_combine_mix_fusable), computed
 +// here together with the norm (hc_mix_combine_rms_gamma_q8) instead of by its own launch.
-+static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * comb = nullptr);
++static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * comb = nullptr,
++        const hc_shg_args * shg = nullptr);
 +
  void ggml_cuda_op_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    if (dst->src[2]->type == GGML_TYPE_BF16) {
@@ -2488,7 +2601,8 @@ index 3afd9db9b..d87d0e69e 100644
 +    ggml_cuda_op_hc_mix_q8(ctx, dst);
 +}
 +
-+static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * comb) {
++static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * comb,
++        const hc_shg_args * shg) {
 +    const ggml_tensor * x         = dst->src[0];
 +    const ggml_tensor * w_norm    = dst->src[1];
 +    const ggml_tensor * w_down    = dst->src[2];
@@ -2598,14 +2712,15 @@ index 3afd9db9b..d87d0e69e 100644
 +        const ggml_tensor * block_out = comb->src[1];
 +        const ggml_tensor * c_inject  = comb->src[2];
 +        const ggml_cuda_kernel_launch_params launch_params = {dim3(hc, n_tokens), dim3(1024), 0, stream};
-+        ggml_cuda_kernel_launch(hc_mix_combine_rms_gamma_q8, launch_params,
++        ggml_cuda_kernel_launch(shg ? hc_mix_combine_rms_gamma_q8<true> : hc_mix_combine_rms_gamma_q8<false>, launch_params,
 +                (const float *) residual->data, (const float *) block_out->data, (const float *) c_inject->data,
 +                (float *) comb->data, wn_d, xn, y_xn, (int) n_embd, hc, eps,
 +                (int64_t) (residual->nb[2] / sizeof(float)),
 +                block_out->ne[1] == 1 ? (int64_t) 0 : (int64_t) (block_out->nb[1] / sizeof(float)),
 +                c_inject->ne[1]  == 1 ? (int64_t) 0 : (int64_t) (c_inject->nb[1]  / sizeof(float)),
-+                (int64_t) (comb->nb[2] / sizeof(float)), hc_dim, (int64_t) blocks_down);
++                (int64_t) (comb->nb[2] / sizeof(float)), hc_dim, (int64_t) blocks_down, shg ? *shg : hc_shg_args{});
 +    } else {
++        GGML_ASSERT(shg == nullptr);
 +        const dim3 block_nums(hc, n_tokens);
 +        const dim3 block_dims(1024);
 +        const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, 0, stream};
@@ -2963,12 +3078,133 @@ index 3afd9db9b..d87d0e69e 100644
 +        n_embd <= 8*1024;
 +}
 +
-+void ggml_cuda_op_hc_combine_mix(ggml_backend_cuda_context & ctx, ggml_tensor * comb, ggml_tensor * mix) {
++void ggml_cuda_op_hc_combine_mix(ggml_backend_cuda_context & ctx, ggml_tensor * comb, ggml_tensor * mix, const hc_shg_args * shg) {
 +    if (mix->src[2]->type == GGML_TYPE_BF16) {
-+        ggml_cuda_op_hc_mix_bf16(ctx, mix, comb);
++        ggml_cuda_op_hc_mix_bf16(ctx, mix, comb, shg);
 +    } else {
-+        ggml_cuda_op_hc_mix_q8(ctx, mix, comb);
++        ggml_cuda_op_hc_mix_q8(ctx, mix, comb, shg);
 +    }
++}
++
++// The shared-expert gate chain at i -- MUL_MAT(w F32 [K, 1], y) -> UNARY(SIGMOID) -> MUL(x, .) -> ADD(r, .) -- whose ADD
++// is the block_out of an HC_COMBINE that the combine+mix fusion takes: the index of that HC_COMBINE (and of the HC_MIX
++// in *mix_idx), or -1.  Structure only, so graph_optimize can keep the chain's inputs alive until the combine.
++// GGML_CUDA_FUSE_HC_SHEXP_GATE=0: off.  Declines under the BF16 hc streams (LLAMA_HC_BLK16 / LLAMA_HC_RES16).
++int ggml_cuda_hc_shexp_fold_pattern(const ggml_cgraph * cgraph, int i, int * mix_idx) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_HC_SHEXP_GATE"); return e == nullptr || atoi(e) != 0; }();
++    if (!on || ggml_cuda_mmb_blk16() || ggml_cuda_mmb_res16() || i + 4 >= cgraph->n_nodes) {
++        return -1;
++    }
++    const ggml_tensor * gate = cgraph->nodes[i];
++    const ggml_tensor * sig  = cgraph->nodes[i + 1];
++    const ggml_tensor * mul  = cgraph->nodes[i + 2];
++    const ggml_tensor * add  = cgraph->nodes[i + 3];
++    if (gate->op != GGML_OP_MUL_MAT || gate->src[0]->type != GGML_TYPE_F32 || gate->src[0]->ne[1] != 1 ||
++            sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != gate ||
++            mul->op != GGML_OP_MUL || (mul->src[0] != sig && mul->src[1] != sig) ||
++            add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul)) {
++        return -1;
++    }
++    // step over views that do not read the ADD (the hc_inject slice of the layer's mixer output)
++    int k = i + 4;
++    while (k < cgraph->n_nodes && k <= i + 6 && cgraph->nodes[k]->op == GGML_OP_VIEW &&
++           cgraph->nodes[k]->view_src != add && cgraph->nodes[k]->src[0] != add) {
++        ++k;
++    }
++    if (k >= cgraph->n_nodes || cgraph->nodes[k]->op != GGML_OP_HC_COMBINE || cgraph->nodes[k]->src[1] != add) {
++        return -1;
++    }
++    const ggml_tensor * comb = cgraph->nodes[k];
++    int j = k + 1;
++    while (j < cgraph->n_nodes && j <= k + 3 && cgraph->nodes[j]->op == GGML_OP_VIEW &&
++           cgraph->nodes[j]->view_src != comb && cgraph->nodes[j]->src[0] != comb) {
++        ++j;
++    }
++    if (j >= cgraph->n_nodes || !ggml_cuda_hc_combine_mix_fusable(comb, cgraph->nodes[j])) {
++        return -1;
++    }
++    if (mix_idx) {
++        *mix_idx = j;
++    }
++    return k;
++}
++
++// The fold itself, from ggml_cuda_shexp_gate_sigmoid_try_fuse once that fusion's own checks passed (the gate, the sigmoid
++// and the product have no other reader, the ADD does not overlap y or w): the gate launch is dropped and the combine+mix
++// computes block_out (hc_shg_sig).  Returns the nodes consumed up to the HC_MIX, 0 to fall back to the gate launch.
++int ggml_cuda_hc_shexp_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    int j = -1;
++    const int k = ggml_cuda_hc_shexp_fold_pattern(cgraph, i, &j);
++    if (k < 0) {
++        return 0;
++    }
++    const ggml_tensor * gate = cgraph->nodes[i];
++    const ggml_tensor * sig  = cgraph->nodes[i + 1];
++    const ggml_tensor * mul  = cgraph->nodes[i + 2];
++    const ggml_tensor * add  = cgraph->nodes[i + 3];
++    ggml_tensor       * comb = cgraph->nodes[k];
++    ggml_tensor       * mix  = cgraph->nodes[j];
++    const ggml_tensor * w    = gate->src[0];
++    const ggml_tensor * y    = gate->src[1];
++    const ggml_tensor * x    = mul->src[0] == sig ? mul->src[1] : mul->src[0];
++    const ggml_tensor * r    = add->src[0] == mul ? add->src[1] : add->src[0];
++    const int64_t n_embd     = comb->src[0]->ne[0];
++    const int64_t nt         = comb->src[0]->ne[2];
++    const int64_t K          = w->ne[0];
++
++    // the mul_mat_vec_f launch this replaces must be a 256-thread block on wave32 (hc_shg_sig is that block)
++    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
++    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
++    if (warp_size != 32 || ggml_cuda_mmvf_block_size(K, cc, warp_size) != 256 || K % 2 != 0 || K / 2 > INT_MAX) {
++        return 0;
++    }
++    if (y->type != GGML_TYPE_F32 || y->nb[0] != sizeof(float) || y->nb[1] % (2*sizeof(float)) != 0 || y->ne[0] != K ||
++            y->ne[1] != nt || x->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
++            x->ne[0] != n_embd || r->ne[0] != n_embd || add->ne[0] != n_embd || x->ne[1] != nt || r->ne[1] != nt ||
++            add->ne[1] != nt || x->nb[0] != sizeof(float) || r->nb[0] != sizeof(float) ||
++            ggml_nrows(x) != nt || ggml_nrows(r) != nt || ggml_nrows(add) != nt ||
++            (add->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return 0;
++    }
++    // block_out is never stored: nothing but the combine may read the ADD
++    for (int n = 0; n < cgraph->n_nodes; ++n) {
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            const ggml_tensor * src = cgraph->nodes[n]->src[s];
++            if (src != nullptr && (src == add || src->view_src == add) && cgraph->nodes[n] != comb) {
++                return 0;
++            }
++        }
++    }
++    // the combine's blocks write comb while the others still read w, y, x and r
++    const auto disjoint = [](const ggml_tensor * a, const ggml_tensor * b) {
++        const char * a0 = (const char *) a->data;
++        const char * b0 = (const char *) b->data;
++        return a0 + ggml_nbytes(a) <= b0 || b0 + ggml_nbytes(b) <= a0;
++    };
++    if (!disjoint(comb, w) || !disjoint(comb, y) || !disjoint(comb, x) || !disjoint(comb, r)) {
++        return 0;
++    }
++    hc_shg_args shg{};
++    shg.w         = (const float *) w->data;
++    shg.y         = (const float *) y->data;
++    shg.x         = (const float *) x->data;
++    shg.r         = (const float *) r->data;
++    shg.y_stride2 = (int64_t) (y->nb[1] / (2*sizeof(float)));
++    shg.x_stride  = (int64_t) (x->nb[1] / sizeof(float));
++    shg.r_stride  = (int64_t) (r->nb[1] / sizeof(float));
++    shg.ncols2    = (int) (K / 2);
++    shg.one_col   = nt == 1;
++    {
++        // GGML_CUDA_HC_SHEXP_LOG=1: one line the first time each band folds (proves the fold fires)
++        static const bool on = getenv("GGML_CUDA_HC_SHEXP_LOG") != nullptr;
++        static bool       seen[2] = { false, false };
++        if (on && !seen[nt > 1]) {
++            seen[nt > 1] = true;
++            GGML_LOG_INFO("hc_shexp_fold: %s %s tokens %d K %d\n", comb->name, ggml_type_name(mix->src[2]->type), (int) nt, (int) K);
++        }
++    }
++    ggml_cuda_op_hc_combine_mix(ctx, comb, mix, &shg);
++    return j - i;
  }
 +
  void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -3043,17 +3279,34 @@ index 3afd9db9b..d87d0e69e 100644
 +    return k - i;
  }
 diff --git a/ggml/src/ggml-cuda/hc-mix.cuh b/ggml/src/ggml-cuda/hc-mix.cuh
-index 1e37b5f4c..457eb3e55 100644
+index 1e37b5f4c..06c73ead0 100644
 --- a/ggml/src/ggml-cuda/hc-mix.cuh
 +++ b/ggml/src/ggml-cuda/hc-mix.cuh
-@@ -1,3 +1,8 @@
+@@ -1,3 +1,25 @@
 +#include "common.cuh"
 +#include "ggml.h"
 +
  void ggml_cuda_op_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +bool ggml_cuda_hc_combine_mix_fusable(const ggml_tensor * comb, const ggml_tensor * mix);
-+void ggml_cuda_op_hc_combine_mix(ggml_backend_cuda_context & ctx, ggml_tensor * comb, ggml_tensor * mix);
++// The qwen4exp shared-expert gate folded into the combine that reads its ADD (ggml_cuda_hc_shexp_fold_try_fuse):
++// block_out = r + x * sigmoid(w . y[t]), w one F32 row of 2*ncols2 values, as mul_mat_vec_f's sig_mul_add arm.
++struct hc_shg_args {
++    const float * w;
++    const float * y;
++    const float * x;
++    const float * r;
++    int64_t       y_stride2;   // per-token stride of y in float2
++    int64_t       x_stride;    // per-token stride of x / r in float
++    int64_t       r_stride;
++    int           ncols2;
++    int           one_col;     // n_tokens == 1: mul_mat_vec_f's single-column reduction instantiation
++};
++void ggml_cuda_op_hc_combine_mix(ggml_backend_cuda_context & ctx, ggml_tensor * comb, ggml_tensor * mix,
++        const hc_shg_args * shg = nullptr);
++// index of the HC_COMBINE the gate chain at i feeds (structure only, for graph_optimize's alloc deps), or -1
++int  ggml_cuda_hc_shexp_fold_pattern(const ggml_cgraph * cgraph, int i, int * mix_idx = nullptr);
++int  ggml_cuda_hc_shexp_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
  int  ggml_cuda_hc_combine_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/hyperconn.cu b/ggml/src/ggml-cuda/hyperconn.cu
 index 29d7a7ef8..8a78a1154 100644
@@ -6695,6 +6948,87 @@ index 7c86a1205..6bc90821d 100644
  
  static void mmb_routed_kernel_dispatch(const ggml_tensor * w, dim3 gbig, dim3 gsmall, cudaStream_t stream,
          const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 1a82db256..fab595a3e 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -2,6 +2,7 @@
+ #include "common.cuh"
+ #include "unary.cuh"
+ #include "mmvf.cuh"
++#include "hc-mix.cuh"
+ #include "fusion-predicates.cuh"   // ggml_cuda_sigmoid_mul_add_fusable (F2, shared with unary.cu)
+ 
+ #include "mmb.cuh"
+@@ -17,6 +18,25 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
+ #endif
+ }
+ 
++// mul_mat_vec_f's block size for a row of ncols values: the fewest iterations of 2 values per thread, up to 256 threads
++// (128 on AMD before RDNA1).  Also replayed by hc-mix.cu's shared-expert gate fold, which must match this launch.
++int64_t ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int warp_size) {
++    int64_t block_size_best = warp_size;
++    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
++    int64_t max_block_size  = 256;
++    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
++        max_block_size = 128;
++    }
++    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
++        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
++        if (niter < niter_best) {
++            niter_best      = niter;
++            block_size_best = block_size;
++        }
++    }
++    return block_size_best;
++}
++
+ // unary.cu's op_sigmoid, for the shared-expert gate epilogue
+ static __device__ __forceinline__ float mmvf_op_sigmoid(float x) {
+     return 1.0f / (1.0f + expf(-x));
+@@ -686,19 +706,8 @@ void launch_mul_mat_vec_f_cuda(
+     const int device = ggml_cuda_get_device();
+     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+ 
+-    int64_t block_size_best = warp_size;
+-    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+-    int64_t max_block_size  = 256;
+-    if(ggml_cuda_info().devices[device].cc > GGML_CUDA_CC_OFFSET_AMD && ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_RDNA1) {
+-        max_block_size = 128;
+-    }
+-    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
+-        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
+-        if (niter < niter_best) {
+-            niter_best      = niter;
+-            block_size_best = block_size;
+-        }
+-    }
++    const int64_t block_size_best = ggml_cuda_mmvf_block_size(ncols, ggml_cuda_info().devices[device].cc, warp_size);
++    const int64_t niter_best      = (ncols + 2*block_size_best - 1) / (2*block_size_best);
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+ 
+@@ -1601,6 +1610,10 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+     if (!disjoint(add, y) || !disjoint(add, w)) {
+         return 0;
+     }
++    // qwen4exp: the ADD is the block_out of a fused combine+mix, which computes it instead (hc-mix.cu)
++    if (const int n_fold = ggml_cuda_hc_shexp_fold_try_fuse(ctx, cgraph, i)) {
++        return n_fold;
++    }
+     ggml_cuda_mm_fusion_args_device sa{};
+     sa.sma_x      = (const float *) x->data;
+     sa.sma_y      = (const float *) r->data;
+diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
+index 3b5a6adec..f0dd51bd2 100644
+--- a/ggml/src/ggml-cuda/mmvf.cuh
++++ b/ggml/src/ggml-cuda/mmvf.cuh
+@@ -21,3 +21,5 @@ void ggml_cuda_op_mul_mat_vec_f(
+     const int64_t src1_padded_row_size, cudaStream_t stream);
+ 
+ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id);
++// mul_mat_vec_f's block size for a row of ncols values (the launch's own picker)
++int64_t ggml_cuda_mmvf_block_size(int64_t ncols, int cc, int warp_size);
 diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 index 808a91e90..dfdebe381 100755
 --- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
@@ -7038,10 +7372,10 @@ index 462099b3c..5da186009 100644
          }();
          // the dense decode band and the verify width: a speculative verify batch must take the
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index bbe6856b2..7d5dd9220 100644
+index bbe6856b2..94aad93bd 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12559,11 +12559,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12559,13 +12559,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      std::vector<std::unique_ptr<test_case>> test_cases;
  
      for (int64_t nt : {1, 2, 3, 5, 8}) {
@@ -7053,11 +7387,19 @@ index bbe6856b2..7d5dd9220 100644
              // must reproduce is hc_mix_up_silu_dot<8, 8> + collapse.
 +            test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, inject));
 +        }
-+        // BF16 hc weights (Flash-Next GSQ-RCO): the CUDA fused arm exists only at hc_lr == 320
++        // BF16 hc weights: the CUDA fused arm exists at hc_lr 320 (Flash-Next GSQ-RCO) and 256 (Qwen4-35B-A3B)
          test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 1, GGML_TYPE_BF16));
          test_cases.emplace_back(new test_hc_mix(2560, 4, 320, nt, 0, GGML_TYPE_BF16));
++        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, 1, GGML_TYPE_BF16));
++        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, 0, GGML_TYPE_BF16));
++    }
++    // the BF16 band past one 8-token chunk (9..16 tokens run as chunks)
++    for (int64_t nt : {12, 16}) {
++        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, nt, 1, GGML_TYPE_BF16));
      }
-@@ -12584,9 +12588,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // HC_COMBINE (the op HC_MIX's residual path feeds): the band widths, both broadcast shapes, and the
+     // hc values the models use (hc=2/4/8 -- the CUDA kernel's w[] holds at most 8 streams)
+@@ -12584,9 +12594,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      // HC_COMBINE -> HC_MIX, whole graph (the default-on combine+norm fusion).  Both weight classes: BF16 (the
      // GSQ-RCO mixer) and Q8_0 (the UD mixer, whose separate F32-inject and Q8_0-inject layouts are different
      // kernels' consumers).  A single-op case cannot reach either fused kernel.
@@ -7070,7 +7412,7 @@ index bbe6856b2..7d5dd9220 100644
      test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, 5, 0));
      test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, 5, 0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_hc_combine_mix(2560, 4, 320, 1, 2, GGML_TYPE_Q8_0));
-@@ -16446,9 +16453,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16446,9 +16459,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      }
  
      // HC_MIX at Qwen3.8-Flash-Next shapes (n_embd 2560, hc 4, low rank 320), decode + verify widths

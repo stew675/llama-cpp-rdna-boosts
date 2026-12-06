@@ -2925,3 +2925,42 @@ throughout: the pre-change arms are reproduced with the knob that set the old va
    against `GGML_CUDA_SLAB=0`), `-ncmoe` (less device weight bytes), and `GGML_CUDA_SLAB_HEADROOM_MIB` last (it is
    the cushion every later outside allocation draws on: spending it is what r343's abort looks like).
    `COMMUNITY-CONFIG.md` carries the consumer-facing version.
+
+## r441 — PR #437: the Qwen4-35B-A3B decode folds are bit-identical, and the text cannot see them
+
+1. **Every one of the four items reproduces the unfused chain, so a text arm cannot tell whether the fold ran.**
+   Measured with `llama-perplexity --kl-divergence` against their own fused-off arms (`ROCBLAS_USE_HIPBLASLT=0`,
+   gfx1201 3x R9700 `-sm tensor`): mean KLD `-0.000000` at `--ub 1` and `--ub 8` on Qwen4-35B-A3B Q8_0 (0002/0003/0004),
+   on a rank-256 **all-BF16-hc** requant (0001 + 0003) and on a merged-**BF16-`ssm_beta_alpha`** requant (0004's BF16
+   arm) — and each arm's **max** KLD equals that model's own off-vs-off floor to the last digit (0.000065 / 0.000058 /
+   0.000069), which is the run-to-run noise of *this box* at that shape, not a fold difference.  The census lines are
+   therefore the oracle for the decision (`DIAGNOSTIC.md` §45).
+2. **The fleet has no Qwen4 GGUF with BF16 hc weights or a non-Q8_0 `ssm_beta_alpha`.**  Every local UD/ggml-org
+   Qwen4-35B-A3B file keeps both at Q8_0 (the contributor's "Q4_K_M (BF16 hc)" is a quant this fleet does not hold),
+   so the BF16 arms were cut as **requants** of the local Q8_0 file with `llama-quantize --tensor-type
+   hc_attn_down_inject=bf16 --tensor-type hc_attn_up=bf16 --tensor-type hc_ffn_down_inject=bf16
+   --tensor-type hc_ffn_up=bf16 --tensor-type output_hc_down=bf16 --tensor-type output_hc_up=bf16` (all six: a
+   half-converted file leaves the FFN mixers on the Q8_0 arm and measures the wrong class).  The A/B is on the code,
+   not on the contributor's GGUF — and it is the *class* that matters: `hc_attn_*` alone is 20 of the 80 mixes.
+3. **The gain is class-shaped, and the contributor's per-mode numbers hold on our models.**  `tg128`, interleaved
+   rounds: Qwen4 Q8_0 (Q8_0 hc) 3x gfx1201 94.97 -> 97.91 (+3.1 %); the all-BF16-hc class on gfx1100 (1 card,
+   `-ncmoe 24`, a Q4_K_M requant) **107.8 -> 134.8 t/s (+25.0 %)**, against the PR's own +23.2 % on that class; the
+   same class on 3x gfx1201 76.1 -> 87.0 (+14.3 %); Flash-Next GSQ-IQ3_XXS (rank 320, i.e. 0001 inert) 68.1 -> 68.5
+   (within spread).  A Q4-class BF16-hc model is where the mixer matters: on a Q8_0-weight model the hc mixer is a
+   much smaller share of a heavier step.
+4. **The delivery default's text is unmoved on all three arches** — gfx1100 UD-IQ4_NL `333 fbcf169a7d57` and gfx1151
+   Qwen4 Q8_0 `331 356f123cd26e`, both exactly the r432 anchors, and MTP-2 verify widths re-read the same hash on
+   both classes (`4992c5cb86fa` Q8_0, `620a89a3428c` BF16-hc).
+5. **`GGML_CUDA_HC_UP_CENSUS` had no BF16 arm, and that is the vacuity trap this class always sets**: the rank-256
+   BF16 admission is invisible in the text (it replaces the chain with its own arithmetic) *and* it was invisible in
+   the census, so the delivery's own up-kernel oracle could not see it.  The BF16 arm now prints
+   `up=bf16-lowrank256` / `up=bf16-band320` and its stand-down is the model switch `LLAMA_HC_MIX_BF16=0` (the chain
+   is built instead, so no line appears at all) — `gate-hc-fusions.sh` grades both classes.
+6. **The layer placement follows the code, not the feature's era.**  The r383 re-cut put the pieces of these four
+   items in different blocks than their origin: the BF16 launcher and the combine kernels live in `0010` (the
+   qwen4exp HC layer) while `qwen4exp.cpp`'s `build_hc_mix` gate is introduced in `0012`; the PLE conv matcher's
+   current shape is `0012`; the merged `ssm_beta_alpha` fold's mmvq row-scoped picker, its include block and the
+   `ggml_cuda_try_fuse` dispatcher hook all first exist in `0011` (so the whole fold lands there, not in the GDN
+   layer `0005`); and `graph_optimize`'s fusion alloc-dep loop is `0016`'s.  A hunk is placed in the block that owns
+   the line it edits, which is what keeps `check-block-closure.py` at its recorded reading (2 pre-existing block-0000
+   edges, inside the ratchet).

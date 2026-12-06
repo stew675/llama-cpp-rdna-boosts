@@ -1,4 +1,4 @@
-From 8b91edb8ed1ecb4374d2dec8161d15f2192c5ee2 Mon Sep 17 00:00:00 2001
+From aed864a88d53522d245fb4d1d4a8c0ca9cac8d25 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -16,7 +16,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  ggml/src/ggml-cuda/fattn.cu                   |   90 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    2 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  441 ++
- ggml/src/ggml-cuda/ggml-cuda.cu               | 1561 ++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 1577 ++++-
  ggml/src/ggml-cuda/mmb.cu                     |    8 +
  ggml/src/ggml-cuda/mmq.cuh                    |    1 +
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
@@ -50,7 +50,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  121 +-
  tools/server/server-slot-sched.h              |   31 +
  .../tests/unit/test_kv_keep_only_active.py    |   61 +-
- 46 files changed, 8550 insertions(+), 620 deletions(-)
+ 46 files changed, 8566 insertions(+), 620 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index f040df24f..0ce2b2057 100644
@@ -1781,7 +1781,7 @@ index 5d6fd32bc..064178fd6 100644
      if (ptr == nullptr || size == 0) {
          return;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index cd1984ed4..5904a9594 100644
+index fee60b945..5b4aad032 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -1,6 +1,7 @@
@@ -2786,7 +2786,7 @@ index cd1984ed4..5904a9594 100644
      }
      ggml_cuda_gdn_norm_gate_census_decline(cuda_ctx, cgraph, i);   // census only, and only with the SILU switch off
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 127147603..e330ec67b 100644
+index 9fd34286a..f65e2ef50 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -50,6 +50,7 @@
@@ -3409,7 +3409,7 @@ index 127147603..e330ec67b 100644
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                  return false;
              }
-@@ -11268,6 +11688,1125 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
+@@ -11268,6 +11688,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
      }
  }
  
@@ -4129,6 +4129,19 @@ index 127147603..e330ec67b 100644
 +            }
 +        }
 +        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            // The shared-expert gate chain folded into the combine+mix (ggml_cuda_hc_shexp_fold_try_fuse): its inputs
++            // (y, x, r) are read by the combine, so they stay alive until it and cannot alias the combine's output.
++            if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
++                const int k = ggml_cuda_hc_shexp_fold_pattern(cgraph, i);
++                if (k > 0) {
++                    add_alloc_deps(i, k);
++                }
++                // the merged GDN gate / beta launch reads y (as F32 for BF16 weights) while it writes the MUL and the
++                // SIGMOID outputs: keep the chain's inputs alive until the SIGMOID (ggml_cuda_gate_beta_merged_try_fuse)
++                if (ggml_cuda_gate_beta_merged_pattern(cgraph, i)) {
++                    add_alloc_deps(i, i + 7);
++                }
++            }
 +            // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
 +            if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
 +                ggml_tensor * glu  = cgraph->nodes[i + 2];
@@ -4147,6 +4160,9 @@ index 127147603..e330ec67b 100644
 +                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.x), pm.out);
 +                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.state), pm.out);
 +                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.w), pm.out);
++                    // from_concat reads the concat until out is written; registered for every match, since the
++                    // compute pass decides the mode again on its own graph
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.concat), pm.out);
 +                    continue;
 +                }
 +                // the one-kernel GDN conv step (gdn-conv-store.cu) reads x and the state until it writes the q / k norm outputs
@@ -4580,10 +4596,10 @@ index b0aa4006f..1ae7885a3 100644
  static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_XS, MMQ_IQ_ID_J_MID));
  static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_NL, MMQ_IQ_ID_J_MID));
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index d8ff38cf9..25dac24af 100644
+index be743ea4f..283cdcaaf 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -1573,6 +1573,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -1585,6 +1585,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t nt    = y->ne[1];
      if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !ggml_is_contiguous(w) ||
@@ -4685,10 +4701,10 @@ index 128f010bb..c1fb758e4 100644
          cur = nxt; s = sn;
      }
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index b64a16ddf..69136d25d 100644
+index f7828ad01..95e1ab382 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -788,11 +788,9 @@ static __global__ void mul_mat_vec_q(
+@@ -791,11 +791,9 @@ static __global__ void mul_mat_vec_q(
  
      constexpr int qk  = ggml_cuda_type_traits<type>::qk;
      constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -4700,7 +4716,7 @@ index b64a16ddf..69136d25d 100644
      constexpr int rows_per_cuda_block = calc_rows_per_block_override(rows_per_block, type, ncols_dst, table_id, small_k, nwarps);
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
  
-@@ -801,15 +799,7 @@ static __global__ void mul_mat_vec_q(
+@@ -804,15 +802,7 @@ static __global__ void mul_mat_vec_q(
      const     int tid = warp_size*threadIdx.y + threadIdx.x;
      const     int row0 = rows_per_cuda_block*blockIdx.x;
      const     int blocks_per_row_x = ncols_x / qk;
@@ -4716,7 +4732,7 @@ index b64a16ddf..69136d25d 100644
      const uint32_t channel_dst = blockIdx.y;
  
      uint32_t channel_x;
-@@ -817,7 +807,6 @@ static __global__ void mul_mat_vec_q(
+@@ -820,7 +810,6 @@ static __global__ void mul_mat_vec_q(
      uint32_t sample_dst;
  
      ggml_cuda_pdl_sync();
@@ -4724,7 +4740,7 @@ index b64a16ddf..69136d25d 100644
      channel_x  = ncols_dst == 1 && ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
      channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
      sample_dst = blockIdx.z;
-@@ -848,7 +837,6 @@ static __global__ void mul_mat_vec_q(
+@@ -851,7 +840,6 @@ static __global__ void mul_mat_vec_q(
          use_gate      = fusion.gate      != nullptr;
          use_bias      = fusion.x_bias    != nullptr;
          use_gate_bias = fusion.gate_bias != nullptr && use_gate;
@@ -4732,7 +4748,7 @@ index b64a16ddf..69136d25d 100644
          vgate         = fusion.gate;
          x_bias        = (const float *) fusion.x_bias;
          gate_bias     = (const float *) fusion.gate_bias;
-@@ -902,16 +890,10 @@ static __global__ void mul_mat_vec_q(
+@@ -905,16 +893,10 @@ static __global__ void mul_mat_vec_q(
                      gate_biases[j] = gate_bias[j * stride_col_dst + threadIdx.x];
                  }
              }
@@ -4750,7 +4766,7 @@ index b64a16ddf..69136d25d 100644
                  gate_scales = gate_scale[ids ? channel_x : 0];
              }
          }
-@@ -924,7 +906,6 @@ static __global__ void mul_mat_vec_q(
+@@ -927,7 +909,6 @@ static __global__ void mul_mat_vec_q(
      const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
      const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
  
@@ -4758,7 +4774,7 @@ index b64a16ddf..69136d25d 100644
      // split (token, row, kblock) items across the thread groups: the plain K-split
      // loop leaves most groups idle on short-K decode GEMMs (MoE down K=512, router
      // K=2048, qkv K=8192), wasting ~3/4 of the issue slots on RDNA4
-@@ -939,33 +920,14 @@ static __global__ void mul_mat_vec_q(
+@@ -942,33 +923,14 @@ static __global__ void mul_mat_vec_q(
  
          const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
  
@@ -4794,7 +4810,7 @@ index b64a16ddf..69136d25d 100644
      }
  
      // cross-warp combine: each warp reduces its own lanes first (deterministic
-@@ -975,40 +937,24 @@ static __global__ void mul_mat_vec_q(
+@@ -978,40 +940,24 @@ static __global__ void mul_mat_vec_q(
      __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block];
      [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block];
  
@@ -4839,7 +4855,7 @@ index b64a16ddf..69136d25d 100644
                          if constexpr (has_fusion) {
                              if (use_gate) {
                                  tmp_shared_gate[threadIdx.y-1][j][i] = tmp_gate[j][i];
-@@ -1033,33 +979,21 @@ static __global__ void mul_mat_vec_q(
+@@ -1036,33 +982,21 @@ static __global__ void mul_mat_vec_q(
          for (int i = 0; i < rows_per_cuda_block; ++i) {
  #pragma unroll
              for (int l = 0; l < nwarps-1; ++l) {
@@ -4874,7 +4890,7 @@ index b64a16ddf..69136d25d 100644
                      result_val += x_biases[j];
                      if (use_gate) {
                          float gate_value = tmp_gate[j][i];
-@@ -1067,27 +1001,13 @@ static __global__ void mul_mat_vec_q(
+@@ -1070,27 +1004,13 @@ static __global__ void mul_mat_vec_q(
                              gate_value *= gate_scales;
                          }
                          gate_value += gate_biases[j];
@@ -4904,7 +4920,7 @@ index b64a16ddf..69136d25d 100644
                              switch (active_glu) {
                                  case GGML_GLU_OP_SWIGLU:
                                      result_val *= ggml_cuda_op_silu_single(gate_value);
-@@ -1108,7 +1028,6 @@ static __global__ void mul_mat_vec_q(
+@@ -1111,7 +1031,6 @@ static __global__ void mul_mat_vec_q(
                          }
                      }
                  }
@@ -4912,7 +4928,7 @@ index b64a16ddf..69136d25d 100644
              }
              if (use_conv_input) {
                  // interleaved conv input: [state0, state1, ..., state_{cs-2}, result] per
-@@ -1129,7 +1048,6 @@ static __global__ void mul_mat_vec_q(
+@@ -1132,7 +1051,6 @@ static __global__ void mul_mat_vec_q(
      }
  
      if constexpr (!has_fusion) {
@@ -5655,10 +5671,10 @@ index 4e7cf35c3..3d034e1c0 100644
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 397d2881d..434bf7b1b 100644
+index 6494e964a..2c5535243 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -2631,6 +2631,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -2633,6 +2633,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
      ggml_tensor * top_k_kv = nullptr;
      if (qsa_sparse && mctx_cur->has_kv_pool()) {
@@ -5666,7 +5682,7 @@ index 397d2881d..434bf7b1b 100644
          if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
              top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
              ggml_build_forward_expand(gf, top_k_kv);
-@@ -2825,6 +2826,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -2827,6 +2828,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
          // enabled draft + 1), so the effective band is at least that wide; it is 1 without
          // speculation, which leaves the plain QSA_DECODE_BAND in charge.
@@ -5674,7 +5690,7 @@ index 397d2881d..434bf7b1b 100644
          if (shortcut && n_kv <= width) {
              build_qsa_store_k(mctx_hyb, cur, il);
          } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
-@@ -3466,9 +3468,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -3468,9 +3470,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  

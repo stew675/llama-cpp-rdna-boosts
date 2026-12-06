@@ -8,9 +8,14 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` -- the artifact.  sha256
-  `861400def4c93707ac98f21c286990bde16a79c88a98a93306ede477b9b54290` (the r440 cut; every earlier cut is recorded below), producing tree
-  `28161388c8b17d2605b1aba589a6fc53c6eada72` alone and `8f0f8cef9f34db5a3a0762fd833281a1a57a291a` cumulative with `0100`
-* **r440 re-cut verification (current)**: **re-cut** at the **r440** default tree
+  `6f40252f3523da00c0d5a4113f6432833fbafcecc734f70028a26c0d8cdef405` (the r441 cut; every earlier cut is recorded below), producing tree
+  `b76a1069dfb1349857e3582b3c897dd2e79923fa` alone and `ad553062aa61857e0181b7eed9dc73b04cc8ce9b` cumulative with `0100`
+* **r441 re-cut verification (current)**: **re-cut** at the **r441** default tree
+  `d16de8fcad995e9dd44dc0bc9145166848aeaae6` (default tip `e2abacd0e`, base `81a22ceb7`) because the default tree moved with the
+  PR #437 promotion.  The artifact's own hunks are unchanged (it applies strictly; only `index`/hunk offsets moved) and
+  `scripts/validate-set.sh` check 8 re-derived both producing trees: `b76a1069dfb1349857e3582b3c897dd2e79923fa` alone,
+  `ad553062aa61857e0181b7eed9dc73b04cc8ce9b` cumulative with `0100`.
+* **r440 re-cut verification**: **re-cut** at the **r440** default tree
   `91d350c750351502ee5735b09092c3c433f2c0b5` (default tip `0d2629cb7`, base `81a22ceb7`) because the default tree moved with the
   issue #440 fix.  The artifact's own hunks are unchanged and it applies strictly: producing tree
   `28161388c8b17d2605b1aba589a6fc53c6eada72` alone, `8f0f8cef9f34db5a3a0762fd833281a1a57a291a` cumulative with `0100`.

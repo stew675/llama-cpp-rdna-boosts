@@ -1,5 +1,15 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**r441** (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`d16de8fcad995e9dd44dc0bc9145166848aeaae6`, default tip `e2abacd0e`, base `81a22ceb7`): **re-cut** on the
+PR #437 promotion tree.  This artifact patches `ggml/src/ggml-cuda/ggml-cuda.cu` and
+`ggml/src/ggml-backend-impl.h`, and r441 amends the former (the HC_MIX `supports_op` arm and the
+`graph_optimize` alloc-dep loop), so the cut is a re-cut in the same sense as r436's: the artifact's own
+hunks are unchanged, its `-3` application needed no merge, and `scripts/validate-set.sh` check 8 re-derived
+the trees.  sha256 `56943339815edb6181c427b338191f63c1c2ccb54c289fa9af74a4066a46d996`; producing tree
+`41be250a923aa77fa67e2b5376c6faf901ede5bd` alone and `ad553062aa61857e0181b7eed9dc73b04cc8ce9b`
+cumulative with `0101`.
+
 **r440** (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `91d350c750351502ee5735b09092c3c433f2c0b5`, default tip `0d2629cb7`, base `81a22ceb7`): **re-cut** on the tree of the issue #440 fix (which does
 not touch a file this artifact patches, so its own hunks are unchanged and the cut is a parent/tree re-cut).  sha256

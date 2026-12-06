@@ -1,0 +1,199 @@
+From bdd7a31e094ef19f58b0d297f17f69154431a207 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Fri, 4 Dec 2026 12:22:03 -0800
+Subject: [PATCH 2/4] ggml-cuda: PLE conv fusion reads its window from the
+ concat when the state update overwrites the state; decode too
+
+The fused PLE depthwise conv (CONCAT(state, x^T) -> 4 dilated taps -> SILU, qwen4exp) never matched on Qwen4-35B-A3B:
+the graph's conv-state update CPY writes the state buffer before the first tap, and ple_conv_check declined (the
+kernel read the old history from `state`).  When that is the only hazard (the x root still declines), the match is
+now `from_concat`: the tail writer fills the whole concat at the CONCAT node (the unfused CONCAT's values), before the
+state CPY in graph order, and the conv kernel (FROM_CC) reads its window from the concat, with the same zero bound
+past T + H.  Same per-element arithmetic (ple_mul_rn / ple_add_rn, silu): bit-identical.  The allocator hook keeps the
+concat alive until the conv output is written, for every match (the compute pass decides the mode on its own graph).
+GGML_CUDA_PLE_CONV_FROM_CONCAT=0: decline as before.  The conv weight may be F16, BF16 or F32 (BF16 added: the
+unfused chain's BF16 -> F32 cast and the kernel's load are the same exact widening).
+
+The T >= 256 limit (prefill only) had no correctness reason (the window's zero guard covers T < H + 1); the shortest
+ubatch is now GGML_CUDA_PLE_CONV_MIN_T, default 1, so decode takes the fusion too.  It widens only this pattern
+(H 9, four tap CONTs, one sequence: qwen4exp PLE graphs, Flash-Next decode included).  The rs_replay verify graph
+stores a view of x, not of the concat, and keeps declining.
+
+7900 XTX, Qwen4-35B-A3B UD-Q4_K_XL, same binary:
+- greedy shas identical with conv fusion off / default / min T 1: 2K and 30K prompts, short prompt plain and MTP-2,
+  raw 9-token and 1-token prompts; 0 faults.
+- decode launches/token 850 -> 831 (min T 256 -> 1); tg128 117.77 -> 118.68 (+0.8 %, 4 of 4 pairs);
+  pp512 from_concat off -> on 1839 -> 1924 (noisy, +-6..95).
+- BF16 conv weight (Qwen4-35B-A3B Q4_K_M): shas identical to the declining binary (2K / 30K, short, 9- and 1-token
+  prompts); launches/token 854 -> 835; tg128 122.7 -> 123.8 (+0.9 %, 4 of 4 pairs), server decode 130.6 -> 133.7.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu |  3 ++
+ ggml/src/ggml-cuda/ple-conv.cu  | 60 +++++++++++++++++++++++++++------
+ ggml/src/ggml-cuda/ple-conv.cuh |  3 ++
+ 3 files changed, 56 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 97ab65ea1..8b55a30e2 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -12416,6 +12416,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.x), pm.out);
+                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.state), pm.out);
+                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.w), pm.out);
++                    // from_concat reads the concat until out is written; registered for every match, since the
++                    // compute pass decides the mode again on its own graph
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(pm.concat), pm.out);
+                     continue;
+                 }
+                 // the one-kernel GDN conv step (gdn-conv-store.cu) reads x and the state until it writes the q / k norm outputs
+diff --git a/ggml/src/ggml-cuda/ple-conv.cu b/ggml/src/ggml-cuda/ple-conv.cu
+index a581e9eb2..f4bc7d307 100644
+--- a/ggml/src/ggml-cuda/ple-conv.cu
++++ b/ggml/src/ggml-cuda/ple-conv.cu
+@@ -31,9 +31,12 @@ static __global__ void ple_concat_tail(const float * __restrict__ state, const f
+     out[(size_t) c * row_stride + j] = (j < H) ? state[c * H + j] : x[(size_t) (j - H) * C + c];
+ }
+ 
+-template <int K, int DIL, int TT, typename W>
++// FROM_CC: the window comes from the concat ([T+H, C], row stride cc_rs), whose H head columns are the old state and the
++// rest x; the bound past T+H reads +0.0 as the state / x form does
++template <int K, int DIL, int TT, typename W, bool FROM_CC = false>
+ static __global__ void __launch_bounds__(256) ple_conv_kernel(const float * __restrict__ state, const float * __restrict__ x,
+-        const W * __restrict__ w, float * __restrict__ y, const int C, const int T) {
++        const W * __restrict__ w, float * __restrict__ y, const int C, const int T,
++        const float * __restrict__ cc = nullptr, const int cc_rs = 0) {
+     constexpr int H = (K - 1) * DIL, WIN = H + 1;
+     const int c = blockIdx.x * 256 + threadIdx.x, t0 = blockIdx.y * TT;
+     if (c >= C) return;
+@@ -41,7 +44,13 @@ static __global__ void __launch_bounds__(256) ple_conv_kernel(const float * __re
+ #pragma unroll
+     for (int k = 0; k < K; ++k) wr[k] = ggml_cuda_cast<float>(w[c * K + k]);
+     float win[WIN];
+-    auto ld = [&](int jp) -> float { return (jp < H) ? state[c * H + jp] : ((jp - H) < T ? x[(size_t) (jp - H) * C + c] : 0.0f); };
++    auto ld = [&](int jp) -> float {
++        if constexpr (FROM_CC) {
++            return jp < H + T ? cc[(size_t) c * cc_rs + jp] : 0.0f;
++        } else {
++            return (jp < H) ? state[c * H + jp] : ((jp - H) < T ? x[(size_t) (jp - H) * C + c] : 0.0f);
++        }
++    };
+ #pragma unroll
+     for (int k = 0; k < WIN; ++k) win[k] = ld(t0 + k);
+     const int tend = min(T, t0 + TT);
+@@ -56,8 +65,15 @@ static __global__ void __launch_bounds__(256) ple_conv_kernel(const float * __re
+     }
+ }
+ 
++// shortest ubatch the fused conv takes (GGML_CUDA_PLE_CONV_MIN_T, default 1: decode too; 256 = the r424 prefill-only
++// limit, which had no correctness reason: the zero guard of the window covers T < H + 1)
++static int64_t ple_conv_min_t() {
++    static const int64_t v = [] { const char * e = getenv("GGML_CUDA_PLE_CONV_MIN_T"); return e ? (int64_t) std::max(1, std::atoi(e)) : (int64_t) 1; }();
++    return v;
++}
+ static bool ple_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m) {
+     if (!ple_conv_enabled() || i < 0 || i + 2 >= cgraph->n_nodes) return false;
++    bool from_concat = false;
+     const ggml_tensor * cc = cgraph->nodes[i];
+     if ((cc->flags & GGML_TENSOR_FLAG_OUTPUT) || cc->op != GGML_OP_CONCAT || cc->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cc, 0) != 0) return false;
+     const ggml_tensor * st = cc->src[0]; const ggml_tensor * tr = cc->src[1];
+@@ -72,7 +88,7 @@ static bool ple_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv
+     const int64_t C = C0, T = T0, H = st->ne[0];
+     if (H != 9 || st->ne[1] != C || st->ne[2] != 1 || !ggml_is_contiguous(st)) return false;
+     if (tr->ne[0] != T || tr->ne[1] != C || tr->view_offs != 0) return false;
+-    if (cc->ne[0] != T + H || cc->ne[1] != C || cc->ne[2] != 1 || !ggml_is_contiguous(cc) || T < 256 || C % 256 != 0) return false;
++    if (cc->ne[0] != T + H || cc->ne[1] != C || cc->ne[2] != 1 || !ggml_is_contiguous(cc) || T < ple_conv_min_t() || C % 256 != 0) return false;
+     if (cgraph->nodes[i + 1]->op != GGML_OP_VIEW || cgraph->nodes[i + 1]->view_src != cc) return false;
+     int64_t tail_from = T + H; int first_tap = -1, ntaps = 0; const ggml_tensor * wroot = nullptr; const ggml_tensor * chain = nullptr; int silu = -1;
+     const ggml_tensor * tap_out[4] = {nullptr,nullptr,nullptr,nullptr};
+@@ -109,7 +125,7 @@ static bool ple_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv
+             if (!src || src->op != GGML_OP_CONT) return false;
+             const ggml_tensor * wv = src->src[0]; if (!wv || wv->op != GGML_OP_VIEW || !wv->view_src) return false;
+             const ggml_tensor * W = wv->view_src;
+-            if ((W->type != GGML_TYPE_F16 && W->type != GGML_TYPE_F32) || W->ne[0] != 4 || W->ne[1] != C || !ggml_is_contiguous(W)) return false;
++            if ((W->type != GGML_TYPE_F16 && W->type != GGML_TYPE_BF16 && W->type != GGML_TYPE_F32) || W->ne[0] != 4 || W->ne[1] != C || !ggml_is_contiguous(W)) return false;
+             if (wv->view_offs != (size_t) k * ggml_type_size(W->type) || wv->nb[1] != W->nb[1]) return false;
+             if (wroot && wroot != W) return false; wroot = W;
+             if (k == 0) chain = t; else { /* add comes next */ }
+@@ -135,7 +151,14 @@ static bool ple_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv
+         if (reads_concat && std::find(allowed_views.begin(), allowed_views.end(), t) == allowed_views.end()) return false;
+         if (n < first_tap && t->op == GGML_OP_CPY && t->src[1]) {
+             const auto * dst = t->src[1]->view_src ? t->src[1]->view_src : t->src[1];
+-            if (dst == (x->view_src ? x->view_src : x) || dst == (st->view_src ? st->view_src : st)) return false;
++            if (dst == (x->view_src ? x->view_src : x)) return false;
++            // the state update writes the state the kernel would read: read the window from the concat instead
++            // (GGML_CUDA_PLE_CONV_FROM_CONCAT=0: decline as before)
++            if (dst == (st->view_src ? st->view_src : st)) {
++                static const bool cc_on = [] { const char * e = getenv("GGML_CUDA_PLE_CONV_FROM_CONCAT"); return !e || std::atoi(e); }();
++                if (!cc_on) return false;
++                from_concat = true;
++            }
+         }
+         if (n >= first_tap && n <= silu && t->op == GGML_OP_CPY && std::find(casts.begin(), casts.end(), t) == casts.end()) return false;
+     }
+@@ -163,7 +186,7 @@ static bool ple_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv
+     }
+     if (!ggml_can_fuse_subgraph_ext(cgraph, indices.data(), (int) indices.size(), ops.data(), outputs.data(), (int) outputs.size())) return false;
+     m.concat_idx = i; m.first_tap_idx = first_tap; m.silu_idx = silu; m.x = x; m.state = st; m.concat = cc; m.w = wroot; m.out = cgraph->nodes[silu];
+-    m.C = C; m.T = T; m.H = H; m.K = 4; m.dil = 3; m.tail_from = tail_from;
++    m.C = C; m.T = T; m.H = H; m.K = 4; m.dil = 3; m.tail_from = tail_from; m.from_concat = from_concat;
+     return true;
+ }
+ bool ggml_cuda_ple_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m) { return ple_conv_check(cgraph, i, m); }
+@@ -176,10 +199,11 @@ bool ggml_cuda_ple_conv_match_at_tap(const ggml_cgraph * cgraph, int i, ggml_cud
+     return false;
+ }
+ void ggml_cuda_ple_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_conv_match & m) {
+-    const int ncols = (int) (m.T + m.H - m.tail_from); if (ncols <= 0) return;
++    const int tail_from = m.from_concat ? 0 : (int) m.tail_from;   // from_concat: the whole concat, the conv reads it
++    const int ncols = (int) (m.T + m.H - tail_from); if (ncols <= 0) return;
+     const int64_t n = m.C * ncols;
+     ple_concat_tail<<<(unsigned) ((n + 255) / 256), 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
+-        (float *) m.concat->data, (int) m.C, (int) m.T, (int) m.H, (int) m.tail_from, (int) (m.concat->nb[1] / sizeof(float)));
++        (float *) m.concat->data, (int) m.C, (int) m.T, (int) m.H, tail_from, (int) (m.concat->nb[1] / sizeof(float)));
+     CUDA_CHECK(cudaGetLastError());
+ }
+ void ggml_cuda_ple_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_conv_match & m) {
+@@ -187,9 +211,25 @@ void ggml_cuda_ple_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
+     if (dbg) { fprintf(stderr, "PLE_CONV_DIRECT C=%lld T=%lld H=%lld K=%lld dil=%lld tail_from=%lld\n", (long long) m.C, (long long) m.T, (long long) m.H, (long long) m.K, (long long) m.dil, (long long) m.tail_from); dbg = false; }
+     constexpr int TT = 128;
+     dim3 grid((unsigned) (m.C / 256), (unsigned) ((m.T + TT - 1) / TT));
+-    if (m.w->type == GGML_TYPE_F32) {
++    if (m.from_concat) {
++        const float * cc = (const float *) m.concat->data;
++        const int     rs = (int) (m.concat->nb[1] / sizeof(float));
++        if (m.w->type == GGML_TYPE_F32) {
++            ple_conv_kernel<4, 3, TT, float, true><<<grid, 256, 0, ctx.stream()>>>(nullptr, nullptr,
++                (const float *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T, cc, rs);
++        } else if (m.w->type == GGML_TYPE_BF16) {
++            ple_conv_kernel<4, 3, TT, nv_bfloat16, true><<<grid, 256, 0, ctx.stream()>>>(nullptr, nullptr,
++                (const nv_bfloat16 *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T, cc, rs);
++        } else {
++            ple_conv_kernel<4, 3, TT, half, true><<<grid, 256, 0, ctx.stream()>>>(nullptr, nullptr,
++                (const half *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T, cc, rs);
++        }
++    } else if (m.w->type == GGML_TYPE_F32) {
+         ple_conv_kernel<4, 3, TT, float><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
+             (const float *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T);
++    } else if (m.w->type == GGML_TYPE_BF16) {
++        ple_conv_kernel<4, 3, TT, nv_bfloat16><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
++            (const nv_bfloat16 *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T);
+     } else {
+         ple_conv_kernel<4, 3, TT, half><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
+             (const half *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T);
+diff --git a/ggml/src/ggml-cuda/ple-conv.cuh b/ggml/src/ggml-cuda/ple-conv.cuh
+index 8657183eb..f188a78f9 100644
+--- a/ggml/src/ggml-cuda/ple-conv.cuh
++++ b/ggml/src/ggml-cuda/ple-conv.cuh
+@@ -8,6 +8,9 @@ struct ggml_cuda_ple_conv_match {
+     const ggml_tensor * w = nullptr;
+     ggml_tensor * out = nullptr;           // silu output [C, T]
+     int64_t C = 0, T = 0, H = 0, K = 0, dil = 0, tail_from = 0;
++    // the graph's conv-state update overwrites `state` before the first tap: the tail writer fills the whole concat and
++    // the conv reads its window from the concat (the same values)
++    bool from_concat = false;
+     int starts[8] = {0};
+ };
+ bool ggml_cuda_ple_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m);
+-- 
+2.53.0
+

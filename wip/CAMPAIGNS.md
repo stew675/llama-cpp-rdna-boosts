@@ -1,3 +1,20 @@
+> **PROMOTED (r441, 2026-12-06): contributor PR #437 (`@briansp2020`) became amendments to blocks `0010`, `0012`, `0011`
+> and `0016`** — four bit-identical Qwen4-35B-A3B decode items: the BF16 hc mixer's low rank-**256** admission
+> (`GGML_OP_HC_MIX`, `up=bf16-lowrank256` in the census), the PLE conv reading its window from the CONCAT with decode
+> taking the fold (`GGML_CUDA_PLE_CONV_FROM_CONCAT`, `GGML_CUDA_PLE_CONV_MIN_T`), the shared-expert gate recomputed
+> inside the `HC_COMBINE` + `HC_MIX` that reads its ADD (`GGML_CUDA_FUSE_HC_SHEXP_GATE`, `GGML_CUDA_HC_SHEXP_LOG`), and
+> the merged `ssm_beta_alpha` gate/beta fold (`GGML_CUDA_FUSE_GATE_BETA_MERGED`, `GGML_CUDA_GDN_EPI_LOG`).  Verified
+> byte-identical in text and prefill logits on three model classes (Qwen4 Q8_0, a rank-256 all-BF16-hc requant and a
+> merged-BF16-`ssm_beta_alpha` requant), `-0.000000` mean KLD at `--ub 1/4/8` with each max at that model's own
+> run-to-run floor, and the delivery default's text unmoved on gfx1200/gfx1100/gfx1151 (the r432 anchors).  Wins:
+> Qwen4 Q8_0 +3.1 % tg128 (3x gfx1201 `-sm tensor`), the all-BF16-hc class +14.3 % (3x gfx1201) and +25.0 % (one
+> gfx1100 card, `-ncmoe 24`), Flash-Next rank 320 flat.  The PR's `wip/qwen4-decode-r434/` record moved WHOLE to
+> [`../archive/work/qwen4-decode-r434/`](../archive/work/qwen4-decode-r434/README.md) with its own PR banner; it is not
+> kept here as a stub.  Knobs and censuses: `DIAGNOSTIC.md` §45.  Gates: `gate-ple-conv.sh` (gate 57), the new arms of
+> `gate-hc-fusions.sh` (both hc classes, the shared-expert section) and `gate-gdn-epi.sh` (its `merged` arm),
+> `gate-lora-fusion.sh`, `gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh`, `test-fusion-gate-beta-multiseq`,
+> `check-shlib-symbols.sh`, `gate-optional-build.sh` and `validate-set.sh`.
+
 > **PROMOTED (r437, 2026-12-05): `gdn-replay-decode-r434/` became amendments to blocks `0012`, `0011` and `0001`** —
 > contributor PR #436 (`@briansp2020`): the GDN conv fold takes the r417 replay CONCAT form, the direct conv takes
 > `x` as a row view of a merged qkv+z projection (qwen4exp), and up to four consecutive F32 `GET_ROWS` on one index
