@@ -1,5 +1,12 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**r439** (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
+`5ac23338dd11fdef48c7867999fb1c7ae661235a`, default tip `5d8bba0a4`, base `81a22ceb7`): **re-cut** against
+the re-attributed default tree (`TODO` #422's rung repair); the artifact's hunks are unchanged and only the
+`index`/parent ids moved.  sha256 `9f167eadba5bbf75aeb368a9f37ce0947d759fbfc3b2ced3c1f2655b7023d9d2`; producing tree
+`bf7a5ada20e51bacc14e4675bbe4b0726bf1d060` alone (unchanged) and
+`08d083dfda9075c7ce3593a1ce1094fac1c0d1b9` cumulative with `0101` (unchanged).
+
 **Optional artifact, not part of the delivery.  Optional block `0100`; RE-PORTED onto `r431` (2026-12-04).**
 r436 (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `b73d481023f1d3c9166913c0ab6c2bec7bb2136c`, default tip `195580514`, base `81a22ceb7`): **re-cut**, because r436

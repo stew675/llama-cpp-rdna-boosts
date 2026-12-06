@@ -8,8 +8,8 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` — the artifact.  sha256
-  `6f5110238777343d5bf8bdfecffb2296d4e8d81a787c85cee6a1251ffa15b344` (the current cut; every earlier cut is
-  recorded below)
+  `7fb924676706030a6021b232edf6cf0ab8107969d536c05b3069bbce06f4ce66` (the r439 cut; every earlier cut is recorded below), producing tree
+  `e5247558343d08ecce4ad08f2adbdfe1a5022d69` alone and `08d083dfda9075c7ce3593a1ce1094fac1c0d1b9` cumulative with `0100`
 * **r436 re-cut verification (current)**: **re-cut** at the **r436** default tree
   `b73d481023f1d3c9166913c0ab6c2bec7bb2136c` (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default
   tip `195580514`, base `81a22ceb7`) because the delivery amended `ggml/src/ggml-cuda/ggml-cuda.cu`'s device iface
