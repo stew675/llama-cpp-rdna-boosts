@@ -69,8 +69,15 @@
 #   --ppl FILE        LLAMA_PPL      default ~/llama.cpp/build-rocm/bin/llama-perplexity (the canonical
 #                                    ~/bin/build-llama-rocm tree)
 #   --ctx N           CTX            default 512
-#   --chunks N        CHUNKS         default 40
-#   --ub N            UB             pass `-ub N` (default: the tool's own ubatch, i.e. moot)
+#   --chunks N        CHUNKS         default 40 (or the scaled value below when it applies)
+#   --ub N            UB             pass `-ub N` (default: the tool's own ubatch, i.e. moot).
+#                                    A chunk of CTX tokens costs ceil(CTX/UB) FORWARD PASSES, so a small ubatch
+#                                    multiplies the wall clock: `--ub 1 --chunks 40` at CTX 512 is 20 480 passes
+#                                    (an hour on a 26B model) where the canonical point is 40.  Unless
+#                                    `--chunks`/CHUNKS is given explicitly, a `--ub` below 8 scales CHUNKS down
+#                                    to <= UB_PASS_BUDGET passes (default 2048) and tags the base file `-ch<N>`;
+#                                    the scored-token count therefore shrinks with the ubatch, and the header,
+#                                    the `.meta` and the verdict print the count that was used.
 #                                    A non-default ubatch gets its own base file, because the
 #                                    captured-graph band (`-ub 8`/`-ub 1`) is where a
 #                                    scheduler/upload defect shows up and its logits differ.
@@ -146,8 +153,12 @@ LLAMA_PPL="${LLAMA_PPL:-$HOME/llama.cpp/build-rocm/bin/llama-perplexity}"
 CORPUS="${CORPUS:-/llm/models/wikitext-2-raw/wiki.test.raw}"
 BASE_DIR="${BASE_DIR:-$HOME/.cache/rdna-boosts/gates}"
 CTX="${CTX:-512}"
+CHUNKS_ENV="${CHUNKS:-}"          # captured BEFORE the default: env-passed CHUNKS is explicit
 CHUNKS="${CHUNKS:-40}"
+CHUNKS_EXPLICIT=0
+[ -n "$CHUNKS_ENV" ] && CHUNKS_EXPLICIT=1
 UB="${UB:-}"
+UB_PASS_BUDGET="${UB_PASS_BUDGET:-2048}"
 NGL="${NGL:-99}"
 FA="${FA:-on}"
 KV="${KV:-f16}"
@@ -184,7 +195,7 @@ while [ $# -gt 0 ]; do
         --corpus)               CORPUS="$2"; shift 2 ;;
         --ppl)                  LLAMA_PPL="$2"; shift 2 ;;
         --ctx)                  CTX="$2"; shift 2 ;;
-        --chunks)               CHUNKS="$2"; shift 2 ;;
+        --chunks)               CHUNKS="$2"; CHUNKS_EXPLICIT=1; shift 2 ;;
         --ub)                   UB="$2"; shift 2 ;;
         --ngl)                  NGL="$2"; shift 2 ;;
         --fa)                   FA="$2"; shift 2 ;;
@@ -214,6 +225,28 @@ done
 
 fail() { echo "FAIL: $*" >&2; KEEP=1; exit 1; }
 die()  { echo "ERROR: $*" >&2; exit 2; }
+
+# ---------------------------------------------------------------------------
+# the ubatch cost guard (release-time, measured)
+# ---------------------------------------------------------------------------
+# A perplexity chunk of CTX tokens runs ceil(CTX/UB) forward passes, so the ub-1 arm of a release gate at the
+# canonical 40 chunks is 40 x 512 = 20 480 single-token passes -- on a 26B Q8_0 model that is over an hour per
+# arm, i.e. the longest single step of a release cycle, and it is a DEFAULT, not a requirement: the point's job
+# is a KLD comparison, and 4 chunks still score 2 048 tokens.  So an explicit `--chunks`/CHUNKS always wins;
+# otherwise a `--ub` below 8 shrinks CHUNKS to <= UB_PASS_BUDGET passes, and the base file carries `-ch<N>` so a
+# scaled point can never be compared against a base recorded at another chunk count (the compatibility check
+# compares `chunks` too, which is what makes the tag honest rather than decorative).
+CHUNKS_SCALED=0
+if [ -n "$UB" ] && [ "$CHUNKS_EXPLICIT" -eq 0 ] && [ "$UB" -lt 8 ] && [ "$UB" -ge 1 ]; then
+    passes_per_chunk=$(( (CTX + UB - 1) / UB ))
+    want=$(( UB_PASS_BUDGET / passes_per_chunk ))
+    [ "$want" -lt 1 ] && want=1
+    if [ "$want" -lt "$CHUNKS" ]; then
+        echo "==> chunks: $CHUNKS -> $want (--ub $UB costs $passes_per_chunk forward pass(es) per chunk;"
+        echo "            budget $UB_PASS_BUDGET passes = $(( want * CTX )) scored tokens; pass --chunks to override)"
+        CHUNKS="$want"; CHUNKS_SCALED=1
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # prerequisites
@@ -360,7 +393,11 @@ if [ -z "$BASE" ]; then
         dev_tag="-dev$(printf '%s' "$DEVICE" | tr ',' '-')"
         sm_tag="-sm${SM:-layer}"
     fi
-    stem="prefill-logit-${ARCH}-${MODEL_STEM}${fs_tag}${kv_tag}${xt_tag}${pin_tag}${dev_tag}${sm_tag}${UB:+-ub${UB}}"
+    # a scaled (or explicitly non-canonical) chunk count is part of the POINT: its base file is tagged `-ch<N>`
+    # so it can never be silently compared against a base recorded at another chunk count
+    ch_tag=""
+    [ "$CHUNKS" != "40" ] && ch_tag="-ch${CHUNKS}"
+    stem="prefill-logit-${ARCH}-${MODEL_STEM}${fs_tag}${kv_tag}${xt_tag}${pin_tag}${dev_tag}${sm_tag}${UB:+-ub${UB}}${ch_tag}"
     # The ROCm LINE is part of the POINT: the low bits of every prefill kernel move with the toolchain, so a
     # cross-line compare is refused below.  The file NAME therefore carries the line (2026-11-22), which is what
     # makes "record one base per ROCm line" possible at all: before this, `--record` on a second line silently
@@ -424,6 +461,7 @@ echo "    ppl=$LLAMA_PPL"
 echo "    model=$MODEL"
 echo "    corpus=$CORPUS  (sha256=${CORPUS_SHA:0:16}...)"
 echo "    arch=$ARCH  device=$DEVICE  ctx=$CTX chunks=$CHUNKS fa=$FA kv=$KV ngl=$NGL threads=$THREADS${PPL_EXTRA:+  extra='$PPL_EXTRA'}${PINS:+  pin='$PINS'}"
+[ -n "$UB" ] && echo "    forward passes: $CHUNKS chunks x $(( (CTX + UB - 1) / UB )) = $(( CHUNKS * ((CTX + UB - 1) / UB) )) (scored tokens $(( CHUNKS * CTX )))"
 echo "    base=$BASE$( [ -f "$META" ] && { r="$(sed -n 's/^rocm=//p' "$META" | head -1)"; [ -n "$r" ] && printf '  (recorded with ROCm %s)' "$r"; } )"
 if [ -n "${line_tag:-}" ] && [ "${BASE##*/}" = "${BASE_LEGACY##*/}" ]; then
     echo "    base name: legacy (no ROCm line in it); its metadata matches this build's line '$line_tag'"

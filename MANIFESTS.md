@@ -1405,6 +1405,46 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     Record: `WORKLOG.md` 261206.004, `INVARIANTS.md` r441, `DIAGNOSTIC.md` §45, `patches/README.md` blocks
     `0010`/`0011`/`0012`/`0016`.
 
+## Release cycle: order, concurrency and cost
+
+The release ladder is one pass of the gates above on **one** tree.  Three rules keep it from growing into the
+2-hour cycle it had become (measured 2026-12-06, gfx1201 3x R9700, a decode-sized change):
+
+1. **Only the DEFAULT tree owes the ladder, and only once.**  The optional artifacts (gate 47) are a *different,
+   unsupported* configuration: their obligation is **one BUILD** of the cumulative tree, never a second ladder.
+   Gate 47 is model-free and uses its own build dir (`build-rocm-optional`), so it belongs **beside** the
+   text/mechanism arms -- never beside a timing arm (a build saturates the cores).  A full re-gate of the optional
+   tree is not a delivery requirement and must not be added "for symmetry".
+2. **A small ubatch costs a forward pass per token, so the prefill-logit points are chunk-budgeted.**
+   `gate-prefill-logits.sh` scales `--chunks` for any `--ub < 8` to `UB_PASS_BUDGET` (default 2048) passes and tags
+   the base `-ch<N>`; an explicit `--chunks`/CHUNKS still wins.  Measured on Gemma4-26B-A4B Q8_0, 3 devices
+   `-sm layer`: `--ub 1 --chunks 40` is 20 480 passes = **8m09s for one record+self-compare arm**, and it is a
+   default, not a requirement -- the point exists for a KLD comparison, and 4 chunks still score 2 048 tokens
+   (`-0.000000`); the guarded form is **13-35 s**.  Never hand-write the 40-chunk ub-1 point into a release.
+3. **Fork refresh = re-cut + tree/tip check + push.**  `--build --gates` is for a refresh that is the **first**
+   build of that tree; when the release tree was already built (`all`) and gated on the primary box in the same
+   cycle (the scratch-tree flow: `scripts/scratch-tree.sh` at the release content), the refresh owes the re-cut,
+   the `.tree`/`.tip` equality and the push, and the record says which box built which tree.  A second cold build
+   at a different path is a cache-cold rebuild of identical content and adds nothing to the claim.
+
+**Order** (what a release agent should do, cheapest and most parallel first):
+
+| step | what | may run beside |
+|---|---|---|
+| 1 | `validate-set.sh` + the optional re-cuts (CPU: tarball apply, checksums, file-set reconciliation, closure, credit) | anything |
+| 2 | build the default tree (`all`), or reuse the scratch tree if its content matches the cut | -- |
+| 3 | `check-gen-docs.sh`, `check-shlib-symbols.sh`, `check-windows-portability.sh`, `check-windows-paths.sh` | 1 |
+| 4 | **gate 47** (`gate-optional-build.sh`) -- a BUILD only | 5's *text/mechanism* arms (never its timing arms) |
+| 5 | the change's gates: text/mechanism arms (each row of "Pick the gate"), then the **exclusive** timing arms (`llama-bench` interleaved rounds, `llama-batched-bench -npl 1,4,8`, server t/s) | 4 for the text half |
+| 6 | prefill-logit points (canonical, then any `--ub` points -- budgeted, see rule 2) | 5's text arms |
+| 7 | docs (`WORKLOG.md`, `patches/README.md`, `INVARIANTS.md`, `ENVIRONMENT.md`/`DIAGNOSTIC.md`), `release.json`, commit, tag, push | 6 |
+| 8 | `fork-refresh.sh --push` (rule 3) | -- |
+| 9 | the worker watcher publishes the images; verify they RESOLVE (`build-containers.sh --verify-only`) | -- |
+
+A decode-sized change on this box is ~35-45 min of wall clock with the rules above, against 2 h without them
+(the four hours spent on r441's assessment are the *review*, not the cycle: four model classes, requants it did
+not need, and one un-budgeted ub-1 point that ran 8 minutes for a number the canonical point already gave).
+
 ## Verification per block
 
 The per-block command is a *targeted* check for a block's own surface; the release gates above still run

@@ -19,6 +19,30 @@ otherwise look its day up in the index.
 
 
 
+## 261206.005 -- release cycle: the ubatch cost guard, the one-build rule for gate 47, and the ordering contract (no release cut)
+
+**Tooling only; no block, no tag.**  r441's cycle took ~2 h of wall clock after the "go", and two of those hours
+were avoidable in kind, not in degree:
+
+1. **`gate-prefill-logits.sh` gains a ubatch cost guard.**  A perplexity chunk of `CTX` tokens runs `ceil(CTX/UB)`
+   forward passes, so the ub-1 release point at the canonical 40 chunks is **20 480 single-token passes** -- measured
+   **8m09s for one record+self-compare arm** (Gemma4-26B-A4B Q8_0, 3 devices `-sm layer`), and it was a *default*.
+   Unless `--chunks`/CHUNKS is given explicitly, any `--ub < 8` now scales `CHUNKS` to `UB_PASS_BUDGET` (default
+   2048) passes, tags the base `-ch<N>` (so a scaled point can never be compared against a 40-chunk base -- the
+   compatibility check compares `chunks` too), and prints the pass count in the header.  Validated: 4B Q8_0
+   `--ub 1` now reads `chunks 40 -> 4`, base `…-ub1-ch4…`, 2 048 scored tokens, mean KLD `-0.000001`, 13 s;
+   `--chunks 1` and an explicit chunk count are unchanged (`1 chunks x 512 = 512`, 35 s).
+2. **`MANIFESTS.md` -> "Release cycle: order, concurrency and cost"** (new): only the DEFAULT tree owes the ladder
+   and only once; **gate 47 is one BUILD, never a second ladder** (model-free, own build dir -> run it beside the
+   text/mechanism arms, never beside a timing arm); the fork refresh owes the re-cut + `.tree`/`.tip` equality +
+   push, with `--build --gates` only when it is the *first* build of that tree; and a 9-step order table with the
+   parallelism each step allows.  `AGENTS.md` gets the summary, the gate-47 wording in its optional-artifact row
+   ("one BUILD, never a second gate ladder"), and a pointer to the section.
+
+Recorded so the next cycle can be judged against it: a decode-sized release should be **~35-45 min** on this box
+with that order.  The r441 assessment itself (four patches, three model classes, three arches, requants) is a
+*review* cost and is not part of the cycle -- but the ub-1 point it ran was, and that is what the guard removes.
+
 ## 261206.004 (r441) -- release **v18-81a22ceb7-r441**: contributor PR #437 promoted into blocks `0010` / `0012` / `0011` / `0016` -- four bit-identical Qwen4-35B-A3B decode folds
 
 **Default tip `e2abacd0e`, default tree `d16de8fcad995e9dd44dc0bc9145166848aeaae6`**, base unchanged (`81a22ceb7`,

@@ -471,6 +471,16 @@ needs no all-reduce, so the bare gate would pass a broken arm.
 It requires mean KLD <= 0.005 and same-top-p >= 98 % (per ROCm line: a base recorded on another line is
 refused). Protocol: `benchmarks/prefill-logit-methodology.md`.
 
+### Release order (and where the time goes)
+
+`MANIFESTS.md` → **Release cycle: order, concurrency and cost** is the contract: `validate-set.sh` + the optional
+re-cuts are CPU-only and go first; gate 47 is **one build** (never a second ladder) and runs beside the text arms;
+the timing arms (`llama-bench`, `llama-batched-bench`, server t/s) are exclusive; the prefill-logit points are
+chunk-budgeted (`--ub 1` scales to 2 048 passes and tags the base `-ch<N>` — an un-budgeted ub-1 point at 40 chunks
+is 8+ min for a number the canonical point already gives); and `fork-refresh.sh --build --gates` is only for a
+refresh that is the *first* build of that tree.  A decode-sized release is ~35-45 min on this box with that order;
+it was 2 h because the steps were serialised and one ub-1 point was left at its default.
+
 ### Pick the gate for what you changed
 
 `MANIFESTS.md` → *Release gates* is the contract (all of it is mandatory for a release, and it says which
@@ -542,7 +552,7 @@ tier runs what); this table is the quick answer for a change in flight.
 | the delivery set itself (any regenerated patch) | `scripts/validate-set.sh` |
 | **this repo's own records and reference docs only** (`WORKLOG.md`, `archive/worklog/`, `TODO.md`, `INVARIANTS.md`, `GREEDY-PURITY.md`, `ENVIRONMENT.md`, `DIAGNOSTIC.md`, `benchmarks/`, `archive/docs/`, `archive/work/`, `wip/` prose, `README.md`, `CONTAINERS.md`, `NOTICE`) | **none** — no patch is touched and nothing is built, so neither the coherence gate nor `scripts/validate-set.sh` is owed (the exemption and its boundary are stated in *Verify* above).  `patches/README.md`, `CONTRIBUTORS.md`, `release.json`, `scripts/`, `optional/`, `beta/`, `prompts/`, `utilities/`, `third_party/` and `.github/` are **not** docs |
 | a runtime policy that replaces an upstream one (a diagnostic upstream's tests assert on, a configuration upstream accepts and the delivery refuses), or an option added/reordered in `common/arg.cpp` | `scripts/check-offline-tests.sh` (gate 49): the default set on a CPU-only test build, then upstream's own `ctest` -- the delivery's four tests are never exempt (`test-kv-cache`, `test-fp8-kv`, `test-arg-parser`, `test-llama-context`) |
-| an **optional** artifact (`optional/*/01xx-*.patch`) — a re-cut, or a block amendment that touches a file it patches | `scripts/gate-optional-build.sh` (gate 47: the cumulative optional tree must **build**, which check 8 cannot see — issue #371) plus `validate-set.sh` and the artifact's own gate (`gate-mixed-kv.sh`) on that build |
+| an **optional** artifact (`optional/*/01xx-*.patch`) — a re-cut, or a block amendment that touches a file it patches | `scripts/gate-optional-build.sh` (gate 47: the cumulative optional tree must **build**, which check 8 cannot see — issue #371; it is **one BUILD, never a second gate ladder** — it is model-free and owns its own build dir, so run it beside the *text/mechanism* arms and never beside a timing arm) plus `validate-set.sh` and the artifact's own gate (`gate-mixed-kv.sh`) on that build |
 | a re-cut patch set / a re-base rung (any block that lands fewer files than the patch it replaces) | `scripts/check-rung-file-sets.py` (`--rung NNNN --new-chain ~/llama.cpp --new-base <sha>` per rung, then the whole set; a deliberate retirement goes in `patches/FILE-SET-RETIREMENTS.tsv`), then `scripts/validate-set.sh` |
 | the per-arch backend split: `GGML_CUDA_DEVICE_ARCHES`, `ggml_cuda_device_served()`, the HIP `ggml_backend_score()` export, `ggml_backend_load_all_variants()`, or the Dockerfile's arch list / per-arch library loop | `scripts/gate-arch-variants.sh` (match-only, mixed libraries, **foreign-only non-vacuity**, the plain-name fallback, and the two-served-library arm whose device names must be unique and selectable; its union arm needs a mixed-arch box and is never PASSed without one) |
 | a conditional-compilation guard (`#if defined(GGML_USE_VMM)`, a backend/config `#if`), or a function a header declares for EVERY configuration | `scripts/check-shlib-symbols.sh` on the `all` build, **plus a build of the OTHER configuration** (`GGML_HIP_NO_VMM=ON` here): an ASYMMETRIC guard breaks a consumer's link and this check names it, a SYMMETRIC one compiles out of both configurations and only the second build (or a review of the guard) can see it — `MANIFESTS.md` gate 40 |
