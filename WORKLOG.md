@@ -80,7 +80,9 @@ unexplained, closure 2 <= 32, credit, system-symbol closure, tree hygiene); the 
 `scripts/check-offline-tests.sh` over the 154-model CPU test build -- the only failures are `test-quant-type-selection`
 (`TODO` #414) and the four environment-exempt tests, and `test-llama-context` reads **0 failed of 154** (152 passed, 2
 skipped); a same-seed greedy arm on Qwen3.5-4B Q8_0; `scripts/check-gpu-faults.sh` clean on both the journal window
-and the run log.  `gate-prefill-logits.sh` is **not owed**: the tip tree is byte-identical, so no kernel or graph
+and the run log.  Because the optional artifacts were re-cut, the **gate-47** arm ran too
+(`scripts/gate-optional-build.sh`, a fresh `--path` because the shared scratch worktree carried another session's
+leftover edits): the cumulative optional tree `08d083df` builds the `all` target -- `OPTIONAL_BUILD=PASS`.  `gate-prefill-logits.sh` is **not owed**: the tip tree is byte-identical, so no kernel or graph
 content moved -- the re-cut changes the patch text, never the built artifact.
 
 **What changed:** `patches/` (all 20 re-exported from a fresh canonical chain, `.tip` `5d8bba0a4`), `rdna-boosts-all.patch`,
