@@ -1,3 +1,13 @@
+<!-- Archived: the campaign was PROMOTED into blocks 0012 / 0011 / 0001 at r437 (PR #436), so the wip/ copy is
+     gone.  Taken: parts 1a + 2 + 3 (the conv fold's replay CONCAT form, x as a row view of a merged qkv+z
+     projection, and the batched pending-input gathers).  Dropped at promotion: part 1b, the beta-sigmoid fold's
+     second-reader relaxation -- `ggml_node_get_use_count` reads 1 for that sigmoid on this tree (the pending
+     store's VIEW does not raise it), so the existing `uses == 1` fold already fires in the keep ubatch, and on
+     qwen4exp the pre-sigmoid beta is a non-contiguous row view of the merged gate/beta projection, which the
+     fold's own pre-check rejects in every band.  The patch file here is the submission cut against r434 and is
+     kept as the record, not as an applicable artifact.  The delivery's own numbers, the drop's evidence and the
+     gate record are `WORKLOG.md` 261205.008, `INVARIANTS.md` r437 and `DIAGNOSTIC.md` §44. -->
+
 # wip/gdn-replay-decode-r434: cuda -- GDN rs_replay decode: the direct conv and the beta-sigmoid fold take the replay graph, the direct conv over a merged qkv + z projection, the pending-input gathers in one launch (bit-identical)
 
 Thank you for merging #402 and #429, and for bringing upstream's replay engine into r417. That engine (your note in `llama-context.cpp` measures 4.5x less recurrent state than the snapshot engine it replaced) is what this patch builds on: two of our GDN decode fusions stopped matching on the replay graph after r417, and this brings them back.

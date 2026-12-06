@@ -111,6 +111,11 @@ The optional artifacts were re-cut onto the new tree (`0100`/`0101`, cumulative 
 gate passes.  Container images: the worker on `radiance` builds them from the tag (`CONTAINERS.md`); verify with
 `scripts/build-containers.sh --verify-only` once it reports.
 
+**The campaign record.**  PR #436 is merged, and its `wip/gdn-replay-decode-r434/` copy moved whole to
+[`archive/work/gdn-replay-decode-r434/`](archive/work/gdn-replay-decode-r434/README.md) with a PROMOTED banner that names
+what was taken and what was dropped (its patch file is the r434 submission, kept as the record, not as an applicable
+artifact); no stub is left in `wip/`, and `wip/CAMPAIGNS.md` carries the promotion.
+
 Record: `patches/README.md` (blocks `0001`/`0011`/`0012`), `DIAGNOSTIC.md` §44, `ENVIRONMENT.md` §44,
 `INVARIANTS.md` r437, `AGENTS.md` (the pick-the-gate row), `CONTRIBUTORS.md`, PR #436.
 

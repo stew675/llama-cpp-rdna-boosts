@@ -1,3 +1,16 @@
+> **PROMOTED (r437, 2026-12-05): `gdn-replay-decode-r434/` became amendments to blocks `0012`, `0011` and `0001`** —
+> contributor PR #436 (`@briansp2020`): the GDN conv fold takes the r417 replay CONCAT form, the direct conv takes
+> `x` as a row view of a merged qkv+z projection (qwen4exp), and up to four consecutive F32 `GET_ROWS` on one index
+> tensor run as one launch.  Bit-identical everywhere it was measured; gfx1201 3-dev Qwen4 Q8_0 tg128 +2.4 % /
+> MTP-3 +2.6 %, gfx1100 Qwen4 Q4_K_M tg128 +4.9 %, gfx1151 flat, prefill flat.  The PR's **part 1b** (the
+> beta-sigmoid fold's second-reader relaxation) was **dropped** — it never fires on the delivery's graphs
+> (`INVARIANTS.md` r437 fact 2).  The record moved whole to
+> [`../archive/work/gdn-replay-decode-r434/`](../archive/work/gdn-replay-decode-r434/README.md); it is not kept here
+> as a stub.  Knobs and censuses: `DIAGNOSTIC.md` §44.  Gates: `gate-lora-fusion.sh`,
+> `gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh` (ub 1, ub 4, merged-qkvz 3-device point),
+> `test-logits-width-probe`, the MTP four-axis protocol, `llama-batched-bench -npl 1,4,8`, `check-gen-docs.sh`,
+> `check-shlib-symbols.sh`, `gate-optional-build.sh`, `validate-set.sh`.
+
 # Open WIP campaigns (index)
 
 > **PROMOTED (r421, 2026-12-04): `adaptive-kv-stream-comparison/` became a block-`0014` amendment** (+ block
