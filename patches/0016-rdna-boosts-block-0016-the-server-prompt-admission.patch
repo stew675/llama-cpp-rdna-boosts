@@ -1,4 +1,4 @@
-From b5a80ad26bfbb017de89e1f4fc05983b784a71e7 Mon Sep 17 00:00:00 2001
+From 627b6e88a0a44871ef8c8c09a27bd93e3bd7dad9 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -6,12 +6,13 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
 ---
  common/common.cpp                             |    1 -
  common/fit.cpp                                |    7 +
+ ggml/cmake/common.cmake                       |   35 +-
  ggml/include/ggml-cuda.h                      |    1 +
  ggml/src/ggml-alloc.c                         |    2 +
  ggml/src/ggml-backend-meta.cpp                |   11 +
  ggml/src/ggml-cuda/fattn-common.cuh           |  208 +-
  ggml/src/ggml-cuda/fattn-mma-f16.cuh          |  205 +-
- ggml/src/ggml-cuda/fattn-rdna.cuh             |    8 +
+ ggml/src/ggml-cuda/fattn-rdna.cuh             |   30 +-
  ggml/src/ggml-cuda/fattn-tile.cuh             |   78 +-
  ggml/src/ggml-cuda/fattn.cu                   |   90 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    2 +
@@ -50,7 +51,7 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  121 +-
  tools/server/server-slot-sched.h              |   31 +
  .../tests/unit/test_kv_keep_only_active.py    |   61 +-
- 46 files changed, 8566 insertions(+), 620 deletions(-)
+ 47 files changed, 8605 insertions(+), 638 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index f040df24f..0ce2b2057 100644
@@ -96,6 +97,60 @@ index 829abd63f..da3dc2864 100644
                  const size_t   ram_budget = fit_kv_spill_ram_budget(devs[0]);
  
                  size_t w = kv_fixed ? (size_t) kv_w_req : 0;
+diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
+index 59c2cf52d..8e7f8985e 100644
+--- a/ggml/cmake/common.cmake
++++ b/ggml/cmake/common.cmake
+@@ -60,7 +60,30 @@ endfunction()
+ # upstream 94a1e4b72 renamed this from ggml_cuda_fattn_vec_instances and folded the tile + mma instance
+ # globs in; the delivery's `iq4_nl` (its native IQ4_NL K/V read) is kept in FA_TYPES.
+ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
+-    set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl bf16 f16 f8_e4m3)
++    # r443: seven types, not nine.  Q4_1 and Q5_0 are RETIRED -- both are measured to be dominated by their
++    # neighbours (q4_1 by iq4_nl: 11 % more KV for a 34 % higher KLD at depth; q5_0 by q5_1: smaller,
++    # better quality, 2.4 % faster decode at d98304; benchmarks/2026-12-05-kv-type-size-speed-quality.md) and
++    # neither has had an instance compiled by the default list for several releases.  Their instantiation
++    # files are gone, so asking for one here is now a configure error that names the valid set rather than a
++    # later "template instance does not exist".  A `-ctk q4_1` / `-ctv q5_0` CACHE still works at run time:
++    # with no instance the family stages both operands to F16 and warns, which is what it already did.
++    set(FA_TYPES q4_0 q5_1 q8_0 iq4_nl bf16 f16 f8_e4m3)
++
++    # The tile family's set, DERIVED from the same rule the tile dispatcher implements rather than listed
++    # again: `ggml_cuda_fattn_tile_type_op` has one K/V type parameter and can only name a DIAGONAL pair,
++    # and its native-dequant arms cover every type above EXCEPT f8_e4m3 (no f8 native arm, and no
++    # BF16/F16 mapping for it).  Every other combination falls to the F16 staging path in this family, so
++    # it needs no tile TU.  `template-instances/generate_cu_files.py`'s TILE_TYPES_KV derives the same set;
++    # a tree that disagrees fails HERE (a required TU is missing) or in the preserve check (a TU nothing
++    # can select).  optional block 0101 (mixed K/V) is the one exception: it ships dedicated
++    # `fattn-tile-instance-dkq256-dv256-q8_0-<type_v>.cu` TUs, so the glob below still picks them up when
++    # the build lists its pair.
++    set(FA_TILE_TYPES "")
++    foreach (TYPE IN LISTS FA_TYPES)
++        if (NOT TYPE STREQUAL "f8_e4m3")
++            list(APPEND FA_TILE_TYPES ${TYPE})
++        endif()
++    endforeach()
+ 
+     string(TOLOWER "${GGML_CUDA_FA_QUANTS}" FA_QUANTS)
+     string(STRIP   "${FA_QUANTS}" FA_QUANTS)
+@@ -131,8 +154,16 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
+         # family's runtime K/V dispatch is gone with its untyped names -- its files carry the
+         # combination like the others, and per-pair instances cost ~+50 % of the mma compile volume
+         # (D104-PORT.md's measured table), which the priority explicitly accepts.
++        #
++        # r443: the tile family asks for a TU only for a combination it can actually select
++        # (FA_TILE_TYPES, above).  A mixed pair has no tile instance in the delivery, so the glob is
++        # appended unconditionally but the "must exist" check is scoped -- optional 0101's dedicated
++        # dkq256 mixed TUs are still appended when the build lists their pair.
++        string(REPLACE "-" ";" FA_PAIR "${COMBINATION}")
++        list(GET FA_PAIR 0 FA_TK)
++        list(GET FA_PAIR 1 FA_TV)
+         file(GLOB TILE_SRCS "${DIR}/template-instances/fattn-tile-instance-${COMBINATION}*.cu")
+-        if (NOT TILE_SRCS)
++        if ("${FA_TK}" STREQUAL "${FA_TV}" AND FA_TK IN_LIST FA_TILE_TYPES AND NOT TILE_SRCS)
+             message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
+         endif()
+         list(APPEND SRCS ${TILE_SRCS})
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
 index fb413c14e..fa67269d2 100644
 --- a/ggml/include/ggml-cuda.h
@@ -730,7 +785,7 @@ index 910cfe2ee..19de846b9 100644
              ggml_cuda_kernel_launch(flash_attn_combine_results<DV, true>, launch_params,
                  dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks, q8, had_dst);
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-index 0997f576e..c3036fd81 100644
+index 749c33327..10bad8c55 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 @@ -10,6 +10,7 @@ using namespace ggml_cuda_mma;
@@ -1292,7 +1347,7 @@ index 0997f576e..c3036fd81 100644
      NO_DEVICE_CODE;
  #endif // defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
 diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
-index 779e1d121..669a9dcd4 100644
+index 779e1d121..b211db875 100644
 --- a/ggml/src/ggml-cuda/fattn-rdna.cuh
 +++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
 @@ -1,6 +1,7 @@
@@ -1303,13 +1358,66 @@ index 779e1d121..669a9dcd4 100644
  // Include-order requirement: this header must be included AFTER `FATTN_KQ_STRIDE` is defined
  // (fattn-common.cuh line 9) -- it relies on the includer's definition.
  #pragma once
-@@ -286,7 +287,14 @@ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
+@@ -156,8 +157,6 @@ static inline bool ggml_cuda_fattn_kv_layout_ok(const ggml_tensor * t, const ggm
+         return ggml_cuda_fattn_kv_##NAME##_supported(K) && ggml_cuda_fattn_kv_##NAME##_supported(V);      \
+     }
+ 
+-GGML_CUDA_FATTN_KV_NATIVE_ARM(q4_1,   GGML_TYPE_Q4_1)
+-GGML_CUDA_FATTN_KV_NATIVE_ARM(q5_0,   GGML_TYPE_Q5_0)
+ GGML_CUDA_FATTN_KV_NATIVE_ARM(q5_1,   GGML_TYPE_Q5_1)
+ GGML_CUDA_FATTN_KV_NATIVE_ARM(iq4_nl, GGML_TYPE_IQ4_NL)
+ 
+@@ -213,15 +212,19 @@ static inline bool ggml_cuda_fattn_kv_bf16_supported(const ggml_tensor * t) {
+ 
+ // The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
+ // launcher staged an F16 copy in the node's scratch, or the kernel reads the raw cache itself.
++//
++// r443: Q4_1 and Q5_0 are RETIRED and have no arm here (there is no instance for them, so a native
++// read would name an uninstantiated kernel).  A `-ctk q4_1` / `-ctv q5_0` cache still works: it simply
++// reaches FATTN_KV_NATIVE_NONE, i.e. the F16 staging path, which is what it already did while the
++// default GGML_CUDA_FA_QUANTS list omitted them.  The values stay dense so a stored int is readable
++// in a log; nothing persists them.
+ enum fattn_kv_native_type : int {
+     FATTN_KV_NATIVE_NONE = 0, // F16-staged data (the usual path)
+     FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
+     FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
+     FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
+-    FATTN_KV_NATIVE_Q4_1 = 4, // raw q4_1 rows (issue #30 item 2, default)
+-    FATTN_KV_NATIVE_Q5_0 = 5, // raw q5_0 rows (issue #30 item 2, default)
+-    FATTN_KV_NATIVE_Q5_1 = 6, // raw q5_1 rows (issue #30 item 2, default)
+-    FATTN_KV_NATIVE_IQ4_NL = 7, // raw iq4_nl rows (issue #30 item 2, default)
++    FATTN_KV_NATIVE_Q5_1 = 4, // raw q5_1 rows (issue #30 item 2, default)
++    FATTN_KV_NATIVE_IQ4_NL = 5, // raw iq4_nl rows (issue #30 item 2, default)
+ };
+ 
+ // The MMA kernel reads each operand with its own native type; the tile and vec kernels have a single
+@@ -242,12 +245,6 @@ static inline int ggml_cuda_fattn_kv_native_type(const ggml_tensor * t) {
+     if (ggml_cuda_fattn_kv_q4_0_supported(t)) {
+         return FATTN_KV_NATIVE_Q4_0;
+     }
+-    if (ggml_cuda_fattn_kv_q4_1_supported(t)) {
+-        return FATTN_KV_NATIVE_Q4_1;
+-    }
+-    if (ggml_cuda_fattn_kv_q5_0_supported(t)) {
+-        return FATTN_KV_NATIVE_Q5_0;
+-    }
+     if (ggml_cuda_fattn_kv_q5_1_supported(t)) {
+         return FATTN_KV_NATIVE_Q5_1;
+     }
+@@ -271,8 +268,6 @@ template <ggml_type type_KV>
+ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
+     if constexpr (type_KV == GGML_TYPE_Q8_0)   { return FATTN_KV_NATIVE_Q8_0; }
+     if constexpr (type_KV == GGML_TYPE_Q4_0)   { return FATTN_KV_NATIVE_Q4_0; }
+-    if constexpr (type_KV == GGML_TYPE_Q4_1)   { return FATTN_KV_NATIVE_Q4_1; }
+-    if constexpr (type_KV == GGML_TYPE_Q5_0)   { return FATTN_KV_NATIVE_Q5_0; }
+     if constexpr (type_KV == GGML_TYPE_Q5_1)   { return FATTN_KV_NATIVE_Q5_1; }
+     if constexpr (type_KV == GGML_TYPE_IQ4_NL) { return FATTN_KV_NATIVE_IQ4_NL; }
+     return FATTN_KV_NATIVE_NONE;
+@@ -286,7 +281,12 @@ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
  static inline bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
      switch (type) {
          case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
 +        case GGML_TYPE_Q4_0:    return GGML_CUDA_FA_Q4_0_Q4_0;
-+        case GGML_TYPE_Q4_1:    return GGML_CUDA_FA_Q4_1_Q4_1;
-+        case GGML_TYPE_Q5_0:    return GGML_CUDA_FA_Q5_0_Q5_0;
 +        case GGML_TYPE_Q5_1:    return GGML_CUDA_FA_Q5_1_Q5_1;
 +        case GGML_TYPE_Q8_0:    return GGML_CUDA_FA_Q8_0_Q8_0;
          case GGML_TYPE_BF16:    return GGML_CUDA_FA_BF16_BF16;
@@ -1318,8 +1426,17 @@ index 779e1d121..669a9dcd4 100644
          default:                return false;
      }
  }
+@@ -297,8 +297,6 @@ static inline ggml_type ggml_cuda_fattn_native_ggml_type(const int native_type)
+         case FATTN_KV_NATIVE_Q8_0:   return GGML_TYPE_Q8_0;
+         case FATTN_KV_NATIVE_BF16:   return GGML_TYPE_BF16;
+         case FATTN_KV_NATIVE_Q4_0:   return GGML_TYPE_Q4_0;
+-        case FATTN_KV_NATIVE_Q4_1:   return GGML_TYPE_Q4_1;
+-        case FATTN_KV_NATIVE_Q5_0:   return GGML_TYPE_Q5_0;
+         case FATTN_KV_NATIVE_Q5_1:   return GGML_TYPE_Q5_1;
+         case FATTN_KV_NATIVE_IQ4_NL: return GGML_TYPE_IQ4_NL;
+         default:                     return GGML_TYPE_F16;
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index b7b85030b..0f9d5a412 100644
+index 5cc702005..19925c7ff 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -551,7 +551,14 @@ static __device__ __forceinline__ void flash_attn_tile_rescale_VKQ(T_acc * const
@@ -1531,7 +1648,7 @@ index b7b85030b..0f9d5a412 100644
      if (Q->ne[1] <= 8) {
          // Speculative verify batches (n_q = n_draft+1 <= 8) must produce the same
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index f025860aa..bad2db83d 100644
+index 295dbd839..ac78884f8 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -152,7 +152,10 @@ void ggml_cuda_flash_attn_ext_compact_mask(
@@ -1651,7 +1768,7 @@ index f025860aa..bad2db83d 100644
  #define FATTN_MMA_PAIRS_ROW(TK) \
      FATTN_MMA_CASE(TK, F16)     \
      FATTN_MMA_CASE(TK, Q4_0)    \
-@@ -887,9 +912,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -841,9 +866,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
  
      // The effective batch size for the kernel can be increased by gqa_ratio.
@@ -1661,7 +1778,7 @@ index f025860aa..bad2db83d 100644
      // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask
      // has a head dimension, or if the KV cache is not padded,
      bool gqa_opt_applies = gqa_ratio >= 2 && ggml_cuda_flash_attn_ext_has_mask(dst) && (mask == nullptr || mask->ne[2] == 1) &&
-@@ -1000,7 +1022,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -954,7 +976,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  
      // without a bias only the MMA kernel reads K/V through kv_rows
      if (kv_rows) {
@@ -1669,7 +1786,7 @@ index f025860aa..bad2db83d 100644
          // The rows form is a compacted per-mask-column cell list, which only the MMA kernel's tile
          // loader follows (flash_attn_ext_f16_load_tile_rows).  On AMD that kernel exists for MFMA
          // (CDNA) and WMMA (RDNA3/3.5/4), but every one of its AMD instances is compiled out unless
-@@ -1048,7 +1069,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1002,7 +1023,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          return BEST_FATTN_KERNEL_MMA_F16;
      }
  
@@ -1685,7 +1802,7 @@ index f025860aa..bad2db83d 100644
      int gqa_ratio_eff = 1;
      while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
          gqa_ratio_eff *= 2;
-@@ -1058,10 +1086,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1012,10 +1040,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
  
      if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
@@ -1698,7 +1815,7 @@ index f025860aa..bad2db83d 100644
              return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
          }
          return BEST_FATTN_KERNEL_MMA_F16;
-@@ -1074,23 +1102,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1028,23 +1056,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  
      // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
      if (amd_mfma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
@@ -1726,7 +1843,7 @@ index f025860aa..bad2db83d 100644
      // Extended 2026-08-28/29 to heads beyond 128 behind per-arch caps (RDNA4 576, RDNA3_0 256, RDNA3_5 320);
      // upstream's 2026-09-11 gfx1201 FA tuning (16378d93f) supplies the head>128 batch threshold (16)
      // and the head-256 config cases; the per-arch cap and softcap guard are kept on top.
-@@ -1135,26 +1161,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1089,26 +1115,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      // Whole decode/verify band (n_q = 1 included) on WMMA with the folded GQA group, default on.
      // GGML_CUDA_FA_WMMA_256=0 / GGML_CUDA_FA_WMMA_MAX_HEAD stay the escape hatches, so they must
      // disable this exactly like the generic head>128 WMMA band below.
@@ -1757,7 +1874,7 @@ index f025860aa..bad2db83d 100644
              return BEST_FATTN_KERNEL_MMA_F16;
          }
      }
-@@ -1208,6 +1226,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1162,6 +1180,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
              // which stages BOTH operands through the classic conversion -- so the scratch is
              // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
              // dispatch's GGML_CUDA_FA_<T>_<T> guards test.

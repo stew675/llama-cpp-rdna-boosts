@@ -72,7 +72,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0001` | F1 | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | +14632 / −2552 | 90 | old 10 30 %, 14 26 %, 12 7 % |
 | `0002` | F1 | the hybrid HIP all-reduce and its RDNA4 gate | +1679 / −6 | 3 | old 01 51 % |
 | `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +5684 / −665 | 51 | old 07 88 %, 08 37 % |
-| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances | +9138 / −587 | 312 | old 05 80 %, 03 2 % |
+| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +19902 / −730 | 1152 | old 05 80 %, 03 2 % |
 | `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv, conv-store, the gather deferral, its ssm/epi/prescan arms | +4067 / −14 | 18 | old 03 84 %, 12 6 % |
 | `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family | +4159 / −76 | 18 | old 06 78 %, 08 9 % |
 | `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7008 / −558 | 137 | old 08 42 %, 10 12 % |
@@ -530,7 +530,27 @@ MMQ band), @DanoPTT (the dense Q6_K VDR-4 dot), @tazmaniax (the issue-#403 isola
 one-block rounding difference that the r405 VDR-2 escape answers).
 
 ### `0004` — F3 · the FA family
-*+9138 / −587 · 312 files · absorbed r382 05 (80 %), 03 (2 %)*
+*+19902 / −730 · 1152 files · absorbed r382 05 (80 %), 03 (2 %)*
+
+**r443 — the FA instance set is now EXACTLY what the dispatcher can select.**  The generator used to emit the
+whole 9x9 (type_K, type_V) product for the tile family, but `ggml_cuda_fattn_tile_kv_native_type` requires
+**both** operands to name the same native type, so a mixed cache stages to F16 and never reaches a mixed
+instance: 72 pairs x 12 heads = 864 instances nothing could select.  The ninth diagonal, `f8_e4m3`, is dead
+too (`ggml_cuda_fattn_tile_type` has no f8 native arm and no BF16/F16 mapping) -- 12 more, 876 in all, which
+is exactly what the re-base guard reports as unreachable dead weight.
+
+Same change, the **Q4_1 and Q5_0 K/V types are RETIRED** (they had not been compiled by the default
+`GGML_CUDA_FA_QUANTS` since r401; `TODO` #411's file-set half).  Their 32 pairs go from every family -- 32
+tile, 32 vec, 672 mma, 32 band TUs.  **A `-ctk q4_1` / `-ctv q5_0` cache still works**: it takes the F16
+staging path with the existing warning, which is what it already did on any build whose list omitted it.
+Naming one in `GGML_CUDA_FA_QUANTS` is now a configure error that lists the valid set.
+
+**No reachable instance is removed and no surviving instance file changes**, so the compiled default is
+byte-identical by construction: the 7 diagonal pairs keep the same files, and the only file dropped from the
+compiled set is the dead `f8_e4m3` tile TU.  The device-side dequant arms for Q5_0 stay -- `optional/0101`
+instantiates `<Q8_0, Q5_0>` for its mixed arm.  `ggml/cmake/common.cmake`'s tile-TU requirement is scoped to
+the combinations the tile dispatcher can select, and `generate_cu_files.py` derives `TILE_TYPES_KV` from
+`TYPES_KV` so the generator and the build system cannot drift.  Instances 1876 -> 1121 (755 TUs retired).
 
 | lines | file | what it is |
 |---:|---|---|
@@ -544,8 +564,9 @@ one-block rounding difference that the r405 VDR-2 escape answers).
 | 278 | `src/llama-kv-mask.cpp` | the derived kq-mask builder (the mask's per-cell/pos metadata) |
 | 67 | `src/llama-context-mask.cpp` | the context's mask forwards: which caches a derived mask may read |
 
-… plus ~300 `template-instances/fattn-*.cu` files (one per kernel/type/head combination — the instances *are* this
-block's content, and they are why the file count is 312).
+… plus **1121** `template-instances/fattn-*.cu` files (one per kernel/type(/head) combination — the instances *are*
+this block's content).  1876 before r443 retired 755 of them: the tile family's unselectable off-diagonal product,
+the dead `f8_e4m3` tile diagonal, and the retired `q4_1`/`q5_0` pairs across all four families.
 
 **The instance set is TYPED PER (K,V) PAIR since r383, and that is a mechanism change, not a rename.**  Upstream's
 `generate_cu_files.py` emits **one TU per (type_K, type_V) pair** carrying every head size inside it

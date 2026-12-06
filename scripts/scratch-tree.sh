@@ -116,6 +116,10 @@ configure_and_build() {
         # The embedded web UI is OFF (see the configure below): `ui-assets.cmake` then fetches nothing from
         # HuggingFace and runs no npm, so a fresh build dir is hermetic.  Nothing is provisioned (the
         # retired `ui-dist-cache.sh` mirror is recorded in WORKLOG.md, TODO #342).
+        # NOTE: the configure only runs when the cache is ABSENT, so `GGML_CUDA_FA_QUANTS` is pinned by
+        # whatever created the dir.  r443 RETIRED q4_1 and q5_0, so a dir made before it carries a value
+        # CMake now refuses ("unknown type ... must be one of") -- the error is loud but its provenance is
+        # not.  If a configure fails there, delete the build dir rather than editing the cache.
         echo "==> configure $SCRATCH/$BUILD_DIR"
         HIPCXX="$ROCM_DIR/lib/llvm/bin/clang" HIP_PATH="$ROCM_DIR" \
         cmake -S "$SCRATCH" -B "$SCRATCH/$BUILD_DIR" \

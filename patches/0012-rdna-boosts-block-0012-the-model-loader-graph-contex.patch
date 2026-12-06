@@ -1,4 +1,4 @@
-From a2e1ddcac8c4f423e40bbf4d881b05fb76a871f9 Mon Sep 17 00:00:00 2001
+From 7eafb957b9dde0cbad4f64a04585a6fd248a9270 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:52 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -69,9 +69,9 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/fattn-qsa3.cu              |   48 +
  ggml/src/ggml-cuda/fattn-rdna.cuh             |   14 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |   33 +
- ggml/src/ggml-cuda/fattn-tile.cu              |    1 +
+ ggml/src/ggml-cuda/fattn-tile.cu              |   15 +-
  ggml/src/ggml-cuda/fattn-tile.cuh             |   13 +-
- ggml/src/ggml-cuda/fattn.cu                   |    8 +
+ ggml/src/ggml-cuda/fattn.cu                   |   56 +-
  ggml/src/ggml-cuda/gated_delta_net.cu         |   39 +
  ggml/src/ggml-cuda/gated_delta_net_chunked.cu |   10 +
  .../src/ggml-cuda/gated_delta_net_chunked.cuh |   18 +
@@ -113,7 +113,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/ple-conv.cuh               |    3 +
  ggml/src/ggml-cuda/quantize.cuh               |    2 +
  ggml/src/ggml-cuda/ssm-scan.cu                |    3 +
- .../template-instances/generate_cu_files.py   |   45 +-
+ .../template-instances/generate_cu_files.py   |   77 +-
  ggml/src/ggml-cuda/topk-moe.cu                |    3 +
  ggml/src/ggml-cuda/tq.cu                      |    2 +
  ggml/src/ggml-cuda/unary.cu                   |   20 +
@@ -192,7 +192,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  tests/test-mtp-draft-vocab.cpp                |  228 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 154 files changed, 17936 insertions(+), 1183 deletions(-)
+ 154 files changed, 17972 insertions(+), 1241 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -4438,7 +4438,7 @@ index 29ebbb709..5cac1a131 100644
              const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
              const size_t  q8_1_size   = rs->ne[3]*rs->ne[2] * rs->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-index d7d07da8f..076dab48d 100644
+index f0076e46a..934bb8e88 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 @@ -655,6 +655,7 @@ template<int stride_tile, bool swz, int nwarps, int nbatch_fa, bool oob_check, b
@@ -4907,19 +4907,44 @@ index 99fd04fda..685363748 100644
  #endif // FLASH_ATTN_AVAILABLE
  }
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
-index 018c51638..a8640ddf1 100644
+index 018c51638..ffa8c7e3c 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cu
 +++ b/ggml/src/ggml-cuda/fattn-tile.cu
-@@ -68,6 +68,7 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
+@@ -67,8 +67,16 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
+ // the same host-side choice now selects a template argument.  That is why the launcher's need_f16_K /
  // need_f16_V and the allocator's scratch sizing can keep asking ggml_cuda_fattn_tile_type: it is still
  // the one function that says which type BOTH operands are converted to, so the instance it names is
- // always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
-+// emits it, and a mixed K/V cache can be expressed -- but no launcher reaches a mixed pair for this
- // family: the tile kernel reads one K/V type.  optional/0101 does the same.)
+-// always a DIAGONAL pair <type, type>.  (The instance set carries the whole 9x9 product -- the generator
+-// family: the tile kernel reads one K/V type.  optional/0101 does the same.)
++// always a DIAGONAL pair <type, type>.
++//
++// r443: the instance set is now EXACTLY that diagonal set (7 types -> 6 here; f8_e4m3 has no native arm
++// and no BF16/F16 mapping in ggml_cuda_fattn_tile_type, so it is not selectable and its case is gone --
++// an f8_e4m3 cache stages both operands to F16 like any other unstaged pair).  The retired Q4_1 and Q5_0
++// arms went with their instantiations.  The 36 off-diagonal pairs the generator used to emit were
++// unreachable by construction: ggml_cuda_fattn_tile_kv_native_type requires BOTH operands to name the
++// same native type, so a mixed cache falls to F16 staging and never reaches a mixed instance.
++// optional/0101 (mixed K/V) is the exception and ships its own dedicated dkq256 TUs for the three mixed
++// pairs it reaches, so it does not use anything removed here.
  //
  // A pair with no compiled instance (a starved GGML_CUDA_FA_QUANTS) falls back to f16-f16 with the
+ // launcher converting, exactly like the vec family.
+@@ -91,13 +99,10 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor
+ 
+     FATTN_TILE_CASE(F16)
+     FATTN_TILE_CASE(Q4_0)
+-    FATTN_TILE_CASE(Q4_1)
+-    FATTN_TILE_CASE(Q5_0)
+     FATTN_TILE_CASE(Q5_1)
+     FATTN_TILE_CASE(Q8_0)
+     FATTN_TILE_CASE(BF16)
+     FATTN_TILE_CASE(IQ4_NL)
+-    FATTN_TILE_CASE(F8_E4M3)
+ 
+     if (tile_type != GGML_TYPE_F16) {
+         static bool warned = false;
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 437f3ce16..ae2de98de 100644
+index 37a47b2c5..f7dfb8795 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -471,7 +471,10 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_native(
@@ -4979,10 +5004,19 @@ index 437f3ce16..ae2de98de 100644
      using T_V = std::conditional_t<type_V == GGML_TYPE_BF16, nv_bfloat162, half2>;
  
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index facbcf80b..1d4d0f497 100644
+index facbcf80b..74978ff08 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -611,6 +611,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+@@ -598,8 +598,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+ #define FATTN_MMA_PAIRS_ROW(TK) \
+     FATTN_MMA_CASE(TK, F16)     \
+     FATTN_MMA_CASE(TK, Q4_0)    \
+-    FATTN_MMA_CASE(TK, Q4_1)    \
+-    FATTN_MMA_CASE(TK, Q5_0)    \
+     FATTN_MMA_CASE(TK, Q5_1)    \
+     FATTN_MMA_CASE(TK, Q8_0)    \
+     FATTN_MMA_CASE(TK, BF16)    \
+@@ -611,10 +609,11 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
      const ggml_tensor * V = dst->src[2];
  
      // F32 is staged to F16 by the launcher, so it names the f16 instance.
@@ -4991,8 +5025,148 @@ index facbcf80b..1d4d0f497 100644
 +
  #define is_K_type_F16     (type_K == GGML_TYPE_F16)
  #define is_K_type_Q4_0    (type_K == GGML_TYPE_Q4_0)
- #define is_K_type_Q4_1    (type_K == GGML_TYPE_Q4_1)
-@@ -1309,12 +1312,16 @@ static bool fattn_kq_blocks_reuse_on() {
+-#define is_K_type_Q4_1    (type_K == GGML_TYPE_Q4_1)
+-#define is_K_type_Q5_0    (type_K == GGML_TYPE_Q5_0)
+ #define is_K_type_Q5_1    (type_K == GGML_TYPE_Q5_1)
+ #define is_K_type_Q8_0    (type_K == GGML_TYPE_Q8_0)
+ #define is_K_type_BF16    (type_K == GGML_TYPE_BF16)
+@@ -622,8 +621,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+ #define is_K_type_F8_E4M3 (type_K == GGML_TYPE_F8_E4M3)
+ #define is_V_type_F16     (type_V == GGML_TYPE_F16)
+ #define is_V_type_Q4_0    (type_V == GGML_TYPE_Q4_0)
+-#define is_V_type_Q4_1    (type_V == GGML_TYPE_Q4_1)
+-#define is_V_type_Q5_0    (type_V == GGML_TYPE_Q5_0)
+ #define is_V_type_Q5_1    (type_V == GGML_TYPE_Q5_1)
+ #define is_V_type_Q8_0    (type_V == GGML_TYPE_Q8_0)
+ #define is_V_type_BF16    (type_V == GGML_TYPE_BF16)
+@@ -633,8 +630,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+     // The diagonal pairs first: they are the ones a launcher-selected cache reaches.
+     FATTN_MMA_CASE(F16,   F16)
+     FATTN_MMA_CASE(Q4_0,  Q4_0)
+-    FATTN_MMA_CASE(Q4_1,  Q4_1)
+-    FATTN_MMA_CASE(Q5_0,  Q5_0)
+     FATTN_MMA_CASE(Q5_1,  Q5_1)
+     FATTN_MMA_CASE(Q8_0,  Q8_0)
+     FATTN_MMA_CASE(BF16,  BF16)
+@@ -645,8 +640,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+     // takes the arm its own type compiled.
+     FATTN_MMA_PAIRS_ROW(F16)
+     FATTN_MMA_PAIRS_ROW(Q4_0)
+-    FATTN_MMA_PAIRS_ROW(Q4_1)
+-    FATTN_MMA_PAIRS_ROW(Q5_0)
+     FATTN_MMA_PAIRS_ROW(Q5_1)
+     FATTN_MMA_PAIRS_ROW(Q8_0)
+     FATTN_MMA_PAIRS_ROW(BF16)
+@@ -655,8 +648,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+ 
+ #undef is_K_type_F16
+ #undef is_K_type_Q4_0
+-#undef is_K_type_Q4_1
+-#undef is_K_type_Q5_0
+ #undef is_K_type_Q5_1
+ #undef is_K_type_Q8_0
+ #undef is_K_type_BF16
+@@ -664,8 +655,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+ #undef is_K_type_F8_E4M3
+ #undef is_V_type_F16
+ #undef is_V_type_Q4_0
+-#undef is_V_type_Q4_1
+-#undef is_V_type_Q5_0
+ #undef is_V_type_Q5_1
+ #undef is_V_type_Q8_0
+ #undef is_V_type_BF16
+@@ -709,8 +698,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+     const ggml_type type_V = type_V_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_V_in;
+     FATTN_VEC_CASES_ALL_D(F16,  F16)
+     FATTN_VEC_CASES_ALL_D(Q4_0, F16)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, F16)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, F16)
+     FATTN_VEC_CASES_ALL_D(Q5_1, F16)
+     FATTN_VEC_CASES_ALL_D(Q8_0, F16)
+     FATTN_VEC_CASES_ALL_D(BF16, F16)
+@@ -718,35 +705,15 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+ 
+     FATTN_VEC_CASES_ALL_D(F16,  Q4_0)
+     FATTN_VEC_CASES_ALL_D(Q4_0, Q4_0)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, Q4_0)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, Q4_0)
+     FATTN_VEC_CASES_ALL_D(Q5_1, Q4_0)
+     FATTN_VEC_CASES_ALL_D(Q8_0, Q4_0)
+     FATTN_VEC_CASES_ALL_D(BF16, Q4_0)
+     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_0)
+ 
+-    FATTN_VEC_CASES_ALL_D(F16,  Q4_1)
+-    FATTN_VEC_CASES_ALL_D(Q4_0, Q4_1)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, Q4_1)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, Q4_1)
+-    FATTN_VEC_CASES_ALL_D(Q5_1, Q4_1)
+-    FATTN_VEC_CASES_ALL_D(Q8_0, Q4_1)
+-    FATTN_VEC_CASES_ALL_D(BF16, Q4_1)
+-    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q4_1)
+-
+-    FATTN_VEC_CASES_ALL_D(F16,  Q5_0)
+-    FATTN_VEC_CASES_ALL_D(Q4_0, Q5_0)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, Q5_0)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, Q5_0)
+-    FATTN_VEC_CASES_ALL_D(Q5_1, Q5_0)
+-    FATTN_VEC_CASES_ALL_D(Q8_0, Q5_0)
+-    FATTN_VEC_CASES_ALL_D(BF16, Q5_0)
+-    FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_0)
++
+ 
+     FATTN_VEC_CASES_ALL_D(F16,  Q5_1)
+     FATTN_VEC_CASES_ALL_D(Q4_0, Q5_1)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, Q5_1)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, Q5_1)
+     FATTN_VEC_CASES_ALL_D(Q5_1, Q5_1)
+     FATTN_VEC_CASES_ALL_D(Q8_0, Q5_1)
+     FATTN_VEC_CASES_ALL_D(BF16, Q5_1)
+@@ -754,8 +721,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+ 
+     FATTN_VEC_CASES_ALL_D(F16,  Q8_0)
+     FATTN_VEC_CASES_ALL_D(Q4_0, Q8_0)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, Q8_0)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, Q8_0)
+     FATTN_VEC_CASES_ALL_D(Q5_1, Q8_0)
+     FATTN_VEC_CASES_ALL_D(Q8_0, Q8_0)
+     FATTN_VEC_CASES_ALL_D(BF16, Q8_0)
+@@ -763,8 +728,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+ 
+     FATTN_VEC_CASES_ALL_D(F16,  BF16)
+     FATTN_VEC_CASES_ALL_D(Q4_0, BF16)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, BF16)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, BF16)
+     FATTN_VEC_CASES_ALL_D(Q5_1, BF16)
+     FATTN_VEC_CASES_ALL_D(Q8_0, BF16)
+     FATTN_VEC_CASES_ALL_D(BF16, BF16)
+@@ -772,8 +735,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+ 
+     FATTN_VEC_CASES_ALL_D(F16, F8_E4M3)
+     FATTN_VEC_CASES_ALL_D(Q4_0, F8_E4M3)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, F8_E4M3)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, F8_E4M3)
+     FATTN_VEC_CASES_ALL_D(Q5_1, F8_E4M3)
+     FATTN_VEC_CASES_ALL_D(Q8_0, F8_E4M3)
+     FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
+@@ -782,8 +743,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+     // iq4_nl pairs (not part of upstream's checked-in cross product; shipped with this enablement)
+     FATTN_VEC_CASES_ALL_D(IQ4_NL, F16)
+     FATTN_VEC_CASES_ALL_D(IQ4_NL, Q4_0)
+-    FATTN_VEC_CASES_ALL_D(IQ4_NL, Q4_1)
+-    FATTN_VEC_CASES_ALL_D(IQ4_NL, Q5_0)
+     FATTN_VEC_CASES_ALL_D(IQ4_NL, Q5_1)
+     FATTN_VEC_CASES_ALL_D(IQ4_NL, Q8_0)
+     FATTN_VEC_CASES_ALL_D(IQ4_NL, BF16)
+@@ -791,8 +750,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+ 
+     FATTN_VEC_CASES_ALL_D(F16,  IQ4_NL)
+     FATTN_VEC_CASES_ALL_D(Q4_0, IQ4_NL)
+-    FATTN_VEC_CASES_ALL_D(Q4_1, IQ4_NL)
+-    FATTN_VEC_CASES_ALL_D(Q5_0, IQ4_NL)
+     FATTN_VEC_CASES_ALL_D(Q5_1, IQ4_NL)
+     FATTN_VEC_CASES_ALL_D(Q8_0, IQ4_NL)
+     FATTN_VEC_CASES_ALL_D(BF16, IQ4_NL)
+@@ -1309,12 +1266,16 @@ static bool fattn_kq_blocks_reuse_on() {
  }
  
  // 64 KiB: a 2048-token batch at a 256K context needs ~8K words; a larger bitmap is built per layer as before
@@ -5009,7 +5183,7 @@ index facbcf80b..1d4d0f497 100644
      built = true;
      auto & s = ctx.fattn_kq;
      // The call is counted in BOTH arms: with the switch off the census would otherwise read all zeros, i.e. an arm
-@@ -1365,6 +1372,7 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
+@@ -1365,6 +1326,7 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx) {
      memcpy(s.key, key, sizeof(s.key));
      s.built++;
      return s.buf;
@@ -16895,10 +17069,40 @@ index ea99142f9..dc3033d09 100644
      int                 skip = 0;
      for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {
 diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
-index dfdebe381..d176f3a31 100755
+index dfdebe381..cc8b4bc17 100755
 --- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 +++ b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
-@@ -26,6 +26,7 @@ DECL_FATTN_TILE_GQA6_FOLD_CASE();
+@@ -8,7 +8,28 @@ HEAD_SIZES_KQ = [40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576]
+ # DKQ -> DV override for asymmetric head dims.
+ HEAD_SIZES_V_OVERRIDE = {576: 512, 320: 256, 192: 128}
+ 
+-TYPES_KV = ["GGML_TYPE_F16", "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1", "GGML_TYPE_Q8_0", "GGML_TYPE_BF16", "GGML_TYPE_IQ4_NL", "GGML_TYPE_F8_E4M3"]
++# The FlashAttention K/V types the delivery ships instances for.  Nine became seven at r443: the two
++# retired pairs are Q4_1 and Q5_0, which the delivery has measured to be dominated by their neighbours
++# on both axes (q4_1 by iq4_nl: 11 % more KV for a 34 % higher KLD at depth; q5_0 by q5_1: smaller,
++# better quality and 2.4 % faster decode at d98304 -- benchmarks/2026-12-05-kv-type-size-speed-quality.md)
++# and which the default GGML_CUDA_FA_QUANTS list stopped compiling at r44x.  A `-ctk q4_1` cache still
++# WORKS: no instance means no native read, so the family stages both operands to F16 and warns.  Their
++# instantiation files are gone rather than left as permanent `if constexpr (0)` weight -- 32 of the 81
++# tile TUs, 32 of the 81 vec TUs and 672 of the 1701 mma TUs were theirs.
++#
++# TYPES_MMQ below is a DIFFERENT list (the quantized matmul kernels).  Q4_1 and Q5_0 stay there: those
++# are weight types, not K/V cache types, and nothing in this retirement touches them.
++TYPES_KV = ["GGML_TYPE_F16", "GGML_TYPE_Q4_0", "GGML_TYPE_Q5_1", "GGML_TYPE_Q8_0", "GGML_TYPE_BF16", "GGML_TYPE_IQ4_NL", "GGML_TYPE_F8_E4M3"]
++
++# The tile kernel has ONE K/V type parameter, so `ggml_cuda_fattn_tile_type_op` (fattn-rdna.cuh) can only
++# ever name a DIAGONAL pair: a mixed cache is rejected by ggml_cuda_fattn_tile_kv_native_type (it needs
++# both operands to name the SAME native type) and takes the F16 staging path, and its native arms cover
++# every type here except F8_E4M3, which has no native arm and no BF16/F16 mapping at all.  So the tile
++# instance set is the diagonal pairs MINUS f8_e4m3, and the other 36 pairs of the 7x7 product cannot be
++# selected by anything -- they were the 876 dead instances r443 removes.  `ggml/cmake/common.cmake`'s
++# FA_TILE_TYPES derives the same set the same way; a mismatch is loud in the safe direction (CMake fails
++# to find a TU it requires) and is reported by wip/upstream-rebase-261206/tools/preserve.py in the other.
++TILE_TYPES_KV = [t for t in TYPES_KV if t != "GGML_TYPE_F8_E4M3"]
+ 
+ SOURCE_FATTN_TILE = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
+ 
+@@ -26,6 +47,7 @@ DECL_FATTN_TILE_GQA6_FOLD_CASE();
  #endif // defined(GGML_USE_HIP)
  """
  
@@ -16906,7 +17110,7 @@ index dfdebe381..d176f3a31 100755
  
  SOURCE_FATTN_VEC = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
  
-@@ -45,6 +46,7 @@ SOURCE_FATTN_MMA_START = """// This file has been autogenerated by generate_cu_f
+@@ -45,6 +67,7 @@ SOURCE_FATTN_MMA_START = """// This file has been autogenerated by generate_cu_f
  SOURCE_FATTN_MMA_CASE = "DECL_FATTN_MMA_F16_CASE({head_size_kq}, {head_size_v}, {ncols1}, {ncols2}, {type_k}, {type_v});\n"
  
  SOURCE_FATTN_MMA_BAND_FETCH_AHEAD = """#if defined(GGML_USE_HIP)
@@ -16914,7 +17118,7 @@ index dfdebe381..d176f3a31 100755
  #endif // defined(GGML_USE_HIP)
  """
  
-@@ -52,10 +54,12 @@ SOURCE_FATTN_MMA_BAND_FETCH_AHEAD = """#if defined(GGML_USE_HIP)
+@@ -52,10 +75,12 @@ SOURCE_FATTN_MMA_BAND_FETCH_AHEAD = """#if defined(GGML_USE_HIP)
  # case instantiation of its own (see ggml_cuda_fattn_mma_get_config_rdna): prefill keeps the 256-thread
  # table row, the band keeps the 16-warp row that splits the KV rows like the 32-column block does.
  SOURCE_FATTN_MMA_BAND_WIDE_CASE = """#if defined(GGML_USE_HIP)
@@ -16927,38 +17131,42 @@ index dfdebe381..d176f3a31 100755
  #endif // defined(GGML_USE_HIP)
  """
  
-@@ -101,20 +105,23 @@ def get_short_name(long_quant_name):
+@@ -101,20 +126,22 @@ def get_short_name(long_quant_name):
  for filename in glob("*.cu"):
      os.remove(filename)
  
 -for type_k in TYPES_KV_TILE_MMA:
 -    for type_v in TYPES_KV_TILE_MMA:
--        for head_size_kq in HEAD_SIZES_KQ:
--            head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
++# One translation unit per tile-selectable K/V type, carrying every head size inside it: upstream
++# 94a1e4b72's typed-instance grouping.  DIAGONAL ONLY -- see TILE_TYPES_KV above for why the tile family
++# cannot select a mixed pair, and note that optional block 0101 (mixed K/V) ships its own dedicated
++# `fattn-tile-instance-dkq256-dv256-q8_0-<type_v>.cu` files for the three mixed pairs it actually reaches,
++# so it does not depend on anything generated here.  CMake globs the combination form via
++# ggml_cuda_fattn_instances(), so the file name must be fattn-tile-instance-<type>-<type>.cu.
++for type_k in TILE_TYPES_KV:
++    path = f"fattn-tile-instance-{get_short_name(type_k)}-{get_short_name(type_k)}.cu"
++    with open(path, "w") as f:
++        f.write("// This file has been autogenerated by generate_cu_files.py, do not edit manually.\n\n")
++        f.write('#include "../fattn-tile.cuh"\n\n')
+         for head_size_kq in HEAD_SIZES_KQ:
+             head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
 -            with open(f"fattn-tile-instance-{get_short_name(type_k)}-{get_short_name(type_v)}-dkq{head_size_kq}-dv{head_size_v}.cu", "w") as f:
 -                f.write(SOURCE_FATTN_TILE.format(
 -                    head_size_kq=head_size_kq, head_size_v=head_size_v, type_k=type_k, type_v=type_v))
-+# One translation unit per (type_K, type_V) pair, carrying every head size inside it: upstream
- # 94a1e4b72's typed-instance grouping, with the delivery's type set (TYPES_KV, IQ4_NL included).
- # The delivery's own form was one TU per (head size, KV type) with a single type for both K and V;
-+# the union instantiates the pair, so a mixed-type cache is expressible and the TU count DROPS
-+# (9 x 9 = 81 here, against 120 before).  CMake globs the combination form via
-+# ggml_cuda_fattn_instances(), so the file name must be fattn-tile-instance-<type_k>-<type_v>-dkq..-dv...cu.
-+for type_k in TYPES_KV:
-+    for type_v in TYPES_KV:
-+        path = f"fattn-tile-instance-{get_short_name(type_k)}-{get_short_name(type_v)}.cu"
-         with open(path, "w") as f:
-+            f.write("// This file has been autogenerated by generate_cu_files.py, do not edit manually.\n\n")
-             f.write('#include "../fattn-tile.cuh"\n\n')
-             for head_size_kq in HEAD_SIZES_KQ:
-                 head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
-                 f.write(SOURCE_FATTN_TILE_CASE.format(head_size_kq=head_size_kq, head_size_v=head_size_v,
-+                                                      type_k=type_k, type_v=type_v))
+-# 94a1e4b72's typed-instance grouping, with the delivery's type set (TYPES_KV, IQ4_NL included).
+-# The delivery's own form was one TU per (head size, KV type) with a single type for both K and V;
+-        with open(path, "w") as f:
+-            f.write('#include "../fattn-tile.cuh"\n\n')
+-            for head_size_kq in HEAD_SIZES_KQ:
+-                head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
+-                f.write(SOURCE_FATTN_TILE_CASE.format(head_size_kq=head_size_kq, head_size_v=head_size_v,
++            f.write(SOURCE_FATTN_TILE_CASE.format(head_size_kq=head_size_kq, head_size_v=head_size_v,
++                                                  type_k=type_k, type_v=type_k))
 +
  # The padded GQA-6 kernel has a dedicated translation unit so no existing tile instantiation contains its code.
  with open("fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu", "w") as f:
      f.write(SOURCE_FATTN_TILE_GQA6_FOLD)
-@@ -124,13 +131,20 @@ for type_k in TYPES_KV:
+@@ -124,13 +151,20 @@ for type_k in TYPES_KV:
          with open(f"fattn-vec-instance-{get_short_name(type_k)}-{get_short_name(type_v)}.cu", "w") as f:
              f.write(SOURCE_FATTN_VEC.format(type_k=type_k, type_v=type_v))
  
@@ -16981,7 +17189,7 @@ index dfdebe381..d176f3a31 100755
          for ncols in [8, 16, 32, 64]:
              for ncols2 in [1, 2, 4, 8, 16, 32]:
                  if ncols2 > ncols:
-@@ -138,6 +152,7 @@ for type_k in TYPES_KV_TILE_MMA:
+@@ -138,6 +172,7 @@ for type_k in TYPES_KV_TILE_MMA:
                  ncols1 = ncols // ncols2
  
                  # One TU per (pair, ncols1, ncols2) carrying EVERY head size inside it: upstream
@@ -16989,7 +17197,7 @@ index dfdebe381..d176f3a31 100755
                  # volume -- the priority accepts it).  The delivery grouped per head as well, because
                  # its UNTYPED TU duplicated the whole kernel chain once per K/V type (8-case files
                  # ~200 s each); a typed TU instantiates one pair, so the heads can share it again.
-@@ -156,21 +171,27 @@ for type_k in TYPES_KV_TILE_MMA:
+@@ -156,21 +191,27 @@ for type_k in TYPES_KV_TILE_MMA:
                          if head_size_kq not in (192, 320, 576) and ncols2 in (16, 32):
                              continue
                          head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)

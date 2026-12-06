@@ -1,4 +1,4 @@
-From 01e47914f0119030376e5a33bdd6551f4c2694ba Mon Sep 17 00:00:00 2001
+From e139b62b995fbdbba80510c37df55a4c91ec0fc2 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sat, 21 Nov 2026 18:16:14 -0600
 Subject: [PATCH] rdna-boosts: block 0101: mixed K/V cache types (optional: NOT
@@ -6,20 +6,24 @@ Subject: [PATCH] rdna-boosts: block 0101: mixed K/V cache types (optional: NOT
 
 Co-authored-by: mjohanning99 <3389797+mjohanning99@users.noreply.github.com>
 ---
- ggml/src/ggml-cuda/fattn-rdna.cuh             | 49 ++++++++++++++++++-
- ggml/src/ggml-cuda/fattn-tile.cu              | 37 ++++++++++++++
+ ggml/src/ggml-cuda/fattn-rdna.cuh             | 48 ++++++++++++++++++-
+ ggml/src/ggml-cuda/fattn-tile.cu              | 36 ++++++++++++++
  ggml/src/ggml-cuda/fattn.cu                   | 14 ++++++
- .../template-instances/generate_cu_files.py   |  4 ++
+ ...tn-tile-instance-dkq256-dv256-q8_0-q4_0.cu |  5 ++
+ ...tn-tile-instance-dkq256-dv256-q8_0-q5_1.cu |  5 ++
+ .../template-instances/generate_cu_files.py   | 14 ++++++
  src/llama-context.cpp                         | 23 ++++++++-
  tests/test-backend-ops.cpp                    |  9 ++++
  tests/test-logits-width-probe.cpp             | 11 +++--
- 7 files changed, 139 insertions(+), 8 deletions(-)
+ 9 files changed, 157 insertions(+), 8 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0-q4_0.cu
+ create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0-q5_1.cu
 
 diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
-index 669a9dcd4..05fd7c996 100644
+index b211db875..1c89d4f3a 100644
 --- a/ggml/src/ggml-cuda/fattn-rdna.cuh
 +++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
-@@ -265,6 +265,44 @@ static inline int ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, con
+@@ -261,6 +261,43 @@ static inline int ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, con
      return tk != FATTN_KV_NATIVE_NONE && tk == ggml_cuda_fattn_kv_native_type(V) ? tk : FATTN_KV_NATIVE_NONE;
  }
  
@@ -39,7 +43,7 @@ index 669a9dcd4..05fd7c996 100644
 +        return false;
 +    }
 +    const int tv = ggml_cuda_fattn_kv_native_type(V);
-+    return tv == FATTN_KV_NATIVE_Q4_0 || tv == FATTN_KV_NATIVE_Q5_0 || tv == FATTN_KV_NATIVE_Q5_1;
++    return tv == FATTN_KV_NATIVE_Q4_0 || tv == FATTN_KV_NATIVE_Q5_1;
 +}
 +
 +// Whether this BUILD compiled a tile instance for the mixed V type (`GGML_CUDA_FA_QUANTS` decides it at configure
@@ -50,7 +54,6 @@ index 669a9dcd4..05fd7c996 100644
 +static inline bool ggml_cuda_fattn_tile_kv_mixed_compiled(const ggml_type type_V) {
 +    switch (type_V) {
 +        case GGML_TYPE_Q4_0: return GGML_CUDA_FA_Q8_0_Q4_0 != 0;
-+        case GGML_TYPE_Q5_0: return GGML_CUDA_FA_Q8_0_Q5_0 != 0;
 +        case GGML_TYPE_Q5_1: return GGML_CUDA_FA_Q8_0_Q5_1 != 0;
 +        default:             return false;
 +    }
@@ -64,7 +67,7 @@ index 669a9dcd4..05fd7c996 100644
  // The native K/V type a kernel instantiated with `type_KV` reads through the *dequant loaders*
  // (constexpr, because the tile and vec kernels fix their K/V type at compile time).  BF16 and F16 are
  // read through the kernel's own T_KV, so they map to NONE here.
-@@ -326,6 +364,9 @@ static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const g
+@@ -316,6 +353,9 @@ static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const g
      if (K->type == GGML_TYPE_BF16 && V->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc)) {
          return GGML_TYPE_BF16;
      }
@@ -74,7 +77,7 @@ index 669a9dcd4..05fd7c996 100644
      const int tile_native = ggml_cuda_fattn_tile_kv_native_type(K, V);
      return (tile_native == FATTN_KV_NATIVE_BF16) ? GGML_TYPE_F16
                                                   : ggml_cuda_fattn_native_ggml_type(tile_native);
-@@ -378,6 +419,11 @@ static inline bool ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k,
+@@ -368,6 +408,11 @@ static inline bool ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k,
      return tile == type_k && tile == type_v;
  }
  
@@ -86,7 +89,7 @@ index 669a9dcd4..05fd7c996 100644
  // Decode/verify band (n_q <= 8) on RDNA4: the whole GQA group is folded into one block
  // (ncols2 = 8) via the WMMA kernel instead of the tile kernel's ncols2 = 2, which fetches and
  // dequantizes every K/V element once per head pair (3x for GQA 6).  This is the default; the env var
-@@ -680,7 +726,8 @@ static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_te
+@@ -670,7 +715,8 @@ static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_te
      // is the default since the r6 flip; it is deliberately NOT banded while it is staged, where the
      // whole-cache conversion dominates (that staged case only appears under GGML_CUDA_FA_KV_NATIVE=0).
      const int  kv_native = ggml_cuda_fattn_kv_native_type(K);
@@ -97,10 +100,10 @@ index 669a9dcd4..05fd7c996 100644
      const bool kv_ok     = kv_quant || kv_f16;
  
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
-index a8640ddf1..cb1e73bac 100644
+index ffa8c7e3c..ad539ec2d 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cu
 +++ b/ggml/src/ggml-cuda/fattn-tile.cu
-@@ -90,6 +90,43 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor
+@@ -97,6 +97,42 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor
      const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[ggml_cuda_get_device()].cc,
                                                             ggml_flash_attn_ext_has_indexed_bias(dst));
  
@@ -130,7 +133,6 @@ index a8640ddf1..cb1e73bac 100644
 +                }                                                                                         \
 +            }
 +            FATTN_TILE_MIXED_CASE(Q4_0)
-+            FATTN_TILE_MIXED_CASE(Q5_0)
 +            FATTN_TILE_MIXED_CASE(Q5_1)
 +#undef FATTN_TILE_MIXED_CASE
 +            // An uncompiled mixed pair never reaches this point: `ggml_cuda_fattn_tile_kv_mixed_ok` requires the
@@ -143,12 +145,12 @@ index a8640ddf1..cb1e73bac 100644
 +
      FATTN_TILE_CASE(F16)
      FATTN_TILE_CASE(Q4_0)
-     FATTN_TILE_CASE(Q4_1)
+     FATTN_TILE_CASE(Q5_1)
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index bad2db83d..863856a49 100644
+index ac78884f8..88be65e7f 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -1330,11 +1330,25 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -1284,11 +1284,25 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
      }
  }
  
@@ -174,23 +176,62 @@ index bad2db83d..863856a49 100644
      // The derived kq mask is implemented by the MMA and the tile kernels.  The vec kernel has no
      // derived arm, but it is decode/verify-only (n_tps <= 2) while the derived form only exists for
      // prefill-shaped batches (kq_mask_derivable() rejects n_tokens <= 8), so it is unreachable there;
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0-q4_0.cu
+new file mode 100644
+index 000000000..566697d1c
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0-q4_0.cu
+@@ -0,0 +1,5 @@
++// This file has been autogenerated by generate_cu_files.py, do not edit manually.
++
++#include "../fattn-tile.cuh"
++
++DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0-q5_1.cu
+new file mode 100644
+index 000000000..7fcc7d098
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq256-dv256-q8_0-q5_1.cu
+@@ -0,0 +1,5 @@
++// This file has been autogenerated by generate_cu_files.py, do not edit manually.
++
++#include "../fattn-tile.cuh"
++
++DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
-index 24e17c3c3..836b22af6 100755
+index dc4419755..7f09088e0 100755
 --- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 +++ b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
-@@ -125,6 +125,10 @@ for type_k in TYPES_KV:
+@@ -49,6 +49,16 @@ DECL_FATTN_TILE_GQA6_FOLD_CASE();
+ 
+ SOURCE_FATTN_TILE_CASE = "DECL_FATTN_TILE_CASE({head_size_kq}, {head_size_v}, {type_k}, {type_v});\n"
+ 
++# One mixed (type_K, type_V) tile case: head 256 only, q8_0 K with a smaller quantized V.  Dedicated TUs
++# because the delivery's own tile set is diagonal-only (the tile family cannot select a mixed pair on its
++# own); this is the arm ggml_cuda_fattn_tile_kv_mixed_ok reaches.
++SOURCE_FATTN_TILE_MIXED = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
++
++#include "../fattn-tile.cuh"
++
++DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_Q8_0, {type_v});
++"""
++
+ SOURCE_FATTN_VEC = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
+ 
+ #include "../fattn-vec.cuh"
+@@ -145,6 +155,10 @@ for type_k in TILE_TYPES_KV:
  # The padded GQA-6 kernel has a dedicated translation unit so no existing tile instantiation contains its code.
  with open("fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu", "w") as f:
      f.write(SOURCE_FATTN_TILE_GQA6_FOLD)
 +# mixed K/V pairs of the tile kernel (q8_0 K, smaller V), head 256 only
-+for type_v in ["GGML_TYPE_Q4_0", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1"]:
++for type_v in ["GGML_TYPE_Q4_0", "GGML_TYPE_Q5_1"]:
 +    with open(f"fattn-tile-instance-dkq256-dv256-q8_0-{get_short_name(type_v)}.cu", "w") as f:
 +        f.write(SOURCE_FATTN_TILE_MIXED.format(type_v=type_v))
  
  for type_k in TYPES_KV:
      for type_v in TYPES_KV:
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index b1d41639d..e2d5847d4 100644
+index b1d41639d..a2a3f7ea8 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -6961,9 +6961,28 @@ llama_context * llama_init_from_model(
@@ -203,7 +244,7 @@ index b1d41639d..e2d5847d4 100644
 +    // ggml_cuda_fattn_tile_kv_mixed_ok in ggml/src/ggml-cuda/fattn-rdna.cuh), so it is smaller and not staged.
 +    // The tile kernel's mixed instances exist for head 256 only, so any other head size keeps the rule.
 +    bool kv_mixed_native = params.type_k == GGML_TYPE_Q8_0 &&
-+        (params.type_v == GGML_TYPE_Q4_0 || params.type_v == GGML_TYPE_Q5_0 || params.type_v == GGML_TYPE_Q5_1);
++        (params.type_v == GGML_TYPE_Q4_0 || params.type_v == GGML_TYPE_Q5_1);
 +    // The sparse attention op (GGML_OP_FLASH_ATTN_QSA, built by qwen4exp) requires K->type == V->type
 +    // (ggml/src/ggml-cuda/fattn-qsa.cu), so a model that uses it keeps the rule although its heads are 256 wide.
 +    if (model->arch == LLM_ARCH_QWEN4EXP) {
@@ -225,7 +266,7 @@ index b1d41639d..e2d5847d4 100644
          return nullptr;
      }
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index d543737a2..5e09ce28f 100644
+index d543737a2..3273e9edf 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -15581,6 +15581,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
@@ -233,7 +274,7 @@ index d543737a2..5e09ce28f 100644
      }
  
 +    // mixed K/V cache types (q8_0 K, smaller V) at head 256: decode / verify widths and a prefill width, GQA 4 and 6
-+    for (ggml_type type_V : { GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, }) {
++    for (ggml_type type_V : { GGML_TYPE_Q4_0, GGML_TYPE_Q5_1, }) {
 +        for (int gqa : { 4, 6, }) {
 +            for (int nb : { 1, 3, 8, 32, }) {
 +                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {gqa, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, type_V));

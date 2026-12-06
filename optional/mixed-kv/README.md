@@ -8,9 +8,30 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` -- the artifact.  sha256
-  `bceb345b65bf24545e474b59e27c9f9e0374227d72dbf015a9c9d641a8a49490` (the r442 cut; every earlier cut is recorded below), producing tree
-  `62aee039faeeacf5557cbfc5f4067fd9b5dbc31f` alone and `24b1574988170d15989d28de4bebbf71b83efde2` cumulative with `0100`
-* **r442 re-cut verification (current)**: **re-cut** at the **r442** default tree `8c3e722fa3b52c6e08f4790977624210de7faf90` (default tip `97fade180`, base `81a22ceb7`).  This artifact touches none of the lines PR #438 edits, so it applies **strictly** and its own diff is unchanged -- the sha256 moved with the exported commit id and the re-anchored hunk offsets, and only the producing trees moved (a produced tree is `default tree + this patch`).  `scripts/validate-set.sh` check 8 re-derived `62aee039faeeacf5557cbfc5f4067fd9b5dbc31f` alone and `24b1574988170d15989d28de4bebbf71b83efde2` cumulative with `0100`, and `scripts/gate-optional-build.sh` (gate 47) built the cumulative tree.
+  `f9455b2408f48254b1afea65aec8d4d7f7ed311596c41be9a4060c8ee4d0ba0c` (the r443 cut; every earlier cut is recorded below), producing tree
+  `733f1561826e82de29b609d54fbfb27edd6eca45` alone and `1f831c3b107492ab1a45fc7e1a3e52dd1ab64f99` cumulative with `0100`
+* **r443 re-cut verification (current)**: **re-cut** at the **r443** default tree
+  `947a214520b899e70bb085fd06f68257e1643c6f` (default tip `90075cb0a`, base `81a22ceb7`), and this re-cut CHANGES the
+  artifact, for two reasons.
+
+  1. **`q5_0` is no longer a mixed V type** (the maintainer's decision).  r443 retired `q4_1`/`q5_0` as K/V types, so
+     `GGML_CUDA_FA_Q8_0_Q5_0` is no longer defined and the `FATTN_TILE_MIXED_CASE(Q5_0)` arm could not compile.  The
+     mixed set is now `q8_0` K with `q4_0` or `q5_1` V, in `fattn-rdna.cuh`'s gate, `fattn-tile.cu`'s dispatch,
+     `generate_cu_files.py`'s loop, `llama-context.cpp`'s acceptance rule and `test-backend-ops.cpp`'s matrix.
+  2. **a pre-existing defect is fixed**: the shipped artifact referenced `SOURCE_FATTN_TILE_MIXED` in its generator
+     loop but never defined it, so `generate_cu_files.py` raised `NameError` and the artifact could not regenerate
+     its own instance TUs (and the three `fattn-tile-instance-dkq256-dv256-q8_0-<tv>.cu` files it needs were never
+     checked in either).  The template is now defined and the two TUs are part of the cut.  Until r443 the artifact
+     only worked if the mixed TUs happened to be present from an older tree.
+
+  `scripts/validate-set.sh` check 8 re-derived `733f1561826e82de29b609d54fbfb27edd6eca45` alone and
+  `1f831c3b107492ab1a45fc7e1a3e52dd1ab64f99` cumulative with `0100`, and it applies **strictly**.
+
+  **Every measurement below taken before r443 that names `q5_0` is a HISTORICAL record and is left as written**
+  (the mixed `q8_0`/`q5_0` arm no longer exists).  The r443 cut was not re-measured on hardware: the two
+  surviving arms (`q4_0`, `q5_1`) are unchanged, and `q5_0` was retired on its own measurements, not on
+  a measurement of this artifact.
+* **r442 re-cut verification (superseded by r443)**: **re-cut** at the **r442** default tree `8c3e722fa3b52c6e08f4790977624210de7faf90` (default tip `97fade180`, base `81a22ceb7`).  This artifact touches none of the lines PR #438 edits, so it applies **strictly** and its own diff is unchanged -- the sha256 moved with the exported commit id and the re-anchored hunk offsets, and only the producing trees moved (a produced tree is `default tree + this patch`).  `scripts/validate-set.sh` check 8 re-derived `62aee039faeeacf5557cbfc5f4067fd9b5dbc31f` alone and `24b1574988170d15989d28de4bebbf71b83efde2` cumulative with `0100`, and `scripts/gate-optional-build.sh` (gate 47) built the cumulative tree.
 * **r441 re-cut verification (superseded by r442)**: **re-cut** at the **r441** default tree
   `d16de8fcad995e9dd44dc0bc9145166848aeaae6` (default tip `e2abacd0e`, base `81a22ceb7`) because the default tree moved with the
   PR #437 promotion.  The artifact's own hunks are unchanged (it applies strictly; only `index`/hunk offsets moved) and
@@ -129,7 +150,7 @@ compiled**, and `0101` then correctly stages both operands to f16 — so the mix
 be exercised and the gate can "pass" vacuously.  Build with the pairs added:
 
 ```sh
-EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_0;q8_0-q5_1' \
+EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_1' \
   BUILD_DIR=build-rocm-fa12 ~/bin/build-llama-rocm
 ```
 
@@ -369,7 +390,8 @@ are not compiled.  On the `fa12` config the gate reads **14/14 PASS** (7693/7693
 The delivery's context gate refuses every `type_k != type_v` pair by default, because a mixed pair misses the
 native decode band and is staged through the whole-cache F16 scratch (1.7-3.6x slower, never smaller, when it
 was first refused on 2026-09-11).  The artifact gives the tile kernel a second template parameter for V
-(`type_V`, defaulting to `type_KV`) and instantiates it for **head 256 only**: K `q8_0` with V `q4_0`, `q5_0`
+(`type_V`, defaulting to `type_KV`) and instantiates it for **head 256 only**: K `q8_0` with V `q4_0` or `q5_1`
+(r443 retired `q5_0` as a K/V type, so it has no mixed arm either)
 or `q5_1`.  The tile dispatch's V type comes from `ggml_cuda_fattn_tile_type_V()`, the same function the
 F16-scratch allocator asks, so the instantiation, the launcher and the allocator cannot disagree — the
 contract the three earlier drifts broke (the missing q4_0 arm, the mixed-K/V NaNs, the missing RDNA2 bf16

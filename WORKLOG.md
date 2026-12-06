@@ -17,6 +17,78 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.009 (r443) -- release **v18-81a22ceb7-r443**: the FA instance set is now EXACTLY what the dispatcher can select -- 876 unreachable tile instances and the retired `q4_1` / `q5_0` K/V types
+
+**Default tip `90075cb0a`, default tree `947a214520b899e70bb085fd06f68257e1643c6f`**, base unchanged (`81a22ceb7`,
+base tree `b12c13b2`).  Optional artifacts re-cut on the new tree: `0100` sha `f6b3b78869d8` (tree `4ba24a52`) alone,
+`0101` sha `ca64a4df77a7` (tree `84b5a417`) alone, cumulative `5e223512` -- and **`0101` is a real change this time**
+(below).
+
+**What landed (block `0004`).**  The generator emitted the tile family's whole 9x9 `(type_K, type_V)` product, but
+`ggml_cuda_fattn_tile_kv_native_type` requires **both** operands to name the same native type, so a mixed K/V cache
+falls to the F16 staging path and **no launcher can ever select a mixed tile pair**: 72 pairs x 12 heads = 864
+instances nothing could reach.  The ninth diagonal is dead too -- `ggml_cuda_fattn_tile_type` has no `f8_e4m3` native
+arm and no BF16/F16 mapping -- 12 more.  **876 in all, which is exactly the count the re-base guard reports as
+unreachable dead weight** (`wip/upstream-rebase-261206/tools/preserve.py`, HOP-0).
+
+The same change retires the **`q4_1` and `q5_0` K/V types**, which is the file-set half of `TODO` #411 (r401 narrowed
+the *compiled default* and left the instances in the tree).  Both are measured to be dominated by their neighbours on
+both axes (`benchmarks/2026-12-05-kv-type-size-speed-quality.md`: q4_1 by iq4_nl, 11 % more KV for a 34 % higher KLD
+at depth; q5_0 by q5_1, smaller, better quality and 2.4 % faster decode at d98304).  Their 32 pairs go from every
+family: 32 tile, 32 vec, 672 mma, 32 band.
+
+**811 instance files deleted; block `0004` goes 1876 -> 1121 instance TUs (+21379/-62 -> +12183/-258 lines).**  **No
+reachable instance is removed and no surviving instance file changes** -- verified: the regenerated tree differs from
+the r442 one only by the deletions and the 7 edited files, so the compiled default is byte-identical by construction.
+The only file dropped from the compiled set is the dead `f8_e4m3` tile TU.  `GGML_CUDA_FA_QUANTS` naming a retired
+type is now a **configure error that lists the valid set** (7 types), instead of a later "template instance does not
+exist"; a `-ctk q4_1` / `-ctv q5_0` **cache** still runs, on the F16 staging path with the existing warning, exactly
+as it already did on any build whose list omitted it.  The device-side dequant arms for Q5_0 **stay**: `optional/0101`
+instantiates `<Q8_0, Q5_0>` for its mixed arm.
+
+**Build system.**  `ggml/cmake/common.cmake`'s `FA_TYPES` drops to the 7, and the tile-TU requirement is scoped to
+the combinations the tile dispatcher can select (`FA_TILE_TYPES`, derived from `FA_TYPES` by the same rule the
+generator uses), so a mixed pair no longer needs a tile instance.  `generate_cu_files.py` derives `TILE_TYPES_KV`
+from `TYPES_KV` rather than holding a second list, so the generator and the build system cannot drift -- a mismatch
+fails loudly at configure (a required TU is missing) or in `preserve.py` (a TU nothing can select).  `docs/build.md`
+and `ggml/CMakeLists.txt` now state the retirement.
+
+**`optional/0101` is re-cut and FIXED (two things).**  (1) **`q5_0` is no longer a mixed V type** (the maintainer's
+decision): with `q5_0` retired, `GGML_CUDA_FA_Q8_0_Q5_0` no longer exists, so `FATTN_TILE_MIXED_CASE(Q5_0)` could not
+compile.  The mixed set is `q8_0` K with `q4_0` or `q5_1` V.  (2) **A pre-existing defect**: the shipped artifact
+referenced `SOURCE_FATTN_TILE_MIXED` in its generator loop but never defined it, so `generate_cu_files.py` raised
+`NameError` and the artifact could not regenerate its own instance TUs -- and the three
+`fattn-tile-instance-dkq256-dv256-q8_0-<tv>.cu` files it needs were never checked in either, so the artifact only
+worked if those TUs happened to be present from an older tree.  The template is defined and the two surviving TUs are
+part of the cut.
+
+**Chain placement (the `MANIFESTS.md` *Promotion re-cut* mechanics).**  855 units: `0004` 841 (the deletions plus
+`ggml/CMakeLists.txt`, `fattn-tile.cuh`, `fattn-vec.cuh`, `fattn-mma-f16.cuh`), `0012` 3 (`generate_cu_files.py`,
+`fattn.cu`, `fattn-tile.cu`), `0016` 2 (`common.cmake`, `fattn-rdna.cuh`), `0017` 1 (`docs/build.md`), `0000` 2 and
+`0001` 8.  Each file lands at the **earliest rung that accepts it**, which is the documented rule: the tip's text of
+`fattn.cu`/`generate_cu_files.py` only exists from `0012` on, and `common.cmake`/`fattn-rdna.cuh` from `0016`.  The
+chain reproduces the verified tree **exactly** (`947a2145`).
+
+**Verified:** `scripts/validate-set.sh` **green** -- artifact checksums, fresh-tarball strict apply (tree `947a2145`
+== `release.json.tree`), both optional artifacts strict and the cumulative order, Windows portability, the credit
+register, `check-rung-file-sets.py` **0 unexplained / 783 explained by a decision row**, block closure, and the rung
+parse check.  `patches/FILE-SET-RETIREMENTS.tsv` gains **783 rows** under `v18-81a22ceb7-r442` (one per retired TU).
+
+**Gate 47 PASS:** `scripts/gate-optional-build.sh` built the cumulative optional tree -- `OPTIONAL_BUILD=PASS
+(2 artifacts, tree 1f831c3b107492ab1a45fc7e1a3e52dd1ab64f99, all target)`, 278 s -- which is the gate that ships the
+`0101` re-cut a build (issue #371's class), and it is the first time `0101` could build at all (the `NameError`).
+
+**Gates still owed -- this release is NOT tagged:** `scripts/gate-prefill-logits.sh` (the FA family), the
+`test-backend-ops -o FLASH_ATTN_EXT` matrix, `scripts/gate-gqa6-fold.sh`, `scripts/gate-mixed-kv.sh` on the new
+`0101` (its `q5_0` arm is gone, so re-read the gate's arm list), the `q4_1`/`q5_0` **F16-staging** text arm, and the
+cross-arch arms on gfx1100 (`ssh fingon`) and gfx1151 (`ssh halo`).  The code change is verified by construction --
+no surviving instance file changes -- but "by construction" is not a gate run.
+
+**Operational note.**  `scripts/scratch-tree.sh` configures only when the build dir's cache is ABSENT, so a scratch
+build dir created before r443 still pins `q4_1-q4_1;q5_0-q5_0` and now fails the configure with CMake's "unknown
+type" (loud, but the provenance is not obvious).  It is annotated there; the fix is to delete the build dir.
+`~/bin/build-llama-rocm`'s default list moved to the 7 pairs in the same change (it is not part of this repo).
+
 ## 261206.008 -- the 2026-12-06 re-base campaign is OPEN: r442 onto `8e821c729`, 169 commits, by ping-pong ladder (no code change, no release cut)
 
 **Campaign: [`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/README.md).**  The maintainer snapshotted
