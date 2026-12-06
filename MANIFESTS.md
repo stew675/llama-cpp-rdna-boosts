@@ -1410,6 +1410,17 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
 The release ladder is one pass of the gates above on **one** tree.  Three rules keep it from growing into the
 2-hour cycle it had become (measured 2026-12-06, gfx1201 3x R9700, a decode-sized change):
 
+0. **Evidence is keyed by the TREE, and it carries forward.**  `scripts/gate-evidence.sh` is the ledger: a gate's
+   PASS is a fact about a tree, so it is recorded where it happens (usually in the *review*, which is where most
+   gates run) and a release **re-runs only what the shipped tree still owes**:
+   `./scripts/gate-evidence.sh check --tree $(jq -r .tree ../llama-cpp-rdna-boosts/release.json) --gate a --gate b ...`
+   prints `ok`/`OWED` per gate and exits non-zero while anything is owed; `show --tree <tree>` is the WORKLOG
+   citation and `list` is the cross-tree view.  A re-cut changes the tree hash and therefore owes everything
+   again -- which is correct, because the tree is the artifact.  r441's rows are recorded
+   (`gate-evidence.sh show --tree d16de8fc…`), so a later change that re-cuts nothing can cite them instead of
+   paying for them twice.  The ledger never decides a verdict: the recorded PASS must have been read from the
+   gate's own output (`--log` hashes what was read).
+
 1. **Only the DEFAULT tree owes the ladder, and only once.**  The optional artifacts (gate 47) are a *different,
    unsupported* configuration: their obligation is **one BUILD** of the cumulative tree, never a second ladder.
    Gate 47 is model-free and uses its own build dir (`build-rocm-optional`), so it belongs **beside** the
@@ -1435,7 +1446,7 @@ The release ladder is one pass of the gates above on **one** tree.  Three rules 
 | 2 | build the default tree (`all`), or reuse the scratch tree if its content matches the cut | -- |
 | 3 | `check-gen-docs.sh`, `check-shlib-symbols.sh`, `check-windows-portability.sh`, `check-windows-paths.sh` | 1 |
 | 4 | **gate 47** (`gate-optional-build.sh`) -- a BUILD only | 5's *text/mechanism* arms (never its timing arms) |
-| 5 | the change's gates: text/mechanism arms (each row of "Pick the gate"), then the **exclusive** timing arms (`llama-bench` interleaved rounds, `llama-batched-bench -npl 1,4,8`, server t/s) | 4 for the text half |
+| 5 | **only the gates `gate-evidence.sh check` reports OWED on the shipped tree** (the review usually ran most of them -- record them there), then the **exclusive** timing arms (`llama-bench` interleaved rounds, `llama-batched-bench -npl 1,4,8`, server t/s) | 4 for the text half; record each PASS as it happens |
 | 6 | prefill-logit points (canonical, then any `--ub` points -- budgeted, see rule 2) | 5's text arms |
 | 7 | docs (`WORKLOG.md`, `patches/README.md`, `INVARIANTS.md`, `ENVIRONMENT.md`/`DIAGNOSTIC.md`), `release.json`, commit, tag, push | 6 |
 | 8 | `fork-refresh.sh --push` (rule 3) | -- |

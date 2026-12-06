@@ -51,6 +51,17 @@ were avoidable in kind, not in degree:
    EARLY rung that a LATER block's patch rewrites), so the tool's useful scope is "take the placement table as
    input, own the mechanics" -- `TODO.md` #441 has that scope and its acceptance test.
 
+4. **Gate evidence is now keyed by the tree, so a release stops re-buying the review.**  The structural waste was
+   not any single slow gate: it was that a gate's PASS was a fact about a session, so the cycle re-ran the whole
+   ladder on results the assessment had produced an hour earlier.  `scripts/gate-evidence.sh` is the ledger
+   (`record --tree <tree> --gate <gate> --verdict PASS --note ...`, `check --tree <tree> --gate ...` for what the
+   shipped tree still owes, `show`/`list` for the record); `MANIFESTS.md`'s release-cycle rule 0 makes it the
+   entry point ("only the gates `check` reports OWED"), and r441's own rows are recorded against tree
+   `d16de8fc…` (13 gates: hc-fusions, gdn-epi, ple-conv, alias-copy, lora-fusion, the beta-multiseq suite, the
+   HC op oracles on two arches, shlib, gen-docs, windows, prefill-logits, the optional build and validate-set).
+   A re-cut changes the tree hash and owes everything again -- correct, because the tree is the artifact, and the
+   ledger's whole point is that the *next* promotion which does not re-cut what those gates measured can cite them.
+
 Recorded so the next cycle can be judged against it: a decode-sized release should be **~35-45 min** on this box
 with that order.  The r441 assessment itself (four patches, three model classes, three arches, requants) is a
 *review* cost and is not part of the cycle -- but the ub-1 point it ran was, and that is what the guard removes.
