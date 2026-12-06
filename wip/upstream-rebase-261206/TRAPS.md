@@ -224,3 +224,22 @@ delivery refactor — one ledger sentence); >0 = a lost or re-expressed delivery
   `GGML_CUDA_BF16_SRC1_CACHE=0` clears it, and the identical abort reproduces on the HOP-1 tree — so the
   class is the r414 LIFO rule at a second site, not the hop.  Grade the gate on its seven **server** arms and
   record `REPORTED` with the fixture finding named; never record `PASS` for the whole gate until it is green.
+
+### T-74 · A resolution can drop delivery code in the SAME hunk that adds upstream's — and only the per-line check sees it
+
+Paid for at HOP-3 (2026-12-06).  `6fd26a7ea` (#33322) turns `unary_cuda_strided`'s dispatch condition from
+`ggml_is_contiguous(src0)` into `... && ggml_is_contiguous(dst)`; the delivery's **HC16 producer-slot setup**
+(`dst16` / `store_f32`, the `ggml_cuda_mmb_bf16_*` reservation) lived in the same conflict region, in the
+"ours" side of that hunk.  A first pass that takes upstream's line and moves on loses the whole setup block,
+and **nothing in the build, the FA matrix, the coherence arm or the guard reports it**: T-3's multiset check
+shows "delivery lines missing" only if you read it, and `preserve.py` tracks names, not bodies.  The failure
+mode is an *unfilled producer slot* — a wrong-answer defect in the HC16 path (the class of issue #431), i.e.
+exactly the defect `gate-mmb-hc16.sh` exists to pin, and that gate only runs on gfx1151 (it refuses other
+archs), so a gfx1201-only session cannot see it either.
+
+**Do this after resolving any hunk, before `git add`**: per file, take the delivery's own `+` lines
+(`git diff <base> <delivery tip> -- <file> | grep '^+'`) and require each to be present verbatim
+(`grep -Fxq`).  HOP-3's report: 8 lines "missing" in `unary.cu`, all of them *signature/launch lines
+re-expressed* to carry upstream's four added stride parameters — and one whole block genuinely lost, which
+the check surfaced.  The rule: **every "missing" line must be accounted for individually, by name**, not by
+the file's overall verdict.

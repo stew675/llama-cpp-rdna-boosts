@@ -16,7 +16,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-0** | baseline `90075cb0a` (r443) | – | `947a2145` | PASS (baseline) | warm | reference | – | – | **DONE** 2026-12-06 |
 | **HOP-1** | `81a22ceb7..e89795bf7` | 21 | `1318610e` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | per-hop ladder **7/7 green** (see §HOP-1) | **DONE** 2026-12-06 |
 | **HOP-2** | `e89795bf7..8f24c2288` | 10 | `19e6d743f` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green** + `gate-fused-probe-splits` REPORTED (fixture ladder pre-existing, `TODO` #444); D205 opened and decided | **DONE** 2026-12-06 |
-| HOP-3 | `8f24c2288..6d0716cff` | 13 | | | | | – | | open |
+| **HOP-3** | `8f24c2288..6d0716cff` | 13 | `07dd92378` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | per-hop ladder **green** (`gate-fused-probe-splits` REPORTED, fixtures = `TODO` #444); `gate-mmb-hc16` on halo | **DONE** 2026-12-06 |
 | HOP-4 | `6d0716cff..92f76e5c5` | 9 | | | | | checkpoint | `gate-prefill-logits --family-switch`, `test-backend-ops -o FLASH_ATTN_EXT` | open |
 | HOP-5 | `92f76e5c5..800ae7e23` | 13 | | | | | – | `test-logits-width-probe RS=0` | open |
 | HOP-6 | `800ae7e23..ee4671584` | 17 | | | | | – | BF16 `supports_op` proofs, `check-shlib-symbols`, `gate-glu-inplace` | open |
@@ -271,6 +271,49 @@ card-size limit, not a defect; the gate's `SPLITS_MAX` derivation is `NGPU`-awar
    `GGML_CUDA_BF16_SRC1_CACHE=0` clears it, so it is the **r414 LIFO class at a second site**.  Attributed
    by rebuilding and re-running the same fixture on the HOP-1 tree `d4177c5a4` — identical frames,
    identical abort — so it is **not** this hop's and not this re-base's.
+
+## HOP-3 — 13 commits carried; 2 unions, no decision; the ladder green (incl. the unary strided path)
+
+| item | value |
+|---|---|
+| range | `8f24c2288..6d0716cff` (13 commits) |
+| carry tip / tree | **`30d85c72c`** / **`07dd9237831a1dfd9a87c6d2e0adb3dfab87bbd3`** |
+| commits applied silently | **11 of 13** |
+| conflicts resolved | 2, both **union**: `tools/server/server-context.cpp` (`441d04598` #33404) — upstream's `queue_results.terminate()` added **after** the delivery's deferred-task `send_error` loop and `abort_all_slots()` (the delivery's readers get their errors, then the queue is closed); `ggml/src/ggml-cuda/unary.cu` (`6fd26a7ea` #33322) — upstream's DST byte strides threaded through the strided kernel **and** the delivery's HC16 `dst16`/`store_f32` producer-slot arguments kept at all four signature/launch sites, with upstream's `ggml_is_contiguous(src0) && ggml_is_contiguous(dst)` dispatch (a strided DST must take the strided path; that is the issue #431 shape) |
+| T-3 (line multiset, vs the delivery tip `90075cb0a`) | **27 of 33 shared files identical** as a delivery-line multiset. The 6 `DIFFERS`: `fattn.cu` 1 (upstream's own removed line), `llama-arch.cpp`/`llama-kv-cache.cpp`/`qwen4exp.cpp`/`server-context.cpp` **0** each, `unary.cu` **16** — read line by line: 8 unique lines, all signature/launch/call-site forms that were **re-expressed to carry upstream's four added `nb0..nb3` parameters** while keeping the delivery's `dst16`/`store_f32` threading, and the HC16 setup block was restored verbatim after the author's own first pass dropped it (caught by the per-line presence check, not by the build) |
+| guard | **PASS**, exit 0: 7 709 / 1 169 / 13 / 171 / 529 — identical to the r443 baseline, 0 LOST, 0 RENAMED |
+| build | `~/bin/build-llama-rocm` (`all`) — **ok** (and on `fingon` + `halo` from a 480 KB bundle, branch `hop3-check`) |
+| coherence | **`1c5d32ac537d`** == HOP-2 (4B 3 GPU); 9B 1 GPU `aa6691ba9089` on gfx1201/gfx1100/gfx1151 |
+| re-cut | **–** (not a structural stop; HOP-4 is the checkpoint) |
+| owed | nothing new. `TODO` #444 (pre-existing fixture abort) still takes `gate-fused-probe-splits`' fixture ladder |
+| decided | none (no D2xx needed) |
+| state left behind | `rebase-261206/carry` at `30d85c72c`; `rebase-261206/up` at `6d0716cff`; `~/llama.cpp` clean; `fingon`/`halo` back on `rdna-boosts` with `hop3-check` + a build at this tree |
+
+### The hop's ladder — every PASS recorded against tree `07dd92378`
+
+| # | arm | verdict | evidence |
+|---|---|---|---|
+| 1 | `validate-set.sh` | **not owed** (no re-cut) | – |
+| 2 | coherence | **PASS** | `work/hop-3/coherence-4b-3gpu.log` → `sha=1c5d32ac537d`; 9B arms `work/hop-3/coherence-9b-1gpu-{fingon,halo}.log` → `aa6691ba9089` |
+| 3 | `gate-prefill-logits.sh` (existing base) | **PASS** | `work/hop-3/prefill-logits-canonical.log` → `0.000000` / `100.000 %`, build `30d85c72c` |
+| 4 | `test-backend-ops -o FLASH_ATTN_EXT` | **PASS** | `work/hop-3/fa-opmatrix-summary.txt` → **7754/7754** per ROCm backend (the HOP-2 7733 + 21 new kv_rows cases from #33427), 0 FAILED |
+| 5a | `test-backend-ops -o <the 10 unary ops>` (#39) | **PASS** | `work/hop-3/unary-opmatrix.log` → **281/281** per backend, 0 FAILED, and 450 of the cases are the `v=1` non-contiguous + `inplace=1` arms that take the new dst-strided path |
+| 5b | `gate-fused-probe-splits` `--kv-unified` (#36) | **REPORTED** (server arms PASS, fixtures pre-existing red) | `work/hop-3/gate-fused-probe-splits-3gpu.log` at `NGPU=3` — all 7 arms' texts **identical to HOP-2** (`6b0d2693c41c` / `6b481b7729a0` / `981d85caf2ce`), splits 4/4, no GPU fault ⇒ #33427's f16-conversion change is text-neutral on the rows arm too |
+| 5c | `gate-mmb-hc16.sh` on `halo` (the unary strided producer slot, issue #431) | **PASS** | `work/hop-3/gate-mmb-hc16-halo.log` — default == `GGML_CUDA_MMB_HC16=1` (`8e0ebf8cde80`), the fault-injection arm reproduces the pre-r426 corruption (`32729886f35d`) ⇒ non-vacuous. **This is the oracle the unary.cu re-expression owed**, and it is not reachable on a gfx1201 box (the gate refuses a non-gfx1151 device) |
+| 5d | `check-gen-docs.sh` (#37's `repetition_penalty` alias) | **PASS** | `ok, generated docs match llama-gen-docs (30d85c72c)` |
+| 6 | cross-arch text | **PASS** | 9B 1 GPU `aa6691ba9089` on both boxes (same tree via bundle) |
+| 7 | `check-gpu-faults.sh` | **PASS** | every hop-3 log + the local kernel journal clean |
+
+### Finding this hop produced
+
+**A resolution can drop delivery code in the same hunk that adds upstream's** — the author's first pass at
+`unary.cu`'s dispatch hunk took upstream's `if (ggml_is_contiguous(src0) && ...)` and lost the HC16 setup
+block that shared that conflict region (`dst16`/`store_f32` reservation).  Nothing in the build or the FA
+matrix would have caught it: the loss only shows as *an unfilled producer slot*, which is a wrong-answer
+defect in the HC16 path (`TODO` #444's sibling class, issue #431).  Caught by the per-file **delivery `+`
+line presence check** (§3.2's wider form), and the tree that ships it is guarded by `gate-mmb-hc16.sh`.
+**Rule for later hops: after resolving a hunk, run the per-line presence check on that file before
+`git add`** — it is the only instrument that sees this.
 
 ## Hop row template
 

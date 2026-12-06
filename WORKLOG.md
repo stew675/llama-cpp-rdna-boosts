@@ -17,6 +17,50 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.013 (HOP-3 of the 261206 re-base) -- 13 more upstream commits: two unions, no decision, the ladder green including the unary strided path on gfx1151; 44 of 169 carried
+
+**No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** (HOP-4 is the
+first checkpoint re-cut). Campaign record: [`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/)
+[`LEDGER.md`](wip/upstream-rebase-261206/LEDGER.md) HOP-3 row and the `work/hop-3/` logs.
+
+**The carry.** `8f24c2288..6d0716cff`, 13 commits, onto the HOP-2 tree -> carry tip **`30d85c72c`**, tree
+**`07dd9237831a1dfd9a87c6d2e0adb3dfab87bbd3`**.  Eleven applied silently; two were unions:
+
+* `441d04598` (#33404) -- upstream's `queue_results.terminate()` is added **after** the delivery's
+  deferred-task `send_error` loop and `abort_all_slots()`, so a reader gets its error and the queue is then
+  closed; the two exits that used to hang on a SIGTERM stay fixed.
+* `6fd26a7ea` (#33322) -- upstream's DST byte strides are threaded through `unary_op_kernel_strided`, **and**
+  the delivery's HC16 `dst16`/`store_f32` producer-slot arguments survive at all four signature/launch/call
+  sites, with upstream's `src0 && dst contiguous` dispatch (a strided DST must take the strided path -- that
+  is the issue #431 shape).
+
+**Verification.** Guard PASS at the r443 counts (7 709 / 1 169 / 13 / 171 / 529, 0 LOST, 0 RENAMED). T-3:
+27 of 33 shared files identical as a delivery-line multiset; of the 6 `DIFFERS`, five have **0 delivery lines
+missing** and `unary.cu` has 16, **every one of which was accounted for by name** as a signature/launch
+re-expression forced by upstream's four added parameters. Build `all` ok. Coherence **`1c5d32ac537d`** ==
+HOP-2. Ladder: prefill KLD **0.000000 / 100.000 %** (existing base), FA matrix **7754/7754** per ROCm backend
+(+21 = #33427's kv_rows cases), the **unary op matrix 281/281** per backend (450 of the cases are the `v=1`
+non-contiguous + `inplace=1` arms that take the new dst-strided path), `gate-fused-probe-splits`' seven
+`--kv-unified` server arms with texts **identical to HOP-2's** (so #33427 is text-neutral on the rows arm),
+`check-gen-docs` `ok` (the `repetition_penalty` alias changes no doc), cross-arch 9B `aa6691ba9089` on
+gfx1201/gfx1100/gfx1151, GPU faults clean. Every PASS is recorded against tree `07dd92378`.
+
+**`gate-mmb-hc16.sh` PASS on `halo` (gfx1151)** -- the gate that pins the HC16 producer slot, and the reason
+this hop is not just a text check: default == `GGML_CUDA_MMB_HC16=1` (`8e0ebf8cde80`) and the fault-injection
+arm still reproduces the pre-r426 corruption (`32729886f35d`), so the arm is not vacuous.  It is the only
+instrument that can see the class below, and it cannot run on gfx1201 (the gate refuses a non-gfx1151 device).
+
+**One finding, recorded as `TRAPS.md` T-74.**  The first resolution pass at `unary.cu` took upstream's new
+dispatch condition and lost the **whole HC16 producer-slot setup block** that shared that conflict region
+(`dst16`/`store_f32` reservation).  Nothing else would have caught it: the build is green, the FA matrix does
+not touch it, and the guard tracks names rather than bodies -- the defect is an *unfilled producer slot*,
+which is issue #431's wrong-answer class.  The per-line delivery-`+` presence check saw it, and the block was
+restored verbatim before the commit.  **Rule for later hops: run that check per file, before `git add`, and
+account for every missing line by name.**
+
+**Carried so far: 44 of 169.**  Next: HOP-4, `6d0716cff..92f76e5c5` (9 commits, the `#32930` maskless-MMA FA
+dispatch for RDNA -- a text-blind kernel-selection change -- and the campaign's first **checkpoint re-cut**).
+
 ## 261206.012 (HOP-2 of the 261206 re-base) -- 10 more upstream commits onto the carry tree: three unions, ONE commit DECLINED (D205, the qwen4exp PLE conv), the per-hop ladder green; 31 of 169 carried
 
 **No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** (no structural
