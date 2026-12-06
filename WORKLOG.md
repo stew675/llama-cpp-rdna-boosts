@@ -19,6 +19,94 @@ otherwise look its day up in the index.
 
 
 
+## 261205.008 (r437) -- PR #436: the GDN replay graph gets its conv fold back, the conv takes `x` as a row view of a merged qkv+z projection, and the pending-input gathers run as one launch (blocks `0012` / `0011` / `0001`)
+
+**The contribution.**  Contributor PR #436 (`@briansp2020`, `wip/gdn-replay-decode-r434/`) carried three items on the
+delta-net decode graph plus a fourth that was dropped at promotion.  Accepted (all **bit-identical**):
+1. the**conv fold takes the rs_replay CONCAT form** -- r417's replay graph builds the window as
+   `CONT(TRANSPOSE(GET_ROWS(history, rep_cols)))`, so the CONCAT's next node is the `SSM_CONV` itself and
+   `gdn_conv_check` (which required a tail `VIEW`) declined in **every** GDN layer;
+2. **`x` is the transposed tensor itself** -- a whole tensor, or a **row view at offset 0** of an F32 root: qwen4exp
+   merges the GDN qkv and z projections, so the conv input is a row view of the wider GEMV output and the matcher read
+   `tr->view_src` and declined on its width in every layer of *decode, verify and prefill*;
+3. **the pending-input gathers batched** -- up to four consecutive F32 `GET_ROWS` that share one index tensor run as one
+   `k_get_rows_batch_f32` (`ggml_cuda_get_rows_batch_try_fuse`, last in the dispatcher).
+Dropped: the PR's part 1b, a relaxation of `ggml_cuda_gdn_beta_sigmoid_try_fuse`'s `uses == 1` guard to allow a
+beta-sigmoid whose second reader is the pending-store CPY's `VIEW`.
+
+**Part 1b was dropped because it cannot fire on this tree, and the finding is the interesting part.**  Instrumented
+(`PR436_DEBUG` counters on the matcher, five shapes × six speculator configurations on Qwen4 / Qwen3.6-35B / 27B):
+`uses == 2` is **never** observed.  The graph really does carry `VIEW(beta_sigmoid) -> CPY(cache_spgb)` after the GDN
+in the 2-token verify ubatch (dumped), but `ggml_node_get_use_count` reads **1** for the sigmoid -- the pending store's
+view does not raise it -- so the *existing* `uses == 1` fold already fires there and its kernel already writes the
+pending beta store (`in_dst[3]`); and on **qwen4exp** the pre-sigmoid beta is a **non-contiguous** row view of the
+merged gate/beta projection (1 260/1 260 visits), which the function's own pre-check rejects before any reader logic,
+in every band.  So the PR's premise ("the second reader makes the fold decline") does not hold on r434/r436, and its
+per-part number was measured on their build, which includes the unmerged #437 (the merged gate/beta launch, which is
+what would make that presig contiguous).  Shipping an env-gated relaxation no arm can reach is the r431 class
+(`INVARIANTS.md` r437 fact 2); the PR is being answered on GitHub with this evidence and the offer to re-take it if
+#437 lands.
+
+**Accuracy of the other claims.**  Verified, not taken on trust: the census (`ssm_conv_f32` 990 -> 0 with
+`gdn_conv_direct_kernel` 990 and 897 `k_get_rows_batch_f32` launches on a Qwen4 MTP-3 arm, rocprofv3, total launches
+78 444 -> 74 880 = -4.5 % against the PR's -5.4 % on its own model/quant), the exactness (greedy text byte-identical
+on six arms -- Qwen4 Q8_0 3-device plain/MTP-3/5 246-token prefill, Qwen3.6-35B Q8_0 3-device plain/MTP-3,
+Qwen3.8-27B dense, plus the non-GDN Gemma4-26B and SSM Inkling-2-Mini controls -- and both kill switches restoring
+the **stock text and the stock launch census**, 78 444 launches on the nose), and the prefill numerics (mean KLD
+0.000000 / 100.000 % at `--ub 1`, `--ub 4` and on the merged-qkvz 3-device `tensor` point, against
+`GGML_CUDA_DISABLE_FUSION=1`; `test-logits-width-probe` PASS with identical hashes at P=3584 and P=4096).  The **speed**
+claim is directionally right and smaller here than on the PR's box: gfx1201 3x R9700 Q8_0 gives **tg128 +2.4 %**
+(92.97 -> 95.13 t/s, 2 alternating pairs) and **MTP-3 decode +2.6 %** (98.2 -> 100.7 t/s, 3 pairs), qwen35moe MTP-3
++0.9 %, gfx1151 neutral, gfx1100 see the gate record; **prefill is flat** on every shape measured -- the first
+5 246-token pair read +7.2 % and three further pairs did not reproduce it (`INVARIANTS.md` r437 fact 4).
+
+**Where the hunks went.**  A block is a layer and the intermediate trees are not compilable, so the fold follows the
+lines: block `0001` takes the two context fields the graph loop publishes (`gdn_gather_index_cur` / `_mode_cur`),
+block `0011` (the fusion extension) takes `ggml_cuda_get_rows_batch_try_fuse` **and** the loop's publish, and block
+`0012` takes the conv matcher/kernels and the `x_root` alloc dep (the lines `gdn_conv_check` and
+`ggml_backend_cuda_graph_optimize` live in).  Closure stays CLOSED, the rung reconciliation reports 3 new env vars
+and 0 losses, and the released tree is byte-identical to the assessed arm (`cba2f78f1`).
+
+**Credit.**  `Co-authored-by: bsp2020 <bsp2020@gmail.com>` in all three blocks' messages, and a `CONTRIBUTORS.md` row
+(`co-author`, PR #436).
+
+**Gate record (r437).**  *(1) Coherence (same-seed greedy text, stock r436 vs the arm)*: byte-identical on
+gfx1201 -- Qwen4-35B-A3B Q8_0 3-dev `-sm tensor` plain (`ecad54757071`), MTP-3 (`bb3b4803436c`) and the
+5 246-token prompt (`67f99d5f326f`); Qwen3.6-35B-A3B Q8_0 3-dev plain (`4ac3a523160f`) and MTP-3
+(`cf7f8b23f404`); Qwen3.8-27B UD-Q4_K_XL (`1acb04bd9104`, plain and MTP); the non-GDN control Gemma4-26B-A4B
+(`d4313ad642b8`) and the SSM control Inkling-2-Mini (`ea2d3cb249f3`); all three kill switches together reproduce the
+stock text **and** the stock launch census (78 444).  On **gfx1100** (fingon, Qwen4 UD-Q4_K_M, one card): plain
+`b852ecc74ade` and MTP-3 `d486030fb5df` on both arms, `tg128` **121.8 -> 127.7 t/s (+4.9 %)** and `pp512`
++1.6 %.  On **gfx1151** (halo, Qwen3.6-35B Q8_0, `-sm layer`): plain `cf7f8b23f404`, MTP-3 `265c381dbc11`, 5 k
+prefill `86b7f9b5aa80` on both arms, and benching flat (tg128 56.48 -> 56.52, pp512 2 085 -> 2 081) -- expected, since
+`conv_verify` keeps the decode-band conv fold RDNA4/RDNA3_0-only.  *(2) MTP four-axis* (Qwen3.6-35B Q8_0 3-dev,
+`-n 3000`, P/C/K/R): `plain == draft-mtp == the other arm` on every axis (`61dd0f088b35`, `90cb5651796d`,
+`ae29dad625bc`, `6e50a7ebf469`), MTP arms +1.5..1.6 %.  *(3) `llama-batched-bench -npl 1,4,8`* (Qwen4 Q8_0 3-dev):
+flat, TG 73.5 / 253.0 / 399.1 -> 75.0 / 254.5 / 398.6.  *(4) Prefill logits*: 0.000000 mean KLD / 100.000 % top-p at
+`--ub 1` **and** `--ub 4` on the canonical 27B point (base recorded from the **stock r436** build) and on the
+merged-qkvz Qwen4 3-device `tensor` point against `GGML_CUDA_DISABLE_FUSION=1`.  *(5) `test-logits-width-probe`*
+P=3584 and P=4096: PASS with identical hashes on both arms (27B; Qwen4 at 3584).  *(6)* `gate-lora-fusion.sh` PASS
+(the LoRA delta survives the fused chain and the fusions still fire without an adapter) and
+`gate-fusion-alias-copy.sh` PASS (the leaf-copy decline, the fused anchor unmoved, one logit class).
+*(7) `check-offline-tests.sh`*: **the six failures are the r436 baseline's own** -- re-run from a `b5e5a495` worktree
+(the previous release, no PR in it) the identical set fails at the identical test ids (`test-tokenizers-ggml-vocabs`
+#16, `test-llama-context` #38, `test-jinja-py` #43, `test-conversion-fp8` #44, `test-kv-cache-scales` #45,
+`test-quant-type-selection` #80), so **none of them is this change's** (it cannot be: the whole patch is
+`ggml/src/ggml-cuda/`, which a `-DGGML_HIP=OFF -DGGML_CUDA=OFF` tree never compiles).  The two non-exempt ones
+(`test-llama-context`'s `lfm2`/`inkling2` `comp_padding`/`rollback_bound`/`replay` cells and
+`test-quant-type-selection`) are a **pre-existing debt in the delivery, tracked separately** -- this entry records
+that the r437 tree does not add to it.  *(8)* `check-shlib-symbols.sh`: all 24 shared libraries resolve every symbol
+(no conditional guard was added, so the second VMM configuration is not owed).  *(9)* `check-gen-docs.sh` green
+against the canonical tree (no option added or reordered).  *(10)* `validate-set.sh` green: fresh-tarball strict
+apply at `81a22ceb7` -> tree `cba2f78f1`, credit register 41 handles / 81 rows / 0 debt, rung reconciliation
+22 -> 22 blocks with 3 new env vars and 0 losses, block closure **CLOSED**, system-header and Windows-portability
+lints clean.  *(11)* `gate-optional-build.sh` PASS (both optional artifacts on the new tree, cumulative tree
+`29ba73b32`, `all` target).  *(12)* `check-gpu-faults.sh` clean on all three boxes over this window, and the whole
+set builds in the `all` profile as the arm.
+
+Record: `patches/README.md` (blocks `0001`/`0011`/`0012`), `DIAGNOSTIC.md` §44, `ENVIRONMENT.md` §44,
+`INVARIANTS.md` r437, `AGENTS.md` (the pick-the-gate row), `CONTRIBUTORS.md`, PR #436.
+
 ## 261205.007 (r436) -- issue #439: the GTT store's fit arithmetic charged every resident weight to system RAM, so a Windows/WDDM box with a fixed VRAM carve-out was refused a model the adapter could hold
 
 **The report.**  GitHub issue #439 (`@dolmario`): Ryzen AI Max+ 395 / Radeon 8060S (**gfx1151**), Windows 11, ROCm

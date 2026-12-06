@@ -1325,3 +1325,57 @@ gfx1201 pad's debug line gives.  On a gfx1100 box with Inkling-2-Mini UD-Q4_K_M 
 suppressed by its own switch, the non-Inkling control inert, `test-backend-ops` `DEPTH_MIX`/`LOOP_CTRL`/`PAD`/`FILL`
 against the CPU backend, and the arch split asserted BOTH ways (a gfx1100 box must fire the two RDNA3_0 items, any
 other arch must not).
+
+## 44. The GDN replay-decode fusions: the conv over the replay CONCAT, `x` as a row view, and the batched pending-input gathers (`GGML_CUDA_GDN_CONV_REPLAY`, `GGML_CUDA_FUSE_GET_ROWS_BATCH`) — blocks `0012` / `0011` / `0001`, r437
+
+**What they are.**  Three **bit-identical** items on the delta-net (GDN) decode graph, from contributor PR #436
+(`@briansp2020`).  r417 replaced the GDN snapshot engine with upstream's `rs_replay`, whose graph builds the conv
+window as `CONT(TRANSPOSE(GET_ROWS(history, rep_cols)))`, so the CONCAT's next node is the `SSM_CONV` itself — and
+two of the delivery's folds stopped matching on it.
+
+1. **The replay CONCAT form.**  `gdn_conv_check` also accepts a CONCAT followed directly by its `SSM_CONV` (the
+   contiguous `[3, C]` window is the state operand), and the CONCAT branch then runs the direct conv itself (the
+   `try_fuse` count is the nodes skipped *after* the CONCAT, so it cannot skip the CONCAT alone).  The CONCAT must
+   have no other reader and must not be an output.  The CONCAT, the transposed window and the q/k norm-pair launches
+   go; the direct conv kernel takes their place.
+2. **`x` as a row view.**  `x` is the transposed tensor itself — a whole tensor, or a **row view at offset 0 of an
+   F32 root**.  qwen4exp merges the GDN qkv and z projections (`wqkv_z`), so the conv input is a row view of the
+   wider GEMV output; `gdn_conv_check` used to read `tr->view_src` and declined `st->ne[1] != C` in **every** GDN
+   layer of a merged-qkvz model (decode, verify *and* prefill).  `gdn_conv_direct_kernel` and `gdn_concat_tail` now
+   read it with its row stride (`xs`), and the allocator deps hold the **root** (`x_root`) until the conv output is
+   written.
+3. **The pending-input gathers.**  `ggml_cuda_get_rows_batch_try_fuse` runs up to four consecutive F32 `GET_ROWS`
+   that share one index tensor as one `k_get_rows_batch_f32` launch (the replay layer's pending k / v / gate-beta
+   gathers, three per GDN layer per step).  It declines on a member the graph loop would defer as a GDN gather, on a
+   member whose destination overlaps any member's source, destination or the ids, on anything but view / no-op /
+   empty nodes between members (a non-empty `FILL`, i.e. a cleared state, stops the scan), and inside a concurrent
+   region.  The graph loop publishes its gather-deferral state on the context (`gdn_gather_index_cur` / `_mode_cur`,
+   the one new context pair, block `0001`) so the matcher asks the same question for a later member.  It is the last
+   matcher in `ggml_cuda_try_fuse`, after every other arm has seen the node.
+
+| variable | default | class | what `=0` restores |
+|---|---|---|---|
+| `GGML_CUDA_GDN_CONV_REPLAY` | unset / `1` = on | **kill-switch** | the unfused replay chain: in the replay graph the conv then takes no fusion at all (the tail-`VIEW` form the other blocks produce does not match there), so this is the A/B arm for items 1+2 together. |
+| `GGML_CUDA_FUSE_GET_ROWS_BATCH` | unset / `1` = on | **kill-switch** | one `k_get_rows_float` launch per gather. |
+
+**Censuses.**  `GGML_CUDA_FUSE_TRACE=1` prints `FUSE_TRACE GET_ROWS_BATCH members=<n> rows=<r> cols0=<c> device=<d>`
+(at most four lines per process, WARN, so a `-lv 2` arm); `GGML_CUDA_CONV_DEBUG=1` prints
+`GDN_CONV_DIRECT C=.. T=.. tail_from=.. silu=1 snap=.. n_snap=..` once, at the first direct conv.  They are what
+makes an arm an observation: every item here is bit-identical, so a matcher that stopped matching reads the same
+text (the r411 class, `GREEDY-PURITY.md` §116).
+
+**Measured (r437, gfx1201, 3x R9700 `-sm tensor`, Qwen4-35B-A3B Q8_0, MTP-3, `rocprofv3`).**
+`ssm_conv_f32` 990 -> 0, `gdn_conv_direct_kernel` 990, `k_get_rows_batch_f32` 897, total launches 78 444 -> 74 880
+(-4.5 %); `tg128` 92.97 -> 95.13 t/s (+2.4 %) and MTP-3 decode 98.2 -> 100.7 t/s (+2.6 %, 3 alternating pairs);
+qwen35moe MTP-3 +0.9 %; plain decode and prefill flat on every shape measured.  Text and prefill logits are
+byte-identical (mean KLD 0.000000 / same-top-p 100.000 % against `GGML_CUDA_DISABLE_FUSION=1`).
+
+**What it cannot force.**  (a) **The beta-sigmoid fold's second-reader case is NOT part of this** — PR #436's part
+1b (allowing the fold when the pending-row store is a second reader of the sigmoid) was **dropped at promotion**
+because it never fires on the delivery's graphs: `ggml_node_get_use_count` reads **1** for that sigmoid (the pending
+store's `VIEW` does not raise it), so the existing `uses == 1` fold already covers the keep ubatch and its kernel
+already writes the pending beta store — and on qwen4exp the pre-sigmoid beta is non-contiguous, so the fold is
+unreachable there in *every* band (`INVARIANTS.md` r437).  (b) gfx1151 keeps `conv_verify`'s RDNA4/RDNA3_0 gate, so
+the decode/verify-band conv fold is **inert on RDNA3_5 by design**; the prefill band (`T >= 256`) is the arm that
+reaches items 1+2 there.  (c) Text identity cannot see a uniform logit shift — `scripts/gate-prefill-logits.sh` is
+that instrument, and it was run at `--ub 1`, `--ub 4` and on the merged-qkvz 3-device point.

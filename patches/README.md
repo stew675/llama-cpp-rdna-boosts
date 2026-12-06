@@ -398,6 +398,12 @@ their own would drop the over-commit guard that stops a >RAM load.  The number t
 a device is its LOCAL segments' free memory, which is what `cudaMemGetInfo` already returns on Windows
 (`ggml_hip_mem_get_info` takes the smaller of HIP's and WDDM's, `wddm-mem.cu`).
 
+**r437 (PR #436, co-author @briansp2020): the graph loop publishes its GDN gather-deferral state.**  Two fields on
+`ggml_backend_cuda_context` (`gdn_gather_index_cur`, `gdn_gather_mode_cur`, default `nullptr` / `-1`), set for the
+duration of a graph evaluation by block `0011`'s batch-gather matcher so a *later* member of a fused `GET_ROWS`
+group is asked the same deferral question the loop asked the first one, and reset by an RAII guard.  Nothing reads
+them unless that fusion is armed (`DIAGNOSTIC.md` §44).
+
 ### `0002` — F1 · the hybrid HIP all-reduce
 *+1679 / −6 · 3 files · absorbed r382 01 (51 %)*
 
@@ -976,6 +982,21 @@ per split read one hash, the dense/control arms stay inert, and the prefill-logi
 **Credit** @Nyshone (the Q8_1 MUL fusion's view-aware reader count), @briansp2020 (the gemma4 decode fusions, PR
 #396 and PR #402 -- `Co-authored-by` in this block's message).
 
+**r437 (PR #436, co-author @briansp2020): consecutive `GET_ROWS` on one index tensor in one launch.**  The rs_replay
+GDN layer gathers its pending k / v / gate-beta rows with three `build_rs` gathers on the same `s_copy` ids, one
+`k_get_rows_float` launch each, per layer per step (3 510 launches per 256-token reply on Qwen4-35B-A3B under MTP).
+`ggml_cuda_get_rows_batch_try_fuse` — **last** in `ggml_cuda_try_fuse`, after every other arm has seen the node —
+takes up to four consecutive F32 `GET_ROWS` that share their index tensor (only view / no-op / empty nodes between
+them; a non-empty `FILL`, i.e. a cleared state, stops the scan) provided no member is one the graph loop would defer
+as a GDN gather and no member's destination overlaps any member's source, destination or the ids, and copies every
+member's rows in one `k_get_rows_batch_f32` (a plain F32 copy, the same values as `k_get_rows_float`).  The graph
+loop's deferral state (index and mode) is published for the matcher by block `0001`.  `GGML_CUDA_FUSE_GET_ROWS_BATCH=0`
+restores the per-gather launches; `GGML_CUDA_FUSE_TRACE=1` prints
+`FUSE_TRACE GET_ROWS_BATCH members=<n> rows=<r> cols0=<c> device=<d>` (at most four lines per process, WARN).
+Measured on gfx1201 3x R9700 `-sm tensor` (Qwen4 Q8_0, MTP-3): 897 batched launches, 78 444 -> 74 880 launches
+(-4.5 %), MTP decode +2.6 %.  The PR also carried a *second-reader* relaxation of the beta-sigmoid fold; it was
+dropped at promotion because it never fires on the delivery's graphs (`DIAGNOSTIC.md` §44, `INVARIANTS.md` r437).
+
 ### `0012` — F5 · the model/loader/graph/context seams
 *+17467 / −100 · 169 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
@@ -1120,6 +1141,19 @@ predicate does not know is counted as resident (the safe direction) with one war
 **Credit** @briansp2020 (Windows host memory, the batched state copy's destination), @slavap (the per-copy input
 event), @autopeasant (the offline ctest sweep), @overdoingism (the recurrent moved-cell rollback bound, PR #414; the
 host PLE WILLNEED-once marks, PR #427), @mjohanning99 (the repeated-layer layer split, issue #420).
+
+**r437 (PR #436, co-author @briansp2020): the GDN conv fold takes the replay CONCAT and `x` as a row view.**  r417's
+`rs_replay` graph builds the conv window as `CONT(TRANSPOSE(GET_ROWS(history, rep_cols)))`, so the CONCAT's next node
+is the `SSM_CONV` itself and `gdn_conv_check` (which wanted a tail `VIEW`) declined the fold in **every** GDN layer;
+and qwen4exp merges the qkv and z projections, so the conv input is a row view of the wider GEMV output while the
+matcher read `tr->view_src` and declined `st->ne[1] != C` — again in every layer, in decode, verify and prefill.
+`gdn_conv_check` now accepts a CONCAT followed directly by its `SSM_CONV` (no other reader, not an output) and the
+CONCAT branch runs the direct conv itself; `x` is the transposed tensor itself (a whole tensor, or a row view at
+offset 0 of an F32 root), `gdn_conv_direct_kernel` / `gdn_concat_tail` read it with its row stride (`xs`), and the
+allocator deps hold the **root** (`x_root`) until the conv output is written.  `GGML_CUDA_GDN_CONV_REPLAY=0` restores
+the unfused chain (in the replay graph the conv then takes no fusion at all), `GGML_CUDA_CONV_DEBUG=1` prints
+`GDN_CONV_DIRECT …` once.  Measured: `ssm_conv_f32` 990 -> 0 with `gdn_conv_direct_kernel` 990 on the same arm,
+tg128 +2.4 % / MTP-3 decode +2.6 % (gfx1201, 3 devices); text and prefill logits byte-identical.
 
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*

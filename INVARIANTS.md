@@ -2762,3 +2762,49 @@ Record: `WORKLOG.md` 261205.005, `benchmarks/2026-12-05-r435-rdna3-iq-two-row.md
 
 Record: `WORKLOG.md` 261205.007 (r436); `DIAGNOSTIC.md` §20 (`MOE_EXPERT_GTT_DEV_POOL`); `ENVIRONMENT.md` §20;
 `scripts/gate-uma-experts.sh` (`devpool*`); GitHub issue #439.
+
+## r437
+
+1. **The r417 replay graph builds a GDN conv window that no tail-`VIEW` matcher can match, and a merged qkv+z
+   projection hides the conv input behind a row view.**  `rs_replay` (`src/models/delta-net-base.cpp`,
+   `build_recurrent_attn_replay`) builds `CONT(TRANSPOSE(GET_ROWS(history, rep_cols)))`, so the `CONCAT` the conv fold
+   matches against is followed **directly by its `SSM_CONV`** -- the delivery's `gdn_conv_check` required the next
+   node to be a `VIEW` of the CONCAT, so the fold declined in **every** GDN layer of every delta-net arch on the
+   replay engine (measured: `ssm_conv_f32` 990 launches on one Qwen4 MTP-3 arm, `gdn_conv_direct_kernel` 0).  And
+   qwen4exp merges the qkv and z projections (`wqkv_z`), so the conv input `x` is a **row view at offset 0 of the
+   wider GEMV output**: the matcher read `tr->view_src` (the root) and declined on `ne[1] != C` in decode, verify
+   *and* prefill.  The matcher now takes a CONCAT followed directly by its `SSM_CONV` (no other reader, not an
+   output) and takes `x` from `tr->src[0]` -- the transposed tensor itself, a whole tensor or a row view at offset 0
+   of an F32 root -- with the kernels reading its row stride, and the allocator deps hold the **root** (`x_root`)
+   until the conv output is written.  Both are bit-identical (greedy text on six model/shape arms; prefill logits
+   0.000000 KLD / 100.000 % top-p at `--ub 1`, `--ub 4` and the merged-qkvz 3-device point against
+   `GGML_CUDA_DISABLE_FUSION=1`).  Record: `WORKLOG.md` 261205.008, `DIAGNOSTIC.md` §44.
+2. **The beta-sigmoid fold's "second reader" does not exist on this tree, and a reader count is not something to
+   infer from a missing launch.**  Contributor PR #436 carried a second part that relaxed
+   `ggml_cuda_gdn_beta_sigmoid_try_fuse`'s `uses == 1` to allow a sigmoid whose second reader is the pending-row store
+   `CPY`'s `VIEW` (the rs_replay keep ubatch).  Instrumented on r436: that graph **does** have the
+   `VIEW(beta_sigmoid)` -> `CPY(cache_spgb)` pair after the GDN, but `ggml_node_get_use_count` reads **1** for the
+   sigmoid, so the existing `uses == 1` fold already fires there and its kernel already writes the pending beta store
+   (`in_dst[3]`); the relaxation never executes on Qwen4 / Qwen3.6-35B / 27B across plain decode, prefill,
+   `draft-mtp n3`/`n7`, `draft-mtp-adaptive`, `ngram-mod` and `draft-simple`.  On **qwen4exp** it is unreachable for
+   a second reason: the pre-sigmoid beta is a **non-contiguous** row view of the merged gate/beta projection
+   (`ggml_is_contiguous(node->src[0]) == 0`, 1 260/1 260 visits), which the function's own pre-check rejects before
+   any reader logic.  The part was **dropped at promotion** as unvalidatable dead code, and the rule to carry is:
+   *an environment-gated relaxation that no arm can reach is a configuration nobody has run* (`GREEDY-PURITY.md`
+   §118's sibling).  If it is ever wanted it needs the graph shape that reaches it, which today means the Qwen4
+   decode PR #437's merged gate/beta launch landing first.
+3. **A fusion that takes several nodes' outputs at one position owes a BETWEEN-members rule, not only an overlap
+   test.**  `ggml_cuda_get_rows_batch_try_fuse` runs up to four consecutive F32 `GET_ROWS` (same index tensor) as one
+   launch, i.e. it writes member *j*'s destination at node *i*'s position.  That is safe only because the scan
+   accepts nothing between members except views, no-ops and **empty** nodes -- a non-empty `FILL` (a cleared state)
+   stops it, so no writer can land between the members' original positions and the fused one -- and because every
+   member's destination is checked against every member's source, every other destination and the ids, and because it
+   declines inside a concurrent region (whose branches own their streams).  It also has to ask the graph loop's own
+   GDN deferral question for a *later* member (the loop's state is published on the context for exactly that), or it
+   would fuse a gather the loop meant to defer into the conv/store kernel.  Measured: 897 batched launches on one
+   Qwen4 MTP-3 arm, 78 444 -> 74 880 launches (-4.5 %), and byte-identical text with the switch on or off.
+4. **A prefill A/B on a 37 GiB model needs alternating repeats; a single pair is noise.**  The first 5 246-token
+   prompt pair on the Qwen4 Q8_0 3-device arm read 1 806.7 -> 1 937.0 t/s (+7.2 %), which three further alternating
+   pairs did **not** reproduce (1 958.4 / 1 958.3 / 1 959.3 vs 1 958.4 / 1 964.7 / 1 953.6).  The decode arms were
+   stable to ~0.2 % over the same three pairs (+2.4 % tg128, +2.6 % MTP-3), so the noise was in the prefill arm's
+   first-run state (page cache / clocks), not in the change.  Quote prefill only from alternating repeats.

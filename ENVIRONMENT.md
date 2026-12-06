@@ -1097,3 +1097,12 @@ Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §43: `GGML_CUDA_DEPTH_MIX_PRE` (
 decode item (or forces the depth mix onto an arch whose default is off), so none is needed to run the delivery; the
 censuses (`GGML_CUDA_FUSE_TRACE`, `GGML_MMVQ_RDNA3_TWO_ROWS_TRACE`, `GGML_CUDA_GRID_STALL_PAD_DEBUG`) are what proves
 an arm took one.  This section exists only because the two catalogues share section numbers.
+
+## 44. (pointer) the r437 GDN replay-decode kill switches — diagnostics, not end-user variables
+
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §44: `GGML_CUDA_GDN_CONV_REPLAY` (unset = on; `=0` restores the
+unfused replay CONCAT chain) and `GGML_CUDA_FUSE_GET_ROWS_BATCH` (unset = on; `=0` restores one `k_get_rows_float`
+launch per gather).  Both disable a **bit-identical** item (the conv-over-replay-CONCAT fold — together with `x` as
+a row view of a merged qkv+z projection — and the batched pending-input gathers), so neither is needed to run the
+delivery; the `GGML_CUDA_FUSE_TRACE` / `GGML_CUDA_CONV_DEBUG` censuses are what prove an arm took one.  This section
+exists only because the two catalogues share section numbers.

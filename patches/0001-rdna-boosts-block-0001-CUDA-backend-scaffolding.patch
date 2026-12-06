@@ -1,4 +1,4 @@
-From 7ef8051e067bcec3459796cf060bbd1d0b24f0e8 Mon Sep 17 00:00:00 2001
+From cb1755fcade74584b32add9aae94ecaa7e9feee3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/19] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -34,7 +34,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cpu/repack.cpp                  |    3 +
  ggml/src/ggml-cpu/spacemit/ime.cpp            |    1 +
  ggml/src/ggml-cuda/allreduce-hip.cu           |    1 +
- ggml/src/ggml-cuda/common.cuh                 | 1499 +++++
+ ggml/src/ggml-cuda/common.cuh                 | 1504 +++++
  ggml/src/ggml-cuda/cpy-batch.cu               |  116 +
  ggml/src/ggml-cuda/cpy-batch.cuh              |   10 +
  ggml/src/ggml-cuda/cpy.cu                     |   96 +
@@ -117,7 +117,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-model.h                             |    2 +
  src/models/qwen4exp.cpp                       |    1 +
  tests/test-backend-ops.cpp                    |   12 +
- 100 files changed, 13949 insertions(+), 23 deletions(-)
+ 100 files changed, 13954 insertions(+), 23 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
@@ -1692,7 +1692,7 @@ index 000000000..e2752ff02
 @@ -0,0 +1 @@
 +ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 71c228db1..eedca58ef 100644
+index 71c228db1..763d776dd 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -1,4 +1,5 @@
@@ -2251,12 +2251,17 @@ index 71c228db1..eedca58ef 100644
      cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-@@ -1429,11 +1847,21 @@ struct ggml_backend_cuda_context {
+@@ -1429,11 +1847,26 @@ struct ggml_backend_cuda_context {
  
      int curr_stream_no = 0;
  
 +    // GET_ROWS state gathers skipped in the current graph evaluation; the GDN reading them loads the cache rows itself
 +    std::vector<const ggml_tensor *> gdn_deferred_gathers;
++    // the graph loop's GDN gather deferral state, so that a fusion that takes several GET_ROWS nodes
++    // (ggml_cuda_get_rows_batch_try_fuse) can ask the same questions for a later node it would take:
++    // the per-graph index (ggml_cuda_gdn_gather_index *), its mode, -1 when the deferral is off
++    void * gdn_gather_index_cur = nullptr;
++    int    gdn_gather_mode_cur  = -1;
 +
  #ifdef USE_CUDA_GRAPH
 +    // Map from (first_node_ptr, token count) to cuda_graph - allows multiple graphs per context
@@ -2273,7 +2278,7 @@ index 71c228db1..eedca58ef 100644
  
      // Check if any CUDA graph is enabled for this context (used by kernels that need to know
      // if graphs are in use without having access to the specific graph key)
-@@ -1445,12 +1873,810 @@ struct ggml_backend_cuda_context {
+@@ -1445,12 +1878,810 @@ struct ggml_backend_cuda_context {
  
      explicit ggml_backend_cuda_context(int device);
  
@@ -3084,7 +3089,7 @@ index 71c228db1..eedca58ef 100644
          if (streams[device][stream] == nullptr) {
              ggml_cuda_set_device(device);
              CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
-@@ -1458,6 +2684,7 @@ struct ggml_backend_cuda_context {
+@@ -1458,6 +2689,7 @@ struct ggml_backend_cuda_context {
          return streams[device][stream];
      }
  
@@ -3092,7 +3097,7 @@ index 71c228db1..eedca58ef 100644
  
      ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
  
-@@ -1496,6 +2723,121 @@ struct ggml_backend_cuda_context {
+@@ -1496,6 +2728,121 @@ struct ggml_backend_cuda_context {
      // pool
      std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
  
@@ -3214,7 +3219,7 @@ index 71c228db1..eedca58ef 100644
      static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
  
      ggml_cuda_pool & pool(int device) {
-@@ -1510,8 +2852,51 @@ struct ggml_backend_cuda_context {
+@@ -1510,8 +2857,51 @@ struct ggml_backend_cuda_context {
      }
  };
  
@@ -3266,7 +3271,7 @@ index 71c228db1..eedca58ef 100644
                                     const ggml_tensor * ffn_gate_bias = nullptr);
  
  struct ggml_cuda_mm_fusion_args_host {
-@@ -1520,12 +2905,34 @@ struct ggml_cuda_mm_fusion_args_host {
+@@ -1520,12 +2910,34 @@ struct ggml_cuda_mm_fusion_args_host {
      const ggml_tensor * gate_bias = nullptr;
      const ggml_tensor * x_scale = nullptr;
      const ggml_tensor * gate_scale = nullptr;
@@ -3301,7 +3306,7 @@ index 71c228db1..eedca58ef 100644
  };
  struct ggml_cuda_mm_fusion_args_device {
      const void * x_bias = nullptr;
-@@ -1533,18 +2940,70 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -1533,18 +2945,70 @@ struct ggml_cuda_mm_fusion_args_device {
      const void * gate_bias = nullptr;
      const void * x_scale = nullptr;
      const void * gate_scale = nullptr;
@@ -3372,7 +3377,7 @@ index 71c228db1..eedca58ef 100644
  
      // size_t shmem
      ggml_cuda_kernel_launch_params(const dim3& block_nums_, const dim3& block_dims_, const size_t shmem_, const cudaStream_t stream_)
-@@ -1606,3 +3065,43 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
+@@ -1606,3 +3070,43 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
      kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
      CUDA_CHECK(cudaGetLastError());
  }
