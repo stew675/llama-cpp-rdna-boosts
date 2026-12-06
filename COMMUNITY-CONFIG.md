@@ -222,23 +222,48 @@ Since r440:
 * `MOE_EXPERT_CACHE_SIZE_AT_PRIME=1` (the default) leaves the reserve's unused part unmapped: it says so, with the
   size, and `0` reclaims it for the arena at the cost of sizing + seeding on the first request.
 
-What to do when the arena does not fit beside a speculator, in order:
+### Before you host ANY layer: make it fit, and window the KV
 
-1. **`MOE_EXPERT_CACHE_SIZE_AT_PRIME=0`** -- recovers the reserve the draft did not need (the log names the size).
-2. **`--spec-draft-kv-window <cells>`** -- shrinks the draft's KV term; it is an opt-in for a reason (`README.md`
-   block `0014`), so check the text on your own model.
+**`-ncmoe` is the expensive lever, not the cheap one.**  Hosting expert layers buys device VRAM at the price of
+streaming those layers' experts on every routed op, and the arena only softens that: it caches what fits and streams
+the rest.  If the overflow is a couple of GiB, putting the weights back on the card and paying for it out of the KV
+is strictly better, because the KV can be WINDOWED and expert weights cannot.  Measured on one RX 7900 XTX (24 GiB),
+Qwen4-35B-A3B `UD-Q4_K_M` (22 224 MiB of device weights + a 10 986 MiB host-mapped PLE table), MTP n2, `-c 32768`,
+q8_0 KV, greedy, one text (`1fd947851197`) in every arm:
+
+| arm | prefill t/s | decode t/s | what the VRAM went to |
+|---|---:|---:|---|
+| **`-ncmoe 0`** (all experts resident) | **2294** | **143.6** | weights; no slab, no arena, no cache |
+| **`-ncmoe 0 --kv-window 32768`**, `-c 131072` | **2306** | **144.5** | nothing: 32 768 of 131 072 cells resident, 1150 MiB spilled, and this cache attends at most 2048 entries per step, so a full-depth token reads ~21 MiB of spill (about 2.2 ms) |
+| `-ncmoe 7` | 1615 | 119.0 | arena 2259 MiB, 57.4 % of a 3934 MiB host set |
+| `-ncmoe 14` | 1390 | 110.2 | arena 5545 MiB, 76.2 % of a 7280 MiB host set |
+| `-ncmoe 4` + a speculator (slab declines) | 1416 | 84.5 | STREAMING those 4 layers |
+
+So the order is:
+
+0. **`-ncmoe 0` and `--kv-window W`** (or a smaller `-c`, or a smaller KV type).  The window is opt-in
+   (`ENVIRONMENT.md` section 27) and it is the one term that can give back GiB without moving a single weight.  If the
+   model fits this way, nothing else on this page applies: there is no arena, no slab, no floor, no streaming.
+1. **`MOE_EXPERT_CACHE_SIZE_AT_PRIME=0`** -- recovers the slab reserve the draft did not need (the log names the size).
+2. **`--spec-draft-kv-window <cells>`** -- shrinks the draft's KV term; opt-in for a reason (`README.md` block
+   `0014`), so check the text on your own model.
 3. **`GGML_CUDA_SLAB_MIN_ARENA_MIB=<the printed value>`** -- takes a smaller arena.  It is **below the shipped
    floor** for a reason: a small arena measured slower than streaming on some shapes, so A/B it against
    `GGML_CUDA_SLAB=0` on your own config before keeping it.
 4. **`-ncmoe N`** -- moves whole layers' experts to the host, which frees device VRAM for the reserve.  On a
    RAM-tight box this is a *range to probe*, not a value (pinned host experts = `N / n_layer_moe` x the expert
    bytes, and the Windows pinned ceiling moves with free RAM -- `Gotchas`), and every layer you move also has to
-   fit in the arena to be served fast.
+   fit in the arena to be served fast.  **A partial arena is the worst place to be**: the `-ncmoe 7` row above is
+   57 % resident and loses to BOTH neighbours on both axes, which is why the floor exists and why the cache is worth
+   having only when the host set fits it.
 5. **`GGML_CUDA_SLAB_HEADROOM_MIB`** last: the headroom is the cushion every later outside-the-slab allocation
    draws on, so spending it on the arena is what r343's `hipGraphInstantiate` abort looks like.
 
 What is *not* a lever: `MOE_EXPERT_CACHE_SIZE_AT_PRIME` does not help when the slab was never created (there is
 nothing to extend), and `MOE_EXPERT_CACHE_MIB` only moves the floor.
+
+`-ncmoe 0` is exactly the same as omitting the flag, **unless** `LLAMA_ARG_N_CPU_MOE` or a `preset.ini` sets it, in
+which case `-ncmoe 0` is how you force nothing hosted.
 
 ## Repeat it yourself
 
