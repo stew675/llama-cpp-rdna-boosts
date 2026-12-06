@@ -1,0 +1,64 @@
+From 9f02a2904aa9a99ffb71d8ffc48fd6aec9bcb944 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sat, 5 Dec 2026 19:18:21 +0000
+Subject: [PATCH] sched: pipeline staging records a stage buffer's free event
+ on the consumer's backend (-sm layer)
+
+After a staged split's compute is enqueued, ggml_backend_sched_compute_splits records the buffer's FREE event
+as sched_stage_ev(sched, sched->pipe_backend[b], b, false) on the consuming split's stream.  pipe_backend[b] is
+the backend of the buffer's last SUCCESSFUL fill: sched_pipe_issue sets it only after stage_buffer() returns a
+slot.  When a fill is refused (stage_buffer returns NULL: the device's transport region is not carved yet or has
+no room) and the split runs the serial upload instead, pipe_backend[b] still names the device that filled the
+buffer last.  Under -sm layer that can be the other GPU, and hipEventRecord of device A's event on device B's
+stream fails: "ROCm error: invalid resource handle" in ggml_backend_cuda_event_record, at the first long prompt.
+
+Each backend has its own stage slot memory, so:
+- the consumer records its OWN backend's free event for the slot it was assigned;
+- a fill waits on its OWN backend's free event for the slot (its last reader of that memory).  The old wait named
+  the buffer's previous filler, which after a refused fill on the other device no longer covers this device's
+  last reader, and was a cross-device stream wait in the normal case.
+
+-sm tensor never pipelines (the META backend stages per device through stage_input), and a single GPU has one
+backend, so neither path changes there.
+---
+ ggml/src/ggml-backend.cpp | 17 +++++++++--------
+ 1 file changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 4db1ac30d7..c55a3994f3 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -3185,13 +3185,11 @@ static bool sched_pipe_issue(ggml_backend_sched_t sched, struct ggml_backend_sch
+         }
+         sched->pipe_size = need;
+     }
+-    // The previous consumer of this buffer must have finished reading it.  The free event lives in the array of the
+-    // backend that OWNED the buffer at that time, which on a layer split is not necessarily this filler's backend
+-    // (each backend keeps its own stage slots, and the record below still names the old owner at the moment it is
+-    // recorded).
+-    const int prev_owner = (sched->pipe_held && sched->pipe_base[buf] != nullptr) ? sched->pipe_backend[buf]
+-                                                                                 : split->backend_id;
+-    backend->iface.stage_wait(backend, sched_stage_ev(sched, prev_owner, buf, false));
++    // The previous consumer of THIS backend's slot must have finished reading it.  Each backend has its own slot
++    // memory, and every split records its own backend's free event for the slot it was assigned (see the record after
++    // the compute), so this backend's event covers its last reader -- also when the other device's fill was refused
++    // and the chain through the other device's events is broken (a serial-path consumer never waits on a copy stream).
++    backend->iface.stage_wait(backend, sched_stage_ev(sched, split->backend_id, buf, false));
+     void * base = backend->iface.stage_buffer(backend, buf, sched->pipe_size);
+     if (base == NULL) {
+         if (getenv("GGML_SCHED_STAGE_SELECT_DEBUG") != nullptr) {
+@@ -4397,7 +4395,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // it waits on the event on the copy stream, so it cannot overtake the consumer.
+         if (sched->pipe_on && pipe_k >= 0) {
+             const int b = pipe_k % sched->pipe_n_buf;
+-            ggml_backend_event_record(sched_stage_ev(sched, sched->pipe_backend[b], b, false), split_backend);
++            // the event must belong to the recording stream's device: the consumer's backend, not the buffer's
++            // last filler (a refused fill on a layer split leaves that naming the other device -> hipEventRecord
++            // "invalid resource handle")
++            ggml_backend_event_record(sched_stage_ev(sched, split_backend_id, b, false), split_backend);
+             if (pipe_k + sched->pipe_n_buf < pipe_n_host) {
+                 sched_pipe_issue(sched, &splits[pipe_host[pipe_k + sched->pipe_n_buf]], b);
+             }
+-- 
+2.53.0
+
