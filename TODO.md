@@ -65,7 +65,6 @@ left in this file.  The r236 re-base
 | **412** | the shapes this box validates are **not bit-reproducible run to run**: two identical fresh processes differ at the last bit (Max KLD 4.9e-5, Mean 0.000000, top-p 100 %) and eight identical `-n 512` runs landed in four text basins | correctness / instrument (delivery) | **OPEN — the MECHANISM is unnamed; the text-oracle audit was done 2026-12-01 (after r400).** The spread is pre-existing (the r385 build reads 5.3e-5 on the same probe), survives every all-reduce chain, 1 GPU, `-fa off` and the GDN switches. **Audit done:** the rule is one implementation now (`scripts/textbasin.sh`) and `gate-spec-purity.sh` is fully on it (its A/B manifests were the last single-run arms inside it); six gates still compare single runs at **>= 256 tokens** and are listed, with the per-gate decision, in the section below — each is owed its own change + run. Gates at `-n <= 200` stay single-run (measured stable). **Do not read a single-run text difference at long length as evidence** — §412 |
 | **414** | `test-quant-type-selection` FAILS (gate 49): `Qwen3.6-27B 13/33 ftype sections`, `[MXFP4_MOE] override count mismatch: listed 402, matched 306`, per-tensor `expected mxfp4, got q8_0` on `attn_qkv`/`attn_gate`/`ssm_alpha`/`ssm_beta` | policy / test alignment (delivery) | **OPEN** — decide first whether those tensors *should* be q8_0 (then regenerate the snapshot **and** document the rule in `patches/README.md` block 0003) or the dispatch over-applies an override (then fix the code); do not regenerate before the decision — §414 |
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port keeps `#403`; the two rows collided and a duplicate handle cannot be sorted or referenced) |
-| **422** | **the r383 re-cut left `ggml-cuda-try-fuse.cu` brace-unbalanced in the intermediate block trees** (and, it turned out at r438, one *semantic* casualty of the same class: block `0016` re-stubbed the conv-state writer block `0012` restores, which was `TODO` #425). **The instrument has landed**: `scripts/check-block-syntax.py` (`validate-set.sh` check 13, ratchet, `BLOCK_SYNTAX_STRICT=1` = zero) reads **422** (rung, file) unparseable versions and lists the files it cannot judge; `scripts/recut-chain.py` is the repair (per-line ownership, atomic-replacement / structural-closure / bracket-pair repair) and is verified **tree-identical** end to end (it rebuilds the chain and proves the last rung's tree equals the input tip byte for byte), taking 422 -> 287. | tooling / patch structure | **OPEN -- the repair itself is queued, not applied** (the maintainer chose option (b): apply the repair and accept the file-set rows). Applying it moves which block CREATES some files, so it needs `patches/FILE-SET-RETIREMENTS.tsv` decision rows plus a fresh gate ladder; `wip/block-rung-closure/README.md` is the handover with the one residual class (R5: a pure deletion must defer to the block that lands its replacement at the same position) and the exact sequence. NOTE the repair fixes SYNTAX only -- a semantic loss like #425's needs the check that found it, which is the CPU `test-llama-context` arm |
 | **426** | **block `0301` (the Qwen4 model family, r420) must be DELETED at the next upstream re-base.**  It is in `patches/` only because the fork point (`81a22ceb7`, 2026-11-30) predates upstream's merge of PR #33626 (`74e7f4465`, 2026-12-03); a base at or after that commit carries every line of it, so keeping the block would double-apply nothing and pollute the layer set with a non-layer.  Associated follow-ups owed at that re-base: the dense (`n_expert == 0`) Qwen4 FFN path has no file here to run, so it is ported and read but never executed -- if upstream is still the only source of that path, a dense Qwen4 smoke run is owed before the delivery claims the arch; and `reasoning_effort: "off"` reached no gate arm | patch structure / cleanup (delivery) | **OPEN** -- the removal is `rm patches/0301-*.patch`, `scripts/make-patches.sh` + `scripts/make-release.sh` (`n_temporary` 2 -> 1, `n_default` 20 -> 19), then `scripts/validate-set.sh` and the `patches/README.md` note removed with the block.  `0300` (`TODO` #104) is the same shape and the two are decided in the same re-base pass -- §426 |
 
 ## Handle numbering
@@ -566,26 +565,6 @@ paid that cost again.  Decide the whole set of Dockerfile knobs **before** start
 flight, finish it rather than editing under it: measure, then change once.  (A `patches/` change such as the
 `GGML_CUDA_FA_QUANTS` narrowing in `#411` is not even an option mid-release -- it is a re-cut, which is why it landed
 at r401, the first moment the tree was not being shipped.)
-
-## 422. The r383 re-cut left `ggml-cuda-try-fuse.cu` brace-unbalanced in the intermediate block trees
-
-**What is true now.**  For blocks `0000`-`0015`, `git show <block>:ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu` does not
-parse: the `{`/`}` counts differ (block `0011` reads 803 open against 698 close, the final tree 860/860), because
-`ggml_cuda_try_fuse_l2_clip` and `ggml_cuda_try_fuse_situ` are truncated mid-function and block `0016` restores the
-tail.  Measured 2026-12-03 by scanning every block tree, while folding PR #417: the l2_clip matcher's hunk had *no
-valid insertion point* at block `0011` — the `ggml_cuda_op_l2_clip(...)` call line is there, its `return n - 1; }` is
-not — so the fold had to anchor on the call line and accept the missing trailing context.
-
-**Why it is not a release defect.**  A block is a LAYER and a block tree is never built (r332): the shipped tree is
-the applied set, which balances and builds, and `scripts/validate-set.sh`'s block-closure check reads 0.  What it costs
-is diagnosis: a future `git am`/rebase touching `try-fuse.cu` meets a conflict whose cause is 500 lines away, and
-`scripts/gate-per-block-build.sh` (the bisect tool) will blame block `0016` for a file nobody changed there.
-
-**Re-entry.**  The next re-cut of `try-fuse.cu`, or the next pass of `archive/work/patch-restructure/`.  The repair is to move
-each truncated tail back into the block that owns the function, then re-verify with `scripts/check-rung-file-sets.py`
-plus a per-block brace/paren balance scan — a scan `validate-set.sh` does not do today, which is why the re-cut could
-produce this without a red run.
-
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 

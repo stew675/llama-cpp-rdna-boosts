@@ -2841,3 +2841,46 @@ Record: `WORKLOG.md` 261205.007 (r436); `DIAGNOSTIC.md` §20 (`MOE_EXPERT_GTT_DE
 6. **A rung-level parse check is cheap enough to be a release check** (~12 s: only the files each rung changes) and
    it must be a RATCHET with an EXCLUDED list, not a pass/fail-from-day-one: 13 files' tip versions do not balance
    (preprocessor conditionals), and a scan that silently passed them would be an oracle that shrinks.
+
+## r439 (2026-12-06, `TODO` #422 closed, release r439, `WORKLOG.md` 261206.001) — a rung is bracket-CLOSED by construction when every bracket PAIR is atomic, and the closure property of the blocks is a SEPARATE pass (a re-cut re-attributes lines and silently breaks it)
+
+1. **The sufficient condition for a parseable rung is pair atomicity, and it is provable.**  Every bracket
+   character of a balanced file belongs to exactly one pair whose closer follows its opener, so if both ends of
+   every pair are present at a rung or both absent, the running depth is exactly "the number of open pairs whose
+   closer has not been reached yet" — never negative, zero at the end.  Presence is a threshold (`add` present
+   from its block on, `del` until it), so the condition is simply **the pair's two ends carry the same block**.
+   Measures: r439's re-cut closes every construct the delivery owns this way (R7), and the gate count falls
+   422 -> 76.
+2. **A line can end TWO pairs** (`} else {` closes one and opens the next), so the ends must be merged with
+   union-find and each CONNECTED COMPONENT equalised in one pass; equalising pair by pair oscillates on exactly
+   those lines (measured: four lines flip-flopping every round, for ever).
+3. **A component that spans more than one construct is a CHAIN, not a construct.**  Because of the `} else {`
+   links, a file's whole body can fall into one component, and equalising it moves the FILE to the block that last
+   touched it — measured on the first uncapped cut: block `0006` gained 2 533 lines of `ggml-cuda-try-fuse.cu` and
+   block `0000` lost the file it created.  The cap (`RECUT_GROUP_SPAN`, 400 lines) is what keeps the repair
+   local; the per-violation oracle handles what is left.
+4. **The blocks' CLOSURE is not preserved by a rung repair — it must be re-established as its own pass.**  A
+   re-cut moves lines between blocks and created **41** inversions (an earlier block using a later block's
+   symbol) where the shipped r438 set read 0.  The r383 methodology's **R2(c)** ("a line arrives with the block
+   that defines the symbols it uses") is the rule, applied as a pass driven by `check-block-closure.py`'s own
+   findings: **41 -> 2** (within the ratchet of 32).  Do not re-derive the symbol table inside the re-cut tool —
+   that would be a second copy of the checker's rules.
+5. **A non-C text file must be owned per LINE, never byte-copied whole at the rung that first carries it.**  The
+   byte-copy put every generated `tools/*/README.md` in block `0000` while the env names inside them are
+   introduced by blocks `0008`/`0012`/`0014` — 29 of the 41 inversions above.  A file is byte-copied only when it
+   is BINARY; the bracket oracle still applies to the C family alone (a markdown table and a CMake list are not
+   nesting, so `no_oracle` files are owned by blame and never scanned).
+6. **The rung count is INSTRUMENT-dependent — quote the gate's number.**  `scripts/check-block-syntax.py` (the
+   gate) and `scripts/recut-chain.py` (the repair) lex differently: they disagree about 9 C-family files (raw
+   strings / digit separators), so the tool EXCLUDES them and reads 53 where the gate reads 76.  The ratchet and
+   every record use the gate's number; a tool-side "0" would be a claim about a different file set.
+7. **A git blob must be read WITHOUT newline translation.**  `subprocess(..., text=True)` rewrites bare CRs to
+   LF, so a captured log read 253 lines to the tool and 11 to `git blame`, and the tool refused the file.  The
+   reader decodes the bytes itself and the materialisation writes with `newline=""`.
+8. **An EMPTY file has ZERO lines, not one.**  The entry model cannot carry it (no line to own), so it takes the
+   raw path; before that fix the re-cut silently DELETED `.gitmodules`, `py.typed` and two more placeholders —
+   caught only by the tip-tree assertion, which is why that assertion is not optional.
+9. **A repair oracle must be bounded to stay local.**  The first cut accepted an equal-count move into any unseen
+   state, which wandered for thousands of line moves per file for no gain (measured: 9 492 lines moved vs 3 739
+   for the strict form, with the same residual).  Strict decrease of the file's unbalanced-rung count, candidates
+   filtered by the bracket sign the rung is missing, nearest-line-first, and a single call per file.

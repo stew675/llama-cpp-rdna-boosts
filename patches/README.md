@@ -26,6 +26,14 @@ that layer plus whatever foundational infrastructure that feature needs.  Two co
   `scripts/check-block-closure.py` (`validate-set.sh` check 11, ratcheted; `BLOCK_CLOSURE_STRICT=1` is the
   acceptance form and the r383 set reads **0**).
 
+**Since r439 the line ownership is RE-CUT** (`TODO` #422, option (b); `scripts/recut-chain.py`, `WORKLOG.md`
+261206.001): the repair moves individual LINES between blocks so that every block rung's tree parses, so a block no
+longer carries exactly the lines it carried between r383 and r438.  **The content is unchanged** -- the applied set's
+tree is byte-identical -- and each move is a decision row in [`FILE-SET-RETIREMENTS.tsv`](FILE-SET-RETIREMENTS.tsv)
+(124 rows for the r438 -> r439 transition, naming where every moved line went).  The rung syntax gate is
+`scripts/check-block-syntax.py` (ratchet **76**, was 422) and the blocks' closure reads **2** inversions against a
+ratchet of 32.
+
 The blocks are applied in filename order: the 18 official `0000`-`0017`, then the temporary `0300` and `0301`.  The optional
 `0100`/`0101` are **not** in this set and never in the default apply — see [`../optional/README.md`](../optional/README.md).
 
