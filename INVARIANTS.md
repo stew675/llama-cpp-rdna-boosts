@@ -2964,3 +2964,44 @@ throughout: the pre-change arms are reproduced with the knob that set the old va
    layer `0005`); and `graph_optimize`'s fusion alloc-dep loop is `0016`'s.  A hunk is placed in the block that owns
    the line it edits, which is what keeps `check-block-closure.py` at its recorded reading (2 pre-existing block-0000
    edges, inside the ratchet).
+
+## r442-wip — the D104 typed-instance port's FA residual is CODEGEN at the VGPR cap, and the 134-shape matrix's noise floor is ~±3-4 % (`TODO` #403 CLOSED; blocks `0004`/`0005` untouched)
+
+1. **The 134-shape `FLASH_ATTN_EXT` matrix has a ~±3-4 % day-to-day noise floor, and two of its shape groups are
+   unusable at that resolution.**  The same tree (`2ab780e9b`) re-measured 2026-12-06 against its 2026-11-30 baseline
+   reads **124 of 133 shapes within ±2 %**, 8 faster, 1 slower (worst 1.039x).  Two consequences: a >2 % reading on a
+   single 3-run pass is a weak claim, and the narrow hsk 128 `q8_0` `nb` 1/4 shapes (87-116 us) must not be quoted at
+   all — **both** arms scatter 15-19 % there and a focused rerun reverses the ordering (matrix A 93.66 / B 106.08 us;
+   focused A 116.31 / B 106.46 us).  Judge a shape by a focused, alternating rerun, never by one matrix pass.
+2. **The matrix's revision changes with the base, so compare on the shape parameters, never on the printed key.**  A
+   `2ab780e9b`-era `test-backend-ops` prints 134 lines (133 unique) and `e2abacd0e` prints 155 (152 unique): the newer
+   base adds shapes and a `mask_padded` field, so the full parameter string never matches across the two.  Normalise
+   the extra field and intersect; `archive/work/upstream-rebase-261130/fa134-ab.py` keys the whole string and therefore
+   reads "no shapes in common" on a cross-revision pair.
+3. **The port's `q8_0` prefill residual is the generated code at the 256-VGPR cap — do not re-derive the ruled-out
+   list.**  `q8_0` hsk 256 GQA 8 kv 32768, focused alternating runs, tight to <1 %: `nb=1024` 14.09 -> 15.24 ms
+   (1.082x), `nb=2048` 26.89 -> 29.60 ms (1.101x), pre-port arm `2ab780e9b` versus the r441 tree.  Ruled out by
+   measurement: the kernel **instance**, grid (16384,8), workgroup, **VGPR (256 both)**, LDS, config row,
+   `parallel_blocks` (8 both), the `ncols2` rule, `mma_tile_sizes`, the sched-fence/`iter_barrier` structure, the
+   q8_0 native loader (`GGML_CUDA_FA_KV_NATIVE=0` keeps 1.076x), and register pressure — the port spills **less**
+   (432 B vs 624 B scratch).  The compute loop's source is line-identical apart from the post-D104 staged-prefix
+   select, inert at `n_stage == 0`.  A repair would be a *tuning* change (an RDNA4 head-256 prefill-row A/B, r372's
+   RDNA3_0 precedent), which moves the prefill arithmetic and owes a KLD point + greedy text per arch.
+4. **"Unreachable FA instance" has TWO independent causes; keep them apart.**  (a) **`V > K` in bits** — a cache pair
+   can only reach `-ctv` <= `-ctk`, so 31 of the 81 emitted pairs are dead for every family (block `0004`'s note,
+   `TODO` #411's emitted-file prune, closed as not-a-build-time-win).  (b) **The tile family's single-type select** —
+   `ggml_cuda_flash_attn_ext_tile()` takes one pair from `ggml_cuda_fattn_tile_type()` ->
+   `ggml_cuda_fattn_native_ggml_type()` (no `GGML_TYPE_F8_E4M3` case, so F16) and `FATTN_TILE_CASE(TK)` instantiates
+   `<TK,TK>` only, so an `f8_e4m3` tile TU and every mixed tile pair are dead *whatever the cache holds*.  The **mma**
+   and **vec** dispatchers enumerate mixed and `f8_e4m3` pairs and the host picks from the real K/V types, so those
+   TUs are reachable and must be kept -- "the mixed pairs are dead" is only true of the tile family.  Removing the dead tile set costs 1 TU at the shipped
+   default / 72 at `GGML_CUDA_FA_QUANTS=all` and **zero** at runtime, and needs a tile-specific define split (the
+   `GGML_CUDA_FA_<TK>_<TV>` defines are shared) whose failure mode is a SILENT fall back to F16 tile staging: do it at
+   the next touch of the instance generator, not as its own change (decision recorded, `TODO` #403 CLOSED).
+5. **The pre-port FA structure is rebuildable, and that is what makes the control cheap.**  `2ab780e9b` in
+   `~/llama.cpp` *is* the r383 FA structure (per-type tile cases + one runtime-typed mma instance); two builds in the
+   one warm source path plus six matrix passes is ~20 min and replaces "unexplained" with "Unexplained by X, Y, Z".
+
+Record: `WORKLOG.md` 261206.006, `archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md`.  **The `-wip`
+suffix is deliberate: no delivery patch changed, so this session cut no release and `r442` stays free for the next
+one that does** (the label records the session's revision candidate only).

@@ -795,3 +795,25 @@ taken from the oracle whole (`recut-tools/resolve_single.py` uses `blockidx.json
 "trim it back" rule made mechanical.  (c) An "upstream added the equivalent thing" conflict is decided by the oracle,
 not by preference: e.g. `server-slot-sched.cpp`'s `server_prompt_cache::load` already exists at the new base, so block
 0000 must NOT add its own copy — keep the current side.
+
+---
+
+## Obligation discharge — `A159`'s owed 134-shape A/B (`TODO` #403), CLOSED (2026-12-06, records-only)
+
+`A159`'s row above records the port as landed with one **OWED** item: the 134-shape FA perf A/B was not neutral and
+had no same-day control build, so the two coherent `q8_0` prefill losses were recorded rather than explained.  That
+obligation is discharged, and **no ladder hop is owed for it**:
+
+* the same-day control was recorded (pre-port `2ab780e9b` vs the r441 tree, one source path, matrix runs alternated
+  A/B x3) and reads the 2026-11-30 baseline back at **124/133 shapes within ±2 %**, so the baseline itself was sound;
+* the loss is **real and unchanged** (`q8_0` hsk 256 GQA 8 kv 32768, `nb=1024` **1.082x**, `nb=2048` **1.101x**);
+* it is **localised to the generated code at the 256-VGPR cap** (same kernel instance / grid / workgroup / VGPR / LDS /
+  config row / `parallel_blocks`, and the port spills less; `GGML_CUDA_FA_KV_NATIVE=0` keeps it), so the ladder did not
+  carry a structural defect into the tree;
+* the dead tile-instance removal `A219`/`A223`-`A229`/the later rows kept citing as `TODO` #403's dead weight is
+  re-scoped and **decided not to be done**: only the tile family is unreachable, the cost is build-time only (1 TU at
+  the shipped default, 72 at `FA_QUANTS=all`), and the change needs a tile-specific define split whose failure mode is
+  a silent F16 tile fallback.  Re-entry: the next touch of the FA instance generator / `ggml_cuda_fattn_instances()`.
+
+Record: [`Q8-PREFILL-FOLLOWUP.md`](Q8-PREFILL-FOLLOWUP.md) (+ `fa134-ab-261206.tsv`), `WORKLOG.md` 261206.006,
+`INVARIANTS.md` r442-wip, `TODO` #403 retired.

@@ -558,7 +558,13 @@ not "restore" the per-head names.  The generated set is the full 9x9 product (19
 never be selected** because a cache can only reach V <= K with no f16/bf16 mixing.  That emitted-file prune
 (`TODO` #411, 31 of 81 pairs, ~1150 file deletions) is **not done**: r401 closed #411 with the smaller change it
 also asked for -- the compiled default in `0000` -- and the file prune stays a re-base-surface cleanup with no
-build-time effect.  Never hand-edit a
+build-time effect.  **A second, narrower dead set is TILE-only** and unrelated to the pair constraint: the tile
+dispatcher takes one pair from `ggml_cuda_fattn_tile_type()` (whose type mapper has no `f8_e4m3` arm) and
+`FATTN_TILE_CASE(TK)` instantiates `<TK,TK>` only, so an `f8_e4m3` tile TU and every mixed tile pair are unreachable
+whatever the cache holds, while the mma/vec mixed and `f8_e4m3` pairs ARE reachable and must stay.  That set was
+re-scoped and **decided not to be removed** (build-time only, and the shared `GGML_CUDA_FA_<TK>_<TV>` defines make the
+change need a tile-specific split whose failure mode is a silent F16 fallback): `WORKLOG.md` 261206.006,
+`archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md` §4.  Never hand-edit a
 generated instance (`generate_cu_files.py` is mode 755 and part of the tree; a mode-only change is invisible to
 `git diff --text` but not to the tree hash).
 

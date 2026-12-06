@@ -232,3 +232,19 @@ upstream's text can **silently no-op** when the pattern differs by a space — `
 with the delivery's extras but *without* its `launch_fattn` selector because two replacements had not matched and
 nothing asserted.  Every replacement in this port now carries an `assert` and is re-grepped; a `git diff --stat`
 that is smaller than expected is a signal, not a rounding difference.
+
+## S11 — the owed follow-up (`TODO` #403): CLOSED (2026-12-06, records-only)
+
+The S9 read's owed item ("the 134-shape A/B has no same-day control build, so the `q8_0` loss is unexplained") is
+discharged.  Both trees were rebuilt on one day in the one warm source path and the matrix run **alternated A/B x3**:
+the control reads this file's 2026-11-30 baseline back at 124/133 shapes within ±2 %, so the baseline was sound, and
+the loss is real and unchanged (`q8_0` hsk 256 GQA 8 kv 32768: `nb=1024` 1.082x, `nb=2048` 1.101x, <1 % spread over
+focused reruns).  It is localised to the **generated code at the 256-VGPR cap** — same kernel instance, grid,
+workgroup, VGPR, LDS, config row and `parallel_blocks`, and the port spills *less* — so the loader-placement and
+occupancy candidates above are refuted and no knob can reach it.  The dead instance sets the S9 read queued for
+removal are re-scoped in the same record: only the **tile** family is dead (the mma/vec mixed and `f8_e4m3` pairs are
+reachable), the cost is build-time only, and the removal is **decided not to be done** this round because it needs a
+tile-specific define split whose failure mode is a silent F16 tile fallback.
+
+Record and evidence: [`Q8-PREFILL-FOLLOWUP.md`](Q8-PREFILL-FOLLOWUP.md), `fa134-ab-261206.tsv`, `WORKLOG.md`
+261206.006, `INVARIANTS.md` r442-wip.

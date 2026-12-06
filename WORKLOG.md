@@ -19,6 +19,48 @@ otherwise look its day up in the index.
 
 
 
+## 261206.006 -- `TODO` #403 is CLOSED: the typed-instance port's `q8_0` prefill loss is real, reproduced on a same-day control, and localised to the GENERATED CODE (no code change, no release cut)
+
+**Investigation + records only; `patches/` is untouched, so this owes no release gate and cuts no tag.**  The row was
+filed at D104 because the port's 134-shape A/B was not neutral *and* had no same-day control build (`AGENTS.md` rule
+13).  Both halves are now settled -- see
+[`archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md`](archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md)
+and its evidence table `fa134-ab-261206.tsv`.
+
+1. **Same-day control recorded (the row's own first step).**  The pre-port r383 FA structure (`2ab780e9b`) and the
+   current release tree (`e2abacd0e` / r441) rebuilt the same day in the one warm source path (`~/llama-scratch`, ROCm
+   10.2.0, gfx1201, one R9700), 134-shape `FLASH_ATTN_EXT` perf matrix, runs **alternated A/B x3**.  The control reads
+   the campaign's 2026-11-30 baseline back at **124/133 shapes within +-2 %** (8 faster, 1 slower, worst 1.039x), so
+   the original single-run baseline could not have invented a 10 % reading, and this box's day-to-day state is worth
+   ~+-3-4 % on this matrix.
+2. **The loss is real, and narrower than the row's wording.**  Current/pre-port: **49 of 133 shapes >2 % faster**
+   (best **0.798x** -- the f16 prefill at hsk 256/128 the S9 read predicted), 66 within +-2 %, **18 >2 % slower** --
+   but the 18 split into two classes.  The four hsk 128 `q8_0` `nb` 1/4 "losses" (1.11-1.18x) are **noise**: both arms
+   scatter 15-19 % on those 87-116 us ops and a focused rerun reverses the ordering.  The signal is the row's own
+   pair, `q8_0` hsk 256 GQA 8 kv 32768, focused and alternating, tight to <1 %: `nb=1024` **14.09 -> 15.24 ms
+   (1.082x)**, `nb=2048` **26.89 -> 29.60 ms (1.101x)** -- i.e. the delivery's pre-port form is the fast one there,
+   and the slow one on ~50 other shapes.
+3. **Localised: it is the generated machine code, not the structure.**  `rocprofv3` on the nb=2048 shape: **same
+   kernel instance** (`<256,256,8,8,...>` vs the same template with `(ggml_type)8,(ggml_type)8`), **same grid
+   (16384,8)**, same workgroup, **same 256 VGPR**, same LDS, same config row, same `parallel_blocks = 8`, and the port
+   spills **less** (432 vs 624 B) -- so occupancy and the row's "one-arm instance" candidate are refuted.  It is not
+   the `q8_0` native loader either: `GGML_CUDA_FA_KV_NATIVE=0` keeps the loss (35.17 -> 37.83 ms).  The compute loop's
+   source is line-identical apart from the post-D104 staged-prefix select (`n_stage == 0` on every default run), and
+   `mma_tile_sizes` / the config row / the `ncols2` rule / the sched-fence structure are identical.  What remains is
+   how the typed instantiation is scheduled **at the 256-VGPR cap**: a compiler outcome of the restructure, with no
+   knob.  The only fix path is a *tuning* change -- an RDNA4 head-256 prefill-row A/B (r372's RDNA3_0 precedent) --
+   which moves the prefill arithmetic and owes the KLD point + greedy text per arch.  Recorded as the re-entry, not
+   started.
+4. **The dead instance sets are decided NOT to be removed, and the record says why.**  Re-verified today: only the
+   **tile** family is dead (`ggml_cuda_fattn_native_ggml_type()` has no `F8_E4M3` case and `FATTN_TILE_CASE(TK)`
+   instantiates `<TK,TK>` only), while **mma/vec mixed and `f8_e4m3` pairs are reachable** and stay.  Cost of leaving
+   them: **1 TU** at the shipped default and 72 TUs at the dev-only `GGML_CUDA_FA_QUANTS=all`; runtime cost **zero**.
+   The change needs a tile-specific define split (the `GGML_CUDA_FA_<TK>_<TV>` defines are shared by all three
+   families), and a mistake there degrades *silently* into F16 tile staging -- a release risk bought for seconds of
+   build time.  Re-entry: the next touch of the FA instance generator / `ggml_cuda_fattn_instances()`.
+5. **`TODO` #403 is retired** (row and section removed; the handle stays permanent in the records that cite it), and
+   the campaign ledger's `A159` obligation is discharged in `LEDGER.md`.
+
 ## 261206.005 -- release cycle: the ubatch cost guard, the one-build rule for gate 47, and the ordering contract (no release cut)
 
 **Tooling only; no block, no tag.**  r441's cycle took ~2 h of wall clock after the "go", and two of those hours
