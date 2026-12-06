@@ -17,7 +17,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-1** | `81a22ceb7..e89795bf7` | 21 | `1318610e` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | per-hop ladder **7/7 green** (see §HOP-1) | **DONE** 2026-12-06 |
 | **HOP-2** | `e89795bf7..8f24c2288` | 10 | `19e6d743f` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green** + `gate-fused-probe-splits` REPORTED (fixture ladder pre-existing, `TODO` #444); D205 opened and decided | **DONE** 2026-12-06 |
 | **HOP-3** | `8f24c2288..6d0716cff` | 13 | `07dd92378` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | per-hop ladder **green** (`gate-fused-probe-splits` REPORTED, fixtures = `TODO` #444); `gate-mmb-hc16` on halo | **DONE** 2026-12-06 |
-| HOP-4 | `6d0716cff..92f76e5c5` | 9 | | | | | checkpoint | `gate-prefill-logits --family-switch`, `test-backend-ops -o FLASH_ATTN_EXT` | open |
+| **HOP-4** | `6d0716cff..92f76e5c5` | 9 | `2cce521b5` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | **deferred by the maintainer's ruling (2026-12-06): carry-only, the re-cut moves to HOP-8** | the maskless-MMA dispatch: op-level A/B **4.4-4.6x**, census, FA matrix, cross-arch; `TODO` #446 owes the numeric arm | **DONE** 2026-12-06 |
 | HOP-5 | `92f76e5c5..800ae7e23` | 13 | | | | | – | `test-logits-width-probe RS=0` | open |
 | HOP-6 | `800ae7e23..ee4671584` | 17 | | | | | – | BF16 `supports_op` proofs, `check-shlib-symbols`, `gate-glu-inplace` | open |
 | HOP-7 | `ee4671584..45b896262` | 19 | | | | | checkpoint | `gate-inkling-decode`, `gate-ple-conv`, `gate-glu-inplace` | open |
@@ -314,6 +314,41 @@ defect in the HC16 path (`TODO` #444's sibling class, issue #431).  Caught by th
 line presence check** (§3.2's wider form), and the tree that ships it is guarded by `gate-mmb-hc16.sh`.
 **Rule for later hops: after resolving a hunk, run the per-line presence check on that file before
 `git add`** — it is the only instrument that sees this.
+
+## HOP-4 — 9 commits carried; the FA dispatch spine (maskless MMA on AMD), 3 unions, no re-cut (deferred to HOP-8)
+
+| item | value |
+|---|---|
+| range | `6d0716cff..92f76e5c5` (9 commits) |
+| carry tip / tree | **`9d10455f3`** / **`2cce521b52949794652eb8e36cf55351b5277be1`** |
+| commits applied silently | **6 of 9** |
+| conflicts resolved | 3, all **union**: `fattn-mma-f16.cuh` (`30b900181` #32930) — the AMD WMMA launch guard keeps the delivery's `DKQ > 576` head cap and takes upstream's removal of `ncols2 == 1`, so the wide `(64,1)` launch becomes legal; `fattn.cu` (same commit) — upstream's mask-less many-query branch is added **after** the delivery's band-WMMA and spec-verify rules (so the delivery's decode/verify-band rules keep precedence), gated on the delivery's `wmma_256` escape hatch; `mmvq.cu`+`mmvq.cuh` (`509468d5a` #25479) — upstream's Pascal DP4A row is **appended** to the delivery's `mmvq_parameter_table_id` (never inserted after `GENERIC`, so no enumerator's value moves, `TRAPS.md` T-6) with its host selector in `mmvq.cuh` (where the delivery moved that surface) and its two `calc_*` rows in `mmvq.cu` |
+| T-3 (line multiset vs the delivery tip) | **27 of 35 shared files identical**. `fattn.cu` 1 (upstream's own pre-hop removed line), `fattn-mma-f16.cuh` 2 (the one guard line, twice: `-` and `+`), `mmvq.cu` 2 (one closing-brace line whose diff anchoring moved; the per-line presence check reads **0 non-verbatim delivery `+` lines**), `unary.cu` 16 (HOP-3's accounted re-expressions), and 0 in each of `llama-arch.cpp`/`llama-kv-cache.cpp`/`qwen4exp.cpp`/`server-context.cpp` |
+| guard | **PASS**, exit 0: 7 709 / 1 169 / 13 / 171 / 529 — identical to the r443 baseline, 0 LOST, 0 RENAMED |
+| build | `~/bin/build-llama-rocm` (`all`) — **ok**; also on `fingon`/`halo` from a bundle (`hop4-check`) |
+| coherence | **`1c5d32ac537d`** == HOP-3; 9B 1 GPU `aa6691ba9089` on gfx1201/gfx1100/gfx1151 |
+| re-cut | **deferred**: the maintainer ruled *carry-only* on 2026-12-06 (option (a) of this session's ask) — the checkpoint's cost buys little, and HOP-8's **required** re-cut (the `0301` retirement) carries the set-level obligations once.  `release.json` therefore still names r443 (`v18-81a22ceb7-r443`) |
+| owed | `TODO` **#446** — the mask-less many-query FA arm's NUMERIC proof (see below) |
+| decided | none new (the (a)/(b) re-cut choice is recorded in `WORKLOG.md` 261206.014, not as a D-row: it does not change what ships) |
+| state left behind | `rebase-261206/carry` at `9d10455f3`; `rebase-261206/up` at `92f76e5c5`; `~/llama.cpp` clean; `fingon`/`halo` back on `rdna-boosts` with `hop4-check` + a build at this tree |
+
+### The hop's ladder — every PASS recorded against tree `2cce521b5`
+
+| # | arm | verdict | evidence |
+|---|---|---|---|
+| 1 | `validate-set.sh` | **not owed** (no re-cut) | – |
+| 2 | coherence | **PASS** | `work/hop-4/coherence-4b-3gpu.log` → `1c5d32ac537d` |
+| 3 | `gate-prefill-logits.sh` (existing base) | **PASS** | `work/hop-4/prefill-logits-canonical.log` → `0.000000` / `100.000 %` — and this is the *substantive* result: the relaxed AMD guard changes no masked decoder prefill, which is every prefill the delivery's models build |
+| 4 | `test-backend-ops -o FLASH_ATTN_EXT` | **PASS** | `work/hop-4/fa-opmatrix-summary.txt` → **7754/7754** per ROCm backend, 0 FAILED, **identical to HOP-3** (the correctness table's mask-less cases stop at `nb=65`, below the new branch) |
+| 5 | **the dispatch's own op-level A/B** (#45) | **PASS** | `work/hop-4/fa-vision-dispatch-ab.txt` — gfx1201, f16 K/V, `kv = nq = 5776`, `mask=0`: **hs=72 MMA 4306 µs vs TILE 18906 µs (4.39×)**, **hs=40 MMA 2947 µs vs 13567 µs (4.60×)**; the census (`GGML_CUDA_FA_STAGE_PROBE=1`) reads `MMA_F16` by default and `TILE` with `GGML_CUDA_FA_WMMA_256=0`; the branch fires on gfx1100 and gfx1151 too. **This is `T-67`'s class done right**: a kernel-selection change measured at op level, not through a text hash |
+| 6 | cross-arch text | **PASS** | 9B 1 GPU `aa6691ba9089` on both boxes + the vision census on both |
+| 7 | `check-gpu-faults.sh` | **PASS** | every hop-4 log + the local kernel journal clean |
+
+**Why the numeric arm is owed (`TODO` #446).**  The wide `(64,1)` WMMA launch had never executed on AMD —
+every AMD chooser rule that returned `MMA_F16` required a mask.  The perf harness runs the vision shapes but
+**validates nothing** (`MODE_PERF` returns true unconditionally), and the correctness table has no mask-less
+`nb >= 128` case, so on this box the launch has a mechanism proof and a 4.4-4.6× op-level win but **no CPU
+reference**.  The fix is a test case (a delivery change, so it lands at a re-cut); until then the row stands.
 
 ## Hop row template
 

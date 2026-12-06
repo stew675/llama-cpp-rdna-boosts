@@ -7,9 +7,10 @@ file is stale — fix it before starting.
 
 ## 0. The one-line state
 
-**HOP-1, HOP-2 and HOP-3 are CLOSED: 44 of 169 commits carried, tree `07dd92378`, every per-hop ladder
-green.  HOP-4 (`6d0716cff..92f76e5c5`, 9 commits) is the next action — and it is the first CHECKPOINT
-re-cut, i.e. the first hop that touches `patches/`.**
+**HOP-1 through HOP-4 are CLOSED: 53 of 169 commits carried, tree `2cce521b5`, every per-hop ladder green.
+HOP-5 (`92f76e5c5..800ae7e23`, 13 commits) is the next action — the first HEAVY hop (the decision-model API
+refactor).  The checkpoint re-cut was DEFERRED to HOP-8 (carry-only ruling, `WORKLOG.md` 261206.014), so
+`patches/` and `release.json` are still r443.**
 
 ---
 
@@ -20,17 +21,17 @@ re-cut, i.e. the first hop that touches `patches/`.**
 | **campaign** | `wip/upstream-rebase-261206/` — re-base onto the 2026-12-06 snapshot |
 | **delivery release** | **`v18-81a22ceb7-r443`** (amended 2026-12-06, **still untagged**), base `81a22ceb7`, tip **`90075cb0a`**, tree **`947a2145`** |
 | optional artifacts | `0100` unchanged; **`0101` re-cut** sha `0551cc12ae57…`, tree alone `88f28be5…`, cumulative `f036207f…` (`release.json.optional_tree`) |
-| **last closed hop** | **HOP-3** — 13 commits, 2 unions, ladder green (`gate-mmb-hc16` on halo) |
-| **current hop** | **HOP-4** — the first **checkpoint re-cut** (`HOP-PLAN.md`), not started |
-| **HOP-4 range** | `6d0716cff..92f76e5c5` (9 commits, `HOP-PLAN.tsv` rows 45-53) |
-| **carry tip / tree** | **`30d85c72c`** / **`07dd9237831a1dfd9a87c6d2e0adb3dfab87bbd3`** |
+| **last closed hop** | **HOP-4** — 9 commits, 3 unions, the maskless-MMA dispatch measured **4.4-4.6x** at op level |
+| **current hop** | **HOP-5** — **heavy**: the decision-model API refactor (`HOP-PLAN.md`), not started |
+| **HOP-5 range** | `92f76e5c5..800ae7e23` (13 commits, `HOP-PLAN.tsv` rows 54-66) |
+| **carry tip / tree** | **`9d10455f3`** / **`2cce521b52949794652eb8e36cf55351b5277be1`** |
 | **upstream snapshot** | `8e821c729` — **pinned** (re-check `git -C ~/llama.cpp rev-parse origin/master`; if it moved, do **not** chase it, T-42) |
-| **commits carried so far** | **44 of 169** |
+| **commits carried so far** | **53 of 169** |
 | **coherence reference** | 4B Q8_0, 3 GPU `-sm tensor`, `--seed 42 --temp 0`, no `-lv` → **`sha=1c5d32ac537d`** (identical on 1 GPU; 9B 1-GPU cross-arch = `aa6691ba9089` on gfx1201/gfx1100/gfx1151) — **no hop has moved either** |
 
 **Policy (the maintainer's direction, 2026-12-06): the gate ladder runs at the END OF EVERY HOP**
 (`PROCEDURE.md` §5.1, `DECISIONS.md` D204).  Every PASS is recorded against the TREE with
-`scripts/gate-evidence.sh record --tree <tree>`; `show --tree 07dd92378…` lists HOP-3's seven rows.
+`scripts/gate-evidence.sh record --tree <tree>`; `show --tree 2cce521b5…` lists HOP-4's six rows.
 
 ---
 
@@ -42,45 +43,39 @@ re-cut, i.e. the first hop that touches `patches/`.**
 cd ~/llama.cpp
 git status                                     # MUST be clean, and no CHERRY_PICK_HEAD / MERGE_HEAD
 git rev-parse --abbrev-ref HEAD                # must be rebase-261206/carry
-git rev-parse HEAD                             # must be 30d85c72c
-git rev-parse HEAD^{tree}                      # must be 07dd9237831a1dfd9a87c6d2e0adb3dfab87bbd3
-git rev-parse rebase-261206/up                 # must be 6d0716cff -> MOVE IT to 92f76e5c5 for HOP-4
+git rev-parse HEAD                             # must be 9d10455f3
+git rev-parse HEAD^{tree}                      # must be 2cce521b52949794652eb8e36cf55351b5277be1
+git rev-parse rebase-261206/up                 # must be 92f76e5c5 -> MOVE IT to 800ae7e23 for HOP-5
 git -C ~/llama.cpp rev-parse origin/master     # must still be 8e821c729 (T-42)
 ```
 
-`~/llama.cpp/build-rocm` is built from tree `07dd92378` (`all`, ROCm 10.2.0-gfx120X).  `~/llama-scratch`
+`~/llama.cpp/build-rocm` is built from tree `2cce521b5` (`all`, ROCm 10.2.0-gfx120X).  `~/llama-scratch`
 is **untouched by this session**: clean at the cumulative optional tree `f036207f`, with
 `build-rocm-optional` and `build-rocm-fa12` built.
 
-### Step 1 — carry HOP-4 (9 commits) and then RE-CUT
+### Step 1 — carry HOP-5 (13 commits, heavy)
 
 ```bash
 cd ~/llama.cpp
-git branch -f rebase-261206/up 92f76e5c5
-~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/hop.sh 6d0716cff..92f76e5c5
+git branch -f rebase-261206/up 800ae7e23
+~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/hop.sh 92f76e5c5..800ae7e23
 ```
 
-`HOP-PLAN.md` → *HOP-4* is marked **checkpoint**: `30b900181` (#32930, **CUDA/HIP: use the MMA FA kernel for
-maskless attention on RDNA**) heads the hop and is the campaign's `T-67` class — it changes *which kernel* a
-shape takes, so it is **text-blind** and its oracle is `gate-prefill-logits.sh --family-switch` plus
-`test-backend-ops -o FLASH_ATTN_EXT`, never a text arm (`T-35`/`T-36`: the mma instance structure is one
-untyped TU per shape with a runtime type-pair dispatch, so a new "instance" goes **into** the delivery's
-dispatch, not beside it).  Three of its own hunks are in `fattn.cu`/`fattn-mma-f16.cuh`, which HOP-2 and
-HOP-3 have already resolved twice — re-read those regions rather than trusting the auto-merge.
-
-**The checkpoint re-cut** (`PROCEDURE.md` §6) is the other half of this hop: build `rebase-261206/set` from
-`rebase-261206/up` with `scripts/apply-all.sh`, resolve block by block **in the source tree**, require
-`set^{tree} == carry^{tree}`, then `make-patches.sh` → `make-release.sh` → `validate-set.sh` →
-`check-rung-file-sets.py` → `check-credit.sh`.  **Do not hand-edit a committed patch**, and say so before
-cutting: a re-cut changes the delivery's blocks, so it is reportable to the maintainer even though the block
-*structure* (18 official + `0300` + `0301`) is unchanged.
+`HOP-PLAN.md` → *HOP-5* is **heavy** and names the four to watch: `94be107ac` (clef-omni, 11 overlap files),
+`08dc1cea9` (**the decision-model API refactor — 12 files, `TRAPS.md` T-4's signature-drift class**: param
+order, `bool`→`void`, `const void*` vs `const float*`), `94f17f659` (few-row MMQ for NVFP4 — `T-67`'s
+text-blind class, oracle `test-logits-width-probe RS=0` on the arch plus the op matrix), `800ae7e23`
+(**a global `mul_mat` scale-argument rename**, `TRAPS.md` T-66/T-51: do it as one dedicated pass, then re-read
+every delivery call site that builds the argument by POSITION — aggregate initialisers are the contract).
+`cdaf1d9e8` is an RPC `SUPPORTS_OP` addition (union), `765002119` a `k_get_rows` grid-stride fix (the delivery
+folds `GET_ROWS` — union, and `gate-lora-fusion.sh`/`gate-mvn`-style reader-count rules may apply).
 
 ### Step 2 — the guard, then the T-3 proof (mandatory, every hop)
 
 ```bash
 cd ~/llama.cpp    # it shells out to git in the CWD
 ~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/preserve.py \
-    --before 6d0716cff 30d85c72c --after 92f76e5c5 rebase-261206/carry
+    --before 92f76e5c5 9d10455f3 --after 800ae7e23 rebase-261206/carry
 ```
 
 Hold the r443 baseline: **7 709 / 1 169 / 13 / 171 / 529**, exit 0, 0 LOST, 0 RENAMED.  **A `LOST` is a STOP.**  After the re-cut the guard's `--after` point is the re-cut tree; the counts must still read the same.
@@ -127,10 +122,11 @@ hop touched (`386e41466` is the kv_rows path → `gate-fused-probe-splits.sh`'s 
 `LLAMA_KV_ROWS_DISABLE=1` as the control; a `common/arg.cpp` option → `scripts/check-gen-docs.sh`).
 Cross-arch arms only if a kernel an RDNA3_0/RDNA3_5 row selects is touched.  `validate-set.sh` is not owed.
 
-**HOP-4's own arms**: `gate-prefill-logits.sh --family-switch` (the `#32930` maskless-MMA dispatch change is
-not bit-identical even at constant `ncols`, per the AGENTS row) **and** the canonical point, the FA op matrix,
-`gate-fused-probe-splits.sh --kv-unified` if the kv_rows path moves, and — after the re-cut — the set-level
-tools (`validate-set.sh`, `check-rung-file-sets.py`, `check-credit.sh`), which is `§5.1` arm 1's one case.
+**HOP-5's own arms**: the canonical prefill-logit point and the FA matrix as always; `test-logits-width-probe
+RS=0` **on this arch** if `94f17f659` moves an MMQ/MMVQ band row here (it is NVFP4→few-row MMQ, which may be
+NVIDIA-only — say which, and if the row is not reachable on gfx1201 record that instead of skipping silently);
+`test-backend-ops -o MUL_MAT_ID` for the ID path; `scripts/check-offline-tests.sh` **only** if the API refactor
+changes a runtime policy upstream's own tests assert on.
 
 **`gate-fused-probe-splits.sh` will FAIL on its FIXTURE ladder** (9 arches, pre-existing, `TODO` #444) —
 run it at `NGPU=3` (at the default `NGPU=1` the box OOMs loading Flash-Next IQ4_NL) and grade it on its
@@ -203,17 +199,17 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 
 ---
 
-## 6. State left behind (2026-12-06, end of the HOP-3 session)
+## 6. State left behind (2026-12-06, end of the HOP-4 session)
 
 | | |
 |---|---|
-| `~/llama.cpp` branch | `rebase-261206/carry` at **`30d85c72c`** (tree `07dd92378`), working tree **clean**, no cherry-pick / merge / `hop-range` |
-| `rebase-261206/up` | at **`6d0716cff`** — HOP-4's start; **move it to `92f76e5c5` before HOP-4** |
+| `~/llama.cpp` branch | `rebase-261206/carry` at **`9d10455f3`** (tree `2cce521b5`), working tree **clean**, no cherry-pick / merge / `hop-range` |
+| `rebase-261206/up` | at **`92f76e5c5`** — HOP-5's start; **move it to `800ae7e23` before HOP-5** |
 | other branches | `r443-chain` (the r443 tip `90075cb0a`), `r443-src`, `r443-opt0100` (`8bdb9e58f`), `r443-opt0101` (`b348bfbfe`) |
-| build | `~/llama.cpp/build-rocm` = tree `07dd92378` (`all`); `~/llama-scratch` untouched (optional tree `f036207f`) |
+| build | `~/llama.cpp/build-rocm` = tree `2cce521b5` (`all`); `~/llama-scratch` untouched (optional tree `f036207f`) |
 | delivery repo | `release.json` = `v18-81a22ceb7-r443` (unchanged — no re-cut yet); this session's records are in the commit that carries this file |
-| hop logs | `wip/upstream-rebase-261206/work/hop-2/` and `work/hop-3/` (the FA matrices are summaries; the full console logs are `/tmp/hop2-fa-opmatrix.log` and `/tmp/hop3-fa-opmatrix.log`) |
-| remote boxes | `fingon`/`halo` restored to **`rdna-boosts` (r441, `e2abacd0e`)**, clean; each keeps `hop2-check` = `89fc06088` and `hop3-check` = `30d85c72c` with **`build-rocm` built at the HOP-3 tree**, plus `/tmp/hop3-carry.bundle`.  Nothing pushed to the fork |
+| hop logs | `work/hop-2/`, `work/hop-3/`, `work/hop-4/` (FA matrices are summaries; full console logs are `/tmp/hop{2,3,4}-fa-opmatrix.log`) |
+| remote boxes | `fingon`/`halo` restored to **`rdna-boosts` (r441, `e2abacd0e`)**, clean; each keeps `hop2-check`/`hop3-check`/`hop4-check` with **`build-rocm` built at the HOP-4 tree** (`9d10455f3`), plus `/tmp/hop4-carry.bundle`.  Nothing pushed to the fork |
 | `~/bin` | local-only repo (the FA pair default = the delivery's 7) |
 
 **Traps this session paid for — do not re-pay them:**
@@ -245,5 +241,6 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 | 2026-12-06 | (r443 debt, not a hop) | r443's owed 7-arm ladder run and green (coherence reference `1c5d32ac537d`); the ladder found the optional `0101` artifact UNRUNNABLE (ten undefined tile-case symbols) and it was re-cut with the proper fix; gate 47 PASS, `gate-mixed-kv.sh` 12/12; HOP-1 sized at ONE conflicting file (`ggml-backend-reg.cpp`) |
 | 2026-12-06 | **HOP-1** | **21 commits carried, tree `1318610e`.** One conflict (`ggml-backend-reg.cpp`, HRX #32700) as a pure **union**; T-3 13/13 identical; guard PASS; coherence `1c5d32ac537d`; ladder 7/7 green. Tool fix: `hop.sh --continue`. |
 | 2026-12-06 | **HOP-2** | **10 commits carried, tree `19e6d743f`.** 3 unions (`kv_quantized` + budget term; the vec `kv_rows` capability inside the delivery's gate, still OFF; the shared-SWA-cell rule ported into `find_slot_ring`) and **1 DECLINED (`7dca4a8da`, D205 — the PLE conv fold would have gone dead)**; T-3 20/24 identical, 0 delivery lines missing; guard PASS at the r443 counts; coherence `1c5d32ac537d`; ladder green (prefill KLD `0.000000`/`100.000 %`, FA `7733/7733`, node budget, kv-residency 67/0, spec-purity, ple-conv, cross-arch `aa6691ba9089` + the `VEC` census on all three arches). Findings: `TODO` #444 (pre-existing fixture abort) and `TODO` #445 (the parked PLE conv question). 31 of 169. |
+| 2026-12-06 | **HOP-4** | **9 commits carried, tree `2cce521b5`.** 3 unions (the AMD WMMA guard keeps `DKQ > 576` and takes upstream's `ncols2 == 1` relaxation; the mask-less many-query MMA branch added after the delivery's band/spec rules and gated on `wmma_256`; upstream's Pascal DP4A mmvq row APPENDED to the delivery's enum). Guard PASS; coherence `1c5d32ac537d`; prefill KLD `0.000000`/`100 %`; FA matrix 7754/7754 identical to HOP-3; **the dispatch's op-level A/B reads 4.39x (hs=72) and 4.60x (hs=40) MMA-vs-TILE**, with the census firing on gfx1201 and on gfx1100/gfx1151; cross-arch text unchanged. `TODO` #446 owes that launch a NUMERIC arm (perf mode validates nothing; no mask-less `nb>=128` correctness case; no vision GGUF here). Re-cut deferred to HOP-8 by ruling. 53 of 169. |
 | 2026-12-06 | **HOP-3** | **13 commits carried, tree `07dd92378`.** 2 unions (`server-context.cpp`: upstream's `queue_results.terminate()` after the delivery's deferred-task abort loop; `unary.cu`: upstream's dst strides + the delivery's HC16 slot args, with upstream's `src && dst contiguous` dispatch); no decision. Guard PASS; coherence `1c5d32ac537d`; ladder green — FA **7754/7754**, unary op matrix **281/281** (the `v=1`/inplace arms take the new strided path), `gate-mmb-hc16` PASS on `halo`, `check-gen-docs` ok, cross-arch `aa6691ba9089`, faults clean. Finding: **T-74** (a resolution dropped the HC16 block; the per-line presence check caught it). 44 of 169. |
-| — | **HOP-4** | ← **this session starts here** (`6d0716cff..92f76e5c5`, 9 commits, **first checkpoint re-cut**) |
+| — | **HOP-5** | ← **this session starts here** (`92f76e5c5..800ae7e23`, 13 commits, **heavy**) |

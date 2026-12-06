@@ -17,6 +17,65 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.014 (HOP-4 of the 261206 re-base) -- 9 more upstream commits: the mask-less MMA FA dispatch for AMD, measured 4.4-4.6x at op level; the checkpoint re-cut DEFERRED by ruling; 53 of 169 carried
+
+**No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched.**  HOP-4 is
+flagged a *checkpoint* re-cut, and the maintainer ruled it **carry-only** on 2026-12-06: the checkpoint buys
+early carry↔set drift detection, but HOP-8 is a **required** re-cut anyway (the `0301` retirement plus the two
+`qwen4exp` adaptation ports), so the set-level obligations (`apply-all.sh`, `make-patches.sh`,
+`make-release.sh`, `validate-set.sh`, `check-rung-file-sets.py`, `check-credit.sh`) are paid once, there.
+`release.json` therefore still names r443.  Campaign record:
+[`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/) [`LEDGER.md`](wip/upstream-rebase-261206/LEDGER.md)
+HOP-4 row and the `work/hop-4/` logs.
+
+**The carry.** `6d0716cff..92f76e5c5`, 9 commits, onto the HOP-3 tree -> carry tip **`9d10455f3`**, tree
+**`2cce521b52949794652eb8e36cf55351b5277be1`**.  Six applied silently; three were unions:
+
+* `30b900181` (#32930, **mask-less attention takes the AMD WMMA kernel**) -- two files: the kernel's AMD
+  launch guard keeps the delivery's `DKQ > 576` head cap and takes upstream's removal of `ncols2 == 1`, so
+  the wide `(ncols1 = 64, ncols2 = 1)` launch becomes legal; the chooser gains upstream's branch
+  (`amd_wmma_available && !mask && head <= 256 && n_q >= 128`) **after** the delivery's band-WMMA and
+  spec-verify rules (so the delivery's decode/verify-band precedence stands) and gated on the delivery's own
+  `wmma_256` escape hatch.  The delivery's `get_ncols2` already returns `1` for a mask-less op (`use_gqa_opt`
+  is false), so the launcher was already building the wide launch -- nothing on AMD had ever selected it.
+* `509468d5a` (#25479, **Pascal DP4A mmvq nwarps**) -- upstream's row is **appended** to the delivery's
+  `mmvq_parameter_table_id` in `mmvq.cuh` (never inserted after `GENERIC`, so no enumerator's value shifts,
+  `TRAPS.md` T-6), with the host selector beside the delivery's other arch rows and the `calc_nwarps` /
+  `calc_rows_per_block` rows in `mmvq.cu`.  Inert here: the selector is `GGML_CUDA_CC_IS_NVIDIA`-gated and
+  Pascal is not in the served set.
+
+**The measurement that matters.**  This is `TRAPS.md` T-67's class -- a change to *which kernel a shape takes*
+-- so a text hash is blind to it.  The instrument is the op-level A/B on the shape the change serves
+(gfx1201, f16 K/V, `kv = nq = 5776`, mask-less):
+
+| head | the new branch (MMA) | `GGML_CUDA_FA_WMMA_256=0` (the pre-hop TILE) | |
+|---|---|---|---|
+| 72 | **4306 µs** | 18906 µs | **4.39x** |
+| 40 | **2947 µs** | 13567 µs | **4.60x** |
+
+with the selection proved by the census (`GGML_CUDA_FA_STAGE_PROBE=1` reads `MMA_F16` by default and `TILE`
+with the escape hatch), and the same branch firing on gfx1100 and gfx1151.  The canonical prefill-logit point
+stays **0.000000 / 100.000 %**: a mask-less op is not what a decoder prefill builds, so the delivery's own
+shapes do not move.
+
+**Verification.** Guard PASS at the r443 counts (7 709 / 1 169 / 13 / 171 / 529, 0 LOST, 0 RENAMED). T-3: 27
+of 35 shared files identical; `fattn.cu` 1 (upstream's own removed line), `fattn-mma-f16.cuh` 2 (the single
+guard line), `mmvq.cu` 2 (a brace line's diff anchoring) and `unary.cu` 16 (HOP-3's accounted
+re-expressions) -- the per-line presence check reads **0 non-verbatim delivery `+` lines** in every resolved
+file.  Build `all` ok; coherence **`1c5d32ac537d`** == HOP-3; FA matrix **7754/7754** per ROCm backend, 0
+FAILED, **identical to HOP-3** (the correctness table's mask-less cases stop at `nb=65`); 9B cross-arch
+`aa6691ba9089` on gfx1201/gfx1100/gfx1151; GPU faults clean.  Every PASS is recorded against tree `2cce521b5`.
+
+**One row owed: `TODO` #446.**  The wide `(64,1)` WMMA launch had **never executed on AMD** before this hop,
+and nothing on this box gives it a CPU reference: `test-backend-ops perf` runs the vision shapes but
+`MODE_PERF` validates nothing, the correctness table has no mask-less `nb >= 128` case, and there is no
+vision GGUF on the fleet.  The row names the two ways to close it (a correctness case -- a delivery test
+change, so at a re-cut -- or a vision/mtmd text arm across the escape hatch), and says explicitly that the
+timing A/B alone does not close it.
+
+**Carried so far: 53 of 169.**  Next: HOP-5, `92f76e5c5..800ae7e23` (13 commits, **heavy**: the
+decision-model API refactor and the global `mul_mat` scale-argument rename, `TRAPS.md` T-4/T-66).
+
 ## 261206.013 (HOP-3 of the 261206 re-base) -- 13 more upstream commits: two unions, no decision, the ladder green including the unary strided path on gfx1151; 44 of 169 carried
 
 **No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** (HOP-4 is the
