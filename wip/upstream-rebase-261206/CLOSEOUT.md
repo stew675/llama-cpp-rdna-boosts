@@ -9,6 +9,11 @@ Already closed and not to be re-opened here: the climb (169/169), the re-cut (`T
 `DECISIONS.md` D207 AMENDED) and **`#454`** (moved to `upstream/README.md` by policy — an upstream-PR candidate is a
 `upstream/` artifact, never an open `TODO` row; `WORKLOG.md` 261207.010).
 
+**STATE AT THE END OF THE 2026-12-07 CLOSEOUT SESSION** — `#450` **CLOSED**, `#449` **CLOSED**, `#445` **CLOSED**,
+`#446` **OPEN and a RELEASE BLOCKER** (the arm landed and proved the mask-less WMMA launch wrong on gfx1100/gfx1151 at
+head 40/72 -- `DECISIONS.md` **D209** is the stop-and-ask; the dispatch is untouched).  Records: `WORKLOG.md`
+261207.012 (#450), .013 (#449), .014 (#445), .015 (#446).  Final tree `dd37bd234`, deterministic tip `67b941181`.
+
 | item | what closes it | kind |
 |---|---|---|
 | **`TODO` #450** / D206 | the `gate-prefill-fairness.sh` `share split` criterion repaired to the max-min invariant + `--self-test` + **10/10** runs and a `FAIR=0` control that still fails | gate criterion (delivery) |

@@ -7,6 +7,15 @@ stale — fix it before starting.
 
 ## 0. The one-line state
 
+**THE RELEASE IS BLOCKED ON A FINDING, NOT ON WORK.**  Three of the four closeout rows are CLOSED and recorded
+(`#450` the `share split` criterion, `#449` the capability-narrowing gate row, `#445` the PLE three-arm A/B); the
+fourth, **`#446`, produced a RELEASE BLOCKER**: the mask-less many-query WMMA launch that this re-base newly enables
+on AMD is **numerically wrong on gfx1100 and gfx1151 at head 40 and 72** (`ERR 0.40-0.66` against the CPU reference,
+tile control 2/2 green, gfx1201 correct).  The dispatch is untouched: **`DECISIONS.md` D209 is the stop-and-ask** and
+`TODO` #446 stays OPEN.  Do not tag, do not push the fork, do not publish an image until the maintainer rules on D209.
+
+
+
 **The 261206 re-base is COMPLETE and the release is PREPARED but STOPPED: 169/169 upstream commits carried, the set
 re-cut at `8e821c729` and accepted on tree equality, `TODO` #444 and `TODO` #453 repaired on the maintainer's orders,
 the MTP draft vocabulary re-landed as a three-way option in the blocks (r447, `DECISIONS.md` D207 AMENDED), the
@@ -76,7 +85,23 @@ scripts/validate-set.sh | tail -3                                               
 `WORKLOG.md` 261207.009.  `-sm layer`/one device for the `d2t`-only arm — under `-sm tensor` upstream's own `d2t`
 scatter aborts in the meta backend (below).
 
-## 4. THE REMAINING SCOPE — see **`CLOSEOUT.md`** (the campaign is not done until those four rows are closed)
+## 4. THE REMAINING SCOPE — one decision (D209), then the release stop
+
+**`CLOSEOUT.md`** is the plan the session worked from and carries the per-row state.  As of 2026-12-07:
+`TODO` **#450 / D206 CLOSED** (`WORKLOG.md` 261207.012 -- the criterion judged against the split's own fair share,
+the arrival race discarded, 10/10 runs + the FAIR=0 control still red); **#449 CLOSED** (261207.013); **#445 CLOSED**
+(261207.014 -- the delivery's fold is at prefill parity with the unfused chain and +3.6 % at decode, upstream's
+`im2col` form is a 4.2-4.7 % prefill LOSS); **#446 OPEN** (261207.015 -- the arm landed in block `0004` and found the
+blocker).  Also paid: the r447 owed arms (MTP four-axis, the FA op matrix on gfx1201, the cross-arch 9B text arm
+`aa6691ba9089` on all three arches, `gate-spec-width-band`); still owed: `gate-prefill-logits.sh --ub 1` / `--ub 4`
+(no base exists for either point, so they need a `--record` first -- the canonical point is **0.000000**).
+
+**The one decision** is D209: restrict the mask-less rule to RDNA4 (the D112-option-1 precedent), exclude heads 40/72
+on every arch, or fix the RDNA3 head-40/72 pad path.  Whichever it is, it is a block `0004`/`0005` dispatch change:
+fold it, re-cut, re-run the op matrix on all three arches, then the release stop in §2.
+
+### The four rows as they were handed over (for the record)
+
 
 **`CLOSEOUT.md` is the plan for what is left**: `TODO` #450 (the `share split` criterion), #446 (the mask-less
 many-query WMMA numeric arm), #449 (the model-load arm for a `capability` narrowing) and #445 (the qwen4Exp PLE conv
