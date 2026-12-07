@@ -132,11 +132,13 @@ cheap:
 `archive/worklog/`, `TODO.md`, `INVARIANTS.md`, `GREEDY-PURITY.md`, `ENVIRONMENT.md`, `DIAGNOSTIC.md`,
 `benchmarks/`, `archive/docs/`, `archive/work/`, `wip/` prose, `README.md`, `CONTAINERS.md`, `NOTICE`) never reach
 `patches/` or a build, so the release flow below and a local `scripts/validate-set.sh` are **not owed** for them.
-Tier 1 still runs on the push, because it runs on every push; a document cannot make the set fail.  The exemption
-stops at anything the delivery ships or a check reads: `patches/` (including `patches/README.md` and
-`patches/FILE-SET-RETIREMENTS.tsv`), `CONTRIBUTORS.md`, `release.json`, `scripts/`, `optional/`, `beta/`,
-`prompts/`, `utilities/`, `third_party/` and `.github/` owe the gate their row names (the policy form is
-`AGENTS.md` -> *Verify*).
+Tier 1 still runs on the push, because it runs on every push; a document cannot make the set fail.  **A local
+`scripts/validate-set.sh` is owed only when a delivery patch artifact changes**: `patches/*.patch`,
+`rdna-boosts-all.patch`, `release.json` or `optional/*/*.patch`, i.e. the inputs it hashes, applies and lints.  A
+file the delivery only READS owes its own check instead of the set run (`patches/README.md` and `CONTRIBUTORS.md` ->
+`scripts/check-credit.sh`; `patches/FILE-SET-RETIREMENTS.tsv` -> the rung reconciliation), and
+`scripts/`, `prompts/`, `utilities/`, `third_party/` and `.github/` owe the gate their own row names (the policy form
+is `AGENTS.md` -> *Verify*).
 
 | tier | where | what | trigger |
 |---|---|---|---|

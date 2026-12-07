@@ -16,6 +16,73 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.020 (policy) -- a local `scripts/validate-set.sh` run is owed only when a delivery patch artifact changes; a file the delivery only READS owes its own check
+
+**The ruling.**  The verification contract treated every file under `patches/` (including `patches/README.md`) and
+`CONTRIBUTORS.md` as a code-and-artifact change that owes the set run, which is broader than what the run can
+actually observe.  `validate-set.sh` hashes and applies `patches/*.patch`, `rdna-boosts-all.patch`, `release.json`,
+`optional/*/*.patch` and `beta/*/*.patch`, and lints their content; the only parts of it that read a
+non-artifact are the credit check (`patches/README.md` + `CONTRIBUTORS.md`) and the rung reconciliation
+(`patches/FILE-SET-RETIREMENTS.tsv`).  So a register row or a block note was buying a full fresh-tarball apply to
+re-prove a tree it could not have moved.  Amended: **`validate-set.sh` is owed when a patch artifact changes**,
+and a read-only file owes its own check (`scripts/check-credit.sh`; `scripts/check-rung-file-sets.py` for the
+retirement table).  Tier 1 (CI) is unchanged: it still runs the whole thing on every push, which is why the local
+obligation can be this narrow.
+
+**Where.**  `AGENTS.md` -> *Verify* (the exemption paragraph) and its *Pick the gate for what you changed* table
+(the `validate-set.sh` row split into the artifact row plus two read-only rows), and the same paragraph in
+`MANIFESTS.md` -> *Release gates*, so the policy and the contract cannot drift apart.
+
+**Context.**  This session's issue-#448 work touched `patches/README.md` and `CONTRIBUTORS.md` only, and paid a
+full `validate-set.sh` for it (PASS, tree `a82e836ba`, 18 official + 1 temporary, both optional strict, credit 0
+debt) under the old reading.  The run was harmless and is the last one that reading owes.
+
+## 261207.019 (issue #448 CLOSED, no release) -- the Qwen4/GSQ first-prefill `pool free OUT OF ORDER` abort is r445's pool-lifetime defect seen from a real model: r450 already answers it, PR #449 is superseded and credited, and the tree does not move
+
+**The report.**  [@tmiland](https://github.com/tmiland) filed issue #448 (r442 @ `97fade180`): `Qwen4-35B-A3B-GSQ-RCO`
+IQ3_XXS aborts deterministically (3/3) on the FIRST prefill of a ~11k-token prompt, in
+`ggml_cuda_pool_vmm::free` -- `freeing 8388608 bytes at offset 0, but the LIFO contract expects the newest allocation
+at offset 41975808 (live extent 50364416)` -- reached from `ggml_cuda_mul_mat_id` -> `bf16_src1_buf_del`.  Their
+diagnosis is exactly r445's rule, arrived at independently: `pool_stack` tracks only ITS blocks, so top-of-stack is
+not top-of-pool, and the r414 in-scope clear covers only a block allocated inside that same fallback; a cross-node
+bf16 src1 block (the graph's FIRST allocation) is killed on a later miss/hit while `mul_mat_id`'s three plain pool
+temporaries are live above it.  They wrote an equivalent fix (`block_is_at_top(ptr, size)` on the pool iface, the
+entry carrying its own pool and `actual_size`, the push sites updated) and published it as draft PR #449.
+
+**Verdict: fixed, and shipped.**  `TODO` #444's repair is in the r450 tree: `pool_stack_pop_dead()` frees a killed
+entry only when `is_newest(dev, size)` says the block's END is `pool_addr + pool_used`, otherwise it stays dead and
+`pool_stack_release_all()` drains it top-first at graph end; the push sites already record the device pointer and the
+`hc_combine_norm` base copy already allocates before its push (`patches/README.md`, `0014` + `0016`; `INVARIANTS.md`
+r445).  The reported state is the deferring case by construction: an 8 MiB block at offset 0 against a 48 MiB live
+extent cannot satisfy `ptr + size == pool_addr + pool_used`, so the free that aborted cannot be issued.
+
+**Measured on this box (1 x R9700 gfx1201, the reporter's model and serving shape).**  Same GGUF pair (main shard +
+`--ple` ngram table), `-ncmoe 39 -lme mirror`, `-b 4096`, f16 K/V, `--spec-type draft-mtp --spec-draft-n-max 3`: a
+**16 083-token** prompt prefills in 7 555.74 ms (**2 128 t/s**) and generates 8 tokens, exit 0, with
+`GGML_CUDA_POOL_STACK_CENSUS=1` over ~4 000 graphs: **`dead=0` in every one**, the held class is the same
+**8.0 MiB bf16_src1 block** as the assert's 8 388 608 bytes, and `grep -c 'OUT OF ORDER|GGML_ASSERT'` reads **0**.
+Four arms agree (`-ub 512` and `-ub 2048`; with and without `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`; `-ot
+per_layer_token_embd.weight=CPU`; and a `-ub 4096` `llama-cli` arm at 3 018 t/s).
+
+**The negative control says why the abort does not reproduce here, and that is not a doubt about the fix.**  The same
+tree with `pool_stack_pop_dead()`'s `is_newest` check removed (i.e. r442 semantics) rebuilt, and the same arms ran
+**clean**: this box has ONE device, so it cannot build the multi-split prefill graph (the reporter's was 6 726 nodes
+over 3 splits) in which a stale bf16 block is killed under a live temporary.  The class-level negative test is
+`TODO` #444's (`test-llama-archs -a qwen4exp` aborted on the pre-fix build, exits 0 on all nine fixture arches now),
+and the reporter's own 3/3 vs 0/3 is the model-level one.
+
+**PR #449 is closed as superseded, not as wrong.**  Its two refinements over the shipped form are recorded in
+`INVARIANTS.md` r445 point 6: `is_newest` answers false for a slab wide-band member (theirs: true), which only
+defers a wide-served block to the graph-end drain, and `pool_stack_pop_dead` queries the current stream's pool
+rather than the entry's (theirs: the entry's own), which can only over-defer across a concurrent-stream boundary.
+Neither is reachable on any arm measured here (`dead=0` throughout), so neither justified a re-cut of the tree the
+day after r450; the one-line change each is named in that entry if an arm ever shows a deferral that matters.
+
+**No release, nothing published.**  `patches/` is untouched, `release.json` still names `v18-8e821c729-r450`
+(tree `a82e836ba`, tip `6e5dcba03`), and nothing was tagged, pushed to the fork or published as an image.  Records
+touched: `CONTRIBUTORS.md` (the row), `patches/README.md` (the block note naming the reporter), `INVARIANTS.md` (r445
+point 6) and this entry.
+
 ## 261207.018 (r450, RELEASED) -- the 261206 re-base is released as `v18-8e821c729-r450`: the four owed gates re-run on the final tree, fork `rdna-boosts` at `6e5dcba03`, the tag pushed, and the campaign retired to `archive/work/`
 
 **The four re-runs (all four PASS on tree `a82e836ba`, recorded with `gate-evidence.sh`).**  They were PASSed on

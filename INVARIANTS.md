@@ -3146,6 +3146,22 @@ is the narrative; the rules are these.
    with the arguments reversed applied "cleanly" and changed **nothing**, which is indistinguishable from a
    successful fold until the tree check fires.  In a re-cut, the acceptance test is the tree — a patch that applies
    without error is not evidence that it did anything.
+6. **Independently confirmed from a real model (issue #448, 2026-12-07), and the two conservative answers it
+   leaves.**  [@tmiland](https://github.com/tmiland) hit the same defect from a shipping workload rather than a
+   fixture: `Qwen4-35B-A3B-GSQ-RCO` IQ3_XXS on r442 aborted 3/3 on the FIRST prefill (`pool free OUT OF ORDER:
+   freeing 8388608 bytes at offset 0`, live extent 50 364 416, backtrace `ggml_cuda_mul_mat_id` →
+   `bf16_src1_buf_del`), diagnosed it to exactly this rule (top-of-`pool_stack` is not top-of-pool, and the r414
+   clear only covers a block allocated inside its own fallback) and wrote an equivalent fix (`block_is_at_top`).
+   Two differences are deliberate and cost nothing measurable, and they are recorded so a later reader does not
+   read them as bugs: (a) `is_newest` answers **false** for a slab wide-band member, so a wide-served cached block
+   is deferred to `pool_stack_release_all` at graph end instead of freed at its kill — safe (the band's own `free`
+   is order-independent) and, on every arm measured here, invisible: the census reads `dead=0` in all of them, so
+   no wide-served tracked block is ever killed mid-graph; (b) `pool_stack_pop_dead` queries the pool of the
+   CURRENT stream (`pool()`), not the entry's owning pool, which can only over-defer across a concurrent-stream
+   boundary (`stream_mapping`), never free out of order.  Making both exact is a one-line change each in
+   `0014`/`0016` if an arm ever shows a deferral that matters; it was NOT made at r450 because it is unmeasurable
+   here and the tree is already the fix (the reporter's own measurements, and `test-llama-archs -a qwen4exp`'s
+   nine-arch ladder, are the negative tests of the class).
 
 ## r446 (2026-12-07, `TODO` #453 closed) — a captured graph's replay identity must compare each SOURCE's TYPE: two types with the same block geometry are invisible to data/ne/nb, and a replay then runs the captured kernel's dequantisation
 
