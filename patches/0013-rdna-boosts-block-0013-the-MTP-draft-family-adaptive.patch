@@ -1,21 +1,26 @@
-From 2a718ec990a6f902f384553ece67493310ed46f9 Mon Sep 17 00:00:00 2001
+From 51d38468ae3f90b9518d9ea5ac7d01a3c4aa09bd Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/18] rdna-boosts: block 0013: the MTP draft family: adaptive
 
 ---
- common/common.h               |  15 +
- common/draft-reserve.cpp      | 283 +++++++++++
- common/draft-reserve.h        |  54 +++
- common/speculative-adaptive.h | 142 ++++++
- common/speculative.cpp        | 884 +++++++++++++++++++++++++++++++---
- common/speculative.h          |  50 +-
- src/llama-context.cpp         |   1 +
- src/llama-model.cpp           | 152 ++++++
- 8 files changed, 1504 insertions(+), 77 deletions(-)
+ common/common.h                |  15 +
+ common/draft-reserve.cpp       | 283 +++++++++++
+ common/draft-reserve.h         |  54 ++
+ common/speculative-adaptive.h  | 142 ++++++
+ common/speculative.cpp         | 887 ++++++++++++++++++++++++++++++---
+ common/speculative.h           |  50 +-
+ src/llama-context.cpp          |   1 +
+ src/llama-model.cpp            | 231 +++++++++
+ src/models/qwen35.cpp          |  45 +-
+ src/models/qwen35moe.cpp       |  43 +-
+ tests/CMakeLists.txt           |   5 +
+ tests/test-mtp-draft-vocab.cpp | 243 +++++++++
+ 12 files changed, 1894 insertions(+), 105 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
+ create mode 100644 tests/test-mtp-draft-vocab.cpp
 
 diff --git a/common/common.h b/common/common.h
 index c64fb73bd..d6257fc37 100644
@@ -551,7 +556,7 @@ index 000000000..1f8e8a6b5
 +    }
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 50e89c99e..a366dfe7e 100644
+index 50e89c99e..633e8b071 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -9,6 +9,9 @@
@@ -1530,7 +1535,7 @@ index 50e89c99e..a366dfe7e 100644
  
      // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
      // TODO: refactor such properties to be announced by the speculative types
-@@ -3249,26 +3808,68 @@ struct common_speculative_init_result::impl {
+@@ -3249,26 +3808,71 @@ struct common_speculative_init_result::impl {
      llama_context_ptr context;
  };
  
@@ -1573,6 +1578,9 @@ index 50e89c99e..a366dfe7e 100644
      if (spec_mtp) {
 -        cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
 +        cparams.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
++        // --spec-draft-mtp-vocab: the MTP DRAFT context is the only consumer, so the request is copied here and
++        // nowhere else (the target's own context never sees it).  0 = the full LM head, i.e. the default path.
++        cparams.mtp_draft_vocab = params.speculative.draft.mtp_vocab;
 +
 +        // LLAMA_MTP_DRAFT_OP_OFFLOAD=0: keep the draft context's host-resident ops (e.g. the MTP
 +        // layer's experts under -otd exps=CPU) on the host instead of offloading them to the device
@@ -1605,7 +1613,7 @@ index 50e89c99e..a366dfe7e 100644
  
      // note: for small models maybe we can set this to the maximum possible draft from all speculative types
      //       the extra memory for small models is likely negligible?
-@@ -3278,9 +3879,22 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3278,9 +3882,22 @@ common_speculative_init_result::common_speculative_init_result(
      std::string model_path;
      if (has_draft) {
          model_path = params.speculative.draft.mparams.path;
@@ -1630,7 +1638,7 @@ index 50e89c99e..a366dfe7e 100644
          if (model_dft == NULL) {
              LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
              return;
-@@ -3308,6 +3922,15 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3308,6 +3925,15 @@ common_speculative_init_result::common_speculative_init_result(
  
          pimpl->context.reset(ctx_dft);
      }
@@ -1646,7 +1654,7 @@ index 50e89c99e..a366dfe7e 100644
  }
  
  common_speculative_init_result::~common_speculative_init_result() = default;
-@@ -3320,8 +3943,9 @@ llama_context * common_speculative_init_result::context() {
+@@ -3320,8 +3946,9 @@ llama_context * common_speculative_init_result::context() {
      return pimpl->context.get();
  }
  
@@ -1658,7 +1666,7 @@ index 50e89c99e..a366dfe7e 100644
  }
  
  common_speculative_output_limits common_speculative_get_output_limits(
-@@ -3351,6 +3975,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3351,6 +3978,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark and draft-lilicorr cannot be combined");
          }
  
@@ -1674,7 +1682,7 @@ index 50e89c99e..a366dfe7e 100644
          auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
              if (available && (enabled_configs & (1u << type))) {
                  configs.emplace_back(type, params);
-@@ -3358,7 +3991,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3358,7 +3994,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -1683,7 +1691,7 @@ index 50e89c99e..a366dfe7e 100644
  
          // this list here defines the priority of the speculators
          // the one with highest priority are listed first
-@@ -3369,16 +4002,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3369,16 +4005,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
  
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
@@ -1709,7 +1717,7 @@ index 50e89c99e..a366dfe7e 100644
  
      for (const common_speculative_config & config : configs) {
          switch (config.type) {
-@@ -3393,7 +4029,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3393,7 +4032,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  break;
              }
              case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
@@ -1722,7 +1730,7 @@ index 50e89c99e..a366dfe7e 100644
                  break;
              }
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
-@@ -3568,6 +4208,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+@@ -3568,6 +4211,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
      }
  }
  
@@ -1738,7 +1746,7 @@ index 50e89c99e..a366dfe7e 100644
  bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
      bool result = true;
  
-@@ -3708,6 +4357,17 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3708,6 +4360,17 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
      }
  }
  
@@ -1756,7 +1764,7 @@ index 50e89c99e..a366dfe7e 100644
  // TODO: support the case of more than one speculative implementations having a state
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
      if (spec == nullptr) {
-@@ -3778,3 +4438,77 @@ void common_speculative_print_stats(const common_speculative * spec) {
+@@ -3778,3 +4441,77 @@ void common_speculative_print_stats(const common_speculative * spec) {
                  str_perf.c_str());
      }
  }
@@ -1927,22 +1935,22 @@ index c6d960f3f..14d30193f 100644
 +common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt,
 +                                                                       llama_model * model_dft = nullptr);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 23930c5f5..6fffb8322 100644
+index e3b53539a..ba4ba5d31 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1194,6 +1194,7 @@ llama_context::llama_context(
- 
-         // the draft vocabulary subset belongs to this context; contexts that ask for the same N share one copy
-         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.mtp_draft_vocab > 0) {
-+            mtp_draft = model.mtp_draft_vocab_get(params.mtp_draft_vocab);
-             if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
-                 // shared-NextN sidecar (nextn_shared_target_tensors): this draft owns no LM head and its graph scores
-                 // with the head it borrows from the target model (see qwen4exp.cpp) - build the subset from that same
+@@ -1198,6 +1198,7 @@ llama_context::llama_context(
+         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+             const int32_t n_req = params.mtp_draft_vocab;
+             if (n_req > 0) {
++                mtp_draft = model.mtp_draft_vocab_get(n_req);
+                 if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
+                     // shared-NextN sidecar (nextn_shared_target_tensors): this draft owns no LM head and its graph scores
+                     // with the head it borrows from the target model (see qwen4exp.cpp) - build the subset from that same
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 62bc814ec..a67d846d1 100644
+index 62bc814ec..425b0f668 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3383,6 +3383,147 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
+@@ -3383,6 +3383,226 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
  
  // A token id cutoff selects common tokens only if ids follow BPE merge order (an earlier merge is a more frequent pair).
  // Check it: the vocab must be BPE, and ids must increase with the rank of the first merge that makes each token.
@@ -1989,6 +1997,59 @@ index 62bc814ec..a67d846d1 100644
 +    return true;
 +}
 +
++// The same rule applied to an explicit id list.  A d2t-trimmed head's row i is draft token d2t[i], so the subset's
++// ids are the MAPPED ones and a row prefix of that head is not automatically a low-id prefix: check the mapped ids
++// against the merge ranks (the same 1 % tolerance) before the subset may be used.
++static bool mtp_draft_vocab_ids_ranks_monotonic(const llama_vocab & vocab, const std::vector<int64_t> & ids,
++        std::string & why) {
++    if (vocab.get_type() != LLAMA_VOCAB_TYPE_BPE) {
++        why = "the tokenizer is not BPE";
++        return false;
++    }
++    const std::vector<std::string> merges = vocab.get_bpe_merges();
++    const int n_vocab = (int) vocab.n_tokens();
++    if (merges.size() < (size_t) n_vocab / 2) {
++        why = format("the tokenizer has only %zu merges for %d tokens", merges.size(), n_vocab);
++        return false;
++    }
++    std::vector<int32_t> rank((size_t) n_vocab, -1);
++    int32_t next_rank = 0;
++    for (const std::string & m : merges) {
++        const size_t sp = m.find(' ');
++        if (sp == std::string::npos) {
++            continue;
++        }
++        const llama_token id = vocab.text_to_token(m.substr(0, sp) + m.substr(sp + 1));
++        if (id == LLAMA_TOKEN_NULL || id < 0 || id >= n_vocab || rank[(size_t) id] >= 0) {
++            continue;
++        }
++        rank[(size_t) id] = next_rank++;
++    }
++    size_t n_cmp = 0;
++    size_t n_inv = 0;
++    int32_t prev = -1;
++    for (int64_t id : ids) {
++        if (id < 0 || id >= n_vocab) {
++            why = format("a mapped id (%lld) is outside the vocabulary", (long long) id);
++            return false;
++        }
++        const int32_t r = rank[(size_t) id];
++        if (r < 0) {
++            continue; // a special token no merge produces: it has no frequency to be monotonic about
++        }
++        n_cmp++;
++        if (prev >= 0 && r < prev) {
++            n_inv++;
++        }
++        prev = r;
++    }
++    if (n_cmp < ids.size() / 2 || n_inv > n_cmp / 100) {
++        why = format("the mapped ids do not follow BPE merge order (%zu of %zu out of order)", n_inv, n_cmp);
++        return false;
++    }
++    return true;
++}
++
 +std::shared_ptr<const llama_mtp_draft_vocab> llama_model::mtp_draft_vocab_get(int32_t n_keep, bool shared_target_head) const {
 +    const ggml_tensor * out = output;
 +    // probe contexts (common_fit_params) use a model with unallocated weights: no subset
@@ -2014,7 +2075,12 @@ index 62bc814ec..a67d846d1 100644
 +        return nullptr;
 +    }
 +    const int n_vocab = (int) vocab.n_tokens();
-+    if (n_keep >= n_vocab) {
++    // A file that carries `d2t` ships an ALREADY TRIMMED head: `output` has d2t->ne[0] rows and row i is draft
++    // token d2t[i] (upstream's load_arch_tensors sets n_vocab_out from the table).  The subset is then a row prefix
++    // of THAT head and its scatter ids are the mapped token ids, so the cutoff is against the head's row count.
++    const bool    d2t_trimmed = d2t != nullptr && out->ne[1] > 0 && d2t->ne[0] == out->ne[1] && out->ne[1] < n_vocab;
++    const int64_t n_rows      = out->ne[1];
++    if (n_keep >= n_rows) {
 +        return nullptr;
 +    }
 +
@@ -2033,36 +2099,56 @@ index 62bc814ec..a67d846d1 100644
 +    }
 +
 +    std::string why;
-+    if (!mtp_draft_vocab_ids_follow_merge_order(vocab, why)) {
-+        LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d ignored: %s\n", __func__, n_keep, why.c_str());
-+        return nullptr;
-+    }
-+    std::vector<int64_t> ids;
++    std::vector<int64_t> ids;      // the token id each selected row scatters to
++    std::vector<int64_t> rows;     // the HEAD ROW each selected row is copied from
 +    ids.reserve(n_vocab);
-+    for (int t = 0; t < n_vocab; ++t) {
-+        const int attr = (int) vocab.token_get_attr(t);
-+        if (t < n_keep || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
-+            ids.push_back(t);
++    rows.reserve(n_vocab);
++    if (d2t_trimmed) {
++        // the first n_keep DRAFT rows of the trimmed head, scattered to the token ids the table names.  A
++        // control/user-defined token is draftable on this arm only when the file's own draft rows contain it --
++        // the head has no row to copy otherwise (the census line says which arm ran).
++        std::vector<int64_t> map((size_t) n_rows);
++        ggml_backend_tensor_get(d2t, map.data(), 0, map.size() * sizeof(int64_t));
++        for (int64_t r = 0; r < n_keep; ++r) {
++            ids.push_back(map[(size_t) r]);
++            rows.push_back(r);
++        }
++        if (!mtp_draft_vocab_ids_ranks_monotonic(vocab, ids, why)) {
++            LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined on a d2t-trimmed head: %s\n", __func__, n_keep, why.c_str());
++            return nullptr;
++        }
++    } else {
++        if (!mtp_draft_vocab_ids_follow_merge_order(vocab, why)) {
++            LLAMA_LOG_ERROR("%s: mtp_draft_vocab = %d ignored: %s\n", __func__, n_keep, why.c_str());
++            return nullptr;
++        }
++        for (int t = 0; t < n_vocab; ++t) {
++            const int attr = (int) vocab.token_get_attr(t);
++            if (t < n_keep || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
++                ids.push_back(t);
++                rows.push_back(t);
++            }
 +        }
 +    }
 +    const int64_t n_sel = (int64_t) ids.size();
-+    if (n_sel >= out->ne[1]) {
++    if (n_sel >= n_rows) {
 +        return nullptr;
 +    }
 +    const size_t row_bytes = out->nb[1];
 +    std::vector<uint8_t> host((size_t) n_sel * row_bytes);
 +    for (size_t j = 0; j < ids.size(); ) {
 +        size_t k = j;
-+        while (k + 1 < ids.size() && ids[k + 1] == ids[k] + 1) {
++        while (k + 1 < ids.size() && rows[k + 1] == rows[k] + 1) {
 +            k++;
 +        }
-+        ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) ids[j] * row_bytes, (k - j + 1) * row_bytes);
++        ggml_backend_tensor_get(out, host.data() + j * row_bytes, (size_t) rows[j] * row_bytes, (k - j + 1) * row_bytes);
 +        j = k + 1;
 +    }
 +
 +    auto res = std::make_shared<llama_mtp_draft_vocab>();
-+    res->n_keep = n_keep;
-+    res->src    = out;
++    res->n_keep     = n_keep;
++    res->src        = out;
++    res->d2t_mapped = d2t_trimmed;
 +
 +    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
 +    res->ctx.reset(ggml_init(ip));
@@ -2079,9 +2165,10 @@ index 62bc814ec..a67d846d1 100644
 +    ggml_backend_tensor_set(res->head, host.data(), 0, host.size());
 +    ggml_backend_tensor_set(res->ids, ids.data(), 0, ids.size() * sizeof(int64_t));
 +
-+    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d: MTP draft head uses %lld of %lld rows (%.2f MiB of %s, %s)\n", __func__, n_keep,
-+                   (long long) n_sel, (long long) out->ne[1], (double) (n_sel * row_bytes) / 1048576.0, ggml_type_name(out->type),
-+                   ggml_backend_buft_name(buft));
++    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d: MTP draft head uses %lld of %lld rows (%.2f MiB of %s, %s)%s\n", __func__, n_keep,
++                   (long long) n_sel, (long long) n_rows, (double) (n_sel * row_bytes) / 1048576.0, ggml_type_name(out->type),
++                   ggml_backend_buft_name(buft),
++                   d2t_trimmed ? ", mapped through the file's d2t table" : "");
 +
 +    cache[key] = res;
 +    return res;
@@ -2090,7 +2177,7 @@ index 62bc814ec..a67d846d1 100644
  float llama_model::get_yarn_attn_factor(const llama_cparams & cparams) const {
      auto get_mscale = [](float scale, float mscale) {
          return scale <= 1.0f ? 1.0f : (0.1f * mscale * logf(scale) + 1.0f);
-@@ -3436,6 +3577,17 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3436,6 +3656,17 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
      return layers[il].rope_short;
  }
  
@@ -2108,6 +2195,387 @@ index 62bc814ec..a67d846d1 100644
  uint32_t llama_spec_draft_window_cells(uint32_t n_ctx_seq, uint32_t n_ubatch, int32_t req) {
      if (n_ctx_seq == 0 || req == 0) {
          return 0;
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index c01e9fca1..71875f98b 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -673,23 +673,40 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+     if (model.d2t) {
++        // an assert on the LOADED head, not on the scatter: a d2t file ships a head trimmed to the table's width
+         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
+     }
+-    cur = build_lora_mm(head_w, cur);
+-    cb(cur, "result_output", -1);
+ 
+-    if (model.d2t) {
+-        const int64_t n_draft_vocab = cur->ne[0];
+-        const int64_t n_outputs     = cur->ne[1];
+-        const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
+-
+-        ggml_tensor * logits = ggml_fill(ctx0,
+-                ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
+-        cur = ggml_set_rows(ctx0, logits,
+-                ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
+-                ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
+-        cur = ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
+-        cb(cur, "result_output_d2t", -1);
++    const int64_t n_outputs = cur->ne[1];
++    if (mtp_draft != nullptr && head_w == mtp_draft->src && n_outputs == 1) {
++        // --spec-draft-mtp-vocab wins over the file's d2t trim: this context drafts over a row subset of the head it
++        // scores with and scatters its logits into a full-vocab row of -inf.  ONE scatter per graph -- the d2t
++        // scatter below is skipped here, or the logits would be scattered twice from two different widths.  Only the
++        // draft changes; the target still verifies against the full vocabulary.
++        GGML_ASSERT(mtp_draft->n_keep == cparams.mtp_draft_vocab);
++        const int64_t n_sel = mtp_draft->head->ne[1];
++        const int64_t n_row = (int64_t) model.vocab.n_tokens();
++        ggml_tensor * sub = build_lora_mm(mtp_draft->head, cur);
++        cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_row), -INFINITY);
++        cur = ggml_set_rows(ctx0, cur, ggml_reshape_2d(ctx0, sub, 1, n_sel), mtp_draft->ids);
++        cur = ggml_reshape_2d(ctx0, cur, n_row, 1);
++        cb(cur, "result_output_mtp_vocab", -1);
++    } else {
++        cur = build_lora_mm(head_w, cur);
++        cb(cur, "result_output", -1);
++
++        if (model.d2t) {
++            const int64_t n_draft_vocab = cur->ne[0];
++            const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
++
++            ggml_tensor * logits = ggml_fill(ctx0,
++                    ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
++            cur = ggml_set_rows(ctx0, logits,
++                    ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
++                    ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
++            cur = ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
++            cb(cur, "result_output_d2t", -1);
++        }
+     }
+ 
+     res->t_logits = cur;
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 86fbc7ee2..20ec6d27f 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -701,23 +701,38 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
+     if (model.d2t) {
++        // an assert on the LOADED head, not on the scatter: a d2t file ships a head trimmed to the table's width
+         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
+     }
+-    cur = build_lora_mm(head_w, cur);
+-    cb(cur, "result_output", -1);
+ 
+-    if (model.d2t) {
+-        const int64_t n_draft_vocab = cur->ne[0];
+-        const int64_t n_outputs     = cur->ne[1];
+-        const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
+-
+-        ggml_tensor * logits = ggml_fill(ctx0,
+-                ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
+-        cur = ggml_set_rows(ctx0, logits,
+-                ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
+-                ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
+-        cur = ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
+-        cb(cur, "result_output_d2t", -1);
++    const int64_t n_outputs = cur->ne[1];
++    if (mtp_draft != nullptr && head_w == mtp_draft->src && n_outputs == 1) {
++        // --spec-draft-mtp-vocab wins over the file's d2t trim: THIS graph runs the delivery's scatter and skips the
++        // d2t scatter below (one scatter per graph), so the two paths can never both run.
++        GGML_ASSERT(mtp_draft->n_keep == cparams.mtp_draft_vocab);
++        const int64_t n_sel = mtp_draft->head->ne[1];
++        const int64_t n_row = (int64_t) model.vocab.n_tokens();
++        ggml_tensor * sub = build_lora_mm(mtp_draft->head, cur);
++        cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_row), -INFINITY);
++        cur = ggml_set_rows(ctx0, cur, ggml_reshape_2d(ctx0, sub, 1, n_sel), mtp_draft->ids);
++        cur = ggml_reshape_2d(ctx0, cur, n_row, 1);
++        cb(cur, "result_output_mtp_vocab", -1);
++    } else {
++        cur = build_lora_mm(head_w, cur);
++        cb(cur, "result_output", -1);
++
++        if (model.d2t) {
++            const int64_t n_draft_vocab = cur->ne[0];
++            const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
++
++            ggml_tensor * logits = ggml_fill(ctx0,
++                    ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
++            cur = ggml_set_rows(ctx0, logits,
++                    ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
++                    ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
++            cur = ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
++            cb(cur, "result_output_d2t", -1);
++        }
+     }
+ 
+     res->t_logits = cur;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 8653ca0f3..2632a0584 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -196,6 +196,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    # `--spec-draft-mtp-vocab`: the MTP draft vocabulary subset is PER CONTEXT.  BUILD only, like the other
++    # model-needing tests above: it wants `-m <a qwen35/qwen35moe file with an MTP head>`, so registering it in
++    # ctest would just add a red arm with no model to run on.
++    llama_build(test-mtp-draft-vocab.cpp)
++    target_include_directories(test-mtp-draft-vocab PRIVATE ${PROJECT_SOURCE_DIR}/src)
+     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+     target_link_libraries(test-chat PRIVATE server-context)
+diff --git a/tests/test-mtp-draft-vocab.cpp b/tests/test-mtp-draft-vocab.cpp
+new file mode 100644
+index 000000000..ca514151a
+--- /dev/null
++++ b/tests/test-mtp-draft-vocab.cpp
+@@ -0,0 +1,243 @@
++// Regression test for llama_context_params::mtp_draft_vocab.
++//
++// The draft vocabulary subset belongs to the MTP context that asked for it. Contexts over the same model with a
++// different setting (0 = full vocabulary, or another N) must each draft over their own vocabulary, whatever order
++// they were created in and while they are alive at the same time.
++//
++// Needs a qwen35 or qwen35moe model with an MTP head whose MTP block uses the model LM head, e.g.:
++//
++//   test-mtp-draft-vocab -m Qwen3.8-27B-UD-IQ4_XS.gguf -ngl 99
++//
++// A context with N > 0 must produce -inf exactly at the token ids outside {id < N} + control + user-defined tokens,
++// and its finite logits must match those of a full-vocabulary context fed the same inputs. A context with N = 0 must
++// produce finite logits everywhere.
++
++#include "arg.h"
++#include "common.h"
++#include "llama.h"
++
++#include "../src/llama-ext.h"
++
++#include <algorithm>
++#include <atomic>
++#include <clocale>
++#include <cmath>
++#include <cstdio>
++#include <memory>
++#include <random>
++#include <string>
++#include <thread>
++#include <vector>
++
++struct mtp_ctx {
++    int32_t        n_vocab_draft; // requested mtp_draft_vocab
++    llama_context_ptr ctx;
++};
++
++static llama_context_ptr make_ctx(llama_model * model, int32_t n_vocab_draft) {
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx           = 256;
++    cparams.n_batch         = 16;
++    cparams.n_ubatch        = 16;
++    cparams.n_seq_max       = 1;
++    cparams.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
++    cparams.mtp_draft_vocab = n_vocab_draft;
++    cparams.n_rs_seq        = 0;
++    llama_context_ptr ctx(llama_init_from_model(model, cparams));
++    if (ctx) {
++        llama_set_embeddings_nextn(ctx.get(), true, /*masked*/ true);
++    }
++    return ctx;
++}
++
++// true for the token ids a context with mtp_draft_vocab = n may draft
++static std::vector<uint8_t> draft_mask(const llama_vocab * vocab, int32_t n) {
++    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++    std::vector<uint8_t> mask((size_t) n_vocab, 1);
++    if (n <= 0 || n >= n_vocab) {
++        return mask;
++    }
++    for (int32_t t = 0; t < n_vocab; ++t) {
++        const int attr = (int) llama_vocab_get_attr(vocab, t);
++        mask[(size_t) t] = t < n || (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED));
++    }
++    return mask;
++}
++
++// decode one token with a pseudo-random hidden state at position pos; return the draft logits
++static bool decode_step(llama_model * model, llama_context * ctx, llama_pos pos, std::vector<float> & out) {
++    const int32_t n_embd  = llama_model_n_embd_out(model);
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++
++    llama_batch batch = llama_batch_init(1, n_embd, 1);
++    batch.token = (llama_token *) malloc(sizeof(llama_token));
++
++    std::mt19937 rng(1000 + pos);
++    std::normal_distribution<float> dist(0.0f, 1.0f);
++    for (int32_t i = 0; i < n_embd; ++i) {
++        batch.embd[i] = dist(rng);
++    }
++    batch.token[0]     = (llama_token) ((pos * 7919 + 13) % 30000);
++    batch.pos[0]       = pos;
++    batch.n_seq_id[0]  = 1;
++    batch.seq_id[0][0] = 0;
++    batch.logits[0]    = 1;
++    batch.n_tokens     = 1;
++
++    const int rc = llama_decode(ctx, batch);
++    llama_batch_free(batch);
++    if (rc != 0) {
++        fprintf(stderr, "llama_decode failed: %d\n", rc);
++        return false;
++    }
++    const float * logits = llama_get_logits_ith(ctx, -1);
++    out.assign(logits, logits + n_vocab);
++    return true;
++}
++
++// check the draft logits of a context against its own mask, and against full-vocabulary logits for the same inputs
++static bool check_logits(const std::string & label, const std::vector<float> & logits, const std::vector<uint8_t> & mask,
++        const std::vector<float> & ref) {
++    size_t n_cmp     = 0;    // finite logits compared with the reference
++    size_t n_bad_inf = 0;    // -inf (or non-finite) where the context may draft
++    size_t n_bad_fin = 0;    // finite where the context must not draft
++    size_t n_bad_val = 0;    // finite, but different from the full-vocabulary reference
++    double max_diff  = 0.0;
++    for (size_t t = 0; t < logits.size(); ++t) {
++        const float v = logits[t];
++        if (mask[t]) {
++            if (!std::isfinite(v)) {
++                n_bad_inf++;
++            } else if (!ref.empty()) {
++                n_cmp++;
++                const double d = std::fabs((double) v - (double) ref[t]);
++                max_diff = std::max(max_diff, d);
++                if (d > 1e-2 * std::max(1.0, std::fabs((double) ref[t]))) {
++                    n_bad_val++;
++                }
++            }
++        } else if (!(std::isinf(v) && v < 0)) {
++            n_bad_fin++;
++        }
++    }
++    size_t n_keep = 0;
++    for (uint8_t m : mask) {
++        n_keep += m;
++    }
++    const size_t i_max = std::max_element(logits.begin(), logits.end()) - logits.begin();
++    const bool ok = n_bad_inf == 0 && n_bad_fin == 0 && n_bad_val == 0;
++    fprintf(stderr, "  %-44s %s draftable %zu/%zu, non-finite inside %zu, finite outside %zu, argmax %zu (%.3f), "
++            "vs full vocab: %zu compared, %zu mismatches, max |diff| %.3g\n",
++            label.c_str(), ok ? "OK  " : "FAIL", n_keep, mask.size(), n_bad_inf, n_bad_fin, i_max, logits[i_max],
++            n_cmp, n_bad_val, max_diff);
++    return ok;
++}
++
++// decode the same inputs, interleaved, in every context plus a full-vocabulary reference context, and check each
++static bool run_interleaved(llama_model * model, const std::string & name, std::vector<mtp_ctx> & ctxs, int n_steps) {
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    bool ok = true;
++    for (int step = 0; step < n_steps; ++step) {
++        std::vector<std::vector<float>> logits(ctxs.size());
++        for (size_t i = 0; i < ctxs.size(); ++i) {
++            if (!decode_step(model, ctxs[i].ctx.get(), step, logits[i])) {
++                return false;
++            }
++        }
++        const std::vector<float> * ref = nullptr;
++        for (size_t i = 0; i < ctxs.size(); ++i) {
++            if (ctxs[i].n_vocab_draft == 0) {
++                ref = &logits[i];
++            }
++        }
++        for (size_t i = 0; i < ctxs.size(); ++i) {
++            const std::string label = name + " step " + std::to_string(step) + " ctx " + std::string(1, char('A' + i)) +
++                                      " (N=" + std::to_string(ctxs[i].n_vocab_draft) + ")";
++            ok &= check_logits(label, logits[i], draft_mask(vocab, ctxs[i].n_vocab_draft),
++                               ref && ctxs[i].n_vocab_draft != 0 ? *ref : std::vector<float>());
++        }
++    }
++    return ok;
++}
++
++// create contexts one after the other, in the given order, then decode them interleaved
++static bool test_sequential(llama_model * model, const std::vector<int32_t> & ns, bool add_ref) {
++    std::string name;
++    std::vector<mtp_ctx> ctxs;
++    for (int32_t n : ns) {
++        name += (name.empty() ? "" : ",") + std::to_string(n);
++        ctxs.push_back({ n, make_ctx(model, n) });
++        if (!ctxs.back().ctx) {
++            fprintf(stderr, "failed to create context N=%d\n", n);
++            return false;
++        }
++    }
++    name = "create " + name;
++    if (add_ref) {
++        ctxs.push_back({ 0, make_ctx(model, 0) });
++    }
++    fprintf(stderr, "%s:\n", name.c_str());
++    return run_interleaved(model, name, ctxs, 3);
++}
++
++// create two contexts from two threads at the same time, then decode them interleaved
++static bool test_concurrent(llama_model * model, int32_t n1, int32_t n2) {
++    const std::string name = "concurrent " + std::to_string(n1) + "," + std::to_string(n2);
++    fprintf(stderr, "%s:\n", name.c_str());
++    std::vector<mtp_ctx> ctxs(2);
++    ctxs[0].n_vocab_draft = n1;
++    ctxs[1].n_vocab_draft = n2;
++    std::atomic<bool> go(false);
++    std::thread t0([&] { while (!go) { std::this_thread::yield(); } ctxs[0].ctx = make_ctx(model, n1); });
++    std::thread t1([&] { while (!go) { std::this_thread::yield(); } ctxs[1].ctx = make_ctx(model, n2); });
++    go = true;
++    t0.join();
++    t1.join();
++    if (!ctxs[0].ctx || !ctxs[1].ctx) {
++        fprintf(stderr, "failed to create contexts\n");
++        return false;
++    }
++    ctxs.push_back({ 0, make_ctx(model, 0) });
++    return run_interleaved(model, name, ctxs, 2);
++}
++
++int main(int argc, char ** argv) {
++    std::setlocale(LC_NUMERIC, "C");
++
++    common_params params;
++    common_init();
++    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
++        return 1;
++    }
++
++    llama_backend_init();
++    ggml_backend_load_all();
++
++    llama_model_params mparams = common_model_params_to_llama(params);
++    mparams.load_mtp = true;
++    llama_model_ptr model(llama_model_load_from_file(params.model.path.c_str(), mparams));
++    if (!model) {
++        fprintf(stderr, "failed to load model\n");
++        return 1;
++    }
++    if (llama_model_n_layer_nextn(model.get()) == 0) {
++        fprintf(stderr, "model has no MTP layers, skipping\n");
++        return 0;
++    }
++
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++    const int32_t n1 = std::min(65536, n_vocab / 2);
++    const int32_t n2 = std::min(32768, n_vocab / 4);
++
++    bool ok = true;
++    ok &= test_sequential(model.get(), { n1, 0 },  false); // A = N then B = 0
++    ok &= test_sequential(model.get(), { 0, n1 },  false); // A = 0 then B = N
++    ok &= test_sequential(model.get(), { n1, n2 }, true);  // A = N1 then B = N2
++    ok &= test_sequential(model.get(), { n2, n2 }, true);  // two contexts with the same N
++    ok &= test_concurrent(model.get(), n1, n2);            // simultaneous creation
++    // a subset freed with its last context and requested again
++    ok &= test_sequential(model.get(), { n2 }, true);
++
++    fprintf(stderr, "%s\n", ok ? "PASS" : "FAIL");
++    return ok ? 0 : 1;
++}
 -- 
 2.56.1
 

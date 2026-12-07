@@ -1,4 +1,4 @@
-From 97a879d02d34488d2c3598c91188efcae80a525e Mon Sep 17 00:00:00 2001
+From d0a40b53a01fa4f404e2036a0d3f68370979419e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/18] rdna-boosts: block 0014: the streamed KV: the growable
@@ -30,7 +30,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
 ---
  common/CMakeLists.txt                         |    2 +
  common/common.cpp                             |  511 ++-
- common/common.h                               |  178 +-
+ common/common.h                               |  177 +-
  common/fit.cpp                                | 1102 +++++-
  common/fit.h                                  |    7 +
  common/sampling.cpp                           |  432 ++-
@@ -47,7 +47,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  .../template-instances/generate_cu_files.py   |    1 +
  src/llama-expert-gtt.cpp                      |   54 +
  src/llama-expert-tier.cpp                     |  371 ++
- src/llama-graph.cpp                           |   18 +-
+ src/llama-graph.cpp                           |   17 +
  src/llama-kv-cache.cpp                        |    4 +
  src/llama-kv-cache.h                          |   20 +
  src/llama-kv-park.cpp                         |    4 +
@@ -63,7 +63,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 35 files changed, 7051 insertions(+), 90 deletions(-)
+ 35 files changed, 7051 insertions(+), 88 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -728,7 +728,7 @@ index ef493732c..b254efc38 100644
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
 diff --git a/common/common.h b/common/common.h
-index d6257fc37..950d9e0cf 100644
+index d6257fc37..7f39af2ad 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -20,6 +20,7 @@
@@ -774,7 +774,7 @@ index d6257fc37..950d9e0cf 100644
  };
  
  // Grammar type enumeration
-@@ -364,14 +366,18 @@ struct common_params_speculative_draft {
+@@ -364,9 +366,14 @@ struct common_params_speculative_draft {
  
      int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
      // `--spec-draft-n-cpu-moe N`: see `common_params::n_cpu_moe`
@@ -789,12 +789,7 @@ index d6257fc37..950d9e0cf 100644
      bool cache_type_k_set = false;
      bool cache_type_v_set = false;
  
-     // MTP only: draft over token ids < N plus control tokens (0 = full vocabulary)
--    int32_t mtp_vocab = 0;
- 
-     // MTP only (`--spec-draft-kv-window`): the draft context's KV window in CELLS per sequence.
-     // -1 = `auto` (the cap or nothing), 0 = a full `-c` draft cache, N = N cells.  The delivery's own option
-@@ -379,6 +385,7 @@ struct common_params_speculative_draft {
+@@ -379,6 +386,7 @@ struct common_params_speculative_draft {
      // DEFAULT 0 since r247: a window below the depth the request reaches costs decode (measured -9.7 % of
      // MTP decode on a tensor split at 105k tokens), and the default path must not carry a placement
      // decision.  `auto` and `N` are a conscious opt-in; see benchmarks/mtp-draft-window-depth.md.
@@ -802,7 +797,7 @@ index d6257fc37..950d9e0cf 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -426,14 +433,67 @@ struct common_params_speculative {
+@@ -426,14 +434,67 @@ struct common_params_speculative {
          return !draft.mparams.empty();
      }
  
@@ -873,7 +868,7 @@ index d6257fc37..950d9e0cf 100644
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-@@ -529,6 +589,21 @@ struct common_params {
+@@ -529,6 +590,21 @@ struct common_params {
  
      enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
  
@@ -895,7 +890,7 @@ index d6257fc37..950d9e0cf 100644
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
  
-@@ -616,6 +691,14 @@ struct common_params {
+@@ -616,6 +692,14 @@ struct common_params {
      bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
      bool kv_unified        = false; // enable unified KV cache
  
@@ -910,7 +905,7 @@ index d6257fc37..950d9e0cf 100644
      bool drop_compute_buffers = true;
  
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
-@@ -640,9 +723,25 @@ struct common_params {
+@@ -640,9 +724,25 @@ struct common_params {
      // can take it (its decode read is the sparse QSA arm).  The pool's SIZE is derived from the model (one
      // decode band of the indexer working set, `indexer_top_k x QSA_DECODE_BAND`), so a legacy numeric value
      // is accepted for compatibility and ignored -- the size is not a user knob (TODO #313, closed r247).
@@ -936,7 +931,7 @@ index d6257fc37..950d9e0cf 100644
  
      common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
  
-@@ -689,6 +788,15 @@ struct common_params {
+@@ -689,6 +789,15 @@ struct common_params {
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
  
@@ -952,7 +947,7 @@ index d6257fc37..950d9e0cf 100644
  
      // llama-connect params
      bool        server_connect      = false;
-@@ -970,6 +1078,32 @@ std::string common_get_env(const std::string & name);
+@@ -970,6 +1079,32 @@ std::string common_get_env(const std::string & name);
  void        common_set_env(const std::string & name, const std::string & value);
  
  //
@@ -985,7 +980,7 @@ index d6257fc37..950d9e0cf 100644
  //
  // Filesystem utils
  //
-@@ -1048,12 +1182,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1048,12 +1183,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {
@@ -7288,7 +7283,7 @@ index 222eba4fc..160e42338 100644
 +                                               : "the pinned host master (ROCm_Host)");
  }
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 7df392e27..4653cd9c3 100644
+index 7df392e27..55d49a696 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -15,6 +15,7 @@
@@ -7310,15 +7305,7 @@ index 7df392e27..4653cd9c3 100644
  static constexpr int64_t LLM_KQ_MASK_DERIVED_KV_STRIDE = 256;
  
  // V3: build the packed kq mask for a cache context, and register the compact per-cell state that the
-@@ -1923,7 +1928,6 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
-     h_nextn_src      (params.h_nextn_src),
-     w_scales         (params.w_scales),
-     samplers         (params.samplers),
--    mtp_draft        (params.mtp_draft),
-     cb_func          (params.cb),
-     res              (params.res),
-     ctx0             (res->get_ctx()),
-@@ -3710,6 +3714,18 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3710,6 +3715,18 @@ ggml_tensor * llm_graph_context::build_attn(
          // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
          // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
          // cannot stage exports no proc address and the hook is null.

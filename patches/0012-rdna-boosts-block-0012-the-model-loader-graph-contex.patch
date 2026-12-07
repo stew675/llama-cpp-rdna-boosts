@@ -1,4 +1,4 @@
-From 9a96e72c8c5cfc3c714a4143ec33e5bd4d4ee271 Mon Sep 17 00:00:00 2001
+From 0b77a941b52dfac6195842a94d07167718c4eba8 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
@@ -130,7 +130,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-batch.h                             |    6 +-
  src/llama-context-mask.cpp                    |    4 +
  src/llama-context-seams.cpp                   |   99 +
- src/llama-context.cpp                         | 2900 +++++++++++++++--
+ src/llama-context.cpp                         | 2919 +++++++++++++++--
  src/llama-context.h                           |  150 +-
  src/llama-cparams.h                           |   19 +-
  src/llama-expert-gtt.cpp                      |    3 +
@@ -138,7 +138,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-ext.h                               |  157 +
  src/llama-grammar.cpp                         |    6 +-
  src/llama-graph.cpp                           |  323 +-
- src/llama-graph.h                             |   87 +-
+ src/llama-graph.h                             |   97 +-
  src/llama-kv-cache-dsv4.cpp                   |    2 +-
  src/llama-kv-cache-iswa.cpp                   |    2 +
  src/llama-kv-cache-iswa.h                     |    3 +
@@ -167,7 +167,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-model-loader.cpp                    |  782 ++++-
  src/llama-model-loader.h                      |  303 +-
  src/llama-model.cpp                           |  813 ++++-
- src/llama-model.h                             |   50 +-
+ src/llama-model.h                             |   72 +-
  src/llama-quant.cpp                           |    4 +-
  src/llama-sampler.cpp                         |  108 +-
  src/llama-state-pipe.cpp                      |  307 ++
@@ -176,6 +176,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/models/delta-net-base.cpp                 |  101 +-
  src/models/dflash.cpp                         |  230 ++
  src/models/dflash2.cpp                        |   19 +-
+ src/models/gemma4-assistant.cpp               |   16 +-
  src/models/models.h                           |  111 +-
  src/models/qwen4exp.cpp                       | 2057 ++++++++++--
  src/models/step35.cpp                         |   16 +-
@@ -188,7 +189,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  tests/test-logits-width-probe.cpp             |   19 +
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 150 files changed, 17742 insertions(+), 1339 deletions(-)
+ 151 files changed, 17812 insertions(+), 1336 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -18161,7 +18162,7 @@ index dd2d25213..18e0c299b 100644
 +        return (uint32_t) band;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index c7d1f376b..23930c5f5 100644
+index c7d1f376b..e3b53539a 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,12 +1,18 @@
@@ -18840,7 +18841,7 @@ index c7d1f376b..23930c5f5 100644
  
          memory.reset(model.create_memory(params_mem, cparams));
      }
-@@ -604,8 +1107,131 @@ llama_context::llama_context(
+@@ -604,8 +1107,150 @@ llama_context::llama_context(
              moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
          }
  
@@ -18929,18 +18930,37 @@ index c7d1f376b..23930c5f5 100644
 +            }
 +        }
 +
-+        // the draft vocabulary subset belongs to this context; contexts that ask for the same N share one copy
-+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.mtp_draft_vocab > 0) {
-+            if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
-+                // shared-NextN sidecar (nextn_shared_target_tensors): this draft owns no LM head and its graph scores
-+                // with the head it borrows from the target model (see qwen4exp.cpp) - build the subset from that same
-+                // head. Fit-probe contexts (no_alloc) never see an allocated head; skipping them keeps the fitting
-+                // pass from allocating the subset outside its estimate
-+                mtp_draft = llama_get_model(cparams.ctx_other)->mtp_draft_vocab_get(params.mtp_draft_vocab,
-+                        /*shared_target_head=*/true);
-+            }
-+            if (mtp_draft) {
-+                cparams.mtp_draft_vocab = mtp_draft->n_keep;
++        // The MTP draft vocabulary: an explicit `--spec-draft-mtp-vocab N` wins, else the file's `d2t` trim (which
++        // the loader has already applied to the head), else the full vocabulary.  ONE arm runs per graph, and the
++        // line below is what says which -- two arms can read identical text, so the census is the only oracle.
++        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
++            const int32_t n_req = params.mtp_draft_vocab;
++            if (n_req > 0) {
++                if (mtp_draft == nullptr && model.output == nullptr && !model.no_alloc() && cparams.ctx_other != nullptr) {
++                    // shared-NextN sidecar (nextn_shared_target_tensors): this draft owns no LM head and its graph scores
++                    // with the head it borrows from the target model (see qwen4exp.cpp) - build the subset from that same
++                    // head. Fit-probe contexts (no_alloc) never see an allocated head; skipping them keeps the fitting
++                    // pass from allocating the subset outside its estimate
++                    mtp_draft = llama_get_model(cparams.ctx_other)->mtp_draft_vocab_get(n_req,
++                            /*shared_target_head=*/true);
++                }
++                if (mtp_draft) {
++                    cparams.mtp_draft_vocab = mtp_draft->n_keep;
++                    LLAMA_LOG_INFO("%s: mtp_draft_vocab = %d (runtime subset of %lld rows%s)\n", __func__,
++                            mtp_draft->n_keep, (long long) mtp_draft->head->ne[1],
++                            mtp_draft->d2t_mapped ? ", mapped through the file's d2t table" : "");
++                } else if (model.d2t) {
++                    LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined; using the file's d2t draft-vocab trim\n",
++                            __func__, n_req);
++                } else {
++                    LLAMA_LOG_WARN("%s: mtp_draft_vocab = %d declined; drafting over the full vocabulary\n",
++                            __func__, n_req);
++                }
++            } else if (model.d2t) {
++                LLAMA_LOG_INFO("%s: mtp_draft_vocab: d2t draft-vocab trim (draft_vocab_size = %lld)\n", __func__,
++                        (long long) model.d2t->ne[0]);
++            } else {
++                LLAMA_LOG_INFO("%s: mtp_draft_vocab: full vocabulary (no subset requested, no d2t)\n", __func__);
 +            }
 +        }
 +
@@ -18972,7 +18992,7 @@ index c7d1f376b..23930c5f5 100644
  
          if (!cparams.flash_attn) {
              if (ggml_is_quantized(params.type_v)) {
-@@ -626,6 +1252,15 @@ llama_context::llama_context(
+@@ -626,6 +1271,15 @@ llama_context::llama_context(
  }
  
  llama_context::~llama_context() {
@@ -18988,7 +19008,7 @@ index c7d1f376b..23930c5f5 100644
      // wait for any pending asynchronous copies into the output buffers before they are freed
      synchronize();
  
-@@ -640,7 +1275,11 @@ llama_context::~llama_context() {
+@@ -640,7 +1294,11 @@ llama_context::~llama_context() {
              if (size_exp == size_act) {
                  LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
                      __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
@@ -19000,7 +19020,7 @@ index c7d1f376b..23930c5f5 100644
                      __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
              } else {
                  LLAMA_LOG_WARN("%s: %10s compute buffer size of %8.4f MiB, does not match expectation of %8.4f MiB\n",
-@@ -658,19 +1297,28 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -658,19 +1316,28 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
              return;
          }
  
@@ -19032,7 +19052,7 @@ index c7d1f376b..23930c5f5 100644
  
              GGML_ASSERT(node.il >= 0);
  
-@@ -691,14 +1339,86 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -691,14 +1358,86 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                  device_mismatch = true;
                  break;
              }
@@ -19120,7 +19140,7 @@ index c7d1f376b..23930c5f5 100644
          }
      };
  
-@@ -714,6 +1434,35 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+@@ -714,6 +1453,35 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
          cparams.auto_fkvr = false;
      }
  
@@ -19156,7 +19176,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      if (cparams.auto_fhc) {
-@@ -762,6 +1511,46 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -762,6 +1530,46 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
      return (int) users.size();
  }
  
@@ -19203,7 +19223,7 @@ index c7d1f376b..23930c5f5 100644
  void llama_context::sched_new(const sched_params & params) {
      // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
      if (sched && params.can_reuse(sched_params_cur)) {
-@@ -783,17 +1572,39 @@ void llama_context::sched_reserve() {
+@@ -783,17 +1591,39 @@ void llama_context::sched_reserve() {
          return;
      }
  
@@ -19244,7 +19264,7 @@ index c7d1f376b..23930c5f5 100644
  
      const size_t max_nodes = this->graph_max_nodes();
  
-@@ -801,6 +1612,9 @@ void llama_context::sched_reserve() {
+@@ -801,6 +1631,9 @@ void llama_context::sched_reserve() {
  
      gf_res_prev_active = nullptr;
  
@@ -19254,7 +19274,7 @@ index c7d1f376b..23930c5f5 100644
  
      gf_res_reserve->set_max_nodes(max_nodes);
      gf_res_reserve->reset();
-@@ -825,9 +1639,9 @@ void llama_context::sched_reserve() {
+@@ -825,9 +1658,9 @@ void llama_context::sched_reserve() {
      }
  
      // avoid reserving graphs with zero outputs - assume one output per sequence
@@ -19266,7 +19286,7 @@ index c7d1f376b..23930c5f5 100644
  
      resolve_fused_ops(mctx.get(), n_seqs);
  
-@@ -843,11 +1657,13 @@ void llama_context::sched_reserve() {
+@@ -843,11 +1676,13 @@ void llama_context::sched_reserve() {
      int n_input_tensors_tg = -1;
  
      const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
@@ -19281,7 +19301,7 @@ index c7d1f376b..23930c5f5 100644
          if (!gf) {
              if (cparams.pipeline_parallel) {
                  LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
-@@ -857,7 +1673,8 @@ void llama_context::sched_reserve() {
+@@ -857,7 +1692,8 @@ void llama_context::sched_reserve() {
                      /*.parallel   =*/ false,
                      /*.op_offload =*/ cparams.op_offload,
                  });
@@ -19291,7 +19311,7 @@ index c7d1f376b..23930c5f5 100644
              }
              if (!gf) {
                  throw std::runtime_error("failed to allocate compute pp buffers");
-@@ -878,7 +1695,10 @@ void llama_context::sched_reserve() {
+@@ -878,7 +1714,10 @@ void llama_context::sched_reserve() {
          n_splits_tg = n_splits_pp;
          n_nodes_tg  = n_nodes_pp;
      } else {
@@ -19303,7 +19323,7 @@ index c7d1f376b..23930c5f5 100644
          if (!gf) {
              throw std::runtime_error("failed to allocate compute tg buffers");
          }
-@@ -887,6 +1707,12 @@ void llama_context::sched_reserve() {
+@@ -887,6 +1726,12 @@ void llama_context::sched_reserve() {
          n_nodes_tg         = ggml_graph_n_nodes(gf);
          n_inputs_tg        = get_gf_res_reserve()->inputs.size();
          n_input_tensors_tg = this->n_input_tensors;
@@ -19316,7 +19336,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      // reserve again with pp graph to avoid ggml-alloc reallocations during inference
-@@ -900,10 +1726,13 @@ void llama_context::sched_reserve() {
+@@ -900,10 +1745,13 @@ void llama_context::sched_reserve() {
                  // [TAG_RESERVE_DIAG_DECAY]
                  // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                  // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
@@ -19332,7 +19352,7 @@ index c7d1f376b..23930c5f5 100644
          };
  
          if (!gf) {
-@@ -911,6 +1740,10 @@ void llama_context::sched_reserve() {
+@@ -911,6 +1759,10 @@ void llama_context::sched_reserve() {
          }
      }
  
@@ -19343,7 +19363,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-@@ -926,6 +1759,21 @@ void llama_context::sched_reserve() {
+@@ -926,6 +1778,21 @@ void llama_context::sched_reserve() {
          }
      }
  
@@ -19365,7 +19385,7 @@ index c7d1f376b..23930c5f5 100644
          }
      }
  
-@@ -949,11 +1797,23 @@ void llama_context::sched_reserve() {
+@@ -949,11 +1816,23 @@ void llama_context::sched_reserve() {
      const int64_t t_end_us = ggml_time_us();
  
      LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
@@ -19390,7 +19410,7 @@ index c7d1f376b..23930c5f5 100644
  }
  
  void llama_context::synchronize() {
-@@ -1065,6 +1925,7 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1065,6 +1944,7 @@ bool llama_context::memory_update(bool optimize) {
              res->reset();
          }
          gf_res_prev_active = nullptr;
@@ -19398,7 +19418,7 @@ index c7d1f376b..23930c5f5 100644
  
          if (!mctx->apply()) {
              LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
-@@ -1083,7 +1944,7 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1083,7 +1963,7 @@ bool llama_context::memory_update(bool optimize) {
  
          const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
  
@@ -19407,7 +19427,7 @@ index c7d1f376b..23930c5f5 100644
          if (!gf) {
              LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
          }
-@@ -1391,12 +2252,12 @@ size_t llama_context::get_sampled_probs_count(int32_t idx) {
+@@ -1391,12 +2271,12 @@ size_t llama_context::get_sampled_probs_count(int32_t idx) {
  
  
  void llama_context::attach_threadpool(
@@ -19424,7 +19444,7 @@ index c7d1f376b..23930c5f5 100644
  }
  
  void llama_context::detach_threadpool() {
-@@ -1413,11 +2274,11 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
+@@ -1413,11 +2293,11 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
      cparams.n_threads_batch = n_threads_batch;
  }
  
@@ -19439,7 +19459,7 @@ index c7d1f376b..23930c5f5 100644
  
      for (auto & backend : backends) {
          auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
-@@ -1460,11 +2321,22 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+@@ -1460,11 +2340,22 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
      }
  }
  
@@ -19462,7 +19482,7 @@ index c7d1f376b..23930c5f5 100644
  
      cparams.embeddings_layer_inp[lid] = enable;
  
-@@ -1550,6 +2422,19 @@ void llama_context::layer_inp_dev_alloc() {
+@@ -1550,6 +2441,19 @@ void llama_context::layer_inp_dev_alloc() {
      layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
      ggml_set_name(layer_inp_dev, "layer_inp_dev");
  
@@ -19482,7 +19502,7 @@ index c7d1f376b..23930c5f5 100644
  
      layer_inp_dev_dev = model.dev_output();
      auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
-@@ -1728,6 +2613,17 @@ bool llama_context::get_causal_attn() const {
+@@ -1728,6 +2632,17 @@ bool llama_context::get_causal_attn() const {
      return cparams.causal_attn;
  }
  
@@ -19500,7 +19520,7 @@ index c7d1f376b..23930c5f5 100644
  bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
      if (!sampler && sampling.samplers.count(seq_id) == 0) {
          return true;
-@@ -1762,6 +2658,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+@@ -1762,6 +2677,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
          sampling.samplers[seq_id] = sampler;
  
          sched_need_reserve = true;
@@ -19512,7 +19532,7 @@ index c7d1f376b..23930c5f5 100644
  
          return true;
      }
-@@ -1770,6 +2671,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+@@ -1770,6 +2690,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
          LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
  
          if (sampling.samplers.count(seq_id) > 0) {
@@ -19520,7 +19540,7 @@ index c7d1f376b..23930c5f5 100644
              sched_need_reserve = true;
          }
  
-@@ -1778,9 +2680,13 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+@@ -1778,9 +2699,13 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
          return false;
      }
  
@@ -19534,7 +19554,7 @@ index c7d1f376b..23930c5f5 100644
  
      return true;
  }
-@@ -1844,6 +2750,13 @@ bool llama_context::set_adapter_cvec(
+@@ -1844,6 +2769,13 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -19548,7 +19568,7 @@ index c7d1f376b..23930c5f5 100644
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
-@@ -1851,7 +2764,287 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1851,7 +2783,287 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -19837,7 +19857,7 @@ index c7d1f376b..23930c5f5 100644
      auto * gf  = res->get_gf();
  
      // the new graph parameters
-@@ -1861,6 +3054,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1861,6 +3073,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
      if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
          //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
  
@@ -19851,7 +19871,7 @@ index c7d1f376b..23930c5f5 100644
          n_reused++;
      } else {
          gf_res_prev_active = nullptr;
-@@ -1881,7 +3081,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1881,7 +3100,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -19875,7 +19895,7 @@ index c7d1f376b..23930c5f5 100644
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              ret = GGML_STATUS_ALLOC_FAILED;
              return nullptr;
-@@ -1907,12 +3122,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1907,12 +3141,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -19895,7 +19915,7 @@ index c7d1f376b..23930c5f5 100644
      if (batch_inp.tokens.empty()) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
          return -1;
-@@ -2175,6 +3397,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2175,6 +3416,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  }
  
  int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -19908,7 +19928,7 @@ index c7d1f376b..23930c5f5 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -2301,6 +3529,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2301,6 +3548,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      output_swaps.clear();
      embd_batch_idxs.clear();
  
@@ -19935,7 +19955,7 @@ index c7d1f376b..23930c5f5 100644
      sched_reserve();
  
      bool did_optimize = false;
-@@ -2365,7 +3613,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2365,7 +3632,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      }
  
      int64_t n_outputs_prev = 0;
@@ -19964,7 +19984,7 @@ index c7d1f376b..23930c5f5 100644
  
      // ordering for the layer input device buffer
      llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
-@@ -2548,32 +3816,63 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2548,32 +3835,63 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
  
          // [TAG_EXTRACT_TARGET_EMBEDDINGS]
@@ -20040,7 +20060,7 @@ index c7d1f376b..23930c5f5 100644
              const auto & batch_idxs = ubatch.data->batch_idxs;
              embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
          }
-@@ -2589,8 +3888,48 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2589,8 +3907,48 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          }
  
          n_outputs_prev += n_outputs;
@@ -20091,7 +20111,7 @@ index c7d1f376b..23930c5f5 100644
  
      if (layer_inp_dev && ev_layer_inp_written) {
          ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
-@@ -2676,15 +4015,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2676,15 +4034,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  // output
  //
  
@@ -20109,7 +20129,7 @@ index c7d1f376b..23930c5f5 100644
      const auto n_embd_out = hparams.n_embd_out();
  
      bool has_logits     = !cparams.embeddings || graph_has_logits;
-@@ -2699,7 +4037,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2699,7 +4056,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
  
      size_t backend_float_count = 0;
      size_t backend_token_count = 0;
@@ -20117,7 +20137,7 @@ index c7d1f376b..23930c5f5 100644
  
      logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
      embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
-@@ -2711,11 +4048,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2711,11 +4067,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
          embd_nextn.size = (size_t) n_embd_out * n_batch;
      }
  
@@ -20132,7 +20152,7 @@ index c7d1f376b..23930c5f5 100644
  
      // Allocate backend sampling output buffers if there are backend samplers configured.
      const bool has_sampling = !sampling.samplers.empty();
-@@ -2731,8 +4066,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2731,8 +4085,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
  
      const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
      const size_t new_size  =
@@ -20143,7 +20163,7 @@ index c7d1f376b..23930c5f5 100644
  
      // alloc only when more than the current capacity is required
      // TODO: also consider shrinking the buffer
-@@ -2749,18 +4084,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2749,18 +4103,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
              logits.data = nullptr;
              embd.data = nullptr;
              embd_nextn.data = nullptr;
@@ -20163,7 +20183,7 @@ index c7d1f376b..23930c5f5 100644
          buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
          if (buf_output == nullptr) {
              LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
-@@ -2783,15 +4109,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2783,15 +4128,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
      offset += embd_nextn.size * sizeof(float);
  
@@ -20179,7 +20199,7 @@ index c7d1f376b..23930c5f5 100644
      if (has_sampling) {
          sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
          offset += sampling.logits.size * sizeof(float);
-@@ -2838,7 +4155,83 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2838,7 +4174,83 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      return n_outputs_max;
  }
  
@@ -20263,7 +20283,7 @@ index c7d1f376b..23930c5f5 100644
      bool extracted = false;
      for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
          if (!cparams.embeddings_layer_inp[il]) {
-@@ -2980,6 +4373,13 @@ uint32_t llama_context::graph_max_nodes() const {
+@@ -2980,6 +4392,13 @@ uint32_t llama_context::graph_max_nodes() const {
          res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
      }
  
@@ -20277,7 +20297,7 @@ index c7d1f376b..23930c5f5 100644
      if (cparams.training) {
          res *= 4;
      }
-@@ -2991,8 +4391,15 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
+@@ -2991,8 +4410,15 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
      return static_cast<llm_graph_result *>(gf_res_reserve.get());
  }
  
@@ -20295,7 +20315,7 @@ index c7d1f376b..23930c5f5 100644
  }
  
  // pack sampler outputs into as few sequences as possible before using sequences without samplers
-@@ -3053,13 +4460,14 @@ static void ubatch_prepare_reserve(
+@@ -3053,13 +4479,14 @@ static void ubatch_prepare_reserve(
  }
  
  ggml_cgraph * llama_context::graph_reserve(
@@ -20314,7 +20334,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      ggml_backend_sched_reset(sched.get());
-@@ -3069,26 +4477,57 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3069,26 +4496,57 @@ ggml_cgraph * llama_context::graph_reserve(
          res->reset();
      }
      gf_res_prev_active = nullptr;
@@ -20377,7 +20397,7 @@ index c7d1f376b..23930c5f5 100644
      // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
      if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
          llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
-@@ -3115,10 +4554,34 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3115,10 +4573,34 @@ ggml_cgraph * llama_context::graph_reserve(
          } else {
              ggml_backend_sched_split_graph(sched.get(), gf);
          }
@@ -20416,7 +20436,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      return gf;
-@@ -3147,6 +4610,7 @@ llm_graph_params llama_context::graph_params(
+@@ -3147,6 +4629,7 @@ llm_graph_params llama_context::graph_params(
          /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
          /*.w_scales    =*/ &model.w_scales,
          /*.samplers    =*/ sampling.samplers,
@@ -20424,7 +20444,7 @@ index c7d1f376b..23930c5f5 100644
          /*.n_outputs   =*/ n_outputs,
          /*.cb          =*/ graph_get_cb(),
          /*.res         =*/ res,
-@@ -3175,6 +4639,9 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+@@ -3175,6 +4658,9 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
  ggml_status llama_context::graph_compute(
              ggml_cgraph * gf,
                     bool   batched) {
@@ -20434,7 +20454,7 @@ index c7d1f376b..23930c5f5 100644
      int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
-@@ -3195,112 +4662,33 @@ ggml_status llama_context::graph_compute(
+@@ -3195,112 +4681,33 @@ ggml_status llama_context::graph_compute(
      }
  
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -20570,7 +20590,7 @@ index c7d1f376b..23930c5f5 100644
  }
  
  llm_graph_cb llama_context::graph_get_cb() const {
-@@ -3360,12 +4748,585 @@ private:
+@@ -3360,12 +4767,585 @@ private:
      size_t size_written = 0;
  };
  
@@ -21157,7 +21177,7 @@ index c7d1f376b..23930c5f5 100644
          if (winfos.empty()) {
              return;
          }
-@@ -3430,13 +5391,247 @@ private:
+@@ -3430,13 +5410,247 @@ private:
          size_t offset;
      };
      std::vector<write_info> winfos;
@@ -21406,7 +21426,7 @@ index c7d1f376b..23930c5f5 100644
          if (rinfos.empty()) {
              return;
          }
-@@ -3494,6 +5689,7 @@ public:
+@@ -3494,6 +5708,7 @@ public:
  private:
      const uint8_t * ptr;
      const uint8_t * base_ptr;
@@ -21414,7 +21434,7 @@ index c7d1f376b..23930c5f5 100644
      size_t buf_size = 0;
      size_t size_read = 0;
  
-@@ -3558,7 +5754,8 @@ private:
+@@ -3558,7 +5773,8 @@ private:
  
  class llama_io_write_device : public llama_io_write_i {
  public:
@@ -21424,7 +21444,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      ~llama_io_write_device() {
-@@ -3648,9 +5845,30 @@ public:
+@@ -3648,9 +5864,30 @@ public:
                  }
              }
  
@@ -21458,7 +21478,7 @@ index c7d1f376b..23930c5f5 100644
          }
      }
  
-@@ -3687,11 +5905,13 @@ private:
+@@ -3687,11 +5924,13 @@ private:
      std::vector<write_info> winfos;
  
      llama_memory_buffers & mbufs;
@@ -21473,7 +21493,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      ~llama_io_read_device() {
-@@ -3747,10 +5967,16 @@ public:
+@@ -3747,10 +5986,16 @@ public:
                  }
  
                  if (same_chunking) {
@@ -21494,7 +21514,7 @@ index c7d1f376b..23930c5f5 100644
                      continue;
                  }
              }
-@@ -3759,6 +5985,12 @@ public:
+@@ -3759,6 +6004,12 @@ public:
              // with a byte cursor. Write and read enumerate the same logical data in the same order but may chunk
              // it differently (even with an equal number of tensors), so copy across tensor boundaries rather than
              // 1:1 by index.
@@ -21507,7 +21527,7 @@ index c7d1f376b..23930c5f5 100644
              const size_t total = mbuf_cur.total_size;
  
              ggml_init_params params_scratch = {
-@@ -3768,6 +6000,9 @@ public:
+@@ -3768,6 +6019,9 @@ public:
              };
              ggml_context * ctx_scratch = ggml_init(params_scratch);
  
@@ -21517,7 +21537,7 @@ index c7d1f376b..23930c5f5 100644
              size_t src_pos  = 0;
              size_t dst_pos  = 0;
              size_t src_j    = 0;
-@@ -3775,11 +6010,6 @@ public:
+@@ -3775,11 +6029,6 @@ public:
              size_t src_base = 0;
              size_t dst_base = 0;
  
@@ -21529,7 +21549,7 @@ index c7d1f376b..23930c5f5 100644
              while (src_pos < total) {
                  const auto & src_t = mbuf_cur.cpy[src_j];
                  const auto & dst_t = mbuf.org[dst_i];
-@@ -3792,16 +6022,21 @@ public:
+@@ -3792,16 +6041,21 @@ public:
  
                  const size_t n_copy = std::min(src_size - src_off, dst_size - dst_off);
  
@@ -21560,7 +21580,7 @@ index c7d1f376b..23930c5f5 100644
  
                  src_pos += n_copy;
                  dst_pos += n_copy;
-@@ -3825,7 +6060,27 @@ public:
+@@ -3825,7 +6079,27 @@ public:
                  GGML_ASSERT(ggml_nbytes(mbuf.org[i]) == 0);
              }
  
@@ -21589,7 +21609,7 @@ index c7d1f376b..23930c5f5 100644
  
              ggml_free(ctx_scratch);
          }
-@@ -3871,6 +6126,7 @@ private:
+@@ -3871,6 +6145,7 @@ private:
      std::vector<read_info> rinfos;
  
      const llama_memory_buffers & mbufs;
@@ -21597,7 +21617,7 @@ index c7d1f376b..23930c5f5 100644
  };
  
  size_t llama_context::state_get_size() {
-@@ -3884,7 +6140,7 @@ size_t llama_context::state_get_size() {
+@@ -3884,7 +6159,7 @@ size_t llama_context::state_get_size() {
  }
  
  size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
@@ -21606,7 +21626,7 @@ index c7d1f376b..23930c5f5 100644
      try {
          return state_write_data(io);
      } catch (const std::exception & err) {
-@@ -3894,7 +6150,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+@@ -3894,7 +6169,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
  }
  
  size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
@@ -21615,7 +21635,7 @@ index c7d1f376b..23930c5f5 100644
      try {
          return state_read_data(io);
      } catch (const std::exception & err) {
-@@ -3922,9 +6178,9 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
+@@ -3922,9 +6197,9 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
  size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
      std::unique_ptr<llama_io_write_i> io;
      if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
@@ -21627,7 +21647,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      try {
-@@ -3939,6 +6195,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
+@@ -3939,6 +6214,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
  }
  
  size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
@@ -21636,7 +21656,7 @@ index c7d1f376b..23930c5f5 100644
      std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size, this);
  
      try {
-@@ -4216,6 +6474,47 @@ void llama_context::perf_reset() {
+@@ -4216,6 +6493,47 @@ void llama_context::perf_reset() {
  // flat reserve this used to charge on every quantized K cache cost a memory-tight 12 GiB card eight
  // layers of offload and ~4x its decode rate, on the default `-ctk q8_0 -ctv q8_0` where nothing is
  // converted at all).
@@ -21684,7 +21704,7 @@ index c7d1f376b..23930c5f5 100644
  llama_memory_breakdown llama_context::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
      for (const auto & [buft, size] : model.memory_breakdown()) {
-@@ -4226,22 +6525,39 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4226,22 +6544,39 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ret[buft].context += size;
          }
      }
@@ -21726,7 +21746,7 @@ index c7d1f376b..23930c5f5 100644
          }
      }
      return ret;
-@@ -4267,12 +6583,12 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
+@@ -4267,12 +6602,12 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
      ggml_set_param(tensor);
  }
  
@@ -21743,7 +21763,7 @@ index c7d1f376b..23930c5f5 100644
      GGML_ASSERT(n_batch                    % n_ubatch == 0);
  
      if (cparams.flash_attn) {
-@@ -4302,22 +6618,22 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
+@@ -4302,22 +6637,22 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
      void * param_filter_ud              = lopt_params.param_filter_ud;
  
    //llama_set_param(model->tok_embd,        param_filter, param_filter_ud); // FIXME
@@ -21782,7 +21802,7 @@ index c7d1f376b..23930c5f5 100644
          for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
              llama_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
          }
-@@ -4391,12 +6707,15 @@ void llama_context::opt_epoch_iter(
+@@ -4391,12 +6726,15 @@ void llama_context::opt_epoch_iter(
                  break;
              }
  
@@ -21799,7 +21819,7 @@ index c7d1f376b..23930c5f5 100644
              res->reset();
  
              auto * gf = model.build_graph(gparams);
-@@ -4427,7 +6746,6 @@ void llama_context::opt_epoch_iter(
+@@ -4427,7 +6765,6 @@ void llama_context::opt_epoch_iter(
                      ggml_backend_tensor_set(labels, &onef, (pos_ubatch*labels->ne[0] + labels_sparse[ilabel])*sizeof(float), sizeof(float));
                  }
              }
@@ -21807,7 +21827,7 @@ index c7d1f376b..23930c5f5 100644
              ggml_opt_eval(opt_ctx, result);
              if (callback) {
                  callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
-@@ -4500,6 +6818,7 @@ llama_context_params llama_context_default_params() {
+@@ -4500,6 +6837,7 @@ llama_context_params llama_context_default_params() {
          /*.n_outputs_max_per_seq       =*/ 1,
          /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
          /*.n_threads_batch             =*/ GGML_DEFAULT_N_THREADS,
@@ -21815,7 +21835,7 @@ index c7d1f376b..23930c5f5 100644
          /*.ctx_type                    =*/ LLAMA_CONTEXT_TYPE_DEFAULT,
          /*.rope_scaling_type           =*/ LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED,
          /*.pooling_type                =*/ LLAMA_POOLING_TYPE_UNSPECIFIED,
-@@ -4526,14 +6845,37 @@ llama_context_params llama_context_default_params() {
+@@ -4526,14 +6864,37 @@ llama_context_params llama_context_default_params() {
          /*.op_offload                  =*/ true,
          /*.swa_full                    =*/ true,
          /*.kv_unified                  =*/ false,
@@ -21853,7 +21873,7 @@ index c7d1f376b..23930c5f5 100644
  }
  
  llama_context * llama_init_from_model(
-@@ -4571,10 +6913,40 @@ llama_context * llama_init_from_model(
+@@ -4571,10 +6932,40 @@ llama_context * llama_init_from_model(
          if (model->get_split_state_ud.n_devices == 1) {
              LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
          }
@@ -21894,7 +21914,7 @@ index c7d1f376b..23930c5f5 100644
          return nullptr;
      }
  
-@@ -4677,6 +7049,16 @@ llama_context * llama_init_from_model(
+@@ -4677,6 +7068,16 @@ llama_context * llama_init_from_model(
          return ctx;
      } catch (const std::exception & err) {
          LLAMA_LOG_ERROR("%s: failed to initialize the context: %s\n", __func__, err.what());
@@ -21911,7 +21931,7 @@ index c7d1f376b..23930c5f5 100644
      }
  
      return nullptr;
-@@ -4799,6 +7181,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
+@@ -4799,6 +7200,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
      return ctx->get_embeddings_seq(seq_id);
  }
  
@@ -21922,7 +21942,7 @@ index c7d1f376b..23930c5f5 100644
  float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
      ctx->synchronize();
  
-@@ -5265,6 +7651,22 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5265,6 +7670,22 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -23251,7 +23271,7 @@ index a4891f860..7df392e27 100644
      res->add_input(std::move(inp));
  }
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 77e8c3c50..0e7cd6025 100644
+index 77e8c3c50..729004e67 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -50,6 +50,8 @@ enum llm_graph_type {
@@ -23263,7 +23283,15 @@ index 77e8c3c50..0e7cd6025 100644
      LLM_FUSED_OP_DSV4_HC_PRE,
      LLM_FUSED_OP_DSV4_HC_COMB,
      LLM_FUSED_OP_DSV4_HC_POST,
-@@ -108,8 +110,12 @@ struct llm_graph_params;
+@@ -100,6 +102,7 @@ struct llama_cross {
+ };
+ 
+ struct llm_graph_params;
++struct llama_mtp_draft_vocab;
+ 
+ //
+ // llm_graph_input
+@@ -108,8 +111,12 @@ struct llm_graph_params;
  class llm_graph_input_i {
  public:
      llm_graph_input_i() {
@@ -23278,7 +23306,7 @@ index 77e8c3c50..0e7cd6025 100644
      }
  
      virtual ~llm_graph_input_i() = default;
-@@ -336,7 +342,16 @@ public:
+@@ -336,7 +343,16 @@ public:
      ggml_tensor * s_copy_main; // I32 [n_seqs]
      ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
  
@@ -23296,7 +23324,7 @@ index 77e8c3c50..0e7cd6025 100644
      bool          has_rep  = false;
      int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
      int64_t       n_pend   = 0;       // pending slots per seq
-@@ -476,6 +491,32 @@ public:
+@@ -476,6 +492,32 @@ public:
      const llama_kv_cache_context * mctx;
  };
  
@@ -23329,15 +23357,30 @@ index 77e8c3c50..0e7cd6025 100644
  
      const llama_hparams hparams;
      const llama_cparams cparams;
-@@ -907,6 +948,7 @@ struct llm_graph_params {
+@@ -907,6 +949,11 @@ struct llm_graph_params {
  
      std::map<llama_seq_id, llama_sampler *> samplers;
  
++    // the MTP draft context's LM-head row subset, or nullptr for the full vocabulary.  A graph may score with the
++    // subset ONLY when its own head pointer is the subset's `src`, and then it must not also run the file's d2t
++    // scatter: one graph runs one scatter.
++    const llama_mtp_draft_vocab * mtp_draft = nullptr;
 +
      static bool samplers_equal(
            const std::map<llama_seq_id, llama_sampler *> & lhs,
            const std::map<llama_seq_id, llama_sampler *> & rhs) {
-@@ -1002,6 +1044,7 @@ struct llm_graph_params {
+@@ -973,6 +1020,10 @@ struct llm_graph_params {
+             return false;
+         }
+ 
++        if (mtp_draft != other.mtp_draft) {
++            return false;
++        }
++
+         if (samplers.size() > 0) {
+             if (!ubatch.data || !other.ubatch.data) {
+                 return false;
+@@ -1002,6 +1053,7 @@ struct llm_graph_params {
              h_nextn_dev   == other.h_nextn_dev   &&
              h_nextn_src   == other.h_nextn_src   &&
              model == other.model &&
@@ -23345,7 +23388,7 @@ index 77e8c3c50..0e7cd6025 100644
              gtype == other.gtype &&
              cvec  == other.cvec  &&
              loras == other.loras &&
-@@ -1127,6 +1170,18 @@ struct llm_graph_amax_src1 {
+@@ -1127,6 +1179,18 @@ struct llm_graph_amax_src1 {
      ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
  };
  
@@ -23364,10 +23407,11 @@ index 77e8c3c50..0e7cd6025 100644
  struct llm_graph_context {
      const llama_model & model;
  
-@@ -1186,10 +1241,16 @@ struct llm_graph_context {
+@@ -1186,10 +1250,17 @@ struct llm_graph_context {
  
      std::map<llama_seq_id, llama_sampler *> samplers;
  
++    const llama_mtp_draft_vocab * mtp_draft; // nullptr = full vocabulary
 +
      const llm_graph_cb & cb_func;
  
@@ -23381,7 +23425,7 @@ index 77e8c3c50..0e7cd6025 100644
  
      ggml_context * ctx0 = nullptr;
      ggml_cgraph  * gf   = nullptr;
-@@ -1401,6 +1462,26 @@ struct llm_graph_context {
+@@ -1401,6 +1472,26 @@ struct llm_graph_context {
  
      llm_graph_input_attn_kv * build_attn_inp_kv() const;
  
@@ -30600,7 +30644,7 @@ index 9a9837fcc..62bc814ec 100644
 +
 +
 diff --git a/src/llama-model.h b/src/llama-model.h
-index c049c7362..331233987 100644
+index db05dd4f8..9b8c6dee7 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -7,6 +7,7 @@
@@ -30629,17 +30673,35 @@ index c049c7362..331233987 100644
  };
  
  struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
-@@ -814,9 +822,6 @@ struct llama_rope_params {
+@@ -814,6 +822,27 @@ struct llama_rope_params {
      ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
  };
  
--struct llama_mtp_draft_vocab {
--};
--
++// The MTP draft context's optional LM-head ROW SUBSET (`--spec-draft-mtp-vocab N`).  Immutable once built and
++// shared by every context that asks for the same N: the rows are a verbatim copy in the head's own quant type,
++// so a logit computed from the subset is the same number the full head would produce.
++struct llama_mtp_draft_vocab {
++    int32_t n_keep = 0;
++
++    const ggml_tensor * src = nullptr; // the LM head tensor the rows were taken from; a graph may score with the
++                                       // subset only when its own head pointer is identical to it
++
++    ggml_tensor * head = nullptr; // [n_embd, n_rows], same type as the LM head
++    ggml_tensor * ids  = nullptr; // [n_rows] I64, token id of each row
++
++    // The DRAFT row each copied row came from, and the file's d2t table when the head is a d2t-TRIMMED one: on
++    // such a file head row i is draft token d2t[i], not token id i, so `ids` above is `d2t[row]` and this is the
++    // identity map otherwise.  Kept so a census/consumer can tell the two apart (see llama_model::mtp_draft_vocab_get).
++    bool d2t_mapped = false;
++
++    ggml_context_ptr        ctx;
++    ggml_backend_buffer_ptr buf;
++};
++
  struct llama_model {
      llm_type type = LLM_TYPE_UNKNOWN;
      llm_arch arch = LLM_ARCH_UNKNOWN;
-@@ -979,6 +984,9 @@ struct llama_model {
+@@ -976,6 +1005,9 @@ struct llama_model {
      // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
      std::vector<int32_t> target_layer_ids;
  
@@ -30649,7 +30711,7 @@ index c049c7362..331233987 100644
      std::vector<llama_layer> layers;
  
      //Dense linear projections for SentenceTransformers models like embeddinggemma
-@@ -1008,6 +1016,8 @@ struct llama_model {
+@@ -1005,6 +1037,8 @@ struct llama_model {
      // for quantize-stats only
      std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
  
@@ -30658,7 +30720,7 @@ index c049c7362..331233987 100644
  
      // for keeping track of associated LoRA adapters
      std::unordered_set<llama_adapter_lora *> loras;
-@@ -1042,6 +1052,10 @@ struct llama_model {
+@@ -1039,6 +1073,10 @@ struct llama_model {
  
      std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
  
@@ -30669,7 +30731,7 @@ index c049c7362..331233987 100644
      size_t max_host_weight_tensor_bytes() const;
  
      // issue #164: the largest per-device slice of a host-resident expert table (see
-@@ -1054,12 +1068,36 @@ struct llama_model {
+@@ -1051,12 +1089,36 @@ struct llama_model {
      // (dsv4-in-DFLASH / DEEPSEEK4 / DEEPSEEK41, and HRM_TEXT which mirrors every cache tensor).  A mirrored
      // cache costs `n_devices x` per resident cell, so the windowed KV declines it rather than booking a
      // pinned spill it cannot honour.
@@ -30706,15 +30768,19 @@ index c049c7362..331233987 100644
  
      ggml_backend_dev_t dev_layer(int il) const;
      ggml_backend_dev_t dev_output() const;
-@@ -1075,7 +1113,6 @@ struct llama_model {
+@@ -1072,6 +1134,11 @@ struct llama_model {
  
      // same, for the keys of the lightning indexer
      virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
--
++    // draft vocabulary subset for mtp_draft_vocab = n_keep, built on first request and freed with the last context
++    // holding it; nullptr if the subset cannot be used with this model (thread-safe).
++    // shared_target_head = true: this model is the target of a shared-NextN sidecar whose MTP graph borrows this
++    // output as its LM head - the consumer is that sidecar's graph, so the model's own MTP-block checks are skipped
++    std::shared_ptr<const llama_mtp_draft_vocab> mtp_draft_vocab_get(int32_t n_keep, bool shared_target_head = false) const;
+ 
      // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
      // models override it to interpret legacy GGUF rope.scaling.* keys
-     virtual float get_yarn_attn_factor(const llama_cparams & cparams) const;
-@@ -1133,6 +1170,7 @@ struct llama_model_base : public llama_model {
+@@ -1130,6 +1197,7 @@ struct llama_model_base : public llama_model {
      const int TENSOR_SKIP_IF_VIRTUAL;
      const int TENSOR_ALLOW_RESHAPE;
      const int TENSOR_READ_LAZY;
@@ -31902,6 +31968,33 @@ index c37e962b9..3bffc0a43 100644
      ggml_tensor * unary       = ggml_reshape_2d(ctx0,
              ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
      ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+diff --git a/src/models/gemma4-assistant.cpp b/src/models/gemma4-assistant.cpp
+index 89b1c1ea5..2002efa47 100644
+--- a/src/models/gemma4-assistant.cpp
++++ b/src/models/gemma4-assistant.cpp
+@@ -185,7 +185,21 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+     cb(cur, "result_norm", -1);
+ 
+-    ggml_tensor * logits = build_lora_mm(model.output, cur);
++    ggml_tensor * logits;
++    if (mtp_draft != nullptr && model.output == mtp_draft->src && n_outputs == 1) {
++        // --spec-draft-mtp-vocab: this context drafts over a row subset of the LM head (the assistant's tied token
++        // embedding) and scatters its logits into a full-vocab row of -inf, as the qwen35/qwen35moe/qwen4exp MTP
++        // graphs do.  Only the draft changes; the target still verifies the full vocabulary.
++        GGML_ASSERT(mtp_draft->n_keep == cparams.mtp_draft_vocab);
++        const int64_t n_sel = mtp_draft->head->ne[1];
++        const int64_t n_row = model.output->ne[1];
++        ggml_tensor * sub = build_lora_mm(mtp_draft->head, cur);
++        logits = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_row), -INFINITY);
++        logits = ggml_set_rows(ctx0, logits, ggml_reshape_2d(ctx0, sub, 1, n_sel), mtp_draft->ids);
++        logits = ggml_reshape_2d(ctx0, logits, n_row, 1);
++    } else {
++        logits = build_lora_mm(model.output, cur);
++    }
+     cb(logits, "result_output", -1);
+     res->t_logits = logits;
+ 
 diff --git a/src/models/models.h b/src/models/models.h
 index 1fbe8b3dc..2db38a64d 100644
 --- a/src/models/models.h

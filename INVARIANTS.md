@@ -3180,3 +3180,39 @@ is the narrative; the rules are these.
    100.000 %, cross-arch `aa6691ba9089`.  The instrument that localised it is `GGML_CUDA_GRAPH_TRACE=1` (which names
    every capture) plus a temporary per-compute key/property dump — the trace alone says a capture happened, never
    which ENTRY it landed in.
+
+## r447 (2026-12-07, `DECISIONS.md` D207 AMENDED) — the MTP draft vocabulary is THREE-WAY: an explicit runtime subset wins over a file's `d2t` trim, and on a `d2t`-trimmed head the subset's scatter ids are the table's MAPPED token ids
+
+1. **The fact.**  Two mechanisms can shrink the MTP draft's scoring width and they are not substitutes.  Upstream's
+   `d2t` is DATA-DRIVEN: a file that carries the table ships a head already trimmed to `d2t->ne[0]` rows and row *i*
+   is draft token `d2t[i]`.  The delivery's `--spec-draft-mtp-vocab N` is a RUNTIME cutoff over the head the MTP graph
+   scores with, so it works on any qwen35/qwen35moe/qwen4exp/gemma4-assistant file.  An earlier ruling retired the
+   runtime form on the premise that `d2t` subsumes it; it does not (and no GGUF on this box carries a `d2t` tensor, so
+   the data-driven arm is inert here).  Both ship, with the explicit flag winning.
+2. **The rule (precedence).**  `--spec-draft-mtp-vocab N > 0` → the runtime subset of the head the graph scores with;
+   else a file with `d2t` → upstream's trim and scatter; else the full head.  **One scatter per graph, never both**, and
+   the context constructor prints the arm it took (`-lv 4`), so a claim about which arm ran is checkable.  A request
+   that cannot be honoured warns and falls back in this order: requested subset → `d2t` if present → full vocabulary.
+   Upstream's `GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0])` is an assert on the LOADED head and is never weakened: if
+   it fires, the subset was built from the wrong tensor.
+3. **The `d2t`+`N` composition.**  On a `d2t`-trimmed head the subset is the first `N` **draft rows** (`N < d2t->ne[0]`),
+   its scatter ids are `d2t[0..N)` (read back once at context creation — no per-token cost, no new op), and the BPE
+   merge-order guard is applied to the **mapped** ids: a table whose prefix is not merge-rank-monotonic is declined with
+   a warning and the `d2t` path runs.  The CONTROL/USER_DEFINED augmentation applies only on the untrimmed arm — on a
+   trimmed head there is no row to copy for an id the table does not contain.  The memory/throughput inequality becomes
+   `N * n_devices < d2t->ne[0]` (the old one named `n_vocab`).
+4. **What the guard does NOT cover.**  A model whose MTP block has its own `nextn.shared_head_head` is still declined:
+   the subset is built from `output`, so the graph's `head_w == mtp_draft->src` test would fail and the census would
+   claim an arm that did not run.  Decline + the census warning is the honest form; supporting it needs the subset to be
+   built from that head too.
+5. **Gates.**  `tests/test-mtp-draft-vocab` (restored; per-context and concurrent creation, `-inf` exactly outside the
+   subset, finite logits identical to the full head: max |diff| **0**), the `-lv 4` census arms (`full vocabulary` /
+   runtime subset / `d2t` trim / both fallback warnings), `scripts/gate-spec-purity.sh` (plain == draft-mtp on 3
+   devices), the MTP four-axis protocol, and the text arms: the default path is **byte-identical** to the previous tree
+   (`1c5d32ac537d`) and the trim's arms reach the same text as `--spec-type none`.
+6. **Found while landing it, and NOT caused by it:** upstream's `d2t` scatter (a 3-D `ggml_fill(1, n_vocab, n_outputs)`
+   + `set_rows` through the I64 table) **aborts** under this delivery's `-sm tensor` —
+   `ggml-backend-meta.cpp:1551 GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_1)`, at the draft context's
+   `sched_reserve`.  The delivery's own subset scatter is 2-D and runs on the same split, so the runtime arm serves a
+   `d2t` file on a tensor split where the data-driven arm cannot.  `-sm layer` (or one device) is the workaround;
+   `HANDOFF.md` carries it as the open item.

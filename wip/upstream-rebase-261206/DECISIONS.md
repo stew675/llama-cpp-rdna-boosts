@@ -300,9 +300,11 @@ build (pre-existing, left as prose only).  At HOP-9 the arm failed **4 of 9** fu
 first step prints `id0 budget=2048` (an arrival offset) and its tail splits 4/516, so a correctly-capped share is
 counted "uneven" (`WORKLOG.md` 261207.001, `TODO` #450).
 
-## D207 · the delivery's `--spec-draft-mtp-vocab` RETIRES in favour of upstream's `d2t` table
+## D207 · the delivery's `--spec-draft-mtp-vocab` RETIRES in favour of upstream's `d2t` table — **AMENDED at r447: both ship**
 
-**Status:** DECIDED — the maintainer, 2026-12-07 (HOP-10).  The contributor who added the feature to the
+**Status:** AMENDED — the maintainer, 2026-12-07 (r447): **both forms ship and the explicit flag wins.**  The retirement below stands as the record of what was decided at HOP-10 and why; the amendment at the end of this row is what the delivery does now.
+
+**Status (at HOP-10):** DECIDED — the maintainer, 2026-12-07 (HOP-10).  The contributor who added the feature to the
 delivery also submitted it upstream, and upstream has now merged its own form (`04b24aa53`, #29143, carried at
 HOP-10 as `89d404910`); upstream's is the one that ships and the delivery's copy retires.
 **What retires:** `llama_context_params.mtp_draft_vocab`, `llama_context::mtp_draft`, `llama_mtp_draft_vocab` +
@@ -331,6 +333,24 @@ option, the test file), and `check-rung-file-sets.py` reads **0 unexplained**.  
 reader does not re-derive them: the retired test file is **added by block `0000` and deleted by block `0013`** in the
 shipped series (the row says so), and the `--spec-draft-mtp-vocab` option's `LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB` spelling
 was an argument ALIAS, never an `env` read — which is why the env surface never moved in the guard.
+
+**AMENDED (the maintainer, 2026-12-07, r447) — BOTH forms ship, three-way precedence.**  The retirement's premise was
+that upstream's `d2t` table subsumes the delivery's runtime subset.  It does not: `d2t` is DATA-DRIVEN and needs the
+file to carry a trimmed head plus the table (and no GGUF here does, so on this box the capability is inert), while the
+delivery's flag is a RUNTIME cutoff over the head the graph scores with, works on any file, and is the only form that
+can be reached here.  The ruling: keep both, with the **explicit flag winning** when it is given, `d2t` as the default
+when the file carries the table, and the full vocabulary otherwise; the two never both scatter in one graph.
+
+What that took (all in the blocks, no new block): the retirement hunks are gone from `0014`/`0016`, the mechanism is
+back in `0012` (iface, context, graph, the qwen4exp scatter) and `0013` (the model-side subset builder, the
+`common/speculative.cpp` wiring, the qwen35/qwen35moe precedence and the restored unit test — the test now lives with
+its feature instead of being added in `0000` and deleted in `0013`), the option and its generated docs are in `0017`,
+and `0000` no longer declares an empty placeholder struct.  The new piece is a runtime subset **of an already
+`d2t`-trimmed head**: on such a file head row *i* is draft token `d2t[i]`, so the subset is the first `N` DRAFT rows
+and its scatter ids are the **mapped** token ids (a `<= n_vocab_out` readback at context creation, no per-token cost),
+the merge-order guard is applied to the mapped ids, and the trade-off inequality becomes `N * n_devices < d2t->ne[0]`.
+A file whose MTP block has its own `nextn.shared_head_head` is still declined (the subset is built from the head the
+graph scores with only when that head is `output`), with the census line naming the `d2t` fallback.
 
 ## D208 · the delivery's OWN `MUL_MAT_ID` consumers pass NO dst to the compaction helper
 

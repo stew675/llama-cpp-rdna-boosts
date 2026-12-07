@@ -9,22 +9,23 @@ stale — fix it before starting.
 
 **The 261206 re-base is COMPLETE and the release is PREPARED but STOPPED: 169/169 upstream commits carried, the set
 re-cut at `8e821c729` and accepted on tree equality, `TODO` #444 and `TODO` #453 repaired on the maintainer's orders,
-the whole-release ladder green on the final tree, `fork-refresh.sh --build --gates` green WITHOUT `--push`.**  **Nothing
-is tagged, nothing was pushed to the fork, no container image was published** — that is the pause contract (§2).  ONE
+the MTP draft vocabulary re-landed as a three-way option in the blocks (r447, `DECISIONS.md` D207 AMENDED), the
+whole-release ladder green on the final tree, `fork-refresh.sh --build --gates` green WITHOUT `--push`.**  **Nothing is
+tagged, nothing was pushed to the fork, no container image was published** — that is the pause contract (§2).  ONE
 FIX ORDER remains (`TODO` #450 / D206, the `share split` criterion); it is §4 and it is the next session's work.
 
 | | |
 |---|---|
-| **the cut** | base **`8e821c729`** (base tree `746e9b3cf33c7fad20f3edc973d054c0e70f936f`), default tree **`3f0c644c1b26a2a1acc67a9d98d70e396ed6079f`**, deterministic tip **`1f72a2987af162506aac942dbdc486c36d7814f1`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
+| **the cut** | base **`8e821c729`** (base tree `746e9b3cf33c7fad20f3edc973d054c0e70f936f`), default tree **`1262468c53e48686db2e82dfb7039f2b3175a200`**, deterministic tip **`e87002da40490f2e50b79a5a0956e287c6c8d96a`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
 | **`release.json`** | written by `make-release.sh`; `release` reads `v18-8e821c729-r445` **as a planned value only** — the revision number is the maintainer's (`r445` by sequence, `r384` by the tags, which read `v18-919794500-r383`) |
-| **optional artifacts** | `0100` alone `a697355b72124f4fe8138b2f28c7aca25515444a`, `0101` alone `6bf5b2f903cf076db9ddb09ae573ec76caeb2e61`, cumulative `524c59fd34dec66d441f4aef7ee402e5e20b9896`; both apply **strictly**, sha256 unchanged (`68fb919b…`, `d4883da1…`) |
-| **branches in `~/llama.cpp`** | `rebase-261206/set` = the re-cut 19-block chain (`40dad9923`, tree `3f0c644c`) · `rebase-261206/carry` = the carry chain **plus** the #444 fix and the #453 fix as their own commits (`568dcddaf`, **same tree**) · `rebase-261206/up` = `8e821c729` · `rebase-261206/det` = the superseded r444 chain · `recut-backup` = the first rebase pass (audit trail) · `xc-453-hold` = the cross-arch carrier commit (tree `3f0c644c`) · `xc-tip-453` = the deterministic tip `1f72a2987`, fetched in for gate 47 · `rdna-boosts` = the fork branch `fork-refresh` re-cut (tip `5a982b991`, **stale until §2 runs**) |
-| **records of this cut** | `WORKLOG.md` **261207.004** (the re-cut), **261207.006** (`#444`) and **261207.008** (`#453`); `LEDGER.md` -> *The re-cut — 2026-12-07, DONE*, *The #444 repair* and *The `#453` repair*; `patches/README.md` -> *The 261206 re-base re-cut* (two fold-in rows); `INVARIANTS.md` **r445** / **r446**; five D207 + four `#444`-adjacent rows in `patches/FILE-SET-RETIREMENTS.tsv`; `upstream/graph-replay-src-type/` (`TODO` #454) |
+| **optional artifacts** | `0100` alone `fa552ca62fa48658a220d6adf40ab0944747f4af`, `0101` alone `a4d48fcc43ca23eaf183dacd9cdf1af5a944785f`, cumulative `1380282c4779967f8de06be932f309600b638ae5`; both apply **strictly**, sha256 unchanged (`68fb919b…`, `d4883da1…`) |
+| **branches in `~/llama.cpp`** | `rebase-261206/set` = the re-cut 19-block chain (tree `1262468c`; `mtpv-455` is the pre-fold working commit of the r447 re-land, the audit trail) · `rebase-261206/carry` = the carry chain **plus** the #444 fix and the #453 fix as their own commits (`568dcddaf`, **same tree**) · `rebase-261206/up` = `8e821c729` · `rebase-261206/det` = the superseded r444 chain · `recut-backup` = the first rebase pass (audit trail) · `xc-453-hold` = the cross-arch carrier commit (tree `3f0c644c`) · `xc-tip-453` = the deterministic tip `1f72a2987`, fetched in for gate 47 · `rdna-boosts` = the fork branch `fork-refresh` re-cut (tip `5a982b991`, **stale until §2 runs**) |
+| **records of this cut** | `WORKLOG.md` **261207.004** (the re-cut), **261207.006** (`#444`), **261207.008** (`#453`) and **261207.009** (r447, the MTP draft vocabulary); `LEDGER.md` -> *The re-cut — 2026-12-07, DONE*, *The #444 repair* and *The `#453` repair*; `patches/README.md` -> *The 261206 re-base re-cut* (two fold-in rows); `INVARIANTS.md` **r445** / **r446**; five D207 + four `#444`-adjacent rows in `patches/FILE-SET-RETIREMENTS.tsv`; `upstream/graph-replay-src-type/` (`TODO` #454) |
 
 ## 1. What is DONE — do not re-buy it (rule 0: a PASS is a fact about a TREE)
 
-`scripts/gate-evidence.sh show --tree 3f0c644c1b26a2a1acc67a9d98d70e396ed6079f` is the authoritative list for the
-**current** tree, and `--tree 78c2187e68a9353b2e004353569a87077ff6421d` for the tree it replaced.  On the current tree:
+`scripts/gate-evidence.sh show --tree 1262468c53e48686db2e82dfb7039f2b3175a200` is the authoritative list for the
+**current** tree (and `--tree 3f0c644c…` / `--tree 78c2187e…` for the two it replaced), and `--tree 78c2187e68a9353b2e004353569a87077ff6421d` for the tree it replaced.  On the current tree:
 `validate-set` (strict 19/19 → `3f0c644c`, both optional strict, rung file-sets 0 unexplained, credit 0 debt, closure /
 block-syntax at r444 parity, system-symbol closure OK), `coherence` **`1c5d32ac537d`**, `gate-prefill-logits`
 **0.000000 / 100.000 %** (against the same base), `cross-arch-text` **`aa6691ba9089`** (gfx1100 + gfx1151, both boxes
@@ -64,9 +65,16 @@ Never push to upstream `ggml-org/llama.cpp`; never run the full two-line image b
 cd ~/llama.cpp && git status --short | wc -l && git rev-parse rebase-261206/set^{tree}   # 0, 3f0c644c…
 git rev-parse rebase-261206/carry^{tree}                                                # same tree
 cd ~/llama-cpp-rdna-boosts && python3 -c "import json;r=json.load(open('release.json'));print(r['base'],r['tree'],r['tip'])"
-scripts/gate-evidence.sh show --tree 3f0c644c1b26a2a1acc67a9d98d70e396ed6079f
+scripts/gate-evidence.sh show --tree 1262468c53e48686db2e82dfb7039f2b3175a200
 scripts/validate-set.sh | tail -3                                                        # ~6 min, PASS
 ```
+
+**The r447 option has a fixture** (`~/.cache/rdna-boosts/fixtures/qwen35-4b-d2t.gguf`, ~1 GiB, rebuilt by
+`wip/spec-draft-mtp-vocab-relaunch/make-d2t-fixture.py` from the stock 4B): an MTP-ONLY draft file with a trimmed
+`output.weight` + a `d2t` table whose row `j` is token `j + 1000`.  Use it as
+`llama-cli -m <stock 4B> -md <fixture> --spec-type draft-mtp [-lv 4]`; the arms and their verdicts are
+`WORKLOG.md` 261207.009.  `-sm layer`/one device for the `d2t`-only arm — under `-sm tensor` upstream's own `d2t`
+scatter aborts in the meta backend (below).
 
 ## 4. THE ONE REMAINING FIX ORDER (the maintainer's ruling is in the `TODO` row)
 
@@ -82,7 +90,20 @@ scripts/validate-set.sh | tail -3                                               
    `draft-mtp` and a streamed host-expert shape; the re-entry note in the row wants **10/10 consecutive runs** plus a
    `FAIR=0` control that **still fails**.
 
-**Closed this session: `TODO` #453** (the graph replay identity now compares each source's TYPE; the full
+**Also closed: the r447 block amendment** (`DECISIONS.md` D207 AMENDED — `--spec-draft-mtp-vocab` ships beside
+upstream's `d2t`, three-way precedence).  Records: `WORKLOG.md` 261207.009, `INVARIANTS.md` r447,
+`patches/README.md`'s block notes, `ENVIRONMENT.md` §3 / `DIAGNOSTIC.md` §3.  Two findings it produced and did NOT fix:
+
+* **Upstream's `d2t` MTP scatter aborts under this delivery's `-sm tensor`:**
+  `ggml-backend-meta.cpp:1551 GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_1)`, at the draft context's
+  `sched_reserve` — the scatter's 3-D `ggml_fill(1, n_vocab_full, n_outputs)` asks the meta backend for an axis-1
+  split, which it refuses (the delivery's own subset scatter is 2-D and runs on the same split).  Pre-existing and
+  upstream's code; nothing on this box had a `d2t` file to reach it with.  Workaround: `-sm layer` / one device.
+  Not caused by r447 — arm A of its matrix is that path, unmodified.
+* **A `d2t` file whose MTP block carries its own `nextn.shared_head_head`** would need the subset built from that head;
+  today it is declined (the census says "declined; using the file's d2t draft-vocab trim").  No such file here.
+
+**Closed earlier: `TODO` #453** (the graph replay identity now compares each source's TYPE; the full
 `-o MUL_MAT_ID` matrix reads 1506/1506 on every backend with graphs ON).  `WORKLOG.md` 261207.008, `INVARIANTS.md`
 r446, `LEDGER.md` -> *The `#453` repair*.  Its upstream half is `TODO` #454 (`upstream/graph-replay-src-type/`).
 

@@ -1316,6 +1316,17 @@ tg128 +2.4 % / MTP-3 decode +2.6 % (gfx1201, 3 devices); text and prefill logits
 
 **r441 (PR #437, register @briansp2020): the PLE conv reads its window from the CONCAT, and decode takes the fold.**  On Qwen4-35B-A3B the graph's conv-state update CPY writes the state buffer **before** the first tap, so `ple_conv_check` declined — the kernel would have read the new state as history — and the fold was prefill-only (`T >= 256`) on every class that did match.  When the state CPY is the only hazard the match is now `from_concat`: the tail writer fills the whole concat at the CONCAT node (the unfused CONCAT's values, before the state CPY in graph order) and `ple_conv_kernel<…, FROM_CC>` reads its window from it with the same zero bound past `T + H`; the allocator holds the concat until the conv output is written, registered for every match because the compute pass decides the mode on its own graph.  The minimum ubatch is `GGML_CUDA_PLE_CONV_MIN_T` (**default 1**, i.e. decode takes it; `256` restores the pre-r441 limit), `GGML_CUDA_PLE_CONV_FROM_CONCAT=0` restores the declining matcher, and a BF16 conv weight is accepted (the chain's BF16 -> F32 cast and the kernel's load are the same widening).  Only this pattern widens (H 9, four tap CONTs, one sequence); the `rs_replay` verify graph keeps declining.  Text byte-identical over 3 repeats per arm on `-sm tensor` and `-sm layer`, fused == `GGML_CUDA_DISABLE_CONV_FUSION=1`; `scripts/gate-ple-conv.sh` (gate 57) is the arm that keeps it honest (`DIAGNOSTIC.md` §45).
 
+**r447 — the MTP draft vocabulary subset ships again (`DECISIONS.md` D207 AMENDED), and it is THREE-WAY.**  With
+upstream's `d2t` table now in the tree, `--spec-draft-mtp-vocab N` is one of three arms and this layer owns the seams:
+`llama_mtp_draft_vocab` (`src/llama-model.h`, defined where it is first used — `0000` no longer declares a placeholder),
+`llama_context_params.mtp_draft_vocab`, `llama_cparams.mtp_draft_vocab`, `llama_context::mtp_draft`, the
+`llm_graph_params`/`llm_graph_context` `mtp_draft` pointer (compared on graph reuse, so a probe graph and a real graph
+never share a cached layout), the per-model `mtp_draft_mutex`/`mtp_draft_cache`, and the two graph sites that scatter a
+subset into a full-vocabulary `-inf` row (`qwen4exp.cpp`, `gemma4-assistant.cpp`).  **The context ctor is where the
+precedence is decided and where the census line is printed** — one `-lv 4` line per MTP draft context naming the arm
+that ran (runtime subset / `d2t` trim / full vocabulary) plus a warning naming the fallback when a request is declined.
+That line is the only oracle for the arm: the target verifies either way, so two arms can read identical text.
+
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*
 
@@ -1342,6 +1353,21 @@ the MTP target's h-rows default to the host readback — the device path is opt-
 vocabulary subset **retired from this block on 2026-12-07** (`DECISIONS.md` D207): he also sent it upstream, upstream
 picked it up as `04b24aa53` (#29143), and the delivery now carries upstream's data-driven `d2t` form instead of a
 runtime `--spec-draft-mtp-vocab` cutoff.  `CONTRIBUTORS.md` keeps his row.
+
+**r447 — the subset BUILDER, the `common` wiring and the two qwen35 MTP graphs (`DECISIONS.md` D207 AMENDED).**
+`llama_model::mtp_draft_vocab_get` copies the selected LM-head rows verbatim (in the head's own quant type, so a logit is
+the same number the full head would produce) into a shared, immutable `llama_mtp_draft_vocab`, keyed
+`(n_keep, buffer type)` and held by weak_ptr so contexts that ask for the same `N` share one copy.  Two selection paths:
+the plain one (rows `t < N` plus every CONTROL/USER_DEFINED token, guarded by the whole-vocabulary BPE merge-order
+check) and, since r447, the **`d2t`-mapped** one — on a file that carries the table the head is ALREADY trimmed and row
+*i* is draft token `d2t[i]`, so the subset is the first `N` DRAFT rows and its scatter ids are the mapped token ids
+(read back once at context creation; the merge-order guard is applied to the mapped ids, and a non-monotonic table
+declines to the `d2t` path).  `common/speculative.cpp` copies the request onto the MTP draft context only, and the
+qwen35/qwen35moe MTP graphs pick ONE scatter per graph: the delivery's when the subset's `src` is the head they score
+with, otherwise upstream's `d2t` scatter (its assert on the loaded head is upstream's and stays).  The unit test
+(`tests/test-mtp-draft-vocab.cpp`, per-context and concurrent creation) lives HERE with its feature and brings its
+`tests/CMakeLists.txt` entry; `FILE-SET-RETIREMENTS.tsv` records the move from the old add-in-`0000`/delete-in-`0013`
+form.
 
 ### `0014` — F6 · the streamed KV
 *+6906 / −82 · 42 files · absorbed r382 14 (39 %), 12 (22 %)*
@@ -1432,6 +1458,13 @@ edge the closure register used to allow, now carried by R2(c)).
 **Credit** @briansp2020 (the attendance pool's stale-KV drop, the `-of` tag layer), @mjohanning99 (the S2 exact top-k
 fast path now reproduces a penalty), @martino2k6 (issue #400: the `uses_dft()` omission and its `target_layers` twin,
 plus the dead-`-md` decode repro that localised `need_n_rs_seq()`).
+
+**r447 — this block no longer retires the MTP draft vocab.**  The D207 retirement deleted `common/common.h`'s
+`mtp_vocab` field and the `llama-graph.cpp` `mtp_draft` initialiser here (the re-cut had spread the retirement over the
+last block that touched each file); both stay, and the fit-path assignment
+(`cparams_dft.mtp_draft_vocab = params.speculative.draft.mtp_vocab`, so `--fit` charges the subset) is this block's
+`common/common.cpp` line.  A block that deletes a line another block adds is what the first cut of this re-cut read
+like — do not reintroduce it.
 
 ### `0015` — F6 · the UMA GTT expert store
 *+919 / −0 · 5 files · absorbed r382 15 (13 %), 09 (5 %)*
@@ -1544,6 +1577,12 @@ IQ3_S + external shared MTP head shape keeps plain == `draft-mtp` (`176 chars sh
 
 **r441 (PR #437, register @briansp2020): two alloc-dep registrations for the folds above.**  `graph_optimize`'s fusion alloc-dep loop (this block) gains the shared-expert gate's `add_alloc_deps(i, k)` (its `y` / `x` / `r` are read by the combine that replaces its ADD) and the merged `ssm_beta_alpha`'s `add_alloc_deps(i, i + 7)` (the launch reads `y` while it writes the MUL and the SIGMOID outputs).  Both call matchers a LOWER block defines (`ggml_cuda_hc_shexp_fold_pattern`, `ggml_cuda_gate_beta_merged_pattern`), so the closure property holds; the hunks land here because this block owns the loop.  `INVARIANTS.md` r441.
 
+**r447 — this block carries NO MTP-draft-vocab deletions.**  It is the server-admission layer; the D207 retirement
+used to delete the whole subset mechanism from `include/llama.h`, `src/llama-context.{h,cpp}`, `src/llama-cparams.h`,
+`src/llama-model.cpp`, `common/common.cpp` and `src/models/qwen4exp.cpp` here, which made the series read
+add-then-delete (and left rungs `0012`-`0015` without the type they referenced).  `DECISIONS.md` D207 is AMENDED —
+both forms ship — so the deletions are gone and this block is server-admission only.
+
 ### `0017` — F6/F7 · the CLI/args surface and the catalogues
 *+791 / −7 · 16 files · absorbed r382 12 (6 %), 03 (8 %)*
 
@@ -1579,6 +1618,12 @@ a WARN.  `WORKLOG.md` 261204.017.
 
 **Credit** @briansp2020 (the `-of`/`--optional-features` tag layer); @mjohanning99 and @kapitalmouse (the `env`
 preset option end to end, issue #422).
+
+**r447 — the `--spec-draft-mtp-vocab` option returns (`DECISIONS.md` D207 AMENDED).**  The row is cloned from the
+archived r101 form (`archive/work/spec-draft-mtp-vocab/0005-…`, which is where the `LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB`
+spelling comes from) and sits beside `--spec-draft-n-max`, its documented pairing (`n_max <= 7`).  The generated docs
+(`tools/{cli,completion,server}/README.md`) are regenerated in this block — the option surface is this layer's, and the
+regeneration is never folded into the temporary `0300`.
 
 ### `0301` — RETIRED at r444, the Qwen4 model family
 *was +462 / −17 in 9 files · upstream PR #33626 (squashed upstream as `74e7f4465`)*

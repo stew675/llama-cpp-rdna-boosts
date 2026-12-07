@@ -16,6 +16,70 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.009 (r447, `DECISIONS.md` D207 AMENDED) -- the delivery's `--spec-draft-mtp-vocab` re-lands BESIDE upstream's `d2t` trim with a three-way precedence, and the series loses its add-then-delete churn
+
+**The ruling.**  D207 retired the delivery's runtime subset on the premise that upstream's data-driven `d2t` table
+subsumes it.  It does not: `d2t` needs the file to ship a trimmed head plus the table (and **no GGUF on this box carries
+one**, so that arm is inert here), while the flag is a runtime cutoff that works on any file.  The maintainer's decision
+(2026-12-07, r447): **both ship, the explicit flag wins, `d2t` is the default on a file that carries it, full vocabulary
+otherwise** -- and one graph never runs two scatters.  D207 is AMENDED (the row keeps the retirement's reasoning as the
+record of what was decided at HOP-10 and why it changed).
+
+**The series, cleaned.**  The retirement had been spread over `0014` and `0016` (the re-cut attributed each deletion to
+the last block that touched the file), which read as add-then-delete and left rungs `0012`-`0015` without the type they
+referenced.  Now: `0000` no longer declares an empty `struct llama_mtp_draft_vocab { };`; `0012` defines the real type
+and owns the seams (params, context field, graph params/context pointer, mutex+cache, the ctor **precedence and
+census**, the qwen4exp and gemma4-assistant scatters); `0013` owns the subset builder, the `common/speculative.cpp`
+wiring, the qwen35/qwen35moe graph precedence and the restored `tests/test-mtp-draft-vocab.cpp` (+ its CMakeLists entry
+-- the test now lives with its feature instead of being added in `0000` and deleted in `0013`); `0014` keeps the
+`common/common.h` field, the `llama-graph.cpp` initialiser and the `--fit` assignment; `0016` carries **no** MTP-vocab
+deletion; `0017` adds the option row (env alias `LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB`) and the regenerated docs.
+`grep mtp_draft|mtp_vocab patches/` now reads **0 deletions** across the whole series.
+
+**The genuinely new piece: a runtime subset of an already-`d2t`-trimmed head.**  On such a file head row *i* is draft
+token `d2t[i]`, so the subset is the first `N` DRAFT rows, its scatter ids are the **mapped** token ids (a `<= n_vocab_out`
+readback once at context creation -- no per-token cost, no new op), the merge-order guard runs on the mapped ids, and the
+trade-off inequality becomes `N * n_devices < d2t->ne[0]`.  A file whose MTP block carries its own
+`nextn.shared_head_head` is still declined, with the census naming the `d2t` fallback (`INVARIANTS.md` r447 item 4).
+
+**The `d2t` fixture (arms A/B were unreachable otherwise).**  `wip/spec-draft-mtp-vocab-relaunch/make-d2t-fixture.py`
+builds an MTP-ONLY draft GGUF from the stock 4B (metadata verbatim, the whole NextN layer, `token_embd`, `output_norm`)
+plus a trimmed `output.weight` (65536 rows of `token_embd` starting at row 1000) and a `d2t` I64 table naming that
+mapping -- deliberately **not** the identity, so a consumer that scatters with the ROW index instead of the mapped id
+lands every logit on the wrong token.  Fixture: `~/.cache/rdna-boosts/fixtures/qwen35-4b-d2t.gguf`.  It must be
+MTP-only because upstream applies the trim only when `nextn_flags().trunk != 0` (a full file's `output` is the TARGET
+graph's head too).  Used as `-md <fixture> --spec-type draft-mtp` with the stock 4B as target.
+
+**Acceptance matrix** (build of the folded set at tree `1262468c`; text arms take NO `-lv`, census arms `-lv 4`).
+
+| arm | file / flag | verdict |
+|---|---|---|
+| A | `d2t` fixture, no flag | **PASS** -- census `mtp_draft_vocab: d2t draft-vocab trim (draft_vocab_size = 65536)` (no `result_output_mtp_vocab` node), draft acceptance **0.14894**, text `b065f37593b3` == the plain arm on the same fixture.  Needs `-sm layer`/one device: under `-sm tensor` upstream's own 3-D `d2t` scatter aborts in the meta backend (`INVARIANTS.md` r447 item 6, reported, not caused here) |
+| B | `d2t` fixture, `--spec-draft-mtp-vocab 32768` | **PASS** -- census `runtime subset of 32768 rows, mapped through the file's d2t table`, draft acceptance **0.09259** (the mapping is the oracle: a row-index scatter reads ~0), text `b065f37593b3` == plain.  Also runs under `-sm tensor` with the **same** acceptance, where arm A cannot |
+| B-control | same file, `N = 131072` (> the trimmed head's rows) | **PASS** -- `declined; using the file's d2t draft-vocab trim` and the acceptance returns to arm A's **0.14894** exactly (same `-n`), i.e. the documented fallback order |
+| C | Qwen3.5-4B (no `d2t`), `--spec-draft-mtp-vocab 98304 --spec-draft-n-max 7` | **PASS** -- census `runtime subset of 98337 rows` (98304 + 33 control ids), acceptance **0.86667**, and `--spec-type none` == `draft-mtp` **byte-identical** (`b065f37593b3`) |
+| D | same file, no flag | **PASS** -- census `full vocabulary (no subset requested, no d2t)`; the default path's text is `1c5d32ac537d` on the coherence arm, byte-identical to tree `3f0c644c` |
+
+`tests/test-mtp-draft-vocab` (restored) **PASS** on the 4B: 42 checks, `-inf` exactly outside each context's subset and
+finite logits identical to the full head (max |diff| **0**), contexts with different `N` and a concurrent-creation arm.
+
+**Cut.**  `make-patches.sh` -> fresh apply at `8e821c729` -> deterministic tip **`e87002da4`**, tree **`1262468c`**;
+both optional artifacts still apply **strictly** with unmoved sha256, producing trees re-anchored (`0100` `fa552ca6`,
+`0101` `a4d48fcc`, cumulative `1380282c`).  `validate-set` PASS (0 unexplained in the rung file-set check after
+the D207 rows were replaced by three *move* rows for the test file, credit 0 debt, closure/syntax at parity),
+`check-gen-docs`, `check-credit`, `check-rung-file-sets` green; coherence `1c5d32ac537d`, `gate-prefill-logits`
+0.000000 / 100.000 %, `gate-spec-purity` PASS (plain == draft-mtp on q8_0 **and** bf16, 3-device `-sm tensor`, every axis plus the
+width-purity arms at maxdiff 0), gate 47 PASS on the cumulative optional tree `1380282c`, and `check-offline-tests`
+back to its pre-existing verdict: the delivery's own tests green, four arms exempt (packages this box lacks) and ONE
+red = `TODO` #414.  **Not re-run on this tree:** the FA matrix and the cross-arch text arms ran on the `#453` tree
+(`3f0c644c`, recorded there) -- this change only adds a graph branch an MTP draft context reaches, so a plain arm's
+graph is byte-identical, but the release owes both on the final tree.
+
+**Owed / open.**  Nothing is tagged, pushed to the fork or published -- the release stop stands.  Two items for the
+maintainer: (a) upstream's `d2t` scatter aborts on this delivery's `-sm tensor` split (pre-existing, no `d2t` file on
+the box had reached it); (b) a `d2t` file whose MTP block has its own `nextn.shared_head_head` would need the subset
+built from that head -- declined today, and the census says so.
+
 ## 261207.008 (`TODO` #453 CLOSED, `INVARIANTS.md` r446) -- the graph RESTORE: a captured graph's replay identity did not compare a SOURCE's TYPE, so two types with the same block geometry replayed each other's dequantisation (NaN / ERR ~0.5 in `-o MUL_MAT_ID` with graphs ON)
 
 **The defect, measured.**  `test-backend-ops -o MUL_MAT_ID` reads **1504/1506 with graphs ON** and 1506/1506 with

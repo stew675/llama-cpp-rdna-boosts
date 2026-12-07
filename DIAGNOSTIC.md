@@ -145,6 +145,14 @@ already named its own cause.  Two decisions are worth knowing when reading it:
 
 ---
 
+
+*`--spec-draft-mtp-vocab`'s arm census lives at `-lv 4`: one line per MTP draft context, and it is the ONLY
+oracle for which of the three arms ran (`mtp_draft_vocab = N (runtime subset of R rows[, mapped through the
+file's d2t table])` / `mtp_draft_vocab: d2t draft-vocab trim (draft_vocab_size = D)` / `mtp_draft_vocab: full
+vocabulary (no subset requested, no d2t)`), plus the two fallback warnings (`... declined; using the file's
+d2t draft-vocab trim` / `... declined; drafting over the full vocabulary`).  Two arms can produce IDENTICAL
+text — the target verifies either way — so a text hash cannot tell them apart.  `ENVIRONMENT.md` §3.*
+
 ## 3. MTP / speculative decoding
 
 | variable | default | class | what it does |
