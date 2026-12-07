@@ -134,9 +134,10 @@ PARALLEL**, 9B 1-GPU must read `aa6691ba9089`).
 
 | | |
 |---|---|
-| `~/llama.cpp` branch | **`rebase-261206/set`** at `7f21fda46` (tree `e5fa872a`), working tree **clean**, no cherry-pick / merge / `hop-range` |
+| `~/llama.cpp` branch | **`rebase-261206/set`** at `8b7c9637b` (tree `e5fa872a`), working tree **clean**, no cherry-pick / merge / `hop-range` |
 | other branches | `rebase-261206/up` (`c59af87cb`), `rebase-261206/carry` (`c63741289`, tree `e5fa872a`), **`rebase-261206/det`** (`dcbe46b7a` = the deterministic `apply-all` chain, fetched from a fresh clone, so `release.json.tip` resolves here), `opt-0100-r444`, `opt-0101-r444`, `opt-all-r444`, `r443-chain`/`r443-src`/`r443-opt*` |
-| build | `~/llama.cpp/build-rocm` = tree `e5fa872a` (`all`, ROCm 10.2.0-gfx120X); `~/llama-scratch/build-rocm-optional` = the cumulative optional tree `1e4ea5ae` (gate 47) |
+| build | `~/llama.cpp/build-rocm` = tree `e5fa872a` (`all`, ROCm 10.2.0-gfx120X, warm); `~/llama-scratch/build-rocm-optional` = the cumulative optional tree `1e4ea5ae` (gate 47); `~/llama-scratch/build-rocm-mixedkv` = the same tree with the mixed FA quant set (gate-mixed-kv's `--build`) |
+| remote boxes' state | `fingon`/`halo` are on `hop8-check` = `7f21fda46` (tree `e5fa872a`, **the same tree** as this cut; the working chain's ids moved with the re-placement rebases, the content did not) with `build-rocm` built at that tree |
 | delivery repo | cut `r444`, tree `e5fa872a`, tip `dcbe46b7a`, 19 default + 2 optional (uncommitted at the session end — see the git log) |
 | optional-tree evidence | `gate-optional-build` PASS (now also resolving the optional build's symbols) and `gate-mixed-kv` **12/12** on the cumulative tree `1e4ea5ae` (the gate builds its own quant set: `--build`) |
 | evidence on `e5fa872a` | `coherence`, `gate-prefill-logits`, `fa-opmatrix`, `gate-ple-conv`, `qwen4-load`, `check-gpu-faults` (HOP-8) + `validate-set`, `check-gen-docs`, `check-shlib-symbols`, `cross-arch-text` (the re-cut) `+ gate-optional-build` on the optional tree |
