@@ -228,7 +228,16 @@ between r443 and the hop.  `LEDGER.md` → *r443 gate debt* is the checklist.
 ## D205 · `7dca4a8da` (#33380, PLE conv simplification) is DECLINED: the delivery keeps its own graph
 
 **Status:** DECIDED — the maintainer's ruling, 2026-12-06 (this session).  The delivery's PLE conv graph
-stands; upstream's simplification is not carried, and its two files are kept as the delivery's.
+stands; upstream's simplification is not carried, and its two files are kept as the delivery's.  **The owed
+measurement was taken at r451 (`TODO` #445 closed, `WORKLOG.md` 261207.014): the DECLINE IS CONFIRMED.**  Three
+arms on tree `dd37bd234` (the delivery's fold / upstream's `im2col`+`MUL_MAT` graph restored from `8e821c729` /
+`GGML_CUDA_DISABLE_CONV_FUSION=1`), `llama-bench -p 512,2048 -n 64 -r 6`, 3 GPU `-sm tensor`, qwen4exp 35B-A3B
+Q8_0: `pp2048` **2849.50 / 2733.85 / 2848.00** and `tg64` **95.64 / 95.41 / 92.30** -- so upstream's form costs
+**4.2-4.7 % of prefill** (its `im2col` materialises a `[kern, n_tokens, hc_dim]` buffer and runs a K=4 matmul),
+the delivery's fold is at parity with the unfused chain at prefill and **+3.6 %** at decode (the saved launches,
+~120 per token at T=1), and a hybrid matcher is **not owed**: it would only fire on a graph this delivery does not
+build.  All three arms read the same text (`5ef7fabe32cc`), which is why the row demanded an op-level instrument.
+`benchmarks/2026-12-07-ple-conv-two-form-ab.md`.
 **Blocks:** `0007` (the PLE conv fold, r441) and `0010`/`0012` (the qwen4exp graph).  No block moves.
 **Upstream:** `7dca4a8da` (#33380), the whole commit: 2 files, 3 hunks.
 

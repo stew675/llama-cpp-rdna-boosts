@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.014 (`TODO` #445 CLOSED, `DECISIONS.md` D205 CONFIRMED BY MEASUREMENT, r451) -- the qwen4exp PLE conv, three arms at op level: the delivery's fold is at prefill parity with the unfused chain and +3.6 % at decode, while upstream's `im2col`+`MUL_MAT` form is a 4.2-4.7 % prefill LOSS
+
+**Why it was owed.**  D205 (the maintainer, 2026-12-06) kept the delivery's 4-tap PLE conv graph and declined
+upstream `7dca4a8da` (#33380)'s `im2col` + one `MUL_MAT` form, on the rule that dropping measured code because
+upstream reshaped its own is not on the table -- and then owed the measurement that the decline is right, because
+only the delivery's form had ever been measured.  All three forms are bit-identical in TEXT by construction, so a
+text hash cannot see this class: the oracle has to be op level.
+
+**The arms** (one build each, same long-lived source path; A2 is `8e821c729`'s PLE block -- graph **and** the 3-D
+`[kern,1,hc_dim]` weight -- restored into `src/models/qwen4exp.cpp` and reverted after): **A1** the delivery's fold
+(`PLE_CONV_DIRECT C=8192 T=512 H=9 K=4 dil=3` in the census), **A2** upstream's `im2col` + `MUL_MAT` + `permute`
+(no census line: the matcher cannot fire), **A3** the unfused reference (`GGML_CUDA_DISABLE_CONV_FUSION=1`).
+qwen4exp 35B-A3B Q8_0 (55.86 GiB), 3 GPU gfx1201 `-sm tensor`, `llama-bench -p 512,2048 -n 64 -r 6`,
+`ROCBLAS_USE_HIPBLASLT=0`.
+
+| arm | pp512 | pp2048 | tg64 |
+|---|---|---|---|
+| A1 delivery fold | **2881.70 ± 63.95** | **2849.50 ± 35.56** | **95.64 ± 1.89** |
+| A2 upstream `im2col`+`MUL_MAT` | 2752.76 ± 35.03 | 2733.85 ± 17.95 | 95.41 ± 1.66 |
+| A3 unfused | 2905.24 ± 39.45 | 2848.00 ± 16.45 | 92.30 ± 1.62 |
+
+**Verdict: keep the delivery's fold, adopt nothing, close the row.**  Upstream's form loses **4.2-4.7 %** of
+prefill (`pp2048` 2733.85 against 2849.50) because its `im2col` materialises a `[kern, n_tokens, hc_dim]` buffer
+and then runs a matmul whose reduction depth is `kern = 4`; the fold is **at parity** with the unfused chain at
+prefill (2849.50 vs 2848.00, i.e. inside the noise -- a 512-2048-token pass is 180-750 ms and the saved launches
+are a few µs each) and **+3.6 %** at decode (95.64 vs 92.30), where at T=1 the conv IS the launch count (~120
+per token for 9 hc layers).  The **hybrid matcher the row offered is not owed**: it would only fire on a graph
+this delivery does not build, so it is dead code by construction -- that is the difference between the two
+endpoints the row names, and the measurement is what says which one is real.
+Text oracle: all three arms read `5ef7fabe32cc` (60 chars, same prompt/seed, `-n 8`), and the census line is the
+non-vacuity check.  Record: `benchmarks/2026-12-07-ple-conv-two-form-ab.md`.
+
 ## 261207.013 (`TODO` #449 CLOSED, `INVARIANTS.md` r449) -- a `supports_op`/`offload_op`/`supports_buft` narrowing is a CAPABILITY change, so the ladder gains a MODEL-LOAD arm (docs only)
 
 **The gap it closes.**  HOP-6's upstream `3fcb10c06` (#33190) made both backends' `GGML_OP_SSM_CONV` probe reject

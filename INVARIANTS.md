@@ -3274,3 +3274,21 @@ is the narrative; the rules are these.
 3. **Where it lives.**  `AGENTS.md` -> *Pick the gate for what you changed* (the durable half: what a consumer and a
    future session read) and `wip/upstream-rebase-261206/PROCEDURE.md` §5.1 step 5b (the campaign half, for the next
    re-base).  A docs-only change owes no gate.
+
+## r451 (2026-12-07, `TODO` #445 closed, `DECISIONS.md` D205 confirmed) — upstream's `im2col`+`MUL_MAT` PLE conv is a 4.2-4.7 % PREFILL LOSS on the shape it serves: an im2col buffer plus a K=4 matmul is not cheaper than the delivery's fused elementwise fold
+
+1. **The numbers** (three arms, tree `dd37bd234`, qwen4exp 35B-A3B Q8_0, 3 GPU gfx1201 `-sm tensor`,
+   `llama-bench -p 512,2048 -n 64 -r 6`): the delivery's fold **2881.70 / 2849.50 / 95.64**, upstream's
+   `im2col`+`MUL_MAT` form **2752.76 / 2733.85 / 95.41**, the unfused 4-tap chain **2905.24 / 2848.00 / 92.30**
+   (`pp512` / `pp2048` / `tg64`).  So upstream's form costs **4.2-4.7 % of prefill**, the fold is at parity with
+   the unfused chain at prefill, and the fold is **+3.6 %** at decode.
+2. **The rule.**  A depthwise conv with `kern = 4` is NOT a matmul: `im2col` materialises a
+   `[kern, n_tokens, hc_dim]` buffer (at `C = 8192` that is the whole cost) and the GEMM's reduction depth is 4, so
+   the form pays a full-tensor copy to replace 4 muls.  The fused elementwise fold is the right shape, and at
+   T=1 the launch count is the whole op (~120 launches per token over 9 hc layers for `im2col`-free forms: 4
+   shifts + 4 muls + 3 adds + casts), which is why `im2col`+`MUL_MAT` (2 launches) sits with the fold at decode
+   and both beat the chain by ~3.6 %.
+3. **A hybrid matcher needs a graph that produces the shape.**  Extending `ple_conv_check` to the `im2col` form
+   would only fire on a graph this delivery does not build (D205 keeps the 4-tap chain), so it is dead code, not
+   an insurance policy.  Adopting upstream's graph instead is a measured prefill loss.  Both endpoints the row
+   named are therefore closed by one measurement, and nothing is dropped (`benchmarks/2026-12-07-ple-conv-two-form-ab.md`).
