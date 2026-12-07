@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.003 (HOP-11, CARRIED NOT CLOSED) -- the last 12 upstream commits land (tree `ab818602b`): 169 of 169 carried, D202's two engines kept apart, and the `id == -1` slot contract costs one moved-kernel fix; the REQUIRED re-cut was started and cleanly aborted
+
+**The hop.** `7258196bf..8e821c729` (12 commits, `HOP-PLAN.tsv` rows 158-169) onto `rebase-261206/carry` -> tip
+**`870d4521e`**, tree **`ab818602b`**.  9 of 12 applied silently; **3 resolved** -- #158 (`common/common.h`,
+`src/llama-context.cpp`), #164 (`tests/test-backend-ops.cpp`, pure union of both sides' appended cases), #167
+(6 files, 20 hunks: `ggml-cuda.cu`, `mmf.cu`, `mmid.cu` x13, `mmq.cu`, `mmvf.cu` x2, `mmvq.cu` x2).  #169 (HIP dpp)
+applied silently: `warp_prefix_inclusive_sum` is upstream's function untouched by the delivery, with the shfl loop kept
+as the non-HIP fallback, so the GDN/scan epilogues keep their addition order.  Guard **PASS** (7 709 / 1 167 / 12 /
+171 / 529, 0 LOST, 0 added -- the two shrunk columns are D207's retirement, present on both sides; the env column never
+moved because the retired name was an argument alias, not an `env` read).  T-3: 21 identical / 13 DIFFERS, **201 raw
+"missing" texts reduce to 0 unaccounted** (113 D207, 28 qwen4exp = D207 + D203, 22 the enumerated #167 re-expressions,
+the HOP-10 `!use_mmq_few &&`, HOP-9's `} else if`).  Coherence **`1c5d32ac537d`** on the final tree; prefill KLD
+**`0.000000` / 100 %**; `gate-gather-mask` **10/10** with **141 of 423 gathers** served by the delivery's bitmap (**D202's
+amendment proven ACTIVE**, not asserted); `MUL_MAT_ID` **1506/1506** on the direct arm; gen-docs; shlib **24/24**;
+cross-arch **`aa6691ba9089`** on gfx1100 + gfx1151; faults clean.  **`patches/` and `release.json` untouched.**
+
+**Findings, both new.**
+1. **A moved kernel is invisible to every name-based check (T-30, second instance).**  `d27064223` gives `MUL_MAT_ID`
+   the skipped-slot contract (`id == -1` -> a zero row) in `mul_mat_vec_q_moe`; block `0006` had MOVED that kernel to
+   `mmvq-moe.cu`, so the union left the delivery's copy reading `channel_x = (uint32_t) id` and indexing the expert
+   table at `0xFFFFFFFF` -- a **GPU memory fault**, caught by `test-backend-ops -o MUL_MAT_ID` (the hop's own oracle,
+   and the reason a `mul_mat_id` op matrix is now a hop arm).  Fixed at `870d4521e` (the guard zeroes the slot's dst
+   rows and returns; the delivery's fused cascade never emits `-1`).
+2. **Two shapes fail ONLY under the multi-token verify-graph capture, and only after the skipped-slot cases have run**
+   (`q3_K,...m=65,n=3` reads NaN, `bf16,...m=512,n=4` reads ERR ~0.5).  Attributed, not assumed: `DISABLE_VERIFY_GRAPHS`
+   1506/1506, `DISABLE_GRAPHS` 1506/1506, and the same matrix **minus the `skip=1` cases with graphs ON** 1104/1104 --
+   so the trigger is those cases having RUN (upstream removed CUDA's exclusion, so they never had before), not the
+   hop's arithmetic, and the failing `skip=0` shape holds no `-1` at all.  `TODO` #453, `HANDOFF.md` §2.6.
+
+Also: an auto-merge added a DUPLICATE `llama_file::path()` overload (upstream's `const char *` beside the delivery's
+`const std::string &`); the build caught it and the union is one accessor (`5d6301bcb`).  And `mmid.cu`'s
+`expert_bounds[]` writer had used `gridDim.x` as a proxy for the expert count, which upstream's launch no longer makes
+true -> it reads `n_experts`, and the 512x10 RDNA fast path takes the skipped-slot rule itself (an extra bucket that
+sorts last, empty tiles, dst zeroing).
+
+**The re-cut: STARTED and CLEANLY ABORTED.**  `rebase-261206/set` was built from `rebase-261206/up` via
+`apply-all.sh`; block `0000` conflicts in `src/models/qwen4exp.cpp`, `tests/test-backend-ops.cpp` and
+`tools/server/server-context.cpp`, and the T-75 rung derivation reverse-applies `0300`..`0013` cleanly for
+`qwen4exp.cpp` and then **conflicts at `0012`** -- in `h_state`/grouped-RMS, the `mtp_concat` region and the retired
+draft-vocab branch, i.e. exactly the hunks **D203 (verbatim)** and **D207 (retirement)** deleted from the carry chain.
+A block patch that still carries a retired arm is the fold-in this re-cut exists to perform, and forcing the merge at
+the end of a session would either restore a retired arm or misattribute a D203 change into the wrong layer (T-63).  So
+the `git am` was aborted, `rebase-261206/set` deleted, `~/llama.cpp` left clean on the carry branch, and the re-cut
+handed over as the next session's whole job (`TODO` #452, `HANDOFF.md` §3: the entry point, the per-hunk rule and the
+full fold-in table).  **This is HOP-8's precedent: CARRIED, NOT CLOSED.**
+
+**Decided / owed.**  **D208** (the delivery's own `MUL_MAT_ID` consumers -- the two-dst pair fusion and the MMB routed
+path -- pass no dst to the compaction helper, so no zeroing blocks, documented with its re-entry condition).
+`TODO` #452 (the re-cut) and #453 (the graph-capture finding) opened; #451 stays (D207's rows are owed at the re-cut).
+Not run on this tree, owed by the re-cut's whole-release ladder: `FLASH_ATTN_EXT` / `F8 MUL_MAT` / `ADD_ID` matrices (a
+run was killed by a concurrent rebuild of the same build dir), `gate-host-pool.sh`, the MTP four-axis protocol,
+`check-offline-tests.sh`, `gate-gdn-epi.sh`.  Recorded evidence for the arms that DID run:
+`scripts/gate-evidence.sh show --tree ab818602b`.
+
 ## 261207.002 (HOP-10, D203 CLOSED, D207, `TODO` #451) -- 20 more upstream commits (tree `77b04eb8`); the D203 question is MEASURED and both qwen4exp changes are adopted, and the delivery's `--spec-draft-mtp-vocab` RETIRES in favour of upstream's `d2t` table
 
 **The hop.** `230c2d5d6..7258196bf` (20 commits, `HOP-PLAN.tsv` rows 138-157) onto `rebase-261206/carry` =

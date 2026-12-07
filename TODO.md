@@ -73,6 +73,8 @@ left in this file.  The r236 re-base
 
 | **450** | `gate-prefill-fairness.sh`'s HARD **`share split`** check is INTERMITTENT and reads a FALSE 10/13 (worst ratio 129.00) on a CORRECT max-min split: the check counts a TAIL step -- one where a prompt's share is capped by the tokens it has LEFT (4 vs 516 after slot 0 finishes a step early) -- as an UNEVEN step, so a pass whose pair ends out of lockstep scores 10/13 = 77 % against the >= 80 % floor while every co-batched step in it is a clean 1024/1024 | gate / criterion (delivery, r373 contributor PR #376) | **OPEN** -- recorded (not rowed) once before: `archive/worklog/WORKLOG-20261128.md` (the r377 session) saw **the same numbers** (10/13, worst 129.00) and reproduced them on the **r376 control build**, so it predates r377; it then vanished from the forward list because it was left as prose only.  Re-found at HOP-9 of `wip/upstream-rebase-261206/` (`WORKLOG.md` 261207.001) and now rowed.  **Measured mechanism** (`-lv 5` census, 2026-12-07): the failing mode's FIRST step prints `id0 budget=2048` -- one request arrived one whole 2048-token window before the other, so the pair never re-syncs and the tail splits 917/1131, 516/1532, 4/516; the passing mode starts with two 1024/1024 steps and its tail is 4/4.  **Both trees flip, at the SAME rate**: HOP-9 tree **4 FAIL / 9** full-gate runs, HOP-8 tree (`c63741289`, built in `~/llama-scratch/build-rocm`) **3 FAIL / 8**, plus 1 FAIL / 1 PASS of a standalone `share` probe on each -- ~40 % on either tree, so it is not attributable to a hop and not a property of the code under test.  Two candidate fixes, the maintainer's call because this is a release gate that pins r373/PR #376: (a) **not-count a capped step** -- a step where `added < budget` for a slot is the max-min doing its job, so judge only the steps where both prompts still have >= their share left; (b) **close the arrival race** in `measure_share` -- start both requests behind a first-step barrier (the interaction arms already carry the "placement + arrival-alignment step" idea), or discard a leading single-slot step and repeat until both prompts start together.  Re-entry: the gate 10/10 PASS over 10 consecutive runs on this box, with the tail-step rule (a) proven by a `FAIR=0` control that must still fail |
 | **451** | the **HOP-11 re-cut owes the retirement's bookkeeping** for D207 (`--spec-draft-mtp-vocab` removed at HOP-10): `patches/FILE-SET-RETIREMENTS.tsv` rows for the CLI option, `LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB` and `tests/test-mtp-draft-vocab.cpp`, and the `preserve.py` surface reads **12 CLI options / 528 env vars** after it (from 13 / 529) -- a `--accept` per name or a decision row, or the next guard run reports LOST | process / record (delivery) | **OPEN** -- the code retired on the carry chain (`492e9d617`), the block set still carries it until the final re-cut.  Do not fold it into a hop that is not the re-cut (`AGENTS.md` -> block rules) |
+| **452** | the **HOP-11 re-cut** (`PROCEDURE.md` §6) is CARRIED but NOT RUN: the 12 final upstream commits are on `rebase-261206/carry` (tree `ab818602b`, HOP-11 closed as a carry), and `patches/` + `release.json` still describe the r444 set at base `c59af87cb`.  The re-cut at base `8e821c729` owes: the 19 blocks replayed with the CARRY TREE as the oracle, the D203/D207/HOP-9/HOP-10 carry-chain fold-ins (HANDOFF §3's table), `patches/FILE-SET-RETIREMENTS.tsv` rows + the `--accept`s for D207's retired surface (this row's sibling #451), then `make-patches` / `make-release` / `validate-set` / `check-rung-file-sets` / `check-credit` / `check-gen-docs` / `check-shlib-symbols` / gate 47 / both optional artifacts re-cut + `gate-mixed-kv`, and the acceptance test is `set^{tree} == carry^{tree}` | process / re-cut (delivery) | **OPEN -- STARTED and cleanly ABORTED** 2026-12-07 (`git am --abort`, no half-merge left; `rebase-261206/set` deleted).  Entry point and the first real findings are in `wip/upstream-rebase-261206/HANDOFF.md` §3 and `LEDGER.md` -> HOP-11 -> *The re-cut: where it stopped*: block `0000` conflicts in `src/models/qwen4exp.cpp`, `tests/test-backend-ops.cpp` and `tools/server/server-context.cpp`, and the T-75 rung derivation for `qwen4exp.cpp` conflicts at block `0012` because D203 (verbatim) and D207 (the retired draft-vocab branch) removed the very hunks that patch carries -- i.e. the block patch must be RE-CUT to drop them, which is the fold-in the re-cut exists to do.  Do not hand-merge that region: enumerate per hunk (T-63) |
+| **453** | `test-backend-ops -o MUL_MAT_ID` on the delivery's build fails TWO shapes **only when the multi-token verify-graph capture is armed**: `q3_K,n_mats=37,n_used=2,m=65,n=3` (NaN in the dev result) and `bf16,n_mats=8,n_used=1,m=512,n=4` (ERR ~0.5), both after upstream's skipped-slot (`id == -1`) cases have run in the same process | correctness / graph capture (delivery) | **OPEN -- attributed to a PRE-EXISTING graph-capture condition that the hop only made REACHABLE.**  Measured 2026-12-07 at tree `ab818602b`: the same 1506-case matrix reads **1506/1506 with `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1`** (only 1-token graphs captured) and **1506/1506 with `GGML_CUDA_DISABLE_GRAPHS=1`**, and the same matrix minus the `skip=1` cases reads **1104/1104 with graphs ON** -- so the trigger is the skipped-slot cases having RUN, not the kernel arithmetic of any case (the `skip=0` shape fails too once the skip cases precede it, and every arm filtered to its own type passes).  Before the hop the `skip=1` cases were `not supported` for CUDA (upstream `d27064223` removed that exclusion), so this state was never reachable.  `capturing graph (n_tokens=3)` is the last trace line before the NaN.  The previous tree cannot be compared on these cases (its kernels faulted on an `id == -1` -- the defect #167 fixes, `870d4521e`), so the classification rests on the three arms above.  Re-entry: reproduce with `GGML_CUDA_GRAPH_TRACE=1` and instrument the replay identity (`ggml_cuda_graph_props_match`) at the transition, then fix in the graph-capture path, not in a kernel.  Until then the matrix is graded on the direct arm and the capture arm is REPORTED |
 ## Handle numbering
 
 **`#400` is CLOSED (r383, 2026-11-29), issued and closed in the same re-cut**: the writer-driven attendance pool
@@ -522,6 +524,50 @@ paid that cost again.  Decide the whole set of Dockerfile knobs **before** start
 flight, finish it rather than editing under it: measure, then change once.  (A `patches/` change such as the
 `GGML_CUDA_FA_QUANTS` narrowing in `#411` is not even an option mid-release -- it is a re-cut, which is why it landed
 at r401, the first moment the tree was not being shipped.)
+
+### #452 — the HOP-11 re-cut (CARRIED, NOT RUN): base `8e821c729`, the fold-in table, and where the derivation stopped
+
+**What is owed.** `patches/` and `release.json` describe the r444 set at base `c59af87cb`; the campaign's carry chain is
+at the snapshot tip `8e821c729` with tree `ab818602b`.  The re-cut replays the 19 blocks onto `8e821c729` and its
+acceptance test is **tree equality** (`set^{tree} == carry^{tree}`), not a reading (`PROCEDURE.md` §6, `TRAPS.md` T-25).
+
+**Entry point.** `cd ~/llama.cpp && git checkout --detach rebase-261206/up && git branch -D rebase-261206/set` (a stale
+one blocks `apply-all.sh`), then `RDNA_BRANCH=rebase-261206/set bash scripts/apply-all.sh ~/llama.cpp
+~/llama-cpp-rdna-boosts`.  `apply-all.sh`'s own tree check compares against `release.json.tree` (still r444's), so
+mid-re-cut it applies and exits 1 — build the chain with `git am` and check the tree by hand.
+
+**Where it stopped (2026-12-07, cleanly aborted).** Block `0000` conflicts in `src/models/qwen4exp.cpp`,
+`tests/test-backend-ops.cpp`, `tools/server/server-context.cpp`.  The T-75 rung derivation (`git checkout
+rebase-261206/carry -- <file>`, `git add`, then `git apply -R --3way --include=<file> patches/<later>.patch`
+descending) reverse-applies blocks `0300`..`0013` cleanly for `qwen4exp.cpp` and then **conflicts at `0012`**, because
+D203 (verbatim adoption) and D207 (the retired draft-vocab branch) removed the exact hunks that patch carries: the
+h_state/grouped-RMS fragments, the cb-labelled `mtp_concat` form and the four graph sites no longer exist.  That is not
+a merge to force — it is the fold-in the re-cut exists to do, and the block patch is what must change.
+
+**Per-hunk rule (T-63).** Ours = the current union; base = the block's post-image; theirs = its pre-image.  A region
+whose base is a delivery fragment that a later decision dropped resolves to **ours** (the block contributes nothing
+there, and the patch loses that hunk), *except* where the surviving form belongs to a lower numbered block by layer
+(`archive/work/patch-restructure/LAYER-MAP.md` §7) — then the delta must be moved down by hand and the file re-derived.
+
+### #453 — two MUL_MAT_ID shapes fail ONLY under the multi-token verify-graph capture, after the skipped-slot cases have run
+
+**Reproduce.** `HIP_VISIBLE_DEVICES=0 llama.cpp/build-rocm/bin/test-backend-ops -o MUL_MAT_ID` at tree `ab818602b`:
+`q3_K,n_mats=37,n_used=2,b=0,m=65,n=3` reads `NaN` in the developer result and `bf16,n_mats=8,n_used=1,m=512,n=4` reads
+`ERR ~0.5`; both are preceded by `capturing graph (n_tokens=3)` with `GGML_CUDA_GRAPH_TRACE=1`.
+
+**The three arms that classify it.** `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1` → 1506/1506; `GGML_CUDA_DISABLE_GRAPHS=1` →
+1506/1506; the full matrix with the `skip=1` cases filtered out (`-p "^(?!.*skip=1).*$"`) → 1104/1104 **with graphs on**.
+So the trigger is the skipped-slot cases having executed in the same process (they were `not supported` for CUDA until
+`d27064223` removed the exclusion), not any case's arithmetic — and the `skip=0` `q3_K` shape fails too once they
+precede it.  Every arm filtered to its own `type_a` passes.
+
+**Why it is not this hop's kernel work.** The delivery's kernels are correct in every direct launch (`DISABLE_GRAPHS`
+arm), the failing `skip=0` case contains no `-1` id at all, and the guards added for #167 only touch a slot whose id is
+negative.  The previous tree cannot be compared on these cases because its kernels fault on `id == -1` — that is the
+defect `870d4521e` fixes.
+
+**Next step.** Instrument `ggml_cuda_graph_props_match` / the `uid` shortcut at the transition and fix it in the
+capture path.  Until then `MUL_MAT_ID` is graded on its direct arm and the capture arm is REPORTED.
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 

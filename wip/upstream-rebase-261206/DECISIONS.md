@@ -322,3 +322,29 @@ which is why the retirement is a decision and not a merge.
 **Owed to the HOP-11 re-cut:** the `FILE-SET-RETIREMENTS.tsv` rows (the CLI option, the env var, the test file) and
 the block-note/doc regeneration that goes with them.  A carry-chain fix also added a guard so the two can never
 mis-map (it is subsumed by this retirement, and its message stays in the history for the reasoning).
+
+## D208 · the delivery's OWN `MUL_MAT_ID` consumers pass NO dst to the compaction helper
+
+**Status:** DECIDED — recorded at HOP-11, 2026-12-07 (it is the resolution of a Q2, not a maintainer's ruling; the
+maintainer is asked to confirm it in the HOP-11 report).
+**Depends on:** `d27064223` (#33618, carried at HOP-11) which gives `MUL_MAT_ID` the skipped-slot contract: an `id` of
+`-1` yields a zero row, and `mm_ids_helper` zeroes those rows in extra blocks that write the op's `dst`.
+
+**The situation.**  Two of the delivery's own `MUL_MAT_ID` consumers call the delivery's compaction helper
+(`ggml_cuda_launch_mm_ids_helper`) without owning the op's `dst`:
+
+| consumer | why `dst` is not its to write |
+|---|---|
+| the two-dst pair fusion (`mmq.cu`, `ggml_cuda_mul_mat_q_pair`) | one compaction feeds TWO output tensors (gate and up); upstream's zeroing would cover one of them |
+| the MMB routed path (`mmb.cu`, `ggml_cuda_mul_mat_id_mmb`) | it writes its own per-expert sorted block output, not the op's `dst` row layout |
+
+**Decision.**  `dst == nullptr` is a legal argument meaning "this call does not own the op's dst": the helper then
+launches **no zeroing blocks** (`nblocks_zero = 0`, so the grid is exactly `n_experts + 1` and the `-1` bucket's
+separate block still runs) and the kernel skips the zeroing section.  Both call sites pass `nullptr` with a comment
+saying so.
+
+**Why this is safe, and its re-entry condition.**  No graph in this tree emits an id of `-1` (checked with a grep of
+`src/`: nothing fills an id row with `-1`; upstream's sentinel reaches a backend from `test-backend-ops` and from model
+families this delivery does not serve), and neither consumer can be selected from `test-backend-ops` (both are behind
+the delivery's own matchers).  **Re-entry:** the day a graph this delivery serves can emit `-1`, the pair fusion must
+zero *both* dsts and the MMB path must zero its own output — that is a fix in those two call sites, not a change here.

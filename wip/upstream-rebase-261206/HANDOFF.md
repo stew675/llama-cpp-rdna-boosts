@@ -7,173 +7,155 @@ file is stale — fix it before starting.
 
 ## 0. The one-line state
 
-**HOP-1 through HOP-10 are CLOSED.**  HOP-8's required re-cut is done (`patches/` + `release.json` describe the union
-tree at base `c59af87cb`, 19 default patches, tree `e5fa872a`, staged cut `r444`); HOP-9 carried 24 commits and HOP-10
-carried 20 more — **neither touched `patches/` or `release.json`**.  **`D203` is CLOSED on a measurement** (both
-qwen4exp changes adopted) and **`D207` RETIRED the delivery's `--spec-draft-mtp-vocab`** in favour of upstream's `d2t`
-table.  The delivery repo is updated as the climb proceeds; the **tag, the fork refresh and the container publish**
-wait for the end of the re-base.  The next hop is **HOP-11** (`7258196bf..8e821c729`, 12 commits) = the **REQUIRED
-final re-cut**, and it is the last one.
+**The CLIMB IS OVER: every one of the 169 upstream commits is on `rebase-261206/carry` (tip `870d4521e`, tree
+`ab818602b`), guard PASS, build green, coherence unchanged.**  **HOP-11 is CARRIED, NOT CLOSED** — its **REQUIRED
+final re-cut** was started and **cleanly aborted** (no half-merge left), because the block patches still carry the
+hunks D203/D207 deleted and the rung cannot be derived by subtraction alone.  **`patches/` and `release.json` still
+describe `r444`** (base `c59af87cb`, tree `e5fa872a`, 19 default patches).  **The next action is the re-cut and
+nothing else** (`TODO` #452).
 
 ---
 
-## 1. Where the climb is
+## 1. Where things are
 
 | | |
 |---|---|
-| **campaign** | `wip/upstream-rebase-261206/` — re-base onto the 2026-12-06 snapshot |
-| **the cut** | `r444` (2026-12-06, staged), base `c59af87cb` (tree `5938a94de3`), tip **`dcbe46b7a`** (the deterministic `apply-all` value), tree **`e5fa872a`** |
-| default set | **19 patches** = 18 official `0000`-`0017` + the temporary `0300`; `0301` **retired** (D201) |
-| optional artifacts | both re-cut on the r444 tree: `0100` sha `68fb919b2fe6…` tree `9a03eed7a1…`, `0101` sha `d4883da1b247…` tree `0932589633…`, cumulative `1e4ea5aef73c…` |
-| **last closed hop** | **HOP-10** — 20 commits carried + 3 carry fixes, tree `77b04eb8`, D203 measured/closed, D207 retirement, ladder green |
-| **hop in flight** | none |
-| **next action** | **HOP-11** (the FINAL, REQUIRED re-cut): `wip/upstream-rebase-261206/tools/hop.sh 7258196bf..8e821c729` (12 commits, rows 158-169), then `PROCEDURE.md` §6 — the re-cut — then the whole-release ladder |
-| **carry tip / tree** | **`2c7090679`** / **`38e4586f…`** (D203 adopted VERBATIM + the dead include D207 orphaned) |
-| **upstream anchor** | `rebase-261206/up` = **`7258196bf`**; the **snapshot tip is `8e821c729`** = HOP-11's last commit (re-check `git -C ~/llama.cpp rev-parse origin/master`; if it moved, do **not** chase it, T-42) |
-| **commits carried so far** | **157 of 169** (`HOP-PLAN.tsv` rows 1-157; the climb stands at `7258196bf`) — the remaining **12 are HOP-11** |
-| **coherence reference** | 4B Q8_0, 3 GPU `-sm tensor`, `--seed 42 --temp 0`, no `-lv` → **`sha=1c5d32ac537d`** (identical on 1 GPU; 9B Q8_0 1-GPU cross-arch = **`aa6691ba9089`**) — **no hop has moved it**, HOP-9 included |
+| **campaign** | `wip/upstream-rebase-261206/` — re-base onto the 2026-12-06 snapshot `8e821c729` |
+| **carry tip / tree** | **`870d4521e`** / **`ab818602b846f4c18f279747140b6833f518f44a`** (12 HOP-11 commits + 2 carry fixes) |
+| **upstream anchor** | `rebase-261206/up` = **`8e821c729`** (the snapshot tip — the climb is complete, nothing past it) |
+| **the cut** | `r444` (staged, NOT tagged): base `c59af87cb`, tree `e5fa872a`, deterministic tip `dcbe46b7a` = `release.json.tip` = `rebase-261206/det` |
+| blocks | 19 default = 18 official `0000`-`0017` + the temporary `0300`; 2 optional (`0100`, `0101`) |
+| **commits carried** | **169 of 169** |
+| **coherence reference** | 4B Q8_0, 3 GPU `-sm tensor`, `--seed 42 --temp 0`, no `-lv` → **`sha=1c5d32ac537d`** (unmoved through all 11 hops); 9B Q8_0 1-GPU cross-arch = **`aa6691ba9089`** |
+| **the guard's surface** | 7 709 / 1 167 / 12 / 171 / **529** (the 1 167 and 12 are D207's retirement, present on both sides; the env column never moved — the retired name was an argument alias, not an `env` read) |
+| delivery repo | this repo; the HOP-11 records are committed.  **Nothing tagged, nothing pushed outside this repo** (authorization stop) |
 
-> **`hop.sh`'s range is EXCLUSIVE of its first commit** (`git rev-list --reverse "$RANGE"`).  HOP-9's brief said
-> `a4e5552db..230c2d5d6` "the 24 commits, inclusive" — that range is **23** and silently omits #114.  The exact form
-> for a hop whose first commit is `F` and last is `L` is **`F~1..L`** (HOP-9 ran `c59af87cb..230c2d5d6` = 24, because
-> `a4e5552db~1 == c59af87cb`).  Always check with `git rev-list --count <range>` before carrying.
+**Branches in `~/llama.cpp`:** `rebase-261206/carry` (`870d4521e`), `rebase-261206/up` (`8e821c729`),
+`rebase-261206/det` (`dcbe46b7a`).  **`rebase-261206/set` is DELETED** (the aborted re-cut); `apply-all.sh` refuses if
+it exists, so create it fresh.
 
-**Policy: the gate ladder runs at the END OF EVERY HOP** (`PROCEDURE.md` §5.1, `DECISIONS.md` D204).  Every PASS is
-recorded against the TREE with `scripts/gate-evidence.sh record --tree <tree>`; `show --tree 0212e704` lists what
-HOP-9 owns.
+**Remote boxes:** `fingon` (gfx1100) / `halo` (gfx1151) are on **`hop11-check` = `5d6301bcb`** with `build-rocm` built
+there — one commit behind the carry (`870d4521e`, the `mmvq-moe` skipped-slot guard), which is unreachable on the dense
+9B arm they ran, so `aa6691ba9089` stands.  Re-bundle before trusting a **MoE** arm from them
+(`git bundle create /tmp/hop11.bundle HEAD --not 7258196bf`).
 
----
-
-## 2. What HOP-10 established (do not re-derive)
-
-1. **`D203` is CLOSED on a measurement**, not on a reading: upstream's qwen4exp form measures **+1.9 % decode** and
-   **acceptance 0.68930 vs 0.67071** at identical target text, so both of its changes are the shipped form
-   (`DECISIONS.md` D203 has the table and the exact arm).  The MTP four-axis protocol is green on it (R/P/C/K
-   acceptance 0.360/0.501/0.664/0.689; `draft-mtp` 132.9 vs `none` 95.4 t/s on prose; `none == draft-mtp`
-   byte-identical at `-n 200` **and** `-n 3000`).
-2. **`D207` retired the delivery's `--spec-draft-mtp-vocab`.**  Upstream's `d2t` table is what ships.  **No GGUF on
-   this box carries a `d2t` tensor**, so the trim capability is inert here — that was measured and accepted.  The
-   retirement removed a public header field, four graph sites, the option + env alias, a test and three generated
-   docs; `preserve.py`'s surface therefore reads **12 CLI options / 528 env vars** from now on, and **the HOP-11
-   re-cut owes the `FILE-SET-RETIREMENTS.tsv` rows + an `--accept` per name** (`TODO` #451).
-3. **A union can ADD a duplicate block** and no name-based check sees it (T-74 and `preserve.py` were green): my
-   first #139 pass appended upstream's second MTP load loop into `qwen4exp.cpp`, whose head is created INSIDE the
-   trunk loop.  The **build** caught it (`load_block` undeclared).  Read the enclosing function before pasting a hunk.
-4. **A union can also compile and then abort at model load**: upstream's whole-width MTP RMS assumes a flat
-   `[hc_dim, n_tokens]` residual and the delivery's `h_state` is 3-D, so the union needs `ggml_reshape_2d` first
-   (`3dc6cf975`).  `test-backend-ops` cannot see this class; only a real load can (`TODO` #449).
-5. **`-lv 4` on a text arm manufactures a phantom purity break** (the T-20 rule, paid again): `sched_graph_realloc`
-   lines land inside the generated span, so 3669 chars vs 2738 reads exactly like a divergence.
-6. **The dispatch union shape at `ggml-cuda.cu`**: upstream's `use_mmq_few` is declared **before** the delivery's
-   `ne11_mmvf` verify-band rule and ANDed into its `if`; the delivery's RDNA4/3_5 dense MMVQ band stays after it and
-   must not re-declare `use_mmq_few`.
+**Builds:** `~/llama.cpp/build-rocm` = the carry tree (warm, `all`); `~/llama-scratch/build-rocm` = the **HOP-10 tree
+`2c7090679`** with this hop's `tests/test-backend-ops.cpp` copied in — the attribution arm for `TODO` #453.
 
 ---
 
-## 3. This session's steps (HOP-11 — the final hop, then the REQUIRED re-cut)
+## 2. What HOP-11 established (do not re-derive)
+
+1. **D202's amendment is satisfied and needs no change.**  The delivery's CUDA expert cache is still the primary,
+   active engine: `gate-gather-mask.sh` reports **141 of 423 gathers served by the fine-grained bitmap** on a
+   host-expert shape after the hop.  Upstream's `llama_moe_cache` (`--moe-cache-mib`) stays dormant behind
+   `moe_cache_size == 0`.  #158's `upload_experts`/`flush_uploads` sit inside upstream's per-node staging body, which
+   the delivery replaced in an earlier re-base with a slot-map `copy()` consult — so they stay unreachable here, exactly
+   as `copy_experts` already was.  **No coupling, no shared residency policy** (`TRAPS.md` T-62).
+2. **A replacement kernel is invisible to every name-based check** (T-30, again).  Upstream's `d27064223` fixed
+   `mul_mat_vec_q_moe` in `mmvq.cu`; the delivery had **moved that kernel to `mmvq-moe.cu`** (block `0006`), so the
+   union left the delivery's copy indexing the expert table at `0xFFFFFFFF` for an `id == -1` — a **GPU memory fault**
+   in `test-backend-ops -o MUL_MAT_ID`, and the only reason the `mul_mat_id` op matrix is now a hop arm.  Fixed at
+   `870d4521e`.
+3. **An auto-merge can ADD a duplicate declaration and only the compiler sees it** (`TODO` #449's class, second
+   instance): #158 adds `const char * llama_file::path()` beside the delivery's `const std::string & path()`.  Build
+   caught it; union = one accessor (`5d6301bcb`).
+4. **`num_blocks` is not `n_experts` any more.**  `mmid.cu`'s `expert_bounds[]` writer used `gridDim.x` as a proxy for
+   the expert count; upstream's launch adds `n_experts + 1 + zeroing blocks`, so the proxy is wrong.  It now reads
+   `n_experts` — and the 512x10 RDNA fast path takes the skipped-slot rule too (an extra bucket that sorts LAST, empty
+   tiles, dst zeroing).
+5. **A newly REACHABLE case can fail a shape that was always fine** (`TODO` #453): with upstream's CUDA exclusion
+   removed, the skipped-slot cases now RUN, and after they have run **two `MUL_MAT_ID` shapes fail only under the
+   multi-token verify-graph capture** (`GGML_CUDA_DISABLE_VERIFY_GRAPHS=1` → 1506/1506; the same matrix **minus the
+   `skip=1` cases, graphs ON** → 1104/1104).  The kernels are right in every direct launch, and the failing `skip=0`
+   shape contains no `-1` at all — a capture-path condition, not the hop's arithmetic.
+6. **The re-cut cannot be derived by subtraction where a decision removed the hunk the block carries.**  See §3.
+
+---
+
+## 3. THE RE-CUT — the next session's whole job (`PROCEDURE.md` §6, `TODO` #452)
 
 ```bash
 cd ~/llama.cpp
-git status                                     # MUST be clean; no CHERRY_PICK_HEAD / MERGE_HEAD / hop-range
-git rev-parse rebase-261206/carry              # 2c7090679 (tree 38e4586f)
-git rev-parse origin/master                    # 8e821c729 expected (T-42)
-
-git branch -f rebase-261206/up 8e821c729
-git checkout -B rebase-261206/carry 2c7090679
-git merge-tree --write-tree --name-only rebase-261206/carry 8e821c729 | head -30   # size it FIRST
-wip/upstream-rebase-261206/tools/hop.sh 7258196bf..8e821c729                       # 12 commits, rows 158-169
+git status                                   # MUST be clean: no CHERRY_PICK_HEAD / MERGE_HEAD / hop-range
+git checkout --detach rebase-261206/up       # 8e821c729: the pristine tree, NEVER the carry branch
+git branch -D rebase-261206/set 2>/dev/null  # a stale one makes apply-all.sh refuse
+cd ~/llama-cpp-rdna-boosts
+RDNA_BRANCH=rebase-261206/set bash scripts/apply-all.sh ~/llama.cpp ~/llama-cpp-rdna-boosts
 ```
 
-HOP-11's watch list (`HOP-PLAN.md` → HOP-11, `TRAPS.md`) — **`D202` lives here**, and so does the last of the
-delivery's spine:
+`apply-all.sh`'s own tree check compares against `release.json.tree` (still r444's), so mid-re-cut it applies and then
+exits 1 — **check `git rev-parse HEAD^{tree}` by hand**; the acceptance test is the last step below.
 
-| # | commit | what to watch | owed after |
-|---|---|---|---|
-| #158 | `2ed8d0971` moe-cache pipelined direct I/O | **D202 + its 2026-12-07 amendment — read it before resolving this one.** Keep upstream's engine WHOLE and re-apply the delivery's two small adaptations (`llm_split_mode_is_tensor_like`, the `GGML_OP_RESHAPE` `n_used` cross-check). **The delivery's MoE cache stays the PRIMARY, ACTIVE engine** (the CUDA `moe_cache_*` one, on by default); upstream's `llama_moe_cache` may co-exist but must stay behind `--moe-cache-mib` (`moe_cache_size == 0` by default) with no coupling. A resolution that makes upstream's the default is a delivery-arm replacement = **stop and ask** | `gate-host-pool.sh` (its census is the non-vacuity check) + `gate-prefill-logits.sh` on the host-expert shape |
-| #164 | `a0292428f` metal native F8_E4M3 | other backend; keep the F8 K/V contract identical across backends | FA matrix |
-| #167 | `d27064223` skip `id == -1` slots in `MUL_MAT_ID`/`ADD_ID` | **union into the delivery's `mmid.cu`**, and prove the used-expert **bitmap** still reports the same set | `gate-gather-mask.sh` + a <=31-token `GGML_OP_OFFLOAD_MIN_BATCH` arm |
-| #169 | `8e821c729` HIP dpp `warp_prefix_inclusive_sum` | `vendors/hip.h` + a reduction the delivery's GDN/scan epilogues use | `gate-prefill-logits.sh` (`--sm tensor` for the all-reduce arm) + the GDN folds' bit-identity |
+**Where it stopped (2026-12-07).**  Block `0000` conflicts in `src/models/qwen4exp.cpp`, `tests/test-backend-ops.cpp`,
+`tools/server/server-context.cpp`.  The T-75 derivation (`git checkout rebase-261206/carry -- <file>`, `git add`,
+then `git apply -R --3way --include=<file> patches/<later>.patch` **descending**) reverse-applies `0300`..`0013`
+cleanly for `qwen4exp.cpp` and then **conflicts at `0012`** — in the `h_state`/grouped-RMS region, the `mtp_concat`
+region and the retired draft-vocab branch.  Those hunks no longer exist in the carry because **D203 adopted upstream's
+qwen4exp form verbatim** and **D207 retired the draft-vocab branch**: the patch must be **re-cut to drop them**, which
+is the fold-in, not a merge.
 
-**Deltas the re-cut must FOLD INTO THE BLOCKS** (a hop resolution that re-expressed delivery code is invisible
-to `preserve.py` and to every text gate; only the re-cut's tree-equality test sees it — HOP-8 found 13 of them):
+**Per-hunk rule (`TRAPS.md` T-63).**  In a reverse-apply conflict, *ours* = the current union, *base* = the block's
+post-image, *theirs* = its pre-image.  Resolve to **ours** where the base is a delivery fragment a later decision
+dropped (the block then contributes nothing there and its patch loses the hunk), and only move the delta **down** to a
+lower-numbered block where the surviving form belongs to that layer (`archive/work/patch-restructure/LAYER-MAP.md` §7).
+Never `--ours`/`--theirs` a region; enumerate per hunk.
+
+### The deltas this re-cut must fold into the blocks (HOP-11's addition to HOP-10's table)
 
 | from | what | goes to |
 |---|---|---|
-| HOP-10 | the D207 retirement: the public `mtp_draft_vocab` field, `llama_context::mtp_draft`, the subset machinery, the option + env alias, 4 graph sites, the test, and the dead `#include <mutex>` | `0010`/`0012`/`0013`/`0016` whichever owns each file, **and the `FILE-SET-RETIREMENTS.tsv` rows** (`TODO` #451) |
-| HOP-10 | D203 verbatim: qwen4exp's MTP `eh_proj` + hidden norm now read exactly as upstream's two commits | `0010` |
-| HOP-10 | `ggml-cuda.cu`: `use_mmq_few` declared before the delivery's `ne11_mmvf` verify-band rule and ANDed into it | `0004`/`0005` (whichever owns the dispatch) |
-| HOP-10 | `qwen35.cpp`/`qwen35moe.cpp`: upstream's `d2t` assert (the delivery's trim is gone, so this is now upstream's line alone) | `0012` |
-| HOP-9 | `server-context.cpp`: one line re-expressed (`if` → `} else if` to chain upstream's chat-template branch) | `0016` |
-| — | `8ac6de4ca` (the d2t stand-down guard) is **subsumed** by D207 — the function it edited no longer exists; nothing to fold | – |
+| HOP-10 | D207's retirement (the public `mtp_draft_vocab` field, `llama_context::mtp_draft`, the subset machinery, the option + env alias, 4 graph sites, `tests/test-mtp-draft-vocab.cpp`, the dead `#include <mutex>`) | `0010`/`0012`/`0013`/`0016` per file, **plus `patches/FILE-SET-RETIREMENTS.tsv` rows and an `--accept` per name** (`TODO` #451); generated docs go to the last OFFICIAL block that touches `common/arg.cpp`, never `0300` |
+| HOP-10 | D203 verbatim (qwen4exp's MTP `eh_proj` + hidden norm read exactly as upstream's two commits) | `0010` |
+| HOP-10 | `ggml-cuda.cu`: `use_mmq_few` declared before the delivery's `ne11_mmvf` verify-band rule and ANDed into it | `0004`/`0005` |
+| HOP-10 | `qwen35.cpp`/`qwen35moe.cpp`: upstream's `d2t` assert is upstream's line alone | `0012` |
+| HOP-9 | `server-context.cpp`: one line re-expressed (`if` → `} else if`) | `0016` |
+| **HOP-11** | **`llama-mmap.{h,cpp}`: ONE `llama_file::path()` accessor (the delivery's `std::string` form)** — upstream's `const char *` overload is dropped | `0012` (it owns the loader iface) |
+| **HOP-11** | **`mmvq-moe.cu`: the skipped-slot guard** (an `id == -1` zeroes the slot's dst rows and returns) | `0006` (where block `0006` moved that kernel) |
+| **HOP-11** | `mmid.cu`'s skipped-slot work + `expert_bounds` from `n_experts`, `mmvf.cu`'s `channel_x >= 0` restructure with the delivery's pragma/fusion inside it, `mmvq.cu`'s `mul_mat_vec_q` guard (no `shared_expert` lane), `ggml-cuda.cu`'s `>= -1` assert + the delivery's comment | `0004`/`0005`/`0006` per the file (check `patches/README.md`'s layer sections) |
+| — | `8ac6de4ca` (the d2t stand-down guard) is **subsumed** by D207 — the function it edited no longer exists | – |
 
-Then **the re-cut** (`PROCEDURE.md` §6) — this hop OWES it:
-`patches/` at `8e821c729`, `0300` still temporary (only `0301` retired), **plus D207's retirement rows**, then
-`make-patches.sh` / `make-release.sh` / `validate-set.sh` / `check-rung-file-sets.py` / `check-credit.sh` /
-`check-gen-docs.sh` / `check-shlib-symbols.sh` / gate 47 / the optional artifacts re-cut, and `set==carry` by TREE.
-Then the whole-release ladder (`MANIFESTS.md` → *Release cycle*), `check-offline-tests.sh`, the cross-arch arms — and
-**STOP**.  The tag, `fork-refresh.sh --push` and the container publish are an AUTHORIZATION STOP (`AGENTS.md` →
-session budget, gate A): prepare them, report the findings, and wait for the maintainer's sign-off.  The revision
-number comes from the release tags (`git tag --list 'v*-r*' | sort -V | tail -1` + 1), never from a flat max over
-every `rNN` in the docs.
+### Accepting the re-cut
+
+```bash
+git -C ~/llama.cpp rev-parse rebase-261206/set^{tree}      # must EQUAL ab818602b... (the carry tree)
+git -C ~/llama.cpp rev-parse rebase-261206/carry^{tree}
+scripts/make-patches.sh && scripts/make-release.sh          # never hand-edit release.json
+scripts/validate-set.sh
+scripts/check-rung-file-sets.py                             # gate 38 — D207's shrunk blocks need decision rows
+scripts/check-credit.sh ; scripts/check-gen-docs.sh ; scripts/check-shlib-symbols.sh
+scripts/gate-optional-build.sh                              # gate 47: re-cut BOTH optional artifacts on the new tree
+scripts/gate-mixed-kv.sh                                    # on that build
+```
+
+Then the whole-release ladder (`MANIFESTS.md` → *Release cycle: order, concurrency and cost*), `fork-refresh.sh`
+**without** `--push`, and every arm re-anchored on the FINAL tree (`gate-evidence.sh check --tree <final> --gate …`
+answers what it still owes).  The revision number comes from the release tags (`git tag --list 'v*-r*' | sort -V | tail
+-1`, +1) — never from a flat max over every `rNN` in the docs.
 
 ---
 
-## 4. Open decisions
-
-**`D206` is still OPEN and still not blocking** (the `share split` criterion, `TODO` #450 — the maintainer's call on a
-release gate).  Everything else is DECIDED: D201, D202 (payable at HOP-11), D203 **CLOSED**, D204, D205, D207.
-
----
-
-## 5. Owed, not blocking
+## 4. Open decisions and owed work
 
 | what | when | where |
 |---|---|---|
-| **`TODO` #451** — the D207 retirement's re-cut bookkeeping (`FILE-SET-RETIREMENTS.tsv` rows, `--accept`s) | **HOP-11's re-cut (mandatory)** | `TODO.md` #451 |
-| **`TODO` #450** + **`D206`** — the `share split` arm's false `10/13` (~40 % of runs on both trees) | the maintainer's decision, then 10/10 clean runs | `TODO.md` #450, `DECISIONS.md` D206 |
-| **`TODO` #414** — `test-quant-type-selection` vs block 03 (the only red in gate 49) | a decision, then regenerate-or-fix | `TODO.md` |
-| **`TODO` #444** — the `test-llama-archs` fixture abort keeps `gate-fused-probe-splits.sh` `REPORTED` | before any release that needs it green | `TODO.md` |
-| **`TODO` #446**, **#445**, **#443**, **#449** | unchanged from HOP-9's list | `TODO.md` |
-| **the release itself** | after HOP-11's re-cut and the whole-release ladder | `AGENTS.md` → Pushing policy |
+| **the re-cut** | now — it is the only remaining structural step | `TODO` #452, §3 above |
+| **D207's bookkeeping** (`FILE-SET-RETIREMENTS.tsv` rows, `--accept`s) | at the re-cut | `TODO` #451 |
+| **the graph-capture finding** (two `MUL_MAT_ID` shapes, capture only) | a fix or an accepted limitation, the maintainer's call | `TODO` #453 |
+| `gate-host-pool.sh`, the MTP four-axis protocol, `check-offline-tests.sh` | the re-cut's ladder (the tree changes anyway) | `MANIFESTS.md` |
+| **D206** (`share split` criterion) | still OPEN, still not blocking | `DECISIONS.md` D206, `TODO` #450 |
+| `TODO` #414, #444, #446, #449 | unchanged | `TODO.md` |
+| **the release** (tag, `fork-refresh.sh --push`, container publish) | after the re-cut + the whole-release ladder, on the maintainer's sign-off | `AGENTS.md` → Pushing policy |
 
 ---
 
-## 6. State left behind (2026-12-07, end of HOP-10)
+## 5. Ladder status for the re-cut's session (do not re-buy what is already measured)
 
-| | |
-|---|---|
-| `~/llama.cpp` branch | **`rebase-261206/carry`** at **`2c7090679`** (tree `38e4586f`), clean, no cherry-pick / merge / `hop-range` |
-| other branches | `rebase-261206/up` (**`7258196bf`**), `rebase-261206/set` (`8b7c9637b`, tree `e5fa872a` — the r444 block chain), `rebase-261206/det` (`dcbe46b7a`) |
-| build | `~/llama.cpp/build-rocm` = tree `38e4586f` (`all`, warm); `~/llama-scratch/build-rocm` = the HOP-8 tree (`c63741289`) — the D203/HOP-9 attribution arm; `~/llama-scratch/build-tests-hop9` = a CPU test build |
-| remote boxes | `fingon`/`halo` on **`hop10-check` = `492e9d617`** (the D207 retirement; i.e. before `3dc6cf975`/`8d5ec39b3`/`2c7090679`, so re-bundle before trusting a cross-arch arm from them) with `build-rocm` built at that tree.  `fingon` needed a stale `llama-server` (23.6 GB VRAM) killed before its arm could load |
-| delivery repo | cut `r444` (tree `e5fa872a`, tip `dcbe46b7a`), 19 default + 2 optional; HOP-9 and HOP-10 records committed |
-| evidence | coherence + `gate-prefill-logits` re-recorded on `f3020c1f`; the rest on `77b04eb8` (see the ledger's anchoring note) — coherence, `gate-prefill-logits`, `fa-opmatrix` (+ F8 `MUL_MAT`), `mtp-four-axis`, `gate-spec-width-band`, `gate-spec-reuse-window`, `gate-loop-layer-split`, `check-gen-docs`, `cross-arch-text`, `check-gpu-faults` (PASS) + `check-offline-tests` (REPORTED) |
-
-**Traps this session paid for — do not re-pay them:**
-
-* **A union can ADD a duplicated scope** — the build is the only oracle.  And a union can compile yet **abort at
-  model load**; only a real GGUF load catches it (`TODO` #449).
-* **`-lv 4` on a text arm** produces a phantom purity break (T-20).
-* **A gate that flips is not a hop's regression** until the *previous* tree flips too (HOP-9's `share split`).
-* **A stale `llama-server` on a remote box** (23.6 GB held) makes a model load fail as "unable to allocate buffer";
-  check `rocm-smi --showpids` before believing a cross-arch arm's failure.
-* **A retirement's `--accept` is owed at the NEXT re-cut**, not at the hop that made it.
-
-## 7. Session log of this campaign
-
-| session | hops | outcome |
-|---|---|---|
-| 2026-12-06 | HOP-0 | campaign opened; baseline measured and guarded; HOP-1 staged |
-| 2026-12-06 | (r443, not a hop) | the delivery re-cut at `90075cb0a`: the FA instance retirement + the `0101` fix + the `q4_1`/`q5_0` retirement; HOP-0 re-taken there |
-| 2026-12-06 | (r443 debt, not a hop) | r443's owed 7-arm ladder run and green (coherence reference `1c5d32ac537d`); the ladder found the optional `0101` artifact UNRUNNABLE and it was re-cut; gate 47 PASS, `gate-mixed-kv.sh` 12/12 |
-| 2026-12-06 | **HOP-1** | **21 commits carried, tree `1318610e`.** One conflict (`ggml-backend-reg.cpp`, HRX #32700) as a pure **union**; T-3 13/13 identical; guard PASS; coherence `1c5d32ac537d`; ladder 7/7 green. Tool fix: `hop.sh --continue`. |
-| 2026-12-06 | **HOP-2** | **10 commits carried, tree `19e6d743f`.** 3 unions, **1 DECLINED (`7dca4a8da`, D205)**; T-3 20/24 identical, 0 delivery lines missing; guard PASS; ladder green; cross-arch `aa6691ba9089`. Findings: `TODO` #444, #445. 31 of 169. |
-| 2026-12-06 | **HOP-3** | **13 commits carried, tree `07dd92378`.** 2 unions (`server-context.cpp`, `unary.cu`); guard PASS; ladder green — FA `7754/7754`, unary `281/281`, `gate-mmb-hc16` PASS on `halo`, cross-arch `aa6691ba9089`. Finding: **T-74** (a resolution dropped the HC16 block; the per-line check caught it). 44 of 169. |
-| 2026-12-06 | **HOP-4** | **9 commits carried, tree `2cce521b5`.** 3 unions (the AMD WMMA guard keeps `DKQ > 576` and takes upstream's `ncols2 == 1` relaxation; the mask-less many-query MMA branch; upstream's Pascal DP4A mmvq row appended). Guard PASS; ladder green; the dispatch's op-level A/B reads 4.39× (hs=72) and 4.60× (hs=40). `TODO` #446 owed. 53 of 169. |
-| 2026-12-06 | **HOP-5** | **13 commits carried, tree `4abad34d7`.** 3 resolved commits, **all union**, and one **delivery-wins constant** (`RPC_PROTO_PATCH_VERSION` 12). Guard PASS; T-3 51/62 identical, all 11 graded at 0; coherence `1c5d32ac537d`; prefill KLD `0.000000`/`100 %`; FA `7754/7754`; **width probe `RS=0` maxdiff 0**; MUL_MAT/ID/GET_ROWS matrices green; shlib 16/16; `gate-ckpt-reuse` PASS; cross-arch `aa6691ba9089`. #447 issued then RETRACTED. 66 of 169. |
-| 2026-12-06 | **HOP-6** | **17 commits carried, tree `34294d7e`** — 4 commits / 7 hunks resolved, **all union**; the `fusion.cu` modify/delete ported. Guard PASS; T-3 56/69 identical with 10 named re-expressions; coherence `1c5d32ac537d`; prefill KLD `0.000000`; `SHORT_CONV` 82/82; shlib 16/16. **FA 7739/7754 → held open and FIXED** (`1f2a5241f` + `f824199cb`, #448) → **7754/7754**, `mask_heads=[248]` 44/44. cross-arch `aa6691ba9089`; **7/7 PASS on `34294d7e`. 83 of 169.** |
-| 2026-12-06 | **HOP-7** | **19 commits carried, tree `496f0abfd`** — 2 conflicts, **both union**. Guard PASS; T-3 15/73 DIFFERS, only 6 named `inkling2.cu` re-expressions; coherence `1c5d32ac537d`; KLD `0.000000`/`100 %`; FA `7754/7754`; `gate-inkling-decode` PASS; cross-arch `aa6691ba9089`; faults clean. **Found a HOP-6 regression**: `3fcb10c06` (#33190) made the F16 `ple_conv1d.weight` unplaceable, so Qwen4 would not load; fixed as `5ca14aabb`, `gate-ple-conv` PASS. `TODO` #449. **7/7 PASS on `496f0abfd`. 102 of 169.** |
-| 2026-12-06 | **HOP-8** | **10 carried + `74e7f4465` skipped (already in the tree via `0301`), tree `e5fa872a`.** Guard PASS with one D201-accounted phantom; T-3 0 new delivery-side misses; coherence `1c5d32ac537d`; KLD `0.000000`/`100 %`; FA `7754/7754`; `gate-ple-conv` PASS; **Qwen4 loads and generates `791f304ef947`**; faults clean. **169 of 169.** |
-| 2026-12-06 | **HOP-8's REQUIRED re-cut** | **DONE — the campaign's structural stop is passed.**  `0301` retired (D201), 13 carry-chain deltas folded back into their blocks, **the 19-block set at `c59af87cb` reproduces tree `e5fa872a` exactly** (deterministic tip `dcbe46b7a`); `validate-set` green, rung file-sets 0 unexplained, credit green, gen-docs green, shlib 24/24, gate 47, gate-mixed-kv via its own `--build`, cross-arch `aa6691ba9089`, `all` build green. |
-| 2026-12-07 | **HOP-9** | **24 commits carried, tree `0212e704`** — 23 silent, **1 union** (`server-context.cpp`, 2 hunks); guard PASS (7 709 / 1 168 / 13 / 171 / 529, 0 LOST, 0 added); T-3 **1 409 identical / 1 DIFFERS, 0 delivery lines lost**; coherence `1c5d32ac537d`; KLD `0.000000`/`100 %`; FA **23262/23262** (3 backends); `gate-kv-admit`, `gate-park-idle-slots`, `gate-spec-width-band`, `gate-glu-inplace`, gen-docs, faults **PASS**; `gate-fused-probe-splits` + `check-offline-tests` **REPORTED** (`TODO` #444 / #414).  **Finding: `gate-prefill-fairness.sh`'s `share split` arm reads a FALSE 10/13 — a pre-existing gate defect (the same numbers as 2026-11-28), attributed on both trees → `TODO` #450, `D206` OPEN.**  No re-cut, `patches/`+`release.json` untouched. |
-| 2026-12-07 | **HOP-10** | **20 commits carried (4 union sites), tree `77b04eb8`** + 3 carry fixes; guard PASS; T-3 1 404 identical / 6 DIFFERS all accounted, 0 delivery lines lost; coherence `1c5d32ac537d`; KLD `0.000000`/`100 %`; FA + F8 `MUL_MAT` 4/4; **`D203` CLOSED (measured: +1.9 % decode, acceptance 0.68930 vs 0.67071, identical text)**; **`D207` retirement of `--spec-draft-mtp-vocab`**; MTP four-axis green (+39 % vs plain, purity at both lengths); `gate-spec-width-band` x1.252; `gate-spec-reuse-window`; `gate-loop-layer-split`; cross-arch `aa6691ba9089`; `check-offline-tests` REPORTED (`TODO` #414).  Traps paid: a duplicated `qwen4exp` load loop (build caught), a 3-D/flat norm mismatch (model load caught), and a phantom purity break from `-lv 4`. |
+Measured on tree **`ab818602b`** and recorded with `scripts/gate-evidence.sh record`: coherence `1c5d32ac537d`,
+`gate-prefill-logits` `0.000000` / `100.000 %`, `gate-gather-mask` 10/10, `check-gen-docs`, `check-shlib-symbols`
+(24/24), `cross-arch-text` `aa6691ba9089`, `check-gpu-faults` clean.  `MUL_MAT_ID` is **PASS on the direct arm**
+(1506/1506 with `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1`) and **REPORTED on the capture arm** (`TODO` #453).
+**Not yet run on this tree:** `FLASH_ATTN_EXT` / `F8 MUL_MAT` / `ADD_ID` matrices (a run was killed by a concurrent
+rebuild of the same build dir — re-run uninterrupted), `gate-host-pool.sh`, the MTP four-axis protocol,
+`check-offline-tests.sh`, `gate-gdn-epi.sh`.  The re-cut produces a new tree anyway, so the whole-release ladder is
+where they are owed.
