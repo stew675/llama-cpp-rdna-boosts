@@ -17,6 +17,53 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.020 (HOP-7 closed, `TODO` #449) -- 19 commits carried; the plan's T-6 predictions did not materialise, and a HOP-6 `supports_op` regression that stopped Qwen4 from loading was found and fixed
+
+**No delivery-set change** (`patches/`, `release.json` are untouched -- r443): the fix rides the carry chain as
+`5ca14aabb` and is owed to block `0000` at the HOP-8 re-cut.  Campaign record:
+[`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/) [`LEDGER.md`](wip/upstream-rebase-261206/LEDGER.md)
+HOP-7 row; state: carry tip `5ca14aabb`, tree `496f0abfd`, branch `rebase-261206/carry`.
+
+**Carried.**  `ee4671584..45b896262`, 19 commits (rows 84-102).  17 applied silently; **2 resolved, both
+union**: `994cc45e3` (#33507) keeps upstream's `VEC = 4` / 192-thread vectorised `depth_mix_f32` **and** the
+delivery's preloading `depth_mix_pre_f32` at its measured 256 threads (its own `pre_block_size` and launch
+params, so its `n <= 3072` band is bit-for-bit what it was); `ff37ac728` (#33389) keeps the delivery's
+`concat_transposed_src1_dim0` **and** upstream's `concat_non_cont_copy_elem` / `concat_non_cont_flat`, with
+`concat_cuda`'s `use_flat` dispatch auto-merged.  Guard **PASS** at the r443 counts (7 709 / 1 169 / 13 / 171 /
+529, 0 LOST).  `T-3` 15/73 `DIFFERS`, and the only new delivery-side misses are the 6 `inkling2.cu` lines the
+union re-expresses, all named.
+
+**The plan was wrong about both `ggml` commits, and that is worth recording.**  `8c447d583` ("ggml : add
+internal ops") **adds no `ggml_op` enum value** -- it adds `GGML_INTERNAL_OP_PARAMS`, `ggml_internal_op_id()`
+and the CPU `ggml_internal_saxpy` on the existing `GGML_OP_CUSTOM` -- so there was no T-6 value to append after
+and no positional initialiser moved.  `a89559540` is a **1-line `ggml-backend.cpp` plan fix** plus a test; it
+does **not** touch `ggml_op_can_inplace`/`GGML_GLU_INPLACE`, so `gate-glu-inplace.sh` was not owed.
+
+**The finding: HOP-6 stopped Qwen4 from loading.**  `gate-ple-conv.sh` (HOP-7's owed arm for the flat CONCAT)
+died at load: `failed to find a compatible buffer type for tensor blk.1.ple_conv1d.weight`.  The weight is
+**F16 `[4, 8192]`**; the delivery's `LLM_TENSOR_PLE_CONV1D` placement hint is `GGML_OP_SSM_CONV` (stale since
+the r441 fold replaced `ggml_ssm_conv` with a cast + per-tap `ggml_mul`, and D205 kept it when it declined
+`7dca4a8da`).  HOP-6's `3fcb10c06` (#33190) made **both** probes reject it -- CUDA's `SSM_CONV` went from
+`ne[1] % 128 == 0` (HOP-5, accepts F16) to `src0 F32 && src1 F32`, and the CPU gained `SSM_CONV` in its "every
+input read as F32" reject -- so no buft was left.  HOP-6's claim that the BF16 gate "disables nothing in the
+delivery" is falsified for this tensor: it checked the kernels, not the loader's placement probe, and no ladder
+arm loaded a Qwen4 model.  The fix (`5ca14aabb`, the maintainer's call): the hint takes upstream's own value,
+**`GGML_OP_MUL_MAT`** -- the union D205 should have taken (graph stands, hint follows upstream).  Measured:
+`gate-ple-conv.sh` PASS on 3 device arms x 3 repeats, texts **byte-identical to the HOP-2 baseline**
+`b7776643c85d` / `ff201093826f` / `36fe028f0a23`, the fold fires, both r441 switches inert.
+
+**Ladder (tree `496f0abfd`, 7/7 PASS, recorded with `gate-evidence.sh`):** coherence `1c5d32ac537d`;
+prefill KLD `0.000000` / `100.000 %` against the existing base; `FLASH_ATTN_EXT` **7754/7754**;
+`gate-ple-conv.sh` PASS; `gate-inkling-decode.sh` PASS (gfx1201 censuses 27/3/1, control inert, op oracle
+44/4/37/10); cross-arch 9B `aa6691ba9089` on gfx1201 / gfx1100 (`fingon`) / gfx1151 (`halo`); faults clean.
+`validate-set.sh` not owed (no re-cut), `gate-glu-inplace.sh` not owed (not touched).  `TODO` **#449** opened:
+the per-hop ladder needs a model-load arm when a `supports_op` narrowing lands.
+
+**Operational note** (the maintainer, this session): the `fingon` and `halo` builds are started **in
+parallel** from now on -- each is ~10-12 min and they were being serialised.
+
+---
+
 ## 261206.019 -- the rest of the climb is CARRY-ONLY: HOP-7's checkpoint re-cut is NOT cut, HOP-8's required re-cut is the only one (the maintainer's ruling, 2026-12-06)
 
 **No delivery change, no gate owed** (records only).  Plan ruling.

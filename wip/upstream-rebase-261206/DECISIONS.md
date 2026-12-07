@@ -201,6 +201,16 @@ qwen4exp — a delivery-arm retirement, which is a decision of its own.
 added lines are absent, i.e. the decline itself; (iii) `preserve.py` PASS with the baseline counts
 unchanged.
 
+**Amendment (2026-12-06, HOP-7).**  The decline kept the whole commit, including
+`src/llama-arch.cpp`'s `LLM_TENSOR_PLE_CONV1D` **placement hint**.  That hint is not the graph, and keeping
+it stale broke model loading: HOP-6's `3fcb10c06` (#33190) made both backends' `GGML_OP_SSM_CONV` probe
+reject the weight, which is **F16 `[4, 8192]`** (`failed to find a compatible buffer type for tensor
+blk.1.ple_conv1d.weight`, measured on `gate-ple-conv.sh`).  On the maintainer's call (2026-12-06) the hint
+now takes upstream's value, **`GGML_OP_MUL_MAT`**, as the carry commit `5ca14aabb`; the delivery's graph
+(D205's subject) is unchanged.  Measured: `gate-ple-conv.sh` PASS with the texts byte-identical to the
+HOP-2 baseline.  The hint change folds into block `0000` at the HOP-8 re-cut.  The **graph** decline and
+`TODO` #445 are untouched.
+
 ---
 
 ## Open questions raised at campaign open

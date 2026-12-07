@@ -291,6 +291,10 @@ cost* is the same reasoning at release scale).
 | 4 | `./build/bin/test-backend-ops -o FLASH_ATTN_EXT` | always | no failures |
 | 5 | the gate(s) `AGENTS.md` → *Pick the gate for what you changed* names for what the hop actually touched | when the hop touched such an area | that gate's own criteria |
 | 6 | the cross-arch text arms: `ssh fingon` (gfx1100) and `ssh halo` (gfx1151) | when the hop touches a kernel an RDNA3_0/RDNA3_5 row selects, or a default-on path | one text across arches, or the documented per-arch difference |
+
+> **Start the two remote builds in PARALLEL** (the maintainer, 2026-12-06): each is ~10-12 min, so `fingon`
+> and `halo` must be building at the same time (two backgrounded `ssh … ~/bin/build-llama-rocm` jobs, then
+> wait), not one after the other.  The bundle/fetch/checkout can be done for both first.
 | 7 | `scripts/check-gpu-faults.sh` on the hop's logs | always | no real GPU fault |
 
 **Record each PASS as evidence about the TREE**, not about the hop:
