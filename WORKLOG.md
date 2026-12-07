@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.005 (the maintainer's rulings after the pause) -- the retired test file is STRIPPED from the series, D208 is confirmed, the page faults are sourced and proved repaired, and the release-blocker questions are answered
+
+**Rulings applied in this session.**
+
+1. **`tests/test-mtp-draft-vocab.cpp` is stripped from the shipped series** (the `d2t` table is upstream's feature
+   now).  The chain was rebuilt so the file is in **no rung**: block `0000` no longer adds it, `0000` no longer adds
+   its `tests/CMakeLists.txt` build line, and no later block edits or deletes it -- so the add-then-delete shape the
+   first cut of this re-cut had is gone.  Regenerated: `patches/` (19, strict at `8e821c729`), `release.json`
+   (**new deterministic tip `3161e4227aabd15a2db8cbe089761319e963f189`**, tree unchanged `ab818602b`),
+   `validate-set` PASS, rung file-sets **0 unexplained** with four rows (`0000`, `0007`, `0012`, `0013`) recording the
+   retirement on every block the old set had touching that file.
+2. **D208 CONFIRMED** by the maintainer: the `dst == nullptr` contract stands as HOP-11 resolved it (`DECISIONS.md`
+   D208 now says so, with the re-entry condition as the only thing that re-opens it).
+3. **The page faults are SOURCED and PROVED REPAIRED.**  Source: `test-backend-op` pid 2723155 at
+   `2026-12-07 08:07:45`, ten `gfxhub page fault` + `GCVM_L2_PROTECTION_FAULT_STATUS 0x0080113B` lines with
+   `Faulty UTCL2 client ID: TCP (0x8)` -- HOP-11's FIRST `test-backend-ops -o MUL_MAT_ID` run, i.e. the pre-guard
+   `mul_mat_vec_q_moe` reading the expert table at `0xFFFFFFFF` for `id == -1` (the defect `870d4521e` fixes, now
+   shipped in block `0006`).  Repair proof: the SAME matrix re-run on the final tree with `GGML_CUDA_GRAPH_TRACE=1`
+   (`work/recut/opmatrix-MUL_MAT_ID-graphon-recut.log`) leaves the kernel journal **clean** -- no fault, only the
+   value-level failures `TODO` #453 is about.  No code change was owed: the repair was already in the tree.
+4. **`TODO` #414 is NOT a release blocker** (assessed, so the release may proceed): the red is an upstream test
+   asserting a per-tensor ftype snapshot against the delivery's override POLICY; no shipped run, gate arm or model
+   output is affected, and the delivery's own four tests are green.  It stays OPEN for its own session.
+5. **Block closure (5, ratchet 32) is LEFT AS IS on the maintainer's ruling** -- the tree is what matters, and the
+   item gets **no `TODO` row**.
+6. **`TODO` #453, #444 and #450/D206 are FIX orders**, recorded with the maintainer's ruling and the reproduction:
+   #453 in the graph-capture/replay identity (reproduced here: four shapes per backend fail, `q3_K n_mats=37
+   n_used=2 m=65 n=3` at skip=0 AND skip=1, plus `bf16 n_mats=8 n_used=1 m=512 n=4` at skip=1), #444 as a CODE fix
+   (the gate is right; the abort is the r414 LIFO class at a second site), and D206 as option (b) (repair the `share
+   split` criterion to the max-min invariant and remove the drift).
+
+**`TODO.md`'s table rendering is fixed too**: the rows an earlier row-removal left blank-separated (444-453) are back
+in one table, and the table now ends before `## Handle numbering` with a blank line.
+
 ## 261207.004 (r445 PLANNED, the RE-CUT) -- the set is re-cut at 8e821c729 and the block chain reproduces the carry tree exactly (`ab818602b`); D207's retirement and the HOP-11 slot contract are folded into their blocks; the whole-release ladder is green and the release STOPS before the tag
 
 **The re-cut (`TODO` #452, done).**  `patches/` now describes the set cut at the 261206 snapshot: base `8e821c729`

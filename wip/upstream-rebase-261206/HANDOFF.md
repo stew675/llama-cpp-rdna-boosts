@@ -15,7 +15,7 @@ tests against the prepared tree and gives an explicit go-ahead for the tag and t
 
 | | |
 |---|---|
-| **the cut** | base **`8e821c729`** (tree `746e9b3cf3`), default tree **`ab818602b846f4c18f279747140b6833f518f44a`**, deterministic tip **`b46f15a1ddc2d34147761fa1b0808616e33e6a42`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
+| **the cut** | base **`8e821c729`** (tree `746e9b3cf3`), default tree **`ab818602b846f4c18f279747140b6833f518f44a`**, deterministic tip **`3161e4227aabd15a2db8cbe089761319e963f189`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
 | **`release.json`** | written by `make-release.sh`; `release` reads `v18-8e821c729-r445` **as a planned value only** — the revision number is the maintainer's to set (§2) |
 | **carry / set** | `rebase-261206/carry` = `870d4521e` (tree `ab818602b`); `rebase-261206/set` = the re-cut 19-block chain (**same tree**); `rebase-261206/det` is the superseded r444 chain; `recut-backup` is the first rebase pass (the audit trail) |
 | **records** | `WORKLOG.md` 261207.004 is the net result; `LEDGER.md` -> *The re-cut — 2026-12-07, DONE*; `patches/README.md` -> *The 261206 re-base re-cut*; five D207 rows in `patches/FILE-SET-RETIREMENTS.tsv` |
@@ -34,6 +34,33 @@ credit 0 debt, **gate 47** PASS (optional tree `359823f1a3` builds, 16/16 libs),
 **cross-arch `aa6691ba9089`** on gfx1100 + gfx1151 **from the final tree**, `check-offline-tests` **REPORTED**
 (delivery's 4 tests green; 4 arms exempt for missing packages; ONE red = `TODO` #414), `fork-refresh --build --gates`
 PASS.  `check-gpu-faults` is clean for the session window (the 08:07 journal faults are HOP-11's).
+
+## 1a. The maintainer's rulings (2026-12-07, after the pause) — DONE and OWED
+
+**DONE this session** (`WORKLOG.md` 261207.005): `tests/test-mtp-draft-vocab.cpp` is **stripped** from the series (in
+no rung; `patches/`, `release.json` tip `3161e4227`, `validate-set` PASS, rung file-sets 0 unexplained with four
+retirement rows) · **D208 CONFIRMED** · the **page faults are sourced and proved repaired** (source: HOP-11's
+pre-guard `MUL_MAT_ID` run at 08:07:45, `test-backend-op` pid 2723155; repair: `870d4521e`, now in block `0006`; proof:
+the same matrix on the final tree leaves the journal clean) · **`TODO` #414 is NOT a release blocker** (assessed) ·
+**block closure is left as-is, no `TODO` row** · `TODO.md`'s table renders properly again.
+
+**OWED — three FIX orders, each with the maintainer's ruling recorded in its `TODO` row.**  Start with #453; each is a
+code change and owes its gate:
+
+1. **`TODO` #453 — fix the `MUL_MAT_ID` capture-path failure, then close it.**  Reproducer (on the final tree,
+   `work/recut/opmatrix-MUL_MAT_ID-graphon-recut.log`): with graphs ON, four shapes fail per backend —
+   `q3_K n_mats=37 n_used=2 b=0 m=65 n=3 k=256` at **skip=0 AND skip=1** (NaN) and
+   `bf16 n_mats=8 n_used=1 m=512 n=4` at skip=1 (ERR ~0.49, b=0 and b=1).  `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1` →
+   1506/1506.  The fix is in the capture/replay IDENTITY (`ggml_cuda_graph_props_match`, the `uid` shortcut), never in
+   a kernel; instrument with `GGML_CUDA_GRAPH_TRACE=1` at the transition.  Gate: the full matrix green with graphs ON.
+2. **`TODO` #444 — fix the CODE (the gate is right).**  `test-llama-archs -a <arch>` aborts (exit 134) for 9 fixture
+   arches in `ggml_cuda_pool_vmm::free` ← `bf16_src1_buf_del` ← `ggml_cuda_mul_mat_id`; the r414 LIFO class at a
+   second site.  No plain pool block may be held across a VMM reservation: clear at the `mul_mat_id` caller's exit.
+   Gate: the `gate-fused-probe-splits.sh` FIXTURE ladder green (then record that gate PASS instead of REPORTED), plus
+   `test-backend-ops -o MUL_MAT_ID` and `-p f8_e4m3` unchanged, on a VMM build AND `GGML_HIP_NO_VMM=ON`.
+3. **`TODO` #450 / `DECISIONS.md` D206 — option (b): repair the `gate-prefill-fairness.sh` `share split` criterion**
+   to the max-min invariant it claims to check (fair share + tail step, not a 10/13 ratio), make `--self-test` reject
+   the pre-fix criterion, and close D206 with the measurement.
 
 ## 2. The pause report's open points (the maintainer decides)
 

@@ -1,4 +1,4 @@
-From 761a349388a1e2c351df02244588b5b492054c16 Mon Sep 17 00:00:00 2001
+From ed90a66bd91810b70441e29ef075489dbb0c1612 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/18] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -115,8 +115,8 @@ Subject: [PATCH 00/18] rdna-boosts: block 0000: foundational iface: op/subtype
  src/llama-memory-hybrid-iswa.h                |    1 +
  src/llama-memory-hybrid.h                     |    1 +
  src/llama-memory-recurrent.cpp                |    3 +
- src/llama-mmap.cpp                            |   10 +
- src/llama-mmap.h                              |   12 +
+ src/llama-mmap.cpp                            |   12 +-
+ src/llama-mmap.h                              |   13 +-
  src/llama-model-loader.cpp                    |   14 +
  src/llama-model-loader.h                      |    2 +
  src/llama-model.cpp                           |   19 +
@@ -125,7 +125,7 @@ Subject: [PATCH 00/18] rdna-boosts: block 0000: foundational iface: op/subtype
  src/models/dflash.cpp                         |    2 +
  src/models/models.h                           |    2 +
  src/models/qwen4exp.cpp                       |  153 +-
- tests/CMakeLists.txt                          |   30 +
+ tests/CMakeLists.txt                          |   29 +
  tests/test-alloc.cpp                          |   67 +-
  tests/test-backend-meta-plan.cpp              |  280 +
  tests/test-backend-ops.cpp                    |   33 +
@@ -134,7 +134,6 @@ Subject: [PATCH 00/18] rdna-boosts: block 0000: foundational iface: op/subtype
  tests/test-lazy-reader.cpp                    |    4 +
  tests/test-llama-archs.cpp                    |    4 +
  tests/test-logits-width-probe.cpp             |    3 +
- tests/test-mtp-draft-vocab.cpp                |    2 +
  tests/test-recurrent-state-depth.cpp          |    2 +
  tests/test-spec-type-exclusion.cpp            |    3 +
  tests/test-speculative-adaptive.cpp           |    2 +
@@ -147,7 +146,7 @@ Subject: [PATCH 00/18] rdna-boosts: block 0000: foundational iface: op/subtype
  tools/server/server-slot-sched.cpp            |   12 +
  tools/server/server-slot-sched.h              |    7 +
  .../tests/unit/test_kv_keep_only_active.py    |    1 +
- 143 files changed, 8020 insertions(+), 5086 deletions(-)
+ 142 files changed, 8017 insertions(+), 5089 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa3.cu
  create mode 100644 ggml/src/ggml-cuda/fattn-rdna.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
@@ -173,7 +172,6 @@ Subject: [PATCH 00/18] rdna-boosts: block 0000: foundational iface: op/subtype
  create mode 100644 tests/test-fusion-gate-beta-multiseq.cpp
  create mode 100644 tests/test-lazy-reader.cpp
  create mode 100644 tests/test-logits-width-probe.cpp
- create mode 100644 tests/test-mtp-draft-vocab.cpp
  create mode 100644 tests/test-recurrent-state-depth.cpp
  create mode 100644 tests/test-spec-type-exclusion.cpp
  create mode 100644 tests/test-speculative-adaptive.cpp
@@ -12217,10 +12215,10 @@ index 0af05571c..1a05c98f1 100644
      uint32_t new_head = size;
  
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
-index 5f158b6af..c4a61a80b 100644
+index 5f158b6af..4db27d415 100644
 --- a/src/llama-mmap.cpp
 +++ b/src/llama-mmap.cpp
-@@ -649,6 +649,8 @@ llama_file::~llama_file() = default;
+@@ -649,11 +649,11 @@ llama_file::~llama_file() = default;
  size_t llama_file::tell() const { return pimpl->tell(); }
  size_t llama_file::size() const { return pimpl->size; }
  
@@ -12229,7 +12227,12 @@ index 5f158b6af..c4a61a80b 100644
  size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
  bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
  
-@@ -1055,6 +1057,14 @@ llama_mlock::~llama_mlock() = default;
+-const char * llama_file::path() const { return pimpl->fname.c_str(); }
+-
+ int llama_file::file_id() const {
+ #ifdef _WIN32
+     return _fileno(pimpl->fp);
+@@ -1055,6 +1055,14 @@ llama_mlock::~llama_mlock() = default;
  
  void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
  void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
@@ -12245,7 +12248,7 @@ index 5f158b6af..c4a61a80b 100644
  #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
  const bool llama_mlock::SUPPORTED = true;
 diff --git a/src/llama-mmap.h b/src/llama-mmap.h
-index 6f2645ead..77d09f63f 100644
+index 6f2645ead..905c0d552 100644
 --- a/src/llama-mmap.h
 +++ b/src/llama-mmap.h
 @@ -24,6 +24,7 @@ struct llama_file {
@@ -12256,7 +12259,15 @@ index 6f2645ead..77d09f63f 100644
  
      int file_id() const; // fileno overload
  
-@@ -73,6 +74,17 @@ struct llama_mlock {
+@@ -38,7 +39,6 @@ struct llama_file {
+     void write_u32(uint32_t val) const;
+ 
+     size_t read_alignment() const;
+-    const char * path() const;
+     bool has_direct_io() const;
+ private:
+     struct impl;
+@@ -73,6 +73,17 @@ struct llama_mlock {
      void init(void * ptr);
      void grow_to(size_t target_size);
  
@@ -12794,22 +12805,21 @@ index 215b78acb..adeebd575 100644
      const int64_t row_total = conv_states_all->ne[0];
  
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 906600858..e6b355740 100644
+index 906600858..8653ca0f3 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -180,6 +180,11 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -180,6 +180,10 @@ set(LLAMA_CONTEXT_TEST_SRC
      llama-context/test-util.cpp
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
 +llama_build(test-recurrent-state-depth.cpp)
 +llama_build(test-logits-width-probe.cpp)
-+llama_build(test-mtp-draft-vocab.cpp) # needs a qwen35/qwen35moe model with an MTP head: -m MODEL
 +# multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
 +llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
  
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-@@ -230,6 +235,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -230,6 +234,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
  endif()
  
  llama_build(test-llama-archs.cpp)
@@ -12817,7 +12827,7 @@ index 906600858..e6b355740 100644
  if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
      llama_build(test-fp8.cpp)
      set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
-@@ -295,6 +301,27 @@ set_tests_properties(test-llama-context PROPERTIES
+@@ -295,6 +300,27 @@ set_tests_properties(test-llama-context PROPERTIES
      ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
  )
  
@@ -12845,7 +12855,7 @@ index 906600858..e6b355740 100644
  llama_build(test-fusion.cpp)
  
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
-@@ -356,6 +383,8 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+@@ -356,6 +382,8 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
@@ -12854,7 +12864,7 @@ index 906600858..e6b355740 100644
  llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
  llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
  # the test serves its repos from an httplib server, and the library links it privately
-@@ -374,6 +403,7 @@ endif()
+@@ -374,6 +402,7 @@ endif()
  llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
  
  llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -13458,14 +13468,6 @@ index 000000000..a9a62ac74
 +++ b/tests/test-logits-width-probe.cpp
 @@ -0,0 +1,3 @@
 +typedef void (*llama_log_cb)(ggml_log_level, const char *, void *);
-+int main(int argc, char ** argv) {
-+}
-diff --git a/tests/test-mtp-draft-vocab.cpp b/tests/test-mtp-draft-vocab.cpp
-new file mode 100644
-index 000000000..cd0254e2e
---- /dev/null
-+++ b/tests/test-mtp-draft-vocab.cpp
-@@ -0,0 +1,2 @@
 +int main(int argc, char ** argv) {
 +}
 diff --git a/tests/test-recurrent-state-depth.cpp b/tests/test-recurrent-state-depth.cpp

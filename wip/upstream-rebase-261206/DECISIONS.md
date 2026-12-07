@@ -357,3 +357,5 @@ saying so.
 families this delivery does not serve), and neither consumer can be selected from `test-backend-ops` (both are behind
 the delivery's own matchers).  **Re-entry:** the day a graph this delivery serves can emit `-1`, the pair fusion must
 zero *both* dsts and the MMB path must zero its own output — that is a fix in those two call sites, not a change here.
+
+**CONFIRMED by the maintainer, 2026-12-07** (HOP-11's Q2 resolution stands as written): the `dst == nullptr` contract is accepted, no zeroing blocks are launched from those two call sites, and the re-entry condition above is the only thing that re-opens it.
