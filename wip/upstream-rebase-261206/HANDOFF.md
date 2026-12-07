@@ -278,7 +278,7 @@ it as an open question at the HOP-6 boundary, not a plan — ask before cutting 
 | build | `~/llama.cpp/build-rocm` = tree `4abad34d7` (`all`); `~/llama-scratch` untouched (optional tree `f036207f`) |
 | delivery repo | `release.json` = `v18-81a22ceb7-r443` (unchanged — no re-cut yet); this session's records are in the commit that carries this file |
 | hop logs | `work/hop-5/` — coherence (4B 3-GPU + 9B on both boxes), the prefill-KLD arm, the FA matrix, the three width probes, five op matrices, `gate-ckpt-reuse.log` + its `ckpt-reuse/` arm dirs |
-| remote boxes | `fingon`/`halo` on **`hop5-check`** (`4d5bd6759`, tree `4abad34d7`) with **`build-rocm` built at this tree**; the r441 `rdna-boosts` branch is untouched; `/tmp/hop5-carry.bundle` on both.  Nothing pushed to the fork |
+| remote boxes | `fingon`/`halo` back on **`rdna-boosts`** (r441, `e2abacd0e`), clean, each keeping `hop1..hop5-check` with **`build-rocm` built at this tree** (`4d5bd6759`) and `/tmp/hop5-carry.bundle`.  Nothing pushed to the fork |
 | `~/bin` | local-only repo (the FA pair default = the delivery's 7) |
 
 **Traps this session paid for — do not re-pay them:**

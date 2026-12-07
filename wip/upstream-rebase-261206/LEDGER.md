@@ -368,7 +368,7 @@ reference**.  The fix is a test case (a delivery change, so it lands at a re-cut
 | re-cut | **–** (not a structural stop). The next re-cut is HOP-8's required one (`0301` retires, D201); HOP-7's `checkpoint` flag is an **open question**, not a plan |
 | owed | `TODO` **#447** opened: no delivery arm exercises an RPC backend, so upstream #32532's `RPC_CMD_SUPPORTS_OP` / `ggml_backend_dev_graph_preprocess` path is unexercised here |
 | decided | none (the RPC patch-version resolution is the standing direction, recorded above, not a new D-row: it does not change what ships) |
-| state left behind | `rebase-261206/carry` at `4d5bd6759`; `rebase-261206/up` at `800ae7e23`; `~/llama.cpp` clean; `fingon`/`halo` on `hop5-check` with a build at this tree |
+| state left behind | `rebase-261206/carry` at `4d5bd6759`; `rebase-261206/up` at `800ae7e23`; `~/llama.cpp` clean; `fingon`/`halo` back on `rdna-boosts` with `hop5-check` + a build at this tree |
 
 ### The hop's ladder — every PASS recorded against tree `4abad34d7`
 
