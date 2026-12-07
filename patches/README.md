@@ -139,6 +139,7 @@ not a reading, it is the tree: `git rev-parse rebase-261206/set^{tree}` must equ
 |---|---|---|
 | the two Qwen4 dense/MTP adaptations (`0301` retires, D201) | `src/models/qwen4exp.cpp` | `0010` (the block whose label owns the file) |
 | the fully-masked-group FA bitmap gated on `mask->ne[2] == 1` (HOP-6, `TODO` #448) | `ggml/src/ggml-cuda/fattn-common.cuh` | `0004` (the FA layer) |
+| the mask-less many-query WMMA **correctness** cases (`nb = 256` at `hsk = 72/40/80`, the `TODO` #446 arm — it is what found the RDNA3 head-40/72 defect, `DECISIONS.md` D209) | `tests/test-backend-ops.cpp` | `0004` (the FA layer: an FA op-matrix case belongs to the block that owns the FA family, and the file may gain a hunk there) |
 | `test_flash_attn_ext`'s parameter positions restored, the delivery's trio appended (HOP-6, T-6) | `tests/test-backend-ops.cpp` | `0007` (the block that carries the FA test cases — +966 lines there) |
 | upstream's batch contiguous-concat slices kept *beside* the delivery's transposed kernel, in the delivery's order | `ggml/src/ggml-cuda/concat.cu` | `0007` (the small kernels: concat) |
 | the HC16 producer slot on upstream's strided-dst unary (HOP-3, T-74) | `ggml/src/ggml-cuda/unary.cu` | `0007` (the small kernels: unary) |
