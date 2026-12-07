@@ -287,3 +287,19 @@ a `CONTRIBUTORS.md` row names a block whose patch no longer exists (it shells `l
 `set -euo pipefail` and dies silently), so the first sign is `validate-set.sh`'s bare "credit check failed".
 Move the row to the block that carries the content now, and change its form (`author` → `register` when upstream's
 commit is the contributor's).
+
+### T-78 · A reused scratch build dir carries the PREVIOUS tree's libraries, and gate 47 could not see an undefined symbol
+
+Paid for at HOP-8's re-cut (2026-12-06).  `~/llama-scratch/build-rocm-optional` is reused across trees (that is the
+point: ccache), but llama.cpp's soname carries a patch level that moves with the build, so the dir held an old
+`libllama-common.so.1.1.0` beside the current `.1.1.1` (same size, different stamp).  The new resolve step in gate 47
+duly failed on the **stale** file and named two symbols (`llama_batch_ext_set_decision_order/-group`, the API
+upstream renamed at HOP-5) that the current tree no longer references.  Fix: the gate deletes the versioned
+libraries (`bin/*.so*`) before building — a scratch dir, so nothing is lost — and *then* judges what the build
+produced.
+
+The other half is the class this step exists for: a `.so` may carry undefined symbols, so the tree links, `all`
+builds, `validate-set.sh` is green and gate 47 says PASS while the artifact's own gate dies at its first arm with
+`symbol lookup error` (r443's `0101`).  Gate 47 now runs `scripts/check-shlib-symbols.sh`; **negative-test the check
+itself** (a hand-made `.so` with one undefined symbol must fail it, exit 1 and name the symbol), because a green run
+over libraries that resolve says nothing about whether the check can fail.

@@ -96,6 +96,13 @@ echo "    expect tree : $EXPECT_TREE"
 ARGS=(--path "$SCRATCH" --build-dir "$BUILD_DIR")
 ARGS+=("${PASSTHRU[@]}")
 
+# The scratch build dir is REUSED across trees, and llama.cpp's soname carries a patch level that moves with the
+# build, so a previous tree's `libllama-common.so.1.1.0` can sit beside this build's `.1.1.1` (the two are the same
+# size, different stamp).  Clear the versioned libraries first: the resolve check below must judge the libraries
+# THIS build produced, and a stale sibling would either fail on a symbol the current tree no longer references or
+# hide one behind a symlink that points at the current file.
+rm -f "$SCRATCH/$BUILD_DIR"/bin/*.so "$SCRATCH/$BUILD_DIR"/bin/*.so.*
+
 bash "$REPO_DIR/scripts/scratch-tree.sh" "${ARGS[@]}" arm "${OPT_PATCHES[@]}" || exit 1
 
 GOT_TREE="$(git -C "$SCRATCH" rev-parse HEAD^{tree} 2>/dev/null || true)"
@@ -111,6 +118,19 @@ if [ "$GOT_TREE" != "$EXPECT_TREE" ]; then
 fi
 echo "    applied tree OK ($GOT_TREE)"
 [ -x "$SCRATCH/$BUILD_DIR/bin/llama-cli" ] || { echo "FAIL: no llama-cli after the build" >&2; exit 1; }
+# ... AND RESOLVE ITS SYMBOLS (issue #364's class, `TODO` #442).  A shared library is ALLOWED to carry undefined
+# symbols, so a link can succeed while a symbol an artifact's kernel template needs has no definition.  That is not
+# hypothetical: at r443 optional `0101` shipped a `libggml-hip` with ten undefined
+# `ggml_cuda_flash_attn_ext_tile_case<...,q8_0,{q4_0,q5_1}>` instances -- gate 47 said PASS, `validate-set.sh` was
+# green, and the artifact's own gate died in its first arm with `symbol lookup error`.  The consumer symptom is a
+# broken executable at load, so the build gate owes the `ldd -r` that a shlib's own link does not do.
+echo "==> resolving the optional build's shared libraries (check-shlib-symbols.sh)"
+if ! bash "$REPO_DIR/scripts/check-shlib-symbols.sh" --dir "$SCRATCH/$BUILD_DIR/bin"; then
+    echo "FAIL: an optional-applied shared library carries an undefined or missing symbol" >&2
+    echo "      (the tree builds and links, which is why this check exists: a .so may hold undefined symbols," >&2
+    echo "      so the failure only shows at a consumer's load time -- see \`TODO\` #442)." >&2
+    exit 1
+fi
 # A build for a target this box does not have BUILDS fine and cannot RUN, so an artifact gate run against
 # it dies with "device kernel image is invalid" and looks like a code defect.  Say so here.
 LOCAL_GFX="$(rocminfo 2>/dev/null | sed -n 's/^ *Name: *\(gfx[0-9a-f]*\).*/\1/p' | sort -u | tr '\n' ' ')"

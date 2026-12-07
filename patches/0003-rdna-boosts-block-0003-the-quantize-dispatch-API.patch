@@ -1,4 +1,4 @@
-From 12648e714332c83158fce0757a4b03b4ec9ac3b3 Mon Sep 17 00:00:00 2001
+From 90091c9fd5118a7f9f6052f734208b4829a8cbb2 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/18] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -57,7 +57,7 @@ Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>
  ggml/src/ggml-cuda/fwht.cuh                   |    8 +
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |    5 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    1 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |  119 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  121 +-
  ggml/src/ggml-cuda/hyperconn.cu               |    4 +
  ggml/src/ggml-cuda/mmb.cu                     |   28 +
  ggml/src/ggml-cuda/mmf.cu                     |    6 +-
@@ -79,7 +79,7 @@ Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>
  ggml/src/ggml-cuda/mmvq-wmma.cu               |  389 ++++
  ggml/src/ggml-cuda/mmvq-wmma.cuh              |   20 +
  ggml/src/ggml-cuda/mmvq.cu                    | 1718 +++++++++++++++--
- ggml/src/ggml-cuda/mmvq.cuh                   |  133 ++
+ ggml/src/ggml-cuda/mmvq.cuh                   |  139 ++
  ggml/src/ggml-cuda/moe-expert-cache.cu        |    1 +
  ggml/src/ggml-cuda/moe-expert-cache.h         |   12 +
  ggml/src/ggml-cuda/ple-conv.cu                |    2 +
@@ -97,7 +97,7 @@ Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>
  tests/test-backend-meta-plan.cpp              |    7 +
  tests/test-fp8.cpp                            |    5 +-
  tools/server/server-common.h                  |    5 +
- 58 files changed, 6004 insertions(+), 535 deletions(-)
+ 58 files changed, 6011 insertions(+), 536 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -1067,7 +1067,7 @@ index 678bc6e80..4f7bf03e4 100644
  static bool ggml_cuda_should_fuse_mul_q8_1(const ggml_tensor * mul,
                                             const ggml_tensor * mm) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 84a0227eb..966314815 100644
+index 84a0227eb..049ed2eef 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -40,6 +40,8 @@
@@ -1323,7 +1323,7 @@ index 84a0227eb..966314815 100644
 +    const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
 +    const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
 +    // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
-+    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, cc)) {
++    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
 +        return false;
 +    }
 +    if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
@@ -1334,7 +1334,7 @@ index 84a0227eb..966314815 100644
      return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
  }
  
-@@ -4875,6 +4969,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+@@ -4875,15 +4969,18 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
      const int cc        = ggml_cuda_info().devices[ctx.device].cc;
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t ne11 = src1->ne[1];
@@ -1342,7 +1342,9 @@ index 84a0227eb..966314815 100644
          return false;
      // the few-row MMQ takes the shape before every MMVQ/MMQ arm below, and it reads src1 itself: a fold that
      // elides src1's producer (`ggml_cuda_mul_mat_q_swiglu_dense_try_fuse`) would leave that tensor unwritten.
-@@ -4883,7 +4978,9 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+-    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc)) {
++    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc)) {
+         return false;
      }
      bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
      static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
@@ -5487,7 +5489,7 @@ index 54f2aa23f..a78472231 100644
 +// K-split kernel).  `GGML_CUDA_WMMA_MMVQ` is the contributor's environment alias and wins when it is set.
  void ggml_cuda_mmvq_wmma_set_min_cols(int n);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 92a3931ea..614242288 100644
+index 92a3931ea..4e9484b0a 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,11 +1,39 @@
@@ -7478,7 +7480,7 @@ index 92a3931ea..614242288 100644
 +    // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat or ggml_cuda_mul_mat_id: the fold
 +    // elides a src1 producer (the GLU / gate / pair) that only the MMVQ kernel it was matched for would consume
 +    // in-kernel, and the few-row kernel reads that tensor from memory instead.
-+    if (ggml_cuda_should_use_mmq_few(src0, src1, tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, cc)) {
++    if (ggml_cuda_should_use_mmq_few(src0, src1, tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, tensor, cc)) {
 +        return false;
 +    }
 +
@@ -7608,7 +7610,7 @@ index 92a3931ea..614242288 100644
 +        ctx.glu_q8_1_mm   = mm;
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 570bd255e..01fec62a1 100644
+index 570bd255e..eb9a682a6 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
 @@ -1,6 +1,12 @@
@@ -7624,7 +7626,7 @@ index 570bd255e..01fec62a1 100644
  #define MMVQ_MOE_MAX_BATCH_SIZE 16
  
  bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
-@@ -18,9 +24,136 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -18,9 +24,142 @@ void ggml_cuda_op_mul_mat_vec_q(
      const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
      const int64_t src1_padded_row_size, cudaStream_t stream);
  
@@ -7704,7 +7706,10 @@ index 570bd255e..01fec62a1 100644
 +    // so the Navi21 tuning (llama-navi21-furnace 0aa20a02b, b5f65d215, 05512bb1d) gets its own id
 +    MMVQ_PARAMETERS_NAVI21,
 +    // re-base 261130 (upstream e3c3f666a): one warp per block at ncols=1 on RDNA1 (gfx101x/103x)
-+    MMVQ_PARAMETERS_RDNA1
++    MMVQ_PARAMETERS_RDNA1,
++    // re-base 261206 (upstream 509468d5a, #25479): Pascal cc 6.1/6.2 DP4A decode.  APPENDED, never inserted
++    // after GENERIC as upstream has it, so no existing enumerator's value moves (TRAPS.md T-6)
++    MMVQ_PARAMETERS_PASCAL_DP4A
 +};
 +
 +static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
@@ -7737,6 +7742,9 @@ index 570bd255e..01fec62a1 100644
 +    }
 +    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN) {
 +        return MMVQ_PARAMETERS_ORIN;
++    }
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
++        return MMVQ_PARAMETERS_PASCAL_DP4A;
 +    }
 +    return MMVQ_PARAMETERS_GENERIC;
 +}

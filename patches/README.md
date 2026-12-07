@@ -137,19 +137,25 @@ not a reading, it is the tree: `git rev-parse rebase-261206/set^{tree}` must equ
 
 | delta (where it came from) | file | block |
 |---|---|---|
-| the two Qwen4 dense/MTP adaptations (`0301` retires, D201) | `src/models/qwen4exp.cpp` | `0010` |
-| the fully-masked-group FA bitmap gated on `mask->ne[2] == 1` (HOP-6, `TODO` #448) | `ggml/src/ggml-cuda/fattn-common.cuh` | `0004` |
-| `test_flash_attn_ext`'s parameter positions restored, the delivery's trio appended (HOP-6, T-6) | `tests/test-backend-ops.cpp` | `0007` |
-| upstream's batch contiguous-concat slices kept *beside* the delivery's transposed kernel, in the delivery's order | `ggml/src/ggml-cuda/concat.cu` | `0007` |
-| the HC16 producer slot on upstream's strided-dst unary (HOP-3, T-74) | `ggml/src/ggml-cuda/unary.cu` | `0007` |
-| the Inkling `depth_mix` union: 192-thread VEC fallback + the delivery's 256-thread preloading kernel (HOP-7) | `ggml/src/ggml-cuda/inkling2.cu` | `0011` |
-| the appended `MMVQ_PARAMETERS_PASCAL_DP4A` row (HOP-4, T-6: append, never insert) | `ggml/src/ggml-cuda/mmvq.cuh` | `0011` |
-| `find_slot_ring`'s shared-cell SWA eviction (upstream #32309) ported into the moved ring scan | `src/llama-kv-region.cpp` | `0014` |
-| the short-conv `past_is_cell` fix (upstream #33504; the delivery carried the pre-fix form) | `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu` | `0016` |
-| the mmvq lazy-multiply call sites' new `dst` argument (upstream #32610's signature) | `ggml/src/ggml-cuda/ggml-cuda.cu`, `mmvq.cu` | `0016` |
-| the nextn-extraction wrapper beside the pool-span API (the HOP-5 rename), the `kv_quantized` field ordering | `src/llama-context.cpp` | `0016` |
-| the lazy-reader budget parameter on the fixture loader (a `size_t` was binding a `bool` after the upstream insertion) | `tests/test-llama-archs.cpp` | `0012` |
-| upstream's BF16/F32 `supports_op` allow-list kept beside the delivery's `KV_POOL`/`FLASH_ATTN_QSA` refusals | `ggml/src/ggml-cpu/ggml-cpu.cpp` | `0012` |
+| the two Qwen4 dense/MTP adaptations (`0301` retires, D201) | `src/models/qwen4exp.cpp` | `0010` (the block whose label owns the file) |
+| the fully-masked-group FA bitmap gated on `mask->ne[2] == 1` (HOP-6, `TODO` #448) | `ggml/src/ggml-cuda/fattn-common.cuh` | `0004` (the FA layer) |
+| `test_flash_attn_ext`'s parameter positions restored, the delivery's trio appended (HOP-6, T-6) | `tests/test-backend-ops.cpp` | `0007` (the block that carries the FA test cases — +966 lines there) |
+| upstream's batch contiguous-concat slices kept *beside* the delivery's transposed kernel, in the delivery's order | `ggml/src/ggml-cuda/concat.cu` | `0007` (the small kernels: concat) |
+| the HC16 producer slot on upstream's strided-dst unary (HOP-3, T-74) | `ggml/src/ggml-cuda/unary.cu` | `0007` (the small kernels: unary) |
+| the Inkling `depth_mix` union: 192-thread VEC fallback + the delivery's 256-thread preloading kernel (HOP-7) | `ggml/src/ggml-cuda/inkling2.cu` | `0011` (the Inkling decode fusions) |
+| the appended `MMVQ_PARAMETERS_PASCAL_DP4A` row (HOP-4, T-6: append, never insert) | `ggml/src/ggml-cuda/mmvq.cuh` | `0003` (F2: the mmvq signatures and the parameter-table ids — the enum is added there) |
+| the mmvq lazy-multiply call sites' new `dst` argument (upstream #32610's signature) | `ggml/src/ggml-cuda/ggml-cuda.cu`, `mmvq.cu` | `0003` (the same F2 signature surface) |
+| the short-conv `past_is_cell` fix (upstream #33504; the delivery carried the pre-fix form) | `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu` | `0011` (the fusion extension's matchers) |
+| the nextn-extraction wrapper beside the pool-span API (the HOP-5 rename), the `kv_quantized` layout | `src/llama-context.cpp` | `0012` (the context seams — the block that adds `llama_set_embeddings_nextn_from`) |
+| the lazy-reader budget parameter on the fixture loader (a `size_t` was binding a `bool` after the upstream insertion) | `tests/test-llama-archs.cpp` | `0012` (the loader seams) |
+| `find_slot_ring`'s shared-cell SWA eviction (upstream #32309) ported into the moved ring scan | `src/llama-kv-region.cpp` | `0014` (the streamed KV's region) |
+
+**The placement rule** is the layer policy's, not "the last block that touches the file"
+(`archive/work/patch-restructure/LAYER-MAP.md` §7): a delta goes to the **lowest layer that can own it**, i.e. the
+block whose label covers the feature it belongs to.  Where a *later* block's patch rewrites that region, the delta
+is re-applied after the rewrite as well, so the rungs stay monotone — the short-conv fix is added by `0011` and is
+still present at `0012`'s and `0016`'s rungs (both rewrite that file), which is exactly the promotion procedure's
+"retried at each later rung" rule (`MANIFESTS.md` → *Promotion re-cut*, step 3).
 
 One item needed no block: `LLM_TENSOR_PLE_CONV1D`'s placement hint (`src/llama-arch.cpp`) is `GGML_OP_MUL_MAT` in the
 base itself now — the HOP-7 fix (`5ca14aabb`) took upstream's value, and upstream's is in `c59af87cb`, so the

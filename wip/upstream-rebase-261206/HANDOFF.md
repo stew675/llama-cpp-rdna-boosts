@@ -8,9 +8,10 @@ file is stale — fix it before starting.
 ## 0. The one-line state
 
 **HOP-1 through HOP-8 are CLOSED, including HOP-8's REQUIRED re-cut: `patches/` + `release.json` now describe
-the union tree.**  The delivery is `v18-c59af87cb-r444` (base `c59af87cb`, 19 default patches, tree
-`e5fa872a`) — **untagged: the tag is the maintainer's call**.  The next hop is **HOP-9** (`c59af87cb..230c2d5d6`,
-24 commits, no re-cut).
+the union tree** (base `c59af87cb`, 19 default patches, tree `e5fa872a`, staged cut `r444`).  The delivery repo is
+updated as the climb proceeds (that is the ladder's practice, and this repo is the working branch, not a release
+channel); the **tag, the fork refresh and the container publish** wait for the end of the re-base.  The next hop is
+**HOP-9** (`c59af87cb..230c2d5d6`, 24 commits, no re-cut).
 
 ---
 
@@ -19,7 +20,7 @@ the union tree.**  The delivery is `v18-c59af87cb-r444` (base `c59af87cb`, 19 de
 | | |
 |---|---|
 | **campaign** | `wip/upstream-rebase-261206/` — re-base onto the 2026-12-06 snapshot |
-| **delivery release** | **`v18-c59af87cb-r444`** (cut 2026-12-06, **still untagged**), base `c59af87cb` (tree `5938a94de3`), tip **`69e066f4a`**, tree **`e5fa872a`** |
+| **the cut** | `r444` (2026-12-06, staged), base `c59af87cb` (tree `5938a94de3`), tip **`dcbe46b7a`** (the deterministic `apply-all` value), tree **`e5fa872a`** |
 | default set | **19 patches** = 18 official `0000`-`0017` + the temporary `0300`; `0301` **retired** (D201) |
 | optional artifacts | both **re-cut** on the r444 tree: `0100` sha `68fb919b2fe6…` tree `9a03eed7a1…`, `0101` sha `d4883da1b247…` tree `0932589633…`, cumulative `1e4ea5aef73c…` |
 | **last closed hop** | **HOP-8** — 10 commits carried + `1f2a5241f`/`f824199cb`/`5ca14aabb`, **and its required re-cut** (19 blocks at `c59af87cb` reproducing tree `e5fa872a`) |
@@ -124,11 +125,8 @@ PARALLEL**, 9B 1-GPU must read `aa6691ba9089`).
 | `TODO` **#443** — `gate-arch-variants.sh` re-buy at the next major checkpoint | next major checkpoint (r444 did **not** re-buy it) | `TODO.md` |
 | `TODO` **#442** — gate 47 builds the optional tree but never resolves it | next touch of gate 47 | `TODO.md` |
 | **a dense Qwen4 smoke run** — no dense checkpoint exists on this box, so the `0010` fall-through is a review read | whenever a dense Qwen4 file appears | `patches/README.md` `0010`, `TODO` #426 (closed) |
-| **`gate-mixed-kv.sh` on the re-cut `0101`** — it needs a `-DGGML_CUDA_FA_QUANTS=…;q8_0-q4_0;q8_0-q5_1` build, not
-  gate 47's default-quant one, so r444 re-cut the artifact and built it (gate 47 PASS) but did not run its own
-  gate | the next touch of `0101` (with `TODO` #442) | `WORKLOG.md` 261206.022 |
 | D203's two-tree A/B | HOP-10 | `DECISIONS.md` D203 |
-| r443's **tag** and r444's **tag** — both unblocked, both a release action | maintainer's call | `AGENTS.md` → Pushing policy |
+| nothing release-shaped is owed at this point | the tag, the fork refresh and the container publish happen once the **whole** re-base is complete and tested | `AGENTS.md` → Pushing policy |
 
 ---
 
@@ -137,9 +135,10 @@ PARALLEL**, 9B 1-GPU must read `aa6691ba9089`).
 | | |
 |---|---|
 | `~/llama.cpp` branch | **`rebase-261206/set`** at `7f21fda46` (tree `e5fa872a`), working tree **clean**, no cherry-pick / merge / `hop-range` |
-| other branches | `rebase-261206/up` (`c59af87cb`), `rebase-261206/carry` (`c63741289`, tree `e5fa872a`), **`rebase-261206/det`** (`69e066f4a` = the deterministic `apply-all` chain, fetched from a fresh clone, so `release.json.tip` resolves here), `opt-0100-r444`, `opt-0101-r444`, `opt-all-r444`, `r443-chain`/`r443-src`/`r443-opt*` |
+| other branches | `rebase-261206/up` (`c59af87cb`), `rebase-261206/carry` (`c63741289`, tree `e5fa872a`), **`rebase-261206/det`** (`dcbe46b7a` = the deterministic `apply-all` chain, fetched from a fresh clone, so `release.json.tip` resolves here), `opt-0100-r444`, `opt-0101-r444`, `opt-all-r444`, `r443-chain`/`r443-src`/`r443-opt*` |
 | build | `~/llama.cpp/build-rocm` = tree `e5fa872a` (`all`, ROCm 10.2.0-gfx120X); `~/llama-scratch/build-rocm-optional` = the cumulative optional tree `1e4ea5ae` (gate 47) |
-| delivery repo | `v18-c59af87cb-r444`, tree `e5fa872a`, tip `69e066f4a`, 19 default + 2 optional |
+| delivery repo | cut `r444`, tree `e5fa872a`, tip `dcbe46b7a`, 19 default + 2 optional (uncommitted at the session end — see the git log) |
+| optional-tree evidence | `gate-optional-build` PASS (now also resolving the optional build's symbols) and `gate-mixed-kv` **12/12** on the cumulative tree `1e4ea5ae` (the gate builds its own quant set: `--build`) |
 | evidence on `e5fa872a` | `coherence`, `gate-prefill-logits`, `fa-opmatrix`, `gate-ple-conv`, `qwen4-load`, `check-gpu-faults` (HOP-8) + `validate-set`, `check-gen-docs`, `check-shlib-symbols`, `cross-arch-text` (the re-cut) `+ gate-optional-build` on the optional tree |
 | remote boxes | `fingon` (gfx1100) and `halo` (gfx1151) on **`hop8-check`** (`7f21fda46`, tree `e5fa872a`) with **`build-rocm` built at that tree**; `rdna-boosts` untouched; `/tmp/r444-carry.bundle` on both.  Nothing pushed to the fork |
 | hop logs | `work/hop-8-*.log` (the carried ladder) + `work/hop-8-recut.log`-class evidence in `/tmp` (`validate3.log`, `gate47.log`, `xarch-*.txt`); the r443-era logs are unchanged |
@@ -176,4 +175,4 @@ PARALLEL**, 9B 1-GPU must read `aa6691ba9089`).
 | 2026-12-06 | **HOP-6** | **17 commits carried, tree `34294d7e`** — 4 commits / 7 hunks resolved, **all union**; the `fusion.cu` modify/delete ported. Guard PASS; T-3 56/69 identical with 10 named re-expressions; coherence `1c5d32ac537d`; prefill KLD `0.000000`; `SHORT_CONV` 82/82; shlib 16/16. **FA 7739/7754 → held open and FIXED** (`1f2a5241f` + `f824199cb`, #448) → **7754/7754**, `mask_heads=[248]` 44/44. cross-arch `aa6691ba9089`; **7/7 PASS on `34294d7e`. 83 of 169.** |
 | 2026-12-06 | **HOP-7** | **19 commits carried, tree `496f0abfd`** — 2 conflicts, **both union** (Inkling `depth_mix` keeps upstream's VEC/192 fallback + the delivery's 256-thread preloading kernel; flat CONCAT keeps both kernels). 17 silent. Guard PASS; T-3 15/73 DIFFERS, only 6 named `inkling2.cu` re-expressions; coherence `1c5d32ac537d`; KLD `0.000000`/`100 %`; FA `7754/7754`; `gate-inkling-decode` PASS; cross-arch `aa6691ba9089`; faults clean. **Found a HOP-6 regression**: `3fcb10c06` (#33190) made the F16 `ple_conv1d.weight` unplaceable, so Qwen4 would not load; fixed on the carry chain as `5ca14aabb` (placement hint → `MUL_MAT`), `gate-ple-conv` PASS with HOP-2-identical texts. `TODO` #449. **7/7 PASS on `496f0abfd`. 102 of 169.** |
 | 2026-12-06 | **HOP-8** | **10 carried + `74e7f4465` skipped (already in the tree via `0301`), tree `e5fa872a`.**  The 3 `qwen4exp.cpp` hunks resolve to the delivery's adapted file (D201).  Guard PASS with one D201-accounted phantom.  T-3 0 new delivery-side misses; per-line 0 new.  Coherence `1c5d32ac537d`; KLD `0.000000`/`100 %`; FA `7754/7754`; `gate-ple-conv` PASS; **Qwen4 loads and generates `791f304ef947`**; faults clean.  **169 of 169.** |
-| 2026-12-06 | **HOP-8's REQUIRED re-cut** | **DONE — the campaign's structural stop is passed.**  `0301` retired (D201; its two adaptations ported into `0010` first), 13 carry-chain deltas folded back into their blocks, **the 19-block set at `c59af87cb` reproduces tree `e5fa872a` exactly** (deterministic tip `69e066f4a`); `validate-set` green (19/19 + 2 optional re-cut), rung file-sets 0 unexplained (785 allowed, 4 new D201 rows), credit green, gen-docs green, shlib 24/24, cross-arch `aa6691ba9089` on gfx1100+gfx1151, `all` build green.  **`v18-c59af87cb-r444`**; `src/llama-kv-region.cpp`'s `find_slot_ring` carries upstream #32309 too. |
+| 2026-12-06 | **HOP-8's REQUIRED re-cut** | **DONE — the campaign's structural stop is passed.**  `0301` retired (D201; its two adaptations ported into `0010` first), 13 carry-chain deltas folded back into their blocks, **the 19-block set at `c59af87cb` reproduces tree `e5fa872a` exactly** (deterministic tip `dcbe46b7a`); `validate-set` green (19/19 + 2 optional re-cut), rung file-sets 0 unexplained (785 allowed, 4 new D201 rows), credit green, gen-docs green, shlib 24/24, gate 47 (now also resolving the optional build's symbols, `TODO` #442 closed), gate-mixed-kv via its own `--build`, cross-arch `aa6691ba9089` on gfx1100+gfx1151, `all` build green.  The 13 deltas went to the **lowest layer that owns each file** (0003/0004/0007/0010/0011/0012/0014), not to the last block that touches it; `src/llama-kv-region.cpp`'s `find_slot_ring` carries upstream #32309 too. |

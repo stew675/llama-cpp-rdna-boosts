@@ -5,11 +5,17 @@
 # block (they were block 17 in r287 and moved OUT of the default set by the r288 block-number
 # re-org).  Run this gate on a build of the OPTIONAL-APPLIED tree:
 #
-#   bash scripts/apply-all.sh --include-optional-all <clean-llama.cpp-at-release.json.base>
-#   # then build that checkout and point BUILD at its build dir
+#   bash scripts/gate-optional-build.sh          # applies the optional tree at ~/llama-scratch and builds it
+#   bash scripts/gate-mixed-kv.sh --build        # builds the FA quant set the pair needs, then runs the arms
 #
 # It is NOT a default release gate; the delivery's own gates no longer cover the pair, so this
 # script is the artifact's gate and its README says so (optional/mixed-kv/README.md).
+#
+# The pair's tile TUs are not in the delivery's DEFAULT `GGML_CUDA_FA_QUANTS` list (the mixed pair is
+# unsupported unless the build lists it), so this gate needs a SECOND build of the same tree with
+# `-DGGML_CUDA_FA_QUANTS=<the 7 default diagonals>;q8_0-q4_0;q8_0-q5_1`.  `--build` does that; without it the
+# gate refuses a default build rather than print a vacuous PASS.  The quant list names only LIVE types --
+# r443 retired `q4_1`/`q5_0`, so neither can be a diagonal or a mixed operand (a stale name is a configure error).
 #
 # WHY THIS EXISTS:
 #   Optional block 0101 lets a q8_0 K cache be paired with a q4_0 or q5_1 V cache on a model whose
@@ -79,6 +85,14 @@ QSA_MODEL="${QSA_MODEL:-/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash
 QUICK=0
 FAULTS=1
 NO_REFUSALS=0
+BUILDIT=0
+LLAMA_SRC="${LLAMA_SRC:-$HOME/llama-scratch}"      # the OPTIONAL-applied tree (gate 47 applies it there)
+MIXED_BUILD_DIR="${MIXED_BUILD_DIR:-build-rocm-mixedkv}"
+# The FA quant set this artifact needs: the delivery's default diagonals PLUS its two mixed pairs.  Naming a
+# retired type here is a configure error, which is the point (`AGENTS.md` T-6): r443 retired `q4_1`/`q5_0`, so
+# neither can appear as a diagonal or as a mixed operand.  Derived from the delivery's own default in
+# `ggml/CMakeLists.txt` so the two cannot drift.
+MIXED_QUANTS="${MIXED_QUANTS:-q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_1}"
 
 usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed 's/^# \?//; /^set -uo/d'; exit "${1:-0}"; }
 while [ $# -gt 0 ]; do
@@ -94,6 +108,7 @@ while [ $# -gt 0 ]; do
         --quick)       QUICK=1; shift ;;
         --no-refusals) NO_REFUSALS=1; shift ;;
         --no-faults)   FAULTS=0; shift ;;
+        --build)       BUILDIT=1; shift ;;
         -h|--help)     usage 0 ;;
         *) echo "gate-mixed-kv: unknown argument '$1'" >&2; usage 2 ;;
     esac
@@ -133,11 +148,31 @@ if [ -f "$CACHE_DIR/CMakeCache.txt" ]; then
         echo "gate-mixed-kv: this build cannot exercise the mixed K/V pairs -- GGML_CUDA_FA_QUANTS lacks$missing" >&2
         echo "  ($CACHE_DIR/CMakeCache.txt: GGML_CUDA_FA_QUANTS=$quants)" >&2
         echo "  0101 refuses an uncompiled mixed pair (it is UNSUPPORTED, so the op takes the CPU backend), which" >&2
-        echo "  makes every arm here vacuous or failing.  Build the artifact's supported configuration instead:" >&2
-        echo "    EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3;q8_0-q4_0;q8_0-q5_1' \\" >&2
-        echo "      BUILD_DIR=build-rocm-fa12 ~/bin/build-llama-rocm" >&2
-        echo "    BUILD=<that build dir> $0" >&2
-        exit 2
+        echo "  makes every arm here vacuous or failing." >&2
+        if [ "$BUILDIT" = 0 ]; then
+            echo "  Pass --build to have this gate build the artifact's own configuration (it is a SECOND build:" >&2
+            echo "  the pair's tile TUs are not in the delivery's default FA quant list, by design), or do it by hand:" >&2
+            echo "    cd $LLAMA_SRC && EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=$MIXED_QUANTS' \\" >&2
+            echo "      BUILD_DIR=$MIXED_BUILD_DIR ~/bin/build-llama-rocm" >&2
+            echo "    BUILD=$LLAMA_SRC/$MIXED_BUILD_DIR $0" >&2
+            exit 2
+        fi
+        echo "  --build: building $LLAMA_SRC with GGML_CUDA_FA_QUANTS=$MIXED_QUANTS into $MIXED_BUILD_DIR" >&2
+        if [ ! -d "$LLAMA_SRC/ggml" ]; then
+            echo "gate-mixed-kv: no llama.cpp tree at $LLAMA_SRC (set LLAMA_SRC)" >&2
+            exit 2
+        fi
+        # The tree must already be the OPTIONAL-applied one -- apply it with gate 47, which also proves it builds.
+        ( cd "$LLAMA_SRC" && EXTRA_CMAKE_FLAGS="-DGGML_CUDA_FA_QUANTS=$MIXED_QUANTS" \
+              BUILD_DIR="$MIXED_BUILD_DIR" ~/bin/build-llama-rocm ) || {
+            echo "gate-mixed-kv: the artifact build failed" >&2; exit 2; }
+        BUILD="$LLAMA_SRC/$MIXED_BUILD_DIR"
+        BIN="$BUILD/bin"
+        CLI="$BIN/llama-cli"; OPS="$BIN/test-backend-ops"; PROBE="$BIN/test-logits-width-probe"
+        for f in "$CLI" "$OPS" "$PROBE"; do
+            [ -x "$f" ] || { echo "gate-mixed-kv: missing $f (build $BUILD)" >&2; exit 2; }
+        done
+        echo "  --build: using BUILD=$BUILD"
     fi
 fi
 

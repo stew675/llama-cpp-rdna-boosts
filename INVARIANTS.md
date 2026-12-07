@@ -3062,7 +3062,16 @@ is the narrative; the rules are these.
    call sites, the HOP-7 Inkling `depth_mix` union, the short-conv `past_is_cell` fix, the `find_slot_ring`
    shared-cell SWA eviction, and `0301`'s two `qwen4exp` adaptations.  **Fold each into a block at the re-cut;
    the table of where they landed is `patches/README.md` → *The r444 re-cut*.**
-3. **The mechanical way to derive a block's rung for a file a LATER block also touches** — invented and used four
+3. **A folded-back delta goes to the LOWEST LAYER that can own it, not to the last block that touches the file.**
+   The rule is `archive/work/patch-restructure/LAYER-MAP.md` §7 + `patches/README.md`'s *How the set is built*: the
+   block whose label covers the feature owns the line (the FA bitmap → `0004`, the mmvq signature surface →
+   `0003`, a matcher fix → `0011`, the context seams → `0012`, the kernels → `0007`), and where a **later** block's
+   patch rewrites that region the delta is re-applied after the rewrite so every rung stays monotone (the
+   short-conv fix is added by `0011` and still present at `0012`'s and `0016`'s rungs, both of which rewrite
+   `ggml-cuda-try-fuse.cu`) — the promotion procedure's "retried at each later rung" rule, `MANIFESTS.md` →
+   *Promotion re-cut* step 3.  Placing by "the last block that touches the file" looks equivalent and is not: it
+   parks an F2 signature change in the F6 server block.
+4. **The mechanical way to derive a block's rung for a file a LATER block also touches** — invented and used four
    times here (`server-context.cpp`, `qwen4exp.cpp`, `unary.cu`, `llama-kv-region.cpp`): the rung at block `N` is
    the carry tree's file **with every later block's hunks reverse-applied**, i.e.
    `git checkout rebase-261206/carry -- <file>` then, descending, `git apply -R --3way --include=<file>
@@ -3070,7 +3079,7 @@ is the narrative; the rules are these.
    5-line call (upstream restructured a file the block MOVES) stops being a hand-merge.  A re-cut conflict is not
    a hop conflict: the hop resolved against the delivery's file, the re-cut replays a block PATCH against
    upstream's rewritten file.
-4. **A temporary block makes the upstream commit that carries it a NO-OP on the carry chain**, and that is the
+5. **A temporary block makes the upstream commit that carries it a NO-OP on the carry chain**, and that is the
    signal that it is time to retire it.  Upstream `74e7f4465` (#33626, the Qwen4 family) was carried as "skipped,
    already in the tree" because temporary block `0301` had back-ported it.  `0301` retired at this re-cut (D201,
    `TODO` #426 closed): `n_default` 20 → 19, `n_temporary` 2 → 1, and its two hand adaptations in
@@ -3078,21 +3087,30 @@ is the narrative; the rules are these.
    `std::max<int64_t>(n_expert_used, 1)`) were **ported into block `0010` before the deletion** — deleting first
    would silently drop the MTP head on a dense Qwen4, and no gate reaches that path (no dense checkpoint exists on
    this box: it is a review read and an accepted limitation, not a test).
-5. **A retirement needs FOUR `FILE-SET-RETIREMENTS.tsv` rows, not one.**  Besides the block itself, upstream
+6. **A retirement needs FOUR `FILE-SET-RETIREMENTS.tsv` rows, not one.**  Besides the block itself, upstream
    absorbed three files the retiring set still added lines to (`conversion/qwen4exp.py`, `tests/test-chat.cpp`,
    and block `0000`'s two `src/llama-vocab.cpp` lines), so `check-rung-file-sets.py` reports `LOSS`/`SHRUNK` for
    them.  Tree equality cannot see this class (the content is in the base); the rung check is the only instrument.
-6. **A `CONTRIBUTORS.md` row that names a retired block makes `check-credit.sh` exit 2 with NO message** — it
+7. **A `CONTRIBUTORS.md` row that names a retired block makes `check-credit.sh` exit 2 with NO message** — it
    shells `ls patches/NNNN-*.patch`, gets nothing, and `set -euo pipefail` kills it before it can print.  Move the
    row to the block that carries the content now (here `0301` → block `0010`, form `author` → `register`, because
    upstream's commit is the contributor's authorship).
-7. **An optional artifact is stale the moment the default tree moves.**  `validate-set.sh` check 8 fails on the
+8. **An optional artifact is stale the moment the default tree moves.**  `validate-set.sh` check 8 fails on the
    first stale one; both `0100` and `0101` were re-cut on `e5fa872a` (the `0101` cherry-pick applied cleanly, the
    `0100` one needed a single union: its `extract_outputs()` lambda had to take upstream's `t_embd_span` /
    `output_embd_spans()` form), and gate 47 re-ran on the cumulative tree.  An artifact is re-cut **in the same
    pass, before the first `validate-set.sh`** (`MANIFESTS.md` → *Release cycle*).
-8. **`apply-all.sh`'s tree check compares against `release.json.tree`**, which still names the previous release
+9. **`apply-all.sh`'s tree check compares against `release.json.tree`**, which still names the previous release
    while a re-cut is in flight — it applies the series and then exits 1.  Cut with `git am`, run `make-release.sh`,
    then prove the patches on a fresh clone (`RDNA_BRANCH=<throwaway> scripts/apply-all.sh`): strict `git am`,
-   tree equality, and the **deterministic tip** (`69e066f4a` here, reproduced twice) — that is the only value
+   tree equality, and the **deterministic tip** (`dcbe46b7a` for this set, reproduced in a fresh clone) — that is the only value
    `release.json.tip` may carry.
+10. **A BUILD gate owes `ldd -r`, and a reused scratch build dir lies about which libraries it just built.**  A
+    shared library is allowed to carry undefined symbols, so gate 47's `all` build reported PASS at r443 while
+    optional `0101`'s `libggml-hip` held ten undefined `ggml_cuda_flash_attn_ext_tile_case<…,q8_0,{q4_0,q5_1}>`
+    instances (`TODO` #442, closed at r444: the gate now runs `scripts/check-shlib-symbols.sh` over its own build).
+    Two operational facts came with it: the soname's patch level moves with the build
+    (`libllama-common.so.1.1.0` vs `.1.1.1`, same size), so a **reused** scratch `bin/` can hold a previous tree's
+    library — the gate clears the versioned libraries first, or the check judges the wrong file — and the check must
+    be negative-tested on a synthetic `.so` with an undefined symbol, because a green run over libraries that happen
+    to resolve proves nothing about the check itself.

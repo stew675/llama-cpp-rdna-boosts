@@ -1,4 +1,4 @@
-From 9052d5c26489f426162456fac5d0305edf32b494 Mon Sep 17 00:00:00 2001
+From 9911b801e12302c50d7e011e01c891766eec4812 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
@@ -16,18 +16,18 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  ggml/src/ggml-cuda/fattn-tile.cuh             |   78 +-
  ggml/src/ggml-cuda/fattn.cu                   |  106 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    2 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  453 +-
- ggml/src/ggml-cuda/ggml-cuda.cu               | 1585 +++++-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  438 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 1581 +++++-
  ggml/src/ggml-cuda/mmb.cu                     |    8 +
  ggml/src/ggml-cuda/mmq.cuh                    |    1 +
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   14 +
- ggml/src/ggml-cuda/mmvq.cu                    |  110 +-
+ ggml/src/ggml-cuda/mmvq.cu                    |  106 +-
  ggml/src/ggml-cuda/moe-expert-cache.cu        |   18 +
  include/llama.h                               |    1 +
  src/llama-arch.cpp                            |    2 +
  src/llama-context-seams.cpp                   |    6 +
- src/llama-context.cpp                         |   84 +-
+ src/llama-context.cpp                         |   81 +-
  src/llama-context.h                           |   12 +
  src/llama-cparams.h                           |    3 +
  src/llama-expert-tier.cpp                     |    1 +
@@ -51,7 +51,7 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  121 +-
  tools/server/server-slot-sched.h              |   31 +
  .../tests/unit/test_kv_keep_only_active.py    |   61 +-
- 47 files changed, 8361 insertions(+), 420 deletions(-)
+ 47 files changed, 8340 insertions(+), 415 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index b254efc38..97246a7e5 100644
@@ -1915,7 +1915,7 @@ index 5d6fd32bc..064178fd6 100644
      if (ptr == nullptr || size == 0) {
          return;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index fee60b945..56c06ae65 100644
+index c90d125b0..56c06ae65 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -1,6 +1,7 @@
@@ -2843,37 +2843,7 @@ index fee60b945..56c06ae65 100644
      const int outs[] = { cpy_idx, k - 1 };
      if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs, 2)) {
          return 0;
-@@ -2699,14 +3118,29 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
-     // and cur at a token right before it writes dst there, so dst may be either of them in place when one thread has
-     // the whole sequence; any other overlap is rejected
-     const bool cur_in_place = cur->data == dst->data;
-+    // one thread runs the whole sequence of a channel, so it reads all its inputs before it writes any output
-+    const bool one_run      = cur_in_place || Ts <= 8;
-+    // with the recurrent states read in place from the cache, past is the cell itself: a thread reads the K - 1 past
-+    // values of its channel into registers before it stores the new ones at the same addresses, so the exact alias is
-+    // safe when one thread has the whole sequence
-+    const bool past_is_cell = one_run && kw == 1 && past->data == cell->data &&
-+        past->nb[1] == (size_t) ch_s*sizeof(float) && past->nb[2] == (size_t) seq_s*sizeof(float);
-+    if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
-+        (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
-+        ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
-         return 0;
-     }
-     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
-         for (const ggml_tensor * src : { past, w, dyn }) {
-+            if (t == cell && src == past && past_is_cell) {
-+                continue;
-+            }
-+            if (src && ggml_cuda_tensors_overlap(t, src)) {
-                 return 0;
-             }
-         }
-     }
-+    if (ggml_cuda_tensors_overlap(cell, cur)) {
-         return 0;
-     }
- 
-@@ -2726,7 +3160,7 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
+@@ -2741,7 +3160,7 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
      args.state_ch_s   = ch_s;
      args.state_seq_s  = seq_s;
      args.kw           = kw;
@@ -2882,7 +2852,7 @@ index fee60b945..56c06ae65 100644
      args.C            = C;
      args.K            = K;
      args.Ts           = Ts;
-@@ -2735,6 +3169,14 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
+@@ -2750,6 +3169,14 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
      args.bias         = ggml_get_op_params_f32(sc, 1);
  
      ggml_cuda_op_short_conv(*cuda_ctx, args);
@@ -2897,7 +2867,7 @@ index fee60b945..56c06ae65 100644
  static void fill_pad_trace(int64_t nf, int64_t ne0, int64_t ne1) {
      static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
      if (!on) {
-@@ -2778,6 +3220,8 @@ static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggm
+@@ -2793,6 +3220,8 @@ static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggm
          return 0;
      }
      // independent: the pad reads nothing the fill writes, and the two outputs are apart
@@ -2906,7 +2876,7 @@ index fee60b945..56c06ae65 100644
          return 0;
      }
  
-@@ -2788,17 +3232,23 @@ static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggm
+@@ -2803,17 +3232,23 @@ static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggm
  
  static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
      switch (cgraph->nodes[i]->op) {
@@ -2930,7 +2900,7 @@ index fee60b945..56c06ae65 100644
          case GGML_OP_FILL:
              return ggml_cuda_try_fuse_fill_pad(cuda_ctx, cgraph, i);
          default:
-@@ -2949,6 +3399,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2964,6 +3399,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          GGML_ABORT("GDN norm %s was skipped but its gate node was never reached", cuda_ctx->gdn_norm_pending->name);
      }
      // ahead of every other matcher, so the skip and the gate decide on the same nodes
@@ -2939,7 +2909,7 @@ index fee60b945..56c06ae65 100644
      }
      ggml_cuda_gdn_norm_gate_census_decline(cuda_ctx, cgraph, i);   // census only, and only with the SILU switch off
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index f717e837f..ddf3b09c4 100644
+index dee276f5f..ddf3b09c4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -51,6 +51,7 @@
@@ -3517,24 +3487,6 @@ index f717e837f..ddf3b09c4 100644
      if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
          return false;
      }
-@@ -8621,7 +9047,7 @@ bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor *
-     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
-     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
-     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
--    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, cc)) {
-+    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
-         return false;
-     }
-     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
-@@ -8658,7 +9084,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
-     }
-     // the few-row MMQ takes the shape before every MMVQ/MMQ arm below, and it reads src1 itself: a fold that
-     // elides src1's producer (`ggml_cuda_mul_mat_q_swiglu_dense_try_fuse`) would leave that tensor unwritten.
--    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc)) {
-+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc)) {
-         return false;
-     }
-     bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
 @@ -8915,8 +9341,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
      const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
      const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
@@ -4883,7 +4835,7 @@ index 128f010bb..c1fb758e4 100644
          cur = nxt; s = sn;
      }
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index b59f989d5..4f98ff846 100644
+index 3574abbae..4f98ff846 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -510,7 +510,8 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
@@ -5128,24 +5080,6 @@ index b59f989d5..4f98ff846 100644
          GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, use_dst_gate, use_conv_input, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate, dst_gate, conv_input, conv_states, conv_kernel_size);
      }
      if constexpr (type != GGML_TYPE_NVFP4) {
-@@ -3625,7 +3545,7 @@ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const g
-     if (W->type == GGML_TYPE_Q8_0) {
-         // the plain merged MUL_MAT's mmvq launch: decode, and the verify band unless GGML_CUDA_FUSE_GATE_BETA_VERIFY=0;
-         // a batch the few-row MMQ would take is not that launch
--        if (!(T == 1 || (fuse_verify && T <= MMVQ_MAX_BATCH_SIZE)) || ggml_cuda_should_use_mmq_few(W, y, nullptr, cc) ||
-+        if (!(T == 1 || (fuse_verify && T <= MMVQ_MAX_BATCH_SIZE)) || ggml_cuda_should_use_mmq_few(W, y, nullptr, ba, cc) ||
-                 !ggml_cuda_should_use_mmvq(W->type, cc, T)) {
-             return 0;
-         }
-@@ -3851,7 +3771,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool
-     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat or ggml_cuda_mul_mat_id: the fold
-     // elides a src1 producer (the GLU / gate / pair) that only the MMVQ kernel it was matched for would consume
-     // in-kernel, and the few-row kernel reads that tensor from memory instead.
--    if (ggml_cuda_should_use_mmq_few(src0, src1, tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, cc)) {
-+    if (ggml_cuda_should_use_mmq_few(src0, src1, tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, tensor, cc)) {
-         return false;
-     }
- 
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 index 0ccdb6960..d30e6e36b 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
@@ -5316,7 +5250,7 @@ index 18e0c299b..28232a4a2 100644
 +    return n_rollback;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 1859f4133..e91770858 100644
+index 0f99dbda0..e91770858 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,5 +1,7 @@
@@ -5414,15 +5348,7 @@ index 1859f4133..e91770858 100644
      // Delta-net rollback keeps ONE state and the inputs of the last ubatch; the gdn op replays the kept
      // tokens before the new ones.  That is the delivery's only rollback engine (campaign TODO #401,
      // measured on the delivery's own shapes: 4.5x less recurrent state than the snapshot engine it
-@@ -810,7 +876,6 @@ llama_context::llama_context(
-     cparams.op_offload     = params.op_offload;
-     cparams.kv_unified     = params.kv_unified;
-     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
--
-     // the Hy4 flash pools gather their members from a single KV stream
-     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
-         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
-@@ -1255,6 +1320,9 @@ llama_context::llama_context(
+@@ -1254,6 +1320,9 @@ llama_context::llama_context(
  
  llama_context::~llama_context() {
      // give the Meta view-slot pair back: the pair belongs to the BUFFER, so a later context may reuse it
@@ -5432,7 +5358,7 @@ index 1859f4133..e91770858 100644
      for (auto & be : state_pipe_evs) {
          for (ggml_backend_event_t ev : be.second) {
              if (ev != nullptr) {
-@@ -1576,6 +1644,8 @@ void llama_context::sched_reserve() {
+@@ -1575,6 +1644,8 @@ void llama_context::sched_reserve() {
  
      // a reserve builds, allocates AND resolves a graph, so it must run under THIS context's view slot: the
      // reserve can happen with no alt-state change, i.e. without going through sched_alt_select()
@@ -5441,7 +5367,7 @@ index 1859f4133..e91770858 100644
      sched_need_reserve = false;
  
      LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
-@@ -4636,6 +4706,8 @@ ggml_status llama_context::graph_compute(
+@@ -4635,6 +4706,8 @@ ggml_status llama_context::graph_compute(
      // resolving a graph reads the Meta backend's per-view-slot state, so bind on this path too: it is the one
      // choke point every resolve goes through, including the ones that do not pass sched_alt_select() (the KV
      // cache's own cache-compute graph).  Same thread-local store, same reason as in sched_alt_select().
@@ -5450,7 +5376,7 @@ index 1859f4133..e91770858 100644
      int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
-@@ -4673,6 +4745,12 @@ ggml_status llama_context::graph_compute(
+@@ -4672,6 +4745,12 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -5463,15 +5389,6 @@ index 1859f4133..e91770858 100644
      return lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph);
      // (re-base 261130, upstream 5bacb7c86 adds an LLM_ARCH_INKLING2_LOOP early-out and the per-pass
      // expert-ids copy to the body above -- that body is upstream's per-node staging, which this fork
-@@ -7171,6 +7249,8 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
- 
- void llama_set_embeddings_nextn_from(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
-     ctx->set_embeddings_nextn_from(seq_id, pos);
-+}
-+
- float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
-     ctx->synchronize();
- 
 diff --git a/src/llama-context.h b/src/llama-context.h
 index 568f6d699..2b589a703 100644
 --- a/src/llama-context.h

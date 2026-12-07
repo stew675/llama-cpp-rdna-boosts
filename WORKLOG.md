@@ -17,16 +17,19 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
-## 261206.022 (r444) -- the 261206 re-base's HOP-8 re-cut is DONE: `patches/` and `release.json` describe the union tree, `0301` is retired, and the delivery is `v18-c59af87cb-r444`
+## 261206.022 (r444) -- the 261206 re-base's HOP-8 re-cut is DONE: `patches/` and `release.json` describe the union tree and `0301` is retired (a staged cut in the climb; the release tag waits for the end of the re-base)
 
-**The delivery set is regenerated** (`patches/` + `release.json`), so this is a delivery release cut -- untagged, as
-the tag is the maintainer's call.  Campaign record: [`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/)
-`LEDGER.md` → *The HOP-8 re-cut*; the per-block landing table is `patches/README.md` → *The r444 re-cut*.
+**The delivery set is regenerated** (`patches/` + `release.json`) so the block set again describes the tree the
+campaign is carrying.  This is the ladder's normal staged cut -- the set is re-cut at every structural stop and the
+delivery repo is updated as the climb proceeds; the release tag (and the fork refresh and the container publish) are
+taken when the whole re-base is complete and tested, not per rung.  The climb continues at HOP-9.
+Campaign record: [`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/) `LEDGER.md` → *The HOP-8 re-cut*; the
+per-block landing table is `patches/README.md` → *The r444 re-cut*.
 
 | item | value |
 |---|---|
-| release / base / base tree | **`v18-c59af87cb-r444`** / `c59af87cb` / `5938a94de3` |
-| tip / tree | **`69e066f4a`** (the deterministic `apply-all` value, reproduced twice in a fresh clone) / **`e5fa872a44c51f31a72335d5a87df11602a5a4a1`** = **the carry tree, byte for byte** |
+| revision / base / base tree | **`r444`** (the staged cut's number, `release.json`) / `c59af87cb` / `5938a94de3` |
+| tip / tree | **`dcbe46b7a`** (the deterministic `apply-all` value, reproduced in a fresh clone) / **`e5fa872a44c51f31a72335d5a87df11602a5a4a1`** = **the carry tree, byte for byte** |
 | default set | **19 patches** = 18 official `0000`-`0017` + temporary `0300`; `n_default` 20 -> 19, `n_temporary` 2 -> 1 |
 | optional | both **re-cut** on the new tree: `0100` sha `68fb919b2fe6…` tree `9a03eed7a1…`, `0101` sha `d4883da1b247…` tree `0932589633…`, cumulative `1e4ea5aef73c…` |
 | `0301` | **retired** (D201, `TODO` #426 closed): its two `src/models/qwen4exp.cpp` adaptations were ported into block `0010` **first** (the dense branch falls through to the MTP head; the `std::max<int64_t>(n_expert_used, 1)` guard), then the block was deleted |
@@ -59,19 +62,30 @@ shared-cell SWA eviction ported into `find_slot_ring`, and `0301`'s two adaptati
 | 8 | cross-arch text | **PASS** | 9B Q8_0 1 GPU `-sm layer`: **`aa6691ba9089`** on `fingon` (gfx1100) and `halo` (gfx1151), both rebuilt at tree `e5fa872a` |
 | 9 | the `all` build | **PASS** | `~/bin/build-llama-rocm` at the set tree |
 
-**Not run at r444, and why** (each is recorded, not dropped): `gate-mixed-kv.sh` -- **0101's own gate needs its own
-build**: it refuses a tree whose `GGML_CUDA_FA_QUANTS` does not compile the mixed pair
-(`q8_0-q4_0;q8_0-q5_1`), which is not the release configuration gate 47 builds, so running it is a second
-`-DGGML_CUDA_FA_QUANTS=…` build (log: `gate-mixed-kv: 0101 refuses an uncompiled mixed pair … it is UNSUPPORTED`).
-It is **owed** on the next touch of `0101` (owes `TODO` #442's class: gate 47 builds the artifact tree but does not
-resolve it); `gate-arch-variants.sh` -- `TODO` #443 parks it to the next major checkpoint; `check-offline-tests.sh`
--- the re-cut changes no runtime policy (the tree is the carry tree the hop ladder already ran, and the set-level
-gate for a regenerated patch set is `validate-set.sh`).
+**The optional artifacts' gates (`TODO` #442, CLOSED here).**  `gate-mixed-kv.sh` refused to run because the pair it
+exists for (`q8_0` K with `q4_0` or `q5_1` V) is not in the delivery's **default** `GGML_CUDA_FA_QUANTS` list, so
+every arm would have been vacuous.  Fixed rather than owed: the gate now takes **`--build`**, builds the artifact's
+own quant set itself (`<the 7 default diagonals>;q8_0-q4_0;q8_0-q5_1`) into `build-rocm-mixedkv` and runs the arms
+-- one command, no hand-built tree -- while a default build is still *refused* rather than passed vacuously.
+**Measured: `12/12 PASS`** on the re-cut artifact (optional tree `1e4ea5ae`): `FLASH_ATTN_EXT`
+`7742/7742` default, `7726/7726` `GGML_CUDA_FA_KV_MIXED=0`, `7726/7726` `GGML_CUDA_FA_KV_NATIVE=0`; width purity
+`maxdiff 0` for `q8_0/q8_0`, `q8_0/q5_1`, `q8_0/q4_0`; three 32-token greedy texts one per pair; both refusals
+(a non-256 head, a qwen4exp QSA shape); kernel journal clean.  The
+list names only **live** types: r443 retired `q4_1`/`q5_0`, so neither can be a diagonal or a mixed operand (a stale
+name is a configure error, which is the point of `AGENTS.md` T-6); `q4_0`/`q5_1` are still first-class FA types in
+the delivery's set (`ggml/CMakeLists.txt`'s default list and `FA_TYPES` both carry them).
+**`TODO` #442 is closed too**: gate 47 now runs `check-shlib-symbols.sh` over its own build and fails on an
+unresolved symbol -- the r443 hole, where a `.so` with ten undefined `…tile_case<…,q8_0,{q4_0,q5_1}>` symbols linked
+green and only died at the artifact gate's first arm.  Negative-tested on a synthetic `.so` with an undefined symbol
+(exit 1, the symbol named).  Its first run **found a real one**: a *stale* `libllama-common.so.1.1.0` left in the
+reused scratch `bin/` (the soname's patch level moves with the build), so the gate clears the versioned libraries
+before building -- the check judges the libraries THIS build produced.
 
 **Owed / open**: `TODO` #449 (a model-load arm for a `supports_op` narrowing), #444 (the fixture abort keeps
-`gate-fused-probe-splits` at `REPORTED`), #446, #445, #443, #442; **the dense Qwen4 half of D201 is a review read**
-(no dense checkpoint on this box); **r443 and r444 are both untagged** -- the tag, the fork refresh
-(`scripts/fork-refresh.sh --push`) and the container publish are release actions, and the maintainer's call.
+`gate-fused-probe-splits` at `REPORTED`), #446, #445, #443 (the `gate-arch-variants` re-buy at the next major
+checkpoint); **the dense Qwen4 half of D201 is a review read** (no dense checkpoint on this box); the `0100`
+artifact's **delivery option stays active** (its `extract_outputs()` union keeps the two-lane prefill -- nothing was
+proven faster upstream, so it is not withdrawn).
 
 **Tools/lessons** recorded in the campaign: `TRAPS.md` T-75 (a re-cut conflict is not a hop conflict -- derive the
 rung), T-76 (`pkill -f build-llama-rocm` kills the remote builds), T-77 (a temporary block's retirement needs four

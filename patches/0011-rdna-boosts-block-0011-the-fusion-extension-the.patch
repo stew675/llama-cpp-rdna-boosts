@@ -1,4 +1,4 @@
-From eceb34b2f8483f83ba4bcd2f71b826eb6edbe7bf Mon Sep 17 00:00:00 2001
+From f74dc1a4cb84b892aca274123f49c2e45486e307 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/18] rdna-boosts: block 0011: the fusion extension: the
@@ -29,21 +29,21 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/fusion.cuh             |   13 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 4071 ++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 4093 ++++++++++++++++++++-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   11 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |   56 +
  ggml/src/ggml-cuda/inkling2.cu            |  250 +-
  ggml/src/ggml-cuda/inkling2.cuh           |   11 +-
  ggml/src/ggml-cuda/mmvf.cu                |   11 +-
  ggml/src/ggml-cuda/mmvq.cu                |  166 +-
- ggml/src/ggml-cuda/mmvq.cuh               |   16 +-
+ ggml/src/ggml-cuda/mmvq.cuh               |    8 +-
  ggml/src/ggml-cuda/norm.cu                |  585 +++
  ggml/src/ggml-cuda/norm.cuh               |    6 +
  ggml/src/ggml-cuda/rope.cu                |   76 +
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  src/llama-model.cpp                       |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 19 files changed, 5534 insertions(+), 2641 deletions(-)
+ 19 files changed, 5549 insertions(+), 2640 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cu
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
@@ -2733,10 +2733,10 @@ index 31cc00b4e..56702b935 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index ae29a442f..0ab7093f9 100644
+index ae29a442f..73c8ce87c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -1,43 +1,4108 @@
+@@ -1,43 +1,4130 @@
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// collides with the single ggml_cuda_try_fuse() call, not with every arm body.
 +#include "ggml-cuda.h"
@@ -5305,10 +5305,32 @@ index ae29a442f..0ab7093f9 100644
 +    // and cur at a token right before it writes dst there, so dst may be either of them in place when one thread has
 +    // the whole sequence; any other overlap is rejected
 +    const bool cur_in_place = cur->data == dst->data;
++    // one thread runs the whole sequence of a channel, so it reads all its inputs before it writes any output
++    const bool one_run      = cur_in_place || Ts <= 8;
++    // with the recurrent states read in place from the cache, past is the cell itself: a thread reads the K - 1 past
++    // values of its channel into registers before it stores the new ones at the same addresses, so the exact alias is
++    // safe when one thread has the whole sequence
++    const bool past_is_cell = one_run && kw == 1 && past->data == cell->data &&
++        past->nb[1] == (size_t) ch_s*sizeof(float) && past->nb[2] == (size_t) seq_s*sizeof(float);
++    if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
++        (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
++        ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
++        return 0;
++    }
++    for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
 +        for (const ggml_tensor * src : { past, w, dyn }) {
++            if (t == cell && src == past && past_is_cell) {
++                continue;
++            }
++            if (src && ggml_cuda_tensors_overlap(t, src)) {
 +                return 0;
 +            }
 +        }
++    }
++    if (ggml_cuda_tensors_overlap(cell, cur)) {
++        return 0;
++    }
++
 +    ggml_cuda_short_conv_args args = {};
 +    args.past         = (const float *) past->data;
 +    args.past_s1      = past->nb[1]/sizeof(float);
@@ -6877,7 +6899,7 @@ index 8277c02c2..5e47bcd60 100644
 +struct ggml_cuda_topk_moe_args;
 +bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, struct ggml_cuda_topk_moe_args & args);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 11038490e..42adda57d 100644
+index d43f4f01c..766d1b39b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -122,6 +122,7 @@
@@ -7398,7 +7420,7 @@ index fab595a3e..e15cf57fe 100644
                  ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
          } break;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 3f026a646..cc500224c 100644
+index 4be44f314..6fd368ff9 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -4,6 +4,9 @@
@@ -7577,7 +7599,7 @@ index 3f026a646..cc500224c 100644
 +    if (W->type == GGML_TYPE_Q8_0) {
 +        // the plain merged MUL_MAT's mmvq launch: decode, and the verify band unless GGML_CUDA_FUSE_GATE_BETA_VERIFY=0;
 +        // a batch the few-row MMQ would take is not that launch
-+        if (!(T == 1 || (fuse_verify && T <= MMVQ_MAX_BATCH_SIZE)) || ggml_cuda_should_use_mmq_few(W, y, nullptr, cc) ||
++        if (!(T == 1 || (fuse_verify && T <= MMVQ_MAX_BATCH_SIZE)) || ggml_cuda_should_use_mmq_few(W, y, nullptr, ba, cc) ||
 +                !ggml_cuda_should_use_mmvq(W->type, cc, T)) {
 +            return 0;
 +        }
@@ -7655,7 +7677,7 @@ index 3f026a646..cc500224c 100644
 +    }
  }
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index fe3084c91..22b100ca2 100644
+index 9120852ff..22b100ca2 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
 @@ -28,7 +28,13 @@ void ggml_cuda_op_ssm_gate_beta(
@@ -7673,28 +7695,6 @@ index fe3084c91..22b100ca2 100644
  
  void ggml_cuda_op_ssm_conv_l2_gatebeta(
      ggml_backend_cuda_context & ctx,
-@@ -104,7 +110,10 @@ enum mmvq_parameter_table_id {
-     // so the Navi21 tuning (llama-navi21-furnace 0aa20a02b, b5f65d215, 05512bb1d) gets its own id
-     MMVQ_PARAMETERS_NAVI21,
-     // re-base 261130 (upstream e3c3f666a): one warp per block at ncols=1 on RDNA1 (gfx101x/103x)
--    MMVQ_PARAMETERS_RDNA1
-+    MMVQ_PARAMETERS_RDNA1,
-+    // re-base 261206 (upstream 509468d5a, #25479): Pascal cc 6.1/6.2 DP4A decode.  APPENDED, never inserted
-+    // after GENERIC as upstream has it, so no existing enumerator's value moves (TRAPS.md T-6)
-+    MMVQ_PARAMETERS_PASCAL_DP4A
- };
- 
- static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
-@@ -138,6 +147,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
-     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN) {
-         return MMVQ_PARAMETERS_ORIN;
-     }
-+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
-+        return MMVQ_PARAMETERS_PASCAL_DP4A;
-+    }
-     return MMVQ_PARAMETERS_GENERIC;
- }
- 
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
 index 28fe5b0f4..20f3c0647 100644
 --- a/ggml/src/ggml-cuda/norm.cu

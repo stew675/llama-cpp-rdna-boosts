@@ -1,7 +1,7 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
 **r444** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
-`e5fa872a44c51f31a72335d5a87df11602a5a4a1`, default tip `69e066f4a`, base `c59af87cb`): **re-cut onto the 261206
+`e5fa872a44c51f31a72335d5a87df11602a5a4a1`, default tip `dcbe46b7a` (the deterministic apply value), base `c59af87cb`): **re-cut onto the 261206
 re-base's tree** (169 upstream commits).  The artifact's own refactor moved the ubatch output extraction into an
 `extract_outputs()` lambda, and upstream has since given that extraction a second form (the span-embeddings write,
 `output_embd_spans()` behind `t_embd_span`), so the re-cut resolved **one union** in `src/llama-context.cpp`: the

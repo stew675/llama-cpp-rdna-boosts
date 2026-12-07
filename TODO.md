@@ -88,8 +88,9 @@ embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two
 subject after that item has closed and left this file.  The recent ones, so the sequence is auditable:
 
 * **`#449` was issued 2026-12-06 at HOP-7** (the ladder's missing model-load arm for a `supports_op` narrowing; the HOP-6 Qwen4 load break it would have caught).  **handles `#441`-`#443` were issued 2026-12-06** (r443 and the 261206 re-base campaign): `#441` the
-  `promote-patch.py` tool, `#442` gate 47's missing symbol resolution, `#443` the `gate-arch-variants.sh`
-  re-buy deferred to the next major checkpoint (below).  **`#444`/`#445` were issued 2026-12-06 at HOP-2**
+  `promote-patch.py` tool, `#442` gate 47's missing symbol resolution (**CLOSED at r444**, `WORKLOG.md` 261206.022:
+  the gate now runs `check-shlib-symbols.sh` over its own build and clears stale versioned libraries first),
+  `#443` the `gate-arch-variants.sh` re-buy deferred to the next major checkpoint (below).  **`#444`/`#445` were issued 2026-12-06 at HOP-2**
   of the same campaign: `#444` the `test-llama-archs` fixture abort (the r414 LIFO class at a second site,
   which costs `gate-fused-probe-splits.sh` its fixture ladder), `#445` the qwen4exp PLE conv's
   hybrid-vs-retire question that D205 parks.  **`#446` was issued the same day at HOP-4** (the
@@ -941,25 +942,6 @@ and the `hunk -> rung` table for the block notes.  The failed `--check` runs are
 
 **Acceptance.**  Fed r441's own table it reproduces tree `d16de8fc` byte for byte, and its placement table matches
 the shipped `patches/README.md` notes.
-
-### #442 — gate 47 builds the optional tree but never RESOLVES it, so an optional artifact can ship a `.so` with undefined symbols
-
-**What it is.**  `scripts/gate-optional-build.sh` (gate 47) proves the cumulative optional-applied tree COMPILES
-and links `all`; it does not run `ldd -r`/`check-shlib-symbols.sh` over that build's `bin/`.  A shared library is
-allowed to carry undefined symbols, so an optional artifact whose symbol set does not resolve links green and the
-gate reports PASS.  Measured at r443: optional `0101`'s mixed tile TU name was never matched by
-`ggml_cuda_fattn_instances()`'s glob and carried one head size where the dispatcher names twelve, leaving ten
-`ggml_cuda_flash_attn_ext_tile_case<...>` symbols undefined -- gate 47 PASS, `validate-set.sh` green, and
-`scripts/gate-mixed-kv.sh` dying in its first arm with `symbol lookup error` (fixed at r443, see
-`optional/mixed-kv/README.md`).
-
-**Why it is not done yet.**  It is a gate change, not an artifact fix, and the defect it would catch is currently
-caught by each artifact's own gate -- one ladder too late and only where a model-driven arm exists (a model-free
-artifact would have no arm at all).
-
-**Acceptance.**  `gate-optional-build.sh` runs `scripts/check-shlib-symbols.sh` on its own build dir and FAILS on
-an undefined symbol, negative-tested against the r443 `0101` cut (`f9455b24…`), which must fail it.
-
 
 ### #443 — `gate-arch-variants.sh` has not been run since r441, and the 261206 re-base defers it to a major checkpoint
 
