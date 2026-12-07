@@ -3146,3 +3146,37 @@ is the narrative; the rules are these.
    with the arguments reversed applied "cleanly" and changed **nothing**, which is indistinguishable from a
    successful fold until the tree check fires.  In a re-cut, the acceptance test is the tree — a patch that applies
    without error is not evidence that it did anything.
+
+## r446 (2026-12-07, `TODO` #453 closed) — a captured graph's replay identity must compare each SOURCE's TYPE: two types with the same block geometry are invisible to data/ne/nb, and a replay then runs the captured kernel's dequantisation
+
+1. **The fact.**  `ggml_cuda_graph::src_properties` — the per-source half of the guard that decides whether a
+   captured graph may be replayed — carried only `data`, `ne` and `nb`.  A source's **type** is what selects the
+   kernel family (its dequantisation, `blck_size`, and the predicates `ggml_is_quantized` / `ggml_needs_scale` /
+   `ggml_cuda_should_use_mmq`), so two graphs whose sources agree on pointer and geometry but not on type are the
+   SAME by that guard and different to the GPU.  Measured: `iq3_s` and `q3_K` are both **110 bytes per 256-element
+   block**, and `f16` and `bf16` are both **2 bytes per element**, so the guard matched and replayed a graph
+   captured for the other type: `test-backend-ops -o MUL_MAT_ID` read **1504/1506 with graphs ON** (NaN for
+   `q3_K n_mats=37 n=3`, ERR ~0.5 for `bf16 n_mats=8 n=4`) and 1506/1506 with `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1`.
+2. **The rule.**  A replay guard compares exactly what the capture baked in, per source: **`data` + `type` + `ne` +
+   `nb`** (and per node the header verbatim).  `ggml_cuda_graph_props_store` now records the type and
+   `ggml_cuda_graph_props_match` compares it.  The node-side memcmp already covers the node's own type; only the
+   SOURCE side was open.  This is a *capture/replay identity* fix — never a kernel fix: the kernel was right, it was
+   the wrong kernel.
+3. **Why it stayed hidden, and why it is not hypothetical.**  It needs two graphs that collide on the cache key
+   `{first-node data, n_tokens, first weight, shape sig}` AND on the whole node/source property set, which a real
+   model cannot produce (a weight's type is fixed per tensor) but a test harness does: `test-backend-ops` recycles its
+   context and backend-buffer ADDRESSES across cases, so case *n+1* rebuilds the same graph at the same addresses.
+   The skipped-slot (`skip=1`) cases only STARTED RUNNING on CUDA when upstream `d27064223` removed its exclusion
+   (HOP-11 of the 261206 re-base), which is what made the state reachable at all.  **The same gap exists in
+   unadulterated upstream** (its `node_properties` records the same three fields), so the candidate is
+   `upstream/graph-replay-src-type/`; `TODO` #454 tracks filing it.
+4. **Measuring the guard's cost, because the guard runs on EVERY `graph_compute`.**  A 200-token decode (4B Q8_0,
+   3 GPU, `-sm tensor`, `GGML_CUDA_GRAPH_TRACE=1`) prints the **identical** census before and after the change:
+   `direct=777 replay=26715 capture=390 properties_changed=6`, and the generated text is byte-identical.  A model's
+   types do not move at a fixed address, so the compare can only prevent a wrong replay, never force a recapture.
+5. **Gates.**  `test-backend-ops -o MUL_MAT_ID` 1506/1506 on each of the three ROCm backends with graphs ON (the
+   full matrix), `-o MUL_MAT_ID -p type_a=f8_e4m3` 111/111 x3 and the r414 arm
+   (`GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`) unchanged, coherence `1c5d32ac537d`, `gate-prefill-logits` 0.000000 /
+   100.000 %, cross-arch `aa6691ba9089`.  The instrument that localised it is `GGML_CUDA_GRAPH_TRACE=1` (which names
+   every capture) plus a temporary per-compute key/property dump — the trace alone says a capture happened, never
+   which ENTRY it landed in.

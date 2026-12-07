@@ -1,0 +1,60 @@
+From fd6a1b28bee75813e181bdcee779519fc88dd588 Mon Sep 17 00:00:00 2001
+From: stew675 <stew675@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:26:54 -0600
+Subject: [PATCH] ggml-cuda: compare each source's type in the CUDA graph
+ replay identity
+
+A captured graph bakes in the kernel its dispatch selected, and selection
+depends on the source tensors' types: a quantised type's dequantisation and
+block size, ggml_is_quantized, ggml_needs_scale. The replay guard recorded
+each source's data pointer and geometry and dropped the type, so a graph
+captured for one type replayed for another that happened to share the
+geometry -- iq3_s and q3_K are both 110 bytes per 256-element block, f16 and
+bf16 both 2 bytes per element.
+
+test-backend-ops reuses buffer addresses across cases, so the collision is
+easy to hit there: MUL_MAT_ID reads 1504/1506 with graphs on (NaN for
+q3_K n_mats=37 n_used=2 n=3 after an iq3_s case, error ~0.5 for
+bf16 n_mats=8 n_used=1 n=4 after an f16 case) and 1506/1506 with graphs off.
+
+Record the type and let the existing whole-struct comparison cover it.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 1 +
+ ggml/src/ggml-cuda/graph.cuh    | 6 ++++++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 6e21eab..bf2577d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3179,6 +3179,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+         for (int j = 0; j < GGML_MAX_SRC; ++j) {
+             if (cgraph->nodes[i]->src[j]) {
+                 prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
++                prop.node_src_types[j]     = (int32_t) cgraph->nodes[i]->src[j]->type;
+                 memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
+                 memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
+             }
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index bb51ef9..1cbd9cd 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -54,9 +54,15 @@ struct ggml_cuda_graph {
+     bool warmup_complete = false;
+     uint64_t uid = 0;
+     int64_t last_used_time = 0;
++    // `node` is compared verbatim, and so is every source's data pointer and geometry -- but a source's
++    // TYPE is what selects the kernel (its dequantisation, its block size), and two types can share a
++    // geometry (`iq3_s`/`q3_K` are both 110 bytes per 256-element block; `f16`/`bf16` are both 2 bytes
++    // per element).  Without it a graph captured for one type replays for the other and runs the wrong
++    // kernel: measured `test-backend-ops -o MUL_MAT_ID` 1504/1506 with graphs on (NaN and ERR ~0.5).
+     struct node_properties {
+         ggml_tensor node;
+         void *   node_src_data_ptrs[GGML_MAX_SRC];
++        int32_t  node_src_types[GGML_MAX_SRC];
+         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+     };
+-- 
+2.56.1
+

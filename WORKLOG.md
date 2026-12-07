@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.008 (`TODO` #453 CLOSED, `INVARIANTS.md` r446) -- the graph RESTORE: a captured graph's replay identity did not compare a SOURCE's TYPE, so two types with the same block geometry replayed each other's dequantisation (NaN / ERR ~0.5 in `-o MUL_MAT_ID` with graphs ON)
+
+**The defect, measured.**  `test-backend-ops -o MUL_MAT_ID` reads **1504/1506 with graphs ON** and 1506/1506 with
+`GGML_CUDA_DISABLE_VERIFY_GRAPHS=1` or `GGML_CUDA_DISABLE_GRAPHS=1` (the arms the `TODO` row already had).  The
+`GGML_CUDA_GRAPH_TRACE` + a per-compute key trace (a temporary instrument, reverted) named the mechanism exactly:
+the single-node graph entry keyed `{out, n_tokens=3, as->data, shape_sig}` was **captured** during the `iq3_s`
+`n=3 b=1` case and **replayed** for the `q3_K` `n=3` cases — and the guard's own stored-property dump read
+`as: type=q3_K nb0=110` against a stored `as: type=iq3_s nb0=110`.  **iq3_s and q3_K are both 110 bytes per
+256-element block**, and f16/bf16 are both 2 bytes per element, so `data`, `ne` and `nb` all matched and only the
+TYPE differed — and `ggml_cuda_graph::src_properties` did not carry the type.  The replay therefore ran the
+captured case's kernel (and its dequantisation) over the other case's bytes: NaN where a signed 6-bit dequant
+read a 4-bit block, ~0.5 where an f16 kernel read bf16.  `test-backend-ops` recycles its context and backend
+buffer ADDRESSES across cases, which is what makes two unrelated cases collide on one cache entry at all; the
+skipped-slot (`skip=1`) cases only STARTED running on CUDA when upstream `d27064223` removed the exclusion (HOP-11),
+which is why this state was never reachable before the re-base.
+
+**The fix (capture/replay IDENTITY, no kernel touched).**  `src_properties` gains `enum ggml_type type`;
+`ggml_cuda_graph_props_store` records it and `ggml_cuda_graph_props_match` compares it.  `data` + `type` + `ne` +
+`nb` is the complete set of source properties a ggml-cuda dispatch reads (`ggml_is_quantized`, `blck_size`,
+`ggml_needs_scale` and the dequant family are all functions of the type).  Folded into the last block that touches
+each file: **`0012`** (`ggml/src/ggml-cuda/graph.cuh`) and **`0016`** (`ggml-cuda.cu`); `rebase-261206/carry` carries
+the same change as its own commit so a future hop cannot revert it.
+
+**Gates (all on the new tree `3f0c644c`).**  `-o MUL_MAT_ID` **1506/1506 on each of the three ROCm backends, exit 0**
+(the full matrix WITH graphs on — the gate the `TODO` row named), `-o MUL_MAT_ID -p type_a=f8_e4m3` **111/111 x3**
+unchanged and the r414 arm (`GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`) **111/111 x3**; `validate-set.sh` PASS (strict 19/19
+on a fresh tarball at `8e821c729` → tree `3f0c644c`, both optional strict, rung file-sets **0 unexplained**, credit
+0 debt); coherence **`1c5d32ac537d`** (unchanged); `gate-prefill-logits` **0.000000 / 100.000 %** against the existing
+base, journal clean; cross-arch **`aa6691ba9089`** on gfx1100 + gfx1151, both boxes rebuilt from this tree in
+parallel; `check-gen-docs`, `check-credit`, `check-shlib-symbols` (24 libraries) green.
+
+**The fix costs nothing in production, measured.**  A 200-token decode (4B Q8_0, 3 GPU, `-sm tensor`) prints the
+IDENTICAL graph census before and after: `direct=777 replay=26715 capture=390 properties_changed=6`, i.e. the new
+compare adds no recapture on a real graph (a model's weight types are fixed per tensor), and the generated text is
+byte-identical.
+
+**The cut moved.**  `make-patches.sh` → fresh apply at `8e821c729` → deterministic tip **`1f72a2987`**, tree
+**`3f0c644c`**; the two optional artifacts still apply **strictly** and their sha256 is unchanged, with the producing
+trees re-anchored (`0100` `a697355b`, `0101` `6bf5b2f9`, cumulative `524c59fd`).  `release.json` re-written.
+
+**Owed and rowed.**  The same gap exists in unadulterated upstream at `8e821c729` (its `node_properties` records the
+same `data`/`ne`/`nb` and memcmps the whole property struct), so `upstream/graph-replay-src-type/` carries the
+candidate and `TODO` #454 tracks filing it.  Nothing tagged, nothing pushed to the fork, no container publish.
+
 ## 261207.007 (handoff) -- the session's records are committed and `HANDOFF.md` is rewritten for a cold start: the cut is prepared and STOPPED, `TODO` #444 is closed, and two fix orders (`#453`, `#450`/D206) are the next session's work
 
 **Nothing about the cut changed here** -- base `8e821c729`, tree `78c2187e`, tip `5a982b991`, 18 official + `0300`,

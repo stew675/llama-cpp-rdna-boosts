@@ -1,16 +1,23 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
-**the 261206 re-base cut** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
-`78c2187e68a9353b2e004353569a87077ff6421d`, default tip `5a982b991` (the deterministic apply value), base
-`8e821c729`; the revision number is assigned at the tag): **re-cut onto the re-based default tree; the patch is
-unchanged.**  The artifact's own `extract_outputs()` union (the `t_embd_span` / `output_embd_spans()` form) was
-already resolved in the previous cut and upstream's delta does not touch it further, so the patch applies
-**strictly** and its sha256 does not move
+**the `TODO` #453 re-cut** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`3f0c644c1b26a2a1acc67a9d98d70e396ed6079f`, default tip `1f72a2987` (the deterministic apply value), base
+`8e821c729`; the revision number is assigned at the tag): **the patch is unchanged and applies strictly.**  The
+re-cut is the graph-replay-identity repair (`INVARIANTS.md` r446, blocks `0012`/`0016`), which touches neither
+artifact's files, so the sha256 does not move
 (`68fb919b2fe6897185f5350bdfb1bd50ec4c18ac6d85d6838913eb26051f9af5`); only the producing trees are re-anchored:
-`e6e09e18795fdb781f3201d405d060c64f7a7bf3` alone and
-`a44159679b4763bb750e3e7090d7c8873b256e42` cumulative with `0101` (both re-derived by `apply-all.sh` /
+`a697355b72124f4fe8138b2f28c7aca25515444a` alone and
+`524c59fd34dec66d441f4aef7ee402e5e20b9896` cumulative with `0101` (both re-derived by `apply-all.sh` /
 `validate-set.sh` check 8 on the new default tree).  `scripts/gate-optional-build.sh` (gate 47) builds the
-cumulative tree.
+cumulative tree: **PASS** at `524c59fd` (`WORKLOG.md` 261207.008).
+
+**the r445 cut** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`78c2187e68a9353b2e004353569a87077ff6421d`, default tip `5a982b991`, base `8e821c729`): **re-cut onto the
+re-based default tree; the patch is unchanged.**  The artifact's own `extract_outputs()` union (the `t_embd_span` /
+`output_embd_spans()` form) was already resolved in the previous cut and upstream's delta does not touch it
+further, so the patch applied **strictly** with its sha256 unmoved; the producing trees were
+`e6e09e18795fdb781f3201d405d060c64f7a7bf3` alone and `a44159679b4763bb750e3e7090d7c8873b256e42` cumulative with
+`0101`.
 
 **r444** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `e5fa872a44c51f31a72335d5a87df11602a5a4a1`, default tip `dcbe46b7a` (the deterministic apply value), base `c59af87cb`): **re-cut onto the 261206

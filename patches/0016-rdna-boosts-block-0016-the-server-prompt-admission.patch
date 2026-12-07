@@ -1,4 +1,4 @@
-From 169ccca76bbfcf21016abd0196bd379d3f1ee534 Mon Sep 17 00:00:00 2001
+From 55aa0bcad003a4bd78c4a3e10b3fd7e50c06d260 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
@@ -17,7 +17,7 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  ggml/src/ggml-cuda/fattn.cu                   |  106 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    2 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  438 +-
- ggml/src/ggml-cuda/ggml-cuda.cu               | 1595 +++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 1597 +++++-
  ggml/src/ggml-cuda/mmb.cu                     |   12 +-
  ggml/src/ggml-cuda/mmq.cuh                    |    1 +
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
@@ -51,7 +51,7 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  121 +-
  tools/server/server-slot-sched.h              |   31 +
  .../tests/unit/test_kv_keep_only_active.py    |   61 +-
- 47 files changed, 8354 insertions(+), 607 deletions(-)
+ 47 files changed, 8356 insertions(+), 607 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index b254efc38..c6a781d0b 100644
@@ -2926,7 +2926,7 @@ index c90d125b0..56c06ae65 100644
      }
      ggml_cuda_gdn_norm_gate_census_decline(cuda_ctx, cgraph, i);   // census only, and only with the SILU switch off
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 63387bae3..64ba49fb9 100644
+index 63387bae3..f2844e6e0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -51,6 +51,7 @@
@@ -3570,7 +3570,23 @@ index 63387bae3..64ba49fb9 100644
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                  return false;
              }
-@@ -11289,6 +11723,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
+@@ -10444,6 +10878,7 @@ static bool ggml_cuda_graph_props_match(const ggml_cuda_graph & graph, const ggm
+             GGML_ASSERT(k < graph.prop_src_off[i + 1]);
+             const ggml_cuda_graph::src_properties & p = graph.prop_srcs[k++];
+             if (p.data != src->data ||
++                p.type != src->type ||
+                 memcmp(p.ne, src->ne, sizeof(p.ne)) != 0 ||
+                 memcmp(p.nb, src->nb, sizeof(p.nb)) != 0) {
+                 return false;
+@@ -10472,6 +10907,7 @@ static void ggml_cuda_graph_props_store(ggml_cuda_graph & graph, const ggml_cgra
+             }
+             ggml_cuda_graph::src_properties p = {};
+             p.data = src->data;
++            p.type = src->type;
+             memcpy(p.ne, src->ne, sizeof(p.ne));
+             memcpy(p.nb, src->nb, sizeof(p.nb));
+             graph.prop_srcs.push_back(p);
+@@ -11289,6 +11725,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
      }
  }
  
@@ -4712,7 +4728,7 @@ index 63387bae3..64ba49fb9 100644
  
  
  static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight);
-@@ -12180,10 +13749,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -12180,10 +13751,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return ggml_cuda_indexer_score_supported(dev_ctx->device, op);
          case GGML_OP_INDEXER_FILL:
              return ggml_cuda_indexer_fill_supported(dev_ctx->device, op);

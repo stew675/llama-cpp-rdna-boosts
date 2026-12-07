@@ -7,19 +7,21 @@ this `0101` optional number.  Nothing here is in `patches/`, `release.json.tree`
 never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`) or
 `--include-optional-all` applies it, on top of the verified default tree.
 
-**the 261206 re-base cut** (base `8e821c729`, default tree
-`78c2187e68a9353b2e004353569a87077ff6421d`, default tip `5a982b991`; the revision number is assigned at the tag):
-**re-cut onto the re-based default tree; the patch is unchanged.**  It applies **strictly** (`git am`, no 3-way):
-sha256 is unchanged at
-`d4883da1b2471db06b7ca35262896e2659dfa540da38a9679a18e443d88122cd`, and the producing trees are re-anchored to
-`b96849a9882fefc725a9d23c390f3b9aca7c503b` alone and `a44159679b4763bb750e3e7090d7c8873b256e42` cumulative
-with `0100`.  The artifact's own files (the mixed-instance list and the two tile instantiations) are untouched by
-the 169 upstream commits beyond context.
+**the `TODO` #453 re-cut** (base `8e821c729`, default tree
+`3f0c644c1b26a2a1acc67a9d98d70e396ed6079f`, default tip `1f72a2987`; the revision number is assigned at the tag):
+**the patch is unchanged and applies strictly.**  The re-cut is the graph-replay-identity repair (`INVARIANTS.md`
+r446, blocks `0012`/`0016`), which touches neither this artifact's files nor its dispatch context, so the sha256
+does not move (`d4883da1b2471db06b7ca35262896e2659dfa540da38a9679a18e443d88122cd`) and only the producing trees are
+re-anchored: `6bf5b2f903cf076db9ddb09ae573ec76caeb2e61` alone and
+`524c59fd34dec66d441f4aef7ee402e5e20b9896` cumulative with `0100`.  `scripts/gate-mixed-kv.sh` is its gate and is
+run on the cumulative build (`scripts/gate-optional-build.sh` gate 47, PASS at `524c59fd`).
 
 * `0101-mixed-kv.patch` -- the artifact.  sha256
   `d4883da1b2471db06b7ca35262896e2659dfa540da38a9679a18e443d88122cd` (the r444 re-base cut; every earlier cut is recorded below), producing tree
   `0932589633e9ec1eff7a76a9a610c9a7b4aac945` alone and `1e4ea5aef73c584434b041c467272c822485010e` cumulative with
-  `0100`.  **r444**: re-cut onto the 261206 re-base's default tree (`e5fa872a`, 169 upstream commits) -- the
+  `0100`.  **r445** (default tree `78c2187e`, tip `5a982b991`): re-cut onto the re-based default tree, patch
+  unchanged, producing trees `b96849a9882fefc725a9d23c390f3b9aca7c503b` alone and
+  `a44159679b4763bb750e3e7090d7c8873b256e42` cumulative.  **r444**: re-cut onto the 261206 re-base's default tree (`e5fa872a`, 169 upstream commits) -- the
   cherry-pick applied cleanly, because the artifact's files are the mixed-instance list and the two tile
   instantiations, which upstream's delta did not touch beyond context.  The r443 cut's three-file build wiring is
   unchanged.

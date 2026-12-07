@@ -1,4 +1,4 @@
-From d513a7bdc0b96205a0db4e4d5284c2d37929ded7 Mon Sep 17 00:00:00 2001
+From 9a96e72c8c5cfc3c714a4143ec33e5bd4d4ee271 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
@@ -87,7 +87,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  142 +
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  164 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |  883 ++++-
- ggml/src/ggml-cuda/graph.cuh                  |    1 +
+ ggml/src/ggml-cuda/graph.cuh                  |   17 +-
  ggml/src/ggml-cuda/gtt-expert-store.cu        |   86 +
  ggml/src/ggml-cuda/gtt-expert-store.cuh       |    2 +
  ggml/src/ggml-cuda/hc-mix.cu                  |    3 +
@@ -188,7 +188,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  tests/test-logits-width-probe.cpp             |   19 +
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 150 files changed, 17729 insertions(+), 1336 deletions(-)
+ 150 files changed, 17742 insertions(+), 1339 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -10486,14 +10486,32 @@ index 95462685e..124e5209b 100644
      /* .moe_cache_band            = */ ggml_backend_cuda_device_moe_cache_band,
      /* .moe_cache_forget          = */ ggml_backend_cuda_device_moe_cache_forget,
 diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
-index 2968ec1f9..f12a0777f 100644
+index 2968ec1f9..5023d16c2 100644
 --- a/ggml/src/ggml-cuda/graph.cuh
 +++ b/ggml/src/ggml-cuda/graph.cuh
-@@ -76,6 +76,7 @@ struct ggml_cuda_graph {
+@@ -71,11 +71,22 @@ struct ggml_cuda_graph {
+     //   `prop_nodes`   the node header verbatim, `src[]`/`view_src`/`buffer` object identity included --
+     //                  that is what the guard compares, and it is why a null/non-null source layout can
+     //                  be taken for granted when the src run is walked.
+-    //   `prop_srcs`    the data pointer and geometry of every non-null source, in source index order.
++    //   `prop_srcs`    the data pointer, TYPE and geometry of every non-null source, in source index
++    //                  order.  `data`/`ne`/`nb`/`type` is the complete set of source properties the
++    //                  kernels' dispatch reads (a quantised type's block size, `ggml_is_quantized`,
++    //                  `ggml_needs_scale` and the dequant family are all functions of it), and leaving
++    //                  `type` out is not a hypothetical: two types with the same block geometry are
++    //                  invisible to the other three, so a replay would run the wrong dequantisation.
++    //                  Measured (TODO #453): iq3_s and q3_K are both 110 B/block and f16 and bf16 both
++    //                  2 B/element, so a test-harness graph that rebuilds at the same addresses with a
++    //                  different weight type matched every other field and replayed the previous case's
++    //                  kernel -- NaN for iq3_s->q3_K, ~0.5 for f16->bf16.
+     //   `prop_src_off` prop_nodes.size() + 1 entries delimiting each node's run in `prop_srcs`.
      struct src_properties {
-         const void * data;
-         int64_t      ne[GGML_MAX_DIMS];
-+        size_t       nb[GGML_MAX_DIMS];
+-        const void * data;
+-        int64_t      ne[GGML_MAX_DIMS];
++        const void *    data;
++        enum ggml_type  type;
++        int64_t         ne[GGML_MAX_DIMS];
++        size_t          nb[GGML_MAX_DIMS];
      };
      std::vector<ggml_tensor>    prop_nodes;
      std::vector<uint32_t>       prop_src_off;

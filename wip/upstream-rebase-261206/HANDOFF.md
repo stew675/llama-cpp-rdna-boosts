@@ -8,29 +8,34 @@ stale — fix it before starting.
 ## 0. The one-line state
 
 **The 261206 re-base is COMPLETE and the release is PREPARED but STOPPED: 169/169 upstream commits carried, the set
-re-cut at `8e821c729` and accepted on tree equality, `TODO` #444 repaired on the maintainer's order, the whole-release
-ladder green on the final tree, `fork-refresh.sh --build --gates` green WITHOUT `--push`.**  **Nothing is tagged,
-nothing was pushed to the fork, no container image was published** — that is the pause contract (§2).  Two FIX ORDERS
-remain (`TODO` #453, `#450`/D206); they are §4 and they are the next session's work.
+re-cut at `8e821c729` and accepted on tree equality, `TODO` #444 and `TODO` #453 repaired on the maintainer's orders,
+the whole-release ladder green on the final tree, `fork-refresh.sh --build --gates` green WITHOUT `--push`.**  **Nothing
+is tagged, nothing was pushed to the fork, no container image was published** — that is the pause contract (§2).  ONE
+FIX ORDER remains (`TODO` #450 / D206, the `share split` criterion); it is §4 and it is the next session's work.
 
 | | |
 |---|---|
-| **the cut** | base **`8e821c729`** (base tree `746e9b3cf33c7fad20f3edc973d054c0e70f936f`), default tree **`78c2187e68a9353b2e004353569a87077ff6421d`**, deterministic tip **`5a982b9918b6ad459451b27e8e0a4836d6901de2`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
+| **the cut** | base **`8e821c729`** (base tree `746e9b3cf33c7fad20f3edc973d054c0e70f936f`), default tree **`3f0c644c1b26a2a1acc67a9d98d70e396ed6079f`**, deterministic tip **`1f72a2987af162506aac942dbdc486c36d7814f1`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
 | **`release.json`** | written by `make-release.sh`; `release` reads `v18-8e821c729-r445` **as a planned value only** — the revision number is the maintainer's (`r445` by sequence, `r384` by the tags, which read `v18-919794500-r383`) |
-| **optional artifacts** | `0100` alone `e6e09e18795fdb781f3201d405d060c64f7a7bf3`, `0101` alone `b96849a9882fefc725a9d23c390f3b9aca7c503b`, cumulative `a44159679b4763bb750e3e7090d7c8873b256e42`; both apply **strictly**, sha256 unchanged |
-| **branches in `~/llama.cpp`** | `rebase-261206/set` = the re-cut 19-block chain (tree `78c2187e`) · `rebase-261206/carry` = the carry chain **plus** the #444 repair (**same tree**, so a future hop cannot revert it) · `rebase-261206/up` = `8e821c729` · `rebase-261206/det` = the superseded r444 chain · `recut-backup` = the first rebase pass (audit trail) · `rdna-boosts` = the fork branch `fork-refresh` re-cut (tip `5a982b991`) |
-| **records of this cut** | `WORKLOG.md` **261207.004** (the re-cut) and **261207.006** (`#444`); `LEDGER.md` -> *The re-cut — 2026-12-07, DONE* and *The #444 repair*; `patches/README.md` -> *The 261206 re-base re-cut*; `INVARIANTS.md` **r445**; five D207 + four `#444`-adjacent rows in `patches/FILE-SET-RETIREMENTS.tsv` |
+| **optional artifacts** | `0100` alone `a697355b72124f4fe8138b2f28c7aca25515444a`, `0101` alone `6bf5b2f903cf076db9ddb09ae573ec76caeb2e61`, cumulative `524c59fd34dec66d441f4aef7ee402e5e20b9896`; both apply **strictly**, sha256 unchanged (`68fb919b…`, `d4883da1…`) |
+| **branches in `~/llama.cpp`** | `rebase-261206/set` = the re-cut 19-block chain (`40dad9923`, tree `3f0c644c`) · `rebase-261206/carry` = the carry chain **plus** the #444 fix and the #453 fix as their own commits (`568dcddaf`, **same tree**) · `rebase-261206/up` = `8e821c729` · `rebase-261206/det` = the superseded r444 chain · `recut-backup` = the first rebase pass (audit trail) · `xc-453-hold` = the cross-arch carrier commit (tree `3f0c644c`) · `xc-tip-453` = the deterministic tip `1f72a2987`, fetched in for gate 47 · `rdna-boosts` = the fork branch `fork-refresh` re-cut (tip `5a982b991`, **stale until §2 runs**) |
+| **records of this cut** | `WORKLOG.md` **261207.004** (the re-cut), **261207.006** (`#444`) and **261207.008** (`#453`); `LEDGER.md` -> *The re-cut — 2026-12-07, DONE*, *The #444 repair* and *The `#453` repair*; `patches/README.md` -> *The 261206 re-base re-cut* (two fold-in rows); `INVARIANTS.md` **r445** / **r446**; five D207 + four `#444`-adjacent rows in `patches/FILE-SET-RETIREMENTS.tsv`; `upstream/graph-replay-src-type/` (`TODO` #454) |
 
 ## 1. What is DONE — do not re-buy it (rule 0: a PASS is a fact about a TREE)
 
-`scripts/gate-evidence.sh show --tree 78c2187e68a9353b2e004353569a87077ff6421d` is the authoritative list.  On the
-**final** tree: `validate-set` (strict 19/19 → `78c2187e`, rung file-sets 0 unexplained, credit 0 debt, closure 5 /
-block-syntax 74 at r444 parity, system-symbol closure OK), `coherence` **`1c5d32ac537d`**, `gate-prefill-logits`
-**0.000000 / 100.000 %**, `cross-arch-text` **`aa6691ba9089`** (gfx1100 + gfx1151, both boxes rebuilt from this tree),
-`test-llama-archs-fixtures` (all **nine** arches), `gate-fused-probe-splits` (**PASS** — fixture ladder *and* seven
-server arms), `gate-hc-base-copy`, `test-backend-ops-f8-mul-mat` 4/4, `check-shlib-symbols` 24/24,
-`gate-optional-build` (optional tree `a4415967`), `gate-mixed-kv` **12/12**, `check-gpu-faults`, and
-`test-backend-ops-mul-mat-id` **REPORTED** (no abort; only #453's four value failures).
+`scripts/gate-evidence.sh show --tree 3f0c644c1b26a2a1acc67a9d98d70e396ed6079f` is the authoritative list for the
+**current** tree, and `--tree 78c2187e68a9353b2e004353569a87077ff6421d` for the tree it replaced.  On the current tree:
+`validate-set` (strict 19/19 → `3f0c644c`, both optional strict, rung file-sets 0 unexplained, credit 0 debt, closure /
+block-syntax at r444 parity, system-symbol closure OK), `coherence` **`1c5d32ac537d`**, `gate-prefill-logits`
+**0.000000 / 100.000 %** (against the same base), `cross-arch-text` **`aa6691ba9089`** (gfx1100 + gfx1151, both boxes
+rebuilt from this tree **in parallel**), `gate-optional-build` (cumulative optional tree `524c59fd`), `check-shlib-symbols`
+24/24, `check-gen-docs`, `test-backend-ops-mul-mat-id` **PASS 1506/1506 x3 with graphs ON** (the `#453` gate) plus its
+f8_e4m3 arm 111/111 x3, and `fa-opmatrix` 7760/7760 per backend.
+
+On the **previous** tree (`78c2187e`, identical code except the `#453` guard): `test-llama-archs-fixtures` (all
+**nine** arches), `gate-fused-probe-splits` (**PASS** — fixture ladder *and* seven server arms), `gate-hc-base-copy`,
+`test-backend-ops-f8-mul-mat` 4/4, `gate-mixed-kv` **12/12**, `check-gpu-faults`; and `test-backend-ops-mul-mat-id`
+**REPORTED** there (no abort; only `#453`'s four value failures) — that verdict is superseded by the PASS above.
 
 Also done earlier on the identical-code tree (carried over, they are not re-bought): **MTP four-axis** at `-n 3000`
 on Qwen3.8-27B Q8_0 (acceptance `0.55041/0.81569/0.90309/0.99200`, draft-mtp >= none on all four axes, prose
@@ -56,33 +61,30 @@ Never push to upstream `ggml-org/llama.cpp`; never run the full two-line image b
 ## 3. Verify the state in two minutes
 
 ```bash
-cd ~/llama.cpp && git status --short | wc -l && git rev-parse rebase-261206/set^{tree}   # 0, 78c2187e…
+cd ~/llama.cpp && git status --short | wc -l && git rev-parse rebase-261206/set^{tree}   # 0, 3f0c644c…
 git rev-parse rebase-261206/carry^{tree}                                                # same tree
 cd ~/llama-cpp-rdna-boosts && python3 -c "import json;r=json.load(open('release.json'));print(r['base'],r['tree'],r['tip'])"
-scripts/gate-evidence.sh show --tree 78c2187e68a9353b2e004353569a87077ff6421d
+scripts/gate-evidence.sh show --tree 3f0c644c1b26a2a1acc67a9d98d70e396ed6079f
 scripts/validate-set.sh | tail -3                                                        # ~6 min, PASS
 ```
 
-## 4. THE TWO REMAINING FIX ORDERS (the maintainer's rulings are in the `TODO` rows)
+## 4. THE ONE REMAINING FIX ORDER (the maintainer's ruling is in the `TODO` row)
 
-1. **`TODO` #453 — fix the `MUL_MAT_ID` capture-path failure, then close the row.**  Reproducer on the final tree
-   (`work/recut/opmatrix-MUL_MAT_ID-graphon-recut.log`, `wip/upstream-rebase-261206/work/recut/fix3-MUL_MAT_ID.log`):
-   with graphs ON, four shapes fail per backend — `q3_K n_mats=37 n_used=2 b=0 m=65 n=3 k=256` at **skip=0 AND
-   skip=1** (NaN) and `bf16 n_mats=8 n_used=1 m=512 n=4` at skip=1 (ERR ~0.49, b=0 and b=1).
-   `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1` → 1506/1506; `GGML_CUDA_DISABLE_GRAPHS=1` → 1506/1506; the matrix minus the
-   `skip=1` cases with graphs ON → 1104/1104.  **The fix is in the capture/replay IDENTITY** (`ggml_cuda_graph_props_match`,
-   the `uid` shortcut), **never in a kernel**; instrument with `GGML_CUDA_GRAPH_TRACE=1` at the transition.
-   *Gate*: the full `-o MUL_MAT_ID` matrix green **with graphs ON**, and `-o MUL_MAT_ID -p type_a=f8_e4m3` unchanged.
-   *Watch*: a graph captured for one case can be replayed for another when the shapes AND the device pointers repeat
-   (test-backend-ops reuses buffer addresses across cases), and the skipped-slot cases only started RUNNING on CUDA
-   when upstream removed the exclusion (`d27064223`, carried at HOP-11).
-2. **`TODO` #450 / `DECISIONS.md` D206 — option (b): repair the `gate-prefill-fairness.sh` `share split` criterion.**
+1. **`TODO` #450 / `DECISIONS.md` D206 — option (b): repair the `gate-prefill-fairness.sh` `share split` criterion.**
    It is INTERMITTENT and reads a FALSE `10/13` (worst ratio 129.00) on a *correct* max-min split at the tail step.
-   Repair the criterion to the invariant the gate claims to check (the split's own fair share + the tail step, not a
-   10/13 ratio), make `--self-test` reject the pre-fix criterion, and close D206 with the measurement.
+   The measured mechanism: the failing mode's first step prints `id0 budget=2048` — one request arrived a whole
+   2048-token window before the other, so the pair never re-syncs and the tail splits 917/1131, 516/1532, 4/516 —
+   while the passing mode starts 1024/1024 and its tail is 4/4.  Both trees flip at the same ~40 % rate, so it is
+   not a property of the code under test.  Repair the criterion to the invariant the gate claims to check (the
+   split's own fair share + the tail step, not a 10/13 ratio), make `--self-test` reject the pre-fix criterion, and
+   close D206 with the measurement.
    *Gate*: `scripts/gate-prefill-fairness.sh` (including `--self-test`) and `gate-prefill-duty.sh` on the dense, the
-   `draft-mtp` and a streamed host-expert shape; the re-entry note in the row wants 10/10 consecutive runs plus a
-   `FAIR=0` control that still fails.
+   `draft-mtp` and a streamed host-expert shape; the re-entry note in the row wants **10/10 consecutive runs** plus a
+   `FAIR=0` control that **still fails**.
+
+**Closed this session: `TODO` #453** (the graph replay identity now compares each source's TYPE; the full
+`-o MUL_MAT_ID` matrix reads 1506/1506 on every backend with graphs ON).  `WORKLOG.md` 261207.008, `INVARIANTS.md`
+r446, `LEDGER.md` -> *The `#453` repair*.  Its upstream half is `TODO` #454 (`upstream/graph-replay-src-type/`).
 
 ## 5. Verdicts and state that need no further action
 
@@ -104,3 +106,10 @@ scripts/validate-set.sh | tail -3                                               
 * `test-llama-archs`'s NMSE column is **not** run-to-run reproducible (1.09e-09 vs 1.67e-09 on one binary); the
   verdict is the OK/`within tolerance` column, not the number.
 * A stray `(file*).moe-heatmap` appears in the cwd after an `MOE_EXPERT_HEATMAP` run — never `git add -A` it.
+* **`~/llama-scratch` is a `git worktree` of `~/llama.cpp`,** so (a) gate 47 refuses to run while ANY untracked file
+  sits in it — a scratch clone made *inside* it must live elsewhere (`~/llama-apply-453`), and (b) a checkout of
+  `release.json.tip` needs that commit to exist in `~/llama.cpp`'s object store: fetch it first
+  (`git fetch <fresh apply-all clone> rdna-boosts:refs/heads/xc-tip-453`), or `git checkout <tip>` fails.
+* The determinism check the release needs is `apply-all.sh` on a clone **at `release.json.base`**; a `git clone` of
+  `~/llama.cpp` with `--branch master` gets the *local* stale `master` (`81a22ceb7`), not `origin/master` — fetch
+  `rebase-261206/up` and check that out instead.
