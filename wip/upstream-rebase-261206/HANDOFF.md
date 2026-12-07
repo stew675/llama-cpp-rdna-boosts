@@ -152,10 +152,9 @@ answers what it still owes).  The revision number comes from the release tags (`
 ## 5. Ladder status for the re-cut's session (do not re-buy what is already measured)
 
 Measured on tree **`ab818602b`** and recorded with `scripts/gate-evidence.sh record`: coherence `1c5d32ac537d`,
-`gate-prefill-logits` `0.000000` / `100.000 %`, `gate-gather-mask` 10/10, `check-gen-docs`, `check-shlib-symbols`
-(24/24), `cross-arch-text` `aa6691ba9089`, `check-gpu-faults` clean.  `MUL_MAT_ID` is **PASS on the direct arm**
-(1506/1506 with `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1`) and **REPORTED on the capture arm** (`TODO` #453).
-**Not yet run on this tree:** `FLASH_ATTN_EXT` / `F8 MUL_MAT` / `ADD_ID` matrices (a run was killed by a concurrent
-rebuild of the same build dir — re-run uninterrupted), `gate-host-pool.sh`, the MTP four-axis protocol,
-`check-offline-tests.sh`, `gate-gdn-epi.sh`.  The re-cut produces a new tree anyway, so the whole-release ladder is
-where they are owed.
+`gate-prefill-logits` `0.000000` / `100.000 %`, `gate-gather-mask` 10/10, `fa-opmatrix` **7760/7760**, F8
+`MUL_MAT` **132/132**, `ADD_ID` **73/73**, `check-gen-docs`, `check-shlib-symbols` (24/24), `cross-arch-text`
+`aa6691ba9089`, `check-gpu-faults` clean.  `MUL_MAT_ID` is **PASS on the direct arm** (1506/1506 with
+`GGML_CUDA_DISABLE_VERIFY_GRAPHS=1`) and **REPORTED on the capture arm** (`TODO` #453).
+**Not yet run on this tree:** `gate-host-pool.sh`, the MTP four-axis protocol, `check-offline-tests.sh`,
+`gate-gdn-epi.sh`.  The re-cut produces a new tree anyway, so the whole-release ladder is where they are owed.

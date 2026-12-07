@@ -65,9 +65,11 @@ full fold-in table).  **This is HOP-8's precedent: CARRIED, NOT CLOSED.**
 **Decided / owed.**  **D208** (the delivery's own `MUL_MAT_ID` consumers -- the two-dst pair fusion and the MMB routed
 path -- pass no dst to the compaction helper, so no zeroing blocks, documented with its re-entry condition).
 `TODO` #452 (the re-cut) and #453 (the graph-capture finding) opened; #451 stays (D207's rows are owed at the re-cut).
-Not run on this tree, owed by the re-cut's whole-release ladder: `FLASH_ATTN_EXT` / `F8 MUL_MAT` / `ADD_ID` matrices (a
-run was killed by a concurrent rebuild of the same build dir), `gate-host-pool.sh`, the MTP four-axis protocol,
-`check-offline-tests.sh`, `gate-gdn-epi.sh`.  Recorded evidence for the arms that DID run:
+The op matrices came in green on the final tree: `FLASH_ATTN_EXT` **7760/7760** per ROCm backend (4 more than
+HOP-10's 7754 -- upstream's `ADD_ID`/FA and #164's F8 FA cases), `MUL_MAT type_a=f8_e4m3` **132/132**, `ADD_ID`
+**73/73** (upstream's skipped-slot cases included), and `MUL_MAT_ID` **1506/1506** with the capture path disarmed.
+Still owed by the re-cut's whole-release ladder (the tree changes anyway): `gate-host-pool.sh`, the MTP four-axis
+protocol, `check-offline-tests.sh`, `gate-gdn-epi.sh`.  Recorded evidence for every arm that ran:
 `scripts/gate-evidence.sh show --tree ab818602b`.
 
 ## 261207.002 (HOP-10, D203 CLOSED, D207, `TODO` #451) -- 20 more upstream commits (tree `77b04eb8`); the D203 question is MEASURED and both qwen4exp changes are adopted, and the delivery's `--spec-draft-mtp-vocab` RETIRES in favour of upstream's `d2t` table
