@@ -148151,7 +148151,7 @@ index 000000000..cc4426605
 +    return n_ok == results.size() ? 0 : 1;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index b2cd823df..5e6ff593e 100644
+index b2cd823df..40eda8bab 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -87,7 +87,13 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
@@ -148869,7 +148869,7 @@ index b2cd823df..5e6ff593e 100644
 +                    } else {
 +                        data[j] = j % 16 == 15 ? INT32_MIN : (int32_t) j;
 +                    }
-+                }
+                 }
 +                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
 +            } else if (strcmp(t->name, "tok_lo") == 0 || strcmp(t->name, "tok_hi") == 0) {
 +                // V3 derived kq mask: a per-token sliding window over the cell positions, so that every
@@ -148881,7 +148881,7 @@ index b2cd823df..5e6ff593e 100644
 +                for (int64_t i = 0; i < t->ne[0]; ++i) {
 +                    data[i] = derived_hole ? (int32_t) (is_lo ? 0 : kv - 1)
 +                                           : (int32_t) (is_lo ? (2*i*kv)/(2*nb) : ((i + 1)*kv)/nb);
-                 }
++                }
 +                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
              } else {
                  init_tensor_uniform(t);
@@ -149355,7 +149355,22 @@ index b2cd823df..5e6ff593e 100644
      test_cases.emplace_back(new test_flash_attn_ext( 96,  64, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(128,  96, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
-@@ -15539,6 +16322,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15536,9 +16319,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
+     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
+ 
++    // The MASK-LESS MANY-QUERY launch (upstream #32930, carried at HOP-4, TODO #446): `!mask && nb >= 128` with
++    // a head <= 256 takes the AMD WMMA kernel's wide (ncols1 = 64, ncols2 = 1) launch -- a launch no AMD build
++    // had ever executed, because every chooser rule that returned MMA_F16 on AMD required a mask (and `get_ncols2`
++    // has no GQA optimisation to pick from without one).  The vision shapes that reach it are in the PERF list
++    // below, which validates nothing, so the shape is pinned HERE at nb = 256 for the correctness oracle, on the
++    // three head sizes the vision encoders use (Qwen3-VL 72, Qwen2.5-VL 80, and 40 -- the last two are head
++    // sizes the GQA WMMA rule refuses outright, so this rule is their only WMMA path).  `GGML_CUDA_FA_WMMA_256=0`
++    // is the control (the tile kernel), and `GGML_CUDA_FA_STAGE_PROBE=1` is the non-vacuity check.
++    test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 256, 256, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    test_cases.emplace_back(new test_flash_attn_ext(40, 40, 4, {1, 1}, 256, 256, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 256, 256, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++
      // sparse mask with large batch size
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -149367,7 +149382,7 @@ index b2cd823df..5e6ff593e 100644
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   512));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
-@@ -15640,11 +16428,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15640,11 +16440,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 80, {4, 1}, 512, 8, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // Folded CM2 rows: large GQA groups, padded masks, permuted Q, and padded head dimensions.
@@ -149387,7 +149402,7 @@ index b2cd823df..5e6ff593e 100644
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 3, 1},  512,  32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // GQA with more query tokens than tile rows still uses split_k; one KV head so devices with few cores split too
-@@ -15667,6 +16458,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15667,6 +16470,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 8, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
  
@@ -149441,7 +149456,7 @@ index b2cd823df..5e6ff593e 100644
      // FLASH_ATTN_EXT MMA, swizzled K/V tiles, power-of-two stride: nbatch_K2 = 32, 64, 128, 256.
      test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, 4096,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 4096,  8, true,  true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-@@ -15884,6 +16722,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15884,6 +16734,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                      test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                      test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({384, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
@@ -149449,7 +149464,7 @@ index b2cd823df..5e6ff593e 100644
                      // rows at and just past the limit where one block still covers all rows
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 4, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
-@@ -15949,6 +16788,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15949,6 +16800,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));
@@ -149471,7 +149486,7 @@ index b2cd823df..5e6ff593e 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1, 1, true));
-@@ -15978,8 +16832,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15978,8 +16844,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  64, 1, 1, false, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  65, 2, 2, true,  true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 257, 1, 1, false, true));
@@ -149482,7 +149497,7 @@ index b2cd823df..5e6ff593e 100644
  
      // MMA-eligible GDN shapes: whole heads, value slices, tails, and the HIP prefill threshold.
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   65, 1, 1));
-@@ -16000,45 +16854,74 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16000,45 +16866,74 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  512, 2, 2));
  
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 257, 2, 2, true));
@@ -149579,7 +149594,7 @@ index b2cd823df..5e6ff593e 100644
  
  #if 0
      // these tests are disabled to save execution time, sbut they can be handy for debugging
-@@ -16049,6 +16932,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16049,6 +16944,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_falcon(2));
  #endif
  
@@ -149614,7 +149629,7 @@ index b2cd823df..5e6ff593e 100644
      // lightning_indexer
      for (int kv : { 256 }) {
          for (int bs : { 1, 512 }) {
-@@ -16068,6 +16979,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16068,6 +16991,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -149632,7 +149647,7 @@ index b2cd823df..5e6ff593e 100644
      return test_cases;
  }
  #ifdef _MSC_VER
-@@ -16122,6 +17044,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16122,6 +17056,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      // Qwen3.8-Flash-Next pooled indexer prefill.
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
@@ -149666,7 +149681,7 @@ index b2cd823df..5e6ff593e 100644
      // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
      // note: same bytes either way, so a backend that indexes them differently shows it here
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
-@@ -16212,6 +17161,48 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16212,6 +17173,48 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_leaky_relu(GGML_TYPE_F32, { 17408, n_tokens, 1, 1 }, 0.1f));
      }
  
@@ -149715,7 +149730,7 @@ index b2cd823df..5e6ff593e 100644
      // Conv2d: K=CRS=NPQ=4096 matmul performance
      uint32_t                        iwh_idx  = 0;
      uint32_t                        kwh_idx  = 1;
-@@ -16455,6 +17446,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16455,6 +17458,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -149746,7 +149761,7 @@ index b2cd823df..5e6ff593e 100644
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
-@@ -16462,8 +17477,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16462,8 +17489,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
  
      // qwen3-30b-a3b
@@ -149757,7 +149772,7 @@ index b2cd823df..5e6ff593e 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 128, 8, false, 768, bs, 2048));
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1));
-@@ -16471,8 +17486,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16471,8 +17498,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -149768,7 +149783,7 @@ index b2cd823df..5e6ff593e 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 1792, bs, 2048));
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 32, 4, false, 1792, bs, 2048, 1));
-@@ -16536,6 +17551,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16536,6 +17563,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
  
@@ -149786,7 +149801,7 @@ index b2cd823df..5e6ff593e 100644
      // sparse decode at long context
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
-@@ -16611,10 +17637,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16611,10 +17649,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
  
      // Padded masks also exercise mask-opt with folded CM2 rows.
      for (int hs : {128, 256}) {
@@ -149801,7 +149816,7 @@ index b2cd823df..5e6ff593e 100644
      }
  
      for (int col : {8192, 16384, 32768, 65536, 131072, 262144, 524288}) {
-@@ -16809,6 +17835,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16809,6 +17847,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 512, 1));  // 4h PP-512
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
@@ -149817,7 +149832,7 @@ index b2cd823df..5e6ff593e 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1, 1, false, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 1, false, true));
-@@ -16829,6 +17864,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16829,6 +17876,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
  

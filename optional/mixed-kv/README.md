@@ -7,6 +7,14 @@ this `0101` optional number.  Nothing here is in `patches/`, `release.json.tree`
 never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`) or
 `--include-optional-all` applies it, on top of the verified default tree.
 
+**the `TODO` #446 re-cut** (base `8e821c729`, default tree `dd37bd23456139a1583a30d33f76d2699ae14613`, default
+tip `67b9411816efe78e2f0dbf97144abe06ceea52e0`; the revision number is assigned at the tag): **the artifact's diff is
+unchanged and applies strictly.**  The re-cut is the mask-less many-query WMMA correctness arm (TEST only, block
+`0004`), so the `index` lines move with the default tree's blobs and the patch's sha256 moves with them
+(`6d44ccf1173059dcb51a9846094ece7f1b5102d0fc34a6b59f98b0abaa6f0d2c`); the producing trees are
+`91dd3fa8956116614d3a0c9629354130ce2bfef1` alone and `8759b38511d26dbc2c1a9b9359a64074aeda816c` cumulative with
+`0100`.
+
 **the `TODO` #453 re-cut** (base `8e821c729`, default tree
 `3f0c644c1b26a2a1acc67a9d98d70e396ed6079f`, default tip `1f72a2987`; the revision number is assigned at the tag):
 **the patch is unchanged and applies strictly.**  The re-cut is the graph-replay-identity repair (`INVARIANTS.md`

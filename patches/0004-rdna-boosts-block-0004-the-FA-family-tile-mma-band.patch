@@ -1,4 +1,4 @@
-From 2f3ec9c59b58d08f92759589edde3f400ede8439 Mon Sep 17 00:00:00 2001
+From b7b9aa75358476c06428c6ccf105004dd6ecf55a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:46 -0600
 Subject: [PATCH 04/18] rdna-boosts: block 0004: the FA family: tile/mma/band,
@@ -1158,7 +1158,8 @@ Suggested-by: Chris Webb <chris@spinthewebb.com>
  src/llama-kv-cache.cpp                        |    4 +
  src/llama-kv-cache.h                          |   13 +
  src/llama-kv-mask.cpp                         |  265 +++
- 1151 files changed, 19920 insertions(+), 744 deletions(-)
+ tests/test-backend-ops.cpp                    |   12 +
+ 1152 files changed, 19932 insertions(+), 744 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cu
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-bf16-bf16-wide-ncols1_8-ncols2_8-dkq256-dv256.cu
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-bf16-f16-wide-ncols1_8-ncols2_8-dkq256-dv256.cu
@@ -31679,6 +31680,29 @@ index 000000000..934e3a83c
 +
 +        ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,
 +    kv->set_input_kq_derived(cell_pos, tok_lo, tok_hi, ubatch, causal_attn);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index fdc47d6a2..00919e901 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15560,6 +15560,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
+     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
+ 
++    // The MASK-LESS MANY-QUERY launch (upstream #32930, carried at HOP-4, TODO #446): `!mask && nb >= 128` with
++    // a head <= 256 takes the AMD WMMA kernel's wide (ncols1 = 64, ncols2 = 1) launch -- a launch no AMD build
++    // had ever executed, because every chooser rule that returned MMA_F16 on AMD required a mask (and `get_ncols2`
++    // has no GQA optimisation to pick from without one).  The vision shapes that reach it are in the PERF list
++    // below, which validates nothing, so the shape is pinned HERE at nb = 256 for the correctness oracle, on the
++    // three head sizes the vision encoders use (Qwen3-VL 72, Qwen2.5-VL 80, and 40 -- the last two are head
++    // sizes the GQA WMMA rule refuses outright, so this rule is their only WMMA path).  `GGML_CUDA_FA_WMMA_256=0`
++    // is the control (the tile kernel), and `GGML_CUDA_FA_STAGE_PROBE=1` is the non-vacuity check.
++    test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 256, 256, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    test_cases.emplace_back(new test_flash_attn_ext(40, 40, 4, {1, 1}, 256, 256, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 256, 256, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++
+     // sparse mask with large batch size
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
 -- 
 2.56.1
 

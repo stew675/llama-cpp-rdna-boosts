@@ -1,5 +1,14 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**the `TODO` #446 re-cut** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`dd37bd23456139a1583a30d33f76d2699ae14613`, default tip `67b9411816efe78e2f0dbf97144abe06ceea52e0` (the
+deterministic apply value), base `8e821c729`; the revision number is assigned at the tag): **the artifact's diff is
+unchanged and applies strictly.**  The re-cut is the mask-less many-query WMMA correctness arm (`TEST` only,
+block `0004`), so every `index` line moves with the default tree's blobs and the patch's own sha256 moves with them
+(`dfc585087814b8f03323e8c6b56a9ba5d81fa01058f7f2185b04239e544c50b5`); the producing trees are
+`e275840065382fdc9273c841ac34a1ba7a06fcad` alone and `8759b38511d26dbc2c1a9b9359a64074aeda816c` cumulative with
+`0101` (both re-derived by `apply-all.sh` / `validate-set.sh` check 8 on the new default tree).
+
 **the `TODO` #453 re-cut** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `3f0c644c1b26a2a1acc67a9d98d70e396ed6079f`, default tip `1f72a2987` (the deterministic apply value), base
 `8e821c729`; the revision number is assigned at the tag): **the patch is unchanged and applies strictly.**  The
