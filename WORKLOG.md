@@ -16,6 +16,22 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.013 (`TODO` #449 CLOSED, `INVARIANTS.md` r449) -- a `supports_op`/`offload_op`/`supports_buft` narrowing is a CAPABILITY change, so the ladder gains a MODEL-LOAD arm (docs only)
+
+**The gap it closes.**  HOP-6's upstream `3fcb10c06` (#33190) made both backends' `GGML_OP_SSM_CONV` probe reject
+the **F16** `blk.1.ple_conv1d.weight`; the loader then had no buft for it and **Qwen4-35B-A3B would not load** until
+HOP-7 fixed the placement hint.  `test-backend-ops` builds its own tensors, so no ladder arm up to it saw the break --
+the first thing that tried to load the model was `gate-ple-conv.sh` at the NEXT hop.  (The hint fix itself is already
+in the set: upstream's own `GGML_OP_MUL_MAT` line arrived with the base.)
+
+**What landed.**  `AGENTS.md` -> *Pick the gate for what you changed* gains the durable row: a `supports_op` /
+`offload_op` / `supports_buft` NARROWING is a **capability** change, and the oracle for a capability is a **load /
+graph placement** -- one `llama-cli -m <a model whose weight type or op form the narrowing now rejects> -n 1
+--single-turn`, plus `GGML_SCHED_DEBUG=2` when the question is which backend a node landed on; an op matrix is not
+evidence about it.  `wip/upstream-rebase-261206/PROCEDURE.md` §5.1 gains ladder step **5b** for the next re-base (when
+the hop's upstream commits narrow a capability).  `INVARIANTS.md` r448 records the fact.  A docs-only change owes no
+gate (`AGENTS.md` -> *Verify*).
+
 ## 261207.012 (`TODO` #450 CLOSED, `DECISIONS.md` D206 CLOSED, `INVARIANTS.md` r448) -- the `share split` ruler: a capped tail slot and an uneven split print the same NUMBERS and are different FACTS, so the criterion is judged against the split's own fair share and the arrival race is discarded instead of tolerated
 
 **The defect (a ruler that lied, ~40 % of runs).**  `scripts/gate-prefill-fairness.sh`'s HARD `share split` check

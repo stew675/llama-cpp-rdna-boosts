@@ -3257,3 +3257,20 @@ is the narrative; the rules are these.
    0 uneven, worst ratio 1.00; `--self-test` PASS with the FAIR=0 arm rejected on `admission`, `fairness` AND
    `share split`; `gate-prefill-duty.sh` PASS on the dense 4B, the 27B + `draft-mtp-adaptive,ngram-mod` 2-GPU
    `-sm tensor` shape and the 35B-A3B `-ncmoe 40 --host-experts pool` 3-GPU shape.
+
+## r449 (2026-12-07, `TODO` #449 closed) — a `supports_op`/`offload_op`/`supports_buft` narrowing is a CAPABILITY change, and the oracle for a capability is a MODEL LOAD, not an op matrix
+
+1. **The rule.**  When a probe starts REFUSING something it used to accept — a weight type, a buft, an op form, a
+   case — every op-level arm stays green and the feature is still gone: `test-backend-ops` builds its own tensors,
+   so it cannot see a weight that now has no buffer, and a `supports_op` verdict is not a model.  The oracle is one
+   `llama-cli -m <a model whose weight type/op form the narrowing now rejects> -n 1 --single-turn` (a load and one
+   token, seconds), chosen from the delivery's own models; `GGML_SCHED_DEBUG=2` when the question is which backend a
+   node landed on.
+2. **Why it is a standing rule and not a one-off.**  At HOP-6 of the 261206 re-base, upstream's `3fcb10c06`
+   (#33190) made both backends' `GGML_OP_SSM_CONV` probe reject the **F16** `blk.1.ple_conv1d.weight`; the loader
+   then had no buft for it and **Qwen4-35B-A3B would not load** until HOP-7 fixed the placement hint
+   (`5ca14aabb`).  No ladder arm saw it: the first thing that tried to load the model was `gate-ple-conv.sh` at the
+   NEXT hop.  The hop's own `test-backend-ops` runs, the FA matrix and the KLD point were all green.
+3. **Where it lives.**  `AGENTS.md` -> *Pick the gate for what you changed* (the durable half: what a consumer and a
+   future session read) and `wip/upstream-rebase-261206/PROCEDURE.md` §5.1 step 5b (the campaign half, for the next
+   re-base).  A docs-only change owes no gate.

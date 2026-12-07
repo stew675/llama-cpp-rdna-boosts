@@ -290,6 +290,7 @@ cost* is the same reasoning at release scale).
 | 3 | `scripts/gate-prefill-logits.sh` (the canonical point) | always | mean KLD <= 0.005, same-top-p >= 98 % — **against the EXISTING base; never `--record` to clear a red gate** |
 | 4 | `./build/bin/test-backend-ops -o FLASH_ATTN_EXT` | always | no failures |
 | 5 | the gate(s) `AGENTS.md` → *Pick the gate for what you changed* names for what the hop actually touched | when the hop touched such an area | that gate's own criteria |
+| 5b | **the model-load arm**, for a hop that NARROWS a capability — upstream's own `supports_op` / `offload_op` / `supports_buft` / probe change that stops accepting a type, a buft or a form | when the hop's upstream commits narrow one | one `llama-cli -m <a model whose weight type or op form the narrowing now rejects> -n 1 --single-turn` by default; add `GGML_SCHED_DEBUG=2` when the question is placement.  `test-backend-ops` builds its own tensors and CANNOT see this class: at HOP-6 the `SSM_CONV` probe stopped accepting the F16 `ple_conv1d` weight and Qwen4-35B-A3B would not load, and no ladder arm up to `test-backend-ops` noticed (`TODO` #449) |
 | 6 | the cross-arch text arms: `ssh fingon` (gfx1100) and `ssh halo` (gfx1151) | when the hop touches a kernel an RDNA3_0/RDNA3_5 row selects, or a default-on path | one text across arches, or the documented per-arch difference |
 
 > **Start the two remote builds in PARALLEL** (the maintainer, 2026-12-06): each is ~10-12 min, so `fingon`
