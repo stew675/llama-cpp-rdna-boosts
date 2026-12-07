@@ -299,7 +299,7 @@ it as an open question at the HOP-6 boundary, not a plan — ask before cutting 
 | other branches | `r443-chain` (the r443 tip `90075cb0a`), `r443-src`, `r443-opt0100` (`8bdb9e58f`), `r443-opt0101` (`b348bfbfe`) |
 | build | `~/llama.cpp/build-rocm` = tree `09e08ab51` (`all`); `~/llama-scratch` untouched (optional tree `f036207f`) |
 | delivery repo | `release.json` = `v18-81a22ceb7-r443` (unchanged — no re-cut yet) |
-| hop logs | `work/hop-6/` — coherence, the prefill-KLD arm, `opmatrix-SHORT_CONV.log`, `fa-opmatrix.log` (the 15 FAILs), `h6-*` notes |
+| hop logs | `work/hop-6/` — coherence, the prefill-KLD arm, `opmatrix-SHORT_CONV.log`, `fa-opmatrix-summary.txt` (the 15 FAILs; full console in /tmp/hop6-fa-opmatrix.log), `h6-*` notes |
 | remote boxes | `fingon`/`halo` on **`rdna-boosts`** (r441, `e2abacd0e`), clean, each keeping `hop1..hop5-check` with **`build-rocm` built at the HOP-5 tree**; nothing pushed to the fork |
 
 **Traps this session paid for — do not re-pay them:**

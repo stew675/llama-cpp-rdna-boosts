@@ -439,7 +439,7 @@ because `unary.cu` was not touched by this hop.
 | 2 | coherence | **PASS** | `work/hop-6/coherence-4b-3gpu.log` → `1c5d32ac537d` |
 | 3 | `gate-prefill-logits.sh` (existing base) | **PASS** | `work/hop-6/prefill-logits-canonical.log` → `0.000000` / `100.000 %` |
 | 4 | **`test-backend-ops -o SHORT_CONV`** (#33504's oracle) | **PASS** | `work/hop-6/opmatrix-SHORT_CONV.log` → **82/82** per ROCm backend, including the new `in_place=1` "past read in place from the state cell" cases.  These cases carry `fusion_test_nodes()`, so a matcher that still declined would fail the arm — **the census `TODO` #427 asked for does not exist in the matcher** (no trace hook in `ggml_cuda_try_fuse_short_conv`), and `GGML_CUDA_CONV_DEBUG` belongs to the GDN conv folds; the fusion-asserting test case is the oracle that does exist, and it is a stronger one |
-| 5 | `test-backend-ops -o FLASH_ATTN_EXT` | **REPORTED** (15 pre-existing failures) | `work/hop-6/fa-opmatrix.log` → 7739/7754 per backend; see `TODO` #448 |
+| 5 | `test-backend-ops -o FLASH_ATTN_EXT` | **REPORTED** (15 pre-existing failures) | `work/hop-6/fa-opmatrix-summary.txt` → 7739/7754 per backend; see `TODO` #448 |
 | 6 | `check-shlib-symbols.sh` (the supports_op narrowing + the conv fusion) | **PASS** | 16 libraries, every symbol resolves |
 | 7 | `check-gpu-faults.sh` | **PASS** | every hop-6 log + the kernel journal clean |
 | 8 | cross-arch text / `gate-inkling-decode.sh` on `halo` | **not run — the hop is held open** | they belong to the closing pass once #448 is decided (the conv fusion is Inkling's, and `gate-inkling-decode.sh` covers the Inkling decode fusions on `halo`) |
