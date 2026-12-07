@@ -229,6 +229,22 @@ into `HANDOFF.md` as the next session's first item.
 
 ---
 
+## D206 · the `share split` check's criterion is a RELEASE-GATE decision (HOP-9 finding)
+
+**Status:** OPEN — the maintainer decides (found at HOP-9, 2026-12-07, `TODO` #450).  Not a hop conflict:
+the hop resolved mechanically and is otherwise green; this is a gate whose *criterion* reads a false failure.
+**Question:** which fix does the `share split` check take — **(a)** stop counting a *capped* step (a step where
+a slot's `added < budget` because it had fewer tokens left, which is exactly what the max-min split is supposed
+to do), or **(b)** close the arrival race in `measure_share` so the pair always starts in the same step (a
+first-step barrier, or discard a leading single-slot step and retry)?  (a) is the smaller change and it is the
+one the numbers support; (b) removes the drift as well.  Either changes a HARD check on a delivery feature
+(r373, contributor PR #376), so it is not a hop's business to take.
+**Evidence:** `archive/worklog/WORKLOG-20261128.md` records the same 10/13 / worst 129.00 on the r376 control
+build (pre-existing, left as prose only).  At HOP-9 the arm failed **4 of 9** full-gate runs on the HOP-9 tree and
+**3 of 8** on the HOP-8 tree (~40 % on either), with the mechanism visible in the `-lv 5` census: the failing mode's
+first step prints `id0 budget=2048` (an arrival offset) and its tail splits 4/516, so a correctly-capped share is
+counted "uneven" (`WORKLOG.md` 261207.001, `TODO` #450).
+
 ## Items that are NOT decisions (recorded here so they are not re-litigated)
 
 * **`111f42974` (#33504), the short-conv `past_is_cell` fix** — an upstream *bug fix* the delivery needs

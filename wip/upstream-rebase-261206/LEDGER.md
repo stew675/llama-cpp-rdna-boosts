@@ -22,7 +22,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-6** | `800ae7e23..ee4671584` | 17 (+2 delivery fixes `1f2a5241f`, `f824199cb`) | `34294d7e` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | per-hop ladder **7/7 PASS on tree `34294d7e`**: FA matrix **7754/7754** after fixing the multi-head-mask skip (#448, found here and fixed on the maintainer's call), `SHORT_CONV` 82/82, prefill KLD `0.000000`, cross-arch `aa6691ba9089` | **DONE** 2026-12-06 |
 | **HOP-7** | `ee4671584..45b896262` | 19 (+1 delivery fix `5ca14aabb`) | `496f0abfd` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | **– (the `checkpoint` flag is DECLINED by ruling, 2026-12-06: carry-only through HOP-8, `WORKLOG.md` 261206.019)** | per-hop ladder **7/7 PASS on tree `496f0abfd`**; `gate-ple-conv` needed the HOP-6 load break fixed (`5ca14aabb`) | **DONE** 2026-12-06 |
 | **HOP-8** | `45b896262..c59af87cb` | 11 (10 carried + `74e7f4465` already-in-tree) | `e5fa872a` | **PASS with one D201-accounted phantom** (the qwen4 jinja template is now upstream's, not delivery-added) | ok (`all`) | `1c5d32ac537d` == HOP-7 | **DONE: `set==carry` — the 19-block set at `c59af87cb` reproduces tree `e5fa872a` exactly (deterministic tip `dcbe46b7a`)** | ladder green on `e5fa872a` (coherence, KLD `0.000000`, FA `7754/7754`, `gate-ple-conv` PASS, **Qwen4 loads/generates `791f304ef947`**, faults) + the re-cut's obligations (`validate-set` 19/19, rung file-sets 0 unexplained, credit, gen-docs, shlib 24/24, gate 47, cross-arch `aa6691ba9089`, build) | **DONE** 2026-12-06 |
-| HOP-9 | `c59af87cb..230c2d5d6` | 24 | | | | | – | `check-offline-tests` (batch-limit arm) | open |
+| **HOP-9** | `c59af87cb..230c2d5d6` | 24 | `0212e704` | PASS (7 709 / 1 168 / 13 / 171 / 529, 0 LOST, 0 added) | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut; `patches/` and `release.json` untouched) | per-hop ladder on `0212e704`: coherence, KLD `0.000000`/`100 %`, FA `23262/23262` (3 backends), `gate-kv-admit`, `gate-prefill-fairness` (its `share split` arm fails ~40 % of runs on BOTH trees = the pre-existing gate defect, `TODO` #450), `gate-park-idle-slots`, `gate-spec-width-band`, `gate-glu-inplace`, `gate-fused-probe-splits` REPORTED (`TODO` #444), `check-offline-tests` REPORTED (`TODO` #414), gen-docs, faults | **DONE** 2026-12-07 |
 | HOP-10 | `230c2d5d6..7258196bf` | 20 | | | | | – | MTP four-axis, `gate-ple-conv`, `gate-spec-width-band`, `gate-loop-layer-split`, `gate-spec-reuse-window` | open |
 | HOP-11 | `7258196bf..8e821c729` | 12 | | | | | **REQUIRED final** | `gate-host-pool`, `gate-gather-mask`, `gate-prefill-logits`, full ladder | open |
 
@@ -543,6 +543,51 @@ acceptance test is the tree, not a reading (`PROCEDURE.md` §6.3, `TRAPS.md` T-2
    Nine of the thirteen deltas were *carry-chain* work (the three carry fixes, the HOP-3/5/6/7 unions), not block
    content.  They are invisible to `preserve.py` (names survive) and to every text gate; only the tree-equality
    test at the end of the re-cut sees the difference.
+
+## HOP-9 — 24 commits carried, one union in `server-context.cpp`, no re-cut; the ladder found a PRE-EXISTING flake in a release gate
+
+| item | value |
+|---|---|
+| range | `c59af87cb..230c2d5d6` (24 commits, `HOP-PLAN.tsv` rows 114-137) — **not** `a4e5552db..230c2d5d6`, which is 23: `hop.sh` carries `git rev-list --reverse <range>`, i.e. exclusive of the range's first commit, and that would silently omit #114 (`a4e5552db`, the metal bf16 K/V watch item).  `a4e5552db~1 == c59af87cb` |
+| carry tip / tree | **`bdaf8fd18`** / **`0212e70457153df734e909131c880326324bc8bf`** |
+| commits that applied silently | **23 of 24** |
+| conflicts resolved | **1 commit, 2 hunks, both UNION** (`tools/server/server-context.cpp`, `8b8de44c2` media bitmask): upstream's new `chat_session.has_template()` → `process_mtmd_chat_prompt` branch is kept FIRST, then block `0000`'s `res_type != NONE && prompt.is_string()` branch (its three-line comment kept verbatim) and, in `handle_count_tokens`, upstream's `process_mtmd_chat_prompt` **behind block `0000`'s `!json_is_array_of_numbers(prompt)` guard**.  The one delivery line that moved is the `if` → `} else if` (to chain upstream's branch) — the only delivery line T-74 reports, by name.  The `prompt.is_string()` throw upstream deleted was upstream's own line: `process_mtmd_chat_prompt` takes the session, not a prompt string |
+| `T-3` / per-line | **1 409 identical, 1 DIFFERS** (`server-context.cpp`): of its two differing lines, **1 is the delivery's re-expressed `if`** and the other is upstream's own pre-image (`- if (...)`), so **0 delivery lines lost**.  The per-file T-74 presence check over all **1 410** shared files reports **one** miss — that same accounted line |
+| watch items | #114 metal bf16 K/V: metal-only + `tests/test-backend-ops.cpp`; the HIP bf16 K/V matrix is green (`fa-opmatrix`, 9879 bf16 K/V instance lines).  #115 the signal handlers landed in `server-common.cpp`/`server.cpp`, **not** `server-context.cpp` (block `0016`'s struct is untouched; the commit applied silently).  #116 erode-check: **no delivery code uses the batch-limit abort as an invariant** (the delivery's `n_tokens` asserts are kernel-shape, not decode limits) and the delivery's own offline tests pass.  #128 vulkan FA flip is a `.comp` shader only — **nothing ported into the HIP path**, by inspection of the commit's file set.  #134 resolved above |
+| guard | **PASS** — 7 709 / 1 168 / 13 / 171 / 529, **0 LOST, 0 renamed, 0 added**, exit 0 |
+| build | `~/bin/build-llama-rocm` (`all`, BUILD_DIR=`build-rocm`) — ok (40 s, warm) |
+| coherence | **`1c5d32ac537d`** == HOP-8 (4B Q8_0, 3 GPU `-sm tensor`, seed 42, temp 0, no `-lv`) |
+| spine gates run | `gate-prefill-logits` **PASS** `0.000000` / `100.000 %` (existing base) · `fa-opmatrix` **PASS** `FLASH_ATTN_EXT` **23262/23262** (3 ROCm backends, 4/4 backends passed; iGPU filtered) · `gate-kv-admit` **PASS** (every arm, 4m12) · `gate-prefill-fairness` **PASS** (all arms; see the finding below) · `gate-park-idle-slots` **PASS** · `gate-spec-width-band` **PASS** (4 slots cut to 3, +18.7 % t/s, inert at 1-2) · `gate-glu-inplace` **PASS** (475.37 vs 624.97 MiB, text identical) · `gate-fused-probe-splits` **REPORTED** (7/7 real-model arms PASS; the 9 fixture arches abort = `TODO` #444) · `check-offline-tests` **REPORTED** (the delivery's 5 tests pass; only red is `TODO` #414) · `check-gen-docs` **PASS** · `check-gpu-faults` **PASS** (session window + every hop log) |
+| cross-arch | **not owed**: no kernel an RDNA3_0/RDNA3_5 row selects is touched (#114 is Metal, #128 a Vulkan shader, the rest is server/model/other-backend).  `gate-mmb-hc16` is halo-only and MMB is untouched |
+| re-cut | **–** (not a structural stop).  `patches/` and `release.json` are **unchanged**; `validate-set.sh` is not owed |
+| owed | **`TODO` #450** (`TODO` #414, #444, #446, #449 unchanged) -> the `share split` criterion |
+| decided | **D206 OPEN** — the `share split` criterion is a release-gate decision, not a hop resolution |
+| state left behind | `rebase-261206/carry` = `bdaf8fd18` (tree `0212e704`), `rebase-261206/up` = `230c2d5d6`, `~/llama.cpp` clean, no hop-range; `build-rocm` built at `0212e704`.  **Deliberately NOT restored**: `~/llama-scratch` is left on `c63741289` (the HOP-8 tree) with `build-rocm` + `build-tests-hop9`(CPU tests) + the HOP-9 CPU test build — they are the attribution arms |
+
+### The finding — `gate-prefill-fairness.sh`'s `share split` arm (a PRE-EXISTING gate defect, not the hop)
+
+The first ladder run failed ONE arm: `share split: 10/13 co-batched step(s) ... worst 129.00`.  **Attributed, not
+assumed**:
+
+1. **The same numbers are already in the record.**  `archive/worklog/WORKLOG-20261128.md` (the r377 session) saw
+   `10/13`, `worst 129.00`, reproduced them on the **r376 control build**, called it a pre-existing flake — and left
+   it as prose, "**not filed as a TODO**".  It is therefore invisible to every later session, and this campaign's
+   per-hop ladder had never run this gate at all (no evidence row on any carry tree before today).
+2. **Both trees flip, at the same rate.**  Full gate, **9 runs on the hop-9 binary: 4 FAIL / 5 PASS**; **8 runs on
+   the HOP-8 tree** (`c63741289`, built in `~/llama-scratch/build-rocm`): **3 FAIL / 5 PASS**.  A standalone
+   `share`-arm probe with the gate's own config (`CHUNK=0 DUTY=16`), 2 runs per binary: **1 FAIL / 1 PASS on each**.
+   So this HARD arm of a release gate is a **~40 % coin flip at this shape on this box, on either tree** — the
+   verdict is not a property of the code under test.
+3. **The mechanism is visible in the `-lv 5` census.**  The failing mode's FIRST step prints `id0 budget=2048` — one
+   request arrived one whole window before the other, so the pair never re-syncs and the tail splits 917/1131,
+   516/1532, 4/516.  The passing mode starts with two `1024/1024` steps and its tail is 4/4.  Every *co-batched* step
+   in the failing mode is a clean 1024/1024; only the tail — where a share is correctly capped by the tokens one slot
+   has LEFT — is counted "uneven", and 3 tails out of 13 is 77 % against the >= 80 % floor.
+
+So the delivery's max-min split is doing exactly what it should; the **criterion** mis-reads its tail.  That is a
+release-gate change (it pins r373/contributor PR #376), so it is **`D206` OPEN** + **`TODO` #450**, with two candidate
+fixes and the re-entry condition written down.  The other six arms of the gate (admission, fairness ratio, ITL, lone
+prefill, single-request text, census, faults) passed in **every** run, including the failing ones.
 
 ## Hop row template
 
