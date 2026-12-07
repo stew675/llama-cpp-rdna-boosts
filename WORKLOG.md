@@ -17,6 +17,36 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.016 -- `TODO` #447 is RETRACTED the same day: RPC is upstream's code and the delivery does not extend it, so an RPC-coverage arm is not a delivery obligation
+
+**No delivery change, no gate owed** (records only).  Scope ruling, 2026-12-06.
+
+HOP-5 carried upstream #32532 (`cdaf1d9e8`, `rpc : add SUPPORTS_OP command`) and the session opened `TODO`
+**#447** for "no delivery arm exercises an RPC backend", i.e. it proposed to owe the delivery a test of
+upstream's new `RPC_CMD_SUPPORTS_OP` command and of the `ggml_backend_dev_graph_preprocess` hook that
+`llama_context::graph_reserve()` now calls.  **That was the wrong frame and the row is withdrawn.**
+
+The delivery does **not** build on RPC.  It carries `ggml/include/ggml-rpc.h`, `ggml/src/ggml-rpc/` and the
+`llama-rpc-server` tool exactly as upstream writes them, with **one** documented divergence: the
+`RPC_PROTO_PATCH_VERSION` constant (the delivery's `12`, because the fork's op table diverges from upstream's
+and a peer must refuse a mismatch).  Nothing in `patches/` adds an RPC feature, an RPC knob or an RPC
+scheduling rule, and no delivery gate has ever reached an RPC device.  So:
+
+* **upstream's RPC behaviour is upstream's to validate**, and a defect there is reported upstream or carried
+  through a re-base — not paid for with a delivery arm;
+* a delivery-grade RPC arm would have to stand up `llama-rpc-server` on one box and drive it from another,
+  which measures *upstream's transport*, and it would be vacuous on every configuration this repo validates
+  (`TRAPS.md` T-10);
+* what the re-base must keep doing is the narrow thing it already does: **carry `ggml-rpc*` verbatim and
+  re-apply only the patch-version constant** (`LEDGER.md` HOP-5, `HANDOFF.md` §3).
+
+**Handle accounting.**  `#447` is permanently **VOID** and is never reused, per the standing policy.  It is
+recorded in `TODO.md` → *Handle numbering* with this reason, and the next free handle is **#448**.  The HOP-5
+ledger row now reads *owed: nothing new*, and `HANDOFF.md` §3 carries the scope rule so the next session does
+not re-open the class.
+
+---
+
 ## 261206.015 (HOP-5 of the 261206 re-base) -- 13 more upstream commits: the decision-model API refactor and the `mul_mat` scale-argument rename carried as unions, the NVFP4 few-row rows proved UNREACHABLE on gfx1201 rather than skipped, the ladder green at 12 recorded arms; 66 of 169 carried
 
 **No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** -- HOP-5 is not a
@@ -86,10 +116,9 @@ So the reachable effect here is exactly four call-site signatures.  The oracle i
 (P=4348): every row `maxdiff_vs_W8=0`, `width_purity=PASS` — plus the MUL_MAT/ID matrices, never a "new kernel
 is faster" claim.
 
-**Also owed/recorded.**  `TODO` **#447** is opened: no delivery arm exercises an **RPC backend**, so #32532's
-`RPC_CMD_SUPPORTS_OP` and the `ggml_backend_dev_graph_preprocess` hook `graph_reserve()` now calls are
-unexercised here — recorded rather than gated, because the hook is a no-op for every local backend and an arm
-without an RPC server in the loop would be vacuous (`TRAPS.md` T-10).  `check-offline-tests.sh` was **not**
+**Also recorded.**  Nothing new is owed.  The RPC question this hop raised was settled the same session and is
+its own entry (`261206.016`): **RPC is upstream's code**, the delivery diverges only in
+`RPC_PROTO_PATCH_VERSION`, and an RPC-coverage arm is therefore not a delivery obligation.  `check-offline-tests.sh` was **not**
 run and is **not owed**: it clones `release.json.base` and applies `patches/`, so it measures r443, not a carry
 tree, until the HOP-8 re-cut.  `gate-mmb-hc16.sh` is not owed (this hop does not touch `unary.cu`).
 

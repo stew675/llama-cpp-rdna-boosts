@@ -168,9 +168,12 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 * **`k_get_rows`'s 2×-stride bug (#33140) has NO counterpart in the delivery's `k_get_rows_batch_f32`** — that is
   a different kernel (one element per thread over columns).  Say so explicitly when a fix "looks portable";
   a silent non-port is indistinguishable from an absence.
-* **`RPC_PROTO_PATCH_VERSION` stays `12`** (the delivery's invariant: the fork's op table diverges, so a peer
-  must refuse a mismatch).  Upstream resets it to `0` at its MAJOR bumps; take the MAJOR, keep our PATCH.
-  A re-base that "tidies" this to upstream's value silently makes a delivery client accept an upstream server.
+* **RPC is upstream's code, and the delivery does not extend it.**  The only divergence is
+  `RPC_PROTO_PATCH_VERSION`, which stays `12` (the fork's op table diverges, so a peer must refuse a mismatch);
+  upstream resets it to `0` at its MAJOR bumps -- take the MAJOR, keep our PATCH.  A re-base that "tidies" it to
+  upstream's value silently makes a delivery client accept an upstream server.  **Do not open delivery work for
+  upstream's RPC behaviour** (no gate, no arm, no coverage row): carry `ggml-rpc*` as upstream writes it and
+  re-apply nothing but that one constant.
 * **`GGML_CUDA_RESTRICT` is defined ONCE, before `ggml_cuda_memcpy_1`.**  Upstream moved it off the PDL block in
   #33384; on HIP `GGML_CUDA_USE_PDL` is undefined so it is plain `__restrict__` and the FA matrix is a control,
   not a measurement of that commit.
@@ -255,7 +258,6 @@ it as an open question at the HOP-6 boundary, not a plan — ask before cutting 
 
 | what | when | where |
 |---|---|---|
-| `TODO` **#447** — no delivery arm exercises an RPC backend, so upstream #32532's `RPC_CMD_SUPPORTS_OP` / `ggml_backend_dev_graph_preprocess` path is unexercised here (the `graph_reserve` hook is a no-op on a local backend) | when an RPC arm is first wanted (the gate would be vacuous today) | `TODO.md` |
 | `TODO` **#444** — the `test-llama-archs` fixture abort (r414 LIFO class, second site); costs `gate-fused-probe-splits.sh` its fixture ladder, which is why that gate is recorded `REPORTED` | before any release that needs that gate green | `TODO.md` |
 | `TODO` **#446** — the mask-less many-query FA arm (upstream #32930) has a mechanism proof and a 4.4-4.6× op-level win but **no numeric arm** | before anything is claimed about that launch's arithmetic | `TODO.md` |
 | `TODO` **#445** — the qwen4exp PLE conv: op-level A/B of the folded kernel vs upstream's `im2col` form | a follow-up campaign (parked by D205) | `TODO.md` |
@@ -312,5 +314,5 @@ it as an open question at the HOP-6 boundary, not a plan — ask before cutting 
 | 2026-12-06 | **HOP-2** | **10 commits carried, tree `19e6d743f`.** 3 unions, **1 DECLINED (`7dca4a8da`, D205)**; T-3 20/24 identical, 0 delivery lines missing; guard PASS; ladder green; cross-arch `aa6691ba9089`. Findings: `TODO` #444, #445. 31 of 169. |
 | 2026-12-06 | **HOP-3** | **13 commits carried, tree `07dd92378`.** 2 unions (`server-context.cpp`, `unary.cu`); guard PASS; ladder green — FA `7754/7754`, unary `281/281`, `gate-mmb-hc16` PASS on `halo`, cross-arch `aa6691ba9089`. Finding: **T-74** (a resolution dropped the HC16 block; the per-line check caught it). 44 of 169. |
 | 2026-12-06 | **HOP-4** | **9 commits carried, tree `2cce521b5`.** 3 unions (the AMD WMMA guard keeps `DKQ > 576` and takes upstream's `ncols2 == 1` relaxation; the mask-less many-query MMA branch; upstream's Pascal DP4A mmvq row appended). Guard PASS; ladder green; the dispatch's op-level A/B reads 4.39× (hs=72) and 4.60× (hs=40). `TODO` #446 owed. Re-cut deferred to HOP-8 by ruling. 53 of 169. |
-| 2026-12-06 | **HOP-5** | **13 commits carried, tree `4abad34d7`.** 3 resolved commits, **all union** (the decision-model API rename + the delivery's `nextn_from` beside it; the NVFP4 few-row `dst` argument through the delivery's MMQ block and `fusion.cu`'s deletion; the `GGML_CUDA_RESTRICT` move) and one **delivery-wins constant** (`RPC_PROTO_PATCH_VERSION` 12). Guard PASS at the r443 counts; §3.3 13/13 carried (11 content-identical, the 2 resolved differ); T-3 51/62 identical, all 11 graded at 0; coherence `1c5d32ac537d`; prefill KLD `0.000000`/`100 %`; FA `7754/7754`; **width probe `RS=0` maxdiff 0** at P=32/1024/4096 + the 256-cell boundary; MUL_MAT `2966/2966`, MUL_MAT_ID `1099/1099`, GET_ROWS `263/263`, XIELU/LEAKY_RELU green; `check-shlib-symbols` 16/16; `gate-ckpt-reuse` PASS with a DFlash2 draft; cross-arch `aa6691ba9089`; faults clean. Findings: the NVFP4 rows are unreachable on gfx1201 (recorded), `TODO` #447 opened. 66 of 169. |
+| 2026-12-06 | **HOP-5** | **13 commits carried, tree `4abad34d7`.** 3 resolved commits, **all union** (the decision-model API rename + the delivery's `nextn_from` beside it; the NVFP4 few-row `dst` argument through the delivery's MMQ block and `fusion.cu`'s deletion; the `GGML_CUDA_RESTRICT` move) and one **delivery-wins constant** (`RPC_PROTO_PATCH_VERSION` 12). Guard PASS at the r443 counts; §3.3 13/13 carried (11 content-identical, the 2 resolved differ); T-3 51/62 identical, all 11 graded at 0; coherence `1c5d32ac537d`; prefill KLD `0.000000`/`100 %`; FA `7754/7754`; **width probe `RS=0` maxdiff 0** at P=32/1024/4096 + the 256-cell boundary; MUL_MAT `2966/2966`, MUL_MAT_ID `1099/1099`, GET_ROWS `263/263`, XIELU/LEAKY_RELU green; `check-shlib-symbols` 16/16; `gate-ckpt-reuse` PASS with a DFlash2 draft; cross-arch `aa6691ba9089`; faults clean. Findings: the NVFP4 rows are unreachable on gfx1201 (recorded); **#447 (an RPC-coverage arm) was issued and retracted the same day** — RPC is upstream's code verbatim and the delivery diverges only in `RPC_PROTO_PATCH_VERSION`, so its coverage is not a delivery obligation (`WORKLOG.md` 261206.016). 66 of 169. |
 | — | **HOP-6** | ← **this session starts here** (`800ae7e23..ee4671584`, 17 commits, **heavy**) |

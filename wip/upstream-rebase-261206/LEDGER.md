@@ -18,7 +18,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-2** | `e89795bf7..8f24c2288` | 10 | `19e6d743f` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green** + `gate-fused-probe-splits` REPORTED (fixture ladder pre-existing, `TODO` #444); D205 opened and decided | **DONE** 2026-12-06 |
 | **HOP-3** | `8f24c2288..6d0716cff` | 13 | `07dd92378` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | per-hop ladder **green** (`gate-fused-probe-splits` REPORTED, fixtures = `TODO` #444); `gate-mmb-hc16` on halo | **DONE** 2026-12-06 |
 | **HOP-4** | `6d0716cff..92f76e5c5` | 9 | `2cce521b5` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | **deferred by the maintainer's ruling (2026-12-06): carry-only, the re-cut moves to HOP-8** | the maskless-MMA dispatch: op-level A/B **4.4-4.6x**, census, FA matrix, cross-arch; `TODO` #446 owes the numeric arm | **DONE** 2026-12-06 |
-| **HOP-5** | `92f76e5c5..800ae7e23` | 13 | `4abad34d7` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | per-hop ladder **green** (12 PASS rows on the tree); the NVFP4 few-row rows are **unreachable on gfx1201**, proved by a width probe at maxdiff 0; `TODO` #447 opened | **DONE** 2026-12-06 |
+| **HOP-5** | `92f76e5c5..800ae7e23` | 13 | `4abad34d7` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | per-hop ladder **green** (12 PASS rows on the tree); the NVFP4 few-row rows are **unreachable on gfx1201**, proved by a width probe at maxdiff 0; #447 issued then RETRACTED (RPC is upstream's code) | **DONE** 2026-12-06 |
 | HOP-6 | `800ae7e23..ee4671584` | 17 | | | | | – | BF16 `supports_op` proofs, `check-shlib-symbols`, `gate-glu-inplace` | open |
 | HOP-7 | `ee4671584..45b896262` | 19 | | | | | checkpoint | `gate-inkling-decode`, `gate-ple-conv`, `gate-glu-inplace` | open |
 | HOP-8 | `45b896262..c59af87cb` | 11 | | | | | **REQUIRED** | Qwen4-35B-A3B text, `check-rung-file-sets` | open |
@@ -366,8 +366,8 @@ reference**.  The fix is a test case (a delivery change, so it lands at a re-cut
 | build | `~/bin/build-llama-rocm` (`all`) — **ok**; also built on `fingon`/`halo` from a bundle (`hop5-check`, tree `4abad34d7`) |
 | coherence | **`1c5d32ac537d`** == HOP-4; 9B 1 GPU `aa6691ba9089` on gfx1201 / gfx1100 / gfx1151 |
 | re-cut | **–** (not a structural stop). The next re-cut is HOP-8's required one (`0301` retires, D201); HOP-7's `checkpoint` flag is an **open question**, not a plan |
-| owed | `TODO` **#447** opened: no delivery arm exercises an RPC backend, so upstream #32532's `RPC_CMD_SUPPORTS_OP` / `ggml_backend_dev_graph_preprocess` path is unexercised here |
-| decided | none (the RPC patch-version resolution is the standing direction, recorded above, not a new D-row: it does not change what ships) |
+| owed | **nothing new.**  (#447 was issued here for an RPC-coverage arm and **retracted the same day**: see "RPC is upstream's code" below) |
+| decided | none (the RPC patch-version resolution is the standing direction, recorded above, not a new D-row: it does not change what ships).  **The scope ruling that closes the RPC question** (2026-12-06, `WORKLOG.md` 261206.016): RPC is upstream's code and the delivery's only divergence is the patch-version constant, so an RPC arm is not a delivery obligation — #447 retracted, not carried forward |
 | state left behind | `rebase-261206/carry` at `4d5bd6759`; `rebase-261206/up` at `800ae7e23`; `~/llama.cpp` clean; `fingon`/`halo` back on `rdna-boosts` with `hop5-check` + a build at this tree |
 
 ### The hop's ladder — every PASS recorded against tree `4abad34d7`
@@ -404,9 +404,11 @@ there is no new kernel to be faster here.
 this hop until the HOP-8 re-cut.  `gate-fused-probe-splits.sh` is named for a *probe-enabled-decision* change;
 #32532 changes what a **remote** device answers to `supports_op` (and adds a `graph_reserve` preprocessing hook
 that is a no-op for any device that does not export the new proc — every device in every delivery arm), and
-`resolve_fused_ops()` / `cparams.auto_*` are untouched: an arm here would be vacuous (`TRAPS.md` T-10).  That
-gap is `TODO` #447 rather than a gate verdict.  `gate-mmb-hc16.sh` is not owed because `unary.cu` was not
-touched by this hop.
+`resolve_fused_ops()` / `cparams.auto_*` are untouched: an arm here would be vacuous (`TRAPS.md` T-10).
+**RPC is upstream's code**: the delivery carries it verbatim and diverges only in the documented
+`RPC_PROTO_PATCH_VERSION` constant, so an RPC arm is not a delivery obligation in the first place — that scope
+ruling (`WORKLOG.md` 261206.016) retracted #447 the same day it was opened.  `gate-mmb-hc16.sh` is not owed
+because `unary.cu` was not touched by this hop.
 
 ---
 
