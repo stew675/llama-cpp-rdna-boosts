@@ -11,7 +11,8 @@ Already closed and not to be re-opened here: the climb (169/169), the re-cut (`T
 
 **STATE AT THE END OF THE 2026-12-07 CLOSEOUT SESSION** — `#450` **CLOSED**, `#449` **CLOSED**, `#445` **CLOSED**,
 `#446` **OPEN and a RELEASE BLOCKER** (the arm landed and proved the mask-less WMMA launch wrong on gfx1100/gfx1151 at
-head 40/72 -- `DECISIONS.md` **D209** is the stop-and-ask; the dispatch is untouched).  Records: `WORKLOG.md`
+every `hsk % 16 == 8` head -- `DECISIONS.md` **D209** is DECIDED: fix it properly for both RDNA3 arches, and
+**`HANDOVER-RDNA3-MASKLESS-WMMA.md`** is the work order; the dispatch is untouched).  Records: `WORKLOG.md`
 261207.012 (#450), .013 (#449), .014 (#445), .015 (#446).  Final tree `dd37bd234`, deterministic tip `67b941181`.
 
 | item | what closes it | kind |

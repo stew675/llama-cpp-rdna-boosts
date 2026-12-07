@@ -429,8 +429,13 @@ zero *both* dsts and the MMB path must zero its own output — that is a fix in 
 
 ## D209 · the mask-less many-query WMMA launch is WRONG on RDNA3_0/RDNA3_5 at head 40 and 72 — the arch restriction is the maintainer's call (`TODO` #446)
 
-**Status:** OPEN — a release BLOCKER, and a stop-and-ask.  Found 2026-12-07 while adding the numeric arm `TODO` #446
-owed (a TEST-only change, block `0004`; the dispatch itself is upstream #32930's, carried untouched at HOP-4).
+**Status:** DECIDED — the maintainer, 2026-12-07: **fix it properly, for RDNA3_0 AND RDNA3_5.**  Not a restriction, not
+a head exclusion, not "tile on RDNA3": the mask-less many-query launch must be numerically correct on **all three**
+validated arches (gfx1201, gfx1100, gfx1151) and keep the measured 4.4-4.6x op-level win.  The work is handed over in
+`HANDOVER-RDNA3-MASKLESS-WMMA.md`; the acceptance test is the op matrix on all three arches (with
+`GGML_CUDA_FA_WMMA_256=0` as the control and the probe line as the non-vacuity check).  Found 2026-12-07 while adding
+the numeric arm `TODO` #446 owed (a TEST-only change, block `0004`; the dispatch itself is upstream #32930's, carried
+untouched at HOP-4).
 
 **The measurement** (tree `dd37bd234`, `test-backend-ops -o FLASH_ATTN_EXT -p 'mask=0 nb=256, hsk=72/40/80'`, F16 K/V,
 `prec=f32`, vs the CPU reference, the kernel named by `GGML_CUDA_FA_STAGE_PROBE`):
@@ -452,7 +457,12 @@ this tree would therefore turn a CORRECT vision-encoder attention into a wrong o
 delivery's two other validated arches — for any mask-less many-query attention (`n_q >= 128`), i.e. exactly the vision
 encoders the eight `hsk=72` cases in the op matrix now cover.
 
-**The two candidate fixes (the maintainer decides, per `AGENTS.md` rules 12/13/14):**
+**The pattern (measured on `fingon` with a 12-head temporary probe, 2026-12-07): the failing heads are exactly the
+`hsk % 16 == 8` ones.**  40 (2x16+8) and 72 (4x16+8) fail; 64/80/96/112/128 pass; 48/56/88/104/120 are not supported by
+the backend at all.  Qwen3-VL's production head is 72, so the class is not academic -- and 40/72 are exactly the two
+heads the delivery's GQA rule refuses by name, which is now a measured reason rather than folklore.
+
+**The candidate fixes considered at the stop (the ruling is (3), "fix it properly"):**
 1. **Restrict the mask-less rule to RDNA4** (`GGML_CUDA_CC_IS_RDNA4(cc)`, the `wmma_max_head = 576` arch): keeps the
    4.4-4.6x win where it measures correct, returns the two RDNA3 arches to the tile kernel they had before.  Precedent:
    D112 option 1 (the few-row MMQ WMMA arm restricted to RDNA3_5 after it corrupted gfx1201), i.e. "restrict, do not
@@ -463,5 +473,7 @@ encoders the eight `hsk=72` cases in the op matrix now cover.
 A third option (fix the kernel's head-40/72 pad path on RDNA3) is the real fix and is a kernel campaign, not this
 session: the RDNA3 MMA instances for those heads would have to be examined against the wide `ncols1 = 64` launch.
 
-**Nothing is changed in the dispatch yet.**  The test arm is landed because it is what exposes the defect and it is
-correct on its own; the release stops here for the decision above.
+**Nothing was changed in the dispatch at the stop.**  The test arm is landed because it is what exposes the defect and
+it is correct on its own.  The RELEASE stays stopped until the fix is green: see
+`HANDOVER-RDNA3-MASKLESS-WMMA.md` for the repro, the `% 16 == 8` evidence, the instruments, the candidate mechanisms
+and the gate ladder.

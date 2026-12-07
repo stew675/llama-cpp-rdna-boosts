@@ -10,9 +10,12 @@ stale — fix it before starting.
 **THE RELEASE IS BLOCKED ON A FINDING, NOT ON WORK.**  Three of the four closeout rows are CLOSED and recorded
 (`#450` the `share split` criterion, `#449` the capability-narrowing gate row, `#445` the PLE three-arm A/B); the
 fourth, **`#446`, produced a RELEASE BLOCKER**: the mask-less many-query WMMA launch that this re-base newly enables
-on AMD is **numerically wrong on gfx1100 and gfx1151 at head 40 and 72** (`ERR 0.40-0.66` against the CPU reference,
-tile control 2/2 green, gfx1201 correct).  The dispatch is untouched: **`DECISIONS.md` D209 is the stop-and-ask** and
-`TODO` #446 stays OPEN.  Do not tag, do not push the fork, do not publish an image until the maintainer rules on D209.
+on AMD is **numerically wrong on gfx1100 and gfx1151 at every `hsk % 16 == 8` head** (`ERR 0.40-0.66` against the CPU
+reference; 40 and 72 fail, 64/80/96/112/128 pass, tile control 2/2 green, gfx1201 correct).  **The maintainer's ruling
+on `DECISIONS.md` D209 (2026-12-07) is to FIX IT PROPERLY for RDNA3_0 and RDNA3_5** — no restriction, no head
+exclusion, no tile fallback — and the work is handed over in **`HANDOVER-RDNA3-MASKLESS-WMMA.md`** (repro, the
+`% 16 == 8` evidence, instruments, candidate mechanisms, the gate ladder).  `TODO` #446 stays OPEN until that fix is
+green.  Do not tag, do not push the fork, do not publish an image.
 
 
 
@@ -96,9 +99,10 @@ blocker).  Also paid: the r447 owed arms (MTP four-axis, the FA op matrix on gfx
 `aa6691ba9089` on all three arches, `gate-spec-width-band`); still owed: `gate-prefill-logits.sh --ub 1` / `--ub 4`
 (no base exists for either point, so they need a `--record` first -- the canonical point is **0.000000**).
 
-**The one decision** is D209: restrict the mask-less rule to RDNA4 (the D112-option-1 precedent), exclude heads 40/72
-on every arch, or fix the RDNA3 head-40/72 pad path.  Whichever it is, it is a block `0004`/`0005` dispatch change:
-fold it, re-cut, re-run the op matrix on all three arches, then the release stop in §2.
+**The one open item** is the D209 fix: the maintainer ruled to **fix the RDNA3 `% 16 == 8` head path properly for both
+RDNA3_0 and RDNA3_5**, so the next session works from **`HANDOVER-RDNA3-MASKLESS-WMMA.md`**.  It is a block
+`0004` (dispatch/test cases) and possibly `0005` (MMA kernels) change: fold it, re-cut, re-run the op matrix on all
+three arches, then the release stop in §2.
 
 ### The four rows as they were handed over (for the record)
 

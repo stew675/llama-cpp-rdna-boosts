@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.016 (r450 addendum) -- `DECISIONS.md` D209 is DECIDED: fix the mask-less many-query WMMA launch properly for RDNA3_0 AND RDNA3_5 (no restriction, no head exclusion); the work order is `HANDOVER-RDNA3-MASKLESS-WMMA.md`
+
+**The ruling (the maintainer, 2026-12-07).**  The `% 16 == 8` head defect recorded in `.015` is fixed PROPERLY on both
+RDNA3 arches -- the mask-less many-query launch must be numerically correct on gfx1201, gfx1100 and gfx1151 and keep
+its measured 4.4-4.6x op-level win.  The two "restrict it" options in D209 are ruled OUT; a restriction, a head
+exclusion or a TILE fallback for those heads is not the answer, and if the evidence says the wide launch cannot be
+made correct on RDNA3 for a `%16 == 8` head, that is a finding to report and ask about, not a decision to take.
+
+**The pattern that scopes it** (a 12-head temporary probe on `fingon`, added next to the shipped mask-less cases and
+reverted): the failing heads are exactly **`hsk % 16 == 8`** -- 40 (0.5809/0.6551) and 72 (0.3986/0.4288) fail on
+gfx1100 and gfx1151, 64/80/96/112/128 pass, and 48/56/88/104/120 are not supported by the backend at all.  Qwen3-VL's
+production head is 72, and 40/72 are exactly the two heads the delivery's GQA rule refuses by name -- which is now a
+measured reason instead of folklore, and a lead on the mechanism (the head-padding/tail handling of the wide
+`ncols1 = 64, ncols2 = 1` instance on RDNA3).
+
+**The handover** is `wip/upstream-rebase-261206/HANDOVER-RDNA3-MASKLESS-WMMA.md`: the repro and its two `-p`/pairing
+traps, what is already proved (the tile control is 2/2 green on every arm, RDNA4 is correct, `get_ncols2()` returns 1
+for a mask-less op, the pad machinery and the `AMD_WMMA_256B_AVAILABLE` blocks to read first), the instruments that
+already exist, the sweep plan (`nb` 128/129/192/256, `kv` 256/257/5776, `nh`/`nr23`, three K/V types), the three
+shapes a real fix can take (the pad read, the RDNA3 tail handling, the instance/config selection **within** the MMA
+family), the gate ladder (the op matrix on all three arches is the acceptance; a dispatch/instance change also owes
+`gate-prefill-logits --family-switch`, `gate-spec-purity`, the coherence and 9B cross-arch text arms, and the
+`gate-gqa6-fold` arm if `ncols2` selection moves), the fold/re-cut/regenerate flow with the `opt0100`/`opt0101`/`optcum`
+helper branches already in `~/llama.cpp`, and the stop conditions.
+
+**State unchanged and clean at the hand-over:** set == carry on tree `dd37bd234`, tip `67b941181`, both optional
+artifacts cut against it, delivery repo pushed (`764c6376` → this entry), `TODO` #446 still OPEN, nothing tagged,
+nothing pushed to the fork, no image published.
+
 ## 261207.015 (r450) -- the mask-less many-query WMMA numeric arm lands in block `0004` AND IT FINDS A RELEASE BLOCKER: that launch is numerically WRONG on gfx1100 and gfx1151 at head 40 and 72 (`TODO` #446 stays OPEN, `DECISIONS.md` D209 is the stop-and-ask)
 
 **What was owed and what was added.**  `test-backend-ops`' CORRECTNESS list stopped at `nb = 65` for a mask-less
