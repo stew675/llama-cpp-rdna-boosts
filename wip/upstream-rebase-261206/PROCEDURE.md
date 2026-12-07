@@ -326,9 +326,11 @@ The re-cut is the normal release re-cut, at the hop's upstream point:
 cd ~/llama-cpp-rdna-boosts
 
 # 6.1 start from the pristine upstream point, NEVER from the carry branch
-git -C ~/llama.cpp checkout -B rebase-261206/set rebase-261206/up
-bash scripts/apply-all.sh --no-push <path to ~/llama.cpp>
-#   it applies 20 blocks with strict `git am`, one commit each, and reports the tip
+git -C ~/llama.cpp checkout --detach rebase-261206/up     # apply-all.sh creates the branch itself
+RDNA_BRANCH=rebase-261206/set bash scripts/apply-all.sh <path to ~/llama.cpp> <this repo>
+#   apply-all.sh has NO --no-push; it refuses if $RDNA_BRANCH already exists (so do not pre-create
+#   rebase-261206/set) and it applies patches/*.patch in name order, one `git am` commit each.  With
+#   patches/0301 deleted it applies 19 blocks; it reports the tip.
 
 # 6.2 resolve, block by block.  A block that refuses to apply is resolved in the SOURCE tree and
 #     re-cut -- never by hand-editing the committed .patch (AGENTS.md -> What NOT to do)

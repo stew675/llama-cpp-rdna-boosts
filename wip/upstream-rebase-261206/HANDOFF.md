@@ -25,7 +25,7 @@ The only remaining work in the campaign is that cut.  `patches/` and `release.js
 | **next action** | **the HOP-8 re-cut** (`PROCEDURE.md` §6): 19 blocks on `c59af87cb`, `0301` retires (D201), fold `1f2a5241f`/`f824199cb`/`5ca14aabb` |
 | **carry tip / tree** | **`c63741289`** / **`e5fa872a44c51f31a72335d5a87df11602a5a4a1`** (169 upstream commits + 3 delivery fixes) |
 | **upstream snapshot** | `8e821c729` — **pinned** (re-check `git -C ~/llama.cpp rev-parse origin/master`; if it moved, do **not** chase it, T-42) |
-| **commits carried so far** | **169 of 169** (all; `74e7f4465` is skipped-as-already-in-tree, recorded in `.git/hop-range`) |
+| **commits carried so far** | **169 of 169** (all; `74e7f4465` is skipped-as-already-in-tree -- the whole commit is in the delivery via `0301`) |
 | **coherence reference** | 4B Q8_0, 3 GPU `-sm tensor`, `--seed 42 --temp 0`, no `-lv` → **`sha=1c5d32ac537d`** (identical on 1 GPU; 9B 1-GPU cross-arch = `aa6691ba9089` on gfx1201/gfx1100/gfx1151) — **no hop has moved either** |
 
 **Policy (the maintainer's direction, 2026-12-06): the gate ladder runs at the END OF EVERY HOP**
@@ -70,8 +70,8 @@ needs a model-load arm, not `test-backend-ops`).
 
 ### Step 1 — the carry is DONE; run the REQUIRED re-cut
 
-HOP-8's carry is complete (`c63741289`): 10 commits carried, `74e7f4465` skipped as already-in-tree (recorded
-in `.git/hop-range`), the qwen4exp 3-hunk conflict resolved to the delivery's adapted file (D201).  The
+HOP-8's carry is complete (`c63741289`): 10 commits carried, `74e7f4465` skipped as already-in-tree (the whole commit is in the delivery via
+`0301`), the qwen4exp 3-hunk conflict resolved to the delivery's adapted file (D201).  The
 carry's ladder is green (`LEDGER.md` HOP-8).  **The next action is `PROCEDURE.md` §6 — the re-cut — and
 nothing else.**  The carry items, kept for the re-cut's reconciliation:
 
@@ -90,9 +90,13 @@ Then the re-cut (`PROCEDURE.md` §6):
 
 ```bash
 cd ~/llama-cpp-rdna-boosts
-git -C ~/llama.cpp checkout -B rebase-261206/set rebase-261206/up
-bash scripts/apply-all.sh --no-push ~/llama.cpp      # 20 blocks -> 19 (0301 gone)
-# resolve block by block; the set tree MUST equal the carry tree (T-25)
+# 1) FIRST fold 0301's two qwen4exp.cpp adaptations into block 0010 and delete patches/0301-*.patch,
+#    then add the retirement row to patches/FILE-SET-RETIREMENTS.tsv.
+# 2) apply-all.sh has NO --no-push and creates the branch itself -- do NOT pre-create it:
+git -C ~/llama.cpp checkout --detach rebase-261206/up
+RDNA_BRANCH=rebase-261206/set bash scripts/apply-all.sh ~/llama.cpp ~/llama-cpp-rdna-boosts
+#    it applies patches/*.patch in name order (19 blocks), one `git am` commit each, and reports the tip
+# 3) resolve block by block; the set tree MUST equal the carry tree e5fa872a (T-25)
 scripts/make-patches.sh && scripts/make-release.sh
 scripts/validate-set.sh && scripts/check-rung-file-sets.py && scripts/check-credit.sh
 ```
