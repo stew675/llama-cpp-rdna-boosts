@@ -1,0 +1,679 @@
+From 5be4d578d28e6a777a0e4546aca361836e903446 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sat, 5 Dec 2026 17:00:13 -0800
+Subject: [PATCH 3/5] ggml-cuda: qwen4exp decode -- the GDN output gated norm
+ produced by the GDN launch's last CTA per head
+
+The GDN output gated norm (RMS_NORM over each 128-wide head row, MUL by ssm_norm, the SIGMOID(z) gate, quantized to
+Q8_1 for the ssm_out matmul: unary_gated_q8_1_norm_kernel) is one launch per GDN layer right after the GDN kernel.  The
+GDN kernel's CTAs of one (sequence, head) now publish their columns (fence, barrier, a per-head arrival counter that the
+finisher resets), and the last to arrive computes that head's norm rows in the norm kernel's arithmetic (shared helpers
+in gdn-norm-gate.cuh) and writes the ssm_out matmul's Q8_1 cache entry; the try-fuse arms it at the GDN node and skips
+the norm / gate nodes when the launch took it.  One launch less per GDN layer (30 per token on Qwen4-35B-A3B).
+
+Bit-identity needs the reduction's input in the norm kernel's exact shape: the norm kernel feeds block_reduce with
+`tid < 128 ? x*x : 0.0f`, and a plain reduce(x*x) compiles to a different FMA contraction around the first butterfly
+add -- 1 ulp off in one warp sum in rare rows, so the row scale and, rarely, a Q8_1 half sum differ (this looked like
+a race at first).  The finisher uses the same select-then-reduce form.
+
+Shape: S_v 128, one sequence, 1..16 tokens, wave32, four warps per CTA, H*n_seqs within the counter slots.
+GGML_CUDA_FUSE_GDN_NG=0: off.  GGML_CUDA_GDN_NG_LOG=1 prints one line the first time each band takes it.
+
+A request is for the launch at its own GDN node only (dropped at any other node and at graph start), the take checks
+that the norm rows are exactly this launch tokens, and while a taken norm is pending no fusion starts before its gate
+node (the pending-norm guard of the gate kernel path).
+
+gfx1100 (7900 XTX), Qwen4-35B-A3B Q4_K_M, same binary on / GGML_CUDA_FUSE_GDN_NG=0: launches per decode token 737 ->
+707; GDN kernel 5.13 -> 7.10 us against the 2.34 us norm launch it replaces; tg128 -r 5 in 5 alternating pairs, CPU
+clock fixed: medians 129.45 -> 130.62 t/s (+0.9 %).  Greedy replies unchanged on / off: Q4_K_M 2K / 30K / short,
+UD-Q4_K_XL 2K / short / MTP-2 (the verify width does not take it: the keep_rs form declines; the draft graph does).
+---
+ ggml/src/ggml-cuda/common.cuh            |  32 +++++
+ ggml/src/ggml-cuda/gated_delta_net.cu    | 164 ++++++++++++++++++++---
+ ggml/src/ggml-cuda/gdn-norm-gate.cuh     |  61 +++++++++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 109 +++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu          |   3 +
+ ggml/src/ggml-cuda/unary.cu              |  56 +++-----
+ ggml/src/ggml-cuda/unary.cuh             |   3 +
+ 7 files changed, 376 insertions(+), 52 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 97d2e82839..8635aeedd5 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1924,6 +1924,20 @@ bool ggml_cuda_fusion_disabled();
+ #define GGML_CUDA_HC_DOWN_DONE 1024   // >= n_tokens * (hc_lr/32) of the Q8_0 hc_mix band
+ #define GGML_CUDA_MOE_GLU_Q8_CNT 4096
+ #define GGML_CUDA_MOE_RED_CNT 4096
++#define GGML_CUDA_GDN_NG_CNT 1024     // >= n_seqs * H of the GDN norm fold (ggml_cuda_gdn_ng_*)
++
++// The GDN output gated norm the next GATED_DELTA_NET launch may produce (ggml_cuda_gdn_ng_arm, try-fuse at the GDN node;
++// taken by the decode kernel launch in gated_delta_net.cu)
++struct ggml_cuda_gdn_ng_request {
++    const ggml_tensor * gdn  = nullptr;   // the GATED_DELTA_NET node
++    const ggml_tensor * rn   = nullptr;   // RMS_NORM(attn view): skipped with its MUL when taken
++    const ggml_tensor * z    = nullptr;   // the gate operand
++    const ggml_tensor * w    = nullptr;   // the norm weight
++    const ggml_tensor * mm   = nullptr;   // the ssm_out matmul, whose Q8_1 input the launch writes
++    float               eps  = 0.0f;
++    int                 gate_at   = -1;   // the gate UNARY: skipped with its MUL (and the MUL's reshape) when taken
++    int                 gate_skip = 0;
++};
+ 
+ struct ggml_backend_cuda_context {
+     int device;
+@@ -2102,6 +2116,17 @@ struct ggml_backend_cuda_context {
+         return hc_q8_cnt + curr_stream_no*GGML_CUDA_HC_Q8_CNT;
+     }
+ 
++    // ggml_cuda_gdn_ng_*: per (sequence, head) counters, one slice per stream, zeroed once for every slice by a synchronous
++    // memset (as hc_down_done); the finisher resets each counter it completes
++    int * gdn_ng_counters() {
++        if (gdn_ng_cnt == nullptr) {
++            CUDA_CHECK(ggml_cuda_device_malloc((void **) &gdn_ng_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_GDN_NG_CNT*sizeof(int), device));
++            CUDA_CHECK(cudaMemset(gdn_ng_cnt, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_GDN_NG_CNT*sizeof(int)));
++            CUDA_CHECK(cudaDeviceSynchronize());
++        }
++        return gdn_ng_cnt + curr_stream_no*GGML_CUDA_GDN_NG_CNT;
++    }
++
+     unsigned int * hc_down_done_counters() {
+         if (hc_down_done == nullptr) {
+             CUDA_CHECK(ggml_cuda_device_malloc((void **) &hc_down_done, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int), device));
+@@ -2118,6 +2143,13 @@ struct ggml_backend_cuda_context {
+     // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)
+     const ggml_tensor * gdn_norm_pending = nullptr;
+     int                 gdn_norm_gate_at = -1;   // the gate node that computes it
++    // GDN output gated norm produced by the GDN launch (ggml_cuda_gdn_ng_*): the armed request, and once a launch took
++    // it, the norm node and the gate node the try-fuse skips
++    ggml_cuda_gdn_ng_request gdn_ng_req;
++    const ggml_tensor *      gdn_ng_rn        = nullptr;
++    int                      gdn_ng_gate_at   = -1;
++    int                      gdn_ng_gate_skip = 0;
++    int *                    gdn_ng_cnt       = nullptr;
+     // census (GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS=1, logged when the context is freed): [0] SIGMOID and [1] SILU gates
+     // the gate -> Q8_1 kernel took with the norm, and [2] SILU gates it would have taken but
+     // GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0 declined.  All three are counted AT THE GATE NODE, i.e. where the host walks
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 167240f461..fbb4281b36 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -2,6 +2,8 @@
+ #include "gated-delta-net-mma.cuh"
+ #include "gated_delta_net_chunked.cuh"
+ #include "ggml-cuda/common.cuh"
++#include "gdn-norm-gate.cuh"
++#include "unary.cuh"
+ 
+ #include <cstdint>
+ 
+@@ -25,7 +27,8 @@ struct gdn_replay_args {
+     int64_t         st3[4]; // seq stride in floats
+ };
+ 
+-template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp>
++// NG: the last CTA of each (sequence, head) also computes the GDN output gated norm of its rows (gdn_ng_args)
++template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool NG = false>
+ __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+ gated_delta_net_cuda(const float * q,
+                                      const float * k,
+@@ -55,7 +58,8 @@ gated_delta_net_cuda(const float * q,
+                                      int           beta_sigmoid,
+                                      const int32_t * s_ids,
+                                      int64_t       s_row_stride,
+-                                     const gdn_replay_args rep) {
++                                     const gdn_replay_args rep,
++                                     const gdn_ng_args ng) {
+     const uint32_t h_idx    = blockIdx.x;
+     const uint32_t sequence = blockIdx.y;
+ 
+@@ -218,7 +222,11 @@ gated_delta_net_cuda(const float * q,
+             float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+ 
+             if (lane_in_col == 0) {
+-                attn_data[col] = attn_col * scale;
++                if constexpr (NG) {
++                    __hip_atomic_store(attn_data + col, attn_col * scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                } else {
++                    attn_data[col] = attn_col * scale;
++                }
+             }
+         } else {
+             // same arithmetic as the replay loop, so that a replayed state matches bit for bit
+@@ -252,7 +260,11 @@ gated_delta_net_cuda(const float * q,
+             float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+ 
+             if (lane_in_col == 0) {
+-                attn_data[col] = attn_col * scale;
++                if constexpr (NG) {
++                    __hip_atomic_store(attn_data + col, attn_col * scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                } else {
++                    attn_data[col] = attn_col * scale;
++                }
+             }
+         }
+ 
+@@ -273,6 +285,55 @@ gated_delta_net_cuda(const float * q,
+         }
+     }
+ 
++    if constexpr (NG) {
++        // The head's 128 columns come from gridDim.z CTAs: the last to arrive (after every CTA's attn stores are
++        // released) computes unary_gated_q8_1_norm_kernel's rows r = token*H + head from the stored values, in that
++        // kernel's arithmetic (gdn-norm-gate.cuh) and its block_reduce<SUM, 256> order: lanes 0..3 the four warp sums
++        // of the 128 terms, lanes 4..31 the +0.0 its other four warps and the sentinel give.  Then resets the counter.
++        static_assert(S_v == 128 && !KDA && !keep_rs_t && cols_per_warp == 4, "the norm fold's shape");
++        __shared__ int   s_ng_last;
++        __shared__ float s_ng_sum[4];
++        const int wid  = threadIdx.y;
++        const int lid  = threadIdx.x;
++        const int tcol = wid*32 + lid;
++        __threadfence();
++        __syncthreads();
++        if (tcol == 0) {
++            int * c = ng.ctr + (int64_t) sequence*H + h_idx;
++            const int last = atomicAdd(c, 1) == (int) gridDim.z - 1;
++            if (last) {
++                *c = 0;
++            }
++            s_ng_last = last;
++        }
++        __syncthreads();
++        if (s_ng_last) {
++            __threadfence();
++            for (int64_t t = 0; t < n_tokens; ++t) {
++                const int64_t r  = ((int64_t) sequence*n_tokens + t)*H + h_idx;
++                // the other CTAs' columns: agent-scope loads, so no stale line of this CU's caches is read
++                const float xi = __hip_atomic_load(dst + r*S_v + tcol, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                // the reference's exact shape (unary_gated_q8_1_norm_kernel: `tid < 128 ? sq : 0.0f` into the reduce): a plain
++                // reduce(sq) compiles to a different FMA contraction around the first butterfly add and is 1 ulp off in
++                // rare rows
++                float sum = block_reduce_policy<block_reduce_method::SUM, float>::reduce(tcol < 128 ? gdn_ng_sq(xi) : 0.0f);
++                if (lid == 0) {
++                    s_ng_sum[wid] = sum;
++                }
++                __syncthreads();
++                sum = block_reduce_policy<block_reduce_method::SUM, float>::sentinel();
++                if (lid < 4) {
++                    sum = s_ng_sum[lid];
++                }
++                sum = block_reduce_policy<block_reduce_method::SUM, float>::reduce(sum);
++                const float scale = gdn_ng_scale(sum, ng.eps);
++                gdn_ng_q8_1<gdn_ng_sigmoid>(xi, ng.z[t*ng.z_s2 + (int64_t) h_idx*ng.z_s1 + tcol], ng.w[tcol], scale,
++                        ng.y, r*128 + tcol, ng.row_len, lid);
++                __syncthreads();   // s_ng_sum is rewritten for the next token
++            }
++        }
++    }
++
+     if constexpr (!keep_rs_t) {
+         if (replay && rep.keep) {
+             return;
+@@ -285,6 +346,16 @@ gated_delta_net_cuda(const float * q,
+     }
+ }
+ 
++// the decode kernel's warps per CTA: four columns per warp, fewer warps when the wider CTA would leave SMs without one
++static int gdn_num_warps(const int64_t S_v, const int64_t H, const int64_t n_seqs) {
++    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
++    int num_warps = 4;
++    while (num_warps > 1 && H*n_seqs*(S_v / (gdn_cols_per_warp * num_warps)) < nsm) {
++        num_warps /= 2;
++    }
++    return num_warps;
++}
++
+ template <bool KDA, bool keep_rs_t, bool replay = false>
+ static void launch_gated_delta_net(
+         const float * q_d, const float * k_d, const float * v_d,
+@@ -296,17 +367,14 @@ static void launch_gated_delta_net(
+         int64_t sb1,   int64_t sb2, int64_t sb3,
+         int64_t neqk1, int64_t rq3,
+         float scale, int64_t state_slot_stride, int K, int beta_sigmoid,
+-        const int32_t * s_ids, int64_t s_row_stride, const gdn_replay_args & rep, cudaStream_t stream) {
++        const int32_t * s_ids, int64_t s_row_stride, const gdn_replay_args & rep, cudaStream_t stream,
++        const gdn_ng_args * ng = nullptr) {
+     //TODO: Add chunked kernel for even faster pre-fill
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
+     // SMs without a CTA, so small head counts keep the device filled
+-    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+     const int cols_per_warp = gdn_cols_per_warp;
+-    int num_warps = 4;
+-    while (num_warps > 1 && H*n_seqs*(S_v / (cols_per_warp * num_warps)) < nsm) {
+-        num_warps /= 2;
+-    }
++    const int num_warps = gdn_num_warps(S_v, H, n_seqs);
+     // one CTA covers cols_per_warp*num_warps columns (see the kernel)
+     dim3      grid_dims(H, n_seqs, (S_v + cols_per_warp * num_warps - 1) / (cols_per_warp * num_warps));
+     dim3      block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
+@@ -320,26 +388,37 @@ static void launch_gated_delta_net(
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep, gdn_ng_args{});
+             break;
+         case 32:
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep, gdn_ng_args{});
+             break;
+         case 64: {
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep, gdn_ng_args{});
+             break;
+         }
+         case 128: {
++            if constexpr (!KDA && !keep_rs_t) {
++                if (ng != nullptr) {
++                    GGML_ASSERT(num_warps == 4);   // ggml_cuda_gdn_ng_take checked gdn_num_warps
++                    ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
++                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                        n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep, *ng);
++                    break;
++                }
++            }
++            GGML_ASSERT(ng == nullptr);
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep, gdn_ng_args{});
+             break;
+         }
+         default:
+@@ -385,6 +464,47 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
+     };
+ }
+ 
++// The armed GDN output gated norm (ggml_cuda_gdn_ng_request) for this launch: the shape the finisher handles, then the
++// ssm_out matmul's Q8_1 cache entry (unwritten; claimed only here, after every other check, so a declined launch
++// leaves the gate kernel its normal path).  Records the taken norm / gate nodes for the try-fuse.  Disarms.
++static bool ggml_cuda_gdn_ng_take(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const int64_t S_v,
++        const int64_t H, const int64_t n_tokens, const int64_t n_seqs, gdn_ng_args & ng) {
++    const ggml_cuda_gdn_ng_request req = ctx.gdn_ng_req;
++    ctx.gdn_ng_req = {};
++    if (req.gdn != dst || S_v != 128 || n_seqs != 1 || n_tokens < 1 || n_tokens > 16 || H*n_seqs > GGML_CUDA_GDN_NG_CNT ||
++            req.rn->src[0]->ne[2] != n_tokens ||   // the norm's rows are exactly this launch's tokens
++            ggml_cuda_info().devices[ctx.device].warp_size != 32 || gdn_num_warps(S_v, H, n_seqs) != 4 ||
++            !ctx.q8_1_src_range_ok(req.z, req.z->data) || !ctx.q8_1_src_range_ok(req.w, req.w->data)) {
++        return false;
++    }
++    bool cached = false;
++    void * y = ggml_cuda_mm_q8_1_entry(ctx, req.mm, cached);
++    if (cached) {
++        return false;   // written elsewhere already: nothing to produce (the gate node finds it too)
++    }
++    ng.ctr     = ctx.gdn_ng_counters();
++    ng.z       = (const float *) req.z->data;
++    ng.z_s1    = (int64_t) (req.z->nb[1] / sizeof(float));
++    ng.z_s2    = (int64_t) (req.z->nb[2] / sizeof(float));
++    ng.w       = (const float *) req.w->data;
++    ng.eps     = req.eps;
++    ng.y       = (block_q8_1 *) y;
++    ng.row_len = req.mm->src[1]->ne[0];
++    ctx.gdn_ng_rn        = req.rn;
++    ctx.gdn_ng_gate_at   = req.gate_at;
++    ctx.gdn_ng_gate_skip = req.gate_skip;
++    {
++        // GGML_CUDA_GDN_NG_LOG=1: one line the first time each band produces the norm
++        static const bool on = getenv("GGML_CUDA_GDN_NG_LOG") != nullptr;
++        static bool       seen[2] = { false, false };
++        if (on && !seen[n_tokens > 1]) {
++            seen[n_tokens > 1] = true;
++            fprintf(stderr, "gdn_ng: %s tokens %d heads %d\n", dst->name, (int) n_tokens, (int) H);
++        }
++    }
++    return true;
++}
++
+ static void ggml_cuda_op_gated_delta_net_impl(
+         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+         const ggml_tensor * beta_presig = nullptr) {
+@@ -793,10 +913,20 @@ static void ggml_cuda_op_gated_delta_net_impl(
+     } else {
+         if (keep_rs) {
+             GDN_LAUNCH(false, true, false);
+-        } else if (src_pend) {
+-            GDN_LAUNCH(false, false, true);
+         } else {
+-            GDN_LAUNCH(false, false, false);
++            // the GDN output gated norm armed for this node (ggml_cuda_gdn_ng_arm), produced by the last CTA of each head
++            gdn_ng_args ng{};
++            const bool take = ggml_cuda_gdn_ng_take(ctx, dst, S_v, H, n_tokens, n_seqs, ng);
++            const gdn_ng_args * ngp = take ? &ng : nullptr;
++            if (src_pend) {
++                launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
++                    S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep, stream, ngp);
++            } else {
++                launch_gated_delta_net<false, false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
++                    S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep, stream, ngp);
++            }
+         }
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/gdn-norm-gate.cuh b/ggml/src/ggml-cuda/gdn-norm-gate.cuh
+new file mode 100644
+index 0000000000..4987efee23
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gdn-norm-gate.cuh
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include "common.cuh"
++
++// The GDN output gated norm of one 128-wide head row -- RMS_NORM(x) * w * op(z), quantized to Q8_1 for the ssm_out
++// matmul -- in the pieces unary_gated_q8_1_norm_kernel (unary.cu) and the GDN kernel's finisher
++// (gated_delta_net.cu, ggml_cuda_gdn_ng_*) share, so both compile the same arithmetic.  Thread `col` owns column col.
++
++// the GDN kernel's finisher (gated_delta_net_cuda<..., NG = true>): the last CTA of a head computes the norm rows
++struct gdn_ng_args {
++    int *         ctr;      // per (sequence, head) arrival counters: zero between launches, the finisher resets its own
++    const float * z;        // the gate operand
++    int64_t       z_s1;     // its head stride, in floats
++    int64_t       z_s2;     // its token stride, in floats
++    const float * w;        // the norm weight [128]
++    float         eps;
++    block_q8_1 *  y;        // the ssm_out matmul's Q8_1 input (its quantize-cache entry)
++    int64_t       row_len;  // that matmul's src1 row length
++};
++
++// rms_norm's `tmp += x*x` from 0 for a column value
++static __device__ __forceinline__ float gdn_ng_sq(const float xi) {
++    float tmp = 0.0f;
++    tmp += xi * xi;
++    return tmp;
++}
++
++// rms_norm's scale from the row's sum of squares
++static __device__ __forceinline__ float gdn_ng_scale(const float sum, const float eps) {
++    const float mean = sum / 128;
++    return rsqrtf(mean + eps);
++}
++
++// unary.cu's op_sigmoid
++static __device__ __forceinline__ float gdn_ng_sigmoid(const float x) {
++    return 1.0f / (1.0f + expf(-x));
++}
++
++// column col of row r: (scale * x) * w gated by op(z), and its share of the row's Q8_1 block (one warp = one block)
++template <float (*op)(float)>
++static __device__ __forceinline__ void gdn_ng_q8_1(const float x, const float z, const float w, const float scale,
++        block_q8_1 * y, const int64_t i, const int64_t row_len, const int lane) {
++    const float g = scale * x * w;
++    const float v = op(z) * g;
++
++    const int64_t blocks_per_row = (GGML_PAD(row_len, MATRIX_ROW_PADDING)) / QK8_1;
++    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
++
++    float amax = fabsf(v);
++    float sum = v;
++    amax = warp_reduce_max<32>(amax);
++    sum  = warp_reduce_sum<32>(sum);
++
++    const float  d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
++
++    y[ib].qs[lane] = q;
++    if (lane == 0) {
++        y[ib].ds = make_half2(d, sum);
++    }
++}
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 5b4aad032d..f408d12a2e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2155,6 +2155,97 @@ static int ggml_cuda_gdn_norm_gate_match(const ggml_cgraph * cgraph, int s, bool
+     return m - 1;
+ }
+ 
++// The GDN output gated norm produced by the GDN decode launch itself (the last CTA of each head, gated_delta_net.cu)
++// instead of by the gate -> Q8_1 kernel's own launch: at the GATED_DELTA_NET node, arm the request when this GDN's output
++// feeds the norm + SIGMOID gate the gate kernel would take (the same match), the gate operand is computed already (the
++// merged qkvz form) and the attn view is this GDN's [128, H, T] rows.  The launch takes it or not (ggml_cuda_gdn_ng_take);
++// when taken, the norm and the gate nodes are skipped here (the ssm_out matmul finds its Q8_1 written).  Any other path
++// computes everything as before.  GGML_CUDA_FUSE_GDN_NG=0: off.
++static void ggml_cuda_gdn_ng_arm(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NG"); return e == nullptr || atoi(e) != 0; }();
++    const ggml_tensor * gdn = cgraph->nodes[i];
++    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
++        return;
++    }
++    cuda_ctx->gdn_ng_req = {};
++    if (!on || gdn->src[2] == nullptr) {
++        return;
++    }
++    const int64_t S_v = gdn->src[2]->ne[0];
++    const int64_t H   = gdn->src[2]->ne[1];
++    int rn_idx = -1;
++    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 8; ++j) {
++        const ggml_tensor * t  = cgraph->nodes[j];
++        const ggml_tensor * xn = t->src[0];
++        if (t->op == GGML_OP_RMS_NORM && xn != nullptr && xn->view_src == gdn && xn->view_offs == 0 &&
++                xn->ne[0] == 128 && xn->ne[1] == H && xn->nb[1] == 128*sizeof(float) && xn->nb[2] == (size_t) (128*H)*sizeof(float)) {
++            rn_idx = j;
++            break;
++        }
++    }
++    if (S_v != 128 || rn_idx < 0) {
++        return;
++    }
++    for (int s = rn_idx + 2; s < cgraph->n_nodes && s <= rn_idx + 32; ++s) {
++        const ggml_tensor * un = cgraph->nodes[s];
++        if (un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID) {
++            continue;
++        }
++        if (ggml_cuda_gdn_norm_gate_match(cgraph, s, false) != rn_idx) {
++            return;
++        }
++        // the gate operand must be computed before this GDN launch (a leaf, or a node ahead of it)
++        const ggml_tensor * z = un->src[0];
++        const ggml_tensor * zr = z;
++        while (zr->view_src != nullptr) {
++            zr = zr->view_src;
++        }
++        if (zr->op != GGML_OP_NONE) {
++            bool before = false;
++            for (int j = i - 1; j >= 0 && !before; --j) {
++                before = cgraph->nodes[j] == zr;
++            }
++            if (!before) {
++                return;
++            }
++        }
++        const ggml_tensor * rn  = cgraph->nodes[rn_idx];
++        const ggml_tensor * nm  = cgraph->nodes[rn_idx + 1];
++        const ggml_tensor * mul = cgraph->nodes[s + 1];
++        const bool direct = s + 2 < cgraph->n_nodes && cgraph->nodes[s + 2]->op == GGML_OP_MUL_MAT;
++        const ggml_tensor * mm = direct ? cgraph->nodes[s + 2] : (s + 3 < cgraph->n_nodes ? cgraph->nodes[s + 3] : nullptr);
++        if (nm->src[0] != rn || mm == nullptr || mm->op != GGML_OP_MUL_MAT ||
++                (!direct && (cgraph->nodes[s + 2]->op != GGML_OP_RESHAPE || cgraph->nodes[s + 2]->src[0] != mul)) ||
++                z->type != GGML_TYPE_F32 || z->nb[0] != sizeof(float) || z->ne[0] != 128 || z->ne[1] != H) {
++            return;
++        }
++        ggml_cuda_gdn_ng_request req;
++        req.gdn = gdn;
++        req.rn  = rn;
++        req.z   = z;
++        req.w   = nm->src[1];
++        req.mm  = mm;
++        memcpy(&req.eps, rn->op_params, sizeof(float));
++        req.gate_at   = s;
++        req.gate_skip = direct ? 1 : 2;
++        cuda_ctx->gdn_ng_req = req;
++        return;
++    }
++}
++
++// The nodes of a norm the GDN launch produced: the RMS_NORM with its MUL, and the gate UNARY with its MUL (+ reshape).
++static int ggml_cuda_gdn_ng_skip(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    if (cuda_ctx->gdn_ng_rn != nullptr && cgraph->nodes[i] == cuda_ctx->gdn_ng_rn) {
++        cuda_ctx->gdn_ng_rn = nullptr;
++        return 1;
++    }
++    if (cuda_ctx->gdn_ng_gate_at == i && cuda_ctx->gdn_ng_rn == nullptr) {
++        cuda_ctx->gdn_ng_gate_at = -1;
++        return cuda_ctx->gdn_ng_gate_skip;
++    }
++    return 0;
++}
++
+ // At the RMS_NORM: skip RMS_NORM + MUL when the gate kernel below will compute them.  GGML_CUDA_FUSE_GDN_NORM_GATE=0: off.
+ static int ggml_cuda_gdn_norm_gate_skip(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+     const ggml_tensor * rn = cgraph->nodes[i];
+@@ -3388,6 +3479,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (cuda_ctx->gdn_norm_pending != nullptr && (i == 0 || i > cuda_ctx->gdn_norm_gate_at)) {
+         GGML_ABORT("GDN norm %s was skipped but its gate node was never reached", cuda_ctx->gdn_norm_pending->name);
+     }
++    // a norm the GDN launch took whose nodes were not reached in order (or left in an earlier graph)
++    if ((cuda_ctx->gdn_ng_rn != nullptr || cuda_ctx->gdn_ng_gate_at >= 0) && (i == 0 || i > cuda_ctx->gdn_ng_gate_at)) {
++        GGML_ABORT("GDN norm produced by the GDN launch but its nodes were never skipped");
++    }
++    if (const int n_gdn_ng = ggml_cuda_gdn_ng_skip(cuda_ctx, cgraph, i)) {
++        return n_gdn_ng;
++    }
++    // While the GDN launch's norm is taken, no fusion may start before its gate node: one that spanned the gate would
++    // consume it unskipped (the abort above).  The same window as the pending-norm guard below.
++    if (cuda_ctx->gdn_ng_gate_at >= 0 && i < cuda_ctx->gdn_ng_gate_at) {
++        return 0;
++    }
++    // A request is for the launch at its own GDN node only: drop one that node's launch did not take, before any other
++    // node (a GDN launched from another node -- e.g. the beta-sigmoid fusion -- or the next graph) can consume it.
++    if (cuda_ctx->gdn_ng_req.gdn != nullptr && (i == 0 || cgraph->nodes[i] != cuda_ctx->gdn_ng_req.gdn)) {
++        cuda_ctx->gdn_ng_req = {};
++    }
++    ggml_cuda_gdn_ng_arm(cuda_ctx, cgraph, i);   // at a GATED_DELTA_NET node, ahead of the fusions that launch it
+     // ahead of every other matcher, so the skip and the gate decide on the same nodes
+     if (const int n_gdn_norm_skip = ggml_cuda_gdn_norm_gate_skip(cuda_ctx, cgraph, i)) {
+         return n_gdn_norm_skip;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 651f8eb039..0c0915fe5b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1991,6 +1991,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     if (hc_down_done != nullptr) {
+         CUDA_CHECK(cudaFree(hc_down_done));
+     }
++    if (gdn_ng_cnt != nullptr) {
++        CUDA_CHECK(cudaFree(gdn_ng_cnt));
++    }
+     if (moe_glu_q8_cnt != nullptr) {
+         CUDA_CHECK(cudaFree(moe_glu_q8_cnt));
+     }
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index c62e91cbdd..10755f9f8d 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -1,4 +1,6 @@
++#include <vector>
+ #include "unary.cuh"
++#include "gdn-norm-gate.cuh"
+ #include "fusion-predicates.cuh"   // ggml_cuda_sigmoid_mul_add_fusable: shared with mmvf's arm (F2)
+ 
+ #include "convert.cuh"
+@@ -516,49 +518,23 @@ static __global__ void unary_gated_q8_1_norm_kernel(const float * x, const int64
+     const int     tid = threadIdx.x;
+     extern __shared__ float s_sum[];
+     const float * xc = xn + (r / nh)*sn2 + (r % nh)*sn1;
+-    float tmp = 0.0f;
+-    for (int col = tid; col < 128; col += 256) {
+-        const float xi = xc[col];
+-        tmp += xi * xi;
+-    }
++    float tmp = tid < 128 ? gdn_ng_sq(xc[tid]) : 0.0f;
+     tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+-    const float mean  = tmp / 128;
+-    const float scale = rsqrtf(mean + eps);
++    const float scale = gdn_ng_scale(tmp, eps);
+     if (tid >= 128) {
+         return;
+     }
+-    const int64_t i = r*128 + tid;
+-    const float g = scale * xc[tid] * w[tid];
+-    const float v = op(x[r * o0 + tid]) * g;
+-
+-    const int lane = tid % 32;
+-    const int64_t blocks_per_row = (GGML_PAD(row_len, MATRIX_ROW_PADDING)) / QK8_1;
+-    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
+-
+-    float amax = fabsf(v);
+-    float sum = v;
+-    amax = warp_reduce_max<32>(amax);
+-    sum  = warp_reduce_sum<32>(sum);
+-
+-    const float  d = amax / 127.0f;
+-    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+-
+-    y[ib].qs[lane] = q;
+-    if (lane == 0) {
+-        y[ib].ds = make_half2(d, sum);
+-    }
++    gdn_ng_q8_1<op>(xc[tid], x[r * o0 + tid], w[tid], scale, y, r*128 + tid, row_len, tid % 32);
++    GGML_UNUSED(k);
+ }
+ 
+ // Elementwise gating MUL (unary * other) feeding a single mmvq matmul: write
+ // the Q8_1 quantized product into the per-graph arena; the matmul launcher
+ // finds it via the cache and skips its own quantize.
+-template <float (*op)(float)>
+-static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
+-                                             ggml_tensor * unary_node, ggml_tensor * mul_node,
+-                                             const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
+-                                             const ggml_tensor * norm = nullptr) {
++// The quantize-cache entry of the matmul mm's activation (src1), which its launcher looks up and finds filled:
++// cached = someone already wrote it.
++void * ggml_cuda_mm_q8_1_entry(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, bool & cached) {
+     const ggml_tensor * src1 = mm->src[1]; // the activation the matmul quantizes
+-    cudaStream_t stream = ctx.stream();
+     const size_t ts_src1 = ggml_type_size(src1->type);
+ 
+     const int64_t ne10 = src1->ne[0];
+@@ -578,9 +554,19 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
+ 
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+     const size_t q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
++    cached = false;
++    return ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, q8_1_size,
++                              ne10, ne11, ne12, ne13, s11, s12, s13, cached);
++}
++
++template <float (*op)(float)>
++static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
++                                             ggml_tensor * unary_node, ggml_tensor * mul_node,
++                                             const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
++                                             const ggml_tensor * norm = nullptr) {
++    cudaStream_t stream = ctx.stream();
+     bool cached = false;
+-    void * y = ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, q8_1_size,
+-                                  ne10, ne11, ne12, ne13, s11, s12, s13, cached);
++    void * y = ggml_cuda_mm_q8_1_entry(ctx, mm, cached);
+     if (cached) {
+         return; // already quantized elsewhere; the F32 output is unused
+     }
+diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
+index deb44e2249..48ab1153e0 100644
+--- a/ggml/src/ggml-cuda/unary.cuh
++++ b/ggml/src/ggml-cuda/unary.cuh
+@@ -98,6 +98,9 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
+ 
++// the quantize-cache entry of mm's activation (src1); cached: already written
++void * ggml_cuda_mm_q8_1_entry(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, bool & cached);
++
+ void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx,
+                                  ggml_tensor * unary_node, ggml_tensor * mul_node,
+                                  const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
+-- 
+2.53.0
+

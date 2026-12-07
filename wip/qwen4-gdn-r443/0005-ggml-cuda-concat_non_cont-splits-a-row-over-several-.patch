@@ -1,0 +1,72 @@
+From 7897d5b8bc332f34ae92e3bccb316d1453d1ab4e Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sat, 5 Dec 2026 17:50:41 -0800
+Subject: [PATCH 5/5] ggml-cuda: concat_non_cont splits a row over several
+ blocks when there are few rows
+
+The qwen4exp / delta-net rs_replay conv tail at the MTP verify width is a dim-1 concat of a [channels, 3]
+window view and a strided view of x into [8192, 6]: one 256-thread block per row, 6 blocks, ~7.4 us per GDN
+layer on gfx1100.  Under 256 rows, each row now goes to up to 256 / rows blocks, each taking every nsplit-th
+256-element slice: 1.9 us.  A copy, so bit-identical.  GGML_CUDA_CONCAT_SPLIT=0: one block per row.
+---
+ ggml/src/ggml-cuda/concat.cu | 22 +++++++++++++++++-----
+ 1 file changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
+index cc28342fbc..7d3a28c6e2 100644
+--- a/ggml/src/ggml-cuda/concat.cu
++++ b/ggml/src/ggml-cuda/concat.cu
+@@ -168,17 +168,22 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+           uint64_t   nb0,
+           uint64_t   nb1,
+           uint64_t   nb2,
+-          uint64_t   nb3) {
++          uint64_t   nb3,
++               int   nsplit) {
+     static_assert(dim >= 0 && dim <= 3, "dim must be in [0, 3]");
+ 
+-    const int64_t i1 = blockIdx.x;
++    // gridDim.x == ne1*nsplit: nsplit blocks share a row (few rows: the verify-width conv tail), each taking every
++    // nsplit-th 256-element slice of it
++    const int64_t i1 = blockIdx.x / nsplit;
++    const int64_t i0_start = (int64_t) (blockIdx.x % nsplit)*blockDim.x + threadIdx.x;
++    const int64_t i0_step  = (int64_t) nsplit*blockDim.x;
+ 
+     const T * x;
+ 
+     // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
+     for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
+         for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
+-            for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
++            for (int64_t i0 = i0_start; i0 < ne0; i0 += i0_step) {
+                 if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                     x = (const T *)(src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
+                 } else {
+@@ -248,7 +253,14 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+     } else {
+         GGML_ASSERT(!ggml_is_quantized(src0->type));
+ 
+-        dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
++        // fewer than 256 rows leave most CUs idle with one block per row (a [channels, 6] conv tail at the verify
++        // width: 6 blocks, ~7 us): split each row over up to 256 / rows blocks.  A copy, so bit-identical.
++        // GGML_CUDA_CONCAT_SPLIT=0: one block per row.
++        static const bool split = [] { const char * e = getenv("GGML_CUDA_CONCAT_SPLIT"); return e == nullptr || atoi(e) != 0; }();
++        const int64_t rows = dst->ne[1]*std::min<int64_t>(dst->ne[2], 65535)*std::min<int64_t>(dst->ne[3], 65535);
++        const int nsplit = split && rows > 0 && rows < 256 ?
++            (int) std::max<int64_t>(1, std::min<int64_t>((dst->ne[0] + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 256 / rows)) : 1;
++        dim3 grid_dim(dst->ne[1]*nsplit, std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
+         auto launch_kernel = [&](auto dim) {
+             concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                 (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+@@ -257,7 +269,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+                 src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                 src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                 dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+-                dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
++                dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], nsplit);
+         };
+         switch (dim) {
+             case 0:
+-- 
+2.53.0
+

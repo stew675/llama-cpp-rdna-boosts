@@ -1,0 +1,107 @@
+From fb72cf521b99d92ee19e90d785525e08e1c7c9b0 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 6 Dec 2026 15:46:12 -0800
+Subject: [PATCH 1/5] ggml-cuda: the GDN direct conv holds x and state until
+ its q / k l2 norm outputs
+
+The direct conv kernel can also write the q / k l2 norm pair (gdn_conv_norm_match), but only when those
+outputs do not overlap x or the conv state, which it still reads.  Both are dead after the CONCAT in graph
+order, so the allocator may place the norm outputs over them, and then the fold declines depending on the
+layout.  graph_optimize now keeps x and state alive until the second SCALE of the pair (decode and verify,
+T < 256; a prefill x is large).
+
+gdn_conv_norm_pair is the structural part of the match (no data pointers), shared by the compute-time match
+and the hold.  GGML_CUDA_GDN_CONV_NORM_HOLD=0: off.
+---
+ ggml/src/ggml-cuda/gdn-conv.cu  | 29 ++++++++++++++++++++++++++---
+ ggml/src/ggml-cuda/gdn-conv.cuh |  1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu |  4 ++++
+ 3 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index 8dd81e4c4a..11a1d076af 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -442,8 +442,9 @@ static bool gdn_conv_norm_one(const ggml_cgraph * cgraph, int j, const ggml_cuda
+ 
+ // The q / k l2 norm pair right after the conv (only no-op nodes between): the direct kernel also writes both normalized
+ // outputs.  Returns the index of the second SCALE, -1 when the pattern is not there.  GGML_CUDA_FUSE_GDN_CONV_NORM=0: off.
+-static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m, gdn_conv_norm_args & na,
+-                               const ggml_backend_cuda_context * ctx = nullptr) {
++// The structural part of the match below, no data pointers (also used before allocation, see ggml_cuda_gdn_conv_norm_hold_until).
++static int gdn_conv_norm_pair(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m, int & j1, int & j2_out, int & nk_out,
++                              float & eps_out, float & scale_out) {
+     static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_NORM"); return e == nullptr || atoi(e) != 0; }();
+     if (!fuse || !m.silu || m.C % 256 != 0) return -1;
+     int j = m.conv_idx + 2;
+@@ -466,6 +467,15 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+                     t->src[s]->view_src == cgraph->nodes[j] || t->src[s]->view_src == cgraph->nodes[j2]) return -1;
+         }
+     }
++    j1 = j; j2_out = j2; nk_out = (int) nk; eps_out = eps0; scale_out = sc0;
++    return j2 + 1;
++}
++
++static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m, gdn_conv_norm_args & na,
++                               const ggml_backend_cuda_context * ctx = nullptr) {
++    int j, j2, nk;
++    float eps0, sc0;
++    if (gdn_conv_norm_pair(cgraph, m, j, j2, nk, eps0, sc0) < 0) return -1;
+     // the SCALE outputs are written while the conv still reads x / state / w straight from their buffers; the allocator
+     // can place them over the state or x (both dead after the CONCAT in graph order), so the fold needs disjoint memory
+     const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+@@ -493,10 +503,23 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+     }
+     na.dst0 = (float *) cgraph->nodes[j + 1]->data;
+     na.dst1 = (float *) cgraph->nodes[j2 + 1]->data;
+-    na.nk = (int) nk; na.eps = eps0; na.scale_out = sc0;
++    na.nk = nk; na.eps = eps0; na.scale_out = sc0;
+     return j2 + 1;
+ }
+ 
++// Before allocation: the second SCALE of the q / k l2 norm pair the direct kernel can also write, nullptr when there is none.  Keeping
++// x and state alive until that SCALE stops the allocator from placing the outputs over them, which would make
++// gdn_conv_norm_match decline depending on the layout.  1..255 tokens only (decode and verify; a prefill x is large).
++// GGML_CUDA_GDN_CONV_NORM_HOLD=0: off.
++ggml_tensor * ggml_cuda_gdn_conv_norm_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
++    static const bool hold = [] { const char * e = getenv("GGML_CUDA_GDN_CONV_NORM_HOLD"); return e == nullptr || atoi(e) != 0; }();
++    if (!hold || m.T >= 256) return nullptr;
++    int j, j2, nk;
++    float eps, scale;
++    const int last = gdn_conv_norm_pair(cgraph, m, j, j2, nk, eps, scale);
++    return last > 0 ? cgraph->nodes[last] : nullptr;
++}
++
+ // One token (decode; GGML_CUDA_FUSE_GDN_CONV_DECODE=0: off): the direct conv only where it also takes the q / k l2 norm pair (otherwise the ssm_conv_in epilogue,
+ // which writes the CONCAT inside the in-proj GEMV, is cheaper) and only where the decode-only ssm_prescan fusion would not
+ // take the conv.  Uses data pointers: compute time only.  Every compute-time caller (CONCAT, SSM_CONV, the ssm_conv_in
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index a40f73f4fb..2c216f5d02 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -22,6 +22,7 @@ struct ggml_cuda_gdn_conv_match {
+ };
+ bool ggml_cuda_gdn_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+ bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
++ggml_tensor * ggml_cuda_gdn_conv_norm_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
+ bool ggml_cuda_gdn_conv_match_at_conv(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_conv_match & m);
+ void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m);
+ struct gdn_conv_norm_args;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f65e2ef509..67117e1192 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -12455,6 +12455,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                     // as y (issue #407).
+                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), gm.conv_out);
+                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), gm.conv_out);
++                    if (ggml_tensor * until = ggml_cuda_gdn_conv_norm_hold_until(cgraph, gm)) {
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
++                    }
+                 }
+                 continue;
+             }
+-- 
+2.53.0
+

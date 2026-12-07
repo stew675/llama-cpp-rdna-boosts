@@ -1,0 +1,134 @@
+From cefd95209605ff3288c010aa37bab752fa4e9456 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sat, 5 Dec 2026 17:22:02 -0800
+Subject: [PATCH 4/5] ggml-cuda: qwen4exp verify -- the GDN norm + gate -> Q8_1
+ kernel takes the merged qkvz z at a verify width
+
+At an MTP verify width (T 2..16) the GDN output gated norm ran as four launches per GDN layer (rms_norm_f32,
+unary_op_kernel_strided for SIGMOID(z), k_bin_bcast for the MUL, quantize_q8_1) instead of the one
+unary_gated_q8_1_norm_kernel launch decode takes.  The gate operand z is a view of the merged qkvz projection: 128-wide
+heads back to back inside a token, but the token stride is the whole [q k v z] row, so ggml_is_contiguous(z) and
+can_fuse's UNARY + MUL rule (ggml_is_contiguous_1 of the unary source, written for the elementwise kernel) declined.
+
+The norm + gate kernel reads z per (token, head) row: it now takes z's token stride (x[t*o0 + h*128 + col]; one token
+reads the same address as before), the matcher accepts that strided z (ggml_cuda_gdn_norm_gate_z_ok), and a strided-z
+form of the UNARY + MUL rule applies to this kernel only (ggml_cuda_gdn_norm_gate_strided_ok: the same generic fuse
+check, types and the other operand's shape and contiguity).  Same arithmetic per row, so the outputs keep their bits.
+Three launches less per GDN layer and verify step (90 per step on Qwen4-35B-A3B).
+GGML_CUDA_GDN_NORM_GATE_ZSTRIDE=0: contiguous z only, as before.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 32 ++++++++++++++++++++++--
+ ggml/src/ggml-cuda/unary.cu              | 12 ++++++---
+ 2 files changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index f408d12a2e..cd02ea2e26 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2096,6 +2096,33 @@ static bool ggml_cuda_gdn_norm_gate_op(const ggml_tensor * un, bool silu) {
+         (ggml_get_unary_op(un) == GGML_UNARY_OP_SIGMOID || (silu && ggml_get_unary_op(un) == GGML_UNARY_OP_SILU));
+ }
+ 
++// The gate operand z of the GDN norm + gate kernel: contiguous, or (the merged qkvz form at a verify width) 128-wide heads
++// back to back inside each token with any token stride -- the z rows of a [q k v z] projection row per token.  The
++// kernel reads z at token * nb[2] + head * 128 + col, which for one token is the contiguous address.
++// GGML_CUDA_GDN_NORM_GATE_ZSTRIDE=0: contiguous z only (the decode-only form before).
++// z = un->src[0]; the strided form is measured only for Qwen4's SIGMOID gate
++static bool ggml_cuda_gdn_norm_gate_z_ok(const ggml_tensor * un) {
++    static const bool zstride = [] { const char * e = getenv("GGML_CUDA_GDN_NORM_GATE_ZSTRIDE"); return e == nullptr || atoi(e) != 0; }();
++    const ggml_tensor * z = un->src[0];
++    if (ggml_is_contiguous(z)) {
++        return true;
++    }
++    return zstride && ggml_get_unary_op(un) == GGML_UNARY_OP_SIGMOID && z->type == GGML_TYPE_F32 && z->ne[0] == 128 && z->nb[0] == sizeof(float) &&
++           z->nb[1] == 128*sizeof(float) && z->ne[3] == 1 && z->nb[2] % sizeof(float) == 0 &&
++           z->nb[2] >= (size_t) z->ne[1]*z->nb[1];
++}
++
++// ggml_cuda_can_fuse's UNARY + MUL rule for the norm + gate kernel, whose gate operand may be the strided z above (the
++// elementwise unary-mul kernel that rule is written for needs ggml_is_contiguous_1(z); this kernel reads z per row).
++static bool ggml_cuda_gdn_norm_gate_strided_ok(const ggml_cgraph * cgraph, int s) {
++    const ggml_tensor * un  = cgraph->nodes[s];
++    const ggml_tensor * mul = cgraph->nodes[s + 1];
++    const ggml_tensor * other = mul->src[0] == un ? mul->src[1] : mul->src[0];
++    return ggml_can_fuse(cgraph, s, { GGML_OP_UNARY, GGML_OP_MUL }) && un->type == GGML_TYPE_F32 && mul->type == un->type &&
++           other->type == un->type && ggml_is_contiguous_1(other) && ggml_are_same_shape(other, un) &&
++           !ggml_is_contiguous_1(un->src[0]) && ggml_cuda_gdn_norm_gate_z_ok(un);
++}
++
+ static int ggml_cuda_gdn_norm_gate_match(const ggml_cgraph * cgraph, int s, bool silu) {
+     static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NORM_GATE"); return e == nullptr || atoi(e) != 0; }();
+     if (!fuse || s < 2 || s + 1 >= cgraph->n_nodes) {
+@@ -2105,7 +2132,8 @@ static int ggml_cuda_gdn_norm_gate_match(const ggml_cgraph * cgraph, int s, bool
+     const ggml_tensor * mul = cgraph->nodes[s + 1];
+     if (!ggml_cuda_gdn_norm_gate_op(un, silu) || un->type != GGML_TYPE_F32 ||
+             mul->op != GGML_OP_MUL || (mul->src[0] != un && mul->src[1] != un) ||
+-            !ggml_cuda_can_fuse(cgraph, s, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(un) })) {
++            !(ggml_cuda_can_fuse(cgraph, s, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(un) }) ||
++              ggml_cuda_gdn_norm_gate_strided_ok(cgraph, s))) {
+         return -1;
+     }
+     const ggml_tensor * nm = mul->src[0] == un ? mul->src[1] : mul->src[0];
+@@ -2124,7 +2152,7 @@ static int ggml_cuda_gdn_norm_gate_match(const ggml_cgraph * cgraph, int s, bool
+             nm->type != GGML_TYPE_F32 || !w || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] != 128 ||
+             ggml_nelements(w) != 128 || !xn || xn->type != GGML_TYPE_F32 || xn->ne[0] != 128 || xn->nb[0] != sizeof(float) ||
+             xn->ne[3] != 1 || !ggml_are_same_shape(rn, nm) || !ggml_are_same_shape(nm, z) || !ggml_is_contiguous(nm) ||
+-            !ggml_is_contiguous(z) || ggml_nelements(mul) % 256 != 0 || ggml_nelements(mul) != ggml_nelements(z)) {
++            !ggml_cuda_gdn_norm_gate_z_ok(un) || ggml_nelements(mul) % 256 != 0 || ggml_nelements(mul) != ggml_nelements(z)) {
+         return -1;
+     }
+     // nothing between the norm and the gate writes over its input or weight
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index 10755f9f8d..4e0e918bff 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -508,6 +508,7 @@ static __global__ void unary_gated_q8_1_op_kernel(const T * x, const T * g, bloc
+ // the 0 sentinel); here the row's 4 warp sums sit in lanes 0..3 and 0 in the rest: the same values in the same lanes,
+ // so the same mean, scale and (scale * x) * w.  The product and the Q8_1 block are unary_gated_q8_1_op_kernel's.
+ // k % 256 == 0, so no thread leaves before the barrier.
++// x: the gate operand, head row h of token t at t*o0 + h*128 (o0 = 128*nh when contiguous)
+ template <float (*op)(float)>
+ static __global__ void unary_gated_q8_1_norm_kernel(const float * x, const int64_t o0, const float * xn, const int nh,
+         const int64_t sn1, const int64_t sn2, const float * w, const float eps, block_q8_1 * y,
+@@ -524,7 +525,7 @@ static __global__ void unary_gated_q8_1_norm_kernel(const float * x, const int64
+     if (tid >= 128) {
+         return;
+     }
+-    gdn_ng_q8_1<op>(xc[tid], x[r * o0 + tid], w[tid], scale, y, r*128 + tid, row_len, tid % 32);
++    gdn_ng_q8_1<op>(xc[tid], x[(r / nh)*o0 + (r % nh)*128 + tid], w[tid], scale, y, r*128 + tid, row_len, tid % 32);
+     GGML_UNUSED(k);
+ }
+ 
+@@ -576,7 +577,8 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
+     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+ 
+     GGML_ASSERT(unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
+-    GGML_ASSERT(ggml_is_contiguous_1(unary_src) && ggml_is_contiguous_1(other_src));
++    // the norm form reads its gate operand per (token, head) row: a token stride is fine there (see below)
++    GGML_ASSERT((norm != nullptr || ggml_is_contiguous_1(unary_src)) && ggml_is_contiguous_1(other_src));
+ 
+     const int64_t k  = ggml_nelements(mul_node);
+     const int64_t nc = unary_src->ne[0];
+@@ -593,7 +595,9 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
+         const ggml_tensor * w  = other_src->src[1];
+         float eps;
+         memcpy(&eps, norm->op_params, sizeof(float));
+-        GGML_ASSERT(nc == 128 && k % 128 == 0 && unary_stride == 128*(int64_t) sizeof(float));
++        GGML_ASSERT(nc == 128 && k % 128 == 0 && unary_stride == 128*(int64_t) sizeof(float) && unary_src->ne[3] == 1 &&
++                    unary_src->ne[1] == xn->ne[1] &&
++                    (unary_src->ne[2] == 1 || unary_src->nb[2] >= (size_t) unary_src->ne[1]*unary_src->nb[1]));
+         // Stale-source guard (see q8_1_src_range_ok): abort loudly instead of faulting on a
+         // reallocated compute buffer.
+         if (!ctx.q8_1_src_range_ok(unary_src, unary_src->data) || !ctx.q8_1_src_range_ok(xn, xn->data) ||
+@@ -602,7 +606,7 @@ static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
+         }
+         const ggml_cuda_kernel_launch_params lpn = ggml_cuda_kernel_launch_params((dim3) (k/128), 256, 32*sizeof(float), stream);
+         ggml_cuda_kernel_launch(unary_gated_q8_1_norm_kernel<op>, lpn,
+-                (const float *) unary_src->data, (int64_t) 128, (const float *) xn->data, (int) xn->ne[1],
++                (const float *) unary_src->data, (int64_t) (unary_src->nb[2] / sizeof(float)), (const float *) xn->data, (int) xn->ne[1],
+                 (int64_t) (xn->nb[1] / sizeof(float)), (int64_t) (xn->nb[2] / sizeof(float)), (const float *) w->data, eps,
+                 (block_q8_1 *) y, k, row_len);
+         return;
+-- 
+2.53.0
+

@@ -1,0 +1,565 @@
+From 41e6a49a70e58cc344eaf3ba6d3c72a95477f221 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sat, 5 Dec 2026 15:34:43 -0800
+Subject: [PATCH 2/5] ggml-cuda: qwen4exp decode -- the GDN conv and the merged
+ ssm_beta_alpha gate / beta rows in one launch
+
+On a decode step the direct conv (with its q / k l2 norm fold) and the merged BF16 gate / beta launch
+(ggml_cuda_gate_beta_merged_try_fuse, mul_mat_vec_f gate_beta) are two launches back to back: both read inputs that
+are ready once the qkvz projection ran, neither reads the other, and both are 256-thread blocks.  At the SSM_CONV, when
+the merged chain follows the norm fold with only no-op nodes between, gdn_conv_gate_beta_kernel runs both: blocks
+[0, C/256) run the conv body (moved verbatim into gdn-conv-body.inc, which gdn_conv_direct_kernel now includes),
+blocks [C/256, C/256 + 2H) the gate / beta rows exactly as mul_mat_vec_f<nv_bfloat16, float, 1, 256, ..., gate_beta>
+computes them (same K loop and unroll, same mad, the same two butterflies, the same softplus / sigmoid epilogues).
+Every output keeps its bits.  One launch less per GDN layer (30 per token on Qwen4-35B-A3B).
+
+The merged matcher takes an optional defer argument: same checks, then it fills the rows instead of launching (one
+token, BF16 weights and a 256-thread mmvf block only).  The rows are written at the conv, a no-op node or two before
+the plain order would, so graph_optimize holds the conv inputs, the conv output and the CONCAT until the chain's
+SIGMOID, and the launch re-checks at run time that the rows neither write what the conv reads or writes nor read what
+it writes.  Grid-stall padding on both archs.  Q8_0 gate / beta weights (UD-Q4_K_XL) keep the mmvq arm.
+GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0: off.  GGML_CUDA_GDN_EPI_LOG=1 prints one line when it launches.
+
+gfx1100 (7900 XTX), Qwen4-35B-A3B Q4_K_M: launches per decode token 767 -> 737 (rocprofv3 tg32); tg128 -r 5, the
+same binary off / on (GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0 / default) in 5 alternating pairs, CPU clock fixed: medians
+126.67 -> 129.39 t/s (+2.1 %, pairs +1.5..2.9 %).  Greedy replies unchanged against our build without it: Q4_K_M 2K / 30K /
+short, UD-Q4_K_XL 2K / short / MTP-2 (where it does not fire).
+---
+ ggml/src/ggml-cuda/gdn-conv-body.inc |  79 ++++++++
+ ggml/src/ggml-cuda/gdn-conv.cu       | 288 ++++++++++++++++++++-------
+ ggml/src/ggml-cuda/gdn-conv.cuh      |   5 +
+ ggml/src/ggml-cuda/ggml-cuda.cu      |   7 +
+ ggml/src/ggml-cuda/mmvq.cu           |  20 +-
+ ggml/src/ggml-cuda/mmvq.cuh          |  20 +-
+ 6 files changed, 341 insertions(+), 78 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
+
+diff --git a/ggml/src/ggml-cuda/gdn-conv-body.inc b/ggml/src/ggml-cuda/gdn-conv-body.inc
+new file mode 100644
+index 0000000000..80baf2de0e
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gdn-conv-body.inc
+@@ -0,0 +1,79 @@
++// The direct GDN conv's body (gdn_conv_direct_kernel), shared with gdn_conv_gate_beta_kernel: the includer defines
++// GDN_CONV_BX / GDN_CONV_BY (the conv block's x / y index) and has apply_silu, TT and fuse_norm in scope, and the
++// kernel arguments under the names below.  Textual inclusion keeps the conv's code (and so its bits) the same in both.
++    const int c  = GDN_CONV_BX * 256 + threadIdx.x;
++    const int t0 = GDN_CONV_BY * TT;
++    if (c >= C) return;
++    // a deferred conv-state gather (ggml_cuda_gdn_conv_gather_deferrable): the state is the cache row itself
++    if (state_ids != nullptr) {
++        state += (int64_t) state_ids[0] * state_row;
++    }
++    // this channel's state, read before the snapshot writes below (one of them may be the write-back to that row, which is
++    // why `state` is not __restrict__: snap.dst may alias it)
++    float sr[3] = { 0.0f, 0.0f, 0.0f };
++    if (t0 < 3) {
++#pragma unroll
++        for (int j = 0; j < 3; ++j) sr[j] = state[c * 3 + j];
++    }
++    const auto st = [&](int jp) { return jp == 0 ? sr[0] : (jp == 1 ? sr[1] : sr[2]); };
++    // the snapshot CPYs: dst[c*3 + j] = concat[c][col + j], read straight from state / x
++    if (GDN_CONV_BY == 0) {
++        for (int s = 0; s < snap.n; ++s) {
++#pragma unroll
++            for (int j = 0; j < 3; ++j) {
++                const int jp = snap.col[s] + j;
++                snap.dst[s][c * 3 + j] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * xs + c];
++            }
++        }
++    }
++    float wr[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) wr[j] = w[c * 4 + j];
++    float xw[4];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) { const int jp = t0 + k; xw[k] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * xs + c]; }
++    const float b = 0.0f;
++    const int tend = min(T, t0 + TT);
++    for (int t = t0; t < tend; ++t) {
++        float sumf = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) sumf += xw[j] * wr[j];
++        sumf += b;
++        const float yv = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
++        y[(size_t) t * C + c] = yv;
++        if constexpr (fuse_norm) {
++            // rms_norm_scale_pair_f32<256> on a 128-column row: thread col holds 0 + x*x (threads 128..255 hold 0), the
++            // warp butterfly, then warp 0 butterflies the 8 warp sums (warps 4..7 are 0, lanes 8..31 the 0 sentinel).
++            // Here the head's 4 warp sums sit in lanes 0..3 and 0 in the rest: the same values in the same lanes, so the
++            // same mean, scale and outputs.
++            __shared__ float s_w[256/WARP_SIZE];
++            const int  lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
++            const bool qk   = c < 2*norm.nk*128;
++            float tmp = 0.0f;
++            if (qk) {
++                tmp += yv * yv;
++            }
++            tmp = warp_reduce_sum(tmp);
++            if (lane == 0) {
++                s_w[warp] = tmp;
++            }
++            __syncthreads();
++            const int half = warp / (128/WARP_SIZE);
++            float val = 0.0f;
++            if (lane < 256/WARP_SIZE) {
++                val = lane < 128/WARP_SIZE ? s_w[half*(128/WARP_SIZE) + lane] : 0.0f;
++            }
++            val = warp_reduce_sum(val);
++            if (qk) {
++                const float mean  = val / 128;
++                const float scale = rsqrtf(mean + norm.eps);
++                const int   is_k  = c >= norm.nk*128;
++                const int   h     = c / 128 - is_k*norm.nk;
++                float * dst = is_k ? norm.dst1 : norm.dst0;
++                dst[((size_t) t*norm.nk + h)*128 + c % 128] = norm.scale_out * (scale * yv);
++            }
++            __syncthreads();
++        }
++        xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
++        const int jp = t + 4; xw[3] = (jp < 3) ? st(jp) : ((jp - 3) < T ? x[(size_t) (jp - 3) * xs + c] : 0.0f);
++    }
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index 11a1d076af..e1edbea188 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -2,6 +2,7 @@
+ #include "unary.cuh"
+ #include "mmvq.cuh"
+ #include "ggml-cuda-gdn-arms.cuh"   // ggml_cuda_ssm_prescan_match_at (the pre-scan owns the node we step aside for)
++#include "convert.cuh"             // ggml_cuda_cast (the gate / beta rows of gdn_conv_gate_beta_kernel, as mmvf.cu)
+ #include <cstdlib>
+ #include <algorithm>
+ 
+@@ -66,82 +67,11 @@ template <bool apply_silu, int TT, bool fuse_norm = false>
+ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * state, const float * __restrict__ x,
+         const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
+         const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row, const int64_t xs) {
+-    const int c  = blockIdx.x * 256 + threadIdx.x;
+-    const int t0 = blockIdx.y * TT;
+-    if (c >= C) return;
+-    // a deferred conv-state gather (ggml_cuda_gdn_conv_gather_deferrable): the state is the cache row itself
+-    if (state_ids != nullptr) {
+-        state += (int64_t) state_ids[0] * state_row;
+-    }
+-    // this channel's state, read before the snapshot writes below (one of them may be the write-back to that row, which is
+-    // why `state` is not __restrict__: snap.dst may alias it)
+-    float sr[3] = { 0.0f, 0.0f, 0.0f };
+-    if (t0 < 3) {
+-#pragma unroll
+-        for (int j = 0; j < 3; ++j) sr[j] = state[c * 3 + j];
+-    }
+-    const auto st = [&](int jp) { return jp == 0 ? sr[0] : (jp == 1 ? sr[1] : sr[2]); };
+-    // the snapshot CPYs: dst[c*3 + j] = concat[c][col + j], read straight from state / x
+-    if (blockIdx.y == 0) {
+-        for (int s = 0; s < snap.n; ++s) {
+-#pragma unroll
+-            for (int j = 0; j < 3; ++j) {
+-                const int jp = snap.col[s] + j;
+-                snap.dst[s][c * 3 + j] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * xs + c];
+-            }
+-        }
+-    }
+-    float wr[4];
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) wr[j] = w[c * 4 + j];
+-    float xw[4];
+-#pragma unroll
+-    for (int k = 0; k < 4; ++k) { const int jp = t0 + k; xw[k] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * xs + c]; }
+-    const float b = 0.0f;
+-    const int tend = min(T, t0 + TT);
+-    for (int t = t0; t < tend; ++t) {
+-        float sumf = 0.0f;
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) sumf += xw[j] * wr[j];
+-        sumf += b;
+-        const float yv = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+-        y[(size_t) t * C + c] = yv;
+-        if constexpr (fuse_norm) {
+-            // rms_norm_scale_pair_f32<256> on a 128-column row: thread col holds 0 + x*x (threads 128..255 hold 0), the
+-            // warp butterfly, then warp 0 butterflies the 8 warp sums (warps 4..7 are 0, lanes 8..31 the 0 sentinel).
+-            // Here the head's 4 warp sums sit in lanes 0..3 and 0 in the rest: the same values in the same lanes, so the
+-            // same mean, scale and outputs.
+-            __shared__ float s_w[256/WARP_SIZE];
+-            const int  lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
+-            const bool qk   = c < 2*norm.nk*128;
+-            float tmp = 0.0f;
+-            if (qk) {
+-                tmp += yv * yv;
+-            }
+-            tmp = warp_reduce_sum(tmp);
+-            if (lane == 0) {
+-                s_w[warp] = tmp;
+-            }
+-            __syncthreads();
+-            const int half = warp / (128/WARP_SIZE);
+-            float val = 0.0f;
+-            if (lane < 256/WARP_SIZE) {
+-                val = lane < 128/WARP_SIZE ? s_w[half*(128/WARP_SIZE) + lane] : 0.0f;
+-            }
+-            val = warp_reduce_sum(val);
+-            if (qk) {
+-                const float mean  = val / 128;
+-                const float scale = rsqrtf(mean + norm.eps);
+-                const int   is_k  = c >= norm.nk*128;
+-                const int   h     = c / 128 - is_k*norm.nk;
+-                float * dst = is_k ? norm.dst1 : norm.dst0;
+-                dst[((size_t) t*norm.nk + h)*128 + c % 128] = norm.scale_out * (scale * yv);
+-            }
+-            __syncthreads();
+-        }
+-        xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
+-        const int jp = t + 4; xw[3] = (jp < 3) ? st(jp) : ((jp - 3) < T ? x[(size_t) (jp - 3) * xs + c] : 0.0f);
+-    }
++#define GDN_CONV_BX blockIdx.x
++#define GDN_CONV_BY blockIdx.y
++#include "gdn-conv-body.inc"
++#undef GDN_CONV_BX
++#undef GDN_CONV_BY
+ }
+ 
+ // byte span of a (possibly strided) tensor
+@@ -414,6 +344,182 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++// GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0: the conv + merged gate / beta one launch off (run time and graph_optimize alike)
++static bool gdn_conv_gate_beta_on() {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_GATE_BETA"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
++// The decode conv (with its q / k norm fold) and the merged ssm_beta_alpha gate / beta rows in ONE launch: both read
++// inputs that are ready once the qkvz projection ran, neither reads the other's output, and both are 256-thread blocks.
++// Blocks [0, nconv) run gdn_conv_direct_kernel<true, TT, true>'s body (the same source, gdn-conv-body.inc), blocks
++// [nconv, nconv + 2H) the gate / beta rows exactly as mul_mat_vec_f<nv_bfloat16, float, 1, 256, false, false, true>
++// computes them (same K loop and unroll, same mad, the same two butterflies, the same epilogues), so every output keeps
++// its bits.  Blocks past nconv + 2H are grid-stall padding.
++template <int TT>
++static __global__ void __launch_bounds__(256) gdn_conv_gate_beta_kernel(const float * state, const float * __restrict__ x,
++        const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
++        const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row, const int64_t xs,
++        const int nconv, const ggml_cuda_gate_beta_bf16_rows gb) {
++    if ((int) blockIdx.x < nconv) {
++        constexpr bool apply_silu = true;
++        constexpr bool fuse_norm  = true;
++#define GDN_CONV_BX blockIdx.x
++#define GDN_CONV_BY blockIdx.y
++#include "gdn-conv-body.inc"
++#undef GDN_CONV_BX
++#undef GDN_CONV_BY
++        return;
++    }
++    const int r = (int) blockIdx.x - nconv;
++    if (r >= 2*gb.H) {
++        return;   // grid-stall padding
++    }
++    constexpr int warp_size  = 32;
++    constexpr int block_size = 256;
++    const bool beta = r >= gb.H;
++    const int  row  = beta ? r - gb.H : r;
++    const int  tid  = threadIdx.x;
++    __shared__ float buf_iw[warp_size];
++    if (tid < warp_size) {
++        buf_iw[tid] = 0.0f;
++    }
++    __syncthreads();
++    const int    * x2 = (const int *) ((const nv_bfloat16 *) (beta ? gb.x_beta : gb.x_alpha) + int64_t(row)*gb.stride_row);
++    const float2 * y2 = (const float2 *) gb.y;
++    float sumf = 0.0f;
++#pragma unroll 4
++    for (int col2 = tid; col2 < gb.ncols2; col2 += block_size) {
++        const int    tmpx  = x2[col2];
++        const float2 tmpy  = ggml_cuda_cast<float2>(y2[col2]);
++        const float  tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
++        const float  tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
++        ggml_cuda_mad(sumf, tmpx0, tmpy.x);
++        ggml_cuda_mad(sumf, tmpx1, tmpy.y);
++    }
++    sumf = warp_reduce_sum<warp_size, true>(sumf);
++    if (tid % warp_size == 0) {
++        buf_iw[tid/warp_size] = sumf;
++    }
++    __syncthreads();
++    if (tid < warp_size) {
++        sumf = buf_iw[tid];
++        sumf = warp_reduce_sum<warp_size, true>(sumf);
++    }
++    __syncthreads();
++    if (tid >= 1) {
++        return;
++    }
++    float value = sumf;
++    if (!beta) {
++        // mul_mat_vec_f's gate_beta epilogue (add_softplus_mul_bcast_f32 on the stored value)
++        const float xb = value + gb.dt[row];
++        value = ((xb > 20.0f) ? xb : log1pf(expf(xb))) * gb.a[row];
++        gb.dst_alpha[row] = value;
++    } else {
++        value = 1.0f / (1.0f + expf(-value));   // mmvf_op_sigmoid
++        gb.dst_beta[row] = value;
++    }
++}
++
++// The decode conv at the SSM_CONV (match m, norm fold na, fused through node `last`) together with the merged BF16
++// gate / beta chain that follows it (only no-op nodes between): returns that chain's last node, or 0 (nothing launched).
++// GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0: off.
++static int gdn_conv_gate_beta_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph,
++                                  const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args & na, int last) {
++    const bool on = gdn_conv_gate_beta_on();
++    if (!on || m.T != 1 || m.C % 256 != 0) {
++        return 0;
++    }
++    const int j = ggml_cuda_gdn_conv_gate_beta_next(cgraph, last);
++    if (j < 0) {
++        return 0;
++    }
++    ggml_cuda_gate_beta_bf16_rows gb;
++    if (ggml_cuda_gate_beta_merged_try_fuse(ctx, cgraph, j, &gb) != 7) {
++        return 0;
++    }
++    // the rows must not write what the conv reads or writes, nor read what it writes (the plain order ran the conv first)
++    const auto ov = [](const void * a, size_t na_, const void * b, size_t nb_) {
++        const uintptr_t a0 = (uintptr_t) a, b0 = (uintptr_t) b;
++        return a != nullptr && b != nullptr && a0 < b0 + nb_ && b0 < a0 + na_;
++    };
++    // as ggml_cuda_gdn_conv_direct: a deferred state gather reads the cache row (the whole cache tensor for this check)
++    const float *       state      = (const float *) m.state->data;
++    const int32_t *     state_ids  = nullptr;
++    int64_t             state_row  = 0;
++    const ggml_tensor * state_read = m.state;
++    {
++        const ggml_tensor * root = m.state;
++        while (root->view_src != nullptr) {
++            root = root->view_src;
++        }
++        if (std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), root) != ctx.gdn_deferred_gathers.end()) {
++            GGML_ASSERT(m.snap && m.T <= 16 && m.state->data == root->data);
++            state      = (const float *) root->src[0]->data;
++            state_ids  = (const int32_t *) root->src[1]->data;
++            state_row  = root->src[0]->nb[1] / sizeof(float);
++            state_read = root->src[0];
++        }
++    }
++    uintptr_t xlo, xhi, slo, shi;
++    gdn_conv_span(m.x, xlo, xhi);
++    gdn_conv_span(state_read, slo, shi);
++    const size_t H = (size_t) gb.H;
++    const size_t ny = (size_t) gb.ncols2 * 2 * sizeof(float);
++    const void * outs[2] = { gb.dst_alpha, gb.dst_beta };
++    for (const void * o : outs) {
++        if (ov(o, H*sizeof(float), (const void *) xlo, xhi - xlo) || ov(o, H*sizeof(float), (const void *) slo, shi - slo) ||
++                ov(o, H*sizeof(float), m.conv_out->data, ggml_nbytes(m.conv_out)) ||
++                ov(o, H*sizeof(float), na.dst0, (size_t) na.nk*128*sizeof(float)) ||
++                ov(o, H*sizeof(float), na.dst1, (size_t) na.nk*128*sizeof(float))) {
++            return 0;
++        }
++        for (int a = 0; m.snap && a < m.n_snap; ++a) {
++            if (ov(o, H*sizeof(float), m.snap_dst[a]->data, ggml_nbytes(m.snap_dst[a]))) {
++                return 0;
++            }
++        }
++    }
++    if (ov(gb.y, ny, m.conv_out->data, ggml_nbytes(m.conv_out)) || ov(gb.y, ny, na.dst0, (size_t) na.nk*128*sizeof(float)) ||
++            ov(gb.y, ny, na.dst1, (size_t) na.nk*128*sizeof(float))) {
++        return 0;
++    }
++    for (int a = 0; m.snap && a < m.n_snap; ++a) {
++        if (ov(gb.y, ny, m.snap_dst[a]->data, ggml_nbytes(m.snap_dst[a]))) {
++            return 0;
++        }
++    }
++
++    constexpr int TT = 128;
++    gdn_conv_snap_args snap{};
++    if (m.snap) {
++        snap.n = m.n_snap;
++        for (int a = 0; a < m.n_snap; ++a) { snap.dst[a] = (float *) m.snap_dst[a]->data; snap.col[a] = m.snap_col[a]; }
++    }
++    const int nconv = (int) (m.C / 256);
++    dim3 grid((unsigned) (nconv + 2*gb.H), 1, 1);
++    const dim3 block(256, 1, 1);
++    if (ggml_cuda_grid_stall_pad(grid, block, "gdn_conv_gate_beta")) {
++        grid.x++;
++    }
++    grid.x += ggml_cuda_rdna3_wave_stall_pad(grid, block);
++    gdn_conv_gate_beta_kernel<TT><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
++        (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, na, state_ids, state_row, m.xs,
++        nconv, gb);
++    CUDA_CHECK(cudaGetLastError());
++    {
++        static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++        static bool seen = false;
++        if (log && !seen) {
++            seen = true;
++            fprintf(stderr, "gdn_epi: conv + gate_beta_merged one launch, C %d H %d K %d grid %u\n", (int) m.C, gb.H,
++                    2*gb.ncols2, grid.x);
++        }
++    }
++    return j + 7;
++}
++
+ static bool gdn_conv_noop_op(const ggml_tensor * t) {
+     return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE ||
+            t->op == GGML_OP_NONE;
+@@ -520,6 +626,20 @@ ggml_tensor * ggml_cuda_gdn_conv_norm_hold_until(const ggml_cgraph * cgraph, con
+     return last > 0 ? cgraph->nodes[last] : nullptr;
+ }
+ 
++// The conv + gate / beta one launch (gdn_conv_gate_beta_try) writes the gate / beta outputs at the conv: hold the conv's
++// inputs and the CONCAT until that chain's SIGMOID, so the outputs allocated there cannot take their blocks.  Structure
++// only; nullptr where the one launch cannot happen (not one token, no norm fold, no merged chain right after it).
++ggml_tensor * ggml_cuda_gdn_conv_gate_beta_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
++    const bool on = gdn_conv_gate_beta_on();
++    if (!on || m.T != 1) return nullptr;
++    int j, j2, nk;
++    float eps, scale;
++    const int last = gdn_conv_norm_pair(cgraph, m, j, j2, nk, eps, scale);
++    if (last <= 0) return nullptr;
++    const int k = ggml_cuda_gdn_conv_gate_beta_next(cgraph, last);
++    return k >= 0 ? cgraph->nodes[k + 7] : nullptr;
++}
++
+ // One token (decode; GGML_CUDA_FUSE_GDN_CONV_DECODE=0: off): the direct conv only where it also takes the q / k l2 norm pair (otherwise the ssm_conv_in epilogue,
+ // which writes the CONCAT inside the in-proj GEMV, is cheaper) and only where the decode-only ssm_prescan fusion would not
+ // take the conv.  Uses data pointers: compute time only.  Every compute-time caller (CONCAT, SSM_CONV, the ssm_conv_in
+@@ -536,6 +656,19 @@ static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+     return gdn_conv_norm_match(cgraph, m, na) > 0 && !ggml_cuda_ssm_prescan_match_at(cgraph, m.conv_idx);
+ }
+ 
++// The merged gate / beta chain right after the conv fold's last node (no-op nodes between): its MUL_MAT index, or -1.
++// Structure only (also used before allocation, to hold the conv's inputs and outputs until that chain's last node).
++int ggml_cuda_gdn_conv_gate_beta_next(const ggml_cgraph * cgraph, int last) {
++    // at most 4 view-like nodes; the scheduler's GGML_OP_NONE alloc-dep nodes are stepped over without counting
++    int j = last + 1;
++    for (int nview = 0; j < cgraph->n_nodes && gdn_conv_noop_op(cgraph->nodes[j]); ++j) {
++        if (cgraph->nodes[j]->op != GGML_OP_NONE && ++nview > 4) {
++            return -1;
++        }
++    }
++    return j < cgraph->n_nodes && ggml_cuda_gate_beta_merged_pattern(cgraph, j) ? j : -1;
++}
++
+ // Depthwise causal conv1d fusion entry point (GDN).  Returns the number of graph nodes to skip
+ // when fused, 0 otherwise.  A/B / bisect kill switch: GGML_CUDA_DISABLE_CONV_FUSION=1.
+ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+@@ -579,6 +712,9 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+         gdn_conv_norm_args na;
+         const int last = gdn_conv_norm_match(cgraph, gm, na, &ctx);
+         if (last > 0) {
++            if (const int ba_last = gdn_conv_gate_beta_try(ctx, cgraph, gm, na, last)) {
++                return ba_last - i;
++            }
+             ggml_cuda_gdn_conv_direct(ctx, gm, &na);
+             return last - i;
+         }
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index 2c216f5d02..b613c24314 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -29,3 +29,8 @@ struct gdn_conv_norm_args;
+ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * norm = nullptr);
+ int  ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ int  ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i);
++
++// the merged gate / beta chain right after the conv fold's last node (no-op nodes between): its MUL_MAT index, or -1
++int ggml_cuda_gdn_conv_gate_beta_next(const ggml_cgraph * cgraph, int last);
++// the gate / beta chain's last node when the conv + gate / beta one launch may take it (graph_optimize holds the conv's inputs until it)
++ggml_tensor * ggml_cuda_gdn_conv_gate_beta_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 67117e1192..651f8eb039 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -12459,6 +12459,13 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
+                         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
+                     }
++                    // the conv + merged gate / beta one launch writes that chain's outputs at the conv
++                    if (ggml_tensor * until = ggml_cuda_gdn_conv_gate_beta_hold_until(cgraph, gm)) {
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
++                        params->add_alloc_dep(params->user_data, gm.conv_out, until);
++                        params->add_alloc_dep(params->user_data, cgraph->nodes[i], until);
++                    }
+                 }
+                 continue;
+             }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 95e1ab3822..e09aab81dd 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3480,7 +3480,8 @@ bool ggml_cuda_gate_beta_merged_pattern(const ggml_cgraph * cgraph, int i) {
+         sg->op == GGML_OP_UNARY && ggml_get_unary_op(sg) == GGML_UNARY_OP_SIGMOID && sg->src[0] == bv;
+ }
+ 
+-int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                        ggml_cuda_gate_beta_bf16_rows * defer) {
+     static const bool fuse_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GATE_BETA_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+     if (!ggml_cuda_gate_beta_merged_pattern(cgraph, i)) {
+         return 0;
+@@ -3535,6 +3536,10 @@ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const g
+     const bool verify   = T > 1;
+     const char * what   = nullptr;
+ 
++    if (defer != nullptr && (W->type != GGML_TYPE_BF16 || T != 1 || warp_size != 32 || W->ne[0] % 2 != 0 ||
++                             ggml_cuda_mmvf_block_size(W->ne[0], cc, warp_size) != 256)) {
++        return 0;
++    }
+     if (W->type == GGML_TYPE_Q8_0) {
+         // the plain merged MUL_MAT's mmvq launch: decode, and the verify band unless GGML_CUDA_FUSE_GATE_BETA_VERIFY=0;
+         // a batch the few-row MMQ would take is not that launch
+@@ -3559,6 +3564,19 @@ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const g
+         if (overlap(mul, y) || overlap(sg, y) || overlap(mul, sg)) {
+             return 0;
+         }
++        if (defer != nullptr) {
++            defer->x_alpha    = w_alpha.data;
++            defer->x_beta     = w_beta.data;
++            defer->y          = (const float *) y->data;
++            defer->dst_alpha  = (float *) mul->data;
++            defer->dst_beta   = (float *) sg->data;
++            defer->dt         = (const float *) dt->data;
++            defer->a          = (const float *) ssm_a->data;
++            defer->H          = (int) H;
++            defer->ncols2     = (int) (W->ne[0] / 2);
++            defer->stride_row = W->nb[1] / ggml_type_size(W->type);
++            return 7;
++        }
+         ggml_cuda_mm_fusion_args_device gb{};
+         gb.gb_x2       = w_beta.data;
+         gb.gb_dst2     = (float *) sg->data;
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 17aa6a616c..aad681b156 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -32,7 +32,25 @@ void ggml_cuda_op_ssm_gate_beta(
+     int64_t m_rows = 0);   // 0: src0_alpha's rows; else the rows of the merged weight the plain launch covers
+ 
+ // The merged ssm_beta_alpha (qwen4exp) gate / beta chain in one launch; returns 7 when fused.
+-int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
++// The BF16 arm of the merged gate / beta launch as rows another launch computes (gdn_conv_gate_beta_kernel): rows
++// [0, H) read x_alpha and write softplus(v + dt[r]) * a[r] to dst_alpha, rows [H, 2H) read x_beta and write sigmoid(v)
++// to dst_beta, each exactly as mul_mat_vec_f<nv_bfloat16, float, 1, 256, false, false, true> computes it.
++struct ggml_cuda_gate_beta_bf16_rows {
++    const void  * x_alpha    = nullptr;
++    const void  * x_beta     = nullptr;
++    const float * y          = nullptr;
++    float       * dst_alpha  = nullptr;
++    float       * dst_beta   = nullptr;
++    const float * dt         = nullptr;
++    const float * a          = nullptr;
++    int           H          = 0;
++    int           ncols2     = 0;
++    int64_t       stride_row = 0;   // elements (BF16) between weight rows
++};
++// defer != nullptr: one token, BF16 weights and a 256-thread mul_mat_vec_f block only; fills *defer and launches nothing
++// (returns the same node count), and returns 0 wherever the plain call would take another arm.
++int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                        ggml_cuda_gate_beta_bf16_rows * defer = nullptr);
+ // structure of that chain at i (graph_optimize keeps its input alive until the SIGMOID)
+ bool ggml_cuda_gate_beta_merged_pattern(const ggml_cgraph * cgraph, int i);
+ 
+-- 
+2.53.0
+
