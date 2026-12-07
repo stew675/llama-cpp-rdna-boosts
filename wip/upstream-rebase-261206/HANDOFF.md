@@ -75,7 +75,7 @@ HOP-9 owns.
 ```bash
 cd ~/llama.cpp
 git status                                     # MUST be clean; no CHERRY_PICK_HEAD / MERGE_HEAD / hop-range
-git rev-parse rebase-261206/carry              # 3dc6cf975 (tree 77b04eb8)
+git rev-parse rebase-261206/carry              # 2c7090679 (tree 38e4586f)
 git rev-parse origin/master                    # 8e821c729 expected (T-42)
 
 git branch -f rebase-261206/up 8e821c729
@@ -94,12 +94,27 @@ delivery's spine:
 | #167 | `d27064223` skip `id == -1` slots in `MUL_MAT_ID`/`ADD_ID` | **union into the delivery's `mmid.cu`**, and prove the used-expert **bitmap** still reports the same set | `gate-gather-mask.sh` + a <=31-token `GGML_OP_OFFLOAD_MIN_BATCH` arm |
 | #169 | `8e821c729` HIP dpp `warp_prefix_inclusive_sum` | `vendors/hip.h` + a reduction the delivery's GDN/scan epilogues use | `gate-prefill-logits.sh` (`--sm tensor` for the all-reduce arm) + the GDN folds' bit-identity |
 
+**Deltas the re-cut must FOLD INTO THE BLOCKS** (a hop resolution that re-expressed delivery code is invisible
+to `preserve.py` and to every text gate; only the re-cut's tree-equality test sees it — HOP-8 found 13 of them):
+
+| from | what | goes to |
+|---|---|---|
+| HOP-10 | the D207 retirement: the public `mtp_draft_vocab` field, `llama_context::mtp_draft`, the subset machinery, the option + env alias, 4 graph sites, the test, and the dead `#include <mutex>` | `0010`/`0012`/`0013`/`0016` whichever owns each file, **and the `FILE-SET-RETIREMENTS.tsv` rows** (`TODO` #451) |
+| HOP-10 | D203 verbatim: qwen4exp's MTP `eh_proj` + hidden norm now read exactly as upstream's two commits | `0010` |
+| HOP-10 | `ggml-cuda.cu`: `use_mmq_few` declared before the delivery's `ne11_mmvf` verify-band rule and ANDed into it | `0004`/`0005` (whichever owns the dispatch) |
+| HOP-10 | `qwen35.cpp`/`qwen35moe.cpp`: upstream's `d2t` assert (the delivery's trim is gone, so this is now upstream's line alone) | `0012` |
+| HOP-9 | `server-context.cpp`: one line re-expressed (`if` → `} else if` to chain upstream's chat-template branch) | `0016` |
+| — | `8ac6de4ca` (the d2t stand-down guard) is **subsumed** by D207 — the function it edited no longer exists; nothing to fold | – |
+
 Then **the re-cut** (`PROCEDURE.md` §6) — this hop OWES it:
 `patches/` at `8e821c729`, `0300` still temporary (only `0301` retired), **plus D207's retirement rows**, then
 `make-patches.sh` / `make-release.sh` / `validate-set.sh` / `check-rung-file-sets.py` / `check-credit.sh` /
 `check-gen-docs.sh` / `check-shlib-symbols.sh` / gate 47 / the optional artifacts re-cut, and `set==carry` by TREE.
-Then the whole-release ladder (`MANIFESTS.md` → *Release cycle*), `check-offline-tests.sh`, the cross-arch arms, and
-only then the tag / `fork-refresh.sh --build --gates --push` / the container publish.
+Then the whole-release ladder (`MANIFESTS.md` → *Release cycle*), `check-offline-tests.sh`, the cross-arch arms — and
+**STOP**.  The tag, `fork-refresh.sh --push` and the container publish are an AUTHORIZATION STOP (`AGENTS.md` →
+session budget, gate A): prepare them, report the findings, and wait for the maintainer's sign-off.  The revision
+number comes from the release tags (`git tag --list 'v*-r*' | sort -V | tail -1` + 1), never from a flat max over
+every `rNN` in the docs.
 
 ---
 

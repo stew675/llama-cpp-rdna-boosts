@@ -60,7 +60,26 @@ chased and killed first: the long `draft-mtp` arm initially carried `-lv 4` for 
 `sched_graph_realloc` lines landed inside the generated span (3669 vs 2738 chars — it reads exactly like a purity
 break); the clean arm is identical.  T-20, paid again.
 
-**State.** `~/llama.cpp` clean on `rebase-261206/carry` (`3dc6cf975`), `build-rocm` at that tree; the remote boxes
+**After the entry above was written, three more carry-chain commits landed on the maintainer's calls, and they
+are part of HOP-10's result:**
+`8d5ec39b3` — **D203 adopted VERBATIM**, not as a union: the delivery's two qwen4exp fragments (the cb-labelled
+`concat` node, the 3-D `h_state` view, the four-line comment) are **dropped** and the file reads exactly as the two
+upstream commits wrote it. Verified: the K-axis arm reproduces the measured numbers exactly (acceptance `0.68930`,
+335/486, acc per pos (1.000, 0.741, 0.327), mean len 3.07) and the prose text is the same `fd21d987906b` — the
+arithmetic was already upstream's, so what went was two debug labels and one identity view. One trap paid: upstream's
+form reads `inp->h` and the delivery's graph moves `inp` into the result first, so the tensor is captured into a local
+or the MTP graph segfaults (the plain path still loads).
+`2c7090679` — the **retirement audit**: the only code either retirement orphaned is `llama-model.cpp`'s
+`#include <mutex>` (added by block `0012` for the draft-vocab cache, now with no `std::mutex`/`lock_guard`/
+`unique_lock`/`call_once` user at all); removed, `all` build green, MTP draft smoke-verified. Everything else checked
+is still live (`get_bpe_merges` is upstream's, used by `llama-model-saver`; `std::map` and
+`ggml_backend_buffer_ptr` still used; the delivery's remaining MTP surface has no upstream counterpart in the base
+tree).
+**Final tip `2c7090679`, tree `38e4586f`.** Coherence and the prefill-logit gate were re-recorded on `f3020c1f` (the
+include cannot move a logit); the rest of the ladder's evidence sits on `77b04eb8` and carries on the measured
+equivalence above — the HOP-11 re-cut produces a fresh tree where the whole-release ladder re-anchors everything.
+
+**State.** `~/llama.cpp` clean on `rebase-261206/carry` (`2c7090679`, tree `38e4586f`), `build-rocm` at that tree; the remote boxes
 on `hop10-check` with `build-rocm` built (tree before the three fixes — the text arms they ran are the coherence
 reference and are unaffected).  Next: **HOP-11** (`7258196bf..8e821c729`, 12 commits) = the **REQUIRED final
 re-cut**, then the whole-release ladder, the fork refresh and the tag.
