@@ -1,0 +1,193 @@
+From 9ca5db3ba5e0089ccdfb3ed38098965373c35bc8 Mon Sep 17 00:00:00 2001
+From: Tommy Miland <kontakt@tmiland.com>
+Date: Mon, 7 Dec 2026 16:11:25 +0100
+Subject: [PATCH] ggml/cuda: fix pool_stack LIFO violation on cross-node
+ bf16_src1 cache misses
+
+pool_stack_pop_dead freed a killed bf16_src1 cache block even when plain
+untracked temporaries (mul_mat_id's ids_buf_dev / src1_sorted / dst_sorted)
+sat above it in the VMM bump pool, tripping the VMM free LIFO assert:
+
+  pool free OUT OF ORDER: freeing 8388608 bytes at offset 0, but the LIFO
+  contract expects the newest allocation at offset 41975808 ...
+
+Deterministic (3/3) on the Qwen4-35B-A3B-GSQ-RCO IQ3_XXS first prefill
+(~11k-token prompt: pp2 bs=512, multi-split, chunked GDN prefill). The
+r414 in-scope clear only covers blocks allocated within the same scope,
+not cross-node cache misses where the killed block has newer untracked
+allocations above it.
+
+Fix: virtual block_is_at_top(ptr, size) on ggml_cuda_pool (default true --
+leg/debug pools are order-free); the VMM override returns true for wide-band
+members and otherwise ptr+size == pool_addr+pool_used, mirroring the VMM
+free's own LIFO assert. pool_stack_entry now carries {pool, block, size};
+pop_dead frees a dead entry only when it is genuinely at the pool top and
+otherwise defers it; deferred blocks drain via release_all at graph end.
+Push sites updated in mmb.cu (x2) and hyperconn.cu (base copy; its alloc
+moved before the push so the entry records the real block).
+
+Verified on gfx1201 (RDNA4), build r442 @ 97fade180 + this patch:
+- test-backend-ops -o MUL_MAT_ID: 119 OK / 0 FAIL, no LIFO abort
+- GSQ-RCO IQ3_XXS 12,493-token first prefill (crash shape) completes;
+  census shows the defer path exercised 25x (graphs ending with
+  dead=1/8.0 MiB bf16=1/8.0 -- the exact block size from the original
+  assert) with zero aborts; unpatched build aborts 3/3 on the same shape
+- UD-Q4_K_XL long-running server on the patched binary: no regressions
+---
+ ggml/src/ggml-cuda/common.cuh   | 43 ++++++++++++++++++++++++++++-----
+ ggml/src/ggml-cuda/ggml-cuda.cu | 13 ++++++++++
+ ggml/src/ggml-cuda/hyperconn.cu |  8 ++++--
+ ggml/src/ggml-cuda/mmb.cu       |  4 +--
+ 4 files changed, 58 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 97d2e8283..9e657aa7d 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1621,6 +1621,17 @@ struct ggml_cuda_pool {
+     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+     virtual void free(void * ptr, size_t size) = 0;
+ 
++    // LIFO-contract query: true when `ptr` (allocated with `size` = the actual_size the pool recorded) is the
++    // NEWEST live allocation of this pool, i.e. freeing it now keeps the pool's LIFO contract, or when the
++    // pool has no ordering contract at all (the legacy cudaMalloc-cache pool and the debug pool free in any
++    // order).  The VMM pool (a strict bump/LIFO stack) overrides this.  `pool_stack_pop_dead` uses it to
++    // defer the free of a killed pool_stack block that plain, UNTRACKED pool allocations (op temporaries
++    // held across matmul calls, e.g. mul_mat_id's ids_buf_dev/src1_sorted/dst_sorted) still sit on top of:
++    // top-of-pool_stack is NOT top-of-pool, and freeing below a live untracked allocation is exactly the
++    // `pool free OUT OF ORDER` abort (the Qwen4/GSQ first-prefill crash: a bf16_src1 cache miss cleared the
++    // old block from inside ggml_cuda_mul_mat_cublas_impl while those temporaries were live above it).
++    virtual bool block_is_at_top(void * /*ptr*/, size_t /*size*/) const { return true; }
++
+     // wip/slab-transient-absorption (step 2b): the "pinned / never wide" escape hatch.  While the slab's
+     // wide (prefill) band is armed, a large pool allocation is served from it instead of the pool; the band
+     // is RELEASED at the prefill -> decode transition (its bytes go back to the arena), so anything that
+@@ -2952,7 +2963,12 @@ struct ggml_backend_cuda_context {
+     // across statements and evict/grow/replace them in an order the pool cannot accept (a cache eviction
+     // frees the OLDEST block while newer ones are live).  Every such buffer is therefore registered here
+     // at allocation and released through this stack: a kill only MARKS it dead, and it is really freed
+-    // when it reaches the top.  `release_all` drains whatever is left at the end of a graph, top first.
++    // when it reaches the top OF THE POOL -- top of this stack AND not covered by plain, untracked
++    // allocations (op temporaries held across a matmul are NOT on this stack), which
++    // `pool_stack_pop_dead` checks via `ggml_cuda_pool::block_is_at_top`; a blocked block waits until the
++    // temporaries above it are gone or until `release_all` drains the stack at the end of the graph, top
++    // first.  (Freeing a dead block that untracked temporaries still sit on top of is exactly the
++    // `pool free OUT OF ORDER` abort -- the Qwen4/GSQ first-prefill crash.)
+     //
+     // A block that only has to live for the current statement (the hc_combine_norm base copy) must be
+     // pushed as the LAST pool allocation of that statement, so its kill really frees it; pushed before a
+@@ -2960,17 +2976,32 @@ struct ggml_backend_cuda_context {
+     // accumulated across a `-sm layer` prefill graph (GitHub issue #290).  `size`/`kind` exist so
+     // `pool_stack_census()` can report what a graph retained.
+     enum pool_stack_kind { POOL_STACK_MMB = 0, POOL_STACK_BF16, POOL_STACK_HC, POOL_STACK_KIND_COUNT };
+-    struct pool_stack_entry { void * obj; void (*del)(void *); size_t size; unsigned char kind; bool dead; };
++    // `block`/`alloc_size`/`pool` identify the entry's allocation inside its pool so `pool_stack_pop_dead`
++    // can ask whether the block is really at the TOP OF THE POOL (see `ggml_cuda_pool::block_is_at_top`):
++    // a dead block that plain, untracked allocations still sit on top of must NOT be freed yet -- the VMM
++    // pool asserts strict LIFO.  `alloc_size` is the pool's actual_size (the rounded value `free` subtracts),
++    // NOT the requested size in `size` (which `pool_stack_census` reports).
++    struct pool_stack_entry { void * obj; void (*del)(void *); ggml_cuda_pool * pool; void * block; size_t alloc_size; size_t size; unsigned char kind; bool dead; };
+     std::vector<pool_stack_entry> pool_stack;
+     // Census counter (see pool_stack_census): hc_combine_norm base copies MADE since the previous census, so
+     // `hc_live=0` can be told apart from an arm that never makes a copy at all.
+     size_t pool_stack_hc_made = 0;
+ 
+-    void pool_stack_push(void * obj, void (*del)(void *), size_t size, pool_stack_kind kind) {
+-        pool_stack.push_back({ obj, del, size, (unsigned char) kind, false });
++    void pool_stack_push(void * obj, void * block, ggml_cuda_pool * pool, size_t alloc_size, void (*del)(void *), size_t size, pool_stack_kind kind) {
++        pool_stack.push_back({ obj, del, pool, block, alloc_size, size, (unsigned char) kind, false });
+     }
+     void pool_stack_pop_dead() {
+-        while (!pool_stack.empty() && pool_stack.back().dead) {
++        // A dead block is freed only when it is at the top of the POOL, not merely at the top of the stack:
++        // plain, untracked pool allocations (op temporaries held across matmul calls) can sit above it, and
++        // the VMM pool asserts strict LIFO on free -- freeing below one of them aborts with `pool free OUT OF
++        // ORDER` (the Qwen4/GSQ first-prefill crash: a bf16_src1 cache miss inside ggml_cuda_mul_mat_cublas_impl
++        // cleared the old block while mul_mat_id's ids_buf_dev/src1_sorted/dst_sorted were live above it).
++        // A deferred block is freed by a later pop (once the temporaries above it are gone) or by
++        // `pool_stack_release_all` at the end of the graph, where every plain temporary has been destructed
++        // and stack order == pool order again.  Stack order is allocation order, so only the top entry can
++        // ever be at the pool top; the loop stops at the first blocked entry.
++        while (!pool_stack.empty() && pool_stack.back().dead
++                && pool_stack.back().pool->block_is_at_top(pool_stack.back().block, pool_stack.back().alloc_size)) {
+             pool_stack.back().del(pool_stack.back().obj);
+             pool_stack.pop_back();
+         }
+@@ -3076,7 +3107,7 @@ struct ggml_backend_cuda_context {
+         }
+         bf16_src1_cache_clear();
+         auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);
+-        pool_stack_push(buf, bf16_src1_buf_del, (size_t) n * sizeof(nv_bfloat16), POOL_STACK_BF16);
++        pool_stack_push(buf, buf->get(), buf->pool, buf->actual_size, bf16_src1_buf_del, (size_t) n * sizeof(nv_bfloat16), POOL_STACK_BF16);
+         c.buf       = std::unique_ptr<ggml_cuda_pool_alloc<nv_bfloat16>>(buf);
+         c.src1      = root;
+         c.data      = root->data;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f65e2ef50..d216da143 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1491,6 +1491,19 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+         return prev;
+     }
+ 
++    // LIFO-contract query for `pool_stack_pop_dead` (see the base-class comment): a wide-band block was never
++    // part of the bump stack and `free` recognises it by pointer before `pool_used` moves, so it is always
++    // freeable out of order; a bump block is freeable only when its end is exactly the current bump top --
++    // the very condition `free`'s LIFO assert checks, evaluated BEFORE the free.
++    bool block_is_at_top(void * ptr, size_t size) const override {
++        for (int i = 0; i < n_wide; i++) {
++            if (wide_blocks[i].ptr == ptr) {
++                return true;
++            }
++        }
++        return (const char *) ptr + size == (const char *) pool_addr + pool_used;
++    }
++
+     // wip/flash-next-prefill: serve `size` from the slab's wide band, bookkeeping it so `free`
+     // recognises it.  Returns nullptr when the band cannot take it (not armed, pinned off, small, a capture is
+     // active, or the band is full) -- the caller then reports/aborts as it did before.
+diff --git a/ggml/src/ggml-cuda/hyperconn.cu b/ggml/src/ggml-cuda/hyperconn.cu
+index b88443081..42b064bfe 100644
+--- a/ggml/src/ggml-cuda/hyperconn.cu
++++ b/ggml/src/ggml-cuda/hyperconn.cu
+@@ -940,9 +940,13 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
+                                             ctx.pool_stack_hc_made++;
+                                             base_copy = *base_root;
+                                             base_copy_buf = new ggml_cuda_pool_alloc<char>(ctx.pool());
+-                                            ctx.pool_stack_push(base_copy_buf, hc_base_copy_del::del,
+-                                                ggml_nbytes(base_root), ggml_backend_cuda_context::POOL_STACK_HC);
+                                             base_copy.data = base_copy_buf->alloc(ggml_nbytes(base_root));
++                                            // alloc BEFORE the push: the entry records the block pointer and
++                                            // the pool's actual size so `pool_stack_pop_dead` can verify the
++                                            // block is at the top of the pool before freeing it (the LIFO
++                                            // contract); the copy is still the newest pool block either way.
++                                            ctx.pool_stack_push(base_copy_buf, base_copy.data, base_copy_buf->pool, base_copy_buf->actual_size,
++                                                hc_base_copy_del::del, ggml_nbytes(base_root), ggml_backend_cuda_context::POOL_STACK_HC);
+                                             CUDA_CHECK(cudaMemcpyAsync(base_copy.data, base_root->data, ggml_nbytes(base_root),
+                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
+                                             args.block_out = &base_copy;
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 405dc351e..04b8c5082 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -1881,7 +1881,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
+     // of the compute (`ggml_cuda_mmb_yield_caches`), so it never outlives the graph and the slab's wide band
+     // may serve it (or, when the band is not armed, the pool, exactly as before).
+     auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
+-    ctx.pool_stack_push(buf, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
++    ctx.pool_stack_push(buf, buf->get(), buf->pool, buf->actual_size, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
+     cache.push_back({mmb_root(t), t->data, n, buf});
+     return buf->get();
+ }
+@@ -2267,7 +2267,7 @@ uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot,
+     if (e.buf && cap < n) { ctx.pool_stack_kill(e.buf); e.buf = nullptr; }
+     if (!e.buf) {
+         e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
+-        ctx.pool_stack_push(e.buf, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
++        ctx.pool_stack_push(e.buf, e.buf->get(), e.buf->pool, e.buf->actual_size, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
+         cap = n;
+     }
+     e.root = mmb_root(t); e.data = t->data; e.n = n;
+-- 
+2.47.3
+
