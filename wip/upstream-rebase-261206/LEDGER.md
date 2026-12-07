@@ -594,7 +594,7 @@ prefill, single-request text, census, faults) passed in **every** run, including
 | item | value |
 |---|---|
 | range | `230c2d5d6..7258196bf` (20 commits, `HOP-PLAN.tsv` rows 138-157 — the range is correct as written here: its first commit `a105b1924` is NOT `230c2d5d6`, which is HOP-9's last commit already carried) |
-| carry tip / tree | **`8d5ec39b3`** / **`f3020c1f408b…`** (4 carry fixes on top of the 20: `8ac6de4ca`, `492e9d617`, `3dc6cf975`, and `8d5ec39b3` = D203 adopted VERBATIM, which drops the delivery's two qwen4exp fragments after the measurement) |
+| carry tip / tree | **`2c7090679`** / **`38e4586f…`** (4 carry fixes on top of the 20: `8ac6de4ca`, `492e9d617`, `3dc6cf975`, and `8d5ec39b3` = D203 adopted VERBATIM, which drops the delivery's two qwen4exp fragments after the measurement) |
 | commits that applied silently | **16 of 20** |
 | conflicts resolved | **4 commits**: #138 `a105b1924` (1 hunk, **union** — keep the delivery's named `mtp_concat` node + `cb` and the 4-line rationale comment, take upstream's one-matmul reshape); #139 `0a069810e` (2 hunks, **Q2** — upstream's whole-width norm capacity applied to the delivery's 3-D `h_state`, and `hnorm` takes `{ hc_dim }`), which also fixed a **duplicate MTP load loop** my first pass appended into qwen4exp (its head is created INSIDE the trunk loop); #141 `8f50b1db9` (2 hunks, **union** — upstream's `use_mmq_few` declared before the delivery's `ne11_mmvf` verify-band rule and ANDed into it, the delivery's dense MMVQ band kept, the duplicated declaration dropped); #143 `04b24aa53` (1 hunk each in `qwen35.cpp`/`qwen35moe.cpp`, **union** — the delivery's runtime trim and upstream's `d2t` scatter made mutually exclusive, delivery's first; later RETIRED by D207) |
 | `T-3` / per-line | **1 404 identical, 6 DIFFERS**, every one accounted by name: `qwen4exp.cpp` 7 lines (the two D203 fragments), `qwen35.cpp`/`qwen35moe.cpp` 2 each (the trim `if` → a bool), `ggml-cuda.cu` 8 (1 the accounted `!use_mmq_few &&` re-expression, 7 NCCL lines that are now upstream's own text — verified present verbatim), `mmvq.cu` 1 (`} break;` structural), `server-context.cpp` 1 (HOP-9's, already accounted).  **0 delivery lines lost** |
@@ -606,10 +606,12 @@ prefill, single-request text, census, faults) passed in **every** run, including
 | retirement | **D207** — the delivery's `--spec-draft-mtp-vocab` retires in favour of upstream's `d2t` table (the same contributor sent it upstream and upstream merged it).  Code, test, params, docs and the public header field removed on the carry chain |
 | owed | **HOP-11 re-cut**: `FILE-SET-RETIREMENTS.tsv` rows for the option/env var/test, and the `--accept` for the LOST surface entries.  `TODO` #414, #444, #446, #449, #450 unchanged; #203-class new row: none |
 | decided | **D203 CLOSED** (measured), **D207 DECIDED** (retirement); **D206 stays OPEN** (HOP-9's gate criterion) |
-| state left behind | `rebase-261206/carry` = `8d5ec39b3` (tree `f3020c1f`), `~/llama.cpp` clean; `build-rocm` built at that tree; `~/llama-scratch/build-rocm` still on the HOP-8 tree (the D203/HOP-9 attribution arm); the two remote boxes on `hop10-check` (tree `bf80caear…` before the 3 fixes) with `build-rocm` built |
+| state left behind | `rebase-261206/carry` = `2c7090679` (tree `38e4586f`), `~/llama.cpp` clean; `build-rocm` built at that tree; `~/llama-scratch/build-rocm` still on the HOP-8 tree (the D203/HOP-9 attribution arm); the two remote boxes on `hop10-check` (tree `bf80caear…` before the 3 fixes) with `build-rocm` built |
 
-**Evidence anchoring.**  The ladder was measured on tree `77b04eb8` and the last commit (`8d5ec39b3`, D203 verbatim)
-moved the tree to `f3020c1f`.  Coherence and the prefill-logit gate were **re-run and re-recorded on `f3020c1f`**; the
+**Evidence anchoring.**  The ladder was measured on tree `77b04eb8`; `8d5ec39b3` (D203 verbatim) moved it to
+`f3020c1f` and `2c7090679` (a dead `#include <mutex>` that D207 orphaned) to `38e4586f`.  Coherence and the
+prefill-logit gate were **re-run and re-recorded on `f3020c1f`**, and an MTP-fireing smoke run confirms the draft
+graph still builds on the tip; the
 rest is carried on a measured equivalence, not on an assumption: the delta removes two debug labels and one identity
 view node, and the K-axis arm reproduces the measured numbers exactly (acceptance `0.68930`, acc per pos
 (1.000, 0.741, 0.327), prose text `fd21d987906b`).  The HOP-11 re-cut produces a new tree anyway, where the
