@@ -25,7 +25,7 @@ channel); the **tag, the fork refresh and the container publish** wait for the e
 | optional artifacts | both **re-cut** on the r444 tree: `0100` sha `68fb919b2fe6…` tree `9a03eed7a1…`, `0101` sha `d4883da1b247…` tree `0932589633…`, cumulative `1e4ea5aef73c…` |
 | **last closed hop** | **HOP-8** — 10 commits carried + `1f2a5241f`/`f824199cb`/`5ca14aabb`, **and its required re-cut** (19 blocks at `c59af87cb` reproducing tree `e5fa872a`) |
 | **hop in flight** | none |
-| **next action** | **HOP-9**: `wip/upstream-rebase-261206/tools/hop.sh 230c2d5d6` (24 commits, `HOP-PLAN.tsv` rows 114-137), then the per-hop ladder (`PROCEDURE.md` §5.1) |
+| **next action** | **HOP-9**: `wip/upstream-rebase-261206/tools/hop.sh a4e5552db..230c2d5d6` (24 commits, `HOP-PLAN.tsv` rows 114-137), then the per-hop ladder (`PROCEDURE.md` §5.1) |
 | **carry tip / tree** | `c63741289` / `e5fa872a44c51f31a72335d5a87df11602a5a4a1` (**unchanged by the re-cut** — the set reproduces it) |
 | **upstream snapshot** | `8e821c729` — **pinned** (re-check `git -C ~/llama.cpp rev-parse origin/master`; if it moved, do **not** chase it, T-42) |
 | **commits carried so far** | **169 of 169** (all; `74e7f4465` was skipped as already-in-tree via `0301`) |
@@ -80,7 +80,7 @@ git rev-parse origin/master                    # must still be 8e821c729 (T-42)
 git branch -f rebase-261206/up 230c2d5d6
 git checkout -B rebase-261206/carry c63741289
 git merge-tree --write-tree --name-only rebase-261206/carry 230c2d5d6 | head -30   # size it first
-wip/upstream-rebase-261206/tools/hop.sh 230c2d5d6..230c2d5d6   # or <first>..<last> for the 24 commits
+wip/upstream-rebase-261206/tools/hop.sh a4e5552db..230c2d5d6   # the hop's 24 commits, inclusive
 ```
 
 HOP-9's watch list (`HOP-PLAN.md` → HOP-9, `TRAPS.md`):
