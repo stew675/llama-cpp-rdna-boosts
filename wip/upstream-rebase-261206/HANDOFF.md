@@ -17,7 +17,7 @@ tests against the prepared tree and gives an explicit go-ahead for the tag and t
 |---|---|
 | **the cut** | base **`8e821c729`** (tree `746e9b3cf3`), default tree **`78c2187e68a9353b2e004353569a87077ff6421d`**, deterministic tip **`5a982b9918b6ad459451b27e8e0a4836d6901de2`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
 | **`release.json`** | written by `make-release.sh`; `release` reads `v18-8e821c729-r445` **as a planned value only** — the revision number is the maintainer's to set (§2) |
-| **carry / set** | `rebase-261206/carry` = `870d4521e` (tree `78c2187e`); `rebase-261206/set` = the re-cut 19-block chain (**same tree**); `rebase-261206/det` is the superseded r444 chain; `recut-backup` is the first rebase pass (the audit trail) |
+| **carry / set** | `rebase-261206/carry` = the carry chain **plus** the #444 repair (tree `78c2187e`, the same tree as the set: the fix was carried onto both so a future hop cannot revert it); `rebase-261206/set` = the re-cut 19-block chain (**same tree**); `rebase-261206/det` is the superseded r444 chain; `recut-backup` is the first rebase pass (the audit trail) |
 | **records** | `WORKLOG.md` 261207.004 is the net result; `LEDGER.md` -> *The re-cut — 2026-12-07, DONE*; `patches/README.md` -> *The 261206 re-base re-cut*; five D207 rows in `patches/FILE-SET-RETIREMENTS.tsv` |
 
 ## 1. What is DONE (do not re-buy any of it)
