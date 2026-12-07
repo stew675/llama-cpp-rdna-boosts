@@ -28,7 +28,7 @@ final re-cut**, and it is the last one.
 | **last closed hop** | **HOP-10** — 20 commits carried + 3 carry fixes, tree `77b04eb8`, D203 measured/closed, D207 retirement, ladder green |
 | **hop in flight** | none |
 | **next action** | **HOP-11** (the FINAL, REQUIRED re-cut): `wip/upstream-rebase-261206/tools/hop.sh 7258196bf..8e821c729` (12 commits, rows 158-169), then `PROCEDURE.md` §6 — the re-cut — then the whole-release ladder |
-| **carry tip / tree** | **`3dc6cf975`** / **`77b04eb8ab3e656d8aac3400f3795a0865e4b264`** |
+| **carry tip / tree** | **`8d5ec39b3`** / **`f3020c1f408b…`** (the last commit is D203 adopted VERBATIM) |
 | **upstream anchor** | `rebase-261206/up` = **`7258196bf`**; the **snapshot tip is `8e821c729`** = HOP-11's last commit (re-check `git -C ~/llama.cpp rev-parse origin/master`; if it moved, do **not** chase it, T-42) |
 | **commits carried so far** | **157 of 169** (`HOP-PLAN.tsv` rows 1-157; the climb stands at `7258196bf`) — the remaining **12 are HOP-11** |
 | **coherence reference** | 4B Q8_0, 3 GPU `-sm tensor`, `--seed 42 --temp 0`, no `-lv` → **`sha=1c5d32ac537d`** (identical on 1 GPU; 9B Q8_0 1-GPU cross-arch = **`aa6691ba9089`**) — **no hop has moved it**, HOP-9 included |
@@ -79,7 +79,7 @@ git rev-parse rebase-261206/carry              # 3dc6cf975 (tree 77b04eb8)
 git rev-parse origin/master                    # 8e821c729 expected (T-42)
 
 git branch -f rebase-261206/up 8e821c729
-git checkout -B rebase-261206/carry 3dc6cf975
+git checkout -B rebase-261206/carry 8d5ec39b3
 git merge-tree --write-tree --name-only rebase-261206/carry 8e821c729 | head -30   # size it FIRST
 wip/upstream-rebase-261206/tools/hop.sh 7258196bf..8e821c729                       # 12 commits, rows 158-169
 ```
@@ -127,12 +127,12 @@ release gate).  Everything else is DECIDED: D201, D202 (payable at HOP-11), D203
 
 | | |
 |---|---|
-| `~/llama.cpp` branch | **`rebase-261206/carry`** at **`3dc6cf975`** (tree `77b04eb8`), clean, no cherry-pick / merge / `hop-range` |
+| `~/llama.cpp` branch | **`rebase-261206/carry`** at **`8d5ec39b3`** (tree `f3020c1f`), clean, no cherry-pick / merge / `hop-range` |
 | other branches | `rebase-261206/up` (**`7258196bf`**), `rebase-261206/set` (`8b7c9637b`, tree `e5fa872a` — the r444 block chain), `rebase-261206/det` (`dcbe46b7a`) |
-| build | `~/llama.cpp/build-rocm` = tree `77b04eb8` (`all`, warm); `~/llama-scratch/build-rocm` = the HOP-8 tree (`c63741289`) — the D203/HOP-9 attribution arm; `~/llama-scratch/build-tests-hop9` = a CPU test build |
+| build | `~/llama.cpp/build-rocm` = tree `f3020c1f` (`all`, warm); `~/llama-scratch/build-rocm` = the HOP-8 tree (`c63741289`) — the D203/HOP-9 attribution arm; `~/llama-scratch/build-tests-hop9` = a CPU test build |
 | remote boxes | `fingon`/`halo` on **`hop10-check`** (tree `bf80caear…`, i.e. before the three carry fixes — the arms they ran are coherence references and unaffected), `build-rocm` built there.  `fingon` needed a stale `llama-server` (23.6 GB VRAM) killed before the arm could load |
 | delivery repo | cut `r444` (tree `e5fa872a`, tip `dcbe46b7a`), 19 default + 2 optional; HOP-9 and HOP-10 records committed |
-| evidence on `77b04eb8` | coherence, `gate-prefill-logits`, `fa-opmatrix` (+ F8 `MUL_MAT`), `mtp-four-axis`, `gate-spec-width-band`, `gate-spec-reuse-window`, `gate-loop-layer-split`, `check-gen-docs`, `cross-arch-text`, `check-gpu-faults` (PASS) + `check-offline-tests` (REPORTED) |
+| evidence | coherence + `gate-prefill-logits` re-recorded on `f3020c1f`; the rest on `77b04eb8` (see the ledger's anchoring note) — coherence, `gate-prefill-logits`, `fa-opmatrix` (+ F8 `MUL_MAT`), `mtp-four-axis`, `gate-spec-width-band`, `gate-spec-reuse-window`, `gate-loop-layer-split`, `check-gen-docs`, `cross-arch-text`, `check-gpu-faults` (PASS) + `check-offline-tests` (REPORTED) |
 
 **Traps this session paid for — do not re-pay them:**
 
