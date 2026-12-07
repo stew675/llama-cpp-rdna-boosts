@@ -473,6 +473,26 @@ heads the delivery's GQA rule refuses by name, which is now a measured reason ra
 A third option (fix the kernel's head-40/72 pad path on RDNA3) is the real fix and is a kernel campaign, not this
 session: the RDNA3 MMA instances for those heads would have to be examined against the wide `ncols1 = 64` launch.
 
+**WHAT SHIPPED (2026-12-07, r450, `TODO` #446 CLOSED, `INVARIANTS.md` r450, `WORKLOG.md` 261207.017).**  The ruling is
+met with option (3), and the mechanism was neither the pad read nor the wide instance's tail handling: the defect was the
+DELIVERY's own `VKQ_C` bound in `fattn-mma-f16.cuh` (block `0004`).  An RDNA3 fp32 C tile spans `T_C_VKQ::J` output
+columns, so the accumulator count is `DVp / T_C_VKQ::J` with `DVp = GGML_PAD(DV, 16)` -- the bound the VKQ mma, the mask
+rescale and the combine all iterate to -- and block 0004's re-expression used `DV`, which truncates for a `DV % 16 == 8`
+head: head 72 asked for 5 accumulators of a 4-element register array, head 40 for 3 of a 2-element one.  Upstream's
+expression (`DVp % 32 != 0 ? DVp/J : DVp/(2J)`) was correct for both heads, and RDNA4 never took the truncating arm (its
+head-40/72 C tiles are half2), which is why only the two RDNA3 arches failed.  The fix is that one operand plus a
+`static_assert` tying the count to the tile span; the dispatch, the instance set and `GGML_CUDA_FA_WMMA_256`'s meaning are
+untouched (no arch restriction, no head exclusion, no TILE fallback).  Measured: op matrix green on ALL THREE arches
+(7763/7763 gfx1201, 7699/7699 gfx1100, 7699/7699 gfx1151; MMA_F16 on the default arm, TILE on the control, probe on both),
+a 15-arm shape/dtype sweep 1826/1826, canonical prefill-logit 0.000000 / 100.000 %, coherence `1c5d32ac537d` and the 9B
+cross-arch `aa6691ba9089` unmoved, `gate-spec-purity` PASS, and the op-level win retained at **4.39x** (head 72) /
+**4.56x** (head 40) on gfx1201.
+
+**One consequence is recorded for a separate decision, not taken here.**  The GQA rule's `Q->ne[0] != 40 && Q->ne[0] !=
+72` was hiding the same bound on the MASKED path: a temporary probe that lifts the exclusion names `MMA_F16` and reads 3/3
+on gfx1100 with this fix where the pre-fix build cannot.  Lifting it moves masked prefill attention at those two heads
+from TILE to WMMA -- a dispatch behaviour change, owed its own measurement and the maintainer's approval.
+
 **Nothing was changed in the dispatch at the stop.**  The test arm is landed because it is what exposes the defect and
 it is correct on its own.  The RELEASE stays stopped until the fix is green: see
 `HANDOVER-RDNA3-MASKLESS-WMMA.md` for the repro, the `% 16 == 8` evidence, the instruments, the candidate mechanisms

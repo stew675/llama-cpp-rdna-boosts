@@ -7,15 +7,16 @@ stale — fix it before starting.
 
 ## 0. The one-line state
 
-**THE RELEASE IS BLOCKED ON A FINDING, NOT ON WORK.**  Three of the four closeout rows are CLOSED and recorded
-(`#450` the `share split` criterion, `#449` the capability-narrowing gate row, `#445` the PLE three-arm A/B); the
-fourth, **`#446`, produced a RELEASE BLOCKER**: the mask-less many-query WMMA launch that this re-base newly enables
-on AMD is **numerically wrong on gfx1100 and gfx1151 at every `hsk % 16 == 8` head** (`ERR 0.40-0.66` against the CPU
-reference; 40 and 72 fail, 64/80/96/112/128 pass, tile control 2/2 green, gfx1201 correct).  **The maintainer's ruling
-on `DECISIONS.md` D209 (2026-12-07) is to FIX IT PROPERLY for RDNA3_0 and RDNA3_5** — no restriction, no head
-exclusion, no tile fallback — and the work is handed over in **`HANDOVER-RDNA3-MASKLESS-WMMA.md`** (repro, the
-`% 16 == 8` evidence, instruments, candidate mechanisms, the gate ladder).  `TODO` #446 stays OPEN until that fix is
-green.  Do not tag, do not push the fork, do not publish an image.
+**ALL FOUR CLOSEOUT ROWS ARE CLOSED AND THE RELEASE IS PREPARED — IT IS STOPPED FOR THE MAINTAINER'S GO-AHEAD.**
+`#446` (the mask-less many-query WMMA blocker) was repaired at r450: the defect was block `0004`'s `VKQ_C` bound, which
+used `DV` where the loops that index it iterate to `DVp = GGML_PAD(DV, 16)` — an out-of-bounds accumulator at every
+`hsk % 16 == 8` head on RDNA3, right on RDNA4.  The op matrix is now green on **all three arches** with the dispatch
+untouched (no restriction, no head exclusion, no TILE fallback, D209's ruling), the canonical prefill-logit point is
+bit-identical and the 4.4-4.6x op-level win is retained (`INVARIANTS.md` r450, `WORKLOG.md` 261207.017,
+`HANDOVER-RDNA3-MASKLESS-WMMA.md` §9 for the numbers).  **The final tree is `a82e836ba`, the deterministic tip
+`6e5dcba03`, and `release.json` reads `v18-8e821c729-r450`** (the maintainer: r450 is the release promotion number for
+this re-base; the intermediate r443..r449 step numbers are not the release).  Do not tag, do not push the fork, do not
+publish an image — §2 is the release stop.
 
 
 
@@ -28,16 +29,16 @@ FIX ORDER remains (`TODO` #450 / D206, the `share split` criterion); it is §4 a
 
 | | |
 |---|---|
-| **the cut** | base **`8e821c729`** (base tree `746e9b3cf33c7fad20f3edc973d054c0e70f936f`), default tree **`1262468c53e48686db2e82dfb7039f2b3175a200`**, deterministic tip **`e87002da40490f2e50b79a5a0956e287c6c8d96a`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
-| **`release.json`** | written by `make-release.sh`; `release` reads `v18-8e821c729-r445` **as a planned value only** — the revision number is the maintainer's (`r445` by sequence, `r384` by the tags, which read `v18-919794500-r383`) |
-| **optional artifacts** | `0100` alone `fa552ca62fa48658a220d6adf40ab0944747f4af`, `0101` alone `a4d48fcc43ca23eaf183dacd9cdf1af5a944785f`, cumulative `1380282c4779967f8de06be932f309600b638ae5`; both apply **strictly**, sha256 unchanged (`68fb919b…`, `d4883da1…`) |
-| **branches in `~/llama.cpp`** | `rebase-261206/set` = the re-cut 19-block chain (tree `1262468c`; `mtpv-455` is the pre-fold working commit of the r447 re-land, the audit trail) · `rebase-261206/carry` = the carry chain **plus** the #444 fix and the #453 fix as their own commits (`568dcddaf`, **same tree**) · `rebase-261206/up` = `8e821c729` · `rebase-261206/det` = the superseded r444 chain · `recut-backup` = the first rebase pass (audit trail) · `xc-453-hold` = the cross-arch carrier commit (tree `3f0c644c`) · `xc-tip-453` = the deterministic tip `1f72a2987`, fetched in for gate 47 · `rdna-boosts` = the fork branch `fork-refresh` re-cut (tip `5a982b991`, **stale until §2 runs**) |
-| **records of this cut** | `WORKLOG.md` **261207.004** (the re-cut), **261207.006** (`#444`), **261207.008** (`#453`) and **261207.009** (r447, the MTP draft vocabulary); `LEDGER.md` -> *The re-cut — 2026-12-07, DONE*, *The #444 repair* and *The `#453` repair*; `patches/README.md` -> *The 261206 re-base re-cut* (two fold-in rows); `INVARIANTS.md` **r445** / **r446**; five D207 + four `#444`-adjacent rows in `patches/FILE-SET-RETIREMENTS.tsv`; `upstream/graph-replay-src-type/` (`TODO` #454) |
+| **the cut** | base **`8e821c729`** (base tree `746e9b3cf33c7fad20f3edc973d054c0e70f936f`), default tree **`a82e836ba6ee12be3e134320675832df06c355f5`**, deterministic tip **`6e5dcba036e9d807533fd851ca335fb1a47d760c`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
+| **`release.json`** | written by `make-release.sh`; `release` reads **`v18-8e821c729-r450`** — the maintainer's ruling (2026-12-07): r450 is the promotion number for this re-base, and the intermediate r443..r449 step numbers are not the release |
+| **optional artifacts** | re-cut on the new default tree: `0100` alone `c8546ece1a3c59beb8b0de9b4f282458f3dbd0e8`, `0101` alone `e7c66a9729ca4bea1eece90384700466175cfe3d`, cumulative `4e861bb6f3d555014cffc965938813f9c81c6a5d`; both apply **strictly** (`validate-set`), and gate 47 builds the cumulative tree |
+| **branches in `~/llama.cpp`** | `rebase-261206/set` = the re-cut 19-block chain (tree `a82e836ba`; `mtpv-455` is the pre-fold working commit of the r447 re-land, the audit trail) · `rebase-261206/carry` = the carry chain **plus** the #444 fix and the #453 fix as their own commits (`568dcddaf`, **same tree**) · `rebase-261206/up` = `8e821c729` · `rebase-261206/det` = the superseded r444 chain · `recut-backup` = the first rebase pass (audit trail) · `xc-453-hold` = the cross-arch carrier commit (tree `3f0c644c`) · `xc-tip-453` = the deterministic tip `1f72a2987`, fetched in for gate 47 · `tmpfix` = the amended block `0004` (`ea53b6db6`, the r450 fold-in) · `opt0100`/`opt0101`/`optcum` = the optional artifacts re-created on the new tip, and the fresh clone `~/xc446-det` supplied the deterministic tip `6e5dcba03`, fetched into `~/llama.cpp` for gate 47 · `rdna-boosts` = the fork branch `fork-refresh` re-cut (tip `5a982b991`, **stale until §2 runs**) |
+| **records of this cut** | `WORKLOG.md` **261207.017** (r450, the `#446` repair — the current tree), **261207.004** (the re-cut), **261207.006** (`#444`), **261207.008** (`#453`) and **261207.009** (r447, the MTP draft vocabulary); `LEDGER.md` -> *The re-cut — 2026-12-07, DONE*, *The #444 repair* and *The `#453` repair*; `patches/README.md` -> *The 261206 re-base re-cut* (two fold-in rows); `INVARIANTS.md` **r445** / **r446**; five D207 + four `#444`-adjacent rows in `patches/FILE-SET-RETIREMENTS.tsv`; `upstream/graph-replay-src-type/` (`TODO` #454) |
 
 ## 1. What is DONE — do not re-buy it (rule 0: a PASS is a fact about a TREE)
 
-`scripts/gate-evidence.sh show --tree 1262468c53e48686db2e82dfb7039f2b3175a200` is the authoritative list for the
-**current** tree (and `--tree 3f0c644c…` / `--tree 78c2187e…` for the two it replaced), and `--tree 78c2187e68a9353b2e004353569a87077ff6421d` for the tree it replaced.  On the current tree:
+`scripts/gate-evidence.sh show --tree a82e836ba6ee12be3e134320675832df06c355f5` is the authoritative list for the
+**current** tree (r450: `fa-opmatrix` on ALL THREE arches, coherence, cross-arch-text, `gate-prefill-logits`, `gate-spec-purity`, `gate-optional-build`, `validate-set`, `check-gen-docs`, `check-shlib-symbols`); the rows below are those of the tree it replaced (`dd37bd234`), and `--tree 78c2187e68a9353b2e004353569a87077ff6421d` for the tree it replaced.  On the current tree:
 `validate-set` (strict 19/19 → `3f0c644c`, both optional strict, rung file-sets 0 unexplained, credit 0 debt, closure /
 block-syntax at r444 parity, system-symbol closure OK), `coherence` **`1c5d32ac537d`**, `gate-prefill-logits`
 **0.000000 / 100.000 %** (against the same base), `cross-arch-text` **`aa6691ba9089`** (gfx1100 + gfx1151, both boxes
@@ -61,7 +62,7 @@ blocker**).
 
 ```bash
 cd ~/llama-cpp-rdna-boosts
-scripts/make-release.sh --release v18-8e821c729-r<NNN>    # only if the number in section 0 is not r445
+scripts/make-release.sh --release v18-8e821c729-r450     # already written by r450's make-release.sh --regenerate only
 scripts/fork-refresh.sh --push                            # PERSONAL fork only (git@github.com:stew675/llama.cpp.git)
 gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha   # must equal release.json.tip
 git tag -a v18-8e821c729-r<NNN> -m "rdna-boosts v18 at 8e821c729" && git push origin v18-8e821c729-r<NNN>
@@ -74,10 +75,10 @@ Never push to upstream `ggml-org/llama.cpp`; never run the full two-line image b
 ## 3. Verify the state in two minutes
 
 ```bash
-cd ~/llama.cpp && git status --short | wc -l && git rev-parse rebase-261206/set^{tree}   # 0, 3f0c644c…
+cd ~/llama.cpp && git status --short | wc -l && git rev-parse rebase-261206/set^{tree}   # 0, a82e836ba…
 git rev-parse rebase-261206/carry^{tree}                                                # same tree
 cd ~/llama-cpp-rdna-boosts && python3 -c "import json;r=json.load(open('release.json'));print(r['base'],r['tree'],r['tip'])"
-scripts/gate-evidence.sh show --tree 1262468c53e48686db2e82dfb7039f2b3175a200
+scripts/gate-evidence.sh show --tree a82e836ba6ee12be3e134320675832df06c355f5
 scripts/validate-set.sh | tail -3                                                        # ~6 min, PASS
 ```
 
@@ -90,19 +91,28 @@ scatter aborts in the meta backend (below).
 
 ## 4. THE REMAINING SCOPE — one decision (D209), then the release stop
 
+**ALL FOUR ROWS ARE CLOSED (2026-12-07).**  `#446` is CLOSED at r450: the RDNA3 `VKQ_C` accumulator count is `DVp`, the
+mask-less many-query launch is numerically correct on gfx1201, gfx1100 and gfx1151, and the op matrix on all three
+arches is the recorded acceptance (`WORKLOG.md` 261207.017, `INVARIANTS.md` r450).  One consequence is left as a
+SEPARATE decision, not taken: the GQA rule's `Q->ne[0] != 40 && Q->ne[0] != 72` is now arithmetically unnecessary (a
+probe that lifts it reads MMA_F16 and passes 3/3 on gfx1100), and lifting it moves masked prefill at those heads from
+TILE to WMMA — a dispatch change that needs its own measurement and the maintainer's approval.
+
 **`CLOSEOUT.md`** is the plan the session worked from and carries the per-row state.  As of 2026-12-07:
 `TODO` **#450 / D206 CLOSED** (`WORKLOG.md` 261207.012 -- the criterion judged against the split's own fair share,
 the arrival race discarded, 10/10 runs + the FAIR=0 control still red); **#449 CLOSED** (261207.013); **#445 CLOSED**
 (261207.014 -- the delivery's fold is at prefill parity with the unfused chain and +3.6 % at decode, upstream's
-`im2col` form is a 4.2-4.7 % prefill LOSS); **#446 OPEN** (261207.015 -- the arm landed in block `0004` and found the
-blocker).  Also paid: the r447 owed arms (MTP four-axis, the FA op matrix on gfx1201, the cross-arch 9B text arm
-`aa6691ba9089` on all three arches, `gate-spec-width-band`); still owed: `gate-prefill-logits.sh --ub 1` / `--ub 4`
-(no base exists for either point, so they need a `--record` first -- the canonical point is **0.000000**).
+`im2col` form is a 4.2-4.7 % prefill LOSS); **#446 CLOSED** (261207.017 -- the r450 `DVp` repair).  Also paid: the r447
+owed arms (MTP four-axis, the FA op matrix, the cross-arch 9B text arm `aa6691ba9089` on all three arches,
+`gate-spec-width-band`) and the two points that were owed -- `gate-prefill-logits.sh --ub 4` and `--ub 1` are RECORDED
+from the r450 green tree (budgeted ch16 / ch4), and the canonical point is **0.000000**.
 
-**The one open item** is the D209 fix: the maintainer ruled to **fix the RDNA3 `% 16 == 8` head path properly for both
-RDNA3_0 and RDNA3_5**, so the next session works from **`HANDOVER-RDNA3-MASKLESS-WMMA.md`**.  It is a block
-`0004` (dispatch/test cases) and possibly `0005` (MMA kernels) change: fold it, re-cut, re-run the op matrix on all
-three arches, then the release stop in §2.
+**The D209 work order is DONE** (`HANDOVER-RDNA3-MASKLESS-WMMA.md` §9 has the outcome and the numbers): the fix is in
+block `0004` (the `VKQ_C` bound, plus a `static_assert`), the op matrix is green on gfx1201, gfx1100 and gfx1151, and
+the dispatch is unchanged in spirit (no restriction, no head exclusion, no TILE fallback).  The ONE thing left is a
+decision, not work: the GQA rule's `Q->ne[0] != 40 && Q->ne[0] != 72` name exclusion is now arithmetically unnecessary
+(a probe that lifts it reads `MMA_F16` and passes 3/3 on gfx1100), and lifting it is a dispatch change that needs its own
+measurement and the maintainer's approval.  Everything else is the release stop in §2.
 
 ### The four rows as they were handed over (for the record)
 
@@ -110,7 +120,7 @@ three arches, then the release stop in §2.
 **`CLOSEOUT.md` is the plan for what is left**: `TODO` #450 (the `share split` criterion), #446 (the mask-less
 many-query WMMA numeric arm), #449 (the model-load arm for a `capability` narrowing) and #445 (the qwen4Exp PLE conv
 two-form op-level A/B), each with its reproducer, its oracle, its block and its stop condition — plus the r447 gates
-still owed on `1262468c`.  `#454` is CLOSED (an upstream-PR candidate is recorded in `upstream/README.md`, never as a
+still owed on `a82e836ba` (both are now RECORDED from the green tree: `--ub 4` budgeted ch16 and `--ub 1` budgeted ch4).  `#454` is CLOSED (an upstream-PR candidate is recorded in `upstream/README.md`, never as a
 `TODO` row: `WORKLOG.md` 261207.010).  The one fix ORDER below is unchanged as the maintainer's ruling; `CLOSEOUT.md`
 adds the three rows the campaign also owes.
 

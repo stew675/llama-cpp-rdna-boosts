@@ -591,6 +591,20 @@ one-block rounding difference that the r405 VDR-2 escape answers).
 ### `0004` — F3 · the FA family
 *+19902 / −730 · 1152 files · absorbed r382 05 (80 %), 03 (2 %)*
 
+**r450 — the `VKQ_C` bound is `DVp`, and that is the `% 16 == 8` head defect (`TODO` #446, `DECISIONS.md` D209).**  The
+mask-less many-query launch (upstream #32930, the wide `ncols1 = 64, ncols2 = 1` instance) read `ERR 0.40-0.66` against
+the CPU reference on gfx1100/gfx1151 at heads 40 and 72 and was correct on gfx1201.  Cause: an RDNA3 fp32 C tile spans
+`T_C_VKQ::J` output columns and the three loops that index `VKQ_C` iterate to `DVp = GGML_PAD(DV, 16)`, but this block's
+re-expression of upstream's bound used `DV` -- so head 72 asked for 5 accumulators of a 4-element register array and head
+40 for 3 of a 2-element one, and the last landed on the compiler's neighbouring registers.  Upstream's expression
+(`DVp % 32`) was right for both heads and RDNA4 never took the truncating arm (its head-40/72 C tiles are `half2`), which
+is why only the two RDNA3 arches failed and why heads 40/72 had been refused BY NAME in the GQA rule with no reason
+recorded.  The fix is that one operand plus a `static_assert` on the span; **`DVp` is a no-op for every other row**
+(`DV % 16 == 0`), the dispatch and the instance set are unchanged, and the op matrix is green on all three arches with
+the 4.4-4.6x op-level win retained.  Gates: `test-backend-ops -o FLASH_ATTN_EXT` on gfx1201/gfx1100/gfx1151 (+ the TILE
+control, + the probe), `gate-prefill-logits` (bit-identical), `gate-spec-purity`, the coherence and 9B cross-arch text
+arms.  `INVARIANTS.md` r450.
+
 **r443 — the FA instance set is now EXACTLY what the dispatcher can select.**  The generator used to emit the
 whole 9x9 (type_K, type_V) product for the tile family, but `ggml_cuda_fattn_tile_kv_native_type` requires
 **both** operands to name the same native type, so a mixed cache stages to F16 and never reaches a mixed

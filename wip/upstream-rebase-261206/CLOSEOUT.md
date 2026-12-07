@@ -9,16 +9,19 @@ Already closed and not to be re-opened here: the climb (169/169), the re-cut (`T
 `DECISIONS.md` D207 AMENDED) and **`#454`** (moved to `upstream/README.md` by policy — an upstream-PR candidate is a
 `upstream/` artifact, never an open `TODO` row; `WORKLOG.md` 261207.010).
 
-**STATE AT THE END OF THE 2026-12-07 CLOSEOUT SESSION** — `#450` **CLOSED**, `#449` **CLOSED**, `#445` **CLOSED**,
-`#446` **OPEN and a RELEASE BLOCKER** (the arm landed and proved the mask-less WMMA launch wrong on gfx1100/gfx1151 at
-every `hsk % 16 == 8` head -- `DECISIONS.md` **D209** is DECIDED: fix it properly for both RDNA3 arches, and
-**`HANDOVER-RDNA3-MASKLESS-WMMA.md`** is the work order; the dispatch is untouched).  Records: `WORKLOG.md`
-261207.012 (#450), .013 (#449), .014 (#445), .015 (#446).  Final tree `dd37bd234`, deterministic tip `67b941181`.
+**STATE: ALL FOUR ROWS ARE CLOSED (2026-12-07).**  `#450` CLOSED, `#449` CLOSED, `#445` CLOSED, and **`#446` CLOSED at
+r450** -- the mask-less many-query WMMA launch's `% 16 == 8` head defect was block `0004`'s `VKQ_C` bound (it used `DV`
+where the three loops that index the array iterate to `DVp = GGML_PAD(DV, 16)`), the fix is one operand plus a
+`static_assert`, and the dispatch is untouched (D209's ruling: no restriction, no head exclusion, no TILE fallback).
+Records: `WORKLOG.md` 261207.012 (#450), .013 (#449), .014 (#445), .017 (r450, #446).  Final tree `a82e836ba`,
+deterministic tip `6e5dcba03`, `release.json` `v18-8e821c729-r450`.  **What is left is the release stop and one
+decision** -- the GQA rule's by-name `40`/`72` exclusion is now arithmetically unnecessary and lifting it is a dispatch
+change to be measured and approved, not a rider on this repair.
 
 | item | what closes it | kind |
 |---|---|---|
 | **`TODO` #450** / D206 | the `gate-prefill-fairness.sh` `share split` criterion repaired to the max-min invariant + `--self-test` + **10/10** runs and a `FAIR=0` control that still fails | gate criterion (delivery) |
-| **`TODO` #446** | a **numeric** correctness arm for the mask-less many-query WMMA launch (`test-backend-ops`, mask-less `nb >= 128` at `hsk=72/40/80`) — block `0004` | test + measurement |
+| **`TODO` #446`** (CLOSED) | the numeric arm (`test-backend-ops`, mask-less `nb >= 128` at `hsk=72/40/80`, block `0004`) FOUND the defect, and r450 fixed it: the `VKQ_C` accumulator count is `DVp`, not `DV` (`INVARIANTS.md` r450) | test + measurement + kernel fix |
 | **`TODO` #449** | the **model-load arm** for a `supports_op`/`offload_op`/`supports_buft` narrowing, as an `AGENTS.md` → *Pick the gate* row (+ the ladder note) | process/doc |
 | **`TODO` #445** | an **op-level** A/B on the qwen4exp PLE shape: the delivery's fold vs upstream's `im2col`+`MUL_MAT` form, with a census — then a hybrid matcher or a retirement (**retirement = ask first**) | measurement + a decision |
 

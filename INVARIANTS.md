@@ -3309,3 +3309,30 @@ is the narrative; the rules are these.
 3. **The standing check.**  `tests/test-backend-ops.cpp` now carries the three mask-less `nb = 256` cases in the
    CORRECTNESS list (block `0004`), so `-o FLASH_ATTN_EXT` covers the launch on every arch the release validates.
    `DECISIONS.md` D209 holds the fix options; the dispatch is untouched until the maintainer rules.
+
+## r450 (the repair, 2026-12-07, `TODO` #446 CLOSED, `DECISIONS.md` D209) — the RDNA3 `VKQ` accumulator count is `DVp`, not `DV`: an out-of-bounds register array, not a pad read, was the `% 16 == 8` head defect
+
+1. **The fact.**  RDNA3's fp32 C tile covers `T_C_VKQ::J` output columns, so `VKQ_C` must be sized
+   `DVp / T_C_VKQ::J` with `DVp = GGML_PAD(DV, 16)`.  Block `0004` had re-expressed upstream's bound as a *type* test on
+   `DV` (§46's fp32-at-`DV % 32 == 0` fix) and `DV` truncates for a `DV % 16 == 8` head: **head 72 asked for 5 accumulators
+   of a 4-element array, head 40 for 3 of a 2-element one.**  Every loop that indexes `VKQ_C` (the VKQ mma, the mask
+   rescale, the combine) bounds on `DVp`, so the last accumulator landed on whatever registers the compiler put next to
+   it -- measured as `ERR 0.40-0.66` against the CPU reference on gfx1100/gfx1151 at heads 40 and 72, correct on gfx1201,
+   and **4.4-4.6x faster than the tile kernel while being wrong** at op level (r450).
+2. **The rule.**  Upstream's expression was CORRECT for those heads (`DVp % 32 != 0 -> DVp/T_C_VKQ::J`); a delivery
+   re-expression of a bound is a delivery defect until it is measured, and the only oracle for it is the op matrix --
+   the two arches that failed are the two whose C tiles take the fp32 arm, and no text arm can see the class (no vision
+   GGUF here).  A `static_assert` now ties the accumulator count to the span (`T_C_VKQ::J == T_A_VKQ::I`, or `2*J == I`
+   for the fp16 arm), so a future row that breaks the relation fails the BUILD instead of the numerics.
+3. **The blast radius.**  `DVp` is a no-op for every other row (`DV % 16 == 0`), which is why the canonical prefill-logit
+   point is **0.000000 / 100.000 %** (bit-identical), the coherence text `1c5d32ac537d` and the 9B cross-arch
+   `aa6691ba9089` do not move, and `gate-spec-purity` (band = heads 128/256) is inert.  The op-level win is retained:
+   **4.39x** (head 72, 4299.24 vs 18888.26 us) and **4.56x** (head 40, 2941.69 vs 13417.59 us) on gfx1201.
+4. **The acceptance, and why it must be that.**  `test-backend-ops -o FLASH_ATTN_EXT` on gfx1201 + gfx1100 + gfx1151 with
+   `GGML_CUDA_FA_WMMA_256=0` as the control and `GGML_CUDA_FA_STAGE_PROBE` naming the kernel on both arms (MMA_F16 / TILE)
+   is the gate; the 15-arm sweep (`nb` 128..256, `kv` 256/257/5776, `nh` 4/16, f16/bf16/q8_0) reading 1826/1826 is what
+   says the fix is the class and not the case.
+5. **The by-name exclusions were hiding it.**  `Q->ne[0] != 40 && Q->ne[0] != 72` in the GQA rule predates the reason and
+   kept every masked GQA case off the MMA kernel at those heads; with the `DVp` fix a probe that lifts the exclusion reads
+   MMA_F16 and passes (3/3, gfx1100) where the pre-fix build cannot.  Lifting it is a DISPATCH decision (it moves masked
+   prefill from TILE to WMMA), measured separately -- not a rider on a repair.

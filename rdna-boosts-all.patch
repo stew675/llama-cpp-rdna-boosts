@@ -22993,7 +22993,7 @@ index b54802f9e..99a1fb618 100644
      CUDA_CHECK(cudaGetLastError());
  }
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-index 2cc338195..09c547627 100644
+index 2cc338195..e6401837e 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 @@ -5,6 +5,25 @@
@@ -24302,22 +24302,31 @@ index 2cc338195..09c547627 100644
      constexpr int stride_tile_Q = DKQp/2 + 4;
      constexpr int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
      constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
-@@ -1240,7 +2015,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1240,7 +2015,22 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
  #if defined(TURING_MMA_AVAILABLE)
      T_C_VKQ VKQ_C[cols_per_warp == 8 ? DVp/T_C_VKQ::I : DVp/(2*T_C_VKQ::J)];
  #elif defined(AMD_WMMA_256B_AVAILABLE)
 -    T_C_VKQ VKQ_C[DVp % 32 != 0      ? DVp/T_C_VKQ::J : DVp/(2*T_C_VKQ::J)];
 +    // An fp32 C tile spans T_C_VKQ::J output columns, an fp16 one spans 2*T_C_VKQ::J (it is written by
-+    // two wmma ops, one per half).  Sizing on DV % 32 alone is only right for the fp32 rows whose DV is
-+    // not a multiple of 32 (head 80/112); an fp32 tile at DV % 32 == 0 needs DV/T_C_VKQ::J, which is also
-+    // the bound the fp32 rescale and combine loops use.  Identical to the old expression for every fp16
-+    // row, i.e. for every row the delivery instantiates (GREEDY-PURITY.md §46).
-+    T_C_VKQ VKQ_C[std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]> ? DV/T_C_VKQ::J :
-+                  (DV % 32 != 0 ? DV/T_C_VKQ::J : DV/(2*T_C_VKQ::J))];
++    // two wmma ops, one per half), so the accumulator count is the PADDED head DVp = GGML_PAD(DV, 16)
++    // over that span: the VKQ mma, the mask rescale and the combine all iterate to DVp, and the pad
++    // columns hold zeros (see the pad zero-fill below), so a `DV % 16 == 8` head owns an accumulator for
++    // the padded half too.  Sizing on DV truncated exactly that one on RDNA3: head 72 asked for
++    // DVp/J = 5 accumulators of a 4-element array and head 40 asked for 3 of a 2-element array, so the
++    // last one landed on whichever registers the compiler had put next to it -- which is why the
++    // mask-less many-query launch (a head 40/72 vision encoder) read ERR 0.40-0.66 against the CPU
++    // reference on gfx1100/gfx1151 and passed on gfx1201 (TODO #446, INVARIANTS.md r452).  RDNA4 never
++    // took it (its head-40/72 C tiles are half2, the DVp/(2*J) arm) and every generic RDNA3 row has
++    // DV % 16 == 0, so DVp is a no-op for every other row (GREEDY-PURITY.md §46).
++    static_assert(std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]> ? T_C_VKQ::J == T_A_VKQ::I :
++                                                                            2*T_C_VKQ::J == T_A_VKQ::I,
++                  "the VKQ accumulator count must cover DVp over the C tile's column span");
++    T_C_VKQ VKQ_C[std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]> ? DVp/T_C_VKQ::J :
++                                                                             DVp/(2*T_C_VKQ::J)];
  #elif defined(AMD_MFMA_AVAILABLE)
      T_C_VKQ VKQ_C[                                      DVp/T_C_VKQ::J];
  #elif defined(AMD_WMMA_AVAILABLE)
-@@ -1345,13 +2126,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1345,13 +2135,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
          __syncthreads();
      }
  
@@ -24332,7 +24341,7 @@ index 2cc338195..09c547627 100644
  
      // Preload mask and K data for first iteration when using cp_async with multiple stages:
      if constexpr (nstages > 1) {
-@@ -1360,78 +2135,147 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1360,78 +2144,147 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
          constexpr bool use_cp_async = true;
          constexpr bool oob_check    = false;
          constexpr int  k_VKQ_sup    = nbatch_fa;
@@ -24522,7 +24531,7 @@ index 2cc338195..09c547627 100644
  
      // With multi-stage loading there is no __syncthreads at the end of the iter,
      //     there can be a race condition on shared memory access for combining/writing back results.
-@@ -1570,11 +2414,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1570,11 +2423,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
          if (np == 1) {
              // No combination is needed, the meta data can be directly written from registers to VRAM.
              if (needs_fixup && threadIdx.x < T_B_KQ::I) {
@@ -24536,7 +24545,7 @@ index 2cc338195..09c547627 100644
                  dstk_fixup_meta[jc_cwm] = KQ_cmr;
              }
          }
-@@ -1603,17 +2447,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1603,17 +2456,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
          if (((!needs_fixup && !is_fixup) || np > 1) && thread_should_write) {
              ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
          }
@@ -24556,7 +24565,7 @@ index 2cc338195..09c547627 100644
                  dstk_fixup_meta[jc_cwm] = KQ_cmr;
              }
          }
-@@ -1678,15 +2521,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1678,15 +2530,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                      meta_ptr[imeta * warp_size * tile_stride/2] = make_float2(KQ_cms[imeta], KQ_crs);
                  }
              }
@@ -24580,7 +24589,7 @@ index 2cc338195..09c547627 100644
                  dstk_fixup_meta[(threadIdx.y/np)*cols_per_warp + threadIdx.x] = make_float2(KQ_cmn, KQ_crs);
              }
          }
-@@ -1756,9 +2605,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1756,9 +2614,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
          __syncthreads();
  
          if (np == 1 || threadIdx.y % np == 0) {
@@ -24592,7 +24601,7 @@ index 2cc338195..09c547627 100644
  
  #pragma unroll
              for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
-@@ -1807,8 +2656,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1807,8 +2665,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
  
                          if (!needs_fixup && !is_fixup) {
                              const float KQ_rowsum_j = meta_j[1];
@@ -24616,7 +24625,7 @@ index 2cc338195..09c547627 100644
                          }
  
                          if (is_fixup) {
-@@ -1820,15 +2682,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+@@ -1820,15 +2691,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  }
              }
          }
@@ -24641,7 +24650,7 @@ index 2cc338195..09c547627 100644
      NO_DEVICE_CODE;
  #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
  }
-@@ -1841,18 +2709,22 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
+@@ -1841,18 +2718,22 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
             (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
  }
  
@@ -24674,7 +24683,7 @@ index 2cc338195..09c547627 100644
          const float scale,
          const float max_bias,
          const float m0,
-@@ -1866,23 +2738,42 @@ static __global__ void flash_attn_ext_f16(
+@@ -1866,23 +2747,42 @@ static __global__ void flash_attn_ext_f16(
                              const int32_t s21,  const int32_t s22,  const int64_t s23,
                              const int32_t ne31, const int32_t ne32, const int32_t ne33,
                              const int32_t s31,  const int64_t s32,  const int64_t s33,
@@ -24726,7 +24735,7 @@ index 2cc338195..09c547627 100644
  
      // Skip unused kernel variants for faster compilation:
      if (use_logit_softcap && !(DKQ == 128 || DKQ == 256 || DKQ == 512)) {
-@@ -1913,7 +2804,11 @@ static __global__ void flash_attn_ext_f16(
+@@ -1913,7 +2813,11 @@ static __global__ void flash_attn_ext_f16(
  #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
  
  #if defined(AMD_WMMA_AVAILABLE)
@@ -24739,7 +24748,7 @@ index 2cc338195..09c547627 100644
          NO_DEVICE_CODE;
          return;
      }
-@@ -1928,13 +2823,24 @@ static __global__ void flash_attn_ext_f16(
+@@ -1928,13 +2832,24 @@ static __global__ void flash_attn_ext_f16(
  
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
      constexpr int ncols     = ncols1 * ncols2;
@@ -24767,7 +24776,7 @@ index 2cc338195..09c547627 100644
  
      const int iter_k     = (ne11      + (nbatch_fa - 1)) / nbatch_fa;
      const int iter_j     = (ne01.z    + (ncols1    - 1)) / ncols1;
-@@ -1944,6 +2850,76 @@ static __global__ void flash_attn_ext_f16(
+@@ -1944,6 +2859,76 @@ static __global__ void flash_attn_ext_f16(
          KV_max = KV_max_ptr + int64_t(iter_j)*ne33*ne11;
      }
  
@@ -24844,7 +24853,7 @@ index 2cc338195..09c547627 100644
      // kbc == k block continuous, current index in continuous ijk space.
      int       kbc      = int64_t(blockIdx.x + 0)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
      const int kbc_stop = int64_t(blockIdx.x + 1)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
-@@ -1956,18 +2932,6 @@ static __global__ void flash_attn_ext_f16(
+@@ -1956,18 +2941,6 @@ static __global__ void flash_attn_ext_f16(
      int kb0_start = kbc % iter_k;
      int kb0_stop  = min(iter_k, kb0_start + kbc_stop - kbc);
  
@@ -24863,7 +24872,7 @@ index 2cc338195..09c547627 100644
      while (kbc < kbc_stop && kb0_stop == iter_k) {
          // z_KV == K/V head index, zt_gqa = Q head start index per K/V head, jt = token position start index
          const int sequence =  kbc /(iter_k*iter_j*iter_z_gqa*ne12);
-@@ -1978,42 +2942,70 @@ static __global__ void flash_attn_ext_f16(
+@@ -1978,42 +2951,70 @@ static __global__ void flash_attn_ext_f16(
          const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
  
          const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
@@ -24950,7 +24959,7 @@ index 2cc338195..09c547627 100644
  
          kb0_start = 0;
          kb0_stop  = min(iter_k, kbc_stop - kbc);
-@@ -2032,33 +3024,52 @@ static __global__ void flash_attn_ext_f16(
+@@ -2032,33 +3033,52 @@ static __global__ void flash_attn_ext_f16(
      const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
  
      const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
@@ -25015,7 +25024,7 @@ index 2cc338195..09c547627 100644
          max_bias, m0, m1, n_head_log2, logit_softcap,
          ne00, ne01, ne02, ne03,
                s01,  s02,  s03,
-@@ -2066,31 +3077,86 @@ static __global__ void flash_attn_ext_f16(
+@@ -2066,31 +3086,86 @@ static __global__ void flash_attn_ext_f16(
                s11,  s12,  s13,
                s21,  s22,  s23,
                ne31, ne32, ne33,
@@ -25114,7 +25123,7 @@ index 2cc338195..09c547627 100644
  
      const int cols_per_warp = std::min(ncols, get_cols_per_warp(cc));
      const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
-@@ -2100,7 +3166,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+@@ -2100,7 +3175,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
      constexpr int  DKQp        = GGML_PAD(DKQ, 16);
  
      // KV tile strides must match flash_attn_ext_f16_iter / _process_tile.
@@ -25123,7 +25132,7 @@ index 2cc338195..09c547627 100644
      const int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
      const int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
      const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(stride_tile_K,  stride_tile_V) * sizeof(half2);
-@@ -2131,7 +3197,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+@@ -2131,7 +3206,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
          if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
              if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
                  constexpr bool use_sparse_kernel = true;
@@ -25132,7 +25141,7 @@ index 2cc338195..09c547627 100644
                  use_sparse = true;
  
                  static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-@@ -2141,7 +3207,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+@@ -2141,7 +3216,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                  }
              } else {
                  constexpr bool use_sparse_kernel = false;
@@ -25141,7 +25150,7 @@ index 2cc338195..09c547627 100644
  
                  static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
                  if (!shared_memory_limit_raised[id]) {
-@@ -2153,18 +3219,23 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+@@ -2153,18 +3228,23 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
  #endif // !defined(GGML_USE_MUSA)
          {
              constexpr bool use_sparse_kernel = false;
@@ -25170,7 +25179,7 @@ index 2cc338195..09c547627 100644
  
          static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
          if (!shared_memory_limit_raised[id]) {
-@@ -2174,83 +3245,153 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+@@ -2174,83 +3254,153 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
      }
  
      const bool async_kv_preload = nstages == 2 && !use_sparse;

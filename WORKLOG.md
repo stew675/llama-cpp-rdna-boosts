@@ -16,6 +16,77 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.017 (r450) -- `TODO` #446 FIXED: the RDNA3 `VKQ` accumulator count spans the PADDED head (`DVp`), not `DV` -- the mask-less many-query WMMA launch is now numerically correct on gfx1100 and gfx1151 and the op matrix is green on all three arches
+
+**The finding (this session, on the work order in `wip/upstream-rebase-261206/HANDOVER-RDNA3-MASKLESS-WMMA.md`).**  The
+defect is NOT upstream's #32930 launch and NOT a pad-read or a tail-handling assumption: it is the DELIVERY's own
+re-expression of the `VKQ_C` bound in `fattn-mma-f16.cuh`, and it is one operand.  RDNA3's fp32 C tile covers
+`T_C_VKQ::J` output columns, so the accumulator count must be `DVp / T_C_VKQ::J` with `DVp = GGML_PAD(DV, 16)` -- which is
+exactly the bound the three loops that index `VKQ_C` use (the VKQ mma `i_VKQ_0/T_A_VKQ::I` to `DVp`, the mask rescale
+`DVp/T_C_VKQ::J`, the combine `(k00+k1)/(T_C_VKQ::J/2)` to `DVp/T_C_VKQ::J`).  Block `0004` re-expressed upstream's
+`DVp % 32 != 0 ? DVp/T_C_VKQ::J : DVp/(2*T_C_VKQ::J)` as a type test on `DV`, to fix the fp32-at-`DV % 32 == 0` rows
+(`GREEDY-PURITY.md` §46) -- and `DV` truncates for a `DV % 16 == 8` head: head **72** asked for **5** accumulators of a
+**4**-element array and head **40** asked for **3** of a **2**-element one, so the last one landed on whichever registers
+the compiler had put next to it.  Upstream's expression was CORRECT for both heads, which is why RDNA4 (whose head-40/72
+C tiles are `half2`, i.e. the `DVp/(2*J)` arm) never saw it and every generic RDNA3 row (`DV % 16 == 0`) was unaffected.
+That is also why heads 40/72 are exactly the two the delivery's GQA rule had been refusing BY NAME since before anyone
+recorded why (`% 16 == 8` is now the measured reason, and it was hiding this same bound).
+
+**The fix** (one line + a `static_assert`, block `0004` which owns `fattn-mma-f16.cuh` -- the handover guessed `0005`; the
+re-cut's diff shows the whole MMA kernel is 0004's):
+
+```c
+T_C_VKQ VKQ_C[std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]> ? DVp/T_C_VKQ::J : DVp/(2*T_C_VKQ::J)];
+static_assert(... ? T_C_VKQ::J == T_A_VKQ::I : 2*T_C_VKQ::J == T_A_VKQ::I, "the VKQ accumulator count must cover DVp ...");
+```
+
+`DVp` is a NO-OP for every other row in the set (`DV % 16 == 0`), the dispatch is untouched (no restriction, no head
+exclusion, no TILE fallback -- D209's ruling), and the loops were already `DVp`-bounded, so the work per launch is
+unchanged: the op-level win is re-measured at **4.39x** (head 72, 4299.24 vs 18888.26 us) and **4.56x** (head 40,
+2941.69 vs 13417.59 us) on gfx1201, `test-backend-ops perf -o FLASH_ATTN_EXT`, the perf-list 5776x5776 vision shape.
+
+**Measured (tree `a82e836ba`, the re-cut tree).**  Reproduced first on `fingon`/`halo` (pre-fix: hsk 40 `ERR 0.5710`,
+hsk 72 fail, hsk 80 OK -- the magnitude moves run to run because the clobbered register's content is not stable), then:
+
+* **the acceptance**, `test-backend-ops -o FLASH_ATTN_EXT` on ALL THREE ARCHES, `GGML_CUDA_FA_WMMA_256=0` as the control
+  and `GGML_CUDA_FA_STAGE_PROBE=1` as the non-vacuity check: gfx1201 **7763/7763**, fingon gfx1100 **7699/7699**, halo
+  gfx1151 **7699/7699**, exit 0 / 2-2 backends on each; the three mask-less `nb=256` `hsk=72/40/80` cases pass on both
+  RDNA3 arches, the default arm names `MMA_F16` and the control names `TILE` (3/3 pass both arms, all three arches).
+* **the localisation sweep** (a temporary 12-case probe on `fingon`, reverted -- T-10): `nb` 128/129/192/256, `kv`
+  256/257/5776, `nh` 4/16, `type_K/V` f16/bf16/q8_0 at heads 40 and 72 plus head 96 -> **1826/1826** mask-less cases
+  pass.  The failure was never a tail-tile or a pad-read question: it moved with `% 16 == 8` and nothing else.
+* **`gate-prefill-logits`** canonical point **0.000000 / 100.000 %** -- bit-identical, the statement a kernel-internal
+  array bound owes (no delivery model reaches MMA at head 40/72); the two points still owed from r447 are recorded from
+  this green tree: `--ub 4` (budgeted ch16) **-0.000000 / 100.000 %** and `--ub 1` (budgeted ch4) **0.000000**.  The
+  `--family-switch` mode is NOT the instrument here and was not re-recorded: the chooser and the instance set are
+  byte-identical (the hunk is the accumulator declaration inside the kernel), the box's family-switch base belongs to the
+  r444 `GGML_CUDA_FA_RDNA4_GQA_STOCK=0` arm, and a text/KLD arm cannot see this class anyway (r450, D209).
+* **`gate-spec-purity`** PASS (27B Q8_0, 3-device `-sm tensor`, `-n 512`): plain == draft-mtp on q8_0 AND bf16, all four
+  axes each, width-purity maxdiff **0**.
+* **text**: coherence `1c5d32ac537d` (4B 3-GPU) and the 9B `-sm layer` arm **`aa6691ba9089`** on gfx1201 (dev 0/1/2),
+  fingon and halo -- both unchanged, as they must be: the fix cannot reach a head a delivery model uses.
+* **the mechanism ladder**: `validate-set` PASS (strict 19/19 -> `a82e836ba`, both optional artifacts strict alone
+  `c8546ece1`/`e7c66a972` and cumulative `4e861bb6f`, rung file-sets 0 unexplained, credit 0 debt), `gate-optional-build`
+  (gate 47) PASS on the cumulative tree, `check-gen-docs`, `check-shlib-symbols` 24/24, `check-credit`,
+  `check-rung-file-sets`.
+
+**A follow-up finding, not taken (needs the maintainer's call).**  With this fix, the delivery's GQA rule's
+`Q->ne[0] != 40 && Q->ne[0] != 72` name exclusion is no longer required by ARITHMETIC: a temporary probe that lifts it
+(head 40/72/80, masked GQA 8 Q heads x 4, `kv=256 nb=64`) names `MMA_F16` and reads **3/3, 2-2 backends** on gfx1100 where
+the pre-fix build cannot.  Lifting it moves masked prefill attention at those two heads from TILE to WMMA (a win) and is a
+DISPATCH behaviour change, so it is a decision with its own measurement (`gate-gqa6-fold`/prefill-logits/perf on the heads
+that reach it), not a rider on this repair.  `wip/upstream-rebase-261206/HANDOFF.md` §4 carries it.
+
+**The cut.**  Folded into block `0004` (`git apply --3way` + `--amend`), `git rebase --onto tmpfix b7b9aa753
+rebase-261206/set` (14 commits, clean), the same change as its own commit on `rebase-261206/carry` (`95f276678`) so both
+chains are ONE tree: **set == carry == `a82e836ba6ee12be3e134320675832df06c355f5`**.  `make-patches.sh` -> optional
+artifacts re-cut on the new tree (I re-created the `opt0100`/`opt0101`/`optcum` helper branches on the new tip) -> a fresh
+clone at `8e821c729` + `apply-all.sh` gives the deterministic tip **`6e5dcba03`**, and `release.json` is written
+`v18-8e821c729-r450`, `tree a82e836ba`, `tip 6e5dcba03`, `optional_tree 4e861bb6f`.  **Nothing tagged, nothing pushed to
+the fork, no image published**: the release cut is `HANDOFF.md` §2 and still needs the maintainer's go-ahead.
+`INVARIANTS.md` r450 (the repair), `DECISIONS.md` D209 (what shipped), `patches/README.md` (the `0004` note), `TODO.md`
+#446 closed.
+
 ## 261207.016 (r450 addendum) -- `DECISIONS.md` D209 is DECIDED: fix the mask-less many-query WMMA launch properly for RDNA3_0 AND RDNA3_5 (no restriction, no head exclusion); the work order is `HANDOVER-RDNA3-MASKLESS-WMMA.md`
 
 **The ruling (the maintainer, 2026-12-07).**  The `% 16 == 8` head defect recorded in `.015` is fixed PROPERLY on both

@@ -1,5 +1,8 @@
 # HANDOVER — the mask-less many-query WMMA launch is wrong on RDNA3_0/RDNA3_5 at `hsk % 16 == 8` (`TODO` #446, `DECISIONS.md` D209)
 
+**STATUS: DONE (2026-12-07, r450) -- see §9 for the outcome, the mechanism and every number.  The sections below are
+the work order as it was handed over, kept for the reasoning and for the next person who reads a `% 16 == 8` head.**
+
 **Read this file, then `HANDOFF.md` §0–§3 (state + the two-minute check), §6 (box rules) and `PROCEDURE.md` §0
 (the three questions).**  This is the LAST blocker before the 261206 re-base campaign can be released.
 
@@ -192,3 +195,54 @@ scripts/gate-evidence.sh show --tree dd37bd23456139a1583a30d33f76d2699ae14613
   `%16 == 8` head, that is a finding to report and ask about, **with the measurement**, not a decision to take.
 * Do not tag, do not `fork-refresh.sh --push`, do not start a container publish.
 * Ask before creating, renumbering or merging a block.
+
+---
+
+## 9. OUTCOME (2026-12-07, r450) — DONE, and the mechanism was none of the three candidates
+
+**The fix.**  The defect was NOT a pad read, NOT the wide instance's tail handling, and NOT the instance/config
+selection: it was the **`VKQ_C` accumulator bound** in `fattn-mma-f16.cuh` (block `0004`, which owns the whole MMA
+kernel).  An RDNA3 fp32 C tile spans `T_C_VKQ::J` output columns, so the array must hold `DVp / T_C_VKQ::J` with
+`DVp = GGML_PAD(DV, 16)` -- which is exactly the bound of all three loops that index it (the VKQ mma to `DVp`, the mask
+rescale to `DVp/J`, the combine to `DVp/J`).  Block 0004 had re-expressed upstream's `DVp % 32 != 0 ? DVp/J : DVp/(2J)` as
+a *type* test on **`DV`**, and `DV` truncates for a `DV % 16 == 8` head: **head 72 asked for 5 accumulators of a 4-element
+register array, head 40 for 3 of a 2-element one**, and the last landed on the compiler's neighbouring registers.  So
+
+* heads 40/72 failed and every multiple of 16 passed -- the `% 16 == 8` class is `GGML_PAD(hsk,16) != hsk`;
+* RDNA4 was correct -- its head-40/72 C tiles are `half2` (the `DVp/(2J)` arm), so it never took the truncating one;
+* upstream was right all along, and the two by-name exclusions in the GQA rule (`!= 40 && != 72`) were hiding the same
+  bound on the masked path;
+* and the wrong launch was still **4.4-4.6x faster** than the tile kernel, which is why a timing arm could never see it.
+
+The change is one operand plus a `static_assert` tying the count to the tile span:
+`DV/T_C_VKQ::J` -> `DVp/T_C_VKQ::J` (fp32 arm) and `DV/(2*T_C_VKQ::J)` -> `DVp/(2*T_C_VKQ::J)` (fp16 arm).  It is a NO-OP
+for every row with `DV % 16 == 0`, i.e. for every other instance in the set.  The dispatch, the instance set, the
+`GGML_CUDA_FA_WMMA_256` escape and RDNA4's behaviour are untouched (D209's ruling: no restriction, no head exclusion, no
+TILE fallback).
+
+**The numbers** (tree `a82e836ba`; `WORKLOG.md` 261207.017 and `scripts/gate-evidence.sh show --tree a82e836ba…`):
+
+| gate | result |
+|---|---|
+| `test-backend-ops -o FLASH_ATTN_EXT`, all three arches | **gfx1201 7763/7763**, **gfx1100 7699/7699**, **gfx1151 7699/7699**, exit 0 / 2-2 backends each |
+| the same, `GGML_CUDA_FA_WMMA_256=0` control | 3/3 pass, all three arches, probe names `TILE` (default arm names `MMA_F16`) |
+| the localisation sweep (`fingon`, temp probe, reverted) | **1826/1826** mask-less cases: `nb` 128/129/192/256, `kv` 256/257/5776, `nh` 4/16, f16/bf16/q8_0, heads 40/72/96 |
+| op-level win retained | **4.39x** head 72 (4299.24 vs 18888.26 us), **4.56x** head 40 (2941.69 vs 13417.59 us), gfx1201 perf-list 5776x5776 |
+| `gate-prefill-logits` canonical | **0.000000 / 100.000 %** (bit-identical) |
+| `gate-prefill-logits --ub 4` / `--ub 1` (owed from r447) | RECORDED from this tree: `-0.000000 / 100.000 %` (ch16) / `0.000000` (ch4) |
+| `gate-spec-purity` | PASS (q8_0 + bf16, 3-device `-sm tensor`, four axes each, width-purity maxdiff 0) |
+| coherence / cross-arch text | `1c5d32ac537d` / `aa6691ba9089` on **all three arches** — both unmoved |
+| mechanism ladder | `validate-set` PASS, gate 47 PASS (`4e861bb6f`), `check-gen-docs`, `check-shlib-symbols` 24/24, credit 0 debt, rung file-sets 0 unexplained |
+
+**The fold/cut.**  `git apply --3way` on block `0004`'s commit + `--amend`, `git rebase --onto tmpfix b7b9aa753
+rebase-261206/set` (clean), the same change as its own commit on `rebase-261206/carry` (`95f276678`) — **set == carry ==
+`a82e836ba`**; `make-patches.sh` (optional artifacts re-cut on the new tree: `c8546ece1` / `e7c66a972` / `4e861bb6f`), a
+fresh clone at `8e821c729` + `apply-all.sh` for the deterministic tip **`6e5dcba03`**, `make-release.sh` writing
+`v18-8e821c729-r450`.  **Nothing tagged, nothing pushed to the fork, no image published.**
+
+**One decision left with the maintainer (not taken).**  The GQA rule's `Q->ne[0] != 40 && Q->ne[0] != 72` is now
+arithmetically unnecessary: with the fix, a temporary probe that lifts it (masked GQA, 8 Q heads x 4, `kv=256 nb=64`, at
+heads 40/72/80) names `MMA_F16` and reads **3/3, 2-2 backends** on gfx1100 where the pre-fix build cannot.  Lifting it
+moves masked prefill attention at those two heads from TILE to WMMA — a dispatch behaviour change that owes its own
+measurement (`gate-prefill-logits` on a shape that reaches it, the perf A/B, the op matrix) and the maintainer's
+approval.  It is recorded in `DECISIONS.md` D209 and `HANDOFF.md` §4, and nothing in the delivery was changed for it.
