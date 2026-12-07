@@ -1,6 +1,10 @@
 # CAMPAIGN — re-base the r442 delivery set onto the 2026-12-06 upstream snapshot, by ping-pong ladder
 
 **Status:** OPEN, opened 2026-12-06 (`WORKLOG.md` 261206.008). Owner: the maintainer.
+**Progress:** HOP-1..HOP-8 **CLOSED**, including HOP-8's REQUIRED re-cut — the delivery is
+`v18-c59af87cb-r444` (19 default patches, tree `e5fa872a`, tip `69e066f4a`, `0301` retired under D201, both
+optional artifacts re-cut), **untagged**.  Next: **HOP-9** (`c59af87cb..230c2d5d6`, 24 commits); start at
+[`HANDOFF.md`](HANDOFF.md) (`WORKLOG.md` 261206.022).
 **Session plan:** a multi-session "ping-pong ladder climb" — see [§5](#5-the-session-protocol).
 
 **This campaign supersedes — as a PROCEDURE — the archived `archive/work/upstream-rebase-261130/`.** That

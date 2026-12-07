@@ -48,6 +48,15 @@ Qwen4-35B-A3B greedy-text arm identical to HOP-7's; (iii) `n_default` 20→19 an
 exists on this box — so the fall-through port is owed a review read and recorded as an accepted
 limitation, not a test.
 
+**CLOSED at HOP-8's re-cut (2026-12-06).**  (i) `check-rung-file-sets.py` reads 0 unexplained with the four D201
+rows (the `0301` block, `conversion/qwen4exp.py`, `tests/test-chat.cpp`, `src/llama-vocab.cpp`); (ii) `release.json`
+now says `n_default` 19 / `n_temporary` 1, and the 19-patch set reproduces the carry tree `e5fa872a` exactly
+(`release.json.tip` `69e066f4a`); (iii) the Qwen4 arm is recorded on that tree (`gate-evidence.sh show --tree
+e5fa872a`: `qwen4-load` PASS, `sha=791f304ef947`), and `gate-ple-conv` PASS on the same tree.  The two adaptations
+are block `0010`'s now (`patches/README.md`, the `0010` section's *r444 (D201)* note), and the **dense half remains
+a review read** as accepted above — no dense Qwen4 checkpoint exists on this box.  `TODO` #426 is closed in
+`WORKLOG.md` 261206.022.
+
 ---
 
 ## D202 · Upstream's MoE cache and the delivery's MoE cache stay two engines

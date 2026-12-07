@@ -1,5 +1,20 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**r444** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`e5fa872a44c51f31a72335d5a87df11602a5a4a1`, default tip `69e066f4a`, base `c59af87cb`): **re-cut onto the 261206
+re-base's tree** (169 upstream commits).  The artifact's own refactor moved the ubatch output extraction into an
+`extract_outputs()` lambda, and upstream has since given that extraction a second form (the span-embeddings write,
+`output_embd_spans()` behind `t_embd_span`), so the re-cut resolved **one union** in `src/llama-context.cpp`: the
+lambda body takes upstream's `t_embd_span` branch and its `ub.span` read, and the inline block is replaced by the
+call.  Verified as a tree: the producing tree carries the artifact's `extract_outputs()` and upstream's span write
+together, and `validate-set.sh` check 8 applies the patch strictly and reproduces it.  sha256
+`68fb919b2fe6897185f5350bdfb1bd50ec4c18ac6d85d6838913eb26051f9af5`; producing tree
+`9a03eed7a15ff3c88107dd40a38ed91850d6dcb4` alone and `1e4ea5aef73c584434b041c467272c822485010e` cumulative with
+`0101`.  `scripts/gate-optional-build.sh` (gate 47) builds the cumulative tree; the artifact's own text anchors from r442
+are **not** re-measured at r444 -- the default tree's greedy text moved with the re-base (a re-base is a decode
+*and* a prefill change, `AGENTS.md`), and this artifact is not the delivery (its scope statement says so).
+
+
 **r442** (18 official blocks `0000`-`0017` + temporary `0300` + `0301`, default tree
 `8c3e722fa3b52c6e08f4790977624210de7faf90`, default tip `97fade180`, base `81a22ceb7`): **re-cut with a REAL
 reconciliation, the second in the artifact's history.**  r442 amends `ggml/src/ggml-backend.cpp` (PR #438: the

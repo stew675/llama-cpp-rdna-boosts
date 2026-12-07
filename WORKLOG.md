@@ -17,6 +17,66 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.022 (r444) -- the 261206 re-base's HOP-8 re-cut is DONE: `patches/` and `release.json` describe the union tree, `0301` is retired, and the delivery is `v18-c59af87cb-r444`
+
+**The delivery set is regenerated** (`patches/` + `release.json`), so this is a delivery release cut -- untagged, as
+the tag is the maintainer's call.  Campaign record: [`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/)
+`LEDGER.md` → *The HOP-8 re-cut*; the per-block landing table is `patches/README.md` → *The r444 re-cut*.
+
+| item | value |
+|---|---|
+| release / base / base tree | **`v18-c59af87cb-r444`** / `c59af87cb` / `5938a94de3` |
+| tip / tree | **`69e066f4a`** (the deterministic `apply-all` value, reproduced twice in a fresh clone) / **`e5fa872a44c51f31a72335d5a87df11602a5a4a1`** = **the carry tree, byte for byte** |
+| default set | **19 patches** = 18 official `0000`-`0017` + temporary `0300`; `n_default` 20 -> 19, `n_temporary` 2 -> 1 |
+| optional | both **re-cut** on the new tree: `0100` sha `68fb919b2fe6…` tree `9a03eed7a1…`, `0101` sha `d4883da1b247…` tree `0932589633…`, cumulative `1e4ea5aef73c…` |
+| `0301` | **retired** (D201, `TODO` #426 closed): its two `src/models/qwen4exp.cpp` adaptations were ported into block `0010` **first** (the dense branch falls through to the MTP head; the `std::max<int64_t>(n_expert_used, 1)` guard), then the block was deleted |
+
+**The re-cut.**  19 block patches replayed on `c59af87cb`, resolved block by block with the carry tree as the
+oracle.  The technique that made it a day's work instead of a week's: for a file a **later** block also touches, a
+block's rung is the carry file with that later block's hunks **reverse-applied**
+(`git apply -R --3way --include=<file>`), which is exact by construction -- four files needed it
+(`server-context.cpp`, `qwen4exp.cpp`, `unary.cu`, `llama-kv-region.cpp`), including the one where block `0000`
+moves a 4134-line struct out of a file and block `0016` re-adds a 5344-line one.  **Thirteen carry-chain deltas
+had to be folded back** into blocks `0004`/`0007`/`0010`/`0011`/`0012`/`0014`/`0016` -- the three HOP-6/HOP-7 fixes
+(`f824199cb`, `1f2a5241f`, and `5ca14aabb`, which the base absorbed: the PLE conv placement hint is `MUL_MAT`
+there), the HOP-3 HC16 producer slot, the HOP-4 Pascal DP4A row, the HOP-5 `should_use_mmq_few` `dst` argument at
+four call sites, the HOP-7 Inkling `depth_mix` union, the short-conv `past_is_cell` fix, upstream #32309's
+shared-cell SWA eviction ported into `find_slot_ring`, and `0301`'s two adaptations.  **None of them is visible to
+`preserve.py`, to a text gate or to `validate-set.sh`** -- only the tree-equality test at the end sees them
+(`INVARIANTS.md` r444).
+
+**Gates** (recorded against tree `e5fa872a` with `gate-evidence.sh`):
+
+| # | arm | verdict | evidence |
+|---|---|---|---|
+| 1 | `validate-set.sh` | **PASS** | 19 default patches strict on a fresh tarball at `c59af87cb`, applied tree `e5fa872a`; both optional re-cuts apply strictly and reproduce their trees; closure + per-rung syntax + credit + file-set reconciliation all green |
+| 2 | `check-rung-file-sets.py` | **PASS** | **0 unexplained** (0 loss / 0 gone / 0 shrunk), 785 explained by a decision row, 3 moved, 424 rows from another transition; the 4 new rows are D201's |
+| 3 | `check-credit.sh --strict` | **PASS** | 41 handles in `patches/README.md`, 85 rows, **0 debt**; the `@ngxson` row moved `0301` -> block `0010` with form `author` -> `register` |
+| 4 | `check-gen-docs.sh` | **PASS** | the three generated docs match `llama-gen-docs` |
+| 5 | `check-shlib-symbols.sh` | **PASS** | 24/24 shared libraries resolve every symbol (`all` build at the set tree) |
+| 6 | gate 47 (`gate-optional-build.sh`) | **PASS** | the cumulative optional tree `1e4ea5ae` compiles (`all`) -- the artifacts changed, so the build was owed |
+| 7 | the hop's own ladder on `e5fa872a` | **PASS** (carried) | coherence `1c5d32ac537d`, prefill KLD `0.000000` / `100.000 %`, FA `7754/7754`, `gate-ple-conv` PASS (the D201 port), **Qwen4 loads and generates `791f304ef947`**, faults clean -- a PASS is a fact about a TREE, so the re-cut inherits them rather than re-buying them |
+| 8 | cross-arch text | **PASS** | 9B Q8_0 1 GPU `-sm layer`: **`aa6691ba9089`** on `fingon` (gfx1100) and `halo` (gfx1151), both rebuilt at tree `e5fa872a` |
+| 9 | the `all` build | **PASS** | `~/bin/build-llama-rocm` at the set tree |
+
+**Not run at r444, and why** (each is recorded, not dropped): `gate-mixed-kv.sh` -- **0101's own gate needs its own
+build**: it refuses a tree whose `GGML_CUDA_FA_QUANTS` does not compile the mixed pair
+(`q8_0-q4_0;q8_0-q5_1`), which is not the release configuration gate 47 builds, so running it is a second
+`-DGGML_CUDA_FA_QUANTS=…` build (log: `gate-mixed-kv: 0101 refuses an uncompiled mixed pair … it is UNSUPPORTED`).
+It is **owed** on the next touch of `0101` (owes `TODO` #442's class: gate 47 builds the artifact tree but does not
+resolve it); `gate-arch-variants.sh` -- `TODO` #443 parks it to the next major checkpoint; `check-offline-tests.sh`
+-- the re-cut changes no runtime policy (the tree is the carry tree the hop ladder already ran, and the set-level
+gate for a regenerated patch set is `validate-set.sh`).
+
+**Owed / open**: `TODO` #449 (a model-load arm for a `supports_op` narrowing), #444 (the fixture abort keeps
+`gate-fused-probe-splits` at `REPORTED`), #446, #445, #443, #442; **the dense Qwen4 half of D201 is a review read**
+(no dense checkpoint on this box); **r443 and r444 are both untagged** -- the tag, the fork refresh
+(`scripts/fork-refresh.sh --push`) and the container publish are release actions, and the maintainer's call.
+
+**Tools/lessons** recorded in the campaign: `TRAPS.md` T-75 (a re-cut conflict is not a hop conflict -- derive the
+rung), T-76 (`pkill -f build-llama-rocm` kills the remote builds), T-77 (a temporary block's retirement needs four
+file-set rows, and a retired-block row in `CONTRIBUTORS.md` makes `check-credit.sh` exit 2 silently).
+
 ## 261206.021 (HOP-8 CARRIED, NOT CLOSED) -- all 169 upstream commits are on the carry chain (`c63741289`, tree `e5fa872a`); qwen4 landed, `0301` is now redundant, and the REQUIRED re-cut is the next action
 
 **No delivery-set change** (`patches/`, `release.json` are still r443).  Campaign record:

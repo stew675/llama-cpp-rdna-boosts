@@ -21,7 +21,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-5** | `92f76e5c5..800ae7e23` | 13 | `4abad34d7` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | per-hop ladder **green** (12 PASS rows on the tree); the NVFP4 few-row rows are **unreachable on gfx1201**, proved by a width probe at maxdiff 0; #447 issued then RETRACTED (RPC is upstream's code) | **DONE** 2026-12-06 |
 | **HOP-6** | `800ae7e23..ee4671584` | 17 (+2 delivery fixes `1f2a5241f`, `f824199cb`) | `34294d7e` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | per-hop ladder **7/7 PASS on tree `34294d7e`**: FA matrix **7754/7754** after fixing the multi-head-mask skip (#448, found here and fixed on the maintainer's call), `SHORT_CONV` 82/82, prefill KLD `0.000000`, cross-arch `aa6691ba9089` | **DONE** 2026-12-06 |
 | **HOP-7** | `ee4671584..45b896262` | 19 (+1 delivery fix `5ca14aabb`) | `496f0abfd` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | **– (the `checkpoint` flag is DECLINED by ruling, 2026-12-06: carry-only through HOP-8, `WORKLOG.md` 261206.019)** | per-hop ladder **7/7 PASS on tree `496f0abfd`**; `gate-ple-conv` needed the HOP-6 load break fixed (`5ca14aabb`) | **DONE** 2026-12-06 |
-| **HOP-8** | `45b896262..c59af87cb` | 11 (10 carried + `74e7f4465` already-in-tree) | `e5fa872a` | **PASS with one D201-accounted phantom** (the qwen4 jinja template is now upstream's, not delivery-added) | ok (`all`) | `1c5d32ac537d` == HOP-7 | **PENDING — the REQUIRED re-cut has NOT been run** | ladder green on `e5fa872a` (coherence, KLD `0.000000`, FA `7754/7754`, `gate-ple-conv` PASS, **Qwen4 loads/generates `791f304ef947`**, faults); the re-cut (`0301` retire, D201 port, the three carry fixes) is the next action | **CARRIED, NOT CLOSED** 2026-12-06 |
+| **HOP-8** | `45b896262..c59af87cb` | 11 (10 carried + `74e7f4465` already-in-tree) | `e5fa872a` | **PASS with one D201-accounted phantom** (the qwen4 jinja template is now upstream's, not delivery-added) | ok (`all`) | `1c5d32ac537d` == HOP-7 | **DONE: `set==carry` — the 19-block set at `c59af87cb` reproduces tree `e5fa872a` exactly (tip `69e066f4a`)** | ladder green on `e5fa872a` (coherence, KLD `0.000000`, FA `7754/7754`, `gate-ple-conv` PASS, **Qwen4 loads/generates `791f304ef947`**, faults) + the re-cut's obligations (`validate-set` 19/19, rung file-sets 0 unexplained, credit, gen-docs, shlib 24/24, gate 47, cross-arch `aa6691ba9089`, build) | **DONE** 2026-12-06 |
 | HOP-9 | `c59af87cb..230c2d5d6` | 24 | | | | | – | `check-offline-tests` (batch-limit arm) | open |
 | HOP-10 | `230c2d5d6..7258196bf` | 20 | | | | | – | MTP four-axis, `gate-ple-conv`, `gate-spec-width-band`, `gate-loop-layer-split`, `gate-spec-reuse-window` | open |
 | HOP-11 | `7258196bf..8e821c729` | 12 | | | | | **REQUIRED final** | `gate-host-pool`, `gate-gather-mask`, `gate-prefill-logits`, full ladder | open |
@@ -493,7 +493,7 @@ because `unary.cu` was not touched by this hop.
 | build | `~/bin/build-llama-rocm` (`all`) — **ok** |
 | coherence | **`1c5d32ac537d`** == HOP-7 |
 | the re-cut | **NOT RUN.**  `~/llama.cpp` is clean at `rebase-261206/carry` = `c63741289`, `rebase-261206/up` = `c59af87cb`; no `rebase-261206/set` branch was created.  Next session: `PROCEDURE.md` §6 (apply the 19 blocks, delete `0301`, port its two `qwen4exp.cpp` adaptations into `0010`, fold `1f2a5241f`→`0007`, `f824199cb`→`0004`, `5ca14aabb`→`0000`, then `make-patches/make-release/validate-set/check-rung-file-sets/check-credit`) |
-| status | **CARRIED, NOT CLOSED** (the hop is the structural stop; the cut is the remaining work) |
+| status | ~~CARRIED, NOT CLOSED~~ → **CLOSED** 2026-12-06: the re-cut was run (see *The HOP-8 re-cut* below) |
 
 ### The hop's ladder — recorded against tree `e5fa872a`
 
@@ -505,6 +505,44 @@ because `unary.cu` was not touched by this hop.
 | 4 | `gate-ple-conv.sh` (the batch-concat commit) | **PASS** | `work/hop-8-ple-conv.log` → texts `b7776643c85d` / `ff201093826f` / `36fe028f0a23` == HOP-2 |
 | 5 | **Qwen4-35B-A3B load + greedy text** | **PASS** | `work/hop-8-qwen4.log` → loads and generates, `sha=791f304ef947` (the HOP-6 break is gone) |
 | 6 | `check-gpu-faults.sh` | **PASS** | every hop-8 log + the kernel journal clean |
+
+### The HOP-8 re-cut — 2026-12-06 (the campaign's structural stop, DONE)
+
+The carry chain is not the deliverable: the block set is.  The re-cut rebuilds `patches/` at `c59af87cb` and its
+acceptance test is the tree, not a reading (`PROCEDURE.md` §6.3, `TRAPS.md` T-25).
+
+| item | value |
+|---|---|
+| `set` tree vs `carry` tree | **`e5fa872a44c51f31a72335d5a87df11602a5a4a1` == `e5fa872a44c51f31a72335d5a87df11602a5a4a1`** |
+| `set` tip (the chain the re-cut built) | `7f21fda46` … working chain; the **deterministic** tip `apply-all.sh` prints from `patches/` is **`69e066f4a`** (`release.json .tip`, reproduced twice in a fresh clone) |
+| blocks | **19** = 18 official `0000`-`0017` + the temporary `0300`; `n_default` 20 → 19, `n_temporary` 2 → 1 |
+| `0301` | **retired** (D201): its two `src/models/qwen4exp.cpp` adaptations were ported into block `0010` **first**; retirement row in `patches/FILE-SET-RETIREMENTS.tsv` scoped to `81a22ceb7 -> 8e821c729` |
+| how the conflicts were resolved | block by block with the carry tree as the oracle; the rung of a file a **later** block also touches was derived mechanically as *carry minus that later block's hunks* (`git apply -R --3way --include=<file>`), which is exact by construction — 4 files needed it (server-context, qwen4exp, unary, kv-region's `find_slot_ring`), the rest resolved hunk by hunk as union / delivery+capability |
+| the carry's ported deltas | 13 of them, folded back into blocks `0004`/`0007`/`0010`/`0011`/`0012`/`0014`/`0016` — the table is in `patches/README.md` → *The r444 re-cut: where the carry's resolved deltas landed* |
+| T-74 per-file presence check | run on every file the guard flagged; the only losses the first pass had were the three carry fixes (`1f2a5241f`, `f824199cb`, `5ca14aabb`), all folded back |
+| `validate-set.sh` | **PASS** (19 default patches strict on a fresh tarball, tree `e5fa872a`, 2 optional re-cut, closure, per-rung syntax, credit, file-set reconciliation) |
+| `check-rung-file-sets.py` | **PASS**: 0 unexplained (0 loss / 0 gone / 0 shrunk), 785 explained by a decision row, 3 moved, 424 rows from another transition.  The four new rows are D201's (`0301` block, `conversion/qwen4exp.py`, `tests/test-chat.cpp`, `src/llama-vocab.cpp`) |
+| `check-credit.sh --strict` | **PASS** — 41 handles, 85 rows, 0 debt; the `@ngxson` row moved `0301` → block `0010`, form `author` → `register` |
+| optional artifacts | both **re-cut** on the new tree: `0100` sha `68fb919b2fe6…` tree `9a03eed7a1…`, `0101` sha `d4883da1b247…` tree `0932589633…`, cumulative tree `1e4ea5aef73c…`; `0101`'s cherry-pick applied cleanly, `0100`'s needed one union in `llama-context.cpp` (`extract_outputs()` gains the `t_embd_span` / `output_embd_spans` form) |
+| release | `v18-c59af87cb-r444`, base `c59af87cb` (tree `5938a94de3`), **still untagged** — the tag is the maintainer's call |
+
+**What the re-cut taught (do not re-learn).**
+
+1. **The re-cut's conflicts are not the hop's conflicts.**  A hop resolved the union against the *delivery's* file;
+   the re-cut replays the *block patch* against upstream's rewritten file, so a block whose file upstream
+   restructured (block `0000` and `0016`'s `server-context.cpp` move, block `0012`'s `load_block`) conflicts at a
+   scale the hop never saw.  The mechanical answer is the *rung derivation* above, not a hand-merge: the rung of a
+   file is defined as carry-minus-the-later-blocks, and it is computable.
+2. **`apply-all.sh`'s tree check is the wrong instrument mid-re-cut** (it compares against `release.json.tree`,
+   which still names the previous release) — it exits 1 after applying.  Resolution: build the chain with `git am`
+   directly, or accept the exit and check `git rev-parse HEAD^{tree}` by hand.  The real check is step 6.3.
+3. **A block patch's `-`/`+` counts are a diff, not an intent.**  `0301`'s retirement, and the four file-set
+   rows it needs, only showed up in `check-rung-file-sets.py` — upstream absorbed the files, so no block adds a
+   line there any more.  Run it before believing the tree equality means "nothing was lost".
+4. **A hop-resolution that re-expresses a delivery line must be folded back, or the re-cut loses it silently.**
+   Nine of the thirteen deltas were *carry-chain* work (the three carry fixes, the HOP-3/5/6/7 unions), not block
+   content.  They are invisible to `preserve.py` (names survive) and to every text gate; only the tree-equality
+   test at the end of the re-cut sees the difference.
 
 ## Hop row template
 

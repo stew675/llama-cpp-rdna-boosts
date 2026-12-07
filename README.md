@@ -3,7 +3,7 @@
 ## Summary Overview
 
 - **What It Is**: Upstream [llama.cpp](https://github.com/ggml-org/llama.cpp) at the pinned commit in
-  [`release.json`](release.json) plus 20 RDNA-targeted patches (18 official blocks + the temporary `0300` and `0301`).
+  [`release.json`](release.json) plus 19 RDNA-targeted patches (18 official blocks + the temporary `0300`).
   Not a divergent fork: the series is re-cut onto each new upstream base.  Resyncs to upstream happen weekly.
 - **Hardware**: `gfx1100` (RDNA3), `gfx1150`/`gfx1151` (RDNA3.5) and `gfx1200`/`gfx1201` (RDNA4) are
   supported, `gfx1030` (RDNA2) is best effort. See [Supported architectures](#supported-architectures).
@@ -57,9 +57,10 @@ It ships as **19 default patches** for a clean llama.cpp checkout at the fork po
 - **temporary block `0300`**, applied last -- a local `-sm relaxed-tensor` relaxation for the MoE amax
   architectures, kept separate so it can be dropped; see
   [block 0300](patches/README.md#0300--f0f1--temporary--sm-relaxed-tensor)
-- **temporary block `0301`** -- the Qwen4 model family (upstream PR #33626), in the default apply only because
-  this fork point predates the upstream merge, and deleted at the next re-base; see
-  [block 0301](patches/README.md#0301--temporary-the-qwen4-model-family)
+- **retired block `0301`** -- the Qwen4 model family (upstream PR #33626) was a temporary block until r444,
+  whose base carries upstream's own commit; the two `src/models/qwen4exp.cpp` adaptations it needed live in
+  [block 0010](patches/README.md#0010--f3--the-qwen4exp-hyper-connection--lightning-indexer--qsa-family) now
+  (`TODO` #426).  A Qwen4 checkpoint loads from the base itself.
 
 Each block is one `git am` commit, and the series is linear (a block assumes its predecessors), so the set
 is applied whole.
@@ -156,8 +157,8 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 ├── COMMUNITY-CONFIG.md    # running a model bigger than VRAM (`-ncmoe` + the expert cache; per-shape tables)
 ├── CONTRIBUTORS.md        # the credit register: who owns what (co-authored-by / reported-by per block)
 ├── NOTICE                 # licence scope of the applied tree (block 03's Apache-2.0 kernels)
-├── rdna-boosts-all.patch  # convenience: the entire 20-patch default net as ONE patch
-├── patches/               # the delivery set: official 0000-0017 + temporary 0300/0301 (one `git am` block each)
+├── rdna-boosts-all.patch  # convenience: the entire 19-patch default net as ONE patch
+├── patches/               # the delivery set: official 0000-0017 + temporary 0300 (one `git am` block each)
 │   ├── README.md          # the per-block reference: what each block is, its knobs, its purity notes
 │   └── FILE-SET-RETIREMENTS.tsv # re-base decision rows: a deliberate retirement a block may lose (gate 38)
 ├── scripts/               # apply / regenerate / validate / publish tooling; index: scripts/README.md
@@ -183,9 +184,9 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 └── archive/               # the rest: archive/work/ (closed experiments + the archived wip/ trees) + archive/docs/ (history)
 ```
 
-### The patch blocks: official `0000`-`0017` + temporary `0300`/`0301` + optional `0100`/`0101`
+### The patch blocks: official `0000`-`0017` + temporary `0300` + optional `0100`/`0101`
 
-One `git am` commit per row, applied in filename order: `0000`-`0017` then `0300`, `0301`.  The optional
+One `git am` commit per row, applied in filename order: `0000`-`0017` then `0300`.  The optional
 `0100`/`0101` are **not** in this table and never in the default apply -- see
 [`optional/README.md`](optional/README.md).  **Since r383 a block is a LAYER**: the label names the
 highest-level feature the layer carries, its content is that layer plus whatever foundational
@@ -216,7 +217,6 @@ under the r382 numbering, are in
 | [`0016`](patches/README.md#0016--f6--the-server) | **F6** | the server: the prompt admission policy (max-min fair share, `-ib`, the skew, the duty cycle), the KV admission and full stop, and idle-slot parking. |
 | [`0017`](patches/README.md#0017--f6f7--the-cliargs-surface-and-the-catalogues) | **F6/F7** | the CLI/args surface (one `add_opt()` line per option, the `-of` tag table), the two catalogues (`ENVIRONMENT.md`, `DIAGNOSTIC.md`) and the three generated docs. |
 | [`0300`](patches/README.md#0300--f0f1--temporary--sm-relaxed-tensor) | **F0/F1** | **TEMPORARY**: `-sm relaxed-tensor`, a tensor split that also admits a replicated tensor whose values differ per device (`flint`/`mellum`/`mistral4`).  In the default apply but **not an official block**; deleting the patch returns the tree to `-sm tensor`. |
-| [`0301`](patches/README.md#0301--temporary-the-qwen4-model-family) | **F0/F1** | **TEMPORARY**: the Qwen4 model family (upstream PR #33626) -- the `tokenizer.ggml.pre = "qwen4"` pre-tokenizer, the arch's 40-layer `35B.A3B` type and dense FFN path, the chat template and the compact `<think>...</think>` parser.  In the default apply but **not an official block**; deleted at the next re-base, where upstream carries all of it. |
 
 ### Patch Organization Layers (What does F0 - F7 mean)
 
@@ -246,9 +246,9 @@ FORK=https://github.com/ggml-org/llama.cpp
 git clone $FORK && cd llama.cpp
 git checkout "$BASE"
 
-# 2. apply the set (automated; strict 20/20 git am on the recorded base)
+# 2. apply the set (automated; strict 19/19 git am on the recorded base)
 bash <path-to-this-repo>/scripts/apply-all.sh .
-#    = git am patches/0000…0017 then patches/0300, 0301  (one commit per block on a fresh `rdna-boosts` branch)
+#    = git am patches/0000…0017 then patches/0300  (one commit per block on a fresh `rdna-boosts` branch)
 
 # 3. build + verify (trim -DGPU_TARGETS to your GPU arch for a faster build)
 cmake -B build -DGGML_HIP=ON -DGGML_HIP_RCCL=1 -DGPU_TARGETS="gfx1100;gfx1151;gfx1201" -DCMAKE_BUILD_TYPE=Release

@@ -3039,3 +3039,60 @@ one that does** (the label records the session's revision candidate only).
 Record: `WORKLOG.md` 261206.007, `scripts/gate-stage-keepup.sh` section E, `archive/work/layer-stage-event-r434/`,
 `patches/README.md` blocks `0007`/`0012`.
 
+
+---
+
+## r444 (2026-12-06, the 261206 re-base's HOP-8 **re-cut**, release r444, `WORKLOG.md` 261206.022) — a re-cut is done when the block set REPRODUCES the carry tree, and every line a hop resolution invented must be folded back into a block
+
+The 261206 re-base carried 169 upstream commits as a **carry chain** (`c63741289`, tree `e5fa872a`) and then
+re-cut `patches/` at the new base (`c59af87cb`).  The two artifacts are not the same thing, and the gap between
+them is where a re-base loses delivery code.  `wip/upstream-rebase-261206/LEDGER.md` (the HOP-8 re-cut section)
+is the narrative; the rules are these.
+
+1. **The acceptance test of a re-cut is the TREE, not a reading or a gate ladder.**  `git rev-parse
+   rebase-261206/set^{tree}` must equal `git rev-parse rebase-261206/carry^{tree}` (`e5fa872a…` here).  A
+   different tree is a re-cut defect, never tolerated drift.  The set passed only after 13 deltas were folded
+   back (item 2); before that it reproduced `70aafb16` in 13 files and every patch applied "cleanly".
+2. **A hop RESOLUTION produces delivery lines that no block patch can carry, and they are invisible to every
+   existing instrument.**  `preserve.py` tracks names (they survive), the guard counts functions, every text gate
+   hashes the tip, and `validate-set.sh` only proves the patches apply.  Nine of this re-base's thirteen deltas
+   were carry-chain work: `f824199cb` (the FA fully-masked-group bitmap gated on `mask->ne[2] == 1`),
+   `1f2a5241f` (`test_flash_attn_ext`'s parameter positions), the HOP-3 HC16 producer slot on upstream's strided
+   unary, the HOP-4 Pascal DP4A mmvq row, the HOP-5 mmvq `should_use_mmq_few` `dst` argument at four delivery
+   call sites, the HOP-7 Inkling `depth_mix` union, the short-conv `past_is_cell` fix, the `find_slot_ring`
+   shared-cell SWA eviction, and `0301`'s two `qwen4exp` adaptations.  **Fold each into a block at the re-cut;
+   the table of where they landed is `patches/README.md` → *The r444 re-cut*.**
+3. **The mechanical way to derive a block's rung for a file a LATER block also touches** — invented and used four
+   times here (`server-context.cpp`, `qwen4exp.cpp`, `unary.cu`, `llama-kv-region.cpp`): the rung at block `N` is
+   the carry tree's file **with every later block's hunks reverse-applied**, i.e.
+   `git checkout rebase-261206/carry -- <file>` then, descending, `git apply -R --3way --include=<file>
+   patches/<later block>.patch`.  It is exact by construction, so a 5000-line "conflict" whose *theirs* side is a
+   5-line call (upstream restructured a file the block MOVES) stops being a hand-merge.  A re-cut conflict is not
+   a hop conflict: the hop resolved against the delivery's file, the re-cut replays a block PATCH against
+   upstream's rewritten file.
+4. **A temporary block makes the upstream commit that carries it a NO-OP on the carry chain**, and that is the
+   signal that it is time to retire it.  Upstream `74e7f4465` (#33626, the Qwen4 family) was carried as "skipped,
+   already in the tree" because temporary block `0301` had back-ported it.  `0301` retired at this re-cut (D201,
+   `TODO` #426 closed): `n_default` 20 → 19, `n_temporary` 2 → 1, and its two hand adaptations in
+   `src/models/qwen4exp.cpp` (the dense branch **falls through** to the shared-loop MTP head; `n_ff_exp` keeps
+   `std::max<int64_t>(n_expert_used, 1)`) were **ported into block `0010` before the deletion** — deleting first
+   would silently drop the MTP head on a dense Qwen4, and no gate reaches that path (no dense checkpoint exists on
+   this box: it is a review read and an accepted limitation, not a test).
+5. **A retirement needs FOUR `FILE-SET-RETIREMENTS.tsv` rows, not one.**  Besides the block itself, upstream
+   absorbed three files the retiring set still added lines to (`conversion/qwen4exp.py`, `tests/test-chat.cpp`,
+   and block `0000`'s two `src/llama-vocab.cpp` lines), so `check-rung-file-sets.py` reports `LOSS`/`SHRUNK` for
+   them.  Tree equality cannot see this class (the content is in the base); the rung check is the only instrument.
+6. **A `CONTRIBUTORS.md` row that names a retired block makes `check-credit.sh` exit 2 with NO message** — it
+   shells `ls patches/NNNN-*.patch`, gets nothing, and `set -euo pipefail` kills it before it can print.  Move the
+   row to the block that carries the content now (here `0301` → block `0010`, form `author` → `register`, because
+   upstream's commit is the contributor's authorship).
+7. **An optional artifact is stale the moment the default tree moves.**  `validate-set.sh` check 8 fails on the
+   first stale one; both `0100` and `0101` were re-cut on `e5fa872a` (the `0101` cherry-pick applied cleanly, the
+   `0100` one needed a single union: its `extract_outputs()` lambda had to take upstream's `t_embd_span` /
+   `output_embd_spans()` form), and gate 47 re-ran on the cumulative tree.  An artifact is re-cut **in the same
+   pass, before the first `validate-set.sh`** (`MANIFESTS.md` → *Release cycle*).
+8. **`apply-all.sh`'s tree check compares against `release.json.tree`**, which still names the previous release
+   while a re-cut is in flight — it applies the series and then exits 1.  Cut with `git am`, run `make-release.sh`,
+   then prove the patches on a fresh clone (`RDNA_BRANCH=<throwaway> scripts/apply-all.sh`): strict `git am`,
+   tree equality, and the **deterministic tip** (`69e066f4a` here, reproduced twice) — that is the only value
+   `release.json.tip` may carry.

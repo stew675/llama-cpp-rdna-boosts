@@ -1,7 +1,7 @@
-From 627b6e88a0a44871ef8c8c09a27bd93e3bd7dad9 Mon Sep 17 00:00:00 2001
+From 9052d5c26489f426162456fac5d0305edf32b494 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
-Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
+Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
 
 ---
  common/common.cpp                             |    1 -
@@ -11,23 +11,23 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  ggml/src/ggml-alloc.c                         |    2 +
  ggml/src/ggml-backend-meta.cpp                |   11 +
  ggml/src/ggml-cuda/fattn-common.cuh           |  208 +-
- ggml/src/ggml-cuda/fattn-mma-f16.cuh          |  205 +-
+ ggml/src/ggml-cuda/fattn-mma-f16.cuh          |  209 +-
  ggml/src/ggml-cuda/fattn-rdna.cuh             |   30 +-
  ggml/src/ggml-cuda/fattn-tile.cuh             |   78 +-
- ggml/src/ggml-cuda/fattn.cu                   |   90 +-
+ ggml/src/ggml-cuda/fattn.cu                   |  106 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    2 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  441 ++
- ggml/src/ggml-cuda/ggml-cuda.cu               | 1577 ++++-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  453 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 1585 +++++-
  ggml/src/ggml-cuda/mmb.cu                     |    8 +
  ggml/src/ggml-cuda/mmq.cuh                    |    1 +
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   14 +
- ggml/src/ggml-cuda/mmvq.cu                    |  102 +-
+ ggml/src/ggml-cuda/mmvq.cu                    |  110 +-
  ggml/src/ggml-cuda/moe-expert-cache.cu        |   18 +
  include/llama.h                               |    1 +
  src/llama-arch.cpp                            |    2 +
  src/llama-context-seams.cpp                   |    6 +
- src/llama-context.cpp                         |   81 +-
+ src/llama-context.cpp                         |   84 +-
  src/llama-context.h                           |   12 +
  src/llama-cparams.h                           |    3 +
  src/llama-expert-tier.cpp                     |    1 +
@@ -43,21 +43,21 @@ Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
  tests/test-backend-meta-plan.cpp              |    1 +
  tests/test-recurrent-state-depth.cpp          |   28 +
  tools/server/README.md                        |   29 +-
- tools/server/server-common.cpp                |  352 ++
+ tools/server/server-common.cpp                |  353 +-
  tools/server/server-common.h                  |    4 +-
- tools/server/server-context.cpp               | 5570 ++++++++++++++++-
+ tools/server/server-context.cpp               | 5056 +++++++++++++++++
  tools/server/server-queue.cpp                 |    9 +
  tools/server/server-queue.h                   |    3 +
  tools/server/server-slot-sched.cpp            |  121 +-
  tools/server/server-slot-sched.h              |   31 +
  .../tests/unit/test_kv_keep_only_active.py    |   61 +-
- 47 files changed, 8605 insertions(+), 638 deletions(-)
+ 47 files changed, 8361 insertions(+), 420 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
-index f040df24f..0ce2b2057 100644
+index b254efc38..97246a7e5 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2225,7 +2225,6 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2227,7 +2227,6 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -221,7 +221,7 @@ index 46c65dc0c..cff822c06 100644
          if (verify_hit) {
              bool same = ss.axis == c.axis && ss.n_segments == c.n_segments;
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 910cfe2ee..19de846b9 100644
+index a5404f2c8..99a1fb618 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -186,6 +186,7 @@ using fattn_kernel_t = void (*)(
@@ -545,7 +545,7 @@ index 910cfe2ee..19de846b9 100644
          half * K_f16;
          if (stage_K) {
              K_f16 = K_f16_stage;
-@@ -2546,7 +2648,7 @@ void launch_fattn(
+@@ -2554,7 +2656,7 @@ void launch_fattn(
          K_data = (char *) K_f16;
      }
  
@@ -554,7 +554,7 @@ index 910cfe2ee..19de846b9 100644
          if (V_is_K_view) {
              V_data = K_data;
              nb21   = nb11;
-@@ -2556,8 +2658,6 @@ void launch_fattn(
+@@ -2564,8 +2666,6 @@ void launch_fattn(
              const size_t bs = ggml_blck_size(V->type);
              const size_t ts = ggml_type_size(V->type);
  
@@ -563,7 +563,7 @@ index 910cfe2ee..19de846b9 100644
              half * V_f16;
              if (stage_V) {
                  V_f16 = V_f16_stage;
-@@ -2620,7 +2720,6 @@ void launch_fattn(
+@@ -2635,7 +2735,6 @@ void launch_fattn(
      // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
      //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
      // The scan reads ncols1 mask rows per tile, including the last tile.
@@ -571,7 +571,7 @@ index 910cfe2ee..19de846b9 100644
      const bool scan_mask = !has_bias && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
          n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
      if (scan_mask) {
-@@ -2800,9 +2899,10 @@ void launch_fattn(
+@@ -2824,9 +2923,10 @@ void launch_fattn(
      const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
  
      dim3 blocks_num;
@@ -583,7 +583,7 @@ index 910cfe2ee..19de846b9 100644
          // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
          const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
  
-@@ -2829,7 +2929,6 @@ void launch_fattn(
+@@ -2853,7 +2953,6 @@ void launch_fattn(
          blocks_num.y = 1;
          blocks_num.z = 1;
  
@@ -591,7 +591,7 @@ index 910cfe2ee..19de846b9 100644
          // In the decode/verify band the KV of every output tile is split over a fixed number P of
          // blocks that take the nbatch_fa-row KV iterations round-robin (block i processes iterations
          // i, i+P, i+2P, ...; launched as gridDim = (ntiles_dst, P)), like the tile kernel's
-@@ -2843,6 +2942,7 @@ void launch_fattn(
+@@ -2867,6 +2966,7 @@ void launch_fattn(
          // would fall back to the ordinary stream-k path instead of launching a mismatched grid.
          // band_wmma is the evaluation the group-skip gate above reads, so the two cannot disagree.
  
@@ -599,7 +599,7 @@ index 910cfe2ee..19de846b9 100644
              // P (the fixup period / blocks per output tile) is a device and SHAPE constant: it targets
              // ~16 warps in flight per SM, so it scales with how many output tiles this device's slice
              // of the split actually gets.  See ggml_cuda_fattn_band_wmma_split; r316's flat nsm/2 is
-@@ -2851,6 +2951,7 @@ void launch_fattn(
+@@ -2875,6 +2975,7 @@ void launch_fattn(
              const int P = ggml_cuda_fattn_band_wmma_split(dst, ntiles_z_gqa * K->ne[2] * Q->ne[3], nwarps);
              blocks_num.x = ntiles_dst;
              blocks_num.y = P;
@@ -607,7 +607,7 @@ index 910cfe2ee..19de846b9 100644
              const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
              // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
              // Only do this if the occupancy loss from rounding is acceptable.
-@@ -2866,9 +2967,8 @@ void launch_fattn(
+@@ -2890,9 +2991,8 @@ void launch_fattn(
              blocks_num.x = nblocks_stream_k;
          }
  
@@ -618,7 +618,7 @@ index 910cfe2ee..19de846b9 100644
              dst_tmp_meta.alloc((size_t(nblocks_total) * ncols * (2 + DV/2)));
          }
      } else {
-@@ -2902,23 +3002,15 @@ void launch_fattn(
+@@ -2926,23 +3026,15 @@ void launch_fattn(
          // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
          // Test whether parallel_blocks can be set to a higher value for better efficiency.
          const int blocks_per_wave = nsm * max_blocks_per_sm;
@@ -643,7 +643,7 @@ index 910cfe2ee..19de846b9 100644
                  // Stop trying configurations with more waves if we already have good efficiency to avoid excessive overhead.
                  if (efficiency_percent_best >= 95 && nwaves > nwaves_best) {
                      break;
-@@ -2930,12 +3022,6 @@ void launch_fattn(
+@@ -2954,12 +3046,6 @@ void launch_fattn(
                      pb = parallel_blocks_test;
                  }
              }
@@ -656,7 +656,7 @@ index 910cfe2ee..19de846b9 100644
              return pb;
          };
          // GGML_CUDA_FA_SPLIT_CONST=0 restores the old ntiles_KV-driven search (the A/B arm for issue #330;
-@@ -2944,12 +3030,15 @@ void launch_fattn(
+@@ -2968,12 +3054,15 @@ void launch_fattn(
              const char * e = getenv("GGML_CUDA_FA_SPLIT_CONST");
              return e == nullptr || atoi(e) != 0;
          }();
@@ -672,7 +672,7 @@ index 910cfe2ee..19de846b9 100644
              parallel_blocks = std::min(pick_parallel_blocks(ntiles_KV), ntiles_KV);
          }
  
-@@ -3127,6 +3216,7 @@ void launch_fattn(
+@@ -3151,6 +3240,7 @@ void launch_fattn(
              const dim3 blocks_num_c((unsigned) nblocks, 1, 1);
              const ggml_cuda_kernel_launch_params lp_c =
                  ggml_cuda_kernel_launch_params(blocks_num_c, block_dim, nbytes_shared, main_stream);
@@ -680,7 +680,7 @@ index 910cfe2ee..19de846b9 100644
                  (const float2 *) Q->data,
                  q_h2 ? (const char *) Q_h2.ptr : nullptr,
                  K_slot,
-@@ -3140,7 +3230,9 @@ void launch_fattn(
+@@ -3164,7 +3254,9 @@ void launch_fattn(
                  kv_max_arg, kv_rows ? (const int *) kv_rows->data : nullptr, kq_blocks_arg,
                  part, chunk_fix.ptr,
                  scale, max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -690,7 +690,7 @@ index 910cfe2ee..19de846b9 100644
                  int32_t(c_nb11 / sizeof(T_K_stride)), int32_t(c_nb12 / sizeof(T_K_stride)), int64_t(c_nb13 / sizeof(T_K_stride)),
                  int32_t(c_nb21 / sizeof(T_V_stride)), int32_t(c_nb22 / sizeof(T_V_stride)), int64_t(c_nb23 / sizeof(T_V_stride)),
                  mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-@@ -3158,6 +3250,7 @@ void launch_fattn(
+@@ -3182,6 +3274,7 @@ void launch_fattn(
                  // wip/fa-stage-chunking is MMA-prefill only and an indexed-bias op is dispatched to the
                  // tile or vec kernel (fused bias the MMA kernel does not implement), so a chunked launch
                  // never carries a bias -- the kernel ignores it (GGML_UNUSED(bias)).
@@ -698,7 +698,7 @@ index 910cfe2ee..19de846b9 100644
              CUDA_CHECK(cudaGetLastError());
  
              sk_fold(ntiles_kv_c, nblocks, part, chunk_fix.ptr, part_meta);
-@@ -3219,21 +3312,18 @@ void launch_fattn(
+@@ -3243,21 +3336,18 @@ void launch_fattn(
      ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
      ggml_cuda_kernel_launch(fattn_kernel, launch_params,
          (const float2 *) Q->data,
@@ -721,7 +721,7 @@ index 910cfe2ee..19de846b9 100644
          int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
          K->ne[0], n_kv, K->ne[2], K->ne[3],
          int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
-@@ -3242,11 +3332,6 @@ void launch_fattn(
+@@ -3266,11 +3356,6 @@ void launch_fattn(
          mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
          mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
          mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
@@ -733,7 +733,7 @@ index 910cfe2ee..19de846b9 100644
          cell_pos ? (const int *) cell_pos->data : nullptr,
          tok_lo   ? (const int *) tok_lo  ->data : nullptr,
          tok_hi   ? (const int *) tok_hi  ->data : nullptr,
-@@ -3271,41 +3356,6 @@ void launch_fattn(
+@@ -3295,41 +3380,6 @@ void launch_fattn(
      }
  
      if (stream_k) {
@@ -775,7 +775,7 @@ index 910cfe2ee..19de846b9 100644
          const int nblocks_launched = (int)(blocks_num.x * blocks_num.y); // 2-D only in the band
          sk_fold(ntiles_KV, nblocks_launched, (float *) KQV->data, dst_tmp_meta.ptr, nullptr);
      } else if (parallel_blocks > 1) {
-@@ -3350,8 +3400,6 @@ void launch_fattn(
+@@ -3374,8 +3424,6 @@ void launch_fattn(
          }
  
          const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
@@ -785,7 +785,7 @@ index 910cfe2ee..19de846b9 100644
              ggml_cuda_kernel_launch(flash_attn_combine_results<DV, true>, launch_params,
                  dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks, q8, had_dst);
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-index 749c33327..10bad8c55 100644
+index 05ff403df..09c547627 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 @@ -10,6 +10,7 @@ using namespace ggml_cuda_mma;
@@ -1139,16 +1139,20 @@ index 749c33327..10bad8c55 100644
  
      // V3 derived kq mask: the mask tensor is absent when the host published these instead.
      const kq_derived_t derived = { cell_pos_ptr, tok_lo_ptr, tok_hi_ptr };
-@@ -2719,7 +2804,7 @@ static __global__ void flash_attn_ext_f16(
+@@ -2719,7 +2804,11 @@ static __global__ void flash_attn_ext_f16(
  #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
  
  #if defined(AMD_WMMA_AVAILABLE)
--    if (ncols1*ncols2 < 16 || ncols2 == 1 || DKQ > 256) {
-+    if (ncols1*ncols2 < 16 || ncols2 == 1 || DKQ > 576) {
+-    if (ncols1*ncols2 < 16 || DKQ > 256) {
++    // The delivery's AMD WMMA head cap (DKQ <= 576: the RDNA4 head>128 rows and the RDNA3_0 512 row,
++    // see the wmma_max_head machinery in fattn.cu) with upstream #32930's relaxation: the wide
++    // (ncols1 = 64, ncols2 = 1) launch is allowed on AMD too, which is what a mask-less many-query
++    // attention (vision encoders) takes.  Without the relaxation that shape NO_DEVICE_CODE'd.
++    if (ncols1*ncols2 < 16 || DKQ > 576) {
          NO_DEVICE_CODE;
          return;
      }
-@@ -2734,19 +2819,23 @@ static __global__ void flash_attn_ext_f16(
+@@ -2734,19 +2823,23 @@ static __global__ void flash_attn_ext_f16(
  
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
      constexpr int ncols     = ncols1 * ncols2;
@@ -1175,7 +1179,7 @@ index 749c33327..10bad8c55 100644
      const int stride_V = V_is_K_view ? stride_K : s21 / int(sizeof(half2));
  
      const int iter_k     = (ne11      + (nbatch_fa - 1)) / nbatch_fa;
-@@ -2773,6 +2862,8 @@ static __global__ void flash_attn_ext_f16(
+@@ -2773,6 +2866,8 @@ static __global__ void flash_attn_ext_f16(
  
              const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
  
@@ -1184,7 +1188,7 @@ index 749c33327..10bad8c55 100644
              const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
                  mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
              float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
-@@ -2785,6 +2876,7 @@ static __global__ void flash_attn_ext_f16(
+@@ -2785,6 +2880,7 @@ static __global__ void flash_attn_ext_f16(
              const fattn_kv_native_t kv_native = {
                  kv_native_K ? K + (s13*sequence + s12*z_KV) : nullptr,
                  kv_native_V ? V + (s23*sequence + s22*z_KV) : nullptr,
@@ -1192,7 +1196,7 @@ index 749c33327..10bad8c55 100644
                  kv_native_K, kv_native_V,
                  kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
              };
-@@ -2836,18 +2928,6 @@ static __global__ void flash_attn_ext_f16(
+@@ -2836,18 +2932,6 @@ static __global__ void flash_attn_ext_f16(
      int kb0_start = kbc % iter_k;
      int kb0_stop  = min(iter_k, kb0_start + kbc_stop - kbc);
  
@@ -1211,7 +1215,7 @@ index 749c33327..10bad8c55 100644
      while (kbc < kbc_stop && kb0_stop == iter_k) {
          // z_KV == K/V head index, zt_gqa = Q head start index per K/V head, jt = token position start index
          const int sequence =  kbc /(iter_k*iter_j*iter_z_gqa*ne12);
-@@ -2858,20 +2938,27 @@ static __global__ void flash_attn_ext_f16(
+@@ -2858,20 +2942,27 @@ static __global__ void flash_attn_ext_f16(
          const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
  
          const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
@@ -1242,7 +1246,7 @@ index 749c33327..10bad8c55 100644
              kv_native_K, kv_native_V,
              kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
          };
-@@ -2886,32 +2973,22 @@ static __global__ void flash_attn_ext_f16(
+@@ -2886,32 +2977,22 @@ static __global__ void flash_attn_ext_f16(
  
          const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
  
@@ -1276,7 +1280,7 @@ index 749c33327..10bad8c55 100644
              flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, type_K, type_V, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, band_fetch_ahead, band_wide>
                  (Q_f2, K_h2, V_h2, mask_h, indices, kq_blocks_tile, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                   ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, derived, kv_native,
-@@ -2925,7 +3002,6 @@ static __global__ void flash_attn_ext_f16(
+@@ -2925,7 +3006,6 @@ static __global__ void flash_attn_ext_f16(
  
          kbc += iter_k;
          kbc -= kbc % iter_k;
@@ -1284,7 +1288,7 @@ index 749c33327..10bad8c55 100644
  
          kb0_start = 0;
          kb0_stop  = min(iter_k, kbc_stop - kbc);
-@@ -2944,15 +3020,14 @@ static __global__ void flash_attn_ext_f16(
+@@ -2944,15 +3024,14 @@ static __global__ void flash_attn_ext_f16(
      const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
  
      const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
@@ -1302,7 +1306,7 @@ index 749c33327..10bad8c55 100644
      const half2 * V_h2 = V_is_K_view ? K_h2 : (const half2 *) (V + (s23*sequence + s22*z_KV));
      // wip/adaptive-kv-stream-comparison: the stage bases take the SAME (sequence, head) rebase
      // the native bases do (empty on every launch with no ring, i.e. the whole default set).
-@@ -2961,6 +3036,7 @@ static __global__ void flash_attn_ext_f16(
+@@ -2961,6 +3040,7 @@ static __global__ void flash_attn_ext_f16(
      const fattn_kv_native_t kv_native = {
          kv_native_K ? K + (s13*sequence + s12*z_KV) : nullptr,
          kv_native_V ? V + (s23*sequence + s22*z_KV) : nullptr,
@@ -1310,7 +1314,7 @@ index 749c33327..10bad8c55 100644
          kv_native_K, kv_native_V,
          kv_stage_blk.K, kv_stage_blk.V, kv_stage_blk.n_rows,
      };
-@@ -2977,25 +3053,18 @@ static __global__ void flash_attn_ext_f16(
+@@ -2977,25 +3057,18 @@ static __global__ void flash_attn_ext_f16(
  
      if (use_sparse) {
          kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
@@ -1337,7 +1341,7 @@ index 749c33327..10bad8c55 100644
      GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale, kq_blocks_ptr,
          max_bias, m0, m1, n_head_log2, logit_softcap,
          ne00, ne01, ne02, ne03,
-@@ -3004,7 +3073,7 @@ static __global__ void flash_attn_ext_f16(
+@@ -3004,7 +3077,7 @@ static __global__ void flash_attn_ext_f16(
                s11,  s12,  s13,
                s21,  s22,  s23,
                ne31, ne32, ne33,
@@ -1648,7 +1652,7 @@ index 5cc702005..19925c7ff 100644
      if (Q->ne[1] <= 8) {
          // Speculative verify batches (n_q = n_draft+1 <= 8) must produce the same
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 295dbd839..ac78884f8 100644
+index 10f40f83f..658f983af 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -152,7 +152,10 @@ void ggml_cuda_flash_attn_ext_compact_mask(
@@ -1778,15 +1782,7 @@ index 295dbd839..ac78884f8 100644
      // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask
      // has a head dimension, or if the KV cache is not padded,
      bool gqa_opt_applies = gqa_ratio >= 2 && ggml_cuda_flash_attn_ext_has_mask(dst) && (mask == nullptr || mask->ne[2] == 1) &&
-@@ -954,7 +976,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
- 
-     // without a bias only the MMA kernel reads K/V through kv_rows
-     if (kv_rows) {
--        return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask && Q->ne[0] != 40 && Q->ne[0] != 72 ?
-         // The rows form is a compacted per-mask-column cell list, which only the MMA kernel's tile
-         // loader follows (flash_attn_ext_f16_load_tile_rows).  On AMD that kernel exists for MFMA
-         // (CDNA) and WMMA (RDNA3/3.5/4), but every one of its AMD instances is compiled out unless
-@@ -1002,7 +1023,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1011,7 +1033,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          return BEST_FATTN_KERNEL_MMA_F16;
      }
  
@@ -1802,7 +1798,7 @@ index 295dbd839..ac78884f8 100644
      int gqa_ratio_eff = 1;
      while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
          gqa_ratio_eff *= 2;
-@@ -1012,10 +1040,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1021,10 +1050,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
  
      if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
@@ -1815,7 +1811,7 @@ index 295dbd839..ac78884f8 100644
              return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
          }
          return BEST_FATTN_KERNEL_MMA_F16;
-@@ -1028,23 +1056,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1037,23 +1066,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  
      // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
      if (amd_mfma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
@@ -1843,7 +1839,7 @@ index 295dbd839..ac78884f8 100644
      // Extended 2026-08-28/29 to heads beyond 128 behind per-arch caps (RDNA4 576, RDNA3_0 256, RDNA3_5 320);
      // upstream's 2026-09-11 gfx1201 FA tuning (16378d93f) supplies the head>128 batch threshold (16)
      // and the head-256 config cases; the per-arch cap and softcap guard are kept on top.
-@@ -1089,26 +1115,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1098,36 +1125,33 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      // Whole decode/verify band (n_q = 1 included) on WMMA with the folded GQA group, default on.
      // GGML_CUDA_FA_WMMA_256=0 / GGML_CUDA_FA_WMMA_MAX_HEAD stay the escape hatches, so they must
      // disable this exactly like the generic head>128 WMMA band below.
@@ -1851,6 +1847,12 @@ index 295dbd839..ac78884f8 100644
          return BEST_FATTN_KERNEL_MMA_F16;
      }
  
+-    // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
+-    // The WMMA kernel is still much faster than the tile kernel for this case:
+-    if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
+-        return BEST_FATTN_KERNEL_MMA_F16;
+-    }
+-
 -    // If there are no tensor cores available, use the generic tile kernel:
 -    if (can_use_vector_kernel) {
 -        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
@@ -1874,7 +1876,22 @@ index 295dbd839..ac78884f8 100644
              return BEST_FATTN_KERNEL_MMA_F16;
          }
      }
-@@ -1162,6 +1180,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
++    // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
++    // The WMMA kernel is still much faster than the tile kernel for this case (upstream #32930): the
++    // wide (ncols1 = 64, ncols2 = 1) launch, which `get_ncols2` already picks here because a mask-less
++    // op has no GQA optimisation (use_gqa_opt = false -> ncols2 = 1).
++    // `wmma_256` keeps the delivery's documented escape hatch (`GGML_CUDA_FA_WMMA_256=0` disables every
++    // WMMA dispatch); `n_q >= 128` keeps this out of the decode/verify band the rule above protects, so
++    // the greedy-purity invariant is untouched.
++    if (wmma_256 && amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
++        return BEST_FATTN_KERNEL_MMA_F16;
++    }
++
+     // If there are no tensor cores available, the generic tile kernel is used.
+     //
+     // The former VEC fallback here (upstream: VEC for n_q == 1 with no GQA opt, and for
+@@ -1177,6 +1201,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
              // which stages BOTH operands through the classic conversion -- so the scratch is
              // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
              // dispatch's GGML_CUDA_FA_<T>_<T> guards test.
@@ -1898,7 +1915,7 @@ index 5d6fd32bc..064178fd6 100644
      if (ptr == nullptr || size == 0) {
          return;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index fee60b945..5b4aad032 100644
+index fee60b945..56c06ae65 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -1,6 +1,7 @@
@@ -2826,10 +2843,17 @@ index fee60b945..5b4aad032 100644
      const int outs[] = { cpy_idx, k - 1 };
      if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs, 2)) {
          return 0;
-@@ -2699,14 +3118,19 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
+@@ -2699,14 +3118,29 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
      // and cur at a token right before it writes dst there, so dst may be either of them in place when one thread has
      // the whole sequence; any other overlap is rejected
      const bool cur_in_place = cur->data == dst->data;
++    // one thread runs the whole sequence of a channel, so it reads all its inputs before it writes any output
++    const bool one_run      = cur_in_place || Ts <= 8;
++    // with the recurrent states read in place from the cache, past is the cell itself: a thread reads the K - 1 past
++    // values of its channel into registers before it stores the new ones at the same addresses, so the exact alias is
++    // safe when one thread has the whole sequence
++    const bool past_is_cell = one_run && kw == 1 && past->data == cell->data &&
++        past->nb[1] == (size_t) ch_s*sizeof(float) && past->nb[2] == (size_t) seq_s*sizeof(float);
 +    if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
 +        (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
 +        ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
@@ -2837,6 +2861,9 @@ index fee60b945..5b4aad032 100644
      }
      for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
          for (const ggml_tensor * src : { past, w, dyn }) {
++            if (t == cell && src == past && past_is_cell) {
++                continue;
++            }
 +            if (src && ggml_cuda_tensors_overlap(t, src)) {
                  return 0;
              }
@@ -2846,7 +2873,16 @@ index fee60b945..5b4aad032 100644
          return 0;
      }
  
-@@ -2735,6 +3159,14 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
+@@ -2726,7 +3160,7 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
+     args.state_ch_s   = ch_s;
+     args.state_seq_s  = seq_s;
+     args.kw           = kw;
+-    args.run          = cur_in_place || Ts <= 8 ? Ts : 1;
++    args.run          = one_run ? Ts : 1;
+     args.C            = C;
+     args.K            = K;
+     args.Ts           = Ts;
+@@ -2735,6 +3169,14 @@ static int ggml_cuda_try_fuse_loop_ctrl_msg_view(ggml_backend_cuda_context * cud
      args.bias         = ggml_get_op_params_f32(sc, 1);
  
      ggml_cuda_op_short_conv(*cuda_ctx, args);
@@ -2861,7 +2897,7 @@ index fee60b945..5b4aad032 100644
  static void fill_pad_trace(int64_t nf, int64_t ne0, int64_t ne1) {
      static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
      if (!on) {
-@@ -2778,6 +3210,8 @@ static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggm
+@@ -2778,6 +3220,8 @@ static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggm
          return 0;
      }
      // independent: the pad reads nothing the fill writes, and the two outputs are apart
@@ -2870,7 +2906,7 @@ index fee60b945..5b4aad032 100644
          return 0;
      }
  
-@@ -2788,17 +3222,23 @@ static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggm
+@@ -2788,17 +3232,23 @@ static int ggml_cuda_try_fuse_fill_pad(ggml_backend_cuda_context * cuda_ctx, ggm
  
  static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
      switch (cgraph->nodes[i]->op) {
@@ -2894,7 +2930,7 @@ index fee60b945..5b4aad032 100644
          case GGML_OP_FILL:
              return ggml_cuda_try_fuse_fill_pad(cuda_ctx, cgraph, i);
          default:
-@@ -2949,6 +3389,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2949,6 +3399,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          GGML_ABORT("GDN norm %s was skipped but its gate node was never reached", cuda_ctx->gdn_norm_pending->name);
      }
      // ahead of every other matcher, so the skip and the gate decide on the same nodes
@@ -2903,10 +2939,10 @@ index fee60b945..5b4aad032 100644
      }
      ggml_cuda_gdn_norm_gate_census_decline(cuda_ctx, cgraph, i);   // census only, and only with the SILU switch off
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 9fd34286a..f65e2ef50 100644
+index f717e837f..ddf3b09c4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -50,6 +50,7 @@
+@@ -51,6 +51,7 @@
  #include "ggml-cuda/ggml-cuda-gdn-arms.cuh"   // the GDN family's SSM fusion arms (patch-restructure T4: H-1)
  #include "ggml-cuda/tq.cuh"
  #include "ggml-cuda/mmvq-wmma.cuh"
@@ -2914,7 +2950,7 @@ index 9fd34286a..f65e2ef50 100644
  #include "ggml-cuda/mmf32.cuh"
  #include "ggml-cuda/norm.cuh"
  #include "ggml-cuda/norm-gated.cuh"
-@@ -83,6 +84,9 @@
+@@ -84,6 +85,9 @@
  #include "ggml-cuda/set.cuh"
  #include "ggml-cuda/set-rows.cuh"
  #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -2924,7 +2960,7 @@ index 9fd34286a..f65e2ef50 100644
  #include "ggml-cuda/solve_tri.cuh"
  #include "ggml-cuda/tri.cuh"
  #include "ggml-cuda/cumsum.cuh"
-@@ -305,6 +309,20 @@ static bool ggml_cuda_min_free_refuses(size_t size, int device) {
+@@ -306,6 +310,20 @@ static bool ggml_cuda_min_free_refuses(size_t size, int device) {
                        "this point still run.)\n",
                        __func__, size / 1024.0 / 1024.0, device, f / 1024.0 / 1024.0, floor_mib);
      }
@@ -2945,7 +2981,7 @@ index 9fd34286a..f65e2ef50 100644
  static void ggml_cuda_low_free_warn(int device, size_t size, size_t free_b, size_t total_b) {
      static const long long low_mib = [] {
          const char * env = getenv("GGML_CUDA_LOW_FREE_MIB");
-@@ -372,25 +390,41 @@ static std::atomic<size_t> g_free_min[GGML_CUDA_MAX_DEVICES];
+@@ -373,25 +391,41 @@ static std::atomic<size_t> g_free_min[GGML_CUDA_MAX_DEVICES];
  static std::atomic<bool>   g_free_min_set[GGML_CUDA_MAX_DEVICES];
  
  size_t ggml_cuda_free_min_bytes(int device) {
@@ -2987,7 +3023,7 @@ index 9fd34286a..f65e2ef50 100644
  static void ggml_cuda_outside_fail_note(int device, size_t size) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || size < ((size_t) 1 << 20)) {
          return;
-@@ -398,6 +432,7 @@ static void ggml_cuda_outside_fail_note(int device, size_t size) {
+@@ -399,6 +433,7 @@ static void ggml_cuda_outside_fail_note(int device, size_t size) {
      if (!ggml_cuda_slab_active(device)) {
          return;
      }
@@ -2995,7 +3031,7 @@ index 9fd34286a..f65e2ef50 100644
      while (size > prev && !g_outside_fail_max[device].compare_exchange_weak(prev, size, std::memory_order_relaxed)) {
      }
  }
-@@ -406,12 +441,17 @@ static void ggml_cuda_outside_alloc_note(int device, size_t size) {
+@@ -407,12 +442,17 @@ static void ggml_cuda_outside_alloc_note(int device, size_t size) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || size < ((size_t) 1 << 20)) {
          return;
      }
@@ -3013,7 +3049,7 @@ index 9fd34286a..f65e2ef50 100644
          return cudaErrorMemoryAllocation;
      }
      cudaError_t err;
-@@ -475,6 +515,9 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+@@ -476,6 +516,9 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
              GGML_LOG_WARN("%s: %.2f MiB allocation failed on device %d; shrank the MoE arena and retrying\n",
                            __func__, size / 1024.0 / 1024.0, device);
              err = cudaMalloc(ptr, size);
@@ -3023,7 +3059,7 @@ index 9fd34286a..f65e2ef50 100644
              (void) cudaGetLastError();
          }
          if (err != cudaSuccess) {
-@@ -946,6 +989,10 @@ static int64_t g_pool_us = 0, g_pool_n = 0, g_pool_free_us = 0, g_pool_free_n =
+@@ -947,6 +990,10 @@ static int64_t g_pool_us = 0, g_pool_n = 0, g_pool_free_us = 0, g_pool_free_n =
  
  static std::atomic<uint64_t> g_cuda_graph_mem_gen[GGML_CUDA_MAX_DEVICES];
  
@@ -3034,7 +3070,7 @@ index 9fd34286a..f65e2ef50 100644
  void ggml_cuda_graph_mem_freed(int device) {
      g_cuda_graph_mem_gen[device]++;
  }
-@@ -980,23 +1027,42 @@ static bool ggml_cuda_graph_capture_active();
+@@ -981,23 +1028,42 @@ static bool ggml_cuda_graph_capture_active();
  // one of the outside-slab consumers the slab headroom pays for.  Diagnostic only (GGML_CUDA_SLAB_STATS).
  static std::atomic<size_t> g_pool_mapped[GGML_CUDA_MAX_DEVICES];
  
@@ -3077,7 +3113,7 @@ index 9fd34286a..f65e2ef50 100644
  void ggml_cuda_pool_wide_refused_reset(int device) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
          return;
-@@ -1032,6 +1098,335 @@ static size_t ggml_cuda_pool_wide_min_bytes() {
+@@ -1033,6 +1099,335 @@ static size_t ggml_cuda_pool_wide_min_bytes() {
      return v;
  }
  
@@ -3413,7 +3449,7 @@ index 9fd34286a..f65e2ef50 100644
  
  // pool with virtual memory
  #if defined(GGML_USE_VMM)
-@@ -1325,6 +1720,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -1326,6 +1721,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
          // wip/flash-next-prefill: a wide-band block was never part of the bump stack, so it must be
          // recognised BEFORE `pool_used` moves -- the same rule `ggml_cuda_pool_leg::free` follows.
          for (int i = 0; i < n_wide; i++) {
@@ -3423,7 +3459,7 @@ index 9fd34286a..f65e2ef50 100644
              const size_t size_b = wide_blocks[i].size;
              const size_t gen    = wide_blocks[i].gen;
              n_wide--;
-@@ -1566,6 +1964,10 @@ static std::mutex ggml_cuda_lock;
+@@ -1567,6 +1965,10 @@ static std::mutex ggml_cuda_lock;
  static std::condition_variable ggml_cuda_lock_cv;
  static std::atomic<int> ggml_cuda_lock_counter;
  
@@ -3434,7 +3470,7 @@ index 9fd34286a..f65e2ef50 100644
  static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
  
  ggml_backend_cuda_context::~ggml_backend_cuda_context() {
-@@ -6539,6 +6941,9 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
+@@ -6540,6 +6942,9 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
                  }
              }
              for (int p = 0; p < n && w > 0; ++p) {
@@ -3444,7 +3480,7 @@ index 9fd34286a..f65e2ef50 100644
                  CUDA_CHECK(cudaMemcpyPeerAsync(ctmp2(p) + slot(i, p), cdev(p), cbuf(i), cdev(i), (size_t) w * esz, s));
              }
              CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_recv[i], s));
-@@ -8523,15 +8928,36 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+@@ -8524,15 +8929,36 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
          return false;
      }
  
@@ -3481,7 +3517,25 @@ index 9fd34286a..f65e2ef50 100644
      if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
          return false;
      }
-@@ -8914,8 +9340,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -8621,7 +9047,7 @@ bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor *
+     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
+     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
+     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
+-    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, cc)) {
++    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
+         return false;
+     }
+     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
+@@ -8658,7 +9084,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+     }
+     // the few-row MMQ takes the shape before every MMVQ/MMQ arm below, and it reads src1 itself: a fold that
+     // elides src1's producer (`ggml_cuda_mul_mat_q_swiglu_dense_try_fuse`) would leave that tensor unwritten.
+-    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc)) {
++    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc)) {
+         return false;
+     }
+     bool use_mmvq = ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+@@ -8915,8 +9341,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
      const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
      const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
  
@@ -3490,8 +3544,8 @@ index 9fd34286a..f65e2ef50 100644
      // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4. Not in the expert cache's
      // redirected re-entry (src0 is the arena copy, buffer == nullptr): its ids may be cache slots, and the kernels index
      // the scale by the ids they read, so there the caller's ggml_cuda_op_mul_mat_scale applies it with the raw ids.
-@@ -8934,20 +9358,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
-         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, cc);
+@@ -8935,20 +9359,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
  
          static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
 -        if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
@@ -3512,7 +3566,7 @@ index 9fd34286a..f65e2ef50 100644
              const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
              if (ne2 <= mmvq_mmid_max) {
                  // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
-@@ -8955,9 +9371,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -8956,9 +9372,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
                  ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                  return fold;
              }
@@ -3526,7 +3580,7 @@ index 9fd34286a..f65e2ef50 100644
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                  return false;
              }
-@@ -11268,6 +11688,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
+@@ -11274,6 +11694,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
      }
  }
  
@@ -4668,6 +4722,17 @@ index 9fd34286a..f65e2ef50 100644
  
  
  static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight);
+@@ -12165,10 +13720,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return ggml_cuda_indexer_score_supported(dev_ctx->device, op);
+         case GGML_OP_INDEXER_FILL:
+             return ggml_cuda_indexer_fill_supported(dev_ctx->device, op);
+-        case GGML_OP_CROSS_ENTROPY_LOSS:
+-        case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+-        case GGML_OP_OPT_STEP_ADAMW:
+-        case GGML_OP_OPT_STEP_SGD:
+         case GGML_OP_FILL:
+         case GGML_OP_CUMSUM:
+         case GGML_OP_TRI:
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 index 206da7d36..405dc351e 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
@@ -4701,7 +4766,7 @@ index 206da7d36..405dc351e 100644
      mmb_arch_cfg c;   // the gfx1151 / pre-S11 values for every field
      if (GGML_CUDA_CC_IS_RDNA4(cc)) {
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index b0aa4006f..1ae7885a3 100644
+index 5e0b2bff1..31a7395e3 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
 @@ -1669,6 +1669,7 @@ static_assert(mmq_rdna3_5_id_get_J(GGML_TYPE_Q4_0,  16) ==   0);
@@ -4818,10 +4883,20 @@ index 128f010bb..c1fb758e4 100644
          cur = nxt; s = sn;
      }
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index f7828ad01..95e1ab382 100644
+index b59f989d5..4f98ff846 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -791,11 +791,9 @@ static __global__ void mul_mat_vec_q(
+@@ -510,7 +510,8 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ 
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false, bool small_m = false) {
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+-        // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
++        // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token
++        // (upstream #25479).  No RDNA table reaches this branch.
+         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
+             return 2;
+         }
+@@ -797,11 +798,9 @@ static __global__ void mul_mat_vec_q(
  
      constexpr int qk  = ggml_cuda_type_traits<type>::qk;
      constexpr int qi  = ggml_cuda_type_traits<type>::qi;
@@ -4833,7 +4908,7 @@ index f7828ad01..95e1ab382 100644
      constexpr int rows_per_cuda_block = calc_rows_per_block_override(rows_per_block, type, ncols_dst, table_id, small_k, nwarps);
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
  
-@@ -804,15 +802,7 @@ static __global__ void mul_mat_vec_q(
+@@ -810,15 +809,7 @@ static __global__ void mul_mat_vec_q(
      const     int tid = warp_size*threadIdx.y + threadIdx.x;
      const     int row0 = rows_per_cuda_block*blockIdx.x;
      const     int blocks_per_row_x = ncols_x / qk;
@@ -4849,7 +4924,7 @@ index f7828ad01..95e1ab382 100644
      const uint32_t channel_dst = blockIdx.y;
  
      uint32_t channel_x;
-@@ -820,7 +810,6 @@ static __global__ void mul_mat_vec_q(
+@@ -826,7 +817,6 @@ static __global__ void mul_mat_vec_q(
      uint32_t sample_dst;
  
      ggml_cuda_pdl_sync();
@@ -4857,7 +4932,7 @@ index f7828ad01..95e1ab382 100644
      channel_x  = ncols_dst == 1 && ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
      channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
      sample_dst = blockIdx.z;
-@@ -851,7 +840,6 @@ static __global__ void mul_mat_vec_q(
+@@ -857,7 +847,6 @@ static __global__ void mul_mat_vec_q(
          use_gate      = fusion.gate      != nullptr;
          use_bias      = fusion.x_bias    != nullptr;
          use_gate_bias = fusion.gate_bias != nullptr && use_gate;
@@ -4865,7 +4940,7 @@ index f7828ad01..95e1ab382 100644
          vgate         = fusion.gate;
          x_bias        = (const float *) fusion.x_bias;
          gate_bias     = (const float *) fusion.gate_bias;
-@@ -905,16 +893,10 @@ static __global__ void mul_mat_vec_q(
+@@ -911,16 +900,10 @@ static __global__ void mul_mat_vec_q(
                      gate_biases[j] = gate_bias[j * stride_col_dst + threadIdx.x];
                  }
              }
@@ -4883,7 +4958,7 @@ index f7828ad01..95e1ab382 100644
                  gate_scales = gate_scale[ids ? channel_x : 0];
              }
          }
-@@ -927,7 +909,6 @@ static __global__ void mul_mat_vec_q(
+@@ -933,7 +916,6 @@ static __global__ void mul_mat_vec_q(
      const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
      const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
  
@@ -4891,7 +4966,7 @@ index f7828ad01..95e1ab382 100644
      // split (token, row, kblock) items across the thread groups: the plain K-split
      // loop leaves most groups idle on short-K decode GEMMs (MoE down K=512, router
      // K=2048, qkv K=8192), wasting ~3/4 of the issue slots on RDNA4
-@@ -942,33 +923,14 @@ static __global__ void mul_mat_vec_q(
+@@ -948,33 +930,14 @@ static __global__ void mul_mat_vec_q(
  
          const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
  
@@ -4927,7 +5002,7 @@ index f7828ad01..95e1ab382 100644
      }
  
      // cross-warp combine: each warp reduces its own lanes first (deterministic
-@@ -978,40 +940,24 @@ static __global__ void mul_mat_vec_q(
+@@ -984,39 +947,24 @@ static __global__ void mul_mat_vec_q(
      __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block];
      [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block];
  
@@ -4939,7 +5014,7 @@ index f7828ad01..95e1ab382 100644
 -                tmp[j][i] += vec_dot_q_cuda(
 -                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
                  // upstream ec3dac264: row 0's sum is consumed by lane 0 only, rows > 0 by their own lane
-                 tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
++                tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
                  if constexpr (has_fusion) {
                      if (use_gate) {
 -                        tmp_gate[j][i] += vec_dot_q_cuda(
@@ -4972,7 +5047,7 @@ index f7828ad01..95e1ab382 100644
                          if constexpr (has_fusion) {
                              if (use_gate) {
                                  tmp_shared_gate[threadIdx.y-1][j][i] = tmp_gate[j][i];
-@@ -1036,33 +982,21 @@ static __global__ void mul_mat_vec_q(
+@@ -1041,33 +989,21 @@ static __global__ void mul_mat_vec_q(
          for (int i = 0; i < rows_per_cuda_block; ++i) {
  #pragma unroll
              for (int l = 0; l < nwarps-1; ++l) {
@@ -5007,7 +5082,7 @@ index f7828ad01..95e1ab382 100644
                      result_val += x_biases[j];
                      if (use_gate) {
                          float gate_value = tmp_gate[j][i];
-@@ -1070,27 +1004,13 @@ static __global__ void mul_mat_vec_q(
+@@ -1075,27 +1011,13 @@ static __global__ void mul_mat_vec_q(
                              gate_value *= gate_scales;
                          }
                          gate_value += gate_biases[j];
@@ -5037,7 +5112,7 @@ index f7828ad01..95e1ab382 100644
                              switch (active_glu) {
                                  case GGML_GLU_OP_SWIGLU:
                                      result_val *= ggml_cuda_op_silu_single(gate_value);
-@@ -1111,7 +1031,6 @@ static __global__ void mul_mat_vec_q(
+@@ -1116,7 +1038,6 @@ static __global__ void mul_mat_vec_q(
                          }
                      }
                  }
@@ -5045,7 +5120,7 @@ index f7828ad01..95e1ab382 100644
              }
              if (use_conv_input) {
                  // interleaved conv input: [state0, state1, ..., state_{cs-2}, result] per
-@@ -1132,7 +1051,6 @@ static __global__ void mul_mat_vec_q(
+@@ -1137,7 +1058,6 @@ static __global__ void mul_mat_vec_q(
      }
  
      if constexpr (!has_fusion) {
@@ -5053,6 +5128,24 @@ index f7828ad01..95e1ab382 100644
          GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, use_dst_gate, use_conv_input, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate, dst_gate, conv_input, conv_states, conv_kernel_size);
      }
      if constexpr (type != GGML_TYPE_NVFP4) {
+@@ -3625,7 +3545,7 @@ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const g
+     if (W->type == GGML_TYPE_Q8_0) {
+         // the plain merged MUL_MAT's mmvq launch: decode, and the verify band unless GGML_CUDA_FUSE_GATE_BETA_VERIFY=0;
+         // a batch the few-row MMQ would take is not that launch
+-        if (!(T == 1 || (fuse_verify && T <= MMVQ_MAX_BATCH_SIZE)) || ggml_cuda_should_use_mmq_few(W, y, nullptr, cc) ||
++        if (!(T == 1 || (fuse_verify && T <= MMVQ_MAX_BATCH_SIZE)) || ggml_cuda_should_use_mmq_few(W, y, nullptr, ba, cc) ||
+                 !ggml_cuda_should_use_mmvq(W->type, cc, T)) {
+             return 0;
+         }
+@@ -3851,7 +3771,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool
+     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat or ggml_cuda_mul_mat_id: the fold
+     // elides a src1 producer (the GLU / gate / pair) that only the MMVQ kernel it was matched for would consume
+     // in-kernel, and the few-row kernel reads that tensor from memory instead.
+-    if (ggml_cuda_should_use_mmq_few(src0, src1, tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, cc)) {
++    if (ggml_cuda_should_use_mmq_few(src0, src1, tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, tensor, cc)) {
+         return false;
+     }
+ 
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 index 0ccdb6960..d30e6e36b 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
@@ -5179,10 +5272,10 @@ index c51228dbc..8db3fc41f 100644
          LLAMA_LAZY_MODE_ON    = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
          LLAMA_LAZY_MODE_MLOCK = 3, // like ON, and every marked table is populated and pinned in the
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index f05b9591e..887731ad0 100644
+index 4c0f91bbe..910cb8e01 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -1597,6 +1597,8 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+@@ -1605,6 +1605,8 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
          // at the params level in llama-model.cpp, not here, so the arch itself stays allowed.  The
          // MTP draft head (`gemma4-assistant`) is a single layer pinned to rotation 0 while it reads
          // the target's rotating KV caches, so its meta ratio check asserts; reject it explicitly so
@@ -5223,7 +5316,7 @@ index 18e0c299b..28232a4a2 100644
 +    return n_rollback;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 267661407..913bb2807 100644
+index 1859f4133..e91770858 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,5 +1,7 @@
@@ -5321,7 +5414,15 @@ index 267661407..913bb2807 100644
      // Delta-net rollback keeps ONE state and the inputs of the last ubatch; the gdn op replays the kept
      // tokens before the new ones.  That is the delivery's only rollback engine (campaign TODO #401,
      // measured on the delivery's own shapes: 4.5x less recurrent state than the snapshot engine it
-@@ -1253,6 +1319,9 @@ llama_context::llama_context(
+@@ -810,7 +876,6 @@ llama_context::llama_context(
+     cparams.op_offload     = params.op_offload;
+     cparams.kv_unified     = params.kv_unified;
+     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+-
+     // the Hy4 flash pools gather their members from a single KV stream
+     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
+         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
+@@ -1255,6 +1320,9 @@ llama_context::llama_context(
  
  llama_context::~llama_context() {
      // give the Meta view-slot pair back: the pair belongs to the BUFFER, so a later context may reuse it
@@ -5331,7 +5432,7 @@ index 267661407..913bb2807 100644
      for (auto & be : state_pipe_evs) {
          for (ggml_backend_event_t ev : be.second) {
              if (ev != nullptr) {
-@@ -1574,6 +1643,8 @@ void llama_context::sched_reserve() {
+@@ -1576,6 +1644,8 @@ void llama_context::sched_reserve() {
  
      // a reserve builds, allocates AND resolves a graph, so it must run under THIS context's view slot: the
      // reserve can happen with no alt-state change, i.e. without going through sched_alt_select()
@@ -5340,7 +5441,7 @@ index 267661407..913bb2807 100644
      sched_need_reserve = false;
  
      LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
-@@ -4566,6 +4637,8 @@ ggml_status llama_context::graph_compute(
+@@ -4636,6 +4706,8 @@ ggml_status llama_context::graph_compute(
      // resolving a graph reads the Meta backend's per-view-slot state, so bind on this path too: it is the one
      // choke point every resolve goes through, including the ones that do not pass sched_alt_select() (the KV
      // cache's own cache-compute graph).  Same thread-local store, same reason as in sched_alt_select().
@@ -5349,7 +5450,7 @@ index 267661407..913bb2807 100644
      int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
-@@ -4603,6 +4676,12 @@ ggml_status llama_context::graph_compute(
+@@ -4673,6 +4745,12 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -5362,11 +5463,20 @@ index 267661407..913bb2807 100644
      return lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph);
      // (re-base 261130, upstream 5bacb7c86 adds an LLM_ARCH_INKLING2_LOOP early-out and the per-pass
      // expert-ids copy to the body above -- that body is upstream's per-node staging, which this fork
+@@ -7171,6 +7249,8 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
+ 
+ void llama_set_embeddings_nextn_from(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
+     ctx->set_embeddings_nextn_from(seq_id, pos);
++}
++
+ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
+     ctx->synchronize();
+ 
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 7fc1f54fc..ba6bee804 100644
+index 568f6d699..2b589a703 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -421,6 +421,18 @@ private:
+@@ -425,6 +425,18 @@ private:
      // `LLAMA_META_VIEW_SLOT_ROLE=1` is the BUG-REPRODUCTION arm (a diagnostic, never a configuration): it posts
      // the pre-fix role-derived slot (`alt ? 1 : 0`), which makes a target and its draft share one pair again, so
      // a gate can prove its own arm is not vacuous without holding a pre-fix build (`scripts/gate-meta-slot.sh`).
@@ -5386,7 +5496,7 @@ index 7fc1f54fc..ba6bee804 100644
  
      // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 8492fc07c..b3c6a00c1 100644
+index 0065790d4..aa04f32c5 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
 @@ -14,6 +14,9 @@ struct llama_cparams {
@@ -5517,7 +5627,7 @@ index 3a5f7c48f..2aec838f8 100644
      // densely, so pooling it would only make its reads leave VRAM.
      bool kv_pool;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 5efb0ef4f..9d6ee9128 100644
+index ca088f82e..343aa2e5c 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -1830,8 +1830,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
@@ -5658,10 +5768,10 @@ index 5efb0ef4f..9d6ee9128 100644
                  }
              }
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 4e7cf35c3..3d034e1c0 100644
+index 5c29586c7..f525df05d 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2028,12 +2028,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2033,12 +2033,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
      }
  
@@ -5674,7 +5784,7 @@ index 4e7cf35c3..3d034e1c0 100644
      // The layer split divides the placement units: the layers that carry their own weights, then the
      // output layer.  For every model that visits each layer once these ARE the cache slots (`n_layer_all`),
      // so nothing moves.  A model that repeats a set of layers over SHARED weights has more cache slots than
-@@ -2048,28 +2042,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2053,28 +2047,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const int i_gpu_start = std::max(n_layer_place + 1 - n_gpu_layers, 0);
      const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_place + 1);
      // resolve one placement unit: a layer that carries weights, or `n_layer_place` for the output layer
@@ -5705,7 +5815,7 @@ index 4e7cf35c3..3d034e1c0 100644
      // assign the input layer.  Default: the upstream host placement.  On a discrete multi-GPU box
      // the input embedding then lives in host memory and the scheduler peels a CPU split off every
      // graph; the 0029 single-thread heuristic keeps that split from spinning the OpenMP pool, and
-@@ -2090,7 +2080,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2095,7 +2085,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      // placement unit whose weights it reads (see `layer_weights()`)
      pimpl->dev_layer.resize(n_layer_all);
      for (int il = 0; il < n_layer_all; ++il) {
@@ -5713,7 +5823,7 @@ index 4e7cf35c3..3d034e1c0 100644
          const int ip = llama_layer_weights_placement() ? layer_weights(il) : il;
          pimpl->dev_layer[il] = dev_place[ip];
          if (ip != il) {
-@@ -2100,7 +2089,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2105,7 +2094,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      // assign the output layer
@@ -5721,7 +5831,7 @@ index 4e7cf35c3..3d034e1c0 100644
      pimpl->dev_output = dev_place[n_layer_place];
  
      // issue #439: record WHERE the weights land, before the `-lme` plan runs.  The plan's memory-fit
-@@ -2248,7 +2236,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2253,7 +2241,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
          std::vector<ggml_backend_buffer_ptr> bufs;
  
@@ -5729,7 +5839,7 @@ index 4e7cf35c3..3d034e1c0 100644
          // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing.
          // a resident context (explicit `--lazy-mode off` under a mapped load) must NOT be turned into
          // a host-pointer buffer over the mapping -- that is the whole point of `off` -- so it takes
-@@ -2256,7 +2243,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2261,7 +2248,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
          const bool is_resident    = ctx_key.resident;
  
@@ -5737,7 +5847,7 @@ index 4e7cf35c3..3d034e1c0 100644
          // wip/host-expert-master-drop (TODO #55): a POOL-BACKED host expert master keeps its tensors in
          // the read-only model mapping instead of a full pinned allocation (`--host-experts pool`).  The
          // mapping is the source of truth (page cache / GGUF on disk, reclaimable), the bounded pinned
-@@ -2266,6 +2252,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2271,6 +2257,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          const bool host_master_mapped = ml.host_expert_master_mapped() && !ml.no_alloc && dev != nullptr && buft != nullptr &&
              buft == ggml_backend_dev_moe_host_master_buft(dev);
  
@@ -5745,7 +5855,7 @@ index 4e7cf35c3..3d034e1c0 100644
              const size_t max_size = ggml_get_max_tensor_size(ctx);
  
              for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
-@@ -2296,6 +2283,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2301,6 +2288,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                  throw std::runtime_error(format("host expert master: no mapped range covers the %s expert tensors",
                                                  ggml_backend_buft_name(buft)));
              }
@@ -5753,7 +5863,7 @@ index 4e7cf35c3..3d034e1c0 100644
              GGML_ASSERT(!ml.no_alloc);
              const size_t max_size = ggml_get_max_tensor_size(ctx);
  
-@@ -2374,7 +2362,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2379,7 +2367,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      if (llama_supports_gpu_offload()) {
@@ -5761,7 +5871,7 @@ index 4e7cf35c3..3d034e1c0 100644
          // the report counts placement units, so a 24-block model that repeats 12 of them reads 25/25 rather
          // than 49/49 over cache slots that carry no weights of their own (issue #420)
          const int n_gpu = std::min(n_gpu_layers, n_layer_place);
-@@ -2386,8 +2373,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2391,8 +2378,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
          LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
  
@@ -5770,7 +5880,7 @@ index 4e7cf35c3..3d034e1c0 100644
          const int max_backend_supported_layers = n_layer_place + 1;
          const int max_offloadable_layers       = n_layer_place + 1;
  
-@@ -4049,7 +4034,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -4057,7 +4042,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              std::max((uint32_t) 1, cparams.n_seq_max),
                              cparams.n_seq_max,
                              cparams.n_rs_seq,
@@ -5779,7 +5889,7 @@ index 4e7cf35c3..3d034e1c0 100644
                              nullptr);
                  } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
                      // The main difference between hybrid architectures is the
-@@ -4124,6 +4109,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -4132,6 +4117,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                              /* n_seq_max         */ cparams.n_seq_max,
                              /* n_rs_seq          */ cparams.n_rs_seq,
@@ -5788,10 +5898,10 @@ index 4e7cf35c3..3d034e1c0 100644
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 6494e964a..2c5535243 100644
+index fb8a70998..f6ee28282 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -2633,6 +2633,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -2616,6 +2616,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
      ggml_tensor * top_k_kv = nullptr;
      if (qsa_sparse && mctx_cur->has_kv_pool()) {
@@ -5799,7 +5909,7 @@ index 6494e964a..2c5535243 100644
          if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
              top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
              ggml_build_forward_expand(gf, top_k_kv);
-@@ -2827,6 +2828,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -2810,6 +2811,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
          // enabled draft + 1), so the effective band is at least that wide; it is 1 without
          // speculation, which leaves the plain QSA_DECODE_BAND in charge.
@@ -5807,7 +5917,7 @@ index 6494e964a..2c5535243 100644
          if (shortcut && n_kv <= width) {
              build_qsa_store_k(mctx_hyb, cur, il);
          } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
-@@ -3468,9 +3470,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -3456,9 +3458,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
@@ -5941,7 +6051,7 @@ index 8c8d9ade5..6bf4743b0 100644
      fprintf(stderr, "\n%s: total failures = %d\n", n_fail ? "FAIL" : "PASS", n_fail);
      return n_fail ? 2 : 0;
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 62cc57551..77a69cc2c 100644
+index f43490ee2..86102e102 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -34,6 +34,7 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -6037,10 +6147,10 @@ index 62cc57551..77a69cc2c 100644
  | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
  | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index 18564b6e4..5d5569869 100644
+index af3ecd6cd..5230305ef 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
-@@ -1485,6 +1485,302 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
+@@ -1486,6 +1486,302 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
      return process_mtmd_prompt(mctx, prompt, files, init_opt);
  }
  
@@ -6343,18 +6453,11 @@ index 18564b6e4..5d5569869 100644
  // used by /chat/completions endpoint
  json oaicompat_chat_params_parse(
      const llama_vocab * vocab,
-@@ -1650,6 +1946,7 @@ json oaicompat_chat_params_parse(
-     }
- 
-     // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
-+    // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
-     if (body.contains("reasoning_effort")) {
-         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
-@@ -1672,12 +1969,67 @@ json oaicompat_chat_params_parse(
+@@ -1673,12 +1969,67 @@ json oaicompat_chat_params_parse(
  
      inputs.force_pure_content = opt.force_pure_content;
  
++    // tool text (see above): count first, then mark (or break) only when there is something to protect
 +    static const bool tool_text_on     = [] { const char * e = getenv("LLAMA_SERVER_TOOL_TEXT"); return e == nullptr || atoi(e) != 0; }();
 +    static const bool tool_text_census = [] { const char * e = getenv("LLAMA_SERVER_TOOL_TEXT_CENSUS"); return e != nullptr && atoi(e) != 0; }();
 +    const tool_text_matcher tt_match(opt.tool_text_protected);
@@ -6378,7 +6481,7 @@ index 18564b6e4..5d5569869 100644
      session_params.echo = json_value(body, "echo", false);
      out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
  
-     llama_params["prompt"] = out_session.prompt().str();
+-    llama_params["prompt"] = out_session.prompt().str();
 +    std::string prompt = out_session.prompt().str();
 +    if (tt_count.strings > 0 && tool_text_on && tt_marks) {
 +        // the same request with the strings broken: the template's own special tokens, and the fallback
@@ -6442,326 +6545,13 @@ index 47556c3fd..4bfee60ff 100644
  // used by /completions endpoint
  json oaicompat_completion_params_parse(const json & body);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index bb00ee925..6bf447bda 100644
+index 375a2fee4..071d87dcc 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -307,6 +307,14 @@ struct server_slot {
-     llama_tokens spec_prompt;
-     std::vector<int32_t> spec_i_batch;
-     common_prompt_checkpoint spec_ckpt;
-+
-+    // where the target's speculative checkpoints of this slot live (LLAMA_SERVER_SPEC_CKPT_DEVICE): 0 not decided yet,
-+    // 1 device memory, -1 host memory; decided at the slot's first one and kept (a checkpoint is restored with the flags it
-+    // was saved with, and the context keeps the slot's device buffer)
-+    int spec_ckpt_device = 0;
-+
-+    // n_tokens of the context checkpoint this task restored, while nothing has been decoded since (-1: none)
-+    int64_t n_tokens_ckpt_restored = -1;
-     bool spec_is_replay = false;
-     std::mt19937 spec_synth_rng;
+@@ -1081,6 +1081,5062 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
+ // server_context_impl (private implementation)
+ //
  
-@@ -427,6 +435,11 @@ struct server_slot {
-     // not in server_slot_stats to avoid copying to every task result
-     std::vector<uint64_t> n_accepted_per_pos;
- 
-+    // WIP r42: MoE expert-cache arena counters at the end of the previous turn, for the per-turn decode
-+    // hit-rate line (the counters are process-global; `mutable` because print_timings() is const)
-+    mutable int64_t moe_hits_prev   = 0;
-+    mutable int64_t moe_misses_prev = 0;
-+
-     std::function<void(int /* id_slot */)>   callback_on_release;
-     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
- 
-@@ -439,6 +452,7 @@ struct server_slot {
- 
-         spec_is_replay = false;
- 
-+        n_tokens_ckpt_restored = -1;
- 
-         last_nl_pos    = 0;
-         generated      = {};
-@@ -777,290 +791,5344 @@ struct server_slot {
-         const double t_gen        = stats.t_gen_per_token_ms();
-         const double n_gen_second = stats.n_gen_tps();
- 
--        SLT_INF(*this,
--                "prompt eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)\n",
--                t_prompt_total, (int) stats.n_prompt_processed, t_prompt, n_prompt_second);
-+        SLT_INF(*this,
-+                "prompt eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)\n",
-+                t_prompt_total, (int) stats.n_prompt_processed, t_prompt, n_prompt_second);
-+
-+        SLT_INF(*this,
-+                "       eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)\n",
-+                t_gen_total, (int) stats.n_gen, t_gen, n_gen_second);
-+
-+        SLT_INF(*this,
-+                "      total time = %10.2f ms / %5d tokens\n",
-+                t_prompt_total + t_gen_total, (int) (stats.n_prompt_processed + stats.n_gen));
-+
-+        SLT_INF(*this,
-+                "   graphs reused = %10d\n",
-+                llama_perf_context(ctx_tgt).n_reused);
-+
-+        SLT_INF(*this,
-+                "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
-+                llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
-+
-+        const int32_t n_draft_total       = stats.n_draft_tokens;
-+        const int32_t n_draft_accepted    = stats.n_draft_accepted;
-+        const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
-+
-+        if (n_draft_total > 0) {
-+            const float  draft_ratio  = (float) n_draft_accepted / n_draft_total;
-+            const double mean_acc_len = n_draft_verif_steps > 0 ? 1.0 + (double) n_draft_accepted / (double) n_draft_verif_steps : 1.0;
-+
-+            std::string acceptance_rates_per_pos;
-+            if (n_draft_verif_steps > 0) {
-+                for (size_t i = 0; i < n_accepted_per_pos.size(); ++i) {
-+                    if (i > 0) {
-+                        acceptance_rates_per_pos += ", ";
-+                    }
-+                    acceptance_rates_per_pos += string_format("%.3f", (double) n_accepted_per_pos[i] / (double) n_draft_verif_steps);
-+                }
-+            }
-+
-+            SLT_INF(*this,
-+                    "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
-+                    draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
-+            SLT_TRC(*this,
-+                    "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
-+        }
-+
-+        common_speculative_print_stats(spec);
-+
-+        // WIP r42: the MoE expert-cache arena's decode hit rate for this turn (logged at the same level
-+        // as the MTP acceptance line above).  The arena is active only with host-resident MoE experts.
-+        {
-+            int64_t moe_hits = 0, moe_misses = 0, moe_arena = 0;
-+            if (ctx_tgt != nullptr &&
-+                    llama_moe_cache_stats(llama_get_model(ctx_tgt), &moe_hits, &moe_misses, &moe_arena)) {
-+                const int64_t d_hits   = moe_hits   - moe_hits_prev;
-+                const int64_t d_misses = moe_misses - moe_misses_prev;
-+                const int64_t d_total  = d_hits + d_misses;
-+                if (d_total > 0) {
-+                    SLT_INF(*this, "  MoE arena = %0.4f (%5lld hit / %5lld reaches this turn), arena %.1f MiB\n",
-+                            (double) d_hits / (double) d_total, (long long) d_hits, (long long) d_total,
-+                            (double) moe_arena / (1024.0 * 1024.0));
-+                }
-+                moe_hits_prev   = moe_hits;
-+                moe_misses_prev = moe_misses;
-+            }
-+        }
-+    }
-+
-+    json to_json(bool only_metrics = false) const {
-+        json res;
-+
-+        res = {
-+            {"id",            id},
-+            {"n_ctx",         n_ctx},
-+            {"speculative",   can_speculate()},
-+            {"is_processing", is_processing()},
-+        };
-+
-+        const auto & ptask = task ? task : task_prev;
-+
-+        if (ptask) {
-+            res["id_task"] = ptask->id;
-+            res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
-+            res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
-+            res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
-+            res["params"] = ptask->params.to_json(only_metrics);
-+            res["next_token"] = json::array({
-+                {
-+                    {"has_next_token", has_next_token},
-+                    {"has_new_line",   has_new_line},
-+                    {"n_remain",       n_remaining()},
-+                    {"n_decoded",      stats.n_gen},
-+                }
-+            });
-+
-+            if (!only_metrics) {
-+                res["prompt"] = ptask->tokens.detokenize(ctx_tgt, true);
-+                res["generated"] = generated.empty() ? debug_generated_text : generated.text;
-+            }
-+        }
-+
-+        return res;
-+    }
-+
-+    // the other slot continues from the tokens processed so far
-+    void copy_prompt_to(server_slot & other) const {
-+        mem.seq_rm(other.id,     -1, -1);
-+        mem.seq_cp(id, other.id, -1, -1);
-+
-+        other.prompt = prompt.clone();
-+    }
-+
-+    void copy_state_to(server_slot & other) const {
-+        GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
-+
-+        mem.seq_rm(other.id,     -1, -1);
-+        mem.seq_cp(id, other.id, -1, -1);
-+
-+        other.i_batch = i_batch;
-+
-+        other.stats = stats;
-+
-+        other.prompt = prompt.clone();
-+        other.init_sampler();
-+    }
-+};
-+
-+// encode the mtmd chunk at idx, batched with as many of the next chunks as possible
-+// returns 0 on success
-+static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
-+    const auto & mctx = slot.mctx;
-+    const auto & input_tokens = slot.task->tokens;
-+    const auto & chunk = input_tokens.find_chunk(idx);
-+
-+    mbatch.reset(mtmd_batch_init(mctx));
-+    int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
-+    GGML_ASSERT(res == 0); // we should never have an empty batch
-+
-+    // try batching as much as possible
-+    int n_added = 1;
-+    size_t idx_cur = idx;
-+    while (res == 0) {
-+        auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx_cur);
-+        if (next_chunk == nullptr) {
-+            break;
-+        }
-+        res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
-+        n_added += (res == 0 ? 1 : 0);
-+        idx_cur = next_idx;
-+        SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
-+        // if res != 0, batch is full or chunk is not compatible -> this loop breaks
-+    }
-+
-+    // TODO @ngxson : move this log line to debug when it become more stable
-+    SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
-+
-+    res = mtmd_batch_encode(mbatch.get());
-+    if (res != 0) {
-+        SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
-+        return -1;
-+    }
-+
-+    return 0;
-+}
-+
-+// returns 0 on success
-+// caller need to update prompt.tokens after a successful call to keep track of the processing progress
-+// note: this is not a member of server_slot because we want to run it inside yield_to_queue
-+//       slot is passed as const to avoid accidental modification of the slot state
-+//       some pointers are allowed to be used, they are not used by to_json()
-+static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
-+    GGML_ASSERT(slot.mctx);
-+    const auto & mctx = slot.mctx;
-+    const auto & input_tokens = slot.task->tokens;
-+    const auto & chunk = input_tokens.find_chunk(idx);
-+    int32_t res = 0;
-+
-+    auto try_decode = [&]() -> int32_t {
-+        if (mbatch) {
-+            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
-+            if (embd) {
-+                struct cb_data_t {
-+                    common_speculative * spec;
-+                    llama_context * ctx;
-+                } cb_data = { slot.spec, slot.ctx_tgt };
-+
-+                static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
-+                    const auto * data = static_cast<cb_data_t *>(user_data);
-+
-+                    common_batch batch(data->ctx);
-+                    for (int32_t i = 0; i < b->n_tokens; ++i) {
-+                        llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
-+                        for (int32_t j = 0; j < b->n_pos; ++j) {
-+                            pos[j] = b->pos[j * b->n_tokens + i];
-+                        }
-+                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
-+                    }
-+
-+                    return common_speculative_process(data->spec, batch) ? 0 : 1;
-+                };
-+
-+                llama_pos new_n_past; // unused for now
-+                res = mtmd_helper_decode_image_chunk(
-+                    mctx,
-+                    slot.ctx_tgt,
-+                    chunk.get(),
-+                    embd,
-+                    slot.prompt.tokens.pos_next(),
-+                    slot.id,
-+                    llama_n_batch(slot.ctx_tgt),
-+                    &new_n_past,
-+                    cb,
-+                    &cb_data
-+                );
-+                if (res != 0) {
-+                    SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
-+                    return -1;
-+                }
-+                n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
-+                return 0; // success
-+            }
-+        }
-+        return 1; // (non-error) need to create & encode batch
-+    };
-+
-+    // if the batch is already exist, try searching & encode
-+    res = try_decode();
-+    if (res == 0) {
-+        return 0;
-+    }
-+    if (res < 0) {
-+        // fatal error
-+        return res;
-+    }
-+
-+    // otherwise, the batch is either uninitialized or is used up
-+    // we need to create & encode a new batch
-+    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
-+        return -1;
-+    }
-+
-+    return try_decode();
-+}
-+
-+// add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
-+// embd is the output of the encoder for this chunk
-+// returns false if the batch is full
-+static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, server_batch & batch) {
-+    // positions are the ones of mtmd_helper_decode_image_chunk()
-+    const auto * image    = mtmd_input_chunk_get_tokens_image(chunk);
-+    const bool   is_mrope = mtmd_decode_use_mrope(slot.mctx);
-+    const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
-+    const size_t n_embd   = batch.n_embd;
-+    const llama_pos pos_0 = slot.prompt.tokens.pos_next();
-+
-+    for (size_t i = 0; i < n_tokens; i++) {
-+        const llama_pos p = pos_0 + (llama_pos) i;
-+        llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, p };
-+        if (is_mrope && image) {
-+            const mtmd_decoder_pos rel = mtmd_image_tokens_get_decoder_pos(image, pos_0, i);
-+            pos[0] = rel.t;
-+            pos[1] = rel.y;
-+            pos[2] = rel.x;
-+            pos[3] = rel.z;
-+        }
-+        if (!batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true)) {
-+            return false;
-+        }
-+    }
-+    return true;
-+}
-+
-+//
-+// server_context_impl (private implementation)
-+//
-+
 +struct server_context_impl {
 +    friend struct server_context;
 +
@@ -8925,9 +8715,12 @@ index bb00ee925..6bf447bda 100644
 +                return i >= 0 && i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
 +            };
 +
-+            // joint head (decision model): the scores are the first rows
-+            for (int32_t i = 0; i < decision.n_scores; i++) {
-+                const float * embd = i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
++            // joint head (decision model): one score per option span
++            for (size_t i = 0; i < decision.span_types.size(); i++) {
++                if (decision.span_types[i] != LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
++                    continue;
++                }
++                const float * embd = llama_get_embeddings_pool_span(slot.ctx_tgt, i + 1);
 +                if (embd == nullptr) {
 +                    send_error(slot, "failed to get embeddings", ERROR_TYPE_SERVER);
 +                    return;
@@ -11108,12 +10901,7 @@ index bb00ee925..6bf447bda 100644
 +                            /* pos       = */ slot.prompt.tokens.pos_next(),
 +                            /* output    = */ slot.need_embd(),
 +                            /* is_prompt = */ true);
-+                        if (!slot.task->decision.order.empty()) {
-+                            batch.set_decision_order(batch.size() - 1, slot.task->decision.order[slot.prompt.n_tokens()]);
-+                        }
-+                        if (!slot.task->decision.group.empty()) {
-+                            batch.set_decision_group(batch.size() - 1, slot.task->decision.group[slot.prompt.n_tokens()]);
-+                        }
++                        slot.set_batch_decision(batch, slot.prompt.n_tokens());
 +                        slot.prompt.tokens.push_back(cur_tok);
 +
 +                        // break at the last user message, or at user messages at least min step past the last checkpoint
@@ -11248,12 +11036,7 @@ index bb00ee925..6bf447bda 100644
 +                    /* output    = */ slot.need_embd(),
 +                    /* is_prompt = */ true);
 +                GGML_ASSERT(add_ok);
-+                if (!slot.task->decision.order.empty()) {
-+                    batch.set_decision_order(batch.size() - 1, slot.task->decision.order[cur_token_idx]);
-+                }
-+                if (!slot.task->decision.group.empty()) {
-+                    batch.set_decision_group(batch.size() - 1, slot.task->decision.group[cur_token_idx]);
-+                }
++                slot.set_batch_decision(batch, cur_token_idx);
 +                slot.prompt.tokens.push_back(cur_tok);
 +                continue;
 +            }
@@ -11578,7 +11361,7 @@ index bb00ee925..6bf447bda 100644
 +                    accepted = server_sample_and_accept_synth(
 +                            slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
 +                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-+                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
++                } else if (slot.spec_is_replay) {
 +                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
 +                } else if (use_rejection) {
 +                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
@@ -11607,107 +11390,48 @@ index bb00ee925..6bf447bda 100644
 +                        // accept() would carry the stale draft count of this round. report the partial acceptance now
 +                        // via accept_partial - only the adaptive MTP controller consumes it
 +                        common_speculative_accept_partial(spec.get(), slot.id, accepted.size() - 1);
- 
--        SLT_INF(*this,
--                "       eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)\n",
--                t_gen_total, (int) stats.n_gen, t_gen, n_gen_second);
++
 +                        slot.spec_is_replay = true;
 +                        slot.spec_draft = std::move(accepted);
- 
--        SLT_INF(*this,
--                "      total time = %10.2f ms / %5d tokens\n",
--                t_prompt_total + t_gen_total, (int) (stats.n_prompt_processed + stats.n_gen));
++
 +                        const auto & ckpt = slot.spec_ckpt;
- 
--        SLT_INF(*this,
--                "   graphs reused = %10d\n",
--                llama_perf_context(ctx_tgt).n_reused);
++
 +                        SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
- 
--        SLT_INF(*this,
--                "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
--                llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
++
 +                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, spec_ckpt_load_flags_tgt(slot)));
- 
--        const int32_t n_draft_total       = stats.n_draft_tokens;
--        const int32_t n_draft_accepted    = stats.n_draft_accepted;
--        const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
++
 +                        if (slot.ctx_dft) {
 +                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 +                        }
- 
--        if (n_draft_total > 0) {
--            const float  draft_ratio  = (float) n_draft_accepted / n_draft_total;
--            const double mean_acc_len = n_draft_verif_steps > 0 ? 1.0 + (double) n_draft_accepted / (double) n_draft_verif_steps : 1.0;
++
 +                        slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
- 
--            std::string acceptance_rates_per_pos;
--            if (n_draft_verif_steps > 0) {
--                for (size_t i = 0; i < n_accepted_per_pos.size(); ++i) {
--                    if (i > 0) {
--                        acceptance_rates_per_pos += ", ";
++
 +                        slot.prompt.tokens.keep_first(ckpt.n_tokens);
 +                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
 +
 +                        return;
-                     }
--                    acceptance_rates_per_pos += string_format("%.3f", (double) n_accepted_per_pos[i] / (double) n_draft_verif_steps);
-                 }
--            }
- 
--            SLT_INF(*this,
--                    "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
--                    draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
--            SLT_TRC(*this,
--                    "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
--        }
++                    }
++                }
++
 +                if (trace > 0) {
 +                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
 +                }
- 
--        common_speculative_print_stats(spec);
--    }
++
 +                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
- 
--    json to_json(bool only_metrics = false) const {
--        json res;
++
 +                slot.spec_draft = std::move(accepted);
 +            }
- 
--        res = {
--            {"id",            id},
--            {"n_ctx",         n_ctx},
--            {"speculative",   can_speculate()},
--            {"is_processing", is_processing()},
--        };
++
 +            const auto ids = std::move(slot.spec_draft);
- 
--        const auto & ptask = task ? task : task_prev;
++
 +            size_t n_accepted = ids.size() - 1;
 +            if (slot.spec_is_replay && n_accepted > 0) {
 +                n_accepted--;
 +            }
 +            slot.spec_is_replay = false;
- 
--        if (ptask) {
--            res["id_task"] = ptask->id;
--            res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
--            res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
--            res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
--            res["params"] = ptask->params.to_json(only_metrics);
--            res["next_token"] = json::array({
--                {
--                    {"has_next_token", has_next_token},
--                    {"has_new_line",   has_new_line},
--                    {"n_remain",       n_remaining()},
--                    {"n_decoded",      stats.n_gen},
--                }
--            });
++
 +            slot.stats.update_gen_last();
- 
--            if (!only_metrics) {
--                res["prompt"] = ptask->tokens.detokenize(ctx_tgt, true);
--                res["generated"] = generated.empty() ? debug_generated_text : generated.text;
++
 +            // update how many tokens out of those tested were accepted
 +            slot.stats.n_draft_accepted += n_accepted;
 +            slot.stats.n_draft_verif_steps += 1;
@@ -11718,77 +11442,42 @@ index bb00ee925..6bf447bda 100644
 +            }
 +            for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
 +                n_accepted_per_pos[i]++;
-             }
--        }
- 
--        return res;
--    }
++            }
++
 +            // add accepted tokens to the prompt
 +            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
 +            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
- 
--    // the other slot continues from the tokens processed so far
--    void copy_prompt_to(server_slot & other) const {
--        mem.seq_rm(other.id,     -1, -1);
--        mem.seq_cp(id, other.id, -1, -1);
++
 +            slot.sampled = ids.back(); // last accepted token
 +            SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
- 
--        other.prompt = prompt.clone();
--    }
++
 +            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
- 
--    void copy_state_to(server_slot & other) const {
--        GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
++
 +            for (size_t i = 0; i < ids.size(); ++i) {
 +                completion_token_output result;
- 
--        mem.seq_rm(other.id,     -1, -1);
--        mem.seq_cp(id, other.id, -1, -1);
++
 +                result.tok          = ids[i];
 +                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
 +                result.prob         = 1.0f; // set later
- 
--        other.i_batch = i_batch;
++
 +                // post_sampling_probs is not supported with speculative decoding
 +                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
 +                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
 +                }
- 
--        other.stats = stats;
++
 +                slot.stats.n_gen += 1;
- 
--        other.prompt = prompt.clone();
--        other.init_sampler();
--    }
--};
++
 +                if (!process_token(result, slot)) {
 +                    slot.print_timings();
 +                    send_final_response(slot);
 +                    slot.release();
- 
--// encode the mtmd chunk at idx, batched with as many of the next chunks as possible
--// returns 0 on success
--static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
--    const auto & mctx = slot.mctx;
--    const auto & input_tokens = slot.task->tokens;
--    const auto & chunk = input_tokens.find_chunk(idx);
++
 +                    return;
 +                }
 +            }
- 
--    mbatch.reset(mtmd_batch_init(mctx));
--    int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
--    GGML_ASSERT(res == 0); // we should never have an empty batch
++
 +            slot.print_timings_tg();
- 
--    // try batching as much as possible
--    int n_added = 1;
--    size_t idx_cur = idx;
--    while (res == 0) {
--        auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx_cur);
--        if (next_chunk == nullptr) {
--            break;
++
 +            SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
 +        });
 +    }
@@ -11799,26 +11488,15 @@ index bb00ee925..6bf447bda 100644
 +
 +        if (params_base.kv_unified_per_slot > 0) {
 +            res = std::min(res, params_base.kv_unified_per_slot);
-         }
--        res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
--        n_added += (res == 0 ? 1 : 0);
--        idx_cur = next_idx;
--        SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
--        // if res != 0, batch is full or chunk is not compatible -> this loop breaks
++        }
 +
 +        return std::min(res, llama_model_n_ctx_train(model_tgt));
-     }
- 
--    // TODO @ngxson : move this log line to debug when it become more stable
--    SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
++    }
++
 +    server_response_reader get_response_reader() {
 +        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
 +    }
- 
--    res = mtmd_batch_encode(mbatch.get());
--    if (res != 0) {
--        SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
--        return -1;
++
 +    //
 +    // metrics helpers
 +    //
@@ -11826,10 +11504,8 @@ index bb00ee925..6bf447bda 100644
 +    // call before submitting a decode, so that the queued prompt stats can be timed
 +    void metrics_pre_decode() {
 +        t_decode_start = ggml_time_us();
-     }
- 
--    return 0;
--}
++    }
++
 +    // the batch is submitted, but its compute may not be done yet
 +    void metrics_queue_prompt(uint64_t n_tokens) {
 +        if (n_tokens == 0) {
@@ -11840,18 +11516,7 @@ index bb00ee925..6bf447bda 100644
 +        }
 +        n_prompt_queued += n_tokens;
 +    }
- 
--// returns 0 on success
--// caller need to update prompt.tokens after a successful call to keep track of the processing progress
--// note: this is not a member of server_slot because we want to run it inside yield_to_queue
--//       slot is passed as const to avoid accidental modification of the slot state
--//       some pointers are allowed to be used, they are not used by to_json()
--static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
--    GGML_ASSERT(slot.mctx);
--    const auto & mctx = slot.mctx;
--    const auto & input_tokens = slot.task->tokens;
--    const auto & chunk = input_tokens.find_chunk(idx);
--    int32_t res = 0;
++
 +    // call only after the context is synchronized, otherwise the time is meaningless
 +    void metrics_flush_prompt() {
 +        if (n_prompt_queued == 0) {
@@ -11860,15 +11525,7 @@ index bb00ee925..6bf447bda 100644
 +        metrics.add_prompt(n_prompt_queued, ggml_time_us() - t_prompt_start);
 +        n_prompt_queued = 0;
 +    }
- 
--    auto try_decode = [&]() -> int32_t {
--        if (mbatch) {
--            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
--            if (embd) {
--                struct cb_data_t {
--                    common_speculative * spec;
--                    llama_context * ctx;
--                } cb_data = { slot.spec, slot.ctx_tgt };
++
 +    // has_output is computed by the caller, which also already synchronized the context if it is set
 +    void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
 +        metrics.n_decode++;
@@ -11878,68 +11535,27 @@ index bb00ee925..6bf447bda 100644
 +            }
 +            metrics.n_tokens_max = std::max(metrics.n_tokens_max, (uint64_t) slot.prompt.n_tokens());
 +        }
- 
--                static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
--                    const auto * data = static_cast<cb_data_t *>(user_data);
++
 +        // apply enqueued prompt tokens stats
 +        // note: a slot can be released before we get here, which clears its stats
 +        //       the tokens were still computed, counted in the global metrics, not in slot
 +        uint64_t n_prompt_tokens = 0;
- 
--                    common_batch batch(data->ctx);
--                    for (int32_t i = 0; i < b->n_tokens; ++i) {
--                        llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
--                        for (int32_t j = 0; j < b->n_pos; ++j) {
--                            pos[j] = b->pos[j * b->n_tokens + i];
--                        }
--                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
--                    }
++
 +        for (int i = off; i < off + n_tokens; ++i) {
 +            const auto & t = batch.tokens[i];
- 
--                    return common_speculative_process(data->spec, batch) ? 0 : 1;
--                };
++
 +            if (!t.is_prompt) {
 +                continue; // generated tokens are handled after sampling
 +            }
- 
--                llama_pos new_n_past; // unused for now
--                res = mtmd_helper_decode_image_chunk(
--                    mctx,
--                    slot.ctx_tgt,
--                    chunk.get(),
--                    embd,
--                    slot.prompt.tokens.pos_next(),
--                    slot.id,
--                    llama_n_batch(slot.ctx_tgt),
--                    &new_n_past,
--                    cb,
--                    &cb_data
--                );
--                if (res != 0) {
--                    SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
--                    return -1;
--                }
--                n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
--                return 0; // success
++
 +            n_prompt_tokens++;
 +
 +            auto & slot = slots[t.id_slot];
 +            if (slot.stats.is_set()) {
 +                slot.stats.n_prompt_processed++;
-             }
-         }
--        return 1; // (non-error) need to create & encode batch
--    };
- 
--    // if the batch is already exist, try searching & encode
--    res = try_decode();
--    if (res == 0) {
--        return 0;
--    }
--    if (res < 0) {
--        // fatal error
--        return res;
++            }
++        }
++
 +        metrics_queue_prompt(n_prompt_tokens);
 +
 +        if (has_output) {
@@ -11957,12 +11573,8 @@ index bb00ee925..6bf447bda 100644
 +                slot.stats.set_prompt_last(t_now);
 +            }
 +        }
-     }
- 
--    // otherwise, the batch is either uninitialized or is used up
--    // we need to create & encode a new batch
--    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
--        return -1;
++    }
++
 +    // flush any queued prompt metrics if all slots are now idle
 +    void metrics_flush_idle() {
 +        if (n_prompt_queued == 0) {
@@ -11971,37 +11583,16 @@ index bb00ee925..6bf447bda 100644
 +
 +        llama_synchronize(ctx_tgt);
 +        metrics_flush_prompt();
-     }
- 
--    return try_decode();
--}
++    }
++
 +    void metrics_on_prediction(const server_slot & slot) {
 +        const uint64_t t_us    = slot.stats.t_gen_us();
 +        const uint64_t n       = slot.stats.n_gen;
 +        const uint64_t n_steps = slot.stats.n_gen_steps();
- 
--// add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
--// embd is the output of the encoder for this chunk
--// returns false if the batch is full
--static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, server_batch & batch) {
--    // positions are the ones of mtmd_helper_decode_image_chunk()
--    const auto * image    = mtmd_input_chunk_get_tokens_image(chunk);
--    const bool   is_mrope = mtmd_decode_use_mrope(slot.mctx);
--    const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
--    const size_t n_embd   = batch.n_embd;
--    const llama_pos pos_0 = slot.prompt.tokens.pos_next();
++
 +        metrics.predict       .add(n, n_steps, t_us);
 +        metrics.predict_bucket.add(n, n_steps, t_us);
- 
--    for (size_t i = 0; i < n_tokens; i++) {
--        const llama_pos p = pos_0 + (llama_pos) i;
--        llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, p };
--        if (is_mrope && image) {
--            const mtmd_decoder_pos rel = mtmd_image_tokens_get_decoder_pos(image, pos_0, i);
--            pos[0] = rel.t;
--            pos[1] = rel.y;
--            pos[2] = rel.x;
--            pos[3] = rel.z;
++
 +        metrics.n_draft_tokens      += slot.stats.n_draft_tokens;
 +        metrics.n_draft_accepted    += slot.stats.n_draft_accepted;
 +        metrics.n_draft_verif_steps += slot.stats.n_draft_verif_steps;
@@ -12011,121 +11602,17 @@ index bb00ee925..6bf447bda 100644
 +
 +        if (dst.size() < src.size()) {
 +            dst.resize(src.size(), 0);
-         }
--        if (!batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true)) {
--            return false;
++        }
 +        for (size_t i = 0; i < src.size(); i++) {
 +            dst[i] += src[i];
-         }
-     }
--    return true;
--}
--
--//
--// server_context_impl (private implementation)
--//
--
--        const bool has_draft = params.speculative.has_dft();
--        const bool spec_mtp = std::find(params_base.speculative.types.begin(),
--                                        params_base.speculative.types.end(),
--                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
--        llama_init = common_init_from_params(params_base);
--                spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
--        const auto lora = get_task_lora(task);
--        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
--    bool try_clear_idle_slots() {
--            const auto & cur = *slot.prompt.checkpoints.front();
--                        SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
--                    cache_idle_slots();
--                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
--                            /* .prompt   = */ &slot.spec_prompt,
--                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
--                if (!add_ok || batch.size() >= n_batch) {
--                // check if we can batch this slot with the previous one
--                if (slot_batched && !slot_batched->can_batch_with(slot)) {
--                // check if this is a child slot
--                if (slot.state == SLOT_STATE_WAIT_OTHER) {
--                    SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
--                    SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
--                        if (batch.size() + slot.task->n_tokens() > n_batch_max) {
--                    // add prompt tokens for processing in the current batch
--                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
--                        if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
--                        // partial acceptance is not supported by the context -> truncate the draft and restore the state
--                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++        }
++    }
 +};
  
  //
  // server_context (public API)
-@@ -1080,6 +6148,23 @@ void server_context::start_loop() {
- 
- void server_context::terminate() {
-     impl->queue_tasks.terminate();
-+
-+    // A deferred task was never launched, so no slot, release or abort will ever answer it, and its HTTP worker sits
-+    // in the response reader until something does -- and `server_http_context::join()`, which runs before the process
-+    // exits, waits for that worker.  A request left in the deferred queue therefore hangs the exit inside HIP's
-+    // teardown (measured: a SIGTERM with 3 tasks deferred by KV admission never returned, while the stock "no free
-+    // slot" deferral exits cleanly because the release path launches the task and then aborts it like any other).
-+    for (auto & task : impl->queue_tasks.take_deferred_tasks()) {
-+        impl->send_error(task, "the server is shutting down");
-+        for (auto & child : task.child_tasks) {
-+            impl->send_error(child, "the server is shutting down");
-+        }
-+    }
-+
-+    // ... and the same for a slot that is still working: its reader waits on a result that the terminated queue will
-+    // no longer produce, and nothing else aborts it on the way out (the connection-close cancel is racy against the
-+    // HTTP server stopping).
-+    impl->abort_all_slots("the server is shutting down");
- }
- 
- llama_context * server_context::get_llama_context() const {
-@@ -1232,8 +6317,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
-         // process prompt
-         std::vector<server_tokens> inputs;
- 
--        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
-+        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && prompt.is_string()) {
-             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
-+            // A chat prompt can also arrive as tokens (the tool-text protection of oaicompat_chat_params_parse): it carries
-+            // no media, so it takes the generic path below instead of the mtmd one.
-             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
-         } else {
-             // Everything else, including multimodal completions.
-@@ -2303,7 +7390,20 @@ void server_routes::init_routes() {
-             meta->chat_params,
-             files,
-             session);
--        res->ok({{ "prompt", std::move(data.at("prompt")) }});
-+        // a prompt with tool text kept as text comes back as tokens: show it as the text it is, without the BOS / EOS the
-+        // tokenizer added (the rendered text never holds them)
-+        json & prompt = data.at("prompt");
-+        if (prompt.is_array()) {
-+            llama_tokens toks = prompt.get<llama_tokens>();
-+            if (!toks.empty() && llama_vocab_get_add_eos(ctx_server.vocab) && toks.back() == llama_vocab_eos(ctx_server.vocab)) {
-+                toks.pop_back();
-+            }
-+            if (!toks.empty() && llama_vocab_get_add_bos(ctx_server.vocab) && toks.front() == llama_vocab_bos(ctx_server.vocab)) {
-+                toks.erase(toks.begin());
-+            }
-+            prompt = common_detokenize(ctx_server.vocab, toks, true);
-+        }
-+        res->ok({{ "prompt", std::move(prompt) }});
-         return res;
-     };
- 
-@@ -3162,7 +8262,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
- 
-     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
-     size_t n_tokens;
--    if (ctx_server.mctx != nullptr) {
-+    if (ctx_server.mctx != nullptr && !json_is_array_of_numbers(prompt)) {
-         if (!prompt.is_string()) {
-             throw std::runtime_error("for mtmd, input prompt must be a string.");
-         }
 diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
-index b5d079724..e59c6e063 100644
+index cecee8227..4c19cdeda 100644
 --- a/tools/server/server-queue.cpp
 +++ b/tools/server/server-queue.cpp
 @@ -112,6 +112,15 @@ void server_queue::pop_deferred_task(int id_slot) {
@@ -12145,7 +11632,7 @@ index b5d079724..e59c6e063 100644
  
  void server_queue::wait_until_no_sleep() {
 diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
-index fc8b88540..c6f9c9a12 100644
+index eda72ab9f..337d287a7 100644
 --- a/tools/server/server-queue.h
 +++ b/tools/server/server-queue.h
 @@ -66,6 +66,9 @@ public:

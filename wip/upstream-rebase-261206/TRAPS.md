@@ -243,3 +243,47 @@ archs), so a gfx1201-only session cannot see it either.
 re-expressed* to carry upstream's four added stride parameters — and one whole block genuinely lost, which
 the check surfaced.  The rule: **every "missing" line must be accounted for individually, by name**, not by
 the file's overall verdict.
+
+### T-75 · The re-cut's conflicts are not the hop's conflicts — derive the rung, do not hand-merge it
+
+Paid for at HOP-8's re-cut (2026-12-06).  A hop resolves the union **against the delivery's file**; a re-cut
+replays the **block patch** against **upstream's rewritten file**.  Where upstream restructured a file a block
+*moves*, the two are unrelated shapes: block `0000` moves `struct server_context_impl` out of
+`server-context.cpp` (a 4134-line delete) and block `0016` re-adds its own (a 5344-line add), so replaying either
+against upstream's changed file produced a conflict whose *theirs* side was a 5-line call and whose *ours* side was
+163 lines.  Hand-merging that is guessing.
+
+**The mechanical answer**: a file's rung at block `N` is **the carry tree's version with every LATER block's hunks
+reverse-applied**:
+
+```bash
+git checkout rebase-261206/carry -- <file> && git add <file>          # the final union
+for b in <later blocks, DESCENDING>; do
+    git apply -R --3way --include='<file>' patches/$b-*.patch         # strip that block's contribution
+done
+```
+
+It is exact by construction (the last block's rung IS the carry file), and it needed four files at HOP-8:
+`server-context.cpp`, `qwen4exp.cpp`, `unary.cu`, `llama-kv-region.cpp`.  A conflict inside a reverse-apply is
+then a real union decision, and there were only two (both in `server-context.cpp`, both the "deleted region that
+upstream had edited" shape).  `git apply -R --3way` needs the file in the **index** (a worktree file alone reports
+"does not exist in index"); `git add` it first, and resolve one file at a time (an unmerged index blocks the next
+apply).
+
+### T-76 · `pkill -f build-llama-rocm` kills the REMOTE builds
+
+The pattern matches the **local** `ssh <box> 'cd ~/llama.cpp && ~/bin/build-llama-rocm'` command line, so a
+`pkill` meant to stop a local build kills the ssh clients and SIGHUPs both remote builds — they die mid-way,
+leaving `[88%]`-type log tails that look like a stall.  Start them as `setsid nohup ssh … &` with the log
+redirected to a file, and poll the log; never pkill by that pattern (and note that a backgrounded `&` inside a
+tool call dies with the call's process group — `setsid` is what makes it survive).
+
+### T-77 · A temporary block's retirement needs FOUR file-set rows, and the credit register breaks FIRST
+
+Two traps in one: (a) `check-rung-file-sets.py` reports `LOSS`/`SHRUNK` not only for the retired block but for
+**every file upstream absorbed** — `0301` needed `conversion/qwen4exp.py`, `tests/test-chat.cpp` and block
+`0000`'s two `src/llama-vocab.cpp` lines as separate rows; (b) `check-credit.sh` **exits 2 with no message** when
+a `CONTRIBUTORS.md` row names a block whose patch no longer exists (it shells `ls patches/NNNN-*.patch` under
+`set -euo pipefail` and dies silently), so the first sign is `validate-set.sh`'s bare "credit check failed".
+Move the row to the block that carries the content now, and change its form (`author` → `register` when upstream's
+commit is the contributor's).

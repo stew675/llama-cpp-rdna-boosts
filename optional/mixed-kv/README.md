@@ -8,7 +8,14 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 * `0101-mixed-kv.patch` -- the artifact.  sha256
-  `0551cc12ae57b9d9948e59bec912a6ec79a3236d82090b2c2ce47a319ed4e994` (the r443 build-wiring cut; every earlier cut is recorded below), producing tree
+  `d4883da1b2471db06b7ca35262896e2659dfa540da38a9679a18e443d88122cd` (the r444 re-base cut; every earlier cut is recorded below), producing tree
+  `0932589633e9ec1eff7a76a9a610c9a7b4aac945` alone and `1e4ea5aef73c584434b041c467272c822485010e` cumulative with
+  `0100`.  **r444**: re-cut onto the 261206 re-base's default tree (`e5fa872a`, 169 upstream commits) -- the
+  cherry-pick applied cleanly, because the artifact's files are the mixed-instance list and the two tile
+  instantiations, which upstream's delta did not touch beyond context.  The r443 cut's three-file build wiring is
+  unchanged.
+* **r443 build-wiring fix**: sha256
+  `0551cc12ae57b9d9948e59bec912a6ec79a3236d82090b2c2ce47a319ed4e994` (every earlier cut is recorded below), producing tree
   `88f28be567a2c033dd0caa3b5dca24994cba79ec` alone and `f036207ff94918df6c6a1ea5c343dc3a68b51c60` cumulative with `0100`
 * **r443 build-wiring fix (current)**: **re-cut at the same r443 default tree**
   `947a214520b899e70bb085fd06f68257e1643c6f` (default tip `90075cb0a`), because the r443 cut **could not run at
