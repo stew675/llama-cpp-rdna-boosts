@@ -105,12 +105,23 @@ temp 0, `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`, `OMP_WAIT_POLICY=P
 | B — the delivery's form (a 3-D concat matmul; a per-stream RMS with a wide gamma) | 159.4 t/s | 0.67071 (332/495) | (1.000, 0.703, 0.309) | 3.01 | `fd21d987906b` |
 
 Upstream's form wins on both axes (decode +1.9 %, acceptance +2.8 % relative, every position higher) at
-identical target text — the direction its commits claim — so **both are adopted and neither is owed**.  The
+identical target text — the direction its commits claim — so **both are adopted and neither is owed**.
+**And adopted VERBATIM (the maintainer's call, same day):** the delivery's two fragments are **dropped**, not
+unioned — the cb-labelled `concat` node, the 3-D `h_state` view and the four-line comment are gone, and the file
+reads exactly as the two upstream commits wrote it for qwen4exp.  Verified after the change: acceptance
+**0.68930** (335/486), acc per pos **(1.000, 0.741, 0.327)**, mean len **3.07** — identical to the measured arm —
+and the prose text is the same `fd21d987906b`.
+*Nothing else in the delivery repo depends on those fragments*: they are upstream's own cb convention (16 of its
+other model graphs still use both labels), no gate, script or record asserts the old shape, and no file,
+`#define`, environment variable or CLI option changes — so this owes no `FILE-SET-RETIREMENTS` row, only the
+HOP-11 re-cut fold-in.  One trap: upstream's form reads `inp->h`, but the delivery's graph moves `inp` into the
+result first, so the tensor must be captured into a local before the move.  The
 plain-arm text is unchanged across trees (`fd21d987906b` at `-n 200`, `e3a6df3cc6a0` at `-n 3000`) and the draft
-arm is byte-identical to plain on both lengths, so the four-axis purity holds.  **One fix the measurement
-forced:** upstream's whole-width RMS assumes a flat `[hc_dim, n_tokens]` residual, while the delivery's
-`h_state` is 3-D `[n_embd, hc, n_tokens]`; the union needs one `ggml_reshape_2d` first or `ggml_mul` aborts at
-model load (`GGML_ASSERT(ggml_can_repeat(b, a))` — commit `3dc6cf975`).  Items below are the original statement
+arm is byte-identical to plain on both lengths, so the four-axis purity holds.  **What the measurement
+forced, in order:** the first union compiled but aborted at model load (`ggml_mul` / `ggml_can_repeat`, because
+upstream's whole-width RMS took the delivery's 3-D `h_state` — commit `3dc6cf975` added the flatten); then, once
+the maintainer chose the verbatim adoption, the flatten disappeared with `h_state` and the only remaining
+constraint is the pre-move capture of `inp->h` (commit `8d5ec39b3`).  Items below are the original statement
 of the method.
 **Blocks:** `0010`, `0013`.
 **Upstream:** `a105b1924` (#33702), `0a069810e` (#33778), `db7654fe6` (#33786), `7dca4a8da` (#33380),
