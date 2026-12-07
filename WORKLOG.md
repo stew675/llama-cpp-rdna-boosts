@@ -17,6 +17,48 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.018 (HOP-6 closed, `TODO` #448) -- the multi-mask-head FA skip: the fully-masked-group bitmap was built from ONE head and applied to all of them, so 15 prefill cases were skipping visible cells; fixed, FA matrix 7754/7754, HOP-6 DONE
+
+**No delivery-set change** (`patches/`, `release.json` are untouched): the fix rides the carry chain as
+`f824199cb` and is owed to block `0004` at the HOP-8 re-cut.  Campaign record:
+[`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/) [`LEDGER.md`](wip/upstream-rebase-261206/LEDGER.md)
+HOP-6 row.
+
+**The defect.**  `flash_attn_mask_to_KV_blocks` (block `0004`'s fully-masked-KV-group skip, issue #48)
+classifies every (stream, query tile, FATTN_KQ_STRIDE group) from **one** head's mask -- its pointer carries
+the batch stride `s33` but never the mask head stride `s32` -- and the tile kernel then leaves that group out
+for **every** head.  With `mask->ne[2] == 1` (one mask shared by all Q heads) that is exact, which is why no
+model here ever saw it.  With a per-head mask -- upstream #32217's Inkling 2 form -- a group that is fully
+`-INF` for head 0 can be live for head 1, so the skip drops **visible** cells.
+
+**Why it was invisible for months.**  The delivery's `test_flash_attn_ext` had its own `derived` /
+`derived_hole` / `mask_hole` parameters inserted AHEAD of upstream's `q_head_padding` / `mask_heads` /
+`mask_padded` (block `0007`), so every positional `mask_heads` argument bound into a `bool` slot and the 195
+`mask_heads>1` cases ran as one degenerate pair.  HOP-6's test-only fix (`1f2a5241f`, upstream's parameters
+keep their positions, the delivery's trio appended) restored the binding -- and the same drift was what made
+upstream's new `..., 0, 3` cases bind `3` to `derived`, leaving Q unpadded and tripping #33172's new
+`q->nb[1] % 16 == 0` assert, which **aborted the whole FA matrix at graph build**.
+
+**Attribution before the fix.**  `test-backend-ops -o FLASH_ATTN_EXT -p "mask_heads=[248]"` read 29/44;
+`GGML_CUDA_FA_STAGE_PROBE=1` named `kernel=TILE` and showed the split is `Q->ne[1]` (1/3/8 pass, 35 and 1024
+fail) -- exactly where `kq_block_skip_packed` engages (`Q->ne[1] > 8 || band_skip`), with `nr23=[4,2]` and
+`nh=2` so a KV-head-index slip and a per-head-mask skip are distinguishable; the error magnitudes (0.09-0.29
+against a 5e-4 bar) are whole masked cells, not rounding.
+
+**The fix** (the maintainer's call, 2026-12-06): `mask->ne[2] == 1` joins `kq_block_skip_packed`'s condition,
+the same predicate `scan_mask` already uses for the packed-mask scan.  Single-head masks -- every delivery
+model -- are untouched, and the comment records that a per-head bitmap (bits per (stream, head, tile, group),
+with the tile kernel's lookup indexing by `head0`) is the shape a future multi-head-mask model would need.
+
+**Verification on the fixed tree `34294d7e`** (7 PASS rows, `gate-evidence.sh show --tree 34294d7e`): FA
+matrix **7754/7754** per device (was 7739/7754) and `-p "mask_heads=[248]"` **44/44**; coherence
+**`1c5d32ac537d`** and the canonical prefill-logit KLD **0.000000 / 100.000 %** -- both unchanged, i.e. the
+gate is inert for the single-head masks every model builds; `SHORT_CONV` **82/82**; `check-shlib-symbols`
+16/16; cross-arch 9B `aa6691ba9089` on gfx1201/gfx1100/gfx1151; kernel journal and every log clean.  Guard
+PASS at the r443 counts.  **HOP-6 is DONE: 83 of 169 carried.**
+
+---
+
 ## 261206.017 (HOP-6 of the 261206 re-base) -- 17 more upstream commits carried and green on every arm but the FA matrix, where a T-6 drift in the delivery's OWN FA test surfaced 15 pre-existing `mask_heads>1` prefill failures; hop HELD OPEN for the maintainer
 
 **No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** (no re-cut; the
