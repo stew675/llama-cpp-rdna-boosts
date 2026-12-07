@@ -3046,7 +3046,7 @@ Record: `WORKLOG.md` 261206.007, `scripts/gate-stage-keepup.sh` section E, `arch
 
 The 261206 re-base carried 169 upstream commits as a **carry chain** (`c63741289`, tree `e5fa872a`) and then
 re-cut `patches/` at the new base (`c59af87cb`).  The two artifacts are not the same thing, and the gap between
-them is where a re-base loses delivery code.  `wip/upstream-rebase-261206/LEDGER.md` (the HOP-8 re-cut section)
+them is where a re-base loses delivery code.  `archive/work/upstream-rebase-261206/LEDGER.md` (the HOP-8 re-cut section)
 is the narrative; the rules are these.
 
 1. **The acceptance test of a re-cut is the TREE, not a reading or a gate ladder.**  `git rev-parse
@@ -3272,7 +3272,7 @@ is the narrative; the rules are these.
    (`5ca14aabb`).  No ladder arm saw it: the first thing that tried to load the model was `gate-ple-conv.sh` at the
    NEXT hop.  The hop's own `test-backend-ops` runs, the FA matrix and the KLD point were all green.
 3. **Where it lives.**  `AGENTS.md` -> *Pick the gate for what you changed* (the durable half: what a consumer and a
-   future session read) and `wip/upstream-rebase-261206/PROCEDURE.md` §5.1 step 5b (the campaign half, for the next
+   future session read) and `archive/work/upstream-rebase-261206/PROCEDURE.md` §5.1 step 5b (the campaign half, for the next
    re-base).  A docs-only change owes no gate.
 
 ## r451 (2026-12-07, `TODO` #445 closed, `DECISIONS.md` D205 confirmed) — upstream's `im2col`+`MUL_MAT` PLE conv is a 4.2-4.7 % PREFILL LOSS on the shape it serves: an im2col buffer plus a K=4 matmul is not cheaper than the delivery's fused elementwise fold

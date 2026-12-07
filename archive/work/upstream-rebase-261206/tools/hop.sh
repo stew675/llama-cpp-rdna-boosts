@@ -2,7 +2,7 @@
 # hop.sh -- carry a hop's upstream commits onto the delivery tree, one at a time, stopping at the FIRST
 # conflict so each conflict stays attached to the commit that caused it.
 #
-# WHY one at a time (wip/upstream-rebase-261206/PROCEDURE.md section 3): a single `git merge` throws the
+# WHY one at a time (archive/work/upstream-rebase-261206/PROCEDURE.md section 3): a single `git merge` throws the
 # whole hop's conflict set at you at once, with upstream's intent for each hunk no longer visible.  The
 # per-commit carry is what makes the Q1/Q2/Q3 classification (PROCEDURE.md section 0) possible, and it is
 # free for the majority of commits, which do not overlap the delivery at all.
@@ -194,6 +194,6 @@ echo
 echo "hop.sh: carried -- tree $(git rev-parse HEAD^{tree})"
 echo "hop.sh: $hop_n commit(s) added since $START; every commit of '$RANGE' is on $CARRY_BRANCH"
 echo "  next: the guard (PROCEDURE.md section 4)"
-echo "    wip/upstream-rebase-261206/tools/preserve.py --before <prev> <prev-carry> --after <this> <this-carry>"
+echo "    archive/work/upstream-rebase-261206/tools/preserve.py --before <prev> <prev-carry> --after <this> <this-carry>"
 echo "  then: build + coherence (PROCEDURE.md section 5)"
 exit 0

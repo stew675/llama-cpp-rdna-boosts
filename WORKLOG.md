@@ -16,9 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.018 (r450, RELEASED) -- the 261206 re-base is released as `v18-8e821c729-r450`: the four owed gates re-run on the final tree, fork `rdna-boosts` at `6e5dcba03`, the tag pushed, and the campaign retired to `archive/work/`
+
+**The four re-runs (all four PASS on tree `a82e836ba`, recorded with `gate-evidence.sh`).**  They were PASSed on
+`dd37bd234` at 14:42-14:56 the same day; the tree moved by one kernel operand, so the ledger asked for them again and
+they were paid rather than carried:
+
+* `mtp-four-axis` -- 27B Q8_0, 2 GPU `-sm tensor` (dev 0,2), `draft-mtp-adaptive,ngram-mod --spec-draft-n-max 7`,
+  `-n 3000`: none -> draft **34.5/34.0/34.4/35.1 -> 64.5/88.4/105.7/353.8 t/s** = 1.87x/2.60x/3.07x/10.08x, and the
+  text is **byte-identical plain == draft on all four axes**.  (The prose hash `5ddc168a77d9` is not the previous
+  tree's `b63a09652579`: a `-n 3000` 27B generation is not a cross-run reference -- `TODO` #412 -- and the purity
+  claim is WITHIN the run, where it holds 4/4.)
+* `gate-spec-width-band` -- 35B-A3B UD-Q4_K_M 3 GPU `-sm tensor`: 4 slots **356.6 -> 392.5 t/s = x1.101** (floor
+  1.10), s1/s2 inert, text identical, band fires and cuts to 3.  **Two earlier attempts on the same tree read x1.096
+  and x1.022 with every mechanism check green** -- the gate's documented 4-slot spread is +-7 % and the arms swing
+  +-12-15 % when a desktop session is open on the primary box; the quiet-box run is the measurement.  A box rule for
+  `AGENTS.md` (a timing arm needs an idle box, not just `-t`) follows from it -- the same one the release cycle already
+  states for exclusivity, now with a measured instance.
+* `gate-prefill-fairness` -- PASS, 0 hard failures; the share criterion's self-check holds all four offline arms (a
+  correct capped split passes; the pre-fix ruler, the r373 2:1 bias and `FAIR=0` are all rejected).
+* `gate-prefill-duty` -- PASS, 0 hard failures, 0 warnings; duty census 1/16, single-request text identical, all 13
+  contended steps capped at the chunk 512, decoder worst gap 92 -> 90 ms, GPU journal clean.
+
+**The release.**  `scripts/fork-refresh.sh --push --yes`: the fork branch re-cut at `8e821c729` from `patches/` applies
+strict 19/19, the applied tree == `release.json.tree` (`a82e836ba`) and the deterministic tip is **`6e5dcba03`**;
+force-with-lease pushed to the **personal fork only** (`97fade180...6e5dcba03`), and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `6e5dcba036e9d807533fd851ca335fb1a47d760c`
+== `release.json.tip`.  Annotated tag **`v18-8e821c729-r450`** on the delivery commit that carries this record, pushed
+to the delivery repo.  The ROCm images are the worker watcher's job on `radiance` (it polls for the tag and runs that
+tag's `build-containers.sh --push --prune`); `scripts/build-containers.sh --verify-only` is the resolution check and it
+must read clean before this is called published.
+
+**The campaign is retired.**  `wip/upstream-rebase-261206/` moved WHOLE to
+[`archive/work/upstream-rebase-261206/`](archive/work/upstream-rebase-261206/README.md) (no stub left), its row left
+`wip/CAMPAIGNS.md` and a *Closed (r450)* banner took its place, and every record that cited the old `wip/` path now
+cites the archive one.  Two items it hands over instead of closing: **lifting the GQA rule's by-name `40`/`72`
+exclusion** (now arithmetically unnecessary -- a probe passes -- but a dispatch behaviour change that needs its own
+measurement and the maintainer's approval: `DECISIONS.md` D209) and **`TODO` #414**.
+
+### Why the `% 16 == 8` defect cost a day of debugging, in one paragraph
+
+The launch was never upstream's problem: block `0004` had rewritten upstream's `VKQ_C` bound from `DVp` to `DV` while
+fixing a *different* row class, and `DV` truncates for exactly the heads `GGML_PAD(hsk, 16) != hsk` -- which were also
+the two heads the GQA rule refused by name, so nothing had ever executed the case.  Three things hid it: the wrong
+launch is 4.4-4.6x FASTER than the right one, no model on this fleet reaches the shape, and the two arches that broke
+were the two whose C tiles take the fp32 arm.  A `static_assert` now ties the accumulator count to the tile span so the
+next such row fails the BUILD, and the op matrix carries three mask-less `nb=256` cases (heads 72/40/80) that cross the
+dispatch threshold on every arch the release validates.
+
 ## 261207.017 (r450) -- `TODO` #446 FIXED: the RDNA3 `VKQ` accumulator count spans the PADDED head (`DVp`), not `DV` -- the mask-less many-query WMMA launch is now numerically correct on gfx1100 and gfx1151 and the op matrix is green on all three arches
 
-**The finding (this session, on the work order in `wip/upstream-rebase-261206/HANDOVER-RDNA3-MASKLESS-WMMA.md`).**  The
+**The finding (this session, on the work order in `archive/work/upstream-rebase-261206/HANDOVER-RDNA3-MASKLESS-WMMA.md`).**  The
 defect is NOT upstream's #32930 launch and NOT a pad-read or a tail-handling assumption: it is the DELIVERY's own
 re-expression of the `VKQ_C` bound in `fattn-mma-f16.cuh`, and it is one operand.  RDNA3's fp32 C tile covers
 `T_C_VKQ::J` output columns, so the accumulator count must be `DVp / T_C_VKQ::J` with `DVp = GGML_PAD(DV, 16)` -- which is
@@ -75,7 +123,7 @@ hsk 72 fail, hsk 80 OK -- the magnitude moves run to run because the clobbered r
 (head 40/72/80, masked GQA 8 Q heads x 4, `kv=256 nb=64`) names `MMA_F16` and reads **3/3, 2-2 backends** on gfx1100 where
 the pre-fix build cannot.  Lifting it moves masked prefill attention at those two heads from TILE to WMMA (a win) and is a
 DISPATCH behaviour change, so it is a decision with its own measurement (`gate-gqa6-fold`/prefill-logits/perf on the heads
-that reach it), not a rider on this repair.  `wip/upstream-rebase-261206/HANDOFF.md` §4 carries it.
+that reach it), not a rider on this repair.  `archive/work/upstream-rebase-261206/HANDOFF.md` §4 carries it.
 
 **Not re-bought on this tree, and why (the ledger says so).**  The previous tree's `mtp-four-axis`, `gate-spec-width-band`,
 `gate-prefill-fairness` and `gate-prefill-duty` rows are NOT re-run here: the delta is one operand in a register-array
@@ -110,7 +158,7 @@ production head is 72, and 40/72 are exactly the two heads the delivery's GQA ru
 measured reason instead of folklore, and a lead on the mechanism (the head-padding/tail handling of the wide
 `ncols1 = 64, ncols2 = 1` instance on RDNA3).
 
-**The handover** is `wip/upstream-rebase-261206/HANDOVER-RDNA3-MASKLESS-WMMA.md`: the repro and its two `-p`/pairing
+**The handover** is `archive/work/upstream-rebase-261206/HANDOVER-RDNA3-MASKLESS-WMMA.md`: the repro and its two `-p`/pairing
 traps, what is already proved (the tile control is 2/2 green on every arm, RDNA4 is correct, `get_ncols2()` returns 1
 for a mask-less op, the pad machinery and the `AMD_WMMA_256B_AVAILABLE` blocks to read first), the instruments that
 already exist, the sweep plan (`nb` 128/129/192/256, `kv` 256/257/5776, `nh`/`nr23`, three K/V types), the three
@@ -214,7 +262,7 @@ in the set: upstream's own `GGML_OP_MUL_MAT` line arrived with the base.)
 `offload_op` / `supports_buft` NARROWING is a **capability** change, and the oracle for a capability is a **load /
 graph placement** -- one `llama-cli -m <a model whose weight type or op form the narrowing now rejects> -n 1
 --single-turn`, plus `GGML_SCHED_DEBUG=2` when the question is which backend a node landed on; an op matrix is not
-evidence about it.  `wip/upstream-rebase-261206/PROCEDURE.md` §5.1 gains ladder step **5b** for the next re-base (when
+evidence about it.  `archive/work/upstream-rebase-261206/PROCEDURE.md` §5.1 gains ladder step **5b** for the next re-base (when
 the hop's upstream commits narrow a capability).  `INVARIANTS.md` r448 records the fact.  A docs-only change owes no
 gate (`AGENTS.md` -> *Verify*).
 
@@ -260,7 +308,7 @@ in every arm, GPU journal clean.
 and closed**, and **`#454` is closed by policy** (an upstream-PR candidate is a `upstream/` artifact recorded in
 `upstream/README.md`, never an open `TODO` row — entry `261207.010` above does that move).
 
-`wip/upstream-rebase-261206/CLOSEOUT.md` is the single page the next session works from: per row, the reproducer, the
+`archive/work/upstream-rebase-261206/CLOSEOUT.md` is the single page the next session works from: per row, the reproducer, the
 oracle and its pass criteria, the block that owns the file, the recording obligations and the stop conditions —
 
 * **`#450`** / `DECISIONS.md` D206: the `share split` criterion repaired to the split's own fair share + the tail step
@@ -408,7 +456,7 @@ the handoff's shape so the next session starts cold without inference:
 * **`HANDOFF.md` rewritten** (§0 state + the tree/tip table, §1 what is done with the tree each verdict was recorded
   against, §2 the release-stop commands, §3 a two-minute state check, §4 the two fix orders with their reproductions
   and gates, §5 verdicts that need no action, §6 the box rules paid for in this session).
-* **`wip/upstream-rebase-261206/README.md`'s status header** corrected: the climb is complete and the set re-cut;
+* **`archive/work/upstream-rebase-261206/README.md`'s status header** corrected: the climb is complete and the set re-cut;
   `#452`/`#451`/`#444`/D208 are closed; two fix orders remain.
 * **`LEDGER.md`** carries *The #444 repair* row (what, fix, fold-in blocks, gates, what it taught).
 * **`TODO.md`**: `#444` closed with its handle note, `#414`'s **not-a-release-blocker** verdict recorded, `#450` and

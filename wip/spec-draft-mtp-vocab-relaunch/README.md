@@ -4,7 +4,7 @@
 artifact that is not reproducible from the repo alone: the **`d2t` fixture generator** used to reach the two
 acceptance arms no file on this box can reach.
 
-Record: `WORKLOG.md` 261207.009 · decision: `wip/upstream-rebase-261206/DECISIONS.md` D207 (**AMENDED** — both
+Record: `WORKLOG.md` 261207.009 · decision: `archive/work/upstream-rebase-261206/DECISIONS.md` D207 (**AMENDED** — both
 forms ship) · facts: `INVARIANTS.md` r447 · option: `ENVIRONMENT.md` §3 / `DIAGNOSTIC.md` §3 · per-block notes:
 `patches/README.md` (`0012`, `0013`, `0014`, `0016`, `0017`).
 

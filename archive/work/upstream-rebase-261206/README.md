@@ -85,7 +85,7 @@ A replacement is **invisible** to a green build, an identical text hash and a pa
 is detected by a name set instead, at **every hop**:
 
 ```bash
-wip/upstream-rebase-261206/tools/preserve.py \
+archive/work/upstream-rebase-261206/tools/preserve.py \
     --before <upstream_before> <carry_before> \
     --after  <upstream_after>  <carry_after>
 ```

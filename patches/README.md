@@ -128,7 +128,7 @@ the code above it never has to move again on a re-base.
 ## The r444 re-cut: where the carry's resolved deltas landed
 
 A re-base carries upstream's commits as a **carry chain** and then re-cuts the set from `patches/` at the new base
-(`wip/upstream-rebase-261206/PROCEDURE.md` §6).  A resolution on the carry chain produces lines no block patch could
+(`archive/work/upstream-rebase-261206/PROCEDURE.md` §6).  A resolution on the carry chain produces lines no block patch could
 have carried -- upstream restructured the file a block owns, or a hop fixed a delivery defect in the union -- so the
 re-cut folds each of them back into a block.  The rule used (and the reason the set still applies): the delta goes to
 the **last block that touches the file**, except where the campaign's hand-off named a block.  The acceptance test is

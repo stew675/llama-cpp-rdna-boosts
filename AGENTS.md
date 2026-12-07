@@ -41,7 +41,7 @@ the purity rulebook.
 * `0300`-`0399` — **temporary** blocks.  They ARE in the default apply (after every `00xx`), and they are
   **not** counted in `v<N>`.  Currently `0300` only (`-sm relaxed-tensor`, `TODO` #104).  `0301` (the Qwen4 model family,
   upstream PR #33626) retired at the r444 re-base, whose base carries the commit itself (`TODO` #426,
-  `DECISIONS.md` D201 in `wip/upstream-rebase-261206/`) — the temporary range is not a home for a
+  `DECISIONS.md` D201 in `archive/work/upstream-rebase-261206/`) — the temporary range is not a home for a
   feature upstream has.
 * **The two-arm server is WITHDRAWN from the delivery as of r352** (it was the official block 17 from r346 to
   r351; today's block 17 is the TQ block above — always say which one you mean, and prefer "the two-arm server").
@@ -92,7 +92,10 @@ touch.
    the sets are not bit-identical (`GREEDY-PURITY.md` §89).
 6. **Greedy text is a per-device-count reference** on a tensor split: judge a build change *within* one device
    count, or use `-sm layer`.
-7. **Never run benchmarks in parallel**, and size `-t` (leave the GPU IRQ cores free).
+7. **Never run benchmarks in parallel**, and size `-t` (leave the GPU IRQ cores free).  **A timing arm also
+   needs an IDLE box**: a desktop session is enough to move a multi-slot server arm by ~12-15 %, which is beyond
+   the +-7 % its criterion was calibrated for (`gate-spec-width-band` read x1.101 on a quiet box and x1.096 / x1.022
+   with a browser open, every mechanism check green in all three -- r450).
 8. **A re-base is a decode *and* prefill change**: measure before tagging, not only verify.
 9. **Every new environment variable goes in `ENVIRONMENT.md`** (an opt-in, a tuning value or an option) **or
    `DIAGNOSTIC.md`** (a kill-switch, an A/B or bisect arm, a test hook or a diagnostic), with its default and

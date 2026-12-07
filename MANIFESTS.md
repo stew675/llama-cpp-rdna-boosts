@@ -44,7 +44,7 @@ while the v2 candidate's own gates live in `wip/prefill-decode-arms-v2/gates/`, 
 **Block `0300` is temporary** -- `-sm relaxed-tensor` (a local relaxation of an upstream rule, not a supported
 feature).  It is applied last, kept separate, and expected to be dropped.  `0301` (the Qwen4 model family) was
 the other temporary block until the r444 re-base, whose base carries upstream's own commit: it retired with a
-`patches/FILE-SET-RETIREMENTS.tsv` row (`TODO` #426, `DECISIONS.md` D201 in `wip/upstream-rebase-261206/`).  Each block is
+`patches/FILE-SET-RETIREMENTS.tsv` row (`TODO` #426, `DECISIONS.md` D201 in `archive/work/upstream-rebase-261206/`).  Each block is
 **one** `git am` commit and the series is **linear**: apply in order, never reorder, never insert.
 
 ## Apply order

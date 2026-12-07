@@ -94,7 +94,7 @@ moving the hop boundary earlier if the conflict set is bigger than the hop's rem
 Carry **one upstream commit at a time**. `tools/hop.sh` does this and stops at the first conflict:
 
 ```bash
-wip/upstream-rebase-261206/tools/hop.sh <first>..<last>
+archive/work/upstream-rebase-261206/tools/hop.sh <first>..<last>
 ```
 
 It is equivalent to, for each commit in order:
@@ -230,7 +230,7 @@ re-expressed delivery line and stops the hop.
 
 ```bash
 cd ~/llama-cpp-rdna-boosts
-wip/upstream-rebase-261206/tools/preserve.py \
+archive/work/upstream-rebase-261206/tools/preserve.py \
     --before <prev upstream point> <prev carry tip> \
     --after  <this upstream point> <this carry tip>
 ```

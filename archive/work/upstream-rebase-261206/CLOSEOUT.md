@@ -1,7 +1,7 @@
 # CLOSEOUT — the four rows that close the 261206 re-base campaign
 
 **Read this after `HANDOFF.md` §0–§3 (state + how to check it) and `PROCEDURE.md` §0 (the three questions) / §5.1 (the
-ladder).**  This file is the whole remaining scope of `wip/upstream-rebase-261206/`: **four `TODO` rows to fix and
+ladder).**  This file is the whole remaining scope of `archive/work/upstream-rebase-261206/`: **four `TODO` rows to fix and
 close**, then the release stop (which is still the maintainer's alone).
 
 Already closed and not to be re-opened here: the climb (169/169), the re-cut (`TODO` #452), `#444` (pool lifetime),
@@ -76,7 +76,7 @@ race), rather than only not-counting capped steps.
 3. **Gate:** `scripts/gate-prefill-fairness.sh` including `--self-test`, and `scripts/gate-prefill-duty.sh` on the
    dense, the `draft-mtp` and a streamed host-expert shape.  **Re-entry (from the `TODO` row): 10/10 consecutive
    PASS runs, with a `FAIR=0` control that still FAILS.**
-4. Record: close D206 in `wip/upstream-rebase-261206/DECISIONS.md` with the measurement, `WORKLOG.md` entry, `TODO`
+4. Record: close D206 in `archive/work/upstream-rebase-261206/DECISIONS.md` with the measurement, `WORKLOG.md` entry, `TODO`
    row removed, `INVARIANTS.md` note if the invariant is worth a fact.
 
 **Box rule that will bite:** one GPU gate instance at a time.  This one runs a server pair; two instances at once make
@@ -130,7 +130,7 @@ own `GGML_OP_MUL_MAT` line arrived with the base, `patches/README.md` block `000
    `test-backend-ops`: one `llama-cli -m <a model whose weight type the narrowing now rejects> -n 1 --single-turn`
    (a load plus one token, seconds), chosen from the delivery's own models, plus `GGML_SCHED_DEBUG=2` when the question
    is *which backend* a node landed on.
-2. `wip/upstream-rebase-261206/PROCEDURE.md` §5.1: one line in the per-hop ladder ("a hop that narrows
+2. `archive/work/upstream-rebase-261206/PROCEDURE.md` §5.1: one line in the per-hop ladder ("a hop that narrows
    `supports_op`/`supports_buft` adds the model-load arm above, with the model the narrowing can now reject").
 3. If the campaign is being archived in the same change, the durable half is the `AGENTS.md` row — that is what a
    consumer reads; the `PROCEDURE.md` line is for the next re-base.
