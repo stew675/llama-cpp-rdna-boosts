@@ -145,7 +145,7 @@ release gate).  Everything else is DECIDED: D201, D202 (payable at HOP-11), D203
 | `~/llama.cpp` branch | **`rebase-261206/carry`** at **`2c7090679`** (tree `38e4586f`), clean, no cherry-pick / merge / `hop-range` |
 | other branches | `rebase-261206/up` (**`7258196bf`**), `rebase-261206/set` (`8b7c9637b`, tree `e5fa872a` — the r444 block chain), `rebase-261206/det` (`dcbe46b7a`) |
 | build | `~/llama.cpp/build-rocm` = tree `38e4586f` (`all`, warm); `~/llama-scratch/build-rocm` = the HOP-8 tree (`c63741289`) — the D203/HOP-9 attribution arm; `~/llama-scratch/build-tests-hop9` = a CPU test build |
-| remote boxes | `fingon`/`halo` on **`hop10-check`** (tree `bf80caear…`, i.e. before the three carry fixes — the arms they ran are coherence references and unaffected), `build-rocm` built there.  `fingon` needed a stale `llama-server` (23.6 GB VRAM) killed before the arm could load |
+| remote boxes | `fingon`/`halo` on **`hop10-check` = `492e9d617`** (the D207 retirement; i.e. before `3dc6cf975`/`8d5ec39b3`/`2c7090679`, so re-bundle before trusting a cross-arch arm from them) with `build-rocm` built at that tree.  `fingon` needed a stale `llama-server` (23.6 GB VRAM) killed before its arm could load |
 | delivery repo | cut `r444` (tree `e5fa872a`, tip `dcbe46b7a`), 19 default + 2 optional; HOP-9 and HOP-10 records committed |
 | evidence | coherence + `gate-prefill-logits` re-recorded on `f3020c1f`; the rest on `77b04eb8` (see the ledger's anchoring note) — coherence, `gate-prefill-logits`, `fa-opmatrix` (+ F8 `MUL_MAT`), `mtp-four-axis`, `gate-spec-width-band`, `gate-spec-reuse-window`, `gate-loop-layer-split`, `check-gen-docs`, `cross-arch-text`, `check-gpu-faults` (PASS) + `check-offline-tests` (REPORTED) |
 
