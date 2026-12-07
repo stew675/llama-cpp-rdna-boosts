@@ -17,6 +17,84 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.015 (HOP-5 of the 261206 re-base) -- 13 more upstream commits: the decision-model API refactor and the `mul_mat` scale-argument rename carried as unions, the NVFP4 few-row rows proved UNREACHABLE on gfx1201 rather than skipped, the ladder green at 12 recorded arms; 66 of 169 carried
+
+**No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** -- HOP-5 is not a
+structural stop and the checkpoint re-cut stays deferred to HOP-8 (D201/`WORKLOG.md` 261206.014).  Campaign
+record: [`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/) [`LEDGER.md`](wip/upstream-rebase-261206/LEDGER.md)
+HOP-5 row and the `work/hop-5/` logs.
+
+**The carry.** `92f76e5c5..800ae7e23`, 13 commits, onto the HOP-4 tree -> carry tip **`4d5bd6759`**, tree
+**`4abad34d7e8f470fdd2ff3a5278cda53df83294b`**.  Ten applied silently; three commits, five hunks, were
+resolved -- **all union, no decision**:
+
+* `08dc1cea9` (#33305, **decision-model API refactor**) -- `llama_decision_order` /
+  `set_decision_order` / `set_decision_group` became `llama_pool_span_type` / `set_pool_span` /
+  `set_attn_scope`.  That rename is **upstream's own** and nothing in the delivery called those symbols, so it
+  goes through whole; the delivery's `llama_set_embeddings_nextn_from` (declaration in `src/llama-ext.h`,
+  wrapper in `src/llama-context.cpp`) is kept beside upstream's new span/pool API.
+* `94f17f659` (#32610, **few-row MMQ for NVFP4**) -- `ggml/src/ggml-cuda/fusion.cu` is a **modify/delete**
+  (`TRAPS.md` T-60): the delivery deleted the file in block `0011` and moved its content into
+  `ggml-cuda-try-fuse.cu` / `ggml-cuda.cu`.  Upstream's two hunks are call-site updates to
+  `ggml_cuda_should_use_mmq_few()`'s new `dst` argument; their delivery counterparts live in `ggml-cuda.cu`
+  (`ggml_cuda_should_fuse_mul_mat_q`, `ggml_cuda_mul_mat_takes_mmq`) and were updated there, the file staying
+  deleted.  The delivery's MMVQ **dense-band promotion** block is kept intact and takes the same `dst`
+  argument.  `T-4`'s signature-drift class then paid: the same parameter reaches **`mmvq.cu`'s two
+  delivery-only callers** (files upstream's commit never touches) and the merged ssm gate/beta matcher passes
+  its own node (`ba`).  `ggml_cuda_mul_mat_q_few()`'s new `fusion` argument cannot reach the delivery's AMD
+  WMMA arm -- `scale_fold` needs an NVFP4 `src0`, which that arm declines.
+* `9e213cd93` (#33384, **no `__restrict__` in the FA vec helpers with PDL**) -- upstream **moves** the
+  `GGML_CUDA_RESTRICT` definition off the PDL block; the delivery's `ggml_cuda_nt_load` sits where it lands, so
+  the union keeps both and the macro stays defined once.  On HIP `GGML_CUDA_USE_PDL` is undefined, so the
+  macro is `__restrict__` exactly as before: that commit is a no-op here, and the FA matrix is its control.
+* `cdaf1d9e8` (#32532, **rpc `SUPPORTS_OP`**) -- the one **delivery-wins constant**:
+  `RPC_PROTO_PATCH_VERSION` stays **`12`**.  The fork's op table diverges from upstream's, so the value must
+  stay non-zero for a peer to refuse a mismatch (the delivery's own comment states the invariant); upstream's
+  reset to `0` is its own business at its MAJOR 10 -> 11 bump, which is taken.  A future re-base that
+  "tidies" this to upstream's value would make a delivery client silently accept an upstream server.
+
+**The rename that had to be read, not assumed.**  `800ae7e23` (#33431) renames `ggml_mul_mat_ext` /
+`ggml_mul_mat_id_ext`'s scale **argument names** (`scale_weight` -> `scale_a`, `scale_as`, ...) across
+`ggml.h`, `ggml.c` and `ggml-cpu.c`.  It is `T-66`/`T-51`'s class -- a global rename whose risk lives in
+*positional* call sites -- and it is **inert here**: a parameter name cannot move a positional caller, and a
+tree-wide grep finds no `scale_weight` / `scale_activations` identifier anywhere the delivery writes (its call
+sites pass positionally, and `ggml_get_src_scale()` already indexes by operand).
+
+**Verification.**  Guard `PASS`, exit 0, at the r443 counts (7 709 / 1 169 / 13 / 171 / 529, 0 LOST,
+0 RENAMED).  `PROCEDURE` §3.3: 13 of 13 carried — count and subject set identical, **11 content-identical and
+exactly the 2 resolved commits differing** (`patch-id` not used, `T-72`).  The `T-3` line multiset against the
+delivery tip `90075cb0a`: **51 of 62 shared files identical**, and all 11 `DIFFERS` graded at **0 delivery
+lines lost** (four of them are the `dst`-argument re-expressions, named one by one; `unary.cu` 11 are HOP-3's
+accounted strided-signature re-expressions, with the HC16 `dst16`/`store_f32` producer slot re-confirmed
+present).  The per-line delivery-`+` presence check reads **0 non-verbatim lines** across all 64 files the hop
+touched (`TRAPS.md` T-74).
+
+**The ladder, 12 PASS rows recorded against tree `4abad34d7`** (`scripts/gate-evidence.sh show --tree
+4abad34d7`): coherence `1c5d32ac537d` (== HOP-4); prefill-logit KLD `0.000000` / same-top-p `100.000 %` against
+the existing base; `test-backend-ops -o FLASH_ATTN_EXT` **7754/7754** (identical to HOP-4); `MUL_MAT`
+**2966/2966**, `MUL_MAT_ID` **1099/1099**, `GET_ROWS` **263/263**, `XIELU` 4/4 + `LEAKY_RELU` 11/11 (per ROCm
+backend); `check-shlib-symbols` 16/16 libraries; `gate-ckpt-reuse.sh` PASS on a resumed 27B + DFlash2
+(`draft-dflash2`) run — 3 restored checkpoints kept, text byte-identical, which is the arm #33373's replay
+branch needs; cross-arch 9B `aa6691ba9089` on gfx1201/gfx1100/gfx1151; kernel journal and every log clean.
+
+**The finding worth the record: the NVFP4 few-row path is unreachable on gfx1201, proved rather than
+skipped.**  #32610 adds NVFP4 rows to `ggml_cuda_mmq_few_min_ncols()` and a whole NVFP4 quantizer, but every
+one of them sits **after** the delivery's `mmq_few_use_wmma(cc)` early return (true on RDNA3/RDNA4), and
+upstream's own NVFP4 branch requires `blackwell_mma_available(cc)`; `mmq_few_wmma_supported()` has no NVFP4.
+So the reachable effect here is exactly four call-site signatures.  The oracle is therefore
+`test-logits-width-probe RS=0` — 27B Q4_K_XL, W=1..8 at P=32, P=1024, P=4096 **and** the 256-cell boundary arm
+(P=4348): every row `maxdiff_vs_W8=0`, `width_purity=PASS` — plus the MUL_MAT/ID matrices, never a "new kernel
+is faster" claim.
+
+**Also owed/recorded.**  `TODO` **#447** is opened: no delivery arm exercises an **RPC backend**, so #32532's
+`RPC_CMD_SUPPORTS_OP` and the `ggml_backend_dev_graph_preprocess` hook `graph_reserve()` now calls are
+unexercised here — recorded rather than gated, because the hook is a no-op for every local backend and an arm
+without an RPC server in the loop would be vacuous (`TRAPS.md` T-10).  `check-offline-tests.sh` was **not**
+run and is **not owed**: it clones `release.json.base` and applies `patches/`, so it measures r443, not a carry
+tree, until the HOP-8 re-cut.  `gate-mmb-hc16.sh` is not owed (this hop does not touch `unary.cu`).
+
+---
+
 ## 261206.014 (HOP-4 of the 261206 re-base) -- 9 more upstream commits: the mask-less MMA FA dispatch for AMD, measured 4.4-4.6x at op level; the checkpoint re-cut DEFERRED by ruling; 53 of 169 carried
 
 **No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched.**  HOP-4 is

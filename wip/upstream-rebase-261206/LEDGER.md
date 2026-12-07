@@ -18,7 +18,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-2** | `e89795bf7..8f24c2288` | 10 | `19e6d743f` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green** + `gate-fused-probe-splits` REPORTED (fixture ladder pre-existing, `TODO` #444); D205 opened and decided | **DONE** 2026-12-06 |
 | **HOP-3** | `8f24c2288..6d0716cff` | 13 | `07dd92378` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | per-hop ladder **green** (`gate-fused-probe-splits` REPORTED, fixtures = `TODO` #444); `gate-mmb-hc16` on halo | **DONE** 2026-12-06 |
 | **HOP-4** | `6d0716cff..92f76e5c5` | 9 | `2cce521b5` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | **deferred by the maintainer's ruling (2026-12-06): carry-only, the re-cut moves to HOP-8** | the maskless-MMA dispatch: op-level A/B **4.4-4.6x**, census, FA matrix, cross-arch; `TODO` #446 owes the numeric arm | **DONE** 2026-12-06 |
-| HOP-5 | `92f76e5c5..800ae7e23` | 13 | | | | | – | `test-logits-width-probe RS=0` | open |
+| **HOP-5** | `92f76e5c5..800ae7e23` | 13 | `4abad34d7` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | per-hop ladder **green** (12 PASS rows on the tree); the NVFP4 few-row rows are **unreachable on gfx1201**, proved by a width probe at maxdiff 0; `TODO` #447 opened | **DONE** 2026-12-06 |
 | HOP-6 | `800ae7e23..ee4671584` | 17 | | | | | – | BF16 `supports_op` proofs, `check-shlib-symbols`, `gate-glu-inplace` | open |
 | HOP-7 | `ee4671584..45b896262` | 19 | | | | | checkpoint | `gate-inkling-decode`, `gate-ple-conv`, `gate-glu-inplace` | open |
 | HOP-8 | `45b896262..c59af87cb` | 11 | | | | | **REQUIRED** | Qwen4-35B-A3B text, `check-rung-file-sets` | open |
@@ -349,6 +349,66 @@ every AMD chooser rule that returned `MMA_F16` required a mask.  The perf harnes
 **validates nothing** (`MODE_PERF` returns true unconditionally), and the correctness table has no mask-less
 `nb >= 128` case, so on this box the launch has a mechanism proof and a 4.4-4.6× op-level win but **no CPU
 reference**.  The fix is a test case (a delivery change, so it lands at a re-cut); until then the row stands.
+
+## HOP-5 — 13 commits carried; the decision-model API refactor + the mul_mat scale-argument rename, 3 resolved commits, no re-cut
+
+| item | value |
+|---|---|
+| range | `92f76e5c5..800ae7e23` (13 commits, `HOP-PLAN.tsv` rows 54-66) |
+| carry tip / tree | **`4d5bd6759`** / **`4abad34d7e8f470fdd2ff3a5278cda53df83294b`** |
+| commits applied silently | **10 of 13** (`94be107ac` clef-omni's 11 overlap files, `02227e87a`, `c7a9208f7`, `58bd04a05`, `a14280f11`, `765002119`, `7d58ebd90`, and `800ae7e23`'s global rename all auto-merged) |
+| conflicts resolved | 3 commits, 5 hunks, **all union — no decision**: (1) `08dc1cea9` #33305 (the decision-model API refactor) `src/llama-ext.h` + `src/llama-context.cpp`: the delivery's `llama_set_embeddings_nextn_from` (declaration + wrapper) is kept **beside** upstream's new `llama_batch_ext_set_pool_span` / `_pool_span_type` / `llama_get_embeddings_pool_span`; upstream's `enum llama_decision_order` + `llama_batch_ext_set_decision_order/group` are upstream's own rename (they became `llama_pool_span_type` / `set_pool_span` / `set_attn_scope`) and nothing in the delivery called them, so they go with the rename. (2) `94f17f659` #32610 (few-row MMQ for NVFP4) `ggml-cuda.cu`: the delivery's MMVQ dense-band promotion block is kept intact and takes upstream's new `dst` argument on its `ggml_cuda_should_use_mmq_few()` call; `fusion.cu` is the **modify/delete** (`TRAPS.md` T-60) — upstream's two hunk bodies live in the delivery's `ggml-cuda.cu` (`ggml_cuda_should_fuse_mul_mat_q` / `ggml_cuda_mul_mat_takes_mmq`), so the file stays **deleted** and the two upstream call sites were updated there. (3) `9e213cd93` #33384 `common.cuh`: the delivery's `ggml_cuda_nt_load` kept, upstream's `GGML_CUDA_RESTRICT` **move** (PDL block → before `ggml_cuda_memcpy_1`) taken, so the macro is defined once. (4) `cdaf1d9e8` #32532 `ggml/include/ggml-rpc.h`: `RPC_PROTO_PATCH_VERSION` — **delivery wins, kept at `12`** (the delivery's documented invariant: the fork's op table diverges from upstream's, so the value must stay non-zero and a peer must refuse a mismatch; upstream's `0` is its own reset at its MAJOR 10→11 bump, and 11.0.12 still refuses every upstream peer). Upstream's MAJOR bump is taken. |
+| signature drift bought, not assumed (`T-4`) | the four delivery-side call sites of `ggml_cuda_should_use_mmq_few()` that this commit's new `dst` parameter reaches — `ggml-cuda.cu:9049` (`up`), `:9086` (`dst`), the MMVQ dense-band block (`dst`), and **`mmvq.cu`'s two delivery-only callers** (`ba` — the merged ssm gate/beta MUL_MAT node — and `tensor`). `mmvq.cu` is where the delivery moved that surface, so upstream never saw them: this is the class `TRAPS.md` T-4 warns about, and the per-line check named each one. `ggml_cuda_mul_mat_q_few()`'s new `fusion` argument cannot reach the delivery's AMD WMMA arm (`GGML_ASSERT(!ids && !fusion)` is safe: the few-row path there is only taken for the delivery's WMMA types, and `scale_fold` requires an NVFP4 `src0`) |
+| `T-66` / `T-51` (the `mul_mat` scale-argument rename, `800ae7e23`) | **a dedicated pass, and it is inert here**: the rename is of *parameter names* in `ggml.h` / `ggml.c` / `ggml-cpu.c` only, so a positional call site is unaffected — and a tree-wide grep finds **no** `scale_weight` / `scale_activations` identifier left anywhere the delivery writes (the delivery's `ggml_mul_mat_ext` / `ggml_mul_mat_id_ext` callers pass positionally, and `ggml_get_src_scale()` already indexed by operand) |
+| `T-3` (line multiset vs the delivery tip `90075cb0a`) | **51 of 62 shared files identical**. The 11 `DIFFERS` are graded by delivery-side (`<`) line count, and **every one is 0 delivery additions lost**: `ggml-rpc.h` 1 (upstream's own `-#define … 2`), `fattn.cu` 1 (an upstream line the delivery also removed), `fattn-mma-f16.cuh` 2 (HOP-4's guard, sanctioned there), `fusion.cu` 2 (upstream's old call-site lines — remapped into `ggml-cuda.cu`, see above), `ggml-cuda.cu` 2 + `mmvq.cu` 2 (the four `dst`-argument re-expressions, named one by one), `unary.cu` 11 (HOP-3's accounted strided-signature re-expressions; the HC16 `dst16`/`store_f32` producer slot re-confirmed present), and `llama-arch.cpp` / `llama-kv-cache.cpp` / `qwen4exp.cpp` / `server-context.cpp` 0 each (their entries are upstream's own removed lines). The **per-line presence check reads 0 non-verbatim delivery `+` lines** on all 64 files the hop touched |
+| §3.3 per-commit content | 13 of 13 carried (count + subject set identical to the range); **11 content-identical**, and exactly the **2 resolved commits differ** (`94f17f659`, `cdaf1d9e8`) — `patch-id` was not used (T-72) |
+| guard | **PASS**, exit 0: **7 709 / 1 169 / 13 / 171 / 529**, 0 LOST, 0 RENAMED (identical to the r443 baseline) |
+| build | `~/bin/build-llama-rocm` (`all`) — **ok**; also built on `fingon`/`halo` from a bundle (`hop5-check`, tree `4abad34d7`) |
+| coherence | **`1c5d32ac537d`** == HOP-4; 9B 1 GPU `aa6691ba9089` on gfx1201 / gfx1100 / gfx1151 |
+| re-cut | **–** (not a structural stop). The next re-cut is HOP-8's required one (`0301` retires, D201); HOP-7's `checkpoint` flag is an **open question**, not a plan |
+| owed | `TODO` **#447** opened: no delivery arm exercises an RPC backend, so upstream #32532's `RPC_CMD_SUPPORTS_OP` / `ggml_backend_dev_graph_preprocess` path is unexercised here |
+| decided | none (the RPC patch-version resolution is the standing direction, recorded above, not a new D-row: it does not change what ships) |
+| state left behind | `rebase-261206/carry` at `4d5bd6759`; `rebase-261206/up` at `800ae7e23`; `~/llama.cpp` clean; `fingon`/`halo` on `hop5-check` with a build at this tree |
+
+### The hop's ladder — every PASS recorded against tree `4abad34d7`
+
+`scripts/gate-evidence.sh show --tree 4abad34d7` lists all twelve rows.
+
+| # | arm | verdict | evidence |
+|---|---|---|---|
+| 1 | `validate-set.sh` | **not owed** (no re-cut) | – |
+| 2 | coherence | **PASS** | `work/hop-5/coherence-4b-3gpu.log` → `1c5d32ac537d` |
+| 3 | `gate-prefill-logits.sh` (existing base) | **PASS** | `work/hop-5/prefill-logits-canonical.log` → `0.000000` / `100.000 %` |
+| 4 | `test-backend-ops -o FLASH_ATTN_EXT` | **PASS** | `work/hop-5/fa-opmatrix-summary.txt` → **7754/7754** per ROCm backend, identical to HOP-4. `fattn-common.cuh` did change (#33384) but on HIP `GGML_CUDA_USE_PDL` is undefined, so `GGML_CUDA_RESTRICT` is `__restrict__` exactly as before: the arm is a control, not a measurement |
+| 5 | **`test-logits-width-probe RS=0`** (`T-67`'s oracle for #32610) | **PASS** | `work/hop-5/width-probe-{P32,P1024,P4096}.log` — 27B Q4_K_XL, `RS=0`, W=1..8 at P=32, P=1024 and P=4096 **plus the 256-cell boundary arm** (P=4348): every row `maxdiff_vs_W8=0`, `width_purity=PASS` |
+| 6 | `test-backend-ops -o MUL_MAT` (the MMQ/MMVQ family #32610 refactors) | **PASS** | `work/hop-5/opmatrix-MUL_MAT-summary.txt` → **2966/2966** per ROCm backend |
+| 7 | `test-backend-ops -o MUL_MAT_ID` (the few-row gate's ID path) | **PASS** | `work/hop-5/opmatrix-MUL_MAT_ID.log` → **1099/1099** per ROCm backend |
+| 8 | `test-backend-ops -o GET_ROWS` (#33140's grid-stride fix) | **PASS** | `work/hop-5/opmatrix-GET_ROWS.log` → **263/263**. The delivery's own `k_get_rows_batch_f32` (`ggml-cuda-try-fuse.cu`) is a *different* kernel (one element per thread over columns, no 2×-stride step), so upstream's fix has no counterpart to port — said explicitly because a silent non-port looks the same as an absence |
+| 9 | `test-backend-ops -o XIELU -o LEAKY_RELU` (#33383's `supports_op` narrowing — the `T-65` class) | **PASS** | `work/hop-5/opmatrix-XIELU.log` **4/4**, `-LEAKY_RELU.log` **11/11** per ROCm backend. No delivery path is disabled: the delivery's strided-unary set (`unary_cuda_strided`) is a *different* op list, and `ggml_cuda_op_xielu` / `ggml_cuda_op_leaky_relu` assert contiguity in both trees — the rejection matches what the kernel actually accepts |
+| 10 | `gate-ckpt-reuse.sh` (#33373's `spec_is_replay` branch) | **PASS** | `work/hop-5/gate-ckpt-reuse.log` — 27B Q8_0 + DFlash2 `Q4_K_M` draft (`draft-dflash2`), 1 GPU, `ctx 16384`: 3 restored checkpoints **kept** and never re-saved in the keep arm (eager: superseded, created 8 vs 5), **every request's text byte-identical**, no GPU fault |
+| 11 | `check-shlib-symbols.sh` (the new `ggml_backend_dev_graph_preprocess` proc + the RPC command) | **PASS** | 16 shared libraries, every symbol resolves |
+| 12 | cross-arch text | **PASS** | 9B 1 GPU `aa6691ba9089` on gfx1201, gfx1100 and gfx1151 (same tree by bundle) |
+| 13 | `check-gpu-faults.sh` | **PASS** | every hop-5 log + the kernel journal (3 h window) clean |
+
+**The NVFP4 few-row rows are NOT reachable on gfx1201, and that is the record, not a skipped arm.** `94f17f659`
+adds NVFP4 rows to `ggml_cuda_mmq_few_min_ncols()` and a whole NVFP4 quantizer, but every one of them sits
+**after** the delivery's `mmq_few_use_wmma(cc)` early return in that function, which is true on RDNA3/RDNA4, and
+upstream's own NVFP4 branch requires `blackwell_mma_available(cc)`. `mmq_few_wmma_supported()`'s type set is
+`IQ4_NL/Q4_K/Q5_K/Q6_K` (no NVFP4), so an NVFP4 `src0` declined few-row before this commit and still does. The
+reachable effect on this box is exactly the four call-site signatures, which is why the oracle here is
+`test-logits-width-probe RS=0` (maxdiff 0) plus the MUL_MAT/ID matrices, not a "the new kernel is faster" claim —
+there is no new kernel to be faster here.
+
+**Not owed, with the reason (do not "top up" a green ladder).**  `scripts/check-offline-tests.sh` validates the
+**release.json block set at `release.json.base`**, not a carry tree, so it measures r443 and says nothing about
+this hop until the HOP-8 re-cut.  `gate-fused-probe-splits.sh` is named for a *probe-enabled-decision* change;
+#32532 changes what a **remote** device answers to `supports_op` (and adds a `graph_reserve` preprocessing hook
+that is a no-op for any device that does not export the new proc — every device in every delivery arm), and
+`resolve_fused_ops()` / `cparams.auto_*` are untouched: an arm here would be vacuous (`TRAPS.md` T-10).  That
+gap is `TODO` #447 rather than a gate verdict.  `gate-mmb-hc16.sh` is not owed because `unary.cu` was not
+touched by this hop.
+
+---
 
 ## Hop row template
 
