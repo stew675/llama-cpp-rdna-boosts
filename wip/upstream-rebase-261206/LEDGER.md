@@ -688,6 +688,17 @@ Forcing the merge there would either restore a retired arm or misattribute a D20
 (`TRAPS.md` T-63), so the re-cut was aborted rather than hand-merged at the end of a session, and `TODO` #452 records
 the entry point, the recipe and the per-hunk rule.
 
+### The #444 repair — 2026-12-07, DONE (`TODO` #444 closed, `INVARIANTS.md` r445)
+
+| item | value |
+|---|---|
+| what | `test-llama-archs` aborted (exit 134) for nine fixture arches in `ggml_cuda_pool_vmm::free`, freeing **32768 bytes at offset 0** with the pool's top 528 KiB above it.  `GGML_CUDA_POOL_TRACE` named the reserving site: `ggml_cuda_op_dsv4_hc_pre` -> `bf16_src1_cache_put`, i.e. the BF16 src1 cache block is the GRAPH'S FIRST allocation, so the r414 clear at `mul_mat_id`'s exit frees it below that caller's three plain blocks (`pool_stack` cannot see plain `ggml_cuda_pool_alloc` blocks, so "top of the stack" is not "top of the pool") |
+| fix | the pool answers `is_newest(ptr, size)` (the block's END is `pool_addr + pool_used`; a wide-band block is never eligible), `pool_stack_pop_dead()` frees only then (otherwise the block waits for the graph-end drain), the stack entry carries the DEVICE pointer and the four push sites pass it |
+| folded into | blocks `0012` (`hyperconn.cu`), `0014` (`common.cuh`), `0016` (`mmb.cu`, `ggml-cuda.cu`) — the last block that touches each file |
+| tree / tip | **`78c2187e68a9353b2e004353569a87077ff6421d`** / **`5a982b9918b6ad459451b27e8e0a4836d6901de2`** (the set); the same fix was carried onto `rebase-261206/carry` so the two chains stay on one tree |
+| gates (on the new tree) | nine fixture arches **green**; `gate-fused-probe-splits` **PASS** (fixture ladder + seven `--kv-unified` server arms, the latter needing **`NGPU=3`** on this box); r414 arm (`GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16 -o MUL_MAT_ID -p f8_e4m3`) **2/2**; `-o MUL_MAT_ID` back to the pre-fix state (no abort, only #453's four value failures); F8 `MUL_MAT` 4/4; `gate-hc-base-copy` PASS; coherence `1c5d32ac537d`; KLD `0.000000 / 100.000 %`; cross-arch `aa6691ba9089` on gfx1100 + gfx1151 from this tree; gate 47 on the re-anchored optional tree; `gate-mixed-kv` **12/12**; `validate-set` PASS |
+| what it taught | two wrong variants of `is_newest` (the host wrapper instead of the device pointer; the block's start instead of its end) each **passed the archs fixture while breaking `test-backend-ops`** — a pool-ordering fix is only verified by the arms on BOTH sides of the invariant.  Also: the gate's first two runs read FAIL because two gate instances raced for the GPUs |
+
 ### The re-cut — 2026-12-07, DONE (the campaign's structural stop)
 
 | item | value |

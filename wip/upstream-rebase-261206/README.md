@@ -1,10 +1,15 @@
 # CAMPAIGN — re-base the r442 delivery set onto the 2026-12-06 upstream snapshot, by ping-pong ladder
 
 **Status:** OPEN, opened 2026-12-06 (`WORKLOG.md` 261206.008). Owner: the maintainer.
-**Progress:** HOP-1..HOP-8 **CLOSED**, including HOP-8's REQUIRED re-cut — the delivery set is cut at
-`c59af87cb` (19 default patches, tree `e5fa872a`, tip `dcbe46b7a`, `0301` retired under D201, both optional
-artifacts re-cut).  **Mid-re-base: no release, nothing tagged.**  Next: **HOP-9** (`c59af87cb..230c2d5d6`,
-24 commits); start at [`HANDOFF.md`](HANDOFF.md) (`WORKLOG.md` 261206.022).
+**Progress:** **the climb is COMPLETE and the set is RE-CUT** — HOP-1..HOP-11 closed, **169 of 169** upstream commits
+carried, the set cut at `8e821c729` and accepted on **tree equality** (`78c2187e`, deterministic tip `5a982b991`, 18
+official + temporary `0300`, both optional artifacts strict with re-anchored producing trees).  `TODO` **#444** was
+then repaired on the maintainer's order (`78c2187e` again + `INVARIANTS.md` r445: a cached pool block is released only
+when the pool says it is the newest allocation) and `TODO` **#452/#451/#444/D208** are closed.  **PREPARED BUT
+STOPPED: no release, nothing tagged, nothing pushed to the fork** (the pause contract in
+[`HANDOFF.md`](HANDOFF.md) §2).  Next: **two fix orders** — `TODO` #453 (the `MUL_MAT_ID` capture/replay identity) and
+`TODO` #450/D206 (option (b): repair the `share split` criterion); start at [`HANDOFF.md`](HANDOFF.md) §4
+(`WORKLOG.md` 261207.004/261207.006).
 **Session plan:** a multi-session "ping-pong ladder climb" — see [§5](#5-the-session-protocol).
 
 **This campaign supersedes — as a PROCEDURE — the archived `archive/work/upstream-rebase-261130/`.** That

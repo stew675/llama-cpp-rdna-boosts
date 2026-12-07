@@ -16,6 +16,23 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.007 (handoff) -- the session's records are committed and `HANDOFF.md` is rewritten for a cold start: the cut is prepared and STOPPED, `TODO` #444 is closed, and two fix orders (`#453`, `#450`/D206) are the next session's work
+
+**Nothing about the cut changed here** -- base `8e821c729`, tree `78c2187e`, tip `5a982b991`, 18 official + `0300`,
+2 optional; nothing tagged, nothing pushed to the fork, no container publish (the pause contract).  This entry records
+the handoff's shape so the next session starts cold without inference:
+
+* **`HANDOFF.md` rewritten** (§0 state + the tree/tip table, §1 what is done with the tree each verdict was recorded
+  against, §2 the release-stop commands, §3 a two-minute state check, §4 the two fix orders with their reproductions
+  and gates, §5 verdicts that need no action, §6 the box rules paid for in this session).
+* **`wip/upstream-rebase-261206/README.md`'s status header** corrected: the climb is complete and the set re-cut;
+  `#452`/`#451`/`#444`/D208 are closed; two fix orders remain.
+* **`LEDGER.md`** carries *The #444 repair* row (what, fix, fold-in blocks, gates, what it taught).
+* **`TODO.md`**: `#444` closed with its handle note, `#414`'s **not-a-release-blocker** verdict recorded, `#450` and
+  `#453` carry the maintainer's rulings and their re-entry gates, and `#453` now records that the final tree
+  (`78c2187e`, after the pool repair) reproduces the **same four** failing `MUL_MAT_ID` shapes.
+* `carry` and `set` are on **one tree** (`78c2187e`) so a future hop cannot silently revert the #444 repair.
+
 ## 261207.006 (`TODO` #444 CLOSED, `INVARIANTS.md` r445) -- the `test-llama-archs` fixture abort is a POOL-LIFETIME defect repaired in the code: a cached graph-lived block is released only when the pool itself says it is the newest allocation
 
 **The defect (reproduced, then sourced).**  `test-llama-archs -a qwen4exp` aborted (exit 134) in
