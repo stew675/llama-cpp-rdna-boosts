@@ -956,8 +956,14 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     request's greedy text byte-identical **on a fresh server per arm** (a pooled cache carries the earlier
     requests' page residency into the oracle and can flip a near tie — §52/§63); each arm's startup census
     matches the configuration it claims; no abort and `check-gpu-faults.sh` clean with `--since` bounded to the
-    run.  `--self-test` runs the candidate AS the baseline and requires the ADMISSION and FAIRNESS checks to
-    fail — verified to reject the r299 build (6x its own floor, 1.0x).
+    run.  `--self-test` runs the candidate AS the baseline and requires the ADMISSION, FAIRNESS and **share
+    split** checks to fail — verified to reject the r299 build (6x its own floor, 1.0x).  The per-pass **share
+    split** check (r373, contributor PR #376; repaired at r448, `TODO` #450) judges EVERY co-batched step (>= 4)
+    against the split's own fair share — a slot whose remaining prompt is below it is a CAPPED tail step and must
+    have received exactly what it had left — so there is no 80 %-of-steps floor and no false failure on a correct
+    max-min split; a pair whose first step carried one slot (an arrival offset of a whole window) is discarded and
+    re-run, and `--self-test` additionally replays the repaired criterion against the pre-fix one on synthetic
+    censuses (the measured capped-tail run, the r373 2:1 order bias, the `FAIR=0` whole-window fill).
 31. **The prefill/decode duty cycle** (r301, block 16) — `scripts/gate-prefill-duty.sh`: two arms on one binary
     (`-np 2`, one GPU, both slots pinned), `baseline` `DUTY=0` against `candidate` `DUTY=16` (the default).
     HARD: **the burst is real** — decode tokens delivered while the other slot prefills `>= 3x` (0 is not a

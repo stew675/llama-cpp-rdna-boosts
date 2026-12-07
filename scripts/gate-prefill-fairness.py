@@ -33,16 +33,23 @@ WHAT IT CHECKS  (two arms on the same binary, `-np 2`, one GPU)
           pair is NOT a text oracle -- co-batching changes the ubatch shape and hence the kernel family,
           GREEDY-PURITY.md §63 / issue #234)
   HARD  * each arm's startup census says the configuration it claims (`prefill admission: fair share = ...`)
-  HARD  * the per-pass SHARE of two co-batched prompts is max-min even: >= 80 % of the steps that carried both
-          prompts divide the pass's budget in equal shares and place tokens in both (`-lv 5` census, on its own
-          fresh server).  This is the documented split itself: the order bias it replaced alternates 2:1 / 1:2
-          across steps, so every timing number in the gate agrees between an even split and an uneven one, and
-          the slot-order fill (FAIR=0) reads 0 on this check (r373)
+  HARD  * the per-pass SHARE of two co-batched prompts is max-min: every step that carried both prompts either
+          divides the pass's budget into EQUAL shares for the slots that still had at least a fair share of
+          prompt left, or is a documented TAIL step -- a slot whose remaining prompt is below the fair share is
+          given exactly those remaining tokens, which is the split working.  NO step may be uneven (the 80 %
+          fraction it used to need was a fudge for counting a capped tail step as uneven, TODO #450).  The
+          census is the `fair share` line at `-lv 5`, on its own fresh server, and each slot's remaining prompt
+          is reconstructed from it; the slot-order fill (FAIR=0) hands out the WHOLE window, is never a divided
+          step, and still fails (r373, D206)
   HARD  * no abort / assert in either log, and `scripts/check-gpu-faults.sh` reads both clean
   SOFT  * aggregate decode at concurrency 2 within --max-decode-loss (5 %) of the baseline
 
   `--self-test` runs the candidate AS the baseline configuration and requires the HARD fairness checks to
-  FAIL.  A gate that cannot reject the unfixed build is not a gate; run this before trusting a green run.
+  FAIL, and it also replays the repaired share criterion against the PRE-fix criterion (`share_split_pre`) on
+  three synthetic censuses: a correct run with a capped tail step (the repaired one must accept it, the
+  pre-fix one must reject it -- that is the ruler this gate was repaired for), the r373 2:1 order bias, and
+  the FAIR=0 whole-window fill.  A gate that cannot reject the unfixed build is not a gate; run this before
+  trusting a green run.
 
 Usage:  ./gate.py [--quick] [--keep] [--self-test] [--server PATH] [--model PATH] [--gpu 0]
 Exit:   0 = pass, 1 = fail, 2 = usage/prerequisite error.
@@ -289,28 +296,125 @@ def spec_stats(log):
     return (acc, gen, n) if n else None
 
 
-def share_split(log):
-    """Per-step max/min ratio of the two co-batched prompts' SHARES, from the `fair share` census.
+def _share_steps(log, prompt_n):
+    """The `fair share` census split into per-step groups, each slot carrying its REMAINING prompt.
 
-    The claim this checks is the documented max-min split: "each pass gives every remaining slot
-    budget/n_active tokens".  Its failure mode is an ORDER bias -- taking each share out of the budget the
-    earlier slots of the same pass left over gives the first slot of the rotated order 2/3 of a two-slot
-    window (1365 + 682 of 2048) and the second 1/3, alternating 2:1 / 1:2 across steps thanks to the rotation,
-    so no end-to-end number (wall time, aggregate t/s, per-request t/s) can see it.  Lines of one step are
-    contiguous and the slot order rotates, so a group ends at the first REPEATED slot id or at a `batch`
-    count that goes backwards.
+    A step's lines are contiguous and the slot order rotates, so a group ends at the first REPEATED slot id or
+    at a `batch` count that goes backwards.  `left` is the slot's remaining prompt tokens at the START of that
+    step: the prompt's own token count (`timings.prompt_n` from that slot's response) minus every `added` the
+    census has printed for it so far.  That is what lets the criterion tell a CAPPED (tail) slot from an
+    uneven split -- `budget` alone cannot, because a capped slot's budget is exactly what it had left.
+    """
+    steps, cur, seen, last_batch, cum = [], [], set(), None, {}
 
-    A step is EVEN only if the two shares are within 1.05, both slots really placed tokens, and the share is a
-    DIVIDED window (<= 0.75 x n_batch): the slot-order fill (FAIR=0) prints the whole window for both slots,
-    because there the number is the budget each slot MAY take, and its two takes are exactly the order bias
-    (1689 + 359 in the arm measured below).
+    def close():
+        nonlocal cur, seen
+        if cur:
+            steps.append(cur)
+        cur, seen = [], set()
+
+    for m in SHARE_RE.finditer(log):
+        sid, budget, added, batch, n_batch = (int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                                              int(m.group(4)), int(m.group(5)))
+        if sid in seen or (last_batch is not None and batch <= last_batch):
+            close()
+        n_prompt = prompt_n.get(sid)
+        left = None if n_prompt is None else max(0, n_prompt - cum.get(sid, 0))
+        cur.append((sid, budget, added, n_batch, left))
+        cum[sid] = cum.get(sid, 0) + added
+        seen.add(sid)
+        last_batch = batch
+    close()
+    return steps
+
+
+def share_split(log, prompt_n):
+    """Does every step split the pass's budget by the max-min rule the policy claims?  (TODO #450 / D206)
+
+    The claim: "each pass gives every remaining slot budget/n_active tokens", capped at what that slot has
+    left.  Its failure mode is an ORDER bias -- taking each share out of the budget the earlier slots of the
+    same pass left over gives the first slot of the rotated order 2/3 of a two-slot window (1365 + 682 of
+    2048) and the second 1/3, alternating 2:1 / 1:2 across steps thanks to the rotation, so no end-to-end
+    number (wall time, aggregate t/s, per-request t/s) can see it.
+
+    A step is judged by the invariant, not by a ratio of two raw budgets:
+      * the pass must be a DIVIDED window (max budget <= 0.75 x n_batch).  The slot-order fill hands every slot
+        the WHOLE window -- there the number is the budget each slot MAY take -- so such a step is uneven;
+      * a slot whose remaining prompt is BELOW the pass's fair share (the largest budget in the step) is a
+        CAPPLED tail slot: the split gave it min(remaining, share), which is the split working.  It is checked,
+        not excused: it must have received exactly what it had left (one token of slack for the floor);
+      * every other slot must have received the same fair share, within one token of integer truncation.
+
+    NO step may be uneven.  The 80 %-of-steps floor this check used to apply existed only because a capped tail
+    step scored as uneven, which made a CORRECT max-min split fail ~40 % of runs (measured 2026-12-07: the
+    failing mode's first step prints ONE slot with budget = the whole window -- an arrival offset -- and its
+    tail then splits 4/516, WORKLOG.md 261207.001).
+
+    Returns None when no step carried two slots, else n / uneven / judged / capped / lead / median / worst.
+    `lead` is the slot count of the FIRST step: 1 means the two requests did not start together.
+    """
+    steps = _share_steps(log, prompt_n)
+    if not any(len(g) > 1 for g in steps):
+        return None
+    n = uneven = judged = capped = 0
+    ratios = []
+    for i, g in enumerate(steps):
+        if len(g) < 2:
+            continue
+        n += 1
+        budgets = [b for _, b, _, _, _ in g]
+        fair = max(budgets)
+        n_batch = max(w for _, _, _, w, _ in g)
+        # NOT a divided window = EVERY slot was handed (about) the whole window.  That is the slot-order
+        # fill: there the number is the budget each slot MAY take, so both slots print ~n_batch.  One slot
+        # near the window is NOT that signature -- it is what a pass looks like when the other slot is capped
+        # (the measured 4 / 516 of a 520-token pass), which is the split working.
+        if min(budgets) > 0.75 * n_batch:
+            uneven += 1
+            ratios.append(fair / max(min(budgets), 1))
+            print(f"  [share] step {i}: every slot was given (about) the whole {n_batch}-token window "
+                  f"({budgets}) -- the slot-order fill, not a share")
+            continue
+        tail = [(sid, b, l) for sid, b, _, _, l in g if l is not None and l < fair]
+        uncapped = [b for sid, b, _, _, l in g if l is None or l >= fair]
+        bad = [(sid, b, l) for sid, b, l in tail if abs(b - l) > 1]
+        capped += len(tail)
+        if bad:
+            uneven += 1
+            ratios.append(max(budgets) / max(min(budgets), 1))
+            print(f"  [share] step {i}: a tail slot was not given its remaining prompt: "
+                  f"{[(sid, b, l) for sid, b, l in bad]} (budget, left) at fair share {fair}")
+        elif len(uncapped) >= 2:
+            judged += 1
+            hi, lo = max(uncapped), min(uncapped)
+            ratios.append(hi / max(lo, 1))
+            if hi > lo + 1:
+                uneven += 1
+                print(f"  [share] step {i}: UNCAPPED shares {sorted(uncapped)} differ at fair share {fair} "
+                      f"(one token of integer truncation is the only slack)")
+        else:
+            judged += 1  # one slot only: nothing to compare, but the tail check above still ran
+            ratios.append(1.0)
+    ratios.sort()
+    return {"n": n, "uneven": uneven, "judged": judged, "capped": capped,
+            "lead": len(steps[0]),
+            "median": ratios[len(ratios) // 2] if ratios else 0.0,
+            "worst": ratios[-1] if ratios else 0.0}
+
+
+def share_split_pre(log):
+    """The PRE-fix criterion, kept ONLY as `--self-test`'s negative control (TODO #450 / D206).
+
+    It counts the fraction of steps whose two printed budgets are within 1.05 of each other and are a divided
+    window, and requires >= 80 % of them.  On a correct max-min split whose pair ends out of lockstep -- two
+    equal prompts whose arrivals are one window apart -- the tail step splits 4/516 and the run reads 10/13 =
+    77 %, i.e. the ruler reports a false failure.  `--self-test` proves this function rejects a census the
+    repaired `share_split` accepts; do not use it for a verdict.
     """
     groups, cur, seen, last_batch = [], [], set(), None
     for m in SHARE_RE.finditer(log):
         sid, share, added, batch, n_batch = (int(m.group(1)), int(m.group(2)), int(m.group(3)),
                                              int(m.group(4)), int(m.group(5)))
-        # a step's `batch` only grows (the fill loop runs once per step), and the slot order rotates, so a
-        # repeated slot id or a batch that went backwards is a step boundary -- either one alone is enough
         if sid in seen or (last_batch is not None and batch <= last_batch):
             if len(cur) > 1:
                 groups.append(cur)
@@ -323,15 +427,90 @@ def share_split(log):
     if not groups:
         return None
     ratios = sorted(max(s for s, _, _ in g) / max(min(s for s, _, _ in g), 1) for g in groups)
-    # EVEN = the pass's budget was really DIVIDED and the division was equal: with two active prompts the
-    # max-min share is half the window, so a share of the whole window means the fill loop took the slot-order
-    # policy's "budget" and the two takes are what an order bias looks like (1689 + 359 in the FAIR=0 arm).
     even = sum(1 for g in groups
                if all(a > 0 for _, a, _ in g)
                and max(s for s, _, _ in g) <= 0.75 * max(w for _, _, w in g)
                and max(s for s, _, _ in g) <= 1.05 * max(min(s for s, _, _ in g), 1))
     return {"n": len(ratios), "even": even,
             "median": ratios[len(ratios) // 2], "worst": ratios[-1]}
+
+
+def _census(steps):
+    """Render synthetic `fair share` census lines: steps is a list of [(sid, budget, added, n_batch), ...].
+
+    The prefix is SLT_DBG's own (`server-common.h`): `slot %12s: id %2d | task %d | `, which is what SHARE_RE
+    matches -- a padded `task` column would not.
+    """
+    out, batch = [], 0
+    for g in steps:
+        batch = 0
+        for sid, budget, added, n_batch in g:
+            batch += added
+            out.append(f"slot    fill_slot: id {sid:2d} | task {sid + 1} | fair share: budget = {budget}, "
+                       f"added = {added}, batch = {batch} / {n_batch}\n")
+    return "".join(out)
+
+
+def share_criterion_selfcheck():
+    """The repaired criterion against the pre-fix one, on the three shapes that matter.  Cheap and offline.
+
+    Returns a list of (ok, name, detail) so `--self-test` can reject a criterion that cannot tell them apart.
+    A correct run MUST pass with capped tail steps; the r373 order bias and the FAIR=0 whole-window fill MUST
+    fail; and the pre-fix criterion MUST fail the correct run, which is the defect D206 repaired.
+
+    `tail` is the census a CORRECT max-min split really prints when one request arrives a whole window early
+    (the measured failing mode, `WORKLOG.md` 261207.001): the first step carries ONE slot holding the whole
+    window, the pair then splits 1024/1024 for eleven steps, and the end is three capped steps -- slot 0's
+    remaining prompt is 916, then 515, then 4, so its share is 917, then 516, then 4 while the other slot takes
+    the rest of the pass.  Every one of those is min(remaining, share), i.e. the split working.  Eleven of
+    fourteen steps are the even ones, so the pre-fix 80 %-of-steps rule reads 79 % and FAILS the correct run.
+    """
+    N = 2048 + 11 * 1024 + 916                      # slot 0's prompt: the lead, the even steps, the tail
+    M = 11 * 1024 + 1131 + 1532 + 1024              # slot 1's, equal length + its own two full shares
+    tail = [[(0, 2048, 2048, 2048)]]                # the arrival race: ONE slot, the whole window
+    tail += [[(0, 1024, 1024, 2048), (1, 1024, 1024, 2048)]] * 11
+    tail += [
+        [(0, 917, 401, 2048), (1, 1131, 1131, 2048)],   # slot 0 capped at 916 left, and truncated at 401
+        [(0, 516, 511, 2048), (1, 1532, 1532, 2048)],   # 515 left
+        [(0, 4, 4, 520), (1, 516, 516, 520)],           # 4 left, and this pass's window is 520
+    ]
+    order_bias = [                                  # pre-r373: shares from the RUNNING budget
+        [(0, 1365, 1365, 2048), (1, 682, 682, 2048)],
+        [(1, 1365, 1365, 2048), (0, 682, 682, 2048)],
+        [(0, 1365, 1365, 2048), (1, 682, 682, 2048)],
+        [(1, 1365, 1365, 2048), (0, 682, 682, 2048)],
+    ]
+    slot_order = [                                  # FAIR=0: every slot MAY take the whole window
+        [(0, 2048, 1689, 2048), (1, 2048, 359, 2048)],
+        [(1, 2048, 1689, 2048), (0, 2048, 359, 2048)],
+        [(0, 2048, 1689, 2048), (1, 2048, 359, 2048)],
+        [(1, 2048, 1689, 2048), (0, 2048, 359, 2048)],
+    ]
+    prompt_n = {0: N, 1: M}
+
+    def post(steps):
+        return share_split(_census(steps), prompt_n)
+
+    def pre(steps):
+        return share_split_pre(_census(steps))
+
+    res = []
+    p = post(tail)
+    res.append((bool(p) and p["uneven"] == 0 and p["n"] >= 4 and p["capped"] >= 3 and p["lead"] == 1,
+                "criterion accepts a correct split with capped tail steps",
+                f"repaired: n={p and p['n']}, uneven={p and p['uneven']}, capped={p and p['capped']}, "
+                f"lead={p and p['lead']} (lead 1 = the arrival race the census really shows)"))
+    q = pre(tail)
+    ok_pre = bool(q) and q["n"] and q["even"] / q["n"] < 0.8
+    res.append((ok_pre, "criterion rejects the PRE-fix ruler (the negative control)",
+                f"pre-fix: {q and q['even']}/{q and q['n']} = "
+                f"{(100.0 * q['even'] / q['n']) if q and q['n'] else 0:.0f} % < 80 % on that same correct "
+                f"run -- the false failure D206 fixed"))
+    for name, steps in (("the r373 2:1 order bias", order_bias), ("the FAIR=0 whole-window fill", slot_order)):
+        r = post(steps)
+        res.append((bool(r) and r["uneven"] == r["n"], f"criterion rejects {name}",
+                    f"repaired: uneven={r and r['uneven']}/{r and r['n']}"))
+    return res
 
 
 def measure_share(srv, reps):
@@ -343,11 +522,35 @@ def measure_share(srv, reps):
     ~2.2k-token pair finishes in two steps and the check would rest on two observations (measured 2026-11-27).
     Two DIFFERENT texts of equal length (the same text twice is served from the prompt cache) so both slots
     have the same number of tokens left, which is what makes the shares comparable.
+
+    THE ARRIVAL RACE (TODO #450 / D206): if one request reaches the server a whole step before the other, its
+    first step prints ONE slot holding the entire window and the pair never re-syncs, so the census describes a
+    drifted pair rather than the policy.  A pair whose first step carried one slot is therefore discarded and
+    re-run (on fresh texts, so nothing is served from the prompt cache); after `attempts` the last one is used
+    -- the repaired criterion judges a drifted pair correctly too.
     """
     global BASE
     BASE = srv.base
-    run_pair([(sentence(reps, "SHAREA"), 2, "sa", 0.0, 0), (sentence(reps, "SHAREB"), 2, "sb", 0.0, 1)])
-    return share_split(srv.log_text())
+
+    attempt, sh, log = 0, None, ""
+    while attempt < 4:
+        attempt += 1
+        prompt_n = {}
+        base = len(srv.log_text())
+        o = run_pair([(sentence(reps, f"SHAREA{attempt}"), 2, "sa", 0.0, 0),
+                      (sentence(reps, f"SHAREB{attempt}"), 2, "sb", 0.0, 1)])
+        # the census is booketed per slot; the slot ids are the ones the requests were PINNED to
+        for key, sid in (("sa", 0), ("sb", 1)):
+            n_prompt = ((o[key]["timings"] or {}).get("prompt_n"))
+            if n_prompt:
+                prompt_n[sid] = n_prompt
+        log = srv.log_text()[base:]
+        sh = share_split(log, prompt_n)
+        if not sh or sh["lead"] > 1:
+            break
+        print(f"  [share] attempt {attempt}: the first step carried ONE slot (an arrival offset of a whole "
+              f"window); discarding this pair and re-running it (TODO #450)")
+    return sh
 
 
 def measure_text(srv):
@@ -669,11 +872,16 @@ def main():
     # FRACTION of steps that are even (a tail step cannot move it); the defect reads 1.00 on none of them.
     sh = c.get("share")
     if sh and sh["n"]:
-        frac = sh["even"] / sh["n"]
-        hard(frac >= 0.8 and sh["n"] >= 4, "share split",
-             f"{sh['even']}/{sh['n']} co-batched step(s) split the pass's budget evenly (>= 80 % of >= 4 steps "
-             f"needed); median ratio {sh['median']:.2f}, worst {sh['worst']:.2f} -- 1.00 = the max-min split, 2.00 = shares "
-             f"taken from the running budget; too few observations is a failure, not a pass)")
+        # TODO #450 / D206: the invariant, not a fraction.  Every divided step must give each slot that still
+        # had a fair share of prompt left that same share; a slot below it is a TAIL slot and must have been
+        # given exactly the tokens it had left.  A step that hands out the whole window is the slot-order fill.
+        hard(sh["uneven"] == 0 and sh["n"] >= 4, "share split",
+             f"{sh['n']} co-batched step(s) judged against the split's own fair share "
+             f"({sh['judged']} compared >= 2 uncapped shares, {sh['capped']} tail slot(s) capped at their "
+             f"remaining prompt and given exactly that): "
+             f"{sh['uneven']} uneven, need 0 of >= 4 steps; median share ratio {sh['median']:.2f}, "
+             f"worst {sh['worst']:.2f} -- 1.00 = the max-min split, 2.00 = shares taken from the running "
+             f"budget or a window that was never divided")
     else:
         hard(False, "share split",
              "no fair-share census with two active prompts (FAIR=0, or the pass's share is not max-min)")
@@ -727,14 +935,28 @@ def main():
         # PREFILL instead (which is how "-8 %" and "+22.7 %" both appeared on the same arm).
         print("  [INFO] aggregate decode: not measurable on this shape (no inter-token span); skipped")
 
+    # the criterion's own regression test: it must accept a correct split with a capped tail step, reject the
+    # r373 order bias and the FAIR=0 whole-window fill, AND reject the PRE-fix criterion on the correct split
+    # (that last one is the negative control for this repair -- TODO #450 / D206).
+    unit = share_criterion_selfcheck()
+    print("\n=== share criterion (offline)")
+    for ok, name, detail in unit:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}: {detail}")
+    unit_ok = all(ok for ok, _, _ in unit)
+    hard(unit_ok, "share criterion self-check", "all four offline arms hold" if unit_ok
+         else "; ".join(n for ok, n, _ in unit if not ok))
+
     if a.self_test:
         # the candidate IS the baseline config: the gate must reject it
-        fairness_failed = ("fairness" in fails or "decode ITL" in fails) and "admission" in fails
+        fairness_failed = (("fairness" in fails or "decode ITL" in fails) and "admission" in fails
+                           and "share split" in fails)
         print(f"\n=== self-test: gate must reject the unfixed build -> "
               f"{'PASS (it does)' if fairness_failed else 'FAIL (it accepts the defect)'}")
+        print(f"    rejected on: {', '.join(sorted(set(fails)))}; the share check must be among them "
+              f"(the FAIR=0 fill hands out the whole window, so it is never a divided step)")
         if not a.keep:
             shutil.rmtree(logdir, ignore_errors=True)
-        return 0 if fairness_failed else 1
+        return 0 if fairness_failed and unit_ok else 1
 
     print(f"\n=== {'PASS' if not fails else 'FAIL'} ({len(fails)} hard failure(s), {len(warns)} warning(s))")
     if not a.keep and not fails:

@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.012 (`TODO` #450 CLOSED, `DECISIONS.md` D206 CLOSED, `INVARIANTS.md` r448) -- the `share split` ruler: a capped tail slot and an uneven split print the same NUMBERS and are different FACTS, so the criterion is judged against the split's own fair share and the arrival race is discarded instead of tolerated
+
+**The defect (a ruler that lied, ~40 % of runs).**  `scripts/gate-prefill-fairness.sh`'s HARD `share split` check
+required >= 80 % of the two-prompt steps to print two budgets within 1.05 of each other, and failed **4 of 9** full
+runs on the HOP-9 tree and **3 of 8** on the HOP-8 tree -- and the same `10/13 = 77 %` (worst 129.00) on the r376
+control build a release earlier -- i.e. not a property of the code under test.  The `-lv 5` census names the
+mechanism: one request arrives a whole 2048-token window before the other (its first step prints `id0 budget = 2048`
+-- ONE active slot holding the window), the pair never re-syncs, and the tail then prints `917/1131`, `516/1532`,
+`4/516`.  Every one of those is `min(remaining, share)`: a slot with 916 tokens left is GIVEN 916.  Eleven even
+steps of fourteen is 79 %, and the gate was red on a correct max-min split.
+
+**The repair (the maintainer's ruling, option b: fix it properly and remove the drift).**  `scripts/
+gate-prefill-fairness.py` only -- no block moves, the tree does not change:
+* each step is judged against **the split's own fair share** (the largest budget in that step, which is what an
+  uncapped slot receives): every slot whose remaining prompt is >= that share must have received it (one token of
+  integer-truncation slack), and a slot BELOW it is a **capped** tail slot that must have received exactly what it
+  had left (`budget == left` within one token) -- checked, not excused.  A step that hands EVERY slot (about) the
+  whole window is the slot-order fill.  **No step may be uneven**, so the 80 %-of-steps floor is retired: it existed
+  only to absorb the capped steps this rule judges exactly;
+* `left` is reconstructed gate-side from the census's own `added` counts plus each response's `timings.prompt_n`,
+  which is why this is a gate change and not a server change;
+* **the arrival race is discarded, not tolerated**: `measure_share` drops a pair whose FIRST step carried one slot
+  and re-runs it on fresh texts (up to four attempts).  Six of the ten certification runs hit the race;
+* `share_split_pre()` keeps the PRE-fix criterion, used only by `--self-test`, which replays both against three
+  synthetic censuses -- the measured tail shape (repaired: 0 uneven of 14), the r373 2:1 order bias (reject 4/4) and
+  the FAIR=0 whole-window fill (reject 4/4) -- and REQUIRES the pre-fix criterion to fail the correct run
+  (`11/14 = 79 %`).  The live FAIR=0 arm must also fail `share split`, not only `admission`/`fairness`.
+
+**Gates (tree `1262468c`, `gate-evidence.sh` records both).**  `gate-prefill-fairness.sh` **10/10 consecutive full
+runs PASS**, every one reading `15/15 step(s) judged, 0 uneven, median 1.00, worst 1.00`; `--self-test` **PASS**,
+rejecting the unfixed arm on `admission`, `fairness` AND `share split`.  `gate-prefill-duty.sh` **PASS** on the dense
+4B (1 GPU: 15 -> 127 tokens, 8.5x, stretch 2.05x), the 27B Q8_0 + `draft-mtp-adaptive,ngram-mod` (2 GPU
+`-sm tensor`: 52 -> 399, 7.7x, stretch 1.76x, acceptance 0.93012 both arms) and the 35B-A3B Q8_0
+`-ncmoe 40 --host-experts pool` (3 GPU: 15 -> 138, 9.2x, stretch 2.02x) shapes -- single-request text byte-identical
+in every arm, GPU journal clean.
+
 ## 261207.011 (campaign closeout prepared) -- the four rows that close the 261206 re-base are written up as `CLOSEOUT.md`, and `HANDOFF.md` §4 points at it
 
 **Scope fixed by the maintainer (2026-12-07):** the campaign is done when **`TODO` #445, #446, #449 and #450 are fixed

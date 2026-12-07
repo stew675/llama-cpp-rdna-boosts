@@ -3216,3 +3216,44 @@ is the narrative; the rules are these.
    `sched_reserve`.  The delivery's own subset scatter is 2-D and runs on the same split, so the runtime arm serves a
    `d2t` file on a tensor split where the data-driven arm cannot.  `-sm layer` (or one device) is the workaround;
    `HANDOFF.md` carries it as the open item.
+
+## r448 (2026-12-07, `TODO` #450 closed, `DECISIONS.md` D206) — a max-min share is judged against the split's OWN fair share, never by a ratio of two printed budgets: a capped tail slot and an uneven split are the same NUMBER and different FACTS
+
+1. **The defect.**  `gate-prefill-fairness.sh`'s HARD `share split` check required >= 80 % of the steps that carried
+   both prompts to print two budgets within 1.05 of each other, and **failed ~40 % of runs on a CORRECT max-min
+   split** (4/9 on one tree, 3/8 on another, and the same 10/13 = 77 % on the r376 control build a release earlier).
+   The mechanism, from the `-lv 5` census: one request reached the server a whole 2048-token window before the other
+   (the first step printed `id0 budget = 2048`, i.e. ONE active slot holding the entire window), the pair never
+   re-synced, and the end of the run printed three capped steps -- `917/1131`, `516/1532`, `4/516`.  Every one of
+   those is `min(remaining, share)`: a slot with 916 tokens left is *given* 916.  The check counted them as uneven,
+   11 of 14 even steps is 79 %, and the gate was red on a correct configuration.
+2. **The rule.**  Judge each step against the split's own fair share -- the largest budget in that step, which is what
+   an uncapped slot receives -- not against a ratio of the two printed numbers:
+   * every slot whose remaining prompt is >= that share must have received it (one token of integer-truncation
+     slack, because the loop divides a shrinking budget);
+   * a slot whose remaining prompt is BELOW the share is a **capped** tail slot: it must have received exactly what
+     it had left (`budget == left` within one token), which is the split working and is a CHECK rather than an
+     excuse;
+   * a step that hands EVERY slot (about) the whole window is the slot-order fill (`LLAMA_SERVER_PREFILL_FAIR=0`),
+     counted uneven.  One slot near the window is NOT that signature -- it is what a pass looks like when the other
+     slot is capped (`4/516` of a 520-token pass).
+   **No step may be uneven**, and the 80 %-of-steps floor is retired: it existed only to absorb the capped steps this
+   rule now judges exactly.  A share split is therefore a property of EVERY step, which is also what makes it a gate
+   rather than a statistic.
+3. **The remaining prompt is reconstructible gate-side**, and that is what made the repair a gate change and not a
+   server change: the census's own `added` counts accumulate per slot, and each response carries
+   `timings.prompt_n`, so `left = prompt_n - sum(added so far)`.  Prefer this over adding a field to a shipped
+   `SLT_DBG` line: a gate that needs `-lv 5` already has the numbers.
+4. **The drift is real and must be removed, not tolerated.**  Two `requests.post` calls from two threads can be
+   admitted a whole step apart, and once the pair is offset it never re-syncs, so the census describes a drifted
+   pair rather than the policy.  `measure_share` now discards a pair whose first step carried one slot and re-runs it
+   on fresh texts (up to four attempts).  Measured: six of the ten certification runs hit the race and discarded it.
+5. **A repaired criterion needs the OLD one as its negative control.**  `share_split_pre()` is kept solely for
+   `--self-test`, which replays both against three synthetic censuses -- the measured tail shape (accept: 0 uneven of
+   14), the r373 2:1 order bias from the running budget (reject 4/4), and the FAIR=0 whole-window fill (reject 4/4) --
+   and requires the pre-fix criterion to FAIL the correct run (11/14 = 79 %).  A criterion change with no such
+   control is indistinguishable from a criterion weakened until it passes.
+6. **The certification.**  10/10 consecutive full-gate runs PASS on tree `1262468c`, each reading 15/15 steps judged,
+   0 uneven, worst ratio 1.00; `--self-test` PASS with the FAIR=0 arm rejected on `admission`, `fairness` AND
+   `share split`; `gate-prefill-duty.sh` PASS on the dense 4B, the 27B + `draft-mtp-adaptive,ngram-mod` 2-GPU
+   `-sm tensor` shape and the 35B-A3B `-ncmoe 40 --host-experts pool` 3-GPU shape.

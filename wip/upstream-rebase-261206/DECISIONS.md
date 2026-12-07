@@ -286,8 +286,44 @@ into `HANDOFF.md` as the next session's first item.
 
 ## D206 · the `share split` check's criterion is a RELEASE-GATE decision (HOP-9 finding)
 
-**Status:** OPEN — the maintainer decides (found at HOP-9, 2026-12-07, `TODO` #450).  Not a hop conflict:
-the hop resolved mechanically and is otherwise green; this is a gate whose *criterion* reads a false failure.
+**Status:** CLOSED — 2026-12-07 (`WORKLOG.md` 261207.012).  The maintainer ruled **option (b)**: repair the
+criterion to the invariant it claims to check and remove the drift, rather than only not-counting a capped step.
+The repair is `scripts/gate-prefill-fairness.py` only (no block moves, the tree does not change).
+
+**What the repaired criterion checks.**  Per step, against the split's OWN fair share (the largest budget in the
+step) instead of a ratio of two raw budgets:
+* every slot that still had at least a fair share of prompt left must have received that same share (one token of
+  integer-truncation slack);
+* a slot whose remaining prompt is BELOW that share is a CAPPED tail slot -- the max-min split giving it exactly
+  what it had left, which is the split working.  It is checked, not excused: `budget == left` within one token;
+* a step that hands EVERY slot (about) the whole window is the slot-order fill (FAIR=0), counted uneven.
+The remaining prompt is reconstructed gate-side from the census's own `added` counts and each response's
+`timings.prompt_n`, so no server change was needed.  **No step may be uneven**, and the 80 %-of-steps floor is
+gone: it existed only because a capped tail step scored as uneven, which is what made a CORRECT split fail ~40 %
+of runs.
+
+**The drift.**  `measure_share` now discards a pair whose FIRST step carried one slot (the arrival offset of a
+whole window, the `id0 budget=2048` signature) and re-runs it on fresh texts, up to four attempts; a raced pair
+that survives is judged correctly anyway, because a capped step no longer scores as uneven.
+
+**The negative control.**  `share_split_pre()` keeps the pre-fix criterion, used ONLY by `--self-test`, which now
+replays both against three synthetic censuses and additionally requires the live FAIR=0 arm's `share split` check
+to FAIL.  The synthetic tail log is the measured failing shape (an alone first step, eleven 1024/1024 steps, then
+917/1131, 516/1532 and 4/516 of a 520-token pass): the repaired criterion reads 0 uneven of 14, and the pre-fix
+one reads 11/14 = 79 % and fails the same correct run.
+
+**Measurement (tree `1262468c`, `scripts/gate-evidence.sh show --tree 1262468c…`, this box).**
+`gate-prefill-fairness.sh` **10/10 consecutive full runs PASS**, every one reading 15/15 steps judged, 0 uneven,
+worst ratio 1.00 (six of the ten runs also exercised the race retry, i.e. the drift was really present and really
+discarded); `--self-test` **PASS**, rejecting the FAIR=0 arm on `admission`, `fairness` AND `share split`.
+`gate-prefill-duty.sh` **PASS** on the dense 4B (1 GPU), the 27B Q8_0 + `draft-mtp-adaptive,ngram-mod` (2 GPU
+`-sm tensor`) and the 35B-A3B Q8_0 `-ncmoe 40 --host-experts pool` (3 GPU) shapes.
+
+## D206 (history) · the question as it stood at HOP-9
+
+**Status (at HOP-9):** OPEN — the maintainer decides (found at HOP-9, 2026-12-07, `TODO` #450).  Not a hop
+conflict: the hop resolved mechanically and is otherwise green; this is a gate whose *criterion* reads a false
+failure.
 **Question:** which fix does the `share split` check take — **(a)** stop counting a *capped* step (a step where
 a slot's `added < budget` because it had fewer tokens left, which is exactly what the max-min split is supposed
 to do), or **(b)** close the arrival race in `measure_share` so the pair always starts in the same step (a
