@@ -17,6 +17,37 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.021 (HOP-8 CARRIED, NOT CLOSED) -- all 169 upstream commits are on the carry chain (`c63741289`, tree `e5fa872a`); qwen4 landed, `0301` is now redundant, and the REQUIRED re-cut is the next action
+
+**No delivery-set change** (`patches/`, `release.json` are still r443).  Campaign record:
+[`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/) `LEDGER.md` HOP-8.
+
+**Carried.**  `45b896262..c59af87cb`, 11 commits: **10 carried + `74e7f4465` (qwen4, #33626) SKIPPED as
+genuinely empty**.  The whole commit is already in the delivery tree via block `0301` except
+`src/models/qwen4exp.cpp`, whose three conflict hunks resolve to the delivery's adapted file (D201's two
+adaptations: the dense-branch fall-through to the MTP head and the `n_ff_exp` guard); `git diff :2:` after
+the resolution is **empty**, so no upstream capability was dropped.  The opencl split, the hexagon conv
+moves, the ggml/llama version bumps, the RPC fix and the batch-concat CUDA change all applied silently.
+
+**Guard: PASS with one accounted phantom.**  Functions 7 709 / 13 / 171 / 529 unchanged, 0 LOST; "files the
+delivery adds" 1 169 -> **1 168** because `models/templates/Qwen4-35B-A3B.jinja` is now added by *upstream*
+too.  The file is present in the tree (verified); it has left the *delivery-added* set, which is exactly the
+`0301` retirement D201 names.  `T-3` has 0 new delivery-side misses against `5ca14aabb`, and the per-line
+T-74 check has 0 new misses (only the pre-existing 35 `test-backend-ops.cpp` FA re-expressions).
+
+**Ladder on tree `e5fa872a`:** coherence `1c5d32ac537d`; prefill KLD `0.000000` / `100.000 %`; FA
+**7754/7754**; `gate-ple-conv.sh` PASS with the HOP-2 texts `b7776643c85d` / `ff201093826f` /
+`36fe028f0a23`; **Qwen4-35B-A3B Q8_0 loads and generates again** (greedy `sha=791f304ef947`) -- the HOP-7
+`5ca14aabb` placement-hint fix holds; faults clean.
+
+**The REQUIRED re-cut is NOT run.**  `~/llama.cpp` is clean at `rebase-261206/carry` = `c63741289`,
+`rebase-261206/up` = `c59af87cb`, and no `rebase-261206/set` exists.  The cut (apply the 19 blocks, delete
+`0301` and port its two `qwen4exp.cpp` adaptations into `0010`, fold `1f2a5241f`->`0007`,
+`f824199cb`->`0004`, `5ca14aabb`->`0000`, then `make-patches`/`make-release`/`validate-set`/
+`check-rung-file-sets`/`check-credit`) is the whole of the next session.
+
+---
+
 ## 261206.020 (HOP-7 closed, `TODO` #449) -- 19 commits carried; the plan's T-6 predictions did not materialise, and a HOP-6 `supports_op` regression that stopped Qwen4 from loading was found and fixed
 
 **No delivery-set change** (`patches/`, `release.json` are untouched -- r443): the fix rides the carry chain as

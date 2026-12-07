@@ -21,7 +21,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-5** | `92f76e5c5..800ae7e23` | 13 | `4abad34d7` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | per-hop ladder **green** (12 PASS rows on the tree); the NVFP4 few-row rows are **unreachable on gfx1201**, proved by a width probe at maxdiff 0; #447 issued then RETRACTED (RPC is upstream's code) | **DONE** 2026-12-06 |
 | **HOP-6** | `800ae7e23..ee4671584` | 17 (+2 delivery fixes `1f2a5241f`, `f824199cb`) | `34294d7e` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | per-hop ladder **7/7 PASS on tree `34294d7e`**: FA matrix **7754/7754** after fixing the multi-head-mask skip (#448, found here and fixed on the maintainer's call), `SHORT_CONV` 82/82, prefill KLD `0.000000`, cross-arch `aa6691ba9089` | **DONE** 2026-12-06 |
 | **HOP-7** | `ee4671584..45b896262` | 19 (+1 delivery fix `5ca14aabb`) | `496f0abfd` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | **– (the `checkpoint` flag is DECLINED by ruling, 2026-12-06: carry-only through HOP-8, `WORKLOG.md` 261206.019)** | per-hop ladder **7/7 PASS on tree `496f0abfd`**; `gate-ple-conv` needed the HOP-6 load break fixed (`5ca14aabb`) | **DONE** 2026-12-06 |
-| HOP-8 | `45b896262..c59af87cb` | 11 | | | | | **REQUIRED** | Qwen4-35B-A3B text, `check-rung-file-sets` | open |
+| **HOP-8** | `45b896262..c59af87cb` | 11 (10 carried + `74e7f4465` already-in-tree) | `e5fa872a` | **PASS with one D201-accounted phantom** (the qwen4 jinja template is now upstream's, not delivery-added) | ok (`all`) | `1c5d32ac537d` == HOP-7 | **PENDING — the REQUIRED re-cut has NOT been run** | ladder green on `e5fa872a` (coherence, KLD `0.000000`, FA `7754/7754`, `gate-ple-conv` PASS, **Qwen4 loads/generates `791f304ef947`**, faults); the re-cut (`0301` retire, D201 port, the three carry fixes) is the next action | **CARRIED, NOT CLOSED** 2026-12-06 |
 | HOP-9 | `c59af87cb..230c2d5d6` | 24 | | | | | – | `check-offline-tests` (batch-limit arm) | open |
 | HOP-10 | `230c2d5d6..7258196bf` | 20 | | | | | – | MTP four-axis, `gate-ple-conv`, `gate-spec-width-band`, `gate-loop-layer-split`, `gate-spec-reuse-window` | open |
 | HOP-11 | `7258196bf..8e821c729` | 12 | | | | | **REQUIRED final** | `gate-host-pool`, `gate-gather-mask`, `gate-prefill-logits`, full ladder | open |
@@ -479,6 +479,32 @@ because `unary.cu` was not touched by this hop.
 | 7 | cross-arch text | **PASS** | 9B Q8_0 1 GPU `-sm layer` = **`aa6691ba9089`** on gfx1201, gfx1100 (`fingon`) and gfx1151 (`halo`), same tree by bundle |
 | 8 | `check-gpu-faults.sh` | **PASS** | every hop-7 log + the kernel journal clean |
 | – | `gate-glu-inplace.sh` | **not owed** | `ggml_op_can_inplace`/`GGML_GLU_INPLACE` are untouched by the hop (`git diff` has no `can_inplace` hunk) |
+
+## HOP-8 — 11 commits carried (qwen4 lands; `0301` is now redundant); the REQUIRED re-cut is NOT run yet (STOP before it)
+
+| item | value |
+|---|---|
+| range | `45b896262..c59af87cb` (11 commits, `HOP-PLAN.tsv` rows 103-113) |
+| carry tip / tree | **`c63741289`** / **`e5fa872a44c51f31a72335d5a87df11602a5a4a1`** |
+| carried / skipped | **10 carried + `74e7f4465` SKIPPED as genuinely empty**: the whole qwen4 commit (#33626) is already in the delivery tree via `0301` except `src/models/qwen4exp.cpp`, whose 3 conflict hunks resolve to the delivery's adapted file (D201's two adaptations); the resolved tree equalled `HEAD`, so `hop.sh`'s skip path applies and `.git/hop-range` records `skipped=74e7f4465` |
+| conflicts resolved | 1 commit, 3 hunks, **all delivery-wins by D201** (`qwen4exp.cpp`): the MTP-block `flags`, the dense-branch fall-through (no early `return`), and the `n_ff_exp` guard.  `git diff :2:` after the resolution is **empty**, so no upstream capability was dropped; the other 8 files of the commit were already identical |
+| guard | **PASS with one accounted phantom**: 7 709 / 1 169→**1 168** / 13 / 171 / 529, 0 LOST of functions.  The "files the delivery adds" drop by 1 is `models/templates/Qwen4-35B-A3B.jinja`: **present in the tree** (verified), but it is no longer *delivery-added* because upstream `c59af87cb` adds it too.  That is the `0301` retirement (D201), not a loss |
+| `T-3` / per-line | 23/… `DIFFERS`, and the differential against `5ca14aabb` shows **0 new delivery-side misses**; the per-line T-74 check over every shared file reports only the pre-existing 35 `test-backend-ops.cpp` FA re-expressions (HOP-6's `1f2a5241f`), 0 new |
+| build | `~/bin/build-llama-rocm` (`all`) — **ok** |
+| coherence | **`1c5d32ac537d`** == HOP-7 |
+| the re-cut | **NOT RUN.**  `~/llama.cpp` is clean at `rebase-261206/carry` = `c63741289`, `rebase-261206/up` = `c59af87cb`; no `rebase-261206/set` branch was created.  Next session: `PROCEDURE.md` §6 (apply the 19 blocks, delete `0301`, port its two `qwen4exp.cpp` adaptations into `0010`, fold `1f2a5241f`→`0007`, `f824199cb`→`0004`, `5ca14aabb`→`0000`, then `make-patches/make-release/validate-set/check-rung-file-sets/check-credit`) |
+| status | **CARRIED, NOT CLOSED** (the hop is the structural stop; the cut is the remaining work) |
+
+### The hop's ladder — recorded against tree `e5fa872a`
+
+| # | arm | verdict | evidence |
+|---|---|---|---|
+| 1 | coherence | **PASS** | `work/hop-8-coh4b.log` → `1c5d32ac537d` |
+| 2 | `gate-prefill-logits.sh` (existing base) | **PASS** | `work/hop-8-kld.log` → `0.000000` / `100.000 %` |
+| 3 | `test-backend-ops -o FLASH_ATTN_EXT` | **PASS** | `work/hop-8-fa.log` → **7754/7754** |
+| 4 | `gate-ple-conv.sh` (the batch-concat commit) | **PASS** | `work/hop-8-ple-conv.log` → texts `b7776643c85d` / `ff201093826f` / `36fe028f0a23` == HOP-2 |
+| 5 | **Qwen4-35B-A3B load + greedy text** | **PASS** | `work/hop-8-qwen4.log` → loads and generates, `sha=791f304ef947` (the HOP-6 break is gone) |
+| 6 | `check-gpu-faults.sh` | **PASS** | every hop-8 log + the kernel journal clean |
 
 ## Hop row template
 

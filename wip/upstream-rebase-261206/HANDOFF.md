@@ -7,10 +7,9 @@ file is stale — fix it before starting.
 
 ## 0. The one-line state
 
-**HOP-1 through HOP-7 are CLOSED: 102 of 169 upstream commits carried, carry tip `5ca14aabb`, tree
-`496f0abfd`, every per-hop ladder green (7/7 PASS rows on the tree).**  **HOP-8
-(`45b896262..c59af87cb`, 11 commits) is next and it is the structural stop: the REQUIRED re-cut.**  Nothing
-is rebuilt before it (`patches/` and `release.json` are still r443).
+**HOP-1 through HOP-7 are CLOSED; HOP-8 is CARRIED (all 169 upstream commits are now on the carry chain,
+tip `c63741289`, tree `e5fa872a`, ladder green) but NOT CLOSED — the REQUIRED re-cut has not been run.**
+The only remaining work in the campaign is that cut.  `patches/` and `release.json` are still r443.
 
 ---
 
@@ -21,12 +20,12 @@ is rebuilt before it (`patches/` and `release.json` are still r443).
 | **campaign** | `wip/upstream-rebase-261206/` — re-base onto the 2026-12-06 snapshot |
 | **delivery release** | **`v18-81a22ceb7-r443`** (amended 2026-12-06, **still untagged**), base `81a22ceb7`, tip **`90075cb0a`**, tree **`947a2145`** |
 | optional artifacts | `0100` unchanged; **`0101` re-cut** sha `0551cc12ae57…`, tree alone `88f28be5…`, cumulative `f036207f…` (`release.json.optional_tree`) |
-| **last closed hop** | **HOP-7** — 19 commits + 1 delivery fix (`5ca14aabb`); the internal ops, the view-init fix, the Inkling float4 and the flat CONCAT |
-| **hop in flight** | none — HOP-8 is staged |
-| **next hop** | **HOP-8** (`45b896262..c59af87cb`, 11 commits) — carry, then the **REQUIRED re-cut** (`0301` retires, D201) |
-| **carry tip / tree** | **`5ca14aabb`** / **`496f0abfd338d532a591ac2f2a86266a118dc88a`** (102 upstream commits + 3 delivery fixes) |
+| **last closed hop** | **HOP-7** — 19 commits + 1 delivery fix (`5ca14aabb`) |
+| **hop in flight** | **HOP-8** — carried (`c63741289`), **the REQUIRED re-cut is the next action and it has NOT been run** |
+| **next action** | **the HOP-8 re-cut** (`PROCEDURE.md` §6): 19 blocks on `c59af87cb`, `0301` retires (D201), fold `1f2a5241f`/`f824199cb`/`5ca14aabb` |
+| **carry tip / tree** | **`c63741289`** / **`e5fa872a44c51f31a72335d5a87df11602a5a4a1`** (169 upstream commits + 3 delivery fixes) |
 | **upstream snapshot** | `8e821c729` — **pinned** (re-check `git -C ~/llama.cpp rev-parse origin/master`; if it moved, do **not** chase it, T-42) |
-| **commits carried so far** | **102 of 169** (HOP-8 ends at ordinal #113 = `c59af87cb`) |
+| **commits carried so far** | **169 of 169** (all; `74e7f4465` is skipped-as-already-in-tree, recorded in `.git/hop-range`) |
 | **coherence reference** | 4B Q8_0, 3 GPU `-sm tensor`, `--seed 42 --temp 0`, no `-lv` → **`sha=1c5d32ac537d`** (identical on 1 GPU; 9B 1-GPU cross-arch = `aa6691ba9089` on gfx1201/gfx1100/gfx1151) — **no hop has moved either** |
 
 **Policy (the maintainer's direction, 2026-12-06): the gate ladder runs at the END OF EVERY HOP**
@@ -47,13 +46,13 @@ commands (e.g. two backgrounded ssh jobs, or one `bash -c` that backgrounds them
 cd ~/llama.cpp
 git status                                     # MUST be clean, and no CHERRY_PICK_HEAD / MERGE_HEAD
 git rev-parse --abbrev-ref HEAD                # must be rebase-261206/carry
-git rev-parse HEAD                             # must be 5ca14aabb
-git rev-parse HEAD^{tree}                      # must be 496f0abfd338d532a591ac2f2a86266a118dc88a
-git rev-parse rebase-261206/up                 # must be 45b896262 (HOP-8's is c59af87cb)
+git rev-parse HEAD                             # must be c63741289
+git rev-parse HEAD^{tree}                      # must be e5fa872a44c51f31a72335d5a87df11602a5a4a1
+git rev-parse rebase-261206/up                 # must be c59af87cb
 git -C ~/llama.cpp rev-parse origin/master     # must still be 8e821c729 (T-42)
 ```
 
-`~/llama.cpp/build-rocm` is built from tree `496f0abfd` (`all`, ROCm 10.2.0-gfx120X).  `~/llama-scratch`
+`~/llama.cpp/build-rocm` is built from tree `e5fa872a` (`all`, ROCm 10.2.0-gfx120X).  `~/llama-scratch`
 is **untouched by this session**: clean at the cumulative optional tree `f036207f`.
 
 ### Step 0a — the HOP-6 load break is FIXED on the carry chain (`5ca14aabb`)
@@ -69,15 +68,12 @@ needs a model-load arm, not `test-backend-ops`).
 
 ---
 
-### Step 1 — carry HOP-8 (11 commits) — then the REQUIRED re-cut
+### Step 1 — the carry is DONE; run the REQUIRED re-cut
 
-```bash
-cd ~/llama.cpp
-git branch -f rebase-261206/up c59af87cb
-~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/hop.sh 45b896262..c59af87cb
-```
-
-**HOP-8's heavy items:**
+HOP-8's carry is complete (`c63741289`): 10 commits carried, `74e7f4465` skipped as already-in-tree (recorded
+in `.git/hop-range`), the qwen4exp 3-hunk conflict resolved to the delivery's adapted file (D201).  The
+carry's ladder is green (`LEDGER.md` HOP-8).  **The next action is `PROCEDURE.md` §6 — the re-cut — and
+nothing else.**  The carry items, kept for the re-cut's reconciliation:
 
 * `74e7f4465` **model: qwen4 (#33626)** — the change `0301` back-ported.  **D201**: port `0301`'s two
   `qwen4exp.cpp` adaptations (dense-branch fall-through to the MTP head; the
@@ -307,12 +303,12 @@ row → `TODO.md` for anything owed → `WORKLOG.md` entry (today's number + 1) 
 
 | | |
 |---|---|
-| `~/llama.cpp` branch | `rebase-261206/carry` at **`5ca14aabb`** (tree `496f0abfd`), working tree **clean**, no cherry-pick / merge / `hop-range` |
-| `rebase-261206/up` | at **`45b896262`** — HOP-8's start; **move it to `c59af87cb` for HOP-8** |
+| `~/llama.cpp` branch | `rebase-261206/carry` at **`c63741289`** (tree `e5fa872a`), working tree **clean**, no cherry-pick / merge / `hop-range` |
+| `rebase-261206/up` | at **`c59af87cb`** — the re-cut's upstream point |
 | other branches | `r443-chain` (r443 tip `90075cb0a`), `r443-src`, `r443-opt0100`, `r443-opt0101` |
-| build | `~/llama.cpp/build-rocm` = tree `496f0abfd` (`all`); `~/llama-scratch` untouched (optional tree `f036207f`) |
+| build | `~/llama.cpp/build-rocm` = tree `e5fa872a` (`all`); `~/llama-scratch` untouched (optional tree `f036207f`) |
 | delivery repo | `release.json` = `v18-81a22ceb7-r443` (unchanged — no re-cut yet) |
-| hop logs | `work/hop-7/` — `coherence-4b-3gpu-final.log`, `prefill-logits-canonical-final.log`, `fa-opmatrix.log`, `gate-ple-conv-fixed.log` (+ the pre-fix `gate-ple-conv.log`, the load-break evidence), `gate-inkling-decode.log` (and `inkling/`), `coherence-9b-1gpu-{fingon,halo}.log`, `t3-multiset*.txt` |
+| hop logs | `work/hop-8-coh4b.log`, `hop-8-kld.log`, `hop-8-fa.log`, `hop-8-ple-conv.log`, `hop-8-qwen4.log`; `hop-7/` — `coherence-4b-3gpu-final.log`, `prefill-logits-canonical-final.log`, `fa-opmatrix.log`, `gate-ple-conv-fixed.log` (+ the pre-fix `gate-ple-conv.log`, the load-break evidence), `gate-inkling-decode.log` (and `inkling/`), `coherence-9b-1gpu-{fingon,halo}.log`, `t3-multiset*.txt` |
 | remote boxes | `fingon`/`halo` on **`hop7-check`** (`5ca14aabb`, tree `496f0abfd`) with **`build-rocm` built at this tree**; `rdna-boosts` untouched; `/tmp/hop7-carry.bundle` on both.  Nothing pushed to the fork |
 
 **Traps this session paid for — do not re-pay them:**
@@ -346,3 +342,4 @@ row → `TODO.md` for anything owed → `WORKLOG.md` entry (today's number + 1) 
 | 2026-12-06 | **HOP-5** | **13 commits carried, tree `4abad34d7`.** 3 resolved commits, **all union**, and one **delivery-wins constant** (`RPC_PROTO_PATCH_VERSION` 12). Guard PASS; T-3 51/62 identical, all 11 graded at 0; coherence `1c5d32ac537d`; prefill KLD `0.000000`/`100 %`; FA `7754/7754`; **width probe `RS=0` maxdiff 0**; MUL_MAT/ID/GET_ROWS matrices green; shlib 16/16; `gate-ckpt-reuse` PASS; cross-arch `aa6691ba9089`. #447 issued then RETRACTED. 66 of 169. |
 | 2026-12-06 | **HOP-6** | **17 commits carried, tree `34294d7e`** — 4 commits / 7 hunks resolved, **all union**; the `fusion.cu` modify/delete ported. Guard PASS; T-3 56/69 identical with 10 named re-expressions; coherence `1c5d32ac537d`; prefill KLD `0.000000`; `SHORT_CONV` 82/82; shlib 16/16. **FA 7739/7754 → held open and FIXED** (`1f2a5241f` + `f824199cb`, #448) → **7754/7754**, `mask_heads=[248]` 44/44. cross-arch `aa6691ba9089`; **7/7 PASS on `34294d7e`. 83 of 169.** |
 | 2026-12-06 | **HOP-7** | **19 commits carried, tree `496f0abfd`** — 2 conflicts, **both union** (Inkling `depth_mix` keeps upstream's VEC/192 fallback + the delivery's 256-thread preloading kernel; flat CONCAT keeps both kernels). 17 silent. Guard PASS; T-3 15/73 DIFFERS, only 6 named `inkling2.cu` re-expressions; coherence `1c5d32ac537d`; KLD `0.000000`/`100 %`; FA `7754/7754`; `gate-inkling-decode` PASS; cross-arch `aa6691ba9089`; faults clean. **Found a HOP-6 regression**: `3fcb10c06` (#33190) made the F16 `ple_conv1d.weight` unplaceable, so Qwen4 would not load; fixed on the carry chain as `5ca14aabb` (placement hint → `MUL_MAT`), `gate-ple-conv` PASS with HOP-2-identical texts. `TODO` #449. **7/7 PASS on `496f0abfd`. 102 of 169.** |
+| 2026-12-06 | **HOP-8 (carried)** | **10 carried + `74e7f4465` skipped (already in the tree via `0301`), tree `e5fa872a`.**  The 3 `qwen4exp.cpp` hunks resolve to the delivery's adapted file (D201; `git diff :2:` empty).  Guard PASS with one D201-accounted phantom (the qwen4 jinja template is now upstream's).  T-3 0 new delivery-side misses; per-line 0 new.  Coherence `1c5d32ac537d`; KLD `0.000000`/`100 %`; FA `7754/7754`; `gate-ple-conv` PASS (HOP-2 texts); **Qwen4 loads and generates `791f304ef947`**; faults clean.  **The REQUIRED re-cut is NOT run — the hop is CARRIED, NOT CLOSED.** |
