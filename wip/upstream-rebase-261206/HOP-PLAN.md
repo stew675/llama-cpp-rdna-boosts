@@ -126,6 +126,10 @@ The single densest cluster in the delta (47 overlap-files across 13 commits).
 
 ## HOP-7 — internal ops and the ggml core (#84–#102) · checkpoint re-cut
 
+> **The `checkpoint` re-cut is DECLINED** (the maintainer's ruling, 2026-12-06): the climb is carry-only
+> through HOP-8's required cut, `WORKLOG.md` 261206.019.  Carry the range, run the per-hop ladder, record
+> the evidence -- do not rebuild the block set here.
+
 | # | commit | risk |
 |---|---|---|
 | #84 | `8c447d583` **ggml : add internal ops** | Structural: new op classes in `ggml.h`/`ggml.c`, with the delivery's `0000` (op/subtype enum) sitting right beside them. → T-1: append the delivery's values **after** upstream's new block, and re-read **every positional initialiser** (T-6). |

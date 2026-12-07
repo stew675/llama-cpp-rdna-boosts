@@ -17,6 +17,35 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.019 -- the rest of the climb is CARRY-ONLY: HOP-7's checkpoint re-cut is NOT cut, HOP-8's required re-cut is the only one (the maintainer's ruling, 2026-12-06)
+
+**No delivery change, no gate owed** (records only).  Plan ruling.
+
+The maintainer's direction for the remainder of `wip/upstream-rebase-261206/` (2026-12-06): **carry the
+ladder through to HOP-8's required re-cut** and cut nothing in between.  `HOP-PLAN.md` flags HOP-7
+(`ee4671584..45b896262`) as a *checkpoint* -- an insurance re-cut, not a structural stop -- and that flag is
+now **declined**: the checkpoint's only job is early carry↔set drift detection (`TRAPS.md` T-25), and the
+`T-3` line-multiset proof plus the `preserve.py` guard already read that drift at every hop (81 of the
+campaign's 83 carried commits have been checked that way, twice against the delivery's own tip `90075cb0a`).
+
+**What that changes:** nothing about a hop's verification -- the per-hop gate ladder (`PROCEDURE.md` §5.1) still
+runs at the end of every hop, and every PASS is still recorded against the tree with
+`scripts/gate-evidence.sh record`.  It changes only *when the block set is rebuilt*: once, at HOP-8, where
+`0301` retires anyway (D201) and the set-level obligations (`apply-all.sh`, `make-patches.sh`,
+`make-release.sh`, `validate-set.sh`, `check-rung-file-sets.py`, `check-credit.sh`) are paid in one pass.
+
+**Two carry commits are owed to that re-cut** and must not be lost in it:
+
+* `1f2a5241f` -- `tests/test-backend-ops.cpp`: upstream's parameter positions restored in
+  `test_flash_attn_ext`, the delivery's `derived` trio appended (T-6) → **block `0007`**;
+* `f824199cb` -- `ggml/src/ggml-cuda/fattn-common.cuh`: the fully-masked-group FA bitmap gated on
+  `mask->ne[2] == 1` (`TODO` #448) → **block `0004`**.
+
+Both are recorded in `LEDGER.md` (HOP-6 row) and in `HANDOFF.md` §5, and both are **delivery code**, so a
+re-cut that rebuilds the set from `patches/` without them loses a correctness fix and a test binding.
+
+---
+
 ## 261206.018 (HOP-6 closed, `TODO` #448) -- the multi-mask-head FA skip: the fully-masked-group bitmap was built from ONE head and applied to all of them, so 15 prefill cases were skipping visible cells; fixed, FA matrix 7754/7754, HOP-6 DONE
 
 **No delivery-set change** (`patches/`, `release.json` are untouched): the fix rides the carry chain as
@@ -49,6 +78,13 @@ against a 5e-4 bar) are whole masked cells, not rounding.
 the same predicate `scan_mask` already uses for the packed-mask scan.  Single-head masks -- every delivery
 model -- are untouched, and the comment records that a per-head bitmap (bits per (stream, head, tile, group),
 with the tile kernel's lookup indexing by `head0`) is the shape a future multi-head-mask model would need.
+
+**`TODO` #427 is CLOSED by this hop too.**  Its port (`111f42974`, the short-conv `past_is_cell` form) is
+carried into `ggml-cuda-try-fuse.cu`, and its nominated instrument -- "`GGML_CUDA_FUSE_TRACE` /
+`GGML_CUDA_CONV_DEBUG` must show the fold firing" -- **does not exist**: the matcher has no trace hook and
+`GGML_CUDA_CONV_DEBUG` belongs to the GDN conv folds.  The oracle that does exist is stronger:
+`test-backend-ops -o SHORT_CONV`'s cases carry `fusion_test_nodes()` (a declining matcher FAILS the arm) and
+the `in_place=1` shapes are exactly the aliased `past == cell` case, **82/82 per device**.
 
 **Verification on the fixed tree `34294d7e`** (7 PASS rows, `gate-evidence.sh show --tree 34294d7e`): FA
 matrix **7754/7754** per device (was 7739/7754) and `-p "mask_heads=[248]"` **44/44**; coherence

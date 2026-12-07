@@ -8,9 +8,10 @@ file is stale — fix it before starting.
 ## 0. The one-line state
 
 **HOP-1 through HOP-6 are CLOSED: 83 of 169 commits, tree `34294d7e`, every per-hop ladder green.  HOP-7
-(`ee4671584..45b896262`, 19 commits) is the next action -- but it is flagged *checkpoint* in `HOP-PLAN.md`
-and **that flag is an OPEN QUESTION: ask before cutting it**.  The checkpoint re-cut otherwise stays deferred
-to HOP-8 (carry-only ruling, `WORKLOG.md` 261206.014), so `patches/` and `release.json` are still r443.**
+(`ee4671584..45b896262`, 19 commits) is the next action and it is CARRY-ONLY: the maintainer ruled on
+2026-12-06 that the rest of the climb is carry-only through **HOP-8's REQUIRED re-cut**, so HOP-7's
+`checkpoint` flag in `HOP-PLAN.md` is DECLINED (`WORKLOG.md` 261206.019).  `patches/` and `release.json` are
+still r443; **the only cut left in this campaign is HOP-8**.**
 
 ---
 
@@ -22,8 +23,9 @@ to HOP-8 (carry-only ruling, `WORKLOG.md` 261206.014), so `patches/` and `releas
 | **delivery release** | **`v18-81a22ceb7-r443`** (amended 2026-12-06, **still untagged**), base `81a22ceb7`, tip **`90075cb0a`**, tree **`947a2145`** |
 | optional artifacts | `0100` unchanged; **`0101` re-cut** sha `0551cc12ae57…`, tree alone `88f28be5…`, cumulative `f036207f…` (`release.json.optional_tree`) |
 | **last closed hop** | **HOP-6** — 17 commits + 2 delivery fixes; the BF16 `supports_op` gate, the short-conv `past_is_cell` fix, and the multi-head-mask FA skip (`TODO` #448, found and fixed here) |
-| **hop in flight** | none — HOP-7 is staged, pending the checkpoint question |
-| **next hop** | **HOP-7** (`ee4671584..45b896262`, 19 commits) — **ask about the `checkpoint` flag first** |
+| **hop in flight** | none — HOP-7 is staged |
+| **next hop** | **HOP-7** (`ee4671584..45b896262`, 19 commits) — **CARRY-ONLY (ruling, `WORKLOG.md` 261206.019); do NOT cut the checkpoint** |
+| **the only cut left** | **HOP-8** (`45b896262..c59af87cb`, required: `0301` retires, D201).  Nothing is rebuilt before it |
 | **HOP-6 range** | `800ae7e23..ee4671584` (17 commits, rows 67-83) — **carried, DONE** |
 | **carry tip / tree** | **`f824199cb`** / **`34294d7ed4fe120130bd92713fc0ea4c376f3501`** (17 upstream commits + 2 delivery fixes) |
 | **upstream snapshot** | `8e821c729` — **pinned** (re-check `git -C ~/llama.cpp rev-parse origin/master`; if it moved, do **not** chase it, T-42) |
@@ -70,7 +72,7 @@ to **fix it now**, and it is fixed on the carry chain as `f824199cb`:
 
 ---
 
-### Step 1 — HOP-7 (19 commits) after the #448 call
+### Step 1 — carry HOP-7 (19 commits) — CARRY-ONLY, no cut
 
 ```bash
 cd ~/llama.cpp
@@ -78,8 +80,9 @@ git branch -f rebase-261206/up 45b896262
 ~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/hop.sh ee4671584..45b896262
 ```
 
-`HOP-PLAN.md` → *HOP-7* is **checkpoint**-flagged, and **that flag is an OPEN QUESTION, not a plan**: ask before
-cutting it (HOP-4's was deferred by ruling and HOP-8's is required anyway).  Its heavy items: `8c447d583`
+**Do not cut a re-cut here.**  The maintainer ruled (2026-12-06) that the climb is carry-only through HOP-8's
+required cut, so HOP-7's `checkpoint` flag is declined (`WORKLOG.md` 261206.019): the `T-3` proof + the guard
+already read the carry↔set drift at every hop.  Its heavy items: `8c447d583`
 (**ggml internal ops** — append the delivery's enum values AFTER upstream's new block and re-read every
 positional initialiser, T-6), `c1d374661` (the backend half), `8c447d583`'s neighbours `ff37ac728` (flat 1D
 CONCAT — the PLE conv fold reads a CONCAT, `gate-ple-conv.sh`), `994cc45e3` (Inkling `depth_mix` float4 —
@@ -102,9 +105,27 @@ stops the hop.
 
 > **The per-line presence check is not optional** (`TRAPS.md` T-74).  HOP-3 lost a whole HC16 producer-slot
 > block inside a hunk that was adding upstream's dispatch condition, and nothing but the per-line check saw it.
-> Run it **per file, before `git add`**.  A ready-made helper lives in this session's scratch:
-> `/tmp/delivery-lines.py` (see the ledger for its shape) — recreate it in one line of shell if it is gone: take
-> `git diff 81a22ceb7 90075cb0a -- <file> | grep '^+'`, drop the `+++`, and require each line with `grep -Fxq`.
+> Run it **per file, before `git add`**.  There is no shipped tool for it; write this one to `/tmp/delivery-lines.py`
+> once per session (it is 20 lines) and call it with the hop's `git diff --name-only` list:
+>
+> ```python
+> #!/usr/bin/env python3
+> # usage: delivery-lines.py FILE...   -- every line the DELIVERY adds to FILE must still be present verbatim
+> import subprocess, sys
+> BASE, SETREF = "81a22ceb7", "90075cb0a"          # the fork point and the delivery set's tip (release.json.tip)
+> for f in sys.argv[1:]:
+>     d = subprocess.run(["git","diff",BASE,SETREF,"--",f],capture_output=True,text=True).stdout
+>     if not d.strip():
+>         print(f"NONE {f}"); continue
+>     adds = [l[1:] for l in d.splitlines() if l.startswith('+') and not l.startswith('+++')]
+>     cur  = set(open(f, encoding='utf-8', errors='replace').read().splitlines())
+>     miss = [l for l in adds if l not in cur]
+>     print(f"{'OK  ' if not miss else 'MISS'} {f}  ({len(miss)}/{len(adds)} delivery + lines missing)")
+>     for l in miss: print("      -", l[:160])
+> ```
+>
+> Every `MISS` line must be accounted for **by name** (a signature re-expressed to carry upstream's new
+> parameter, a line upstream itself rewrote); a `0/` count is the only clean verdict.
 
 > **`git patch-id --stable` is NOT a resolution test** (T-72).  Diff the `^[+-][^+-]` content instead.
 
@@ -157,7 +178,7 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
   from the state cell" shapes.  **82/82** per device.  Use that for #33504's class from now on.
 * **The BF16 `supports_op` gate (#33190) disables nothing in the delivery, and the reason is checkable**: every
   narrowed op's kernel already asserts the type it now demands, and the one BF16 kernel (`RMS_NORM`) stays
-  permitted.  The delivery's BF16 arithmetic is in hc/MMB kernel *choices*, not in these ops.  Ao check of this
+  permitted.  The delivery's BF16 arithmetic is in hc/MMB kernel *choices*, not in these ops.  A check of this
   shape is "read the kernel's own assert", not a text arm (T-65).
 * **The fully-masked-group FA bitmap is per-HEAD-blind**: it is classified from mask head 0 and applied to all of
   them, so it is only valid for `mask->ne[2] == 1` (fixed at `f824199cb`).  Any future change to
@@ -187,7 +208,7 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 * **The four delivery-only call sites of a signature-changed ggml-cuda helper live in files upstream cannot
   see.**  `mmvq.cu` carries two `ggml_cuda_should_use_mmq_few()` callers the delivery moved there; the
   `dst`/`fusion` arguments of #32610 reach them and a compile is the only thing that names them.  When a
-  HOP-6 upstream commit widens a `ggml-cuda` helper's signature, grep `mmvq.cu`, `ggml-cuda-try-fuse.cu` and
+  later upstream commit widens a `ggml-cuda` helper's signature, grep `mmvq.cu`, `ggml-cuda-try-fuse.cu` and
   `moe-expert-cache.cu` **before** building (T-4).
 * **The NVFP4 few-row path (#32610) is NVIDIA-Blackwell-only and unreachable on gfx1201.**  Its rows sit after
   the delivery's `mmq_few_use_wmma(cc)` early return, and its own gate is `blackwell_mma_available(cc)`;
@@ -266,7 +287,7 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 * **`gate-fused-probe-splits.sh` needs `NGPU=3` on this box** for a model that does not fit one 32 GiB card.
 * **T-3 must be measured against `90075cb0a`** (the delivery set), not the previous carry tip; and
   **`patch-id` is not a resolution test** (index lines/offsets).
-* **Bundle transport still works**: `git bundle create … carry --not 90075cb0a` is 584 KB for the 66-commit
+* **Bundle transport still works**: `git bundle create … carry --not 90075cb0a` is 781 KB for the 83-commit
   carry; `fingon`/`halo` fetch it as `hop<N>-check` and stay on the r441 `rdna-boosts` branch.  Never push to
   the fork outside a release.
 
@@ -278,8 +299,9 @@ delivery repo → `~/llama.cpp` clean, no cherry-pick/merge.
 `RPC_PROTO_PATCH_VERSION` kept at `12` — is the standing direction ("the delivery's behaviour wins"), recorded
 in the LEDGER rather than as a new row: it changes nothing about what ships.
 
-**One thing to ask about when it next matters**: HOP-7 is still flagged `checkpoint` in `HOP-PLAN.md`.  Treat
-it as an open question at the HOP-6 boundary, not a plan — ask before cutting it.
+**The one plan question this campaign had is now CLOSED**: HOP-7's `checkpoint` flag is DECLINED and the rest
+of the climb is carry-only through HOP-8's required cut (the maintainer's ruling, 2026-12-06, `WORKLOG.md`
+261206.019; `HOP-PLAN.md`'s HOP-7 section carries the same note).  Nothing else is open.
 
 ---
 
@@ -292,7 +314,7 @@ it as an open question at the HOP-6 boundary, not a plan — ask before cutting 
 | `TODO` **#445** — the qwen4exp PLE conv: op-level A/B of the folded kernel vs upstream's `im2col` form | a follow-up campaign (parked by D205) | `TODO.md` |
 | `TODO` **#443** — `gate-arch-variants.sh` re-buy at the next major checkpoint | next major checkpoint | `TODO.md` |
 | `TODO` **#442** — gate 47 builds the optional tree but never resolves it | next touch of gate 47 | `TODO.md` |
-| `TODO` **#427** — the #33504 `past_is_cell` short-conv fix, with its census | **HOP-6** (`111f42974`) | `TRAPS.md` T-60 |
+| **`1f2a5241f`** (FA test parameter order) → block `0007`, and **`f824199cb`** (the mask-head bitmap gate, `TODO` #448) → block `0004`: both are DELIVERY code on the carry chain, so a re-cut that rebuilds the set from `patches/` without them loses a test binding and a correctness fix | **HOP-8, in the same pass** | LEDGER HOP-6, `WORKLOG.md` 261206.019 |
 | `0301` retirement row in `patches/FILE-SET-RETIREMENTS.tsv` | HOP-8 | with D201 |
 | D203's two-tree A/B | HOP-10 | `DECISIONS.md` D203 |
 | r443's **tag** — unblocked (ladder green, `validate-set.sh` green, gate 47 green) but a release action | maintainer's call | `AGENTS.md` → Pushing policy |
