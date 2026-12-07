@@ -1,5 +1,17 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**the 261206 re-base cut** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
+`ab818602b846f4c18f279747140b6833f518f44a`, default tip `b46f15a1d` (the deterministic apply value), base
+`8e821c729`; the revision number is assigned at the tag): **re-cut onto the re-based default tree; the patch is
+unchanged.**  The artifact's own `extract_outputs()` union (the `t_embd_span` / `output_embd_spans()` form) was
+already resolved in the previous cut and upstream's delta does not touch it further, so the patch applies
+**strictly** and its sha256 does not move
+(`68fb919b2fe6897185f5350bdfb1bd50ec4c18ac6d85d6838913eb26051f9af5`); only the producing trees are re-anchored:
+`3dcd5b1163f30fe4da622c844ca13c218d9f0721` alone and
+`359823f1a39ae32ff8ca21bb7e3ffb0be9cdc175` cumulative with `0101` (both re-derived by `apply-all.sh` /
+`validate-set.sh` check 8 on the new default tree).  `scripts/gate-optional-build.sh` (gate 47) builds the
+cumulative tree.
+
 **r444** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `e5fa872a44c51f31a72335d5a87df11602a5a4a1`, default tip `dcbe46b7a` (the deterministic apply value), base `c59af87cb`): **re-cut onto the 261206
 re-base's tree** (169 upstream commits).  The artifact's own refactor moved the ubatch output extraction into an

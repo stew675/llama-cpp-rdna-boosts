@@ -1,4 +1,4 @@
-From f677a379452571472718e7f24f1d424ee7e13f49 Mon Sep 17 00:00:00 2001
+From 736389defae63d53aea6762bc8240132b2caa7cc Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -7,13 +7,13 @@ Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
  ggml/src/ggml-backend-meta.cpp                |    1 +
  ggml/src/ggml-cuda/common.cuh                 |    7 +
  ggml/src/ggml-cuda/dsv4-hc.cu                 |    2 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |   41 +
+ ggml/src/ggml-cuda/ggml-cuda.cu               |   43 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
- ggml/src/ggml-cuda/mmb.cu                     | 2533 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cu                     | 2541 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   21 +
- ggml/src/ggml-cuda/mmq.cu                     |   15 +
+ ggml/src/ggml-cuda/mmq.cu                     |   22 +-
  ggml/src/ggml-cuda/mmvf.cu                    |    4 +
- ggml/src/ggml-cuda/mmvq-moe.cu                |  520 ++++
+ ggml/src/ggml-cuda/mmvq-moe.cu                |  530 ++++
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   13 +
  ggml/src/ggml-cuda/mmvq.cu                    |   16 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |  404 ++-
@@ -22,7 +22,7 @@ Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
  ggml/src/ggml-cuda/topk-moe.cuh               |   10 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops.cpp                    |    1 +
- 18 files changed, 4119 insertions(+), 70 deletions(-)
+ 18 files changed, 4145 insertions(+), 71 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cuh
  create mode 100644 ggml/src/ggml-moe-weighted-reduction.h
 
@@ -39,10 +39,10 @@ index 008d3b8eb..637a98f61 100644
  #include <algorithm>
  #include <cassert>
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 468e01c52..2760d60b2 100644
+index df7e2d968..c7921193c 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -2046,6 +2046,9 @@ struct ggml_backend_cuda_context {
+@@ -2073,6 +2073,9 @@ struct ggml_backend_cuda_context {
      // the down matmul's own weight scale (ggml_get_src_scale(dst, 0)): the graph applies it as a post-pass over the
      // output the fold consumes in-register, so the fold applies it itself (issue #408).  per_expert indexes it through
      // mwr_fold_ids; the per-channel x per-expert form is refused at ARM time.
@@ -52,7 +52,7 @@ index 468e01c52..2760d60b2 100644
      int                 mwr_fold_idx     = -1;
      const ggml_cgraph * mwr_fold_graph   = nullptr;
      // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
-@@ -3081,6 +3084,10 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -3108,6 +3111,10 @@ struct ggml_cuda_mm_fusion_args_device {
      float * red_dst = nullptr;
      const float * red_w = nullptr;
      const float * red_scale = nullptr;
@@ -76,7 +76,7 @@ index 2d0b3cfea..8695a7d8c 100644
  
  static constexpr int DSV4_HC = 4;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2bde689d0..df1546c15 100644
+index 64c2651f4..7013b6f05 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,5 +1,6 @@
@@ -126,17 +126,18 @@ index 2bde689d0..df1546c15 100644
      const int64_t ne11_mmvf = ne11 <= MMVF_MAX_BATCH_SIZE_FLAT ? 1 : ne11;
      if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11_mmvf, /*mul_mat_id =*/ false) || src0->ne[1] == 1) {
          return false;
-@@ -5035,7 +5045,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
-     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+@@ -5037,6 +5047,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
+     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
  
-     if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
 +    if (ggml_cuda_mmb_supported_mm(src0, src1, dst)) {
-         return false;   // MMB does not fold the weight scale
++        return false;   // MMB does not fold the weight scale
 +    }
- 
++
      // Speculative verify batches (ne11 = n_q <= 8) must run the same kernel as
      // decode (ne11 = 1): decode uses the MMVF kernel, while a larger batch can
-@@ -5263,6 +5275,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     // fall through to MMF, which accumulates differently and produces different
+@@ -5264,6 +5278,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
              return false;
          }
  
@@ -145,15 +146,15 @@ index 2bde689d0..df1546c15 100644
              return false;
          }
  
-@@ -5313,6 +5327,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -5315,6 +5331,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
              for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                  const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                 assert(expert_to_use >= 0 && expert_to_use < ne02);
+                 assert(expert_to_use >= -1 && expert_to_use < ne02);
 +                // an id may repeat within a row: each occurrence is a separate dst column with its own src1 column
                  if (expert_to_use == i02) {
                      ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                      ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-@@ -5394,6 +5409,21 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -5410,6 +5427,21 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
          ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
          ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
          nb1, nb2, nb3, stream);
@@ -175,7 +176,7 @@ index 2bde689d0..df1546c15 100644
      ctx.bf16_src1_cache_clear();
      return false;
  }
-@@ -7075,11 +7105,21 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -7091,11 +7123,21 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      ggml_cuda_fattn_new_graph_eval(*cuda_ctx);
      cuda_ctx->mwr_done_graph = nullptr;
      cuda_ctx->bf16_src1_cache_clear();
@@ -197,7 +198,7 @@ index 2bde689d0..df1546c15 100644
              c->bf16_src1_cache_clear();
              // every per-graph pool block is now marked dead; drain the pool stack top-first (a VMM pool
              // asserts LIFO on free, and the caches evict/grow in an order it cannot accept)
-@@ -7237,6 +7277,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -7253,6 +7295,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      cuda_ctx->capturing = false;
      if (t_gc) { g_ev_rest_us += ggml_time_us() - g_loop_start; }
  
@@ -219,7 +220,7 @@ index 958ba7936..29d7a7ef8 100644
  }
  bool ggml_cuda_hc_combine_norm_identify(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc_combine_norm_args & args) {
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index cba937365..de5966f77 100644
+index cba937365..9be49a7a9 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -1,31 +1,1761 @@
@@ -2581,7 +2582,7 @@ index cba937365..de5966f77 100644
  bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  // NOTE (TODO #115): there is deliberately no type-only "would MMB take this weight" predicate here.
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid(), the
-@@ -92,5 +2383,247 @@ bool ggml_cuda_mmb_active() { return mmb_enabled(); }
+@@ -92,5 +2383,255 @@ bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  bool ggml_cuda_mmb_down16() { return mmb_down16_flag(); }
  bool ggml_cuda_mmb_blk16() { return mmb_policy<int>([](int d) { const char * e = getenv("LLAMA_HC_BLK16"); return e ? atoi(e) : mmb_cfg_for_device(d).blk16; }) != 0; }
  bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e = getenv("LLAMA_HC_RES16"); return e ? atoi(e) : mmb_cfg_for_device(d).res16; }) != 0; }
@@ -2681,8 +2682,12 @@ index cba937365..de5966f77 100644
 +    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 +    const int si1  = (int) (ids->nb[1] / sizeof(int32_t));
 +    const int sis1 = (int) (src1->nb[2] / src1->nb[1]);
++    // No dst: MMB writes its own sorted block output, not the MUL_MAT_ID dst, so the helper's skipped-slot
++    // (id -1) zeroing sites in the dst rows this launcher does not own.  No graph in this tree emits an id of
++    // -1 and the MMB path is selected only by the delivery's own matcher, so the arm is unreachable here.
 +    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(), bounds.get(),
-+        E, T, n_used, ne11, BN, si1, sis1, /*write_inverse=*/false, stream);
++        E, T, n_used, ne11, BN, si1, sis1, /*write_inverse=*/false,
++        /*dst =*/ nullptr, /*nrows =*/ 0, /*stride_channel_dst =*/ 0, /*stride_col_dst =*/ 0, stream);
 +    constexpr int BN_SMALL = 32; const int THRESH = mmb_routed_thresh();
 +    const int nbig_max   = n_rows / BN + E + 1;
 +    const int nsmall_max = E * ((THRESH + BN_SMALL - 1) / BN_SMALL) + 1;
@@ -2784,8 +2789,12 @@ index cba937365..de5966f77 100644
 +    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 +    const int si1  = (int) (ids->nb[1] / sizeof(int32_t));
 +    const int sis1 = (int) (src1->nb[2] / src1->nb[1]);
++    // No dst: MMB writes its own sorted block output, not the MUL_MAT_ID dst, so the helper's skipped-slot
++    // (id -1) zeroing sites in the dst rows this launcher does not own.  No graph in this tree emits an id of
++    // -1 and the MMB path is selected only by the delivery's own matcher, so the arm is unreachable here.
 +    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(), bounds.get(),
-+        E, T, n_used, ne11, BN, si1, sis1, /*write_inverse=*/false, stream);
++        E, T, n_used, ne11, BN, si1, sis1, /*write_inverse=*/false,
++        /*dst =*/ nullptr, /*nrows =*/ 0, /*stride_channel_dst =*/ 0, /*stride_col_dst =*/ 0, stream);
 +    constexpr int BN_SMALL = 32; const int THRESH = mmb_glu_thresh();
 +    const int nbig_max   = n_rows / BN + E + 1;
 +    const int nsmall_max = E * ((THRESH + BN_SMALL - 1) / BN_SMALL) + 1;
@@ -2879,7 +2888,7 @@ index 7b35b53af..b9610201f 100644
 +void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
  void ggml_cuda_mmb_release_all();
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 34bb2baaf..c0c7cc2e7 100644
+index 01b2e68f4..9b024109f 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -1,5 +1,6 @@
@@ -2889,7 +2898,22 @@ index 34bb2baaf..c0c7cc2e7 100644
  #include "mmvq.cuh"
  #include "quantize.cuh"
  #include "mmid.cuh"
-@@ -996,6 +997,13 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+@@ -432,8 +433,13 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         // ONE compaction for both arms: the ids mapping is tile-width independent (only the seams are not),
+         // so the second arm's layout is re-emitted from the bounds this call writes instead of walking `ids`
+         // again -- the duplicate launch measured +94 launches and ~2.7 % of 30B-A3B prefill (TODO #301).
++        // No dst: this is the delivery's two-dst pair fusion, so the helper's skipped-slot (id -1) zeroing
++        // would cover only one of the two outputs.  No graph in this tree emits an id of -1 (upstream's
++        // sentinel reaches the backend from test-backend-ops and from models this delivery does not serve),
++        // and a test can never select the pair fusion, so the arm is unreachable here.
+         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec_0.get(), expert_bounds.get(),
+-            src0s[0]->ne[2], ne12, n_expert_used, ne11, /*tile_width=*/J_best_i[0], si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
++            src0s[0]->ne[2], ne12, n_expert_used, ne11, /*tile_width=*/J_best_i[0], si1, sis1, /*write_inverse =*/ dedup_bcast,
++            /*dst =*/ nullptr, /*nrows =*/ 0, /*stride_channel_dst =*/ 0, /*stride_col_dst =*/ 0, stream);
+         CUDA_CHECK(cudaGetLastError());
+         if (J_best_i[1] == J_best_i[0]) {
+             // identical tile width => identical seams, so arm 1 reuses arm 0's tile_spec
+@@ -996,6 +1002,13 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
      const bool both_muls = node->src[0] && node->src[1] && node_next && node_next->src[0] && node_next->src[1] &&
          node_next->op == node->op;
      const bool mmb_pair_taken = both_muls &&
@@ -2903,7 +2927,7 @@ index 34bb2baaf..c0c7cc2e7 100644
      if (pair_off || mmb_pair_taken ||
              !(node->op == GGML_OP_MUL_MAT_ID ? !disable_pair_routed : (node->op == GGML_OP_MUL_MAT && !disable_pair_dense)) ||
              i + 1 >= cgraph->n_nodes) {
-@@ -1066,12 +1074,16 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
+@@ -1066,12 +1079,16 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
      // an MMB reader, in which case folding this GLU into the mmq quantize would read a dead F32 row).
      const ggml_tensor * down = cgraph->nodes[i + 1];
      const bool mmb_glu_taken = down->op == GGML_OP_MUL_MAT_ID && down->src[0] && down->src[1] && down->src[2] &&
@@ -2920,7 +2944,7 @@ index 34bb2baaf..c0c7cc2e7 100644
      const bool has_ids = next->op == GGML_OP_MUL_MAT_ID;
      if (!(has_ids || next->op == GGML_OP_MUL_MAT)) {
          return 0;
-@@ -1135,6 +1147,9 @@ int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, c
+@@ -1135,6 +1152,9 @@ int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, c
          return 0;
      }
      ggml_tensor * next = cgraph->nodes[i + 1];
@@ -2931,7 +2955,7 @@ index 34bb2baaf..c0c7cc2e7 100644
      const ggml_tensor * b = node->src[1];
      const auto rows_ok = [](const ggml_tensor * t) {
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index ddf9b2e4b..e2d6fd509 100644
+index 0be4f612c..c06ce60a8 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -2,6 +2,7 @@
@@ -2942,7 +2966,7 @@ index ddf9b2e4b..e2d6fd509 100644
  #include "mmf.cuh"
  #include "convert.cuh"
  #include "fwht.cuh"
-@@ -620,6 +621,7 @@ static void mul_mat_vec_f_switch_fusion(
+@@ -626,6 +627,7 @@ static void mul_mat_vec_f_switch_fusion(
      if (fusion.sma_dst != nullptr) {
          if constexpr (!is_multi_token_id && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
              ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, false, false, true, float>, launch_params,
@@ -2950,7 +2974,7 @@ index ddf9b2e4b..e2d6fd509 100644
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
              return;
-@@ -630,6 +632,7 @@ static void mul_mat_vec_f_switch_fusion(
+@@ -636,6 +638,7 @@ static void mul_mat_vec_f_switch_fusion(
      if (fusion.gb_x2 != nullptr) {
          if constexpr (!is_multi_token_id && (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, float>) && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
              ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, false, true, false, float>, launch_params,
@@ -2958,7 +2982,7 @@ index ddf9b2e4b..e2d6fd509 100644
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
              return;
-@@ -1560,6 +1563,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -1566,6 +1569,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t nt    = y->ne[1];
      if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !ggml_is_contiguous(w) ||
@@ -2967,10 +2991,10 @@ index ddf9b2e4b..e2d6fd509 100644
              gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||
              mul->ne[1] != nt || add->ne[0] > INT_MAX ||
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index 18a8df381..86183914c 100644
+index 18a8df381..6666cd99d 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
-@@ -1 +1,521 @@
+@@ -1 +1,531 @@
 +#include "mmvq-moe.cuh"
 +#include "mmvq-vecdot.cuh"
 +#include "mmvq.cuh"
@@ -3059,6 +3083,16 @@ index 18a8df381..86183914c 100644
 +    // The shared-expert lane reads its own table at channel 0; its routing id is not in `ids`,
 +    // so the cache slot lookup and the UVA cold seam apply to the routed lanes only.
 +    const int32_t raw_id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
++    if (raw_id < 0) {
++        // a negative id skips the slot (#26631, upstream d27064223): its dst rows are zero and no expert
++        // table is read for it.  The fused MoE cascade (the fused reduction / the GLU q8_1 publish) is the
++        // delivery's own graph shape, which never emits an id of -1; the plain MUL_MAT_ID dst is what this
++        // guard owns.
++        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
++            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
++        }
++        return;
++    }
 +    // The cache serves the routed lane through a materialized slot-remapped id (or the raw id for an
 +    // identity table); the shared-expert lane reads its own table at channel 0.
 +    const uint32_t channel_x_raw = (uint32_t) raw_id;
@@ -3512,7 +3546,7 @@ index 000000000..e31349ba4
 +        const uint32_t ncols_dst, const uint32_t ids_stride,
 +        const int warp_size, const int nchannels_dst, cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 69a2c9a33..cadcc9e50 100644
+index 4bf8f34db..2ca67c0b3 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -62,6 +62,7 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
@@ -3523,7 +3557,7 @@ index 69a2c9a33..cadcc9e50 100644
  
  
  #include "mmvq-rdna.cuh"
-@@ -989,6 +990,7 @@ static __global__ void mul_mat_vec_q(
+@@ -1009,6 +1010,7 @@ static __global__ void mul_mat_vec_q(
                      if (use_gate) {
                          tmp_gate[j][i] += vec_dot_q_cuda(
                              vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
@@ -3531,7 +3565,7 @@ index 69a2c9a33..cadcc9e50 100644
                      }
                  }
              }
-@@ -1010,6 +1012,11 @@ static __global__ void mul_mat_vec_q(
+@@ -1030,6 +1032,11 @@ static __global__ void mul_mat_vec_q(
                      // one write per warp (upstream ec3dac264's rule, as in mmvf.cu): with a lane-0-only
                      // reduction the other lanes' values are not the sum, and an unguarded write would
                      // race a different value into the same slot
@@ -3543,7 +3577,7 @@ index 69a2c9a33..cadcc9e50 100644
                      }
                  }
              }
-@@ -2204,11 +2211,20 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -2232,11 +2239,20 @@ void ggml_cuda_mul_mat_vec_q(
          // the down matmul's own weight scale: this launch consumes the output in-register, so it must apply what the
          // graph's post-pass (ggml_cuda_op_mul_mat_scale) would have applied after this launch (issue #408).  It is the
          // RAW routing ids that index a per-expert scale -- the expert-cache remap would index it by slot.
@@ -4845,10 +4879,10 @@ index 000000000..688841d72
 +    return true;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index ff13aae76..8a6f1eef8 100644
+index fdc47d6a2..c6ee3fc1f 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6292,6 +6292,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -6262,6 +6262,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
      const int64_t head_size;
      const int64_t n_seq_tokens;
      const int64_t n_seqs;

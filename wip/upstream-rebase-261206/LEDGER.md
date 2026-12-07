@@ -688,6 +688,25 @@ Forcing the merge there would either restore a retired arm or misattribute a D20
 (`TRAPS.md` T-63), so the re-cut was aborted rather than hand-merged at the end of a session, and `TODO` #452 records
 the entry point, the recipe and the per-hunk rule.
 
+### The re-cut — 2026-12-07, DONE (the campaign's structural stop)
+
+| item | value |
+|---|---|
+| base / `set` tree vs `carry` tree | `8e821c729` (base tree `746e9b3cf3`) / **`ab818602b846f4c18f279747140b6833f518f44a` == `ab818602b846f4c18f279747140b6833f518f44a`** |
+| deterministic tip | **`b46f15a1ddc2d34147761fa1b0808616e33e6a42`** (`apply-all.sh` from `patches/` in a fresh clone; `validate-set.sh` re-applies strictly and reads the tree) |
+| blocks | 19 = 18 official `0000`-`0017` + temporary `0300`; 2 optional (`0100`, `0101`), both **strict** on the new tree, unchanged sha256, re-anchored producing trees `3dcd5b1163…` / `eb6b245f83…` / cumulative `359823f1a3…` |
+| how the chain was built | `git rebase --onto 8e821c729 c59af87cb` over the r444 block commits (19 picks: 4 conflicted, 5 blocks needed a second pass), every conflict resolved **against the carry tree's text**: the union where both sides survive, the our-side text where the old hunk's base is a fragment a later decision dropped.  Then one `set -> carry` delta pass folded the residue into the block that owns each file (see `patches/README.md` -> *The 261206 re-base re-cut*) |
+| the fold-ins | **D207** (the retired `--spec-draft-mtp-vocab` surface, 5 decision rows) -> `0012`/`0013`/`0014`/`0016`/`0017` per file; **D203 verbatim** -> the qwen4exp owning layer; **#167's slot contract** -> `0003` (`mmvf.cu` pragmas) and `0006` (`mmvq-moe.cu` guard, `mmb.cu`/`mmq.cu` D208 sites); `llama-mmap`'s one `path()` accessor -> `0012`; `ggml-cuda.cu`'s `!use_mmq_few` band / `>= -1` assert, `server-context`'s `} else if`, `common.h`'s re-alignment -> `0007`/`0012`/`0014`/`0016`.  `8ac6de4ca` is subsumed by D207 and carries nothing |
+| `validate-set.sh` | **PASS** -- 19 default patches strict on a fresh tarball (tree `ab818602b`), both optional strict, cumulative order, closure (5 vs ratchet 32), per-rung syntax (74 vs ratchet 76 -- r444's own residue), credit 0 debt, gen-docs, system-symbol closure, tree hygiene |
+| `check-rung-file-sets.py` | **PASS**: 0 unexplained (0 loss / 0 gone / 0 shrunk), 790 explained, 3 moved; the 5 new rows are D207's |
+| `check-credit.sh` / `check-gen-docs.sh` / `check-shlib-symbols.sh` | PASS / PASS / PASS (24 libraries) |
+| gate 47 (`gate-optional-build.sh`) | **PASS** -- cumulative optional tree `359823f1a3` builds (`all`), 16/16 libraries resolve |
+| ladder on the final tree | coherence `1c5d32ac537d`; `gate-prefill-logits` `0.000000` / `100.000 %`; **MTP four-axis** `-n 3000` 27B Q8_0 3 GPU `-sm tensor` acceptance **0.55041/0.81569/0.90309/0.99200**, draft-mtp >= none on all four, prose `plain == draft-mtp` `e0b8d95648be`; `check-offline-tests` **REPORTED** (delivery's 4 green, 4 exempt, one red = `TODO` #414); cross-arch **`aa6691ba9089`** on gfx1100 + gfx1151 **rebuilt from the final tree**; `check-gpu-faults` clean |
+| not re-bought | the 13 arms already recorded on `ab818602b` (`fa-opmatrix` 7760/7760, F8 `MUL_MAT` 132/132, `ADD_ID` 73/73, `MUL_MAT_ID` 1506/1506 direct, `gate-gather-mask`, `gate-host-pool`, `gate-gdn-epi`, gen-docs, shlib, faults) -- the tree is identical by construction (`gate-evidence.sh show --tree ab818602b`) |
+| `fork-refresh.sh --build --gates` | **PASS without `--push`** -- tree AND tip confirmed (`b46f15a1d` / `ab818602b`), build green, KLD green |
+| stopped | **nothing tagged, nothing pushed to the fork, no container publish** -- the pause contract (`HANDOFF.md` §6).  Revision number still the maintainer's to set (`r445` by sequence, `r384` by the tags) |
+| state left behind | `rebase-261206/carry` = `870d4521e` (tree `ab818602b`), `rebase-261206/set` = `96fcb554b`… re-cut as the 19-block chain (**same tree**), `rebase-261206/det` still the r444 chain, `recut-backup` = the first rebase pass; `~/llama.cpp` clean |
+
 ## Hop row template
 
 ```markdown

@@ -161,6 +161,26 @@ One item needed no block: `LLM_TENSOR_PLE_CONV1D`'s placement hint (`src/llama-a
 base itself now — the HOP-7 fix (`5ca14aabb`) took upstream's value, and upstream's is in `c59af87cb`, so the
 delivery adds no line there.  `src/models/qwen4exp.cpp`'s PLE conv **graph** is still the delivery's (D205).
 
+## The 261206 re-base re-cut: the HOP-11 fold-ins and D207's retirement
+
+The set was re-cut a second time at the 261206 snapshot (`8e821c729`, 169 upstream commits; base tree
+`746e9b3cf33c7fad20f3edc973d054c0e70f936f`, default tree **`ab818602b846f4c18f279747140b6833f518f44a`**, deterministic
+tip **`b46f15a1d`**).  The acceptance test is again the tree, and it holds: `rebase-261206/set^{tree}` == the carry
+tree == `ab818602b`.  The chain was built by replaying the r444 block commits onto the new base and resolving each
+conflict **against the carry tree's text** (the oracle), then folding the remaining carry-chain deltas back into the
+block that owns them; the recut-backup branch and the campaign's `work/recut/` logs are the audit trail.
+
+| delta | file(s) | block | why there |
+|---|---|---|---|
+| **D207's retirement**: the `--spec-draft-mtp-vocab` option, `llama_context_params.mtp_draft_vocab`, `llama_context::mtp_draft`, `llama_mtp_draft_vocab` + its BPE-order selector, the four graph scatter sites, the regression test and the generated docs | `common/arg.cpp`, `common/common.cpp`, `common/common.h`, `common/speculative.cpp`, `include/llama.h`, `src/llama-context.{h,cpp}`, `src/llama-cparams.h`, `src/llama-graph.{h,cpp}`, `src/llama-model.{h,cpp}`, `src/models/{qwen4exp,gemma4-assistant}.cpp`, `tests/CMakeLists.txt`, `tools/{cli,server}/README.md` | `0012` (`0013`/`0014`/`0016`/`0017` for the files they own) | the blocks that introduce the surface no longer add it; `FILE-SET-RETIREMENTS.tsv` carries the five decision rows |
+| D203 adopted **verbatim** — upstream's one-matmul `eh_proj` and whole-`hc*n_embd` RMS | `src/models/qwen4exp.cpp` | the file's owning layer | the delivery's two fragments (the cb-labelled `concat` node, the 3-D `h_state` view, the 4-line comment) are gone; DECISIONS.md D203 has the measurement |
+| `#167`'s skipped-slot contract in the delivery's own kernels: the `mmvq-moe.cu` guard (an `id == -1` zeroes the slot's dst rows and returns), `mmb.cu`'s two D208 "no dst" call sites, `mmq.cu`'s pair-fusion call, `mmvf.cu`'s `channel_x >= 0` restructure with the delivery's pragma/fusion inside it, `mmvq.cu`'s `mul_mat_vec_q` guard | `ggml/src/ggml-cuda/mm{vq-moe,b,mmq,vf,vq}.cu` | `0006` (the MoE family, which owns those kernels), `0003` (the `mmvf.cu` pragmas) | a replacement kernel is invisible to every name-based check (TRAPS T-30) |
+| one `llama_file::path()` accessor — upstream's `const char *` overload is dropped in favour of the delivery's `std::string` form | `src/llama-mmap.{h,cpp}` | `0012` | the loader iface |
+| `ggml-cuda.cu`'s `!use_mmq_few` verify-band union, the `>= -1` assert + "an id may repeat" comment, `server-context.cpp`'s one-line `} else if` re-expression, `common/common.h`'s re-aligned `moe_cache_*` beside the delivery's KV options | per file | `0007`, `0012`, `0014`, `0016` | the block that owns the region |
+
+`8ac6de4ca` (the d2t stand-down guard) is **subsumed** by D207: the function it edited no longer exists, so it
+carries nothing and is not in any block.
+
 ## The blocks, one section each
 
 Sizes are the block's `git diff` line counts against its parent.  **Contents** lists what the block *adds* with a

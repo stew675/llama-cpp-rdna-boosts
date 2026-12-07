@@ -1,4 +1,4 @@
-From 6d6945255ae27d15f96b5bcdf8c53b0aad136b2c Mon Sep 17 00:00:00 2001
+From 6872310d082f71e02dd8337a26d1e7c1f91ef9a7 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/18] rdna-boosts: block 0014: the streamed KV: the growable
@@ -30,7 +30,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
 ---
  common/CMakeLists.txt                         |    2 +
  common/common.cpp                             |  511 ++-
- common/common.h                               |  177 +-
+ common/common.h                               |  178 +-
  common/fit.cpp                                | 1102 +++++-
  common/fit.h                                  |    7 +
  common/sampling.cpp                           |  432 ++-
@@ -47,7 +47,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  .../template-instances/generate_cu_files.py   |    1 +
  src/llama-expert-gtt.cpp                      |   54 +
  src/llama-expert-tier.cpp                     |  371 ++
- src/llama-graph.cpp                           |   17 +
+ src/llama-graph.cpp                           |   18 +-
  src/llama-kv-cache.cpp                        |    4 +
  src/llama-kv-cache.h                          |   20 +
  src/llama-kv-park.cpp                         |    4 +
@@ -58,12 +58,12 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  src/llama-memory-hybrid.h                     |    2 +
  src/llama-memory.cpp                          |   15 +
  src/llama-memory.h                            |    6 +
- src/models/qwen4exp.cpp                       |   23 +-
+ src/models/qwen4exp.cpp                       |   21 +-
  tests/test-arg-parser.cpp                     |   17 +
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 35 files changed, 7028 insertions(+), 84 deletions(-)
+ 35 files changed, 7026 insertions(+), 86 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -728,7 +728,7 @@ index ef493732c..b254efc38 100644
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
 diff --git a/common/common.h b/common/common.h
-index 2e3e27480..1c3fa87ac 100644
+index d6257fc37..950d9e0cf 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -20,6 +20,7 @@
@@ -774,7 +774,7 @@ index 2e3e27480..1c3fa87ac 100644
  };
  
  // Grammar type enumeration
-@@ -364,9 +366,14 @@ struct common_params_speculative_draft {
+@@ -364,14 +366,18 @@ struct common_params_speculative_draft {
  
      int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
      // `--spec-draft-n-cpu-moe N`: see `common_params::n_cpu_moe`
@@ -789,7 +789,12 @@ index 2e3e27480..1c3fa87ac 100644
      bool cache_type_k_set = false;
      bool cache_type_v_set = false;
  
-@@ -379,6 +386,7 @@ struct common_params_speculative_draft {
+     // MTP only: draft over token ids < N plus control tokens (0 = full vocabulary)
+-    int32_t mtp_vocab = 0;
+ 
+     // MTP only (`--spec-draft-kv-window`): the draft context's KV window in CELLS per sequence.
+     // -1 = `auto` (the cap or nothing), 0 = a full `-c` draft cache, N = N cells.  The delivery's own option
+@@ -379,6 +385,7 @@ struct common_params_speculative_draft {
      // DEFAULT 0 since r247: a window below the depth the request reaches costs decode (measured -9.7 % of
      // MTP decode on a tensor split at 105k tokens), and the default path must not carry a placement
      // decision.  `auto` and `N` are a conscious opt-in; see benchmarks/mtp-draft-window-depth.md.
@@ -797,7 +802,7 @@ index 2e3e27480..1c3fa87ac 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -426,14 +434,67 @@ struct common_params_speculative {
+@@ -426,14 +433,67 @@ struct common_params_speculative {
          return !draft.mparams.empty();
      }
  
@@ -868,7 +873,7 @@ index 2e3e27480..1c3fa87ac 100644
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-@@ -529,6 +590,21 @@ struct common_params {
+@@ -529,6 +589,21 @@ struct common_params {
  
      enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
  
@@ -890,7 +895,7 @@ index 2e3e27480..1c3fa87ac 100644
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
  
-@@ -616,6 +692,14 @@ struct common_params {
+@@ -616,6 +691,14 @@ struct common_params {
      bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
      bool kv_unified        = false; // enable unified KV cache
  
@@ -905,7 +910,7 @@ index 2e3e27480..1c3fa87ac 100644
      bool drop_compute_buffers = true;
  
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
-@@ -640,9 +724,25 @@ struct common_params {
+@@ -640,9 +723,25 @@ struct common_params {
      // can take it (its decode read is the sparse QSA arm).  The pool's SIZE is derived from the model (one
      // decode band of the indexer working set, `indexer_top_k x QSA_DECODE_BAND`), so a legacy numeric value
      // is accepted for compatibility and ignored -- the size is not a user knob (TODO #313, closed r247).
@@ -920,8 +925,8 @@ index 2e3e27480..1c3fa87ac 100644
 +    // option's deprecated alias.
 +    int32_t kv_resident_cells = 0;
 +
-     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
  
 +    // block 07 (r290): the verify band's WMMA iu8 floor in columns -- the first verify width that takes the
 +    // tensor-core family instead of the K-split mmvq kernel (0 = off, the default; -1 = `auto`, the measured
@@ -931,7 +936,7 @@ index 2e3e27480..1c3fa87ac 100644
  
      common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
  
-@@ -689,6 +789,15 @@ struct common_params {
+@@ -689,6 +788,15 @@ struct common_params {
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
  
@@ -947,7 +952,7 @@ index 2e3e27480..1c3fa87ac 100644
  
      // llama-connect params
      bool        server_connect      = false;
-@@ -970,6 +1079,32 @@ std::string common_get_env(const std::string & name);
+@@ -970,6 +1078,32 @@ std::string common_get_env(const std::string & name);
  void        common_set_env(const std::string & name, const std::string & value);
  
  //
@@ -980,7 +985,7 @@ index 2e3e27480..1c3fa87ac 100644
  //
  // Filesystem utils
  //
-@@ -1048,12 +1183,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1048,12 +1182,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {
@@ -2801,10 +2806,10 @@ index a27d0250a..59c2cf52d 100644
          if (NOT TILE_SRCS)
              message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index a3086f7aa..1e14c109d 100644
+index db1f27f9f..50b66f2c2 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1616,13 +1616,25 @@ void     ggml_cuda_graph_mem_freed(int device);
+@@ -1643,13 +1643,25 @@ void     ggml_cuda_graph_mem_freed(int device);
  //               KV layer (the §2.2 protocol).
  //   capture_close() -- see the definition: ROCm refuses a capture whose forked copy stream was never
  //               RE-JOINED, and the last fill's reader is the next step.
@@ -3458,7 +3463,7 @@ index 748ccad0e..10f40f83f 100644
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 5b1200025..78aa59c82 100644
+index 124e5209b..6d9a9a92d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1666,9 +1666,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -6521,7 +6526,7 @@ index 5b1200025..78aa59c82 100644
          if (ffn_up_bias->op != expected_bias_op || ffn_gate_bias->op != expected_bias_op) {
              return false;
          }
-@@ -6798,8 +9642,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -6813,8 +9657,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -6533,7 +6538,7 @@ index 5b1200025..78aa59c82 100644
  
      // TODO #124: a WINDOWED KV region's write must go through the BUFFER's `set_tensor`, which maps the
      // destination cells as the right kind first (`grow_for`): a state restore can write ANY cell index, and a
-@@ -6811,6 +9658,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -6826,6 +9673,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
          // does not wait for the compute stream -- so sync it first, or a restore lands in the middle of the
          // batch that is still reading the destination cells (measured: the windowed/split state-pipe arm
          // restored torn text in every cycle until this wait was added).
@@ -6541,7 +6546,7 @@ index 5b1200025..78aa59c82 100644
          ggml_backend_tensor_set(tensor, data, offset, size);
          return;
      }
-@@ -6866,8 +9714,11 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -6881,8 +9729,11 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -6553,7 +6558,7 @@ index 5b1200025..78aa59c82 100644
  
      // TODO #124: a windowed region's read goes through the buffer, so it is bound-checked against the mapped
      // extent (a state read of a cell the region never mapped is a caller bug, and the region says so instead
-@@ -6876,6 +9727,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -6891,6 +9742,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
          // ... and the same ordering on the read side: a blocking default-stream read does not wait for the
          // compute stream, and a state save that reads the KV while the batch is still writing it saves a TORN
          // state (a silent wrong answer on the next restore).  The pool mirror does exactly this.
@@ -6561,7 +6566,7 @@ index 5b1200025..78aa59c82 100644
          ggml_backend_tensor_get(tensor, data, offset, size);
          return;
      }
-@@ -6896,10 +9748,13 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -6911,10 +9763,13 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -6575,7 +6580,7 @@ index 5b1200025..78aa59c82 100644
  
      // TODO #124: a WINDOWED KV region write must go through the BUFFER's `set_tensor`, which grows/maps the
      // right kind for the destination cells first (a restore can write any cell index); a raw H2D into the
-@@ -6911,6 +9766,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -6926,6 +9781,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      // 4.2 s for one batched restore of a windowed 16k cache (`gate-state-pipe.sh` save+load 4 686 ms against the
      // synchronous arm's 41 ms) while a row is only a few hundred bytes.
      if (buf->iface.set_tensor_2d == ggml_backend_cuda_kv_region_set_tensor_2d) {
@@ -6583,7 +6588,7 @@ index 5b1200025..78aa59c82 100644
          buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
          return;
      }
-@@ -7014,10 +9870,13 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -7029,10 +9885,13 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -6597,7 +6602,7 @@ index 5b1200025..78aa59c82 100644
  
      // TODO #124 / issue #313: a WINDOWED KV region's backing can be MIXED (its older cells are pinned host memory
      // mapped into the region's VA) and a 2-D copy on that VA is refused by the driver outright on some stacks,
-@@ -7026,6 +9885,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -7041,6 +9900,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      // whole chunk per sync; the per-row synchronous copies this used to loop over measured 480 ms on the batched
      // save and 4.2 s on the batched restore of a windowed 16k cache (gate-state-pipe.sh).
      if (buf->iface.get_tensor_2d == ggml_backend_cuda_kv_region_get_tensor_2d) {
@@ -6605,7 +6610,7 @@ index 5b1200025..78aa59c82 100644
          buf->iface.get_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
          return;
      }
-@@ -7247,7 +10107,29 @@ static bool ggml_cuda_graph_debug_enabled() {
+@@ -7262,7 +10122,29 @@ static bool ggml_cuda_graph_debug_enabled() {
  static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
      // wip/adaptive-kv-stream-comparison (DESIGN §2.3): a STAGED windowed KV must not capture -- see
      // ggml_cuda_kv_stage_graphs_declined, which carries the measurement.
@@ -6635,7 +6640,7 @@ index 5b1200025..78aa59c82 100644
      if (moe_cache_enabled() && !moe_cache_ready()) {
          for (int i = 0; i < cgraph->n_nodes; i++) {
              const ggml_tensor * n = cgraph->nodes[i];
-@@ -7722,6 +10604,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -7737,6 +10619,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
      // wip/adaptive-kv-stream-comparison (DESIGN §2.3): the overlapped KV stage's fills run on the COPY stream, so
      // a capture that issued one has FORKED.  ROCm refuses `EndCapture` until the fork is re-joined, and the last
      // fill's reader is the next step (outside this capture), so close it here -- the one place a capture ends.
@@ -6643,7 +6648,7 @@ index 5b1200025..78aa59c82 100644
      cudaGraph_t cuda_graph = nullptr;
      CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
  
-@@ -7741,6 +10624,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -7756,6 +10639,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
  }
  #endif // USE_CUDA_GRAPH
  
@@ -6655,7 +6660,7 @@ index 5b1200025..78aa59c82 100644
  static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph * graph) {
      int64_t t_ev = g_cgc_on ? ggml_time_us() : 0;
      bool graph_evaluated_or_captured = false;
-@@ -7896,6 +10784,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7911,6 +10799,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  // a concurrent region must join before its capture can end
                  if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
                      ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
@@ -6663,7 +6668,7 @@ index 5b1200025..78aa59c82 100644
                      CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                      chunk_end = i + chunk_size;
                  }
-@@ -8346,6 +11235,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -8361,6 +11250,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
          graph->mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
          cuda_ctx->capturing = true;   // no arena growth / synchronising allocation may happen from here
@@ -6671,7 +6676,7 @@ index 5b1200025..78aa59c82 100644
          CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
      }
  
-@@ -9314,6 +12204,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
+@@ -9329,6 +12219,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
          // this device's split and `MUL_MAT_ID` reads it in place.  Not a host buft on purpose: a host buft would
          // make the table a scheduler INPUT and re-upload the expert bank on every ubatch.
          (ggml_backend_buft_is_cuda_gtt_store(buft) && buft->device == dev) ||
@@ -6679,7 +6684,7 @@ index 5b1200025..78aa59c82 100644
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -9331,6 +12222,15 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
+@@ -9346,6 +12237,15 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
      }
  }
  
@@ -6695,7 +6700,7 @@ index 5b1200025..78aa59c82 100644
  static bool ggml_backend_buft_is_cuda_host_expert(ggml_backend_buffer_type_t buft) {
      // r307: the pageable model mapping behind the pool (`ROCm_HostMap`) is the second half of the tier.  It is
      // recognised by its name because `ggml_backend_buft_is_cuda_host()` above is the PINNED type's identity, and
-@@ -10305,25 +13205,62 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -10320,25 +13220,62 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -7232,7 +7237,7 @@ index 222eba4fc..160e42338 100644
 +                                               : "the pinned host master (ROCm_Host)");
  }
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 7df392e27..55d49a696 100644
+index 7df392e27..4653cd9c3 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -15,6 +15,7 @@
@@ -7254,7 +7259,15 @@ index 7df392e27..55d49a696 100644
  static constexpr int64_t LLM_KQ_MASK_DERIVED_KV_STRIDE = 256;
  
  // V3: build the packed kq mask for a cache context, and register the compact per-cell state that the
-@@ -3710,6 +3715,18 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -1923,7 +1928,6 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     h_nextn_src      (params.h_nextn_src),
+     w_scales         (params.w_scales),
+     samplers         (params.samplers),
+-    mtp_draft        (params.mtp_draft),
+     cb_func          (params.cb),
+     res              (params.res),
+     ctx0             (res->get_ctx()),
+@@ -3710,6 +3714,18 @@ ggml_tensor * llm_graph_context::build_attn(
          // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
          // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
          // cannot stage exports no proc address and the hook is null.
@@ -8457,7 +8470,7 @@ index f862021c0..3a5f7c48f 100644
          vram = 0;
          ram  = 0;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index e3ef5e70d..fb8a70998 100644
+index 53b059c93..777929aef 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -115,6 +115,7 @@ static int qsa_arch_gfx() {
@@ -8494,11 +8507,11 @@ index e3ef5e70d..fb8a70998 100644
 -            throw std::runtime_error(format("QSA layers must share one compress ratio, got %u and %u", hparams.indexer_kpool, r));
 -        }
 -        hparams.indexer_kpool = r;
-     }
+-    }
 -    if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
 -        throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
 -                                        hparams.indexer_kpool, hparams.indexer_top_k));
--    }
+     }
 -    // the reference groups the visible tokens in cache order and always keeps the tail
 -    hparams.indexer_kpool_row         = 2; // raw key | pooled key
 -    hparams.indexer_kpool_by_order    = true;
@@ -8506,22 +8519,6 @@ index e3ef5e70d..fb8a70998 100644
  
      // PLE n-gram hash embeddings; if the key group is absent every field stays zero
      hparams.is_ple_impl.reset();
-@@ -1456,6 +1441,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
-     // call per target chunk, as the reference does.  Otherwise it stays a plain KV cache.
-     llm_graph_input_attn_kv * inp_attn = nullptr;
-     const llama_memory_hybrid_idx_context * mctx_hyb = nullptr;
-+    if (qwen4exp_mtp_sparse_enabled() && hparams.indexer_head_size > 0) {
-         auto * inp_hyb = build_inp_mem_hybrid();
-         const auto * m = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
-         if (m->get_idx() != nullptr) {
-@@ -1469,6 +1455,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
-                 if (t) { ggml_build_forward_expand(gf, ggml_scale(ctx0, ggml_cast(ctx0, t, GGML_TYPE_F32), 0.0f)); }
-             }
-         }
-+    }
-     if (!inp_attn) { inp_attn = build_attn_inp_kv(); }
- 
-     // grouped RMSNorm over the wide stream: normalise each hc stream, then scale the flattened
 diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
 index 36624ba86..e4c0e5990 100644
 --- a/tests/test-arg-parser.cpp

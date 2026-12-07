@@ -323,6 +323,15 @@ which is why the retirement is a decision and not a merge.
 the block-note/doc regeneration that goes with them.  A carry-chain fix also added a guard so the two can never
 mis-map (it is subsumed by this retirement, and its message stays in the history for the reasoning).
 
+**LANDED at the re-cut (2026-12-07).**  The retirement is in the blocks, not on a carry chain: no block adds
+`--spec-draft-mtp-vocab`, `llama_context_params.mtp_draft_vocab`, `llama_context::mtp_draft`,
+`llama_mtp_draft_vocab` (or its BPE-order selector), the four graph scatter sites, the regression test or the generated
+docs any more.  Five `patches/FILE-SET-RETIREMENTS.tsv` rows record it (gemma4-assistant, qwen35, qwen35moe, the
+option, the test file), and `check-rung-file-sets.py` reads **0 unexplained**.  Two attribution notes, so a later
+reader does not re-derive them: the retired test file is **added by block `0000` and deleted by block `0013`** in the
+shipped series (the row says so), and the `--spec-draft-mtp-vocab` option's `LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB` spelling
+was an argument ALIAS, never an `env` read — which is why the env surface never moved in the guard.
+
 ## D208 · the delivery's OWN `MUL_MAT_ID` consumers pass NO dst to the compaction helper
 
 **Status:** DECIDED — recorded at HOP-11, 2026-12-07 (it is the resolution of a Q2, not a maintainer's ruling; the

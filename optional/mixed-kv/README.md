@@ -7,6 +7,15 @@ this `0101` optional number.  Nothing here is in `patches/`, `release.json.tree`
 never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`) or
 `--include-optional-all` applies it, on top of the verified default tree.
 
+**the 261206 re-base cut** (base `8e821c729`, default tree
+`ab818602b846f4c18f279747140b6833f518f44a`, default tip `b46f15a1d`; the revision number is assigned at the tag):
+**re-cut onto the re-based default tree; the patch is unchanged.**  It applies **strictly** (`git am`, no 3-way):
+sha256 is unchanged at
+`d4883da1b2471db06b7ca35262896e2659dfa540da38a9679a18e443d88122cd`, and the producing trees are re-anchored to
+`eb6b245f8330819902991418e59521894487ca86` alone and `359823f1a39ae32ff8ca21bb7e3ffb0be9cdc175` cumulative
+with `0100`.  The artifact's own files (the mixed-instance list and the two tile instantiations) are untouched by
+the 169 upstream commits beyond context.
+
 * `0101-mixed-kv.patch` -- the artifact.  sha256
   `d4883da1b2471db06b7ca35262896e2659dfa540da38a9679a18e443d88122cd` (the r444 re-base cut; every earlier cut is recorded below), producing tree
   `0932589633e9ec1eff7a76a9a610c9a7b4aac945` alone and `1e4ea5aef73c584434b041c467272c822485010e` cumulative with

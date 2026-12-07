@@ -1,0 +1,132 @@
+
+
+Loading model... |-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-0.04.163.250 W common_fit_params:   a placement can buy the KV back -- --fit will not take it on your behalf:
+0.04.163.253 W common_fit_params:     --kv-window N            keep the newest N cells of the attention KV in VRAM and the
+0.04.163.253 W common_fit_params:                             older ones in pinned system RAM (ONE copy, LOSSLESS, any model).
+0.04.163.253 W common_fit_params:                             Costs decode in proportion to the depth past N, and nothing when
+0.04.163.253 W common_fit_params:                             N is at or above your run depth;
+0.04.163.253 W common_fit_params:                             `--kv-window auto` lets this fit choose N for the -c you pinned.
+0.04.163.253 W common_fit_params:   it changes no token (ENVIRONMENT.md 17).  Lowering -c, -ngl or the quant also fits, and
+0.04.163.254 W common_fit_params:   always ends in a clean refusal rather than an allocator abort.
+\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\ 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b13054-d5e60066f
+model      : /llm/models/Qwen3.8/27B/Q8_0/Qwen3.8-27B-Q8_0.gguf
+ftype      : Q8_0
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> # llama-cpp-rdna-boosts A patch collection that brings **AMD RDNA-specific performance work** to [llama.cpp](https://github.com/ggml-org/llama.cpp): MTP decode, chunked gated-delta-net prefill, BF16 KV and WMMA flash-attention, fused MoE and k-quant decode paths, a hybrid all-reduce, qwen4exp (Qwen3.8-Flash-Next) support, and an attention-memory campaign that frees several GiB of VRAM. It ships as **16 patches** (block 00 + blocks 01-15) for a clean llama.cpp checkout at the fork point **`790cf5 ... (truncated)
+Based on the documentation provided, here is a structured summary and technical breakdown of the **llama-cpp-rdna-boosts** patch collection.
+
+### **Overview**
+This is a specialized patch set for [llama.cpp](https://github.com/ggml-org/llama.cpp) designed to maximize performance on **AMD RDNA3, RDNA3.5, and RDNA4** GPUs. It consists of **16 self-contained patches** (Block 00 through Block 15) that can be applied via `git am` to a clean checkout of llama.cpp at commit **`790cf51aa`**.
+
+**Key Features:**
+*   **MTP (Multi-Token Prediction) Decode:** Adaptive draft depth and verification.
+*   **Prefill Optimizations:** Chunked gated-delta-net (GDN) prefill, fused MoE kernels, and WMMA flash-attention.
+*   **Memory Efficiency:** BF16 KV cache, attention-memory campaign (freeing ~3.4 GiB VRAM on Qwen4exp), and native quantized KV types.
+*   **Multi-GPU Support:** Hybrid HIP all-reduce (RDNA4-specific) and tensor-split fixes.
+*   **Model Support:** Specific optimizations for **Qwen3.8-Flash-Next (qwen4exp)** and general dense/MoE models.
+
+---
+
+### **Supported Hardware**
+| Family | Architecture Codes | Example Hardware | Notes |
+| :--- | :--- | :--- | :--- |
+| **RDNA 3** | `gfx1100` | RX 7900 XTX/XT, RX 7800 XT | Back-ported optimizations; 576-head FA limit. |
+| **RDNA 3.5** | `gfx1150`/`gfx1151` | Strix Point / Strix Halo APUs | Dedicated mmvq parameter table; 320-head FA limit. |
+| **RDNA 4** | `gfx1200`/`gfx1201` | RX 9060 XT, RX 9070/9070 XT | **Primary target.** Most benefits (WMMA FA, internal all-reduce, chunked GDN). |
+
+*   **Arch Selection:** Runtime-based (no compile-time gating). A single binary built with `GPU_TARGETS="gfx1100;gfx1151;gfx1201"` will auto-select the optimal path.
+*   **Exception:** Block 12 (Internal All-Reduce) is strictly RDNA4-only (`gfx1200`/`gfx1201`); other architectures fall back to RCCL.
+
+---
+
+### **The 16 Patches (Blocks)**
+
+| Block | Description | Key Impact |
+| :--- | :--- | :--- |
+| **0000** | **Structural Fixes** | FA small-batch KV-split width invariance; Vulkan masked-V/freed-cell fixes. *Base for all other blocks.* |
+| **0001** | **Adaptive MTP** | `--draft-mtp-adaptive` flag for dynamic draft depth. |
+| **0002** | **Chunked GDN Prefill** | Fused bf16/WMMA kernel for gated-delta-net prefill. Arch-segregated kernels for gfx11 vs gfx12. |
+| **0003** | **BF16 KV Cache** | Native BF16 flash-attention + HIP masked-V fixes. |
+| **0004** | **WMMA Flash-Attn** | RDNA4 WMMA FA path (also runs on RDNA3/3.5 with tuned head limits). Q6_K mmq prefill perf. |
+| **0005** | **CPU Bit-Identical** | Ensures CPU decode/verify batches are bit-identical. |
+| **0006** | **Host-Buffer Revert** | Reverts host-buffer changes for discrete GPUs (upstream reverted #24233). |
+| **0007** | **Meta Device Skip** | Skips meta device-wrapper for performance. |
+| **0008** | **Fused-Core Prefill** | Fused prefill kernels + GPU bit-identical results. *Requires Blocks 03+04.* Includes shape guards and FA kernel-family fixes. |
+| **0009** | **Meta-Buffer Headroom** | Adjusts compute-container headroom for meta-buffers. |
+| **0010** | **K-Quant Boosts** | VDR boosts for Q4_K/Q5_K/Q6_K/Q8_0 mmvq. Adds dedicated RDNA3.5 mmvq table. *Note: Changes decode numerics (see Greedy Purity).* |
+| **0011** | **Skip CUDA Graphs (Prefill)** | Disables CUDA graphs for multi-token prefill (keeps them for decode). |
+| **0012** | **Hybrid HIP All-Reduce** | Custom internal all-reduce for small-tensor decode (RDNA4 only). Per-size hybrid dispatch vs RCCL. |
+| **0013** | **Fused MoE MMQ** | Fused gate+up+GLU MMQ for prefill (RDNA4/3.5/3.0). Decode item-split (rpb 2/4/8). *Critical for MoE performance.* |
+| **0014** | **Qwen4exp Support** | QSA sparse FA, fused indexer top-k, HC_MIX/HC_COMBINE ops, MTP draft-head, WS4 hyperconn prefill. *Promoted from beta.* |
+| **0015** | **Attention-Memory Wins** | **V3** derived kq mask, **V4/V5** native q8_0/bf16 K/V in FA, **W1-W4** QSA memory optimizations. Saves ~3.4 GiB VRAM on Qwen4exp. |
+
+---
+
+### **Critical Technical Notes**
+
+#### **1. Greedy Purity & Numerics**
+*   **Block 10 (`0010`)** is the **only** patch that changes decode numerics on *any* architecture due to fp32 reduction reordering in VDR kernels.
+    *   *Impact:* Max logit diff ~0.184–0.203. Greedy streams are deterministic *within* a build but may flip across configs.
+    *   *Action:* If you require 100% bit-identical greedy purity across builds, **exclude Block 10**.
+*   **Block 13 (`0013`)** also affects decode numerics on specific rows (short-K, ncols==1) due to mmvq kernel rewrites.
+    *   *Fix:* Excluding Block 10 no longer guarantees stock bits on these rows. See `GREEDY-PURITY.md` §9.
+
+#### **2. Application Workflow**
+*   **Do NOT use `git apply`** on concatenated patches (silently drops hunks).
+*   **Use `git am`** or the provided script:
+    ```bash
+    ./scripts/apply-all.sh
+    ```
+*   **Fork Point:** `790cf51aa` (re-based 2026-09-13).
+*   **Verification:** All 16 patches apply strictly with `git am`. Build and coherence verified.
+
+#### **3. Environment Variables & Knobs**
+*   `GGML_CUDA_DISABLE_MOE_MMQ_FUSION`: Opt-out for Block 13 fused MoE.
+*   `GGML_CUDA_FA_KV_NATIVE`: Enable native q8_0/bf16 K/V in FA (Block 15, default 0).
+*   `GGML_QSA_SCORE_MEM`, `GGML_QSA_DERIVED_BIAS`, `GGML_QSA_DERIVED_VIS`: QSA memory optimizations (Block 15).
+*   `LLAMA_KQ_MASK_DERIVED`: Derived kq mask (Block 15, default on).
+*   `LLAMA_QSA_KEYS_ONLY`: Keys-only QSA indexer cache (Block 15).
+
+#### **4. Recent Changes (2026-09-13 Re-base)**
+*   Re-based onto master `790cf51aa` (70 commits ahead of previous base).
+*   Resolved 4 upstream clashes (gfx1201 FA tuning, `GGML_FA_QUANTS`, MoE MMQ `ncols_opt`, indexer V cache).
+*   **Validation:**
+    *   `test-backend-ops`: 18061/18061 passed.
+    *   4B/27B width probes, 27B 8-type text gate, and qwen4exp 3-GPU MTP are **byte-identical** to the previous delivery.
+    *   Benchmarks show improvements over stock `9113cc188`.
+
+---
+
+### **Upstreaming & Community**
+*   **Upstream Candidates:** Some blocks (e.g., structural fixes, BF16 KV) are candidates for upstream contribution to `ggml-org/llama.cpp`.
+*   **Fork-Local:** RDNA-specific optimizations (WMMA FA, internal all-reduce, chunked GDN) are expected to remain fork-local.
+*   **Acknowledgements:** Special thanks to community contributors (`1337hero`, `bakon11`, `briansp2020`, `eoprede`, `tungel`, `DanoPTT`) for bug fixes and feature enhancements.
+*   **Inspiration:** Prefill tuning inspired by `halo-box/strix-llama.cpp`.
+
+### **License**
+MIT (same as llama.cpp).
+
+[ Prompt: 1894.7 t/s | Generation: 101.4 t/s ]
+
+
+Exiting...

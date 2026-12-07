@@ -16,6 +16,63 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.004 (r445 PLANNED, the RE-CUT) -- the set is re-cut at 8e821c729 and the block chain reproduces the carry tree exactly (`ab818602b`); D207's retirement and the HOP-11 slot contract are folded into their blocks; the whole-release ladder is green and the release STOPS before the tag
+
+**The re-cut (`TODO` #452, done).**  `patches/` now describes the set cut at the 261206 snapshot: base `8e821c729`
+(tree `746e9b3cf3`), default tree **`ab818602b846f4c18f279747140b6833f518f44a`**, deterministic tip
+**`b46f15a1ddc2d34147761fa1b0808616e33e6a42`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional.  The chain
+was built by replaying the r444 block commits onto the new base (`git rebase --onto 8e821c729 c59af87cb`) and
+resolving **every** conflict against the carry tree as the oracle -- the union where both sides survive (the mmvf
+restructure, the `!use_mmq_few` verify band, the `common.h` re-alignment, the `server-context` `} else if`), the
+**our-side** text where the old hunk's base is a fragment a later decision dropped (D203's verbatim qwen4exp form,
+D207's retired branches, `mmvf`'s superseded `ne11_mmvf` header) -- and then folding the residue with one
+set->carry delta pass assigned to the block that owns each file.  **Acceptance is the tree, and it holds:
+`rebase-261206/set^{tree}` == the carry tree == `ab818602b`**, and the exported series applies **strictly** at
+`8e821c729` (`validate-set.sh`, fresh tarball) with the same tree.
+
+**What the fold-in cost (the four lessons of the r444 re-cut held, one is new).**  D207's retirement is five
+`FILE-SET-RETIREMENTS.tsv` rows and the surface removed from the blocks that introduced it -- the option, the param,
+the context/graph/model plumbing, the four scatter sites, the test and the generated docs; the test file is added by
+`0000` and deleted by `0013` in the shipped series, which the decision row states.  The HOP-11 delta (the
+`mmvq-moe.cu` skipped-slot guard, `mmb.cu`/`mmq.cu`'s D208 "no dst" call sites, `mmvf.cu`'s pragma-inside-the-
+restructure, `mmvq.cu`'s guard, `llama-mmap`'s ONE `path()` accessor) folds to `0003`/`0006`/`0012`.  **The new
+lesson: `git diff A B` is not `git diff B A`** -- the first fold pass ran the delta in the wrong direction, applied
+"cleanly" and changed nothing, which is exactly the silent no-op class T-75 warns about; the tree check caught it,
+a reading would not have.
+
+**The ladder on the FINAL tree (`ab818602b`; every PASS recorded with `gate-evidence.sh`).**  `validate-set` PASS
+(strict apply 19/19, both optional artifacts strict on the new tree, rung file-sets **0 unexplained** with 790
+explained, credit 0 debt, system-symbol closure, tree hygiene; block closure 5 against a ratchet of 32 and
+block-syntax 74 against 76 -- both at r444's own residue, unchanged).  Coherence `1c5d32ac537d` (4B Q8_0 3 GPU
+`-sm tensor`, no `-lv`).  Prefill-logit gate **0.000000 / same-top-p 100.000 %** against the existing base.
+**MTP four-axis** at `-n 3000` on Qwen3.8-27B Q8_0, 3 GPU `-sm tensor`, `-ctk/-ctv f16`: acceptance
+**0.55041 / 0.81569 / 0.90309 / 0.99200** (acc per pos-1 0.748 / 0.921 / 0.968 / 0.992), `draft-mtp` **>= none on
+every axis** (67.6/85.3/111.2/121.0 vs 41.1/38.8/41.9/42.3 t/s), and `plain == draft-mtp` byte-identical on the prose
+axis without `-lv` (6554 chars, `e0b8d95648be` both).  Gate 47 **PASS** (the cumulative optional tree `359823f1a`
+builds, 16/16 libraries resolve).  `check-gen-docs` PASS, `check-shlib-symbols` 24/24 PASS, `check-offline-tests`
+**REPORTED**: the delivery's four tests green, 4 upstream arms exempt for packages this box lacks, and exactly one
+red -- the pre-existing `test-quant-type-selection` (`TODO` #414).  Cross-arch on the **final tree** (both boxes
+rebuilt from a carrier commit whose tree IS `ab818602b`, not the stale `hop11-check`): 9B Q8_0 1 GPU `-sm layer` =
+**`aa6691ba9089` on gfx1100 and gfx1151**.  `check-gpu-faults` clean for the session window (the 08:07 page faults
+are the previous session's).  `fork-refresh.sh --build --gates` **without `--push`**: tree AND tip confirmed, build
+green, KLD green.
+
+**Not re-bought (rule 0: a PASS is a fact about a tree).**  The final tree IS the carry tree, so the thirteen arms
+already recorded on `ab818602b` stand: `gate-prefill-logits` (canonical), `fa-opmatrix` 7760/7760, `MUL_MAT`
+`f8_e4m3` 132/132, `ADD_ID` 73/73, `MUL_MAT_ID` 1506/1506 on the direct arm, `gate-gather-mask` 10/10,
+`gate-host-pool` 61/61, `gate-gdn-epi`, `gate-prefill-logits`, `check-gen-docs`, `check-shlib-symbols`,
+`check-gpu-faults`.  The `--ub 1` prefill-logit point is not owed and has no recorded base on this ROCm line: no
+code moved, the canonical point is the oracle, and recording a base from the tree under test is the one thing the
+gate forbids.
+
+**STOPPED before the tag, per the pause contract (`HANDOFF.md` §6).**  Nothing is tagged, `fork-refresh.sh --push`
+was not run, and the container publish was not started; the revision number (`r445` by sequence, `r384` by the tags,
+which read `v18-919794500-r383`) is the maintainer's to set.  `release.json` carries the planned values with the
+`v18-8e821c729-r445` prefix for that cut.
+
+**Recorded:** `patches/README.md` -> *The 261206 re-base re-cut*, `LEDGER.md` -> the re-cut's row, `WORKLOG` here,
+and five `FILE-SET-RETIREMENTS.tsv` rows.  `TODO` #452 and #451 are closed by this entry.
+
 ## 261207.003 (HOP-11, CARRIED NOT CLOSED) -- the last 12 upstream commits land (tree `ab818602b`): 169 of 169 carried, D202's two engines kept apart, and the `id == -1` slot contract costs one moved-kernel fix; the REQUIRED re-cut was started and cleanly aborted
 
 **The hop.** `7258196bf..8e821c729` (12 commits, `HOP-PLAN.tsv` rows 158-169) onto `rebase-261206/carry` -> tip
