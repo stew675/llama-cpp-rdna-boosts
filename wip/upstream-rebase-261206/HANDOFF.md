@@ -76,7 +76,16 @@ scripts/validate-set.sh | tail -3                                               
 `WORKLOG.md` 261207.009.  `-sm layer`/one device for the `d2t`-only arm — under `-sm tensor` upstream's own `d2t`
 scatter aborts in the meta backend (below).
 
-## 4. THE ONE REMAINING FIX ORDER (the maintainer's ruling is in the `TODO` row)
+## 4. THE REMAINING SCOPE — see **`CLOSEOUT.md`** (the campaign is not done until those four rows are closed)
+
+**`CLOSEOUT.md` is the plan for what is left**: `TODO` #450 (the `share split` criterion), #446 (the mask-less
+many-query WMMA numeric arm), #449 (the model-load arm for a `capability` narrowing) and #445 (the qwen4Exp PLE conv
+two-form op-level A/B), each with its reproducer, its oracle, its block and its stop condition — plus the r447 gates
+still owed on `1262468c`.  `#454` is CLOSED (an upstream-PR candidate is recorded in `upstream/README.md`, never as a
+`TODO` row: `WORKLOG.md` 261207.010).  The one fix ORDER below is unchanged as the maintainer's ruling; `CLOSEOUT.md`
+adds the three rows the campaign also owes.
+
+### The `TODO` #450 fix order (the maintainer's ruling is in the row)
 
 1. **`TODO` #450 / `DECISIONS.md` D206 — option (b): repair the `gate-prefill-fairness.sh` `share split` criterion.**
    It is INTERMITTENT and reads a FALSE `10/13` (worst ratio 129.00) on a *correct* max-min split at the tail step.

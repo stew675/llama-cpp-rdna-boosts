@@ -16,6 +16,43 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.011 (campaign closeout prepared) -- the four rows that close the 261206 re-base are written up as `CLOSEOUT.md`, and `HANDOFF.md` §4 points at it
+
+**Scope fixed by the maintainer (2026-12-07):** the campaign is done when **`TODO` #445, #446, #449 and #450 are fixed
+and closed**, and **`#454` is closed by policy** (an upstream-PR candidate is a `upstream/` artifact recorded in
+`upstream/README.md`, never an open `TODO` row — entry `261207.010` above does that move).
+
+`wip/upstream-rebase-261206/CLOSEOUT.md` is the single page the next session works from: per row, the reproducer, the
+oracle and its pass criteria, the block that owns the file, the recording obligations and the stop conditions —
+
+* **`#450`** / `DECISIONS.md` D206: the `share split` criterion repaired to the split's own fair share + the tail step
+  (with the arrival race closed), `--self-test` rejecting the pre-fix criterion, **10/10** runs and a `FAIR=0` control
+  that still fails.
+* **`#446`**: mask-less `nb >= 128` cases at `hsk = 72/40/80` added to `test-backend-ops`' **correctness** list (they
+  exist only in its `perf` list today, which validates nothing) — block `0004` — then the matrix on gfx1201 and
+  cross-arch, with `GGML_CUDA_FA_WMMA_256=0` as the control and the probe line as the non-vacuity check.
+* **`#449`**: an `AGENTS.md` -> *Pick the gate* row making a `supports_op`/`offload_op`/`supports_buft` narrowing a
+  CAPABILITY change whose oracle is a model load, plus the per-hop ladder line (the HOP-7 hint fix itself is already in
+  the set — upstream's own line arrived with the base).
+* **`#445`**: a three-arm **op-level** A/B on the qwen4Exp PLE shape (the delivery's fold, upstream's `im2col` +
+  `MUL_MAT` graph, and the unfused reference) with a census per arm, then either a hybrid matcher or a retirement —
+  and **the retirement is a stop-and-ask**, because it drops measured delivery code.
+
+It also carries the r447 gates still owed on tree `1262468c` (MTP four-axis, the FA matrix and cross-arch, `-ub 1`/`-ub 4`
+KLD, `gate-spec-width-band`), and the release stop reminder.  Nothing in this entry changes the tree: `1262468c` /
+tip `e87002da4`, nothing tagged or pushed to the fork.
+
+## 261207.010 (`TODO` #454 CLOSED) -- an upstream-PR candidate is recorded in `upstream/`, never as an open `TODO` row
+
+**The policy, made explicit** (the maintainer, 2026-12-07): a `TODO.md` row is delivery work.  An upstream-PR candidate
+is a `upstream/<name>/` artifact -- `README.md` + `UPSTREAM-PR-<name>.patch` -- and `upstream/README.md`'s table is its
+state record (the master commit it was cut against, what was measured, what is still owed before filing).  So a `TODO`
+handle that points at one is **closed by that move**, and `#454` -- the upstream half of the `#453` graph-replay fix --
+closes here: the candidate has been in `upstream/graph-replay-src-type/` since r446 (`git apply --check` clean at
+`8e821c729`, mechanism measured on the delivery tree, not yet built on unadulterated upstream, which is all it owes
+before filing) and its row now says exactly that.  `upstream/README.md`'s header carries the rule, and `TODO.md` carries
+no upstream-PR item any more.  The next free handle is `#455`.
+
 ## 261207.009 (r447, `DECISIONS.md` D207 AMENDED) -- the delivery's `--spec-draft-mtp-vocab` re-lands BESIDE upstream's `d2t` trim with a three-way precedence, and the series loses its add-then-delete churn
 
 **The ruling.**  D207 retired the delivery's runtime subset on the premise that upstream's data-driven `d2t` table
