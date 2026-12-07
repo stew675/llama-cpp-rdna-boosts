@@ -3114,3 +3114,35 @@ is the narrative; the rules are these.
     library — the gate clears the versioned libraries first, or the check judges the wrong file — and the check must
     be negative-tested on a synthetic `.so` with an undefined symbol, because a green run over libraries that happen
     to resolve proves nothing about the check itself.
+
+## r445 (2026-12-07, `TODO` #444 closed) — a per-graph pool cache may be freed only when the POOL says it is the newest allocation, and the 261206 re-cut's own lesson: `git diff A B` is not `git diff B A`
+
+1. **The fact.**  The device pool is a bump stack whose `free` asserts LIFO, and `pool_stack` (which owns the
+   per-graph caches' blocks) tracks only ITS entries — every plain `ggml_cuda_pool_alloc` temporary is invisible to
+   it.  So "top of `pool_stack`" is not "top of the pool".  The r414 fix (clear the BF16 src1 cache at
+   `ggml_cuda_mul_mat_id`'s exit) is correct **only when the cached block is newer than that caller's three plain
+   blocks**; it is not, when the cache block is the *graph's first allocation* — a fused producer fills it at the
+   first statement (`ggml_cuda_op_dsv4_hc_pre` → `bf16_src1_cache_put`), and `mul_mat_id`'s plain blocks come later.
+   Measured: `test-llama-archs -a qwen4exp` aborted (exit 134) in `ggml_cuda_pool_vmm::free` freeing **32768 bytes
+   at offset 0** while the pool's top stood 528 KiB above it (`GGML_CUDA_POOL_TRACE` named the reserving site).
+2. **The rule.**  A cached (graph-lived) pool block is released through the pool stack, and the stack frees it **only
+   when the pool answers that it is the newest live allocation** — `is_newest(ptr, size)`, i.e. the block's **END**
+   is `pool_addr + pool_used`, with a wide-band block never eligible (it was never part of the bump stack).  A block
+   that is not the newest stays dead-but-live and `pool_stack_release_all()` drains it top-first at graph end.  Two
+   corollaries: the stack entry must carry the **device** pointer (the LIFO is about device addresses; handing it the
+   host wrapper defers everything and *creates* out-of-order frees), and a comparison against the block's **start**
+   is the same mistake inverted (`pool_used` is the newest allocation's end).
+3. **Why it stayed hidden.**  It needs a graph whose first statement populates the cache (a hyper-connection pre-op)
+   *and* a later `mul_mat_id` with a converted src0 — `test-backend-ops -o MUL_MAT_ID` alone never builds that order,
+   which is why the op matrix was green while the metadata-built fixture graphs aborted.  Nine arches were affected.
+4. **Gates.**  `scripts/gate-fused-probe-splits.sh` — its FIXTURE ladder is the class-wide instrument and is now
+   **PASS** (it was REPORTED for this row), and its seven `--kv-unified` SERVER arms must be run with **`NGPU=3` on
+   this box**: the Flash-Next model is 94 GiB and `NGPU` defaults to 1, so a one-card arm fails at load with
+   `unable to allocate ROCm0 buffer` (the same box rule as `gate-gdn-epi.sh`'s `GPU_MERGED`).  Also
+   `test-llama-archs` on the nine fixture arches, the r414 arm (`GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16 -o MUL_MAT_ID -p
+   f8_e4m3`), `-o MUL_MAT_ID` (no abort; only `TODO` #453's four value failures), `-p type_a=f8_e4m3` 4/4 and
+   `gate-hc-base-copy.sh` (the hc base copy's own per-statement release).
+5. **The re-cut's lesson (this entry's second half).**  `git diff A B` transforms A into B; running the fold-in pass
+   with the arguments reversed applied "cleanly" and changed **nothing**, which is indistinguishable from a
+   successful fold until the tree check fires.  In a re-cut, the acceptance test is the tree — a patch that applies
+   without error is not evidence that it did anything.

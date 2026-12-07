@@ -1,4 +1,4 @@
-From e1e99600da157b63ee2ac8c4b9abe5d0815f1dc9 Mon Sep 17 00:00:00 2001
+From 169ccca76bbfcf21016abd0196bd379d3f1ee534 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
@@ -17,8 +17,8 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  ggml/src/ggml-cuda/fattn.cu                   |  106 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    2 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  438 +-
- ggml/src/ggml-cuda/ggml-cuda.cu               | 1581 +++++-
- ggml/src/ggml-cuda/mmb.cu                     |    8 +
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 1595 +++++-
+ ggml/src/ggml-cuda/mmb.cu                     |   12 +-
  ggml/src/ggml-cuda/mmq.cuh                    |    1 +
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   14 +
@@ -51,7 +51,7 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  121 +-
  tools/server/server-slot-sched.h              |   31 +
  .../tests/unit/test_kv_keep_only_active.py    |   61 +-
- 47 files changed, 8338 insertions(+), 605 deletions(-)
+ 47 files changed, 8354 insertions(+), 607 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index b254efc38..c6a781d0b 100644
@@ -2926,7 +2926,7 @@ index c90d125b0..56c06ae65 100644
      }
      ggml_cuda_gdn_norm_gate_census_decline(cuda_ctx, cgraph, i);   // census only, and only with the SILU switch off
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 63387bae3..f11317cb9 100644
+index 63387bae3..64ba49fb9 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -51,6 +51,7 @@
@@ -3436,7 +3436,28 @@ index 63387bae3..f11317cb9 100644
  
  // pool with virtual memory
  #if defined(GGML_USE_VMM)
-@@ -1326,6 +1721,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -1318,6 +1713,20 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+         return ptr;
+     }
+ 
++    // The bump stack's newest live allocation is `pool_addr + pool_used`; a wide-band block was never part of
++    // the bump stack at all, so it is never the newest (its own free path is order-independent).
++    bool is_newest(const void * ptr, size_t size) const override {
++        for (int i = 0; i < n_wide; i++) {
++            if (wide_blocks[i].ptr == ptr) {
++                return false;   // a wide-band block never was part of the bump stack
++            }
++        }
++        // `pool_used` is the END of the newest live allocation, so the newest block is the one whose end is the
++        // top -- comparing the START would defer every release (the pool's `free` decrements `pool_used` by the
++        // block's size first and then expects the pointer to equal it).
++        return (const char *) ptr + size == (const char *) (pool_addr) + pool_used;
++    }
++
+     void free(void * ptr, size_t size) override {
+ #ifdef DEBUG_CUDA_MALLOC
+         printf("cuda pool[%d]: freed %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
+@@ -1326,6 +1735,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
          // wip/flash-next-prefill: a wide-band block was never part of the bump stack, so it must be
          // recognised BEFORE `pool_used` moves -- the same rule `ggml_cuda_pool_leg::free` follows.
          for (int i = 0; i < n_wide; i++) {
@@ -3446,7 +3467,7 @@ index 63387bae3..f11317cb9 100644
              const size_t size_b = wide_blocks[i].size;
              const size_t gen    = wide_blocks[i].gen;
              n_wide--;
-@@ -1567,6 +1965,10 @@ static std::mutex ggml_cuda_lock;
+@@ -1567,6 +1979,10 @@ static std::mutex ggml_cuda_lock;
  static std::condition_variable ggml_cuda_lock_cv;
  static std::atomic<int> ggml_cuda_lock_counter;
  
@@ -3457,7 +3478,7 @@ index 63387bae3..f11317cb9 100644
  static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
  
  ggml_backend_cuda_context::~ggml_backend_cuda_context() {
-@@ -6540,6 +6942,9 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
+@@ -6540,6 +6956,9 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
                  }
              }
              for (int p = 0; p < n && w > 0; ++p) {
@@ -3467,7 +3488,7 @@ index 63387bae3..f11317cb9 100644
                  CUDA_CHECK(cudaMemcpyPeerAsync(ctmp2(p) + slot(i, p), cdev(p), cbuf(i), cdev(i), (size_t) w * esz, s));
              }
              CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_recv[i], s));
-@@ -8524,15 +8929,36 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+@@ -8524,15 +8943,36 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
          return false;
      }
  
@@ -3504,7 +3525,7 @@ index 63387bae3..f11317cb9 100644
      if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
          return false;
      }
-@@ -8915,8 +9341,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -8915,8 +9355,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
      const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
      const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
  
@@ -3513,7 +3534,7 @@ index 63387bae3..f11317cb9 100644
      // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4. Not in the expert cache's
      // redirected re-entry (src0 is the arena copy, buffer == nullptr): its ids may be cache slots, and the kernels index
      // the scale by the ids they read, so there the caller's ggml_cuda_op_mul_mat_scale applies it with the raw ids.
-@@ -8935,20 +9359,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -8935,20 +9373,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
          const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
  
          static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
@@ -3535,7 +3556,7 @@ index 63387bae3..f11317cb9 100644
              const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
              if (ne2 <= mmvq_mmid_max) {
                  // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
-@@ -8956,9 +9372,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -8956,9 +9386,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
                  ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                  return fold;
              }
@@ -3549,7 +3570,7 @@ index 63387bae3..f11317cb9 100644
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                  return false;
              }
-@@ -11289,6 +11709,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
+@@ -11289,6 +11723,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
      }
  }
  
@@ -4691,7 +4712,7 @@ index 63387bae3..f11317cb9 100644
  
  
  static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight);
-@@ -12180,10 +13735,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -12180,10 +13749,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return ggml_cuda_indexer_score_supported(dev_ctx->device, op);
          case GGML_OP_INDEXER_FILL:
              return ggml_cuda_indexer_fill_supported(dev_ctx->device, op);
@@ -4703,7 +4724,7 @@ index 63387bae3..f11317cb9 100644
          case GGML_OP_CUMSUM:
          case GGML_OP_TRI:
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index 95b4ee8a7..9cc3ce2bf 100644
+index 95b4ee8a7..52384799e 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -1607,7 +1607,10 @@ static mmb_ctx_state & mmb_state() {
@@ -4734,6 +4755,24 @@ index 95b4ee8a7..9cc3ce2bf 100644
  static mmb_arch_cfg mmb_arch_defaults(const int cc) {
      mmb_arch_cfg c;   // the gfx1151 / pre-S11 values for every field
      if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+@@ -1873,7 +1881,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
+     // of the compute (`ggml_cuda_mmb_yield_caches`), so it never outlives the graph and the slab's wide band
+     // may serve it (or, when the band is not armed, the pool, exactly as before).
+     auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
+-    ctx.pool_stack_push(buf, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
++    ctx.pool_stack_push(buf, (void *) buf->get(), mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
+     cache.push_back({mmb_root(t), t->data, n, buf});
+     return buf->get();
+ }
+@@ -2259,7 +2267,7 @@ uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot,
+     if (e.buf && cap < n) { ctx.pool_stack_kill(e.buf); e.buf = nullptr; }
+     if (!e.buf) {
+         e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
+-        ctx.pool_stack_push(e.buf, mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
++        ctx.pool_stack_push(e.buf, (void *) e.buf->get(), mmb_buf_del, (size_t) n * sizeof(uint16_t), ggml_backend_cuda_context::POOL_STACK_MMB);
+         cap = n;
+     }
+     e.root = mmb_root(t); e.data = t->data; e.n = n;
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
 index 5e0b2bff1..31a7395e3 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh

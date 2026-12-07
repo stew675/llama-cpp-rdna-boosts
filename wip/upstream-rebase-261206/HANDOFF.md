@@ -15,9 +15,9 @@ tests against the prepared tree and gives an explicit go-ahead for the tag and t
 
 | | |
 |---|---|
-| **the cut** | base **`8e821c729`** (tree `746e9b3cf3`), default tree **`ab818602b846f4c18f279747140b6833f518f44a`**, deterministic tip **`3161e4227aabd15a2db8cbe089761319e963f189`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
+| **the cut** | base **`8e821c729`** (tree `746e9b3cf3`), default tree **`78c2187e68a9353b2e004353569a87077ff6421d`**, deterministic tip **`5a982b9918b6ad459451b27e8e0a4836d6901de2`**, 18 official `0000`-`0017` + temporary `0300`, 2 optional |
 | **`release.json`** | written by `make-release.sh`; `release` reads `v18-8e821c729-r445` **as a planned value only** — the revision number is the maintainer's to set (§2) |
-| **carry / set** | `rebase-261206/carry` = `870d4521e` (tree `ab818602b`); `rebase-261206/set` = the re-cut 19-block chain (**same tree**); `rebase-261206/det` is the superseded r444 chain; `recut-backup` is the first rebase pass (the audit trail) |
+| **carry / set** | `rebase-261206/carry` = `870d4521e` (tree `78c2187e`); `rebase-261206/set` = the re-cut 19-block chain (**same tree**); `rebase-261206/det` is the superseded r444 chain; `recut-backup` is the first rebase pass (the audit trail) |
 | **records** | `WORKLOG.md` 261207.004 is the net result; `LEDGER.md` -> *The re-cut — 2026-12-07, DONE*; `patches/README.md` -> *The 261206 re-base re-cut*; five D207 rows in `patches/FILE-SET-RETIREMENTS.tsv` |
 
 ## 1. What is DONE (do not re-buy any of it)
@@ -28,7 +28,7 @@ PASS is a fact about a tree): `fa-opmatrix` 7760/7760, `MUL_MAT type_a=f8_e4m3` 
 1506/1506 (direct arm), `gate-gather-mask` 10/10, `gate-host-pool` 61/61, `gate-gdn-epi`, `gate-prefill-logits`,
 `check-gen-docs`, `check-shlib-symbols` 24/24, `check-gpu-faults`, `coherence` `1c5d32ac537d`.
 
-Re-measured on the re-cut: `validate-set` PASS (strict 19/19, tree `ab818602b`), rung file-sets **0 unexplained**,
+Re-measured on the re-cut: `validate-set` PASS (strict 19/19, tree `78c2187e`), rung file-sets **0 unexplained**,
 credit 0 debt, **gate 47** PASS (optional tree `359823f1a3` builds, 16/16 libs), **MTP four-axis** PASS (acceptance
 0.55041/0.81569/0.90309/0.99200, draft-mtp >= none on all four, prose `plain == draft-mtp` `e0b8d95648be`),
 **cross-arch `aa6691ba9089`** on gfx1100 + gfx1151 **from the final tree**, `check-offline-tests` **REPORTED**
@@ -38,14 +38,24 @@ PASS.  `check-gpu-faults` is clean for the session window (the 08:07 journal fau
 ## 1a. The maintainer's rulings (2026-12-07, after the pause) — DONE and OWED
 
 **DONE this session** (`WORKLOG.md` 261207.005): `tests/test-mtp-draft-vocab.cpp` is **stripped** from the series (in
-no rung; `patches/`, `release.json` tip `3161e4227`, `validate-set` PASS, rung file-sets 0 unexplained with four
+no rung; `patches/`, `release.json` tip `5a982b991`, `validate-set` PASS, rung file-sets 0 unexplained with four
 retirement rows) · **D208 CONFIRMED** · the **page faults are sourced and proved repaired** (source: HOP-11's
 pre-guard `MUL_MAT_ID` run at 08:07:45, `test-backend-op` pid 2723155; repair: `870d4521e`, now in block `0006`; proof:
 the same matrix on the final tree leaves the journal clean) · **`TODO` #414 is NOT a release blocker** (assessed) ·
 **block closure is left as-is, no `TODO` row** · `TODO.md`'s table renders properly again.
 
-**OWED — three FIX orders, each with the maintainer's ruling recorded in its `TODO` row.**  Start with #453; each is a
-code change and owes its gate:
+**#444 is DONE and CLOSED this session** (`WORKLOG.md` 261207.006, `INVARIANTS.md` r445): the `test-llama-archs`
+fixture abort was a pool-LIFETIME defect — the BF16 src1 cache block can be the graph's FIRST allocation, so the r414
+clear at `mul_mat_id`'s exit freed offset 0 below that caller's three plain blocks.  The pool now answers
+`is_newest(ptr, size)` and `pool_stack_pop_dead()` frees only then (otherwise the block waits for the graph-end
+drain); the stack entry carries the device pointer.  Folded into blocks `0012`/`0014`/`0016`.  Green: nine fixture
+arches, `gate-fused-probe-splits.sh` **PASS** (fixture ladder + seven server arms, the latter needing **`NGPU=3`** on
+this box — the model is 94 GiB and `NGPU` defaults to 1; the gate header now says so), the r414 arm 2/2,
+`-o MUL_MAT_ID` back to its pre-fix state (no abort, only #453's four value failures), F8 4/4, coherence
+`1c5d32ac537d`, KLD `0.000000`, cross-arch `aa6691ba9089` on gfx1100+gfx1151 from the new tree, gate 47 on the
+re-anchored optional tree.
+
+**OWED — two FIX orders left, each with the maintainer's ruling in its `TODO` row and a gate:**
 
 1. **`TODO` #453 — fix the `MUL_MAT_ID` capture-path failure, then close it.**  Reproducer (on the final tree,
    `work/recut/opmatrix-MUL_MAT_ID-graphon-recut.log`): with graphs ON, four shapes fail per backend —

@@ -97,7 +97,10 @@
 #   CTX           -c (default 32768 -- the gfx1151 QSA dense-decode crossover, which is what makes the default
 #                 arm the vacuous one; `CTX=16384` makes it take the dense probe arm instead)
 #   NGEN          decoded tokens (default 48)
-#   NGPU          GPU count for HIP_VISIBLE_DEVICES (default 1)
+#   NGPU          GPU count for HIP_VISIBLE_DEVICES (default 1).  **On a 94 GiB model (the Flash-Next arm here)
+#                 pass NGPU=3**: with the default the server arm fails at load with `unable to allocate ROCm0
+#                 buffer`, which reads as a gate failure and is not one (same box rule as gate-gdn-epi.sh's
+#                 GPU_MERGED).  Measured on gsoar, 2026-12-07.
 #   KV            KV cache type (default bf16 -- the field report's `-ctk bf16 -ctv bf16`)
 #   EXTRA_ARGS    extra llama-server args (default: the field report's MoE flags for the default MODEL)
 #   KVROWS_EXPECT obs|place|enable|auto -- the kv_rows verdict `plain`/`mtp` must produce.  `auto` (default) derives

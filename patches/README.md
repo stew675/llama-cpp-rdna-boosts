@@ -178,6 +178,8 @@ block that owns them; the recut-backup branch and the campaign's `work/recut/` l
 | one `llama_file::path()` accessor — upstream's `const char *` overload is dropped in favour of the delivery's `std::string` form | `src/llama-mmap.{h,cpp}` | `0012` | the loader iface |
 | `ggml-cuda.cu`'s `!use_mmq_few` verify-band union, the `>= -1` assert + "an id may repeat" comment, `server-context.cpp`'s one-line `} else if` re-expression, `common/common.h`'s re-aligned `moe_cache_*` beside the delivery's KV options | per file | `0007`, `0012`, `0014`, `0016` | the block that owns the region |
 
+| the **pool-lifetime repair** (`TODO` #444, `INVARIANTS.md` r445): a cached graph-lived pool block is released only when the POOL reports it is the newest live allocation (`is_newest(ptr, size)` on the pool iface + the VMM implementation), the stack entry carries the DEVICE pointer and the four push sites pass it | `ggml/src/ggml-cuda/common.cuh`, `ggml-cuda.cu`, `hyperconn.cu`, `mmb.cu` | `0014` (common.cuh), `0012` (hyperconn.cu), `0016` (mmb.cu + ggml-cuda.cu) -- the last block that touches each file |
+
 `8ac6de4ca` (the d2t stand-down guard) is **subsumed** by D207: the function it edited no longer exists, so it
 carries nothing and is not in any block.
 

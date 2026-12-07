@@ -8,11 +8,11 @@ never contains it.  Only `scripts/apply-all.sh --include-optional` (asks `[y/N]`
 `--include-optional-all` applies it, on top of the verified default tree.
 
 **the 261206 re-base cut** (base `8e821c729`, default tree
-`ab818602b846f4c18f279747140b6833f518f44a`, default tip `b46f15a1d`; the revision number is assigned at the tag):
+`78c2187e68a9353b2e004353569a87077ff6421d`, default tip `5a982b991`; the revision number is assigned at the tag):
 **re-cut onto the re-based default tree; the patch is unchanged.**  It applies **strictly** (`git am`, no 3-way):
 sha256 is unchanged at
 `d4883da1b2471db06b7ca35262896e2659dfa540da38a9679a18e443d88122cd`, and the producing trees are re-anchored to
-`eb6b245f8330819902991418e59521894487ca86` alone and `359823f1a39ae32ff8ca21bb7e3ffb0be9cdc175` cumulative
+`b96849a9882fefc725a9d23c390f3b9aca7c503b` alone and `a44159679b4763bb750e3e7090d7c8873b256e42` cumulative
 with `0100`.  The artifact's own files (the mixed-instance list and the two tile instantiations) are untouched by
 the 169 upstream commits beyond context.
 

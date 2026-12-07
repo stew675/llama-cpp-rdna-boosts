@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.006 (`TODO` #444 CLOSED, `INVARIANTS.md` r445) -- the `test-llama-archs` fixture abort is a POOL-LIFETIME defect repaired in the code: a cached graph-lived block is released only when the pool itself says it is the newest allocation
+
+**The defect (reproduced, then sourced).**  `test-llama-archs -a qwen4exp` aborted (exit 134) in
+`ggml_cuda_pool_vmm::free` freeing **32768 bytes at offset 0** while the pool's top stood 528 KiB above it;
+`GGML_CUDA_POOL_TRACE=1` named the reserving site `ggml_cuda_op_dsv4_hc_pre` → `bf16_src1_cache_put`.  So the BF16
+src1 cache block was the **graph's first allocation**, and the r414 fix (clear it at `ggml_cuda_mul_mat_id`'s exit)
+frees it below that caller's three plain pool blocks.  `pool_stack` owns the cached blocks but cannot see any plain
+`ggml_cuda_pool_alloc`, so "top of the stack" was never "top of the pool".
+
+**The fix.**  The pool answers the question: `is_newest(ptr, size)` — the block's **END** is `pool_addr + pool_used`,
+and a wide-band block is never eligible (it was never in the bump stack).  `pool_stack_pop_dead()` frees a killed
+block only when the pool says so; otherwise it stays dead-but-live and `pool_stack_release_all()` drains it top-first
+at graph end.  The stack entry now carries the **device** pointer (the LIFO is about device addresses; handing it the
+host wrapper, or comparing the block's start instead of its end, defers everything and *creates* out-of-order frees —
+both were paid for in this session's iterations).  Folded into the blocks: `0012` (`hyperconn.cu`), `0014`
+(`common.cuh`), `0016` (`mmb.cu`, `ggml-cuda.cu`).
+
+**Gates (all on the new tree `78c2187e`).**  `test-llama-archs` green on **all nine** fixture arches (qwen4exp,
+deepseek4/41/32, glm5-next, kimi-k31, dots3note, glm-dsa, mistral-large4 — the nine `TODO` #444 named);
+`gate-fused-probe-splits.sh` **RESULT PASS** — the FIXTURE ladder that was REPORTED for this row is green, and its
+seven `--kv-unified` server arms are green too, which needs **`NGPU=3`** on this box (the Flash-Next arm is a 94 GiB
+model and `NGPU` defaults to 1: a one-card arm dies at load with `unable to allocate ROCm0 buffer`; the gate's header
+now carries that box rule).  Neutrality: the r414 arm
+(`GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16 -o MUL_MAT_ID -p f8_e4m3`) **2/2**, `-o MUL_MAT_ID` back to its pre-fix state
+(no abort; only `TODO` #453's four value failures), `-p type_a=f8_e4m3` **4/4**, `gate-hc-base-copy.sh` PASS
+(`3dcd5b1163→` per-statement release unchanged), coherence **`1c5d32ac537d`**, prefill-logit **0.000000 / 100.000 %**.
+`validate-set` PASS on the new tree (strict 19/19, optional strict, rung file-sets 0 unexplained, closure 5 / syntax
+74 at r444 parity), both optional artifacts strict with re-anchored producing trees, cross-arch **`aa6691ba9089`** on
+gfx1100 and gfx1151 rebuilt from the new tree.  New tip **`5a982b991`**, tree **`78c2187e`**.
+
+**Two process notes for the record.**  (1) The gate's first two runs read as FAIL because I had started two gate
+instances that raced for the GPUs — a "server did not come up" verdict is not evidence until the box is idle.
+(2) Both `is_newest` variants were wrong before the third: the pointer passed was the host wrapper, then the
+comparison used the block's start — and each wrong variant *passed the original archs fixture* while breaking
+`test-backend-ops`.  A pool-ordering fix is only verified by the arms on BOTH sides of the invariant.
+
 ## 261207.005 (the maintainer's rulings after the pause) -- the retired test file is STRIPPED from the series, D208 is confirmed, the page faults are sourced and proved repaired, and the release-blocker questions are answered
 
 **Rulings applied in this session.**

@@ -1,4 +1,4 @@
-From 9a94b54caa34cc4194765efec4f679d67fbb053b Mon Sep 17 00:00:00 2001
+From 85b53cd391be8b352c6166842d60edd45256630c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/18] rdna-boosts: block 0014: the streamed KV: the growable
@@ -36,7 +36,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  common/sampling.cpp                           |  432 ++-
  .../speculative-simple/speculative-simple.cpp |    8 +-
  ggml/cmake/common.cmake                       |    1 +
- ggml/src/ggml-cuda/common.cuh                 |   12 +
+ ggml/src/ggml-cuda/common.cuh                 |   41 +-
  ggml/src/ggml-cuda/fattn-common.cuh           |  116 +
  ggml/src/ggml-cuda/fattn-mma-f16.cuh          |  127 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    3 +
@@ -63,7 +63,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 35 files changed, 7026 insertions(+), 86 deletions(-)
+ 35 files changed, 7051 insertions(+), 90 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -2806,10 +2806,10 @@ index a27d0250a..59c2cf52d 100644
          if (NOT TILE_SRCS)
              message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index db1f27f9f..50b66f2c2 100644
+index db1f27f9f..172e231e9 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1643,13 +1643,25 @@ void     ggml_cuda_graph_mem_freed(int device);
+@@ -1643,13 +1643,32 @@ void     ggml_cuda_graph_mem_freed(int device);
  //               KV layer (the §2.2 protocol).
  //   capture_close() -- see the definition: ROCm refuses a capture whose forked copy stream was never
  //               RE-JOINED, and the last fill's reader is the next step.
@@ -2827,6 +2827,13 @@ index db1f27f9f..50b66f2c2 100644
      virtual void * alloc(size_t size, size_t * actual_size) = 0;
      virtual void free(void * ptr, size_t size) = 0;
 +
++    // Is [`ptr`, `ptr` + `size`) the pool's NEWEST live allocation, i.e. does it END at the pool's top?
++    // `ggml_cuda_pool_vmm` is a bump stack whose `free` asserts LIFO, so a *cached* block (the per-graph caches
++    // below) may only be released when nothing was allocated above it.  The caches cannot know that (`pool_stack`
++    // tracks only its own entries, while every plain `ggml_cuda_pool_alloc` is invisible to it), so the pool
++    // answers.  `true` is the honest default for the pools that tolerate an arbitrary free order (legacy, debug).
++    virtual bool is_newest(const void * /*ptr*/, size_t /*size*/) const { return true; }
++
 +    // wip/slab-transient-absorption (step 2b): the "pinned / never wide" escape hatch.  While the slab's
 +    // wide (prefill) band is armed, a large pool allocation is served from it instead of the pool; the band
      // is RELEASED at the prefill -> decode transition (its bytes go back to the arena), so anything that
@@ -2835,6 +2842,50 @@ index db1f27f9f..50b66f2c2 100644
      virtual bool set_wide_routing(bool /*on*/) { return true; }
  };
  
+@@ -2984,17 +3003,31 @@ struct ggml_backend_cuda_context {
+     // accumulated across a `-sm layer` prefill graph (GitHub issue #290).  `size`/`kind` exist so
+     // `pool_stack_census()` can report what a graph retained.
+     enum pool_stack_kind { POOL_STACK_MMB = 0, POOL_STACK_BF16, POOL_STACK_HC, POOL_STACK_KIND_COUNT };
+-    struct pool_stack_entry { void * obj; void (*del)(void *); size_t size; unsigned char kind; bool dead; };
++    // `obj` is the host-side wrapper the `del` callback destroys; `dev` is the DEVICE buffer inside it, which is
++    // what the pool's LIFO is about (the two are different address spaces -- handing the wrapper to the pool would
++    // compare a heap pointer against a device VA and defer every release).
++    struct pool_stack_entry { void * obj; void * dev; void (*del)(void *); size_t size; unsigned char kind; bool dead; };
+     std::vector<pool_stack_entry> pool_stack;
+     // Census counter (see pool_stack_census): hc_combine_norm base copies MADE since the previous census, so
+     // `hc_live=0` can be told apart from an arm that never makes a copy at all.
+     size_t pool_stack_hc_made = 0;
+ 
+-    void pool_stack_push(void * obj, void (*del)(void *), size_t size, pool_stack_kind kind) {
+-        pool_stack.push_back({ obj, del, size, (unsigned char) kind, false });
++    void pool_stack_push(void * obj, void * dev, void (*del)(void *), size_t size, pool_stack_kind kind) {
++        pool_stack.push_back({ obj, dev, del, size, (unsigned char) kind, false });
+     }
+     void pool_stack_pop_dead() {
++        ggml_cuda_pool & p = pool();
+         while (!pool_stack.empty() && pool_stack.back().dead) {
++            // A kill only frees the block when it is REALLY the pool's newest allocation.  `pool_stack` holds
++            // the cached blocks and cannot see the plain `ggml_cuda_pool_alloc` temporaries of every caller, so
++            // "top of the stack" is not "top of the pool": the BF16 src1 cache block can be the graph's FIRST
++            // allocation (a fused producer fills it at the first statement) while a later `mul_mat_id` holds
++            // three plain blocks above it, and the clear at ITS exit would then free offset 0 below them -- the
++            // r414 class again, measured on gfx1201 as TODO #444's `pool free OUT OF ORDER` abort.  A block that
++            // is not the newest stays dead and is drained (top first) by `pool_stack_release_all` at graph end.
++            if (!p.is_newest(pool_stack.back().dev, pool_stack.back().size)) {
++                break;
++            }
+             pool_stack.back().del(pool_stack.back().obj);
+             pool_stack.pop_back();
+         }
+@@ -3100,7 +3133,7 @@ struct ggml_backend_cuda_context {
+         }
+         bf16_src1_cache_clear();
+         auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);
+-        pool_stack_push(buf, bf16_src1_buf_del, (size_t) n * sizeof(nv_bfloat16), POOL_STACK_BF16);
++        pool_stack_push(buf, (void *) buf->get(), bf16_src1_buf_del, (size_t) n * sizeof(nv_bfloat16), POOL_STACK_BF16);
+         c.buf       = std::unique_ptr<ggml_cuda_pool_alloc<nv_bfloat16>>(buf);
+         c.src1      = root;
+         c.data      = root->data;
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
 index 3bcb47750..a5404f2c8 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
