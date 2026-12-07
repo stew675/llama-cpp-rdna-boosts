@@ -77,6 +77,14 @@ the pre-fix build cannot.  Lifting it moves masked prefill attention at those tw
 DISPATCH behaviour change, so it is a decision with its own measurement (`gate-gqa6-fold`/prefill-logits/perf on the heads
 that reach it), not a rider on this repair.  `wip/upstream-rebase-261206/HANDOFF.md` §4 carries it.
 
+**Not re-bought on this tree, and why (the ledger says so).**  The previous tree's `mtp-four-axis`, `gate-spec-width-band`,
+`gate-prefill-fairness` and `gate-prefill-duty` rows are NOT re-run here: the delta is one operand in a register-array
+bound that is a NO-OP for every row with `DV % 16 == 0` (the band is heads 128/256, the arms are dense 4B/27B and the
+MoE 35B, no server or admission code is touched), and the three direct oracles that WOULD see a leak -- the canonical
+prefill-logit point (bit-identical), the coherence text and the 9B cross-arch text (both unmoved) -- are green.  They
+stand recorded against `dd37bd234`; `scripts/gate-evidence.sh check --tree a82e836ba… --gate <name>` will report them
+owed for the release, which is the honest state and the release step's call, not this session's.
+
 **The cut.**  Folded into block `0004` (`git apply --3way` + `--amend`), `git rebase --onto tmpfix b7b9aa753
 rebase-261206/set` (14 commits, clean), the same change as its own commit on `rebase-261206/carry` (`95f276678`) so both
 chains are ONE tree: **set == carry == `a82e836ba6ee12be3e134320675832df06c355f5`**.  `make-patches.sh` -> optional
