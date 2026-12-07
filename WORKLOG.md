@@ -68,8 +68,12 @@ path -- pass no dst to the compaction helper, so no zeroing blocks, documented w
 The op matrices came in green on the final tree: `FLASH_ATTN_EXT` **7760/7760** per ROCm backend (4 more than
 HOP-10's 7754 -- upstream's `ADD_ID`/FA and #164's F8 FA cases), `MUL_MAT type_a=f8_e4m3` **132/132**, `ADD_ID`
 **73/73** (upstream's skipped-slot cases included), and `MUL_MAT_ID` **1506/1506** with the capture path disarmed.
-Still owed by the re-cut's whole-release ladder (the tree changes anyway): `gate-host-pool.sh`, the MTP four-axis
-protocol, `check-offline-tests.sh`, `gate-gdn-epi.sh`.  Recorded evidence for every arm that ran:
+`gate-host-pool.sh` **PASS 61/61** (10 text arms byte-identical `83d058e8af9c`, `takeover=0` under both fill faults, and
+its `cacheoff` arm shows the delivery's expert-cache **arena was allocated** in every other arm -- D202's amendment
+proven), and `gate-gdn-epi.sh` **PASS** (#169: every arm fires in decode and in the verify band, bit-identical to its
+fused-off chain at ub 1/2/4/8/512 -- it needs `GPU_MERGED=0,1,2`, because the merged arm's 60 GiB Q8_0 file does not fit
+one 32 GiB card and the default single-device pin reads `unable to allocate ROCm0 buffer`).  Still owed by the re-cut's
+whole-release ladder (the tree changes anyway): the MTP four-axis protocol and `check-offline-tests.sh`.  Recorded evidence for every arm that ran:
 `scripts/gate-evidence.sh show --tree ab818602b`.
 
 ## 261207.002 (HOP-10, D203 CLOSED, D207, `TODO` #451) -- 20 more upstream commits (tree `77b04eb8`); the D203 question is MEASURED and both qwen4exp changes are adopted, and the delivery's `--spec-draft-mtp-vocab` RETIRES in favour of upstream's `d2t` table

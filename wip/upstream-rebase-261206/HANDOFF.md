@@ -156,5 +156,7 @@ Measured on tree **`ab818602b`** and recorded with `scripts/gate-evidence.sh rec
 `MUL_MAT` **132/132**, `ADD_ID` **73/73**, `check-gen-docs`, `check-shlib-symbols` (24/24), `cross-arch-text`
 `aa6691ba9089`, `check-gpu-faults` clean.  `MUL_MAT_ID` is **PASS on the direct arm** (1506/1506 with
 `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1`) and **REPORTED on the capture arm** (`TODO` #453).
-**Not yet run on this tree:** `gate-host-pool.sh`, the MTP four-axis protocol, `check-offline-tests.sh`,
-`gate-gdn-epi.sh`.  The re-cut produces a new tree anyway, so the whole-release ladder is where they are owed.
+`gate-host-pool` **61/61** and `gate-gdn-epi` **PASS** are also on this tree.  **Not yet run on this tree:** the MTP
+four-axis protocol and `check-offline-tests.sh` — the re-cut produces a new tree anyway, so the whole-release ladder is
+where they are owed.  Note for `gate-gdn-epi.sh`: run it with `GPU_MERGED=0,1,2` here, or the merged arm's 60 GiB Q8_0
+model OOMs at load and reads as six fold failures.

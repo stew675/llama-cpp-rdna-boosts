@@ -672,7 +672,9 @@ whole-release ladder re-anchors everything.
 | 8b | `test-backend-ops -o MUL_MAT_ID` with graphs OFF | **PASS** — **1506/1506** (`GGML_CUDA_DISABLE_GRAPHS=1` and `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1` both) | `work/hop-11/opmatrix-MUL_MAT_ID-graphsoff.log`; the classification arms are in `TODO` #453 |
 | 9 | cross-arch text | **PASS** | 9B Q8_0 1 GPU `-sm layer` = **`aa6691ba9089`** on gfx1100 (`fingon`) and gfx1151 (`halo`), tree `5d6301bcb` |
 | 10 | `check-gpu-faults.sh` | **PASS** (session window clean; the one backend-ops fault is the recorded finding) | every hop-11 log |
-| – | `gate-host-pool.sh`, the MTP four-axis protocol, `check-offline-tests.sh`, `gate-gdn-epi.sh` | **NOT RUN in this session** — owed by the re-cut's ladder (`MANIFESTS.md` release order), where the tree changes anyway | `HANDOFF.md` §5 |
+| 11 | **`gate-host-pool.sh`** (#158 / D202's amendment) | **PASS** — 61/61 | `work/hop-11/gate-host-pool.log`: 10 text arms byte-identical `83d058e8af9c`, `takeover=0` under both fill faults, the demote/exchange/pool censuses each reported once from the teardown, KLD base PPL 2.9951, and the `cacheoff` arm proves the delivery's **expert-cache arena was allocated in every other arm** (its kill switch removes it) — the primary engine is ACTIVE, not dormant |
+| 12 | **`gate-gdn-epi.sh`** (#169's GDN folds) | **PASS** — every arm fires in decode AND in the verify band, bit-identical to its fused-off chain at ub 1/2/4/8/512 | `work/hop-11/gate-gdn-epi-3gpu.log`. **It needs `GPU_MERGED=0,1,2` on this box**: the merged arm's 60 GiB Q8_0 model does not fit one 32 GiB card, and the default single-device pin reads `unable to allocate ROCm0 buffer` — the first run's FAIL was that OOM, not a fold defect (`work/hop-11/gate-gdn-epi.log` is that run) |
+| – | the MTP four-axis protocol, `check-offline-tests.sh` | **NOT RUN in this session** — owed by the re-cut's ladder (`MANIFESTS.md` release order), where the tree changes anyway | `HANDOFF.md` §5 |
 
 ### The re-cut: where it stopped (and why stopping was right)
 
