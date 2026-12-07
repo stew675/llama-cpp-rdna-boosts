@@ -64,7 +64,11 @@ full fold-in table).  **This is HOP-8's precedent: CARRIED, NOT CLOSED.**
 
 **Decided / owed.**  **D208** (the delivery's own `MUL_MAT_ID` consumers -- the two-dst pair fusion and the MMB routed
 path -- pass no dst to the compaction helper, so no zeroing blocks, documented with its re-entry condition).
-`TODO` #452 (the re-cut) and #453 (the graph-capture finding) opened; #451 stays (D207's rows are owed at the re-cut).
+`TODO` #452 (the re-cut) and #453 (the graph-capture finding) opened; #451 stays (D207's rows are owed at the
+re-cut).  The handover now also carries **the release stop** (`HANDOFF.md` §6): the next session takes the re-cut and the
+whole-release ladder as far as `fork-refresh.sh --build --gates` **without `--push`**, then stops and reports, so the
+maintainer can test the prepared tree before the tag, the fork push and the container publish -- those three are an
+authorization stop and happen only on an explicit go-ahead.
 The op matrices came in green on the final tree: `FLASH_ATTN_EXT` **7760/7760** per ROCm backend (4 more than
 HOP-10's 7754 -- upstream's `ADD_ID`/FA and #164's F8 FA cases), `MUL_MAT type_a=f8_e4m3` **132/132**, `ADD_ID`
 **73/73** (upstream's skipped-slot cases included), and `MUL_MAT_ID` **1506/1506** with the capture path disarmed.

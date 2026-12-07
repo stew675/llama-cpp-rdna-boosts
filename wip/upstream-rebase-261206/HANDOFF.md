@@ -12,7 +12,8 @@ file is stale — fix it before starting.
 final re-cut** was started and **cleanly aborted** (no half-merge left), because the block patches still carry the
 hunks D203/D207 deleted and the rung cannot be derived by subtraction alone.  **`patches/` and `release.json` still
 describe `r444`** (base `c59af87cb`, tree `e5fa872a`, 19 default patches).  **The next action is the re-cut and
-nothing else** (`TODO` #452).
+nothing else** (`TODO` #452), then the whole-release ladder, then a HARD STOP before the tag and the fork push — see
+§6, *The release stop*: the maintainer runs manual tests first and gives the go-ahead explicitly.
 
 ---
 
@@ -148,6 +149,26 @@ answers what it still owes).  The revision number comes from the release tags (`
 | **the release** (tag, `fork-refresh.sh --push`, container publish) | after the re-cut + the whole-release ladder, on the maintainer's sign-off | `AGENTS.md` → Pushing policy |
 
 ---
+
+## 6. THE RELEASE STOP — pause before the tag and the fork push, always
+
+**Do everything up to and including a green ladder and `scripts/fork-refresh.sh --build --gates` (WITHOUT `--push`),
+then STOP and report.**  Do **not** create the release tag, do **not** run `fork-refresh.sh --push`, and do **not**
+trigger the container publish (`scripts/container-watch.sh` picks the tag up off-host on `radiance`; publishing it is
+the maintainer's call).  The maintainer runs their own manual tests against the prepared tree first, and the tag + push
+happen only on an explicit go-ahead in that session (`AGENTS.md` → *Authorization stops*, gate A: a release, a tag, a
+push to the fork or a container image publish **never** proceeds on a green ladder alone).
+
+**The pause report must contain, so the tests can be targeted:** the final tree and tip SHAs; `release.json`'s planned
+`base`/`tree`/`tip`/counts; the revision number and the tags it was derived from; every gate's verdict **with the tree
+it
+was recorded against** (`scripts/gate-evidence.sh check --tree <final> --gate …`); every `REPORTED` arm with its
+`TODO` handle; the open decisions still awaiting a ruling (D208, `TODO` #453, D206/#450, #414); and the exact commands
+the go-ahead will run (`fork-refresh.sh --push`, the tag command, the container sequence and its `--verify-only`).
+
+**Revision number — an OPEN POINT for the maintainer.**  `git tag --list 'v*-r*' | sort -V | tail -1` reads `r383`
+locally, because `r444` was a *staged* cut that was never tagged; the campaign's next number is therefore **`r445` by
+sequence, `r384` by the tags**.  Ask which, do not infer it.
 
 ## 5. Ladder status for the re-cut's session (do not re-buy what is already measured)
 
