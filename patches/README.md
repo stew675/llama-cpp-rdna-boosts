@@ -1297,13 +1297,13 @@ tg128 +2.4 % / MTP-3 decode +2.6 % (gfx1201, 3 devices); text and prefill logits
 | 834 | `common/speculative.cpp` | the speculator: the per-sequence draft controllers, the verify/accept round, the draft ingest, the MTP hand-off |
 | 282+53 | `common/draft-reserve.cpp`, `.h` | the draft reserve's split of the step |
 | 142 | `common/speculative-adaptive.h` | the adaptive depth controller (the floor/cap/start rule) |
-| 140 | `src/llama-model.cpp` | the model-side MTP head wiring (`h_nextn`, the vocabulary subset) |
+| 140 | `src/llama-model.cpp` | the model-side MTP head wiring (`h_nextn`) |
 | 47 | `common/speculative.h` | the speculator's surface |
-| 14 | `tests/test-mtp-draft-vocab.cpp` | the draft-vocabulary subset test |
-| 5 | `common/common.h` | the draft params (`n_start`, `n_min_adaptive`, the cache-type setters, `mtp_vocab`) |
+| 5 | `common/common.h` | the draft params (`n_start`, `n_min_adaptive`, the cache-type setters) |
 
 **Knobs** `LLAMA_MTP_*` (the dev-rows path, the ingest tail, the op offload), `LLAMA_SPEC_ALIGN[_WIDTH_BAND]`,
-`LLAMA_DFLASH_INGEST_TAIL`, `MTP_DRAFT_N_UBATCH`, `--spec-*` (the draft depth, the vocabulary subset, the reserve).
+`LLAMA_DFLASH_INGEST_TAIL`, `MTP_DRAFT_N_UBATCH`, `--spec-*` (the draft depth, the reserve).  The draft-vocabulary trim is **upstream's `d2t`
+tensor now** (a file that carries the table), not a CLI option (retired 2026-12-07, D207).
 
 **Notes** a speculator must not choose the prefill split (`gate-spec-gdn-split.sh` exists because it once did), and
 the MTP target's h-rows default to the host readback — the device path is opt-in.
@@ -1311,8 +1311,10 @@ the MTP target's h-rows default to the host readback — the device path is opt-
 **Gate** `gate-mtp-dev-rows.sh`, `gate-spec-align.sh`, `gate-spec-width-band.sh`, `gate-spec-gdn-split.sh`,
 `gate-spec-reuse-window.sh`, `gate-mtp-purity` via the MTP four-axis protocol.
 
-**Credit** Simon Teixidor, Laurent Zuijdwijk, Martino B (the draft vocabulary subset), @hermeticvm (the drafter's KV
-realignment, issue #272).
+**Credit** Laurent Zuijdwijk, @hermeticvm (the drafter's KV realignment, issue #272).  Simon Teixidor's draft
+vocabulary subset **retired from this block on 2026-12-07** (`DECISIONS.md` D207): he also sent it upstream, upstream
+picked it up as `04b24aa53` (#29143), and the delivery now carries upstream's data-driven `d2t` form instead of a
+runtime `--spec-draft-mtp-vocab` cutoff.  `CONTRIBUTORS.md` keeps his row.
 
 ### `0014` — F6 · the streamed KV
 *+6906 / −82 · 42 files · absorbed r382 14 (39 %), 12 (22 %)*

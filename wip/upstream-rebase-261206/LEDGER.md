@@ -23,7 +23,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-7** | `ee4671584..45b896262` | 19 (+1 delivery fix `5ca14aabb`) | `496f0abfd` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | **– (the `checkpoint` flag is DECLINED by ruling, 2026-12-06: carry-only through HOP-8, `WORKLOG.md` 261206.019)** | per-hop ladder **7/7 PASS on tree `496f0abfd`**; `gate-ple-conv` needed the HOP-6 load break fixed (`5ca14aabb`) | **DONE** 2026-12-06 |
 | **HOP-8** | `45b896262..c59af87cb` | 11 (10 carried + `74e7f4465` already-in-tree) | `e5fa872a` | **PASS with one D201-accounted phantom** (the qwen4 jinja template is now upstream's, not delivery-added) | ok (`all`) | `1c5d32ac537d` == HOP-7 | **DONE: `set==carry` — the 19-block set at `c59af87cb` reproduces tree `e5fa872a` exactly (deterministic tip `dcbe46b7a`)** | ladder green on `e5fa872a` (coherence, KLD `0.000000`, FA `7754/7754`, `gate-ple-conv` PASS, **Qwen4 loads/generates `791f304ef947`**, faults) + the re-cut's obligations (`validate-set` 19/19, rung file-sets 0 unexplained, credit, gen-docs, shlib 24/24, gate 47, cross-arch `aa6691ba9089`, build) | **DONE** 2026-12-06 |
 | **HOP-9** | `c59af87cb..230c2d5d6` | 24 | `0212e704` | PASS (7 709 / 1 168 / 13 / 171 / 529, 0 LOST, 0 added) | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut; `patches/` and `release.json` untouched) | per-hop ladder on `0212e704`: coherence, KLD `0.000000`/`100 %`, FA `23262/23262` (3 backends), `gate-kv-admit`, `gate-prefill-fairness` (its `share split` arm fails ~40 % of runs on BOTH trees = the pre-existing gate defect, `TODO` #450), `gate-park-idle-slots`, `gate-spec-width-band`, `gate-glu-inplace`, `gate-fused-probe-splits` REPORTED (`TODO` #444), `check-offline-tests` REPORTED (`TODO` #414), gen-docs, faults | **DONE** 2026-12-07 |
-| HOP-10 | `230c2d5d6..7258196bf` | 20 | | | | | – | MTP four-axis, `gate-ple-conv`, `gate-spec-width-band`, `gate-loop-layer-split`, `gate-spec-reuse-window` | open |
+| **HOP-10** | `230c2d5d6..7258196bf` | 20 (+3 carry fixes: `8ac6de4ca`, `492e9d617`, `3dc6cf975`) | `77b04eb8` | PASS (7 709 / 1 168 / 13 / 171 / 529 ... but the CLI-option surface DROPS to 12 by D207's retirement, accepted) | ok (`all`) | `1c5d32ac537d` == HOP-9 | – (no re-cut; `patches/`+`release.json` untouched) | ladder on `77b04eb8`: coherence, KLD `0.000000`/`100 %`, FA + F8 MUL_MAT 4/4, MTP four-axis (R/P/C/K), `gate-spec-width-band` x1.252, `gate-spec-reuse-window`, `gate-loop-layer-split` (NGPU=2), gen-docs, cross-arch `aa6691ba9089`, `check-offline-tests` REPORTED (`TODO` #414), faults | **DONE** 2026-12-07 |
 | HOP-11 | `7258196bf..8e821c729` | 12 | | | | | **REQUIRED final** | `gate-host-pool`, `gate-gather-mask`, `gate-prefill-logits`, full ladder | open |
 
 ---
@@ -588,6 +588,40 @@ So the delivery's max-min split is doing exactly what it should; the **criterion
 release-gate change (it pins r373/contributor PR #376), so it is **`D206` OPEN** + **`TODO` #450**, with two candidate
 fixes and the re-entry condition written down.  The other six arms of the gate (admission, fairness ratio, ITL, lone
 prefill, single-request text, census, faults) passed in **every** run, including the failing ones.
+
+## HOP-10 — 20 commits carried (4 union sites), the D203 question MEASURED and closed, and a delivery arm RETIRED (D207)
+
+| item | value |
+|---|---|
+| range | `230c2d5d6..7258196bf` (20 commits, `HOP-PLAN.tsv` rows 138-157 — the range is correct as written here: its first commit `a105b1924` is NOT `230c2d5d6`, which is HOP-9's last commit already carried) |
+| carry tip / tree | **`3dc6cf975`** / **`77b04eb8ab3e656d8aac3400f3795a0865e4b264`** (3 carry fixes on top of the 20: `8ac6de4ca`, `492e9d617`, `3dc6cf975`) |
+| commits that applied silently | **16 of 20** |
+| conflicts resolved | **4 commits**: #138 `a105b1924` (1 hunk, **union** — keep the delivery's named `mtp_concat` node + `cb` and the 4-line rationale comment, take upstream's one-matmul reshape); #139 `0a069810e` (2 hunks, **Q2** — upstream's whole-width norm capacity applied to the delivery's 3-D `h_state`, and `hnorm` takes `{ hc_dim }`), which also fixed a **duplicate MTP load loop** my first pass appended into qwen4exp (its head is created INSIDE the trunk loop); #141 `8f50b1db9` (2 hunks, **union** — upstream's `use_mmq_few` declared before the delivery's `ne11_mmvf` verify-band rule and ANDed into it, the delivery's dense MMVQ band kept, the duplicated declaration dropped); #143 `04b24aa53` (1 hunk each in `qwen35.cpp`/`qwen35moe.cpp`, **union** — the delivery's runtime trim and upstream's `d2t` scatter made mutually exclusive, delivery's first; later RETIRED by D207) |
+| `T-3` / per-line | **1 404 identical, 6 DIFFERS**, every one accounted by name: `qwen4exp.cpp` 7 lines (the two D203 fragments), `qwen35.cpp`/`qwen35moe.cpp` 2 each (the trim `if` → a bool), `ggml-cuda.cu` 8 (1 the accounted `!use_mmq_few &&` re-expression, 7 NCCL lines that are now upstream's own text — verified present verbatim), `mmvq.cu` 1 (`} break;` structural), `server-context.cpp` 1 (HOP-9's, already accounted).  **0 delivery lines lost** |
+| guard | **PASS** — 7 709 / 1 168 / **13 options** / 171 / 529 at the hop; the retirement then drops the option surface to 12 and the env surface by 1, which is **accepted** (D207) and must be `--accept`ed / decision-rowed at the HOP-11 re-cut |
+| build | `~/bin/build-llama-rocm` (`all`) — ok, and **green only after `3dc6cf975`**: the D203.2 union aborted at model load (`ggml_mul` / `ggml_can_repeat`) until `h_state` was flattened first |
+| coherence | **`1c5d32ac537d`** == HOP-9 |
+| spine gates run | `gate-prefill-logits` **PASS** `0.000000` / `100 %` · `fa-opmatrix` **PASS** 4/4 backends + `MUL_MAT type_a=f8_e4m3` 4/4 (#141) · **MTP four-axis** **PASS** (R/P/C/K acceptance 0.360/0.501/0.664/0.689, pos-1 0.678/0.833/0.966/1.000; `draft-mtp` 132.9 vs `none` 95.4 t/s on prose = **+39 %**; `none == draft-mtp` byte-identical at `-n 200` `fd21d987906b` and `-n 3000` `e3a6df3cc6a0`) · `gate-spec-width-band` **PASS** (4 slots cut to 3, 343.3 → 429.9 t/s = **x1.252**) · `gate-spec-reuse-window` **PASS** (3 turns) · `gate-loop-layer-split` **PASS** (`NGPU=2`, #146's placement) · `check-gen-docs` **PASS** (regenerated after the option was removed) · `check-offline-tests` **REPORTED** (the delivery's 5 tests pass, `test-arg-parser` included; only `TODO` #414) · `cross-arch-text` **PASS** `aa6691ba9089` on gfx1100+gfx1151 + the F8 matrix green on both · `check-gpu-faults` **PASS** |
+| D203 | **CLOSED, both items ADOPTED on the measurement** — upstream's form measures **+1.9 % decode** and **acceptance 0.68930 vs 0.67071** at identical target text (`DECISIONS.md` D203 has the table) |
+| retirement | **D207** — the delivery's `--spec-draft-mtp-vocab` retires in favour of upstream's `d2t` table (the same contributor sent it upstream and upstream merged it).  Code, test, params, docs and the public header field removed on the carry chain |
+| owed | **HOP-11 re-cut**: `FILE-SET-RETIREMENTS.tsv` rows for the option/env var/test, and the `--accept` for the LOST surface entries.  `TODO` #414, #444, #446, #449, #450 unchanged; #203-class new row: none |
+| decided | **D203 CLOSED** (measured), **D207 DECIDED** (retirement); **D206 stays OPEN** (HOP-9's gate criterion) |
+| state left behind | `rebase-261206/carry` = `3dc6cf975` (tree `77b04eb8`), `~/llama.cpp` clean; `build-rocm` built at that tree; `~/llama-scratch/build-rocm` still on the HOP-8 tree (the D203/HOP-9 attribution arm); the two remote boxes on `hop10-check` (tree `bf80caear…` before the 3 fixes) with `build-rocm` built |
+
+### What this hop taught (do not re-learn)
+
+1. **A union can ADD a duplicate block and no name-based check sees it.**  My first #139 resolution appended upstream's
+   second MTP load loop into `qwen4exp.cpp`, where the delivery creates the MTP head inside the *trunk* loop.  T-74 and
+   `preserve.py` were both green (nothing lost — something *gained*); the **build** caught it (`load_block` undeclared).
+   Read the surrounding function before pasting a hunk that opens its own scope.
+2. **The same class, second instance, now with teeth**: the D203.2 union compiled but **aborted at model load**, because
+   upstream's norm takes a flat residual and the delivery's `h_state` is 3-D.  A model-load arm is the only instrument
+   (`TODO` #449) — `test-backend-ops` builds its own tensors and never loads a GGUF.
+3. **`-lv 4` on a text arm manufactures a phantom regression.**  The first long `draft-mtp` run carried `-lv 4` for the
+   acceptance census, and `sched_graph_realloc` lines landed inside the generated span: 3669 chars vs the plain arm's
+   2738, which reads exactly like a purity break.  The clean re-run is byte-identical (`e3a6df3cc6a0`).  T-20, again.
+4. **A retirement is cheap to state and expensive to land**: a public header field, a graph site in four model files, a
+   regression test, a CLI option and three generated docs are one arm.
 
 ## Hop row template
 

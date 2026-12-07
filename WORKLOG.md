@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.002 (HOP-10, D203 CLOSED, D207, `TODO` #451) -- 20 more upstream commits (tree `77b04eb8`); the D203 question is MEASURED and both qwen4exp changes are adopted, and the delivery's `--spec-draft-mtp-vocab` RETIRES in favour of upstream's `d2t` table
+
+**The hop.** `230c2d5d6..7258196bf` (20 commits, `HOP-PLAN.tsv` rows 138-157) onto `rebase-261206/carry` =
+**`3dc6cf975`**, tree **`77b04eb8ab3e656d8aac3400f3795a0865e4b264`**. 16 of 20 applied silently; **4 commits
+resolved** — #138 and #139 (D203's two items), #141 (`use_mmq_few` unioned into the delivery's verify-band rule),
+#143 (the two draft-vocabulary trims made mutually exclusive, delivery's first). Guard **PASS**; T-3 **1 404
+identical / 6 DIFFERS, every line accounted by name, 0 delivery lines lost**; coherence **`1c5d32ac537d`**;
+prefill KLD **`0.000000` / 100 %**; FA + F8 `MUL_MAT` **4/4 backends**; `gate-spec-width-band` **x1.252**;
+`gate-spec-reuse-window`; `gate-loop-layer-split` (`NGPU=2`); gen-docs; cross-arch **`aa6691ba9089`** on
+gfx1100+gfx1151; `check-offline-tests` REPORTED on `TODO` #414 only; faults clean. **No re-cut** — `patches/` and
+`release.json` are untouched.
+
+**D203 is CLOSED on the measurement, not on a reading.** Both qwen4exp items were put on ONE tree with only the
+two graph fragments differing (Qwen4-35B-A3B Q8_0, 3 GPU `-sm tensor`, `draft-mtp` n_max 3, `-n 3000`, heatmap
+pinned, hipBLASLt off, OMP passive): upstream's form (one `eh_proj` matmul over `hc*n_tokens`, one RMS over the
+full `hc*n_embd`) measures **162.4 t/s and acceptance 0.68930** against the delivery's form's **159.4 t/s and
+0.67071**, with every acceptance position higher and the **target text identical** (`fd21d987906b`). **Both are
+adopted** — upstream's win is real and it is in the direction its commits claim. The table is `DECISIONS.md`
+D203. Two things the measurement forced, both recorded as traps: the union **compiled and then aborted at model
+load** (`ggml_mul`/`ggml_can_repeat`, because upstream's whole-width norm assumes a flat residual and the
+delivery's `h_state` is 3-D) — fixed as `3dc6cf975`, which is the second payoff from `TODO` #449's model-load
+lesson; and my first #139 pass appended a **duplicate MTP load loop** into `qwen4exp.cpp` (its head is created
+inside the trunk loop), which no name-based check can see and the **build** caught.
+
+**D207 — the retirement.** The maintainer's decision: `--spec-draft-mtp-vocab` retires.  The contributor who added
+it to the delivery also sent it upstream and upstream has now merged its own form (`04b24aa53`, #29143, carried
+here), so one implementation ships and it is upstream's: a **`d2t` tensor in the file** with an already-trimmed
+LM head.  Removed: the public `llama_context_params.mtp_draft_vocab` field, `llama_context::mtp_draft`,
+`llama_mtp_draft_vocab` + `mtp_draft_vocab_get()` + the BPE-merge-order selector + its cache, the CLI option and
+its env alias, the four graph sites (qwen35, qwen35moe, qwen4exp, gemma4-assistant), `tests/test-mtp-draft-vocab.cpp`,
+and the generated docs.  **The honest cost, measured before it was accepted:** no GGUF on this box carries a `d2t`
+tensor (gguf-py: Qwen3.5-4B and Qwen3.6-35B-A3B are qwen35/qwen35moe with full 248320-row heads), so the trim
+capability is **inert here** after the retirement.  The two were never interchangeable — the delivery's was a
+runtime token-id cutoff over the full head, upstream's is data-driven and needs the file to carry the table — which
+is why this is a decision and not a merge.  `CONTRIBUTORS.md` keeps the contributor's row (form `register`), pointing
+at upstream's commit; the re-cut bookkeeping is `TODO` **#451**.
+
+**Also worth the record.** The MTP four-axis protocol is green on the shipped form: R/P/C/K acceptance
+0.360/0.501/0.664/0.689 with pos-1 0.678/0.833/0.966/1.000, `draft-mtp` **132.9 vs `none` 95.4 t/s** on prose
+(**+39 %**), and `none == draft-mtp` **byte-identical** at `-n 200` and at `-n 3000`.  One phantom regression was
+chased and killed first: the long `draft-mtp` arm initially carried `-lv 4` for the acceptance census and
+`sched_graph_realloc` lines landed inside the generated span (3669 vs 2738 chars — it reads exactly like a purity
+break); the clean arm is identical.  T-20, paid again.
+
+**State.** `~/llama.cpp` clean on `rebase-261206/carry` (`3dc6cf975`), `build-rocm` at that tree; the remote boxes
+on `hop10-check` with `build-rocm` built (tree before the three fixes — the text arms they ran are the coherence
+reference and are unaffected).  Next: **HOP-11** (`7258196bf..8e821c729`, 12 commits) = the **REQUIRED final
+re-cut**, then the whole-release ladder, the fork refresh and the tag.
+
 ## 261207.001 (HOP-9, `TODO` #450, `D206` open) -- 24 more upstream commits carried (tree `0212e704`, guard PASS, ladder green); the ladder's one red arm is a PRE-EXISTING gate defect that the r377 session had recorded as prose and never rowed
 
 **The hop.** `c59af87cb..230c2d5d6` (24 commits, `HOP-PLAN.tsv` rows 114-137) carried onto

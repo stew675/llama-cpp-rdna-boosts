@@ -93,11 +93,25 @@ residency prior selects a non-bit-identical kernel set).
 
 ## D203 · `qwen4exp`: the delivery's graph wins; two upstream changes are adopted on merit
 
-**Status:** DECIDED (the method) — maintainer's direction, 2026-12-06 (briefing item (c), restated the same
-day: upstream's changes have a habit of looking good initially and then performing worse, so integrate them
-onto a **second tree**, build it, and **A/B** before deciding).  Each item below is therefore **measured, not
-reviewed**.  Until its A/B is recorded here, the delivery's current form ships and upstream's change is
-**owed**, not applied.
+**Status:** **CLOSED at HOP-10 (2026-12-07) — both items ADOPTED on the measurement.**  Method (maintainer's
+direction, 2026-12-06): integrate upstream's change, build it, and **A/B** before deciding, because upstream's
+changes have a habit of looking good initially and performing worse.  Measured on ONE tree with only the two
+graph fragments differing (Qwen4-35B-A3B Q8_0, 3 GPU `-sm tensor`, `draft-mtp` n_max 3, `-n 3000`, seed 42
+temp 0, `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`, `OMP_WAIT_POLICY=PASSIVE`):
+
+| arm | recall (K) generation | acceptance | acc per pos | mean len | prose text |
+|---|---|---|---|---|---|
+| **A — upstream's form** (one `eh_proj` matmul over `hc*n_tokens`; one RMS over the full `hc*n_embd`) | **162.4 t/s** | **0.68930** (335/486) | (1.000, **0.741**, **0.327**) | **3.07** | `fd21d987906b` |
+| B — the delivery's form (a 3-D concat matmul; a per-stream RMS with a wide gamma) | 159.4 t/s | 0.67071 (332/495) | (1.000, 0.703, 0.309) | 3.01 | `fd21d987906b` |
+
+Upstream's form wins on both axes (decode +1.9 %, acceptance +2.8 % relative, every position higher) at
+identical target text — the direction its commits claim — so **both are adopted and neither is owed**.  The
+plain-arm text is unchanged across trees (`fd21d987906b` at `-n 200`, `e3a6df3cc6a0` at `-n 3000`) and the draft
+arm is byte-identical to plain on both lengths, so the four-axis purity holds.  **One fix the measurement
+forced:** upstream's whole-width RMS assumes a flat `[hc_dim, n_tokens]` residual, while the delivery's
+`h_state` is 3-D `[n_embd, hc, n_tokens]`; the union needs one `ggml_reshape_2d` first or `ggml_mul` aborts at
+model load (`GGML_ASSERT(ggml_can_repeat(b, a))` — commit `3dc6cf975`).  Items below are the original statement
+of the method.
 **Blocks:** `0010`, `0013`.
 **Upstream:** `a105b1924` (#33702), `0a069810e` (#33778), `db7654fe6` (#33786), `7dca4a8da` (#33380),
 `74e7f4465` (#33626).
@@ -245,16 +259,25 @@ build (pre-existing, left as prose only).  At HOP-9 the arm failed **4 of 9** fu
 first step prints `id0 budget=2048` (an arrival offset) and its tail splits 4/516, so a correctly-capped share is
 counted "uneven" (`WORKLOG.md` 261207.001, `TODO` #450).
 
-## Items that are NOT decisions (recorded here so they are not re-litigated)
+## D207 · the delivery's `--spec-draft-mtp-vocab` RETIRES in favour of upstream's `d2t` table
 
-* **`111f42974` (#33504), the short-conv `past_is_cell` fix** — an upstream *bug fix* the delivery needs
-  too (`TRAPS.md` T-60). Adopt; no decision. The delivery's `ggml-cuda-try-fuse.cu:3153` still has the
-  pre-fix form.
-* **`5b1ba66b5` (#32520), kv_rows in the vec FA kernel** — a *capability* on a path that stays **opt-in and
-  off** (`LLAMA_KV_ROWS_DISABLE=1`; a measured loss on RDNA at every shape, `INVARIANTS.md` r359, issue
-  #365). Add it, keep it off. Not a decision — but a re-measure is owed if anyone proposes turning it on.
-* **`713fee7fb` (#33382), graph-node budget for KV rotation** — the delivery has its own budget; count
-  upstream's rotation nodes inside it. Union, no decision.
-* **`fda623ac3` (#33448), Vega20 MMVQ→MMQ band row** — Vega20 is not in the delivery's served set
-  (`GGML_CUDA_DEVICE_ARCHES`), so the row is inert here. Add for consistency; it must not perturb the RDNA
-  rows.
+**Status:** DECIDED — the maintainer, 2026-12-07 (HOP-10).  The contributor who added the feature to the
+delivery also submitted it upstream, and upstream has now merged its own form (`04b24aa53`, #29143, carried at
+HOP-10 as `89d404910`); upstream's is the one that ships and the delivery's copy retires.
+**What retires:** `llama_context_params.mtp_draft_vocab`, `llama_context::mtp_draft`, `llama_mtp_draft_vocab` +
+`mtp_draft_vocab_get()` + the BPE-merge-order selector + its cache, `--spec-draft-mtp-vocab` /
+`LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB` and the `common_params` field, the four graph sites that scattered a row subset
+(qwen35, qwen35moe, qwen4exp, gemma4-assistant), `tests/test-mtp-draft-vocab.cpp`, and the generated docs.
+**What replaces it:** upstream's mechanism — a file that carries a `d2t` tensor has an ALREADY TRIMMED LM head,
+and qwen35/qwen35moe score it and scatter through that table.  No option, so nothing to tune or misconfigure.
+**Honest cost, measured:** no GGUF on this box carries a `d2t` tensor (checked with gguf-py: Qwen3.5-4B and
+Qwen3.6-35B-A3B are qwen35/qwen35moe with no d2t tensor and full 248320-row heads), so **the trim capability is
+inert here** after the retirement — reachable only on a file that ships the table, and not measurable on any file
+we hold.  That was accepted as the cost of shipping one implementation instead of two.
+**Why the two were not interchangeable:** the delivery's was a RUNTIME token-id cutoff over the full head
+(`--spec-draft-mtp-vocab N`, validated against BPE merge order, model-agnostic); upstream's is DATA-DRIVEN and
+needs the file to carry both the trimmed head and the table.  They are the same *scatter*, not the same *feature* —
+which is why the retirement is a decision and not a merge.
+**Owed to the HOP-11 re-cut:** the `FILE-SET-RETIREMENTS.tsv` rows (the CLI option, the env var, the test file) and
+the block-note/doc regeneration that goes with them.  A carry-chain fix also added a guard so the two can never
+mis-map (it is subsumed by this retirement, and its message stays in the history for the reasoning).
