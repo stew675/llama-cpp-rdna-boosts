@@ -17,6 +17,71 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+## 261206.017 (HOP-6 of the 261206 re-base) -- 17 more upstream commits carried and green on every arm but the FA matrix, where a T-6 drift in the delivery's OWN FA test surfaced 15 pre-existing `mask_heads>1` prefill failures; hop HELD OPEN for the maintainer
+
+**No delivery change: `patches/`, `release.json` and `rdna-boosts-all.patch` are untouched** (no re-cut; the
+checkpoint stays deferred to HOP-8).  One **delivery fix** rides the carry chain (`1f2a5241f`, test-only).
+Campaign record: [`wip/upstream-rebase-261206/`](wip/upstream-rebase-261206/) [`LEDGER.md`](wip/upstream-rebase-261206/LEDGER.md)
+HOP-6 row and the `work/hop-6/` logs.
+
+**The carry.** `800ae7e23..ee4671584`, 17 commits → carry tip `1f2a5241f`, tree **`09e08ab51`**.  Thirteen
+applied silently; four commits / seven hunks were resolved, **all union**:
+
+* `3fcb10c06` (#33190, **the BF16 `supports_op` gate** -- `TRAPS.md` T-65).  `ggml-cpu.cpp` keeps the
+  delivery's `KV_POOL` and `FLASH_ATTN_QSA` cases beside upstream's new input-type rules; `ggml-cuda.cu`
+  takes upstream's `Q must be F32` into the delivery's FA line and keeps `FLASH_ATTN_QSA` / `KV_POOL` /
+  `INDEXER_*`, while upstream's four `CROSS_ENTROPY`/`OPT_STEP_*` labels are dropped **there** because
+  upstream moved them into its new "every input F32" group earlier in the same switch (keeping them would
+  duplicate a case label).  **T-65 answered by evidence, not by assertion**: every op the commit narrows has
+  a kernel that already asserts the very type it now demands (`softmax.cu`, `sum.cu`, `argsort.cu`, `norm.cu`,
+  `pad.cu`), and the one BF16-capable kernel -- `RMS_NORM` -- stays permitted with `op->type == src0->type`.
+  The delivery's BF16 arithmetic lives in hc/MMB kernel *choices*, not in these ops.
+* `111f42974` (#33504, **the short conv when `past` is the state cell** -- `TRAPS.md` T-60, `TODO` #427).
+  `fusion.cu` is a modify/delete and stays deleted; the three hunks are ported by hand into
+  `ggml-cuda-try-fuse.cu` (`one_run`, `past_is_cell`, the loop's `continue`, `args.run = one_run ? Ts : 1;`).
+* `0df40737c` (#33519) `tests/test-llama-archs.cpp`: upstream's `bool pos_invariant` keeps upstream's
+  **position** and the delivery's `lazy_buf_size` follows it, with the delivery's positional caller naming the
+  slot (`/*pos_invariant =*/ false, lazy_buf_size`) -- the T-4 trap here is real, because a `size_t` binds to
+  a `bool` silently.
+* `c17655bce` (#33172, vulkan kv rows): upstream's `kv_active` zeroing **plus** the delivery's `any_mask`
+  branch in `flash_attn.comp`; `GATHER_KV` merged into the delivery's `stage_v` / direct-`coopMatLoad` guards
+  in `flash_attn_cm1.comp`, with the staging predicate joining upstream's `kv_active`/`v_col` requirement to
+  the delivery's dead-column rule (the gfx11 WMMA sign leak stays closed).
+
+**Verification.**  Guard **PASS** at the r443 counts (7 709 / 1 169 / 13 / 171 / 529, 0 LOST).  `T-3`: 56 of 69
+shared files identical, and **only 10 lines are missing in total across the 13 `DIFFERS`, every one named**
+(HOP-5's two `dst` re-expressions, `args.run` rewritten by #33504 itself, the `flash_attn_cm1.comp` union, the
+`pos_invariant` pair); `ggml-cuda.cu`'s apparent 38 are 21 unique texts of which 19 are the delivery's own
+moves, each verified present verbatim.  Build `all` ok; coherence **`1c5d32ac537d`**; prefill-logit KLD
+**0.000000** / **100.000 %**; `check-shlib-symbols` 16/16; `check-gpu-faults` clean.
+
+**#33504's oracle is a test case, not a census.**  `TODO` #427 named `GGML_CUDA_FUSE_TRACE` /
+`GGML_CUDA_CONV_DEBUG` as the observation, but **`ggml_cuda_try_fuse_short_conv` has no trace hook at all** and
+`GGML_CUDA_CONV_DEBUG` belongs to the GDN conv folds -- so that instrument does not exist.  What does exist is
+better: `test-backend-ops -o SHORT_CONV`, whose `test_short_conv` cases carry `fusion_test_nodes()` (the harness
+asserts the fusion RAN) **and** the new `in_place=1` "past read in place from the state cell" shapes.  It reads
+**82/82 per device**, so the fusion matches, the aliased kernel is arithmetically right, and a matcher that
+still declined would have failed the arm.
+
+**The finding that holds the hop open.**  The FA matrix reads **7739/7754** per device: 15 unique cases fail
+the CPU comparison (ERR 0.09-0.29 against a 5e-4 bar), and every one of them is a **prefill** shape with
+`mask_heads > 1` (`nb=35, permute=[0,2,1,3], mask_heads=2/8`; and `nh=1, nb=1024, mask_heads=4`), while **all
+150 decode-shaped `mask_heads` cases pass**.  It is **not a HOP-6 regression**; it is a pre-existing delivery
+defect that had never been reachable, because the delivery's `test_flash_attn_ext` had its own
+`derived`/`derived_hole`/`mask_hole` parameters inserted AHEAD of upstream's `q_head_padding`/`mask_heads`/
+`mask_padded` (block `0007`), so the multi-mask-head cases bound `mask_heads` into a `bool` slot and ran as one
+degenerate pair -- and that same drift made upstream's new `…, 0, 3` cases bind `3` to `derived`, leaving the Q
+head dim unpadded, which with #33172's new `q->nb[1] % 16 == 0` assert **aborts the whole FA matrix at graph
+build**.  Both halves are fixed by one test-only change: upstream's parameters keep their positions and the
+delivery's trio is **appended** (T-6), with the delivery's 41 positional call sites re-read one by one.  That
+is `1f2a5241f`, it is owed to block `0007` at the HOP-8 re-cut, and the defect it exposes is `TODO` **#448**.
+
+**Awaiting the maintainer**: (a) fix `#448` now (attribute the prefill kernel with
+`GGML_CUDA_FA_STAGE_PROBE=1`, then the mask-head indexing), (b) land the signature fix as it is and close the
+hop with #448 carried, or (c) re-scope.  Nothing is pushed to the fork; the delivery set is unchanged.
+
+---
+
 ## 261206.016 -- `TODO` #447 is RETRACTED the same day: RPC is upstream's code and the delivery does not extend it, so an RPC-coverage arm is not a delivery obligation
 
 **No delivery change, no gate owed** (records only).  Scope ruling, 2026-12-06.

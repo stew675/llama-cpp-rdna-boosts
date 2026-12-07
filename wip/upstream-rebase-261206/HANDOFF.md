@@ -7,10 +7,11 @@ file is stale — fix it before starting.
 
 ## 0. The one-line state
 
-**HOP-1 through HOP-5 are CLOSED: 66 of 169 commits carried, tree `4abad34d7`, every per-hop ladder green.
-HOP-6 (`800ae7e23..ee4671584`, 17 commits) is the next action — heavy: the BF16 `supports_op` reject (T-65),
-ggml internal-op churn, and the vulkan kv_rows work.  The checkpoint re-cut was DEFERRED to HOP-8
-(carry-only ruling, `WORKLOG.md` 261206.014), so `patches/` and `release.json` are still r443.**
+**HOP-1 through HOP-5 are CLOSED and HOP-6 is CARRIED + VERIFIED BUT HELD OPEN: 83 of 169 commits, tree
+`09e08ab51`, every arm green except the FA matrix (15 pre-existing `mask_heads>1` prefill failures, `TODO`
+#448, surfaced by this hop's test-signature fix).  THE NEXT ACTION IS A DECISION, not a hop: fix #448 now, or
+land the signature fix and close HOP-6 with #448 carried.**  The checkpoint re-cut stays deferred to HOP-8
+(carry-only ruling, `WORKLOG.md` 261206.014), so `patches/` and `release.json` are still r443.
 
 ---
 
@@ -22,16 +23,17 @@ ggml internal-op churn, and the vulkan kv_rows work.  The checkpoint re-cut was 
 | **delivery release** | **`v18-81a22ceb7-r443`** (amended 2026-12-06, **still untagged**), base `81a22ceb7`, tip **`90075cb0a`**, tree **`947a2145`** |
 | optional artifacts | `0100` unchanged; **`0101` re-cut** sha `0551cc12ae57…`, tree alone `88f28be5…`, cumulative `f036207f…` (`release.json.optional_tree`) |
 | **last closed hop** | **HOP-5** — 13 commits, the decision-model API refactor + the `mul_mat` scale-argument rename, 3 resolved commits |
-| **current hop** | **HOP-6** — **heavy**: the BF16 `supports_op` reject, ggml internal ops, vulkan kv_rows (`HOP-PLAN.md`) |
-| **HOP-6 range** | `800ae7e23..ee4671584` (17 commits, `HOP-PLAN.tsv` rows 67-83) |
-| **carry tip / tree** | **`4d5bd6759`** / **`4abad34d7e8f470fdd2ff3a5278cda53df83294b`** |
+| **hop in flight** | **HOP-6** — carried and verified, **HELD OPEN on `TODO` #448** (see §2a) |
+| **next hop after #448** | **HOP-7** — the checkpoint flag is an OPEN QUESTION (ask before cutting) |
+| **HOP-6 range** | `800ae7e23..ee4671584` (17 commits, `HOP-PLAN.tsv` rows 67-83) — **carried** |
+| **carry tip / tree** | **`1f2a5241f`** / **`09e08ab5159122b4d78195a35153b698d24a3168`** (the 17 upstream commits + one delivery test fix) |
 | **upstream snapshot** | `8e821c729` — **pinned** (re-check `git -C ~/llama.cpp rev-parse origin/master`; if it moved, do **not** chase it, T-42) |
-| **commits carried so far** | **66 of 169** |
+| **commits carried so far** | **83 of 169** |
 | **coherence reference** | 4B Q8_0, 3 GPU `-sm tensor`, `--seed 42 --temp 0`, no `-lv` → **`sha=1c5d32ac537d`** (identical on 1 GPU; 9B 1-GPU cross-arch = `aa6691ba9089` on gfx1201/gfx1100/gfx1151) — **no hop has moved either** |
 
 **Policy (the maintainer's direction, 2026-12-06): the gate ladder runs at the END OF EVERY HOP**
 (`PROCEDURE.md` §5.1, `DECISIONS.md` D204).  Every PASS is recorded against the TREE with
-`scripts/gate-evidence.sh record --tree <tree>`; `show --tree 4abad34d7` lists HOP-5's twelve rows.
+`scripts/gate-evidence.sh record --tree <tree>`; `show --tree 09e08ab51` lists HOP-6's six rows (one `REPORTED`).
 
 ---
 
@@ -43,54 +45,68 @@ ggml internal-op churn, and the vulkan kv_rows work.  The checkpoint re-cut was 
 cd ~/llama.cpp
 git status                                     # MUST be clean, and no CHERRY_PICK_HEAD / MERGE_HEAD
 git rev-parse --abbrev-ref HEAD                # must be rebase-261206/carry
-git rev-parse HEAD                             # must be 4d5bd6759
-git rev-parse HEAD^{tree}                      # must be 4abad34d7e8f470fdd2ff3a5278cda53df83294b
-git rev-parse rebase-261206/up                 # must be 800ae7e23 -> MOVE IT to ee4671584 for HOP-6
+git rev-parse HEAD                             # must be 1f2a5241f
+git rev-parse HEAD^{tree}                      # must be 09e08ab5159122b4d78195a35153b698d24a3168
+git rev-parse rebase-261206/up                 # must be ee4671584 (HOP-6's point; HOP-7's is 45b896262)
 git -C ~/llama.cpp rev-parse origin/master     # must still be 8e821c729 (T-42)
 ```
 
-`~/llama.cpp/build-rocm` is built from tree `4abad34d7` (`all`, ROCm 10.2.0-gfx120X).  `~/llama-scratch`
+`~/llama.cpp/build-rocm` is built from tree `09e08ab51` (`all`, ROCm 10.2.0-gfx120X).  `~/llama-scratch`
 is **untouched by this session**: clean at the cumulative optional tree `f036207f`, with
 `build-rocm-optional` and `build-rocm-fa12` built.
 
-### Step 1 — carry HOP-6 (17 commits, heavy)
+### Step 0a — THE DECISION THIS SESSION STOPPED ON (`TODO` #448)
+
+HOP-6's carry, guard, T-3, build, coherence, prefill KLD, `SHORT_CONV` (82/82), `check-shlib-symbols` and the
+fault check are **done and green**; the FA matrix reads **7739/7754** on every device and the hop is **not
+closed**.  The 15 failures are one class, and it is pre-existing:
+
+* `FLASH_ATTN_EXT` with **`mask_heads > 1`** fails in **prefill** shapes only — `nb=35, nr23=[4,2], kv=512,
+  mask_heads=2/8, permute=[0,2,1,3]` and `nh=1, nb=1024, mask_heads=4` — ERR 0.09-0.29 against a 5e-4 bar,
+  while **all 150 decode-shaped `mask_heads` cases pass**;
+* they had never run, because the delivery's `test_flash_attn_ext` had `derived`/`derived_hole`/`mask_hole`
+  inserted ahead of upstream's `q_head_padding`/`mask_heads`/`mask_padded` (block `0007`), so `mask_heads` bound
+  into a `bool` slot; the same drift made upstream's new `…, 0, 3` cases bind `3` to `derived`, and with
+  #33172's new `q->nb[1] % 16 == 0` assert that **aborts the FA matrix at graph build**;
+* one test-only change fixes both halves — upstream's parameters keep their positions, the delivery's trio is
+  **appended** (T-6), the 41 positional call sites re-read.  That is `1f2a5241f` on the carry chain, and it is
+  **owed to block `0007` at the HOP-8 re-cut**.
+
+**Ask the maintainer, then take one of three paths** (record which in `LEDGER.md` and `DECISIONS.md`):
+
+1. **fix #448 now** — `test-backend-ops -o FLASH_ATTN_EXT -p "mask_heads=[248]"` (15 FAIL / 150 PASS),
+   `GGML_CUDA_FA_STAGE_PROBE=1` on the `nb=35` case to name the kernel, then that kernel's mask-head indexing
+   (`mask->ne[2]` → `iq2`).  Suspects: the delivery's band/tile prefill rewrites and the "folded CM2 rows" case
+   path.  Fix needs the whole `mask_heads` set green, then re-run the hop's ladder from the FA arm;
+2. **close HOP-6 with #448 carried** — the hop's own work is verified and the defect is older than the hop;
+3. **re-scope** (e.g. file #448 against the model that would build a per-head mask, and leave the prefill arm
+   `REPORTED` for the rest of the climb as `gate-fused-probe-splits` already is).
+
+Nothing is pushed to the fork and the delivery set is unchanged, so any of the three is safe to take now.
+
+---
+
+### Step 1 — HOP-7 (19 commits) after the #448 call
 
 ```bash
 cd ~/llama.cpp
-git branch -f rebase-261206/up ee4671584
-~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/hop.sh 800ae7e23..ee4671584
+git branch -f rebase-261206/up 45b896262
+~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/hop.sh ee4671584..45b896262
 ```
 
-`HOP-PLAN.md` → *HOP-6* names the three that matter:
-
-* `3fcb10c06` (#33190) — **the BF16 `supports_op` reject (CPU, CUDA)**, `TRAPS.md` **T-65**.  The delivery
-  ships BF16 K/V **and** BF16 arithmetic across the FA and hc families, so a blanket reject removes delivery
-  paths from the graph and **no text arm sees it** (the failure mode is a path never taken).  The resolution is
-  upstream's reject as the *fallback* with the delivery's BF16 ops in the allow set, proved with
-  `test-backend-ops -o <op> -p type_a=bf16` in **`support`** mode plus `check-shlib-symbols.sh`.  Any delivery
-  BF16 op that cannot be proved supported is a **stop-and-ask**.
-* `111f42974` (#33504) — **the short-conv fusion when `past` is the state cell**, `TRAPS.md` **T-60**: it hits
-  the `fusion.cu` modify/delete again (the delivery moved that content to `ggml-cuda-try-fuse.cu`), and it is a
-  bug fix the delivery **needs** (the fusion never matched in decode).  The oracle is a **census**
-  (`GGML_CUDA_FUSE_TRACE` / `GGML_CUDA_CONV_DEBUG` must show the fold firing where it previously declined),
-  because a matcher change moves no hash (`test-logits-width-probe KV=q8_0 P=3584` and `>=4096`).  `TODO` #427
-  is the open handle and this is the hop it names.
-* `9b4a75c47` (#72, Amazon-FMR/Ergo) — 8 overlap files, arch tables (T-1 archetype).
-
-`c17655bce` (vulkan kv_rows) is a third backend: keep `LLAMA_KV_ROWS_DISABLE` semantics identical — and do
-**not** re-enable the rows form (`INVARIANTS.md` r359).
-
-> **Re-cuts are now: HOP-8 only, unless the maintainer says otherwise.**  HOP-4's *checkpoint* re-cut was
-> deferred by ruling (2026-12-06: carry-only; the required HOP-8 re-cut pays the set-level obligations once).
-> HOP-7 is flagged *checkpoint* in `HOP-PLAN.md` too — **ask before cutting it** rather than assuming the
-> plan's flag still stands.
+`HOP-PLAN.md` → *HOP-7* is **checkpoint**-flagged, and **that flag is an OPEN QUESTION, not a plan**: ask before
+cutting it (HOP-4's was deferred by ruling and HOP-8's is required anyway).  Its heavy items: `8c447d583`
+(**ggml internal ops** — append the delivery's enum values AFTER upstream's new block and re-read every
+positional initialiser, T-6), `c1d374661` (the backend half), `8c447d583`'s neighbours `ff37ac728` (flat 1D
+CONCAT — the PLE conv fold reads a CONCAT, `gate-ple-conv.sh`), `994cc45e3` (Inkling `depth_mix` float4 —
+`gate-inkling-decode.sh`), `a89559540` (view init after the buft max_size split — `gate-glu-inplace.sh`).
 
 ### Step 2 — the guard, then the T-3 proof (mandatory, every hop)
 
 ```bash
 cd ~/llama.cpp    # it shells out to git in the CWD
 ~/llama-cpp-rdna-boosts/wip/upstream-rebase-261206/tools/preserve.py \
-    --before 800ae7e23 4d5bd6759 --after ee4671584 rebase-261206/carry
+    --before ee4671584 1f2a5241f --after 45b896262 rebase-261206/carry
 ```
 
 Hold the r443 baseline: **7 709 / 1 169 / 13 / 171 / 529**, exit 0, 0 LOST, 0 RENAMED.  **A `LOST` is a STOP.**  After the re-cut the guard's `--after` point is the re-cut tree; the counts must still read the same.
@@ -114,23 +130,26 @@ stops the hop.
 `build/bin`), then the 4B 3-GPU arm hashed with `scripts/extract-generated.py`: it must read
 **`1c5d32ac537d`**, or `MOVED` plus the gate that sanctioned it.
 
-### Step 4 — HOP-6's own ladder (`PROCEDURE.md` §5.1)
+### Step 4 — the hop's own ladder (`PROCEDURE.md` §5.1)
 
 Always: coherence, `gate-prefill-logits.sh` (canonical point, **existing** base, never `--record`),
 `test-backend-ops -o FLASH_ATTN_EXT` (13 min; skip it **only** with the proof that no `ggml-cuda` file differs
 from the tree it last ran on), `check-gpu-faults.sh`, plus the gates `AGENTS.md` names for what the hop touched.
 
-**HOP-6's own arms, named in advance:**
+**HOP-7's own arms, named in advance:** a `ggml.h`/`ggml.c` internal-op commit needs every positional
+initialiser re-read (T-6) plus `gate-glu-inplace.sh` if `ggml_op_can_inplace` moves; `ff37ac728` (flat CONCAT) →
+`gate-ple-conv.sh`; `994cc45e3` (Inkling `depth_mix` float4) → `gate-inkling-decode.sh`, which is the gate that
+also wants `halo` for its census arms.
 
-* `3fcb10c06` → `test-backend-ops -o <every BF16 delivery op> -p type_a=bf16` in **`support`** mode (T-25: the
-  default mode is correctness), `check-shlib-symbols.sh`, and a BF16 K/V text arm (`KV=bf16` on
-  `test-logits-width-probe`); plus `scripts/check-offline-tests.sh` **only** if the hop changes a runtime policy
-  upstream's own tests assert on — remember it validates the release set, not a carry tree, so it is normally
-  **not owed** until the re-cut.
-* `111f42974` → the conv-fusion **census** on a decode shape (a matcher change is text-blind, T-10) and
-  `test-logits-width-probe` with `KV=q8_0` at `P=3584` and `>=4096`.
-* a `ggml.h`/`ggml.c` internal-op commit → re-read **every positional initialiser** (T-6) and run
-  `gate-glu-inplace.sh` if `ggml_op_can_inplace` is touched.
+**Two lessons from HOP-6, do not re-learn them:**
+
+* **A test-only "drift" is not a non-issue.**  A signature whose extra parameters were inserted *ahead* of
+  upstream's silently re-binds `bool`/`int64_t` arguments and can hide a real defect for months (HOP-6: 195
+  `mask_heads>1` FA cases were one degenerate pair).  When a resolution touches a test's signature, count the
+  call sites and re-read each one — `git grep` for the constructor and a 30-line python comma counter is enough.
+* **An upstream assert can abort a whole matrix at graph build** and it looks like a harness crash, not a test
+  failure.  `c17655bce` added `q->nb[1] % 16 == 0`; the abort appeared in `test_flash_attn_ext::build_graph`
+  and the first symptom was "`-o SHORT_CONV` aborted after 82 green cases".
 
 `gate-fused-probe-splits.sh` stays `REPORTED` (fixture ladder red for `TODO` #444) and needs `NGPU=3` here;
 run it only when the hop actually changes a probe decision.
@@ -258,6 +277,7 @@ it as an open question at the HOP-6 boundary, not a plan — ask before cutting 
 
 | what | when | where |
 |---|---|---|
+| `TODO` **#448** — **`mask_heads > 1` FA is wrong in PREFILL** (15 unique cases, ERR 0.09-0.29; every decode-shaped case passes). Pre-existing, surfaced at HOP-6 by the test-signature fix; blocks a green FA matrix until fixed or accepted | the HOP-6 decision (§2a) | `TODO.md` |
 | `TODO` **#444** — the `test-llama-archs` fixture abort (r414 LIFO class, second site); costs `gate-fused-probe-splits.sh` its fixture ladder, which is why that gate is recorded `REPORTED` | before any release that needs that gate green | `TODO.md` |
 | `TODO` **#446** — the mask-less many-query FA arm (upstream #32930) has a mechanism proof and a 4.4-4.6× op-level win but **no numeric arm** | before anything is claimed about that launch's arithmetic | `TODO.md` |
 | `TODO` **#445** — the qwen4exp PLE conv: op-level A/B of the folded kernel vs upstream's `im2col` form | a follow-up campaign (parked by D205) | `TODO.md` |
@@ -270,36 +290,34 @@ it as an open question at the HOP-6 boundary, not a plan — ask before cutting 
 
 ---
 
-## 6. State left behind (2026-12-06, end of the HOP-5 session)
+## 6. State left behind (2026-12-06, end of the HOP-6 session)
 
 | | |
 |---|---|
-| `~/llama.cpp` branch | `rebase-261206/carry` at **`4d5bd6759`** (tree `4abad34d7`), working tree **clean**, no cherry-pick / merge / `hop-range` |
-| `rebase-261206/up` | at **`800ae7e23`** — HOP-6's start; **move it to `ee4671584` before HOP-6** |
+| `~/llama.cpp` branch | `rebase-261206/carry` at **`1f2a5241f`** (tree `09e08ab51`), working tree **clean**, no cherry-pick / merge / `hop-range` |
+| `rebase-261206/up` | at **`ee4671584`** — HOP-6's end / HOP-7's start; **move it to `45b896262` for HOP-7** |
 | other branches | `r443-chain` (the r443 tip `90075cb0a`), `r443-src`, `r443-opt0100` (`8bdb9e58f`), `r443-opt0101` (`b348bfbfe`) |
-| build | `~/llama.cpp/build-rocm` = tree `4abad34d7` (`all`); `~/llama-scratch` untouched (optional tree `f036207f`) |
-| delivery repo | `release.json` = `v18-81a22ceb7-r443` (unchanged — no re-cut yet); this session's records are in the commit that carries this file |
-| hop logs | `work/hop-5/` — coherence (4B 3-GPU + 9B on both boxes), the prefill-KLD arm, the FA matrix, the three width probes, five op matrices, `gate-ckpt-reuse.log` + its `ckpt-reuse/` arm dirs |
-| remote boxes | `fingon`/`halo` back on **`rdna-boosts`** (r441, `e2abacd0e`), clean, each keeping `hop1..hop5-check` with **`build-rocm` built at this tree** (`4d5bd6759`) and `/tmp/hop5-carry.bundle`.  Nothing pushed to the fork |
-| `~/bin` | local-only repo (the FA pair default = the delivery's 7) |
+| build | `~/llama.cpp/build-rocm` = tree `09e08ab51` (`all`); `~/llama-scratch` untouched (optional tree `f036207f`) |
+| delivery repo | `release.json` = `v18-81a22ceb7-r443` (unchanged — no re-cut yet) |
+| hop logs | `work/hop-6/` — coherence, the prefill-KLD arm, `opmatrix-SHORT_CONV.log`, `fa-opmatrix.log` (the 15 FAILs), `h6-*` notes |
+| remote boxes | `fingon`/`halo` on **`rdna-boosts`** (r441, `e2abacd0e`), clean, each keeping `hop1..hop5-check` with **`build-rocm` built at the HOP-5 tree**; nothing pushed to the fork |
 
 **Traps this session paid for — do not re-pay them:**
 
-* **`git patch-id --stable` reads "different" for clean carries** when the delivery also edits the file.  Compare
-  `^[+-][^+-]` content (T-72) — and **the T-3 multiset still needs `90075cb0a`** as its delivery reference.
-* **A signature change in a `ggml-cuda` helper reaches delivery-only callers in `mmvq.cu` /
-  `ggml-cuda-try-fuse.cu` / `moe-expert-cache.cu`** — files upstream's commit never mentions (T-4).  Grep the
-  helper's name across `ggml/src/ggml-cuda/` before believing a clean carry.
-* **`fusion.cu` is still a modify/delete** (T-60) — port into `ggml-cuda-try-fuse.cu` / `ggml-cuda.cu`, keep the
-  deletion, and remember `git rm --cached` is what stages the deletion after git re-created the file.
-* **`gate-ckpt-reuse.sh` + `draft-mtp` on a DFlash2 GGUF fails at load** — use `SPEC_TYPE=draft-dflash2`.
-* **`gate-fused-probe-splits.sh` at `NGPU=1` OOMs** on Flash-Next IQ4_NL; its fixture ladder is red for `TODO`
-  #444 (`REPORTED`, never `PASS`).
-* **`gate-ple-conv.sh` takes `KEEPOUT=<dir>`**, not `--keep`.
-* **`~/bin/build-llama-rocm` writes `build-rocm/bin`** — `build/bin/llama-cli` does not exist.
-* **`test-backend-ops -o UNARY` matches nothing** — the unary ops are their own op names.
-* **A conflict hunk can contain a whole delivery block** beside upstream's one-line change (T-74).  Resolve into
-  a working file, run the delivery-`+` per-line presence check **before** `git add`.
+* **A signature that inserts its parameters ahead of upstream's silently re-binds positional arguments** and can
+  hide a real defect (HOP-6: `test_flash_attn_ext`'s `derived` trio vs upstream's `q_head_padding`/`mask_heads`;
+  `bool`↔`int64_t` convert without a warning).  Count the call sites; re-read each one.  `TODO` #448.
+* **An upstream assert can abort a matrix at graph build**, which reads as a harness crash: `c17655bce`'s
+  `q->nb[1] % 16 == 0` aborted `test_flash_attn_ext::build_graph` for the hsk=65 cases.
+* **`fusion.cu` stays a modify/delete** (T-60) — port into `ggml-cuda-try-fuse.cu`, keep the deletion, and
+  `git rm --cached` is what stages the deletion once git re-creates the file.
+* **A hunk that `git status` shows as `M` can still be missing** — `git diff --name-only` plus the per-line
+  delivery-`+` check is the instrument (T-74).
+* **`git patch-id --stable` reads "different" for clean carries**; **the T-3 multiset needs `90075cb0a`**.
+* **`gate-fused-probe-splits.sh` at `NGPU=1` OOMs**; its fixture ladder is red for `TODO` #444 (`REPORTED`).
+* **`~/bin/build-llama-rocm` writes `build-rocm/bin`**; `test-backend-ops -o UNARY` matches nothing.
+* **`ggml_cuda_try_fuse_short_conv` has NO trace hook** — `TODO` #427's named census does not exist; the oracle
+  is `test-backend-ops -o SHORT_CONV` (its cases carry `fusion_test_nodes()`, so a declining matcher fails).
 
 ---
 
@@ -315,4 +333,4 @@ it as an open question at the HOP-6 boundary, not a plan — ask before cutting 
 | 2026-12-06 | **HOP-3** | **13 commits carried, tree `07dd92378`.** 2 unions (`server-context.cpp`, `unary.cu`); guard PASS; ladder green — FA `7754/7754`, unary `281/281`, `gate-mmb-hc16` PASS on `halo`, cross-arch `aa6691ba9089`. Finding: **T-74** (a resolution dropped the HC16 block; the per-line check caught it). 44 of 169. |
 | 2026-12-06 | **HOP-4** | **9 commits carried, tree `2cce521b5`.** 3 unions (the AMD WMMA guard keeps `DKQ > 576` and takes upstream's `ncols2 == 1` relaxation; the mask-less many-query MMA branch; upstream's Pascal DP4A mmvq row appended). Guard PASS; ladder green; the dispatch's op-level A/B reads 4.39× (hs=72) and 4.60× (hs=40). `TODO` #446 owed. Re-cut deferred to HOP-8 by ruling. 53 of 169. |
 | 2026-12-06 | **HOP-5** | **13 commits carried, tree `4abad34d7`.** 3 resolved commits, **all union** (the decision-model API rename + the delivery's `nextn_from` beside it; the NVFP4 few-row `dst` argument through the delivery's MMQ block and `fusion.cu`'s deletion; the `GGML_CUDA_RESTRICT` move) and one **delivery-wins constant** (`RPC_PROTO_PATCH_VERSION` 12). Guard PASS at the r443 counts; §3.3 13/13 carried (11 content-identical, the 2 resolved differ); T-3 51/62 identical, all 11 graded at 0; coherence `1c5d32ac537d`; prefill KLD `0.000000`/`100 %`; FA `7754/7754`; **width probe `RS=0` maxdiff 0** at P=32/1024/4096 + the 256-cell boundary; MUL_MAT `2966/2966`, MUL_MAT_ID `1099/1099`, GET_ROWS `263/263`, XIELU/LEAKY_RELU green; `check-shlib-symbols` 16/16; `gate-ckpt-reuse` PASS with a DFlash2 draft; cross-arch `aa6691ba9089`; faults clean. Findings: the NVFP4 rows are unreachable on gfx1201 (recorded); **#447 (an RPC-coverage arm) was issued and retracted the same day** — RPC is upstream's code verbatim and the delivery diverges only in `RPC_PROTO_PATCH_VERSION`, so its coverage is not a delivery obligation (`WORKLOG.md` 261206.016). 66 of 169. |
-| — | **HOP-6** | ← **this session starts here** (`800ae7e23..ee4671584`, 17 commits, **heavy**) |
+| 2026-12-06 | **HOP-6** | **17 commits carried, tree `09e08ab51`** — 4 commits / 7 hunks resolved, **all union** (the BF16 `supports_op` gate with the delivery's `KV_POOL`/`QSA`/`INDEXER` cases kept and its `CROSS_ENTROPY` labels moved by upstream into the F32 group; the `fusion.cu` modify/delete ported into `ggml-cuda-try-fuse.cu`; `pos_invariant` appended after the delivery's `lazy_buf_size` with the caller naming the slot; the two vulkan kv-rows shaders unioned with the delivery's `any_mask`/dead-column rules). Guard PASS at the r443 counts; T-3 56/69 identical with 10 named re-expressions; coherence `1c5d32ac537d`; prefill KLD `0.000000`/`100 %`; `SHORT_CONV` **82/82** (the `in_place=1` cases are #33504's oracle); shlib 16/16; faults clean. **FA matrix 7739/7754 → the hop is HELD OPEN**: one test-only fix (`1f2a5241f`) restores upstream's parameter positions and surfaces a pre-existing `mask_heads>1` prefill defect, `TODO` #448. 83 of 169. |

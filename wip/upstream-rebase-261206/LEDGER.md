@@ -19,7 +19,7 @@ hop was not a structural stop) / `set==carry` / a defect reference. `gates` = th
 | **HOP-3** | `8f24c2288..6d0716cff` | 13 | `07dd92378` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | per-hop ladder **green** (`gate-fused-probe-splits` REPORTED, fixtures = `TODO` #444); `gate-mmb-hc16` on halo | **DONE** 2026-12-06 |
 | **HOP-4** | `6d0716cff..92f76e5c5` | 9 | `2cce521b5` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | **deferred by the maintainer's ruling (2026-12-06): carry-only, the re-cut moves to HOP-8** | the maskless-MMA dispatch: op-level A/B **4.4-4.6x**, census, FA matrix, cross-arch; `TODO` #446 owes the numeric arm | **DONE** 2026-12-06 |
 | **HOP-5** | `92f76e5c5..800ae7e23` | 13 | `4abad34d7` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | per-hop ladder **green** (12 PASS rows on the tree); the NVFP4 few-row rows are **unreachable on gfx1201**, proved by a width probe at maxdiff 0; #447 issued then RETRACTED (RPC is upstream's code) | **DONE** 2026-12-06 |
-| HOP-6 | `800ae7e23..ee4671584` | 17 | | | | | – | BF16 `supports_op` proofs, `check-shlib-symbols`, `gate-glu-inplace` | open |
+| **HOP-6** | `800ae7e23..ee4671584` | 17 (+1 delivery fix `1f2a5241f`) | `09e08ab51` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | carried + guard + coherence + prefill KLD + SHORT_CONV 82/82 + shlib + faults **GREEN**; FA matrix **REPORTED 7739/7754**: 15 pre-existing `mask_heads>1` prefill failures surfaced by the test-signature fix (`TODO` #448) | **HELD OPEN — finding reported, awaiting the maintainer's call** |
 | HOP-7 | `ee4671584..45b896262` | 19 | | | | | checkpoint | `gate-inkling-decode`, `gate-ple-conv`, `gate-glu-inplace` | open |
 | HOP-8 | `45b896262..c59af87cb` | 11 | | | | | **REQUIRED** | Qwen4-35B-A3B text, `check-rung-file-sets` | open |
 | HOP-9 | `c59af87cb..230c2d5d6` | 24 | | | | | – | `check-offline-tests` (batch-limit arm) | open |
@@ -412,6 +412,39 @@ because `unary.cu` was not touched by this hop.
 
 ---
 
+## HOP-6 — 17 commits carried; the BF16 `supports_op` gate, the short-conv `past_is_cell` fix, and a T-6 drift in the delivery's own FA test surfaced by it (HOP HELD OPEN)
+
+| item | value |
+|---|---|
+| range | `800ae7e23..ee4671584` (17 commits, `HOP-PLAN.tsv` rows 67-83) |
+| carry tip / tree | **`1f2a5241f`** / **`09e08ab5159122b4d78195a35153b698d24a3168`** (the 17 upstream commits are `f6a3bea73`'s ancestry; `1f2a5241f` is this hop's one DELIVERY fix, below) |
+| commits applied silently | 13 of 17 (`51b2562cd`, `483cab3dd`, `01d577473`, `eaa71ea09`, `9b4a75c47`, `89a6a4704`, `1f9533150`, `55070e612`, `9ec9e1a60`, `b32429dd5`, `08cd108a1`, `18264f8ee`, `ee4671584`) |
+| conflicts resolved | 4 commits, 7 hunks, **all union — no decision**: (1) `3fcb10c06` #33190 (**the BF16 `supports_op` gate, `TRAPS.md` T-65**) `ggml-cpu.cpp`: the delivery's `KV_POOL` + `FLASH_ATTN_QSA` cases kept, upstream's BF16/F32 input rules appended to the same switch; `ggml-cuda.cu`: upstream's `Q must be F32` condition taken into the delivery's FA line, and the delivery's `FLASH_ATTN_QSA` / `KV_POOL` / `INDEXER_*` cases kept — upstream's four `CROSS_ENTROPY`/`OPT_STEP_*` labels were **dropped there** because upstream moved them into its new "every input F32" group earlier in the same switch (keeping them would duplicate a case label). (2) `111f42974` #33504 (`TRAPS.md` **T-60**, `TODO` #427) `fusion.cu` modify/delete: the file **stays deleted**; the three hunks are ported by hand into `ggml-cuda-try-fuse.cu` (`one_run`, `past_is_cell`, the loop's `continue`, `args.run = one_run ? Ts : 1;`) — `kw`/`ch_s`/`seq_s` are in scope there. (3) `0df40737c` #33519 `tests/test-llama-archs.cpp`: upstream's `bool pos_invariant` keeps upstream's POSITION (8th) and the delivery's `lazy_buf_size` follows (9th); the delivery's positional caller in `get_model_and_ctx` now names the slot explicitly (`/*pos_invariant =*/ false, lazy_buf_size`) — **the T-4 trap this hunk carries, since a `size_t` binds to a `bool` silently**. (4) `c17655bce` #33172 (vulkan kv rows) `flash_attn.comp`: upstream's `Vf = kv_active ? Vf : 0` **plus** the delivery's `any_mask` accumulate branch; `flash_attn_cm1.comp`: `GATHER_KV` merged into the delivery's `stage_v` and direct-`coopMatLoad` guards, and the staging predicate rewritten as `kv_active && col_live[row] != 0 && v_col < HSV && (!KV_bounds_check || v_row < KV)` — upstream's `kv_active`/`v_col` requirement **and** the delivery's dead-column rule, so the gfx11 WMMA sign leak (issue #431's class) stays closed |
+| the T-65 check (BF16) | **no delivery path is disabled, and that is shown rather than asserted**: every op the commit narrows has a kernel that already asserts the type it now demands (`softmax.cu:540`, `sum.cu:28`, `argsort.cu:281`, `norm.cu:1092/1151/1391`, `pad.cu:87`), and `RMS_NORM` — the one BF16-capable kernel (`norm.cu:1366`) — stays permitted with `op->type == src0->type`, which is what upstream kept.  The delivery's BF16 arithmetic lives in the hc/MMB kernel *choices*, not in these ops, and `HC_MIX`/`HC_COMBINE` are untouched.  FA keeps its BF16 K/V (`src[1]`/`src[2]`); the new rule constrains `src[0]` (Q), which is F32 in every delivery graph |
+| the delivery fix `1f2a5241f` | **`test_flash_attn_ext`'s parameter order.** The delivery inserted `derived`/`derived_hole`/`mask_hole` AHEAD of upstream's `q_head_padding`/`mask_heads`/`mask_padded` (block `0007`); every call site is positional and `bool`↔`int64_t` convert silently, so it cost two things at once: upstream's new `…, 0, 3` cases (#33172) bound `3` to `derived` and left the Q head dim unpadded, which with #33172's new `q->nb[1] % 16 == 0` assert **aborts the entire FA matrix at graph build** (measured: `-o SHORT_CONV` completed its own 82 cases and then aborted in `test_flash_attn_ext::build_graph`); and the delivery's `0, mh` multi-mask-head cases bound to `derived`/`derived_hole`, so 195 `mask_heads>1` cases ran as one degenerate pair.  Upstream's parameters now keep **their** positions and the delivery's trio is **appended** (T-6: never shift an existing value); the delivery's call sites were moved one by one (41 sites >17 args, every one re-read) |
+| `T-3` / per-line | **56 of 69 shared files identical**; the 13 `DIFFERS` are graded by delivery-side (`<`) line count and **only 10 lines are missing in total, every one accounted by name**: `ggml-cuda.cu` 2 (HOP-5's `dst`-argument re-expressions), `ggml-cuda-try-fuse.cu` 1 (`args.run` rewritten by #33504 itself), `flash_attn_cm1.comp` 5 (the union above), `tests/test-llama-archs.cpp` 2 (`pos_invariant`), plus the three carried-from-earlier DIFFERS (`ggml-rpc.h`, `fattn.cu`, `fattn-mma-f16.cuh`, `fusion.cu`, `mmvq.cu`, `unary.cu`, `llama-arch.cpp`, `llama-kv-cache.cpp`, `qwen4exp.cpp`, `server-context.cpp`) whose entries are upstream's own lines.  `ggml-cuda.cu`'s 38 "missing" lines under a naive `comm` are **21 unique texts, 19 of them moves** (`+X` and `-X` of the same line in the delivery's diff) and each verified present verbatim in the tree |
+| guard | **PASS**, exit 0: 7 709 / 1 169 / 13 / 171 / 529, 0 LOST, 0 RENAMED |
+| build | `~/bin/build-llama-rocm` (`all`) — **ok** |
+| coherence | **`1c5d32ac537d`** == HOP-5 |
+| re-cut | **–** (not a structural stop) |
+| **status** | **HELD OPEN**: the hop's own work is carried and verified, but the test-signature fix surfaced a **pre-existing delivery defect** (15 `mask_heads>1` prefill FA cases) that is `TODO` #448 and is the maintainer's call (fix now / land + TODO / re-scope).  Nothing here is a HOP-6 regression |
+| owed | `TODO` **#448** — the `mask_heads>1` FA prefill defect |
+| decided | none new |
+
+### The hop's ladder — recorded against tree `09e08ab51`
+
+| # | arm | verdict | evidence |
+|---|---|---|---|
+| 1 | `validate-set.sh` | **not owed** (no re-cut) | – |
+| 2 | coherence | **PASS** | `work/hop-6/coherence-4b-3gpu.log` → `1c5d32ac537d` |
+| 3 | `gate-prefill-logits.sh` (existing base) | **PASS** | `work/hop-6/prefill-logits-canonical.log` → `0.000000` / `100.000 %` |
+| 4 | **`test-backend-ops -o SHORT_CONV`** (#33504's oracle) | **PASS** | `work/hop-6/opmatrix-SHORT_CONV.log` → **82/82** per ROCm backend, including the new `in_place=1` "past read in place from the state cell" cases.  These cases carry `fusion_test_nodes()`, so a matcher that still declined would fail the arm — **the census `TODO` #427 asked for does not exist in the matcher** (no trace hook in `ggml_cuda_try_fuse_short_conv`), and `GGML_CUDA_CONV_DEBUG` belongs to the GDN conv folds; the fusion-asserting test case is the oracle that does exist, and it is a stronger one |
+| 5 | `test-backend-ops -o FLASH_ATTN_EXT` | **REPORTED** (15 pre-existing failures) | `work/hop-6/fa-opmatrix.log` → 7739/7754 per backend; see `TODO` #448 |
+| 6 | `check-shlib-symbols.sh` (the supports_op narrowing + the conv fusion) | **PASS** | 16 libraries, every symbol resolves |
+| 7 | `check-gpu-faults.sh` | **PASS** | every hop-6 log + the kernel journal clean |
+| 8 | cross-arch text / `gate-inkling-decode.sh` on `halo` | **not run — the hop is held open** | they belong to the closing pass once #448 is decided (the conv fusion is Inkling's, and `gate-inkling-decode.sh` covers the Inkling decode fusions on `halo`) |
+
+---
 ## Hop row template
 
 ```markdown
