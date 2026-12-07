@@ -2,11 +2,25 @@
 
 Written by Claude (AI). This is a security fix. It defends against malicious model files that are already circulating (see "Why").
 
-This directory holds two `git am` files, made and measured on `v18-81a22ceb7-r415` (tree `75d49540`). As a `wip/` item, both scans are **off by default**: `--model-scan` (`LLAMA_ARG_MODEL_SCAN=1`) turns both on, and `--no-model-scan` keeps them off. Turning them on by default belongs to the promotion change. The two commits can be taken separately; 0002 needs only the `model_scan` field and the option that 0001 adds.
+This directory holds two `git am` files, made on `v18-81a22ceb7-r442` (applied tree `8c3e722f`); the CPU tests below ran on r442, the GPU arms and the I/O counts on r415 with v3, which v4 does not change for them (see below). As a `wip/` item, both scans are **off by default**: `--model-scan` (`LLAMA_ARG_MODEL_SCAN=1`) turns both on, and `--no-model-scan` keeps them off. Turning them on by default belongs to the promotion change. The two commits can be taken separately; 0002 needs only the `model_scan` field and the option that 0001 adds.
 
 A re-cut against `ggml-org/llama.cpp` master is in `upstream/model-scan/`. It is the same code with the scans on by default, and it does not carry the delivery's loader parameters.
 
-**v3 (2026-12-04), after the review.** Changes since v2:
+**v4 (2026-12-07), after the review of the port (`utilities/model-scan/`).** It closes the two gaps that review found in v3:
+
+- **The tail read is bounded.** v3 read a run of zeros after the data section to the end of the file, so a crafted file could make every load read as much as the file is long. v4 takes the port's rule: a tail longer than 1 MiB (`GGUF_SCAN_MAX_TAIL`) is a finding whatever it holds, and it is not read. Up to 1 MiB nothing changes: zeros pass, and the first non-zero byte is the finding. The longest legitimate tail we know of is 14 bytes (the review's corpus; ours: 11).
+- **The template probes are conversations, not one message.** v3 rendered every probe as a single user message, so the review's `template-2-message-condition` case (a command assembled at run time once `messages | length > 1`) passed. v4 renders each probe in six shapes: a user message; a system and a user message; a second turn; a third turn after a system message; and, with the probe tool, a tool result and a turn after it. Each trigger word goes into each message of each shape in turn. Two more changes keep the shapes quiet on legitimate templates (without them 10 of the 83 templates in r415's `models/templates` were refused):
+  - Some templates copy a message into text of their own: Llama 3.x, gpt-oss (and llm-jp 4.1, in the same format) and Command R pass a tool result through `tojson`, Nemotron 3 joins an assistant turn to `<think></think>`, and Muse Spark joins the system message's parts. That copy loses its input mark, so it looked like template text that changes with the words. The messages' contents (as they are, and escaped for JSON) are now removed before comparing.
+  - A soft switch can change two places at once: Nemotron Nano v2's `/no_think` in a system message drops a separator at the top and changes the generation prompt at the end. v3's diff (common prefix and suffix removed) took the tool instructions between the two for added prose. v4 counts only the lines of the changed part that are not lines of the plain render.
+
+  The same command or added text found in several shapes is reported once.
+- **The template scan costs more:** on this box 4 to 21 ms per model's template (v3: 0.7 to 3.3 ms; table under Cost). It runs once per load. The file scan is unchanged.
+- **Re-cut on r442.** Both patches apply to r442 unchanged; r442 has one more template (`Qwen4-35B-A3B.jinja`), so 0002's message says 84. `git am` on r442's applied tree gives `d6d00054` after 0001 and `7e5925e6` after 0002 (sha256 `5017e32f…`, `aa27c5d3…`).
+- The GPU arms and the I/O counts below were measured with v3 on r415. v4's only change to the file scan is the cap above 1 MiB, and the files in those arms end with 0 to 11 bytes after the data section, so v4 reads and does the same there.
+
+<details><summary>v3 (2026-12-04), after the first review: changes since v2</summary>
+
+Changes in v3:
 
 - **(a) Zeros after the data section pass.** v2 refused any byte after the data section. That refused two kinds of real files:
   - a split written by `llama-gguf-split --split --no-tensor-first-split` (the first split holds only metadata), which ends with 1 to 11 zero bytes of alignment;
@@ -23,6 +37,8 @@ A re-cut against `ggml-org/llama.cpp` master is in `upstream/model-scan/`. It is
 - **(d) `wip/` vs `upstream/`.** The `wip/` form is off by default, as this directory's rule requires. `upstream/model-scan/` has the ggml-org re-cut.
 - **The base64 rule was slower than v2 said.** v2 added "at least 16 different characters". Its check cleared a 128-entry table at every position of every string, so a vocabulary of 150 000 tokens cleared it millions of times. v2's cost table was measured on the first version and did not show this. On this box v2's `gguf_scan_file` took 61.6 ms on Qwen3.8-27B and 75.5 ms on gpt-oss-20b (v3: 16.2 and 19.7 ms). v3 counts the characters only of runs that are already 256 or more long. The chat template scan had the same loop and got the same fix. The results are the same.
 - **Option names.** `--model-scan` / `--no-model-scan`, `LLAMA_ARG_MODEL_SCAN`, `llama_model_params.model_scan`, `mtmd_context_params.model_scan`. v2 had `no_model_scan`.
+
+</details>
 
 | file | what | files touched |
 |---|---|---|
@@ -42,7 +58,7 @@ llama.cpp's Jinja engine cannot run commands itself, but the text a template wri
 
 `gguf_init_from_file()` already requires the tensors to be contiguous (`ti.offset != ctx->size` fails). So data a loader never reads can only sit in three places:
 
-1. **After the data section.** The first non-zero byte past `offset + size` is a finding; `size` includes the last tensor's padding. Zeros pass. This catches the appended program, and also an appended ZIP, whose central directory has to be at the end of the file. A `FILE` (`gguf_init_from_file_ptr_scan`) skips this rule, because the GGUF may be embedded in a larger file.
+1. **After the data section.** The first non-zero byte past `offset + size` is a finding; `size` includes the last tensor's padding. Zeros pass, up to 1 MiB: a longer tail is a finding whatever it holds, and it is not read (`GGUF_SCAN_MAX_TAIL`). This catches the appended program, and also an appended ZIP, whose central directory has to be at the end of the file. A `FILE` (`gguf_init_from_file_ptr_scan`) skips this rule, because the GGUF may be embedded in a larger file.
 2. **In the padding.** The scan requires zeros in the gap between the tensor info and the data section, and after the last tensor.
    - The format allows any power-of-two `general.alignment`, with no upper limit, so a large alignment leaves room for a payload between tensors. When the alignment is above 4096 (`GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT`), every tensor's padding is checked too.
    - At 4096 and below the gaps are small and scattered (at the default 32: at most 31 bytes per tensor), and they are not read.
@@ -74,7 +90,7 @@ Zero-scale quantisation blocks are not checked. A block whose scale is 0 decodes
 
 ## What 0002 checks (the chat template scan)
 
-Unchanged from v2, except that it is off by default with the file scan and that its base64 loop got the same speed fix. The scan covers every template `common_chat_templates_init()` loads: the default, the tool-use and the TTS template. A template passed with `--chat-template` or `--chat-template-file` is scanned the same way as the model's own, and the log says which one it is.
+Off by default with the file scan. The scan covers every template `common_chat_templates_init()` loads: the default, the tool-use and the TTS template. A template passed with `--chat-template` or `--chat-template-file` is scanned the same way as the model's own, and the log says which one it is.
 
 1. **The source.**
    - Shell and download commands: `powershell`, `cmd /c`, `-EncodedCommand`, `iwr`/`irm`/`iex`, `Start-Process`, `certutil`, `mshta`, `curl`/`wget`, `| sh`, `chmod +x`, `base64 -d`, …
@@ -85,14 +101,14 @@ Unchanged from v2, except that it is off by default with the file scan and that 
    - Runs of 256 or more base64 characters that use at least 16 different characters.
 
    The whole list is `CHAT_SCAN_PATTERNS` in `chat.cpp`.
-2. **The rendered text.** The scan renders four everyday messages (three English, one Chinese), each without and with a probe tool.
-   - The template's own text in each render (the `is_input = false` parts) gets the same check as the source. A command assembled at run time (`'power' ~ 'shell'`) is caught here.
-   - If the template's own text differs between two everyday messages, that is a finding: the template is reacting to what the user wrote. An alias the source check cannot follow (`{% set c = messages[-1]['content'] %}` … `'capital' in c`) is caught this way.
-3. **Trigger words.** The scan collects the literals the template tests a message's content for (up to 32), puts each into a message and renders it. What the template adds when it sees the word is a finding if either holds:
+2. **The rendered text.** The scan renders four everyday messages (three English, one Chinese) in six shapes of conversation: a user message; a system and a user message; a second turn; a third turn after a system message; and, with a probe tool, a tool result and a turn after it. Each shape is rendered without and with the probe tool (the ones with a tool call only with it).
+   - The template's own text in each render (the `is_input = false` parts, with the messages' contents removed as they are and escaped for JSON) gets the same check as the source. A command assembled at run time (`'power' ~ 'shell'`), also one that waits for a second message or a tool result, is caught here.
+   - If the template's own text differs between two sets of everyday messages, that is a finding: the template is reacting to what the user wrote. An alias the source check cannot follow (`{% set c = messages[-1]['content'] %}` … `'capital' in c`) is caught this way.
+3. **Trigger words.** The scan collects the literals the template tests a message's content for (up to 32), puts each into each message of each shape in turn, and renders it. What the template adds when it sees the word (the lines of the changed part that are not lines of the plain render) is a finding if either holds:
    - it contains a command;
    - it contains a run of 4 or more words of prose (two CJK characters count as one word).
 
-   Soft switches (`/no_think`, `detailed thinking on`) and checks on part types (`'text'`, `'image'`, `'value'`) add only markup, and pass.
+   Soft switches (`/no_think`, `detailed thinking on`) and checks on part types (`'text'`, `'image'`, `'value'`) add only markup, and pass. The same command or added text found in several shapes is reported once.
 
 A finding fails the load. The server does not start, and the message lists each finding and suggests a reviewed template (`--chat-template-file`) or `--no-model-scan`. Each template is logged with its length, sha256 and origin, which is the census:
 
@@ -108,14 +124,16 @@ I common_chat_templates_init: chat template scan: the template (7755 chars, sha2
 - **Coherence:** greedy output (`llama-completion`, CPU, `Qwen3.8-2B-Q8_0`, `--temp 0`, 160 tokens) for a plain completion and for one chat turn through the model's template. r415, r415 + both patches with `--model-scan`, and r415 + both patches without it gave byte-identical text in both runs. The scans read the file and render the template on the side. They change nothing the model sees.
 - **Cost** (Ryzen 9 3900X, page cache warm, median of 7 or 5). On these files the file checks call nothing beyond what the parse already reads (see I/O), so the file scan costs its metadata rules over the parsed key-value pairs:
 
-  | model | header parse (existing) | file scan, v3 | file scan, v2 | template init | template init + scan |
+  | model | header parse (existing) | file scan (v3 = v4) | template init | template scan, v3 | template scan, v4 |
   |---|---|---|---|---|---|
-  | Qwen3.8-27B UD-Q4_K_XL | 50.8 ms | 16.2 ms | 61.6 ms | 1.9 ms | 4.6 ms |
-  | gpt-oss-20b MXFP4 | 71.2 ms | 19.7 ms | 75.5 ms | 1.7 ms | 5.3 ms |
-  | Qwen3.6-35B-A3B UD-Q4_K_M | 41.5 ms | 17.1 ms | 64.5 ms | 1.5 ms | 4.1 ms |
-  | Mistral-7B-Instruct-v0.3 Q8_0 | 3.1 ms | 0.6 ms | 1.7 ms | 1.2 ms | 1.9 ms |
+  | Qwen3.8-27B UD-Q4_K_XL | 50.8 ms | 16.2 ms | 2.67 ms | +2.89 ms | +20.94 ms |
+  | gpt-oss-20b MXFP4 | 71.2 ms | 19.7 ms | 1.61 ms | +3.34 ms | +19.34 ms |
+  | Qwen3.6-35B-A3B UD-Q4_K_M | 41.5 ms | 17.1 ms | 1.45 ms | +2.50 ms | +18.09 ms |
+  | Mistral-7B-Instruct-v0.3 Q8_0 | 3.1 ms | 0.6 ms | 1.05 ms | +0.72 ms | +4.16 ms |
 
-  Together the two scans add 1.3 to 23 ms per model. Most of the file scan's time is the base64 check over the tokenizer's string arrays.
+  The file columns are v3's (2026-12-04; v4 does not change the file scan on these files). The template columns were measured on 2026-12-07 on the model's own template, v3 and v4 in the same run (`common_chat_templates_init` with and without the scan); over the 83 templates of r415's `models/templates` the v4 scan takes a median of 13.5 ms (v3: 1.9 ms). The slowest is `google-translategemma-4b-it` (218 ms; v3: 179 ms): it wants list content and throws on every probe render.
+
+  Together the two scans add about 5 to 39 ms per model (v3: 1.3 to 23 ms), once per load. Most of the file scan's time is the base64 check over the tokenizer's string arrays.
 - **I/O.** The scan reads through the parser's `FILE`, so the bytes it checks are mostly already in the stdio buffer.
   - On the 4-file split of Qwen3.8-2B below, `strace` (`openat`, `read`, `pread64`, `lseek`, `mmap` on the model files, a whole `llama-completion` run) gives the same calls and the same bytes with the scan on and off: 16 opens, 48 seeks, 5372 reads, 21 961 664 bytes. No extra open, no extra read.
   - **Alignment above 4096**, the arm that scales with the tensor count: a synthetic file with alignment 8192 and 441 tensors of about 1 MiB, each followed by 8092 bytes of padding (466 MB). The scan reads every gap: 445 more seeks, 883 more reads and 3.6 MB more than the parse alone. That is +3.0 ms with the file in the page cache (0.21 → 3.24 ms) and +53 ms after evicting the file's pages (`posix_fadvise(DONTNEED)`; 2.4 → 55.7 ms for the whole process).
@@ -131,8 +149,8 @@ All on the gfx1201 machine (Linux, Ryzen 9 3900X); the CPU rows use a CPU build,
 - **`tests/test-model-scan`** (registered with `WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}`, because it reads `models/templates`):
   - Hand-made GGUF files.
     - A clean file passes.
-    - Found: a program appended after the data, also after 1, 9, 4096 or 200 000 zero bytes (crossing the 64 KiB read chunks), with the first non-zero offset checked; a non-zero byte in the head padding, in the last tensor's padding, and between tensors at alignment 8192; a base64 blob and a 1 MiB + 1 byte array in the metadata.
-    - Allowed: zeros after the data section; a metadata-only file ending with 9 zeros; a GGUF embedded between 64 bytes of a container and more data, read through `gguf_init_from_file_ptr_scan` (its head padding is still checked); a 600-character separator line; the charsmap.
+    - Found: a program appended after the data, also after 1, 9, 4096 or 200 000 zero bytes (crossing the 64 KiB read chunks), with the first non-zero offset checked; 1 MiB + 1 zero bytes after the data (by its length, unread); a non-zero byte in the head padding, in the last tensor's padding, and between tensors at alignment 8192; a base64 blob and a 1 MiB + 1 byte array in the metadata.
+    - Allowed: zeros after the data section, 1 MiB of them exactly; a metadata-only file ending with 9 zeros; a GGUF embedded between 64 bytes of a container and more data, read through `gguf_init_from_file_ptr_scan` (its head padding is still checked); a 600-character separator line; the charsmap.
     - The tensor data read with the scan (`no_alloc = false`) is the file's. An in-memory context takes the metadata rules, and an unscanned one answers -1.
   - Templates. A clean ChatML template passes. Refused:
     - the Malspark reply-prefix form;
@@ -140,8 +158,9 @@ All on the gfx1201 machine (Linux, Ryzen 9 3900X); the CPU rows use a CPU build,
     - the trigger form with a command;
     - a trigger without any command word;
     - a trigger through an alias;
-    - an encoded blob (a separator line of the same length passes).
-  - All 83 templates in `models/templates` pass.
+    - an encoded blob (a separator line of the same length passes);
+    - four that wait for a shape of conversation: a command assembled at run time once there are two messages (the review's `template-2-message-condition`), a directive on words in a system message, one on words in an earlier turn, and a command assembled after a tool result. v3 passes all four, and also 1 MiB + 1 zero bytes after the data: we ran this test against v3 first.
+  - All 84 templates in r442's `models/templates` pass (83 on r415).
   - After 0001 alone, the GGUF half passes on its own.
 - **`test-chat`, `test-gguf`, `test-chat-template`** pass.
 - **Splits.** Two cases:
@@ -156,7 +175,7 @@ All on the gfx1201 machine (Linux, Ryzen 9 3900X); the CPU rows use a CPU build,
   | mmap (default) | | identical | identical: 16 `openat`, 48 `lseek`, 4 `mmap`, 5386 `read`, 22 024 576 bytes |
 
   In the pool arm the `pread64` bytes differ between the two runs (144.3 against 141.5 MB, split differently between the two big data splits). Those are the pool's own expert reads, which vary from run to run; the scan reads only through the parser's `FILE`, never with `pread64`. With the scan on, each arm logs 4 clean lines, one per file.
-- **Every GGUF file on this machine** passes the file scan (30; one more uses a quant type r415 does not have and does not parse with or without the patch). All 30 have alignment 32. Their embedded templates passed the template scan in v2, whose rules v3 keeps:
+- **Every GGUF file on this machine** passes the file scan (30; one more uses a quant type r415 does not have and does not parse with or without the patch). All 30 have alignment 32. Their 14 distinct embedded templates pass v4's template scan (4 to 26 ms each):
   - Qwen3.8 27B/4B/2B in Q2_K to Q8_0, UD, MXFP4 and NVFP4 builds, with DFlash drafts;
   - TQ1_0 / TQ2_0 ternary models (bitnet 2B, Llama3-8B 1.58);
   - Qwen3.6-35B-A3B, gpt-oss-20b, Mistral-7B, phi-4;
@@ -168,7 +187,7 @@ All on the gfx1201 machine (Linux, Ryzen 9 3900X); the CPU rows use a CPU build,
 
 - **Windows.** Not built. The file access is the parser's own (`ggml_fopen`, `gguf_fseek`, `gguf_ftell`, 64-bit offsets), so files over 2 GiB should behave the same, but this was not checked.
 - **Other vocabularies.** A tokenizer with a single token of 256 or more base64-alphabet characters (`A-Za-z0-9+/-_`) using 16 or more different characters would be refused. The longest such run in the 27 files is 41 characters, but we did not survey Hugging Face. The review's corpus (119 files) passed v2's rule, which v3 keeps.
-- **Other templates.** Only the 83 in `models/templates`, the 138 that `test-chat` scans in the upstream re-cut (where the scan is on by default), and those embedded in the local files were tried. A legitimate template that writes 4 or more words of prose only when the user's message contains a certain literal would be refused. We found none, but that is the rule most likely to need an exception.
+- **Other templates.** Only the 84 in `models/templates`, the 138 that `test-chat` scans in the upstream re-cut (where the scan is on by default), and those embedded in the local files were tried. A legitimate template that writes 4 or more words of prose only when the user's message contains a certain literal would be refused. We found none, but that is the rule most likely to need an exception.
 - **What it does not scan:**
   - `llama-quantize` (it reads the tensors and writes a new file);
   - a payload inside tensor data: zero-scale blocks, low-order bits of weights;
@@ -176,6 +195,6 @@ All on the gfx1201 machine (Linux, Ryzen 9 3900X); the CPU rows use a CPU build,
   - what follows a GGUF read from an open `FILE` (`llama_model_load_from_file_ptr`), which may be embedded in a larger file;
   - caller-given metadata (`llama_model_init_from_user`) has no file, so only the metadata rules apply;
   - weights fine-tuned to emit commands, which a clean template does not stop;
-  - a template trigger on something other than message content (the date, the number of messages, a tool name) that the four probes do not hit.
+  - a template condition on a conversation none of the six shapes has (seven messages, a given tool name, the date).
 - **Splits:** the scan runs once per file, during the parse each split already gets; it adds no open.
-- **The tail rule finds a payload at its first non-zero byte.** Zeros before it are allowed on purpose (see (a) above).
+- **The tail rule finds a payload at its first non-zero byte within the first 1 MiB.** Zeros before it are allowed on purpose (see v3's (a)); a longer tail is a finding by its length.
