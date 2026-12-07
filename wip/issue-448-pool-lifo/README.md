@@ -51,5 +51,6 @@ git am 0001-ggml-cuda-fix-pool_stack-LIFO-violation-on-cross-nod.patch
 
 `pool_stack_pop_dead` appears in blocks `0001`/`0007`/`0012`; the push sites are in
 `mmb.cu` (block `0006`) and `hyperconn.cu` (block `0010`) — on promotion the fix folds
-into the owning blocks. The 261206 re-cut is marked `STOP before the tag`; if it moves the
-touched lines this patch needs a rebase.
+into the owning blocks. The 261206 re-cut (r445: base `8e821c729` + the 19 `patches/`
+blocks = tree `ab818602b`) does **not** move the touched lines — `git apply --check`
+passes against the reconstructed r445 tree, so no rebase is needed.
