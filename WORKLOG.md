@@ -52,6 +52,16 @@ dispatch was changed**: `DECISIONS.md` **D209** records the three candidate fixe
 D112-option-1 precedent; exclude heads 40/72 on every arch; or fix the RDNA3 pad path) and the maintainer decides.
 `TODO` #446 therefore stays OPEN with the measurement attached, which is what the numeric arm existed to produce.
 
+**Re-run on the FINAL tree (`dd37bd234`), so every recorded PASS names it:** `gate-prefill-fairness` **PASS**
+(15/15 steps judged, 0 uneven, worst ratio 1.00) and `gate-prefill-duty` **PASS** on all three shapes (dense 4B 1 GPU,
+27B + `draft-mtp-adaptive,ngram-mod` 2 GPU `-sm tensor`, 35B-A3B `-ncmoe 40 --host-experts pool` 3 GPU) -- the delta
+from `1262468c` is `tests/test-backend-ops.cpp` only, so these confirm rather than re-buy.  Also on this tree: the MTP
+four-axis protocol on the dense 27B (none -> draft `35.91/35.56/36.02/36.28` -> `68.79/93.04/116.56/358.56` t/s, i.e.
+1.92x/2.62x/3.24x/9.88x, acceptance `0.56194/0.63679/0.73588/0.90112`, prose byte-identical `b63a09652579`),
+`gate-spec-width-band` **PASS** (4 slots 330.5 -> 386.5 t/s = x1.169, s1/s2 inert), `check-gen-docs` OK,
+`check-shlib-symbols` 24/24, `check-credit` 0 debt and the rung file-sets **0 unexplained**.  Still owed:
+`gate-prefill-logits.sh --ub 1` / `--ub 4` (neither point has a base file, so each needs a `--record` first).
+
 ## 261207.014 (`TODO` #445 CLOSED, `DECISIONS.md` D205 CONFIRMED BY MEASUREMENT, r451) -- the qwen4exp PLE conv, three arms at op level: the delivery's fold is at prefill parity with the unfused chain and +3.6 % at decode, while upstream's `im2col`+`MUL_MAT` form is a 4.2-4.7 % prefill LOSS
 
 **Why it was owed.**  D205 (the maintainer, 2026-12-06) kept the delivery's 4-tap PLE conv graph and declined
