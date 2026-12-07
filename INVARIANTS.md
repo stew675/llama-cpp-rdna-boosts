@@ -3292,3 +3292,20 @@ is the narrative; the rules are these.
    would only fire on a graph this delivery does not build (D205 keeps the 4-tap chain), so it is dead code, not
    an insurance policy.  Adopting upstream's graph instead is a measured prefill loss.  Both endpoints the row
    named are therefore closed by one measurement, and nothing is dropped (`benchmarks/2026-12-07-ple-conv-two-form-ab.md`).
+
+## r450 (2026-12-07, `TODO` #446 OPEN, `DECISIONS.md` D209) — the mask-less many-query WMMA launch is WRONG on RDNA3_0/RDNA3_5 at head 40 and 72, and right on RDNA4: an op-matrix arm with a mask-less `nb = 256` case is the only thing that can see it
+
+1. **The fact.**  `!mask && Q->ne[0] <= 256 && Q->ne[1] >= 128` selects `BEST_FATTN_KERNEL_MMA_F16` (upstream #32930,
+   carried at HOP-4).  Measured with `test-backend-ops -o FLASH_ATTN_EXT` on a mask-less `kv=256 nb=256` case, F16 K/V,
+   `prec=f32`, against the CPU reference: **gfx1201 OK at hsk 72/40/80**; **gfx1100 FAIL ERR 0.3986 (72) / 0.6551 (40),
+   hsk 80 OK**; **gfx1151 FAIL ERR 0.4288 (72) / 0.6154 (40), hsk 80 OK**.  `GGML_CUDA_FA_WMMA_256=0` (TILE) passes
+   2/2 backends on all six arms, so the reference is sound and the launch is the defect.
+2. **The rule.**  A mask-less attention with many queries had NO AMD build execute this launch before this re-base
+   (every AMD rule returning `MMA_F16` required a mask), so "the chooser names MMA_F16" is not evidence that the launch
+   was ever right on an arch -- and the two heads the delivery's GQA rule refuses BY NAME (`40`, `72`) are exactly the
+   ones that break here.  Any change to a chooser rule must carry an op-matrix case that CROSSES its threshold on the
+   arch it changes, with the previous kernel as the control: a text arm cannot see this class (no vision GGUF on this
+   fleet) and neither can a timing A/B (the wrong launch is 4.4-4.6x FASTER).
+3. **The standing check.**  `tests/test-backend-ops.cpp` now carries the three mask-less `nb = 256` cases in the
+   CORRECTNESS list (block `0004`), so `-o FLASH_ATTN_EXT` covers the launch on every arch the release validates.
+   `DECISIONS.md` D209 holds the fix options; the dispatch is untouched until the maintainer rules.

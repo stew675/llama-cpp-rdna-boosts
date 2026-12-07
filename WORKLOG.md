@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.015 (r450) -- the mask-less many-query WMMA numeric arm lands in block `0004` AND IT FINDS A RELEASE BLOCKER: that launch is numerically WRONG on gfx1100 and gfx1151 at head 40 and 72 (`TODO` #446 stays OPEN, `DECISIONS.md` D209 is the stop-and-ask)
+
+**What was owed and what was added.**  `test-backend-ops`' CORRECTNESS list stopped at `nb = 65` for a mask-less
+attention, so the launch upstream #32930 newly enables on AMD (`!mask && nb >= 128` with a head <= 256 takes the WMMA
+kernel's wide `ncols1 = 64, ncols2 = 1` launch) had no numeric arm -- the vision shapes that reach it live only in the
+`perf` list, which validates nothing.  Three mask-less cases at `nb = 256`, `kv = 256`, F16 K/V, `prec = f32`, on
+`hsk = 72 / 40 / 80` (Qwen3-VL, and 40/72 -- the two heads the GQA WMMA rule refuses by name) now sit in the
+correctness list.  `tests/test-backend-ops.cpp` is block `0004`'s, so the block is amended (tree `dd37bd234`, tip
+`67b941181`, both optional artifacts re-cut against it, `validate-set` green: strict 19/19, rung file-sets 0
+unexplained, credit 0 debt).
+
+**Gates on gfx1201 (PASS).**  `-o FLASH_ATTN_EXT` exit 0, 2/2 backends, and the census names the mechanism: all three
+new cases take `kernel=MMA_F16` with the default and `kernel=TILE` under `GGML_CUDA_FA_WMMA_256=0`, both arms against
+the CPU reference.  Cross-arch TEXT is unchanged: the 9B Q8_0 `-sm layer` arm reads **`aa6691ba9089`** on gfx1201,
+`fingon` (gfx1100) and `halo` (gfx1151), both boxes rebuilt from this tree **in parallel**.
+
+**THE FINDING (release blocker).**  The same three cases on the two RDNA3 boxes:
+
+| arch | hsk=72 | hsk=40 | hsk=80 |
+|---|---|---|---|
+| gfx1201 | OK | OK | OK |
+| gfx1100 (`fingon`) | **FAIL ERR 0.3986** | **FAIL ERR 0.6551** | OK |
+| gfx1151 (`halo`) | **FAIL ERR 0.4288** | **FAIL ERR 0.6154** | OK |
+
+`GGML_CUDA_FA_WMMA_256=0` reads **2/2 backends passed** on every arm on both boxes, so the reference is sound and the
+WMMA launch is the defect -- and because RDNA4 is correct and the failing heads are exactly the two the delivery's own
+GQA rule excludes (`!= 40 && != 72`, absent from the mask-less rule), the likely mechanism is the head-40/72 pad path
+under the wide `ncols1 = 64` launch on the RDNA3 instances, not upstream's arithmetic.
+
+**Why it blocks.**  The rule is NEW in this re-base: before it, no AMD build ever selected this launch (every chooser
+rule returning `MMA_F16` on AMD required a mask), so the tile kernel served these shapes correctly.  Shipping this tree
+would turn a correct vision-encoder attention into a wrong one on two of the three validated arches.  **Nothing in the
+dispatch was changed**: `DECISIONS.md` **D209** records the three candidate fixes (restrict the rule to RDNA4 -- the
+D112-option-1 precedent; exclude heads 40/72 on every arch; or fix the RDNA3 pad path) and the maintainer decides.
+`TODO` #446 therefore stays OPEN with the measurement attached, which is what the numeric arm existed to produce.
+
 ## 261207.014 (`TODO` #445 CLOSED, `DECISIONS.md` D205 CONFIRMED BY MEASUREMENT, r451) -- the qwen4exp PLE conv, three arms at op level: the delivery's fold is at prefill parity with the unfused chain and +3.6 % at decode, while upstream's `im2col`+`MUL_MAT` form is a 4.2-4.7 % prefill LOSS
 
 **Why it was owed.**  D205 (the maintainer, 2026-12-06) kept the delivery's 4-tap PLE conv graph and declined

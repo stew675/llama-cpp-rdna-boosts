@@ -424,3 +424,44 @@ the delivery's own matchers).  **Re-entry:** the day a graph this delivery serve
 zero *both* dsts and the MMB path must zero its own output — that is a fix in those two call sites, not a change here.
 
 **CONFIRMED by the maintainer, 2026-12-07** (HOP-11's Q2 resolution stands as written): the `dst == nullptr` contract is accepted, no zeroing blocks are launched from those two call sites, and the re-entry condition above is the only thing that re-opens it.
+
+---
+
+## D209 · the mask-less many-query WMMA launch is WRONG on RDNA3_0/RDNA3_5 at head 40 and 72 — the arch restriction is the maintainer's call (`TODO` #446)
+
+**Status:** OPEN — a release BLOCKER, and a stop-and-ask.  Found 2026-12-07 while adding the numeric arm `TODO` #446
+owed (a TEST-only change, block `0004`; the dispatch itself is upstream #32930's, carried untouched at HOP-4).
+
+**The measurement** (tree `dd37bd234`, `test-backend-ops -o FLASH_ATTN_EXT -p 'mask=0 nb=256, hsk=72/40/80'`, F16 K/V,
+`prec=f32`, vs the CPU reference, the kernel named by `GGML_CUDA_FA_STAGE_PROBE`):
+
+| arch | hsk=72 | hsk=40 | hsk=80 |
+|---|---|---|---|
+| gfx1201 (RDNA4, this box) | **OK** | **OK** | OK |
+| gfx1100 (`fingon`, RDNA3_0) | **FAIL ERR 0.3986** | **FAIL ERR 0.6551** | OK |
+| gfx1151 (`halo`, RDNA3_5) | **FAIL ERR 0.4288** | **FAIL ERR 0.6154** | OK |
+
+`GGML_CUDA_FA_WMMA_256=0` (the tile kernel) reads **2/2 backends passed** on all six arms, so the reference is sound and
+the WMMA launch is the defect — and RDNA4 is correct, so it is not upstream's arithmetic per se.  Heads 40 and 72 are
+exactly the two the delivery's own GQA WMMA rule refuses by name (`Q->ne[0] != 40 && Q->ne[0] != 72`); the mask-less
+rule added at HOP-4 has no such exclusion.
+
+**Why it blocks the release.**  The rule is NEW in this re-base: before it, no AMD build ever selected this launch
+(every chooser rule that returned `MMA_F16` on AMD required a mask), so the tile kernel served these shapes.  Shipping
+this tree would therefore turn a CORRECT vision-encoder attention into a wrong one on gfx1100 and gfx1151 — the
+delivery's two other validated arches — for any mask-less many-query attention (`n_q >= 128`), i.e. exactly the vision
+encoders the eight `hsk=72` cases in the op matrix now cover.
+
+**The two candidate fixes (the maintainer decides, per `AGENTS.md` rules 12/13/14):**
+1. **Restrict the mask-less rule to RDNA4** (`GGML_CUDA_CC_IS_RDNA4(cc)`, the `wmma_max_head = 576` arch): keeps the
+   4.4-4.6x win where it measures correct, returns the two RDNA3 arches to the tile kernel they had before.  Precedent:
+   D112 option 1 (the few-row MMQ WMMA arm restricted to RDNA3_5 after it corrupted gfx1201), i.e. "restrict, do not
+   delete"; the RDNA3 layout becomes a `TODO` row, not a shipped defect.
+2. **Exclude heads 40 and 72 from the mask-less rule on every arch** (copy the GQA rule's `!= 40 && != 72`): safest for
+   RDNA3 and costs the RDNA4 win on those two heads — and head 72 IS Qwen3-VL's, so it gives back a measured win on the
+   arch where the rule works.
+A third option (fix the kernel's head-40/72 pad path on RDNA3) is the real fix and is a kernel campaign, not this
+session: the RDNA3 MMA instances for those heads would have to be examined against the wide `ncols1 = 64` launch.
+
+**Nothing is changed in the dispatch yet.**  The test arm is landed because it is what exposes the defect and it is
+correct on its own; the release stops here for the decision above.
