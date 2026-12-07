@@ -91,6 +91,36 @@ residency prior selects a non-bit-identical kernel set).
 
 ---
 
+### D202 amendment (2026-12-07, before HOP-11) — the delivery's MoE cache is PRIMARY, upstream's may only co-exist
+
+**Status:** DECIDED — the maintainer, 2026-12-07.  Sharper than D202's original wording, and it is
+**functional, not stylistic**: the delivery's MoE cache is the delivery's own system, and when the patch set is
+applied it must remain **the primary, active one**.  Upstream's engine may live in the same codebase (it already
+does), but it must never become the engine the delivery's default path uses.
+
+**Which is which, in this tree (three names — do not conflate them, `TRAPS.md` T-62):**
+
+| engine | where | who selects it |
+|---|---|---|
+| **the delivery's CUDA expert cache — PRIMARY** | `ggml/src/ggml-cuda/moe-cache*`: `moe_cache_init`, `moe_cache_fusion_serve` at the `mmvq`/`mmq`/`mul_mat_id` sites, `MOE_EXPERT_CACHE_MIB` (auto budget), the take-over promise / alias / used-expert bitmap | **on by default** on HIP; it is what every delivery gate pins |
+| the delivery's host-expert pool / GTT store (block `0015`) | `-lme` / `--host-experts pool` placement + the staging transport | opt-in placement, also the delivery's |
+| upstream's `llama_moe_cache` — CO-EXISTING, DORMANT | `src/llama-moe-cache.cpp`, `libmoe_cache` lookup in `llama-graph.cpp` | **only** when `cparams.moe_cache_size > 0`, i.e. `--moe-cache-mib`; the delivery's own comment says "dormant unless --moe-cache-mib" |
+
+**What HOP-11 must therefore NOT do** (and what makes this a functional requirement):
+1. `--moe-cache-mib` stays **default off** (`moe_cache_size == 0`), so upstream's engine is never the default and
+   the `llama_moe_cache_lookup` consult in `llama-graph.cpp` stays behind `moe_cache == nullptr`.
+2. #158's pipelined direct I/O is **upstream's engine's** internals: it must not change that gate, the default,
+   the delivery's placement, or what `-lme`/`--host-experts` selects.
+3. **No coupling** between the two (D202's original half): no shared residency policy, no shared knob, no
+   routing of the delivery's cache through upstream's slot map.
+4. A resolution that makes upstream's engine the default, or replaces the delivery's engine with it, is a
+   **delivery-arm replacement** — stop and ask, never a merge.
+
+**The gates that prove the primary engine ran:** `scripts/gate-host-pool.sh` (its `MoE expert cache:` /
+`takeover=` / exit census is the non-vacuity check — a flat census reads the same on a build where the
+delivery's cache never engaged), plus `scripts/gate-prefill-logits.sh` on the host-expert shape and a
+same-seed text arm on the default path.
+
 ## D203 · `qwen4exp`: the delivery's graph wins; two upstream changes are adopted on merit
 
 **Status:** **CLOSED at HOP-10 (2026-12-07) — both items ADOPTED on the measurement.**  Method (maintainer's

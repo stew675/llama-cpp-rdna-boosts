@@ -89,7 +89,7 @@ delivery's spine:
 
 | # | commit | what to watch | owed after |
 |---|---|---|---|
-| #158 | `2ed8d0971` moe-cache pipelined direct I/O | **D202**: keep upstream's engine WHOLE and re-apply the delivery's two small adaptations (`llm_split_mode_is_tensor_like`, the `GGML_OP_RESHAPE` `n_used` cross-check); no coupling to the CUDA slab engine | `gate-host-pool.sh` + `gate-prefill-logits.sh` |
+| #158 | `2ed8d0971` moe-cache pipelined direct I/O | **D202 + its 2026-12-07 amendment — read it before resolving this one.** Keep upstream's engine WHOLE and re-apply the delivery's two small adaptations (`llm_split_mode_is_tensor_like`, the `GGML_OP_RESHAPE` `n_used` cross-check). **The delivery's MoE cache stays the PRIMARY, ACTIVE engine** (the CUDA `moe_cache_*` one, on by default); upstream's `llama_moe_cache` may co-exist but must stay behind `--moe-cache-mib` (`moe_cache_size == 0` by default) with no coupling. A resolution that makes upstream's the default is a delivery-arm replacement = **stop and ask** | `gate-host-pool.sh` (its census is the non-vacuity check) + `gate-prefill-logits.sh` on the host-expert shape |
 | #164 | `a0292428f` metal native F8_E4M3 | other backend; keep the F8 K/V contract identical across backends | FA matrix |
 | #167 | `d27064223` skip `id == -1` slots in `MUL_MAT_ID`/`ADD_ID` | **union into the delivery's `mmid.cu`**, and prove the used-expert **bitmap** still reports the same set | `gate-gather-mask.sh` + a <=31-token `GGML_OP_OFFLOAD_MIN_BATCH` arm |
 | #169 | `8e821c729` HIP dpp `warp_prefix_inclusive_sum` | `vendors/hip.h` + a reduction the delivery's GDN/scan epilogues use | `gate-prefill-logits.sh` (`--sm tensor` for the all-reduce arm) + the GDN folds' bit-identity |

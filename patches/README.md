@@ -860,6 +860,10 @@ already here.
 and split), `GGML_CUDA_SLAB_RESERVE_MIB`/`_SLAB_STATS`, `MLOCK`/`LLAMA_HOST_MASTER_*`.
 
 **Notes** the engine is default-on only where it pays: on a discrete GPU the store/arena is inert by measurement.
+**This is the delivery's PRIMARY MoE cache and it must stay the one that is active** (`DECISIONS.md` D202 and its
+2026-12-07 amendment): upstream's separate `llama_moe_cache` (`src/llama-moe-cache.cpp`, `--moe-cache-mib`) may
+co-exist in the same tree, but it is dormant by default (`cparams.moe_cache_size == 0`) and must never become the
+default path, share a residency policy with this engine, or replace it.  Three names, one subject — `TRAPS.md` T-62.
 Residency selects the MoE kernel set, and the sets are not bit-identical — pin `MOE_EXPERT_HEATMAP=load` on any
 fresh-process comparison (`GREEDY-PURITY.md` §89).
 
