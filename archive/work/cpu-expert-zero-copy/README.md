@@ -1,6 +1,15 @@
-# `cpu-expert-zero-copy` — issue #434's two-knob patch, staged for a Windows beta test
+# `cpu-expert-zero-copy` — issue #434's two-knob patch, staged for a Windows beta test, **SUPERSEDED at r458**
 
-**Status: BETA CANDIDATE, not part of the delivery.**  Nothing here is in `patches/`, `release.json` or
+**Status: ARCHIVED 2026-12-08 (superseded, not refuted as a Windows arm).**  The delivery shipped the TRANSFERABLE half of
+the reporter's idea in a different form: `ggml_backend_sched_prefetch_inputs` now runs a post-compute pass, so a CPU
+split's input copies are queued behind their producer and covered by one event instead of taking a full source-device
+synchronize plus a blocking copy PER INPUT (16 per decoded token at `-ncmoe 8`, **+11.2 % tg2000** on 35B-A3B
+Q4_K_M; `WORKLOG.md` 261208.011, `benchmarks/2026-12-08-sched-prefetch.md`).  That subsumes `GGML_SCHED_FASTXFER` bits
+1 and 4 and measured 0 to -3 % on bit 2.  `GGML_CUDA_ZC` is NOT shipped (a copy kernel is ~4x worse per copy on Linux),
+and it would be re-staged from here only if a post-r458 arm on a Windows box still shows a win with both knobs off at
+the same `-ncmoe`.  Kept for that measurement and for the record of what the reporter supplied.
+
+**Original status line (r433 staging):** BETA CANDIDATE, not part of the delivery.  Nothing here is in `patches/`, `release.json` or
 `rdna-boosts-all.patch`, and a plain `scripts/apply-all.sh` checkout never contains it.  It exists so the reporter
 (`@Radu0120`) and the second Windows box can A/B it as a *diff on the release tree* instead of as a private knob
 set, and so the maintainer can decide on a validated result instead of an attached patch.

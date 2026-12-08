@@ -43,18 +43,14 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
 
 ## Current candidates
 
-* **`cpu-expert-zero-copy`** (staged 2026-12-05, from issue #434 `@Radu0120`) — the reporter's two-knob patch:
-  `GGML_CUDA_ZC` (small host<->device copies by a kernel through a pinned host buffer's device alias) and
-  `GGML_SCHED_FASTXFER` (skip 0-byte split inputs; fence an async host-read input with an event instead of a full
-  backend sync; batch a CPU split's D2H inputs).  Both knobs default **off**, so a default run is the release.  Cut
-  by its author against r421 (`f06ae95`) and **applied unchanged to the r433 tree** (sha256 `fd963a2b…3e255f9`,
-  applied tree `a04f2d71ccb5…`); it builds and reads one greedy text at both ends of the knob range.  The win it
-  claims is **a Windows HIP cost** — a small copy pays 40-70 us of copy-engine handoff there against ~1 us here —
-  so a Linux arm is a neutrality check, not a target (`WORKLOG.md` 261205.003).  Its D2H half belongs to
-  [`../wip/host-memory-unification/`](../wip/host-memory-unification/README.md) U7, which is the shape question the
-  campaign owns.  Files: [`cpu-expert-zero-copy/README.md`](cpu-expert-zero-copy/README.md),
-  [`cpu-expert-zero-copy/BETA-TESTING.md`](cpu-expert-zero-copy/BETA-TESTING.md) and
-  [`cpu-expert-zero-copy/cpu-expert-zero-copy.patch`](cpu-expert-zero-copy/cpu-expert-zero-copy.patch).
+**None.**  `cpu-expert-zero-copy` (issue #434) was **archived on 2026-12-08 (superseded, not refuted)**: r458 shipped
+the transferable half of the reporter's idea in the delivery's own form, a post-compute pass in
+`ggml_backend_sched_prefetch_inputs` that queues a CPU split's input copies behind their producer and covers them with
+one event (`WORKLOG.md` 261208.011, `benchmarks/2026-12-08-sched-prefetch.md`).  `GGML_SCHED_FASTXFER` bits 1 and 4
+are subsumed by it and bit 2 measured 0 to -3 % here; `GGML_CUDA_ZC` is not shipped because a copy kernel is ~4x worse
+per copy on Linux.  Record and patch: [`../archive/work/cpu-expert-zero-copy/`](../archive/work/cpu-expert-zero-copy/README.md).
+It would be re-staged from there only if a post-r458 Windows arm still shows a gain with both knobs off at the same
+`-ncmoe`.
 
 ### Pointers kept for old links (not candidates)
 

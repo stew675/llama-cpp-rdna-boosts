@@ -7,6 +7,30 @@ its own fork branch (see *Branches* below).
 Revision track: `-wip`, its own (`AGENTS.md` → *Revisions*).  A delivery revision is only taken when this lands in
 `patches/`, which is a block decision and is asked, never assumed.
 
+## 261208.001 (r458) — the #434 angle's SCHEDULER half is now DELIVERY, not campaign: the split-input prefetch declined the CPU split's input, so each hosted layer paid a full source-device drain
+
+**What changed outside this campaign.**  Issue #434's reporter retracted the placement of his own arms (a launcher had
+re-sized `--n-cpu-moe`) and re-measured a win that scales with the hosted layer count.  Re-reading the scheduler with
+that in mind found a real defect: `ggml_backend_sched_prefetch_inputs` declined every next-split input the CURRENT
+split produces, which is exactly a CPU split's input under a routed MoE, so each hosted layer's copy took
+`copy_input`'s synchronous fallback (a full source-device synchronize plus a blocking copy, **16 per decoded token at
+`-ncmoe 8`**).  r458 ships a post-compute prefetch pass that queues those copies behind their producer and covers
+both passes with one event: **+11.2 % tg2000**, text and logits bit-identical.  Record: `WORKLOG.md` 261208.011,
+`benchmarks/2026-12-08-sched-prefetch.md`, gate `scripts/gate-sched-prefetch.sh`.
+
+**What this retires here.**  The `beta/cpu-expert-zero-copy` candidate moved to
+`archive/work/cpu-expert-zero-copy/` (superseded, not refuted): `GGML_SCHED_FASTXFER` bits 1 and 4 are subsumed by the
+prefetch, bit 2 measured 0 to -3 % (the drain it removes is a WAIT on the same queued GPU work), and `GGML_CUDA_ZC`
+stays unshipped because a copy kernel is ~4x worse per copy on Linux.  It is re-staged only if a post-r458 arm on a
+Windows box still gains with both knobs off.
+
+**What it does NOT retire, and this campaign still owns.**  (a) This campaign's premise: **one allocation type for
+every host transfer site**, which the scheduler change does not touch.  (b) The D2H direction's SHAPE: a pageable
+destination is still the default on `get_tensor_async` (31.9 us against 20.6 into pinned, 16 batched into pinned slots
+5.0 us each), i.e. U3/the old U7.  (c) The Windows-side copy-engine cost (40-70 us per small copy) that only a
+Windows arm can measure.  Nothing in `patches/` moved from this file: r458's change is the scheduler's, not this
+campaign's allocator work.
+
 ## 261205.008 (r434-wip) — CORRECTION: the campaign's whole decode-rate story was a `llama-cli` instrument artefact.  With a real instrument the load-mode coupling **does not exist** (27B: 15.12 against 15.10; MoE: ~39.4 t/s in all four load modes), so 261205.001-.007 are withdrawn, the premise is restored, and the campaign restarts from the allocator's own reasons
 
 ### What happened
