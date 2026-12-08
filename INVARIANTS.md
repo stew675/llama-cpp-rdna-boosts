@@ -3633,3 +3633,34 @@ KLD against that chain at 8192 ctx.  Not the increment (a forced full `[0, n_bid
 fusion (`GGML_CUDA_DISABLE_FUSION=1`: 0.003834), not the lottery (pinned: 0.006457) -- the kernel's pass 1-3
 arithmetic, which `INDEXER_FILL` has no op test for.  So the prefill arm ships **opt-in**
 (`LLAMA_QSA_PREFILL_POOL=1`) and the default reads **0.000000 / 100.000 %** against the chain at f16 *and* q8_0.
+
+## r457 (2026-12-08, GitHub issue #418, upstream ggml-org/llama.cpp#33399) — a zero-row copy is free on the device and expensive in the graph, and skipping it leaves an INPUT unallocated
+
+**1. The three no-ops in `build_rs` are 3 graph nodes per state tensor each, and a graph that is REBUILT pays for
+them.**  Upstream #30139 (`7b74cb92d`) makes the recurrent readers read the cache row in place and keeps the move's
+`CPY` even when the move set has no rows, to hold the graph's shape constant under `GGML_SCHED_NO_REALLOC`.  On
+Qwen3.8-27B (64 layers, `full_attention_interval = 4`: 48 recurrent layers x 2 state tensors = 96 `build_rs` calls)
+that is **288** nodes on the reserve graph and **867** on the steady-state in-place one (the fill, the move and the
+extra-state copy all fire there): 4282 -> **3994** and 4350 -> **3483** at r457.  The device work is unchanged (a
+zero-row `CPY` launches nothing), so the whole cost is the build: `llama-bench tg128` with
+`LLAMA_GRAPH_REUSE_DISABLE=1` **26.53 -> 26.86 t/s (+1.2 %)** and `llama-server draft-mtp -np 2` **104.8 -> 105.6
+t/s (+0.8 %)** on Qwen3.8-27B Q5_K_XL, one gfx1201.  **Plain decode measures nothing here** (it reuses its graph)
+and a speculator measures it without any switch (its verify width changes the graph every step) -- the reporter's
+instruments were the right ones.  `LLAMA_RS_KEEP_EMPTY_COPY=1` is the A/B and the `GGML_SCHED_NO_REALLOC` fallback.
+
+**2. Dropping a node can UNALLOCATE an input, and the host fill then aborts on a null buffer.**  An input tensor no
+node consumes is never allocated, so with the copy gone `rs_s_copy` has no buffer and
+`ggml_backend_buffer_is_host(s_copy->buffer)` aborts on the **first in-place ubatch** (`GGML_ASSERT(buffer) failed`,
+`ggml-backend.cpp:694`).  The delivery carried that fill in **four** places (the `mem_hybrid`, `_k`, `_iswa` and
+`_iswa_rel` wrappers) plus its own `set_input`; they now share `llm_graph_input_rs::set_input_s_copy()`, which guards
+a null buffer exactly as `s_copy_extra` already did.  The rule for the next such change: **a graph-input fill must
+tolerate an unallocated tensor**, because which inputs a graph consumes is a property of the graph, not of the input.
+
+**3. It moves no number, and the rollback oracle is the one that must say so.**  Same-seed greedy text is
+byte-identical across the switch on Qwen3.8-27B (f16 and q8_0 KV), Qwen3.5-4B (plain, `draft-mtp`, and
+`GGML_FORCE_N_RS_SEQ=4` so the `from_cache == false` snapshot path runs), Qwen3.6-35B-A3B and Qwen3.8-Flash-Next on
+3 devices `-sm tensor`, and Inkling-2-Mini (the iSWA-rel wrapper); `test-recurrent-state-depth`'s FAIL set is
+identical on CPU, 1 GPU and 3-GPU `-sm tensor` (65 rows = the documented gfx1201 `n_rs_seq >= 8` Phase-A band) and
+`test-llama-context` reads 18/19 with the same single skip.  Gate: `scripts/gate-rs-empty-copy.sh` (gate 59), whose
+node-count check is non-vacuous by construction -- the swapped sides ARE the pre-fix shape, so `--self-test` must
+fail.  `benchmarks/2026-12-08-rs-empty-copy.md`.

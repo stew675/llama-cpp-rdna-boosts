@@ -16,6 +16,59 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.009 (r457 RELEASED) -- issue #418: the recurrent-state graph stops emitting three no-op copies per state tensor (-288 nodes on the reserve graph, -867 on the in-place decode graph), and the input they were keeping allocated gets its null-buffer guard
+
+**Released as `v18-8e821c729-r457`**, tip `91c23d5ed4ad9e434f17767834a4bafc3e5f490c`, tree
+`0dd983b6a18fe6cfbf09ac29cae50c9d47885722`, 18 official + 1 temporary default blocks (19 patches) and 2 optional
+(re-cut against the new tip).  `@DanoPTT` reported and diagnosed it (issue #418, and upstream
+`ggml-org/llama.cpp#33399`), so the register row is theirs (`CONTRIBUTORS.md`, `register`).
+
+**What shipped** (block `0012`).  `build_rs` emitted a `CPY`/fill per recurrent state tensor even when the set had
+no rows: upstream #30139 (`7b74cb92d`) keeps the move's node deliberately, to hold the graph's SHAPE constant under
+`GGML_SCHED_NO_REALLOC`, and the `rs_z` fill and the extra-state copy were empty in the same shapes.  All three are
+now emitted only when they have rows.  `LLAMA_RS_KEEP_EMPTY_COPY=1` restores upstream's shape (that debug build's
+fallback, and this gate's A/B).  The change also OWED a guard: an input tensor no node consumes is never allocated,
+so `rs_s_copy`'s host fill met a null buffer and aborted in `ggml_backend_buffer_is_host` on the first in-place
+ubatch -- the four hybrid wrappers (`mem_hybrid`, `_k`, `_iswa`, `_iswa_rel`) plus `set_input` each carried their own
+copy of that fill and now share `llm_graph_input_rs::set_input_s_copy()`, the same null-buffer guard `s_copy_extra`
+already had.
+
+**Measured on gfx1201** (Qwen3.8-27B Q5_K_XL: 64 layers, `full_attention_interval = 4` -> 48 recurrent layers x 2
+state tensors = 96 `build_rs` calls per graph; one R9700 pinned; ROCm 10.2).  Reserve graph **4282 -> 3994** nodes
+(-288) and steady-state in-place decode graph **4350 -> 3483** (-867) -- the reporter's r383-vs-r408 reading of the
+hop (3993 -> 4282 on their box) is cancelled here and the steady state is *below* upstream's shape, because the
+empties never did anything there.  A zero-row `CPY` is free on the device, so the cost is the graph BUILD, which a
+speculator pays per step (its verify width changes the graph) and plain decode does not (it reuses one): `llama-bench
+tg128` at `LLAMA_GRAPH_REUSE_DISABLE=1` (the reporter's instrument) **26.53 -> 26.86 t/s (+1.2 %, ~0.45 ms/token)**
+and `llama-server` with `draft-mtp -n 3 -np 2`, two concurrent 128-token requests, **104.8 -> 105.6 t/s (+0.8 %)**;
+their Windows/ROCm 10.0 production arms read -1.0 % / -1.1 % for the hop, so the mechanism and the sign agree and
+the magnitudes are not the same measurement.
+
+**No number moves.**  Same-seed greedy text is byte-identical across the switch on five gate arms (dense f16 KV and
+q8_0 KV `5c335e4b06e6`, the `GGML_FORCE_N_RS_SEQ=4` snapshot engine and `draft-mtp` `be904e86f248`, a 3-device
+`-sm tensor` MoE `e9db5cb8db0b`) and on two outside it (Inkling-2-Mini, the iSWA-rel wrapper; Flash-Next
+UD-Q4_K_XL at 3-device tensor).  `test-recurrent-state-depth` -- the moved-cell/rollback oracle, the only arm that
+reaches `s_copy_extra` -- has a **byte-identical FAIL set** on both sides on CPU, 1 GPU and 3-GPU `-sm tensor`
+(65 rows, the documented gfx1201 `n_rs_seq >= 8` Phase-A band), and `test-llama-context` reads 18/19 with the same
+single skip both sides.
+
+**The gate is new** (gate 59, `scripts/gate-rs-empty-copy.sh`): a node-count drop `>= 200` on the reserve graph
+**and** on the in-place decode graph (the second is the non-vacuity check), one text hash across the switch on the
+five arms above, no abort in any arm, a refusal on a model with no recurrent state, and `--self-test` that swaps the
+two sides (which IS the pre-fix shape) and must be rejected.  It passed 8/8 here and the self-test rejected.
+Records: `benchmarks/2026-12-08-rs-empty-copy.md`, `INVARIANTS.md` r457, `DIAGNOSTIC.md` §35, `patches/README.md`
+block `0012`, `CONTRIBUTORS.md`.
+
+**Not verified on gfx1100**: `fingon`'s `/home` is **100 % full** (76 K free of 1007 G), so it cannot check the set
+out or write a build.  The change is arch-neutral by construction (a graph node count and a host-side input fill, no
+kernel), and its oracles -- the node counts and the five texts -- are the same claim on every arch, so this is
+recorded as a gap rather than a pending claim: re-run `scripts/gate-rs-empty-copy.sh` there once the box has room.
+
+**Ops.**  The set was re-cut with `scripts/make-patches.sh` (both optional artifacts re-cut against the new tip),
+`release.json` regenerated, `validate-set.sh` green, the fork branch re-cut by `scripts/fork-refresh.sh` and pushed
+`--force-with-lease` to the personal fork only, and the tag pushed; the ROCm 10.2 images are the off-host worker's
+job (verify with `scripts/build-containers.sh --verify-only` once it reports).
+
 ## 261208.008 (no release, `wip/` seed) -- an independent RDNA4 fork read as a source of questions, not code: `wip/rdna4-decode-survey/` opens with a ten-item register
 
 **What was read.** `~/qwen4-decode/llama.cpp`, branch `qwen4-decode`, tip `eb30917a3`: **65 commits, one author

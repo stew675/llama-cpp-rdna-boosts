@@ -1,4 +1,4 @@
-From 5b1660fc69fd313e76450026f8d6702e45b732c5 Mon Sep 17 00:00:00 2001
+From 498a98d81dbb25d9db00c0c36bc3dd82638e2df5 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
@@ -106,6 +106,32 @@ at Q8_0, so a stock K/IQ file reaches the fused mixer paths.
   file and is silent on the stock file, and all of the gate's hard arms read one text.
 
 Co-authored-by: yikuaier <445078388@qq.com>
+
+r457 (GitHub issue #418, reported and diagnosed by @DanoPTT; upstream ggml-org/llama.cpp#33399): `build_rs` emits
+no node for a move set that is empty, so a hybrid stops carrying one dead copy per state tensor.
+
+* Upstream #30139 (`7b74cb92d`) makes the recurrent readers read the cache row in place and, to hold the graph
+  shape constant under `GGML_SCHED_NO_REALLOC`, emits the move's CPY even when the move set has no rows.  On a
+  hybrid that is three nodes per state tensor (the CPY and its two views), so Qwen3.8-27B (64 layers x 2 states)
+  reserved 4282 nodes where r383, which predates the hop, reserved 3993, and its steady-state decode graph
+  carried 4350.  The three no-ops -- the `rs_z` fill, the in-place move and the extra-state copy -- are now
+  emitted only when they have rows: the reserve graph reads 3994 and the in-place decode graph 3483 (-288 and
+  -867).  A zero-row CPY costs nothing on the device; it costs the graph BUILD, which a speculator pays per step
+  because its verify width changes: tg128 with `LLAMA_GRAPH_REUSE_DISABLE=1` moves 26.53 -> 26.86 t/s (+1.2 %,
+  ~0.45 ms per token) and `llama-server` with `draft-mtp -np 2` 104.8 -> 105.6 t/s (+0.8 %) on Qwen3.8-27B
+  Q5_K_XL, one gfx1201 -- the reporter's r383-vs-r408 -1.0 % / -1.1 % on Windows.
+* The graph input has to follow it.  An input no node consumes is never allocated, so `rs_s_copy`'s host fill met
+  a null buffer and aborted in `ggml_backend_buffer_is_host` on the first in-place ubatch.  The four hybrid
+  wrappers (`mem_hybrid`, `_k`, `_iswa`, `_iswa_rel`) now share one `set_input_s_copy()`, the same guard
+  `s_copy_extra` already carried, because a fifth copy of that fill would be the same abort.
+* `LLAMA_RS_KEEP_EMPTY_COPY=1` restores upstream's constant shape for a `GGML_SCHED_NO_REALLOC` build; it moves
+  no number, only the node count.
+* Verified: the same-seed greedy text is byte-identical across the two arms on Qwen3.8-27B Q5_K_XL (f16 and
+  q8_0 KV), Qwen3.5-4B (plain, `draft-mtp`, and `GGML_FORCE_N_RS_SEQ=4` snapshots), and on 3 GPUs `-sm tensor`
+  for Qwen3.6-35B-A3B and Qwen3.8-Flash-Next, plus Inkling-2-Mini (the iSWA-rel wrapper); the server arm
+  returns the same answer; `test-recurrent-state-depth`'s FAIL set is identical in both arms on CPU, 1 GPU and
+  3-GPU `-sm tensor` (65 = the documented gfx1201 Phase-A band), and `test-llama-context` reads 18/19 with the
+  same single skip.  Gate: `scripts/gate-rs-empty-copy.sh`.
 ---
  common/common.cpp                             |    4 +
  common/common.h                               |   14 +
@@ -206,8 +232,8 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/llama-expert-tier.cpp                     |   35 +
  src/llama-ext.h                               |  157 +
  src/llama-grammar.cpp                         |    6 +-
- src/llama-graph.cpp                           |  323 +-
- src/llama-graph.h                             |   97 +-
+ src/llama-graph.cpp                           |  435 ++-
+ src/llama-graph.h                             |  101 +-
  src/llama-kv-cache-dsv4.cpp                   |    2 +-
  src/llama-kv-cache-iswa.cpp                   |    2 +
  src/llama-kv-cache-iswa.h                     |    3 +
@@ -260,7 +286,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 153 files changed, 18550 insertions(+), 1384 deletions(-)
+ 153 files changed, 18601 insertions(+), 1449 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
 
@@ -23076,7 +23102,7 @@ index db00050ca..45309d01b 100644
  
                  if (*pos != '}') {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a4891f860..7df392e27 100644
+index a4891f860..1307dc5a2 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -7,6 +7,8 @@
@@ -23139,10 +23165,10 @@ index a4891f860..7df392e27 100644
 +        ggml_set_name(inp->tok_hi,   "attn_inp_kq_tok_hi");
 +
 +        kq_derived[kq_mask] = { inp->cell_pos, inp->tok_lo, inp->tok_hi };
- 
++
 +        res->add_input(std::move(inp));
 +    }
-+
+ 
 +    return kq_mask;
 +}
 +
@@ -23234,10 +23260,13 @@ index a4891f860..7df392e27 100644
          ggml_set_input(attn_mask.raw);
          ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
      }
-@@ -574,9 +648,29 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
+@@ -574,20 +648,45 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
      }
  }
  
+-void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+-    const int64_t n_rs = mctx->get_n_rs();
+-
 +void llm_graph_input_rs::set_extra_input(const llama_memory_recurrent_context * mctx_r) {
 +    if (s_copy_extra == nullptr || s_copy_extra->buffer == nullptr) {
 +        return;
@@ -23256,15 +23285,38 @@ index a4891f860..7df392e27 100644
 +        }
 +    }
 +}
-+
- void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
-     const int64_t n_rs = mctx->get_n_rs();
  
+-    if (s_copy) {
+-        GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
+-        int32_t * data = (int32_t *) s_copy->data;
++void llm_graph_input_rs::set_input_s_copy(const llama_memory_recurrent_context * mctx_r) {
++    // the row ids have no consumer when every state of the ubatch is read from its own cell: build_rs emits no
++    // copy at all there, so the allocator leaves this input unallocated (the same guard as s_copy_extra).  One
++    // helper for the five call sites, because a missed copy is a null-buffer abort in ggml_backend_buffer_is_host.
++    if (s_copy == nullptr || s_copy->buffer == nullptr) {
++        return;
++    }
++    GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
++    int32_t * data = (int32_t *) s_copy->data;
+ 
+-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
+-        for (uint32_t i = 0; i < n_rs; ++i) {
+-            data[i] = mctx->s_copy(i);
+-        }
++    // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
++    const int64_t n_rs = mctx_r->get_n_rs();
++    for (uint32_t i = 0; i < n_rs; ++i) {
++        data[i] = mctx_r->s_copy(i);
+     }
++}
+ 
++void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 +    set_extra_input(mctx);
++    set_input_s_copy(mctx);
+     set_input_rep(mctx, ubatch);
+ }
  
-     if (s_copy) {
-         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
-@@ -787,6 +881,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+@@ -787,6 +886,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
  void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
      mctx->set_input_k_idxs(self_k_idxs, ubatch);
  
@@ -23273,7 +23325,7 @@ index a4891f860..7df392e27 100644
      mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
  }
  
-@@ -1223,7 +1319,7 @@ static void dsv4_build_comp_inputs(
+@@ -1223,7 +1324,7 @@ static void dsv4_build_comp_inputs(
          GGML_ASSERT(n_stream > 0);
          GGML_ASSERT(n_tokens%n_stream == 0);
  
@@ -23282,7 +23334,7 @@ index a4891f860..7df392e27 100644
          ggml_set_input(inp.kq_mask);
          ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
      }
-@@ -1323,11 +1419,13 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+@@ -1323,21 +1424,13 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
      mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
      mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
  
@@ -23291,29 +23343,85 @@ index a4891f860..7df392e27 100644
 +    // (set_input_attn_mask guards an unallocated mask internally)
      mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
  
-     const int64_t n_rs = mctx->get_recr()->get_n_rs();
- 
+-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
+-
 +    inp_rs->set_extra_input(mctx->get_recr());
  
-     if (inp_rs->s_copy) {
-         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-@@ -1378,6 +1476,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+-    if (inp_rs->s_copy) {
+-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
+-
+-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
+-        for (uint32_t i = 0; i < n_rs; ++i) {
+-            data[i] = mctx->get_recr()->s_copy(i);
+-        }
+-    }
++    inp_rs->set_input_s_copy(mctx->get_recr());
  
-     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+ }
+@@ -1376,18 +1469,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+         mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+     }
  
+-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
+-
 +    inp_rs->set_extra_input(mctx->get_recr());
  
-     if (inp_rs->s_copy) {
-         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-@@ -1439,6 +1538,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+-    if (inp_rs->s_copy) {
+-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
+-
+-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
+-        for (uint32_t i = 0; i < n_rs; ++i) {
+-            data[i] = mctx->get_recr()->s_copy(i);
+-        }
+-    }
++    inp_rs->set_input_s_copy(mctx->get_recr());
  
-     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+ }
+@@ -1437,18 +1521,9 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
+     }
  
+-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
 +    inp_rs->set_extra_input(mctx->get_recr());
  
-     if (inp_rs->s_copy) {
-         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-@@ -1621,8 +1721,12 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
+-
+-    if (inp_rs->s_copy) {
+-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
+-
+-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
+-        for (uint32_t i = 0; i < n_rs; ++i) {
+-            data[i] = mctx->get_recr()->s_copy(i);
+-        }
+-    }
++    inp_rs->set_input_s_copy(mctx->get_recr());
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+ }
+@@ -1520,17 +1595,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+     }
+ 
+-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
+-
+-    if (inp_rs->s_copy) {
+-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
+-
+-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
+-        for (uint32_t i = 0; i < n_rs; ++i) {
+-            data[i] = mctx->get_recr()->s_copy(i);
+-        }
+-    }
++    inp_rs->set_input_s_copy(mctx->get_recr());
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+ }
+@@ -1621,8 +1686,12 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
  llm_graph_result::llm_graph_result(int64_t max_nodes) : max_nodes(max_nodes) {
      reset();
  
@@ -23328,7 +23436,7 @@ index a4891f860..7df392e27 100644
  }
  
  int64_t llm_graph_result::get_max_nodes() const {
-@@ -1819,6 +1923,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1819,6 +1888,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      h_nextn_src      (params.h_nextn_src),
      w_scales         (params.w_scales),
      samplers         (params.samplers),
@@ -23336,7 +23444,7 @@ index a4891f860..7df392e27 100644
      cb_func          (params.cb),
      res              (params.res),
      ctx0             (res->get_ctx()),
-@@ -3262,14 +3367,40 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3262,14 +3332,40 @@ ggml_tensor * llm_graph_context::build_attn_mha(
              v = ggml_cast(ctx0, v, GGML_TYPE_F16);
          }
  
@@ -23377,7 +23485,7 @@ index a4891f860..7df392e27 100644
          }
  
          ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
-@@ -3472,12 +3603,8 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3472,12 +3568,8 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -23392,7 +23500,7 @@ index a4891f860..7df392e27 100644
  
      auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
  
-@@ -3487,7 +3614,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+@@ -3487,7 +3579,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
          inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
  
@@ -23401,7 +23509,7 @@ index a4891f860..7df392e27 100644
      }
  
      inp->self_k_rot = mctx_cur->get_k_rot();
-@@ -3499,7 +3626,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+@@ -3499,7 +3591,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
  llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
  
@@ -23410,7 +23518,7 @@ index a4891f860..7df392e27 100644
  
      return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
  }
-@@ -3577,6 +3704,12 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3577,6 +3669,12 @@ ggml_tensor * llm_graph_context::build_attn(
  
          k = mctx_cur->get_k(ctx0, il);
          v = mctx_cur->get_v(ctx0, il);
@@ -23423,7 +23531,7 @@ index a4891f860..7df392e27 100644
      }
  
      const auto & kq_mask = inp->self_attn_mask.raw;
-@@ -3601,12 +3734,8 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3601,12 +3699,8 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -23438,7 +23546,7 @@ index a4891f860..7df392e27 100644
  
      auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
  
-@@ -3615,7 +3744,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
+@@ -3615,7 +3709,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
  
          inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
  
@@ -23447,7 +23555,7 @@ index a4891f860..7df392e27 100644
      }
  
      return inp;
-@@ -3624,7 +3753,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
+@@ -3624,7 +3718,7 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
  llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
  
@@ -23456,7 +23564,7 @@ index a4891f860..7df392e27 100644
  
      return (llm_graph_input_attn_k *) res->add_input(std::move(inp));
  }
-@@ -3838,17 +3967,17 @@ static ggml_tensor * build_attn_iswa_impl(
+@@ -3838,17 +3932,17 @@ static ggml_tensor * build_attn_iswa_impl(
  
      // these nodes are added to the graph together so that they are not reordered
      // by doing so, the number of splits in the graph is reduced
@@ -23478,7 +23586,7 @@ index a4891f860..7df392e27 100644
      // whole seq fits into batch in training mode
      const bool use_kv_cur = cparams.training && k_cur && v_cur;
      if (use_kv_cur) {
-@@ -4041,25 +4170,23 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -4041,25 +4135,23 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -23510,7 +23618,7 @@ index a4891f860..7df392e27 100644
  
          inp->self_k_rot_lid = mctx_cur->get_lid()->get_k_rot();
      }
-@@ -4070,7 +4197,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
+@@ -4070,7 +4162,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
  llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_context *>(mctx);
  
@@ -23519,7 +23627,7 @@ index a4891f860..7df392e27 100644
  
      return (llm_graph_input_attn_k_dsa *) res->add_input(std::move(inp));
  }
-@@ -4078,14 +4205,14 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
+@@ -4078,14 +4170,14 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
  llm_graph_input_attn_k_dsa_iswa * llm_graph_context::build_attn_inp_k_dsa_iswa() const {
      const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_iswa_context *>(mctx);
  
@@ -23536,7 +23644,7 @@ index a4891f860..7df392e27 100644
  
      auto inp = std::make_unique<llm_graph_input_attn_k_dsa_iswa>(std::move(inp_dsa), std::move(inp_swa), mctx_cur);
  
-@@ -4106,7 +4233,7 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
+@@ -4106,7 +4198,7 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
          inp->self_k_idxs = mctx_base->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_base->build_input_v_idxs(ctx0, ubatch);
  
@@ -23545,7 +23653,7 @@ index a4891f860..7df392e27 100644
      }
  
      inp->self_k_rot = mctx_base->get_k_rot();
-@@ -4131,7 +4258,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+@@ -4131,7 +4223,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
          inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -23554,7 +23662,7 @@ index a4891f860..7df392e27 100644
      }
  
      {
-@@ -4140,7 +4267,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+@@ -4140,7 +4232,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
          inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
  
@@ -23563,7 +23671,7 @@ index a4891f860..7df392e27 100644
      }
  
      inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
-@@ -4160,7 +4287,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
+@@ -4160,7 +4252,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
      {
          inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
  
@@ -23572,7 +23680,7 @@ index a4891f860..7df392e27 100644
      }
  
      {
-@@ -4168,7 +4295,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
+@@ -4168,7 +4260,7 @@ llm_graph_input_attn_k_iswa * llm_graph_context::build_attn_inp_k_iswa() const {
  
          inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
  
@@ -23581,7 +23689,69 @@ index a4891f860..7df392e27 100644
      }
  
      inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
-@@ -4276,11 +4403,19 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4221,10 +4313,22 @@ ggml_tensor * llm_graph_context::build_rs(
+     GGML_UNUSED(rs_size);
+     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+ 
++    // A zero-row copy/fill is a no-op at compute time but still costs a graph node (plus its views) on EVERY
++    // graph build, and three of them per state tensor add up: on Qwen3.8-27B (64 layers, two state tensors) they
++    // were 867 of the 4350 nodes of an in-place decode graph.  Emit nothing when the set is empty.
++    // LLAMA_RS_KEEP_EMPTY_COPY=1 restores upstream's constant-shape emit (upstream #30139 keeps the move's
++    // node to hold the shape under GGML_SCHED_NO_REALLOC); it changes no number, only the node count.
++    static const bool keep_empty = [] {
++        const char * e = getenv("LLAMA_RS_KEEP_EMPTY_COPY");
++        return e != nullptr && atoi(e) != 0;
++    }();
++
+     // Clear a single state which will then be copied to the other cleared states.
+     // Note that this is a no-op when the view is zero-sized.
+-    ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+-    ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
++    if (rs_zero >= 0 || keep_empty) {
++        ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
++        ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
++    }
+ 
+     // copy states
+     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
+@@ -4242,22 +4346,27 @@ ggml_tensor * llm_graph_context::build_rs(
+         output_states = ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
+     } else {
+         // move the gathered states into their cells, the readers then read them from the cache
+-        // when the states are already in place the gather and the move have no rows, so the graph only changes in size
++        // when the states are already in place there is no move at all, which emits no node
+         const int64_t n_move = in_place ? 0 : n_seqs;
+-        ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+-                ggml_view_2d(ctx0, states_all, state_size, n_move, states_all->nb[1], 0),
+-                ggml_view_2d(ctx0, states,     state_size, n_move, states->nb[1],     rs_head*states->nb[1])));
++        if (n_move > 0 || keep_empty) {
++            ggml_build_forward_expand(gf, ggml_cpy(ctx0,
++                    ggml_view_2d(ctx0, states_all, state_size, n_move, states_all->nb[1], 0),
++                    ggml_view_2d(ctx0, states,     state_size, n_move, states->nb[1],     rs_head*states->nb[1])));
++        }
+         // view of the cache: all readers must run after the move and before the new states are stored over it
+         output_states = ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]);
+     }
+     ggml_build_forward_expand(gf, output_states);
+ 
+     // copy extra states which won't be changed further (between n_seqs and n_rs)
+-    ggml_tensor * states_extra = ggml_view_2d(ctx0, states_all, state_size, n_rs - n_seqs, states_all->nb[1], (n_seqs - i0)*states_all->nb[1]);
+-    ggml_build_forward_expand(gf,
+-        ggml_cpy(ctx0,
+-            states_extra,
+-            ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], (rs_head + n_seqs)*s->nb[1])));
++    // (none at all unless find_slot() moved a cell out of this ubatch's range)
++    if ((int64_t) n_rs > n_seqs || keep_empty) {
++        ggml_tensor * states_extra = ggml_view_2d(ctx0, states_all, state_size, n_rs - n_seqs, states_all->nb[1], (n_seqs - i0)*states_all->nb[1]);
++        ggml_build_forward_expand(gf,
++            ggml_cpy(ctx0,
++                states_extra,
++                ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], (rs_head + n_seqs)*s->nb[1])));
++    }
+ 
+     return output_states;
+ }
+@@ -4276,11 +4385,19 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
  
      inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
      ggml_set_input(inp->s_copy);
@@ -23601,7 +23771,7 @@ index a4891f860..7df392e27 100644
  
      inp->head = mctx_cur->get_head();
      inp->rs_z = mctx_cur->get_rs_z();
-@@ -4343,9 +4478,26 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4343,9 +4460,26 @@ ggml_tensor * llm_graph_context::build_rs(
      // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
      ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
  
@@ -23629,7 +23799,7 @@ index a4891f860..7df392e27 100644
  }
  
  void llm_graph_context::build_conv_state_store(
-@@ -4454,7 +4606,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
+@@ -4454,7 +4588,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
      const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
  
      auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
@@ -23638,7 +23808,7 @@ index a4891f860..7df392e27 100644
  
      auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
  
-@@ -4465,7 +4617,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
+@@ -4465,7 +4599,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
      const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
  
      auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
@@ -23647,7 +23817,7 @@ index a4891f860..7df392e27 100644
  
      auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
  
-@@ -4486,14 +4638,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
+@@ -4486,14 +4620,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
          inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -23664,7 +23834,7 @@ index a4891f860..7df392e27 100644
      }
  
      inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-@@ -4523,14 +4675,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+@@ -4523,14 +4657,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
          inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
          inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
  
@@ -23681,7 +23851,7 @@ index a4891f860..7df392e27 100644
      }
  
      inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
-@@ -4735,6 +4887,18 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4735,6 +4869,18 @@ void llm_graph_context::build_layer_inp_dev() const {
      inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
      ggml_set_input(inp->idxs);
  
@@ -23700,7 +23870,7 @@ index a4891f860..7df392e27 100644
      // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
      int64_t col = 0;
      for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-@@ -4746,9 +4910,25 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4746,9 +4892,25 @@ void llm_graph_context::build_layer_inp_dev() const {
          GGML_ASSERT(src != nullptr && "layer input tensor is null");
          GGML_ASSERT(src->ne[0] == n_embd);
  
@@ -23726,7 +23896,7 @@ index a4891f860..7df392e27 100644
      }
      GGML_ASSERT(col*n_embd == layer_inp_dev->ne[0]);
  
-@@ -4761,15 +4941,34 @@ void llm_graph_context::build_h_nextn_dev() const {
+@@ -4761,15 +4923,34 @@ void llm_graph_context::build_h_nextn_dev() const {
          return;
      }
  
@@ -23765,7 +23935,7 @@ index a4891f860..7df392e27 100644
      res->add_input(std::move(inp));
  }
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 77e8c3c50..729004e67 100644
+index 77e8c3c50..b003d3b91 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -50,6 +50,8 @@ enum llm_graph_type {
@@ -23800,7 +23970,7 @@ index 77e8c3c50..729004e67 100644
      }
  
      virtual ~llm_graph_input_i() = default;
-@@ -336,7 +343,16 @@ public:
+@@ -336,7 +343,20 @@ public:
      ggml_tensor * s_copy_main; // I32 [n_seqs]
      ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
  
@@ -23812,13 +23982,17 @@ index 77e8c3c50..729004e67 100644
 +    // fill s_copy_extra
 +    void set_extra_input(const llama_memory_recurrent_context * mctx_r);
 +
++    // fill s_copy (the ubatch's state row ids); a no-op when the graph reads every state in place, so the
++    // allocator left the input unallocated
++    void set_input_s_copy(const llama_memory_recurrent_context * mctx_r);
++
 +    // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op).
 +    // Upstream's engine, off by default in this delivery (D102 option 1, TODO #401), so `has_rep` is false
 +    // unless LLAMA_RS_REPLAY=1 and the arch takes it; the snapshot members above are then simply unused.
      bool          has_rep  = false;
      int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
      int64_t       n_pend   = 0;       // pending slots per seq
-@@ -476,6 +492,32 @@ public:
+@@ -476,6 +496,32 @@ public:
      const llama_kv_cache_context * mctx;
  };
  
@@ -23851,7 +24025,7 @@ index 77e8c3c50..729004e67 100644
  
      const llama_hparams hparams;
      const llama_cparams cparams;
-@@ -907,6 +949,11 @@ struct llm_graph_params {
+@@ -907,6 +953,11 @@ struct llm_graph_params {
  
      std::map<llama_seq_id, llama_sampler *> samplers;
  
@@ -23863,7 +24037,7 @@ index 77e8c3c50..729004e67 100644
      static bool samplers_equal(
            const std::map<llama_seq_id, llama_sampler *> & lhs,
            const std::map<llama_seq_id, llama_sampler *> & rhs) {
-@@ -973,6 +1020,10 @@ struct llm_graph_params {
+@@ -973,6 +1024,10 @@ struct llm_graph_params {
              return false;
          }
  
@@ -23874,7 +24048,7 @@ index 77e8c3c50..729004e67 100644
          if (samplers.size() > 0) {
              if (!ubatch.data || !other.ubatch.data) {
                  return false;
-@@ -1002,6 +1053,7 @@ struct llm_graph_params {
+@@ -1002,6 +1057,7 @@ struct llm_graph_params {
              h_nextn_dev   == other.h_nextn_dev   &&
              h_nextn_src   == other.h_nextn_src   &&
              model == other.model &&
@@ -23882,7 +24056,7 @@ index 77e8c3c50..729004e67 100644
              gtype == other.gtype &&
              cvec  == other.cvec  &&
              loras == other.loras &&
-@@ -1127,6 +1179,18 @@ struct llm_graph_amax_src1 {
+@@ -1127,6 +1183,18 @@ struct llm_graph_amax_src1 {
      ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
  };
  
@@ -23901,7 +24075,7 @@ index 77e8c3c50..729004e67 100644
  struct llm_graph_context {
      const llama_model & model;
  
-@@ -1186,10 +1250,17 @@ struct llm_graph_context {
+@@ -1186,10 +1254,17 @@ struct llm_graph_context {
  
      std::map<llama_seq_id, llama_sampler *> samplers;
  
@@ -23919,7 +24093,7 @@ index 77e8c3c50..729004e67 100644
  
      ggml_context * ctx0 = nullptr;
      ggml_cgraph  * gf   = nullptr;
-@@ -1401,6 +1472,26 @@ struct llm_graph_context {
+@@ -1401,6 +1476,26 @@ struct llm_graph_context {
  
      llm_graph_input_attn_kv * build_attn_inp_kv() const;
  
