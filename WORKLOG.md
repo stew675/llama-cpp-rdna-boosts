@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.027 (r453 ops) -- the tag, the fork refresh and the CI green, the container tags owed the worker, and a second mixed-arch box (fingon, gfx1100 + iGPU) put on the same arm
+
+**Published.**  Tag `v18-8e821c729-r453` on `3f739ead`; `main` and the tag pushed to this repo; CI green on both
+(the tag's and `main`'s *Validate delivery set*, and *Release patch set*, which published
+`rdna-boosts-all.patch`, `patches.tar.gz`, `release.json` and `SHA256SUMS`).  `scripts/fork-refresh.sh --push`
+re-cut the personal fork's `rdna-boosts` from `8e821c729` and pushed it; `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `1208842f9bdb77d4eeae1e9563c1dd76002444be`
+= `release.json.tip`.  One operational note for the next release: the first push named `HEAD:master` while the
+repo's branch is `main`, which created a stray `master` ref; it was deleted in the same minute and the tag and
+`main` were pushed separately after that.  Check `git branch -vv` for the upstream name before pushing, not the
+`git remote -v` output.
+
+**Container images are OWED.**  `scripts/build-containers.sh --verify-only` right after the tag: 4/6 present,
+the two `-v18-8e821c729-r453` release tags `MISSING` (manifest unknown) while `full-rocm-10.2`, `rocm-10.2` and
+`latest` still carried the previous release's digest -- i.e. the worker watcher had not finished, which is the
+r354/r358 shape the verify-only read exists for.  Re-read it after the worker reports; nothing was built on this
+box.
+
+**A second mixed-architecture box (fingon: 7900 XTX gfx1100 + Radeon 610M iGPU gfx1036).**  The r453 arms were
+re-run there from the release patch set (a `GGML_BACKEND_DL` build for gfx1100 plus a gfx1036 variant library,
+both from the release tree), because issue #453's reporter is on gfx1100 and a second mixed box is the only way
+to know the fix is not gfx1201-specific.  Their environment exports `HIP_VISIBLE_DEVICES=0` and
+`ROCR_VISIBLE_DEVICES=0`, which hides the iGPU and makes a "single GPU" box look like a mixed one cannot be
+tested -- unset both for the arm.  Result: recorded in `261207.028` below.
+
 ## 261207.026 (r453 RELEASED) -- issue #453: a tensor split across two ARCH libs built its comm domain in the wrong library, and a per-arch guid let a cross-library copy into the other library's device index space
 
 **The report (issue #453, @slavap).**  A 7900 XTX pair plus a Radeon Pro V620 in the published
