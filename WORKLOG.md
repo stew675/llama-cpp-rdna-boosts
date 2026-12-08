@@ -16,6 +16,78 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.026 (r453 RELEASED) -- issue #453: a tensor split across two ARCH libs built its comm domain in the wrong library, and a per-arch guid let a cross-library copy into the other library's device index space
+
+**The report (issue #453, @slavap).**  A 7900 XTX pair plus a Radeon Pro V620 in the published
+`rocm-10.2-v18-8e821c729-r450` image: `-sm tensor -ts 1/1 -dev Rocm0/Rocm1` produced numbers, and
+`-ts 1/2/2 -dev Rocm2/Rocm0/Rocm1` aborted at model load with `GGML_ASSERT(device >= 0 && device <
+info.device_count)` in `ggml_cuda_set_device`, from `ggml_cuda_ar_pipeline_init`, from
+`ggml_backend_cuda_comm_init`, from `ggml_backend_meta_context`'s constructor.  Both arms span the two
+architectures, i.e. two per-arch variant libraries (r401), and the pre-r401 fat library could not fail this way.
+
+**Reproduced on the gfx1201 box, with the iGPU as the second architecture.**  `build-gfx1036`'s library placed
+beside `build-dl`'s gfx1201 one gives a real two-registry box (ROCm0-2 = 3x R9700, ROCm3 = Radeon Graphics
+gfx1036; the iGPU is HIP-visible here since r401's table filter).  The exact abort reproduces
+(`ggml-cuda.cu:161`), and a **stale-library trap** cost the first hour: `build-dl/bin`'s per-arch copies dated
+from Dec 2 while the tree was re-cut on Dec 7, so `ggml_backend_device_i`'s size differed between the libraries
+and `ggml_backend_dev_backend_reg()` read a device CONTEXT out of the `reg` slot -- a segfault inside the Meta
+constructor that is not the reporter's defect.  Rebuilding BOTH variant libraries from one tree is the
+prerequisite for any mixed-arch arm (worth remembering: the delivery's own gate hardlinks the build's bin, so a
+stale `libggml-hip-<arch>.so` there makes even arm 1 segfault).
+
+**Two defects, both fixed in block `0001` (`patches/README.md` has the long note).**
+1. `ggml_backend_meta_context` asked `ggml_backend_comm_init` of the FIRST simple device's registry and handed
+   it the whole split.  A comm domain lives inside ONE library and maps each backend to a position in ITS
+   device table, so the ranks were built on the wrong GPUs: the 2-device arm "worked" with both ranks on one
+   GPU (silently wrong -- and it is why the report's first command looked fine), the 3-device arm went past the
+   one-device table and aborted.  The constructor now collects the split's registries and creates a comm domain
+   only when they are all the same one, otherwise it logs
+   `the split spans N backend libraries (one per architecture): no comm domain is created across libraries`
+   and `allreduce_fallback()` reduces through the generic per-device copies.
+2. `ggml_backend_cuda_guid()` was one constant per variant library, but it IS the identity check
+   (`ggml_backend_is_cuda`) that base's cross-backend copy dispatch asks from the DESTINATION library.  Two
+   libraries therefore "were" the same backend to each other, and the copy-engine path used the source
+   backend's `ctx->device` -- a position in the other library's table -- to drain, sync and launch (right by
+   luck at position 0, the same abort past a one-device table, a wrong-GPU sync in between).  The guid now
+   folds `GGML_CUDA_DEVICE_ARCHES` into its tail bytes, so a cross-library copy declines the fast path and
+   takes base's host-staged one.  A library that serves every visible device keeps the historic guid, and a
+   homogeneous box is byte-for-byte unchanged (verified: same 3-device `-sm tensor` text as r452).
+
+**The validation matrix (4B Q8_0, greedy, seed 42).**  One text hash per row, 12 tokens:
+
+| arm | devices | result |
+|---|---|---|
+| iGPU alone | gfx1036 | decodes, text `d480c026` |
+| 1 R9700 + iGPU, `-sm layer` | gfx1201 + gfx1036 | decodes, text `d480c026` |
+| 1 R9700 + iGPU, `-sm tensor -ts 1/1` | gfx1201 + gfx1036 | decodes, text `d480c026`, comm skipped (census) |
+| 2 R9700 + iGPU, `-sm tensor -ts 2/2/1` | 3 devices, 2 libs | decodes, text `bafc70f5` (8 tokens) |
+| 3 R9700 + iGPU, `-sm layer` | 4 devices, 2 libs | decodes, text `bafc70f5` |
+| 3 R9700 + iGPU, `-sm tensor -ts 2/2/2/1` | 4 devices, 2 libs | decodes, text `bafc70f5` |
+| homogeneous 3x R9700 `-sm tensor` | 1 lib | text equal to the r452 build's (no comm-domain change) |
+
+The reporter's own shape (27B Q8_0 over iGPU + 2 cards) loads and decodes at `-ub 32` (pp32 53.76 / tg 4.66);
+at `-ub 512` it aborts in **rocBLAS**, because this host's ROCm ships no Tensile kernel library for gfx1036 at
+all -- a host install gap, not a delivery defect (the same model runs on that iGPU alone at pp32 13.74 / tg
+1.28, and the 4B mixed split never reaches rocBLAS).  Recorded in `INVARIANTS.md` r453 item 3 so it is not
+re-diagnosed as ours.
+
+**The instrument.**  `scripts/gate-arch-variants.sh` gains **arm 8 `mixed-split`**: with two libraries that both
+serve a visible device it runs `-sm layer` (control) and `-sm tensor -ts 1/1` over one device from each, and
+requires both to complete, the cross-library census line, a deterministic repeat **without** `-lv` (the first
+draft hashed the `-lv 4` census run and read a false non-determinism -- a `-lv` arm never carries the text), and
+it SKIPs (never PASSes) when the box's ROCm has no kernel library for the second arch.  It does **not** claim
+text equality against a single-library arm: two architectures' arithmetic is not bit-identical by construction.
+On this box it reads text `787406751c1b` twice, the same text as arms 1/2/4/7.
+
+**The release.**  Patch artifacts re-cut: blocks `0000`-`0300` re-exported (the amend gives every later block a
+new commit id; the tree is `36b4b3d1`), both optional artifacts re-cut against it (`0100` tree `aa212542`,
+`0101` tree `0b096997`, cumulative `fa0b2197`).  `validate-set.sh`: OK, applied tree `36b4b3d1`;
+`gate-optional-build.sh` (gate 47): **PASS**, all target, 16 libs resolved; `gate-arch-variants.sh`: OK with
+arms 1-8 (arm 5 still SKIPped -- it needs a box it can prove); `fork-refresh.sh` re-cut the branch to tip
+`1208842f9` (tree matches); the `all` build at the tip: OK, `check-shlib-symbols.sh` 24/24.
+`gate-prefill-logits.sh` is NOT re-run: this change moves no kernel, and the homogeneous prefill path is
+byte-identical (the same 3-device text as r452 is the evidence).
+
 ## 261207.025 (r452 ops + an upstream candidate) -- the tag and push land, and the metadata-cache defect gets an `upstream/` candidate that is built and run, not just cut
 
 **The upstream candidate (`upstream/gguf-header-cache-revalidate/`).**  `TODO` #414's root cause is upstream's:

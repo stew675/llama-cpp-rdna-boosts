@@ -449,13 +449,37 @@ arch except RDNA3_0, pads only the FIRST full load (at two loads a long-K launch
 `GGML_CUDA_GRID_STALL_PAD_DEBUG=1` switch as the gfx1201 pad, because a launch-shape pad that stopped firing would
 read identical text.
 
+**r453 (issue #453): a split that SPANS two libraries keeps its device index spaces apart.**  Two defects of the
+per-arch variant split, both reachable only on a mixed-architecture box, both a regression against the pre-r401 fat
+library (the first `-sm tensor` arm silently wrong, the second a hard abort at model load).
+(a) `ggml_backend_meta_context`'s constructor took the comm layer (`ggml_backend_comm_init`, i.e. the all-reduce /
+reduce-scatter domain) from the FIRST simple device's registry and handed it every device of the split.  A comm
+domain lives inside one library and maps each backend to a position in ITS OWN device table, so with a split over
+two libraries the ranks landed on the wrong GPUs (positions are only accidentally in range) and the reporter's
+`-sm tensor -ts 1/2/2` aborted in `ggml_cuda_set_device` (`GGML_ASSERT(device >= 0 && device < info.device_count)`,
+a position past the one-device table of the library that received it).  The constructor now collects the split's
+registries and creates a comm domain only when they are all the same one; otherwise it says so once
+(`the split spans N backend libraries ... the all-reduce uses the generic per-device path`) and the existing
+`allreduce_fallback()` does the reduce.  A homogeneous box and a plain source build are byte-for-byte unchanged.
+(b) `ggml_backend_cuda_guid()` was one constant for every variant library, and it is the identity check
+(`ggml_backend_is_cuda`) that base's cross-backend copy dispatch asks from the DESTINATION library.  Two libraries
+therefore "were" the same backend to each other and the copy-engine path took one library's `ctx->device` into the
+other's index space (a wrong-GPU drain/sync, or the same assert).  The guid now folds the library's
+`GGML_CUDA_DEVICE_ARCHES` list into its tail bytes, so a cross-library copy declines the fast path and takes base's
+generic (host-staged) one, which is correct by construction; a library that serves every visible device keeps the
+historic guid.  Cost of the two together, measured on a gfx1201 + gfx1036 box with a 4B Q8_0: a tensor split over
+both libraries reads the same text as the single-device, `-sm layer` and `-sm tensor` arms (12 tokens, seed 42).
+`gate-arch-variants.sh` arm 8 is the instrument (it requires the cross-library census, a completed decode, a
+deterministic repeat, and a `-sm layer` control on the same two devices).
+
 **Gate** `gate-stage-keepup.sh` (the carve/probe and the declined arm), `gate-graph-replay-width.sh`,
 `gate-node-budget.sh`, `check-shlib-symbols.sh`, `check-gpu-faults.sh`, `gate-prefill-logits.sh` where a kernel moved.
 
 **Credit** @briansp2020 (the scheduler/slab/offload series, the Windows host-memory work, the r413 grid-stall pad
 arch default of PR #397), @DanoPTT (the reports
 behind the r369 transport), @Nyshone (issue #409: the Windows `path::native()` build stop), @julianlam (issue #413:
-the duplicate device names the per-arch split introduced).
+the duplicate device names the per-arch split introduced), @slavap (issue #453: the mixed-GPU `-sm tensor` abort and
+the two-command reproduction that separated the silently-wrong 2-device arm from the aborting 3-device one).
 
 **r436 — the CUDA/HIP answer (issue #439).**  `ggml_backend_cuda_device_mem_pool_separate` returns TRUE for a
 discrete device's VRAM (any platform) and for an integrated device under **Windows/WDDM**, where the BIOS/UMA

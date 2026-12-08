@@ -413,6 +413,65 @@ else
     fi
 fi
 
+# ---- arm 8: a TENSOR split across two libraries (issue #453) -----------------------------------
+# `-sm tensor` wraps the split in a Meta device, and the Meta backend used to initialise its comm
+# layer (all-reduce / reduce-scatter) from the FIRST simple device's registry, handing it backends that
+# belong to the OTHER library.  Those backends name devices in an index space the first library does not
+# share, so the collective ranks were built on the wrong GPUs -- silently when every position happened to
+# be in range (a 2-device split: both ranks on the same physical GPU), and as a hard abort in
+# `ggml_cuda_set_device` when one was not (the reporter's `-ts 1/2/2`: `GGML_ASSERT(device >= 0 &&
+# device < info.device_count)` at model load).  The fix creates NO comm domain across libraries and lets
+# the generic per-device all-reduce run; the census line below is what proves the arm took that path.
+# Its arithmetic is not bit-identical to a single library's (different architectures, different kernels),
+# so this arm claims what is true: the split LOADS, DECODES, is deterministic, and the layer split over
+# the same two devices (which needs no comm layer at all) decodes too.
+if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}" ]; then
+    rm -f "$WORK"/libggml-hip*
+    cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+    cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    a8_devs="$a7_served,$a7_unserved"
+    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 \
+        -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
+        -sm layer -dev "$a8_devs" > "$WORK/a8.layer.txt" 2>&1
+    a8_lrc=$?
+    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 \
+        -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
+        -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.tensor.txt" 2>&1
+    a8_trc=$?
+    # a repeat WITHOUT -lv: the census arm below passes -lv 4, and a hash arm never does -- its INFO lines
+    # land in the same stream the generated text comes from (AGENTS.md, the -lv table), so hashing it would
+    # compare a polluted stream against a clean one and read a false non-determinism.
+    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 \
+        -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
+        -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.tensor2.txt" 2>&1
+    a8_rrc=$?
+    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 \
+        -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
+        -sm tensor -ts 1/1 -dev "$a8_devs" -lv 4 > "$WORK/a8.census.txt" 2>&1
+    a8_crc=$?
+    a8_th1="$(text_hash "$WORK/a8.tensor.txt" 2>/dev/null || echo unknown)"
+    a8_th2="$(text_hash "$WORK/a8.tensor2.txt" 2>/dev/null || echo unknown)"
+    a8_census="$(grep -c 'no comm domain is created across libraries' "$WORK/a8.census.txt")"
+    if grep -q 'rocBLAS error' "$WORK/a8.tensor.txt" "$WORK/a8.layer.txt" 2>/dev/null; then
+        echo "  SKIP arm 8 mixed-split: this box's ROCm has no rocBLAS kernel library for $SECOND_ARCH, so a"
+        echo "         split that puts weights on it cannot run here (a host install gap, not a delivery defect)"
+    elif grep -q 'GGML_ASSERT\|GGML_ABORT\|ROCm error' "$WORK/a8.tensor.txt"; then
+        fail "arm 8 mixed-split: the tensor split over ($LOCAL_ARCH + $SECOND_ARCH) aborted -- $(grep -m1 'GGML_ASSERT\|GGML_ABORT\|ROCm error' "$WORK/a8.tensor.txt") (issue #453)"
+    elif [ "$a8_lrc" -ne 0 ] || [ "$a8_trc" -ne 0 ] || [ "$a8_rrc" -ne 0 ] || [ "$a8_crc" -ne 0 ]; then
+        fail "arm 8 mixed-split: exit status layer=$a8_lrc tensor=$a8_trc repeat=$a8_rrc census=$a8_crc (all must be 0)"
+    elif [ "$a8_census" -eq 0 ]; then
+        fail "arm 8 mixed-split: the run did not report a cross-library split -- vacuous, the arm cannot grade the comm domain (issue #453)"
+    elif [ "$a8_th1" != "$a8_th2" ]; then
+        fail "arm 8 mixed-split: the tensor split is not deterministic ($a8_th1 != $a8_th2)"
+    else
+        echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs ($LOCAL_ARCH + $SECOND_ARCH) loads and decodes,"
+        echo "       text $a8_th1 twice, no comm domain across the two libraries (the generic all-reduce ran),"
+        echo "       and the layer split over the same two devices decodes (text $(text_hash "$WORK/a8.layer.txt"))"
+    fi
+else
+    echo "  SKIP arm 8 mixed-split: needs a SECOND-arch library that serves a visible device (arm 6's), never PASSed unproven"
+fi
+
 echo
 if [ "$FAILED" -ne 0 ]; then
     echo "FAIL: at least one arm failed"

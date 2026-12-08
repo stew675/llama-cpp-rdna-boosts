@@ -3459,3 +3459,41 @@ a pass there is reported as a stale-cache refresh, never as a delivery pass.
 
 Record: `benchmarks/2026-12-07-r452-spread-audit.md`; `WORKLOG.md` 261207.022-024; `gates` recorded in
 `gate-evidence.sh` for tree `7412af5d`.
+
+## r453 (2026-12-07, issue #453 CLOSED) — two per-arch variant libraries are two backends: the comm domain and the cross-backend copy must not cross a library boundary
+
+**Claim.**  A `-sm tensor` split whose devices come from more than one per-arch variant library (a mixed-architecture
+box) used to be either silently wrong or a hard abort at model load.  Both are r401 regressions against the fat
+library that served every device in one index space.
+
+**1. The comm domain is a per-library object.**  `ggml_backend_meta_context` asked `ggml_backend_comm_init` of the
+FIRST simple device's registry and passed it every backend of the split.  The comm layer maps each backend to a
+position in *its own* device table, so a split over two libraries built its ranks on whatever GPU has the same
+position in the receiving library: with a V620 (gfx1030) + 7900 XTX (gfx1100) pair the 2-device arm "worked" with
+both ranks on the V620, and the 3-device arm (`-ts 1/2/2`) aborted with
+`GGML_ASSERT(device >= 0 && device < info.device_count)` in `ggml_cuda_get_physical_device`, from
+`ggml_cuda_ar_pipeline_init`, from `ggml_backend_cuda_comm_init`, from the Meta constructor.  **Rule:** create a comm
+domain only when every simple device of the split resolves to the same `ggml_backend_reg`; otherwise log it once and
+let `allreduce_fallback()` reduce through the generic per-device copies.  Arranging the split so that the devices
+"fit" the first library's indices is not a fix -- the ranks would be on the wrong GPUs.
+
+**2. `ggml_backend_cuda_guid()` is an IDENTITY check, so it cannot be shared between variant libraries.**  Base's
+`ggml_backend_tensor_copy_async()` asks the DESTINATION backend's `cpy_tensor_async`, which gates on
+`ggml_backend_is_cuda(src)` -- guid equality.  With one constant guid, two libraries answered "same backend" for each
+other and the copy-engine path then drained/synced and launched on `((ggml_backend_cuda_context *)
+src->context)->device`, a position in the OTHER library's table (right by luck at position 0, an abort past a
+one-device table, and a wrong-GPU sync in between).  The guid now folds `GGML_CUDA_DEVICE_ARCHES` into its tail
+bytes, so a cross-library copy declines the fast path and takes base's host-staged one.  **Rule:** any guid-based
+"is this one of mine" predicate must be per-library; the same applies to a future variant split of another backend.
+
+**3. What a mixed-architecture tensor split costs, and what it does not prove.**  With no comm domain the all-reduce
+is the generic per-device copy path, so a mixed split is a correctness-restoring fallback, not a performance claim:
+on a gfx1201 + gfx1036 box a 4B Q8_0 tensor split reads the same text as the single-device, `-sm layer` and
+`-sm tensor` arms, but the arithmetic across two architectures is NOT bit-identical by construction, so a gate must
+not claim text equality against a single-library arm (arm 8 of `gate-arch-variants.sh` claims the load, the decode,
+a deterministic repeat and a `-sm layer` control instead).  Also measured: an iGPU can be a usable split device
+even where the host's rocBLAS ships no Tensile kernel library for its arch (the quantized MMQ path serves a small
+model), and a prefill GEMM that falls to rocBLAS then aborts in rocBLAS -- a host install gap, never a delivery
+defect (the same model runs on that iGPU alone).
+
+Record: `WORKLOG.md` 261207.026; `gate-arch-variants.sh` arm 8; `patches/README.md` block `0001` (r453).
