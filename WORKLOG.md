@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.028 (r453) -- the second mixed-arch box (fingon, gfx1100 + gfx1036): the reported defect is gone, and a DIFFERENT split fault is exposed there and is open as `TODO` #455
+
+**Setup.**  Builds from the r453 release tree: a `GGML_BACKEND_DL` build for gfx1100 plus a gfx1036 variant
+library, both placed in one bin (`ROCm0` = 7900 XTX, `ROCm1` = Radeon 610M iGPU, two registries, two arch
+filters).  The box exports `HIP_VISIBLE_DEVICES=0`/`ROCR_VISIBLE_DEVICES=0`, which hides the iGPU -- unset both.
+
+**What passes.**  The reported defect does not reproduce: nothing aborts in `ggml_cuda_set_device`, and the
+cross-library census line appears where it should (a `-lv 4` arm shows it; the text arms carry no `-lv`).  A 27B
+IQ3_S on the iGPU alone decodes (`-b 64 -ub 32`, 6.5 t/s prompt, 1.2 t/s gen) and `-sm layer -dev ROCm0,ROCm1`
+decodes across the pair (10.8 / 1.9).
+
+**What does not, and it is not the reported defect.**  `-sm tensor -ts 1/1 -dev ROCm0,ROCm1` (and the reversed
+order) aborts in the split prefill with `HSA_STATUS_ERROR_MEMORY_FAULT`: `GPU node-2` (the iGPU) faults inside
+`mul_mat_q<iq3_s, ...>` while the same model and the same two devices are clean under `-sm layer` and on the iGPU
+alone.  Three discriminators are written down as the first steps (`TODO` #455): `GGML_CUDA_FORCE_MMQ=1`, a Q8_0
+model on the same pair, and a VMM build (fingon's script pins `-DGGML_HIP_NO_VMM`).  It is an EXPOSED defect, not
+a regression: before r453 this configuration aborted earlier, at model load, so no arm ever reached the prefill.
+Two further details worth having: fingon's ROCm ships no gfx1036 rocBLAS kernel library either (same host gap as
+this box, so `-ub 512` prefill aborts in rocBLAS, not in the delivery), and the `dspark-Inkling-2-Mini` GGUF fails
+to create a context on both the r453 build AND that box's pre-r453 `build-rocm`, so it is a model/support
+question there and was replaced with the 27B.
+
+**The claim this release can and cannot make.**  r453 fixes and gates the two defects issue #453 reported, and the
+mixed-split arms are verified on gfx1201 + gfx1036 (4B Q8_0 all arms; 27B Q8_0 at `-ub 32`).  A mixed tensor split
+is therefore NOT a validated configuration on gfx1100 + an integrated RDNA2 device yet, and nothing here claims
+the reporter's gfx1100 + discrete V620 pair beyond the mechanism (his second device is discrete, which is the one
+difference to this box's faulting shape).  That is stated in the issue reply, and `INVARIANTS.md` r453 item 4 is
+the rule to read before quoting a mixed-split result from one box.
+
 ## 261207.027 (r453 ops) -- the tag, the fork refresh and the CI green, the container tags owed the worker, and a second mixed-arch box (fingon, gfx1100 + iGPU) put on the same arm
 
 **Published.**  Tag `v18-8e821c729-r453` on `3f739ead`; `main` and the tag pushed to this repo; CI green on both

@@ -3496,4 +3496,14 @@ even where the host's rocBLAS ships no Tensile kernel library for its arch (the 
 model), and a prefill GEMM that falls to rocBLAS then aborts in rocBLAS -- a host install gap, never a delivery
 defect (the same model runs on that iGPU alone).
 
-Record: `WORKLOG.md` 261207.026; `gate-arch-variants.sh` arm 8; `patches/README.md` block `0001` (r453).
+**4. A second mixed box exposed a DIFFERENT defect, which is open (`TODO` #455).**  On gfx1100 + gfx1036
+(fingon) a `-sm tensor -ts 1/1` split over the 7900 XTX and the integrated 610M faults inside a split-prefill
+`mul_mat_q` (`HSA_STATUS_ERROR_MEMORY_FAULT`, the iGPU as the faulting node) with a 27B IQ3_S, in both device
+orders, while `-sm layer` on the same two devices and the iGPU alone are clean; the same arms on gfx1201 +
+gfx1036 read clean.  r453 only makes that configuration reachable (pre-fix it aborted at model load), so this is
+an exposed defect, not a regression of the fix.  **Rule:** do not read "mixed tensor split works" from one mixed
+box -- the r453 claims are gfx1201 + gfx1036, arm 8's claims are its own box, and the reporter's gfx1100 +
+discrete-V620 shape is still unproven until it is run.
+
+Record: `WORKLOG.md` 261207.026/028; `gate-arch-variants.sh` arm 8; `patches/README.md` block `0001` (r453);
+`TODO` #455.

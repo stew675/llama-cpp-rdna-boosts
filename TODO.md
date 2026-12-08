@@ -50,6 +50,7 @@ left in this file.  The r236 re-base
 | # | subject | kind | status |
 |---|---|---|---|
 | **116** | native FP8 E4M3 for RDNA4: a `GGML_TYPE_F8_E4M3` weight type plus an aiter-style `mul_mat_fp8_wmma` GEMM | performance / new type (`wip/fp8-support/`) | **PARKED** (2026-09-26) — builds on gfx1201, gate 2 fails (0.69x Q8_0) — §116 |
+| **455** | a mixed-architecture `-sm tensor` split whose second device is an **INTEGRATED** GPU faults in the split prefill on a gfx1100 box (a `mul_mat_q` page fault on the iGPU), while `-sm layer` on the same two devices is clean -- exposed, not caused, by r453's comm-domain fix (the pre-fix build aborted earlier, at load) | correctness / mixed-vendor split (`gate-arch-variants.sh` arm 8) | **OPEN** (2026-12-07) -- gfx1100 (7900 XTX) + gfx1036 (Radeon 610M), the r453 release tree, a 27B IQ3_S: `GGML_CUDA_FORCE_MMQ` untested, the build carries `GGML_HIP_NO_VMM`; the same arm on gfx1201 + gfx1036 reads clean (4B Q8_0 and 27B Q8_0 at `-ub 32`), so the difference to rule in or out is the integrated (GTT) device in the split, the i-quant tile shape, or the NO_VMM build -- §455 |
 | **363** | `-of`/`--optional-features` exists with ONE tag (`tp-ffn-even`); the delivery's other env-only opt-in features are still environment-only, so a user who reads `--help` still cannot find them | tooling / docs (delivery) | **OPEN** -- migrate them one at a time: add the row to `common_optional_features()` with its switch, confirm the tag produces exactly what the env var produces (the arm `gate-ffn-even-split.sh` C-section runs), and delete the row if the feature gets a first-class option; candidates are the opt-in switches `ENVIRONMENT.md` already marks as such (§4 `LLAMA_KV_N_PAD_MIN`, §7.6 `--wmma-verify`-adjacent switches are options already, §1.2's arena knobs, block 14's `LLAMA_KV_SPILL_RAM_PCT`); §363 |
 | **378** | the `wip/prefill-decode-arms/` two-arm server **corrupts output under heavy concurrent load**: the maintainer reproduced a corruption on 2026-11-24 by pushing it hard (pair ON, concurrent prefill + decode; the candidate otherwise passes its own crash/state/text/gate ladder).  No reproducer, no captured failing run and no localisation yet -- this is the campaign's last known open defect and it is why the artifact ships as BETA | beta candidate / correctness | **OPEN -- TWO SUSPECTS, one now fixed.**  **SUSPECT 1 (r363): block 14's attendance pool served STALE K/V after any batch that wrote the KV mirror without resolving through it (a prefill chunk, the QSA dense/shortcut arm) — i.e. exactly a slot re-prefilling cells another slot left resident, which is what a pair under concurrent prefill + decode does constantly.  The pool WAS ON in the corruption run: `LLAMA_KV_REGION_POOL=N` (`--kv-region-pool N`) is the same switch as `--kv-attendance-pool on` (the numeric size is IGNORED since r247, the placement is not), and this box's Flash-Next IQ4_NL `runme` sets `LLAMA_KV_REGION_POOL=32768`.  It is FIXED in block 14 (r363, `ggml_kv_pool_drop`, GitHub PR #369) and the pool ALONE is measured to corrupt an answer (225-228 M VERIFY mismatches on the r362 tree, 0 with the fix, gfx1201 and gfx1100) — see §378.**  SUSPECT 2 is the pair itself, still needing a REPRODUCER first (the shape, the request pattern and the symptom are not recorded beyond "pushed hard"); then the usual split: text/KLD oracles on the same shape, the gate that owns the mechanism, and `INVARIANTS.md` for the fact.  **AND AS OF THE r369 PORT (2026-11-27, `WORKLOG.md` 261127.023) THE PAIR NO LONGER SHARES THE STAGED TRANSPORT** -- `llama_context_disable_staged_transport()` puts both arms on the plain whole-table/gather transport because r369's pipeline slots, transport region and Meta ring are backend state booked per scheduler -- so the slot-aliasing and the release race are gone *by construction*, which removes a whole candidate mechanism for a two-arm-only corruption (a re-test should start from the ported artifact; nothing published was ever affected, and the port also measures 33 % faster prefill on the pair's host-expert arm).  Re-entry: any pair run that returns text differing from the single-context server at the same seed, or a `state-split`/`arms` gate failure that is not reproducible on the pair-off arm |
 | **379** | `ggml_cuda_try_fuse` still costs ~7 ms per `graph_compute` on the 27B (~890 calls) even with the GDN norm-gate fold switched OFF: *other* matchers count readers over the whole graph too, and every count is a full node walk | performance / host time (delivery) | **OPEN** -- take the reader counts ONCE per graph (a per-graph `count_uses` cache, or a single pass that fills every tensor's count) and let the matchers read it instead of walking. It is a matcher-design change, not a fold: it must keep every matcher's decision identical (the r355 instrument -- re-run the pre-change matcher at every accept site and compare -- is the cheap oracle), and it pays only where the node loop runs (`GGML_CUDA_DISABLE_GRAPHS=1`, prefill, verify, recapture). Left out of PR #361 for that reason; `archive/work/gdn-norm-gate-once/`, `INVARIANTS.md` r355 |
@@ -901,3 +902,32 @@ loader body, the arch filter and `ggml_backend_score()` are byte-identical.  The
 box and is never PASSed without one), recorded with `scripts/gate-evidence.sh record --tree <tip tree>`.  Any
 hop that *does* move the variant loader (a hunk inside `ggml_backend_load_all_variants`,
 `ggml_backend_variant_serves`, `ggml_backend_visible_arches` or `ggml_cuda_device_served`) buys it in that hop.
+
+## 455. A mixed-architecture `-sm tensor` split faults in the split prefill when the second device is an iGPU
+
+**The finding (r453, fingon).**  `~/mixed453/llama-cli -m Qwen3.8-27B-UD-IQ3_S.gguf -ngl 99 -b 64 -ub 32
+-sm tensor -ts 1/1 -dev ROCm0,ROCm1` on a 7900 XTX (gfx1100) + Radeon 610M iGPU (gfx1036) box aborts with
+`Queue error - HSA_STATUS_ERROR_MEMORY_FAULT` / `Memory access fault by GPU node-2 ... kernel: mul_mat_q<iq3_s
+...>` on the iGPU, in a graph node of the split prefill.  Both device orders do it.  `-sm layer -dev
+ROCm0,ROCm1` with the same model is clean, and the iGPU alone is clean, so the kernels and the device work; the
+split does not.  The r453 build reaches this state because r453 stopped building a cross-library comm domain
+(before it, the same command aborted earlier, in `ggml_cuda_set_device`, so the fault is EXPOSED and not caused).
+
+**What it is not.**  Not the reported issue #453 defect (that is the comm domain and the copy-engine device
+index, both fixed and both gated).  Not a gfx1201 problem: the same arms on gfx1201 + gfx1036 read clean at
+`-ub 32` for a 4B Q8_0 and a 27B Q8_0, in both device orders, with the same integrated iGPU as the second
+device.
+
+**First three things to try, in order (each a cheap discriminator).**
+1. `GGML_CUDA_FORCE_MMQ=1` on the failing arm: does the fault move or disappear with a different kernel family?
+   That separates "an i-quant tile reading past its split extent" from "an allocation/pointer handed to the
+   wrong device".
+2. The same two devices with a Q8_0 model (the gfx1201 box's clean case), if one can be staged on fingon: that
+   separates the QUANT from the integrated device.
+3. A `GGML_USE_VMM` build on that box (fingon's build script pins `-DGGML_HIP_NO_VMM`): VMM is what the peer
+   and host-mapped copy arms use, and the split's cross-library copies are exactly the host-staged path now.
+
+**Why it is not a release blocker.**  The reporter's box is gfx1100 + a DISCRETE gfx1030 V620, i.e. not this
+shape, and the iGPU is not an architecture this delivery validates (the 610M is not in the validated set).  The
+gate arm that covers the fixed defect (arm 8) SKIPs on a box whose ROCm has no kernel library for the second
+arch and PASSes on the one box this delivery can vouch for.
