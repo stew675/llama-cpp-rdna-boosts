@@ -1469,3 +1469,33 @@ gfx1201 76.1 -> 87.0 (+14.3 %); Flash-Next GSQ-IQ3_XXS (rank 320) flat (68.1 -> 
 (`--tensor-type hc_attn_down_inject=bf16 ...`) — an A/B on the code, not on the contributor's own GGUF.  (b) Text
 identity cannot see a uniform logit shift — `scripts/gate-prefill-logits.sh` is that instrument and is a release
 gate.
+
+## 46. The mixed-architecture comm domain: the diagnostic that runs the cross-library mechanics on one architecture (`GGML_CUDA_AR_COMM_STREAM`, `GGML_CUDA_AR_MIXED_ALL_SIZES`) — block `0001`, r454
+
+A `-sm tensor` split whose devices come from more than one per-arch variant library is served by ONE library's
+comm layer (issue #453): a rank another library owns is resolved through the public device properties (PCI bus id
+to runtime ordinal) and runs on a stream the comm creates, the collective is the RCCL ring in FP32 (librccl is the
+only architecture-agnostic arm; the internal pipeline, the copy-engine arm and the q8 wire all launch the hosting
+library's kernels), and each call is bracketed with a per-device drain. None of that can be exercised on a box
+whose second architecture is an iGPU, because librccl ships no kernel for gfx1036 at all, so the split correctly
+declines at init. These two switches exist so the mechanics still have an instrument and an A/B:
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_AR_COMM_STREAM` | `0` | run EVERY rank of a **single-architecture** split through the mixed mechanics: a comm-owned stream per rank instead of the compute stream, the drain bracket, and the FP32 RCCL wire. This is what `gate-arch-variants.sh` arm 9 grades, and it must read bit-identical text to the default chain (`gate` arm 9: `787406751c1b` == the reference). Never a supported configuration: it changes the wire from the BF16 arm to FP32. |
+| `GGML_CUDA_AR_MIXED_ALL_SIZES` | `0` | keep RCCL for **decode-sized** tensors in a mixed set. The default declines them to the Meta backend's generic reduction, because a mixed set has no low-latency small-tensor arm and RCCL's per-call latency is what the internal pipeline exists to avoid. Measured on two R9700s with `GGML_CUDA_AR_COMM_STREAM=1`: tg64 **24.39** t/s with the default, **20.73** with every size on RCCL (prefill unchanged, 1605 vs 1594 t/s). A/B arm only. |
+
+**What the census says, and what a decline means.** A mixed split logs one of:
+* `mixed-architecture comm domain: N rank(s) over N runtime device(s), RCCL ring, FP32 wire` — the fast path;
+* `no comm domain: an integrated device (NAME) is not used as a collective rank` — an iGPU cannot be a RCCL rank
+  here, and an unsupported rank HANGS in RCCL's bootstrap (measured: gfx1036 as the bootstrap master spins for
+  ever, as rank 1 it fails to dispatch and is caught). A mixed split over an iGPU therefore takes the generic
+  per-device all-reduce: correct, slow, and said once;
+* `the RCCL probe did not dispatch on every rank` — the init-time probe (one 1-element collective, synchronised)
+  found that this ROCm ships no RCCL kernel for one rank's architecture. The probe exists because the first real
+  collective would otherwise fail ASYNCHRONOUSLY, after writing into the caller's tensors;
+* `GGML_CUDA_ALLREDUCE=<arm> is not available across backend libraries` — a request for `ce`/`q8ce`/`internal` on a
+  mixed set, which cannot run: those arms launch the hosting library's kernels.
+
+None of the decline lines is an error: the split is still correct through the generic path. A run that reports
+NEITHER a comm domain NOR a reason is the only vacuous outcome, and `gate-arch-variants.sh` arm 8 fails on it.

@@ -33,7 +33,7 @@ configuration.  The ones worth knowing by heart:
 | `MOE_EXPERT_CACHE_MIB` | unset = auto | the expert-cache arena; `0` disables the cache entirely (CPU expert path) — §1.2 |
 | `GGML_CUDA_SLAB_HEADROOM_MIB` | `1408 + 128 x n_gpu` | VRAM kept outside the slab; raise it at a deep-context `hipBLASLt out of memory` — §1.3 |
 | `LLAMA_DROP_COMPUTE_BUFFERS` | **on** | the wide-prefill compute layout at the prefill→decode transition — §4 |
-| `GGML_CUDA_ALLREDUCE` | `auto` on Linux/HIP | force a multi-GPU arm for a comparison — §6 |
+| `GGML_CUDA_ALLREDUCE` | `auto` on Linux/HIP | force a multi-GPU arm for a comparison — §6. On a MIXED-ARCHITECTURE `-sm tensor` split only the RCCL ring can run (the other arms launch the hosting library's kernels, which do not exist for a foreign architecture), so `ce`/`q8ce`/`internal` are reported as unavailable there — see `DIAGNOSTIC.md` §46 |
 | `--kv-window`, `--kv-attendance-pool` | **off** | the two placements that make a KV that does not fit fit — §17 |
 | `MOE_HOST_POOL_FRAC` | `80` | pinned host pool as a % of the model's host expert set — §1.2.1 |
 | `LLAMA_SERVER_PREFILL_SKEW`, `-ib` | `1`, `-1` | server prompt admission: the short-prompt preference and the contended cap — §22 |

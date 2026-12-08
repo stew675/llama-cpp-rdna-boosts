@@ -449,37 +449,50 @@ arch except RDNA3_0, pads only the FIRST full load (at two loads a long-K launch
 `GGML_CUDA_GRID_STALL_PAD_DEBUG=1` switch as the gfx1201 pad, because a launch-shape pad that stopped firing would
 read identical text.
 
-**r453 (issue #453): a split that SPANS two libraries keeps its device index spaces apart.**  Two defects of the
-per-arch variant split, both reachable only on a mixed-architecture box, both a regression against the pre-r401 fat
-library (the first `-sm tensor` arm silently wrong, the second a hard abort at model load).
-(a) `ggml_backend_meta_context`'s constructor took the comm layer (`ggml_backend_comm_init`, i.e. the all-reduce /
-reduce-scatter domain) from the FIRST simple device's registry and handed it every device of the split.  A comm
-domain lives inside one library and maps each backend to a position in ITS OWN device table, so with a split over
-two libraries the ranks landed on the wrong GPUs (positions are only accidentally in range) and the reporter's
-`-sm tensor -ts 1/2/2` aborted in `ggml_cuda_set_device` (`GGML_ASSERT(device >= 0 && device < info.device_count)`,
-a position past the one-device table of the library that received it).  The constructor now collects the split's
-registries and creates a comm domain only when they are all the same one; otherwise it says so once
-(`the split spans N backend libraries ... the all-reduce uses the generic per-device path`) and the existing
-`allreduce_fallback()` does the reduce.  A homogeneous box and a plain source build are byte-for-byte unchanged.
+**r453/r454 (issue #453): a `-sm tensor` split that SPANS two libraries is served by ONE of them, fast.**  Two
+defects of the per-arch split, both reachable only on a mixed-architecture box, both a regression against the
+pre-r401 fat library (the first `-sm tensor` arm silently wrong, the second a hard abort at model load), and then
+the performance half that the first fix exposed.
+(a) `ggml_backend_meta_context`'s constructor took the comm layer (`ggml_backend_comm_init`) from the FIRST simple
+device's registry and handed it every device of the split.  A comm domain indexes devices by ITS OWN table, so with
+a split over two libraries the ranks landed on the wrong GPUs (positions are only accidentally in range; the
+reporter's 2-device arm "worked" with both ranks on one GPU) and the 3-device arm aborted in `ggml_cuda_set_device`
+(`GGML_ASSERT(device >= 0 && device < info.device_count)`, a position past the one-device table that received it).
+r453 fixed the abort by refusing the comm outright; **r454 serves the split instead**, which is what makes the
+feature usable: the library that owns the most ranks resolves a foreign rank through the PUBLIC device properties
+(PCI bus id -> runtime ordinal, never through a foreign `ggml_backend_cuda_context`), runs it on a stream the comm
+creates, brackets each call with a per-device drain (it cannot order against a foreign compute stream), and uses
+the RCCL ring in **FP32** -- librccl is the only architecture-agnostic arm, so `ce`/`q8ce`/`internal` are reported
+unavailable for such a set.  Two guards learned the hard way: an **integrated** device is refused as a RCCL rank
+(librccl has no kernel for this delivery's iGPUs, and an unsupported rank HANGS in RCCL's bootstrap), and the
+collective is **probed once at init** (one 1-element reduction, synchronised), because otherwise the first real
+collective fails asynchronously after writing into the caller's tensors.  Measured on two supported GPUs with the
+diagnostic that forces the mechanics (`DIAGNOSTIC.md` §46): pp512 1605 / tg64 24.4 t/s, against the same-arch
+default chain's 2141 / 36.1, and **bit-identical text** to it -- so a cross-architecture split is exact, ~25 % off
+prefill and ~32 % off decode versus a single-architecture pair, and 12-16x faster than the generic fallback it
+would otherwise take (the reporter measured 91 t/s prefill against 1493 on the fat library).
 (b) `ggml_backend_cuda_guid()` was one constant for every variant library, and it is the identity check
 (`ggml_backend_is_cuda`) that base's cross-backend copy dispatch asks from the DESTINATION library.  Two libraries
 therefore "were" the same backend to each other and the copy-engine path took one library's `ctx->device` into the
 other's index space (a wrong-GPU drain/sync, or the same assert).  The guid now folds the library's
 `GGML_CUDA_DEVICE_ARCHES` list into its tail bytes, so a cross-library copy declines the fast path and takes base's
 generic (host-staged) one, which is correct by construction; a library that serves every visible device keeps the
-historic guid.  Cost of the two together, measured on a gfx1201 + gfx1036 box with a 4B Q8_0: a tensor split over
-both libraries reads the same text as the single-device, `-sm layer` and `-sm tensor` arms (12 tokens, seed 42).
-`gate-arch-variants.sh` arm 8 is the instrument (it requires the cross-library census, a completed decode, a
-deterministic repeat, and a `-sm layer` control on the same two devices).
+historic guid.
+(c) The device census names a device the way `-dev` does.  Each library printed `Device 0` for its own table
+position, so a two-library log read `Device 0: <V620>` next to `Device 0: <7900 XTX>` and a reader could not tell
+which GPU a line was about; it is now `Device ROCm<runtime ordinal>` (the issue #413 name) and the per-library
+total names the architecture the library serves.
 
-**Gate** `gate-stage-keepup.sh` (the carve/probe and the declined arm), `gate-graph-replay-width.sh`,
+**Gate** `gate-stage-keepup.sh` (the carve/probe and the declined arm), `gate-graph-replay-width.sh`,**Gate** `gate-stage-keepup.sh` (the carve/probe and the declined arm), `gate-graph-replay-width.sh`,
 `gate-node-budget.sh`, `check-shlib-symbols.sh`, `check-gpu-faults.sh`, `gate-prefill-logits.sh` where a kernel moved.
 
 **Credit** @briansp2020 (the scheduler/slab/offload series, the Windows host-memory work, the r413 grid-stall pad
 arch default of PR #397), @DanoPTT (the reports
 behind the r369 transport), @Nyshone (issue #409: the Windows `path::native()` build stop), @julianlam (issue #413:
-the duplicate device names the per-arch split introduced), @slavap (issue #453: the mixed-GPU `-sm tensor` abort and
-the two-command reproduction that separated the silently-wrong 2-device arm from the aborting 3-device one).
+the duplicate device names the per-arch split introduced), @slavap (issue #453: the mixed-GPU `-sm tensor` abort,
+the two-command reproduction that separated the silently-wrong 2-device arm from the aborting 3-device one, and the
+follow-up measurement -- 91 t/s prefill against 1493 on the fat library -- that showed the first fix had made the
+feature correct but useless).
 
 **r436 — the CUDA/HIP answer (issue #439).**  `ggml_backend_cuda_device_mem_pool_separate` returns TRUE for a
 discrete device's VRAM (any platform) and for an integrated device under **Windows/WDDM**, where the BIOS/UMA

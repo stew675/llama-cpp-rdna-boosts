@@ -3517,3 +3517,38 @@ with a per-device synchronise instead of touching a foreign context.
 
 Record: `WORKLOG.md` 261207.026/028/029; `gate-arch-variants.sh` arm 8; `patches/README.md` block `0001` (r453);
 `TODO` #455, #456.
+
+
+## r454 (2026-12-08, issue #453 follow-up) — a mixed-architecture `-sm tensor` split is SERVED by one library (RCCL FP32, comm-owned streams, a drain bracket), and the two ways that can go wrong are decided at INIT
+
+**Claim.**  r453 made a cross-library split correct by refusing the comm domain; measured on the reporter's box that
+cost 16x (pp2048 91 t/s against the fat library's 1493).  A mixed split can be served after all, and the shape is:
+
+1. **Only the RCCL ring can span libraries.**  The internal pipeline, the copy-engine arm and the q8 wire all
+   launch the HOSTING library's kernels, so they do not exist for a foreign architecture.  The FP32 wire is
+   therefore the mixed default (the BF16 wire stages through those same conversion kernels), and a request for
+   `ce`/`q8ce`/`internal` on a mixed set is reported as unavailable rather than silently downgraded.
+2. **A foreign rank is resolved through PUBLIC properties only.**  `ggml_backend_dev_get_props(dev).device_id` is
+   the PCI bus id; the hosting library maps it to a runtime ordinal (the one index space HIP and RCCL share) and
+   never dereferences a foreign `ggml_backend_cuda_context` (its device field is a position in a table that is not
+   ours -- the r453 defect).  The rank then runs on a stream the comm creates, and the call is bracketed with
+   `ggml_backend_synchronize` (before) and a stream sync (after): the comm cannot order against a foreign queue.
+3. **Decode-sized tensors decline the comm in a mixed set.**  There is no low-latency small-tensor arm for a
+   foreign architecture, and RCCL's per-call latency is what that arm exists to avoid; the Meta backend's generic
+   reduction is cheaper.  Measured on two supported GPUs: tg64 24.39 t/s declining them vs 20.73 keeping them on
+   RCCL (`GGML_CUDA_AR_MIXED_ALL_SIZES=1` is the A/B arm); prefill is unchanged.
+4. **An unsupported RCCL rank HANGS, so it must be refused at INIT, not discovered mid-run.**  librccl ships
+   per-architecture kernels; this delivery's two iGPUs (gfx1036) are not among them, and the failure mode is
+   asymmetric: as RCCL rank 1 the dispatch fails and is caught, as the bootstrap master it SPINS for ever (a stuck
+   GPU kernel cannot be interrupted).  Hence two init-time guards: an INTEGRATED device is never a collective rank
+   (a discrete second architecture -- the reported configuration -- is unaffected), and the comm is PROBED with one
+   1-element collective before it is used, because the first real collective otherwise fails asynchronously after
+   writing into the caller's tensors.
+5. **The mechanics are exact.**  With `GGML_CUDA_AR_COMM_STREAM=1` (which runs every rank of a single-architecture
+   split through a comm-owned stream, the bracket and the FP32 wire), a 2-device split reads bit-identical text to
+   the default chain and to a single device; `gate-arch-variants.sh` arm 9 grades that, and arm 8 grades a real
+   cross-library split (text must equal the single-device reference, and the census must say EITHER that a comm
+   domain was created OR why not -- anything else is vacuous).
+
+Record: `WORKLOG.md` 261208.001/002; `gate-arch-variants.sh` arms 8-9; `patches/README.md` block `0001`;
+`DIAGNOSTIC.md` §46; `TODO` #455 (the iGPU split fault), #457 (the `--fit` hang on an unsupported-arch device).

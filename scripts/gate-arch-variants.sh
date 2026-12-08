@@ -414,62 +414,97 @@ else
 fi
 
 # ---- arm 8: a TENSOR split across two libraries (issue #453) -----------------------------------
-# `-sm tensor` wraps the split in a Meta device, and the Meta backend used to initialise its comm
-# layer (all-reduce / reduce-scatter) from the FIRST simple device's registry, handing it backends that
-# belong to the OTHER library.  Those backends name devices in an index space the first library does not
-# share, so the collective ranks were built on the wrong GPUs -- silently when every position happened to
-# be in range (a 2-device split: both ranks on the same physical GPU), and as a hard abort in
-# `ggml_cuda_set_device` when one was not (the reporter's `-ts 1/2/2`: `GGML_ASSERT(device >= 0 &&
-# device < info.device_count)` at model load).  The fix creates NO comm domain across libraries and lets
-# the generic per-device all-reduce run; the census line below is what proves the arm took that path.
-# Its arithmetic is not bit-identical to a single library's (different architectures, different kernels),
-# so this arm claims what is true: the split LOADS, DECODES, is deterministic, and the layer split over
-# the same two devices (which needs no comm layer at all) decodes too.
+# `-sm tensor` wraps the split in a Meta device whose comm layer is supplied by ONE backend library.  Before
+# r453 that library was handed the whole split and indexed a foreign rank in its OWN device table: the ranks
+# landed on the wrong GPUs (silent with 2 devices) or the load aborted in `ggml_cuda_set_device` (the reporter's
+# `-ts 1/2/2`).  r453 then refused the comm outright, which was correct but took the generic per-device
+# all-reduce and measured 16x slower than the fat library it replaced.  r454 lets the library SERVE the split:
+# a rank another library owns is resolved through the public device props (PCI bus id -> runtime ordinal) and
+# runs on a stream the comm creates, the collective is the RCCL ring in FP32 (librccl is the only
+# architecture-agnostic arm -- every other arm launches THIS library's kernels), and the call is bracketed with
+# a per-device drain.  What this arm can require of ANY box:
+#   * the split LOADS and DECODES (the pre-r454 abort), and the text is the reference H -- the wire is FP32 and
+#     the reduction is exact, so a cross-library split must read the same greedy text as the single-device arm;
+#   * the comm decision is EXPLICIT in the census: either a `mixed-architecture comm domain` line, or a line
+#     saying why not (an integrated rank, a probe that did not dispatch, no RCCL).  Neither is a failure -- a
+#     box whose ROCm ships no RCCL kernel for one architecture is expected to decline -- but a run that never
+#     reports either is vacuous and fails;
+#   * RCCL never fails MID-RUN: the init-time probe exists so an unsupported rank is a decision at init, never a
+#     corrupted first collective (`NCCL AllReduce failed` in the log after the arm started is a FAIL).
 if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}" ]; then
     rm -f "$WORK"/libggml-hip*
     cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
     cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
     a8_devs="$a7_served,$a7_unserved"
-    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 \
+    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
         -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
         -sm layer -dev "$a8_devs" > "$WORK/a8.layer.txt" 2>&1
     a8_lrc=$?
-    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 \
+    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
         -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
         -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.tensor.txt" 2>&1
     a8_trc=$?
-    # a repeat WITHOUT -lv: the census arm below passes -lv 4, and a hash arm never does -- its INFO lines
-    # land in the same stream the generated text comes from (AGENTS.md, the -lv table), so hashing it would
-    # compare a polluted stream against a clean one and read a false non-determinism.
-    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 \
-        -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
-        -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.tensor2.txt" 2>&1
-    a8_rrc=$?
-    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 \
-        -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
+    # the census arm passes -lv 4 (and a hash arm never does: its INFO lines land in the text stream)
+    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
+        -p "The capital of France is" -n 4 --seed 42 --temp 0 --no-display-prompt --single-turn \
         -sm tensor -ts 1/1 -dev "$a8_devs" -lv 4 > "$WORK/a8.census.txt" 2>&1
     a8_crc=$?
-    a8_th1="$(text_hash "$WORK/a8.tensor.txt" 2>/dev/null || echo unknown)"
-    a8_th2="$(text_hash "$WORK/a8.tensor2.txt" 2>/dev/null || echo unknown)"
-    a8_census="$(grep -c 'no comm domain is created across libraries' "$WORK/a8.census.txt")"
-    if grep -q 'rocBLAS error' "$WORK/a8.tensor.txt" "$WORK/a8.layer.txt" 2>/dev/null; then
-        echo "  SKIP arm 8 mixed-split: this box's ROCm has no rocBLAS kernel library for $SECOND_ARCH, so a"
-        echo "         split that puts weights on it cannot run here (a host install gap, not a delivery defect)"
-    elif grep -q 'GGML_ASSERT\|GGML_ABORT\|ROCm error' "$WORK/a8.tensor.txt"; then
-        fail "arm 8 mixed-split: the tensor split over ($LOCAL_ARCH + $SECOND_ARCH) aborted -- $(grep -m1 'GGML_ASSERT\|GGML_ABORT\|ROCm error' "$WORK/a8.tensor.txt") (issue #453)"
-    elif [ "$a8_lrc" -ne 0 ] || [ "$a8_trc" -ne 0 ] || [ "$a8_rrc" -ne 0 ] || [ "$a8_crc" -ne 0 ]; then
-        fail "arm 8 mixed-split: exit status layer=$a8_lrc tensor=$a8_trc repeat=$a8_rrc census=$a8_crc (all must be 0)"
-    elif [ "$a8_census" -eq 0 ]; then
-        fail "arm 8 mixed-split: the run did not report a cross-library split -- vacuous, the arm cannot grade the comm domain (issue #453)"
-    elif [ "$a8_th1" != "$a8_th2" ]; then
-        fail "arm 8 mixed-split: the tensor split is not deterministic ($a8_th1 != $a8_th2)"
+    a8_th="$(text_hash "$WORK/a8.tensor.txt" 2>/dev/null || echo unknown)"
+    a8_comm="$(grep -cE 'mixed-architecture comm domain' "$WORK/a8.census.txt")"
+    a8_decline="$(grep -cE 'integrated device|RCCL probe did not dispatch|no RCCL communicator|not available across' "$WORK/a8.census.txt")"
+    a8_midfail="$(grep -cE 'NCCL AllReduce failed' "$WORK/a8.tensor.txt")"
+    if grep -q 'GGML_ASSERT\|GGML_ABORT\|invalid device function' "$WORK/a8.tensor.txt"; then
+        fail "arm 8 mixed-split: the tensor split over ($LOCAL_ARCH + $SECOND_ARCH) aborted -- $(grep -m1 'GGML_ASSERT\|GGML_ABORT\|invalid device function' "$WORK/a8.tensor.txt") (issue #453)"
+    elif [ "$a8_lrc" -ne 0 ] || [ "$a8_trc" -ne 0 ] || [ "$a8_crc" -ne 0 ]; then
+        fail "arm 8 mixed-split: exit status layer=$a8_lrc tensor=$a8_trc census=$a8_crc (all must be 0; 124/137 = a hang, and an RCCL rank with no kernel for its architecture is what hangs)"
+    elif [ "$a8_midfail" -ne 0 ]; then
+        fail "arm 8 mixed-split: RCCL failed MID-RUN -- the init-time probe did not catch an unsupported rank, so the first collective may have corrupted a tensor (issue #453)"
+    elif [ "$a8_comm" -eq 0 ] && [ "$a8_decline" -eq 0 ]; then
+        fail "arm 8 mixed-split: the census reports neither a comm domain nor a reason to decline one -- vacuous, the arm cannot grade the comm (issue #453)"
+    elif [ "$a8_th" != "$H" ]; then
+        fail "arm 8 mixed-split: text changed ($a8_th != $H) -- the FP32 cross-library wire must be exact"
     else
-        echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs ($LOCAL_ARCH + $SECOND_ARCH) loads and decodes,"
-        echo "       text $a8_th1 twice, no comm domain across the two libraries (the generic all-reduce ran),"
-        echo "       and the layer split over the same two devices decodes (text $(text_hash "$WORK/a8.layer.txt"))"
+        if [ "$a8_comm" -ne 0 ]; then
+            echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs ($LOCAL_ARCH + $SECOND_ARCH) via the RCCL ring,"
+        else
+            echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs declined the comm domain (no RCCL kernel for one"
+            echo "       rank here) and took the generic path --"
+        fi
+        echo "       text $a8_th == the single-device reference, and the layer split over the same two devices decodes"
     fi
 else
     echo "  SKIP arm 8 mixed-split: needs a SECOND-arch library that serves a visible device (arm 6's), never PASSed unproven"
+fi
+
+# ---- arm 9: the mixed-rank COMM MECHANICS on one architecture (issue #453 follow-up) ------------
+# The cross-library mechanics -- a comm-owned stream per rank, the per-device drain bracket and the FP32 RCCL
+# wire -- need a box whose RCCL can dispatch on every rank to be exercised at all, and a two-architecture box
+# whose second GPU is an iGPU usually cannot (librccl has no gfx1036 kernel, so the split correctly declines).
+# `GGML_CUDA_AR_COMM_STREAM=1` (DIAGNOSTIC.md) runs EVERY rank of a single-architecture set through exactly
+# those mechanics, so the arithmetic can be graded anywhere: the text must be H, i.e. bit-identical to the
+# default chain, and the census must prove the mixed path was taken (otherwise this arm grades nothing).
+if [ "$DEVICES" -ge 2 ]; then
+    place local
+    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
+        -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
+        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor > "$WORK/a9.txt" 2>&1
+    a9_rc=$?
+    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
+        -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
+        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.census.txt" 2>&1
+    a9_th="$(text_hash "$WORK/a9.txt" 2>/dev/null || echo unknown)"
+    a9_comm="$(grep -c 'mixed-architecture comm domain' "$WORK/a9.census.txt")"
+    if [ "$a9_rc" -ne 0 ]; then
+        fail "arm 9 mixed-mechanics: exit $a9_rc with GGML_CUDA_AR_COMM_STREAM=1 on $DEVICES device(s)"
+    elif [ "$a9_comm" -eq 0 ]; then
+        fail "arm 9 mixed-mechanics: the mixed comm domain was NOT created, so the arm graded the default chain (vacuous)"
+    elif [ "$a9_th" != "$H" ]; then
+        fail "arm 9 mixed-mechanics: text changed ($a9_th != $H) -- the comm-owned stream + FP32 wire must be exact"
+    else
+        echo "  PASS arm 9 mixed-mechanics: $DEVICES rank(s) on comm-owned streams, FP32 RCCL wire, text $a9_th == $H"
+    fi
+else
+    echo "  SKIP arm 9 mixed-mechanics: needs 2 devices of the local arch (--devices 2), never PASSed unproven"
 fi
 
 echo

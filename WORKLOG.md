@@ -16,6 +16,66 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.001 (r454 RELEASED) -- issue #453's follow-up: a mixed-architecture `-sm tensor` split is SERVED by one library again (RCCL ring, FP32 wire, comm-owned streams), so `-sm tensor` on a mixed pair is fast instead of 16x slow
+
+**Why this entry exists.**  r453 made the reported abort go away by refusing a comm domain across two per-arch
+libraries, and the reporter's follow-up measured what that costs: **pp2048 90.99 t/s, tg256 17.82** against the
+pre-r401 fat library's **1493.51 / 31.00** on the same three devices.  Correct but 16x slower is not a fix, and
+`-sm tensor` is this delivery's standout feature, so r454 serves the split instead.
+
+**The design, in four pieces.**  (1) The library that owns the split's first device is asked to serve the WHOLE
+split (the Meta backend no longer inspects registries at all -- the library decides, and returns null if it
+cannot).  (2) A rank another library owns is resolved through the PUBLIC device properties only -- the PCI bus id
+the device props already carry, mapped to the runtime ordinal HIP and RCCL share -- and never through a foreign
+`ggml_backend_cuda_context` (whose `device` is a position in a table that is not ours: that was the r453 abort and
+the silently-wrong 2-device arm).  (3) It runs on a **stream the comm creates**, bracketed with
+`ggml_backend_synchronize` before and a stream sync after, because a comm cannot order against a foreign compute
+stream.  (4) The collective is the **RCCL ring in FP32**: librccl is the only architecture-agnostic arm, since the
+internal pipeline, the copy-engine arm and the q8 wire all launch the *hosting* library's kernels, which do not
+exist for a foreign architecture -- so `ce`/`q8ce`/`internal` are now reported as unavailable on a mixed set rather
+than silently downgraded.
+
+**Two init-time guards, both from a measurement that cost a hang each.**  An **integrated** device is refused as a
+collective rank: librccl has no kernel for this delivery's iGPUs (gfx1036 is not in its arch list on either box),
+and the failure is asymmetric -- as RCCL rank 1 the dispatch fails and is caught, as the bootstrap master it SPINS
+for ever, and a stuck GPU kernel cannot be interrupted (measured: the process wedges with a GPU at 100 % and
+`cli_context::shutdown` hangs joining the worker).  And the comm is **probed** with one 1-element collective before
+first use: without it the first real collective fails *asynchronously*, after it has already written into the
+caller's tensors (that cost 1.7e-4 mean KLD and a different greedy text before the probe existed).  A discrete
+second architecture -- the reported configuration -- is unaffected by either guard.
+
+**Measured, and exact.**  On two R9700s, with `GGML_CUDA_AR_COMM_STREAM=1` (`DIAGNOSTIC.md` §46) forcing the
+mixed mechanics -- comm-owned streams, the bracket, the FP32 wire -- because neither box here can run a real
+cross-architecture RCCL pass (both second arches are gfx1036 iGPUs):
+
+| arm (27B Q8_0, ub 512) | pp512 | tg64 |
+|---|---|---|
+| single-arch default chain (CE + internal pipeline) | 2141 | 36.1 |
+| mixed mechanics, decode-sized tensors declined to the meta path | **1605** | **24.4** |
+| mixed mechanics, RCCL for every size (`GGML_CUDA_AR_MIXED_ALL_SIZES=1`) | 1594 | 20.7 |
+
+So a mixed split is ~25 % off prefill and ~32 % off decode versus a single-architecture pair, against **16x**
+slower on the r453 fallback.  Exactness: eight arms -- single device, homogeneous 2 and 3 devices, the mixed
+mechanics on 2, a mixed (R9700 + iGPU) 2-device split in both device orders, a mixed 3-device split and a mixed
+layer split -- all read **one** text hash (`bafc70f53599`, 4B Q8_0, seed 42, 8 tokens).
+
+**Also fixed in passing (the reporter's own observation).**  The device census printed `Device 0` for each
+library's table position, so a two-library log read `Device 0: <V620>` beside `Device 0: <7900 XTX>`.  It now
+prints the name a device is SELECTED by (`Device ROCm<runtime ordinal>`, issue #413) and the per-library total
+names the architecture that library serves.
+
+**Gates.**  `gate-arch-variants.sh` gains **arm 8** (a real cross-library split must read the single-device
+reference text, and the census must report EITHER a comm domain OR the reason it was declined -- never a mid-run
+`NCCL AllReduce failed`) and **arm 9** (the mixed mechanics on one architecture, which is the only way to grade the
+exactness of the cross-library wire on a box with one usable arch).  Gate run here: **OK**, arms 1-9, with arm 5
+still SKIPped (it needs a box it can prove).
+
+**Open, and recorded rather than hidden.**  `TODO` #455 (the gfx1100 + iGPU split-prefill fault; r454 does not
+touch it -- an iGPU rank is now refused by the comm, so that box takes the generic path the fault was seen on) and
+the new `TODO` #457: **`--fit` (default-on) HANGS** when its trial reaches a device this ROCm has no kernel for
+(`-dev ROCm3,ROCm0` with the iGPU first spins in a kernel after `invalid device function`); found while validating
+this change, pre-existing at r453, `-fit off` avoids it, and both mixed-arch gate arms pass `-fit off` because of it.
+
 ## 261207.029 (r453, issue #453 follow-up) -- correct is not the same as usable: the mixed tensor split loses 16x on the generic all-reduce, and `-sm layer` is the stopgap
 
 **The reporter's numbers (r453 image, his own box).**  `-sm tensor -ts 1/2/2` over a V620 + 2x 7900 XTX, 27B Q8_0:
