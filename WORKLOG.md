@@ -16,6 +16,63 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.008 (no release, `wip/` seed) -- an independent RDNA4 fork read as a source of questions, not code: `wip/rdna4-decode-survey/` opens with a ten-item register
+
+**What was read.** `~/qwen4-decode/llama.cpp`, branch `qwen4-decode`, tip `eb30917a3`: **65 commits, one author
+(`Nipuna H Herath`), 2026-11-21..12-08, 43 files, +8348 / -278**, on upstream `aa16847d7`. Two clusters — Inkling 2 (36
+commits: 6 new CUDA TUs, a new `GGML_OP_REL_BIAS`, `ssm-conv`/`rope`/`softcap`/`unary`/`mmvf`/`fusion`, the graph
+builder) and qwen4exp/QSA/MoE/GDN (29: `dsv4-hc`, `mmvq` +716 lines, the `fattn` dispatch, a per-graph q8_1 cache,
+`tests/test-backend-ops.cpp` +1779). It is **independent of the delivery** — it references nothing of ours and we carry
+none of it — and it builds for the same two model families, which is what made the reading worth the time. Its
+per-commit discipline is close to ours (the replaced chain in ops, the launch count, an exactness claim **with its
+failure mode**, a `test-backend-ops` case at real shapes, a kill switch, a census), and several of its commits exist
+only to correct an earlier commit in the same series — the `small_k` extension reverted for multi-iteration rows, an
+alloc dep dropped because the upstream it re-based onto moved the scale onto the matmul.
+
+**The rule the campaign runs under.** The maintainer's instruction (2026-12-08): use that work as a **source of
+inspiration, not a source of code**. So the seed is three documents and no patch: `README.md` (the method — start from
+our tree, declare the oracle before the code, bit-exact or gated-and-priced, a census always, a kill switch that only
+turns things off — plus the refusals), `SOURCE.md` (the reading itself: the reading index of what it claims, the six
+mechanisms we **independently already ship**, and the five things that do not transfer) and `ITEMS.md` (the register).
+OPEN, and no `TODO.md` row is taken: the directory is the record, as for `prefill-decode-arms-v2/`.
+
+**The register, in short.** *Instruments:* `I1` a whole-graph CPU-reference **value** oracle per fused pattern — the
+delivery adds **5** `test-backend-ops` structs and §116 already says a census proves a fusion *ran*, not what it
+*computed*; `I2` a recorded, diffable fusion-liveness census table, because **74** `GGML_CUDA_{FUSE,DISABLE}_*`
+switches are 74 matchers that can stop matching invisibly; `I6` one family `_OFF` expression so an A/B or bisect does
+not have to name 74; `I8` a long-prompt graph-update robustness arm (the fork faulted inside `libamdhip64` on
+`hipGraphExecUpdate` at ROCm 7.2.4 and stopped capturing multi-token graphs — we run 10.2/10.1 and capture them by
+design, so the question is whether the class is reachable **here**).  *Fusion/launch:* `I3` Inkling 2 — a ranked
+per-token launch census **first** (block `0011` ships three fusions and measured +11.2 % tg128; the fork's cluster goes
+~3.6k -> ~1.2k kernels a token, which is where the remaining headroom is); `I7` re-derive the RDNA4 small-K matvec
+table at the shapes our own fusions now create (band-uniform, §118); `I9` the Qwen4 QSA k-pool write chain, whose real
+oracle is byte-identical **pool contents** and whose trap is hipcc folding the f16 rotation conversion into
+`v_fma_mixlo_f16` (~1 in 2.5k keys, one ulp); `I10` a MoE layer census that most likely closes as "already done in a
+different shape" by r441's shared-expert fold.  *Decisions:* `I4` the **QSA dense-decode crossover** — the delivery
+already ships sparse attention at head 256 on RDNA4 (its own `qwen4exp_qsa_sparse` path, default on, with the fused
+`INDEXER_SCORE`/`INDEXER_TOPK` kernels behind it), so the stale thing is the *policy over it*: `qsa_dense_decode_until`
+pins gfx1201 to dense at **every** depth (`gfx1151 -> 32K`, else `1<<62`) from a constant measured **2026-09-07**, and
+the gfx1151 arm of that same table was already revised 64K -> 32K when the derived indexer cache landed.  Both sides
+have been reworked since a flat ~8 % gap was recorded, it was measured on 3x R9700 only, and it reads flat in depth (a
+per-step constant — exactly what a per-step kernel win on either side moves), so the item re-runs the crossover in the
+original comparable shape on 1/2/3 devices and the change it might produce is **one constant plus its record**.  The
+upstream GCN tile-sparse arm's RDNA-inertness is a reachability/purity doctrine (`TODO` #409) and a different
+question, not evidence about speed.  `I5` the long-context
+relative-position-bias chain's compute-buffer reservation, priced in our own slab model, with an allocator-side saving
+preferred over a new ggml op (the fork's op is CUDA/HIP + CPU only with no capability gate, which our scope policy
+would not allow as it stands).
+
+**Two deliberate non-actions.** (1) The fork's base is **50 upstream commits ahead of ours** and the survey surfaced an
+allocator interaction that will matter whenever the delivery climbs past it; the maintainer's call is that the **next
+re-base campaign owns it** (it uses the same reading), and this campaign contributes only `I2`, so that a re-base can
+*see* the class at all — no second campaign, no delivery change. (2) No number from the fork is a delivery result: its
+base, its box, its arches (RDNA4 only) and its first commit's numerics all differ, and its two numeric-moving fusions
+are listed as non-transferable in `SOURCE.md` §5.
+
+**Verification owed: none.** `wip/` prose and `wip/CAMPAIGNS.md` are in the docs exemption — no patch artifact moves,
+nothing is built, so neither the coherence gate nor `scripts/validate-set.sh` is owed. What this entry owes is its own:
+the id, the index row in `wip/CAMPAIGNS.md`, and every path it names resolving.
+
 ## 261208.007 (r456 RELEASED) -- contributor PR #457 lands as blocks `0004` + `0012`: the `-sm layer` compute-buffer skew (-1.35 GiB at 128k ctx), pipeline prefill reuse (+57 % / +86.9 %), the >262k `qsa3` descriptor truncation, `qsa3` at `GQA=8` (op-clean, default-on) with fused `Q8_0`/`BF16` packs; the indexer pool's prefill arm ships OPT-IN
 
 **Released as `v18-8e821c729-r456`**, tip `0a9602a409fb4f8a04cfccf667618db9f942c556`, tree
@@ -172,7 +229,10 @@ only those 6 MTP-layer tensors; the honest answer is to leave it alone.  A file 
 K/IQ quant, which is re-cut from its Q8_0/BF16 source.  The how-to is in `benchmarks/2026-12-08-qwen4exp-hc-q8-floor.md`
 -> *How to use it*.
 
+
 ## 261208.004 (r455 ops) -- tagged and pushed, CI green, the fork branch refreshed, the container tags published and verified, and issue #433 replied to and closed
+
+
 
 **Published.**  Tag `v18-8e821c729-r455` on `29d8e690`; `main` and the tag pushed; CI green on all three runs (the tag's
 *Release patch set* and *Validate delivery set*, and `main`'s set run).  `scripts/fork-refresh.sh --push --yes` re-cut
