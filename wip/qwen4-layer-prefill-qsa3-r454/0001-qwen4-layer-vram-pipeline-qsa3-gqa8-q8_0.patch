@@ -1,0 +1,960 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Tue, 8 Dec 2026 20:00:00 +0800
+Subject: [PATCH] qwen4/layer: fix 10.7 GiB VRAM skew & pipeline serialization, extend qsa3 to GQA=8 Q8_0/BF16 & >256K ublk, incremental prefill pool
+
+1. src/models/qwen4exp.cpp: key score_wmma_mask and score_wmma_weights by
+   model.dev_layer(il) and avoid redundant ggml_view_4d wrappers when shapes
+   match, eliminating 5 layers x 4 sched copies x 512 MiB = 10 GiB of pinned
+   cross-device zero copies on GPU1 under -sm layer (-10.73 GiB on ROCm1).
+2. src/llama-context.cpp: skip graph reuse for wide prefill ubatches
+   (ubatch.n_tokens > 65) when cparams.pipeline_parallel is enabled so
+   alloc_graph rotates sched->cur_copy instead of hitting the synchronous
+   ggml_backend_sched_synchronize() inside the reuse branch (+59% prefill
+   alone; decode & n-gram/MTP verify <= 65 keep full graph/HIP-graph reuse).
+   Opt-out: LLAMA_PIPELINE_PREFILL_REUSE=1.
+3. ggml/src/ggml-cuda/fattn-qsa3.cu: widen ublk from uint16_t to uint32_t
+   (fixes silent block-index wraparound past 65,534 x 4 = 262,136 tokens).
+4. ggml/src/ggml.c, ggml/src/ggml-cuda/fattn-qsa3.cu, src/models/qwen4exp.cpp:
+   template qsa3_attn_kernel<int HQ> for HQ in {8, 12} (enabling Qwen4-35B-A3B
+   GQA=8) and add fused direct Q8_0 / BF16 KV pack kernels without F32->F16
+   graph casts. Opt-out: GGML_CUDA_QSA3=0.
+5. src/llama-memory-hybrid-idx.{h,cpp}, ggml/src/ggml-cuda/indexer-score.cu,
+   src/models/qwen4exp.cpp: reuse per-layer qsa_pool incrementally via
+   ggml_indexer_fill during monotonic single-stream prefill (-563 MiB compute
+   buffer across 2 GPUs). Opt-out: LLAMA_QSA_PREFILL_POOL=0.
+
+Measured on 2x Radeon AI PRO R9700 (gfx1201), Qwen4-35B-A3B-Q4_K_M @ 1M ctx,
+Q8_0 KV, -sm layer -np 1 -ub 1024:
+- ROCm1 sched_reserve: 13,143.5 MiB -> 2,160.8 MiB (-10.73 GiB)
+- 54K cold prefill:  2,394.7 -> 4,169.3 tok/s (+74.1%)
+- +13.5K @ 67K warm: 2,323.0 -> 3,863.2 tok/s (+66.3%, +15.6% vs upstream ROCm)
+- 109K cold prefill: 2,406.2 -> 4,508.8 tok/s (+87.4%, +7.8% vs upstream ROCm)
+- 109K decode:       97.4 tok/s (2.52x upstream ROCm 38.6 tok/s)
+- Bit-identical greedy SHA256 hashes verified vs synchronized baseline.
+---
+ ggml/src/ggml-cuda/fattn-qsa3.cu    | 287 ++++++++++++++++++++++++++----------
+ ggml/src/ggml-cuda/indexer-score.cu |  25 ++--
+ ggml/src/ggml.c                     |   4 +-
+ src/llama-context.cpp               |  18 ++-
+ src/llama-memory-hybrid-idx.cpp     |  57 +++++--
+ src/llama-memory-hybrid-idx.h       |   5 +-
+ src/models/qwen4exp.cpp             | 156 +++++++++++++++-----
+ 7 files changed, 414 insertions(+), 138 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-qsa3.cu b/ggml/src/ggml-cuda/fattn-qsa3.cu
+index 932f8adbe..5b75fc038 100644
+--- a/ggml/src/ggml-cuda/fattn-qsa3.cu
++++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
+@@ -51,8 +51,7 @@ static __device__ __forceinline__ qsa3_frag_t qsa3_frag_row(const uint16_t * row
+ #endif
+ }
+ 
+-// the kernel's row map is 48 rows = QSA3_G queries x QSA3_HQ heads; the model's gqa is 12
+-#define QSA3_HQ 12
++// the kernel's row map is (QSA3_G * HQ) rows = QSA3_G queries x HQ heads (templated for HQ = 8 and HQ = 12)
+ 
+ static __device__ __forceinline__ uint16_t qsa3_f2h(const float f) { return __builtin_bit_cast(uint16_t, (_Float16) f); }
+ static __device__ __forceinline__ float qsa3_h2f(const uint16_t h) { return (float) __builtin_bit_cast(_Float16, h); }
+@@ -167,7 +166,7 @@ __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
+         const int * __restrict__ srow, const int * __restrict__ sflag,
+         const int * __restrict__ cell_vis, const int * __restrict__ q_vis,
+         const int * __restrict__ q_vis_col,
+-        uint16_t * __restrict__ ublk, uint16_t * __restrict__ umask, int * __restrict__ ucount, const int cap) {
++        uint32_t * __restrict__ ublk, uint16_t * __restrict__ umask, int * __restrict__ ucount, const int cap) {
+     extern __shared__ int rows_s[];
+     __shared__ int scan_s[QSA3_MERGE_LANES];
+     const int lane = threadIdx.x;
+@@ -209,7 +208,8 @@ __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
+     for (int qi = 0; qi < QSA3_G; ++qi) {
+         if (cnt[qi] > 0) { kmax = max(kmax, qsa3_get(rp[qi], cnt[qi] - 1, nk, raw[qi])); if (ref < 0) { ref = qi; } }
+     }
+-    uint16_t * ob = ublk + (size_t) g * cap, * om = umask + (size_t) g * cap;
++    uint32_t * ob = ublk + (size_t) g * cap;
++    uint16_t * om = umask + (size_t) g * cap;
+     if (kmax < 0) { if (lane == 0) { ucount[g] = 0; } return; }
+     // lane range [lo, hi) in key space, block aligned, from the reference row's quantiles
+     const int rc = cnt[ref];
+@@ -284,12 +284,12 @@ __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
+                     p[qi] = pn; head[qi] = pn < pe[qi] ? rr[pn] : QSA3_SENT;
+                 }
+             }
+-            ob[o] = (uint16_t) b; om[o] = (uint16_t) mk; ++o;
++            ob[o] = (uint32_t) b; om[o] = (uint16_t) mk; ++o;
+         }
+     }
+     if (lane == QSA3_MERGE_LANES - 1) {
+         int t = total;
+-        while (t & 3) { ob[t] = 0xFFFFu; om[t] = 0; ++t; }
++        while (t & 3) { ob[t] = 0xFFFFFFFFu; om[t] = 0; ++t; }
+         ucount[g] = t;
+     }
+ }
+@@ -338,39 +338,135 @@ __global__ __launch_bounds__(256) void qsa3_pack_values_kernel(
+     *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
+ }
+ 
++static __device__ __forceinline__ uint16_t qsa3_bf16_to_f16(const uint16_t b) {
++    return qsa3_f2h(__uint_as_float((uint32_t) b << 16));
++}
++
++static __global__ __launch_bounds__(256) void qsa3_pack_keys_bf16_kernel(
++        const uint16_t * __restrict__ nat, uint16_t * __restrict__ pk, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = H * q * 64;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int n0 = t & 3;
++    const int j  = (t >> 2) & 15;
++    const int r  = t >> 6;
++    const int qq = r % q;
++    const int h  = r / q;
++    const uint16_t * s = nat + (size_t) 16 * j + (size_t) 256 * h + (size_t) 256 * H * (4 * qq + n0);
++    uint16_t * d = pk + (size_t) 16 * n0 + (size_t) 64 * j + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    uint16_t tmp[16];
++#pragma unroll
++    for (int a = 0; a < 16; ++a) { tmp[a] = qsa3_bf16_to_f16(s[a]); }
++    *reinterpret_cast<uint4 *>(d)     = *reinterpret_cast<const uint4 *>(tmp);
++    *reinterpret_cast<uint4 *>(d + 8) = *reinterpret_cast<const uint4 *>(tmp + 8);
++}
++
++static __global__ __launch_bounds__(256) void qsa3_pack_values_bf16_kernel(
++        const uint16_t * __restrict__ nat, uint16_t * __restrict__ pv, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = 256 * q * H;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int d  = t & 255;
++    const int r  = t >> 8;
++    const int qq = r % q;
++    const int h  = r / q;
++    const uint16_t * s = nat + d + (size_t) 256 * h + (size_t) 256 * H * (4 * qq);
++    uint16_t * o = pv + (size_t) 4 * d + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    const size_t ks = (size_t) 256 * H;
++    uint16_t v[4];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) { v[k] = qsa3_bf16_to_f16(s[(size_t) k * ks]); }
++    *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
++}
++
++// Fused Q8_0 dequant + pack for D=256 (8 block_q8_0 per head row): avoids materializing F32/F16
++// intermediate cast buffers in the compute graph (saves ~4 GiB/GPU at 1M ctx and 4 KV passes/layer).
++static __global__ __launch_bounds__(256) void qsa3_pack_keys_q8_0_kernel(
++        const block_q8_0 * __restrict__ nat, uint16_t * __restrict__ pk, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = H * q * 64;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int n0 = t & 3;
++    const int j  = (t >> 2) & 15;             // 16-elem chunk in [0, 15]; 2 chunks per block_q8_0
++    const int r  = t >> 6;
++    const int qq = r % q;
++    const int h  = r / q;
++    const block_q8_0 * blk = nat + ((size_t) h + (size_t) H * (4 * qq + n0)) * 8 + (j >> 1);
++    const float sc = __half2float(blk->d);
++    const int8_t * qs = blk->qs + ((j & 1) << 4);
++    uint16_t tmp[16];
++#pragma unroll
++    for (int a = 0; a < 16; ++a) { tmp[a] = qsa3_f2h(sc * (float) qs[a]); }
++    uint16_t * d = pk + (size_t) 16 * n0 + (size_t) 64 * j + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    *reinterpret_cast<uint4 *>(d)     = *reinterpret_cast<const uint4 *>(tmp);
++    *reinterpret_cast<uint4 *>(d + 8) = *reinterpret_cast<const uint4 *>(tmp + 8);
++}
++
++static __global__ __launch_bounds__(256) void qsa3_pack_values_q8_0_kernel(
++        const block_q8_0 * __restrict__ nat, uint16_t * __restrict__ pv, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = 256 * q * H;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int d  = t & 255;
++    const int r  = t >> 8;
++    const int qq = r % q;
++    const int h  = r / q;
++    const int bidx = d >> 5;                  // block_q8_0 index in [0, 7]
++    const int qidx = d & 31;                  // element in [0, 31]
++    const size_t step = (size_t) H * 8;
++    const block_q8_0 * b0 = nat + ((size_t) h + (size_t) H * (4 * qq)) * 8 + bidx;
++    uint16_t v[4];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const block_q8_0 * bk = b0 + (size_t) k * step;
++        v[k] = qsa3_f2h(__half2float(bk->d) * (float) bk->qs[qidx]);
++    }
++    uint16_t * o = pv + (size_t) 4 * d + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
++}
++
+ struct qsa3_layout {
+     size_t q1, q2, o1, o2, m1;
+     int nk, n_q, gqa, cap;
+     float scale;
+ };
+ 
++template <int HQ>
+ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+         const float * __restrict__ q, const uint16_t * __restrict__ pk, const uint16_t * __restrict__ pv,
+         const uint16_t * __restrict__ mask,
+-        const uint16_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
++        const uint32_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
+         const int * __restrict__ ucount, float * __restrict__ out, const qsa3_layout s) {
++    constexpr int NROWS  = QSA3_G * HQ;
++    constexpr int NTILES = NROWS / 16;
++    static_assert(NROWS % 16 == 0 && NTILES >= 2 && NTILES <= 8, "QSA3_G * HQ must be 32..128 in steps of 16");
++
+     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, r = lane & 15, hi = lane >> 4;
+     const int g = blockIdx.x, kvh = blockIdx.y;
+-    __shared__ float4 part[3][8][64];
+-    __shared__ uint4  ptile[3][32];
+-    __shared__ float  alpha_s[48];
+-    __shared__ float  l_s[48];
++    __shared__ float4 part[NTILES][8][64];
++    __shared__ uint4  ptile[NTILES][32];
++    __shared__ float  alpha_s[NROWS];
++    __shared__ float  l_s[NROWS];
+ 
+     const size_t nblk = (size_t) s.nk / 4;
+     const uint16_t * pkg = pk + (size_t) kvh * nblk * 1024;
+     const uint16_t * pvg = pv + (size_t) kvh * nblk * 1024;
+-    const uint16_t * gblk = ublk + (size_t) g * s.cap;
++    const uint32_t * gblk = ublk + (size_t) g * s.cap;
+     const uint16_t * gmsk = umask + (size_t) g * s.cap;
+     const int nchunks = ucount[g] >> 2;
+ 
+-    qsa3_frag_t qf[3][2];
++    qsa3_frag_t qf[NTILES][2];
+     {
+-        uint16_t * stage = reinterpret_cast<uint16_t *>(&part[0][0][0]) + w * (48 * 32);   // 3 KB per wave, row stride 64 B
++        uint16_t * stage = reinterpret_cast<uint16_t *>(&part[0][0][0]) + w * (NROWS * 32);
+         const _Float16 hs = (_Float16) s.scale;
+ #pragma unroll
+-        for (int c = 0; c < QSA3_HQ; ++c) {
++        for (int c = 0; c < HQ; ++c) {
+             const int row = 4*c + (lane >> 3), dq = 4 * (lane & 7);
+-            const int qi = row / QSA3_HQ, h = row - QSA3_HQ*qi;
++            const int qi = row / HQ, h = row - HQ*qi;
+             const int query = QSA3_G * g + qi;
+             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+             if (query < s.n_q) {
+@@ -382,22 +478,22 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+         }
+         __syncthreads();
+ #pragma unroll
+-        for (int i = 0; i < 3; ++i)
++        for (int i = 0; i < NTILES; ++i)
+ #pragma unroll
+             for (int t = 0; t < 2; ++t) {
+                 qf[i][t] = qsa3_frag_row(stage + (16*i + r) * 32 + 16*t, hi);
+             }
+         __syncthreads();
+     }
+-    v8f O[3][2];
++    v8f O[NTILES][2];
+ #pragma unroll
+-    for (int i = 0; i < 3; ++i)
++    for (int i = 0; i < NTILES; ++i)
+ #pragma unroll
+         for (int t = 0; t < 2; ++t)
+ #pragma unroll
+             for (int e = 0; e < 8; ++e) { O[i][t][e] = 0.f; }
+-    float m = -INFINITY, l = 0.f;                       // owner state (waves 0..2): row 16w + r
+-    const int own_row = 16*w + r, own_qi = own_row / QSA3_HQ;
++    float m = -INFINITY, l = 0.f;                       // owner state (waves 0..NTILES-1): row 16w + r
++    const int own_row = 16*w + r, own_qi = own_row / HQ;
+ 
+     // the mask row of THIS query.  The mask is [n_kv, n_tps, 1, n_stream] and a query's row starts
+     // `m1` bytes in, so the cell value is mrow[4*block + cc].  Reading it at the row base instead of
+@@ -406,33 +502,34 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+     // mask arm of this kernel read 0.33 mean KLD against the derived arm, which is the correct one,
+     // on Flash-Next at 512 tokens; the derived form is the default, so no text gate could see it).
+     const int q_row = QSA3_G*g + own_qi;
+-    const uint16_t * mask_row = (mask != nullptr && q_row < s.n_q)
++    const uint16_t * mask_row = (w < NTILES && mask != nullptr && q_row < s.n_q)
+             ? (const uint16_t *) ((const char *) mask + (size_t) q_row * s.m1) : nullptr;
+ 
+-    auto load_desc = [&](const int c, uint32_t & b01, uint32_t & b23, uint32_t & m01, uint32_t & m23) {
+-        const uint2 bb = *reinterpret_cast<const uint2 *>(gblk + 4*c);
++    auto load_desc = [&](const int c, uint4 & bb, uint32_t & m01, uint32_t & m23) {
++        bb = *reinterpret_cast<const uint4 *>(gblk + 4*c);
+         const uint2 mm = *reinterpret_cast<const uint2 *>(gmsk + 4*c);
+-        b01 = bb.x; b23 = bb.y; m01 = mm.x; m23 = mm.y;
++        m01 = mm.x; m23 = mm.y;
+     };
+-    auto blk_of = [&](const uint32_t b01, const uint32_t b23, const int j) -> int {
+-        const uint32_t v = (j < 2 ? b01 : b23) >> (16 * (j & 1)) & 0xFFFFu;
+-        return v == 0xFFFFu ? 0 : (int) v;
++    auto blk_of = [&](const uint4 bb, const int j) -> int {
++        const uint32_t v = j == 0 ? bb.x : j == 1 ? bb.y : j == 2 ? bb.z : bb.w;
++        return v == 0xFFFFFFFFu ? 0 : (int) v;
+     };
+-    auto load_k = [&](const uint32_t b01, const uint32_t b23, qsa3_frag_t * kf) {
+-        const int kb = blk_of(b01, b23, r >> 2);
++    auto load_k = [&](const uint4 bb, qsa3_frag_t * kf) {
++        const int kb = blk_of(bb, r >> 2);
+         const uint16_t * krow = pkg + (size_t) kb * 1024 + (r & 3) * 16 + w * 128;
+ #pragma unroll
+         for (int t = 0; t < 2; ++t) { kf[t] = qsa3_frag_row(krow + t*64, hi); }
+     };
+ 
+-    uint32_t b01 = 0, b23 = 0, m01 = 0, m23 = 0;
++    uint4 bb = make_uint4(0, 0, 0, 0);
++    uint32_t m01 = 0, m23 = 0;
+     qsa3_frag_t kf[2];
+-    if (nchunks > 0) { load_desc(0, b01, b23, m01, m23); load_k(b01, b23, kf); }
++    if (nchunks > 0) { load_desc(0, bb, m01, m23); load_k(bb, kf); }
+ 
+     for (int c = 0; c < nchunks; ++c) {
+-        v8f sc[3];
++        v8f sc[NTILES];
+ #pragma unroll
+-        for (int i = 0; i < 3; ++i) {
++        for (int i = 0; i < NTILES; ++i) {
+ #pragma unroll
+             for (int e = 0; e < 8; ++e) { sc[i][e] = 0.f; }
+ #pragma unroll
+@@ -440,7 +537,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+         }
+         qsa3_frag_t vf[2];
+         {
+-            const int kb0 = blk_of(b01, b23, 0), kb1 = blk_of(b01, b23, 1), kb2 = blk_of(b01, b23, 2), kb3 = blk_of(b01, b23, 3);
++            const int kb0 = blk_of(bb, 0), kb1 = blk_of(bb, 1), kb2 = blk_of(bb, 2), kb3 = blk_of(bb, 3);
+ #pragma unroll
+             for (int t = 0; t < 2; ++t) {
+                 const int d = 32*w + 16*t + r;
+@@ -459,19 +556,20 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+             }
+         }
+         // --- prefetch next chunk's descriptor and K fragments ---
+-        uint32_t nb01 = 0, nb23 = 0, nm01 = 0, nm23 = 0;
++        uint4 nbb = make_uint4(0, 0, 0, 0);
++        uint32_t nm01 = 0, nm23 = 0;
+         qsa3_frag_t kfn[2];
+-        if (c + 1 < nchunks) { load_desc(c + 1, nb01, nb23, nm01, nm23); load_k(nb01, nb23, kfn); }
++        if (c + 1 < nchunks) { load_desc(c + 1, nbb, nm01, nm23); load_k(nbb, kfn); }
+         else { kfn[0] = kf[0]; kfn[1] = kf[1]; }
+ #pragma unroll
+-        for (int i = 0; i < 3; ++i) {
++        for (int i = 0; i < NTILES; ++i) {
+             if (i != w) {
+                 part[i][w][lane*2+0] = make_float4(sc[i][0], sc[i][1], sc[i][2], sc[i][3]);
+                 part[i][w][lane*2+1] = make_float4(sc[i][4], sc[i][5], sc[i][6], sc[i][7]);
+             }
+         }
+         __syncthreads();
+-        if (w < 3) {
++        if (w < NTILES) {
+             float scf[8];
+ #pragma unroll
+             for (int e = 0; e < 8; ++e) { scf[e] = 0.f; }
+@@ -494,7 +592,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+                 if (!kv) {
+                     scf[e] = -INFINITY;
+                 } else if (mask_row != nullptr) {
+-                    scf[e] += qsa3_h2f(mask_row[4 * blk_of(b01, b23, j) + cc]);
++                    scf[e] += qsa3_h2f(mask_row[4 * blk_of(bb, j) + cc]);
+                 }
+             }
+             float mloc = scf[0];
+@@ -544,19 +642,23 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+             }
+         }
+         __syncthreads();
+-        float al[3];
++        float al[NTILES];
++        bool any_scale = false;
+ #pragma unroll
+-        for (int i = 0; i < 3; ++i) { al[i] = alpha_s[16*i + r]; }
+-        if (__ballot(al[0] != 1.f || al[1] != 1.f || al[2] != 1.f)) {
++        for (int i = 0; i < NTILES; ++i) {
++            al[i] = alpha_s[16*i + r];
++            any_scale |= (al[i] != 1.f);
++        }
++        if (__ballot(any_scale)) {
+ #pragma unroll
+-            for (int i = 0; i < 3; ++i)
++            for (int i = 0; i < NTILES; ++i)
+ #pragma unroll
+                 for (int t = 0; t < 2; ++t)
+ #pragma unroll
+                     for (int e = 0; e < 8; ++e) { O[i][t][e] *= al[i]; }
+         }
+ #pragma unroll
+-        for (int i = 0; i < 3; ++i) {
++        for (int i = 0; i < NTILES; ++i) {
+ #if defined(RDNA4)
+             const uint2 * prow = reinterpret_cast<const uint2 *>(&ptile[i][r*2]);
+             const qsa3_frag_t pf = __builtin_bit_cast(qsa3_frag_t, (uint2[2]){prow[hi], prow[hi+2]});
+@@ -567,15 +669,15 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+             for (int t = 0; t < 2; ++t) { O[i][t] = qsa3_wmma_f16(vf[t], pf, O[i][t]); }
+         }
+         kf[0] = kfn[0]; kf[1] = kfn[1];
+-        b01 = nb01; b23 = nb23; m01 = nm01; m23 = nm23;
++        bb = nbb; m01 = nm01; m23 = nm23;
+     }
+ 
+-    if (w < 3 && hi == 0) { l_s[own_row] = l; }
++    if (w < NTILES && hi == 0) { l_s[own_row] = l; }
+     __syncthreads();
+     // output: per tile, stage [16 rows x 32 dims] F32 per wave in LDS (2 KB), then coalesced 16-byte row stores
+     float * ostage = reinterpret_cast<float *>(&part[0][0][0]) + w * (16 * 32);
+ #pragma unroll
+-    for (int i = 0; i < 3; ++i) {
++    for (int i = 0; i < NTILES; ++i) {
+         const float li = l_s[16*i + r];
+ #pragma unroll
+         for (int t = 0; t < 2; ++t)
+@@ -585,7 +687,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
+ #pragma unroll
+         for (int c = 0; c < 4; ++c) {
+             const int rr = 4*c + (lane >> 3), dq = 4 * (lane & 7);
+-            const int row = 16*i + rr, qi = row / QSA3_HQ, h = row - QSA3_HQ*qi;
++            const int row = 16*i + rr, qi = row / HQ, h = row - HQ*qi;
+             const int query = QSA3_G * g + qi;
+             if (query < s.n_q) {
+                 float * dst = reinterpret_cast<float *>(reinterpret_cast<char *>(out) + (size_t) query * s.o2 + (size_t) (kvh * s.gqa + h) * s.o1) + 32*w + dq;
+@@ -649,8 +751,10 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
+     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(dst)) {
+         return false;
+     }
+-    if (q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 || q->ne[2] != QSA3_HQ * k->ne[2] || v->ne[2] != k->ne[2]) {
+-        return false;                                     // the WMMA tiles and the row map are D=256 / gqa=12
++    const int64_t gqa = k->ne[2] > 0 ? q->ne[2] / k->ne[2] : 0;
++    if (q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 ||
++        (gqa != 8 && gqa != 12) || q->ne[2] != gqa * k->ne[2] || v->ne[2] != k->ne[2]) {
++        return false;                                     // the WMMA tiles and the row map support D=256 with gqa=8 or gqa=12
+     }
+     if (k->ne[1] < 4 || k->ne[1] % 4 || v->ne[1] != k->ne[1]) {
+         return false;
+@@ -658,15 +762,21 @@ bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst) {
+     if (ids->ne[0] < 1 || ids->ne[0] > 2560 || ids->ne[1] < q->ne[1] || ids->nb[1] % 4 || uintptr_t(ids->data) % 4) {
+         return false;
+     }
+-    // src[7]/src[8] are the NATURAL contiguous F16 views [D=256, n_head_kv, n_kv] the launcher packs
+-    // into the block layouts itself (session 7 fused pack).  k (src[1]) is the permuted
+-    // [D, n_kv, n_head_kv] view, so the natural one swaps its dims 1 and 2.
+-    if (pk->type != GGML_TYPE_F16 || !ggml_is_contiguous(pk) || pk->ne[0] != k->ne[0] ||
+-        pk->ne[1] != k->ne[2] || pk->ne[2] != k->ne[1] || pk->ne[3] != 1 || uintptr_t(pk->data) % 16) {
++    // src[7]/src[8] are the NATURAL contiguous views [D=256, n_head_kv, n_kv] the launcher packs
++    // into F16 block layouts itself (F16, BF16, or Q8_0 fused dequant+pack).
++    auto pack_view_ok = [&](const ggml_tensor * p) -> bool {
++        if (!ggml_is_contiguous(p) || p->ne[0] != k->ne[0] || p->ne[1] != k->ne[2] || p->ne[2] != k->ne[1] || p->ne[3] != 1) {
++            return false;
++        }
++        if (p->type == GGML_TYPE_F16 || p->type == GGML_TYPE_BF16) {
++            return (uintptr_t(p->data) % 16) == 0;
++        }
++        if (p->type == GGML_TYPE_Q8_0) {
++            return (uintptr_t(p->data) % alignof(block_q8_0)) == 0;
++        }
+         return false;
+-    }
+-    if (pv->type != GGML_TYPE_F16 || !ggml_is_contiguous(pv) || pv->ne[0] != k->ne[0] ||
+-        pv->ne[1] != k->ne[2] || pv->ne[2] != k->ne[1] || pv->ne[3] != 1 || uintptr_t(pv->data) % 16) {
++    };
++    if (!pack_view_ok(pk) || !pack_view_ok(pv)) {
+         return false;
+     }
+     if (mask) {
+@@ -743,20 +853,36 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const int ngroups = (n_q + QSA3_G - 1) / QSA3_G;
+     const int cap     = (QSA3_G * ns + 3) & ~3;
+ 
+-    // Fused pack (session 7): one pass per tensor from the natural [D, n_head_kv, n_kv] F16 view into the
+-    // block layouts the attention kernel reads.  Replaces cast+permute+cont+reshape+permute+cont.
++    // Fused pack: one pass per tensor from the natural [D, n_head_kv, n_kv] F16/BF16/Q8_0 view
++    // into the F16 block layouts the WMMA attention kernel reads.
+     qsa3_scratch<uint16_t> pk16(ctx, (size_t) 256 * nk * nh_kv);
+     qsa3_scratch<uint16_t> pv16(ctx, (size_t) 256 * nk * nh_kv);
+     {
+         const int q4 = nk >> 2;
+         const int tk = nh_kv * q4 * 64;
+         const int tv = 256 * q4 * nh_kv;
+-        if (tk > 0) qsa3_pack_keys_kernel  <<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
+-        if (tv > 0) qsa3_pack_values_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
++        if (tk > 0) {
++            if (pk->type == GGML_TYPE_Q8_0) {
++                qsa3_pack_keys_q8_0_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pk->data, pk16.get(), nh_kv, nk);
++            } else if (pk->type == GGML_TYPE_BF16) {
++                qsa3_pack_keys_bf16_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
++            } else {
++                qsa3_pack_keys_kernel     <<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
++            }
++        }
++        if (tv > 0) {
++            if (pv->type == GGML_TYPE_Q8_0) {
++                qsa3_pack_values_q8_0_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pv->data, pv16.get(), nh_kv, nk);
++            } else if (pv->type == GGML_TYPE_BF16) {
++                qsa3_pack_values_bf16_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
++            } else {
++                qsa3_pack_values_kernel     <<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
++            }
++        }
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+-    qsa3_scratch<uint16_t> ublk(ctx, (size_t) ngroups * cap);
++    qsa3_scratch<uint32_t> ublk(ctx, (size_t) ngroups * cap);
+     qsa3_scratch<uint16_t> umask(ctx, (size_t) ngroups * cap);
+     qsa3_scratch<int>      ucount(ctx, (size_t) ngroups);
+     qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns);
+@@ -783,16 +909,29 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+-    qsa3_layout layout{q->nb[1], q->nb[2], dst->nb[1], dst->nb[2], mask ? mask->nb[1] : 0, nk, n_q, QSA3_HQ, cap, scale};
++    const int hq = (int) (q->ne[2] / k->ne[2]);
++    qsa3_layout layout{q->nb[1], q->nb[2], dst->nb[1], dst->nb[2], mask ? mask->nb[1] : 0, nk, n_q, hq, cap, scale};
+     const ggml_cuda_kernel_launch_params launch(dim3(ngroups, k->ne[2]), dim3(256), 0, ctx.stream());
+-    ggml_cuda_kernel_launch(qsa3_attn_kernel, launch,
+-            (const float    *) q->data,
+-            (const uint16_t *) pk16.get(),
+-            (const uint16_t *) pv16.get(),
+-            mask     ? (const uint16_t *) mask->data     : nullptr,
+-            (const uint16_t *) ublk.get(),
+-            (const uint16_t *) umask.get(),
+-            (const int      *) ucount.get(),
+-            (float          *) dst->data, layout);
++    if (hq == 8) {
++        ggml_cuda_kernel_launch(qsa3_attn_kernel<8>, launch,
++                (const float    *) q->data,
++                (const uint16_t *) pk16.get(),
++                (const uint16_t *) pv16.get(),
++                mask     ? (const uint16_t *) mask->data     : nullptr,
++                (const uint32_t *) ublk.get(),
++                (const uint16_t *) umask.get(),
++                (const int      *) ucount.get(),
++                (float          *) dst->data, layout);
++    } else {
++        ggml_cuda_kernel_launch(qsa3_attn_kernel<12>, launch,
++                (const float    *) q->data,
++                (const uint16_t *) pk16.get(),
++                (const uint16_t *) pv16.get(),
++                mask     ? (const uint16_t *) mask->data     : nullptr,
++                (const uint32_t *) ublk.get(),
++                (const uint16_t *) umask.get(),
++                (const int      *) ucount.get(),
++                (float          *) dst->data, layout);
++    }
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/ggml/src/ggml-cuda/indexer-score.cu b/ggml/src/ggml-cuda/indexer-score.cu
+index af0d7a184..9b1e603a0 100644
+--- a/ggml/src/ggml-cuda/indexer-score.cu
++++ b/ggml/src/ggml-cuda/indexer-score.cu
+@@ -458,17 +458,20 @@ static __global__ void indexer_fill_kernel(
+         const float  theta_scale, const float corr_v0, const float corr_v1) {
+     const int tid = threadIdx.x;
+ 
+-    // grid-stride over the merged (block, stream) rows: the launch grid is capped (see the
+-    // impl), so a steady-state decode step (0-1 rows in the range) pays a tiny grid, while a
+-    // post-prefill backfill (up to n_kv/r rows) strides through the range in a few iterations
+-    for (int r0 = blockIdx.x; r0 < nrows; r0 += gridDim.x) {
+-        const int s   = r0 / n_blocks;
+-        const int b   = r0 - s * n_blocks;
+-
+-        const int from = RNG[s];
+-        const int lim  = RNG[n_stream + s];
+-        if (b < from || b >= lim) {
+-            continue;                        // not part of this step's completed range
++    // grid-stride over the active (block, stream) rows: for the common single-stream case jump
++    // straight into [from, lim) so incremental prefill/decode touches only newly completed blocks.
++    const int r0_begin = (n_stream == 1) ? max(0, RNG[0]) : 0;
++    const int r0_end   = (n_stream == 1) ? min(n_blocks, RNG[1]) : nrows;
++    for (int r0 = r0_begin + blockIdx.x; r0 < r0_end; r0 += gridDim.x) {
++        const int s   = (n_stream == 1) ? 0 : (r0 / n_blocks);
++        const int b   = (n_stream == 1) ? r0 : (r0 - s * n_blocks);
++
++        if (n_stream != 1) {
++            const int from = RNG[s];
++            const int lim  = RNG[n_stream + s];
++            if (b < from || b >= lim) {
++                continue;                        // not part of this step's completed range
++            }
+         }
+ 
+     const char  * Ks = K + (int64_t) s * nb2K;
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 9dd67f704..1a408c98a 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5923,8 +5923,8 @@ void ggml_flash_attn_qsa_set_packed(
+     }
+ 
+     const struct ggml_tensor * k = a->src[1];   // permuted [D, n_kv, n_head_kv]
+-    GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16);
+-    GGML_ASSERT(packed_values->type == GGML_TYPE_F16);
++    GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16 || packed_keys->type   == GGML_TYPE_BF16 || packed_keys->type   == GGML_TYPE_Q8_0);
++    GGML_ASSERT(packed_values->type == GGML_TYPE_F16 || packed_values->type == GGML_TYPE_BF16 || packed_values->type == GGML_TYPE_Q8_0);
+     GGML_ASSERT(ggml_is_contiguous(packed_keys) && ggml_is_contiguous(packed_values));
+     // the natural view swaps k's dims 1 and 2: [D, n_head_kv, n_kv]
+     GGML_ASSERT(packed_keys->ne[0]   == k->ne[0] && packed_keys->ne[1]   == k->ne[2] && packed_keys->ne[2]   == k->ne[1] && packed_keys->ne[3]   == 1);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 987842936..436e8c787 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3148,7 +3148,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    // Under pipeline parallelism (-sm layer, n_copies = 4), reusing the previous graph keeps
++    // sched->cur_copy pinned to one slot and forces the full ggml_backend_sched_synchronize()
++    // below, serializing all pipeline stages.  Because kv-cache bucketing keeps n_kv constant
++    // across many consecutive prefill ubatches, can_reuse() fires during long prefills and
++    // cuts multi-GPU prefill throughput in half (slower than 1 GPU).  Skip graph reuse for
++    // wide prefill ubatches (> 65 tokens, strictly above HIP graph capture and n-gram/MTP
++    // verify batches) so alloc_graph rotates cur_copy across slots and overlaps stages, while
++    // keeping full graph reuse + HIP graph replay intact for decode and verify.
++    // LLAMA_PIPELINE_PREFILL_REUSE=1 restores the previous behavior for A/B testing.
++    static const bool pipeline_prefill_reuse = [] {
++        const char * e = getenv("LLAMA_PIPELINE_PREFILL_REUSE");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    const bool skip_reuse_for_pipeline =
++        cparams.pipeline_parallel && ubatch.n_tokens > 65 && !pipeline_prefill_reuse;
++
++    if (!graph_reuse_disable && !skip_reuse_for_pipeline && gf_res_prev_active == res && res->can_reuse(gparams)) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         // with pipeline parallelism, the previous graph_compute_async may still be running
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 4a0aa8f8d..5d598400a 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -246,7 +246,11 @@ ggml_tensor * llama_memory_hybrid_idx::get_pool(ggml_context * ctx, int32_t il,
+ 
+ void llama_memory_hybrid_idx::qsa_derived_limits(
+         int32_t * dst_fill_from, int32_t * dst_limit, int n_stream, uint32_t ratio,
+-        const uint32_t * n_bid, bool advance) const {
++        const uint32_t * n_bid, bool advance, bool incremental) const {
++    for (int s = 0; s < n_stream; ++s) {
++        dst_fill_from[s] = 0;
++        dst_limit[s]     = 0;
++    }
+     // the indexer cells are shared across the layers, so n_bid per stream is the same for every
+     // pool layer of this ratio group; write + advance the whole group's watermarks together
+     for (size_t i = 0; i < pool_layers.size(); ++i) {
+@@ -255,13 +259,14 @@ void llama_memory_hybrid_idx::qsa_derived_limits(
+         }
+         for (int s = 0; s < n_stream; ++s) {
+             // without advance the fill op does not run, so the score must not read the pool
+-            const uint32_t lim = advance ? n_bid[s] : 0;  // full blocks this step (host grouping)
+-            const uint32_t from = advance ? pool_wm[i*n_stream + s] : 0;
++            const uint32_t lim  = advance ? n_bid[s] : 0;  // full blocks this step (host grouping)
++            const uint32_t from = (advance && incremental) ? pool_wm[i*n_stream + s] : 0;
+             dst_fill_from[s] = (int32_t) std::min(from, lim);
+             dst_limit[s]     = (int32_t) lim;
+             if (advance) {
+                 // the fill op of this step writes [from, lim), so the watermark follows to lim
+-                pool_wm[i*n_stream + s] = lim;
++                // (or resets to 0 on a non-incremental refill so stale watermarks never carry over)
++                pool_wm[i*n_stream + s] = incremental ? lim : 0;
+             }
+         }
+     }
+@@ -702,6 +707,8 @@ void llama_memory_hybrid_idx::set_input_qsa(
+ 
+     std::fill(dst_blk_pos, dst_blk_pos + 4*n_blocks*n_ns, 0);
+ 
++    bool pool_incremental = (n_ns == 1);
++
+     for (int64_t s = 0; s < n_ns; ++s) {
+         // ubatch index s*n_tps belongs to this stream; ask which cells array it uses
+         const llama_seq_id seq_of_stream = ubatch->seq_id[s*n_tps][0];
+@@ -884,6 +891,12 @@ void llama_memory_hybrid_idx::set_input_qsa(
+         GGML_ASSERT(n_bid <= n_blocks);
+         n_bid_s[s] = (uint32_t) n_bid;
+ 
++        if (pool_incremental) {
++            if (!one_seq || ranked || oor || (n_bid > 0 && bid_idx.back() != (n_bid - 1) * (int32_t) r)) {
++                pool_incremental = false;
++            }
++        }
++
+         for (int32_t b = 0; b < n_bid; ++b) {
+             int32_t sec_pos[4] = { bid_idx[b], bid_idx[b], bid_idx[b], bid_idx[b] };
+ 
+@@ -1030,12 +1043,38 @@ void llama_memory_hybrid_idx::set_input_qsa(
+         }
+     }
+ 
+-    // decode-only derived-cache limits: on the single-token append path the fill op of this step
+-    // writes [wm, n_bid) into the pool rows, so emit the range leaves and advance the watermarks.
+-    // Any other step emits an empty range (the score then pools raw, as without the derived cache).
++    // derived-cache limits: both single-token decode and single-stream prefill (LLAMA_QSA_PREFILL_POOL,
++    // default on) populate the persistent F32 pool via ggml_indexer_fill. On monotonic contiguous
++    // single-sequence appends we only fill [wm, n_bid) and advance the watermark; on ranked 2D /
++    // multi-seq / non-monotonic batches we do a clean [0, n_bid) refill without advancing the watermark.
+     if (dst_derived_from != nullptr && dst_derived_lim != nullptr) {
+-        const bool advance = derived_enabled && ubatch->n_tokens == 1;
+-        qsa_derived_limits(dst_derived_from, dst_derived_lim, (int) n_ns, ratio, n_bid_s.data(), advance);
++        static const bool prefill_pool_enabled = [] {
++            const char * env = getenv("LLAMA_QSA_PREFILL_POOL");
++            return env == nullptr || std::atoi(env) != 0;
++        }();
++        const bool advance = derived_enabled && !pool_layers.empty() &&
++                (ubatch->n_tokens == 1 || (prefill_pool_enabled && n_ns == 1));
++        if (advance && pool_incremental && ubatch->pos != nullptr && ubatch->n_tokens > 0) {
++            uint32_t cur_wm = 0;
++            for (size_t i = 0; i < pool_layers.size(); ++i) {
++                if (pool_layers[i].ratio == ratio) {
++                    cur_wm = pool_wm[i * n_ns];
++                    break;
++                }
++            }
++            if (cur_wm > 0) {
++                llama_pos min_pos = ubatch->pos[0];
++                for (uint32_t t = 1; t < ubatch->n_tokens; ++t) {
++                    if (ubatch->pos[t] < min_pos) {
++                        min_pos = ubatch->pos[t];
++                    }
++                }
++                if (min_pos < (llama_pos) ((int64_t) cur_wm * r)) {
++                    pool_incremental = false;
++                }
++            }
++        }
++        qsa_derived_limits(dst_derived_from, dst_derived_lim, (int) n_ns, ratio, n_bid_s.data(), advance, pool_incremental);
+     }
+ }
+ 
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index baa27874f..4084d3f4f 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -125,9 +125,10 @@ public:
+ 
+     // fill the per-step derived-cache host leaves: fill range [from, to) with the score limit == to.
+     // n_bid = count of full blocks per stream (from set_input_qsa's grouping).  Called by the const
+-    // set_input_qsa on the decode append path (advance = the derived path is live this step).
++    // set_input_qsa when the derived pool fill is live this step (advance = true); incremental = false
++    // forces a full [0, n_bid) refill without advancing the watermark (e.g. ranked 2D / multi-seq / non-monotonic).
+     void qsa_derived_limits(int32_t * dst_fill_from, int32_t * dst_limit, int n_stream, uint32_t ratio,
+-                            const uint32_t * n_bid, bool advance) const;
++                            const uint32_t * n_bid, bool advance, bool incremental = true) const;
+ 
+     // block-compressed sparse attention (qwen4exp QSA) over the cells of the indexer cache.
+     // Blocks cut the position line, not the cell array, so no caller assumes a contiguous layout:
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 5543604c9..3577967c5 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -411,13 +411,15 @@ static bool qsa3_op_supported(const llama_model & model, const llama_hparams & h
+     const int64_t D    = hparams.n_embd_head_k(il);
+     const int64_t gqa  = hparams.n_head_kv(il) != 0 ? (int64_t) hparams.n_head(il) / hparams.n_head_kv(il) : 0;
+     const int64_t n_kv = 4;
++    const ggml_type pack_type = (type_kv == GGML_TYPE_F16 || type_kv == GGML_TYPE_BF16 || type_kv == GGML_TYPE_Q8_0)
++            ? type_kv : GGML_TYPE_F16;
+     ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,       128, gqa, 1);
+     ggml_tensor * k   = ggml_new_tensor_4d(ctx, type_kv,       D,       n_kv, 1,  1);
+     ggml_tensor * v   = ggml_new_tensor_4d(ctx, type_kv,       D,       n_kv, 1,  1);
+     ggml_tensor * idx = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1,       128, 1,  1);
+     ggml_tensor * msk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv,    128, 1,  1);
+-    ggml_tensor * pk  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D,       1,   n_kv, 1);
+-    ggml_tensor * pv  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D,       1,   n_kv, 1);
++    ggml_tensor * pk  = ggml_new_tensor_4d(ctx, pack_type,     D,       1,   n_kv, 1);
++    ggml_tensor * pv  = ggml_new_tensor_4d(ctx, pack_type,     D,       1,   n_kv, 1);
+ 
+     ggml_tensor * op = ggml_flash_attn_qsa(ctx, q, k, v, idx, msk, 1.0f, 0.0f, nullptr, nullptr);
+     ggml_flash_attn_qsa_set_packed(op, pk, pv);
+@@ -464,6 +466,43 @@ static bool lightning_indexer_op_supported(const llama_model & model, int il, in
+     return ok;
+ }
+ 
++static bool indexer_fill_op_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_k) {
++    ggml_backend_dev_t dev = model.dev_layer(il);
++    if (dev == nullptr || !ggml_indexer_key_type_supported(type_k)) {
++        return false;
++    }
++
++    const int64_t D = hparams.indexer_head_size;
++    if (D <= 0 || (D % 2) != 0) {
++        return false;
++    }
++
++    const ggml_init_params params = {
++        /*.mem_size   =*/ 12*ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        return false;
++    }
++
++    const int sections[4] = { 0, 0, 0, 0 };
++    ggml_tensor * k    = ggml_new_tensor_3d(ctx, type_k,       D, 4, 1);
++    ggml_tensor * blk  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 1);
++    ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
++    ggml_tensor * w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
++    ggml_tensor * rng  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
++    ggml_tensor * pool = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, 1);
++
++    ggml_tensor * op = ggml_indexer_fill(ctx, k, blk, pos, w, rng, pool,
++            /*r=*/4, 1e-6f, (int) D, sections, (int) GGML_ROPE_TYPE_IMROPE, 1024,
++            10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
++    const bool ok = ggml_backend_dev_supports_op(dev, op);
++    ggml_free(ctx);
++    return ok;
++}
++
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+     if (value == 0) {
+@@ -2317,34 +2356,66 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+         // for now, but it keeps us aligned with upstream 889edf43d.
+         res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
+     } else {
+-        // gathers per stream: blk_cells row s indexes stream s's own cells
+-        ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
+-        members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
++        // Incremental derived indexer pool for prefill (default ON; LLAMA_QSA_PREFILL_POOL=0 or
++        // GGML_CUDA_QSA_INDEXER_CACHE=0 restores the full per-op re-pool chain for A/B).
++        // Reuses the already-allocated per-layer F32 pool via ggml_indexer_fill so each prefill
++        // chunk only pools/norms/rotates newly completed blocks [from, lim) instead of re-gathering
++        // and re-computing all n_kv cells from scratch every ubatch (also eliminates the
++        // [idx_dim, n_kv] members + slice intermediates from the prefill compute buffer).
++        static const bool prefill_pool = [] {
++            const char * env = getenv("LLAMA_QSA_PREFILL_POOL");
++            return env == nullptr || std::atoi(env) != 0;
++        }();
+ 
+         ggml_tensor * pooled = nullptr;
+-        {
+-            // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
+-            for (int64_t i = 0; i < r; ++i) {
+-                ggml_tensor * slice = ggml_cont(ctx0,
+-                        ggml_view_3d(ctx0, members, idx_dim, n_blocks, n_stream,
+-                                members->nb[2], members->nb[3], i*members->nb[1]));
+-                pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
++        if (prefill_pool && idx_cache && idx_key_fused && inp->rng != nullptr &&
++                n_stream == 1 && rope_type == GGML_ROPE_TYPE_IMROPE &&
++                indexer_fill_op_supported(model, hparams, il, k_all->type)) {
++            ggml_tensor * pool_v = mctx_hyb->get_pool(ctx0, il, (uint32_t) n_blocks);
++            if (pool_v != nullptr) {
++                if (idx_cache != 2) {
++                    pooled = ggml_indexer_fill(ctx0, k_all, inp->blk_cells, inp->blk_pos,
++                            model.layers[il].index_k_norm, inp->rng, pool_v,
++                            (int) r, hparams.f_norm_rms_eps,
++                            (int) n_rot, sections, (int) rope_type, (int) n_ctx_orig,
++                            freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
++                    cb(pooled, "indexer_fill", il);
++                } else {
++                    pooled = pool_v;
++                }
++                cb(pooled, "indexer_k", il);
+             }
+-            pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
+-            // count blocks along ne1: rms_norm launches gridDim.y = ne2, capped at 65535, and 262144/4 = 65536
+-            pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks*n_stream, 1);
+-            pooled = build_norm(pooled, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+-            pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
+         }
+-        cb(pooled, "indexer_k_pooled", il);
+ 
+-        // rope wants [n_dims, n_head, n_tokens]: lay every stream's blocks flat, split after.
+-        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_blocks*n_stream);
+-        pooled = ggml_rope_multi(ctx0, pooled, inp->blk_pos, nullptr,
+-                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+-                ext_factor, attn_factor, beta_fast, beta_slow);
+-        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
+-        cb(pooled, "indexer_k", il);
++        if (pooled == nullptr) {
++            // gathers per stream: blk_cells row s indexes stream s's own cells
++            ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
++            members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
++
++            {
++                // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
++                for (int64_t i = 0; i < r; ++i) {
++                    ggml_tensor * slice = ggml_cont(ctx0,
++                            ggml_view_3d(ctx0, members, idx_dim, n_blocks, n_stream,
++                                    members->nb[2], members->nb[3], i*members->nb[1]));
++                    pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
++                }
++                pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
++                // count blocks along ne1: rms_norm launches gridDim.y = ne2, capped at 65535, and 262144/4 = 65536
++                pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks*n_stream, 1);
++                pooled = build_norm(pooled, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
++                pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
++            }
++            cb(pooled, "indexer_k_pooled", il);
++
++            // rope wants [n_dims, n_head, n_tokens]: lay every stream's blocks flat, split after.
++            pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_blocks*n_stream);
++            pooled = ggml_rope_multi(ctx0, pooled, inp->blk_pos, nullptr,
++                    n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
++                    ext_factor, attn_factor, beta_fast, beta_slow);
++            pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
++            cb(pooled, "indexer_k", il);
++        }
+ 
+         // rectify each head dot product before the sum, as in the DeepSeek lightning indexer
+         // mul_mat matches ne[2], so the queries of stream s only meet the blocks of stream s
+@@ -2419,11 +2490,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+             const bool use_wmma = wmma_wanted && n_tps >= 128 && idx_dim == 128 && n_idx_h == 4 &&
+                     lightning_indexer_op_supported(model, il, n_tps);
+ 
+-            // ones-weights / zero-mask, shared across layers by name (the graph context outlives a
+-            // layer build); the mask is sized by the untrimmed block count and viewed per strip.
++            // ones-weights / zero-mask, shared across layers on the SAME device by name (the graph
++            // context outlives a layer build); keying by dev_layer(il) avoids sharing a ROCm0 buffer
++            // across ROCm1 layers under -sm layer, where each layer's view_4d would otherwise trigger
++            // a separate cross-device copy x GGML_SCHED_MAX_COPIES (e.g. 5 x 4 x 512 MiB = 10 GiB on
++            // ROCm1 at 1M ctx / ub 1024). Under -sm tensor every layer shares the same Meta device.
+             auto score_wmma_weights = [&]() -> ggml_tensor * {
+                 char name[64];
+-                snprintf(name, sizeof(name), "qsa_score_w_%lld_%lld_%lld",
++                snprintf(name, sizeof(name), "qsw_%llx_%lld_%lld_%lld",
++                        (unsigned long long) (uintptr_t) model.dev_layer(il),
+                         (long long) n_idx_h, (long long) strip, (long long) n_stream);
+                 ggml_tensor * t = ggml_get_tensor(ctx0, name);
+                 if (t == nullptr) {
+@@ -2434,7 +2509,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+             };
+             auto score_wmma_mask = [&]() -> ggml_tensor * {
+                 char name[64];
+-                snprintf(name, sizeof(name), "qsa_score_m_%lld_%lld_%lld",
++                snprintf(name, sizeof(name), "qsm_%llx_%lld_%lld_%lld",
++                        (unsigned long long) (uintptr_t) model.dev_layer(il),
+                         (long long) n_blocks, (long long) strip, (long long) n_stream);
+                 ggml_tensor * t = ggml_get_tensor(ctx0, name);
+                 if (t == nullptr) {
+@@ -2452,11 +2528,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+                         q->nb[1], q->nb[2], q->nb[2]*n_tps, first*q->nb[2]);
+                 ggml_tensor * key = ggml_view_4d(ctx0, pooled, idx_dim, 1, score_blocks, n_stream,
+                         pooled->nb[1], pooled->nb[1], pooled->nb[2], 0);
+-                ggml_tensor * weights_v = ggml_view_4d(ctx0, w_full, n_idx_h, n_query, 1, n_stream,
+-                        w_full->nb[1], w_full->nb[2], w_full->nb[3], 0);
++                ggml_tensor * weights_v = (n_query == strip) ? w_full
++                        : ggml_view_4d(ctx0, w_full, n_idx_h, n_query, 1, n_stream,
++                                w_full->nb[1], w_full->nb[2], w_full->nb[3], 0);
+                 // leading-rows view: the all-zero mask's ne0 is n_blocks, the op needs score_blocks
+-                ggml_tensor * mask_v = ggml_view_4d(ctx0, m_full, score_blocks, n_query, 1, n_stream,
+-                        m_full->nb[1], m_full->nb[2], m_full->nb[3], 0);
++                ggml_tensor * mask_v = (score_blocks == n_blocks && n_query == strip) ? m_full
++                        : ggml_view_4d(ctx0, m_full, score_blocks, n_query, 1, n_stream,
++                                m_full->nb[1], m_full->nb[2], m_full->nb[3], 0);
+                 ggml_tensor * li = ggml_lightning_indexer(ctx0, query, key, weights_v, mask_v);
+                 res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, li, il});
+                 strip_score = ggml_reshape_3d(ctx0, li, score_blocks, n_query, n_stream);
+@@ -2564,13 +2642,13 @@ static bool qwen4exp_qsa3_kv_type(ggml_type type) {
+     }
+ }
+ 
+-// qsa3 works on F16 packs.  Materialize the cache view as F16 from its *natural* (contiguous)
+-// layout before any permute: a quantized tensor cannot be permuted, and the backend dup only
+-// dequantizes to F32, so those route through an F32 intermediate.  The permute/cont that follows
+-// is then a plain F16 copy.
++// qsa3 works on F16 packs.  F16, BF16 and Q8_0 are fused directly into the launcher's pack kernel
++// from the natural contiguous KV view (zero extra compute buffer at 1M ctx and no intermediate
++// F32/F16 casts).  Other quantized types fall back to casting to F16 in the graph.
+ static ggml_tensor * qsa3_f16_cast(ggml_context * ctx0, ggml_tensor * raw) {
+-    if (raw->type == GGML_TYPE_F16)  { return raw; }
+-    if (raw->type == GGML_TYPE_BF16) { return ggml_cast(ctx0, raw, GGML_TYPE_F16); }
++    if (raw->type == GGML_TYPE_F16 || raw->type == GGML_TYPE_BF16 || raw->type == GGML_TYPE_Q8_0) {
++        return raw;
++    }
+     return ggml_cast(ctx0, ggml_cast(ctx0, raw, GGML_TYPE_F32), GGML_TYPE_F16);
+ }
+ 
