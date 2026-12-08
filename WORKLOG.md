@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.025 (r452 ops + an upstream candidate) -- the tag and push land, and the metadata-cache defect gets an `upstream/` candidate that is built and run, not just cut
+
+**The upstream candidate (`upstream/gguf-header-cache-revalidate/`).**  `TODO` #414's root cause is upstream's:
+`tests/gguf-model-data.cpp`'s `fetch_or_cached()` reuses `$LLAMA_CACHE/gguf-headers/*.partial` for ever, so a model
+re-uploaded with a different tensor list leaves a long-lived box comparing an OLD model against a NEW snapshot.
+The candidate records the repository commit beside the cached header and only reuses it when it still matches --
+and the commit is `j["sha"]` from the HF API call `detect_gguf_filename()` **already makes**, so revalidation costs
+no extra request.  Cut against `8e821c729` (`git apply --check` clean there and on this tree), **built and run** in
+the r452 tree's CPU-only test build: the migration arm refetches 14 headers once and both tests pass
+(`test-gguf-model-data` `ALL TESTS PASSED`, `test-quant-type-selection` 11/11); the invalidation arm (the Qwen3.6-27B
+sidecar overwritten with a bogus commit) prints `changed upstream (deadbeef… -> 2a220fd6…), refreshing the cached
+header` and reads `Qwen3.6-27B: 33/33` on the binary that reads `13/33` with the stale header; a second run refetches
+nothing.  It is **not** in the delivery (the delivery's gate self-heals instead, which covers every consumer), and
+per `upstream/README.md`'s rule it is tracked there rather than as a `TODO` row.
+
+**The release operations.**  Tagged `v18-8e821c729-r452` and pushed this repo (delivery + tag) and verified the
+personal fork: `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`4e5982efab9c0b04a939c065c357216d7e469f3f` = `release.json.tip`, which is the honest refresh for a release whose
+tree did not move (a re-cut would reproduce the same commit ids).  The container images are the worker watcher's
+step on the new tag and are owed the `build-containers.sh --verify-only` read once it reports; nothing was built on
+this box.
+
+**Also closed by decision (the maintainer, 2026-12-07): `TODO` #412's r400 observation is retired as SUPERSEDED**,
+not as an accepted unknown -- the item itself is gone from `TODO.md` together with #414 (both rows and both
+sections), and the r452 numbers behind that decision are in `benchmarks/2026-12-07-r452-spread-audit.md` and
+`INVARIANTS.md` r452.  The one residual that record keeps is the 1-in-35 one-chunk dump difference, whose re-entry
+is written there.
+
 ## 261207.024 (r452 RELEASED) -- a scripts-and-records release: `TODO` #412 and #414 both retired, five gates moved onto the basin form and two instrument defects repaired; the patch artifacts do not move
 
 **What this release is.**  Both open items of the session closed (`#412`, `#414`), and everything that changed

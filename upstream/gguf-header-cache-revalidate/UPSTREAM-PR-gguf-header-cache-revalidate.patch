@@ -1,0 +1,169 @@
+diff --git a/tests/gguf-model-data.cpp b/tests/gguf-model-data.cpp
+index 99e2898..82b8fb5 100644
+--- a/tests/gguf-model-data.cpp
++++ b/tests/gguf-model-data.cpp
+@@ -445,9 +445,14 @@ static std::pair<long, std::vector<char>> gguf_http_get(
+ // Find the filename for given repo/quant.
+ // For split models, returns the first shard (the one containing "00001-of-")
+ // split_prefix is set to the portion before "-00001-of-XXXXX.gguf" when a split file is found
++// repo_commit (optional) receives the repository's current commit id when the API response carries one; it is the
++// identity a cached header is validated against
+ static std::string detect_gguf_filename(const std::string & repo, const std::string & quant,
+-                                        std::string & split_prefix) {
++                                        std::string & split_prefix, std::string * repo_commit = nullptr) {
+     split_prefix.clear();
++    if (repo_commit != nullptr) {
++        repo_commit->clear();
++    }
+     std::string api_url = "https://huggingface.co/api/models/" + repo;
+ 
+     auto [code, body] = gguf_http_get(api_url, {}, 30);
+@@ -464,6 +469,10 @@ static std::string detect_gguf_filename(const std::string & repo, const std::str
+         return "";
+     }
+ 
++    if (repo_commit != nullptr && j.contains("sha") && j["sha"].is_string()) {
++        *repo_commit = j["sha"].get<std::string>();
++    }
++
+     if (!j.contains("siblings") || !j["siblings"].is_array()) {
+         fprintf(stderr, "gguf_fetch: unexpected HF API response format\n");
+         return "";
+@@ -513,10 +522,35 @@ static std::string detect_gguf_filename(const std::string & repo, const std::str
+     return matches[0];
+ }
+ 
++// the commit a cached header was downloaded at, kept beside it
++static std::filesystem::path get_cache_commit_path(const std::filesystem::path & cache_path) {
++    return std::filesystem::path(cache_path.string() + ".commit");
++}
++
++static std::string read_cache_commit(const std::filesystem::path & cache_path) {
++    std::ifstream f(get_cache_commit_path(cache_path));
++    std::string commit;
++    if (!f.good() || !(f >> commit)) {
++        return "";
++    }
++    return commit;
++}
++
++static void write_cache_commit(const std::filesystem::path & cache_path, const std::string & repo_commit) {
++    if (repo_commit.empty()) {
++        return;
++    }
++    std::ofstream f(get_cache_commit_path(cache_path), std::ios::trunc);
++    if (f.good()) {
++        f << repo_commit << "\n";
++    }
++}
++
+ static std::optional<gguf_remote_model> fetch_and_parse(
+         const std::string & repo,
+         const std::string & filename,
+         const std::filesystem::path & cache_path,
++        const std::string & repo_commit,
+         bool verbose) {
+     std::string url = "https://huggingface.co/" + repo + "/resolve/main/" + filename;
+ 
+@@ -548,6 +582,7 @@ static std::optional<gguf_remote_model> fetch_and_parse(
+         auto result = gguf_parse_meta(body);
+         if (result.has_value()) {
+             write_file(cache_path, body);
++            write_cache_commit(cache_path, repo_commit);
+             return result;
+         }
+ 
+@@ -570,17 +605,24 @@ static std::filesystem::path get_cache_file_path(const std::filesystem::path & c
+ }
+ 
+ // Try cache first, then fetch and parse a single GGUF shard.
++// A cached header is only reused for the repository commit it was downloaded at: a model can be re-uploaded with a
++// different tensor list (fused weights, a renamed tensor, a different split), and a stale header silently makes a
++// caller compare an old model against new expectations.  The commit comes from the API call detect_gguf_filename()
++// already makes, so the validation costs no request; when it is unavailable the cache is used as before.
+ static std::optional<gguf_remote_model> fetch_or_cached(
+         const std::string & repo,
+         const std::string & filename,
+         const std::filesystem::path & cdir,
+         const std::string & repo_part,
++        const std::string & repo_commit,
+         bool verbose) {
+     std::filesystem::path cache_path = get_cache_file_path(cdir, repo_part, filename);
+ 
+     {
++        const std::string cached_commit = read_cache_commit(cache_path);
++        const bool      cache_is_current = repo_commit.empty() || cached_commit == repo_commit;
+         std::vector<char> cached;
+-        if (std::filesystem::exists(cache_path) && read_file(cache_path, cached)) {
++        if (cache_is_current && std::filesystem::exists(cache_path) && read_file(cache_path, cached)) {
+             auto result = gguf_parse_meta(cached);
+             if (result.has_value()) {
+                 if (verbose) {
+@@ -589,11 +631,15 @@ static std::optional<gguf_remote_model> fetch_or_cached(
+                 return result;
+             }
+         }
++        if (!cache_is_current && std::filesystem::exists(cache_path)) {
++            fprintf(stderr, "gguf_fetch: %s changed upstream (%s -> %s), refreshing the cached header\n",
++                    filename.c_str(), cached_commit.empty() ? "unknown" : cached_commit.c_str(), repo_commit.c_str());
++        }
+     }
+ 
+     std::error_code ec;
+     std::filesystem::create_directories(cdir, ec);
+-    return fetch_and_parse(repo, filename, cache_path, verbose);
++    return fetch_and_parse(repo, filename, cache_path, repo_commit, verbose);
+ }
+ 
+ std::optional<gguf_remote_model> gguf_fetch_model_meta(
+@@ -605,12 +651,13 @@ std::optional<gguf_remote_model> gguf_fetch_model_meta(
+     std::string repo_part = sanitize_for_path(repo);
+ 
+     std::string split_prefix;
+-    std::string filename = detect_gguf_filename(repo, quant, split_prefix);
++    std::string repo_commit;
++    std::string filename = detect_gguf_filename(repo, quant, split_prefix, &repo_commit);
+     if (filename.empty()) {
+         return std::nullopt;
+     }
+ 
+-    auto model_opt = fetch_or_cached(repo, filename, cdir, repo_part, verbose);
++    auto model_opt = fetch_or_cached(repo, filename, cdir, repo_part, repo_commit, verbose);
+     if (!model_opt.has_value()) {
+         fprintf(stderr, "gguf_fetch: failed to fetch %s\n", filename.c_str());
+         return std::nullopt;
+@@ -637,7 +684,7 @@ std::optional<gguf_remote_model> gguf_fetch_model_meta(
+             snprintf(buf_tot, sizeof(buf_tot), "%05d", (int)model.n_split);
+             std::string shard_name = split_prefix + "-" + buf_num + "-of-" + buf_tot + ".gguf";
+ 
+-            auto shard = fetch_or_cached(repo, shard_name, cdir, repo_part, verbose);
++            auto shard = fetch_or_cached(repo, shard_name, cdir, repo_part, repo_commit, verbose);
+             if (!shard.has_value()) {
+                 fprintf(stderr, "gguf_fetch: failed to fetch shard %d: %s\n", i, shard_name.c_str());
+                 return std::nullopt;
+@@ -666,13 +713,14 @@ gguf_context_ptr gguf_fetch_gguf_ctx(
+     std::string repo_part = sanitize_for_path(repo);
+ 
+     std::string split_prefix;
+-    std::string filename = detect_gguf_filename(repo, quant, split_prefix);
++    std::string repo_commit;
++    std::string filename = detect_gguf_filename(repo, quant, split_prefix, &repo_commit);
+ 
+     if (filename.empty()) {
+         return nullptr;
+     }
+ 
+-    auto model_opt = fetch_or_cached(repo, filename, cdir, repo_part, verbose);
++    auto model_opt = fetch_or_cached(repo, filename, cdir, repo_part, repo_commit, verbose);
+     if (!model_opt.has_value()) {
+         fprintf(stderr, "gguf_fetch: failed to fetch %s\n", filename.c_str());
+         return nullptr;
+@@ -712,7 +760,7 @@ gguf_context_ptr gguf_fetch_gguf_ctx(
+             snprintf(buf_tot, sizeof(buf_tot), "%05d", (int)model.n_split);
+             std::string shard_name = split_prefix + "-" + buf_num + "-of-" + buf_tot + ".gguf";
+ 
+-            auto shard = fetch_or_cached(repo, shard_name, cdir, repo_part, verbose);
++            auto shard = fetch_or_cached(repo, shard_name, cdir, repo_part, repo_commit, verbose);
+             if (!shard.has_value()) {
+                 fprintf(stderr, "gguf_fetch: failed to fetch shard %d: %s\n", i, shard_name.c_str());
+                 return nullptr;
