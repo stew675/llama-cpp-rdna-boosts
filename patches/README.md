@@ -1148,14 +1148,14 @@ dropped at promotion because it never fires on the delivery's graphs (`DIAGNOSTI
 **r441 (PR #437, register @briansp2020): the merged `ssm_beta_alpha` gate / beta in one launch.**  qwen4exp merges the GDN beta and alpha projections into one `[K, 2H]` weight, so its chain (MUL_MAT -> VIEW(alpha) -> ADD(dt) -> SOFTPLUS -> MUL(ssm_a) -> RESHAPE, VIEW(beta) -> SIGMOID) escaped the separate-weight gate/beta folds this block and block `0003` own.  `ggml_cuda_gate_beta_merged_try_fuse` runs those folds over the two row halves of the merged weight — Q8_0 through `ggml_cuda_op_ssm_gate_beta` (its `small_m` taken from the merged row count, so an RDNA3_0 launch keeps the plain launch's nwarps), BF16 / F32 through the `mul_mat_vec_f` gate_beta arm with a new `gb_beta_sig` epilogue (the beta row stores `op_sigmoid`'s value into the SIGMOID node's tensor) — one row per block, each row the row the plain `[K, 2H]` launch computes.  Both outputs stay materialized for the `rs_replay` store of `g` / `b`, the BF16 arm declines when an output overlaps `y`, and the allocator holds `y` until the SIGMOID.  `GGML_CUDA_FUSE_GATE_BETA_MERGED=0` restores the plain launch; `GGML_CUDA_GDN_EPI_LOG=1` prints `gdn_epi: gate_beta_merged decode|verify <type> rows <2H> K <k>` once per band.  Measured (gfx1100 UD-IQ4_NL, 1 card `-ncmoe 39`): the fold fires on the RDNA3_0 `small_m` path and the delivery default's text is unmoved (`333 fbcf169a7d57`, the r432 anchor); text and prefill logits byte-identical on Qwen4 Q8_0 and on a merged-**BF16**-`ssm_beta_alpha` requant (`DIAGNOSTIC.md` §45, `gate-gdn-epi.sh`'s new `merged` arm; this feature's mmvq machinery and the try-fuse hook first exist at this rung, which is why it lands here rather than in `0005`).
 
 ### `0012` — F5 · the model/loader/graph/context seams
-*+17467 / −100 · 169 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+*+18396 / −1365 · 153 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
 | lines | file | what it is |
 |---:|---|---|
 | 2663 | `src/llama-context.cpp` | the context: scheduling, the KV admission/window hooks, the state save/restore entry, the decode loop's seams |
-| 1741 | `src/models/qwen4exp.cpp` | the qwen4exp graph seams (the parts that are model/graph plumbing rather than kernels), and the **host PLE gather** (the r423 WILLNEED-once marks) |
+| 1996 | `src/models/qwen4exp.cpp` | the qwen4exp graph seams (the parts that are model/graph plumbing rather than kernels), the **host PLE gather** (the r423 WILLNEED-once marks) and the **per-sequence QSA visibility column** (r451) |
 | 1215 | `ggml/src/ggml-cuda/moe-expert-cache.cu` | the loader-side engine seams (source registration, the host tier's budget) and the gather's **used-expert bitmap allocation** (r407: fine-grained on HIP, issue #398) |
-| 857 | `src/llama-memory-hybrid-idx.cpp` | the hybrid memory's index context (the attention/iSWA pair) |
+| 902 | `src/llama-memory-hybrid-idx.cpp` | the hybrid memory's index context (the attention/iSWA pair) and the QSA key fill's per-sequence cell columns (r451) |
 | 737 | `src/llama-model.cpp` | the model's cparams/type decisions and the per-arch hooks |
 | 675+396 | `src/llama-kv-region.cpp`, `src/llama-kv-park.cpp` | the region provider and the parking TU (split out of `llama-kv-cache.cpp` by the restructure) |
 | 527 | `src/llama-model-loader.cpp` | the loader hook: the host-expert placement, `mlock`, the lazy reader's registration |
@@ -1175,6 +1175,26 @@ tensors count, and a weight whose placement is not known (the input embedding, t
 the host pool — the conservative direction, since an over-charge can only refuse a load.  The second half
 (`host_experts_device_pool_separate`, the backend's answer) is here because this is the loader's arithmetic; block
 `0015` is its only consumer.  `INVARIANTS.md` r436, `DIAGNOSTIC.md` §20.
+
+**The QSA derived visibility carries one cell COLUMN per SEQUENCE (r451, issue #445).**  `cell_vis` answered
+"which cells may this token read" with one row per KV **stream**, and a stream is not a sequence: a unified
+cache (`--kv-unified`, the server's multi-slot default) holds every sequence of the ubatch in one stream, so
+`seq_of_stream` was the ubatch's FIRST token's sequence and every other sequence read the first one's context --
+answers about a peer request's prompt, continuations into unrelated text (@overdoingism on gfx1201 with an
+MTP-3 verify batch; @mrkucuk on gfx1100 proved it is the batch width and not the draft, with a logits table
+that cleared the MTP: any multi-sequence ubatch wider than the 8-token dense decode band reads sequence 0's
+cells).  `cell_vis` is now `[n_kv, n_col, n_stream]` with n_col = the ubatch's distinct sequences, `q_vis_col` is
+the token's column and the fused top-k and both sparse-FA kernels (VEC and qsa3) index the cell's row by it;
+`n_col == 1` keeps the pre-fix shapes and arithmetic bit-for-bit, and a token that names several sequences (a
+coupled one, `llama_memory_seq_cp`) keeps the uploaded mask.  The same gate found that **qsa3's mask arm read
+row 0 of the kq mask for every query** (the launcher carried the row stride and never used it), so a packed-block
+prefill chunk applied the first token's visibility to every token of the chunk; fixed in the same change because
+a coupled-token batch is now routed to that arm.  Ops: `ggml_flash_attn_qsa_set_vis_col` (src[10]) and
+`ggml_indexer_top_k_set_vis_col` (src[8]); the INDEXER_TOPK CPU reference, the meta backend's QSA split-state
+check and `test-backend-ops`' `test_indexer_topk_block` follow.  Gate: `scripts/gate-qsa-multiseq-purity.sh`
+with `tests/test-qsa-multiseq-purity.cpp` (a logits oracle: derived == the uploaded mask bit for bit, the
+derived arm's census proving a multi-column batch, on Qwen4-35B-A3B Q8_0 and Flash-Next GSQ-IQ3_XXS).
+`INVARIANTS.md` r451, `WORKLOG.md` 261207.021.
 
 **Knobs** `LLAMA_KV_*` (the region/window/pool surface), `GGML_CUDA_MOE_*` where the loader decides placement,
 `LLAMA_STATE_*`, `GGML_SCHED_*` where the scheduler is asked, `LLAMA_LAZY_READER_*`.

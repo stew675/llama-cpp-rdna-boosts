@@ -16,6 +16,106 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.021 (issue #445 FIXED, r451 RELEASED) -- the QSA derived visibility gets a per-SEQUENCE column, and the qsa3 mask arm gets its own row
+
+**The report.**  [@overdoingism](https://github.com/overdoingism) filed issue #445: with qwen4exp
+(Qwen4-35B-A3B), `--kv-unified`, `--parallel 4` and the model's MTP head, requests served at the same time read
+each other's context -- a Chinese summary of *Hong Lou Meng* answered with a summary of a peer request's
+*Leavenworth Case* passage, the English request answered in Chinese, the hash-table answer growing a
+"三句话摘要" section.  8 of 8 rounds leaked on the stock v18-81a22ceb7-r440 tree, 0 of 8 with
+`GGML_QSA_DERIVED_VIS=0`, `LLAMA_QSA_OFF=1`, without `--kv-unified` or without the draft, and the workaround
+costs a 489 -> 4 924 MiB compute buffer.  [@mrkucuk](https://github.com/mrkucuk) then reproduced it on gfx1100
+and pinned it with an S-sequences-x-W-tokens logits table that does not depend on judging text: it is the
+BATCH WIDTH, not the draft -- **any** multi-sequence ubatch wider than the 8-token dense decode band reads the
+FIRST sequence's cells (4x2 byte-identical, 10x1 KL 7.4, 16x1 10.2, 2x512 1.4), with sequence 0 at noise level
+in every shape, and 0.0005-0.033 under the workaround.
+
+**The defect, confirmed in the code and then measured.**  `cell_vis` answered "which cells may this token read"
+with one row per KV **stream**, and a stream is not a sequence: a unified cache holds every sequence of the
+ubatch in ONE stream, and `split_equal` concatenates each sequence's tokens into that one ubatch, so
+`seq_of_stream = ubatch->seq_id[s*n_tps][0]` was the ubatch's FIRST token's sequence.  Every other sequence's
+cells were marked foreign (-1) and the first sequence's cells became visible to all of them.  The probe below
+reproduced it exactly on this box: with 4 sequences x 4 tokens, 12 of 16 rows differed from the mask arm and 4
+top-1 tokens moved, while **sequence 0's four rows were pure** -- the signature of `seq_of_stream` being
+sequence 0.  The r450 re-base did not touch it (`wip/CAMPAIGNS.md` had noted that the re-base keeps the
+delivery's derived-visibility selection, and the pre-fix build below is the r450 tree).
+
+**The fix: one cell column per DISTINCT SEQUENCE of the ubatch.**  `cell_vis` is now
+`[n_kv, n_col, n_stream]`, `q_vis_col` is the token's column, and both consumers of the derived keys (the fused
+indexer top-k and the sparse FA, VEC **and** qsa3) index the cell's row by it.  `n_col == 1` is the
+single-sequence case and keeps the pre-fix tensor shapes, kernel arithmetic and the top-k's single-sequence fast
+paths **bit-for-bit**; a batch whose token names SEVERAL sequences (a coupled token) has no single column and
+keeps the uploaded mask, which carries its own per-token `seq_has`.  The state costs `n_kv*n_col*4` bytes of
+pinned host memory per ubatch (1.6 MiB at a 98k window and four slots) and `n_col` passes of the per-cell fill
+the fill already did once.  The alternative in the report (only derive when every stream holds one sequence)
+was rejected because it hands the common `--parallel N --kv-unified` shape back the 4.9 GiB mask, and the
+stride trick block 05's multi-sequence derived mask uses was rejected because it cannot express a cell that two
+of the batch's sequences SHARE (`llama_memory_seq_cp`, i.e. exactly a server's prompt reuse) -- a per-sequence
+column can.
+
+**The gate is a LOGITS gate, because text undercounts this class.**  `tests/test-qsa-multiseq-purity.cpp` +
+`scripts/gate-qsa-multiseq-purity.sh`: each of S sequences prefills its own region of a corpus, then S x W
+teacher-forced tokens are decoded as ONE batch, and every row's logits are hashed.  The oracle is the uploaded
+mask (`GGML_QSA_DERIVED_VIS=0`) -- the arm both reporters cleared the bug with -- so the requirement is
+bit-identity, not a tolerance, and the gate also requires the derived arm's census (`qsa derived visibility:
+columns N, ...`, `-lv 4`, once per column count) to prove the derived form really served a batch with more than
+one column.  Green on Qwen4-35B-A3B Q8_0 (4x4, 10x1, 16x1, 2x8, 2x512, 4x256, f16 and q8_0, and a
+shared-prefix arm) and on Flash-Next GSQ-IQ3_XXS (1x512, 2x512, 4x256, 4x4, shared-prefix; gqa 12, i.e. the
+qsa3 packed path).  Negative-tested on the pre-fix tree: it is the 12-of-16 reading above.  End to end on this
+box with the reporter's own recipe (`-c 65536 -ub 2048 -b 2048 --parallel 4 --kv-unified -fa on -ctk q8_0 -ctv
+q8_0 -ot per_layer_token_embd=CPU --spec-type draft-mtp --spec-draft-n-max 3 --jinja`, 4 concurrent jobs each
+asked for its own passage's unique secret word): **pre-fix 8 of 12 answers wrong, one of them naming another
+request's word; post-fix 0 of 12**, three rounds.
+
+**A second defect the same gate found: the qsa3 mask form read row 0 for every query.**
+`qsa3_attn_kernel` added `mask[4*block + cc]` at the mask's BASE instead of at the query's own row (the
+launcher already carried the row stride, `m1`, and never used it), so a packed-block prefill chunk applied the
+first token's visibility to every token of the chunk -- each query saw only query 0's causal prefix.  It is the
+mask arm of a kernel whose derived arm is the default, so no text gate could reach it: on Flash-Next at 512
+tokens it read 0.33 mean KLD against the derived arm (427/512 top-1 agreeing) while the derived arm agreed with
+the VEC kernel's mask arm at 0.0013, i.e. the mask row was the outlier.  It matters beyond the diagnostic arm
+now that a coupled-token batch is routed to the mask, so it is fixed in the same change and Flash-Next's two
+arms read bit-identical logits after it.
+
+**The op surface.**  `INDEXER_TOPK` and `FLASH_ATTN_QSA` take the column axis (`ggml_flash_attn_qsa_set_vis_col`
+-> src[10], `ggml_indexer_top_k_set_vis_col` -> src[8]; absent means column 0).  Updated with them: the
+INDEXER_TOPK CPU reference (`ggml/src/ggml-cpu/ops.cpp`, the oracle `test-backend-ops` compares the kernel
+against), the meta backend's QSA split-state check, and `test-backend-ops`' `test_indexer_topk_block` (a 3D
+cell_pos plus two multi-column cases).  `test-backend-ops -o INDEXER_TOPK` 14/14 and `-o FLASH_ATTN_QSA` 26/26.
+
+**Gates run on the shipped tree `7412af5de` (r451).**  `validate-set.sh` PASS (19 default + 2 optional strict,
+credit 0 debt, rung reconciliation 0 unexplained); `gate-qsa-multiseq-purity` PASS (the matrix above);
+`test-backend-ops -o INDEXER_TOPK` 14/14 and `-o FLASH_ATTN_QSA` 26/26; the whole set's `all` build at the tip
+(exit 0, one build); `check-gen-docs` PASS; `check-shlib-symbols` PASS (24 libraries); coherence text (Qwen4 Q8_0,
+128 tokens, seed 42, `temp 0`: `1033c623bb0e` on BOTH the default and the `GGML_QSA_DERIVED_VIS=0` arm -- the
+derived/mask equivalence at the text level too); `gate-prefill-logits` PASS at **0.000000 mean KLD / 100.000 %
+top-p** on Qwen4-35B-A3B (3 devices `-sm tensor`, `GGML_CUDA_DISABLE_FUSION=1`) **and** on Flash-Next GSQ-IQ3_XXS
+(dev 0,2 `-sm tensor`, `--ub 2048`, `GGML_CUDA_DISABLE_CONV_FUSION=1`, i.e. through the qsa3 prefill path).
+
+**The stale base this found, and the re-record.**  The canonical Qwen4 prefill-logit base in
+`~/.cache/rdna-boosts/gates` was recorded on 2026-12-06 on build `ebd025ab9`, BEFORE r450's tree moved; both the
+r450 and the r451 builds read **0.023012 mean KLD / 93.765 % top-p** against it.  Proved a stale base, not a
+regression: a base recorded from the **r450** build on the same point, compared against the r451 build, reads
+`0.000000 / 100.000 %` (and r450 against itself, 0.000000).  The canonical base was then re-recorded from the
+r451 build.  Flash-Next's base (2026-12-02) needed no such thing -- it PASSes at 0.000000.
+
+**Not re-bought, and why.**  `gate-spec-purity`, `gate-spec-width-band`, `gate-prefill-fairness`,
+`gate-prefill-duty`, `gate-mtp-dev-rows`, `gate-hc-fusions`, `gate-ple-conv`, `cross-arch-text` and the
+`gate-spec-*` family are qwen4exp-*inert* here: the change only adds a per-sequence select to the derived keys
+and the gate above reads bit-identical logits for every shape it covers, single-sequence included (Flash-Next
+1x512's derived hash `1af13e19e944870a` is the same on the r450 and the r451 build), so no speculator,
+hyper-connection, PLE or prefill-scheduler arm can see it.  `gate-optional-build` (gate 47) is owed only for an
+optional re-cut or an amendment to a file an optional artifact patches -- neither applies (nothing in
+`optional/` touches the files this change edits) -- but it is cheap and was run anyway on the pushed release
+(see the release entry).
+
+**The release.**  `v18-8e821c729-r451`: 19 default blocks (18 official + `0300`), 2 optional; base
+`8e821c729`, tree `7412af5de9258438fc2385bde73d0917278d93d4`, tip
+`4e5982efab9c0b04a939c065c357216d7e469f3f`, `optional_tree`
+`622d63d7399b3c6077810877cc1fbf3881482c1a` (both optional trees re-derived -- they change with the default tree
+they are applied to).  The change is an amendment to block `0012` (the qwen4exp graph seams + the hybrid index
+context), message-only for every other block; the re-cut's `From:`/`index` lines move for all of them, as always.
+
 ## 261207.020 (policy) -- a local `scripts/validate-set.sh` run is owed only when a delivery patch artifact changes; a file the delivery only READS owes its own check
 
 **The ruling.**  The verification contract treated every file under `patches/` (including `patches/README.md`) and

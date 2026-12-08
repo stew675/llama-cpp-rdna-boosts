@@ -6079,7 +6079,7 @@ index 998cdfe32..d186c8525 100644
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index a223d69f5..d4f82e7ab 100644
+index a223d69f5..406e56811 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -48,7 +48,26 @@
@@ -6172,7 +6172,7 @@ index a223d69f5..d4f82e7ab 100644
      GGML_API struct ggml_tensor * ggml_add(
              struct ggml_context * ctx,
              struct ggml_tensor  * a,
-@@ -2337,6 +2397,214 @@ extern "C" {
+@@ -2337,6 +2397,232 @@ extern "C" {
              struct ggml_tensor * bias,
              struct ggml_tensor * bias_idxs),
              "use ggml_flash_attn_ext_set_bias instead");
@@ -6237,6 +6237,16 @@ index a223d69f5..d4f82e7ab 100644
 +            struct ggml_tensor * a,
 +            struct ggml_tensor * kv_idx);
 +
++    // issue #445: the per-token cell column of the derived visibility.  `cell_vis` is
++    // [n_kv, n_col, n_stream] and n_col is the number of DISTINCT SEQUENCES of the ubatch: a unified
++    // cache (`--kv-unified`) holds every sequence of the batch in one stream, so which cells belong to
++    // a token's own sequence is a per-SEQUENCE property and one row per stream cannot express it.
++    // `q_vis_col` is [n_tps, n_stream] I32 and names the token's column; NULL = a one-sequence batch
++    // (column 0, the pre-#445 form, byte-identical).
++    GGML_API void ggml_flash_attn_qsa_set_vis_col(
++            struct ggml_tensor * a,
++            struct ggml_tensor * q_vis_col);
++
 +    // wip/kv-residency (TODO #118) B-A step 2: resolve a QSA selection through a page table.
 +    //
 +    // The attention KV lives in two places: `mirror_k`/`mirror_v` are the AUTHORITATIVE,
@@ -6285,15 +6295,18 @@ index a223d69f5..d4f82e7ab 100644
 +    // src1: cell -> block map [n_kv, n_stream] I32
 +    // src2: per-cell additive [n_kv, n_tps, n_stream] F16 or F32 (attention mask or bias), or
 +    //       NULL when the additive is derived from src3/src4 (see below)
-+    // src3: per-cell positions [n_kv, n_stream] I32, or NULL (derived visibility: the position of
-+    //       the cell in this stream's sequence, -1 for an empty or foreign cell; the kernel then
-+    //       adds 0 for a visible cell and -INFINITY for a hidden one, replacing src2)
++    // src3: per-cell positions [n_kv, n_col, n_stream] I32, or NULL (derived visibility: the position
++    //       of the cell in that sequence column, -1 for an empty or foreign cell; the kernel then
++    //       adds 0 for a visible cell and -INFINITY for a hidden one, replacing src2).  n_col is the
++    //       number of distinct sequences of the ubatch (1 for the single-sequence case).
 +    // src4: per-token query positions [n_tps, n_stream] I32, or NULL (required with src3)
 +    // src5: per-block bias state [n_blocks, n_stream] I32, or NULL (derived per-block bias: -1 for
 +    //       a block that is not complete for this stream, INT32_MAX for the spare block holding
 +    //       the unpooled tail cells, else the position of the block's first cell; the caller must
 +    //       then NOT add the per-block bias into score0 itself)
 +    // src6: per-token tail start [n_tps, n_stream] I32, or NULL (required with src5)
++    // src8: per-token src3 COLUMN [n_tps, n_stream] I32, or NULL (issue #445: a batch with more than
++    //       one sequence indexes src3 per sequence, so each token reads the cells of its own one)
 +    // k:   number of top cells to return
 +    GGML_API struct ggml_tensor * ggml_indexer_top_k(
 +            struct ggml_context * ctx,
@@ -6306,6 +6319,11 @@ index a223d69f5..d4f82e7ab 100644
 +            struct ggml_tensor  * blk_tail,
 +            struct ggml_tensor  * blk_cells,
 +            int                   k);
++
++    // issue #445: the per-token column into `cell_pos` (see ggml_flash_attn_qsa_set_vis_col).
++    GGML_API void ggml_indexer_top_k_set_vis_col(
++            struct ggml_tensor * a,
++            struct ggml_tensor * q_col);
 +
 +    // Fused indexer block-pool + rms-norm (qwen4exp QSA): replaces the per-op chain
 +    // get_rows(blk_cells) -> r-slice sum -> scale(1/r) -> rms_norm for the per-token
@@ -6387,7 +6405,7 @@ index a223d69f5..d4f82e7ab 100644
  
      // TODO: needs to be adapted to ggml_flash_attn_ext
      GGML_API struct ggml_tensor * ggml_flash_attn_back(
-@@ -2472,16 +2740,34 @@ extern "C" {
+@@ -2472,16 +2758,34 @@ extern "C" {
      //   beta  : [1, H_v, n_tokens, n_seqs]
      //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
      //
@@ -6426,7 +6444,7 @@ index a223d69f5..d4f82e7ab 100644
      GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
              struct ggml_context * ctx,
              struct ggml_tensor  * q,
-@@ -2496,20 +2782,6 @@ extern "C" {
+@@ -2496,20 +2800,6 @@ extern "C" {
              struct ggml_tensor  * n_rep,
              bool                  keep);
  
@@ -6447,7 +6465,7 @@ index a223d69f5..d4f82e7ab 100644
      // DSA lightning indexer
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
-@@ -2596,6 +2868,51 @@ extern "C" {
+@@ -2596,6 +2886,51 @@ extern "C" {
              struct ggml_tensor  * score,
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
@@ -6499,7 +6517,7 @@ index a223d69f5..d4f82e7ab 100644
  
      // custom operators
  
-@@ -2785,6 +3102,8 @@ extern "C" {
+@@ -2785,6 +3120,8 @@ extern "C" {
      GGML_API struct ggml_tensor *  ggml_graph_node   (struct ggml_cgraph * cgraph, int i); // if i < 0, returns nodes[n_nodes + i]
      GGML_API struct ggml_tensor ** ggml_graph_nodes  (struct ggml_cgraph * cgraph);
      GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
@@ -7427,7 +7445,7 @@ index 482d6b33c..b985ed6c6 100644
  
      struct ggml_backend_device {
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 815488f88..86e257a2c 100644
+index 815488f88..f8e4f0a7b 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -4,6 +4,7 @@
@@ -8474,7 +8492,7 @@ index 815488f88..86e257a2c 100644
      auto handle_flash_attn_ext = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
          GGML_ASSERT(tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
  
-@@ -860,11 +1607,66 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -860,11 +1607,70 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                  src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_2;
          const bool kv_mirrored = src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
                  src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
@@ -8529,6 +8547,10 @@ index 815488f88..86e257a2c 100644
 +            GGML_ASSERT(src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
 +                    src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
 +        }
++        // src10: the per-token cell-visibility COLUMN of a batch with more than one sequence
++        // (issue #445).  Replicated like the keys it indexes; absent (UNKNOWN) for one sequence.
++        GGML_ASSERT(src_ss[10].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
++                src_ss[10].axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
 +
 +        GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2);
 +        const bool kv_split = src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_2 &&
@@ -8542,7 +8564,7 @@ index 815488f88..86e257a2c 100644
      auto handle_lightning_indexer = [&](
              const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
          for (size_t i = 0; i < 4; i++) {
-@@ -913,12 +1715,68 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -913,12 +1719,68 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
      };
  
@@ -8613,7 +8635,7 @@ index 815488f88..86e257a2c 100644
              const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
              ggml_backend_meta_split_state ret = dev_ctx->get_split_state(tensor, dev_ctx->get_split_state_ud);
              if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
-@@ -968,6 +1826,23 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -968,6 +1830,23 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
          }
  
@@ -8637,7 +8659,7 @@ index 815488f88..86e257a2c 100644
          bool has_none_axis = false;
          bool all_axes_none_or_mirrored = true;
          ggml_backend_meta_split_state single_dev_ss = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
-@@ -975,6 +1850,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -975,6 +1854,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
                  continue;
              }
@@ -8648,7 +8670,7 @@ index 815488f88..86e257a2c 100644
              if (src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
                  if (!has_none_axis) {
                      single_dev_ss = src_ss[i];
-@@ -983,13 +1862,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -983,13 +1866,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                      all_axes_none_or_mirrored = false;
                      break;
                  }
@@ -8668,7 +8690,7 @@ index 815488f88..86e257a2c 100644
              GGML_ASSERT(all_axes_none_or_mirrored);
              if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
                  // the synchronization pattern is to sync and restore MIRRORED after 2 matrix multiplications,
-@@ -1007,6 +1890,27 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1007,6 +1894,27 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              return single_dev_ss;
          }
  
@@ -8696,7 +8718,7 @@ index 815488f88..86e257a2c 100644
          ggml_backend_meta_split_state split_state;
          switch (tensor->op) {
              case GGML_OP_NONE: {
-@@ -1129,12 +2033,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1129,12 +2037,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              case GGML_OP_CONV_3D:
              case GGML_OP_CONV_2D_DW:
              case GGML_OP_CONV_TRANSPOSE_2D:
@@ -8712,7 +8734,7 @@ index 815488f88..86e257a2c 100644
              case GGML_OP_PAD: {
                  split_state = handle_pad(src_ss);
              } break;
-@@ -1153,6 +2059,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1153,6 +2063,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              case GGML_OP_TOP_K: {
                  split_state = handle_per_row(src_ss);
              } break;
@@ -8722,7 +8744,7 @@ index 815488f88..86e257a2c 100644
              case GGML_OP_LEAKY_RELU: {
                  split_state = handle_generic(src_ss, /*scalar_only =*/ false);
              } break;
-@@ -1165,11 +2074,45 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1165,11 +2078,45 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              case GGML_OP_FLASH_ATTN_EXT: {
                  split_state = handle_flash_attn_ext(src_ss);
              } break;
@@ -8772,7 +8794,7 @@ index 815488f88..86e257a2c 100644
              } break;
              case GGML_OP_SSM_SCAN:
              case GGML_OP_WIN_PART:
-@@ -1188,12 +2131,37 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1188,12 +2135,37 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
              case GGML_OP_LIGHTNING_INDEXER: {
                  split_state = handle_lightning_indexer(src_ss);
              } break;
@@ -8812,7 +8834,7 @@ index 815488f88..86e257a2c 100644
              case GGML_OP_UNARY: {
                  split_state = handle_generic(src_ss, /*scalar_only =*/ false);
              } break;
-@@ -1219,7 +2187,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1219,7 +2191,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          }
          if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
              bool first_src_split_by_axis = true;
@@ -8821,7 +8843,7 @@ index 815488f88..86e257a2c 100644
  
              for (size_t i = 0; i < GGML_MAX_SRC; i++) {
                  if (tensor->src[i] == nullptr || src_ss[i].axis < 0 || src_ss[i].axis >= GGML_MAX_DIMS) {
-@@ -1260,84 +2228,242 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1260,84 +2232,242 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          return split_state;
      };
  
@@ -9114,7 +9136,7 @@ index 815488f88..86e257a2c 100644
  }
  
  static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
-@@ -1359,7 +2485,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+@@ -1359,7 +2489,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
      std::vector<ggml_tensor *> simple_tensors;
      simple_tensors.reserve(n_simple_bufs);
      for (size_t j = 0; j < n_simple_bufs; j++) {
@@ -9123,7 +9145,7 @@ index 815488f88..86e257a2c 100644
          ggml_backend_buffer_t   simple_buf = buf_ctx->bufs[j].get();
  
          int64_t ne[GGML_MAX_DIMS];
-@@ -1395,6 +2521,15 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+@@ -1395,6 +2525,15 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
          }
          t_ij->flags = tensor->flags;
          memcpy(t_ij->op_params, tensor->op_params, sizeof(tensor->op_params));
@@ -9139,7 +9161,7 @@ index 815488f88..86e257a2c 100644
          ggml_set_name(t_ij, tensor->name);
          t_ij->buffer = simple_buf;
          t_ij->view_src = tensor->view_src;
-@@ -1417,6 +2552,16 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+@@ -1417,6 +2556,16 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                      }
                  }
                  if (!split_internal_offset) {
@@ -9156,7 +9178,7 @@ index 815488f88..86e257a2c 100644
                      t_ij->view_offs = t_ij->view_offs * ne[split_dim]/tensor->ne[split_dim];
                  }
              }
-@@ -1432,6 +2577,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+@@ -1432,6 +2581,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                  init_buf     = t_ij->view_src->buffer;
              }
          } else if (simple_buf != nullptr) {
@@ -9167,7 +9189,7 @@ index 815488f88..86e257a2c 100644
              if (ggml_backend_buffer_is_multi_buffer(simple_buf)) {
                  GGML_ABORT("multi buffers are not supported by the meta backend");
              }
-@@ -1495,7 +2644,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+@@ -1495,7 +2648,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
          }
      }
  
@@ -9176,7 +9198,7 @@ index 815488f88..86e257a2c 100644
  
      return GGML_STATUS_SUCCESS;
  }
-@@ -1503,7 +2652,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+@@ -1503,7 +2656,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
  static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
      GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
      ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
@@ -9185,7 +9207,7 @@ index 815488f88..86e257a2c 100644
      return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
  }
  
-@@ -1597,6 +2746,9 @@ static void ggml_backend_meta_buffer_memset_tensor(
+@@ -1597,6 +2750,9 @@ static void ggml_backend_meta_buffer_memset_tensor(
              GGML_ASSERT(value == 0);
              [[fallthrough]];
          }
@@ -9195,7 +9217,7 @@ index 815488f88..86e257a2c 100644
          case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
              for (size_t j = 0; j < n_bufs; j++) {
                  ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-@@ -1617,110 +2769,73 @@ static void ggml_backend_meta_buffer_memset_tensor(
+@@ -1617,110 +2773,73 @@ static void ggml_backend_meta_buffer_memset_tensor(
      }
  }
  
@@ -9367,7 +9389,7 @@ index 815488f88..86e257a2c 100644
              GGML_ASSERT(tensor->type == GGML_TYPE_F32);
              GGML_ASSERT(offset % sizeof(float) == 0);
              GGML_ASSERT(size   % sizeof(float) == 0);
-@@ -1746,18 +2861,173 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+@@ -1746,18 +2865,173 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                  const float * partial = has_contributor_mask && split_state.ne[j] == 0 ? zero.data() : tmp.data();
                  ggml_backend_tensor_set(simple_tensor, partial, offset, size);
              }
@@ -9545,7 +9567,7 @@ index 815488f88..86e257a2c 100644
      if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
          GGML_ASSERT(split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS);
          GGML_ASSERT(split_state.nr[0] != 0);
-@@ -1782,16 +3052,16 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+@@ -1782,16 +3056,16 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                          const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                          GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
                          const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
@@ -9566,7 +9588,7 @@ index 815488f88..86e257a2c 100644
          }
          GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
  
-@@ -1807,59 +3077,133 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+@@ -1807,59 +3081,133 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                  for (size_t j = 0; j < n_bufs; j++) {
                      const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                      const size_t nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
@@ -9713,7 +9735,7 @@ index 815488f88..86e257a2c 100644
  }
  
  static void ggml_backend_meta_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
-@@ -1892,12 +3236,23 @@ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
+@@ -1892,12 +3240,23 @@ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -9737,7 +9759,7 @@ index 815488f88..86e257a2c 100644
  void ggml_backend_meta_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {
      GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
      ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
-@@ -1908,7 +3263,7 @@ void ggml_backend_meta_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_
+@@ -1908,7 +3267,7 @@ void ggml_backend_meta_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_
      }
  }
  
@@ -9746,7 +9768,7 @@ index 815488f88..86e257a2c 100644
      const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
  
      const ggml_init_params params = {
-@@ -1924,20 +3279,56 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
+@@ -1924,20 +3283,56 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
      std::vector<ggml_backend_buffer_t> bufs;
      bufs.reserve(n_simple_bufts);
      for (size_t i = 0; i < n_simple_bufts; i++) {
@@ -9809,7 +9831,7 @@ index 815488f88..86e257a2c 100644
      const ggml_init_params params_static = {
          /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
          /*.mem_buffer =*/ nullptr,
-@@ -1953,7 +3344,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
+@@ -1953,7 +3348,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
      ggml_backend_meta_simple_tensor_container stc_compute_1(params_compute, n_simple_bufts);
  
      std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
@@ -9818,7 +9840,7 @@ index 815488f88..86e257a2c 100644
  
      ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
      for (int i = 0; i < n_tensors; i++) {
-@@ -1963,7 +3354,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
+@@ -1963,7 +3358,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
          t->data = (void *) 0x2000000000000000; // FIXME
      }
      for (size_t i = 0; i < n_simple_bufts; i++) {
@@ -9827,7 +9849,7 @@ index 815488f88..86e257a2c 100644
          ggml_backend_buffer_type_t simple_buft = ggml_backend_meta_buft_simple_buft(buft, i);
  
          // If a ggml_context only has zero-sized tensors, ggml_backend_alloc_ctx_tensors_from_buft returns NULL.
-@@ -1983,7 +3374,22 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
+@@ -1983,7 +3378,22 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
                  t->buffer = meta_buf_ctx->bufs[i].get();
              }
          }
@@ -9851,7 +9873,7 @@ index 815488f88..86e257a2c 100644
          meta_buf->size = std::max(meta_buf->size, ggml_backend_buffer_get_size(meta_buf_ctx->bufs[i].get()));
      }
      return meta_buf;
-@@ -1998,6 +3404,20 @@ static ggml_guid_t ggml_backend_meta_guid() {
+@@ -1998,6 +3408,20 @@ static ggml_guid_t ggml_backend_meta_guid() {
      return &guid;
  }
  
@@ -9872,7 +9894,7 @@ index 815488f88..86e257a2c 100644
  struct ggml_backend_meta_context {
      struct cgraph_config {
          ggml_cgraph * cgraph_main = nullptr;
-@@ -2021,15 +3441,72 @@ struct ggml_backend_meta_context {
+@@ -2021,15 +3445,72 @@ struct ggml_backend_meta_context {
      ggml_context_ptr            ctx;
      std::vector<ggml_cgraph *>  cgraphs_aux;
      std::vector<ggml_tensor *>  nodes_aux;
@@ -9946,7 +9968,7 @@ index 815488f88..86e257a2c 100644
  
      ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
          const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
-@@ -2049,6 +3526,35 @@ struct ggml_backend_meta_context {
+@@ -2049,6 +3530,35 @@ struct ggml_backend_meta_context {
          }
          name += ")";
  
@@ -9982,7 +10004,7 @@ index 815488f88..86e257a2c 100644
          if (n_devs > 1) {
              ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
                  ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
-@@ -2061,6 +3567,12 @@ struct ggml_backend_meta_context {
+@@ -2061,6 +3571,12 @@ struct ggml_backend_meta_context {
                  ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                      ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
              GGML_ASSERT(comm_allreduce != nullptr);
@@ -9995,7 +10017,7 @@ index 815488f88..86e257a2c 100644
          }
      }
  
-@@ -2071,6 +3583,12 @@ struct ggml_backend_meta_context {
+@@ -2071,6 +3587,12 @@ struct ggml_backend_meta_context {
              GGML_ASSERT(comm_free != nullptr);
              comm_free(comm_ctx);
          }
@@ -10008,7 +10030,7 @@ index 815488f88..86e257a2c 100644
          for (auto & bc : backend_configs) {
              ggml_backend_free(bc.backend);
          }
-@@ -2090,14 +3608,188 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
+@@ -2090,14 +3612,188 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
      delete backend;
  }
  
@@ -10200,7 +10222,7 @@ index 815488f88..86e257a2c 100644
  
      switch (split_state.axis) {
          case GGML_BACKEND_SPLIT_AXIS_0:
-@@ -2105,25 +3797,105 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -2105,25 +3801,105 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
          case GGML_BACKEND_SPLIT_AXIS_2: {
              // Exploit that tensors are contiguous to splice it with simple tensors as "chunks".
              const size_t chunk_size_full = tensor->nb[split_state.axis + 1];
@@ -10321,7 +10343,7 @@ index 815488f88..86e257a2c 100644
              for (size_t j = 0; j < n_backends; j++) {
                  ggml_backend_tensor_set_async(
                      ggml_backend_meta_simple_backend(backend, j), ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size);
-@@ -2144,67 +3916,295 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -2144,67 +3920,295 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
  }
  
  static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -10665,7 +10687,7 @@ index 815488f88..86e257a2c 100644
  static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
      GGML_ASSERT(cgraph->grads == nullptr);
      const size_t n_backends = ggml_backend_meta_n_backends(backend);
-@@ -2239,11 +4239,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2239,11 +4243,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
          }
          for (ggml_backend_buffer_t buf : used_buffers) {
              ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
@@ -10681,7 +10703,7 @@ index 815488f88..86e257a2c 100644
              stc.simple_tensors.clear();
          }
          size_t n_subgraphs  = 0;
-@@ -2254,6 +4253,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2254,6 +4257,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
  
              for (int i = 0; i < cgraph->n_nodes; i++) {
                  ggml_tensor * node = cgraph->nodes[i];
@@ -10699,7 +10721,7 @@ index 815488f88..86e257a2c 100644
                  if (!ggml_backend_buffer_is_meta(node->buffer)) {
                      // [TAG_META_HOST_VIEWS]
                      GGML_ASSERT(ggml_backend_meta_is_host_view(node));
-@@ -2267,6 +4277,40 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2267,6 +4281,40 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              }
          }
  
@@ -10740,7 +10762,7 @@ index 815488f88..86e257a2c 100644
          {
              // For MoE models it may make sense to delay the AllReduce in order to reduce I/O:
              auto get_i_delayed_branch = [&](const int i) -> int {
-@@ -2313,7 +4357,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2313,7 +4361,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                          }
                          ggml_tensor * next = cgraph->nodes[id+1];
                          if (next->op == GGML_OP_MUL && next->src[0] == node &&
@@ -10755,7 +10777,7 @@ index 815488f88..86e257a2c 100644
                              node = next;
                              id++;
                              idr = id;
-@@ -2432,6 +4482,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2432,6 +4486,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              };
  
              int i_start = 0;
@@ -10766,7 +10788,7 @@ index 815488f88..86e257a2c 100644
              for (int i = 0; i < cgraph->n_nodes; i++) {
                  ggml_tensor * node = cgraph->nodes[i];
                  if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer)) {
-@@ -2441,12 +4495,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2441,12 +4499,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                      max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
                  }
@@ -10788,7 +10810,7 @@ index 815488f88..86e257a2c 100644
  
                  // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                  // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
-@@ -2465,14 +4526,63 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2465,14 +4530,63 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
  
                  i = i_delayed;
  
@@ -10852,7 +10874,7 @@ index 815488f88..86e257a2c 100644
          }
  
          backend_ctx->uid         = cgraph->uid;
-@@ -2494,7 +4604,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2494,7 +4608,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              const size_t n_cgraphs_per_device = 2 * backend_ctx->n_reduce_steps; // ADD ( + zeroing) graph per step and device
              const size_t mem_per_device_graphs_main = backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
              const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(1, cgraph->grads);
@@ -10862,7 +10884,7 @@ index 815488f88..86e257a2c 100644
              const ggml_init_params params = {
                  /*.mem_size   =*/ n_backends * (mem_per_device_graphs_main + mem_per_device_graphs_aux + mem_per_device_nodes_aux),
                  /*.mem_buffer =*/ nullptr,
-@@ -2515,6 +4626,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2515,6 +4630,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              for (size_t k = 0; k < backend_ctx->nodes_aux.size(); k++) {
                  backend_ctx->nodes_aux[k] = ggml_new_tensor_1d(backend_ctx->ctx.get(), GGML_TYPE_F32, 1);
              }
@@ -10877,7 +10899,7 @@ index 815488f88..86e257a2c 100644
          }
  
          for (size_t j = 0; j < n_backends; j++) {
-@@ -2523,11 +4642,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2523,11 +4646,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  ggml_cgraph * cgraph_ij = bcj.cgraphs[i_graph].cgraph_main;
                  const size_t i_node_start = bcj.cgraphs[i_graph].offset;
                  const size_t i_node_stop = i_graph + 1 < n_subgraphs ? bcj.cgraphs[i_graph + 1].offset : cgraph->n_nodes;
@@ -10897,7 +10919,7 @@ index 815488f88..86e257a2c 100644
                      const size_t hash_pos_orig = ggml_hash_find(&cgraph->visited_hash_set, cgraph->nodes[i_node]);
                      const size_t hash_pos_ij = ggml_hash_insert(&cgraph_ij->visited_hash_set, node_ij);
                      cgraph_ij->use_counts[hash_pos_ij] = cgraph->use_counts[hash_pos_orig];
-@@ -2535,12 +4660,48 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2535,12 +4664,48 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  cgraph_ij->uid = ggml_graph_next_uid();
              }
          }
@@ -10946,7 +10968,7 @@ index 815488f88..86e257a2c 100644
          ggml_tensor * ret = backend_ctx->nodes_aux[ina++];
          memset(ret, 0, sizeof(ggml_tensor));
          ret->op   = GGML_OP_NONE;
-@@ -2685,6 +4846,246 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2685,6 +4850,246 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
      };
  
  
@@ -11193,7 +11215,7 @@ index 815488f88..86e257a2c 100644
      for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
          for (size_t j = 0; j < n_backends; j++) {
              auto & bcj = backend_ctx->backend_configs[j];
-@@ -2694,6 +5095,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2694,6 +5099,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              }
          }
  
@@ -11216,7 +11238,7 @@ index 815488f88..86e257a2c 100644
          if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
              bool backend_allreduce_success = false;
              if (backend_ctx->comm_ctx) {
-@@ -2715,9 +5132,463 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2715,9 +5136,463 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              }
          }
      }
@@ -11680,7 +11702,7 @@ index 815488f88..86e257a2c 100644
  static const ggml_backend_i ggml_backend_meta_i = {
      /* .get_name                = */ ggml_backend_meta_get_name,
      /* .free                    = */ ggml_backend_meta_free,
-@@ -2732,9 +5603,32 @@ static const ggml_backend_i ggml_backend_meta_i = {
+@@ -2732,9 +5607,32 @@ static const ggml_backend_i ggml_backend_meta_i = {
      /* .graph_plan_update       = */ nullptr,
      /* .graph_plan_compute      = */ nullptr,
      /* .graph_compute           = */ ggml_backend_meta_graph_compute,
@@ -15289,7 +15311,7 @@ index 256ffa451..e122682c7 100644
  #endif
  
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d960e94c4..f70e64b81 100644
+index d960e94c4..2fcf09aa2 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -1,8 +1,15 @@
@@ -15573,7 +15595,7 @@ index d960e94c4..f70e64b81 100644
  // ggml_compute_forward_flash_attn_back
  
  static void ggml_compute_forward_flash_attn_back_f32(
-@@ -12799,3 +13009,408 @@ void ggml_compute_forward_lightning_indexer(
+@@ -12799,3 +13009,414 @@ void ggml_compute_forward_lightning_indexer(
          }
      }
  }
@@ -15889,6 +15911,8 @@ index d960e94c4..f70e64b81 100644
 +    const ggml_tensor * blk_idx  = dst->src[5];
 +    const ggml_tensor * blk_tail = dst->src[6];
 +    const ggml_tensor * blk_cells = dst->src[7];
++    // issue #445: the per-token cell_pos COLUMN of a batch with more than one sequence
++    const ggml_tensor * q_col    = dst->src[8];
 +
 +    GGML_ASSERT(score->type    == GGML_TYPE_F32);
 +    GGML_ASSERT(cell_blk->type == GGML_TYPE_I32);
@@ -15936,7 +15960,11 @@ index d960e94c4..f70e64b81 100644
 +        if (cell_pos != nullptr) {
 +            const int    * pos_d = (const int *) cell_pos->data;
 +            const int    * q_d   = (const int *) q_pos->data;
-+            const int cp = pos_d[c + s*n_kv];
++            // cell_pos is [n_kv, n_col, n_stream]: one cell column per distinct sequence of the
++            // ubatch, and the token names its own (q_col, null = one sequence, column 0)
++            const int64_t n_col = cell_pos->ne[1];
++            const int64_t col   = q_col != nullptr ? (int64_t) ((const int *) q_col->data)[t + s*n_tps] : 0;
++            const int cp = pos_d[c + col*n_kv + s*n_kv*n_col];
 +
 +            return sc + (cp >= 0 && cp <= q_d[t + s*n_tps] ? 0.0f : -INFINITY);
 +        }
@@ -25404,10 +25432,10 @@ index 2cc338195..e6401837e 100644
 +EXTERN_DECL_FATTN_MMA_F16_HEADS(GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/fattn-qsa.cu b/ggml/src/ggml-cuda/fattn-qsa.cu
 new file mode 100644
-index 000000000..c0d08084b
+index 000000000..ab4717540
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-qsa.cu
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,801 @@
 +#include "common.cuh"
 +#include "fattn-qsa.cuh"
 +#include "fattn-common.cuh"
@@ -25463,8 +25491,11 @@ index 000000000..c0d08084b
 +        const char * mask_ptr,
 +        const int  * cell_vis_ptr,
 +        const int  * q_vis_ptr,
++        const int  * q_vis_col_ptr,
 +        const int    nb_cv1,
++        const int    nb_cv2,
 +        const int    nb_qv1,
++        const int    nb_qc1,
 +        float      * dst_ptr,
 +        float      * parts_ptr,
 +        float2     * meta_ptr,
@@ -25541,8 +25572,14 @@ index 000000000..c0d08084b
 +    // the per-cell visibility: derived from the compact keys when they are present (cell_vis is
 +    // the cell's compaction key, -1 for an empty or foreign cell; q_vis is the query's key), else
 +    // gathered from the mask.  Same values, and the same fp16 constants the mask holds.
-+    const int * cell_vis = cell_vis_ptr != nullptr ? cell_vis_ptr + sequence*nb_cv1 : nullptr;
-+    const int   q_vis_r  = q_vis_ptr    != nullptr ? q_vis_ptr[col + sequence*nb_qv1] : 0;
++    // cell_vis is [n_kv, n_col, n_stream] and n_col is the number of DISTINCT SEQUENCES of the
++    // ubatch: a unified cache (`--kv-unified`) puts every sequence of the batch in ONE stream, so
++    // the cells of a token's own sequence are only expressible per SEQUENCE, not per stream.  The
++    // token's column is q_vis_col (null when the batch has one sequence, i.e. the common case).
++    const int * cell_vis_s = cell_vis_ptr != nullptr ? cell_vis_ptr + sequence*nb_cv2 : nullptr;
++    const int   q_vis_r    = q_vis_ptr    != nullptr ? q_vis_ptr[col + sequence*nb_qv1] : 0;
++    const int   q_col      = q_vis_col_ptr != nullptr ? q_vis_col_ptr[col + sequence*nb_qc1] : 0;
++    const int * cell_vis   = cell_vis_s != nullptr ? cell_vis_s + q_col*nb_cv1 : nullptr;
 +
 +    // the K/V position of a selected cell: the pool slot when a page table is in play, else the cell
 +    auto qsa_kv_pos = [&](int sel) -> int {
@@ -25932,6 +25969,8 @@ index 000000000..c0d08084b
 +    const ggml_tensor * mask = dst->src[4];
 +    const ggml_tensor * cell_vis = dst->src[5];
 +    const ggml_tensor * q_vis    = dst->src[6];
++    // the per-sequence cell column of this token (null when the batch holds one sequence)
++    const ggml_tensor * q_vis_col = dst->src[10];
 +    // wip/kv-residency (TODO #118) B-A: the K/V position list when the KV is a compact page pool
 +    const ggml_tensor * kvidx    = dst->src[9];
 +
@@ -26028,8 +26067,11 @@ index 000000000..c0d08084b
 +                mask != nullptr ? (const char *) mask->data : nullptr,
 +                cell_vis != nullptr ? (const int *) cell_vis->data : nullptr,
 +                q_vis    != nullptr ? (const int *) q_vis->data    : nullptr,
++                q_vis_col != nullptr ? (const int *) q_vis_col->data : nullptr,
 +                cell_vis != nullptr ? (int) (cell_vis->nb[1]/sizeof(int)) : 0,
++                cell_vis != nullptr ? (int) (cell_vis->nb[2]/sizeof(int)) : 0,
 +                q_vis    != nullptr ? (int) (q_vis->nb[1]/sizeof(int))    : 0,
++                q_vis_col != nullptr ? (int) (q_vis_col->nb[1]/sizeof(int)) : 0,
 +                (float *) dst->data,
 +                dst_data, meta.ptr, n_slices, n_slice_cells,
 +                scale, logit_softcap, identity, head_base,
@@ -26051,8 +26093,11 @@ index 000000000..c0d08084b
 +                mask != nullptr ? (const char *) mask->data : nullptr,
 +                cell_vis != nullptr ? (const int *) cell_vis->data : nullptr,
 +                q_vis    != nullptr ? (const int *) q_vis->data    : nullptr,
++                q_vis_col != nullptr ? (const int *) q_vis_col->data : nullptr,
 +                cell_vis != nullptr ? (int) (cell_vis->nb[1]/sizeof(int)) : 0,
++                cell_vis != nullptr ? (int) (cell_vis->nb[2]/sizeof(int)) : 0,
 +                q_vis    != nullptr ? (int) (q_vis->nb[1]/sizeof(int))    : 0,
++                q_vis_col != nullptr ? (int) (q_vis_col->nb[1]/sizeof(int)) : 0,
 +                (float *) dst->data,
 +                dst_data, meta.ptr, n_slices, n_slice_cells,
 +                scale, logit_softcap, identity, head_base,
@@ -26228,10 +26273,10 @@ index 000000000..2fae29ceb
 +bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/fattn-qsa3.cu b/ggml/src/ggml-cuda/fattn-qsa3.cu
 new file mode 100644
-index 000000000..93fc0641f
+index 000000000..932f8adbe
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
-@@ -0,0 +1,778 @@
+@@ -0,0 +1,798 @@
 +#include "common.cuh"
 +#include "fattn-qsa.cuh"
 +#include <cstdio>
@@ -26389,6 +26434,8 @@ index 000000000..93fc0641f
 +// here, at merge time, so the attention kernel needs no per-cell load/branch in its hot loop: the
 +// block-level `kv` test it already does then carries the same -inf.  Bit-identical to applying the
 +// predicate in the attention kernel (the umask bit indexes the same cell: 4*block + cc).
++// `cell_vis` is the caller's row for THIS query's sequence column (a unified cache holds every
++// sequence of the batch in one stream, so a cell's owning sequence is a per-QUERY property).
 +static __device__ __forceinline__ bool qsa3_cell_visible(const int * cell_vis, const int qv, const int c) {
 +    if (cell_vis == nullptr) { return true; }
 +    const int cv = cell_vis[c];
@@ -26398,17 +26445,23 @@ index 000000000..93fc0641f
 +        const int * __restrict__ ids, const size_t i1, const int n_q, const int ns, const int nk,
 +        const int * __restrict__ srow, const int * __restrict__ sflag,
 +        const int * __restrict__ cell_vis, const int * __restrict__ q_vis,
++        const int * __restrict__ q_vis_col,
 +        uint16_t * __restrict__ ublk, uint16_t * __restrict__ umask, int * __restrict__ ucount, const int cap) {
 +    extern __shared__ int rows_s[];
 +    __shared__ int scan_s[QSA3_MERGE_LANES];
 +    const int lane = threadIdx.x;
 +    const int g = blockIdx.x;
 +    // per-query visibility key (only when the derived-visibility predicate is in force; the mask path
-+    // passes cell_vis == nullptr and is applied by the attention kernel)
++    // passes cell_vis == nullptr and is applied by the attention kernel), and the per-query cell
++    // COLUMN when the batch holds more than one sequence
 +    const int * cvis = cell_vis;
++    const int * cvisq[QSA3_G];
 +    int qvv[QSA3_G];
 +#pragma unroll
-+    for (int qi = 0; qi < QSA3_G; ++qi) { qvv[qi] = (cvis != nullptr && q_vis != nullptr) ? q_vis[QSA3_G*g + qi] : 0; }
++    for (int qi = 0; qi < QSA3_G; ++qi) {
++        qvv[qi]   = (cvis != nullptr && q_vis != nullptr) ? q_vis[QSA3_G*g + qi] : 0;
++        cvisq[qi] = cvis != nullptr ? cvis + (q_vis_col != nullptr ? (size_t) q_vis_col[QSA3_G*g + qi]*nk : 0) : nullptr;
++    }
 +#pragma unroll
 +    for (int qi = 0; qi < QSA3_G; ++qi) {
 +        const int q = QSA3_G * g + qi;
@@ -26503,10 +26556,10 @@ index 000000000..93fc0641f
 +                    const int * rr = rp[qi];
 +                    int pn = p[qi];
 +                    if ((head[qi] & 3) == 0 && pn + 3 < pe[qi] && rr[pn+3] == head[qi] + 3 && rr[pn+1] == head[qi] + 1 && rr[pn+2] == head[qi] + 2) {
-+                        for (int k2 = 0; k2 < 4; ++k2) { if (qsa3_cell_visible(cvis, qvv[qi], head[qi] + k2)) { mk |= 1u << (4*qi + k2); } }
++                        for (int k2 = 0; k2 < 4; ++k2) { if (qsa3_cell_visible(cvisq[qi], qvv[qi], head[qi] + k2)) { mk |= 1u << (4*qi + k2); } }
 +                        pn += 4;
 +                    }
-+                    else { do { const int c2 = rr[pn]; if (qsa3_cell_visible(cvis, qvv[qi], c2)) { mk |= 1u << (4*qi + (c2 & 3)); } ++pn; } while (pn < pe[qi] && (rr[pn] >> 2) == b); }
++                    else { do { const int c2 = rr[pn]; if (qsa3_cell_visible(cvisq[qi], qvv[qi], c2)) { mk |= 1u << (4*qi + (c2 & 3)); } ++pn; } while (pn < pe[qi] && (rr[pn] >> 2) == b); }
 +                    p[qi] = pn; head[qi] = pn < pe[qi] ? rr[pn] : QSA3_SENT;
 +                }
 +            }
@@ -26625,6 +26678,16 @@ index 000000000..93fc0641f
 +    float m = -INFINITY, l = 0.f;                       // owner state (waves 0..2): row 16w + r
 +    const int own_row = 16*w + r, own_qi = own_row / QSA3_HQ;
 +
++    // the mask row of THIS query.  The mask is [n_kv, n_tps, 1, n_stream] and a query's row starts
++    // `m1` bytes in, so the cell value is mrow[4*block + cc].  Reading it at the row base instead of
++    // at the query's own row applies query 0's visibility to every query of the chunk, i.e. a prefill
++    // chunk only ever sees the first token's causal prefix (found while validating issue #445: the
++    // mask arm of this kernel read 0.33 mean KLD against the derived arm, which is the correct one,
++    // on Flash-Next at 512 tokens; the derived form is the default, so no text gate could see it).
++    const int q_row = QSA3_G*g + own_qi;
++    const uint16_t * mask_row = (mask != nullptr && q_row < s.n_q)
++            ? (const uint16_t *) ((const char *) mask + (size_t) q_row * s.m1) : nullptr;
++
 +    auto load_desc = [&](const int c, uint32_t & b01, uint32_t & b23, uint32_t & m01, uint32_t & m23) {
 +        const uint2 bb = *reinterpret_cast<const uint2 *>(gblk + 4*c);
 +        const uint2 mm = *reinterpret_cast<const uint2 *>(gmsk + 4*c);
@@ -26709,8 +26772,8 @@ index 000000000..93fc0641f
 +                const bool kv = (mk >> (own_qi * 4 + cc)) & 1u;
 +                if (!kv) {
 +                    scf[e] = -INFINITY;
-+                } else if (mask) {
-+                    scf[e] += qsa3_h2f(mask[4 * blk_of(b01, b23, j) + cc]);
++                } else if (mask_row != nullptr) {
++                    scf[e] += qsa3_h2f(mask_row[4 * blk_of(b01, b23, j) + cc]);
 +                }
 +            }
 +            float mloc = scf[0];
@@ -26945,6 +27008,7 @@ index 000000000..93fc0641f
 +    const ggml_tensor * mask = dst->src[4];
 +    const ggml_tensor * cell_vis = dst->src[5];
 +    const ggml_tensor * q_vis    = dst->src[6];
++    const ggml_tensor * q_vis_col = dst->src[10];   // per-query sequence column (null = one sequence)
 +    const ggml_tensor * pk   = dst->src[7];   // natural F16 [D, n_head_kv, n_kv]; packed below
 +    const ggml_tensor * pv   = dst->src[8];
 +
@@ -26993,6 +27057,7 @@ index 000000000..93fc0641f
 +                                (const int *) srow.get(), (const int *) sflag.get(),
 +                                (mask == nullptr && cell_vis != nullptr) ? (const int *) cell_vis->data : nullptr,
 +                                (mask == nullptr && q_vis    != nullptr) ? (const int *) q_vis->data    : nullptr,
++                                (mask == nullptr && cell_vis != nullptr && q_vis_col != nullptr) ? (const int *) q_vis_col->data : nullptr,
 +                                ublk.get(), umask.get(), ucount.get(), cap);
 +        CUDA_CHECK(cudaGetLastError());
 +    }
@@ -66981,10 +67046,10 @@ index 000000000..873068167
 +int  ggml_cuda_indexer_relu_sum_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/indexer-topk.cu b/ggml/src/ggml-cuda/indexer-topk.cu
 new file mode 100644
-index 000000000..5b992b428
+index 000000000..af096daf8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/indexer-topk.cu
-@@ -0,0 +1,1301 @@
+@@ -0,0 +1,1330 @@
 +#include "indexer-topk.cuh"
 +#include "common.cuh"
 +
@@ -67035,11 +67100,22 @@ index 000000000..5b992b428
 +// the per-block bias is already folded into score unless extra.blk_idx is set, and the
 +// per-cell additive is the mask (or the bias when blk_bias is off) unless extra.cell_pos is
 +struct indexer_topk_extra {
-+    const int * cell_pos;   // I32 [n_kv, n_stream], -1 for an empty or foreign cell
++    const int * cell_pos;   // I32 [n_kv, n_col, n_stream], -1 for an empty or foreign cell
 +    const int * q_pos;      // I32 [n_tps, n_stream]
++    const int * q_col;      // I32 [n_tps, n_stream] -- this token's cell_pos column (null = 0)
 +    const int * blk_idx;    // I32 [n_blocks, n_stream], -1 incomplete, INT32_MAX for the spare
 +    const int * blk_tail;   // I32 [n_tps, n_stream]
++    int         n_col;      // sequences of the batch: a unified cache puts them all in one stream
 +};
++
++// cell_pos row of a query: one column per DISTINCT SEQUENCE of the ubatch, because a unified cache
++// (`--kv-unified`) holds every sequence of the batch in one stream -- the cells of the token's own
++// sequence are a per-sequence property, and `q_col` names the token's column (null = one sequence).
++static __device__ __forceinline__ const int * indexer_topk_vis_row(
++        const indexer_topk_extra extra, int t, int s, int n_kv, int n_tps) {
++    const int col = extra.q_col != nullptr ? extra.q_col[t + s*n_tps] : 0;
++    return extra.cell_pos + col*n_kv + s*n_kv*extra.n_col;
++}
 +
 +// ordered key of a whole block when the additive is null: value = score[block] + derived bias.
 +// every cell of the block shares it, so the histogram/gather evaluate it once per block.
@@ -67078,7 +67154,7 @@ index 000000000..5b992b428
 +
 +    if (extra.cell_pos != nullptr) {
 +        // same predicate as set_input_kq_mask_impl: empty, foreign and future cells are -inf
-+        const int cp = extra.cell_pos[c + s*n_kv];
++        const int cp = indexer_topk_vis_row(extra, t, s, n_kv, n_tps)[c];
 +        return sc + (cp >= 0 && cp <= extra.q_pos[t + s*n_tps] ? 0.0f : -INFINITY);
 +    }
 +
@@ -67165,6 +67241,8 @@ index 000000000..5b992b428
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
 +    const int q    = extra.q_pos    != nullptr ? extra.q_pos[t + s*n_tps]    : 0;
 +    const int nskv = s*n_kv;
++    // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
++    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
 +
 +    const int chunk = (ncols + blocks_per_row - 1) / blocks_per_row;
 +    const int col0 = row_block * chunk;
@@ -67185,7 +67263,7 @@ index 000000000..5b992b428
 +            }
 +            uint32_t key = cur_key;
 +            if (extra.cell_pos != nullptr) {
-+                const int cp = extra.cell_pos[c + nskv];
++                const int cp = cv_row[c];
 +                if (cp < 0 || cp > q) {
 +                    key = key_inf;
 +                }
@@ -67669,6 +67747,8 @@ index 000000000..5b992b428
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
 +    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
 +    const int nskv = s*n_kv;
++    // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
++    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
 +
 +    __shared__ int sg[BLOCK_SIZE], se[BLOCK_SIZE];
 +    __shared__ int carry_g, carry_e;
@@ -67694,7 +67774,7 @@ index 000000000..5b992b428
 +                }
 +                uint32_t key = cur_key;
 +                if (extra.cell_pos != nullptr) {
-+                    const int cp = extra.cell_pos[c + nskv];
++                    const int cp = cv_row[c];
 +                    if (cp < 0 || cp > q) {
 +                        key = key_inf;
 +                    }
@@ -67792,6 +67872,8 @@ index 000000000..5b992b428
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
 +    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
 +    const int nskv = s*n_kv;
++    // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
++    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
 +    int * row_wvis = wvis + (size_t) row * n_blocks;
 +
 +    if (reg != nullptr && reg->ok) {
@@ -67862,7 +67944,7 @@ index 000000000..5b992b428
 +            }
 +            bool vis = true;
 +            if (extra.cell_pos != nullptr) {
-+                const int cp = extra.cell_pos[c + nskv];
++                const int cp = cv_row[c];
 +                vis = (cp >= 0 && cp <= q);
 +            }
 +            if (vis) {
@@ -68067,6 +68149,8 @@ index 000000000..5b992b428
 +    const uint32_t key_inf = indexer_topk_float_to_ordered(-INFINITY);
 +    const int q    = extra.q_pos != nullptr ? extra.q_pos[t + s*n_tps] : 0;
 +    const int nskv = s*n_kv;
++    // this query's cell_pos row (one column per sequence of the batch; see indexer_topk_vis_row)
++    const int * cv_row = extra.cell_pos != nullptr ? indexer_topk_vis_row(extra, t, s, n_kv, n_tps) : nullptr;
 +
 +    int lg = 0, le = 0;
 +    for (int c0 = col0 + tid*VEC; c0 < col1; c0 += BLOCK_SIZE*VEC) {
@@ -68085,7 +68169,7 @@ index 000000000..5b992b428
 +            }
 +            uint32_t key = cur_key;
 +            if (extra.cell_pos != nullptr) {
-+                const int cp = extra.cell_pos[c + nskv];
++                const int cp = cv_row[c];
 +                if (cp < 0 || cp > q) {
 +                    key = key_inf;
 +                }
@@ -68154,8 +68238,11 @@ index 000000000..5b992b428
 +    static const bool reg_on = []() { const char * e = getenv("GGML_QSA_TOPK_REGULAR"); return e == nullptr || atoi(e) != 0; }();
 +    ggml_cuda_pool_alloc<indexer_topk_reg> reg_alloc(pool, 1);
 +    const indexer_topk_reg * reg = nullptr;
++    // a multi-sequence batch (q_col present) has one cell_pos column per sequence, and the check
++    // kernel validates column 0 only -- so the fast path stays on the one-sequence layout it was
++    // derived for, which is the prefill shape it exists for
 +    const bool reg_checked = reg_on && nrows == n_tps && extra.cell_pos != nullptr &&
-+            extra.q_pos != nullptr && r > 0;
++            extra.q_col == nullptr && extra.q_pos != nullptr && r > 0;
 +    if (reg_checked) {
 +        static indexer_topk_reg_census census;
 +        indexer_topk_reg * census_dev = (indexer_topk_reg_log_lv >= 1 && census.alloc()) ? census.dev : nullptr;
@@ -68212,6 +68299,7 @@ index 000000000..5b992b428
 +    const ggml_tensor * blk_idx  = dst->src[5];
 +    const ggml_tensor * blk_tail = dst->src[6];
 +    const ggml_tensor * blk_cells = dst->src[7];
++    const ggml_tensor * q_col    = dst->src[8];   // per-token cell_pos column (null = one sequence)
 +    const float * score_d    = (const float *) score->data;
 +    const int   * cell_blk_d = (const int  *) cell_blk->data;
 +    int *         dst_d      = (int *) dst->data;
@@ -68220,8 +68308,10 @@ index 000000000..5b992b428
 +    const indexer_topk_extra extra = {
 +        cell_pos != nullptr ? (const int *) cell_pos->data : nullptr,
 +        q_pos    != nullptr ? (const int *) q_pos->data    : nullptr,
++        q_col    != nullptr ? (const int *) q_col->data    : nullptr,
 +        blk_idx  != nullptr ? (const int *) blk_idx->data  : nullptr,
 +        blk_tail != nullptr ? (const int *) blk_tail->data : nullptr,
++        cell_pos != nullptr ? (int) cell_pos->ne[1]         : 1,
 +    };
 +
 +    GGML_ASSERT(score->type == GGML_TYPE_F32);
@@ -68232,6 +68322,10 @@ index 000000000..5b992b428
 +    GGML_ASSERT(ggml_is_contiguous(cell_blk));
 +    GGML_ASSERT(additive == nullptr || ggml_is_contiguous(additive));
 +    GGML_ASSERT(cell_pos == nullptr || (ggml_is_contiguous(cell_pos) && ggml_is_contiguous(q_pos)));
++    // q_col is the per-token sequence column into cell_pos; it is only present when the batch holds
++    // more than one sequence, and then cell_pos must be too
++    GGML_ASSERT(q_col == nullptr || (cell_pos != nullptr && ggml_is_contiguous(q_col) &&
++            q_col->ne[0] == score->ne[1] && q_col->ne[1] == score->ne[2]));
 +    GGML_ASSERT(blk_idx  == nullptr || (ggml_is_contiguous(blk_idx)  && ggml_is_contiguous(blk_tail)));
 +    GGML_ASSERT(blk_cells == nullptr || blk_cells->type == GGML_TYPE_I32);
 +    GGML_ASSERT(ggml_is_contiguous(dst));
@@ -124902,7 +124996,7 @@ index 05bf41d99..5a741261e 100644
  };
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index dff1f3197..b8ea417ca 100644
+index dff1f3197..9dd67f704 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1099,6 +1099,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -125087,7 +125181,7 @@ index dff1f3197..b8ea417ca 100644
  void ggml_flash_attn_ext_set_sinks(
          struct ggml_tensor * a,
          struct ggml_tensor * sinks) {
-@@ -5726,6 +5833,450 @@ void ggml_flash_attn_ext_add_indexed_bias(
+@@ -5726,6 +5833,487 @@ void ggml_flash_attn_ext_add_indexed_bias(
      ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
  }
  
@@ -125116,7 +125210,8 @@ index dff1f3197..b8ea417ca 100644
 +    GGML_ASSERT(idx->ne[3] == q->ne[3]);   // n_stream
 +
 +    // the mask is optional: when the compact visibility keys are given, the kernel derives the
-+    // per-cell value from them instead (cell_vis[cell] in [0, q_vis[token]] means visible)
++    // per-cell value from them instead (cell_vis[cell, col, stream] in [0, q_vis[token]] means
++    // visible; `col` is the token's sequence column, see ggml_flash_attn_qsa_set_vis_col)
 +    GGML_ASSERT(mask != NULL || (cell_vis != NULL && q_vis != NULL));
 +
 +    if (mask != NULL) {
@@ -125134,7 +125229,9 @@ index dff1f3197..b8ea417ca 100644
 +    if (cell_vis != NULL) {
 +        GGML_ASSERT(q_vis != NULL);
 +        GGML_ASSERT(cell_vis->type == GGML_TYPE_I32 && q_vis->type == GGML_TYPE_I32);
-+        GGML_ASSERT(cell_vis->ne[0] > 0 && cell_vis->ne[1] == q->ne[3]);
++        // [n_kv, n_col, n_stream]: n_col is the number of distinct sequences of the ubatch (issue #445;
++        // 1 for the single-sequence case, where the layout is the pre-#445 [n_kv, n_stream])
++        GGML_ASSERT(cell_vis->ne[0] > 0 && cell_vis->ne[1] >= 1 && cell_vis->ne[2] == q->ne[3]);
 +        GGML_ASSERT(q_vis->ne[0]    == q->ne[1] && q_vis->ne[1]    == q->ne[3]);
 +    }
 +
@@ -125187,6 +125284,24 @@ index dff1f3197..b8ea417ca 100644
 +
 +    a->src[7] = packed_keys;
 +    a->src[8] = packed_values;
++}
++
++// issue #445: the per-token cell column of the derived visibility (cell_vis is [n_kv, n_col, n_stream])
++void ggml_flash_attn_qsa_set_vis_col(
++        struct ggml_tensor * a,
++        struct ggml_tensor * q_vis_col) {
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_QSA);
++    if (q_vis_col == NULL) {
++        a->src[10] = NULL;
++        return;
++    }
++    const struct ggml_tensor * q   = a->src[0];
++    const struct ggml_tensor * cv  = a->src[5];
++    GGML_ASSERT(cv != NULL);
++    GGML_ASSERT(q_vis_col->type == GGML_TYPE_I32);
++    GGML_ASSERT(q_vis_col->ne[0] == q->ne[1] && q_vis_col->ne[1] == q->ne[3]);
++    GGML_ASSERT(cv->ne[1] > 1);   // a one-sequence batch is column 0 and passes NULL
++    a->src[10] = q_vis_col;
 +}
 +
 +void ggml_flash_attn_qsa_set_kv_idx(
@@ -125331,7 +125446,8 @@ index dff1f3197..b8ea417ca 100644
 +    if (cell_pos != NULL) {
 +        GGML_ASSERT(q_pos != NULL && cell_pos->type == GGML_TYPE_I32 && q_pos->type == GGML_TYPE_I32);
 +        GGML_ASSERT(cell_pos->ne[0] == cell_blk->ne[0]);
-+        GGML_ASSERT(cell_pos->ne[1] == cell_blk->ne[1]);
++        // [n_kv, n_col, n_stream]: one cell column per distinct sequence of the ubatch (issue #445)
++        GGML_ASSERT(cell_pos->ne[2] == cell_blk->ne[1]);
 +        GGML_ASSERT(q_pos->ne[0] == score->ne[1]);
 +        GGML_ASSERT(q_pos->ne[1] == score->ne[2]);
 +    }
@@ -125366,6 +125482,21 @@ index dff1f3197..b8ea417ca 100644
 +    ggml_set_op_params_i32(result, 0, k);
 +
 +    return result;
++}
++
++// issue #445: the per-token cell_pos column of a batch with more than one sequence
++void ggml_indexer_top_k_set_vis_col(
++        struct ggml_tensor * a,
++        struct ggml_tensor * q_col) {
++    GGML_ASSERT(a->op == GGML_OP_INDEXER_TOPK);
++    if (q_col == NULL) {
++        a->src[8] = NULL;
++        return;
++    }
++    GGML_ASSERT(a->src[3] != NULL);
++    GGML_ASSERT(q_col->type == GGML_TYPE_I32);
++    GGML_ASSERT(q_col->ne[0] == a->src[0]->ne[1] && q_col->ne[1] == a->src[0]->ne[2]);
++    a->src[8] = q_col;
 +}
 +
 +// ggml_indexer_score
@@ -125538,7 +125669,7 @@ index dff1f3197..b8ea417ca 100644
  // ggml_flash_attn_back
  
  struct ggml_tensor * ggml_flash_attn_back(
-@@ -6876,6 +7427,90 @@ struct ggml_tensor * ggml_top_k_mask(
+@@ -6876,6 +7464,90 @@ struct ggml_tensor * ggml_top_k_mask(
      return result;
  }
  
@@ -125629,7 +125760,7 @@ index dff1f3197..b8ea417ca 100644
  ////////////////////////////////////////////////////////////////////////////////
  
  struct ggml_hash_set ggml_hash_set_new(size_t size) {
-@@ -7935,6 +8570,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
+@@ -7935,6 +8607,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
      return cgraph->n_nodes;
  }
  
@@ -125640,7 +125771,7 @@ index dff1f3197..b8ea417ca 100644
  void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor) {
      GGML_ASSERT(cgraph->size > cgraph->n_nodes);
      cgraph->nodes[cgraph->n_nodes] = tensor;
-@@ -8028,19 +8667,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8028,19 +8704,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                  const int *                outputs,
                                  int                        num_outputs) {
      GGML_ASSERT(outputs && num_outputs > 0);
@@ -125670,7 +125801,7 @@ index dff1f3197..b8ea417ca 100644
              return false;
          }
  
-@@ -8049,6 +8698,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8049,6 +8735,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -125678,7 +125809,7 @@ index dff1f3197..b8ea417ca 100644
              return false;
          }
  
-@@ -8063,6 +8713,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8063,6 +8750,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (subgraph_uses != ggml_node_get_use_count(cgraph, node_idxs[i])) {
@@ -125686,7 +125817,7 @@ index dff1f3197..b8ea417ca 100644
              return false;
          }
  
-@@ -8071,6 +8722,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8071,6 +8759,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          struct ggml_tensor * view_src = node->view_src;
          while (view_src) {
              if (ggml_node_list_find_tensor(cgraph, node_idxs, count, view_src) == -1 && !ggml_is_constant(view_src)) {
@@ -137348,7 +137479,7 @@ index 000000000..1a392e94b
 +    }
 +}
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 3866d5980..caf56fc41 100644
+index 3866d5980..4a0aa8f8d 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
 @@ -16,6 +16,33 @@
@@ -137693,7 +137824,7 @@ index 3866d5980..caf56fc41 100644
  
          // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
          if (mem_idx) {
-@@ -302,18 +521,492 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
+@@ -302,18 +521,524 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
      }
  
      get_mem_attn()->state_clear(seq_id);
@@ -137794,6 +137925,7 @@ index 3866d5980..caf56fc41 100644
 +        ggml_tensor * blk_tail,
 +        ggml_tensor * cell_vis,
 +        ggml_tensor * q_vis,
++        ggml_tensor * q_vis_col,
 +        const llama_ubatch * ubatch,
 +        uint32_t ratio,
 +        bool blk_bias,
@@ -137806,6 +137938,9 @@ index 3866d5980..caf56fc41 100644
 +
 +    const int64_t n_kv     = cell_blk->ne[0];
 +    const int64_t n_ns     = cell_blk->ne[1];        // streams in this ubatch
++    // cell_vis carries one column per DISTINCT SEQUENCE of the ubatch: a unified cache holds every
++    // sequence of the batch in one stream, so "which cells are mine" is a per-sequence property
++    const int64_t n_col    = ubatch->n_seqs_unq;
 +    const int64_t n_blocks = blk_pos->ne[0]/(4*n_ns);
 +    const int64_t n_tokens = ubatch->n_tokens;
 +    const int64_t r        = ratio;
@@ -137819,8 +137954,9 @@ index 3866d5980..caf56fc41 100644
 +    float   * dst_bias      = bias     != nullptr ? (float   *) bias->data     : nullptr;
 +    int32_t * dst_blk_idx   = blk_idx  != nullptr ? (int32_t *) blk_idx->data  : nullptr;
 +    int32_t * dst_blk_tail  = blk_tail != nullptr ? (int32_t *) blk_tail->data : nullptr;
-+    int32_t * dst_cell_vis  = cell_vis != nullptr ? (int32_t *) cell_vis->data : nullptr;
-+    int32_t * dst_q_vis     = q_vis    != nullptr ? (int32_t *) q_vis->data    : nullptr;
++    int32_t * dst_cell_vis  = cell_vis  != nullptr ? (int32_t *) cell_vis->data  : nullptr;
++    int32_t * dst_q_vis     = q_vis     != nullptr ? (int32_t *) q_vis->data     : nullptr;
++    int32_t * dst_q_vis_col = q_vis_col != nullptr ? (int32_t *) q_vis_col->data : nullptr;
 +
 +    // exactly one form of the per-block bias is asked for: the uploaded tensor, or the compact
 +    // pair the top-k derives it from
@@ -137839,8 +137975,14 @@ index 3866d5980..caf56fc41 100644
 +    }
 +
 +    if (dst_cell_vis != nullptr) {
-+        GGML_ASSERT(cell_vis->type == GGML_TYPE_I32 && cell_vis->ne[0] == n_kv && cell_vis->ne[1] == n_ns);
-+        GGML_ASSERT(q_vis->type    == GGML_TYPE_I32 && q_vis->ne[0]    == n_tps && q_vis->ne[1]    == n_ns);
++        GGML_ASSERT(cell_vis->type  == GGML_TYPE_I32);
++        GGML_ASSERT(cell_vis->ne[0] == n_kv && cell_vis->ne[1] == n_col && cell_vis->ne[2] == n_ns);
++        GGML_ASSERT(q_vis->type     == GGML_TYPE_I32 && q_vis->ne[0] == n_tps && q_vis->ne[1] == n_ns);
++        // one column per sequence; the column leaf is only carried when there is more than one
++        GGML_ASSERT(n_col >= 1);
++        GGML_ASSERT((dst_q_vis_col != nullptr) == (n_col > 1));
++        GGML_ASSERT(dst_q_vis_col == nullptr ||
++                (q_vis_col->type == GGML_TYPE_I32 && q_vis_col->ne[0] == n_tps && q_vis_col->ne[1] == n_ns));
 +    }
 +
 +    // a block is keyed on (sequence set, index bucket): a unified cache counts every sequence
@@ -138000,17 +138142,32 @@ index 3866d5980..caf56fc41 100644
 +            group_cells();
 +        }
 +
-+        // the per-cell half of the visibility as state: the compaction key of every cell of
-+        // this stream's cache, -1 for a cell that is empty or owned by another sequence.
-+        // a query token with key q_vis sees exactly the cells with 0 <= key <= q_vis, which is
-+        // set_input_kq_mask_impl's predicate without its causal part - the same comparison the
-+        // per-cell bias above already makes (idx = ranked ? rank[j] : pos_get(j) against q).
++        // the per-cell half of the visibility as state: the compaction key of every cell of this
++        // stream's cache, per SEQUENCE COLUMN, -1 for a cell that is empty or that the column's
++        // sequence does not own.  A query token with key q_vis and column col sees exactly the cells
++        // with 0 <= cell_vis[j, col] <= q_vis, which is set_input_kq_mask_impl's predicate without its
++        // causal part - the same comparison the per-cell bias above already makes
++        // (idx = ranked ? rank[j] : pos_get(j) against q).
++        //
++        // The column axis is not the stream axis: a unified cache (`--kv-unified`) holds EVERY
++        // sequence of the ubatch in one stream, and `seq_of_stream` is only the ubatch's first token's
++        // sequence, so a per-stream row gave every token of the batch the first sequence's cells --
++        // each sequence but the first read another sequence's context (issue #445).  With one
++        // sequence per ubatch the column count is 1 and this is the pre-#445 fill.
 +        if (dst_cell_vis != nullptr) {
-+            int32_t * cur_cell_vis = dst_cell_vis + s*n_kv;
++            int32_t * cur_cell_vis = dst_cell_vis + s*(n_kv*n_col);
 +
-+            for (int64_t j = 0; j < n_kv; ++j) {
-+                cur_cell_vis[j] = cells.is_empty(j) || !cells.seq_has((uint32_t) j, seq_of_stream)
-+                        ? -1 : (int32_t) (ranked ? rank[j] : cells.pos_get(j));
++            // one pass per column: with one sequence per ubatch this is exactly the pre-#445 fill,
++            // and with several it is the same predicate asked once per sequence (the columns of a
++            // token's own sequence are the only ones that can hold it)
++            for (int64_t k = 0; k < n_col; ++k) {
++                const llama_seq_id seq_k = ubatch->seq_id_unq[k];
++                int32_t * col = cur_cell_vis + k*n_kv;
++
++                for (int64_t j = 0; j < n_kv; ++j) {
++                    col[j] = cells.is_empty(j) || !cells.seq_has((uint32_t) j, seq_k)
++                            ? -1 : (int32_t) (ranked ? rank[j] : cells.pos_get(j));
++                }
 +            }
 +        }
 +
@@ -138124,6 +138281,12 @@ index 3866d5980..caf56fc41 100644
 +                dst_q_vis[s*n_tps + ii] = (int32_t) q;
 +            }
 +
++            if (dst_q_vis_col != nullptr) {
++                // the token's sequence is its cell_vis column (a token carries exactly one sequence
++                // here: a coupled token makes the graph fall back to the uploaded mask)
++                dst_q_vis_col[s*n_tps + ii] = (int32_t) ubatch->seq_idx[seq_id];
++            }
++
 +            if (blk_bias) {
 +                if (dst_blk_tail != nullptr) {
 +                    // compact form: the tail start is the only per-token part of the block bias
@@ -138187,7 +138350,7 @@ index 3866d5980..caf56fc41 100644
  //
  // llama_memory_hybrid_idx_context
  //
-@@ -1001,3 +1694,163 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -1001,3 +1726,164 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
          }
      }
  }
@@ -138335,6 +138498,7 @@ index 3866d5980..caf56fc41 100644
 +        ggml_tensor * blk_tail,
 +        ggml_tensor * cell_vis,
 +        ggml_tensor * q_vis,
++        ggml_tensor * q_vis_col,
 +        const llama_ubatch * ubatch,
 +        uint32_t ratio,
 +        bool blk_bias,
@@ -138342,7 +138506,7 @@ index 3866d5980..caf56fc41 100644
 +        int32_t * dst_derived_lim) const {
 +    GGML_ASSERT(mem != nullptr);
 +
-+    mem->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, blk_idx, blk_tail, cell_vis, q_vis,
++    mem->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, blk_idx, blk_tail, cell_vis, q_vis, q_vis_col,
 +                       ubatch, ratio, blk_bias, dst_derived_from, dst_derived_lim);
 +}
 +
@@ -138352,7 +138516,7 @@ index 3866d5980..caf56fc41 100644
 +    return mem->get_pool(ctx, il, n_blocks);
 +}
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index ebd082ab5..b4d1d8a02 100644
+index ebd082ab5..baa27874f 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
 @@ -33,14 +33,17 @@ public:
@@ -138389,7 +138553,7 @@ index ebd082ab5..b4d1d8a02 100644
      // The model's indexer pool size.
      uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
  
-@@ -108,6 +118,41 @@ public:
+@@ -108,6 +118,53 @@ public:
  
      const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
      void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
@@ -138413,6 +138577,18 @@ index ebd082ab5..b4d1d8a02 100644
 +    // blk_bias asks for the bias per block instead: [n_blocks, n_tokens/ns, ns]
 +    // the caller then adds the attention mask, the only part of the bias that varies within a block
 +    //
++    // The per-cell half (the attention mask) has a derived form too, gated by qwen4exp:
++    //   cell_vis  I32 [n_kv, n_col, ns]  a cell's compaction key per SEQUENCE COLUMN, -1 for an empty
++    //                                    cell or one that column's sequence does not own
++    //   q_vis     I32 [n_tokens/ns, ns]  the query token's own compaction key
++    //   q_vis_col I32 [n_tokens/ns, ns]  the query token's cell_vis column (null: column 0)
++    // A cell is visible to a token iff `0 <= cell_vis[cell, col, s] <= q_vis[token, s]`, which is the
++    // mask's predicate without its causal clause.  n_col is the number of DISTINCT SEQUENCES of the
++    // ubatch and not the stream count: a unified cache (`--kv-unified`) puts every sequence of the
++    // batch in ONE stream, so the cells a token may read are a per-sequence property (issue #445 --
++    // before the column axis, every token of a multi-sequence ubatch was given the FIRST token's
++    // sequence, so each sequence but the first read another sequence's context).
++    //
 +    // blk_idx/blk_tail are the compact (derived) alternative to the bias tensor: they let the
 +    // top-k derive the per-block half of the bias in-kernel from 4 bytes per block instead of
 +    // n_tokens/ns.  blk_idx is -1 for a block that is not complete for this stream, INT32_MAX
@@ -138423,7 +138599,7 @@ index ebd082ab5..b4d1d8a02 100644
 +    // passing blk_idx must not add the bias into the block score itself.
 +    void set_input_qsa(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos,
 +                       ggml_tensor * bias, ggml_tensor * blk_idx, ggml_tensor * blk_tail,
-+                       ggml_tensor * cell_vis, ggml_tensor * q_vis,
++                       ggml_tensor * cell_vis, ggml_tensor * q_vis, ggml_tensor * q_vis_col,
 +                       const llama_ubatch * ubatch, uint32_t ratio,
 +                       bool blk_bias,
 +                       int32_t * dst_derived_from = nullptr,
@@ -138431,7 +138607,7 @@ index ebd082ab5..b4d1d8a02 100644
  
  private:
      // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
-@@ -129,7 +174,41 @@ private:
+@@ -129,7 +186,41 @@ private:
      // the position an edit at p0 stales the sequence from
      llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
  
@@ -138473,7 +138649,7 @@ index ebd082ab5..b4d1d8a02 100644
  };
  
  class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
-@@ -199,6 +278,40 @@ public:
+@@ -199,6 +290,40 @@ public:
      void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                           ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                           const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
@@ -138502,7 +138678,7 @@ index ebd082ab5..b4d1d8a02 100644
 +
 +    void set_input_qsa(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos,
 +                       ggml_tensor * bias, ggml_tensor * blk_idx, ggml_tensor * blk_tail,
-+                       ggml_tensor * cell_vis, ggml_tensor * q_vis,
++                       ggml_tensor * cell_vis, ggml_tensor * q_vis, ggml_tensor * q_vis_col,
 +                       const llama_ubatch * ubatch, uint32_t ratio,
 +                       bool blk_bias,
 +                       int32_t * dst_derived_from = nullptr,
@@ -144018,13 +144194,14 @@ index 86fbc7ee2..20ec6d27f 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 215b78acb..f507c1102 100644
+index 215b78acb..5543604c9 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -4,7 +4,463 @@
+@@ -4,7 +4,465 @@
  #include "llama-memory-recurrent.h"
  
  #include <algorithm>
++#include <atomic>
 +#include <cstring>
 +#include <functional>
 +#include <set>
@@ -144249,7 +144426,8 @@ index 215b78acb..f507c1102 100644
 +    return true;
 +}
 +
-+static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hparams & hparams, int il, const llama_cparams & cparams, int64_t n_tokens);
++static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hparams & hparams, int il, const llama_cparams & cparams,
++        const llama_ubatch & ubatch);
 +
 +// Sparse-draft attention arm.  The draft's dense attention is O(n_q*n_kv) while the sparse cap is
 +// top_k + r - 1, but the indexer score + top-k cost is fixed per query, so the sparse arm only
@@ -144485,7 +144663,7 @@ index 215b78acb..f507c1102 100644
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -23,7 +479,26 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
+@@ -23,7 +481,26 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
      }
  }
  
@@ -144512,7 +144690,7 @@ index 215b78acb..f507c1102 100644
      ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
      ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
-@@ -61,26 +536,23 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+@@ -61,26 +538,23 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
      qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
      ml.get_key_or_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios, hparams.n_layer_all, false);
  
@@ -144542,11 +144720,11 @@ index 215b78acb..f507c1102 100644
 +            }
          }
 -        hparams.indexer_kpool = r;
-     }
+-    }
 -    if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
 -        throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
 -                                        hparams.indexer_kpool, hparams.indexer_top_k));
--    }
+     }
 -    // the reference groups the visible tokens in cache order and always keeps the tail
 -    hparams.indexer_kpool_row         = 2; // raw key | pooled key
 -    hparams.indexer_kpool_by_order    = true;
@@ -144554,7 +144732,7 @@ index 215b78acb..f507c1102 100644
  
      // PLE n-gram hash embeddings; if the key group is absent every field stays zero
      hparams.is_ple_impl.reset();
-@@ -180,19 +652,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -180,19 +654,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
      const int64_t hc_lr  = hparams.hc_low_rank;
  
      const auto nf = nextn_flags(ml, LLM_TENSOR_HC_ATTN_NORM);
@@ -144580,7 +144758,7 @@ index 215b78acb..f507c1102 100644
          output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
      }
  
-@@ -206,7 +679,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -206,7 +681,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
  
          // the converter pads the table; a model synthesised from metadata has no tensor to ask
          const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
@@ -144590,7 +144768,7 @@ index 215b78acb..f507c1102 100644
              if (ple_w->tensor->ne[1] < ple_rows) {
                  throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                  ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
-@@ -214,8 +688,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -214,8 +690,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
              ple_rows = ple_w->tensor->ne[1];
          }
  
@@ -144630,7 +144808,7 @@ index 215b78acb..f507c1102 100644
          // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
          per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
          if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
-@@ -223,9 +726,16 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -223,9 +728,16 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -144648,7 +144826,7 @@ index 215b78acb..f507c1102 100644
          const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
          const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
  
-@@ -292,45 +802,51 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -292,45 +804,51 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          if (hparams.is_ple(il)) {
              layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { n_embd, hc_dim }, flags);
              layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { n_embd, n_embd }, flags);
@@ -144730,7 +144908,7 @@ index 215b78acb..f507c1102 100644
      }
  }
  
-@@ -338,6 +854,11 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
+@@ -338,6 +856,11 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
      if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
          return std::make_unique<graph_mtp>(params);
      }
@@ -144742,7 +144920,7 @@ index 215b78acb..f507c1102 100644
      return std::make_unique<graph>(params);
  }
  
-@@ -356,20 +877,110 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+@@ -356,20 +879,110 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
  }
  
  // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
@@ -144856,7 +145034,7 @@ index 215b78acb..f507c1102 100644
      // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
      // the converter folded each gamma to (1 + w)
      ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
-@@ -377,18 +988,41 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -377,18 +990,41 @@ llama_model_qwen4exp::graph::build_hc_mix(
      cb(xn, "hc_norm", il);
  
      ggml_tensor * lo = nullptr;
@@ -144904,7 +145082,7 @@ index 215b78acb..f507c1102 100644
      }
      lo = ggml_silu(ctx0, lo);
      ggml_tensor * gate = build_lora_mm(w_up, lo);
-@@ -419,12 +1053,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -419,12 +1055,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
      }
      cb(mixed, "hc_mixed", il);
  
@@ -144918,7 +145096,7 @@ index 215b78acb..f507c1102 100644
  }
  
  ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
-@@ -435,10 +1064,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -435,10 +1066,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
      const int64_t hc = hparams.dsv4_hc_mult;
      const int64_t nt = residual->ne[2];
  
@@ -144968,7 +145146,7 @@ index 215b78acb..f507c1102 100644
      ggml_tensor * cur = nullptr;
      if (cparams.fused_dsv4_hc_post && il >= 0) {
          // identity comb: every stream adds the same block output, scaled by its own weight
-@@ -446,6 +1114,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -446,6 +1116,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
          res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
      } else {
          w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
@@ -144981,7 +145159,7 @@ index 215b78acb..f507c1102 100644
  
          ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
          b = ggml_repeat_4d(ctx0, b, n_embd, hc, nt, 1);
-@@ -463,6 +1137,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -463,6 +1139,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
  
      GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
  
@@ -144991,7 +145169,7 @@ index 215b78acb..f507c1102 100644
      auto * inp = build_inp_mem_hybrid();
  
      // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
-@@ -475,10 +1152,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -475,10 +1154,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  "the indexer cache must track the attention cache cell for cell");
      }
  
@@ -145004,7 +145182,7 @@ index 215b78acb..f507c1102 100644
          ggml_build_forward_expand(gf, ple_emb);
      }
  
-@@ -486,13 +1164,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -486,13 +1166,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      cb(inpL, "model.input_embed", -1);
      ggml_build_forward_expand(gf, inpL);
  
@@ -145018,7 +145196,7 @@ index 215b78acb..f507c1102 100644
      ggml_tensor * inp_pos     = build_inp_pos();
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
-@@ -501,83 +1172,196 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -501,83 +1174,196 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
              n_embd, hc, n_tokens, 1);
      cb(res_hc, "hc_init", -1);
@@ -145112,14 +145290,14 @@ index 215b78acb..f507c1102 100644
          } else {
 -            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
 +            cur = build_layer_attn(inp->get_attn(), mctx_hyb, cur, inp_pos, sections, il);
-+        }
-+
-+        if (res_split) {
-+            // the partial attention output: reduce-scattered by tokens (or all-reduced and sliced)
-+            cur = sp_scatter(cur, (sp_rs & 1) != 0);
          }
  
 -        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
++        if (res_split) {
++            // the partial attention output: reduce-scattered by tokens (or all-reduced and sliced)
++            cur = sp_scatter(cur, (sp_rs & 1) != 0);
++        }
++
 +        // The last layer's tail is always computed on the gathered output rows, so the
 +        // logits path is bit-identical to `--spec-type none` (a plain decode gathers here
 +        // too).  An unmasked MTP export additionally needs a hidden row for *every* token,
@@ -145240,7 +145418,7 @@ index 215b78acb..f507c1102 100644
  
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
-@@ -587,19 +1371,40 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -587,19 +1373,40 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -145287,7 +145465,7 @@ index 215b78acb..f507c1102 100644
  
      auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
  
-@@ -610,74 +1415,210 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -610,74 +1417,210 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      ggml_set_input(inp->embd);
  
      inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
@@ -145377,11 +145555,7 @@ index 215b78acb..f507c1102 100644
 +            layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject,
 +            layer.hc_attn_down_inject, &inject, il);
 +    cb(cur, "mtp_hc_attn_pre", il);
- 
--    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
--    cur    = ffn_mix.cur;
--    cur    = build_layer_ffn(cur, il);
--    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++
 +    // ---- dense attention, mirroring the trunk's full-attention branch ----
 +    const int64_t n_embd_head = hparams.n_embd_head_v();
 +    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -145406,7 +145580,11 @@ index 215b78acb..f507c1102 100644
 +    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
 +    Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
 +    cb(Kcur, "mtp_Kcur_normed", il);
-+
+ 
+-    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+-    cur    = ffn_mix.cur;
+-    cur    = build_layer_ffn(cur, il);
+-    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 +    ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
 +    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 +    cb(Vcur, "mtp_Vcur", il);
@@ -145433,7 +145611,7 @@ index 215b78acb..f507c1102 100644
 +                qwen4exp_mtp_sparse_arm(n_tokens, n_kv_idx, mctx_hyb, cparams, hparams)) {
 +            // the mask may be dropped when the sparse FA derives the cell visibility (the same
 +            // n_ubatch*n_ctx*2 win the trunk takes); build_qsa_top_k expects nullptr exactly there
-+            const bool want_derived_vis = qwen4exp_want_derived_vis(model, hparams, il, cparams, n_tokens);
++            const bool want_derived_vis = qwen4exp_want_derived_vis(model, hparams, il, cparams, ubatch);
 +            top_k = build_qsa_top_k(mctx_hyb, cur, inp_pos,
 +                    want_derived_vis ? nullptr : inp_attn->self_attn_mask.raw, sections, il);
 +        } else if (!qwen4exp_qsa_off() && r > 0) {
@@ -145452,6 +145630,12 @@ index 215b78acb..f507c1102 100644
 +                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
 +    }
 +    cb(cur, "mtp_attn_pregate", il);
++
++    cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
++    cb(cur, "mtp_attn_gated", il);
++
++    cur = build_lora_mm(layer.wo, cur);
++    cb(cur, "mtp_attn_out", il);
  
 -    // the next draft step reads this residual as its h
 -    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
@@ -145459,17 +145643,11 @@ index 215b78acb..f507c1102 100644
 -    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
 -    cb(res->t_h_nextn, "h_nextn", il);
 -    ggml_build_forward_expand(gf, res->t_h_nextn);
-+    cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
-+    cb(cur, "mtp_attn_gated", il);
- 
--    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
-+    cur = build_lora_mm(layer.wo, cur);
-+    cb(cur, "mtp_attn_out", il);
-+
 +    if (inp_out_ids) {
 +        cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
 +        inject = ggml_get_rows(ctx0, inject, inp_out_ids);
-+
+ 
+-    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
 +        res_hc = ggml_reshape_2d(ctx0, res_hc, hc_dim, res_hc->ne[2]);
 +        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
 +        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
@@ -145535,7 +145713,7 @@ index 215b78acb..f507c1102 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -727,16 +1668,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
+@@ -727,16 +1670,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
      return ggml_mul(ctx0, normalized, gated);
  }
  
@@ -145558,7 +145736,7 @@ index 215b78acb..f507c1102 100644
      }
  
      bool can_reuse(const llm_graph_params & params) override {
-@@ -747,237 +1688,845 @@ public:
+@@ -747,237 +1690,915 @@ public:
              return false;
          }
  
@@ -145745,11 +145923,30 @@ index 215b78acb..f507c1102 100644
 +// reads it: the derived-visibility path plus the sparse FA that derives the cell visibility in
 +// its kernel.  This is the -800 MiB win; the predicate is exactly the one blk_bias would have
 +// checked against the mask's own shape (the mask is always [n_kv, n_tps, 1, n_stream] here).
-+static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hparams & hparams, int il, const llama_cparams & cparams, int64_t n_tokens) {
++// The derived keys carry ONE cell column per DISTINCT SEQUENCE of the ubatch (issue #445): a unified
++// cache (`--kv-unified`) holds every sequence of the batch in one stream, so the cells a token may
++// read are a per-sequence property.  A token that names several sequences (a coupled token, e.g. one
++// `llama_memory_seq_cp`-shared) has no single column, so such a batch takes the uploaded mask, which
++// carries its per-token `seq_has` set itself.
++static bool qsa_vis_columns_ok(const llama_ubatch & ubatch) {
++    if (ubatch.n_seqs_unq == 0 || ubatch.seq_idx == nullptr) {
++        return false;
++    }
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        if (ubatch.n_seq_id[i] != 1) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hparams & hparams, int il, const llama_cparams & cparams,
++        const llama_ubatch & ubatch) {
 +    return qwen4exp_derived_bias_mode() != 0 && qwen4exp_derived_vis_enabled() &&
 +            qwen4exp_qsa_sparse(model, hparams, il, cparams) &&
 +            qsa_derived_vis_supported(model, hparams, il, cparams.type_k) &&
-+            n_tokens > 1 && cparams.causal_attn && !hparams.use_alibi;
++            ubatch.n_tokens > 1 && cparams.causal_attn && !hparams.use_alibi &&
++            qsa_vis_columns_ok(ubatch);
 +}
 +
 +// [QSA_SCORE_BOUNDS] prefill queries are scored in strips of at most this many tokens; each strip is
@@ -145796,15 +145993,13 @@ index 215b78acb..f507c1102 100644
 +
 +class llama_model_qwen4exp::llm_graph_input_qsa : public llm_graph_input_i {
 +public:
-+    llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, bool blk_bias, bool derived_bias, bool derived_vis, bool vis_supported) :
-+        mctx(mctx), ratio(ratio), blk_bias(blk_bias), derived_bias(derived_bias), derived_vis(derived_vis), vis_supported(vis_supported) {}
++    llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, int64_t n_col, bool blk_bias, bool derived_bias, bool derived_vis, bool vis_supported) :
++        mctx(mctx), ratio(ratio), n_col(n_col), blk_bias(blk_bias), derived_bias(derived_bias), derived_vis(derived_vis), vis_supported(vis_supported) {}
 +    virtual ~llm_graph_input_qsa() = default;
 +
 +    void set_input(const llama_ubatch * ubatch) override {
 +        mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
- 
--    // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
--    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
++
 +        // the QSA mapping tensors (cell_blk/blk_cells/blk_pos + the per-block and per-cell bias
 +        // forms) are reachable only from the indexer top-k node.  The policies that store K only
 +        // (decode and short-context graphs) do not build it, so the allocator leaves these
@@ -145812,24 +146007,18 @@ index 215b78acb..f507c1102 100644
 +        if (cell_blk == nullptr || cell_blk->buffer == nullptr) {
 +            return;
 +        }
- 
--    // pool only the blocks this ubatch completes or regroups
--    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
--    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
++
 +        if (rng != nullptr) {
 +            // derived-cache decode: emit the per-step fill range [from, lim) into the leaf
 +            int32_t * d = (int32_t *) rng->data;
-+            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, blk_idx, blk_tail, cell_vis, q_vis, ubatch, ratio, blk_bias, d, d + 1);
++            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, blk_idx, blk_tail, cell_vis, q_vis, q_vis_col,
++                    ubatch, ratio, blk_bias, d, d + 1);
 +        } else {
-+            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, blk_idx, blk_tail, cell_vis, q_vis, ubatch, ratio, blk_bias);
++            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, blk_idx, blk_tail, cell_vis, q_vis, q_vis_col,
++                    ubatch, ratio, blk_bias);
 +        }
 +    }
- 
--    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
--    ggml_tensor * pooled_new = nullptr;
--    for (int64_t i = 0; i < kpool; ++i) {
--        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
--        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
++
 +    bool can_reuse(const llm_graph_params & params) override {
 +        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
 +
@@ -145842,9 +146031,14 @@ index 215b78acb..f507c1102 100644
 +        const int64_t n_stream = mctx->get_n_stream();
 +        // blocks are keyed by position, which can run ahead of the occupied cells (M-RoPE image + MTP)
 +        const int64_t n_blocks = ((int64_t) mctx->qsa_n_kv_window() + ratio - 1)/ratio;
-+
+ 
+-    // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
+-    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 +        bool res = true;
-+
+ 
+-    // pool only the blocks this ubatch completes or regroups
+-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 +        res &= params.ubatch.n_tokens % n_stream == 0;
 +
 +        // a graph built for one form of the per-block bias cannot serve the other; the per-cell
@@ -145868,9 +146062,18 @@ index 215b78acb..f507c1102 100644
 +        }
 +        if (derived_vis) {
 +            res &= cell_vis->ne[0] == n_kv;
-+            res &= cell_vis->ne[1] == n_stream;
++            // the per-sequence cell column count is a graph dimension (issue #445)
++            res &= cell_vis->ne[1] == (int64_t) params.ubatch.n_seqs_unq;
++            res &= cell_vis->ne[2] == n_stream;
 +            res &= q_vis->ne[0]    == params.ubatch.n_tokens/n_stream;
 +            res &= q_vis->ne[1]    == n_stream;
++            if (q_vis_col != nullptr) {
++                res &= (int64_t) params.ubatch.n_seqs_unq > 1;
++                res &= q_vis_col->ne[0] == params.ubatch.n_tokens/n_stream;
++                res &= q_vis_col->ne[1] == n_stream;
++            } else {
++                res &= (int64_t) params.ubatch.n_seqs_unq == 1;
++            }
 +        }
 +        if (!derived_bias) {
 +            res &= bias->ne[0] == (blk_bias ? n_blocks : n_kv);
@@ -145884,7 +146087,12 @@ index 215b78acb..f507c1102 100644
 +                next_strip, ratio, (int64_t) params.model->hparams.indexer_top_k/ratio);
 +        res &= score_strip == next_strip;
 +        res &= score_key_limits == next_limits;
-+
+ 
+-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+-    ggml_tensor * pooled_new = nullptr;
+-    for (int64_t i = 0; i < kpool; ++i) {
+-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
 +        return res;
      }
 -    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
@@ -145906,6 +146114,17 @@ index 215b78acb..f507c1102 100644
 +    // it in-kernel from this compact pair (4 bytes per block instead of n_tokens/n_stream)
 +    ggml_tensor * blk_idx   = nullptr;   // I32 [n_blocks, n_stream]
 +    ggml_tensor * blk_tail  = nullptr;   // I32 [n_tokens/n_stream, n_stream]
++
++    // derived_vis: the per-cell half (the attention mask) is not uploaded either - a cell carries
++    // a compaction key per SEQUENCE COLUMN and a token a query key, and the cell is visible iff
++    // 0 <= cell_vis[cell, col] <= q_vis[token] (issue #445: a unified cache holds every sequence of
++    // the ubatch in one stream, so the column - not the stream - is what makes a cell the token's own)
++    ggml_tensor * cell_vis  = nullptr;   // I32 [n_kv, n_col, n_stream], n_col = the ubatch's sequences
++    ggml_tensor * q_vis     = nullptr;   // I32 [n_tokens/n_stream, n_stream]
++    ggml_tensor * q_vis_col = nullptr;   // I32 [n_tokens/n_stream, n_stream], null when n_col == 1
++
++    const llama_memory_hybrid_idx_context * mctx;
++    const uint32_t ratio;
  
 -    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
 -    // the older pools come from the rows earlier ubatches wrote
@@ -145913,14 +146132,9 @@ index 215b78acb..f507c1102 100644
 -    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
 -    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
 -    cb(pooled, "indexer_k", il);
-+    // derived_vis: the per-cell half (the attention mask) is not uploaded either - a cell carries
-+    // a compaction key and a token a query key, and the cell is visible iff 0 <= cell_vis <= q_vis
-+    ggml_tensor * cell_vis  = nullptr;   // I32 [n_kv, n_stream]
-+    ggml_tensor * q_vis     = nullptr;   // I32 [n_tokens/n_stream, n_stream]
++    // distinct sequences of the ubatch: the width of the cell_vis column axis (issue #445)
++    const int64_t n_col;
  
-+    const llama_memory_hybrid_idx_context * mctx;
-+    const uint32_t ratio;
-+
 +    // the per-cell half of the bias is the attention mask, so only the per-block half is uploaded
 +    const bool blk_bias;
 +
@@ -145963,6 +146177,11 @@ index 215b78acb..f507c1102 100644
 +    GGML_ASSERT(n_tokens % n_stream == 0);
 +    const int64_t n_tps = n_tokens/n_stream;
 +
++    // issue #445: the cell columns of the derived visibility are the DISTINCT SEQUENCES of the ubatch,
++    // not its streams.  n_col == 1 is the single-sequence case and keeps the pre-#445 tensor shapes,
++    // the kernel arithmetic and the top-k's single-sequence fast paths untouched.
++    const int64_t n_col = ubatch.n_seqs_unq;
++
 +    // only the "which block is visible" half of the bias varies per block
 +    // the rest is the visible/not test the attention mask already carries, so upload the per-block half only: 1/ratio of the cells
 +    // alibi writes distances instead of a mask and non-causal keeps future cells, so both opt out
@@ -145972,7 +146191,7 @@ index 215b78acb..f507c1102 100644
 +    const bool blk_bias = kq_mask != nullptr
 +            ? (kq_mask->ne[0] == n_kv && kq_mask->ne[1] == n_tps && kq_mask->ne[3] == n_stream &&
 +               cparams.causal_attn && !hparams.use_alibi)
-+            : qwen4exp_want_derived_vis(model, hparams, il, cparams, n_tokens);
++            : qwen4exp_want_derived_vis(model, hparams, il, cparams, ubatch);
 +
 +    // The per-block half of the bias is a pure function of the block bookkeeping (blk_idx) and
 +    // the token's tail start (blk_tail), so the prefill graph has the top-k derive it in-kernel
@@ -146001,8 +146220,23 @@ index 215b78acb..f507c1102 100644
 +    // every pass.  The attention still reads the mask (qwen4exp_want_derived_vis keeps its own
 +    // n_tokens > 1 gate), so this changes the top-k only.
 +    const bool vis_supported = dbias_mode != 0 && qwen4exp_derived_vis_enabled() &&
-+            qsa_derived_vis_supported(model, hparams, il, cparams.type_k);
++            qsa_derived_vis_supported(model, hparams, il, cparams.type_k) &&
++            qsa_vis_columns_ok(ubatch);
 +    const bool derived_vis   = blk_bias && vis_supported;
++
++    // CENSUS (once per column count, at -lv 4): which form of the per-cell visibility this graph
++    // built.  The derived form is the default and the uploaded mask costs gigabytes of compute buffer
++    // at depth, so a batch that silently fell back (a coupled token) has the same text and a
++    // different memory profile -- and a gate that claims something about the derived form has to be
++    // able to see that the derived form was the one built (issue #445's multi-sequence arm).
++    if (derived_vis) {
++        static std::atomic<uint64_t> seen_cols{0};
++        const uint64_t bit = uint64_t(1) << std::min<int64_t>(n_col, 63);
++        if ((seen_cols.fetch_or(bit) & bit) == 0) {
++            LLAMA_LOG_INFO("%s: qsa derived visibility: columns %lld, streams %lld, tokens %d, kv %lld\n",
++                    __func__, (long long) n_col, (long long) n_stream, n_tokens, (long long) n_kv);
++        }
++    }
 +
 +    // env gates (per-process, read once): the fused INDEXER_SCORE op + the incremental derived
 +    // cache are the DEFAULT decode path (parity-verified byte-identical to the per-op chain);
@@ -146049,7 +146283,7 @@ index 215b78acb..f507c1102 100644
 +    if (it != qsa_inps.end()) {
 +        inp = it->second;
 +    } else {
-+        auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, blk_bias, derived_bias, derived_vis, vis_supported);
++        auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, n_col, blk_bias, derived_bias, derived_vis, vis_supported);
 +
 +        qsa->k_idxs    = mctx_idx->build_input_k_idxs(ctx0, ubatch);
 +        qsa->cell_blk  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
@@ -146060,8 +146294,11 @@ index 215b78acb..f507c1102 100644
 +            qsa->blk_tail = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tps,    n_stream);
 +        }
 +        if (derived_vis) {
-+            qsa->cell_vis = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv,  n_stream);
++            qsa->cell_vis = ggml_new_tensor_3d(ctx0, GGML_TYPE_I32, n_kv, n_col, n_stream);
 +            qsa->q_vis    = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tps, n_stream);
++            if (n_col > 1) {
++                qsa->q_vis_col = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tps, n_stream);
++            }
 +        }
 +        if (!derived_bias) {
 +            qsa->bias = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, blk_bias ? n_blocks : n_kv, n_tps, n_stream);
@@ -146081,6 +146318,9 @@ index 215b78acb..f507c1102 100644
 +        if (derived_vis) {
 +            ggml_set_input(qsa->cell_vis);
 +            ggml_set_input(qsa->q_vis);
++            if (qsa->q_vis_col != nullptr) {
++                ggml_set_input(qsa->q_vis_col);
++            }
 +        }
 +        if (!derived_bias) {
 +            ggml_set_input(qsa->bias);
@@ -146155,6 +146395,9 @@ index 215b78acb..f507c1102 100644
 +        }
 +        ggml_tensor * qpos_s = derived_vis ? ggml_view_2d(ctx0, inp->q_vis, n_query, n_stream,
 +                inp->q_vis->nb[1], first*inp->q_vis->nb[0]) : nullptr;
++        ggml_tensor * qcol_s = derived_vis && inp->q_vis_col != nullptr
++                ? ggml_view_2d(ctx0, inp->q_vis_col, n_query, n_stream,
++                        inp->q_vis_col->nb[1], first*inp->q_vis_col->nb[0]) : nullptr;
 +        ggml_tensor * tail_s = derived_bias ? ggml_view_2d(ctx0, inp->blk_tail, n_query, n_stream,
 +                inp->blk_tail->nb[1], first*inp->blk_tail->nb[0]) : nullptr;
 +        // [QSA_SCORE_BOUNDS] a trimmed score holds only the visible prefix; the block fast path
@@ -146168,15 +146411,23 @@ index 215b78acb..f507c1102 100644
 +        ggml_tensor * blk_cells_s = score_blocks < n_blocks
 +                ? ggml_view_2d(ctx0, inp->blk_cells, (int64_t) r*score_blocks, n_stream, inp->blk_cells->nb[1], 0)
 +                : inp->blk_cells;
-+        return ggml_indexer_top_k(ctx0, sc, inp->cell_blk, add_s,
++        ggml_tensor * tk = ggml_indexer_top_k(ctx0, sc, inp->cell_blk, add_s,
 +                derived_vis ? inp->cell_vis : nullptr,
 +                qpos_s,
 +                blk_idx_s,
 +                tail_s,
 +                blk_cells_s,
 +                (int) width);
++        if (qcol_s != nullptr) {
++            // one cell_vis column per sequence of the ubatch: the token's own (issue #445)
++            ggml_indexer_top_k_set_vis_col(tk, qcol_s);
++        }
++        return tk;
 +    };
-+
+ 
+-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+-    cb(top_k, "indexer_top_k", il);
 +    ggml_tensor * top_k = nullptr;
 +
 +    ggml_tensor * score = nullptr;
@@ -146299,9 +146550,8 @@ index 215b78acb..f507c1102 100644
 +            return summed;
 +        };
  
--    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
--    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
--    cb(top_k, "indexer_top_k", il);
+-    // flash attention requires an f16 mask
+-    const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 +        auto compute_score = [&](int64_t first, int64_t n_query, int64_t score_blocks) {
 +            ggml_tensor * pooled_s = score_blocks == n_blocks ? pooled :
 +                    ggml_view_3d(ctx0, pooled, idx_dim, score_blocks, n_stream,
@@ -146408,8 +146658,10 @@ index 215b78acb..f507c1102 100644
 +                strip_score = head_sum(strip_score, score_blocks, n_query);
 +            }
  
--    // flash attention requires an f16 mask
--    const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-    // keep the cells of the live picked pools and the tail, -inf elsewhere
+-    // all retained cells are in the token's sequence, so the kq_mask is not needed
+-    if (cparams.fused_top_k_mask) {
+-        GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 +            // one value per block, so it is cheaper to bias here than after the cells are expanded
 +            // (the derived path drops this tensor and lets the top-k add the bias in-kernel instead)
 +            if (blk_bias && !derived_bias) {
@@ -146418,28 +146670,21 @@ index 215b78acb..f507c1102 100644
 +                strip_score = ggml_add(ctx0, strip_score, bias_s);
 +            }
  
--    // keep the cells of the live picked pools and the tail, -inf elsewhere
--    // all retained cells are in the token's sequence, so the kq_mask is not needed
--    if (cparams.fused_top_k_mask) {
--        GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
-+            return strip_score;
-+        };
- 
 -        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
 -        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
 -        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
 -        cb(sel, "indexer_sel", il);
++            return strip_score;
++        };
+ 
+-        return sel;
+-    }
 +        std::vector<ggml_tensor *> strips;
 +        for (int64_t first = 0; first < n_tps; first += strip) {
 +            const int64_t n_query = std::min(strip, n_tps - first);
 +            const int64_t score_blocks = inp->score_key_limits.empty()
 +                    ? n_blocks : inp->score_key_limits[first/strip];
 +            GGML_ASSERT(score_blocks > 0 && score_blocks <= n_blocks);
- 
--        return sel;
--    }
-+            ggml_tensor * sc = compute_score(first, n_query, score_blocks);
-+            cb(sc, "indexer_score", il);
  
 -    // the top blocks, then the incomplete tail with n_kv for missing cells
 -    ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
@@ -146448,12 +146693,16 @@ index 215b78acb..f507c1102 100644
 -    sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
 -    const int64_t n_sel = sel_idx->ne[0];
 -    GGML_ASSERT(n_sel == inp_kpool->n_sel);
++            ggml_tensor * sc = compute_score(first, n_query, score_blocks);
++            cb(sc, "indexer_score", il);
+ 
+-    ggml_build_forward_expand(gf, sel_idx);
 +            ggml_tensor * tk = run_top_k(sc, first, n_query, score_blocks);
 +            cb(tk, "indexer_top_k", il);
 +            strips.push_back(tk);
 +        }
  
--    ggml_build_forward_expand(gf, sel_idx);
+-    // TODO: figure out to reduce the large copmute buffer that this creates
 +        // balanced concatenation along the query dimension keeps the strips in order
 +        while (strips.size() > 1) {
 +            ggml_tensor * right = strips.back(); strips.pop_back();
@@ -146470,13 +146719,16 @@ index 215b78acb..f507c1102 100644
 +        cb(top_k, "indexer_top_k", il);
 +    }
  
--    // TODO: figure out to reduce the large copmute buffer that this creates
-+    return top_k;
-+}
- 
 -    // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
 -    // seeding from sel_idx ties the scatter storage lifetime to this layer
 -    const int64_t n_kv = inp_kpool->n_kv;
++    return top_k;
++}
+ 
+-    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
+-    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
+-    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
+-    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
 +// qsa3 packed-block layouts (the F16 layouts the WMMA prefill kernel reads, ggml/src/ggml-cuda/
 +// fattn-qsa3.cu).  The pack itself is done by the launcher in one fused pass per tensor
 +// (qsa3_pack_{keys,values}_kernel, session 7); the graph only materialises the natural contiguous F16
@@ -146500,20 +146752,6 @@ index 215b78acb..f507c1102 100644
 +        default:
 +            return false;
 +    }
-+}
- 
--    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
--    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
--    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
--    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
-+// qsa3 works on F16 packs.  Materialize the cache view as F16 from its *natural* (contiguous)
-+// layout before any permute: a quantized tensor cannot be permuted, and the backend dup only
-+// dequantizes to F32, so those route through an F32 intermediate.  The permute/cont that follows
-+// is then a plain F16 copy.
-+static ggml_tensor * qsa3_f16_cast(ggml_context * ctx0, ggml_tensor * raw) {
-+    if (raw->type == GGML_TYPE_F16)  { return raw; }
-+    if (raw->type == GGML_TYPE_BF16) { return ggml_cast(ctx0, raw, GGML_TYPE_F16); }
-+    return ggml_cast(ctx0, ggml_cast(ctx0, raw, GGML_TYPE_F32), GGML_TYPE_F16);
 +}
  
 -    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, type_mask, n_sel, 1, 1, 1);
@@ -146546,6 +146784,16 @@ index 215b78acb..f507c1102 100644
 -    cb(sel, "indexer_sel", il);
 -
 -    return sel;
++// qsa3 works on F16 packs.  Materialize the cache view as F16 from its *natural* (contiguous)
++// layout before any permute: a quantized tensor cannot be permuted, and the backend dup only
++// dequantizes to F32, so those route through an F32 intermediate.  The permute/cont that follows
++// is then a plain F16 copy.
++static ggml_tensor * qsa3_f16_cast(ggml_context * ctx0, ggml_tensor * raw) {
++    if (raw->type == GGML_TYPE_F16)  { return raw; }
++    if (raw->type == GGML_TYPE_BF16) { return ggml_cast(ctx0, raw, GGML_TYPE_F16); }
++    return ggml_cast(ctx0, ggml_cast(ctx0, raw, GGML_TYPE_F32), GGML_TYPE_F16);
++}
++
 +static ggml_tensor * qsa3_f16_natural(ggml_context * ctx0, ggml_tensor * raw) {
 +    ggml_tensor * t = qsa3_f16_cast(ctx0, raw);
 +    if (!ggml_is_contiguous(t)) { t = ggml_cont(ctx0, t); }
@@ -146583,7 +146831,7 @@ index 215b78acb..f507c1102 100644
      }
  
      // these nodes are added to the graph together so that they are not reordered
-@@ -998,41 +2547,289 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -998,41 +2619,295 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
      }
  
@@ -146594,12 +146842,14 @@ index 215b78acb..f507c1102 100644
 +    // path, where the kernel keeps gathering the mask); the mask src stays until the prunable form
 +    ggml_tensor * qsa_cell_vis = nullptr;
 +    ggml_tensor * qsa_q_vis    = nullptr;
++    ggml_tensor * qsa_vis_col  = nullptr;
 +    {
 +        const auto it_qsa = qsa_inps.find((uint32_t) hparams.dsv4_compress_ratios[il]);
 +
 +        if (it_qsa != qsa_inps.end()) {
 +            qsa_cell_vis = it_qsa->second->cell_vis;
 +            qsa_q_vis    = it_qsa->second->q_vis;
++            qsa_vis_col  = it_qsa->second->q_vis_col;
 +        }
 +    }
 +
@@ -146684,6 +146934,10 @@ index 215b78acb..f507c1102 100644
 +        // derives each cell's visibility from cell_vis/q_vis instead - see findings 2c
 +        cur = ggml_flash_attn_qsa(ctx0, q_p, k, v, top_k, kq_mask, kq_scale, 0.0f,
 +                qsa_cell_vis, qsa_q_vis);
++        if (qsa_vis_col != nullptr) {
++            // the token's cell_vis column: the batch holds more than one sequence (issue #445)
++            ggml_flash_attn_qsa_set_vis_col(cur, qsa_vis_col);
++        }
 +        if (top_k_kv != nullptr) {
 +            // the K/V gather follows the page table; the mask / visibility keys stay at the cell ids
 +            ggml_flash_attn_qsa_set_kv_idx(cur, top_k_kv);
@@ -146702,22 +146956,22 @@ index 215b78acb..f507c1102 100644
 +            ggml_tensor * v16 = qsa3_f16_natural(ctx0, v_raw);
 +            ggml_flash_attn_qsa_set_packed(cur, k16, v16);
 +        }
++
++        ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
++        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
++        cb(cur, "kqv_out", il);
  
 -    // the selection replaces the kq_mask: split it into the streams of the K view
 -    const int64_t n_stream = k->ne[3];
 -    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
 -    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
 -    cb(sel, "kq_mask_qsa", il);
-+        ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
-+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
-+        cb(cur, "kqv_out", il);
- 
--    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
 +        // the rotation is its own inverse, so undo it on the value side of the output
 +        if (ggml_tensor * v_rot = inp->self_v_rot[il]) {
 +            cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
 +        }
-+
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
 +        return cur;
 +    }
 +
@@ -146880,7 +147134,7 @@ index 215b78acb..f507c1102 100644
 +        } else {
 +            // the derived path never creates the kq mask; the qsa input's can_reuse below carries
 +            // the same gate, so a prefill graph (no mask) and a decode graph (mask) never mix
-+            const bool want_derived_vis = qwen4exp_want_derived_vis(model, hparams, il, cparams, n_tokens);
++            const bool want_derived_vis = qwen4exp_want_derived_vis(model, hparams, il, cparams, ubatch);
 +            top_k = build_qsa_top_k(mctx_hyb, cur, inp_pos,
 +                    want_derived_vis ? nullptr : inp->self_attn_mask.raw, sections, il);
 +        }
@@ -146888,7 +147142,7 @@ index 215b78acb..f507c1102 100644
  
      // Qwen3Next uses a single Q projection that outputs query + gate
      ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
-@@ -1066,8 +2863,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1066,8 +2941,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
  
      // Apply IMRoPE
@@ -146908,7 +147162,7 @@ index 215b78acb..f507c1102 100644
  
      cb(Qcur, "Qcur", il);
      cb(Kcur, "Kcur", il);
-@@ -1075,12 +2881,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1075,12 +2959,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
  
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
@@ -146929,7 +147183,7 @@ index 215b78acb..f507c1102 100644
      }
      cb(cur, "attn_pregate", il);
  
-@@ -1228,7 +3040,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1228,7 +3118,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -146940,7 +147194,7 @@ index 215b78acb..f507c1102 100644
      if (model.layers[il].ffn_gate_inp == nullptr) {
          cur = build_ffn(cur,
              model.layers[il].ffn_up,   NULL,
-@@ -1240,8 +3054,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1240,8 +3132,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -146970,7 +147224,7 @@ index 215b78acb..f507c1102 100644
              model.layers[il].ffn_gate_inp,
              model.layers[il].ffn_up_exps,
              model.layers[il].ffn_gate_exps,
-@@ -1254,17 +3088,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1254,17 +3166,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              nullptr, model.layers[il].ffn_gate_up_exps);
      cb(moe_out, "ffn_moe_out", il);
  
@@ -146996,7 +147250,7 @@ index 215b78acb..f507c1102 100644
          // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
          ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
          cb(shared_gate, "shared_expert_gate", il);
-@@ -1288,49 +3120,91 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1288,49 +3198,91 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
  // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
  
@@ -147104,7 +147358,7 @@ index 215b78acb..f507c1102 100644
      const int64_t n_prev   = n_gram - 1;
  
      std::vector<int32_t> idx(n_heads * n_tokens);
-@@ -1360,29 +3234,185 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1360,29 +3312,185 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
  
          for (int64_t n = 2; n <= n_gram; ++n) {
@@ -147301,7 +147555,7 @@ index 215b78acb..f507c1102 100644
  }
  
  // Read a conv history out of its own recurrent row and write the new tail back.
-@@ -1394,10 +3424,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1394,10 +3502,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
          int64_t              state_cols,
          int64_t              channels,
          int                  il) {
@@ -147317,7 +147571,7 @@ index 215b78acb..f507c1102 100644
      const int64_t n_seqs    = ubatch.n_seqs;
      const int64_t row_total = conv_states_all->ne[0];
  
-@@ -1415,7 +3450,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1415,7 +3528,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
@@ -147341,7 +147595,7 @@ index 215b78acb..f507c1102 100644
  
      return conv_input;
  }
-@@ -1425,7 +3475,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1425,7 +3553,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      const int64_t n_heads = hparams.ple_n_heads;
  
      // the attention cells see every ubatch regardless of the layer types
@@ -147388,7 +147642,7 @@ index 215b78acb..f507c1102 100644
  
      ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
      ggml_set_input(ple_inp->rows);
-@@ -1500,18 +3588,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -1500,18 +3666,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
              ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
              hist, hc_dim, il);
  
@@ -147481,21 +147735,24 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 906600858..8334f2f6f 100644
+index 906600858..3348c4cf3 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -180,6 +180,10 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -180,6 +180,13 @@ set(LLAMA_CONTEXT_TEST_SRC
      llama-context/test-util.cpp
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
 +llama_build(test-recurrent-state-depth.cpp)
 +llama_build(test-logits-width-probe.cpp)
++# QSA derived-visibility multi-sequence purity probe (issue #445): needs a model + text, so the
++# comparison between the derived and the uploaded-mask arm is scripts/gate-qsa-multiseq-purity.sh
++llama_build(test-qsa-multiseq-purity.cpp)
 +# multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
 +llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
  
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-@@ -192,6 +196,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -192,6 +199,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-kv-cache.cpp LABEL behavior)
      target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -147507,7 +147764,7 @@ index 906600858..8334f2f6f 100644
      llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
      target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
      target_link_libraries(test-chat PRIVATE server-context)
-@@ -230,6 +239,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -230,6 +242,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
  endif()
  
  llama_build(test-llama-archs.cpp)
@@ -147515,7 +147772,7 @@ index 906600858..8334f2f6f 100644
  if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
      llama_build(test-fp8.cpp)
      set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
-@@ -295,6 +305,27 @@ set_tests_properties(test-llama-context PROPERTIES
+@@ -295,6 +308,27 @@ set_tests_properties(test-llama-context PROPERTIES
      ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
  )
  
@@ -147543,7 +147800,7 @@ index 906600858..8334f2f6f 100644
  llama_build(test-fusion.cpp)
  
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
-@@ -356,6 +387,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+@@ -356,6 +390,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
@@ -147553,7 +147810,7 @@ index 906600858..8334f2f6f 100644
  llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
  llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
  # the test serves its repos from an httplib server, and the library links it privately
-@@ -374,6 +408,7 @@ endif()
+@@ -374,6 +411,7 @@ endif()
  llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
  
  llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -148160,7 +148417,7 @@ index 000000000..cc4426605
 +    return n_ok == results.size() ? 0 : 1;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index b2cd823df..40eda8bab 100644
+index b2cd823df..754884a68 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -87,7 +87,13 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
@@ -148646,7 +148903,7 @@ index b2cd823df..40eda8bab 100644
                      }
                      std::shuffle(data.begin(), data.end(), rng);
                      ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
-@@ -9070,6 +9337,140 @@ struct test_topk_qsa : public test_case {
+@@ -9070,6 +9337,170 @@ struct test_topk_qsa : public test_case {
      }
  };
  
@@ -148660,6 +148917,10 @@ index b2cd823df..40eda8bab 100644
 +    const int64_t n_kv;
 +    const int64_t n_tps;
 +    const int64_t n_stream;
++    // issue #445: the cell_pos COLUMN axis -- one column per DISTINCT SEQUENCE of the ubatch, because
++    // a unified KV cache holds every sequence of the batch in one stream.  n_col == 1 passes no
++    // q_col tensor at all (column 0, the pre-#445 form).
++    const int64_t n_col;
 +    const int     r;
 +    const int     k;
 +    const int     offset;
@@ -148678,6 +148939,7 @@ index b2cd823df..40eda8bab 100644
 +    ggml_tensor * blk_idx_t {};
 +    ggml_tensor * blk_tail_t {};
 +    ggml_tensor * blk_cells_t {};
++    ggml_tensor * q_col_t {};
 +
 +    std::string op_desc(ggml_tensor * t) override {
 +        GGML_UNUSED(t);
@@ -148686,7 +148948,8 @@ index b2cd823df..40eda8bab 100644
 +
 +    std::string vars() override {
 +        return VARS_TO_STR7(n_blocks, n_kv, n_tps, n_stream, r, k, offset) + ",derived_bias=" + std::to_string(derived_bias)
-+             + ",q=" + std::to_string(q_override) + ",neg=" + std::to_string(neg_every);
++             + ",q=" + std::to_string(q_override) + ",neg=" + std::to_string(neg_every)
++             + ",n_col=" + std::to_string(n_col);
 +    }
 +
 +    // derived_bias = false is the plain-decode form: the score already carries the per-block bias
@@ -148694,8 +148957,9 @@ index b2cd823df..40eda8bab 100644
 +    // visibility remains.  TODO #125: this is the combination that lets the block radix path run at
 +    // n_tokens == 1, and the CPU reference above is its oracle.
 +    test_indexer_topk_block(int64_t n_blocks = 2048, int64_t n_kv = 8192, int64_t n_tps = 1,
-+            int64_t n_stream = 1, int r = 4, int k = 512, int offset = 7, bool derived_bias = true)
-+        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), r(r), k(k), offset(offset),
++            int64_t n_stream = 1, int r = 4, int k = 512, int offset = 7, bool derived_bias = true,
++            int64_t n_col = 1)
++        : n_blocks(n_blocks), n_kv(n_kv), n_tps(n_tps), n_stream(n_stream), n_col(n_col), r(r), k(k), offset(offset),
 +          derived_bias(derived_bias) {}
 +
 +    double max_err() override { return 0.0; }
@@ -148704,8 +148968,11 @@ index b2cd823df..40eda8bab 100644
 +    ggml_tensor * build_graph(ggml_context * ctx) override {
 +        score_t     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, n_stream);
 +        cell_blk_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
-+        cell_pos_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
++        cell_pos_t  = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, n_kv, n_col, n_stream);
 +        q_pos_t     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tps, n_stream);
++        if (n_col > 1) {
++            q_col_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tps, n_stream);
++        }
 +        if (derived_bias) {
 +            blk_idx_t   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blocks, n_stream);
 +            blk_tail_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tps, n_stream);
@@ -148714,6 +148981,9 @@ index b2cd823df..40eda8bab 100644
 +
 +        out = ggml_indexer_top_k(ctx, score_t, cell_blk_t, nullptr, cell_pos_t, q_pos_t,
 +                blk_idx_t, blk_tail_t, blk_cells_t, k);
++        if (q_col_t != nullptr) {
++            ggml_indexer_top_k_set_vis_col(out, q_col_t);
++        }
 +        ggml_set_name(out, "out");
 +        return out;
 +    }
@@ -148740,9 +149010,26 @@ index b2cd823df..40eda8bab 100644
 +                }
 +                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
 +            } else if (t == cell_pos_t) {
++                // a column is a whole cell array: column k holds the positions of sequence k's cells
++                // and -1 for every cell that sequence does not own, so the columns of one cell must
++                // describe different owners (issue #445)
 +                std::vector<int32_t> data(ggml_nelements(t));
-+                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
-+                    data[i] = (int32_t) (i % n_kv);
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t k = 0; k < n_col; ++k) {
++                        for (int64_t c = 0; c < n_kv; ++c) {
++                            const bool own = n_col == 1 || ((c / 2) % n_col) == k;
++                            data[c + k*n_kv + s*n_kv*n_col] = own ? (int32_t) (c % n_kv) : -1;
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (t == q_col_t) {
++                // the token's own column; every token of a (tps, stream) row takes its row's
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t i = 0; i < n_tps; ++i) {
++                        data[i + s*n_tps] = (int32_t) ((i + s) % n_col);
++                    }
 +                }
 +                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
 +            } else if (t == q_pos_t) {
@@ -148787,7 +149074,7 @@ index b2cd823df..40eda8bab 100644
  enum MoeGatingFunc {
      GATING_FUNC_SOFTMAX,
      GATING_FUNC_SIGMOID,
-@@ -10471,8 +10872,12 @@ struct test_flash_attn_ext : public test_case {
+@@ -10471,8 +10902,12 @@ struct test_flash_attn_ext : public test_case {
      const int64_t mask_heads;
      const bool mask_padded;
  
@@ -148801,7 +149088,7 @@ index b2cd823df..40eda8bab 100644
      }
  
      double max_nmse_err() override {
-@@ -10489,9 +10894,13 @@ struct test_flash_attn_ext : public test_case {
+@@ -10489,9 +10924,13 @@ struct test_flash_attn_ext : public test_case {
      test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                          bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
                          ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3},
@@ -148817,7 +149104,7 @@ index b2cd823df..40eda8bab 100644
  
      ggml_tensor * build_graph(ggml_context * ctx) override {
          const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_K));
-@@ -10542,7 +10951,7 @@ struct test_flash_attn_ext : public test_case {
+@@ -10542,7 +10981,7 @@ struct test_flash_attn_ext : public test_case {
          ggml_set_name(v, "v");
  
          ggml_tensor * m = nullptr;
@@ -148826,7 +149113,7 @@ index b2cd823df..40eda8bab 100644
              m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, mask_padded ? GGML_PAD(nb, 32) : nb, mask_heads, nr23[1]);
              ggml_set_name(m, "m");
          }
-@@ -10555,6 +10964,18 @@ struct test_flash_attn_ext : public test_case {
+@@ -10555,6 +10994,18 @@ struct test_flash_attn_ext : public test_case {
  
          ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
          ggml_flash_attn_ext_set_sinks(out, s);
@@ -148845,7 +149132,7 @@ index b2cd823df..40eda8bab 100644
          ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
          ggml_prec_set_acc(out, prec);
          ggml_set_name(out, "out");
-@@ -10586,7 +11007,49 @@ struct test_flash_attn_ext : public test_case {
+@@ -10586,7 +11037,49 @@ struct test_flash_attn_ext : public test_case {
                      init_tensor_kq_mask_sparse(t, n_kv_max);
                  } else {
                      init_tensor_kq_mask(t);
@@ -148895,7 +149182,7 @@ index b2cd823df..40eda8bab 100644
              } else {
                  init_tensor_uniform(t);
              }
-@@ -10735,6 +11198,117 @@ struct test_flash_attn_ext_kv_rows : public test_case {
+@@ -10735,6 +11228,117 @@ struct test_flash_attn_ext_kv_rows : public test_case {
      }
  };
  
@@ -149013,7 +149300,7 @@ index b2cd823df..40eda8bab 100644
  // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
  struct test_flash_attn_ext_bias_indexed : public test_case {
      const int64_t hs;
-@@ -11770,7 +12344,11 @@ struct test_generic_op : public test_case {
+@@ -11770,7 +12374,11 @@ struct test_generic_op : public test_case {
          ggml_tensor * out = ggml_get_tensor(ctx, "out");
  
          std::random_device rd;
@@ -149026,7 +149313,7 @@ index b2cd823df..40eda8bab 100644
  
          for (size_t i = 0; i < sources.size() && i < GGML_MAX_SRC; i++) {
              ggml_tensor * t = out->src[i];
-@@ -12285,6 +12863,52 @@ static const ggml_type other_types[] = {
+@@ -12285,6 +12893,52 @@ static const ggml_type other_types[] = {
  // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
  static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      std::vector<std::unique_ptr<test_case>> test_cases;
@@ -149079,7 +149366,7 @@ index b2cd823df..40eda8bab 100644
      std::default_random_engine rng(0);
  
      // unary ops
-@@ -12579,6 +13203,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12579,6 +13233,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      // many rows of a wide table, as a per-layer embedding lookup does
      test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, 160, 100000, 32768, 1, 1, false));
@@ -149091,7 +149378,7 @@ index b2cd823df..40eda8bab 100644
      // past the fused dequant GEMM's column limit the reordered weight goes through the conversion kernels
      for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
          test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
-@@ -12606,6 +13235,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12606,6 +13265,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, n, 8, 5, 3, 2, false, true, 4));
      }
  
@@ -149108,7 +149395,7 @@ index b2cd823df..40eda8bab 100644
      test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 8, 2, 1, false));
      test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 70000, 4, 1, false)); // row count > CUDA grid-y limit (65535)
      for (ggml_type type : all_types) {
-@@ -12621,6 +13260,56 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12621,6 +13290,56 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
      test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_I64, { 512, 256, 1, 1 }, { 1, 1 }, 128, false));
      test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
@@ -149165,7 +149452,7 @@ index b2cd823df..40eda8bab 100644
      for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
          for (ggml_type type : all_types) {
              for (int b : {1, 7}) {
-@@ -13532,7 +14221,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13532,7 +14251,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -149174,7 +149461,7 @@ index b2cd823df..40eda8bab 100644
          test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
          test_cases.emplace_back(new test_rms_norm_mul_rope({ 128, 4, 3, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
          for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
-@@ -13946,6 +14635,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13946,6 +14665,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 128, false, 8192, 1, 5120)); // Llama-4-Maverick-17B-128E-PAB-Q8_0
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 5120, {128, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
@@ -149188,7 +149475,7 @@ index b2cd823df..40eda8bab 100644
  #endif
  
      for (ggml_type type_a : all_types) {
-@@ -13972,6 +14668,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13972,6 +14698,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -149208,7 +149495,7 @@ index b2cd823df..40eda8bab 100644
      // The SYCL backend picks between one and two output rows per subgroup by row count when there
      // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
      // sides of that boundary, including an odd row count above it for the row-pair tail.
-@@ -14523,7 +15232,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14523,7 +15262,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
  
@@ -149221,7 +149508,7 @@ index b2cd823df..40eda8bab 100644
      for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
          for (int n : {9, 16, 33, 64}) {
              test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
-@@ -14534,6 +15247,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14534,6 +15277,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 1025, 10, false, 64, 33, 256, 0, true));
          test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 2050, 10, true, 64, 33, 256));
      }
@@ -149229,7 +149516,7 @@ index b2cd823df..40eda8bab 100644
  
      for (ggml_type type_a : all_types) {
          test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
-@@ -14615,7 +15329,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14615,7 +15359,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
  
      for (int bs : {1, 4, 512}) {
@@ -149238,7 +149525,7 @@ index b2cd823df..40eda8bab 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  // test with mul after (ffn_moe_weighted)
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1, true));
-@@ -15016,6 +15730,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15016,6 +15760,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2049, 2, 1, 3}, order));
          test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2, 8, 8192, 1}, order)); // bailingmoe2 (group selection)
          test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2048, 512, 1, 1}, order)); // test CUDA dispatching to radix sort for nrows > = 1 in graph mode
@@ -149249,7 +149536,7 @@ index b2cd823df..40eda8bab 100644
      }
  
      for (int n = 1; n < 5; ++n) {
-@@ -15082,6 +15800,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15082,6 +15830,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_topk_qsa(256,  2048,  4, 2, 2000));
      test_cases.emplace_back(new test_topk_qsa(64,   256,   2, 1, 200));  // small k: unfused fallback
  
@@ -149258,6 +149545,11 @@ index b2cd823df..40eda8bab 100644
 +    test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 512));  // offset cells, one sequence
 +    test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 2, 2, 4, 512, 3));    // two streams (unified KV)
 +    test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 7, false)); // plain decode: null blk_idx/blk_tail
++    // issue #445: one cell_pos COLUMN per distinct sequence of the ubatch, and the token's own column.
++    // Two columns in one stream is the shape a `--kv-unified` multi-slot batch takes, and 2 sequences
++    // x 2 tokens is a 4-token batch whose tokens sit in 2 different columns of the same cell array.
++    test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 2, 1, 4, 512, 0, true, 2));
++    test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 2, 1, 4, 512, 0, false, 3));
 +    // (r302, PR #320) the regular-layout fast path: the cases above are the shapes a regular cache
 +    // reaches, and only the first one is a regular layout (the rest decline).  These are the rest of
 +    // the fast path's reachable state: partial visibility, a partial tail block, a trimmed cell range
@@ -149278,7 +149570,7 @@ index b2cd823df..40eda8bab 100644
  
      // exhaustive top_k tests
      //for (int i = 1; i < 9999; ++i) {
-@@ -15331,8 +16071,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15331,8 +16106,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -149289,7 +149581,7 @@ index b2cd823df..40eda8bab 100644
              if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
              if (hsk ==  96 && (hsv !=  64 && hsv !=  96)) continue; // MiniCPM3
              if (hsk == 192 && (hsv != 128 && hsv != 192)) continue;
-@@ -15344,7 +16084,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15344,7 +16119,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                      for (float max_bias : { 0.0f, 8.0f }) {
                          if (!mask && max_bias > 0.0f) continue;
                          for (float logit_softcap : {0.0f, 10.0f}) {
@@ -149299,7 +149591,7 @@ index b2cd823df..40eda8bab 100644
                              for (int nh : { 1, 4 }) {
                                  if (nh == 1 && hsk != 320 && hsk != 576) continue;
                                  for (int nr3 : { 1, 3, }) {
-@@ -15363,7 +16104,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15363,7 +16139,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                  for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_BF16, GGML_PREC_UNDEFINED}) {
                                                      if (hsk != 128 && prec != GGML_PREC_F32) continue;
                                                      for (ggml_type type_KV : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL}) {
@@ -149310,7 +149602,7 @@ index b2cd823df..40eda8bab 100644
                                                          // DeepSeek MLA: the V cache is a sub-view of the K cache
                                                          const bool v_is_view_of_k = hsk == 576;
                                                          test_cases.emplace_back(new test_flash_attn_ext(
-@@ -15387,6 +16130,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15387,6 +16165,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -149331,7 +149623,7 @@ index b2cd823df..40eda8bab 100644
      // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
      test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-@@ -15422,6 +16179,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15422,6 +16214,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -149364,7 +149656,7 @@ index b2cd823df..40eda8bab 100644
      test_cases.emplace_back(new test_flash_attn_ext( 96,  64, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(128,  96, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
-@@ -15536,9 +16319,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15536,9 +16354,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
      test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
  
@@ -149391,7 +149683,7 @@ index b2cd823df..40eda8bab 100644
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   512));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
-@@ -15640,11 +16440,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15640,11 +16475,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 80, {4, 1}, 512, 8, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // Folded CM2 rows: large GQA groups, padded masks, permuted Q, and padded head dimensions.
@@ -149411,7 +149703,7 @@ index b2cd823df..40eda8bab 100644
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 3, 1},  512,  32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // GQA with more query tokens than tile rows still uses split_k; one KV head so devices with few cores split too
-@@ -15667,6 +16470,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15667,6 +16505,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 8, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
  
@@ -149465,7 +149757,7 @@ index b2cd823df..40eda8bab 100644
      // FLASH_ATTN_EXT MMA, swizzled K/V tiles, power-of-two stride: nbatch_K2 = 32, 64, 128, 256.
      test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, 4096,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 4096,  8, true,  true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-@@ -15884,6 +16734,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15884,6 +16769,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                      test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                      test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({384, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
@@ -149473,7 +149765,7 @@ index b2cd823df..40eda8bab 100644
                      // rows at and just past the limit where one block still covers all rows
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 4, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
-@@ -15949,6 +16800,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15949,6 +16835,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));
@@ -149495,7 +149787,7 @@ index b2cd823df..40eda8bab 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1, 1, true));
-@@ -15978,8 +16844,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15978,8 +16879,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  64, 1, 1, false, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  65, 2, 2, true,  true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 257, 1, 1, false, true));
@@ -149506,7 +149798,7 @@ index b2cd823df..40eda8bab 100644
  
      // MMA-eligible GDN shapes: whole heads, value slices, tails, and the HIP prefill threshold.
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   65, 1, 1));
-@@ -16000,45 +16866,74 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16000,45 +16901,74 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  512, 2, 2));
  
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 257, 2, 2, true));
@@ -149603,7 +149895,7 @@ index b2cd823df..40eda8bab 100644
  
  #if 0
      // these tests are disabled to save execution time, sbut they can be handy for debugging
-@@ -16049,6 +16944,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16049,6 +16979,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_falcon(2));
  #endif
  
@@ -149638,7 +149930,7 @@ index b2cd823df..40eda8bab 100644
      // lightning_indexer
      for (int kv : { 256 }) {
          for (int bs : { 1, 512 }) {
-@@ -16068,6 +16991,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16068,6 +17026,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -149656,7 +149948,7 @@ index b2cd823df..40eda8bab 100644
      return test_cases;
  }
  #ifdef _MSC_VER
-@@ -16122,6 +17056,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16122,6 +17091,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      // Qwen3.8-Flash-Next pooled indexer prefill.
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
@@ -149690,7 +149982,7 @@ index b2cd823df..40eda8bab 100644
      // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
      // note: same bytes either way, so a backend that indexes them differently shows it here
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
-@@ -16212,6 +17173,48 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16212,6 +17208,48 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_leaky_relu(GGML_TYPE_F32, { 17408, n_tokens, 1, 1 }, 0.1f));
      }
  
@@ -149739,7 +150031,7 @@ index b2cd823df..40eda8bab 100644
      // Conv2d: K=CRS=NPQ=4096 matmul performance
      uint32_t                        iwh_idx  = 0;
      uint32_t                        kwh_idx  = 1;
-@@ -16455,6 +17458,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16455,6 +17493,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -149770,7 +150062,7 @@ index b2cd823df..40eda8bab 100644
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
-@@ -16462,8 +17489,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16462,8 +17524,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
  
      // qwen3-30b-a3b
@@ -149781,7 +150073,7 @@ index b2cd823df..40eda8bab 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 128, 8, false, 768, bs, 2048));
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1));
-@@ -16471,8 +17498,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16471,8 +17533,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -149792,7 +150084,7 @@ index b2cd823df..40eda8bab 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 1792, bs, 2048));
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 32, 4, false, 1792, bs, 2048, 1));
-@@ -16536,6 +17563,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16536,6 +17598,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
  
@@ -149810,7 +150102,7 @@ index b2cd823df..40eda8bab 100644
      // sparse decode at long context
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
-@@ -16611,10 +17649,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16611,10 +17684,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
  
      // Padded masks also exercise mask-opt with folded CM2 rows.
      for (int hs : {128, 256}) {
@@ -149825,7 +150117,7 @@ index b2cd823df..40eda8bab 100644
      }
  
      for (int col : {8192, 16384, 32768, 65536, 131072, 262144, 524288}) {
-@@ -16809,6 +17847,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16809,6 +17882,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 512, 1));  // 4h PP-512
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
@@ -149841,7 +150133,7 @@ index b2cd823df..40eda8bab 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1, 1, false, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 1, false, true));
-@@ -16829,6 +17876,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16829,6 +17911,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
  
@@ -151378,6 +151670,276 @@ index 000000000..11ef9f8c4
 +    assert(!throws_on_load(ctx, "[m]\nversion = 1\nversion = 2\n"));   // version is skipped
 +
 +    printf("test-preset: ok\n");
++    return 0;
++}
+diff --git a/tests/test-qsa-multiseq-purity.cpp b/tests/test-qsa-multiseq-purity.cpp
+new file mode 100644
+index 000000000..87e26579e
+--- /dev/null
++++ b/tests/test-qsa-multiseq-purity.cpp
+@@ -0,0 +1,264 @@
++// QSA derived-visibility multi-sequence purity probe (issue #445).
++//
++// The QSA sparse attention can derive a cell's visibility from two compact keys instead of reading the
++// packed kq mask: a cell carries `cell_vis[cell]` and a query token carries `q_vis[token]`, and the cell is
++// visible iff `0 <= cell_vis[cell] <= q_vis[token]` (the mask's own predicate, without its causal clause).
++// The two forms are a DROP-IN EQUIVALENCE: the mask holds exactly 0.0h for a visible cell and -INFINITY for
++// an invisible one, and the derived form adds the same two constants, so the reference build reads the same
++// logits with either form.
++//
++// With a UNIFIED KV cache (`--kv-unified`, the server's multi-slot default) one stream carries every
++// sequence of the ubatch, and `--kv-unified`'s split concatenates each sequence's tokens into one ubatch.
++// The derived form is produced per STREAM, so the pre-#445 producer filled one `cell_vis` row from the
++// ubatch's FIRST token's sequence: every other sequence's cells were dropped (`-1`) and the first
++// sequence's cells became visible to all of them.  A query token then read another sequence's context.
++//
++// This probe is the oracle, because a text check undercounts: the wrong cells have to change an answer for
++// a text arm to see it, and a short generation usually does not depend on the far context it lost.  The
++// probe decodes S sequences, W teacher-forced tokens each, as ONE batch (the shape that reaches the
++// derived path: `n_tokens > QSA_DECODE_BAND`) and prints a hash of every row's logits.  Run it twice, with
++// `GGML_QSA_DERIVED_VIS=1` (the default, derived) and `=0` (the uploaded mask, the reference), and the
++// hashes must be IDENTICAL.  Pre-#445 they are not: the derived arm's rows carry another sequence's
++// context.
++//
++// The arms are two processes because the switch is read once per process (a static), so the runner
++// (`scripts/gate-qsa-multiseq-purity.sh`) diffs them.  This tool also prints the derived path's own census
++// line, so a passing run cannot be vacuous (a batch that took the dense masked arm would read the same
++// hashes in both arms and prove nothing).
++//
++// Usage:
++//   test-qsa-multiseq-purity model.gguf text.txt [S=4] [W=4] [P=2048]
++//
++//   S  sequences in the joint ubatch (default 4 -- a 4-slot server)
++//   W  teacher-forced tokens per sequence (default 4 -- an MTP-3 verify; S*W > 8 is what reaches the
++//      sparse derived path on every arch)
++//   P  prefix tokens per sequence (default 2048 -- the sparse arm needs `n_kv > indexer_top_k + r - 1`)
++//
++// Env: KV=f16|bf16|q8_0|q4_0 (default q8_0, the reporter's cache), UB (n_ubatch, default 512),
++//      NGL (default 99), ALONE=1 to also decode every sequence on its own and print those hashes
++//      (diagnostic only: a narrower batch legitimately differs in the last bits, so that arm is printed
++//      and never compared), SHARE=1 to prefill sequence 0 only and `llama_memory_seq_cp` it to every
++//      other sequence, so every cell carries ALL of the batch's sequences (the case a per-cell key
++//      cannot separate and only a per-sequence column can).
++//
++// Exit: 0 the joint batch ran and printed its rows; 1 a setup/decode failure.  The comparison between the
++// two arms is the runner's job.
++
++#include "llama.h"
++#include "ggml-backend.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static uint64_t fnv1a(const void * p, size_t n) {
++    const uint8_t * b = (const uint8_t *) p;
++    uint64_t h = 1469598103934665603ULL;
++    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
++    return h;
++}
++
++static ggml_type kv_from_env() {
++    const char * s = getenv("KV");
++    if (!s || !strcmp(s, "f16"))    return GGML_TYPE_F16;
++    if (!strcmp(s, "bf16"))        return GGML_TYPE_BF16;
++    if (!strcmp(s, "q8_0"))        return GGML_TYPE_Q8_0;
++    if (!strcmp(s, "q4_0"))        return GGML_TYPE_Q4_0;
++    fprintf(stderr, "unknown KV=%s\n", s);
++    exit(1);
++}
++
++typedef void (*llama_log_cb)(ggml_log_level, const char *, void *);
++
++// keep the log parseable but capture the derived path's census (the run must not be vacuous)
++static bool g_saw_derived_census    = false;
++static bool g_saw_derived_multiseq  = false;
++static void probe_log(ggml_log_level level, const char * text, void * /*user*/) {
++    if (text == nullptr) {
++        return;
++    }
++    if (getenv("LOG") != nullptr) {   // debug: pass the loader/context log through
++        fputs(text, stderr);
++    }
++    if (strstr(text, "qsa derived visibility") != nullptr) {
++        g_saw_derived_census = true;
++        if (strstr(text, "columns 1,") == nullptr) {
++            g_saw_derived_multiseq = true;
++        }
++    }
++    if (level >= GGML_LOG_LEVEL_ERROR) {
++        fputs(text, stderr);
++    }
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 3) {
++        fprintf(stderr, "usage: %s model.gguf text.txt [S=4] [W=4] [P=2048]\n", argv[0]);
++        return 1;
++    }
++    const char * model_path = argv[1];
++    const char * text_path  = argv[2];
++    const int S = argc > 3 ? atoi(argv[3]) : 4;
++    const int W = argc > 4 ? atoi(argv[4]) : 4;
++    const int P = argc > 5 ? atoi(argv[5]) : 2048;
++
++    llama_log_set(probe_log, nullptr);
++    ggml_backend_load_all();
++    llama_backend_init();
++
++    llama_model_params mp = llama_model_default_params();
++    mp.n_gpu_layers = getenv("NGL") ? atoi(getenv("NGL")) : 99;
++
++    llama_model * model = llama_model_load_from_file(model_path, mp);
++    if (!model) { fprintf(stderr, "model load failed\n"); return 1; }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++
++    std::string text;
++    { FILE * f = fopen(text_path, "rb"); if (!f) { perror("text"); return 1; }
++      char buf[65536]; size_t r; while ((r = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, r); fclose(f); }
++
++    const int n_needed = -llama_tokenize(vocab, text.data(), (int) text.size(), nullptr, 0, false, true);
++    std::vector<llama_token> toks((size_t) (n_needed > 0 ? n_needed : 1) + 8);
++    const int n = llama_tokenize(vocab, text.data(), (int) text.size(), toks.data(), (int) toks.size(), false, true);
++    if (n < 0) { fprintf(stderr, "tokenize failed (need %d)\n", -n); return 1; }
++    if (n < (int64_t) S*(P + W) + 8) {
++        fprintf(stderr, "text too short: %d tokens, need %d (S=%d P=%d W=%d)\n", n, S*(P + W) + 8, S, P, W);
++        return 1;
++    }
++
++    // n_ctx must cover S*(P+W) and must be deeper than the indexer selection width
++    // (indexer_top_k + ratio - 1), or the arm below the width stores keys and attends densely.
++    const uint32_t n_ctx = (uint32_t) (S*(P + W) + 256);
++    const ggml_type kv_type = kv_from_env();
++
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx        = n_ctx;
++    cp.n_batch      = (uint32_t) (P > 512 ? P : 512);
++    cp.n_ubatch     = getenv("UB") ? (uint32_t) atoi(getenv("UB")) : 512;
++    cp.n_seq_max    = (uint32_t) S;
++    cp.kv_unified   = true;                       // the shape that puts every sequence in one stream
++    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++    cp.type_k       = kv_type;
++    cp.type_v       = kv_type;
++    cp.no_perf      = true;
++
++    llama_context * ctx = llama_init_from_model(model, cp);
++    if (!ctx) { fprintf(stderr, "context init failed\n"); return 1; }
++
++    printf("S=%d W=%d P=%d n_ctx=%u ubatch=%u KV=%s derived_vis=%s\n",
++           S, W, P, n_ctx, cp.n_ubatch, ggml_type_name(kv_type),
++           getenv("GGML_QSA_DERIVED_VIS") ? getenv("GGML_QSA_DERIVED_VIS") : "unset(1)");
++
++    // every sequence prefills its OWN region of the corpus, one batch per sequence: a single-sequence
++    // batch never reaches the multi-sequence defect, so the prefill cannot mask it
++    const bool share = getenv("SHARE") != nullptr && atoi(getenv("SHARE")) != 0;
++    llama_batch_ext * b = llama_batch_ext_init(ctx);
++    const int n_prefill_seqs = share ? 1 : S;
++    for (int s = 0; s < n_prefill_seqs; ++s) {
++        for (int i = 0; i < P; ++i) {
++            const int32_t idx = llama_batch_ext_add_token(b, s, toks[(size_t) s*P + i]);
++            const llama_pos pos = i;
++            llama_batch_ext_set_pos(b, idx, &pos);
++        }
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) != 0) {
++            fprintf(stderr, "prefill decode failed (seq %d)\n", s);
++            return 1;
++        }
++        llama_batch_ext_clear(b);
++    }
++    if (share) {
++        // one shared prefix: every cell now belongs to ALL of the batch's sequences, so which cells a
++        // token may read cannot be expressed by one key per cell -- it needs the per-sequence column
++        llama_memory_t mem = llama_get_memory(ctx);
++        for (int s = 1; s < S; ++s) {
++            llama_memory_seq_cp(mem, 0, s, -1, -1);
++        }
++        printf("share=1 (sequence 0's cells copied to sequences 1..%d)\n", S - 1);
++    }
++
++    // the joint batch: W teacher-forced tokens of every sequence in ONE ubatch (unified split), which is
++    // the shape that reaches the derived visibility with more than one sequence in the stream
++    for (int s = 0; s < S; ++s) {
++        for (int j = 0; j < W; ++j) {
++            const int32_t idx = llama_batch_ext_add_token(b, s, toks[(size_t) s*P + P + j]);
++            const llama_pos pos = P + j;
++            llama_batch_ext_set_pos(b, idx, &pos);
++            llama_batch_ext_set_output_logits(b, idx, true);
++        }
++    }
++    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) != 0) {
++        fprintf(stderr, "joint decode failed\n");
++        return 1;
++    }
++
++    // DUMP=<path>: write the joint batch's logits row-major (S*W rows x n_vocab float32) so two arms
++    // can be compared numerically, not only by hash.  The hash is the exact oracle; the dump is for
++    // the case where the two arms legitimately regroup the attention cells (the packed-block WMMA
++    // prefill drops invisible cells from its union, so the same values arrive in a different order).
++    FILE * dump = nullptr;
++    if (const char * dp = getenv("DUMP")) {
++        dump = fopen(dp, "wb");
++        if (!dump) { perror(dp); return 1; }
++    }
++
++    uint64_t all = 1469598103934665603ULL;
++    for (int s = 0; s < S; ++s) {
++        for (int j = 0; j < W; ++j) {
++            const int row = s*W + j;
++            const float * l = llama_get_logits_ith(ctx, row);
++            if (!l) { fprintf(stderr, "no logits for row %d\n", row); return 1; }
++
++            int top = 0;
++            for (int i = 1; i < n_vocab; ++i) {
++                if (l[i] > l[top]) { top = i; }
++            }
++            const uint64_t h = fnv1a(l, (size_t) n_vocab * sizeof(float));
++            if (dump) { fwrite(l, sizeof(float), (size_t) n_vocab, dump); }
++            all ^= h;
++            printf("row=%2d seq=%d tok=%d pos=%d top1=%d hash=%016llx\n",
++                   row, s, j, P + j, top, (unsigned long long) h);
++        }
++    }
++    if (dump) { fclose(dump); }
++    printf("joint_rows=%d joint_hash=%016llx\n", S*W, (unsigned long long) all);
++    printf("census derived_vis=%d multiseq=%d\n", g_saw_derived_census ? 1 : 0, g_saw_derived_multiseq ? 1 : 0);
++
++    llama_batch_ext_free(b);
++
++    if (getenv("ALONE") != nullptr && atoi(getenv("ALONE")) != 0) {
++        // diagnostic: the same W tokens per sequence, but one sequence per batch.  A narrower batch is a
++        // different kernel selection, so this is a reference to LOOK at, never to compare bit for bit.
++        for (int s = 0; s < S; ++s) {
++            llama_batch_ext * ba = llama_batch_ext_init(ctx);
++            for (int j = 0; j < W; ++j) {
++                const int32_t idx = llama_batch_ext_add_token(ba, s, toks[(size_t) s*P + P + j]);
++                const llama_pos pos = P + j;
++                llama_batch_ext_set_pos(ba, idx, &pos);
++                llama_batch_ext_set_output_logits(ba, idx, true);
++            }
++            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, ba) != 0) {
++                fprintf(stderr, "alone decode failed (seq %d)\n", s);
++                return 1;
++            }
++            for (int j = 0; j < W; ++j) {
++                const float * l = llama_get_logits_ith(ctx, j);
++                int top = 0;
++                for (int i = 1; i < n_vocab; ++i) {
++                    if (l[i] > l[top]) { top = i; }
++                }
++                printf("alone seq=%d tok=%d top1=%d hash=%016llx\n",
++                       s, j, top, (unsigned long long) fnv1a(l, (size_t) n_vocab * sizeof(float)));
++            }
++            llama_batch_ext_free(ba);
++        }
++    }
++
++    llama_free(ctx);
++    llama_model_free(model);
 +    return 0;
 +}
 diff --git a/tests/test-recurrent-state-depth.cpp b/tests/test-recurrent-state-depth.cpp

@@ -3352,3 +3352,44 @@ is the narrative; the rules are these.
    kept every masked GQA case off the MMA kernel at those heads; with the `DVp` fix a probe that lifts the exclusion reads
    MMA_F16 and passes (3/3, gfx1100) where the pre-fix build cannot.  Lifting it is a DISPATCH decision (it moves masked
    prefill from TILE to WMMA), measured separately -- not a rider on a repair.
+
+## r451 (2026-12-07, issue #445 CLOSED) — a KV "stream" is not a SEQUENCE: a per-stream derived visibility leaks between sequences on a unified cache, and the column axis (not a per-cell key) is what makes a shared cell expressible
+
+1. **The fact.**  With `--kv-unified` every sequence of a ubatch lives in ONE KV stream, and the ubatch split
+   concatenates each sequence's tokens into it.  Any per-STREAM state that answers "which cells may this token
+   read" therefore answers that question for the ubatch's FIRST token's sequence only: `cell_vis` did exactly that
+   (`seq_vis = ubatch->seq_id[s*n_tps][0]`), so every other sequence had its own cells marked foreign and the first
+   sequence's cells made visible to it.  Measured on the pre-fix r450 tree, 4 sequences x 4 tokens in one batch:
+   12 of 16 logits rows differ from the uploaded-mask arm and 4 top-1 tokens move, with **sequence 0's rows pure**.
+   Reachability is the BATCH WIDTH, not the draft: `qsa_dense_decode_until` is unbounded on gfx1201, so plain
+   decode/verify stays on the mask below `QSA_DECODE_BAND` (8 tokens) and anything wider -- 9+ busy slots decoding
+   together, an MTP-3 verify of 4 slots, a multi-sequence prefill chunk -- takes the derived path (issue #445,
+   @overdoingism on gfx1201, @mrkucuk on gfx1100 with the S x W logits table: 10x1 KL 7.4, 16x1 10.2, 2x512 1.4,
+   sequence 0 at noise in every shape).
+2. **The rule.**  Per-cell derived state needs a per-SEQUENCE column (`cell_vis` `[n_kv, n_col, n_stream]` with
+   `n_col` = the ubatch's distinct sequences, plus the token's column), because which cells a token may read is a
+   property of its sequence and not of its stream.  A per-cell KEY cannot express it: a cell that two of the
+   batch's sequences SHARE (a `llama_memory_seq_cp` prefix, i.e. a server's prompt reuse) must be visible to both,
+   and one integer cannot be inside two different tokens' visible ranges at once.  The stride trick block 05's
+   multi-sequence derived mask uses (`KQ_DERIVED_SEQ_STRIDE`) is therefore correct only under its own
+   "no cell carries two of the batch's sequences" precondition, which a prompt-sharing server does not satisfy --
+   a column has no such precondition.
+3. **The shape rule.**  `n_col == 1` must keep the pre-fix layout, indexing and fast paths exactly: it is the
+   single-sequence case, it is what every existing gate measures, and it is what makes the fix verifiable by
+   "nothing else moved" (the Flash-Next 1x512 prefill hash `1af13e19e944870a` is identical on the r450 and the
+   r451 builds, and the canonical Qwen4 prefill-logit point reads 0.000000 against an r450-recorded base).
+4. **The oracle.**  Text undercounts this class -- a lost or gained far-context cell only moves an answer that
+   leans on it (the reporters' own text arms read 0/30 and 0/12 on shapes whose logits were wrong).  The gate is
+   the LOGITS equality of the derived arm against the uploaded mask (`GGML_QSA_DERIVED_VIS=0`), which is the arm
+   the reports cleared the bug with, plus a census proving the derived form served a multi-column batch
+   (`scripts/gate-qsa-multiseq-purity.sh`, `tests/test-qsa-multiseq-purity.cpp`).
+5. **The sibling defect the same probe found.**  `qsa3_attn_kernel` applied the kq mask at its BASE instead of at
+   the query's own row (the launcher's `m1`, the row stride, was carried and never used), so a packed-block prefill
+   chunk gave every query query 0's visibility -- 0.33 mean KLD against the derived arm on Flash-Next, while the
+   derived arm agreed with the VEC kernel's mask arm at 0.0013.  The mask arm of a kernel whose derived arm is the
+   default is unreachable by every text gate, so it can only be found by an A/B of the two forms of the same
+   quantity: a derived/mask pair is a permanent instrument, not a one-off check.
+6. **The classification.**  `GGML_QSA_DERIVED_VIS` stays a kill switch (DIAGNOSTIC): the derived form is ON by
+   default and the mask arm is the reference, so both must read the same numbers -- and after this fix the mask
+   arm is also the fallback for a coupled-token batch, which is why a broken mask arm is a correctness bug and not
+   a diagnostic one.

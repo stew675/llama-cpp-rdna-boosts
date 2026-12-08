@@ -1413,6 +1413,26 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     Record: `WORKLOG.md` 261206.004, `INVARIANTS.md` r441, `DIAGNOSTIC.md` §45, `patches/README.md` blocks
     `0010`/`0011`/`0012`/`0016`.
 
+58. **A derived form of the attention mask is only as good as its SEQUENCE axis: a per-stream one leaks between
+    sequences on a unified cache, and a LOGITS A/B against the uploaded mask is the only gate that sees it**
+    (r451, issue #445, block `0012`) -- `scripts/gate-qsa-multiseq-purity.sh` with
+    `tests/test-qsa-multiseq-purity.cpp`.  The class: qwen4exp's QSA sparse attention derives a cell's visibility
+    from `cell_vis`/`q_vis` instead of reading the packed kq mask, and with `--kv-unified` a ubatch's sequences
+    share ONE stream, so the per-stream keys gave every token the FIRST sequence's cells -- text arms undercount it
+    (a lost far-context cell only moves an answer that leans on it; the reporters' text arms read 0/30 and 0/12 on
+    shapes whose logits were wrong), so the arm is the derived form against the uploaded mask
+    (`GGML_QSA_DERIVED_VIS=0`, the arm both reports cleared the bug with) on a multi-sequence batch: S sequences
+    prefilled separately, then S x W teacher-forced tokens decoded as ONE batch, every row's logits hashed, and
+    the requirement is bit-identity, not a tolerance.  The derived arm's census (`qsa derived visibility: columns
+    N, ...`, `-lv 4`) is the non-vacuity check: a batch that fell back to the mask would read the same hashes
+    twice and prove nothing.  Owed by any change to the derived keys, the per-cell/key column axis, the top-k's
+    derived-visibility path or the sparse FA's visibility predicate -- and, because the mask arm is the
+    reference AND the coupled-token fallback, by any change to a `FLASH_ATTN_QSA` kernel's mask application.
+    The op-level companions are `test-backend-ops -o INDEXER_TOPK` (its `test_indexer_topk_block` carries the
+    multi-column cases) and `-o FLASH_ATTN_QSA`; `gate-prefill-logits.sh` must read 0.000000 / 100.000 % on a
+    single-sequence point, which is what says nothing else moved.
+    Record: `WORKLOG.md` 261207.021, `INVARIANTS.md` r451, `patches/README.md` block `0012`.
+
 ## Release cycle: order, concurrency and cost
 
 The release ladder is one pass of the gates above on **one** tree.  Three rules keep it from growing into the
