@@ -23,8 +23,17 @@ tag's *Release patch set* and *Validate delivery set*, and `main`'s set run).  `
 re-cut the personal fork's `rdna-boosts` from `8e821c729` and pushed it:
 `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
 `fee2fabe476d3f9581f1944d48036ee211d9ab3a` = `release.json.tip`, tree `6f232c57` matching.  The container images are
-the worker watcher's step and are **owed** the `build-containers.sh --verify-only` read once it reports (the first
-read: 4/6 present, both `-v18-8e821c729-r454` tags `MISSING`, every moving tag still on r453's digest).
+the worker watcher's step and are **owed**: three `build-containers.sh --verify-only` reads all report 4/6 with both
+`-v18-8e821c729-r454` tags `MISSING` and every moving tag (`full-rocm-10.2`, `rocm-10.2`, `latest`) still carrying
+r453's digest `b8560667`, and `radiance` shows **no watcher running** and its delivery checkout dated before the r454
+tag.  So nothing published this release's images yet, and the honest state is "the tag is pushed, the images are
+not".  The command that publishes them, from the tag (never from the worker's copy, `CONTAINERS.md`):
+
+    ssh radiance 'cd ~/llama-cpp-rdna-boosts && git fetch --tags -q && git checkout -q v18-8e821c729-r454 \
+        && nohup ./scripts/build-containers.sh --push --prune > /tmp/containers-r454.log 2>&1 &'
+
+then, when it reports, re-read `--verify-only` until all six tags resolve.  This is the issue-#364 shape the
+verify-only read exists for: an absent image is not visible in any exit status, only in this read.
 
 **The re-cut path, and why `recut-chain.py` was NOT used (measured, so it is not re-litigated).**  Folding the fix
 into an existing block has two routes and this session ran both.  `scripts/recut-chain.py --temp-owner` produced a
