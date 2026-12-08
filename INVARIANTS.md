@@ -3505,5 +3505,15 @@ an exposed defect, not a regression of the fix.  **Rule:** do not read "mixed te
 box -- the r453 claims are gfx1201 + gfx1036, arm 8's claims are its own box, and the reporter's gfx1100 +
 discrete-V620 shape is still unproven until it is run.
 
-Record: `WORKLOG.md` 261207.026/028; `gate-arch-variants.sh` arm 8; `patches/README.md` block `0001` (r453);
-`TODO` #455.
+**5. "Correct" is not "usable": a cross-library split runs the GENERIC all-reduce, and it measured 16x.**  The
+reporter's own r453 vs pre-r401 comparison on the same three devices and the same command: pp2048 90.99 against
+1493.51 t/s, tg256 17.82 against 31.00.  The fat library ran the split's all-reduce through the comm layer; the
+per-arch split cannot (see item 1), so it takes `allreduce_fallback()`: per-device FILL/ADD nodes plus host-staged
+cross-library copies, twice per layer on `hidden x ubatch` tensors.  **Rule:** a mixed-architecture pair's
+practical configuration is `-sm layer` (no comm layer at all); a mixed tensor split must be described as correct
+and slow, never as supported for throughput.  The design that would close it is `TODO` #456: the comm layer over
+PHYSICAL device ids (public device props) with raw HIP streams, and the Meta backend bracketing the collective
+with a per-device synchronise instead of touching a foreign context.
+
+Record: `WORKLOG.md` 261207.026/028/029; `gate-arch-variants.sh` arm 8; `patches/README.md` block `0001` (r453);
+`TODO` #455, #456.

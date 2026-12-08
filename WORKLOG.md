@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.029 (r453, issue #453 follow-up) -- correct is not the same as usable: the mixed tensor split loses 16x on the generic all-reduce, and `-sm layer` is the stopgap
+
+**The reporter's numbers (r453 image, his own box).**  `-sm tensor -ts 1/2/2` over a V620 + 2x 7900 XTX, 27B Q8_0:
+**pp2048 90.99 / tg256 17.82**, against the pre-r401 ROCm 10.1 image's **1493.51 / 31.00** for the same command.
+So r453 removed the abort and exposed the cost that the fat library had been hiding: the split's all-reduce.
+
+**Attribution (mechanism plus his numbers; not re-measured here).**  Before r401 one library served every device,
+so the split used the comm layer (RCCL / the `ce` pipeline, which is what his `GGML_CUDA_ALLREDUCE=ce` selects).
+r453 correctly refuses to build a comm domain across two libraries and falls back to `allreduce_fallback()`: per-
+device FILL/ADD graph nodes plus host-staged cross-library copies, several of them per layer, on tensors that are
+`hidden x ubatch x 4 B` -- twice per layer at `-ub 2048`.  It is the same regression the issue reported, in its
+performance half.
+
+**What was said to him, and what is recorded.**  `-sm layer` (with `-ts` for a proportional layer share) needs no
+comm layer, so a mixed pair loses nothing to the library split and runs each device's layers at that device's
+rate; it gives up tensor-level load balance.  He was asked for his `-sm layer` numbers to sit beside the
+tensor-split ones.  The real fix is `TODO` #456: a comm layer over PHYSICAL device ids (resolved through the public
+device props, the PCI bus id) with raw HIP streams, and the Meta backend bracketing the collective with
+`ggml_backend_synchronize` on every simple backend -- it can reach them, and it must, because a foreign backend
+context is exactly what r453 stopped crossing libraries with.  No code changed in this entry: `TODO` #455 (the
+gfx1100 + iGPU split fault) and #456 (this cost) are the two open items, and neither is a patch artifact.
+
 ## 261207.028 (r453) -- the second mixed-arch box (fingon, gfx1100 + gfx1036): the reported defect is gone, and a DIFFERENT split fault is exposed there and is open as `TODO` #455
 
 **Setup.**  Builds from the r453 release tree: a `GGML_BACKEND_DL` build for gfx1100 plus a gfx1036 variant
