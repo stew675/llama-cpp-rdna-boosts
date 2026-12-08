@@ -50,6 +50,8 @@ launch) rather than by text -- a 16-bit negative-control build answers the same 
 in `INVARIANTS.md` r456 item 3.  The prefill pool reads 0.0040 (f16) / 0.0055 (bf16) / 0.0061 (q8_0) against its own
 chain, so it is opt-in and the shipped default reads **-0.000000 / 99.995-100.000 %**.
 
+**The contributor was told and asked to review our corrections** (PR #457 comment, https://github.com/stew675/llama-cpp-rdna-boosts/pull/457#issuecomment-7522236641): the credit above, the reproduction of all five items on this box, the three changes with their numbers, and an explicit invitation to review the opt-in flip and the op cases -- the PR was left **open** for that review rather than closed on their behalf, and the two remaining gaps (`TODO` #458's packed `Q8_0` case, `TODO` #459's fill-kernel exactness) are offered back to them.
+
 **Gates on the released tree** (`gate-evidence.sh`, tree `801102ee9`): `test-backend-ops -o FLASH_ATTN_QSA` 29/29;
 `gate-qsa-multiseq-purity.sh` 15/15; `gate-prefill-logits.sh` at both `--ab LLAMA_QSA_PREFILL_POOL=0` points
 (0.000000); `validate-set.sh` green on a fresh tarball; `check-credit.sh`, `check-rung-file-sets.py` (one decision row:
