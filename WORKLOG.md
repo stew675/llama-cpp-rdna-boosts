@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.012 (r458 ops) -- tagged and pushed, CI green on tag and branch, the fork branch refreshed to the recorded tip, and issue #434 replied to and closed; the container tags are owed to the worker
+
+**Release ops, in order.**  The block `0000` amendment was cut three times before it shipped, each time because a
+measurement killed the previous cut: (1) the two-phase prefetch, which aborted `-sm tensor -ncmoe 8` because the
+deferred pass read an input kept in the split only for the allocation's stability (the Meta backend refuses a
+piecewise read of it) -- fixed by taking the input loop's own `hv_tensor_requires_copy` rule; (2) that cut still
+aborted on a prefill-width ubatch, because a Meta backend has no split state for a VIEW of a just-computed tensor
+(`GGML_BACKEND_SPLIT_AXIS_UNKNOWN`, `attn_post_norm-39 (reshaped)`), so the pass now declines a Meta backend by
+construction and a tensor split is neutral; (3) the shipped cut.  The lesson belongs in the record: a scheduler
+change that queues a copy LATER must be graded on the Meta path as well, and the abort appeared at a prefill width
+only, i.e. after the decode-shaped arm had passed.
+
+`scripts/make-patches.sh` regenerated the 19 default patches plus both optional artifacts; `0100` patches the region
+this change moves (it split `compute_splits` into `pipe_begin`/`compute_split`), so it was rebased onto the new
+default tree in two places (its eager copies first, the deferred prefetch second) and its tree moved to
+`0cdfa97c2`; `0101` applies unchanged (`d6c75dba0`); both-applied `4e17a7278`.  `scripts/make-release.sh` recorded
+`v18-8e821c729-r458` (tip `11fddc5a7`, tree `c18eabd41`), and `scripts/validate-set.sh` went green on a fresh
+tarball (strict 19/19 apply, block closure 0, the syntax ratchet at its 76-row baseline).
+
+**Gates on the shipped tree**, recorded in `scripts/gate-evidence.sh` (`show --tree c18eabd41`):
+`gate-sched-prefetch` PASS (census 3122 after-compute inputs, 0 on the kill switch, inert under `-sm tensor` and on
+the dense control), `gate-prefill-logits` **0.000000 / 100.000 %**, `gate-host-pool` 11/11 arms byte-identical,
+`gate-optional-build` PASS on `4e17a7278`, `validate-set` PASS, `check-shlib-symbols` PASS (16 libraries in the
+`all` build), plus `check-gen-docs`, `check-windows-portability` (1347 files) and `check-credit` green.
+
+**Delivery repo and CI.**  `main` and the tag pushed (`734ee621 -> 9bc4cc6c`); both workflows are green on the tag
+and on the branch push (`Validate delivery set` 2m26s / 1m33s, `Release patch set` 24s), and the GitHub Release
+carries its four assets.
+
+**Fork.**  `scripts/fork-refresh.sh --build --push --yes` re-cut the branch from `release.json.base`, asserted the
+tree (`c18eabd41`) and the tip (`11fddc5a7`), built the `all` profile, and force-with-leased
+`rdna-boosts` (`91c23d5ed -> 11fddc5a7`) to the personal fork; `gh api repos/stew675/llama.cpp/branches/rdna-boosts`
+reads that SHA back.
+
+**Containers: OWED, not verified.**  `radiance` carries the watcher on a `*/10` cron but no watcher process was
+running when the tag landed, so the images are owed to the next tick plus its build; `scripts/build-containers.sh
+--verify-only` is the read that closes this, and until it reads 6/6 with the moving tags on this release's digest
+this release's images are UNPUBLISHED in exactly the sense issue #364 records.  Do not read the cron's presence as
+a publish.
+
+**Issue #434** was replied to (the mechanism and the census that named it, the rate table, the neutrality, why the
+transport half is not shipped, what bit 2 measured, the Meta scope, and the ask for a post-r458 arm on their box)
+and closed as completed with `deferred` replaced by `fixed`.
+
 ## 261208.011 (r458 RELEASED) -- issue #434: a CPU split's input copy is queued behind its producer and covered by ONE prefetch event instead of a full source-device drain PER INPUT (16 per decoded token at `-ncmoe 8`, +11.2 % tg2000)
 
 **Released as `v18-8e821c729-r458`**, tip `11fddc5a73de083f57db8424fc98963200a742f4`, tree
