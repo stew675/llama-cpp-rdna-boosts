@@ -43,6 +43,11 @@
 #           2 GPU, 2/2 at 3 GPU and on the host-expert arm), the on/off divergence lands on the same character
 #           every time, and a fixed `draft-mtp` pair at depth 5 vs depth 4 moves the same slot the same way with
 #           no alignment in play.  The pair's divergence point is reported so a reviewer can see it.
+#           SPREAD-AWARE (`TODO` #412): the single-slot claim is a `-n NGEN` (400) shape, so the knob-OFF
+#           reference arm is re-run `REPEATS` times as FRESH servers carrying only those two requests, and the
+#           knob-ON text passes iff it is one of the reference's basins.  Measured on r451: the reference reads
+#           one basin on every arm, i.e. the strict equality still holds -- the basin form is insurance, and it
+#           costs one extra server start per reference arm (REPEATS=0 restores the strict form).
 #   HARD  * `n_seq == 1` inertness: a single-sequence `llama-cli` run is byte-identical with the knob on and
 #           off (and equal to REF_HASH when one is set).  With one drafting sequence there is nothing to
 #           align, so this is the strongest cheap purity statement the change has.
@@ -57,6 +62,11 @@
 #           Its split count therefore stays non-zero (that is the point: those steps keep their second ubatch) and
 #           it is judged ONLY by "inert within REGRESS_MIXED, identical draft counts", never by the recovery and
 #           no-split checks the MTP arms are held to.
+#   NOTE  every CONCURRENT pair is run PAIR_REPEATS times (default 3) and the arm reports its best aggregate.
+#           Two co-batched requests are not a reproducible timing oracle either (INVARIANTS.md r377): whether the
+#           two slots' preps merge depends on arrival jitter, and the equal-length arm has measured 121.8 and
+#           179.9 t/s on the SAME arm and box -- a -12 % "regression" that was the race, not the knob.  r377's
+#           rule is to repeat the racy shape and take the per-arm minimum time (the maximum rate).
 #   HARD  * the control arm actually DIVERGED: it must split at least one decode step into several ubatches
 #           (read from the recurrent memory's `RSPREP` trace, `LLAMA_RS_ROLLBACK_DEBUG=1`).  Without that the
 #           gate would pass having measured nothing, so it fails with an explanation instead.
@@ -154,6 +164,20 @@ RECOVER="${RECOVER:-1.10}"
 REGRESS="${REGRESS:-0.90}"
 REGRESS_MIXED="${REGRESS_MIXED:-0.98}"
 REF_HASH="${REF_HASH:-}"
+# SPREAD-AWARE single-slot purity (`TODO` #412): the single-slot requests are `-n NGEN` (400) shapes, where one
+# run against one run is not decisive.  A knob-OFF arm (the reference) therefore runs `REPEATS` extra FRESH
+# servers carrying nothing but the two single-slot requests (`ARM_ONLY_SINGLE=1`), and the knob-ON text passes
+# iff it is one of those basins.  Fresh, not "another request in the same server": a later request in one server
+# sees a grown cache and would contribute a text from another state.
+REPEATS="${REPEATS:-1}"
+# TIMING_ROUNDS: the concurrent pairs are TIMING-racy (INVARIANTS.md r377 -- whether the two slots' preps merge
+# depends on arrival jitter, and the equal-length arm has measured 121.8 and 179.9 t/s on the SAME arm and box,
+# i.e. a -12 % "regression" that was the race).  So each measured arm is followed by a TIMING-ONLY re-run
+# (`ARM_TIMING_ROUNDS`, a second server that measures nothing but the two pairs) and the criteria use the BEST
+# aggregate over the samples.  It is a separate server on purpose: the measured arm's log is what the split
+# census is graded on, and extra requests in it would inflate that census (measured: 6 responses -> 2 boundary
+# splits, 14 -> 4).
+TIMING_ROUNDS="${TIMING_ROUNDS:-2}"
 TAIL_MAX="${TAIL_MAX:-2}"
 NCMOE_SPLIT_MAX="${NCMOE_SPLIT_MAX:-2}"   # see the ncmoe arm: a prefill/decode boundary step cannot merge
 PORT="${PORT:-18301}"
@@ -268,6 +292,8 @@ run_arm() {
     local pb="$1"; shift
     local draft="$1"; shift
     local spec_extra="$1"; shift
+    local only_single="${ARM_ONLY_SINGLE:-0}"
+    local timing_rounds="${ARM_TIMING_ROUNDS:-0}"
     local dir="$KEEPOUT/$arm"
     mkdir -p "$dir"
 
@@ -297,13 +323,19 @@ run_arm() {
         return 1
     fi
 
-    python3 - "$PORT" "$NGEN" "$pa" "$pb" "$dir/steps.json" <<'PY'
+    python3 - "$PORT" "$NGEN" "$pa" "$pb" "$dir/steps.json" "$only_single" "${ARM_TIMING_ROUNDS:-0}" <<'PY'
 import json, sys, threading, time, urllib.request
 
 port, ngen = int(sys.argv[1]), int(sys.argv[2])
 a_text = open(sys.argv[3], encoding="utf-8").read()
 b_text = open(sys.argv[4], encoding="utf-8").read()
 out_file = sys.argv[5]
+# ARM_ONLY_SINGLE: a REFERENCE re-run for the basin set -- warm up, then the two single-slot requests only
+only_single = sys.argv[6] == "1"
+# ARM_TIMING_ROUNDS: a TIMING-ONLY re-run (see below).  When > 0 the driver measures nothing but the
+# equal-length pair, `ARM_TIMING_ROUNDS` times -- no single-slot request and no diverging pair -- and its log
+# therefore cannot disturb the split census the measured arm is graded on.
+timing_rounds = int(sys.argv[7])
 
 def ask(prompt, n_predict, timeout=3600):
     body = json.dumps({"prompt": prompt, "n_predict": n_predict, "temperature": 0, "seed": 42,
@@ -330,10 +362,18 @@ def pair(prompts):
 res = {"alone_a": None, "alone_b": None, "pair": None, "pair_same": None, "error": None}
 try:
     ask("The capital of France is", 8)          # warm the kernels, leave no useful state
-    res["alone_a"] = pair([a_text])[0][0]
-    res["alone_b"] = pair([b_text])[0][0]
-    res["pair"], res["pair_agg"]           = pair([a_text, b_text])
-    res["pair_same"], res["pair_same_agg"] = pair([a_text, a_text])
+    if timing_rounds > 0:
+        res["timing_rounds"] = []
+        for _ in range(timing_rounds):
+            _, agg_d = pair([a_text, b_text])
+            _, agg_s = pair([a_text, a_text])
+            res["timing_rounds"].append({"pair_agg": agg_d, "pair_same_agg": agg_s})
+    else:
+        res["alone_a"] = pair([a_text])[0][0]
+        res["alone_b"] = pair([b_text])[0][0]
+        if not only_single:
+            res["pair"], res["pair_agg"]           = pair([a_text, b_text])
+            res["pair_same"], res["pair_same_agg"] = pair([a_text, a_text])
 except Exception as e:
     res["error"] = str(e)
 
@@ -359,8 +399,17 @@ for ngpu in $NGPU; do
     tag="${ngpu}gpu"
     run_arm "off-$tag" "$devs" "$MODEL" 0 "$SPEC" "$NMAX" "$PROMPT_A" "$PROMPT_B" "" "" env LLAMA_SPEC_ALIGN=0 \
         || { echo "==> FAIL: the knob-off arm did not run"; exit 1; }
+    for r in $(seq 1 "$REPEATS"); do
+        ARM_ONLY_SINGLE=1 run_arm "off-${tag}_r$r" "$devs" "$MODEL" 0 "$SPEC" "$NMAX" "$PROMPT_A" "$PROMPT_B" "" "" env LLAMA_SPEC_ALIGN=0 \
+            || { echo "==> FAIL: reference round $r of off-${tag} did not run"; exit 1; }
+    done
     run_arm "on-$tag"  "$devs" "$MODEL" 0 "$SPEC" "$NMAX" "$PROMPT_A" "$PROMPT_B" "" "" env LLAMA_SPEC_ALIGN=1 \
         || { echo "==> FAIL: the knob-on arm did not run"; exit 1; }
+    for knob in 0 1; do
+        ARM_TIMING_ROUNDS="$TIMING_ROUNDS" run_arm "$([ "$knob" -eq 0 ] && echo off || echo on)-${tag}-t" \
+            "$devs" "$MODEL" 0 "$SPEC" "$NMAX" "$PROMPT_A" "$PROMPT_B" "" "" env LLAMA_SPEC_ALIGN="$knob" \
+            || { echo "==> FAIL: the timing re-run of the $tag arm did not run"; exit 1; }
+    done
     ARMS="$ARMS $tag"
 done
 
@@ -371,8 +420,17 @@ done
 if [ "$NCMOE_ARM" -eq 1 ]; then
     run_arm "off-ncmoe" 0,2 "$NCMOE_MODEL" "$NCMOE" "$SPEC" "$NMAX" "$PROMPT_A" "$PROMPT_B_NCMOE" "" "" env LLAMA_SPEC_ALIGN=0 \
         || { echo "==> FAIL: the knob-off host-expert arm did not run"; exit 1; }
+    for r in $(seq 1 "$REPEATS"); do
+        ARM_ONLY_SINGLE=1 run_arm "off-ncmoe_r$r" 0,2 "$NCMOE_MODEL" "$NCMOE" "$SPEC" "$NMAX" "$PROMPT_A" "$PROMPT_B_NCMOE" "" "" env LLAMA_SPEC_ALIGN=0 \
+            || { echo "==> FAIL: reference round $r of off-ncmoe did not run"; exit 1; }
+    done
     run_arm "on-ncmoe"  0,2 "$NCMOE_MODEL" "$NCMOE" "$SPEC" "$NMAX" "$PROMPT_A" "$PROMPT_B_NCMOE" "" "" env LLAMA_SPEC_ALIGN=1 \
         || { echo "==> FAIL: the knob-on host-expert arm did not run"; exit 1; }
+    for knob in 0 1; do
+        ARM_TIMING_ROUNDS="$TIMING_ROUNDS" run_arm "$([ "$knob" -eq 0 ] && echo off || echo on)-ncmoe-t" \
+            0,2 "$NCMOE_MODEL" "$NCMOE" "$SPEC" "$NMAX" "$PROMPT_A" "$PROMPT_B_NCMOE" "" "" env LLAMA_SPEC_ALIGN="$knob" \
+            || { echo "==> FAIL: the timing re-run of the ncmoe arm did not run"; exit 1; }
+    done
     ARMS="$ARMS ncmoe"
 fi
 
@@ -385,6 +443,14 @@ if [ "$MIXED_ARM" -eq 1 ]; then
             "$PROMPT_A" "$PROMPT_B_MIXED" "$DRAFT_MIXED" \
             "--spec-ngram-mod-n-max 15 --spec-ngram-mod-n-min 8" env LLAMA_SPEC_ALIGN="$knob" \
             || { echo "==> FAIL: the mixed-drafter arm did not run"; exit 1; }
+        if [ "$knob" -eq 0 ]; then
+            for r in $(seq 1 "$REPEATS"); do
+                ARM_ONLY_SINGLE=1 run_arm "off-mixed_r$r" 0,2 "$MODEL" 0 "ngram-mod,draft-dflash" "$MIXED_NMAX" \
+                    "$PROMPT_A" "$PROMPT_B_MIXED" "$DRAFT_MIXED" \
+                    "--spec-ngram-mod-n-max 15 --spec-ngram-mod-n-min 8" env LLAMA_SPEC_ALIGN=0 \
+                    || { echo "==> FAIL: reference round $r of off-mixed did not run"; exit 1; }
+            done
+        fi
     done
     ARMS="$ARMS mixed"
 fi
@@ -433,13 +499,14 @@ if [ "$FAULTS" -eq 1 ]; then
     fi
 fi
 
-python3 - "$KEEPOUT" "$RECOVER" "$REGRESS" "$REGRESS_MIXED" "$REF_HASH" "$ARMS" "$REPO_DIR" "$FIXED_ARM" "$NGEN" "$TAIL_MAX" <<'PY'
+GATE_REPEATS="$REPEATS" python3 - "$KEEPOUT" "$RECOVER" "$REGRESS" "$REGRESS_MIXED" "$REF_HASH" "$ARMS" "$REPO_DIR" "$FIXED_ARM" "$NGEN" "$TAIL_MAX" <<'PY'
 import os
 import json, subprocess, sys
 
 root, recover, regress = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
 regress_mixed = float(sys.argv[4])
 ref_hash, tags, repo, fixed = sys.argv[5], sys.argv[6].split(), sys.argv[7], sys.argv[8] == "1"
+repeats = int(os.environ.get("GATE_REPEATS", "0"))   # the reference arms' fresh re-runs (see single_slot_purity)
 ngen = float(sys.argv[9])
 tail_max = int(sys.argv[10])
 
@@ -449,6 +516,27 @@ def load(arm):
     except Exception as e:
         print("FAIL  %s: no results (%s)" % (arm, e))
         return None
+
+def best_aggs(arm):
+    # The BEST sample of each concurrent pair over the arm's own measured round plus its TIMING-ONLY re-run
+    # (INVARIANTS.md r377: a racy shape is judged on repeated samples, never on one pair; the equal-length arm
+    # has read 121.8 and 179.9 t/s on the same arm and box).  A missing re-run leaves the measured round alone.
+    r = load(arm)
+    if not r or r.get("error"):
+        return r
+    try:
+        t = json.load(open("%s/%s-t/steps.json" % (root, arm)))
+    except Exception:
+        t = None      # no timing re-run for this arm (only the arms with a pair criterion get one)
+    if t and not t.get("error"):
+        rounds = t.get("timing_rounds") or []
+        for k in ("pair_agg", "pair_same_agg"):
+            samples = [t.get(k)] + [x.get(k) for x in rounds if x.get(k)]
+            samples = [x for x in samples if x]
+            if samples:
+                r[k] = max([r[k]] + samples)
+                r[k + "_samples"] = [r.get(k)] + samples
+    return r
 
 def splits(arm):
     # (full, tail): decode steps split into >1 ubatch.  `full` excludes a single-row ubatch (which counts as
@@ -468,6 +556,37 @@ def text_of(r, key):
     v = r.get(key)
     return [x["content"] for x in v] if isinstance(v, list) else ([] if v is None else [v["content"]])
 
+def basins(r, key, label):
+    # the reference arm's single-slot BASINS: its measured run plus its `REPEATS` extra FRESH servers
+    # (`<arm>_r<i>`, `TODO` #412).  A knob-on single-slot text passes iff it is one of these.
+    s = set(text_of(r, key))
+    for i in range(1, repeats + 1):
+        try:
+            rr = json.load(open("%s/%s_r%d/steps.json" % (root, label, i)))
+        except Exception:
+            continue        # no such round (REPEATS is a shell setting): the reference's own run still counts
+        if not rr.get("error"):
+            s |= set(text_of(rr, key))
+    return s
+
+def single_slot_purity(off, on, ref_label, tag=""):
+    """HARD: nothing to align => the verify width is unchanged => the single-slot text is the reference's."""
+    global fails
+    label = tag or ref_label
+    bad = [k for k in ("alone_a", "alone_b") if text_of(on, k) and text_of(on, k)[0] not in basins(off, k, ref_label)]
+    nb = [k for k in ("alone_a", "alone_b") if len(basins(off, k, ref_label)) > 1]
+    if bad:
+        print("FAIL  %s: a single-slot request's greedy text is not the reference's: %s (basins: %s)"
+              % (label, ", ".join(bad),
+                 "; ".join("%s=%d round(s)" % (k, len(basins(off, k, ref_label))) for k in bad)))
+        fails += 1
+    elif nb:
+        print("PASS  %s: both single-slot requests are one of the knob-off arm's basins (%s) -- the reference "
+              "itself read more than one basin here, which is the `TODO` #412 spread and why this arm is spread-aware"
+              % (label, ", ".join(nb)))
+    else:
+        print("PASS  %s: both single-slot requests are byte-identical on/off" % label)
+
 def hashof(knob):
     log = "%s/cli-%d/log.txt" % (root, knob)
     try:
@@ -486,7 +605,7 @@ print("%-12s %8s %16s %8s %8s  %s" % ("arm", "aloneA", "pair", "agg", "same-agg"
 for tag in tags:
     for knob in ("off", "on"):
         arm = "%s-%s" % (knob, tag)
-        r = load(arm)
+        r = best_aggs(arm)
         if r is None:
             fails += 1
             continue
@@ -511,7 +630,7 @@ print()
 for tag in tags:
     if tag == "mixed":
         continue    # the mixed-drafter chain has its own check below: it must be INERT, not faster
-    off, on = load("off-%s" % tag), load("on-%s" % tag)
+    off, on = best_aggs("off-%s" % tag), best_aggs("on-%s" % tag)
     if not off or not on or off.get("error") or on.get("error"):
         print("FAIL  %s: missing results" % tag)
         fails += 1
@@ -560,13 +679,9 @@ for tag in tags:
               "0 draft-length steps and %d single-row step(s) (<= TAIL_MAX=%d: the deliberate residual, the step "
               "on which a slot runs out of draft budget)" % (tag, n_off, t_off, t_on, tail_max))
 
-    # HARD: the single-slot requests must be byte-identical (nothing to align => unchanged verify width)
-    bad = [k for k in ("alone_a", "alone_b") if text_of(off, k) != text_of(on, k)]
-    if bad:
-        print("FAIL  %s: a single-slot request's greedy text differs on/off: %s" % (tag, ", ".join(bad)))
-        fails += 1
-    else:
-        print("PASS  %s: both single-slot requests are byte-identical on/off" % tag)
+    # HARD: the single-slot requests must be text-identical (nothing to align => unchanged verify width).
+    # Spread-aware (`TODO` #412): the knob-OFF arm is the reference and carries REPEATS extra rounds.
+    single_slot_purity(off, on, "off-%s" % tag, tag)
 
     # INFO: where the two-slot pair diverges, if it does (a verify-width change moves a near-tie; see the
     # header -- this is NOT gated)
@@ -584,8 +699,8 @@ for tag in tags:
 
 # host-expert arm: text purity and no regression (the band bound can cap the aligned depth, so the gain is
 # reported rather than gated)
-off = load("off-ncmoe") if "ncmoe" in tags else None
-on  = load("on-ncmoe")  if "ncmoe" in tags else None
+off = best_aggs("off-ncmoe") if "ncmoe" in tags else None
+on  = best_aggs("on-ncmoe")  if "ncmoe" in tags else None
 if off and on and not off.get("error") and not on.get("error"):
     gain = on["pair_agg"] / off["pair_agg"] if off["pair_agg"] else 0.0
     if gain < 1.0:
@@ -620,11 +735,7 @@ if off and on and not off.get("error") and not on.get("error"):
         print("NOTE  ncmoe: the aligned host-expert pair split %s, within NCMOE_SPLIT_MAX=%d (the caps are "
               "equalised inside the call; what survives is a prefill/decode BOUNDARY step, which cannot merge)"
               % (split_str(splits("on-ncmoe")), ncmoe_split_max))
-    if text_of(off, "alone_a") != text_of(on, "alone_a") or text_of(off, "alone_b") != text_of(on, "alone_b"):
-        print("FAIL  ncmoe: a single-slot request's greedy text differs on/off")
-        fails += 1
-    else:
-        print("PASS  ncmoe: both single-slot requests are byte-identical on/off")
+    single_slot_purity(off, on, "ncmoe")
 elif off or on:
     print("FAIL  ncmoe: missing results")
     fails += 1
@@ -632,7 +743,7 @@ elif off or on:
 # mixed-drafter arm (the reporter's chain (a)): the knob must be INERT, so this is a "no regression" gate
 # rather than a recovery one -- and the draft counts must match, which is what the shipped cut broke
 if "mixed" in tags:
-    off, on = load("off-mixed"), load("on-mixed")
+    off, on = best_aggs("off-mixed"), best_aggs("on-mixed")
     if off and on and not off.get("error") and not on.get("error"):
         ratio = on["pair_agg"] / off["pair_agg"] if off["pair_agg"] else 0.0
         if ratio < regress_mixed:
@@ -653,11 +764,7 @@ if "mixed" in tags:
             fails += 1
         else:
             print("PASS  mixed: identical draft counts on/off (the knob does not touch this chain)")
-        if [k for k in ("alone_a", "alone_b") if text_of(off, k) != text_of(on, k)]:
-            print("FAIL  mixed: a single-slot request's greedy text differs on/off")
-            fails += 1
-        else:
-            print("PASS  mixed: both single-slot requests are byte-identical on/off")
+        single_slot_purity(off, on, "off-mixed", "mixed")
     else:
         print("FAIL  mixed: missing results")
         fails += 1

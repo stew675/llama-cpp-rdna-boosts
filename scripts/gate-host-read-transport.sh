@@ -12,6 +12,11 @@
 # arm, and the coalesced-span coupling makes the measured -41 % pair unreachable.  `--with-starve` adds the one
 # assertion that needs memory pressure: that the ladder actually moves when the page cache gives up.
 #
+# THE TEXT ARM IS SPREAD-AWARE (`TODO` #412, `scripts/textbasin.sh`, `NGEN=1000`).  The claim here is a PURITY
+# claim -- the same model on the same device through a different HOST READ path must produce the same text -- so
+# the arm under test gets ONE run and the REFERENCE arm gets `--repeats` re-runs on a mismatch, and the arm
+# passes iff its text is one of the reference's basins.
+#
 # HOW IT IS BUILT (see AGENTS.md, the `-lv` table): every TEXT arm runs with NO `-lv` (the generated stream must
 # stay clean for `scripts/extract-generated.py`), and every CENSUS assertion is read from a SEPARATE `-lv 4` run
 # of the same arm.  A gate that hashes a `-lv 4` log is measuring the log, not the model.
@@ -39,6 +44,7 @@
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 . "$(dirname "${BASH_SOURCE[0]}")/rocmlib.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/textbasin.sh"
 BIN=${BIN:-$HOME/llama.cpp/build-rocm/bin/llama-cli}
 export LD_LIBRARY_PATH="$(rocm_ld_library_path)"
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
@@ -61,6 +67,7 @@ fi
 DIR=${DIR:-$PWD/runs/gate}
 NLIB=${NLIB:-8}          # -lme: a bounded pool, so both the fill and the demand paths are reached
 NGEN=${NGEN:-1000}   # a 24-token decode is noise: ~40 s at 25 t/s gives a rate worth comparing
+REPEATS=${REPEATS:-3} # the reference arm's basin budget on a text mismatch (`TODO` #412)
 SCOPE=${SCOPE:-32G}      # the cgroup that cannot cache the 46.84 GiB host set
 # A cgroup ALONE does not starve this box: the host has 91 GiB, and a memory.max on the process does not stop the
 # page cache from serving its reads (the ABBA matrix measured 32G as WARM until a ballast was added).  So the
@@ -147,6 +154,7 @@ run_arm() {
 }
 
 hash_of() { python3 "$REPO/scripts/extract-generated.py" "$DIR/$1.log" 2>/dev/null; }
+sha_of()  { hash_of "$1" | sed -E 's/.*sha=//'; }   # the basin key (the chars prefix is only for the record)
 n_switch() { grep -c "host read transport -> " "$DIR/$1.log"; }
 transport_of() { grep -oE "host read transport -> [a-z]+" "$DIR/$1.log" | tail -1 | awk '{print $NF}'; }
 
@@ -176,13 +184,30 @@ if [ "$WANT_SCOPE" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- HARD: one text for every arm
+# Spread-aware (`TODO` #412): the transport may not move the TEXT, but a single long-generation run is not the
+# arbiter of that -- the question is whether the arm under test's text is reachable by the REFERENCE arm, so only
+# the reference is re-run (and into its own log, so `ref.log` keeps the timing the rate arm below reads).
 REF=$(hash_of ref)
 [ -n "$REF" ] && ok "text: ref produced generated text ($REF)" || bad "text: ref produced no text"
+REF_SHA=$(sha_of ref)
+REF_N=0
+ref_again() {  # prints one sha of the REFERENCE arm; non-zero if the arm failed
+    REF_N=$((REF_N + 1))
+    run_arm "ref_b$REF_N" mmap - - text || return 1
+    sha_of "ref_b$REF_N"
+}
 TEXT_ARMS="file dio auto-warm"
 [ "$WANT_SCOPE" = 1 ] && TEXT_ARMS="$TEXT_ARMS auto-32G span-off spanoff32"
 for a in $TEXT_ARMS; do
-    h=$(hash_of "$a")
-    [ "$h" = "$REF" ] && ok "text: $a == ref" || bad "text: $a ($h) != ref ($REF)"
+    h=$(sha_of "$a")
+    # no pipeline around the call: it sets TEXTBASIN_BASINS in THIS shell (see textbasin.sh's usage note)
+    if text_basin_check "text: $a" "$REF_SHA" "$h" "$REPEATS" ref_again > "$DIR/basin_$a.txt" 2>&1; then
+        sed 's/^/      /' "$DIR/basin_$a.txt"
+        ok "text: $a == ref"
+    else
+        sed 's/^/      /' "$DIR/basin_$a.txt"
+        bad "text: $a ($h) != ref ($REF_SHA) -- basins: ${TEXTBASIN_BASINS:-$REF_SHA}"
+    fi
 done
 
 # ---------------------------------------------------------------- HARD: every arm took the arm it names

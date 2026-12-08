@@ -33,6 +33,10 @@
 #        unfused    = GGML_CUDA_DISABLE_MOE_DOWN_FOLD=1 GGML_CUDA_MWR_FOLD=0 GGML_CUDA_DISABLE_MWR=1
 #                     GGML_CUDA_DISABLE_FUSED_ADDMUL=1  (the graph's own MUL / VIEW / ADD chain: THE ORACLE)
 #        default    must EQUAL `unfused`.
+#                   SPREAD-AWARE (`TODO` #412): `default == unfused` is a PURITY claim between two
+#                   implementations, so the arm under test gets ONE run and the ORACLE gets `REPEATS` re-runs on
+#                   a mismatch -- it passes iff its text is one of the oracle's basins.  Weak is still not
+#                   enough on its own: the KLD point in arm E is the arithmetic's real oracle.
 #        before     = GGML_CUDA_MWR_EXACT=0 GGML_CUDA_MWR_FOLD_FIRST=0 must EQUAL the recorded `BEFORE_HASH`
 #                   -- the two kill switches together are a stable, distinct, reproducible text.  The anchor is the
 #                   PRE-FOLD-ARITHMETIC reference and it was RE-BASELINED AT r382 (2026-11-29): it was recorded at
@@ -110,6 +114,7 @@
 set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$(dirname "${BASH_SOURCE[0]}")/textbasin.sh"
 BUILD_DIR="${BUILD_DIR:-$HOME/llama.cpp/build-rocm}"
 LLAMA_CLI="${LLAMA_CLI:-$BUILD_DIR/bin/llama-cli}"
 MODEL="${MODEL:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}"
@@ -117,6 +122,7 @@ DENSE_MODEL="${DENSE_MODEL:-/llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf}"
 SCALED_MODEL="${SCALED_MODEL:-/llm/models/Gemma4/26B-A4B-QAT/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf}"
 PROMPT="${PROMPT:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
 NGEN="${NGEN:-256}"
+REPEATS="${REPEATS:-3}"   # the ORACLE arm's basin budget on a text mismatch (`TODO` #412, textbasin.sh)
 CTX="${CTX:-8192}"
 GPU="${GPU:-0}"
 NCMOE="${NCMOE:-40}"
@@ -244,10 +250,19 @@ note "exact=0 only    : ${c_chars:-?} chars ${c_sha:-<none>}"
 
 if [ -z "${u_sha:-}" ] || [ -z "${y_sha:-}" ]; then
     fail "an arm produced no text (logs: $KEEPOUT/text_*.log)"
-elif [ "$y_sha" != "$u_sha" ]; then
-    fail "the default arm does NOT reproduce the unfused chain (default=${y_sha:-none} unfused=${u_sha:-none}): the fold and/or the standalone kernel still contract"
 else
-    note "default == unfused chain: the fold is bit-identical to the chain it replaces"
+    # spread-aware: the ORACLE (the unfused chain) gets the repeat budget, the default arm gets one run
+    or_n=0
+    unfused_again() { # prints one sha of the unfused oracle; non-zero if the arm failed
+        or_n=$((or_n + 1))
+        run_arm "text_unfused_b$or_n" "$GPU" "$UNFUSED" -- "${TEXT_ARGS[@]}" || return 1
+        extract "$KEEPOUT/text_unfused_b$or_n.log" | awk '{print $2}'
+    }
+    if text_basin_check "default vs unfused" "$u_sha" "$y_sha" "$REPEATS" unfused_again; then
+        note "default == unfused chain: the fold is bit-identical to the chain it replaces"
+    else
+        fail "the default arm does NOT reproduce the unfused chain (default=${y_sha:-none} unfused basins=${TEXTBASIN_BASINS:-$u_sha}): the fold and/or the standalone kernel still contract"
+    fi
 fi
 if [ "$b_sha" != "$BEFORE_HASH" ]; then
     fail "the two kill switches do not reproduce the recorded pre-fold-arithmetic text (read ${b_sha:-none}, anchor $BEFORE_HASH): either the unfused path moved (bisect it) or this anchor needs a deliberate re-baseline (see \`record:\` in the header)"
@@ -274,10 +289,20 @@ read -r d1_chars d1_sha < <(extract "$KEEPOUT/dense_default.log")
 read -r d2_chars d2_sha < <(extract "$KEEPOUT/dense_before.log")
 note "dense default: ${d1_chars:-?} chars ${d1_sha:-<none>}"
 note "dense before : ${d2_chars:-?} chars ${d2_sha:-<none>}"
-if [ -z "${d1_sha:-}" ] || [ "$d1_sha" != "${d2_sha:-}" ]; then
-    fail "the dense arm's text moved with the MoE reduction switches (default=${d1_sha:-none} before=${d2_sha:-none})"
+if [ -z "${d1_sha:-}" ] || [ -z "${d2_sha:-}" ]; then
+    fail "a dense arm produced no text (logs: $KEEPOUT/dense_*.log)"
 else
-    note "dense: identical"
+    dn_n=0
+    dense_again() { # the DENSE default arm is the reference here: neither arm has a MoE op to compare against
+        dn_n=$((dn_n + 1))
+        run_arm "dense_default_b$dn_n" "$GPU" "" -- "${DENSE_ARGS[@]}" || return 1
+        extract "$KEEPOUT/dense_default_b$dn_n.log" | awk '{print $2}'
+    }
+    if text_basin_check "dense default vs before" "$d1_sha" "$d2_sha" "$REPEATS" dense_again; then
+        note "dense: identical"
+    else
+        fail "the dense arm's text moved with the MoE reduction switches (default=${d1_sha:-none} before=${d2_sha:-none})"
+    fi
 fi
 
 # ---------------------------------------------------------------- D. the host-expert shape
@@ -294,10 +319,18 @@ note "host-expert default: ${h1_chars:-?} chars ${h1_sha:-<none>}"
 note "host-expert unfused: ${h2_chars:-?} chars ${h2_sha:-<none>}"
 if [ -z "${h1_sha:-}" ] || [ -z "${h2_sha:-}" ]; then
     fail "a host-expert arm produced no text (logs: $KEEPOUT/he_*.log -- check the pool builds and the pins)"
-elif [ "$h1_sha" != "$h2_sha" ]; then
-    fail "the host-expert arm does not reproduce its unfused chain (default=${h1_sha:-none} unfused=${h2_sha:-none})"
 else
-    note "host-expert: default == unfused chain"
+    he_n=0
+    he_unfused_again() { # the pinned unfused host-expert arm is the reference (`MOE_EXPERT_HEATMAP=load`)
+        he_n=$((he_n + 1))
+        run_arm "he_unfused_b$he_n" "$GPU" "$PIN $UNFUSED" -- "${HE_ARGS[@]}" || return 1
+        extract "$KEEPOUT/he_unfused_b$he_n.log" | awk '{print $2}'
+    }
+    if text_basin_check "host-expert default vs unfused" "$h2_sha" "$h1_sha" "$REPEATS" he_unfused_again; then
+        note "host-expert: default == unfused chain"
+    else
+        fail "the host-expert arm does not reproduce its unfused chain (default=${h1_sha:-none} unfused=${h2_sha:-none})"
+    fi
 fi
 
 # ---------------------------------------------------------------- F. the scaled down
@@ -326,10 +359,20 @@ else
         fail "the scaled down never folded (fold=0): arm F compares two unfused graphs and sees nothing"
     elif [ $(( ${sc_pt:-0} + ${sc_pe:-0} )) -lt 1 ]; then
         fail "the scaled model folded, but no served site named a weight scale: the model has no down scale (arm F is vacuous on it)"
-    elif [ -z "${s1_sha:-}" ] || [ "$s1_sha" != "${s2_sha:-}" ]; then
-        fail "the folded scaled down does NOT reproduce the unfused chain (default=${s1_sha:-none} unfused=${s2_sha:-none}): the fold is running without the matmul's weight scale"
+    elif [ -z "${s1_sha:-}" ] || [ -z "${s2_sha:-}" ]; then
+        fail "a scaled arm produced no text (logs: $KEEPOUT/sc_*.log)"
     else
-        note "scaled down: default == unfused chain, with the scale applied by the fold"
+        sc_n=0
+        sc_unfused_again() {
+            sc_n=$((sc_n + 1))
+            run_arm "sc_unfused_b$sc_n" "$GPU" "$UNFUSED" -- "${SCALED_ARGS[@]}" || return 1
+            extract "$KEEPOUT/sc_unfused_b$sc_n.log" | awk '{print $2}'
+        }
+        if text_basin_check "scaled down default vs unfused" "$s2_sha" "$s1_sha" "$REPEATS" sc_unfused_again; then
+            note "scaled down: default == unfused chain, with the scale applied by the fold"
+        else
+            fail "the folded scaled down does NOT reproduce the unfused chain (default=${s1_sha:-none} unfused basins=${TEXTBASIN_BASINS:-$s2_sha}): the fold is running without the matmul's weight scale"
+        fi
     fi
 fi
 

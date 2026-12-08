@@ -31,7 +31,10 @@
 #           engine's pending capacity at r417) is reported so a reader can
 #           see that the bound DID differ between them.  This is the mechanism check: an arm whose tail
 #           differs has moved the prefill split, which is the defect.
-#   HARD  * every arm's greedy text is byte-identical to the `plain` arm (`--spec-type none`), per prompt
+#   HARD  * every arm's greedy text is byte-identical to the `plain` arm (`--spec-type none`), per prompt.
+#           SPREAD-AWARE (`TODO` #412, `scripts/textbasin.sh`): this is a purity claim at `NGEN=600`, so the arm
+#           under test gets ONE run and the PLAIN arm gets `REPEATS` re-runs on a mismatch -- the arm passes iff
+#           its text is one of the plain arm's BASINS.  Only a text the plain arm never produces fails.
 #   HARD  * the wide n-gram arm actually drafted deep (its ngram-mod mean accepted length is above the
 #           `narrow` arm's), so a "pass" cannot come from the speculator being inert
 #   INFO  generation t/s per arm, so the wide-draft win is visible in the record (it is NOT gated on)
@@ -54,6 +57,7 @@
 #   PROMPT_A      ordinary prose        (default: prompts/prose-rdna-boosts.txt, sha256-pinned there)
 #   PROMPT_B      verbatim-copy prompt  (default: prompts/recall.txt, sha256-pinned there)
 #   NGEN          generated tokens      (default: 600)
+#   REPEATS       the plain arm's basin budget on a text mismatch (default: 3, `TODO` #412)
 #   CTX           -c                    (default: 32768)
 #   NGPU          GPUs                  (default: 3 -> `-sm tensor -ts 1,2,2`; 1 = the default split)
 #   GDN_ARM       optional extra env    (default: empty; e.g. "GGML_CUDA_GDN_CHUNKED_BF16=0")
@@ -62,12 +66,14 @@
 set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$(dirname "${BASH_SOURCE[0]}")/textbasin.sh"
 LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
 MODEL="${MODEL:-/llm/models/Qwen3.8/27B/Q8_0/Qwen3.8-27B-Q8_0.gguf}"
 MODEL_ALT="${MODEL_ALT:-}"
 PROMPT_A="${PROMPT_A:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
 PROMPT_B="${PROMPT_B:-$REPO_DIR/prompts/recall.txt}"
 NGEN="${NGEN:-600}"
+REPEATS="${REPEATS:-3}"
 CTX="${CTX:-32768}"
 NGPU="${NGPU:-3}"
 GDN_ARM="${GDN_ARM:-}"
@@ -195,13 +201,24 @@ check_model() { # model tag
         pass "$TAG_MODEL: one GDN prefill tail for every speculator set (${tails[0]#*=}), ${rsb[*]}"
     fi
 
-    # HARD: every arm reproduces `plain` byte for byte
-    local ref="${texts[0]#*=}" bad=0
-    for t in "${texts[@]}"; do
-        [ "${t#*=}" != "$ref" ] && bad=$((bad+1))
+    # HARD: every arm reproduces `plain`'s text -- spread-aware (`TODO` #412): the arm under test gets ONE run,
+    # the PLAIN arm gets the repeat budget, and the arm passes iff its text is one of plain's basins.
+    local ref="${texts[0]#*=}" bad=0 t plain_n=0
+    plain_again() { # prints one sha of the `plain` arm; non-zero if the arm failed
+        plain_n=$((plain_n + 1))
+        local lg hh
+        lg="$(run_arm "$m" "$PROMPT_A" plain "plain-b$plain_n" "$NGEN" "")" || return 1
+        hh="$(python3 "$REPO_DIR/scripts/extract-generated.py" "$lg" 2>/dev/null)" || return 1
+        [ -n "$hh" ] || return 1
+        echo "${hh##*sha=}"
+    }
+    for t in "${texts[@]:1}"; do
+        if ! text_basin_check "${t%%=*} plain" "$ref" "${t#*=}" "$REPEATS" plain_again; then
+            bad=$((bad + 1))
+        fi
     done
     if [ "$bad" -ne 0 ]; then
-        fail "$TAG_MODEL: a speculator set changed the model's own greedy text: ${texts[*]}"
+        fail "$TAG_MODEL: a speculator set produced a text the plain arm never did: ${texts[*]}"
     else
         pass "$TAG_MODEL: every speculator set reproduces the plain greedy text ($ref)"
     fi

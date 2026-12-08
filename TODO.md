@@ -62,8 +62,6 @@ left in this file.  The r236 re-base
 | **395** | the batched state copy carries **two destination paths** -- the per-device packed set (r379, default) and the single region it replaced -- and `LLAMA_STATE_STAGE_PER_DEVICE=0` is the only way back | cleanup (delivery) | **OPEN -- the deletion is due ONE RELEASE AFTER THE FLIP**, i.e. at r380 or later: the kill switch must first run a release so the old path's behaviour is not lost mid-flight.  Delete the switch, `state_stage()`/`buf_state_stage` and the single-region branches in `llama_io_write_host::flush_async` / `llama_io_read_host::flush_async`, then decide whether `ggml_cuda_rows_to_host`'s `per-row` arm still has a caller (the kill-switch arm reaches it 1 760 times, so its census is the evidence a deletion needs) and whether the `staged` arm keeps its pageable caller.  `patches/README.md` block 12, `DIAGNOSTIC.md` §4 |
 | **405** | the fused arms DECLINE a scaled matmul: upstream moved the weight scale onto the matmul operand (`ggml_get_src_scale()` = `src[2+i]` dense / `src[3+i]` id) and the delivery's folds refuse it rather than run without it, so the scale is applied by upstream's post-pass | performance / delivery | **OPEN — PARTLY CLOSED at r402.** The MoE down + weighted-reduction fold now THREADS the scale (issue #408: it was the site that ran without the operand, and the operand is a *correctness* requirement there, not a speed one — decode PPL moved 25 %), and the class is closed at the dispatcher: `ggml_cuda_try_fuse()` declines a scaled matmul node, as do the two SWIGLU-to-down-MMQ folds that elide the down node. What remains is performance: threading the scale into the `mmvf`/`mmvq`/`mmq` gate+up, +bias and +MUL epilogues, which must keep `ggml_cuda_mm_scaled()`'s decline contract for the forms it cannot fold (T-47). Re-entry now has hardware: gemma-4-26B-A4B QAT carries a per-expert down scale, `gate-mwr-exact.sh` arm F measures it —   **NARROWED at r415 (PR #417)**: the *plain* fold is back — `ggml_cuda_should_fuse_mul_mat_vec_q()` takes a `scale_arm` argument, so the two plain-fold callers (`ggml_cuda_mul_mat`, `ggml_cuda_mul_mat_id`) fold the NVFP4 scale in the MMVQ epilogue again (bit-identical: it is the same per-row multiply `ggml_cuda_op_mul_mat_scale` does), while every gate/up/+bias/+MUL/MMB arm still declines. So what remains is exactly the *fused* arms' epilogues — `GGML_CUDA_MMVQ_SCALE_FOLD=0` is the A/B arm (`DIAGNOSTIC.md` §40) — §405 |
 | **410** | `src/models/qwen4exp.cpp`'s `LLAMA_SEQPAR` gate tests `split_mode() != LLAMA_SPLIT_MODE_TENSOR`, so the delivery's sequence-parallel prefill declines under `-sm relaxed-tensor` even though the two modes place weights identically (`src/llama-impl.h`'s own rule says every *is this the tensor path?* check must use `llm_split_mode_is_tensor_like()`) | delivery feature / decision (block `0300`) | **OPEN -- the maintainer's call**: converting it *engages* an unvalidated delivery feature on a mode it was never measured on, so the refresh at the 261130 re-base (`archive/work/upstream-rebase-261130/`, `D108`) left it declining with a census message.  The instrument if it is to be enabled: a Flash-Next (`qwen4exp`) `-sm relaxed-tensor` arm against `-sm tensor`, same text + `gate-prefill-logits.sh` -- §410 |
-| **412** | the shapes this box validates are **not bit-reproducible run to run**: two identical fresh processes differ at the last bit (Max KLD 4.9e-5, Mean 0.000000, top-p 100 %) and eight identical `-n 512` runs landed in four text basins | correctness / instrument (delivery) | **OPEN — the MECHANISM is unnamed; the text-oracle audit was done 2026-12-01 (after r400).** The spread is pre-existing (the r385 build reads 5.3e-5 on the same probe), survives every all-reduce chain, 1 GPU, `-fa off` and the GDN switches. **Audit done:** the rule is one implementation now (`scripts/textbasin.sh`) and `gate-spec-purity.sh` is fully on it (its A/B manifests were the last single-run arms inside it); six gates still compare single runs at **>= 256 tokens** and are listed, with the per-gate decision, in the section below — each is owed its own change + run. Gates at `-n <= 200` stay single-run (measured stable). **Do not read a single-run text difference at long length as evidence** — §412 |
-| **414** | `test-quant-type-selection` FAILS (gate 49): `Qwen3.6-27B 13/33 ftype sections`, `[MXFP4_MOE] override count mismatch: listed 402, matched 306`, per-tensor `expected mxfp4, got q8_0` on `attn_qkv`/`attn_gate`/`ssm_alpha`/`ssm_beta` | policy / test alignment (delivery) | **OPEN** — decide first whether those tensors *should* be q8_0 (then regenerate the snapshot **and** document the rule in `patches/README.md` block 0003) or the dispatch over-applies an override (then fix the code); do not regenerate before the decision — §414.  **RELEASE-BLOCKER VERDICT (2026-12-07): NO.**  The red is an upstream test asserting a per-tensor ftype snapshot against the delivery's override POLICY; it touches no shipped run, no gate arm and no model output, and the delivery's own four tests are green.  The maintainer's ruling: leave it, handle it in a separate session (the decision is 'do those tensors SHOULD be q8_0' -- regenerate the snapshot and document the rule in `patches/README.md` block `0003`, or narrow the dispatch) |
 | **417** | **upstream `922cff91e`'s block-size ladder** for the fused `RMS_NORM + MUL + ROPE` kernel (`WARP_SIZE`/`2*WARP`/256/1024 plus the `supports_mrope` compile-out) is **not** in the delivery: it is a launch-config change to a measured fast path and the fused path has no op-level instrument, so it was not taken at `A106` | performance / measurement | **OPEN — owed A/B**: an op-level read (kernel census / VGPR / `test-backend-ops`-shaped arm) on the delivery's shapes before the ladder can land.  `LEDGER.md` obligations register  **Renumbered from a duplicate `#403` at r400** (the typed-instance FA port kept `#403`, CLOSED 2026-12-06; the two rows collided and a duplicate handle cannot be sorted or referenced) |
 
 ## Handle numbering
@@ -379,73 +377,6 @@ it is the maintainer's call rather than a re-base step.
 **If it is to be enabled**, the arm is: a Flash-Next (`qwen4exp`) model under `-sm relaxed-tensor` vs `-sm tensor`
 over the same device count — same-seed greedy text identical, `scripts/gate-prefill-logits.sh`, and the seqpar census
 line showing it engaged (it prints why it declines today, which makes the control free).
-
-## 412. The shapes this box validates are not bit-reproducible run to run, so every single-run TEXT oracle is a coin flip at long lengths (FOUND at r400)
-
-**What.** Two identical fresh processes of the same build, same flags, produce **different prefill logits** and, on
-a long enough generation, different greedy text.  Measured on r400 (`13bcd05d5`, build 12885): the logits dump
-(`llama-perplexity --kl-divergence-base`, dumped twice and compared with `--kl-divergence`) reads **Max KLD
-4.9e-5, Mean 0.000000, same-top-p 100.000 %** on the 27B Q8_0 at `-c 512 --chunks 8` — last-bit noise, no top-1
-flip.  At text level, **eight identical `-n 512` plain runs of the q8_0/reasoning arm landed in FOUR basins**
-(`9fde951db8b9` ×4, `6239a6775064`, `000437b135b*`, `8ff2f65843a7`); at `-n 200` eight runs read one text, so the
-flip needs the long generation (a near-tie at ~word 435 of 512).
-
-**It is not r400's.** The r385 build (`ca149fbe6`, `build-rocm-stock`) reads **5.3e-5** on the same probe.  The
-mechanism is also not any of the obvious delivery seams — the spread is present with `GGML_CUDA_ALLREDUCE=none` /
-`internal` / `ce`, on **1 GPU `-sm layer`** (no comm layer), with `-fa off`, with `GGML_CUDA_GDN_CHUNKED=0` and
-`GDN_CHUNKED_BF16=0`, on Q8_0 **and** BF16 weights, and with `ROCBLAS_USE_HIPBLASLT=0` set.  Record and numbers:
-`benchmarks/2026-12-01-r400-mtp-4axis.md`.
-
-**Why it matters beyond one gate.** Every text oracle in the delivery that compares a *single* run against a
-recorded hash, or two single runs against each other, inherits this: `gate-spec-purity.sh` (amended at r400 to
-orient a mismatch by re-running the plain arm — see its header), the four-axis MTP purity arm (8/8 equal on r400,
-but that equality is weaker evidence than it looks), and any `plain == draft` claim at `-n 3000`.
-`-n 20` anchors are unaffected (measured stable), which is why the coherence arms remain the contract.
-
-**The work.** (a) find the kernel: bisect by *op* not by model — the spread is on one device, so a
-`test-backend-ops`-style self-comparison per op, or `rocprofv3` over one prefill ubatch, will name it, and the
-candidates left are the GEMM/quantize families and the norms/rope reductions; (b) once named, decide whether it is
-a defect (an atomics-based reduction) or the library (then document the pin that fixes it); (c) then make the text
-oracles spread-aware where they are not yet.  Do **not** read a single long-run text difference as evidence of
-anything until (a) is done.
-
-**`(c)`, the audit (2026-12-01, after r400).**  The rule is now one implementation, `scripts/textbasin.sh` (the
-`gate-spec-purity` pattern: the arm under test gets ONE run, the REFERENCE arm gets a `--repeats` budget, and the
-candidate passes iff its text is one of the reference's basins).  `gate-spec-purity.sh` was refactored onto it —
-**including its A/B manifests, which were still single-run at `-n 512`**, the exact shape measured to land in four
-basins; a `--no-probe --n-axis 64` run still passes (2 manifests + 8 axes).  Every other gate that compares text,
-by generation length (its own `NGEN` default):
-
-| gate | `-n` | verdict |
-|---|---|---|
-| `gate-host-read-transport.sh` | 1000 | **at risk — owed** |
-| `gate-spec-gdn-split.sh` | 600 | **at risk — owed** |
-| `gate-spec-purity.sh` | 512 / 3000 | **done** (both halves on `textbasin.sh`) |
-| `gate-spec-align.sh` | 400 | **at risk — owed** |
-| `gate-graph-replay-width.sh`, `gate-spec-width-band.sh` | 300 | **at risk — owed** |
-| `gate-mwr-exact.sh` | 256 | **at risk — owed** (its KLD point is already the strong half; only the text leg needs it) |
-| `gate-mtp-dev-rows`, `gate-{draft-ctx,fast-topk,ffn-even,glu-inplace,gqa6-fold}.sh` | 128 | inside the measured-stable band (`-n 200` read one text 8/8) |
-| everything else | <= 96 | inside the measured-stable band |
-
-Each "owed" row is one small change plus one gate run of its own, and each needs its own decision because the
-instrument differs: a **purity** claim (two arms must agree) is the basin form, while an **exactness** claim (the
-fusor must be bit-identical) is stronger served by the op-level oracle it already has — do not convert an exactness
-arm to a basin arm.  A gate whose `NGEN` is raised later must be re-checked against this table.  Nothing here
-changes an arm that already uses KLD/op-level arithmetic.
-
-## 414. `test-quant-type-selection` FAILS: block 03's MXFP4_MOE quant selection does not match upstream's snapshot (gate 49, FOUND at r400)
-
-**What.** `scripts/check-offline-tests.sh` (gate 49) reports `Qwen3.6-27B: 13/33 ftype sections passed` and
-`[MXFP4_MOE] override count mismatch: listed 402, matched 306`, with per-tensor `expected mxfp4, got q8_0` on
-`attn_qkv`, `attn_gate`, `ssm_alpha` and `ssm_beta` in the hybrid layers (blk.57-62 on that fixture).  The test is
-upstream's; the selection is block 0003's quantize dispatch API.  It is the "upstream's own test over the
-delivery's replaced policy" class the gate exists for, so the gate is RED and this row is the debt.
-
-**What to decide first.** Whether those four tensors *should* be q8_0 (a deliberate precision rule for the hybrid
-attention/ssm projections — then the snapshot needs regenerating **and** the rule documented in
-`patches/README.md` block 0003) or whether the dispatch is over-applying an override (then the fix is code).  The
-regeneration command is printed by the gate (`test-quant-type-selection --generate`); do not regenerate before the
-decision, because a regenerated snapshot silently blesses whatever the code does.
 
 ## 418. Build and image cost: 422 HIP TUs against upstream's 152, redundant image targets, and no `.dockerignore`
 

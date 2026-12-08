@@ -429,7 +429,14 @@ in CI.  The model-level gates are manual:
    The state path's three tests (`test-backend-meta-plan`, `test-llama-context`, `test-backend-tensor`) are on the
    `check-offline-tests.sh` required list (gate 49) precisely because a ctest the delivery breaks is invisible to
    every other gate here.
-11. **Speculative verify-batch alignment** — `scripts/gate-spec-align.sh`: drives a **two-slot** server
+11. **Speculative verify-batch alignment** — `scripts/gate-spec-align.sh` (r452: the single-slot purity arm is
+   **spread-aware** -- the knob-OFF arm re-runs as `REPEATS` fresh servers carrying only those two requests, and
+   the knob-ON text passes iff it is one of the reference's basins (`scripts/textbasin.sh`, `TODO` #412) -- and
+   every concurrent pair is sampled `TIMING_ROUNDS` (2) more times in a **separate timing-only server**, graded on
+   the best aggregate, because two co-batched requests are not a reproducible timing oracle (`INVARIANTS.md` r377;
+   `pair_same` measured 121.8 vs 179.9 t/s on the same arm).  The extra samples must stay in their own process: the
+   measured arm's log is what the split census is graded on, and extra requests inflate it -- 6 responses read 2
+   boundary splits, 14 read 4): drives a **two-slot** server
    (`--parallel 2 --kv-unified`) with two prompts of different acceptance, so the adaptive controller holds two
    different draft depths, and requires (a) the concurrent pair to recover at least 10 % with `LLAMA_SPEC_ALIGN`
    on versus off, (b) the equal-length arm (two identical prompts) not to regress, (c) every **single-slot**
@@ -510,7 +517,11 @@ in CI.  The model-level gates are manual:
    4-slot arm (`aligned draft depth ... -> 3` with `width band 16`, and never on the knob-off arm), the 4-slot
    aggregate is >= `RECOVER` (default 10 %) of the knob-off arm, the 1- and 2-slot arms are **inert** (no bound
    line at all, byte-identical text, within `REGRESS` 3 %), every arm generated its full token budget, and no
-   arm aborts with no GPU fault.  **No other gate reaches this code**: the coherence, prefill-logit and
+   arm aborts with no GPU fault.  **r452:** that text half is spread-aware -- the band-OFF arm runs `REPEATS`
+   (default 1) extra FRESH server rounds and a band-ON slot's text passes iff it is one of its basins
+   (`scripts/textbasin.sh`, `TODO` #412).  The repeat is a fresh PROCESS on purpose: a repeat inside the live
+   server reads a grown unified KV extent, and the FA KV split (hence a near tie) follows it, so a same-server
+   "basin" is a different state and would weaken the comparison it exists to make exact.  **No other gate reaches this code**: the coherence, prefill-logit and
    four-axis MTP protocols run one sequence (16 / 1 - 1 = 15 is above any `n_max`), and `gate-spec-align.sh`
    runs two or fewer drafting sequences on arms whose depth sits at or below 7, where the bound is inert too --
    it is a *four-slot* property, which is why it went unseen until PR #169's numbers were re-measured on r184
@@ -1361,7 +1372,15 @@ proof.  Record: `benchmarks/2026-11-27-shexp-down-epilogue-rounding.md`.
     box's missing packages/git-lfs (`test-tokenizers-ggml-vocabs`, `test-jinja-py`, `test-conversion-fp8`,
     `test-kv-cache-scales`), which are REPORTED per run and required under `--strict`.  Non-vacuity: on the r373
     set the same binary+suite reports those four delivery tests as failures (measured: 4 blocking, 4 exempt), and
-    on upstream `b12597` it reports the 4 exempt ones only.  `--build-dir DIR` reuses an existing CPU-only build
+    on upstream `b12597` it reports the 4 exempt ones only.  **r452 (`TODO` #414): a FETCH-BASED test that fails is
+    re-run ONCE with `LLAMA_CACHE` pointed at an empty directory**, and a pass there is reported as a
+    `STALE-CACHE refresh` rather than as a delivery pass -- `tests/gguf-model-data.cpp`'s `fetch_or_cached()` never
+    revalidates its cached GGUF header, so a model re-uploaded upstream (Qwen3.6-27B gained the fused
+    `attn_qkv_gate`/`ssm_beta_alpha` weights on 2026-11-23, and upstream regenerated its snapshot the same day)
+    otherwise leaves the test comparing an OLD tensor list against a NEW snapshot: `expected mxfp4, got q8_0` on four
+    hybrid tensors, which read as block `0003` over-applying an override for a week.  A failure on the fresh cache is
+    a real mismatch and is reported with its retry log (`INVARIANTS.md` r452).
+    `--build-dir DIR` reuses an existing CPU-only build
     (~1 min once built; the full path is one ~6-10 min CPU build).  Required for every release and for any change
     that adds an option, changes an option's argument list, alters a diagnostic upstream's tests assert on, or
     changes a runtime policy upstream enforces differently.

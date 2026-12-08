@@ -16,6 +16,151 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261207.024 (r452 RELEASED) -- a scripts-and-records release: `TODO` #412 and #414 both retired, five gates moved onto the basin form and two instrument defects repaired; the patch artifacts do not move
+
+**What this release is.**  Both open items of the session closed (`#412`, `#414`), and everything that changed
+lives in `scripts/` + the records + `benchmarks/2026-12-07-r452-spread-audit.md`.  **No patch artifact moved**:
+`patches/*.patch`, `rdna-boosts-all.patch` and the two optional artifacts are byte-identical to r451, the tree is
+`7412af5d` and the fork tip `4e5982ef`, so `release.json` only carries the new revision string
+(`v18-8e821c729-r452`).  `scripts/make-release.sh` was re-run for it (the hashes re-hash to the same values).
+
+**The two retirements in one line each.**  `#412`: the KLD "run-to-run spread" (Max 4.9e-5, Mean 0.000000,
+top-p 100 %) is the **base file's uint16 step** (2.44e-4 log-prob resolution) -- ten comparisons against a base
+that the same build reproduces byte-for-byte read the same 5.4e-5 ten times -- and the `-n 512` FOUR-BASIN text
+reading **does not reproduce** on r451 (19 identical runs, one basin, including the r400 record's exact command at
+`-n 3000`).  `#414`: `test-quant-type-selection` was comparing a **five-week-old cached model header** against a
+snapshot upstream regenerated when the Qwen3.6-27B GGUF was re-uploaded with fused `attn_qkv_gate`/`ssm_beta_alpha`
+weights -- not block `0003`'s dispatch and not the snapshot.  Numbers and arms: `benchmarks/2026-12-07-r452-spread-audit.md`;
+rules: `INVARIANTS.md` r452.
+
+**Gates converted to the basin form** (`scripts/textbasin.sh`, `TODO` #412's six rows, five conversions and one
+decision): `gate-host-read-transport` (1000), `gate-spec-gdn-split` (600), `gate-spec-align` (400),
+`gate-spec-width-band` (300), `gate-mwr-exact` (256, the unfused chain / dense default as the reference); and
+**`gate-graph-replay-width` deliberately NOT converted** -- its 300-token server arms gate on a CENSUS
+(captures/replays) and its only text comparison runs at `-n 64`, inside the measured-stable `-n <= 200` band.
+
+**Two instrument defects found while converting, fixed in the same change.**  (1) A reference repeat inside the
+reference's own live server is **not** a basin: a unified cache's KV extent grows after the first round and the FA
+KV split follows it, so at 2 slots both slots "read two basins" spuriously -- the repeats are now FRESH server
+processes, and the same arm reads one basin on every round.  (2) `gate-spec-align.sh`'s equal-length arm was a
+coin flip: `pair_same` read **121.8 and 179.9 t/s for the same arm and box** (whether the two slots' preps merge
+is arrival jitter, `INVARIANTS.md` r377), which is how it read **−12 %** and reddened the gate on the first run.
+The concurrent pairs are now sampled `TIMING_ROUNDS` (2) more times in a **separate timing-only server** (separate
+on purpose: the measured arm's log is what the split census is graded on, and extra requests inflate that census --
+measured 6 responses -> 2 boundary splits, 14 -> 4) and graded on the BEST aggregate per arm; re-measured inert at
++3.7 / +1.3 / +4.8 %.
+
+**Gate 49 self-heals a stale metadata cache.**  `scripts/check-offline-tests.sh` now re-runs a FETCH-BASED test
+(`test-quant-type-selection`, `test-gguf-model-data`, `test-export-graph-ops`) that fails **once against an empty
+`LLAMA_CACHE`**, and reports a pass there as `STALE-CACHE refresh` rather than a delivery pass.  Negative arm run
+on the real stale file: the retry named it and the run ended `OFFLINE_TESTS=PASS (4 environment-exempt test(s);
+1 stale-cache refresh(es))`.  With the cache refreshed the suite is `11/11 models passed`.
+
+**The ladder this release owes** (rule 0: a PASS is a fact about a tree, and the tree did not move).  Owed and run
+here, recorded in `gate-evidence.sh` for tree `7412af5d`: `check-offline-tests` PASS; `gate-host-read-transport`
+PASS 30/30 (one text `afa4e008ac07`, auto 99.7 % of the best pinned arm); `gate-spec-gdn-split` PASS (one GDN
+prefill tail 16, one text `02c3e328c0ca`, n-gram mean accepted 53.33 vs 16.00); `gate-mwr-exact` PASS (fold 123
+with the per-expert scale, `default == unfused` on all four arms, anchor `d6c6f8229956` held); `gate-spec-align`
+PASS (+37 / +21 / +30 % diverging pair, equal-length inert, `ncmoe` splits 47+1 -> 2+1); `gate-spec-width-band` PASS
+(4 slots cut to 3, 323.1 -> 399.2 t/s = x1.235, 1/2 slots inert, `n_seq==1` `b8775233a93a`).  `validate-set.sh`
+PASS (19 default + 2 optional strict, 0 credit debt, 0 unexplained rung rows).  **Not re-bought** (their evidence is
+already on this tree): coherence, `gate-prefill-logits`, `fa-opmatrix`, `indexer-topk-opmatrix`,
+`gate-qsa-multiseq-purity`, `gate-optional-build`, `check-gen-docs`, `check-shlib-symbols`, `check-gpu-faults`.
+**Cross-arch not owed**: no kernel, dispatch row or shipped byte moved -- the change is the gate instruments and the
+records.
+
+**The fork refresh is a no-op and that is the honest record.**  The release tree and tip are r451's, so
+`scripts/fork-refresh.sh` would re-cut the same commits to the same ids; the branch is verified at `.tip`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`) rather than force-pushed with identical
+content.  Nothing was tagged and nothing pushed: the tag, the branch and the worker's image publish are the
+maintainer's step (`AGENTS.md` -> Pushing policy), and this session stops before them for sign-off.
+
+**Recorded:** `WORKLOG` here, `INVARIANTS.md` r452 (six items), `TODO` #412 + #414 removed (their sections too),
+`benchmarks/2026-12-07-r452-spread-audit.md`, `scripts/README.md` (the `textbasin.sh` row + the six gate rows),
+`MANIFESTS.md`'s rows for the five converted gates, and `release.json` -> `v18-8e821c729-r452`.
+
+## 261207.023 (`TODO` #414 CLOSED) -- `test-quant-type-selection` was reading a five-week-old model header: the snapshot is right, the dispatch is right, the CACHE was stale
+
+**The row asked for a decision between two theories** -- "those four tensors should be q8_0" (regenerate the
+snapshot, document the rule in `patches/README.md` block `0003`) or "the dispatch over-applies an override" (fix the
+code).  Both are wrong, and the reading that decided it was upstream's own:
+
+* upstream regenerated `tests/snapshots/qwen3.6-27b.schema` on 2026-11-23 (`a8f8294c4`, "update Qwen3.6-27B
+  snapshot") for the model's **FUSED** tensor names -- `blk.N.attn_qkv_gate.weight`, `blk.N.ssm_beta_alpha.weight`;
+* `tests/gguf-model-data.cpp`'s `fetch_or_cached()` reuses `$LLAMA_CACHE/gguf-headers/<repo>--<file>.partial` **for
+  ever, with no revalidation**, and this box's file dated from Sep 16, i.e. from before the model was re-uploaded
+  with the UNFUSED `attn_qkv` + `attn_gate` + `ssm_alpha` + `ssm_beta` weights;
+* so the test built its mock model from the OLD tensor list and compared it against the NEW snapshot: every fused
+  name was "listed but not matched" (402 -> 306) and every unfused name fell through to the ftype's default
+  (`expected mxfp4, got q8_0`).
+
+Fetched live to prove it: `curl -r 0-33554431 https://huggingface.co/ggml-org/Qwen3.6-27B-GGUF/resolve/main/
+Qwen3.6-27B-Q8_0.gguf | strings | grep attn_qkv` reads `blk.0.attn_qkv_gate.weight` (the cached Sep 16 header
+reads `blk.0.attn_qkv.weight`).  With the stale file moved aside the same binary reads **`Qwen3.6-27B: 33/33 ftype
+sections passed`** and the suite **`11/11 models passed`** -- no code change, no snapshot regeneration.
+
+**The fix is in the gate, not in upstream's test file.**  `scripts/check-offline-tests.sh` gained `FETCH_TESTS`
+(`test-quant-type-selection`, `test-gguf-model-data`, `test-export-graph-ops`) and a retry: a fetch-based test that
+fails is re-run **once** with `LLAMA_CACHE` pointed at an empty tmpdir, and a pass there is reported as
+`STALE-CACHE` (`OFFLINE_TESTS=PASS (N stale-cache refresh(es))`) instead of as a delivery pass; a failure there is
+reported as a real mismatch with its retry log.  Nothing of the caller's cache is deleted, and a gate run on a warm
+cache pays nothing.  Negative-tested by restoring the real stale file: the retry printed `passes on a fresh cache --
+the failure was a STALE metadata cache, not the delivery` and the run was green.
+
+**Why not patch `tests/gguf-model-data.cpp`.**  The root cause is upstream's (the cache should revalidate with the
+HF blob identity, and `detect_gguf_filename()` already makes the API call that carries it, so it would cost
+nothing) -- but it is **not** the delivery's to carry: the delivery's gate is what must not lie, and a consumer of
+vanilla llama.cpp hits the same drift against upstream's own snapshot.  Recorded as an upstream candidate worth
+filing, not applied here.
+
+**The release-blocker verdict stands** (`TODO` #414's 2026-12-07 note): this red never touched a shipped run, a gate
+arm or a model output.  It is now closed with the mechanism named, and gate 49's row in `WORKLOG` 261207.024 is a
+real PASS for the first time since r400.
+
+## 261207.022 (`TODO` #412 CLOSED) -- the "run-to-run spread" is the KLD base file's uint16 step, the text basins do not reproduce, and five gates move onto `textbasin.sh`
+
+**The finding.**  `#412` rested on two measurements: a prefill-logit comparison (`Max KLD 4.9e-5, Mean 0.000000,
+same-top-p 100 %`) and eight `-n 512` text runs landing in four basins.  Both were re-measured on the r451 tree
+(27B Q8_0, gfx1201, ROCm 10.2, `HIP_VISIBLE_DEVICES` pinned, no `-lv` on any text arm):
+
+* **the KLD number is the instrument.**  `llama-perplexity --kl-divergence-base` stores each log-prob as a
+  `uint16` between `min_logit` (clamped to `max_logit - 16`) and `max_logit`, a **2.44e-4** step with +-1.22e-4 of
+  rounding, and `--kl-divergence` measures that rounding.  Two dumps of the same shape are **byte-identical**
+  (1 013 178 324 bytes, 0 differing words) and **ten consecutive comparisons** against that base read
+  `Maximum KLD 0.000054` **ten times**, symmetrically distributed (max +5.4e-5, min −6.1e-5, mean −0.000000).  That
+  also explains the r400 table: an instrument floor is invariant across the all-reduce arms, 1 GPU, `-fa off`, both
+  GDN switches, BF16 weights and the previous release's build, and a mechanism is not.
+* **true run-to-run dumps: 35 dumps, one difference.**  16 at `--chunks 8` and 10 at `--chunks 4` read one sha each;
+  the one differing dump differed over **one chunk's 171 of 2 040 scored positions** (the tail of one chunk) and did
+  not reproduce in 26 further dumps.  That residual is an accepted unknown with a named re-entry, not a spread.
+* **the text basins do not reproduce**: 8 runs at the `gate-spec-purity` shape (q8_0, `-n 512`, 3 GPUs), 8 at the
+  same shape with bf16 KV, and 3 of the r400 four-axis record's **exact command at `-n 3000`** -- 19 runs, **one
+  basin**.  Either r444/r450/r451 fixed whatever it was (the re-base, the `VKQ_C` bound, the MoE-promise lifetime,
+  the F16 staging arena all landed in between) or it was an unreconstructible environment.
+
+**The rule stays, because it is free.**  `scripts/textbasin.sh` costs one extra run of the REFERENCE arm only when
+the two arms disagree, and it is the only form that can tell a difference from a near tie.  Five gates adopted it
+in this change (the audit's six rows, minus one decision): `gate-host-read-transport` (reference `ref`, the
+mapping transport), `gate-spec-gdn-split` (reference `plain`), `gate-spec-align` (reference the knob-OFF arm, as
+`REPEATS` FRESH servers carrying only the two single-slot requests), `gate-spec-width-band` (reference the
+band-OFF arm, FRESH rounds), `gate-mwr-exact` (reference the unfused chain on arms B/D/F and the dense default on
+C -- its KLD point stays the strong half).  **`gate-graph-replay-width` was NOT converted**: its 300-token server
+arms gate on a census, and its only text comparison is `n_max 7` vs `GGML_CUDA_GRAPH_MAX_TOKENS=8` at `-n 64`,
+inside the measured-stable band.  A gate whose `NGEN` is raised later is re-checked against the audit table.
+
+**Two defects found in the instruments while converting (both fixed here).**  A reference repeat must be a FRESH
+process: the first cut re-ran the request inside the reference's own server, and at 2 slots both slots then read two
+basins -- a unified cache's KV extent grows after the first round and the FA KV split follows it, so the "spread"
+was the state, not the model.  And `gate-spec-align.sh`'s equal-length arm was a **timing** coin flip (121.8 vs
+179.9 t/s for the same arm, −12 % on the first run): the concurrent pairs are now sampled in a separate
+timing-only server and graded on the best aggregate (`INVARIANTS.md` r377's rule), which required keeping the extra
+requests OUT of the measured arm's log because the split census is parsed from it.
+
+**Measured after the conversions** (recorded in `gate-evidence.sh` for tree `7412af5d`): `gate-host-read-transport`
+30/30, one text; `gate-spec-gdn-split` PASS; `gate-mwr-exact` PASS; `gate-spec-align` PASS (+37 / +21 / +30 %,
+equal-length inert); `gate-spec-width-band` PASS (x1.235 at 4 slots).  Numbers, arms and the two instrument
+defects: `benchmarks/2026-12-07-r452-spread-audit.md`.
+
 ## 261207.021 (issue #445 FIXED, r451 RELEASED) -- the QSA derived visibility gets a per-SEQUENCE column, and the qsa3 mask arm gets its own row
 
 **The report.**  [@overdoingism](https://github.com/overdoingism) filed issue #445: with qwen4exp

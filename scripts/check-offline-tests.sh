@@ -35,6 +35,11 @@
 #   --keep            keep the temporary tree and its build (printed), for a repro
 #   --strict          no environment exemptions (fail on any test)
 #
+#   A FETCH-BASED test (`FETCH_TESTS`: a test that downloads model metadata) that fails is re-run once
+#   against a fresh metadata cache, because the local one is never revalidated and a model re-uploaded
+#   upstream then compares an old model against a new snapshot (`TODO` #414).  A pass there is reported as a
+#   STALE CACHE refresh, not as a delivery pass -- and a failure there is a real mismatch.
+#
 # COST: ~6-10 min cold (one CPU-only build of the whole tree with tests), ~1 min with --build-dir.
 # Exit: 0 = every test the delivery can run here passes; 1 = a failure; 2 = usage/prerequisite error.
 set -uo pipefail
@@ -53,6 +58,19 @@ ALLOW=(
     test-jinja-py                 # python jinja2
     test-conversion-fp8           # python torch
     test-kv-cache-scales          # python torch
+)
+# tests that DOWNLOAD model metadata over HTTP and cache it in $LLAMA_CACHE/gguf-headers, where a cached
+# header is reused for ever with no revalidation (upstream's `tests/gguf-model-data.cpp` ->
+# `fetch_or_cached()`).  When a model is re-uploaded upstream (Qwen3.6-27B gained fused
+# `attn_qkv_gate`/`ssm_beta_alpha` weights on 2026-11-23) and its snapshot is regenerated, a box with a
+# stale header compares the OLD model against the NEW snapshot and reports a selection mismatch that is
+# not the delivery's.  That is `TODO` #414: it looked like block 0003 over-applying an override for seven
+# days, and the model file is the only thing that had changed.  These tests are re-run once against a
+# FRESH cache before any of their failures is reported -- see `stale_cache_rerun()` below.
+FETCH_TESTS=(
+    test-quant-type-selection     # llama_quant_compute_types vs upstream's snapshot files
+    test-gguf-model-data          # the fetch/parse layer itself
+    test-export-graph-ops         # builds a graph from a downloaded model's metadata
 )
 REQUIRED=(
     test-kv-cache
@@ -139,9 +157,51 @@ CTEST_RC=$?
 
 mapfile -t failed < <(grep -E "^[[:space:]]+[0-9]+ - " "$LOG" | sed -E 's/^[[:space:]]+[0-9]+ - ([^ ]+).*/\1/' | sort -u)
 
+# A fetch-based test that fails is re-run ONCE against an empty metadata cache before it is reported: the
+# verdict then rests on what upstream's model and snapshot say TODAY, not on what this box downloaded months
+# ago.  `LLAMA_CACHE` is the cache root (`common.cpp` -> `fs_get_cache_directory()`), so pointing it at a
+# fresh tmpdir is the whole change -- nothing of the caller's cache is deleted.  This is why the retry is
+# only for FETCH_TESTS: every other test's failure is the delivery's or the environment's, not a download's.
+refreshed=()
+is_fetch_test() { local x; for x in "${FETCH_TESTS[@]}"; do [ "$1" = "$x" ] && return 0; done; return 1; }
+stale_cache_rerun() { # $1 = test name; 0 = passes on a fresh cache
+    local t="$1" cache log2
+    cache="$(mktemp -d "${TMPDIR:-/tmp}/rdna-fresh-cache.XXXXXX")" || return 1
+    log2="$cache/retry.log"
+    echo "INFO  $t failed -- re-running it against a FRESH model-metadata cache (the local one is never revalidated)"
+    ( cd "$BUILD" && LLAMA_CACHE="$cache" ctest -R "^${t}$" --output-on-failure --timeout 900 ) > "$log2" 2>&1
+    local rc=$?
+    if [ "$rc" -eq 0 ]; then
+        refreshed+=("$t")
+        echo "INFO  $t passes on a fresh cache -- the failure was a STALE metadata cache, not the delivery"
+        echo "      (refresh it with: rm -rf \"\${XDG_CACHE_HOME:-\$HOME/.cache}/llama.cpp/gguf-headers\")"
+        rm -rf "$cache"
+        return 0
+    fi
+    echo "INFO  $t still fails on a fresh cache -- this IS a delivery/test mismatch"
+    echo "      retry log: $log2"
+    return 1
+}
+
+if [ ${#failed[@]} -gt 0 ]; then
+    still=()
+    for t in "${failed[@]}"; do
+        if is_fetch_test "$t" && stale_cache_rerun "$t"; then
+            continue
+        fi
+        still+=("$t")
+    done
+    failed=("${still[@]}")
+fi
+
 if [ ${#failed[@]} -eq 0 ]; then
     grep -E "tests passed" "$LOG" | sed 's/^/    /'
-    echo "OFFLINE_TESTS=PASS"
+    if [ ${#refreshed[@]} -gt 0 ]; then
+        printf '    refreshed from a stale metadata cache: %s\n' "${refreshed[*]}"
+        echo "OFFLINE_TESTS=PASS (${#refreshed[@]} stale-cache refresh(es))"
+    else
+        echo "OFFLINE_TESTS=PASS"
+    fi
     rm -f "$LOG"
     exit 0
 fi
@@ -166,7 +226,7 @@ if [ ${#exempt[@]} -gt 0 ]; then
 fi
 
 if [ ${#blocking[@]} -eq 0 ]; then
-    echo "OFFLINE_TESTS=PASS (${#exempt[@]} environment-exempt test(s))"
+    echo "OFFLINE_TESTS=PASS (${#exempt[@]} environment-exempt test(s)${refreshed[0]:+; ${#refreshed[@]} stale-cache refresh(es)})"
     rm -f "$LOG"
     exit 0
 fi

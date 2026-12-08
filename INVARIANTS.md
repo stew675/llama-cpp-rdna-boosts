@@ -1577,7 +1577,7 @@ Record: `wip/upstream-rebase-261130/DECISIONS.md` D109 / `LEDGER.md` `A255`.
 
 ## r400 — four facts that change how a text oracle, a split relaxation, a re-cut and a mixed-K/V predicate are judged
 
-1. **The shapes this box validates are not bit-reproducible run to run.**  Two identical fresh processes, same build and flags, produce **different** GPU results at the last-bit level.  Measured at r400 (`13bcd05d5`, build 12885) on the 27B: the prefill-logits dump (`llama-perplexity --kl-divergence-base` twice, compared with `--kl-divergence`) reads **Max KLD 4.9e-5, Mean 0.000000, same-top-p 100.000 %** — no top-1 flip over 4096 positions — and at **text** level eight identical `-n 512` plain runs of the q8_0/reasoning arm landed in **four basins** (`9fde951db8b9` x4, `6239a6775064`, `000b437b135b`, `8ff2f65843a7`), first difference at ~word 435; `-n 200` eight runs read one text.  The spread is present with `GGML_CUDA_ALLREDUCE=none`/`internal`/`ce` (5.6e-5 / 6.0e-5 / 4.9e-5), on **1 GPU `-sm layer` with no comm layer** (5.2e-5), with `-fa off` (6.4e-5), with `GGML_CUDA_GDN_CHUNKED=0` and `GDN_CHUNKED_BF16=0` (5.8e-5 / 5.9e-5), on **BF16 weights** (5.4e-5), and with `ROCBLAS_USE_HIPBLASLT=0` — and the **r385 build (`ca149fbe6`) reads 5.3e-5**, so no r400 change caused it.  The mechanism is unnamed (`TODO` #412: bisect by *op* on one device).  **Rule:** a single-run text comparison is not evidence at long generation lengths; a purity claim is either an `-n 20` anchor (measured stable; the contract) or a **spread-aware** arm that re-runs until the two sets compare as basins — `scripts/gate-spec-purity.sh` is the first such gate (`--repeats`).  Never read a `plain != draft` / `stock != new` difference at `-n 512`+ as a regression before #412 is done; a *KLD* point is the instrument that is non-vacuous under the spread.  The `-n 20` coherence set is unaffected (it reproduced exactly at r400 on all six arms including the flint pair).
+1. **The shapes this box validates are not bit-reproducible run to run.**  Two identical fresh processes, same build and flags, produce **different** GPU results at the last-bit level.  Measured at r400 (`13bcd05d5`, build 12885) on the 27B: the prefill-logits dump (`llama-perplexity --kl-divergence-base` twice, compared with `--kl-divergence`) reads **Max KLD 4.9e-5, Mean 0.000000, same-top-p 100.000 %** — no top-1 flip over 4096 positions — and at **text** level eight identical `-n 512` plain runs of the q8_0/reasoning arm landed in **four basins** (`9fde951db8b9` x4, `6239a6775064`, `000b437b135b`, `8ff2f65843a7`), first difference at ~word 435; `-n 200` eight runs read one text.  The spread is present with `GGML_CUDA_ALLREDUCE=none`/`internal`/`ce` (5.6e-5 / 6.0e-5 / 4.9e-5), on **1 GPU `-sm layer` with no comm layer** (5.2e-5), with `-fa off` (6.4e-5), with `GGML_CUDA_GDN_CHUNKED=0` and `GDN_CHUNKED_BF16=0` (5.8e-5 / 5.9e-5), on **BF16 weights** (5.4e-5), and with `ROCBLAS_USE_HIPBLASLT=0` — and the **r385 build (`ca149fbe6`) reads 5.3e-5**, so no r400 change caused it.  **The KLD half of this entry was RETIRED at r452: the 4.9e-5 is the base file's uint16 step, not a spread (r452 item 1), and the `-n 512` four-basin text reading does not reproduce on r451 (r452 item 3).**  The **Rule** below stands anyway, because the basin form costs nothing when two arms agree: a single-run text comparison is not evidence at long generation lengths; a purity claim is either an `-n 20` anchor (measured stable; the contract) or a **spread-aware** arm that re-runs until the two sets compare as basins — `scripts/textbasin.sh`, adopted by `gate-spec-purity.sh` and (r452) by `gate-host-read-transport`, `gate-spec-gdn-split`, `gate-spec-align`, `gate-spec-width-band` and `gate-mwr-exact`.  Never read a `plain != draft` / `stock != new` difference at `-n 512`+ as a regression on one run each; the gate re-runs the REFERENCE arm until the candidate is either found or not.  The `-n 20` coherence set is unaffected (it reproduced exactly at r400 on all six arms including the flint pair).
 2. **`0300`'s arch gate relaxes exactly ONE row, and the `PER_DEVICE` boundary is measured.**  `0300`'s relaxation used to test `== LLAMA_SPLIT_MODE_TENSOR`, so `-sm relaxed-tensor` skipped `llm_arch_supports_sm_tensor()` **wholesale** and admitted every refused arch.  It now gates both modes through `llm_split_mode_is_tensor_like()` and relaxes only the MoE amax rescale row (`llm_arch_mmid_down_bf16()`, the `[TAG_MOE_AMAX_SCALE]` architectures); every other refusal is kept and names the mode.  Controls (2 devices): flint loads under `-sm relaxed-tensor`, still refuses under `-sm tensor` with the amax hint; `inkling2` (refused, non-amax) refuses under the relaxed mode.  On flint/2 devices **374 `PER_DEVICE` tensors** are produced at their `POOL_1D` sites and **0** nodes mix a single-device (`NONE`) source with a `PER_DEVICE` one.  A speculative widening of the meta backend's `all_axes_none_or_mirrored` check was written, measured as never firing, and reverted.  **Rule:** a split-mode relaxation is an *enumerated exception*, never a blanket bypass — and when a compatibility check's premise is "these layouts never meet", measure the boundary (productions and mixtures) before widening it; the assert stays.  `llama-bench`'s `-sm` parser and `split_mode_str()` must know a mode the delivery ships.
 3. **A block's commit is a set of added LINES, so a split DEFINITION across two blocks is the T-2 class.**  Five functions in `ggml/src/ggml.c` (`ggml_flash_attn_ext_add_kq_derived`, `ggml_flash_attn_qsa_set_packed`, `..._set_kv_idx`, `..._set_prec`, `ggml_kv_pool_set_page`) had their **body** in block `0000` and only their **signature line** in `0007`, so those five block-`0000` trees were not compilable — and nothing noticed for two releases (no per-block build contract since r332, and `check-block-closure.py` asks about symbols, not a definition's head).  All five moved whole into `0007` at the r400 re-cut; the final tree does not change.  **Rule:** a *definition* is atomic — attribute signature, body and comment to the block that declares or calls it (`recut-tools/rebuild_chain.py`'s definition-symbol inheritance), and check intermediate trees for a dangling parameter list.  `git merge-file` is not the tool (T-2: it drops definitions — 27 of them, which is how this class got in).
 4. **The `0101` guard's `tile_type_op` F16 override is the trap in a mixed-K/V predicate.**  Optional artifact `0101` (mixed K/V) decides reachability in `ggml_cuda_fattn_tile_type_V()`, and the tile launcher computes the *op* type through `tile_type_op`, which **overrides to F16** where the kernel runs an f16 destination.  A predicate asking the cache's `type_V` without asking `tile_type_op` admits a mixed pair whose kernel is compiled as an f16 pair — it "works", stages both operands to f16, and silently loses the native read (the same trap `TODO` #404 records for a biased FA op).  **Rule:** in any mixed-type FA predicate, reachability is the **kernel's** type pair, not the cache's: read it after `tile_type_op`, and prove the arm non-vacuously (`gate-mixed-kv.sh` needs a build whose `GGML_CUDA_FA_QUANTS` actually contains the three mixed pairs — with the default nine diagonal pairs the gate stages both operands to f16 and can pass while exercising nothing).
@@ -3393,3 +3393,69 @@ is the narrative; the rules are these.
    default and the mask arm is the reference, so both must read the same numbers -- and after this fix the mask
    arm is also the fallback for a coupled-token batch, which is why a broken mask arm is a correctness bug and not
    a diagnostic one.
+
+## r452 (2026-12-07) — the r400 "run-to-run spread" was the BASE FILE's uint16 step; the long-run text basins do not reproduce, and `TODO` #414 was a stale local metadata cache
+
+**1. A `--kl-divergence` MAX is the instrument's floor, not a spread.**  `llama-perplexity`'s
+`--kl-divergence-base` writes each log-prob as a `uint16` between `min_logit` (clamped to `max_logit - 16`) and
+`max_logit`, so the step is `(max-min)/65535` = **2.44e-4** and the rounding is +-1.22e-4 -- and `--kl-divergence`
+then measures that rounding.  Measured on r451, 27B Q8_0, `-c 512 --chunks 8`, 1 GPU: two dumps are
+**byte-identical** (1 013 178 324 bytes, 0 differing words) and ten consecutive comparisons against that base read
+`Maximum KLD 0.000054` **ten times out of ten**, with a symmetric distribution (max +5.4e-5, min −6.1e-5,
+mean −0.000000, same-top-p 100.000 %).  That is also why **every** arm of the r400 record read the same magnitude
+(4.9e-5 / 5.2e-5 / 6.4e-5 / 5.8e-5 / 5.4e-5 / 5.3e-5 across the all-reduce arms, 1 GPU, `-fa off`, both GDN
+switches, BF16 weights and the previous release's build): a mechanism cannot be invariant across every seam the
+delivery has.  **Rule:** judge a KLD point on `Mean KLD` (which averages the rounding away, so a real change reads
+1e-2..1e-3 and an exact one reads 0.000000) or on a **same-kernel, same-process** control; never quote a MAX KLD
+from a base file as a run-to-run spread.  The prefill-logit gate's criteria are unaffected -- they are the mean
+and same-top-p.
+
+**2. True run-to-run dumps: 35 dumps, one difference.**  16 dumps at `--chunks 8` and 10 at `--chunks 4` read
+**one** sha each; the only differing dump in the session differed over **one chunk's 171 of 2 040 scored
+positions** (the tail of one chunk, 2 421 935 of 506 580 960 uint16 words -- one forward pass taking a slightly
+different path), and it did not reproduce in 26 further dumps of the same shape.  So the residual is a
+**low-rate, one-forward-pass event**, not a per-position noise floor; it is an accepted unknown with the re-entry
+"any repeat, or any gate that sees a real single-run divergence".
+
+**3. The `-n 512` text basins of r400 do not reproduce on r451** -- and the basin RULE stays anyway.  19 identical
+runs, one basin: 8 at the `gate-spec-purity` shape (`-c 102400 -n 512 -fa 1 -sm tensor`, q8_0 KV, reasoning
+prompt, 3 GPUs), 8 at the same shape with bf16 KV, and 3 of the r400 four-axis record's EXACT command at
+`-n 3000`.  The r400 observation was therefore either a since-fixed regression (r444's re-base, r450's `VKQ_C`
+fix, the MoE-promise lifetime, the F16 staging arena all landed in between) or an unreconstructible environment;
+either way it is not reproducible evidence today.  The rule is unchanged because **the basin form costs nothing
+when two arms agree** (the reference is only re-run on a mismatch) and it is the only form that can tell a
+difference from a near tie: a purity claim at `-n >= 256` uses `scripts/textbasin.sh`, an exactness claim keeps
+its op-level oracle, and `-n <= 200` stays a plain equality (measured stable).  Five gates were converted at
+r452 (`gate-host-read-transport`, `gate-spec-gdn-split`, `gate-spec-align`, `gate-spec-width-band`,
+`gate-mwr-exact`) and `gate-graph-replay-width` was **not**, because its 300-token server arms gate on a census
+and its only text comparison runs at `-n 64`.
+
+**4. A same-server repeat is NOT a basin; the repeat must be a fresh PROCESS.**  The first cut of the reference
+repeats above re-ran the request inside the reference's own server, and at 2 slots both slots then "read two
+basins" -- an artifact: a unified cache's KV extent GROWS after the first round, and the Flash-Attention KV split
+(hence the arithmetic, hence a near-tie) follows it.  With the repeats as fresh server processes the same arm
+reads ONE basin on every round.  **Rule:** a basin set is collected from fresh processes only; a repeat inside a
+live server is a different state and can only enlarge the set for the wrong reason.
+
+**5. Two co-batched requests are not a reproducible TIMING oracle either (r377's rule, measured again).**
+`gate-spec-align.sh`'s equal-length arm (`pair_same`) read **121.8** and **179.9 t/s on the SAME arm and box** in
+one session -- a −12 % "regression" that reddened the gate, and the bimodality is whether the two slots' preps
+merged.  The fix is r377's own recipe, applied to *every* concurrent pair in that gate: sample the pair
+`TIMING_ROUNDS` more times and grade the arm on its BEST aggregate.  The extra samples must come from a
+**separate timing-only server**, because the measured arm's log is what the split census is graded on and extra
+requests inflate that census (measured: 6 responses -> 2 boundary splits, 14 -> 4).  Re-measured with the fix:
+equal-length arms +3.7 / +1.3 / +4.8 % (inert), diverging pairs +37 / +21 / +30 %.
+
+**6. `test-quant-type-selection` was reading a five-week-old model header, not the delivery's dispatch.**
+`tests/gguf-model-data.cpp`'s `fetch_or_cached()` reuses a cached GGUF header **for ever, with no revalidation**,
+so when upstream regenerated the Qwen3.6-27B snapshot for the FUSED tensor names (2026-11-23, `a8f8294c4`:
+`attn_qkv_gate`, `ssm_beta_alpha`) a box whose cache dated from before the model's re-upload compared an OLD
+tensor list against a NEW snapshot and reported `expected mxfp4, got q8_0` on `attn_qkv` / `attn_gate` /
+`ssm_alpha` / `ssm_beta` plus a 402-vs-306 override-count mismatch.  With that one cache file refreshed the model
+reads **33/33** and the suite **11/11**.  **Rule:** a red in a test that DOWNLOADS its fixture is not evidence
+about the delivery until it is reproduced against a fresh cache -- and `scripts/check-offline-tests.sh` now does
+that automatically: a fetch-based test that fails is re-run once with `LLAMA_CACHE` pointed at an empty tmpdir and
+a pass there is reported as a stale-cache refresh, never as a delivery pass.
+
+Record: `benchmarks/2026-12-07-r452-spread-audit.md`; `WORKLOG.md` 261207.022-024; `gates` recorded in
+`gate-evidence.sh` for tree `7412af5d`.
