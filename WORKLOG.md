@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.016 (r461, issue #454) -- the qwen4exp MTP h norm: the grouped per-stream form becomes the DEFAULT and upstream's whole-width form becomes the kill switch, because the form is a property of the HEAD FILE and both heads here prefer grouped
+
+**What arrived.**  Issue #454 (`@briansp2020`): after the r450 re-base their Flash-Next decode at depth dropped
+-5.9 % with identical text and lower draft acceptance (0.88 -> 0.81), and the only change in that path was D203's
+adoption of upstream's `mtp_hnorm` -- one RMS over the whole `hc*n_embd` row -- over the delivery's grouped form (one
+RMS per hyper-connection stream, then the `[hc_dim]` gamma, which is what `build_hc_mix` does).  Their A/B read grouped
+ahead **+5.3 %** on the Flash-Next head and **-3.2 %** on the old Qwen4 head, i.e. the better form looked per-model;
+their follow-up on the new Unsloth head read Qwen4 neutral.  The maintainer's direction was an environment variable so
+either form can be tried, and then, once this box's own four-axis measurement came back grouped-ahead on **both** heads,
+the grouped form as the default.
+
+**What the tree does** (block `0012`, `src/models/qwen4exp.cpp`'s `graph_mtp`): `mtp_hnorm` takes the grouped form by
+default -- `ggml_rms_norm` on the `[n_embd, hc, n_tokens]` view reduces over `ne[0] = n_embd`, i.e. per stream, and the
+`[hc_dim]` gamma then scales the flattened row -- and `LLAMA_MTP_HNORM_GROUPED=0` restores upstream's single
+whole-width reduction.  The arm taken is logged once (`qwen4exp_mtp_hnorm_grouped: MTP h norm: the GROUPED per-stream
+form ...` / `the WHOLE-WIDTH form`), because **no text can show it**: the norm is on the DRAFT's own hidden input, so a
+form can only lose or gain a proposal and never move an accepted token, which is the whole reason this is a default plus
+a kill switch and not a fix.
+
+**The measurement** (the four-axis protocol, `-n 3000`, MTP n3, 3 devices `-sm tensor`, one text hash per axis across
+BOTH forms; full record `benchmarks/2026-12-08-issue-454-mtp-hnorm.md`): Flash-Next GSQ-RCO-IQ3_S with its shared Q8_0
+head **+2.4 %** mean decode (R 93.2 -> 98.0, P 118.3 -> 123.7, C 137.5 -> 139.7, K flat), acceptance 0.486 -> 0.527 /
+0.722 -> 0.774 / 0.884 -> 0.911 / 0.992 flat; Qwen4-35B-A3B Q8_0 **+1.9 %** (143.1 -> 147.4, 154.6 -> 160.1, 193.4 ->
+196.2, 209.5 -> 210.4), acceptance 0.562 -> 0.582 / 0.664 -> 0.696 / flat on C and K.  Every axis reads ONE hash across
+the two forms and across `--spec-type none` (R `c1d34b08ebf8`, P `a45859dfe89e`, C `29b98ee7044c`, K `a87c4318b649` on
+Flash-Next; R `0d19e2033537`, P `5e8c4b72151e`, C `f97666600534`, K `a87c4318b649` on Qwen4), so a release that flips the
+default moves no target text by construction.  The Qwen4 head here was refreshed on the measurement day and reads
+acceptance 0.992 on the recall axis where D203 recorded 0.689 on the same model and shape -- the two records are not
+comparable, and a head that prefers whole-width is one `=0` away, which is why the switch stays.
+
+**New instrument: gate 61, `scripts/gate-mtp-hnorm.sh`.**  The default arm's `-lv 4` census must read the GROUPED form
+and the `=0` arm's the WHOLE-WIDTH one; `--spec-type none` == the default == the kill switch on one greedy hash per model
+(no `-lv` on a text arm); and **the two forms' draft acceptance must differ** -- two dead arms read one text and would
+pass every other check, which is the failure mode of a draft-side switch.  It SKIPs a model whose drafter never runs (and
+exits 3 if none did) rather than passing vacuously, and its first run immediately earned that: passing the Flash-Next
+head to the Qwen4 model made every draft arm fail to load, and the gate now reports SKIP for that model instead of a
+form verdict.  `INVARIANTS.md` r461, `DIAGNOSTIC.md` §3 (kill-switch class; the feature is on), `ENVIRONMENT.md` §3
+points at it, `AGENTS.md`'s gate map/table, `MANIFESTS.md` gate 61, `scripts/README.md`, `patches/README.md` block
+`0012`.
+
+**Gates.**  gate 61 **PASS** on both models (Qwen4-35B-A3B Q8_0 `3304 chars sha=0f1a0999e3a1` across plain / default /
+kill switch; Flash-Next GSQ-RCO-IQ3_S with its shared Q8_0 head), GPU journal clean over the gate's window; the whole-set
+`all` build at the tip; `check-shlib-symbols.sh` 24/24; `check-gen-docs.sh` clean (no option moves, `cbce90315`);
+`validate-set.sh` green (tree `8a8e6e9d2`, both optional artifacts re-applied strictly and their trees re-recorded);
+`gate-prefill-logits.sh` at the canonical point.  Not owed and said so: `check-offline-tests.sh` (no option, no upstream
+asserted behaviour), gate 47 (neither optional artifact patches `src/models/qwen4exp.cpp`, and check 8 proves both still
+apply strictly), `gate-hc-fusions.sh` (the trunk's hc mixers are untouched -- this norm is the MTP head's).
+
 ## 261208.015 (no release, r460 untagged, issue #451) -- the CUDA/nvcc portability pass, its scoping: only the two defects that are wrong for ANY second compiler are fixed, and the hybrid HIP+CUDA build stays an unvalidated configuration that the reporter's PR can finish
 
 **What arrived.**  Issue #451 (`gyzod`): a **hybrid HIP+CUDA tree** (`-DGGML_HIP=ON -DGGML_CUDA=ON

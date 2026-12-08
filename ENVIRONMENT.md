@@ -195,7 +195,11 @@ that a *speculator* had taken the arena (issue #440).
 
 ## 3. MTP / speculative decoding
 
-The tuned adaptive-MTP controller is `--spec-type draft-mtp-adaptive` (a CLI flag, not a variable).
+The tuned adaptive-MTP controller is `--spec-type draft-mtp-adaptive` (a CLI flag, not a variable).  One behaviour of this section is on by default and needs no
+variable to use it: the qwen4exp MTP head's hidden-state norm takes the **grouped** per-stream form (one RMS per
+hyper-connection stream, then the `[hc_dim]` gamma), which is a draft-side choice -- it cannot change a generated token and
+only moves draft acceptance -- so its switch is the kill-switch `LLAMA_MTP_HNORM_GROUPED=0`, documented in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3 with the measurement behind the default (GitHub issue #454).
 
 | variable | default | class | what it does |
 |---|---|---|---|
