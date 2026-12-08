@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.014 (r459 ops) -- tagged and pushed, CI green on tag and branch, the fork branch refreshed to the recorded tip, the six container tags verified, and the issue's follow-up comment posted
+
+**Release ops.**  Two block amendments in one cut: block `0000` (drop the r458 Meta declination, skip a zero-byte
+prefetch input) and block `0012` (the planner plans a state-less view's window against its base).  Each carries its
+own r459 paragraph in the commit message; the block`0012` hunk was confirmed to be in the block that OWNS the
+function (`grep '^+static bool ggml_backend_meta_split_plan('`), because r459 is exactly the kind of change that
+lands in whichever block happens to be open.  `make-patches.sh` regenerated the 19 default patches plus both optional
+artifacts (both re-cut against the new tree: `0100` tree `092b50203`, `0101` `a2f8040f7`, both-applied `ae4e5a49b`),
+`make-release.sh` recorded `v18-8e821c729-r459` (tip `4786982a9`, tree `8627496ed`), and `validate-set.sh` went green
+with the file-set reconciliation clean against r458 (new gate file + new env vars, nothing lost).
+
+**Gates on the shipped tree**, `gate-evidence.sh` rows: `gate-sched-prefetch` (its section B rewritten to REQUIRE the
+pass to fire through the Meta backend at a prefill width, 3118 after-compute inputs, one text across all arms),
+`gate-prefill-logits` on the canonical point AND on `--sm tensor --device 0,2` (**0.000000 / 100.000 %** against a
+base recorded from the r458 build, which is the arm this cut could have moved), `gate-meta-slot`, `gate-seqpar`,
+`gate-host-pool` (11/11 arms), `gate-optional-build` (`ae4e5a49b`), `validate-set`, `check-shlib-symbols`; plus
+`test-backend-meta-plan` **26/26**, `check-gen-docs`, `check-windows-portability`, `check-credit`.
+
+**Delivery repo and CI.**  `main` and the tag pushed (`6920d99a` -> `6dd6fca3`), both workflows green on the tag and
+on the branch push (`Validate delivery set` 2m30s / 2m4s, `Release patch set` 19s).  `fork-refresh.sh --build --push`
+force-with-leased `rdna-boosts` (`11fddc5a7 -> 4786982a9`) and `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` reads that SHA back.
+
+**Containers.**  The worker's 14:40 tick picked the tag up and pushed at **14:46:49**;
+`scripts/build-containers.sh --verify-only` reads all **6/6** tags PRESENT with every moving tag (`full-rocm-10.2`,
+`rocm-10.2`, `latest`) on `sha256:30f8ab02e21f`, this release's digest.
+
+**Issue #434** got a follow-up comment (both answers with the numbers, the two code pieces and why the zero-byte skip
+is its reporter's `FASTXFER` bit 1, the neutrality set, and the note that their single-card Windows configuration is
+unaffected by the r459 half).  The issue stays closed: r458 fixed their shape, r459 closes the scope hole the
+maintainer's two questions found in it.
+
 ## 261208.013 (r459 RELEASED) -- issue #434, follow-up: the tensor split had the same per-input drain, and it needed the Meta planner to serve a state-less VIEW plus a zero-byte skip (+1.5 % tg2000 on a 2-device `-sm tensor` arm)
 
 **Released as `v18-8e821c729-r459`**, tip `4786982a9671243526ffdcceb013c72822414571`, tree
@@ -91,11 +123,11 @@ tree (`c18eabd41`) and the tip (`11fddc5a7`), built the `all` profile, and force
 `rdna-boosts` (`91c23d5ed -> 11fddc5a7`) to the personal fork; `gh api repos/stew675/llama.cpp/branches/rdna-boosts`
 reads that SHA back.
 
-**Containers: OWED, not verified.**  `radiance` carries the watcher on a `*/10` cron but no watcher process was
-running when the tag landed, so the images are owed to the next tick plus its build; `scripts/build-containers.sh
---verify-only` is the read that closes this, and until it reads 6/6 with the moving tags on this release's digest
-this release's images are UNPUBLISHED in exactly the sense issue #364 records.  Do not read the cron's presence as
-a publish.
+**Containers (corrected after the fact).**  This entry first recorded them as OWED, because no watcher process was
+running when the tag landed.  That was the wrong read: `radiance` runs the watcher from a `*/10` cron, not as a
+daemon, and its log shows `13:50:02 new release v18-8e821c729-r458` then `14:01:19 pushed`.  So r458's images WERE
+published, and the lesson for the record is that "no process is running" is not evidence about a cron-scheduled
+worker: read its log, then `scripts/build-containers.sh --verify-only`.
 
 **Issue #434** was replied to (the mechanism and the census that named it, the rate table, the neutrality, why the
 transport half is not shipped, what bit 2 measured, the Meta scope, and the ask for a post-r458 arm on their box)
