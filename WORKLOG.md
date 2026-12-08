@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.010 (r457 ops) -- tagged and pushed, CI green, the fork branch refreshed, the container tags published and verified, and issue #418 replied to and closed; `fingon` is out of disk space
+
+**Release ops, in order.**  The block amendment was made twice: the corrected comment (the measured node
+attribution) was first applied with a `git rebase -i <sha>` that named the commit AFTER `0012`, so the hunk landed in
+block `0013` while the tree stayed identical; the second pass put it in `0012`, and the check for that class is a
+per-block `git show --stat`.  `scripts/make-patches.sh` regenerated the 19 default patches plus
+both optional artifacts cut against the new tip (`0100` tree `d05c7614b`, `0101` tree `82813752b`, both-applied
+`5c1570c16`), `scripts/make-release.sh` recorded `v18-8e821c729-r457`, and `scripts/validate-set.sh` went green on a
+fresh tarball.  `scripts/fork-refresh.sh --build --gates` re-cut the branch from `release.json.base`, asserted the
+tree (`0dd983b6a`) and the tip (`91c23d5ed`), built the `all` profile, and passed `check-shlib-symbols.sh` (24
+libraries), the coherence arm and `gate-prefill-logits.sh` (**0.000000 / 100.000 %** on the 27B Q8_0 point, which is
+the strongest statement this change can make: the logits do not move at all) with a clean kernel journal.  Then
+`--push --yes` force-with-leased `rdna-boosts` to the personal fork only (`0a9602a40 -> 91c23d5ed`) and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts` reads that SHA back.
+
+**Delivery repo and CI.**  `main` and the tag pushed; the tag's workflow pair is green (`Validate delivery set`
+1m30s, `Release patch set` 18s, both on the tag and the branch push), and the GitHub Release carries its four assets.
+`scripts/gate-evidence.sh` has one row per gate on the shipped tree (`gate-rs-empty-copy`, `check-offline-tests`,
+`gate-prefill-logits`, `check-shlib-symbols`, `validate-set`, `test-recurrent-state-depth`).
+
+**Containers.**  The off-host worker's cron picked the tag up on its next tick (`11:20:02 new release
+v18-8e821c729-r457; building`) and pushed at `11:24:28`; `scripts/build-containers.sh --verify-only` then read all
+six tags `PRESENT` with every moving tag (`full-rocm-10.2`, `rocm-10.2`, `latest`) carrying this release's digest
+`sha256:732f52b37015`.  A pushed tag is not proof (issue #364), so that verification is the record.
+
+**Issue #418** was replied to (the mechanism, the node counts against the reporter's own r383/r408 reading, the two
+timing arms on their instruments, the null-buffer guard the change owes, the gate and the `--self-test`, and an
+explicit note that the delivery has NOT posted to upstream `ggml-org/llama.cpp#33399` and will write it up there if
+they want it) and closed as completed with the `deferred` label replaced by `fixed`.
+
+**`fingon` (gfx1100) could not be used: its `/home` is 100 % full** (76 K free of 1007 G), so it cannot check the
+set out or write a build, and that is why 261208.009 records gfx1100 as a gap rather than a pending claim.  It is a
+box-maintenance item, not a delivery one: the change is arch-neutral (a graph node count and a host-side input fill,
+no kernel and no arch conditional), and `scripts/gate-rs-empty-copy.sh` is the arm to re-run there once the box has
+room.  `halo` (gfx1151) was left at its r455 tree for the same reason this change needs no cross-arch numerics arm.
+
 ## 261208.009 (r457 RELEASED) -- issue #418: the recurrent-state graph stops emitting three no-op copies per state tensor (-288 nodes on the reserve graph, -867 on the in-place decode graph), and the input they were keeping allocated gets its null-buffer guard
 
 **Released as `v18-8e821c729-r457`**, tip `91c23d5ed4ad9e434f17767834a4bafc3e5f490c`, tree
