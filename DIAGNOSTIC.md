@@ -1499,3 +1499,28 @@ declines at init. These two switches exist so the mechanics still have an instru
 
 None of the decline lines is an error: the split is still correct through the generic path. A run that reports
 NEITHER a comm domain NOR a reason is the only vacuous outcome, and `gate-arch-variants.sh` arm 8 fails on it.
+
+## 47. The pipeline-prefill reuse skip (`LLAMA_PIPELINE_PREFILL_REUSE`) — block `0012`, r456
+
+With `cparams.pipeline_parallel` (more than one device, `-sm layer`, every layer offloaded, no tensor overrides and no
+MoE cache) the scheduler runs `n_copies = 4` and the graph-reuse branch carries a
+`ggml_backend_sched_synchronize` -- kept against upstream `62d6c8cb3` (D103) because the delivery's `set_tensor_async`
+orders an upload against the NEXT graph, never against the previous compute's reads.  The delivery's power-of-2 KV
+bucketing makes `can_reuse()` true across dozens of consecutive prefill ubatches, so every chunk was reused, kept
+`sched->cur_copy` pinned to one slot and drained both GPUs: 2 GPUs measured *slower* than 1 in the contributor's
+report.  Since r456 a prefill ubatch wider than 65 tokens (strictly above the HIP graph-capture cap and the
+n-gram/MTP verify width) skips reuse, so `alloc_graph` rotates `cur_copy` across the slots; decode and speculative
+verify keep 100 % graph reuse and HIP graph replay.
+
+| variable | default | what it does |
+|---|---|---|
+| `LLAMA_PIPELINE_PREFILL_REUSE` | unset (= the skip is ON) | `=1` restores the pre-r456 behaviour (reuse during pipeline prefill).  A/B and bisect only: measured 63k prefill **3173.5 t/s** with the old behaviour against **4983.6** with the skip, on 2x R9700 `-sm layer`; the skip is also +23.5 % on a dense 27B (`ub 256`, `pp8192`), so it is not qwen4exp-specific. |
+
+**What a census looks like.** `-lv 4` prints `pipeline parallelism enabled` and the per-slot `graphs reused = N`:
+during a 63k prefill the skip shows a handful (the first chunks) where the old behaviour showed one per chunk.
+
+## 48. (pointer) `LLAMA_QSA_PREFILL_POOL` — an end-user opt-in, not a diagnostic
+
+It *enables* a beneficial feature (the -563 MiB compute buffer and `O(ubatch)` indexer work at depth) that cannot be
+default-on because it is not an exact fallback; the catalogue entry, its limits and its measurements are
+[`ENVIRONMENT.md` §48](ENVIRONMENT.md#48-llama_qsa_prefill_pool--the-qwen4exp-derived-indexer-pools-prefill-arm-opt-in-default-off).

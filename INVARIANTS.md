@@ -3584,3 +3584,52 @@ rule has fewer launches.  BF16 hc measured quality-equal to Q8_0 (the reporter's
 
 Record: `WORKLOG.md` 261208.003; `benchmarks/2026-12-08-qwen4exp-hc-q8-floor.md`; `patches/README.md` block `0010`
 (the fused paths) and block `0012` (the floor); `GREEDY-PURITY.md` §119; `scripts/gate-hc-fusions.sh`.
+
+## r456 (2026-12-08) — the `-sm layer` compute-buffer skew is VIEW KEYING, the pipeline serialization is REUSE, and a 16-bit descriptor is invisible to every text gate
+
+**1. A shared tensor reached through a per-layer VIEW is per-layer for the scheduler.**  `ggml_backend_sched_split_graph`
+deduplicates a cross-device split input by `hash_id(tensor)`, i.e. by the tensor the op reads -- and a
+`ggml_view_4d` is a distinct tensor from its base.  So a name-shared zero mask consumed by N layers on another device
+costs `N x n_copies x mask_bytes`: measured on Qwen4-35B-A3B Q8_0, `-c 131072 -ub 1024 -sm layer` on 2x R9700,
+`ROCm1` compute buffer **1972.49 MiB** against `ROCm0`'s 493.78, removed to **625.76 / 484.98** by keying the tensors
+on `model.dev_layer(il)` and returning the base tensor when the view's dims already match (5 layers x 4 copies x 64
+MiB at that context; the contributor's 1M-ctx shape is -10.73 GiB).  **The defect cannot exist under `-sm tensor`**
+(one Meta device, `sched copies = 1`, 273.56 MiB on both builds) -- so "the sy layer split is slow" and "the tensor
+split is fine" are the same fact seen twice.
+
+**2. A prefill's graph reuse is a PIPELINE barrier, and the KV bucketing makes it fire for every chunk.**  The reuse
+branch carries `ggml_backend_sched_synchronize` (kept against upstream `62d6c8cb3`, D103).  With
+`cparams.pipeline_parallel` (`n_copies = 4`) that drains all devices between chunks, and the delivery's power-of-2
+`n_kv` bucketing keeps `can_reuse()` true across a whole prefill, so the reuse branch fired ~once per chunk and made 2
+GPUs slower than 1.  Skipping reuse for ubatches wider than 65 tokens (above the HIP capture cap and the speculative
+verify width) measures **63k prefill 3173.5 -> 4983.6 t/s (+57.0 %)** and is neutral-to-positive on a dense 27B
+(+23.5 % at ub 256/pp8192, -0.15 % at ub 256/pp2048), so it is a scheduler fact, not a model one.  Two mechanisms,
+two nouns: a *view-keying* defect (1) and a *reuse* defect (2) are not the same regression and must not be reported as
+one.
+
+**3. A 16-bit index in a merged descriptor is a SILENT truncation, and no text arm can see it.**  `qsa3`'s merged
+union stored KV block ordinals in `uint16_t` with a `0xFFFF` sentinel: any block past 65,534 (262,140 tokens) aliased
+onto an earlier block.  A 294k-token prefill measures **2,100,133** entries above 65535 per launch (a throwaway
+launcher census), and a 16-bit negative-control build answers the *same* 48-token needle text -- the alias corrupts
+K/V selection without necessarily moving an argmax.  **The oracle is a census or a logits dump at >262k, never a text
+hash**, and the fix (`uint32_t`, `0xFFFFFFFFu`) is invisible to every release gate, which is why it ships with the
+census recorded rather than a gate.
+
+**4. `qsa3` is a kernel FAMILY, and a `GQA` it cannot row-map silently falls back.**  `qsa3_attn_kernel`'s row map was
+`QSA3_HQ 12` rows per query, so `Qwen4-35B-A3B` (GQA=8) ran the SIMT `fattn-qsa.cu` VEC path on **every** prefill --
+a 1.4-1.5x prefill loss that no gate reported because the fallback is by construction correct.  It is
+`template <int HQ>` over `{8, 12}` since r456, with the fused pack extended to BF16 and Q8_0.  Family numerics are the
+§46 calibration, not the absolute limits: `gate-prefill-logits.sh --family-switch` reads **0.012641 / 95.519 %**
+against a **same-kernel `-ub 256` control of 0.014361 / 95.145 %** (no worse than the control, absolute limits
+missed), `test-backend-ops -o FLASH_ATTN_QSA` is **29/29** with the `GQA=8` packed cases, and wikitext PPL is
+**5.7876 -> 5.7917** (+0.07 %, inside the +-0.071 s.e.).  **The point must REACH the kernel**: at `--ctx 512` the same
+A/B reads **0.000000 / 100.000 %** on both arms because gfx1201's dense shortcut (`n_kv <= top_k + r - 1` = 2051
+cells) attends dense and builds no score at all -- a canonical-point-only check passes an unmeasured kernel.
+
+**5. The derived indexer pool is not the per-op chain's numbers, and that is now measured (`TODO` #459).**  The
+`indexer_fill_kernel` replicates the fused `INDEXER_SCORE` raw pass; extending the pool to prefill puts it where the
+*reference* is `mean -> rms_norm -> rope_multi`, and it reads **0.0040 (f16) / 0.0055 (bf16) / 0.0061 (q8_0)** mean
+KLD against that chain at 8192 ctx.  Not the increment (a forced full `[0, n_bid)` refill each step: identical), not a
+fusion (`GGML_CUDA_DISABLE_FUSION=1`: 0.003834), not the lottery (pinned: 0.006457) -- the kernel's pass 1-3
+arithmetic, which `INDEXER_FILL` has no op test for.  So the prefill arm ships **opt-in**
+(`LLAMA_QSA_PREFILL_POOL=1`) and the default reads **0.000000 / 100.000 %** against the chain at f16 *and* q8_0.

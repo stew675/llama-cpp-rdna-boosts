@@ -1,4 +1,4 @@
-From 1baeffaa49678d8f49d781fd658574bca1267a68 Mon Sep 17 00:00:00 2001
+From 070c395d2308ea74ded651110c7fd018d88191d8 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/18] rdna-boosts: block 0007: the small kernels: norm,
@@ -90,12 +90,12 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-kv-mask.cpp                         |    6 +
  src/llama-kv-region.cpp                       |   28 +
  src/models/qwen4exp.cpp                       |  490 +++++++-
- tests/test-backend-ops.cpp                    | 1037 ++++++++++++++--
+ tests/test-backend-ops.cpp                    | 1021 ++++++++++++++--
  tests/test-fusion-gate-beta-multiseq.cpp      |    2 +
  tests/test-logits-width-probe.cpp             |  242 ++++
  tests/test-recurrent-state-depth.cpp          |  325 +++++
  tools/server/server-slot-sched.cpp            |    1 +
- 90 files changed, 7431 insertions(+), 409 deletions(-)
+ 90 files changed, 7411 insertions(+), 413 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -1245,7 +1245,7 @@ index 3ae9275b8..d41b62da7 100644
                          for (int j = 0; j < 8; ++j) {
                              const int64_t e = blk*32 + 4*j; // element index within the row
 diff --git a/ggml/src/ggml-cuda/fattn-qsa3.cu b/ggml/src/ggml-cuda/fattn-qsa3.cu
-index 7fa95cf49..f3d61c79e 100644
+index 17e36a3ee..438e8fa32 100644
 --- a/ggml/src/ggml-cuda/fattn-qsa3.cu
 +++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
 @@ -46,6 +46,7 @@ static __device__ __forceinline__ qsa3_frag_t qsa3_frag_row(const uint16_t * row
@@ -1256,7 +1256,7 @@ index 7fa95cf49..f3d61c79e 100644
      return __builtin_bit_cast(qsa3_frag_t, (uint4[2]){*reinterpret_cast<const uint4 *>(row), *reinterpret_cast<const uint4 *>(row + 8)});
  #endif
  }
-@@ -648,6 +649,7 @@ struct qsa3_scratch {
+@@ -775,6 +776,7 @@ struct qsa3_scratch {
      bool   slab   = false;
  
          if (n > 0 && ggml_cuda_slab_active(device)) {
@@ -9674,7 +9674,7 @@ index 20583698b..360cf0e61 100644
  # GGML_USE_<backend> macro on the `ggml` target when GGML_BACKEND_DL is OFF, so
  # a dynamic-backend build (e.g. the published containers) would otherwise
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 7c911e487..1692d2e91 100644
+index 3254d34aa..25fa63128 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -5694,8 +5694,35 @@ void ggml_flash_attn_ext_set_n_kv_max(
@@ -10609,7 +10609,7 @@ index adeebd575..3b0da0a5b 100644
  
      ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 87e601746..a3d1cbdfd 100644
+index 4da0c9b96..e412dd520 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -87,7 +87,13 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
@@ -11857,36 +11857,29 @@ index 87e601746..a3d1cbdfd 100644
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, /*K=*/1, false, /*n_slots=*/4));
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, /*K=*/1, false, /*n_slots=*/4));
  
-@@ -16102,6 +16865,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16102,7 +16865,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      // cells.  Every supported K/V type (i.e. every load path, the quantized ones dequantizing
      // while a tile is staged), the decode width and the speculative verify width, the three
      // head sizes, the grouped-query mapping, and the sliced+combined top-k walk.
-+    for (ggml_type type_kv : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0,
-+                               GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL }) {
-+        test_cases.emplace_back(new test_flash_attn_qsa(128, 16, 2, 512, 1,  64, type_kv));
-+        test_cases.emplace_back(new test_flash_attn_qsa(128, 16, 2, 512, 4, 100, type_kv));
-+    }
-+    test_cases.emplace_back(new test_flash_attn_qsa( 64, 16, 2, 512, 1,  32, GGML_TYPE_Q4_1));
-+    test_cases.emplace_back(new test_flash_attn_qsa(256,  4, 1, 256, 2,  96, GGML_TYPE_Q4_1));
-+    test_cases.emplace_back(new test_flash_attn_qsa(128,  1, 1, 128, 1,  16, GGML_TYPE_Q5_1));
-+    test_cases.emplace_back(new test_flash_attn_qsa(128, 32, 4, 512, 1,  64, GGML_TYPE_Q8_0));
-+    // iq4_nl at the shapes qwen4exp actually runs: D = 256, and a GQA ratio of 12
-+    // (24 q-heads / 2 kv-heads), which is what sets the K/V-head chunking of the
-+    // shared staging tile (min(QSA_MAX_HEADS, gqa_ratio)); the loop above only
-+    // covers D = 128 with gqa 8.
-+    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 1, 128, GGML_TYPE_IQ4_NL));
-+    test_cases.emplace_back(new test_flash_attn_qsa(256,  4, 1, 256, 2,  96, GGML_TYPE_IQ4_NL));
-+
-+    // the packed-block WMMA prefill path (fattn-qsa3.cu) is only reachable with the natural F16
-+    // packs attached, which the cases above never do -- so without these it has no oracle at all.
-+    // It needs D=256, n_head == 12 * n_head_kv and n_tps >= 128 (prefill-only).
-+    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16, true));
-+    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 192, 256, GGML_TYPE_F16, true));
-+    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_BF16, true));
- 
-     // lightning_indexer
-     for (int kv : { 256 }) {
-@@ -16122,6 +16907,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+-||||||| base
+     for (ggml_type type_kv : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0,
+                                GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL }) {
+         test_cases.emplace_back(new test_flash_attn_qsa(128, 16, 2, 512, 1,  64, type_kv));
+@@ -16123,11 +16885,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // packs attached, which the cases above never do -- so without these it has no oracle at all.
+     // It needs D=256, n_head == 12 * n_head_kv and n_tps >= 128 (prefill-only).
+     test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16, true));
+-    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16, false)); // same shape, VEC path
+     test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 192, 256, GGML_TYPE_F16, true));
+     test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_BF16, true));
+-    // GQA=8 packed arms (the Qwen4-35B-A3B shape): the row map is templated on HQ, so both
+-    // gqa ratios the model set uses must be exercised, packed and unpacked at the same shape.
++    // GQA=8 packed arms (the Qwen4-35B-A3B shape): the row map is templated on HQ, so both gqa
++    // ratios the model set uses must be exercised, packed and unpacked at the same shape.
+     test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_F16, true));
+     test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_F16, false)); // same shape, VEC path
+     test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 192, 256, GGML_TYPE_BF16, true));
+@@ -16151,6 +16912,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -11901,7 +11894,7 @@ index 87e601746..a3d1cbdfd 100644
          }
      }
  
-@@ -16179,6 +16972,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16208,6 +16977,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      // Qwen3.8-Flash-Next pooled indexer prefill.
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
@@ -11930,7 +11923,7 @@ index 87e601746..a3d1cbdfd 100644
      // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
      // note: same bytes either way, so a backend that indexes them differently shows it here
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
-@@ -16269,6 +17084,46 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16298,6 +17089,46 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_leaky_relu(GGML_TYPE_F32, { 17408, n_tokens, 1, 1 }, 0.1f));
      }
  
@@ -11977,7 +11970,7 @@ index 87e601746..a3d1cbdfd 100644
      }
  
      // Conv2d: K=CRS=NPQ=4096 matmul performance
-@@ -16514,6 +17369,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16543,6 +17374,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -12008,7 +12001,7 @@ index 87e601746..a3d1cbdfd 100644
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
-@@ -16521,8 +17400,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16550,8 +17405,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
  
      // qwen3-30b-a3b
@@ -12019,7 +12012,7 @@ index 87e601746..a3d1cbdfd 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 128, 8, false, 768, bs, 2048));
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1));
-@@ -16530,8 +17409,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16559,8 +17414,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -12030,7 +12023,7 @@ index 87e601746..a3d1cbdfd 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 1792, bs, 2048));
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 32, 4, false, 1792, bs, 2048, 1));
-@@ -16595,6 +17474,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16624,6 +17479,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
  
@@ -12047,7 +12040,7 @@ index 87e601746..a3d1cbdfd 100644
  
      // sparse decode at long context
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
-@@ -16671,10 +17560,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16700,10 +17565,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
  
      // Padded masks also exercise mask-opt with folded CM2 rows.
      for (int hs : {128, 256}) {
@@ -12062,7 +12055,7 @@ index 87e601746..a3d1cbdfd 100644
      }
  
      for (int col : {8192, 16384, 32768, 65536, 131072, 262144, 524288}) {
-@@ -16872,6 +17761,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16901,6 +17766,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      // The edge of the RDNA2 chunked-prefill gate (GGML_CUDA_GDN_CHUNKED auto: H * n_seqs <= 4 takes the
      // chunked kernel above 256 tokens, everything else takes the sequential one).  H * n_seqs = 8 and 12
      // are the shapes that must stand down; 4h x 2 seqs is the n_seqs term.
@@ -12075,7 +12068,7 @@ index 87e601746..a3d1cbdfd 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1, 1, false, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 1, false, true));
-@@ -16892,6 +17787,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16921,6 +17792,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
  

@@ -738,6 +738,23 @@ in `0000`, wired in `0001`) compiles it out, taking its sched fence with it beca
 buffer guards), @d32768 (masked-V and the prefill staging bound), @a-n-t-0 (the issue-#30 reproduction), @tazmaniax
 (the issue-#401 token-37 pivot and the one-header revert the r405 Q-in-registers escape answers).
 
+**r456 — the qsa3 row map is templated on the head ratio and the descriptor is 32-bit (contributor PR #457).**  Two
+independent defects in `fattn-qsa3.cu`, both found by the contributor's 1M-context Qwen4-35B-A3B profile and both
+reproduced here.  (1) `ublk` held the merged union's KV **block** ordinals in a `uint16_t` with a `0xFFFF` sentinel,
+so every block past 65,534 (262,140 tokens) aliased onto an earlier block: a 294k-token prefill measures
+**2,100,133** merged entries per launch above 65535, and the `uint32_t` / `0xFFFFFFFFu` form is what makes the deep
+context's answer reproducible.  A 16-bit negative-control build answers the same *text* on a needle arm, which is the
+finding: **no text gate can see this class** (`INVARIANTS.md` r456).  (2) `qsa3_attn_kernel` hardcoded
+`QSA3_HQ 12` rows per query (`NTILES 3`, `NROWS 48`), so the GQA=8 row map `Qwen4-35B-A3B` uses was rejected and that
+model ran the SIMT `fattn-qsa.cu` VEC kernel on every prefill; it is now `template <int HQ>` over `{8, 12}`
+(`NTILES = 2`/`3`, `NROWS = 32`/`48`), and the fused pack dequantises **F16, BF16 and now Q8_0** in-kernel from the
+natural contiguous KV view, so a `q8_0` cache no longer materialises an F32/F16 cast buffer in the graph (~4 GiB/GPU
+at 1M ctx).  Op oracle: `test-backend-ops -o FLASH_ATTN_QSA` at `hsk=256 nh=16 nh_kv=2 n_tps=128` (packed vs
+unpacked, F16 and BF16) -- the two `GQA=8` cases ship in this block, and the matrix is 29/29 on gfx1201.  The switch
+is a kernel**family** change against the VEC path, so its numerics are judged by
+`gate-prefill-logits.sh --family-switch` (`GREEDY-PURITY.md` §120, `TODO` #458): 13.8 % faster prefill at 294k
+tokens, +10.7 % at 16k `-sm tensor`, PPL 5.7876 -> 5.7917 on wikitext with the same-top-p control satisfied.
+
 ### `0005` — F3 · the GDN family
 *+4124 / −17 · 18 files · absorbed r382 03 (84 %), 12 (6 %)*
 
@@ -1400,6 +1417,27 @@ subset into a full-vocabulary `-inf` row (`qwen4exp.cpp`, `gemma4-assistant.cpp`
 precedence is decided and where the census line is printed** — one `-lv 4` line per MTP draft context naming the arm
 that ran (runtime subset / `d2t` trim / full vocabulary) plus a warning naming the fallback when a request is declined.
 That line is the only oracle for the arm: the target verifies either way, so two arms can read identical text.
+
+**r456 — the `-sm layer` compute-buffer skew, the prefill reuse skip, and the indexer pool's prefill arm (PR #457).**
+Three separate mechanisms, deliberately recorded separately.  (1) `score_wmma_mask` / `score_wmma_weights` were
+shared across layers **by name**, while the scheduler deduplicates a split input by `hash_id(tensor)` -- the
+per-layer `ggml_view_4d` pointer -- so under `-sm layer` (where `n_copies = 4`) a zero mask was copied once per layer
+per copy slot onto every *other* device: keying the tensors by `model.dev_layer(il)` and returning the base tensor
+when the dims already match measures **1972.49 -> 625.76 MiB** of `ROCm1` compute buffer at `-c 131072 -ub 1024
+-sm layer` on 2x R9700 (the author's 1M-ctx shape is -10.73 GiB).  `-sm tensor` is one Meta device with
+`sched copies = 1`, so the defect cannot exist there and the change is inert (273.56 MiB on both builds).  (2)
+`process_ubatch` skips graph reuse for prefill ubatches wider than 65 tokens when `cparams.pipeline_parallel`: the
+reuse branch's `ggml_backend_sched_synchronize` (kept against upstream `62d6c8cb3`, D103) drains both GPUs between
+chunks while the KV bucketing keeps `can_reuse()` true across a whole prefill -- **63k prefill 3173.5 -> 4983.6 t/s
+(+57.0 %)** plus +23.5 % on a *dense* 27B at ub 256 / pp8192, so it is a generic layer-split fix, not a qwen4exp one;
+`LLAMA_PIPELINE_PREFILL_REUSE=1` restores the old behaviour (`DIAGNOSTIC.md` §47).  (3) the derived indexer pool
+(`qsa_pool` + `ggml_indexer_fill`, previously reachable only on the single-token decode append) gained a
+single-stream **prefill** arm behind a monotonicity/contiguity guard, and it ships **OPT-IN**
+(`LLAMA_QSA_PREFILL_POOL=1`, `ENVIRONMENT.md` §48): against the `mean -> rms_norm -> rope_multi` chain it replaces it
+measures mean KLD 0.0040 (f16) / 0.0055 (bf16) / 0.0061 (q8_0) at ctx 8192, because the fill kernel's arithmetic is
+the fused `INDEXER_SCORE` raw pass's, not the chain's (`TODO` #459).  Its throughput value on the delivery's own
+shapes is nil (5967.3 t/s with the pool vs 5931.5 without at 63k), so what the opt-in buys is the -563 MiB compute
+buffer and the `O(ubatch)` indexer work at 1M ctx.  The pool's **decode** arm is unchanged.
 
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*

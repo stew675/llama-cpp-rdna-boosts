@@ -1145,3 +1145,29 @@ Every variable this section would carry is a kill switch, a test hook or a censu
 `GGML_CUDA_HC_UP_CENSUS`): they exist to disable a default-on fusion, to restore the pre-r441 matcher, or to prove
 an arm is not vacuous.  Nothing here is needed to *run* the delivery, so the catalogue entry is
 [`DIAGNOSTIC.md` §45](DIAGNOSTIC.md#45-the-qwen4exp-decode-folds) — read that before changing a default.
+
+## 47. (pointer) `LLAMA_PIPELINE_PREFILL_REUSE` — the A/B for the pipeline-prefill reuse skip, not an end-user variable
+
+The reuse skip is **default-on** and needs no variable to run: with `cparams.pipeline_parallel` (a multi-device
+`-sm layer` split) a prefill ubatch wider than 65 tokens no longer reuses the previous graph, because the reuse
+branch's `ggml_backend_sched_synchronize` drains every device between chunks.  `LLAMA_PIPELINE_PREFILL_REUSE=1`
+*restores* the old behaviour for an A/B or a bisect, so the catalogue entry is
+[`DIAGNOSTIC.md` §47](DIAGNOSTIC.md#47-the-pipeline-prefill-reuse-skip-llama_pipeline_prefill_reuse--block-0012-r456).
+
+## 48. `LLAMA_QSA_PREFILL_POOL` — the qwen4exp derived indexer pool's prefill arm (OPT-IN, default off)
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_QSA_PREFILL_POOL` | **off** | opt-in (compute-buffer / deep-context scaling) | fill the per-layer derived indexer pool incrementally during a **single-stream prefill** (`ggml_indexer_fill` over the newly completed blocks, with a monotonicity/contiguity guard that falls back to a full `[0, n_bid)` refill for 2D/ranked/multi-sequence/out-of-order batches) instead of rebuilding `mean -> rms_norm -> rope_multi` over every block of the cache on every chunk. |
+
+**Why it is off by default.** The pool is **not an exact fallback** for the per-op chain it replaces, and the
+delivery's prefill-logit limit is 0.005 mean KLD: measured on Qwen4-35B-A3B Q8_0 at `--ctx 8192 --chunks 10`
+(wikitext, 3 devices), **f16 0.004038 / 98.325 %**, **bf16 0.005485 / 97.499 %**, **q8_0 0.006066 / 97.363 %**
+against `LLAMA_QSA_PREFILL_POOL=0` -- so two of the three cache types fail the gate.  It is not the incremental
+range (a forced full refill each step reads the identical number), not a delivery fusion (`GGML_CUDA_DISABLE_FUSION=1`
+on both arms: 0.003834) and not the hipBLASLt lottery (pinned: 0.006457); it is `indexer_fill_kernel`'s pass 1-3
+arithmetic, which matches the fused `INDEXER_SCORE` raw pass rather than the chain (`TODO` #459, `INVARIANTS.md`
+r456).  What the opt-in buys is the **-563 MiB** compute buffer (2 cards) and `O(ubatch)` instead of `O(n_kv)`
+indexer work at 1M ctx; its prefill throughput on the delivery's shapes is nil (63k `-sm layer`: **5931.5** t/s
+without the pool, **5967.3** with it; 16k `-sm tensor`: 4541.1 vs 4510.3).  The pool's **decode** arm is unchanged
+and stays on by default under `GGML_CUDA_QSA_INDEXER_CACHE`.

@@ -1,4 +1,4 @@
-From a3fb35cb9bea93b316c2f0caa2e027cad4124ffc Mon Sep 17 00:00:00 2001
+From 02d5a910cd7eef77a5ef8447aa5e68b3954522ba Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:46 -0600
 Subject: [PATCH 04/18] rdna-boosts: block 0004: the FA family: tile/mma/band,
@@ -6,6 +6,8 @@ Subject: [PATCH 04/18] rdna-boosts: block 0004: the FA family: tile/mma/band,
 The RDNA3_0 head-256 row is kept as the default: it is +0.7 / +2.7 / +4.9 % prefill at depth 0 / 32768 / 81920 on gfx1100 (27B UD-Q4_K_M, q8_0 KV, pp4096 -ub 1024, 1291.94 / 946.14 / 678.43 against the generic row's 1282.62 / 921.51 / 646.95 t/s, decode flat).  It is not bit-identical to the generic row (nbatch_fa 64 -> 32), so it moves that arch's greedy text at some prompts; GGML_HIP_FA_RDNA3_Q256_REG restores the generic Q-in-registers row, i.e. the arithmetic every gfx1100 build before r372 used, and takes the sched fence with it (issue #401).  With the escape the reporter's SQL probe returns token 37 = " For" (-0.8960) against " Need" (-1.1161); on the default build it reads " Need" (-1.0089) against " For" (-1.0850) after an identical 36-token prefix.
 
 Suggested-by: Chris Webb <chris@spinthewebb.com>
+
+Co-authored-by: yikuaier <445078388@qq.com>
 ---
  ggml/CMakeLists.txt                           |   15 +-
  ggml/cmake/common.cmake                       |    5 +-
@@ -14,7 +16,7 @@ Suggested-by: Chris Webb <chris@spinthewebb.com>
  ggml/src/ggml-cuda/fattn-mma-f16.cuh          | 1420 +++++++++++++---
  ggml/src/ggml-cuda/fattn-qsa.cu               |  774 +++++++++
  ggml/src/ggml-cuda/fattn-qsa.cuh              |   24 +
- ggml/src/ggml-cuda/fattn-qsa3.cu              |  724 ++++++++
+ ggml/src/ggml-cuda/fattn-qsa3.cu              |  889 ++++++++++
  ggml/src/ggml-cuda/fattn-rdna.cuh             |  661 ++++++++
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   | 1197 +++++++++++++
  ggml/src/ggml-cuda/fattn-tile.cu              |   43 +-
@@ -1150,6 +1152,7 @@ Suggested-by: Chris Webb <chris@spinthewebb.com>
  .../template-instances/generate_cu_files.py   |   11 +-
  ggml/src/ggml-cuda/topk-moe.cu                |    5 +
  ggml/src/ggml-musa/CMakeLists.txt             |    4 +-
+ ggml/src/ggml.c                               |    4 +-
  scripts/hip/gcn-cdna-metrics.py               |   22 +
  src/llama-batch.cpp                           |    6 +-
  src/llama-context-mask.cpp                    |   69 +
@@ -1158,8 +1161,8 @@ Suggested-by: Chris Webb <chris@spinthewebb.com>
  src/llama-kv-cache.cpp                        |    4 +
  src/llama-kv-cache.h                          |   13 +
  src/llama-kv-mask.cpp                         |  265 +++
- tests/test-backend-ops.cpp                    |   12 +
- 1152 files changed, 19941 insertions(+), 744 deletions(-)
+ tests/test-backend-ops.cpp                    |   41 +
+ 1153 files changed, 20137 insertions(+), 746 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cu
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-bf16-bf16-wide-ncols1_8-ncols2_8-dkq256-dv256.cu
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-bf16-f16-wide-ncols1_8-ncols2_8-dkq256-dv256.cu
@@ -6972,10 +6975,10 @@ index e6dfd2305..2fae29ceb 100644
 +void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +bool ggml_cuda_flash_attn_qsa3_supported(int device, const ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/fattn-qsa3.cu b/ggml/src/ggml-cuda/fattn-qsa3.cu
-index e3102c9de..7fa95cf49 100644
+index e3102c9de..17e36a3ee 100644
 --- a/ggml/src/ggml-cuda/fattn-qsa3.cu
 +++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
-@@ -1,4 +1,728 @@
+@@ -1,4 +1,893 @@
 +#include "common.cuh"
 +#include "fattn-qsa.cuh"
 +#include <cstdio>
@@ -7028,8 +7031,7 @@ index e3102c9de..7fa95cf49 100644
 +#endif
 +}
 +
-+// the kernel's row map is 48 rows = QSA3_G queries x QSA3_HQ heads; the model's gqa is 12
-+#define QSA3_HQ 12
++// the kernel's row map is (QSA3_G * HQ) rows = QSA3_G queries x HQ heads (templated for HQ = 8 and HQ = 12)
 +
 +static __device__ __forceinline__ uint16_t qsa3_f2h(const float f) { return __builtin_bit_cast(uint16_t, (_Float16) f); }
 +static __device__ __forceinline__ float qsa3_h2f(const uint16_t h) { return (float) __builtin_bit_cast(_Float16, h); }
@@ -7137,7 +7139,7 @@ index e3102c9de..7fa95cf49 100644
 +__global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
 +        const int * __restrict__ srow, const int * __restrict__ sflag,
 +        const int * __restrict__ cell_vis, const int * __restrict__ q_vis,
-+        uint16_t * __restrict__ ublk, uint16_t * __restrict__ umask, int * __restrict__ ucount, const int cap) {
++        uint32_t * __restrict__ ublk, uint16_t * __restrict__ umask, int * __restrict__ ucount, const int cap) {
 +    extern __shared__ int rows_s[];
 +    __shared__ int scan_s[QSA3_MERGE_LANES];
 +    const int lane = threadIdx.x;
@@ -7173,6 +7175,8 @@ index e3102c9de..7fa95cf49 100644
 +    for (int qi = 0; qi < QSA3_G; ++qi) {
 +        if (cnt[qi] > 0) { kmax = max(kmax, qsa3_get(rp[qi], cnt[qi] - 1, nk, raw[qi])); if (ref < 0) { ref = qi; } }
 +    }
++    uint32_t * ob = ublk + (size_t) g * cap;
++    uint16_t * om = umask + (size_t) g * cap;
 +    if (kmax < 0) { if (lane == 0) { ucount[g] = 0; } return; }
 +    // lane range [lo, hi) in key space, block aligned, from the reference row's quantiles
 +    const int rc = cnt[ref];
@@ -7247,12 +7251,12 @@ index e3102c9de..7fa95cf49 100644
 +                    p[qi] = pn; head[qi] = pn < pe[qi] ? rr[pn] : QSA3_SENT;
 +                }
 +            }
-+            ob[o] = (uint16_t) b; om[o] = (uint16_t) mk; ++o;
++            ob[o] = (uint32_t) b; om[o] = (uint16_t) mk; ++o;
 +        }
 +    }
 +    if (lane == QSA3_MERGE_LANES - 1) {
 +        int t = total;
-+        while (t & 3) { ob[t] = 0xFFFFu; om[t] = 0; ++t; }
++        while (t & 3) { ob[t] = 0xFFFFFFFFu; om[t] = 0; ++t; }
 +        ucount[g] = t;
 +    }
 +}
@@ -7295,33 +7299,134 @@ index e3102c9de..7fa95cf49 100644
 +    *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
 +}
 +
++static __device__ __forceinline__ uint16_t qsa3_bf16_to_f16(const uint16_t b) {
++    return qsa3_f2h(__uint_as_float((uint32_t) b << 16));
++}
++
++static __global__ __launch_bounds__(256) void qsa3_pack_keys_bf16_kernel(
++        const uint16_t * __restrict__ nat, uint16_t * __restrict__ pk, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = H * q * 64;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int n0 = t & 3;
++    const int j  = (t >> 2) & 15;
++    const int r  = t >> 6;
++    const int qq = r % q;
++    const int h  = r / q;
++    const uint16_t * s = nat + (size_t) 16 * j + (size_t) 256 * h + (size_t) 256 * H * (4 * qq + n0);
++    uint16_t * d = pk + (size_t) 16 * n0 + (size_t) 64 * j + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    uint16_t tmp[16];
++#pragma unroll
++    for (int a = 0; a < 16; ++a) { tmp[a] = qsa3_bf16_to_f16(s[a]); }
++    *reinterpret_cast<uint4 *>(d)     = *reinterpret_cast<const uint4 *>(tmp);
++    *reinterpret_cast<uint4 *>(d + 8) = *reinterpret_cast<const uint4 *>(tmp + 8);
++}
++
++static __global__ __launch_bounds__(256) void qsa3_pack_values_bf16_kernel(
++        const uint16_t * __restrict__ nat, uint16_t * __restrict__ pv, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = 256 * q * H;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int d  = t & 255;
++    const int r  = t >> 8;
++    const int qq = r % q;
++    const int h  = r / q;
++    const uint16_t * s = nat + d + (size_t) 256 * h + (size_t) 256 * H * (4 * qq);
++    uint16_t * o = pv + (size_t) 4 * d + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    const size_t ks = (size_t) 256 * H;
++    uint16_t v[4];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) { v[k] = qsa3_bf16_to_f16(s[(size_t) k * ks]); }
++    *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
++}
++
++// Fused Q8_0 dequant + pack for D=256 (8 block_q8_0 per head row): avoids materializing F32/F16
++// intermediate cast buffers in the compute graph (saves ~4 GiB/GPU at 1M ctx and 4 KV passes/layer).
++static __global__ __launch_bounds__(256) void qsa3_pack_keys_q8_0_kernel(
++        const block_q8_0 * __restrict__ nat, uint16_t * __restrict__ pk, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = H * q * 64;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int n0 = t & 3;
++    const int j  = (t >> 2) & 15;             // 16-elem chunk in [0, 15]; 2 chunks per block_q8_0
++    const int r  = t >> 6;
++    const int qq = r % q;
++    const int h  = r / q;
++    const block_q8_0 * blk = nat + ((size_t) h + (size_t) H * (4 * qq + n0)) * 8 + (j >> 1);
++    const float sc = __half2float(blk->d);
++    const int8_t * qs = blk->qs + ((j & 1) << 4);
++    uint16_t tmp[16];
++#pragma unroll
++    for (int a = 0; a < 16; ++a) { tmp[a] = qsa3_f2h(sc * (float) qs[a]); }
++    uint16_t * d = pk + (size_t) 16 * n0 + (size_t) 64 * j + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    *reinterpret_cast<uint4 *>(d)     = *reinterpret_cast<const uint4 *>(tmp);
++    *reinterpret_cast<uint4 *>(d + 8) = *reinterpret_cast<const uint4 *>(tmp + 8);
++}
++
++static __global__ __launch_bounds__(256) void qsa3_pack_values_q8_0_kernel(
++        const block_q8_0 * __restrict__ nat, uint16_t * __restrict__ pv, const int H, const int N) {
++    const int q = N >> 2;
++    const int total = 256 * q * H;
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t >= total) return;
++    const int d  = t & 255;
++    const int r  = t >> 8;
++    const int qq = r % q;
++    const int h  = r / q;
++    const int bidx = d >> 5;                  // block_q8_0 index in [0, 7]
++    const int qidx = d & 31;                  // element in [0, 31]
++    const size_t step = (size_t) H * 8;
++    const block_q8_0 * b0 = nat + ((size_t) h + (size_t) H * (4 * qq)) * 8 + bidx;
++    uint16_t v[4];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const block_q8_0 * bk = b0 + (size_t) k * step;
++        v[k] = qsa3_f2h(__half2float(bk->d) * (float) bk->qs[qidx]);
++    }
++    uint16_t * o = pv + (size_t) 4 * d + (size_t) 1024 * ((size_t) qq + (size_t) q * h);
++    *reinterpret_cast<uint2 *>(o) = make_uint2((uint32_t) v[0] | ((uint32_t) v[1] << 16), (uint32_t) v[2] | ((uint32_t) v[3] << 16));
++}
++
 +struct qsa3_layout {
 +    int nk, n_q, gqa, cap;
 +    float scale;
 +};
 +
++template <int HQ>
 +__global__ __launch_bounds__(256) void qsa3_attn_kernel(
 +        const float * __restrict__ q, const uint16_t * __restrict__ pk, const uint16_t * __restrict__ pv,
 +        const uint16_t * __restrict__ mask,
-+        const uint16_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
++        const uint32_t * __restrict__ ublk, const uint16_t * __restrict__ umask,
 +        const int * __restrict__ ucount, float * __restrict__ out, const qsa3_layout s) {
++    constexpr int NROWS  = QSA3_G * HQ;
++    constexpr int NTILES = NROWS / 16;
++    static_assert(NROWS % 16 == 0 && NTILES >= 2 && NTILES <= 8, "QSA3_G * HQ must be 32..128 in steps of 16");
++
 +    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, r = lane & 15, hi = lane >> 4;
 +    const int g = blockIdx.x, kvh = blockIdx.y;
-+    __shared__ float4 part[3][8][64];
-+    __shared__ uint4  ptile[3][32];
-+    __shared__ float  alpha_s[48];
-+    __shared__ float  l_s[48];
++    __shared__ float4 part[NTILES][8][64];
++    __shared__ uint4  ptile[NTILES][32];
++    __shared__ float  alpha_s[NROWS];
++    __shared__ float  l_s[NROWS];
 +
++    const size_t nblk = (size_t) s.nk / 4;
++    const uint16_t * pkg = pk + (size_t) kvh * nblk * 1024;
++    const uint16_t * pvg = pv + (size_t) kvh * nblk * 1024;
++    const uint32_t * gblk = ublk + (size_t) g * s.cap;
++    const uint16_t * gmsk = umask + (size_t) g * s.cap;
 +    const int nchunks = ucount[g] >> 2;
 +
-+    qsa3_frag_t qf[3][2];
++    qsa3_frag_t qf[NTILES][2];
 +    {
-+        uint16_t * stage = reinterpret_cast<uint16_t *>(&part[0][0][0]) + w * (48 * 32);   // 3 KB per wave, row stride 64 B
++        uint16_t * stage = reinterpret_cast<uint16_t *>(&part[0][0][0]) + w * (NROWS * 32);
 +        const _Float16 hs = (_Float16) s.scale;
 +#pragma unroll
-+        for (int c = 0; c < QSA3_HQ; ++c) {
++        for (int c = 0; c < HQ; ++c) {
 +            const int row = 4*c + (lane >> 3), dq = 4 * (lane & 7);
-+            const int qi = row / QSA3_HQ, h = row - QSA3_HQ*qi;
++            const int qi = row / HQ, h = row - HQ*qi;
 +            const int query = QSA3_G * g + qi;
 +            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
 +            const uint16_t h0 = __builtin_bit_cast(uint16_t, (_Float16) v.x * hs), h1 = __builtin_bit_cast(uint16_t, (_Float16) v.y * hs);
@@ -7330,46 +7435,58 @@ index e3102c9de..7fa95cf49 100644
 +        }
 +        __syncthreads();
 +#pragma unroll
-+        for (int i = 0; i < 3; ++i)
++        for (int i = 0; i < NTILES; ++i)
 +#pragma unroll
 +            for (int t = 0; t < 2; ++t) {
 +                qf[i][t] = qsa3_frag_row(stage + (16*i + r) * 32 + 16*t, hi);
 +            }
 +        __syncthreads();
 +    }
-+    v8f O[3][2];
++    v8f O[NTILES][2];
 +#pragma unroll
-+    for (int i = 0; i < 3; ++i)
++    for (int i = 0; i < NTILES; ++i)
 +#pragma unroll
 +        for (int t = 0; t < 2; ++t)
 +#pragma unroll
 +            for (int e = 0; e < 8; ++e) { O[i][t][e] = 0.f; }
-+    float m = -INFINITY, l = 0.f;                       // owner state (waves 0..2): row 16w + r
-+    const int own_row = 16*w + r, own_qi = own_row / QSA3_HQ;
++    float m = -INFINITY, l = 0.f;                       // owner state (waves 0..NTILES-1): row 16w + r
++    const int own_row = 16*w + r, own_qi = own_row / HQ;
 +
-+    auto load_desc = [&](const int c, uint32_t & b01, uint32_t & b23, uint32_t & m01, uint32_t & m23) {
-+        const uint2 bb = *reinterpret_cast<const uint2 *>(gblk + 4*c);
++    // the mask row of THIS query.  The mask is [n_kv, n_tps, 1, n_stream] and a query's row starts
++    // `m1` bytes in, so the cell value is mrow[4*block + cc].  Reading it at the row base instead of
++    // at the query's own row applies query 0's visibility to every query of the chunk, i.e. a prefill
++    // chunk only ever sees the first token's causal prefix (found while validating issue #445: the
++    // mask arm of this kernel read 0.33 mean KLD against the derived arm, which is the correct one,
++    // on Flash-Next at 512 tokens; the derived form is the default, so no text gate could see it).
++    const int q_row = QSA3_G*g + own_qi;
++    const uint16_t * mask_row = (w < NTILES && mask != nullptr && q_row < s.n_q)
++            ? (const uint16_t *) ((const char *) mask + (size_t) q_row * s.m1) : nullptr;
++
++    auto load_desc = [&](const int c, uint4 & bb, uint32_t & m01, uint32_t & m23) {
++        bb = *reinterpret_cast<const uint4 *>(gblk + 4*c);
 +        const uint2 mm = *reinterpret_cast<const uint2 *>(gmsk + 4*c);
-+        b01 = bb.x; b23 = bb.y; m01 = mm.x; m23 = mm.y;
++        m01 = mm.x; m23 = mm.y;
 +    };
-+    auto blk_of = [&](const uint32_t b01, const uint32_t b23, const int j) -> int {
-+        const uint32_t v = (j < 2 ? b01 : b23) >> (16 * (j & 1)) & 0xFFFFu;
-+        return v == 0xFFFFu ? 0 : (int) v;
++    auto blk_of = [&](const uint4 bb, const int j) -> int {
++        const uint32_t v = j == 0 ? bb.x : j == 1 ? bb.y : j == 2 ? bb.z : bb.w;
++        return v == 0xFFFFFFFFu ? 0 : (int) v;
 +    };
-+    auto load_k = [&](const uint32_t b01, const uint32_t b23, qsa3_frag_t * kf) {
-+        const int kb = blk_of(b01, b23, r >> 2);
++    auto load_k = [&](const uint4 bb, qsa3_frag_t * kf) {
++        const int kb = blk_of(bb, r >> 2);
++        const uint16_t * krow = pkg + (size_t) kb * 1024 + (r & 3) * 16 + w * 128;
 +#pragma unroll
 +        for (int t = 0; t < 2; ++t) { kf[t] = qsa3_frag_row(krow + t*64, hi); }
 +    };
 +
-+    uint32_t b01 = 0, b23 = 0, m01 = 0, m23 = 0;
++    uint4 bb = make_uint4(0, 0, 0, 0);
++    uint32_t m01 = 0, m23 = 0;
 +    qsa3_frag_t kf[2];
-+    if (nchunks > 0) { load_desc(0, b01, b23, m01, m23); load_k(b01, b23, kf); }
++    if (nchunks > 0) { load_desc(0, bb, m01, m23); load_k(bb, kf); }
 +
 +    for (int c = 0; c < nchunks; ++c) {
-+        v8f sc[3];
++        v8f sc[NTILES];
 +#pragma unroll
-+        for (int i = 0; i < 3; ++i) {
++        for (int i = 0; i < NTILES; ++i) {
 +#pragma unroll
 +            for (int e = 0; e < 8; ++e) { sc[i][e] = 0.f; }
 +#pragma unroll
@@ -7377,7 +7494,7 @@ index e3102c9de..7fa95cf49 100644
 +        }
 +        qsa3_frag_t vf[2];
 +        {
-+            const int kb0 = blk_of(b01, b23, 0), kb1 = blk_of(b01, b23, 1), kb2 = blk_of(b01, b23, 2), kb3 = blk_of(b01, b23, 3);
++            const int kb0 = blk_of(bb, 0), kb1 = blk_of(bb, 1), kb2 = blk_of(bb, 2), kb3 = blk_of(bb, 3);
 +#pragma unroll
 +            for (int t = 0; t < 2; ++t) {
 +                const int d = 32*w + 16*t + r;
@@ -7390,19 +7507,20 @@ index e3102c9de..7fa95cf49 100644
 +            }
 +        }
 +        // --- prefetch next chunk's descriptor and K fragments ---
-+        uint32_t nb01 = 0, nb23 = 0, nm01 = 0, nm23 = 0;
++        uint4 nbb = make_uint4(0, 0, 0, 0);
++        uint32_t nm01 = 0, nm23 = 0;
 +        qsa3_frag_t kfn[2];
-+        if (c + 1 < nchunks) { load_desc(c + 1, nb01, nb23, nm01, nm23); load_k(nb01, nb23, kfn); }
++        if (c + 1 < nchunks) { load_desc(c + 1, nbb, nm01, nm23); load_k(nbb, kfn); }
 +        else { kfn[0] = kf[0]; kfn[1] = kf[1]; }
 +#pragma unroll
-+        for (int i = 0; i < 3; ++i) {
++        for (int i = 0; i < NTILES; ++i) {
 +            if (i != w) {
 +                part[i][w][lane*2+0] = make_float4(sc[i][0], sc[i][1], sc[i][2], sc[i][3]);
 +                part[i][w][lane*2+1] = make_float4(sc[i][4], sc[i][5], sc[i][6], sc[i][7]);
 +            }
 +        }
 +        __syncthreads();
-+        if (w < 3) {
++        if (w < NTILES) {
 +            float scf[8];
 +#pragma unroll
 +            for (int e = 0; e < 8; ++e) { scf[e] = 0.f; }
@@ -7424,8 +7542,8 @@ index e3102c9de..7fa95cf49 100644
 +                const bool kv = (mk >> (own_qi * 4 + cc)) & 1u;
 +                if (!kv) {
 +                    scf[e] = -INFINITY;
-+                } else if (mask) {
-+                    scf[e] += qsa3_h2f(mask[4 * blk_of(b01, b23, j) + cc]);
++                } else if (mask_row != nullptr) {
++                    scf[e] += qsa3_h2f(mask_row[4 * blk_of(bb, j) + cc]);
 +                }
 +            }
 +            float mloc = scf[0];
@@ -7475,19 +7593,23 @@ index e3102c9de..7fa95cf49 100644
 +            }
 +        }
 +        __syncthreads();
-+        float al[3];
++        float al[NTILES];
++        bool any_scale = false;
 +#pragma unroll
-+        for (int i = 0; i < 3; ++i) { al[i] = alpha_s[16*i + r]; }
-+        if (__ballot(al[0] != 1.f || al[1] != 1.f || al[2] != 1.f)) {
++        for (int i = 0; i < NTILES; ++i) {
++            al[i] = alpha_s[16*i + r];
++            any_scale |= (al[i] != 1.f);
++        }
++        if (__ballot(any_scale)) {
 +#pragma unroll
-+            for (int i = 0; i < 3; ++i)
++            for (int i = 0; i < NTILES; ++i)
 +#pragma unroll
 +                for (int t = 0; t < 2; ++t)
 +#pragma unroll
 +                    for (int e = 0; e < 8; ++e) { O[i][t][e] *= al[i]; }
 +        }
 +#pragma unroll
-+        for (int i = 0; i < 3; ++i) {
++        for (int i = 0; i < NTILES; ++i) {
 +#if defined(RDNA4)
 +            const uint2 * prow = reinterpret_cast<const uint2 *>(&ptile[i][r*2]);
 +            const qsa3_frag_t pf = __builtin_bit_cast(qsa3_frag_t, (uint2[2]){prow[hi], prow[hi+2]});
@@ -7498,15 +7620,15 @@ index e3102c9de..7fa95cf49 100644
 +            for (int t = 0; t < 2; ++t) { O[i][t] = qsa3_wmma_f16(vf[t], pf, O[i][t]); }
 +        }
 +        kf[0] = kfn[0]; kf[1] = kfn[1];
-+        b01 = nb01; b23 = nb23; m01 = nm01; m23 = nm23;
++        bb = nbb; m01 = nm01; m23 = nm23;
 +    }
 +
-+    if (w < 3 && hi == 0) { l_s[own_row] = l; }
++    if (w < NTILES && hi == 0) { l_s[own_row] = l; }
 +    __syncthreads();
 +    // output: per tile, stage [16 rows x 32 dims] F32 per wave in LDS (2 KB), then coalesced 16-byte row stores
 +    float * ostage = reinterpret_cast<float *>(&part[0][0][0]) + w * (16 * 32);
 +#pragma unroll
-+    for (int i = 0; i < 3; ++i) {
++    for (int i = 0; i < NTILES; ++i) {
 +        const float li = l_s[16*i + r];
 +#pragma unroll
 +        for (int t = 0; t < 2; ++t)
@@ -7516,7 +7638,7 @@ index e3102c9de..7fa95cf49 100644
 +#pragma unroll
 +        for (int c = 0; c < 4; ++c) {
 +            const int rr = 4*c + (lane >> 3), dq = 4 * (lane & 7);
-+            const int row = 16*i + rr, qi = row / QSA3_HQ, h = row - QSA3_HQ*qi;
++            const int row = 16*i + rr, qi = row / HQ, h = row - HQ*qi;
 +            const int query = QSA3_G * g + qi;
 +            if (query < s.n_q) {
 +                *reinterpret_cast<float4 *>(dst) = *reinterpret_cast<const float4 *>(ostage + rr * 32 + dq);
@@ -7579,8 +7701,10 @@ index e3102c9de..7fa95cf49 100644
 +    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(dst)) {
 +        return false;
 +    }
-+    if (q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 || q->ne[2] != QSA3_HQ * k->ne[2] || v->ne[2] != k->ne[2]) {
-+        return false;                                     // the WMMA tiles and the row map are D=256 / gqa=12
++    const int64_t gqa = k->ne[2] > 0 ? q->ne[2] / k->ne[2] : 0;
++    if (q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 ||
++        (gqa != 8 && gqa != 12) || q->ne[2] != gqa * k->ne[2] || v->ne[2] != k->ne[2]) {
++        return false;                                     // the WMMA tiles and the row map support D=256 with gqa=8 or gqa=12
 +    }
 +    if (k->ne[1] < 4 || k->ne[1] % 4 || v->ne[1] != k->ne[1]) {
 +        return false;
@@ -7588,15 +7712,21 @@ index e3102c9de..7fa95cf49 100644
 +    if (ids->ne[0] < 1 || ids->ne[0] > 2560 || ids->ne[1] < q->ne[1] || ids->nb[1] % 4 || uintptr_t(ids->data) % 4) {
 +        return false;
 +    }
-+    // src[7]/src[8] are the NATURAL contiguous F16 views [D=256, n_head_kv, n_kv] the launcher packs
-+    // into the block layouts itself (session 7 fused pack).  k (src[1]) is the permuted
-+    // [D, n_kv, n_head_kv] view, so the natural one swaps its dims 1 and 2.
-+    if (pk->type != GGML_TYPE_F16 || !ggml_is_contiguous(pk) || pk->ne[0] != k->ne[0] ||
-+        pk->ne[1] != k->ne[2] || pk->ne[2] != k->ne[1] || pk->ne[3] != 1 || uintptr_t(pk->data) % 16) {
++    // src[7]/src[8] are the NATURAL contiguous views [D=256, n_head_kv, n_kv] the launcher packs
++    // into F16 block layouts itself (F16, BF16, or Q8_0 fused dequant+pack).
++    auto pack_view_ok = [&](const ggml_tensor * p) -> bool {
++        if (!ggml_is_contiguous(p) || p->ne[0] != k->ne[0] || p->ne[1] != k->ne[2] || p->ne[2] != k->ne[1] || p->ne[3] != 1) {
++            return false;
++        }
++        if (p->type == GGML_TYPE_F16 || p->type == GGML_TYPE_BF16) {
++            return (uintptr_t(p->data) % 16) == 0;
++        }
++        if (p->type == GGML_TYPE_Q8_0) {
++            return (uintptr_t(p->data) % alignof(block_q8_0)) == 0;
++        }
 +        return false;
-+    }
-+    if (pv->type != GGML_TYPE_F16 || !ggml_is_contiguous(pv) || pv->ne[0] != k->ne[0] ||
-+        pv->ne[1] != k->ne[2] || pv->ne[2] != k->ne[1] || pv->ne[3] != 1 || uintptr_t(pv->data) % 16) {
++    };
++    if (!pack_view_ok(pk) || !pack_view_ok(pv)) {
 +        return false;
 +    }
 +    if (mask) {
@@ -7667,15 +7797,40 @@ index e3102c9de..7fa95cf49 100644
 +    const int ngroups = (n_q + QSA3_G - 1) / QSA3_G;
 +    const int cap     = (QSA3_G * ns + 3) & ~3;
 +
-+    // Fused pack (session 7): one pass per tensor from the natural [D, n_head_kv, n_kv] F16 view into the
-+    // block layouts the attention kernel reads.  Replaces cast+permute+cont+reshape+permute+cont.
++    // Fused pack: one pass per tensor from the natural [D, n_head_kv, n_kv] F16/BF16/Q8_0 view
++    // into the F16 block layouts the WMMA attention kernel reads.
++    qsa3_scratch<uint16_t> pk16(ctx, (size_t) 256 * nk * nh_kv);
++    qsa3_scratch<uint16_t> pv16(ctx, (size_t) 256 * nk * nh_kv);
++    {
 +        const int q4 = nk >> 2;
 +        const int tk = nh_kv * q4 * 64;
 +        const int tv = 256 * q4 * nh_kv;
-+        if (tk > 0) qsa3_pack_keys_kernel  <<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
-+        if (tv > 0) qsa3_pack_values_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
++        if (tk > 0) {
++            if (pk->type == GGML_TYPE_Q8_0) {
++                qsa3_pack_keys_q8_0_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pk->data, pk16.get(), nh_kv, nk);
++            } else if (pk->type == GGML_TYPE_BF16) {
++                qsa3_pack_keys_bf16_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
++            } else {
++                qsa3_pack_keys_kernel     <<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
++            }
++        }
++        if (tv > 0) {
++            if (pv->type == GGML_TYPE_Q8_0) {
++                qsa3_pack_values_q8_0_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pv->data, pv16.get(), nh_kv, nk);
++            } else if (pv->type == GGML_TYPE_BF16) {
++                qsa3_pack_values_bf16_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
++            } else {
++                qsa3_pack_values_kernel     <<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
++            }
++        }
 +        CUDA_CHECK(cudaGetLastError());
++    }
 +
++    qsa3_scratch<uint32_t> ublk(ctx, (size_t) ngroups * cap);
++    qsa3_scratch<uint16_t> umask(ctx, (size_t) ngroups * cap);
++    qsa3_scratch<int>      ucount(ctx, (size_t) ngroups);
++    qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns);
++    qsa3_scratch<int>      sflag(ctx, (size_t) n_q);
 +    {
 +        const int    bitmap_words = (nk + 31) / 32;
 +        const bool   rows_bitmap  = rows_smem_bm <= 48 * 1024;
@@ -7691,17 +7846,30 @@ index e3102c9de..7fa95cf49 100644
 +        CUDA_CHECK(cudaGetLastError());
 +    }
 +
-+    qsa3_layout layout{q->nb[1], q->nb[2], dst->nb[1], dst->nb[2], mask ? mask->nb[1] : 0, nk, n_q, QSA3_HQ, cap, scale};
++    const int hq = (int) (q->ne[2] / k->ne[2]);
++    qsa3_layout layout{q->nb[1], q->nb[2], dst->nb[1], dst->nb[2], mask ? mask->nb[1] : 0, nk, n_q, hq, cap, scale};
 +    const ggml_cuda_kernel_launch_params launch(dim3(ngroups, k->ne[2]), dim3(256), 0, ctx.stream());
-+    ggml_cuda_kernel_launch(qsa3_attn_kernel, launch,
-+            (const float    *) q->data,
-+            (const uint16_t *) pk16.get(),
-+            (const uint16_t *) pv16.get(),
-+            mask     ? (const uint16_t *) mask->data     : nullptr,
-+            (const uint16_t *) ublk.get(),
-+            (const uint16_t *) umask.get(),
-+            (const int      *) ucount.get(),
-+            (float          *) dst->data, layout);
++    if (hq == 8) {
++        ggml_cuda_kernel_launch(qsa3_attn_kernel<8>, launch,
++                (const float    *) q->data,
++                (const uint16_t *) pk16.get(),
++                (const uint16_t *) pv16.get(),
++                mask     ? (const uint16_t *) mask->data     : nullptr,
++                (const uint32_t *) ublk.get(),
++                (const uint16_t *) umask.get(),
++                (const int      *) ucount.get(),
++                (float          *) dst->data, layout);
++    } else {
++        ggml_cuda_kernel_launch(qsa3_attn_kernel<12>, launch,
++                (const float    *) q->data,
++                (const uint16_t *) pk16.get(),
++                (const uint16_t *) pv16.get(),
++                mask     ? (const uint16_t *) mask->data     : nullptr,
++                (const uint32_t *) ublk.get(),
++                (const uint16_t *) umask.get(),
++                (const int      *) ucount.get(),
++                (float          *) dst->data, layout);
++    }
 +    CUDA_CHECK(cudaGetLastError());
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
@@ -31171,6 +31339,21 @@ index c48fb8106..8ca2624fe 100644
      list(APPEND GGML_SOURCES_MUSA ${SRCS})
  
      set_source_files_properties(${GGML_SOURCES_MUSA} PROPERTIES LANGUAGE CXX)
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 7c911e487..3254d34aa 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5886,8 +5886,8 @@ void ggml_hc_mix_set_planar(struct ggml_tensor * a) {
+     }
+ 
+     const struct ggml_tensor * k = a->src[1];   // permuted [D, n_kv, n_head_kv]
+-    GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16);
+-    GGML_ASSERT(packed_values->type == GGML_TYPE_F16);
++    GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16 || packed_keys->type   == GGML_TYPE_BF16 || packed_keys->type   == GGML_TYPE_Q8_0);
++    GGML_ASSERT(packed_values->type == GGML_TYPE_F16 || packed_values->type == GGML_TYPE_BF16 || packed_values->type == GGML_TYPE_Q8_0);
+     GGML_ASSERT(ggml_is_contiguous(packed_keys) && ggml_is_contiguous(packed_values));
+     // the natural view swaps k's dims 1 and 2: [D, n_head_kv, n_kv]
+     GGML_ASSERT(packed_keys->ne[0]   == k->ne[0] && packed_keys->ne[1]   == k->ne[2] && packed_keys->ne[2]   == k->ne[1] && packed_keys->ne[3]   == 1);
 diff --git a/scripts/hip/gcn-cdna-metrics.py b/scripts/hip/gcn-cdna-metrics.py
 index a1feeb8e1..b74eea401 100644
 --- a/scripts/hip/gcn-cdna-metrics.py
@@ -31690,7 +31873,7 @@ index 000000000..934e3a83c
 +        ggml_tensor * cell_pos, ggml_tensor * tok_lo, ggml_tensor * tok_hi,
 +    kv->set_input_kq_derived(cell_pos, tok_lo, tok_hi, ubatch, causal_attn);
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index fdc47d6a2..00919e901 100644
+index fdc47d6a2..9954e0ee3 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -15560,6 +15560,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
@@ -31712,6 +31895,42 @@ index fdc47d6a2..00919e901 100644
      // sparse mask with large batch size
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
+@@ -16089,6 +16101,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // cells.  Every supported K/V type (i.e. every load path, the quantized ones dequantizing
+     // while a tile is staged), the decode width and the speculative verify width, the three
+     // head sizes, the grouped-query mapping, and the sliced+combined top-k walk.
++||||||| base
++    for (ggml_type type_kv : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0,
++                               GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL }) {
++        test_cases.emplace_back(new test_flash_attn_qsa(128, 16, 2, 512, 1,  64, type_kv));
++        test_cases.emplace_back(new test_flash_attn_qsa(128, 16, 2, 512, 4, 100, type_kv));
++    }
++    test_cases.emplace_back(new test_flash_attn_qsa( 64, 16, 2, 512, 1,  32, GGML_TYPE_Q4_1));
++    test_cases.emplace_back(new test_flash_attn_qsa(256,  4, 1, 256, 2,  96, GGML_TYPE_Q4_1));
++    test_cases.emplace_back(new test_flash_attn_qsa(128,  1, 1, 128, 1,  16, GGML_TYPE_Q5_1));
++    test_cases.emplace_back(new test_flash_attn_qsa(128, 32, 4, 512, 1,  64, GGML_TYPE_Q8_0));
++    // iq4_nl at the shapes qwen4exp actually runs: D = 256, and a GQA ratio of 12
++    // (24 q-heads / 2 kv-heads), which is what sets the K/V-head chunking of the
++    // shared staging tile (min(QSA_MAX_HEADS, gqa_ratio)); the loop above only
++    // covers D = 128 with gqa 8.
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 1, 128, GGML_TYPE_IQ4_NL));
++    test_cases.emplace_back(new test_flash_attn_qsa(256,  4, 1, 256, 2,  96, GGML_TYPE_IQ4_NL));
++
++    // the packed-block WMMA prefill path (fattn-qsa3.cu) is only reachable with the natural F16
++    // packs attached, which the cases above never do -- so without these it has no oracle at all.
++    // It needs D=256, n_head == 12 * n_head_kv and n_tps >= 128 (prefill-only).
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16, true));
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16, false)); // same shape, VEC path
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 192, 256, GGML_TYPE_F16, true));
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_BF16, true));
++    // GQA=8 packed arms (the Qwen4-35B-A3B shape): the row map is templated on HQ, so both
++    // gqa ratios the model set uses must be exercised, packed and unpacked at the same shape.
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_F16, true));
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_F16, false)); // same shape, VEC path
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 192, 256, GGML_TYPE_BF16, true));
+ 
+     // lightning_indexer
+     for (int kv : { 256 }) {
 -- 
 2.56.1
 

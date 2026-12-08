@@ -16,6 +16,59 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.007 (r456 RELEASED) -- contributor PR #457 lands as blocks `0004` + `0012`: the `-sm layer` compute-buffer skew (-1.35 GiB at 128k ctx), pipeline prefill reuse (+57 % / +86.9 %), the >262k `qsa3` descriptor truncation, `qsa3` at `GQA=8` (op-clean, default-on) with fused `Q8_0`/`BF16` packs; the indexer pool's prefill arm ships OPT-IN
+
+**Released as `v18-8e821c729-r456`**, tip `0a9602a409fb4f8a04cfccf667618db9f942c556`, tree
+`801102ee9e227447725af4f3d2e90f80cb23d5e3`, 18 official + 1 temporary default blocks (19 patches) and 2 optional.
+`@zhq445078388` (`yikuaier <445078388@qq.com>`) is a **first-time contributor to this repo**, so the credit is the
+strongest form the mechanism carries: `Co-authored-by:` on the two block commits that hold their code (the register
+row in `CONTRIBUTORS.md` alone would have been the r383 norm), plus their name in `patches/README.md`'s `0004`/`0012`
+notes and in the block messages.  The review, the isolating arms and every number are in `WORKLOG.md` 261208.006 and
+`benchmarks/2026-12-08-pr457-review.md`.
+
+**What shipped.**  Block `0004` (the FA family): `qsa3_attn_kernel<int HQ>` templated over `{8, 12}` so the `GQA=8`
+row map `Qwen4-35B-A3B` uses reaches the packed WMMA prefill (it was rejected by `QSA3_HQ 12` and fell back to the
+SIMT VEC kernel on every prefill), the fused pack extended to **BF16** and **Q8_0** (in-kernel dequant from the
+natural contiguous KV view, so a `q8_0` cache no longer materialises an F32/F16 cast buffer in the graph), the merged
+descriptor `ublk` widened `uint16_t` -> `uint32_t`, and the three `GQA=8` `FLASH_ATTN_QSA` op cases that are the new
+row map's oracle.  Block `0012` (the model/loader/graph/context seams): the `score_wmma_mask`/`score_wmma_weights`
+tensors keyed by `model.dev_layer(il)` with the no-view fast path (a *view-keying* defect: the scheduler deduplicates
+a split input by `hash_id(tensor)`, so a name-shared mask cost `layers x n_copies x mask_bytes` on every other
+device), the pipeline-prefill graph-reuse skip (`LLAMA_PIPELINE_PREFILL_REUSE` is its A/B), and the derived indexer
+pool's **prefill** arm behind a monotonicity/contiguity guard -- shipped **OPT-IN** (`LLAMA_QSA_PREFILL_POOL=1`,
+`ENVIRONMENT.md` §48), because it is not an exact fallback (`TODO` #459).
+
+**Measured on gfx1201 (2-3x R9700, Qwen4-35B-A3B Q8_0, ROCm 10.2).**  `-sm layer`, `-c 131072 -ub 1024`:
+`ROCm1` compute buffer **1972.49 -> 625.76 MiB** (`ROCm0` 493.78 -> 484.98); under `-sm tensor` it cannot exist
+(273.56 MiB, `sched copies = 1`, both builds).  63k-token prefill, 2 devices: **3173.5 -> 4983.6 (+57.0 %)** with the
+reuse skip alone and **5931.5 (+86.9 %)** with everything; a *dense* 27B confirms it is a scheduler fact (+23.5 % at
+ub 256/pp8192, flat at pp2048).  `qsa3` at `GQA=8`: **+13.8 %** prefill at 294k tokens and **+10.7 %** at 16k
+`-sm tensor`; op matrix **29/29**; family-switch KLD **0.012641 / 95.519 %** against a same-kernel control of
+**0.014361 / 95.145 %**; wikitext PPL **5.7876 -> 5.7917** (inside the +-0.071 s.e.); a 294k-token needle retrieved on
+both arms.  The >262k truncation is proven by a launcher census (**2,100,133** descriptor entries above 65535 per
+launch) rather than by text -- a 16-bit negative-control build answers the same needle, which is the finding recorded
+in `INVARIANTS.md` r456 item 3.  The prefill pool reads 0.0040 (f16) / 0.0055 (bf16) / 0.0061 (q8_0) against its own
+chain, so it is opt-in and the shipped default reads **-0.000000 / 99.995-100.000 %**.
+
+**Gates on the released tree** (`gate-evidence.sh`, tree `801102ee9`): `test-backend-ops -o FLASH_ATTN_QSA` 29/29;
+`gate-qsa-multiseq-purity.sh` 15/15; `gate-prefill-logits.sh` at both `--ab LLAMA_QSA_PREFILL_POOL=0` points
+(0.000000); `validate-set.sh` green on a fresh tarball; `check-credit.sh`, `check-rung-file-sets.py` (one decision row:
+`0004`'s `QSA3_HQ` define is a template parameter now), `check-block-syntax.py` at the ratchet (76, no new split
+construct), `check-block-closure.py` 6/32, the Windows path/portability scans, `check-gen-docs.sh` and
+`check-shlib-symbols.sh` (24 libraries) green; kernel journal clean over the campaign.
+
+**The two review findings, both recorded rather than left in a PR comment:** `TODO` #458 (a qsa3-vs-VEC comparison has
+no owner gate -- the op matrix now carries it, the confident in-domain point and a packed `Q8_0` case are still owed,
+`GREEDY-PURITY.md` §120) and `TODO` #459 (the derived pool's fill kernel is not the per-op chain's numbers; the prefill
+arm is opt-in until it is).  `AGENTS.md` gained the qsa3 gate row.
+
+**Ops.**  The fork branch was re-cut by `scripts/fork-refresh.sh --build` (tree contract checked against `release.json.tree`, build green) and pushed `--force-with-lease` to the personal fork only; the release tag is a lightweight tag on this commit, as every previous one is.  The ROCm 10.2 container images are the off-host worker's job (`scripts/container-watch.sh` on `radiance` polls for the tag); after it reports, run `scripts/build-containers.sh --verify-only` -- a pushed tag is not proof (issue #364).
+
+**Process note.**  The fold used `git rebase -i`-style amending and hit the one thing this repo's tooling already
+names: an intermediate rung that does not compile (a dropped `}` at the pack-block boundary) trips
+`check-block-syntax.py`, whose message is "re-cut with `scripts/recut-chain.py`" -- the next fold should use that tool
+rather than hand-resolving merge markers in a 900-line kernel file.
+
 ## 261208.006 (PR #457 review) -- four of five items are sound and ship-sized on gfx1201 (-1.35 GiB at 128k `-sm layer` ctx, +57 % prefill, the >262k-token truncation proven and fixed, `GQA=8` qsa3 op-clean); the fifth moves prefill logits past the gate at the PR's own cache type, so it ships opt-in
 
 **What was reviewed.**  GitHub PR #457 (`@zhq445078388`, branch `wip/qwen4-layer-prefill-qsa3-r454`) as delivered:

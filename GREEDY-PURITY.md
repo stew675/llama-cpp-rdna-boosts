@@ -3838,3 +3838,28 @@ files that differ only in that type.
 
 **Record.**  This entry; `INVARIANTS.md` r455; `WORKLOG.md` 261208.003; `patches/README.md` block `0012` (and the
 mechanism side in block `0010`); `scripts/gate-hc-fusions.sh`.
+
+## 120 (r456, block `0004`; contributor PR #457) — a kernel FAMILY switch needs a point that REACHES it and a same-kernel control, and its fallback is not evidence
+
+**Claim.**  A prefill kernel family (VEC -> packed WMMA) changes the reduction order and the input precision, so its
+divergence is tuning, not a defect -- but three things make the naive measurement worthless: (a) the *fallback* path
+is bit-correct by construction, so "it fell back and the text matched" measures nothing; (b) a dispatch that needs a
+depth (gfx1201's QSA dense shortcut attends dense below `top_k + ratio - 1` = 2051 cells) reads **0.000000** at a
+short point on both arms, i.e. the kernel was never executed; (c) the point's own same-kernel noise can exceed the
+switch's divergence.  So: an **op-level** oracle at the model's own shape, a point that reaches the kernel, and a
+same-kernel reordering control on the fallback arm.
+
+**Rule.**  A new kernel family (or a new row map / packed type inside one) ships only with (1) an op case at the
+shape the model builds -- for `qsa3`, `test-backend-ops -o FLASH_ATTN_QSA` with the packed views attached, one case
+per `GQA` ratio the model set uses and per pack type; (2) `gate-prefill-logits.sh --family-switch` at a point with
+`n_kv` past the dense-shortcut threshold; (3) the control arm reported beside the candidate.  A text hash is not an
+oracle for the fallback *or* the family: the fallback is correct by construction and the family is rounding.
+
+**Numbers.**  Qwen4-35B-A3B Q8_0, 2-3x R9700, ctx 8192/chunks 10 (wikitext, base PPL 5.79): candidate (qsa3, GQA=8,
+F16 pack) **0.012641 / 95.519 %**, same-kernel control (`GGML_CUDA_QSA3=0`, `-ub 256`) **0.014361 / 95.145 %** --
+absolute limits (0.005 / 98 %) missed, candidate no worse than the control.  At `--ctx 512` the same A/B reads
+0.000000 / 100.000 % (vacuous: the dense shortcut).  Op matrix **29/29** (26 existing + 3 `GQA=8` cases, packed F16
+128/192 and BF16 192, plus the unpacked control).  Wikitext PPL 5.7876 (VEC) -> 5.7917 (qsa3), inside the +-0.071
+standard error; a 294k-token needle retrieves its code on both arms.  Throughput: 294k prefill 4238.3 vs 3725.8 t/s
+(+13.8 %), 16k `-sm tensor` 4099.5 -> 4541.1 (+10.7 %).  Record: `benchmarks/2026-12-08-pr457-review.md`,
+`WORKLOG.md` 261208.006, `TODO` #458.
