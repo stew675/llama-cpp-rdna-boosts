@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.005 (r455 post-release) -- halo is set up to produce the floored file itself (gfx1151 file-level pair 61.09 -> 65.91 t/s), and radix's UD-Q4_K_XL needs no conversion because it is already hc-Q8_0
+
+**halo.**  The Q8_0 source there is now complete (`38 232 743 776` + `21 760 487 616` bytes, the same pair as the
+primary), its delivery checkout was moved to `v18-8e821c729-r455` and `scripts/fork-refresh.sh --build` re-cut and
+rebuilt `~/llama.cpp` (tree `bd241ba3`, tip `fd42caa7`, gfx1151 ROCm 10.2).  Two files were quantized from that
+source: `Q4_K_M-stock.gguf` with the pre-r455 quantizer (`hc_` q4_K x147 + q6_K x21, 36 078 191 712 bytes) and
+`Q4_K_M-rule.gguf` with the r455 one (`hc_` q8_0 x168, 36 244 164 448 bytes).  The file-level A/B on halo, three
+interleaved rounds, `-lzm off`, `ROCBLAS_USE_HIPBLASLT=0`, one device: **61.09 / 61.09 / 61.13 -> 65.91 / 65.87 /
+65.91 t/s** (median **61.09 -> 65.91, +7.9 %**), the census silent on the stock file and `lowrank256-rows8` on the
+rule file.  That closes the gap the release entry recorded (halo had no space for the pair at the time).
+
+**radix.**  No conversion is owed.  Its `Qwen4/35B-A3B/Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` is an
+unsloth UD quant (`general.quantized_by = Unsloth`, imatrix recipe), and 162 of its 168 hc matrices are already
+Q8_0; the 6 Q5_K ones are `blk.40`'s (the MTP layer's) `hc_attn_*` / `hc_ffn_*` and `nextn.hc_head_*`.  So its 80
+trunk mixers already take the fused paths (census `lowrank256-rows8` in plain and `draft-mtp` arms).  Re-running
+`llama-quantize` on that file would double-quantize every tensor and replace the UD recipe with a standard type, for
+only those 6 MTP-layer tensors; the honest answer is to leave it alone.  A file that does need the floor is a stock
+K/IQ quant, which is re-cut from its Q8_0/BF16 source.  The how-to is in `benchmarks/2026-12-08-qwen4exp-hc-q8-floor.md`
+-> *How to use it*.
+
 ## 261208.004 (r455 ops) -- tagged and pushed, CI green, the fork branch refreshed, the container tags published and verified, and issue #433 replied to and closed
 
 **Published.**  Tag `v18-8e821c729-r455` on `29d8e690`; `main` and the tag pushed; CI green on all three runs (the tag's

@@ -108,13 +108,13 @@ model (the stock spread alone is 4.2 t/s), so the 2-device arm is the reference.
 
 The gfx1100 census repeats the same split: silent on the stock file, `lowrank256-rows8` on the rule file.
 
-**gfx1151 (halo, Strix Halo) — mechanism only.**  Both candidate files are cut from the Q8_0 source and halo has no
-spare space for a second 34 GiB pair, so the file-level pair was not run there.  On the existing
-`Qwen4-35B-A3B-UD-IQ4_NL` file (whose trunk hc weights are already Q8_0, 6 MTP-layer ones at Q5_K), the two fused
-paths are worth **56.72 / 56.71 → 53.79 / 53.77 t/s** when `GGML_CUDA_HC_UP_PRELOAD=0
-GGML_CUDA_FUSE_HC_COMBINE_MIX=0` is the control, i.e. **+5.4 %** for the same mechanism the rule restores on a
-stock file.  The census reads `lowrank256-rows8` on the default arm and `silu-dot-generic` on the control.  That is
-the r432 figure on the same box again (+5.4 %), so the rule's effect on gfx1151 is the mechanism's known effect.
+**gfx1151 (halo, Strix Halo).**  Halo has the same Q8_0 source, so the pair was cut there with the r455 build once
+space allowed.  Same files, same `-lzm off` / `ROCBLAS_USE_HIPBLASLT=0`, three interleaved rounds, one device:
+stock **61.09 / 61.09 / 61.13** (median 61.09), rule **65.91 / 65.87 / 65.91** (median **65.91**, **+7.9 %**).  The
+census is silent on the stock file and reads `lowrank256-rows8` on the rule file.  As a cross-check, the mechanism
+was also measured on the existing `Qwen4-35B-A3B-UD-IQ4_NL` file (trunk hc already Q8_0, 6 MTP-layer ones at Q5_K):
+the two fused paths are worth **56.72 / 56.71 → 53.79 / 53.77 t/s** with `GGML_CUDA_HC_UP_PRELOAD=0
+GGML_CUDA_FUSE_HC_COMBINE_MIX=0` as the control (**+5.4 %**), the same figure as r432 on that box.
 
 ## What this does not measure
 
@@ -124,3 +124,27 @@ the r432 figure on the same box again (+5.4 %), so the rule's effect on gfx1151 
 * A BF16 hc arm: the reporter measured Q8_0 and BF16 hc as quality-equal (KLD 0.0829 vs 0.0828) with BF16 4.4 %
   slower on the fused path, which is why the floor is Q8_0 and a float target is left alone.
 * The `ssm_beta_alpha` K-type fold the report mentions (a separate mechanism, block `0011`, not shipped here).
+
+## How to use it
+
+There is no switch to enable: the floor is in `llama-quantize` from r455 on, and the fused paths are default-on at
+runtime.  Quantize from a Q8_0 or BF16/F16 source with the r455 (or later) build:
+
+```
+llama-quantize --allow-requantize <source.gguf> <out.gguf> Q4_K_M
+```
+
+`--allow-requantize` is only needed when the source is itself quantized (Q8_0 counts).  Do not pass `--pure`, and do
+not name the hc tensors in `--tensor-type`: both bypass every floor.  A file produced before r455 keeps the types it
+was written with; re-quantize it from its source.  A Q8_0 file already meets the floor (all 168 hc matrices are
+Q8_0), and an unsloth UD file keeps the trunk at Q8_0 too, so neither needs anything doing.
+
+Check a produced file with the census.  A stock file prints nothing; a floored one prints `up=lowrank256-rows8` for
+`nt` 1..8:
+
+```
+GGML_CUDA_HC_UP_CENSUS=1 llama-cli -m <out.gguf> -ngl 99 -n 8 -lv 4 ...
+```
+
+The runtime switches are only for A/B: `GGML_CUDA_HC_UP_PRELOAD=0` takes the reference-block emulation,
+`GGML_CUDA_FUSE_HC_COMBINE_MIX=0` the chain matcher, and `LLAMA_FUSED_HC_MIX=0` the whole unfused mixer chain.

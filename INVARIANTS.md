@@ -3573,9 +3573,10 @@ identical.
 **Numbers.**  Qwen4-35B-A3B Q4_K_M from the Q8_0 source, the hc types the only difference (gfx1201, 10 × 512
 wikitext, base = the Q8_0 source; the base's self-check reads 0.000000 / 100 %): mean KLD **0.389487 → 0.090726**
 (−77 %), same-top-p **75.294 → 87.098 %**, PPL **10.423 → 8.069**, size **+159 MiB (+0.46 %)**.  tg128
-**97.97 → 111.24 (+13.5 %)** on 2× gfx1201 `-sm tensor`, **113.54 → 139.48 (+22.8 %)** on gfx1100; the census is
-silent on the stock file and reads `lowrank256-rows8` on the rule file, and `gate-hc-fusions.sh` passes with every
-hard arm on one text.  A **3-device tensor split is NOT the clean arm on this model** (the stock file alone reads
+**97.97 → 111.24 (+13.5 %)** on 2× gfx1201 `-sm tensor`, **113.54 → 139.48 (+22.8 %)** on gfx1100 and
+**61.09 → 65.91 (+7.9 %)** on gfx1151 (the file-level pair, cut on halo once it had space); the census is silent on
+the stock file and reads `lowrank256-rows8` on the rule file, and `gate-hc-fusions.sh` passes with every hard arm on
+one text.  A **3-device tensor split is NOT the clean arm on this model** (the stock file alone reads
 85.77 / 90.00 / 86.95 across three interleaved rounds), so the 2-device arm is the reference; the rule wins there too,
 but its 3-device number is the lower one (112.3 median) because the fixed all-reduce cost is paid per launch and the
 rule has fewer launches.  BF16 hc measured quality-equal to Q8_0 (the reporter's control: KLD 0.0828 vs 0.0829) and
