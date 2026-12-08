@@ -266,6 +266,14 @@ no tuning, no validation, no waiting on hardware there.
   set is a crash on whichever backend reaches it (`GREEDY-PURITY.md` §20). That is correctness, not
   scope creep.
 - "Not validated on NVIDIA" is an acceptable, documented state — never a blocker for an RDNA win.
+- **A hybrid `-DGGML_HIP=ON -DGGML_CUDA=ON` build is compile-reachable but UNVALIDATED.**  Both backend
+  targets glob the same `ggml/src/ggml-cuda/`, and `GGML_USE_HIP` is set per backend target, so `nvcc`
+  compiles the delivery's backend and takes the non-HIP branch of every guard.  The delivery therefore owes
+  two things and no more: a clang-only construct lives behind a macro or a `GGML_USE_HIP` guard rather than
+  bare in shared source (the `GGML_CUDA_NT_LOAD`/`_STORE` pair in `common.cuh` is the pattern; `INVARIANTS.md`
+  261208.015), and a compile-time assert never decides an arch question in a host pass.  Nothing here has an
+  `nvcc` or an NVIDIA device, so the remaining portability work is `TODO` #460 and is finished by whoever has
+  the compiler, as a PR that this repo reviews and gates on its own hardware.
 ## Default-on policy — beneficial features are ON; env vars only disable
 
 A feature that improves performance (or correctness) and has passed the relevant QA gates is

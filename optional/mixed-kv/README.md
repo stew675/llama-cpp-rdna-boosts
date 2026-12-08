@@ -1,5 +1,13 @@
 # `mixed-kv` — optional block `0101`: a q8_0 K cache with a smaller V cache, read natively
 
+**the r460 re-cut** (default tree `a11e75a68`, tip `3f8ba32fa`, the 261208.015 `nvcc` portability amendment to
+blocks `0001`/`0004`/`0006`/`0007`/`0010`): re-cut onto the new default tree; the artifact's own diff is unchanged
+(it touches none of the seven amended files), so this cut moves the exported commit id, the `index` lines, the
+sha256 (`274c139f9782cf83630e66bc24bd73259de6cf5a4935468605880399907e00cd`) and the producing trees only:
+`1f8c95ff796ccb049a9009b9516b02606d407334` alone on the new default tree and
+`4200564d52eb9a361793e6d8b52d7d331a9e1616` cumulative with `0100`, both re-derived by `scripts/validate-set.sh`
+check 8 on that tree.  `scripts/gate-optional-build.sh` (gate 47) is owed on the new cumulative tree.
+
 **Optional artifact, NOT part of the delivery.**  It was promoted into the default set as **block 17** in
 r287 (`v18-4f9dfa0e3-r287`) and moved OUT again by the **r288 block-number re-org**, which is what gives it
 this `0101` optional number.  Nothing here is in `patches/`, `release.json.tree`, `release.json.tip`,

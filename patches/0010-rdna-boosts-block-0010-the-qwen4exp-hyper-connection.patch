@@ -1,4 +1,4 @@
-From ebf01eb424fc6b1f033bb2c38ffccc4c03f50fa3 Mon Sep 17 00:00:00 2001
+From e1c367a09f6fba1b3079e7ffbc24a00d2c45e537 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/18] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -128,7 +128,7 @@ index 92ffd7bb3..c2f892018 100644
      # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
      # runtime behaviour was carried by it.  The tile/mma globs themselves moved into that function.
 diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
-index 8695a7d8c..d11a296ec 100644
+index 8695a7d8c..103c722f1 100644
 --- a/ggml/src/ggml-cuda/dsv4-hc.cu
 +++ b/ggml/src/ggml-cuda/dsv4-hc.cu
 @@ -1,6 +1,12 @@
@@ -179,7 +179,7 @@ index 8695a7d8c..d11a296ec 100644
 +        if constexpr (xbf16) {
 +            // HC16: the xn producer skipped its F32 store; read the bf16 copy instead (exact
 +            // expansion of the RNE-rounded value, so only the F32->bf16 rounding is new).
-+            const uint16_t h = __builtin_nontemporal_load((const uint16_t *) x + i0*sx0 + ih*sx1 + it*sx2);
++            const uint16_t h = GGML_CUDA_NT_LOAD((const uint16_t *) x + i0*sx0 + ih*sx1 + it*sx2);
 +            xv = __uint_as_float(((uint32_t) h) << 16);
 +        } else {
 +            xv = x[i0*sx0 + ih*sx1 + it*sx2];
@@ -193,7 +193,7 @@ index 8695a7d8c..d11a296ec 100644
 +                // bf16 back to f32 exactly (round-to-nearest-even on the way in, so this reproduces
 +                // the value the producer rounded to -- a numerics change vs the F32 chain, approved
 +                // as a prefill re-baseline).
-+                const uint16_t h = __builtin_nontemporal_load((const uint16_t *) weights + i0*sw0 + ih*sw1 + it*sw2);
++                const uint16_t h = GGML_CUDA_NT_LOAD((const uint16_t *) weights + i0*sw0 + ih*sw1 + it*sw2);
 +                wr = __uint_as_float(((uint32_t) h) << 16);
 +            } else {
 +                wr = weights[i0*sw0 + ih*sw1 + it*sw2];
@@ -207,9 +207,9 @@ index 8695a7d8c..d11a296ec 100644
  
 -    dst[i0*sd0 + it*sd1] = scale * sum;
 +    const float v = scale * sum;
-+    if (store_f32) __builtin_nontemporal_store(v, dst + i0*sd0 + it*sd1);
++    if (store_f32) GGML_CUDA_NT_STORE(v, dst + i0*sd0 + it*sd1);
 +    if (dst16 != nullptr) {
-+        __builtin_nontemporal_store(dsv4_f2bf(v), dst16 + i0*sd0 + it*sd1);
++        GGML_CUDA_NT_STORE(dsv4_f2bf(v), dst16 + i0*sd0 + it*sd1);
 +    }
  }
  
@@ -219,19 +219,19 @@ index 8695a7d8c..d11a296ec 100644
      }
  
 -    float sum = x[i0*sx0 + it*sx1] * p;
-+    float sum = __builtin_nontemporal_load(x + i0*sx0 + it*sx1) * p;
++    float sum = GGML_CUDA_NT_LOAD(x + i0*sx0 + it*sx1) * p;
      if constexpr (has_comb) {
          for (int64_t isrc = 0; isrc < hc; ++isrc) {
 -            sum += residual[i0*sr0 + isrc*sr1 + it*sr2] * comb[idst*sc0 + isrc*sc1 + it*sc2];
-+            sum += __builtin_nontemporal_load(residual + i0*sr0 + isrc*sr1 + it*sr2) * comb[idst*sc0 + isrc*sc1 + it*sc2];
++            sum += GGML_CUDA_NT_LOAD(residual + i0*sr0 + isrc*sr1 + it*sr2) * comb[idst*sc0 + isrc*sc1 + it*sc2];
          }
      } else {
 -        sum += residual[i0*sr0 + idst*sr1 + it*sr2];
-+        sum += __builtin_nontemporal_load(residual + i0*sr0 + idst*sr1 + it*sr2);
++        sum += GGML_CUDA_NT_LOAD(residual + i0*sr0 + idst*sr1 + it*sr2);
      }
  
 -    dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
-+    __builtin_nontemporal_store(sum, dst + i0*sd0 + idst*sd1 + it*sd2);
++    GGML_CUDA_NT_STORE(sum, dst + i0*sd0 + idst*sd1 + it*sd2);
  }
  
  void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -685,7 +685,7 @@ index 1d6994011..ded53b1c0 100644
          case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
          case GGML_OP_OPT_STEP_ADAMW:
 diff --git a/ggml/src/ggml-cuda/hc-mix.cu b/ggml/src/ggml-cuda/hc-mix.cu
-index 3afd9db9b..e2b78fdca 100644
+index 3afd9db9b..c402124cb 100644
 --- a/ggml/src/ggml-cuda/hc-mix.cu
 +++ b/ggml/src/ggml-cuda/hc-mix.cu
 @@ -1,6 +1,2589 @@
@@ -1120,7 +1120,7 @@ index 3afd9db9b..e2b78fdca 100644
 +    }
 +    __threadfence();
 +    const int lane = threadIdx.x;
-+    const float x = ggml_cuda_op_silu_single(__builtin_nontemporal_load(&lo[(int64_t) t*lo_stride_t + kb*32 + lane]) * inv_hc);
++    const float x = ggml_cuda_op_silu_single(GGML_CUDA_NT_LOAD(&lo[(int64_t) t*lo_stride_t + kb*32 + lane]) * inv_hc);
 +    float amax = fabsf(x);
 +    float sum  = x;
 +    amax = warp_reduce_max<32>(amax);
@@ -1260,7 +1260,7 @@ index 3afd9db9b..e2b78fdca 100644
 +    __threadfence();
 +#pragma unroll
 +    for (int t = 0; t < NT; ++t) {
-+        const float x = ggml_cuda_op_silu_single(__builtin_nontemporal_load(&lo[(int64_t) t*lo_stride_t + kb*32 + lane]) * inv_hc);
++        const float x = ggml_cuda_op_silu_single(GGML_CUDA_NT_LOAD(&lo[(int64_t) t*lo_stride_t + kb*32 + lane]) * inv_hc);
 +        float amax = fabsf(x);
 +        float sum  = x;
 +        amax = warp_reduce_max<32>(amax);

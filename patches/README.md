@@ -91,6 +91,29 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261208.015 amendment: `nvcc` portability (issue #451), blocks `0001`, `0004`, `0006`, `0007`, `0010`
+
+Two construct classes that are wrong for **any** second compiler, not just for an NVIDIA card.  Both backend targets
+glob `ggml/src/ggml-cuda/`, and `GGML_USE_HIP` is set per backend target, so in a hybrid HIP+CUDA tree `nvcc` compiles
+this backend and takes the non-HIP branch of every guard.
+
+* **`0001`** -- `GGML_CUDA_NT_LOAD(p)` / `GGML_CUDA_NT_STORE(v, p)` in `common.cuh` replace the bare
+  `__builtin_nontemporal_{load,store}`: the builtin under `#if defined(__clang__)` (HIP, MUSA, clang-CUDA, i.e.
+  bit-identical to the old code), a plain access otherwise.  The hint is a cache policy and never a value.
+* **`0006` / `0007` / `0010`** -- the 22 raw load and 3 raw store sites go through that pair (`mmvq-moe.cu`,
+  `topk-moe.cu`, `moe-weighted-reduction.cu`, `concat.cu`, `dsv4-hc.cu`, `hc-mix.cu`).  Their `moe_nt_f4`
+  `ext_vector_type` and the other clang vector/WMMA constructs are NOT touched: those TUs still stop an `nvcc` build,
+  `TODO` #460.
+* **`0004`** -- `fattn-tile.cuh`'s `static_assert(cpy_el == GGML_CUDA_FA_Q8_CHUNK)` is now conditional on
+  `defined(GGML_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA)`.  It was a
+  **non-dependent** decision fed by `ggml_cuda_get_max_cpy_bytes()`, which reads `__CUDA_ARCH__`: undefined in a
+  compiler's host pass, so a good `sm_86` build was rejected there, and a clang-CUDA one would be too.  HIP still
+  asserts (unchanged code path); see `INVARIANTS.md` 261208.015.
+
+No AMD code moved: the seven touched TUs preprocess to identical token streams for the HIP configuration (apart from
+`__LINE__`), the whole-set build is green, and the coherence arm reads `220 chars sha=6ff72e08d38b` before and after.
+`WORKLOG.md` 261208.015 has the measurements.
+
 ---
 
 

@@ -1,4 +1,4 @@
-From 614e8453d4bdd7f8a66e2498d09f4b633e8b6302 Mon Sep 17 00:00:00 2001
+From b8f00e0efced7a1f4e8d89d9282d71ce7fd76643 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/18] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -32,7 +32,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cpu/repack.cpp                  |    3 +
  ggml/src/ggml-cpu/spacemit/ime.cpp            |    1 +
  ggml/src/ggml-cuda/allreduce-hip.cu           |    3 +
- ggml/src/ggml-cuda/common.cuh                 | 1525 +++++-
+ ggml/src/ggml-cuda/common.cuh                 | 1540 +++++-
  ggml/src/ggml-cuda/cpy-batch.cu               |  113 +
  ggml/src/ggml-cuda/cpy-batch.cuh              |   10 +
  ggml/src/ggml-cuda/cpy.cu                     |  106 +-
@@ -113,7 +113,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-model-loader.h                      |    8 +
  src/llama-model.h                             |    5 +
  tests/test-backend-ops.cpp                    |   36 +-
- 96 files changed, 12801 insertions(+), 301 deletions(-)
+ 96 files changed, 12816 insertions(+), 301 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
@@ -1697,7 +1697,7 @@ index 000000000..837e53f80
 +
 +}
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 0d3d8b11c..a89651efe 100644
+index 0d3d8b11c..782b7f4a9 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -40,8 +40,44 @@
@@ -1753,19 +1753,34 @@ index 0d3d8b11c..a89651efe 100644
  #define GGML_CUDA_CC_IS_GCN_APU(cc) ((cc) == GGML_CUDA_CC_GFX909 || (cc) == GGML_CUDA_CC_GFX90C)
  #define GGML_CUDA_CC_IS_GCN(cc)     ((cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_CDNA1) || GGML_CUDA_CC_IS_GCN_APU(cc))
  #define GGML_CUDA_CC_IS_CDNA(cc)    (!GGML_CUDA_CC_IS_GCN_APU(cc) && cc >= GGML_CUDA_CC_CDNA1 && cc < GGML_CUDA_CC_RDNA1)
-@@ -164,6 +201,20 @@ static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
+@@ -164,6 +201,35 @@ static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
  # define GGML_CUDA_RESTRICT __restrict__
  # endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
  
-+// Non-temporal (streaming) load for pure-streaming kernels: it keeps the access out of the L2/MALL
-+// that the surrounding weight GEMMs need (see the WIP mmb-general notes).  __builtin_nontemporal_load
-+// only accepts pointers to builtin scalar/vector types, so wrapper types (__half, bfloat16, float4,
-+// ...) fall back to a normal access -- a templated kernel therefore takes the hint on its f32 path
-+// only, which is the path these activations use.
++// Non-temporal (streaming) load/store for pure-streaming kernels: it keeps the access out of the
++// L2/MALL that the surrounding weight GEMMs need (see the WIP mmb-general notes).
++//
++// The builtins are CLANG's (HIP, MUSA and clang-CUDA).  nvcc has no equivalent, so a non-clang
++// compiler takes a plain access: the hint is a cache policy and never a value, so the staged bytes
++// are identical either way and no arithmetic moves -- a compiler without the builtin loses the hint,
++// never the result.  This matters because a hybrid HIP+CUDA tree compiles this same directory with
++// BOTH compilers (GGML_USE_HIP is set per backend target, so nvcc sees the macros' other branch);
++// GitHub issue #451 is the report that a bare builtin here made the delivery unbuildable by nvcc.
++#if defined(__clang__)
++#    define GGML_CUDA_NT_LOAD(p)     __builtin_nontemporal_load(p)
++#    define GGML_CUDA_NT_STORE(v, p) __builtin_nontemporal_store(v, p)
++#else
++#    define GGML_CUDA_NT_LOAD(p)     (*(p))
++#    define GGML_CUDA_NT_STORE(v, p) (*(p) = (v))
++#endif
++
++// The builtin only accepts pointers to builtin scalar/vector types, so wrapper types (__half,
++// bfloat16, float4, ...) fall back to a normal access -- a templated kernel therefore takes the hint
++// on its f32 path only, which is the path these activations use.
 +template <typename T>
 +static __device__ __forceinline__ T ggml_cuda_nt_load(const T * p) {
 +    if constexpr (std::is_same<T, float>::value) {
-+        return __builtin_nontemporal_load(p);
++        return GGML_CUDA_NT_LOAD(p);
 +    } else {
 +        return *p;
 +    }
@@ -1774,7 +1789,7 @@ index 0d3d8b11c..a89651efe 100644
  #ifdef __CUDA_ARCH_LIST__
  constexpr bool ggml_cuda_has_arch_impl(int) {
      return false;
-@@ -209,6 +260,33 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
+@@ -209,6 +275,33 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
  
  #define GGML_CUDA_MAX_STREAMS 8
  
@@ -1808,7 +1823,7 @@ index 0d3d8b11c..a89651efe 100644
  
  [[noreturn]]
  void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
-@@ -422,7 +500,10 @@ static bool ggml_cuda_is_aligned(const ggml_tensor * tensor, const size_t alignm
+@@ -422,7 +515,10 @@ static bool ggml_cuda_is_aligned(const ggml_tensor * tensor, const size_t alignm
             tensor->nb[3] % alignment == 0;
  }
  
@@ -1820,7 +1835,7 @@ index 0d3d8b11c..a89651efe 100644
      return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
             t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
  }
-@@ -527,10 +608,55 @@ struct ggml_cuda_unroll<1> {
+@@ -527,10 +623,55 @@ struct ggml_cuda_unroll<1> {
      }
  };
  
@@ -1877,7 +1892,7 @@ index 0d3d8b11c..a89651efe 100644
      if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
          static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
          x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
-@@ -556,20 +682,32 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
+@@ -556,20 +697,32 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
              return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
          }
          return x;
@@ -1913,7 +1928,7 @@ index 0d3d8b11c..a89651efe 100644
  }
  
  template<int width = WARP_SIZE, bool only_lane0_is_used = false>
-@@ -636,11 +774,21 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
+@@ -636,11 +789,21 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
  
  template<int width = WARP_SIZE>
  static __device__ __forceinline__ float warp_reduce_max(float x) {
@@ -1935,7 +1950,7 @@ index 0d3d8b11c..a89651efe 100644
  }
  
  template<typename T, int width = WARP_SIZE>
-@@ -914,6 +1062,15 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v,
+@@ -914,6 +1077,15 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v,
  #endif // V_DOT2_F32_F16_AVAILABLE
  }
  
@@ -1951,7 +1966,7 @@ index 0d3d8b11c..a89651efe 100644
      r = ((a >> 16) & 0xFFFF) | (b & 0xFFFF0000);
  }
  
-@@ -1368,6 +1525,7 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
+@@ -1368,6 +1540,7 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_XS> {
  template<>
  struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
      static constexpr int qk = QK_K;
@@ -1959,7 +1974,7 @@ index 0d3d8b11c..a89651efe 100644
      static constexpr int qi = QI3_S;
      static constexpr int bs = sizeof(block_iq3_s);
  };
-@@ -1398,16 +1556,46 @@ struct ggml_cuda_device_info {
+@@ -1398,16 +1571,46 @@ struct ggml_cuda_device_info {
  
      cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};
  
@@ -2006,7 +2021,7 @@ index 0d3d8b11c..a89651efe 100644
  
  struct ggml_cuda_pool {
      virtual ~ggml_cuda_pool() = default;
-@@ -1415,6 +1603,7 @@ struct ggml_cuda_pool {
+@@ -1415,6 +1618,7 @@ struct ggml_cuda_pool {
      virtual void * alloc(size_t size, size_t * actual_size) = 0;
      virtual void free(void * ptr, size_t size) = 0;
      // is RELEASED at the prefill -> decode transition (its bytes go back to the arena), so anything that
@@ -2014,7 +2029,7 @@ index 0d3d8b11c..a89651efe 100644
  };
  
  template<typename T>
-@@ -1461,6 +1650,25 @@ struct ggml_cuda_pool_alloc {
+@@ -1461,6 +1665,25 @@ struct ggml_cuda_pool_alloc {
      ggml_cuda_pool_alloc& operator=(ggml_cuda_pool_alloc &&) = delete;
  };
  
@@ -2040,7 +2055,7 @@ index 0d3d8b11c..a89651efe 100644
  
  // backend interface
  
-@@ -1478,16 +1686,231 @@ struct ggml_tensor_extra_gpu {
+@@ -1478,16 +1701,231 @@ struct ggml_tensor_extra_gpu {
  struct ggml_cuda_graph;
  struct ggml_cuda_stream_context;
  
@@ -2272,7 +2287,7 @@ index 0d3d8b11c..a89651efe 100644
  
      cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-@@ -1499,16 +1922,26 @@ struct ggml_backend_cuda_context {
+@@ -1499,16 +1937,26 @@ struct ggml_backend_cuda_context {
  
      int curr_stream_no = 0;
  
@@ -2304,7 +2319,7 @@ index 0d3d8b11c..a89651efe 100644
  
      // Check if any CUDA graph is enabled for this context (used by kernels that need to know
      // if graphs are in use without having access to the specific graph key)
-@@ -1520,10 +1953,798 @@ struct ggml_backend_cuda_context {
+@@ -1520,10 +1968,798 @@ struct ggml_backend_cuda_context {
  
      explicit ggml_backend_cuda_context(int device);
  
@@ -3103,7 +3118,7 @@ index 0d3d8b11c..a89651efe 100644
  
      ~ggml_backend_cuda_context();
  
-@@ -1574,6 +2795,121 @@ struct ggml_backend_cuda_context {
+@@ -1574,6 +2810,121 @@ struct ggml_backend_cuda_context {
      // pool
      std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
  
@@ -3225,7 +3240,7 @@ index 0d3d8b11c..a89651efe 100644
      static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
  
      ggml_cuda_pool & pool(int device) {
-@@ -1588,10 +2924,61 @@ struct ggml_backend_cuda_context {
+@@ -1588,10 +2939,61 @@ struct ggml_backend_cuda_context {
      }
  };
  
@@ -3287,7 +3302,7 @@ index 0d3d8b11c..a89651efe 100644
                                     const ggml_tensor * ffn_gate_bias = nullptr);
  
  struct ggml_cuda_mm_fusion_args_host {
-@@ -1602,12 +2989,34 @@ struct ggml_cuda_mm_fusion_args_host {
+@@ -1602,12 +3004,34 @@ struct ggml_cuda_mm_fusion_args_host {
      const ggml_tensor * gate_scale = nullptr;
      // when set (with glu_op == GGML_GLU_OP_NONE), the gate result is written
      // to this separate destination instead of being combined into the main output
@@ -3322,7 +3337,7 @@ index 0d3d8b11c..a89651efe 100644
  };
  struct ggml_cuda_mm_fusion_args_device {
      const void * x_bias = nullptr;
-@@ -1615,12 +3024,70 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -1615,12 +3039,70 @@ struct ggml_cuda_mm_fusion_args_device {
      const void * gate_bias = nullptr;
      const void * x_scale = nullptr;
      const void * gate_scale = nullptr;
@@ -3393,7 +3408,7 @@ index 0d3d8b11c..a89651efe 100644
  };
  
  struct ggml_cuda_kernel_launch_params {
-@@ -1682,3 +3149,41 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
+@@ -1682,3 +3164,41 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
      kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
      CUDA_CHECK(cudaGetLastError());
  }

@@ -3735,3 +3735,19 @@ against ~83, and the Meta reader serializes part of the read internally (per-dev
 `ggml_backend_meta_get_tensor_impl`), so only the outer per-input synchronize is removed.  One same-seed greedy text
 across `-ncmoe 8` and `-ncmoe 2` with the cache on and off, and the 1-device hosted arm is unchanged against r458,
 i.e. this cut adds a shape rather than moving the win.
+
+**The 261208.015 (issue #451) `nvcc` portability facts — two rules, both about a COMPILER we do not have, so they are
+worth stating once.**  (1) *A non-dependent compile-time decision must not read `__CUDA_ARCH__`.*  `ggml_cuda_get_max_cpy_bytes()`
+answers from `__CUDA_ARCH__`, which CUDA compilers leave **undefined in the host pass**, so a `static_assert` inside a
+`__device__` function that compares its value against a constant is decided in a pass where the width is the pre-Volta 8
+bytes.  That is how block `0004`'s `cpy_el == GGML_CUDA_FA_Q8_CHUNK` assert rejected a good `sm_86` build (issue #451,
+blocker 3, whose reported "16 vs 32 byte copy contract" diagnosis is wrong), and it would equally reject a clang-CUDA
+build.  The rule: gate such an assert on `defined(GGML_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= <floor>)`,
+or make it a layout constant; never let a host pass decide an arch question.  (2) *A cache-hint builtin is a compiler
+feature, not a language one, so it lives behind a macro.*  `__builtin_nontemporal_load/_store` are clang's; nvcc has no
+equivalent, and the hint is a cache policy that never changes a value.  `GGML_CUDA_NT_LOAD`/`_STORE` (`common.cuh`,
+block `0001`) expand to the builtins under `__clang__` and to a plain access otherwise, which is why the delivery's AMD
+device code is byte-identical either way (verified at the preprocessed-token level, not by text).  Both rules exist
+because both backend targets glob the same `ggml/src/ggml-cuda/` directory: `GGML_USE_HIP` is set per backend target, so
+in a hybrid tree nvcc sees every line of this backend and takes the non-HIP branch.  What is NOT fixed and stays owed:
+`TODO` #460 (the clang vector/WMMA TUs, the ~30 new TUs with no top-level guard, and the pre-Volta copy-width question).

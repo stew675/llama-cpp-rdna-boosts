@@ -1,4 +1,4 @@
-From 4e25ae177b85c2d7584c008986dd234ffc2f0820 Mon Sep 17 00:00:00 2001
+From 7bcb6181575f99c29618cea46fe75732f53892e6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/18] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -39,10 +39,10 @@ index 2a6065c78..d925e75c3 100644
  #include <algorithm>
  #include <cassert>
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index df7e2d968..c7921193c 100644
+index c33133996..16b4097f0 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -2073,6 +2073,9 @@ struct ggml_backend_cuda_context {
+@@ -2088,6 +2088,9 @@ struct ggml_backend_cuda_context {
      // the down matmul's own weight scale (ggml_get_src_scale(dst, 0)): the graph applies it as a post-pass over the
      // output the fold consumes in-register, so the fold applies it itself (issue #408).  per_expert indexes it through
      // mwr_fold_ids; the per-channel x per-expert form is refused at ARM time.
@@ -52,7 +52,7 @@ index df7e2d968..c7921193c 100644
      int                 mwr_fold_idx     = -1;
      const ggml_cgraph * mwr_fold_graph   = nullptr;
      // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
-@@ -3108,6 +3111,10 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -3123,6 +3126,10 @@ struct ggml_cuda_mm_fusion_args_device {
      float * red_dst = nullptr;
      const float * red_w = nullptr;
      const float * red_scale = nullptr;
@@ -2991,7 +2991,7 @@ index 0be4f612c..c06ce60a8 100644
              gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||
              mul->ne[1] != nt || add->ne[0] > INT_MAX ||
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index 18a8df381..6666cd99d 100644
+index 18a8df381..697d6a81a 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
 @@ -1 +1,531 @@
@@ -3301,17 +3301,17 @@ index 18a8df381..6666cd99d 100644
 +                    // (GGML_CUDA_MWR_EXACT=0) is the pre-r324 sum, and it contracts the standalone kernels too.
 +                    if (!fusion.red_contract) {
 +#pragma clang fp contract(off)
-+                        float sum = ((__builtin_nontemporal_load(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
++                        float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
 +                        for (int e = 1; e < (int) nchannels_dst; ++e) {
 +                            const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
-+                            sum += ((__builtin_nontemporal_load(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
++                            sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
 +                        }
 +                        fusion.red_dst[r] = sum;
 +                    } else {
-+                        float sum = ((__builtin_nontemporal_load(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
++                        float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
 +                        for (int e = 1; e < (int) nchannels_dst; ++e) {
 +                            const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
-+                            sum += ((__builtin_nontemporal_load(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
++                            sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
 +                        }
 +                        fusion.red_dst[r] = sum;
 +                    }
@@ -3341,7 +3341,7 @@ index 18a8df381..6666cd99d 100644
 +            if (prev + rows_valid == QK8_1) {
 +                __threadfence();
 +                if (threadIdx.x < QK8_1) {
-+                    const float xi = __builtin_nontemporal_load(&dst[channel_dst*stride_channel_dst + g*QK8_1 + threadIdx.x]);
++                    const float xi = GGML_CUDA_NT_LOAD(&dst[channel_dst*stride_channel_dst + g*QK8_1 + threadIdx.x]);
 +                    float amax = fabsf(xi);
 +                    float sum  = xi;
 +                    amax = warp_reduce_max<QK8_1>(amax);
@@ -3599,7 +3599,7 @@ index 4bf8f34db..2ca67c0b3 100644
          ctx.mwr_done_idx   = ctx.mwr_fold_idx;
      }
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
-index e9fe16d2b..16a15d228 100644
+index e9fe16d2b..18a9e3dec 100644
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 +++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 @@ -1,11 +1,223 @@
@@ -3671,7 +3671,7 @@ index e9fe16d2b..16a15d228 100644
 +    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
 +    float4 sum;
 +    {
-+        const moe_nt_f4 e = __builtin_nontemporal_load(reinterpret_cast<const moe_nt_f4 *>(experts + first_row * n_embd + col));
++        const moe_nt_f4 e = GGML_CUDA_NT_LOAD(reinterpret_cast<const moe_nt_f4 *>(experts + first_row * n_embd + col));
 +        const float  w = weights[first_row];
 +        sum.x = (e[0] * first_scale) * w;
 +        sum.y = (e[1] * first_scale) * w;
@@ -3682,7 +3682,7 @@ index e9fe16d2b..16a15d228 100644
 +    for (int expert = 1; expert < n_expert_used; ++expert) {
 +        const uint64_t row   = first_row + expert;
 +        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-+        const moe_nt_f4 e   = __builtin_nontemporal_load(reinterpret_cast<const moe_nt_f4 *>(experts + row * n_embd + col));
++        const moe_nt_f4 e   = GGML_CUDA_NT_LOAD(reinterpret_cast<const moe_nt_f4 *>(experts + row * n_embd + col));
 +        const float   w     = weights[row];
 +        sum.x = mwr_acc<exact>(sum.x, e[0], scale, w);
 +        sum.y = mwr_acc<exact>(sum.y, e[1], scale, w);
@@ -3831,13 +3831,13 @@ index e9fe16d2b..16a15d228 100644
      const uint64_t first_row   = (uint64_t) token * n_expert_used;
      const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
 -    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
-+    float          sum         = (__builtin_nontemporal_load(experts + first_row * n_embd + col) * first_scale) * weights[first_row];
++    float          sum         = (GGML_CUDA_NT_LOAD(experts + first_row * n_embd + col) * first_scale) * weights[first_row];
  
      for (int expert = 1; expert < n_expert_used; ++expert) {
          const uint64_t row   = first_row + expert;
          const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
 -        sum += (experts[row * n_embd + col] * scale) * weights[row];
-+        sum = mwr_acc<exact>(sum, __builtin_nontemporal_load(experts + row * n_embd + col), scale, weights[row]);
++        sum = mwr_acc<exact>(sum, GGML_CUDA_NT_LOAD(experts + row * n_embd + col), scale, weights[row]);
      }
      dst[token * n_embd + col] = sum;
  }
@@ -4084,7 +4084,7 @@ index 7bb3bc085..5752f8b7d 100644
  // GGML_CUDA_MWR_DEBUG is on (the fold census: FOLD / FOLD ASIDE / FOLD DECLINE / FUSED / EXACT)
 +bool ggml_cuda_mwr_debug();
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index 4cf9b9a7e..7323fb609 100644
+index 4cf9b9a7e..151045baa 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
 @@ -1,22 +1,33 @@
@@ -4368,7 +4368,7 @@ index 4cf9b9a7e..7323fb609 100644
 -        wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
 +        // router: the other blocks wrote the logits during this launch
 +        wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ?
-+            (router ? __builtin_nontemporal_load(logits + expert) : logits[expert]) : -INFINITY;
++            (router ? GGML_CUDA_NT_LOAD(logits + expert) : logits[expert]) : -INFINITY;
      }
  
      // Weights and IDs can alias logits, so wait until every row in the block reads its logits.

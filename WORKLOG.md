@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.015 (no release, r460 untagged, issue #451) -- the CUDA/nvcc portability pass, its scoping: only the two defects that are wrong for ANY second compiler are fixed, and the hybrid HIP+CUDA build stays an unvalidated configuration that the reporter's PR can finish
+
+**What arrived.**  Issue #451 (`gyzod`): a **hybrid HIP+CUDA tree** (`-DGGML_HIP=ON -DGGML_CUDA=ON
+-DGGML_BACKEND_DL=ON`, RX 6800 `gfx1030` + RTX 3060 `sm_86`, the only arrangement in which their 30 GB MoE fits).
+Both backend targets glob the SAME `ggml/src/ggml-cuda/*.cu`, so nvcc compiles the delivery's whole backend, and it
+stopped at three blockers in the order the compiler reached them.
+
+**What the tree actually said, measured here.**  (1) `ggml_cuda_nt_load()` in `common.cuh` called
+`__builtin_nontemporal_load` unguarded, and 22+3 sites called the builtins raw.  (2) `fattn-qsa3.cu` has no
+top-level portability guard, unlike its correctly gated callers.  (3) the report's own diagnosis of blocker 3 is
+WRONG and the correction matters: `fattn-tile.cuh:437`'s `static_assert(cpy_el == GGML_CUDA_FA_Q8_CHUNK)` is not a
+"16 vs 32 byte copy contract", it is a **non-dependent** compile-time decision fed by
+`ggml_cuda_get_max_cpy_bytes()`, which reads `__CUDA_ARCH__`; that macro is undefined in nvcc's HOST pass, where the
+helper therefore answers the pre-Volta 8 bytes and `cpy_el` reads 4.  The assert rejects a good `sm_86` build from the
+host pass alone, and would equally reject a clang-CUDA one.  It is the delivery's own defect (added by block `0004`)
+and it is a latent trap for any second compiler, not an AMD-vs-NVIDIA arithmetic difference.
+
+**What changed (two classes, both HIP-neutral by construction).**  Block `0001` gains the
+`GGML_CUDA_NT_LOAD(p)` / `GGML_CUDA_NT_STORE(v, p)` macro pair: `#if defined(__clang__)` expands to the builtins
+exactly as today, `#else` to a plain access (the hint is a cache policy, never a value).  Blocks `0006`, `0007` and
+`0010` route their 22 raw load and 3 raw store sites through it (`mmvq-moe.cu`, `topk-moe.cu`,
+`moe-weighted-reduction.cu`, `concat.cu`, `dsv4-hc.cu`, `hc-mix.cu`).  Block `0004` makes the `0004` assert
+conditional on a pass where the copy width is arch-aware: `#if defined(GGML_USE_HIP) || (defined(__CUDA_ARCH__) &&
+__CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA)`, so HIP still asserts and the check stays meaningful in any device pass.
+
+**Verification: the r459 ladder re-run on the new tree, plus a token-level identity proof.**  All nine gates the
+r459 tree carried were re-run here and recorded against the new tree `a11e75a68` (`scripts/gate-evidence.sh`):
+`validate-set`, `coherence`, `check-shlib-symbols`, `gate-prefill-logits` (mean KLD 0.000000, same top p 100 %),
+`gate-optional-build` (PASS at the new `optional_tree` `4200564d`), `gate-sched-prefetch`, `gate-seqpar`,
+`gate-host-pool` (13 arms, `takeover=0` under the fill faults) and `gate-meta-slot`.  The stronger statement is a
+token-level one: all seven touched TUs preprocess for the HIP configuration (`-E -P`, the build's own `flags.make`) are **byte-identical**
+before and after apart from `__LINE__` values, so the AMD device code is unchanged by construction rather than by
+measurement.  The whole-set build is green, and the coherence arm (`Qwen3.5-4B Q8_0`, 3 devices `-sm tensor`,
+`-n 48`, `ROCBLAS_USE_HIPBLASLT=0` on both, per `INVARIANTS.md` §44) reads **`220 chars sha=6ff72e08d38b`** before
+and after.  Both optional artifacts are re-cut against the new default tree (`0100` alone `aa0622ed`, `0101` alone
+`1f8c95ff`, cumulative `4200564d`) and `scripts/check-credit.sh` is green.  Nothing here is a kernel change, so no
+timing arm was re-bought; the ladder above was re-run because a PASS is a fact about a TREE and the tree moved.
+
+**Untagged, and deliberately so.**  The cut is `v18-8e821c729-r460` in `release.json`; there is no tag, no push and no
+container build.  The remaining nvcc blockers are exactly the ones this pass did NOT take, because each would either
+re-express delivery code without a measurement (`INVARIANTS.md` r383) or restructure a kernel we cannot compile for
+NVIDIA at all: `fattn-qsa3.cu`'s and `mmb.cu`'s clang vector/WMMA constructs, the ~30 new TUs with no top-level
+`#if defined(GGML_USE_HIP)`, `moe-weighted-reduction.cu`'s `moe_nt_f4` `ext_vector_type`, and the pre-Volta
+`cpy_ne`/`J_padding` question the assert no longer hides.  `TODO` #460 carries them, the scope policy in `AGENTS.md`
+now says the CUDA backend is compile-reachable but unvalidated, and the report was answered with the two fixes, the
+correction of blocker 3, and an invitation to PR the rest: this fleet has no NVIDIA device and no CUDA toolkit, so
+`nvcc` output is the one thing nobody here can produce (`TODO` #380's ruling, 2026-12-01, extended to the backend).
+
 ## 261208.014 (r459 ops) -- tagged and pushed, CI green on tag and branch, the fork branch refreshed to the recorded tip, the six container tags verified, and the issue's follow-up comment posted
 
 **Release ops.**  Two block amendments in one cut: block `0000` (drop the r458 Meta declination, skip a zero-byte

@@ -1,5 +1,12 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**the r460 re-cut** (default tree `a11e75a68`, tip `3f8ba32fa`, the 261208.015 `nvcc` portability amendment to
+blocks `0001`/`0004`/`0006`/`0007`/`0010`): re-cut onto the new default tree; the artifact's own diff is unchanged
+(it touches none of the seven amended files), so this cut moves the exported commit id, the `index` lines, the
+sha256 (`778bbde3842098347b4cab10ae36eb0cff2089e4b44d2e2d2f15c7664647ac95`) and its producing tree only:
+`aa0622ed816c5777874a4299107ac229b57792c8`, re-derived by `scripts/validate-set.sh` check 8 on that tree.
+`scripts/gate-optional-build.sh` (gate 47) is owed on the new cumulative tree.
+
 **the `TODO` #446 re-cut** (18 official blocks `0000`-`0017` + temporary `0300`, default tree
 `dd37bd23456139a1583a30d33f76d2699ae14613`, default tip `67b9411816efe78e2f0dbf97144abe06ceea52e0` (the
 deterministic apply value), base `8e821c729`; the revision number is assigned at the tag): **the artifact's diff is

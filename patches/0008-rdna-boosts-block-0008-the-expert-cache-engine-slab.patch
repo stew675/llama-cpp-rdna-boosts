@@ -1,4 +1,4 @@
-From e9fcf5afc6b5f5c2c21ea8f126d77847caf2b6e9 Mon Sep 17 00:00:00 2001
+From 2a7ebb0528d91c72a58952a17e91555aa4a8e984 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/18] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -441,10 +441,10 @@ index 6e37fa62d..99fd04fda 100644
          kv_is_native ? K + off_KV : nullptr,
          kv_is_native ? V + off_KV : nullptr,
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 85bdc9a95..37a47b2c5 100644
+index 7583e2297..2a8b23215 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
-@@ -562,9 +562,6 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+@@ -572,9 +572,6 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
  template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
      bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
  static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
@@ -454,7 +454,7 @@ index 85bdc9a95..37a47b2c5 100644
          const half2 * __restrict__ Qg_base, // Q as half2 in global memory (see launch_fattn), or nullptr
          const int   * __restrict__ q_row,   // per Q column of this warp: row index into Qg_base
          T_Q        * const Q_tmp,
-@@ -574,26 +571,42 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+@@ -584,26 +581,42 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
          const int k_VKQ_sup,
          const int k_KQ_0,
          float * KQ_acc,
@@ -499,7 +499,7 @@ index 85bdc9a95..37a47b2c5 100644
      constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<type_K, type_V>();
      using T_fast = std::conditional_t<use_bf16, nv_bfloat162, half2>;
      static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
-@@ -608,7 +621,6 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+@@ -618,7 +631,6 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
          constexpr int nsteps = (nbatch_K/2) / cpy_ne;
          constexpr int nrows  = nbatch_fa/(np*warp_size);
  #pragma unroll
@@ -507,7 +507,7 @@ index 85bdc9a95..37a47b2c5 100644
          for (int step = 0; step < nsteps; ++step) {
              const int k_KQ_1 = step*cpy_ne;
              __align__(16) half2 K_k[nrows][cpy_ne];
-@@ -760,9 +772,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -770,9 +782,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
      constexpr int nbatch_K_last = DKQ % nbatch_K;
  #pragma unroll
      for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
@@ -521,7 +521,7 @@ index 85bdc9a95..37a47b2c5 100644
      }
  
      // Apply logit softcap + mask, update KQ_max:
-@@ -770,6 +786,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -780,6 +796,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
      for (int jc0 = 0; jc0 < cpw; ++jc0) {
          const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
  
@@ -534,7 +534,7 @@ index 85bdc9a95..37a47b2c5 100644
          if (derived.cell_pos != nullptr) {
              // The query token's visibility window, constant across the i loop below.  An empty or
              // foreign cell carries the INT32_MIN sentinel, which is below every tok_lo, so it falls
-@@ -820,6 +842,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -830,6 +852,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                  if (!oob_check || i_KQ < k_VKQ_sup) {
                      // the mask term, plus upstream #33063's indexed bias: one bias bin per (query, key)
                      if (bias_indexed || ncols2 > 1 || mask) {
@@ -542,7 +542,7 @@ index 85bdc9a95..37a47b2c5 100644
                          const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
                          KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
                      }
-@@ -904,11 +927,15 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -914,11 +937,15 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
      static_assert(nbatch_V % np == 0, "bad nbatch_V");
  #pragma unroll
      for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
@@ -558,7 +558,7 @@ index 85bdc9a95..37a47b2c5 100644
          __syncthreads();
  
          if constexpr (use_bf16) {
-@@ -1162,6 +1189,13 @@ static __global__ void flash_attn_tile(
+@@ -1172,6 +1199,13 @@ static __global__ void flash_attn_tile(
      const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
      const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
      const float2 * Q_f2 = Q + s03*sequence + s02* head0;
@@ -572,7 +572,7 @@ index 85bdc9a95..37a47b2c5 100644
      constexpr int kv_native_self_K = ggml_cuda_fattn_native_type_from_kernel<type_K>();
      constexpr int kv_native_self_V = ggml_cuda_fattn_native_type_from_kernel<type_V>();
      constexpr bool kv_is_native_K  = kv_native_self_K != FATTN_KV_NATIVE_NONE;
-@@ -1352,13 +1386,25 @@ static __global__ void flash_attn_tile(
+@@ -1362,13 +1396,25 @@ static __global__ void flash_attn_tile(
              }
              constexpr bool oob_check = false;
              flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
@@ -598,7 +598,7 @@ index 85bdc9a95..37a47b2c5 100644
          for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
              if (kq_blocks != nullptr && fattn_kq_group_masked(kq_blocks_tile, k_VKQ_0/nbatch_fa, nbatch_fa)) {
                  continue;
-@@ -1367,11 +1413,15 @@ static __global__ void flash_attn_tile(
+@@ -1377,11 +1423,15 @@ static __global__ void flash_attn_tile(
              if (k_VKQ_0 + nbatch_fa > k_VKQ_max) {
                  constexpr bool oob_check_tail = true;
                  flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check_tail, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
@@ -1959,7 +1959,7 @@ index abbb74c0b..9a4a4e378 100644
  
  #include <climits>
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index d08eef9b5..32cb0bdf2 100644
+index 0de826c93..9683afead 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
 @@ -1,6 +1,7 @@
@@ -15546,7 +15546,7 @@ index e800e0487..b2cd1b7c9 100644
 +void moe_cache_selftest();         // synthetic arena fill/verify
 +void moe_cache_report();           // hit/miss/fill/eviction summary
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index 39c68369d..4fb2e7cbb 100644
+index 959851654..a4506dad9 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
 @@ -711,25 +711,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
