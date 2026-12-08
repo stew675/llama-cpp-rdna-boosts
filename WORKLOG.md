@@ -117,6 +117,21 @@ artifacts applied in numeric order on the r451 default tree, the cumulative tree
 they are applied to).  The change is an amendment to block `0012` (the qwen4exp graph seams + the hybrid index
 context), message-only for every other block; the re-cut's `From:`/`index` lines move for all of them, as always.
 
+**Release operations.**  `fork-refresh.sh --push --yes`: the fork branch re-cut at `8e821c729` applies strict 19/19,
+the applied tree is `7412af5de` and the deterministic tip `4e5982efa`; force-with-lease pushed to the **personal
+fork only**, and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`4e5982efab9c0b04a939c065c357216d7e469f3f` == `release.json.tip`.  Annotated tag `v18-8e821c729-r451` on the
+delivery commit that carries this record, pushed; CI `validate-set` green on both `main` and the tag, and the
+Release workflow published the four assets.  The ROCm images are the worker watcher's job on `radiance` (it picked
+the tag up on its 20:00 poll and is building).  **`scripts/build-containers.sh --verify-only` is OWED once the
+worker reports** -- a push's exit status is not proof (issue #364) -- so the images are not "published" until that
+reads clean.
+
+**Not run, and why.**  No cross-arch arm: the only GGUF the gate needs (a qwen4exp model) is on this box, not on
+`fingon` (gfx1100) or `halo` (gfx1151), and on RDNA3_0 `qsa3` is off by default, so the kernel set a gfx1100 user
+reaches is the VEC path verified here; the issue reply invites @mrkucuk, who has the model on gfx1100 and offered,
+to re-run the same gate there as an independent check.
+
 ## 261207.020 (policy) -- a local `scripts/validate-set.sh` run is owed only when a delivery patch artifact changes; a file the delivery only READS owes its own check
 
 **The ruling.**  The verification contract treated every file under `patches/` (including `patches/README.md`) and
