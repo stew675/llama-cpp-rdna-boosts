@@ -16,6 +16,65 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.003 (r455 RELEASED) -- issue #433's follow-up: a qwen4exp quant keeps the `hc_*` mixer weights at Q8_0, so a stock K/IQ file reaches the fused mixer paths (mean KLD -77 %, tg128 +13.5 % on 2x gfx1201, +22.8 % on gfx1100)
+
+**Why this entry exists.**  r432 shipped the two halves the issue reported (the low-rank-256 up path and the
+view-stepping combine matcher) and, in the same review, asked @mrkucuk for the remaining item the report itself
+flagged: a stock `llama-quantize` writes the qwen4exp `hc_*` matrices at the quant's K type, and the fused paths
+admit Q8_0 only, so every stock Q4_K_M / Q5_K_M / Q6_K / IQ4_XS of Qwen4-35B-A3B runs all 80 trunk mixers on the
+unfused chain.  The follow-up arrived as a patch against r439 with a per-file validation (issue #433, comment
+7456491343).  This release ships it as a **quantizer floor in block `0012`**, not as runtime code:
+`llama_tensor_get_type_impl` returns Q8_0 for a `QWEN4EXP` `hc_` tensor whose target is below Q8_0, leaves a float
+target and Q8_0 alone, and keeps the `--pure` / `--tensor-type` bypass every other floor has.  The hc norms are F32
+and never reach it.
+
+**Reproduced exactly.**  `llama-quantize --dry-run` on the Q8_0 source reads **34396.35 MiB** on the r454 tree with
+the 168 hc matrices at **q4_K x147 + q6_K x21**, and **34554.63 MiB** on the r455 tree with all 168 at **q8_0**.  The
+whole type/size table matches the reporter's (`Q2_K` 23821.61 -> 24061.78, `Q3_K_S` 25986.63 -> 26200.88, `Q3_K_M`
+27576.67 -> 27779.35, `Q3_K_L` 28935.82 -> 29128.60, `Q4_0` 30464.05 -> 30633.33, `Q4_K_S` 33076.53 -> 33244.54,
+`Q5_K_S` 38340.28 -> 38467.24, `Q5_K_M` 39108.29 -> 39229.58, `Q6_K` 48921.35 -> 49003.34, `IQ4_NL` 30717.32 ->
+30885.33, `IQ4_XS` 29727.12 -> 29905.40; `MXFP4_MOE` and `Q8_0` unchanged).  The written Q4_K_M pair is
+**36 078 191 712 -> 36 244 164 448 bytes (+159.2 MiB, +0.46 %)**.  The two files differ only in the hc types, which
+is what makes the rest of this entry a measurement of the rule.
+
+**The fused path is really taken.**  `GGML_CUDA_HC_UP_CENSUS=1` prints nothing on the stock file and
+`up=lowrank256-rows8 nt=1/2/4 n_embd=2048 hc_lr=256 rpb_up=8 blocks_up=8 fuse=1` on the rule file.
+`scripts/gate-hc-fusions.sh` on the rule file **PASSes**: every HARD arm reads one text (333 chars, `fbcf169a7d57`),
+`defaults == all_ops`, the census reads `lowrank256-rows8` and its `GGML_CUDA_HC_UP_PRELOAD=0` control reads
+`silu-dot-generic`, and the shared-expert fold arm is green.  The DSV4 pre/post numeric arms differ from the true
+chain as documented and had no anchor for this new file/state, so the run passed `SOFT_EXPECT=""`.
+
+**Quality and speed.**  Mean KLD against the Q8_0 source (10 x 512 wikitext, 3x gfx1201 `-sm tensor`; the base's
+own self-check reads 0.000000 / 100 %): **0.389487 -> 0.090726 (-77 %)**, same-top-p **75.294 -> 87.098 %**, PPL
+**10.422890 -> 8.069020**.  tg128, three interleaved rounds, `-lzm off`, `ROCBLAS_USE_HIPBLASLT=0`: **97.97 ->
+111.24 (+13.5 %)** on 2x gfx1201 (0,2; medians) and **113.54 -> 139.48 (+22.8 %)** on gfx1100 (fingon, 7900 XTX,
+`-ncmoe 39`).  The **3-device** tensor arm is recorded but is not the clean one: the stock file alone reads 85.77 /
+90.00 / 86.95 across the rounds (a 3-device split is unstable for this model), while the rule reads 112.26 / 112.31
+/ 112.44.  So the rule's gain is smaller on 3 devices than on 2 because it has fewer launches to amortise the fixed
+all-reduce cost over -- not because it loses anything.  gfx1151 (halo) has no spare space for a second 34 GiB pair,
+so it got the mechanism arm on its existing UD-IQ4_NL file: `GGML_CUDA_HC_UP_PRELOAD=0
+GGML_CUDA_FUSE_HC_COMBINE_MIX=0` is worth 56.72 / 56.71 -> 53.79 / 53.77 t/s (**+5.4 %** for the two fused paths),
+the census naming the kernel in each arm.  Full methodology and tables: `benchmarks/2026-12-08-qwen4exp-hc-q8-floor.md`.
+
+**Where it landed, and the cut.**  A quantize-type rule is block `0012`'s (it owns `llama-quant.cpp`'s type floors and
+the region is not touched by any other block), so `0012` was amended and `0013`-`0300` replayed: zero conflicts, no
+forward reference.  Patches regenerated, `release.json` re-derived (base `8e821c729`, tip `fd42caa7f573dae61b531d5aebb7316aee1a4012`,
+tree `bd241ba338c0a9067b0a62ac970578d486f62126`), and the optional artifacts' trees re-derived on the new default
+(`0100` 1ac8fed5, `0101` 083ae372, cumulative dfb63214).  `scripts/validate-set.sh` **OK**; the re-cut's own
+controls stay where they were (closure 6 against a ratchet of 32, rung syntax 76 unbalanced).  Credit: a new
+`CONTRIBUTORS.md` row for @mrkucuk (block `0012`, `register`), and the block `0010` note points at the file-side half.
+
+**Gates.**  `check-gen-docs.sh` **ok** (no option moved, and the generated docs match the tree's `llama-gen-docs`);
+`check-shlib-symbols.sh` **OK** on all 24 shared libraries; `scripts/check-offline-tests.sh` (the CPU-only upstream
+ctest sweep) **PASS** on the applied set -- see the ops entry for its summary.  A quantize-only change touches no
+runtime kernel, so the prefill-logit point and the decode timing ladder are not owed by this tree.
+
+**Not shipped, and why.**  The report's `ssm_beta_alpha` observation (the K-type tensor is not taken by block
+`0011`'s gate/beta fold) is a separate kernel-type widening, unmeasured here, so it stays out of a bug-fix tag; the
+reporter's per-type quality/speed validation of every produced file is their follow-up scope, and this release
+reproduces their size/types table exactly.  A BF16 hc floor was not chosen: their control measured it quality-equal
+to Q8_0 and 4.4 % slower on the fused path.
+
 ## 261208.002 (r454 ops) -- tagged and pushed, CI green, the fork branch refreshed, the container tags owed the worker, and the two hangs that cost this session's wall time
 
 **Published.**  Tag `v18-8e821c729-r454` on `f6cc7520`; `main` and the tag pushed; CI green on all three runs (the

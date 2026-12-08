@@ -1,4 +1,4 @@
-From 6c1b663f2a2da61a52c4a7b130aaa84dbb2c7f22 Mon Sep 17 00:00:00 2001
+From 2e2a91eba3816070640c5473dfaaf31ea992f4cf Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/18] rdna-boosts: block 0012: the model/loader/graph/context
@@ -90,6 +90,20 @@ The marks are Linux-only (macOS has no /proc/vmstat, so a mark could never be fo
 single PrefetchVirtualMemory call.  LLAMA_PLE_ADVISE_ONCE=0 restores the per-row path everywhere.
 
 Co-authored-by: bsp2020 <bsp2020@gmail.com>
+
+r455 (the issue #433 follow-up, reported by @mrkucuk): a qwen4exp quant now keeps the hc_* mixer weights
+at Q8_0, so a stock K/IQ file reaches the fused mixer paths.
+
+* The fused qwen4exp mixer paths (GGML_OP_HC_MIX, the up+collapse fusion and the combine-to-mix matcher)
+  take Q8_0 or float hc weights only.  A stock Q4_K_M / Q6_K / IQ4_XS quant therefore left all 80 trunk
+  mixers on the unfused chain: ~690 more launches per decode token and a worse KL than the 0.3-0.6 % of
+  params the Q8_0 weights cost.  llama_tensor_get_type_impl floors a QWEN4EXP `hc_` tensor at Q8_0; a
+  float target and Q8_0 are unchanged, and --pure / --tensor-type still bypass it as for every floor.
+* Measured on Qwen4-35B-A3B Q4_K_M quantized from the Q8_0 source, where the hc weights are the only
+  difference between the two files: tg128 97.97 -> 111.24 on 2 gfx1201s (`-sm tensor`) and 113.54 ->
+  139.48 on gfx1100; mean KLD against the Q8_0 base 0.389487 -> 0.090726 with same-top-p 75.294 ->
+  87.098 %; size +159 MiB (+0.46 %).  The fused up kernel's census reads lowrank256-rows8 on the rule
+  file and is silent on the stock file, and all of the gate's hard arms read one text.
 ---
  common/common.cpp                             |    4 +
  common/common.h                               |   14 +
@@ -221,7 +235,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-model-loader.h                      |  303 +-
  src/llama-model.cpp                           |  813 ++++-
  src/llama-model.h                             |   72 +-
- src/llama-quant.cpp                           |    4 +-
+ src/llama-quant.cpp                           |   22 +-
  src/llama-sampler.cpp                         |  108 +-
  src/llama-state-pipe.cpp                      |  307 ++
  src/llama-vocab.cpp                           |   20 +-
@@ -244,7 +258,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 153 files changed, 18396 insertions(+), 1364 deletions(-)
+ 153 files changed, 18414 insertions(+), 1364 deletions(-)
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
 
@@ -31331,10 +31345,35 @@ index db05dd4f8..9b8c6dee7 100644
  
      explicit llama_model_base(const llama_model_params & params);
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 2c93e16dc..e72151526 100644
+index 2c93e16dc..257c90080 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
-@@ -886,7 +886,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
+@@ -557,6 +557,24 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type
+         }
+     }
+ 
++    // qwen4exp: keep the hyper-connection mixer weights (hc_attn_* / hc_ffn_* / hc_head_* / output_hc_*,
++    // ~0.6 % of the params, read by every one of the 80 mixers per token) at Q8_0 or above.  The fused mixer
++    // paths take Q8_0 (or float) weights only, so a stock K/IQ quant of these leaves the model on the unfused
++    // chain mixer: ~690 more launches per decode token and a worse KL than the Q8_0 hc weights cost (issue
++    // #433 follow-up, benchmarks/2026-12-08-qwen4exp-hc-q8-floor.md).  Float targets stay float, and the hc
++    // norms are F32 and never reach this; --pure and --tensor-type bypass it, as for the floors below.
++    if (arch == LLM_ARCH_QWEN4EXP && name.find("hc_") != std::string::npos) {
++        switch (new_type) {
++            case GGML_TYPE_F32:
++            case GGML_TYPE_BF16:
++            case GGML_TYPE_F16:
++            case GGML_TYPE_Q8_0:
++                break;
++            default:
++                return GGML_TYPE_Q8_0;
++        }
++    }
++
+     // raon1_mini: at Q6_K and Q8_0, where the floors below do not apply, keep the MLA latent projections at source precision:
+     // quantizing them costs +5.8% mean KL in Q8_0 for 44 MB. --pure and --tensor-type bypass this, as for the floors
+     if (arch == LLM_ARCH_RAON1_MINI && (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) && (
+@@ -886,7 +904,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
  
              // validate the quantized data
              if (!ggml_validate_row_data(new_type, this_data, this_size)) {
@@ -31343,7 +31382,7 @@ index 2c93e16dc..e72151526 100644
                  valid = false;
                  break;
              }
-@@ -3230,7 +3230,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+@@ -3230,7 +3248,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
      const llama_model_kv_override * kv_overrides = params->kv_overrides;
      std::vector<std::string> splits = {};
      llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,

@@ -3552,3 +3552,34 @@ cost 16x (pp2048 91 t/s against the fat library's 1493).  A mixed split can be s
 
 Record: `WORKLOG.md` 261208.001/002; `gate-arch-variants.sh` arms 8-9; `patches/README.md` block `0001`;
 `DIAGNOSTIC.md` §46; `TODO` #455 (the iGPU split fault), #457 (the `--fit` hang on an unsupported-arch device).
+
+
+## r455 (2026-12-08, issue #433 follow-up, release r455, `WORKLOG.md` 261208.003) — a quant TYPE is a fusion ADMISSION key: a bit-identical fusion can be unreachable at the type a stock quant writes, so the quantizer's keep-at-Q8_0 floor is a QUALITY decision
+
+**Claim.**  The qwen4exp hyper-connection fused paths (GGML_OP_HC_MIX's quantize-once up+collapse, and the
+combine-to-mix matcher) admit Q8_0 or float hc weights only.  Every stock K/IQ quant of Qwen4-35B-A3B writes the
+168 hc matrices at the quant's K type (Q4_K_M: q4_K ×147 + q6_K ×21), so the model silently ran the unfused chain
+for all 80 trunk mixers: 1543 → 855 launches per token and a much larger KL.  A type that selects a fusion is
+therefore as much a quality decision as a speed one, and the instruments are the fused path's CENSUS plus KLD between
+two files that differ ONLY in that type.
+
+**Rule.**  When a fusion's admission depends on a WEIGHT TYPE, the delivery's quantizer keeps that weight class at
+the type the fusion admits (a floor, never a new type; a float target is unchanged; `--pure` and `--tensor-type`
+bypass, as for every floor), and the floor is default-on.  The oracle is not a text comparison: the fused path is
+bit-identical to its chain by construction, so text cannot see the decision.  It is (a) the fusion's census firing
+on the produced file, and (b) a KLD comparison against the higher-precision source with the two files otherwise
+identical.
+
+**Numbers.**  Qwen4-35B-A3B Q4_K_M from the Q8_0 source, the hc types the only difference (gfx1201, 10 × 512
+wikitext, base = the Q8_0 source; the base's self-check reads 0.000000 / 100 %): mean KLD **0.389487 → 0.090726**
+(−77 %), same-top-p **75.294 → 87.098 %**, PPL **10.423 → 8.069**, size **+159 MiB (+0.46 %)**.  tg128
+**97.97 → 111.24 (+13.5 %)** on 2× gfx1201 `-sm tensor`, **113.54 → 139.48 (+22.8 %)** on gfx1100; the census is
+silent on the stock file and reads `lowrank256-rows8` on the rule file, and `gate-hc-fusions.sh` passes with every
+hard arm on one text.  A **3-device tensor split is NOT the clean arm on this model** (the stock file alone reads
+85.77 / 90.00 / 86.95 across three interleaved rounds), so the 2-device arm is the reference; the rule wins there too,
+but its 3-device number is the lower one (112.3 median) because the fixed all-reduce cost is paid per launch and the
+rule has fewer launches.  BF16 hc measured quality-equal to Q8_0 (the reporter's control: KLD 0.0828 vs 0.0829) and
+4.4 % slower on the fused path, which is why the floor is Q8_0 and not BF16.
+
+Record: `WORKLOG.md` 261208.003; `benchmarks/2026-12-08-qwen4exp-hc-q8-floor.md`; `patches/README.md` block `0010`
+(the fused paths) and block `0012` (the floor); `GREEDY-PURITY.md` §119; `scripts/gate-hc-fusions.sh`.

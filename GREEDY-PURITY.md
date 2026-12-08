@@ -3815,3 +3815,26 @@ guard is trusted on its own record rather than re-measured per change, so no gfx
 `patches/README.md` block `0003`; `TODO` #424 (closed); `scripts/gate-spec-purity.sh` (its probe + text arms are the
 gate, and they run on a 1-device gfx1151 with `--devices 0`); `benchmarks/` — the arm is small enough that its tables
 are in this entry (the numbers above are the record).
+
+## 119 (r455, block `0012`; issue #433 follow-up) — a weight TYPE is a fusion ADMISSION key, so the quantizer's floor for that type is a quality decision, and the FILE is the oracle
+
+**Claim.**  A fusion can be bit-identical to its chain and still be worth a quantizer rule, because the fusion's
+admission may depend on the WEIGHT TYPE a file ships.  The qwen4exp hyper-connection fused paths take Q8_0 or float
+hc weights; a stock K/IQ quant of Qwen4-35B-A3B writes those 168 matrices at the quant's K type, so all 80 trunk
+mixers silently run the unfused chain.  The weights are 0.3-0.6 % of the params and the KL difference is much larger
+than the size cost, so "the file is a valid Q4_K_M" is not the same as "the file is the best Q4_K_M this tree can
+produce".
+
+**Rule.**  When a fusion's admission keys on a weight type, keep that weight class at the admitted type in the
+quantizer (a floor; float targets unchanged; `--pure`/`--tensor-type` bypass), default-on.  The oracle is the
+produced FILE, never a text arm: the fused path reproduces its chain bit for bit, so the decision is invisible to
+every greedy-text gate.  The two arms are the fusion's own CENSUS on the produced file and a KLD comparison of two
+files that differ only in that type.
+
+**Numbers.**  Qwen4-35B-A3B Q4_K_M from the Q8_0 source, hc types the only difference: mean KLD 0.389487 → 0.090726
+(−77 %), same-top-p 75.294 → 87.098 %, size +0.46 %; tg128 97.97 → 111.24 on 2× gfx1201 `-sm tensor` and 113.54 →
+139.48 on gfx1100; census silent → `lowrank256-rows8`.  Full table and methodology:
+`benchmarks/2026-12-08-qwen4exp-hc-q8-floor.md`.
+
+**Record.**  This entry; `INVARIANTS.md` r455; `WORKLOG.md` 261208.003; `patches/README.md` block `0012` (and the
+mechanism side in block `0010`); `scripts/gate-hc-fusions.sh`.
