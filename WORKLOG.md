@@ -16,6 +16,87 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.006 (PR #457 review) -- four of five items are sound and ship-sized on gfx1201 (-1.35 GiB at 128k `-sm layer` ctx, +57 % prefill, the >262k-token truncation proven and fixed, `GQA=8` qsa3 op-clean); the fifth moves prefill logits past the gate at the PR's own cache type, so it ships opt-in
+
+**What was reviewed.**  GitHub PR #457 (`@zhq445078388`, branch `wip/qwen4-layer-prefill-qsa3-r454`) as delivered:
+one `git format-patch` file against the r454/r451 tree (upstream `8e821c729`, byte-identical to r455 on all seven
+files it touches) carrying five items on Qwen4-35B-A3B `-sm layer`: (1) key `score_wmma_mask`/`score_wmma_weights`
+by `model.dev_layer(il)` and skip the redundant `ggml_view_4d`, (2) skip graph reuse for prefill ubatches wider
+than 65 tokens when `cparams.pipeline_parallel`, (3) widen the `qsa3` row descriptors' `ublk` from `uint16_t` to
+`uint32_t`, (4) template `qsa3_attn_kernel<int HQ>` for `HQ = 8` plus fused direct `Q8_0`/`BF16` KV packs, (5) fill
+the per-layer `qsa_pool` incrementally during single-stream prefill.  It was applied to the r455 tip in
+`~/llama-scratch` (build `5422afa9a`) and measured on 2-3x R9700 `gfx1201`, Qwen4-35B-A3B Q8_0, ROCm 10.2, and on a
+dense 27B Q8_0 for the one generic change; every arm below is same-seed/same-prompt, and the timing arms are
+exclusive.  **No delivery patch, `release.json`, tag or fork branch has been touched**: this entry records the
+assessment and the review's own fix, and the promotion decision is the maintainer's.
+
+**1. The `-sm layer` VRAM skew is real, and it is layer-split-only.**  `-c 131072 -ub 1024 -sm layer`, two devices:
+`ROCm1` compute buffer **1972.49 -> 625.76 MiB**, `ROCm0` 493.78 -> 484.98 MiB.  The mechanism reproduces as
+described: `sched copies = 4`, and the scheduler deduplicates a split input by `hash_id(tensor)` -- the per-layer
+*view pointer* -- so five QSA layers on the second device each carried four copies of a 64 MiB zero mask.  Under
+`-sm tensor` it cannot exist (`Meta() compute buffer 273.56 MiB`, `sched copies = 1`, identical on both builds,
+and a 16k prefill 4099.5 / 4100.9 base vs 4094.0 / 4108.3 with fixes 1+2 only, i.e. inside the +-1 % noise).
+
+**2. The pipeline-prefill serialization is real and the fix is the win.**  63k-token prefill, two devices,
+`-sm layer`: base **3173.5 t/s**, the `LLAMA_PIPELINE_PREFILL_REUSE=1` control 3222.8, fix 2 alone **4983.6
+(+57.0 %)**, all items 5931.5 (+86.9 %).  A *dense* 27B Q8_0 was measured because the change lives in
+`llama_context::process_ubatch` and not in qwen4exp: `llama-bench -sm layer`, ub 256 pp8192 **1193.24 -> 1473.32**
+(+23.5 %), ub 512 pp8192 +15.2 %, ub 256/512/1024 at pp2048 flat (-0.15 / +0.9 / +0.35 %), so it does not tax the
+small-ubatch band.  Greedy text is byte-identical with the switch on or off (below).
+
+**3. The `uint16_t` block-index truncation is real and reachable past 262,140 tokens.**  A 294k-token prompt
+(56x the shipped prose prompt) with the needle at the very start: the patched build retrieves it at **4238.3
+t/s**, the `GGML_CUDA_QSA3=0` VEC reference at 3725.8 (+13.8 % for qsa3 at that depth), and both read the same
+408-char answer.  A throwaway census in the launcher (`QSA3_DESC_COUNT=1`, not shipped) then read
+**2,100,133** merged descriptor entries above 65535 *per launch* at that context -- so the pre-fix
+`ob[o] = (uint16_t) b` really did wrap, and the bug is not hypothetical.  **The text arm is not the oracle for
+it**: a 16-bit negative-control build (store truncating to `uint16_t`) produced the identical 408-char answer,
+which is exactly the "silent" part of the class.  The census is the evidence, and a gate for this would be a
+census at a >262k arm, not a text comparison.
+
+**4. `GQA=8` qsa3 is op-clean; its prefill-logit divergence is the point, not the kernel (`TODO` #458).**  The
+text moves (a kernel-family switch), so the instruments were run in order: `test-backend-ops -o FLASH_ATTN_QSA`
+is **26/26** on the patched tree (the existing packed `GQA=12` F16/BF16 cases still pass, so the `HQ` templating
+did not disturb them) and **29/29** with three local `GQA=8` cases added (packed F16 at 128 tokens, packed BF16
+at 192, and the unpacked F16 control) -- the first measurement that clears the kernel itself.  The KLD family
+switch reads **0.012641 / 95.519 %** against a **same-kernel control of 0.014361 / 95.145 %** at `--ctx 8192
+--chunks 10` (wikitext, base PPL 5.79), i.e. no worse than a `-ub 256` reordering of the fallback arm, so the
+absolute limits are missed but the point cannot decide it -- recorded as `TODO` #458 with the two arms owed (a
+packed **`Q8_0`** case, which has no oracle at all today, and a confident in-domain corpus point).  The win is
+real: 16k prefill `-sm tensor` 2 devices 4099.5 -> **4541.1 t/s** (+10.7 %) and 294k `-sm layer` 4238.3 vs the
+VEC 3725.8.
+
+**5. The prefill pool is NOT an exact fallback, and that is the item that had to change (`TODO` #459).**  The PR's
+default-on prefill fill reads, against its own `LLAMA_QSA_PREFILL_POOL=0` chain: **f16 0.004038 / 98.325 %**,
+**bf16 0.005485 / 97.499 %**, **q8_0 0.006066 / 97.363 %** -- the last two outside the 0.005 / 98 % limits, and
+q8_0 is the PR's own headline configuration.  Three isolating arms keep the number (a forced full `[0, n_bid)`
+refill each step, `GGML_CUDA_DISABLE_FUSION=1` on both arms, and the hipBLASLt pin), so it is not the increment,
+not a delivery fusion and not the lottery: it is the fill kernel's own pass 1-3 replication of
+`mean -> rms_norm -> rope_multi`, which no test covers (`INDEXER_FILL` has no `test-backend-ops` case and no CPU
+reference).  **Review fix applied in the review tree: the prefill extension is now OPT-IN**
+(`LLAMA_QSA_PREFILL_POOL=1`, default off) -- the default then reads **-0.000000 / 100.000 %** against the chain at
+f16 *and* q8_0, and nothing measurable is given up, because the extension's throughput value on the delivery's
+own shapes is zero: 63k `-sm layer` **5931.5 t/s without** the pool vs 5967.3 with it, 16k `-sm tensor` 4541.1 vs
+4510.3 (the author's own ladder has the same sign: 4265.4 without vs 4169.3 with at 54K).  Its real value -- the
+-563 MiB compute buffer and `O(ubatch)` indexer work at 1M ctx -- is preserved behind the opt-in.
+
+**Gates actually run on the patched tree** (all on gfx1201; timing arms exclusive, no other load): the
+`FLASH_ATTN_QSA` op matrix (26/26, +3 `GQA=8` cases -> 29/29), `gate-qsa-multiseq-purity.sh` **15/15 PASS**
+(including its 2x512 and 4x256 prefill-sized arms, every row bit-identical to the uploaded mask, so the pool's
+*fallback* ordering is intact), the prefill-logit arms above, same-seed greedy text identical for fixes 1+2+5 on
+both `-sm layer` and `-sm tensor`, the 294k needle pair, and a clean kernel journal on every arm
+(`check-gpu-faults.sh` window).  Not run: any gfx1100/gfx1151 arm (the review stayed on the primary box) and the
+`-sm relaxed-tensor`/mixed-arch shapes.
+
+**What the PR still owes before it can be promoted.**  (a) The `GQA=8` packed cases -- and a packed **`Q8_0`**
+one -- committed to `tests/test-backend-ops.cpp` (the `HQ=8` templating and the fused pack kernels otherwise have
+no oracle in the delivery); (b) the confident in-domain KLD point for `TODO` #458; (c) `LLAMA_PIPELINE_PREFILL_REUSE`
+and `LLAMA_QSA_PREFILL_POOL` in `ENVIRONMENT.md`/`DIAGNOSTIC.md` with their inverted-default semantics, (d) the
+prefill pool's default flipped to opt-in per item 5 (this review's own fix, which the PR does not carry), (e) a
+`CONTRIBUTORS.md` row and block placement for the code, and (f) the `-sm layer` VRAM/throughput claims re-stated
+as the two layered facts they are (a *view-keying* defect and a *pipeline-reuse* defect), so a consumer can tell
+which one a future regression belongs to.  The two review findings are `TODO` #458 and #459.
+
 ## 261208.005 (r455 post-release) -- halo is set up to produce the floored file itself (gfx1151 file-level pair 61.09 -> 65.91 t/s), and radix's UD-Q4_K_XL needs no conversion because it is already hc-Q8_0
 
 **halo.**  The Q8_0 source there is now complete (`38 232 743 776` + `21 760 487 616` bytes, the same pair as the
