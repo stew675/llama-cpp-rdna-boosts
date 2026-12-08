@@ -38,6 +38,13 @@ this box, so `-ub 512` prefill aborts in rocBLAS, not in the delivery), and the 
 to create a context on both the r453 build AND that box's pre-r453 `build-rocm`, so it is a model/support
 question there and was replaced with the 27B.
 
+**The container images are PUBLISHED (the r453 verify-only read is now clean).**  The worker watcher finished on
+the tag and `scripts/build-containers.sh --verify-only` reads **all 6 tags present**, every moving tag
+(`full-rocm-10.2`, `rocm-10.2`, `latest`) carrying this release's digest (`b8560667`), and both release tags
+(`full-rocm-10.2-v18-8e821c729-r453`, `rocm-10.2-v18-8e821c729-r453`) resolving.  The earlier 4/6 read (two
+release tags `MISSING`, the moving tags still on the previous digest) was the worker's build window, i.e. exactly
+what the verify-only read exists to see.
+
 **The claim this release can and cannot make.**  r453 fixes and gates the two defects issue #453 reported, and the
 mixed-split arms are verified on gfx1201 + gfx1036 (4B Q8_0 all arms; 27B Q8_0 at `-ub 32`).  A mixed tensor split
 is therefore NOT a validated configuration on gfx1100 + an integrated RDNA2 device yet, and nothing here claims
