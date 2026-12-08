@@ -1,0 +1,465 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index d3d848550..1de856ec2 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2298,8 +2298,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_indexer_topk(params, tensor);
+             } break;
+-        case GGML_OP_INDEXER_SCORE:
+         case GGML_OP_INDEXER_FILL:
++            {
++                ggml_compute_forward_indexer_fill(params, tensor);
++            } break;
++        case GGML_OP_INDEXER_SCORE:
+         case GGML_OP_KV_POOL:
+             {
+                 // GPU-only fused indexer ops (no CPU forward): the CPU plan
+@@ -2498,6 +2501,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_HC_MIX:
+         case GGML_OP_HC_COMBINE:
+         case GGML_OP_INDEXER_TOPK:
++        case GGML_OP_INDEXER_FILL:
+             {
+                 n_tasks = n_threads;
+             } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 2fcf09aa2..5c3bc52d0 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -13420,3 +13420,157 @@ void ggml_compute_forward_indexer_topk(
+         ggml_tensor * dst) {
+     ggml_compute_forward_indexer_topk_impl(params, dst);
+ }
++
++// ggml_compute_forward_indexer_fill
++//
++// CPU reference for GGML_OP_INDEXER_FILL: executes the exact per-op chain
++//   get_rows(K, blk_cells) -> mean over r -> rms_norm(eps) * W -> IMROPE(blk_pos)
++// into rows [from_s, lim_s) of dst (a view of the per-layer F32 pool), leaving
++// rows outside [from_s, lim_s) untouched.
++static void ggml_compute_forward_indexer_fill_impl(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * K   = dst->src[0];
++    const ggml_tensor * BLK = dst->src[1];
++    const ggml_tensor * POS = dst->src[2];
++    const ggml_tensor * W   = dst->src[3];
++    const ggml_tensor * RNG = dst->src[4];
++
++    const int r          = ggml_get_op_params_i32(dst, 0);
++    const int n_dims     = ggml_get_op_params_i32(dst, 1);
++    const int mode       = ggml_get_op_params_i32(dst, 2);
++    const int n_ctx_orig = ggml_get_op_params_i32(dst, 3);
++    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
++    memcpy(&freq_base,   (const int32_t *) dst->op_params +  4, sizeof(float));
++    memcpy(&freq_scale,  (const int32_t *) dst->op_params +  5, sizeof(float));
++    memcpy(&ext_factor,  (const int32_t *) dst->op_params +  6, sizeof(float));
++    memcpy(&attn_factor, (const int32_t *) dst->op_params +  7, sizeof(float));
++    memcpy(&beta_fast,   (const int32_t *) dst->op_params +  8, sizeof(float));
++    memcpy(&beta_slow,   (const int32_t *) dst->op_params +  9, sizeof(float));
++    const int sections[4] = {
++        ggml_get_op_params_i32(dst, 10),
++        ggml_get_op_params_i32(dst, 11),
++        ggml_get_op_params_i32(dst, 12),
++        ggml_get_op_params_i32(dst, 13),
++    };
++    const float eps = ggml_get_op_params_f32(dst, 14);
++
++    const int64_t idx_dim  = K->ne[0];
++    const int64_t n_stream = K->ne[2];
++    const int64_t n_blocks = dst->ne[1];
++    const int64_t nrows    = n_blocks * n_stream;
++
++    GGML_ASSERT(r > 0 && n_dims <= idx_dim && (n_dims % 2) == 0);
++    GGML_ASSERT(BLK->type == GGML_TYPE_I32 && POS->type == GGML_TYPE_I32);
++    GGML_ASSERT(W->type == GGML_TYPE_F32 && RNG->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
++
++    const int32_t * rng_d = (const int32_t *) RNG->data;
++    const int32_t * pos_d = (const int32_t *) POS->data;
++    const float   * w_d   = (const float   *) W->data;
++
++    const auto to_float = ggml_get_type_traits(K->type)->to_float;
++    GGML_ASSERT(K->type == GGML_TYPE_F32 || to_float != nullptr);
++
++    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
++    float corr_dims[2];
++    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, /*truncate=*/true, corr_dims);
++
++    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
++    const int  sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
++    const int  n_pairs   = n_dims / 2;
++    const float rinv     = 1.0f / (float) r;
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    std::vector<float> tmp_row((size_t) idx_dim);
++    std::vector<float> vec((size_t) idx_dim);
++
++    for (int64_t r0 = ith; r0 < nrows; r0 += nth) {
++        const int64_t s = r0 / n_blocks;
++        const int64_t b = r0 - s * n_blocks;
++        const int32_t from = rng_d[s];
++        const int32_t lim  = rng_d[n_stream + s];
++        if (b < from || b >= lim) {
++            continue;
++        }
++
++        const char    * Ks      = (const char *) K->data + s * K->nb[2];
++        const int32_t * blk_row = (const int32_t *) ((const char *) BLK->data + s * BLK->nb[1]) + (int64_t) r * b;
++
++        // pass 1: gather & average r block members
++        std::fill(vec.begin(), vec.end(), 0.0f);
++        for (int i = 0; i < r; ++i) {
++            const char * src_row = Ks + (int64_t) blk_row[i] * K->nb[1];
++            if (K->type == GGML_TYPE_F32) {
++                memcpy(tmp_row.data(), src_row, (size_t) idx_dim * sizeof(float));
++            } else {
++                to_float(src_row, tmp_row.data(), idx_dim);
++            }
++            for (int64_t c = 0; c < idx_dim; ++c) {
++                vec[c] += tmp_row[c];
++            }
++        }
++        float sum_sq = 0.0f;
++        for (int64_t c = 0; c < idx_dim; ++c) {
++            vec[c] *= rinv;
++            sum_sq += vec[c] * vec[c];
++        }
++
++        // pass 2: RMS norm + weight multiply
++        const float scale = 1.0f / sqrtf(sum_sq / (float) idx_dim + eps);
++        for (int64_t c = 0; c < idx_dim; ++c) {
++            vec[c] = vec[c] * scale * w_d[c];
++        }
++
++        // pass 3: IMROPE / MROPE half-pair rotation on [0, n_dims)
++        const int32_t p0 = pos_d[r0];
++        const int32_t p1 = pos_d[r0 + nrows];
++        const int32_t p2 = pos_d[r0 + 2 * nrows];
++        const int32_t p3 = pos_d[r0 + 3 * nrows];
++        for (int j = 0; j < n_pairs; ++j) {
++            const int sector = j % sect_dims;
++            const int iw     = 2 * j;
++            int32_t p;
++            if (is_imrope) {
++                if (sector % 3 == 1 && sector < 3 * sections[1]) {
++                    p = p1;
++                } else if (sector % 3 == 2 && sector < 3 * sections[2]) {
++                    p = p2;
++                } else if (sector % 3 == 0 && sector < 3 * sections[0]) {
++                    p = p0;
++                } else {
++                    p = p3;
++                }
++            } else {
++                if (sector < sections[0]) {
++                    p = p0;
++                } else if (sector < sections[0] + sections[1]) {
++                    p = p1;
++                } else if (sector < sections[0] + sections[1] + sections[2]) {
++                    p = p2;
++                } else {
++                    p = p3;
++                }
++            }
++            const float theta_base = (float) p * powf(theta_scale, (float) j);
++            float cos_t, sin_t;
++            rope_yarn(theta_base, freq_scale, corr_dims, iw, ext_factor, attn_factor, &cos_t, &sin_t);
++            const float x0 = vec[j];
++            const float x1 = vec[j + n_pairs];
++            vec[j]           = x0 * cos_t - x1 * sin_t;
++            vec[j + n_pairs] = x0 * sin_t + x1 * cos_t;
++        }
++
++        char * prow = (char *) dst->data + s * dst->nb[2] + b * dst->nb[1];
++        for (int64_t c = 0; c < idx_dim; ++c) {
++            *(float *) (prow + c * dst->nb[0]) = vec[c];
++        }
++    }
++}
++
++void ggml_compute_forward_indexer_fill(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    ggml_compute_forward_indexer_fill_impl(params, dst);
++}
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index ecbd63a97..47f05d05b 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -112,6 +112,7 @@ void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params
+ void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_hc_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_indexer_topk(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_indexer_fill(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_hc_combine(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/indexer-score.cu b/ggml/src/ggml-cuda/indexer-score.cu
+index 9b1e603a0..7af217d50 100644
+--- a/ggml/src/ggml-cuda/indexer-score.cu
++++ b/ggml/src/ggml-cuda/indexer-score.cu
+@@ -36,13 +36,19 @@ static __device__ float indexer_score_rope_yarn_ramp(const float low, const floa
+ 
+ static __device__ void indexer_score_rope_yarn(
+         const float theta_extrap, const float freq_scale, const float corr_v0, const float corr_v1,
+-        const int64_t i0, const float ext_factor, const float mscale,
++        const int64_t i0, const float ext_factor, float mscale,
+         float & cos_theta, float & sin_theta) {
++#if defined(__clang__)
++    // Match ggml-cuda/rope.cu (#pragma clang fp contract(off), issue #67): keep FMA contraction
++    // off in the YaRN interpolation and rotation so fused rope matches ggml_rope_multi bit-for-bit.
++#pragma clang fp contract(off)
++#endif
+     float theta_interp = freq_scale * theta_extrap;
+     float theta = theta_interp;
+     if (ext_factor != 0.0f) {
+         const float ramp_mix = indexer_score_rope_yarn_ramp(corr_v0, corr_v1, i0) * ext_factor;
+         theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
++        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+     }
+     cos_theta = cosf(theta) * mscale;
+     sin_theta = sinf(theta) * mscale;
+@@ -213,8 +219,16 @@ static __global__ void indexer_score_kernel(
+ 
+             const float x0 = vec[tid];
+             const float x1 = vec[tid + n_pairs];
+-            vec[tid]                = x0 * cos_theta - x1 * sin_theta;
+-            vec[tid + n_pairs]      = x0 * sin_theta + x1 * cos_theta;
++            {
++#if defined(__clang__)
++                // Match ggml-cuda/rope.cu (#pragma clang fp contract(off), issue #67): without this,
++                // clang contracts x0*cos - x1*sin / x0*sin + x1*cos into FMA, shifting rotated channels
++                // by 1 ULP vs ggml_rope_multi and flipping borderline QSA top-k blocks (TODO #459).
++#pragma clang fp contract(off)
++#endif
++                vec[tid]                = x0 * cos_theta - x1 * sin_theta;
++                vec[tid + n_pairs]      = x0 * sin_theta + x1 * cos_theta;
++            }
+         }
+         __syncthreads();
+     }
+@@ -540,8 +554,15 @@ static __global__ void indexer_fill_kernel(
+ 
+         const float x0 = vec[tid];
+         const float x1 = vec[tid + n_pairs];
+-        vec[tid]                = x0 * cos_theta - x1 * sin_theta;
+-        vec[tid + n_pairs]      = x0 * sin_theta + x1 * cos_theta;
++        {
++#if defined(__clang__)
++            // Match ggml-cuda/rope.cu (#pragma clang fp contract(off), issue #67) so the derived
++            // pool rows are bit-identical to the per-op chain's ggml_rope_multi output (TODO #459).
++#pragma clang fp contract(off)
++#endif
++            vec[tid]                = x0 * cos_theta - x1 * sin_theta;
++            vec[tid + n_pairs]      = x0 * sin_theta + x1 * cos_theta;
++        }
+     }
+     __syncthreads();
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0d0ec675e..8c06fd69d 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9501,6 +9501,178 @@ struct test_indexer_topk_block : public test_case {
+     }
+ };
+ 
++// GGML_OP_INDEXER_FILL (qwen4exp derived indexer pool: pool -> rms_norm -> IMROPE, TODO #459)
++struct test_indexer_fill : public test_case {
++    const ggml_type type_K;
++    const int64_t   idx_dim;
++    const int64_t   n_kv;
++    const int64_t   n_blocks;
++    const int64_t   n_stream;
++    const int       r;
++    const int       n_dims;
++    const int       fill_from;
++    const int       fill_lim;
++    const float     ext_factor;
++    const float     freq_scale;
++    const bool      vs_chain;
++
++    ggml_tensor * k_t {};
++    ggml_tensor * blk_cells_t {};
++    ggml_tensor * blk_pos_t {};
++    ggml_tensor * w_t {};
++    ggml_tensor * rng_t {};
++    ggml_tensor * pool_t {};
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "INDEXER_FILL";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR9(type_K, idx_dim, n_kv, n_blocks, n_stream, r, n_dims, fill_from, fill_lim)
++             + ",ext=" + std::to_string(ext_factor)
++             + ",vs_chain=" + std::to_string(vs_chain ? 1 : 0);
++    }
++
++    bool run_whole_graph() override { return vs_chain; }
++
++    double max_nmse_err() override { return 1e-6; }
++    double max_maa_err()  override { return 1e-4; }
++
++    double max_err(ggml_backend_t backend) override {
++        if (vs_chain) {
++            // On ROCm/CUDA the fused fill kernel must match the per-op chain bit-for-bit
++            // (a 1-ULP FMA contraction drift in pass 3 is >= 1.19e-7 and fails 5e-8; TODO #459).
++            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
++            const char * rname = ggml_backend_reg_name(reg);
++            if (strcmp(rname, "ROCm") == 0 || strcmp(rname, "CUDA") == 0) {
++                return 5e-8;
++            }
++            return 1e-4;
++        }
++        return test_case::max_nmse_err(backend);
++    }
++
++    double err(const float * a, const float * b, size_t n) override {
++        if (vs_chain) {
++            double max_abs = 0.0;
++            for (size_t i = 0; i < n; ++i) {
++                if (std::isnan(a[i]) || std::isinf(a[i]) || std::isnan(b[i]) || std::isinf(b[i])) {
++                    return INFINITY;
++                }
++                const double d = std::fabs((double) a[i]);
++                if (d > max_abs) {
++                    max_abs = d;
++                }
++            }
++            return max_abs;
++        }
++        return nmse(a, b, n);
++    }
++
++    test_indexer_fill(ggml_type type_K = GGML_TYPE_F16, int64_t idx_dim = 128, int64_t n_kv = 512,
++                      int64_t n_blocks = 128, int64_t n_stream = 1, int r = 4, int n_dims = 64,
++                      int fill_from = 0, int fill_lim = -1, float ext_factor = 0.0f, float freq_scale = 1.0f,
++                      bool vs_chain = false)
++        : type_K(type_K), idx_dim(idx_dim), n_kv(n_kv), n_blocks(n_blocks), n_stream(n_stream),
++          r(r), n_dims(n_dims), fill_from(fill_from), fill_lim(fill_lim < 0 ? (int) n_blocks : fill_lim),
++          ext_factor(ext_factor), freq_scale(freq_scale), vs_chain(vs_chain) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        k_t         = ggml_new_tensor_3d(ctx, type_K,       idx_dim, n_kv, n_stream);
++        blk_cells_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, (int64_t) r * n_blocks, n_stream);
++        blk_pos_t   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_blocks * n_stream);
++        w_t         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, idx_dim);
++        rng_t       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2 * n_stream);
++        pool_t      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, idx_dim, n_blocks, n_stream);
++
++        ggml_set_name(k_t,         "k");
++        ggml_set_name(blk_cells_t, "blk_cells");
++        ggml_set_name(blk_pos_t,   "blk_pos");
++        ggml_set_name(w_t,         "w");
++        ggml_set_name(rng_t,       "rng");
++        ggml_set_name(pool_t,      "pool");
++
++        int sections[4] = { 11, 11, 10, 0 };
++        ggml_tensor * out = ggml_indexer_fill(ctx, k_t, blk_cells_t, blk_pos_t, w_t, rng_t, pool_t,
++                r, 1e-6f, n_dims, sections, (int) GGML_ROPE_TYPE_IMROPE, 1048576,
++                10000000.0f, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
++        if (!vs_chain) {
++            ggml_set_name(out, "out");
++            return out;
++        }
++
++        // Exact qwen4exp.cpp per-op chain: get_rows -> r-slice sum -> scale -> rms_norm -> mul(W) -> rope_multi
++        ggml_tensor * members = ggml_get_rows(ctx, k_t, blk_cells_t);
++        members = ggml_reshape_4d(ctx, members, idx_dim, r, n_blocks, n_stream);
++        ggml_tensor * chain = nullptr;
++        for (int i = 0; i < r; ++i) {
++            ggml_tensor * slice = ggml_cont(ctx,
++                    ggml_view_3d(ctx, members, idx_dim, n_blocks, n_stream,
++                            members->nb[2], members->nb[3], (size_t) i * members->nb[1]));
++            chain = chain ? ggml_add(ctx, chain, slice) : slice;
++        }
++        chain = ggml_scale(ctx, chain, 1.0f / (float) r);
++        chain = ggml_reshape_3d(ctx, chain, idx_dim, n_blocks * n_stream, 1);
++        chain = ggml_rms_norm(ctx, chain, 1e-6f);
++        chain = ggml_mul(ctx, chain, w_t);
++        chain = ggml_reshape_3d(ctx, chain, idx_dim, 1, n_blocks * n_stream);
++        chain = ggml_rope_multi(ctx, chain, blk_pos_t, nullptr,
++                n_dims, sections, (int) GGML_ROPE_TYPE_IMROPE, 1048576,
++                10000000.0f, freq_scale, ext_factor, 1.0f, 32.0f, 1.0f);
++        chain = ggml_reshape_3d(ctx, chain, idx_dim, n_blocks, n_stream);
++
++        ggml_tensor * diff = ggml_sub(ctx, out, chain);
++        ggml_set_name(diff, "out");
++        return diff;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->op != GGML_OP_NONE) {
++                continue;
++            }
++            if (t == blk_cells_t) {
++                std::vector<int32_t> data((size_t) ggml_nelements(t));
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    for (int64_t b = 0; b < n_blocks; ++b) {
++                        for (int i = 0; i < r; ++i) {
++                            data[(size_t) (s * r * n_blocks + b * r + i)] =
++                                (int32_t) ((b * r + i + 13 * s + 7) % n_kv);
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
++            } else if (t == blk_pos_t) {
++                const int64_t nrows = n_blocks * n_stream;
++                std::vector<int32_t> data((size_t) (4 * nrows));
++                for (int64_t r0 = 0; r0 < nrows; ++r0) {
++                    data[(size_t) (0 * nrows + r0)] = (int32_t) (r0 * r);
++                    data[(size_t) (1 * nrows + r0)] = (int32_t) (r0 * r + 3);
++                    data[(size_t) (2 * nrows + r0)] = (int32_t) (r0 * r + 7);
++                    data[(size_t) (3 * nrows + r0)] = (int32_t) (r0 * r);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
++            } else if (t == rng_t) {
++                std::vector<int32_t> data((size_t) (2 * n_stream));
++                for (int64_t s = 0; s < n_stream; ++s) {
++                    data[(size_t) s]            = fill_from;
++                    data[(size_t) (n_stream + s)] = fill_lim;
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
++            } else if (t == pool_t) {
++                // deterministic non-zero sentinel so untouched rows outside [from, lim) are verified
++                std::vector<float> data((size_t) ggml_nelements(t), 0.375f);
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
++            } else if (t == w_t) {
++                init_tensor_uniform(t, 0.5f, 1.5f);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ enum MoeGatingFunc {
+     GATING_FUNC_SOFTMAX,
+     GATING_FUNC_SIGMOID,
+@@ -15858,6 +16030,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     {   auto * tc = new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 0);
+         tc->neg_every = 8;              test_cases.emplace_back(tc); }   // derived bias -1 blocks
+ 
++    // qwen4exp derived indexer pool fill (TODO #459): full and incremental ranges vs CPU reference,
++    // plus bit-exact GPU chain-equivalence (get_rows -> slice-sum -> scale -> rms_norm -> mul -> rope_multi),
++    // across all supported K types, multi-stream, and YaRN ext_factor != 0
++    for (ggml_type type_k : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0,
++                              GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL }) {
++        test_cases.emplace_back(new test_indexer_fill(type_k, 128, 512, 128, 1, 4, 64,  0, 128, 0.0f, 1.0f, false));
++        test_cases.emplace_back(new test_indexer_fill(type_k, 128, 512, 128, 1, 4, 64, 32,  96, 0.0f, 1.0f, false)); // incremental slice
++        test_cases.emplace_back(new test_indexer_fill(type_k, 128, 512, 128, 1, 4, 64,  0, 128, 0.0f, 1.0f, true));  // vs per-op chain
++    }
++    test_cases.emplace_back(new test_indexer_fill(GGML_TYPE_Q8_0, 128, 512, 128, 2, 4, 64, 16, 112, 0.0f, 1.0f, false)); // multi-stream
++    test_cases.emplace_back(new test_indexer_fill(GGML_TYPE_Q8_0, 128, 512, 128, 2, 4, 64,  0, 128, 0.0f, 1.0f, true));  // multi-stream vs chain
++    test_cases.emplace_back(new test_indexer_fill(GGML_TYPE_F16,  128, 512, 128, 1, 4, 64,  0, 128, 1.0f, 0.25f, false)); // YaRN
++    test_cases.emplace_back(new test_indexer_fill(GGML_TYPE_F16,  128, 512, 128, 1, 4, 64,  0, 128, 1.0f, 0.25f, true));  // YaRN vs chain
++
+     // exhaustive top_k tests
+     //for (int i = 1; i < 9999; ++i) {
+     //    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {i, 2, 1, 3}, rand() % i + 1));

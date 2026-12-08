@@ -1,0 +1,102 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0d0ec675e..8c06fd69d 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11260,15 +11260,32 @@ struct test_flash_attn_qsa : public test_case {
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_KV));
+ 
+-        // the same layouts the model builds (see fattn-qsa.cuh)
++        // the same layouts the model builds (see fattn-qsa.cuh):
++        // when qsa3 is enabled, build the natural contiguous KV cache [D, n_head_kv, n_kv, 1]
++        // and derive the permuted [D, n_kv, n_head_kv, 1] view for src[1]/src[2] exactly like
++        // qwen4exp.cpp does.  F16, BF16 and Q8_0 attach the natural view directly to
++        // ggml_flash_attn_qsa_set_packed so the fused qsa3_pack_*_{f16,bf16,q8_0}_kernel paths
++        // are exercised without an intermediate graph cast.
+         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk_padded, n_tps, nh,    1);
+         ggml_set_name(q, "q");
+ 
+-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hsk_padded, n_kv, nh_kv, 1);
+-        ggml_set_name(k, "k");
+-
+-        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hsk_padded, n_kv, nh_kv, 1);
+-        ggml_set_name(v, "v");
++        ggml_tensor * k_nat = nullptr;
++        ggml_tensor * v_nat = nullptr;
++        ggml_tensor * k     = nullptr;
++        ggml_tensor * v     = nullptr;
++        if (qsa3) {
++            k_nat = ggml_new_tensor_4d(ctx, type_KV, hsk_padded, nh_kv, n_kv, 1);
++            v_nat = ggml_new_tensor_4d(ctx, type_KV, hsk_padded, nh_kv, n_kv, 1);
++            ggml_set_name(k_nat, "k");
++            ggml_set_name(v_nat, "v");
++            k = ggml_permute(ctx, k_nat, 0, 2, 1, 3);
++            v = ggml_permute(ctx, v_nat, 0, 2, 1, 3);
++        } else {
++            k = ggml_new_tensor_4d(ctx, type_KV, hsk_padded, n_kv, nh_kv, 1);
++            v = ggml_new_tensor_4d(ctx, type_KV, hsk_padded, n_kv, nh_kv, 1);
++            ggml_set_name(k, "k");
++            ggml_set_name(v, "v");
++        }
+ 
+         ggml_tensor * idx = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top_k, n_tps, 1, 1);
+         ggml_set_name(idx, "idx");
+@@ -11283,16 +11300,18 @@ struct test_flash_attn_qsa : public test_case {
+         ggml_prec_set_acc(out, GGML_PREC_F32);
+         ggml_set_name(out, "out");
+ 
+-        // the packed-block WMMA path (fattn-qsa3.cu) needs the natural contiguous F16 views
+-        // [D, n_head_kv, n_kv] attached as src[7]/src[8].  The test's k/v are already the permuted
+-        // [D, n_kv, n_head_kv] view the model passes as src[1]/src[2], so the natural view is the
+-        // dims-1/2 swap (cast to F16 first, exactly like qsa3_f16_natural).
+         if (qsa3) {
+-            ggml_tensor * k16 = ggml_cont(ctx, ggml_permute(ctx, ggml_cast(ctx, ggml_cast(ctx, k, GGML_TYPE_F32), GGML_TYPE_F16), 0, 2, 1, 3));
+-            ggml_tensor * v16 = ggml_cont(ctx, ggml_permute(ctx, ggml_cast(ctx, ggml_cast(ctx, v, GGML_TYPE_F32), GGML_TYPE_F16), 0, 2, 1, 3));
+-            ggml_set_name(k16, "k16");
+-            ggml_set_name(v16, "v16");
+-            ggml_flash_attn_qsa_set_packed(out, k16, v16);
++            const bool direct_pack =
++                type_KV == GGML_TYPE_F16 || type_KV == GGML_TYPE_BF16 || type_KV == GGML_TYPE_Q8_0;
++            ggml_tensor * pk = direct_pack
++                ? k_nat : ggml_cast(ctx, ggml_cast(ctx, k_nat, GGML_TYPE_F32), GGML_TYPE_F16);
++            ggml_tensor * pv = direct_pack
++                ? v_nat : ggml_cast(ctx, ggml_cast(ctx, v_nat, GGML_TYPE_F32), GGML_TYPE_F16);
++            if (!direct_pack) {
++                ggml_set_name(pk, "k16");
++                ggml_set_name(pv, "v16");
++            }
++            ggml_flash_attn_qsa_set_packed(out, pk, pv);
+         }
+ 
+         return out;
+@@ -16999,17 +17018,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 1, 128, GGML_TYPE_IQ4_NL));
+     test_cases.emplace_back(new test_flash_attn_qsa(256,  4, 1, 256, 2,  96, GGML_TYPE_IQ4_NL));
+ 
+-    // the packed-block WMMA prefill path (fattn-qsa3.cu) is only reachable with the natural F16
++    // the packed-block WMMA prefill path (fattn-qsa3.cu) is only reachable with the natural
+     // packs attached, which the cases above never do -- so without these it has no oracle at all.
+-    // It needs D=256, n_head == 12 * n_head_kv and n_tps >= 128 (prefill-only).
+-    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16, true));
+-    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16, false)); // same shape, VEC path
+-    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 192, 256, GGML_TYPE_F16, true));
+-    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_BF16, true));
+-    // PR #457 review probe (LOCAL ONLY, not committed): GQA=8 (the Qwen4-35B-A3B shape) packed vs VEC
+-    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_F16, true));
+-    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_F16, false));
++    // It supports D=256, GQA in {8, 12}, n_tps >= 128, and fused F16 / BF16 / Q8_0 packing.
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16,  true));
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_F16,  false)); // same shape, VEC path
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 192, 256, GGML_TYPE_F16,  true));
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_BF16, true));  // native BF16 pack
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 24, 2, 512, 128, 128, GGML_TYPE_Q8_0, true));  // native Q8_0 pack (TODO #458)
++    // GQA=8 (Qwen4-35B-A3B shape): packed F16 / BF16 / Q8_0 vs VEC
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_F16,  true));
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_F16,  false));
+     test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 192, 256, GGML_TYPE_BF16, true));
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q8_0, true));  // native Q8_0 pack (TODO #458)
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 192, 256, GGML_TYPE_Q8_0, true));  // non-128-multiple width Q8_0
++    test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q8_0, false)); // same shape, VEC control
+ 
+     // lightning_indexer
+     for (int kv : { 256 }) {
