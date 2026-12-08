@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.004 (r455 ops) -- tagged and pushed, CI green, the fork branch refreshed, the container tags published and verified, and issue #433 replied to and closed
+
+**Published.**  Tag `v18-8e821c729-r455` on `29d8e690`; `main` and the tag pushed; CI green on all three runs (the tag's
+*Release patch set* and *Validate delivery set*, and `main`'s set run).  `scripts/fork-refresh.sh --push --yes` re-cut
+the personal fork's `rdna-boosts` from `8e821c729` and pushed it (`fee2fabe4 -> fd42caa7f`):
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`fd42caa7f573dae61b531d5aebb7316aee1a4012` = `release.json.tip`, tree `bd241ba3` matching.  The local pre-release
+checks: `check-offline-tests.sh` reads `OFFLINE_TESTS=PASS` with the four environment-exempt tests, `check-gen-docs.sh`
+and `check-shlib-symbols.sh` are green, and the five PASS rows are in the evidence ledger on tree `bd241ba3`.
+
+**The images are published and they resolve.**  No watcher was running on `radiance` (its checkout was still at
+`7372a488`), so the tag's own build was started there: `./scripts/build-containers.sh --push --prune --force`.  The
+`--force` was needed because `/home/stew675/llama-src` still held r454's tree (`6f232c57`); the script re-materialises
+the release tree from the tag's patches.  It built in 2m57s, pushed, and its retention run deleted nothing.
+`--verify-only` on the primary reads all **6** tags PRESENT at digest `b1db819aa8f4`, and every moving tag
+(`full-rocm-10.2`, `rocm-10.2`, `latest`, the `-8e821c729` pair) carries this release.  The r454 images were published
+at 12:13, after the r454 ops record was written, so the debt recorded at `261208.002` is cleared:
+`rocm-10.2-v18-8e821c729-r454` and its `full-` twin are in the registry's version list.
+
+**The issue.**  #433 was replied to with the r455 numbers and closed as fixed; the follow-up was the only remaining
+item, and the reply asks for a reopen if the reporter's W7800 on ROCm 7.14 disagrees.
+
+**A check that lied, written down because it cost time.**  `pgrep -af build-containers` matches the `bash -c` wrapper
+that runs the check itself (its own command line contains the string), so the worker looked "RUNNING" for five
+minutes after the build had finished.  Match the real process (`pgrep -af "bash ./scripts/build-containers.sh"`) or
+read the log's last line instead.
+
 ## 261208.003 (r455 RELEASED) -- issue #433's follow-up: a qwen4exp quant keeps the `hc_*` mixer weights at Q8_0, so a stock K/IQ file reaches the fused mixer paths (mean KLD -77 %, tg128 +13.5 % on 2x gfx1201, +22.8 % on gfx1100)
 
 **Why this entry exists.**  r432 shipped the two halves the issue reported (the low-rank-256 up path and the
