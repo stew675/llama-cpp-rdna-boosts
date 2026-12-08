@@ -75,6 +75,26 @@ sha=5e8c4b72151e`, C `12403 chars sha=f97666600534`, K `2174 chars sha=a87c4318b
 The K axis hash `a87c4318b649` is the same on both models, which is the expected shape for a verbatim-recall prompt
 (and a second, model-independent check that neither arm changed the target's output).
 
+## Cross-arch, and the single-device caveat
+
+`scripts/gate-mtp-hnorm.sh` was also run on the two other boxes, to prove the switch is not an RDNA4-only mechanism
+(its checks are mechanism + text + non-vacuity; it does not grade a winner):
+
+| box | model | plain == default == kill switch | default arm | `=0` arm | acceptance grouped / whole-width |
+|---|---|---|---|---|---|
+| gfx1201 3x R9700 | Qwen4-35B-A3B Q8_0 | `3304 chars sha=0f1a0999e3a1` | grouped | whole-width | 0.58755 / 0.59048 |
+| gfx1201 3x R9700 | Flash-Next GSQ-RCO-IQ3_S + shared Q8_0 head | `10507 chars sha=ad5dd88a1e01` | grouped | whole-width | 0.72966 / 0.68650 |
+| gfx1100 1x 7900 XTX | Qwen4-35B-A3B UD-IQ4_NL | `5902 chars sha=0ea4bb41e70a` | grouped | whole-width | 0.47864 / 0.51331 |
+| gfx1151 1x Strix Halo | Qwen4-35B-A3B UD-IQ4_NL | `4931 chars sha=5156ecea2052` | grouped | whole-width | 0.43025 / 0.45739 |
+
+**The caveat those last two rows carry.** They are the gate's arm (`-n 300`, ONE device), and there the whole-width
+form reads slightly AHEAD on both RDNA3 boxes while the four-axis arms at `-n 3000` on 3 devices read grouped ahead
+on both models.  Two differences at once, and this record cannot separate them: a 300-token arm is the sampling
+window the methodology warns about (its own Qwen4 arm read the two forms 0.58755 / 0.59048, i.e. almost equal), and
+1 device is not the shape the default was decided on.  What is certain either way: no arm moved a token, and the
+switch is one variable.  A single-device user who wants to know for their own head should run the four-axis arms on
+their own box rather than trust a default that was tuned on three cards.
+
 ## What this does not settle
 
 * **The head file decides.**  The Qwen4 head on this box was refreshed on the measurement day and reads acceptance

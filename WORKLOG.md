@@ -60,7 +60,7 @@ points at it, `AGENTS.md`'s gate map/table, `MANIFESTS.md` gate 61, `scripts/REA
 kill switch; Flash-Next GSQ-RCO-IQ3_S with its shared Q8_0 head), GPU journal clean over the gate's window; the whole-set
 `all` build at the tip; `check-shlib-symbols.sh` 24/24; `check-gen-docs.sh` clean (no option moves, `cbce90315`);
 `validate-set.sh` green (tree `8a8e6e9d2`, both optional artifacts re-applied strictly and their trees re-recorded);
-`gate-prefill-logits.sh` at the canonical point.  Not owed and said so: `check-offline-tests.sh` (no option, no upstream
+`gate-prefill-logits.sh` at the canonical point (**mean KLD 0.000000, same-top-p 100.000 %**).  Cross-arch: gate 61 **PASS** on gfx1100 (1x 7900 XTX, Qwen4-35B-A3B UD-IQ4_NL, `5902 chars sha=0ea4bb41e70a`) and gfx1151 (1x Strix Halo, `4931 chars sha=5156ecea2052`), same mechanism and same text across the three arms on both; recorded with them, the short single-device arm reads the whole-width form slightly ahead there (0.513 against 0.479 and 0.457 against 0.430 at `-n 300`), which is the sampling window the `-n 3000` four-axis protocol exists to remove, and it is why the switch stays: the default is a 3-device `-sm tensor` answer.  Evidence ledger rows recorded against tree `8a8e6e9d2`.  Not owed and said so: `check-offline-tests.sh` (no option, no upstream
 asserted behaviour), gate 47 (neither optional artifact patches `src/models/qwen4exp.cpp`, and check 8 proves both still
 apply strictly), `gate-hc-fusions.sh` (the trunk's hc mixers are untouched -- this norm is the MTP head's).
 
