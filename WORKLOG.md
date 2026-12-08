@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.002 (r454 ops) -- tagged and pushed, CI green, the fork branch refreshed, the container tags owed the worker, and the two hangs that cost this session's wall time
+
+**Published.**  Tag `v18-8e821c729-r454` on `f6cc7520`; `main` and the tag pushed; CI green on all three runs (the
+tag's *Release patch set* and *Validate delivery set*, and `main`'s set run).  `scripts/fork-refresh.sh --push`
+re-cut the personal fork's `rdna-boosts` from `8e821c729` and pushed it:
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`fee2fabe476d3f9581f1944d48036ee211d9ab3a` = `release.json.tip`, tree `6f232c57` matching.  The container images are
+the worker watcher's step and are **owed** the `build-containers.sh --verify-only` read once it reports (the first
+read: 4/6 present, both `-v18-8e821c729-r454` tags `MISSING`, every moving tag still on r453's digest).
+
+**The re-cut path, and why `recut-chain.py` was NOT used (measured, so it is not re-litigated).**  Folding the fix
+into an existing block has two routes and this session ran both.  `scripts/recut-chain.py --temp-owner` produced a
+verified chain (its tip tree matched byte for byte and every rung passed its syntax scan) but it re-derived line
+ownership for the WHOLE chain: `validate-set.sh`'s reconciliation then read **16 unexplained findings, 12 moved and 7
+new**, and the per-block totals show what that means (block 0016 lost 5054 lines to 0000; block 0011 gained 4076)
+while the set's own totals did not move.  That is churn in the artifacts for a fix that touches two files, so the
+amend-and-rebase path was used instead and the reconciliation is clean: **76** unbalanced rung versions, the same
+number r453 read (**no ratchet growth**), and `validate-set.sh` ends `OK` on tree `6f232c57`.
+
+**Where the fix landed, and why not where it belongs by layer.**  The r454 hunks are in **block `0016`**, not `0001`
+or `0002`.  A block is a layer and the comm layer is `0002`, but `0002`'s rung does not yet carry the code these
+hunks edit (later blocks rewrote the comm paths), and a 3-way apply there produced eight real conflicts.  Block
+`0016` is the LAST block in the chain that touches both files, so amending it replays only `0017` (neither file) and
+`0300` (the meta file, a different region): **zero conflicts**, no forward reference (closure holds, everything the
+hunks use exists by `0016`), and no attribution churn anywhere else.  `patches/README.md`'s block `0001` note carries
+the engineering record of the change, as the layer note always has.
+
+**The two hangs, written down because each cost an hour.**  (1) A **stale per-arch library**: `build-dl/bin`'s
+`libggml-hip-gfx1201.so` is what `gate-arch-variants.sh` hardlinks as the "local" library, so rebuilding only
+`build-mixed/` left the gate grading the previous build, and rebuilding only ONE variant left a
+`ggml_backend_device_i`-size mismatch that segfaulted inside the Meta constructor.  `mixed-rebuild.sh` now rebuilds
+and installs EVERY view in one command (it lives in the scratch tree, not in the delivery).  (2) A **self-deadlock**:
+the first version of the device-label helper called `ggml_cuda_get_physical_device()` from inside `ggml_cuda_init()`,
+which is the initialiser of the `call_once` that function sits behind, so `--list-devices` hung holding 773 MB; the
+label now uses the loop's own `physical_id`.  Neither is a delivery defect -- both were my own scratch state -- but
+both looked exactly like one, which is why they are here.
 ## 261208.001 (r454 RELEASED) -- issue #453's follow-up: a mixed-architecture `-sm tensor` split is SERVED by one library again (RCCL ring, FP32 wire, comm-owned streams), so `-sm tensor` on a mixed pair is fast instead of 16x slow
 
 **Why this entry exists.**  r453 made the reported abort go away by refusing a comm domain across two per-arch
