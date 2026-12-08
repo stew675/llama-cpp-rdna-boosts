@@ -70,7 +70,27 @@ Same-seed greedy, no `-lv`, `scripts/extract-generated.py`:
 `scripts/gate-prefill-logits.sh` on the 27B Q8_0 point: **0.000000 / 100.000 %** (the logits do not move at all).
 `scripts/gate-host-pool.sh`: 11/11 arms byte-identical.  `gate-optional-build.sh` PASS on tree `4e17a7278`.
 
-## Scope: a Meta backend is declined (and why)
+## The tensor split (r459): the same fault, and the planner change that reaches it
+
+`-sm tensor` had the same fault -- the Meta backend's iface has no `cpy_tensor_async`, so a CPU split's input took the
+same `ggml_backend_synchronize(source)` plus blocking copy, once per input.  The r458 cut declined the deferred pass
+there because `ggml_backend_meta_split_plan` aborted on a VIEW of a just-computed tensor: a split state is established
+per graph NODE, and a reshape view of one has none (`GGML_BACKEND_SPLIT_AXIS_UNKNOWN`, axis 99,
+`attn_post_norm-39 (reshaped)`, `ne = [2048 1 0 1]`).  r459 plans that window against the base (exact: the planner
+already requires a non-MIRRORED tensor to be contiguous) and skips a **zero-byte** input, which the decode arm needed
+separately (`ne = [2048 0 1 1]`, a zero-row ubatch that still carries the graph's shape).
+
+| shape | r458 (meta declined) | r459 | Δ |
+|---|---:|---:|---:|
+| 35B-A3B Q4_K_M, 2 devices, `-sm tensor -ncmoe 8`, cache off, `-n 2000` | 86.73 | **88.06** | **+1.5 %** |
+| the same on ONE device (the r458 win, unchanged by r459) | 92.4 | 91.4 | inside the spread |
+
+Neutrality: one same-seed greedy text across `-ncmoe 8` and `-ncmoe 2`, cache on and off, on `-sm tensor`
+(`110 461ca8cd0e88`) and for qwen4exp Q8_0 (`122 0c07985c4e22`); `tests/test-backend-meta-plan` **26/26**; the
+`-sm tensor` prefill-logit point **0.000000 / 100.000 %** against a base recorded from the r458 build;
+`gate-meta-slot.sh`, `gate-seqpar.sh` and `gate-host-pool.sh` PASS.
+
+## Scope at r458 (superseded by r459): a Meta backend was declined (and why)
 
 The post-compute pass is skipped when the SOURCE backend is the Meta (`-sm tensor`) backend.  Its piecewise host
 read is planned from the tensor's own split state, and a split state is never established for a **view** of a tensor

@@ -261,7 +261,7 @@ carries (a replay op owns `src[6..9]`; the snapshot form passes `K` only), and s
 **Gate** `scripts/gate-glu-inplace.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`, `gate-fused-probe-splits.sh`,
 `gate-node-budget.sh`.
 
-**r458 — the split-input prefetch's post-compute pass (issue #434).**  `ggml_backend_sched_prefetch_inputs` gained
+**r458 (+ r459: the tensor split) — the split-input prefetch's post-compute pass (issue #434).**  `ggml_backend_sched_prefetch_inputs` gained
 a second pass.  It had always declined a next-split input the CURRENT split produces, and that is exactly a CPU
 split's input under a routed MoE: the GPU split before it produces the routed input, so every hosted layer's copy
 fell to `copy_input`'s synchronous fallback (`ggml_backend_synchronize(source)` + a blocking copy), **16 full
@@ -271,7 +271,9 @@ takes the input loop's own `hv_tensor_requires_copy` rule (an input kept in the 
 is not read) and declines a Meta backend, which plans a piecewise host read from the tensor's own split state and
 has none for a VIEW of a just-computed tensor.  `GGML_SCHED_PREFETCH_AFTER=0` is the pre-r458 arm and
 `GGML_SCHED_PREFETCH_LOG=1` is the census.  **Gate** `scripts/gate-sched-prefetch.sh`; the win is +11.2 % tg2000 on
-35B-A3B Q4_K_M `-ncmoe 8` and 0 on `-ncmoe 0` / the expert-cache path (`benchmarks/2026-12-08-sched-prefetch.md`).
+35B-A3B Q4_K_M `-ncmoe 8` (one device) and +1.5 % on a 2-device `-sm tensor` arm (**r459**, which also needed block
+`0012`'s planner half below), and 0 on `-ncmoe 0` / the expert-cache path
+(`benchmarks/2026-12-08-sched-prefetch.md`).
 
 **Credit** @overdoingism (the in-place GLU), @slavap (the per-copy input event on this iface).
 
@@ -1452,6 +1454,13 @@ measures mean KLD 0.0040 (f16) / 0.0055 (bf16) / 0.0061 (q8_0) at ctx 8192, beca
 the fused `INDEXER_SCORE` raw pass's, not the chain's (`TODO` #459).  Its throughput value on the delivery's own
 shapes is nil (5967.3 t/s with the pool vs 5931.5 without at 63k), so what the opt-in buys is the -563 MiB compute
 buffer and the `O(ubatch)` indexer work at 1M ctx.  The pool's **decode** arm is unchanged.
+
+**r459 — the Meta planner serves the window of a state-less VIEW (issue #434).**  `ggml_backend_meta_split_plan` now
+resolves a contiguous view whose split state is `GGML_BACKEND_SPLIT_AXIS_UNKNOWN` to its base and shifts the window,
+and the scheduler's prefetch skips a zero-byte input; together they are what lets a `-sm tensor` CPU split's input be
+prefetched instead of synchronized per input (block `0000`'s r458/r459 pass).  A non-contiguous view asserts with a
+named message rather than planning something wrong.  **Gate** `test-backend-meta-plan` (26/26), `gate-seqpar.sh`,
+`gate-meta-slot.sh`, and `gate-sched-prefetch.sh`'s section B.
 
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*

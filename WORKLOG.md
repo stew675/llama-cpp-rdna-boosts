@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.013 (r459 RELEASED) -- issue #434, follow-up: the tensor split had the same per-input drain, and it needed the Meta planner to serve a state-less VIEW plus a zero-byte skip (+1.5 % tg2000 on a 2-device `-sm tensor` arm)
+
+**Released as `v18-8e821c729-r459`**, tip `4786982a9671243526ffdcceb013c72822414571`, tree
+`8627496ed6e4559bb934a6a71baaf6c98f3138c4`, 18 official + 1 temporary default blocks (19 patches) and 2 optional
+(re-cut against the new tip).  The r458 cut had **declined** the deferred prefetch under `-sm tensor`, and the
+maintainer asked the two questions that exposed it as a scope hole rather than a property: does a tensor split have
+the same fault, and can the fix reach it.  Both answers were yes.
+
+**The same fault.**  The Meta backend's iface has no `cpy_tensor_async`, so a CPU split's input under `-sm tensor`
+took exactly the same `ggml_backend_synchronize(source)` plus blocking copy, once per input per hosted layer.  What
+blocked the fix was not the copy but the READ: `ggml_backend_meta_split_plan` required a split state for the tensor it
+was handed, a state is established per graph NODE, and a CPU split's input is a VIEW of the node before it
+(`attn_post_norm-39 (reshaped)`, `ne = [2048 1 0 1]`, `GGML_BACKEND_SPLIT_AXIS_UNKNOWN`), so the planner aborted.
+**At a prefill width only**, which is why r458's decode-shaped arm passed and the declination shipped.
+
+**The fix, in two blocks.**  Block `0012`: the planner resolves a contiguous view with no split state to its base and
+shifts the window by `view->data - base->data` (exact, because the planner already asserts contiguity for every
+non-MIRRORED state; a non-contiguous view asserts with a named message).  Block `0000`: the deferred pass drops the
+Meta declination and skips a **zero-byte** input, which the decode arm needed separately (`ne = [2048 0 1 1]`, a
+zero-row ubatch that still carries the graph's shape) -- issue #434's reporter's `GGML_SCHED_FASTXFER` bit 1 turned
+out to be needed after all, in the deferred pass rather than in `copy_input`.
+
+**Numbers** (`benchmarks/2026-12-08-sched-prefetch.md`): 35B-A3B Q4_K_M, 2 devices, `-sm tensor -ncmoe 8`, cache off,
+`llama-bench -n 2000`, 3 interleaved rounds -- **86.73 -> 88.06 t/s (+1.5 %)** against r458; the 1-device hosted arm is
+unchanged against r458 (92.4 against 91.4, inside the spread), so this cut adds a SHAPE rather than moving the win.
+Why so much smaller than +11.2 %: a 2-device split already decodes at ~87 t/s, and the Meta reader serializes part of
+the read internally, so only the outer per-input synchronize is removed.
+
+**Gates on the shipped tree** (`gate-evidence.sh show --tree 8627496ed`): `gate-sched-prefetch` PASS with **section B
+now requiring the pass to FIRE through the Meta backend** (3118 after-compute inputs, one text across all arms),
+`test-backend-meta-plan` **26/26**, the `-sm tensor` prefill-logit point **0.000000 / 100.000 %** against a base
+recorded from the r458 build (plus the canonical point at the same 0.000000), `gate-meta-slot` PASS, `gate-seqpar`
+PASS, `gate-host-pool` 11/11 arms byte-identical, `gate-optional-build` PASS on `ae4e5a49b` (`0100` tree
+`092b50203`, `0101` `a2f8040f7`), `validate-set` green (file-set reconciliation clean against r458), `check-shlib-symbols`,
+`check-gen-docs`, `check-windows-portability` and `check-credit` green.
+
+**The r458 records were corrected, not left to contradict the tree**: `INVARIANTS.md` r458 item 4 now points at the
+r459 entry and keeps the abort's detail (it is what the fix was derived from), the DIAGNOSTIC/MANIFESTS/scripts-README
+gate rows and the benchmark record say the tensor split is covered, and the gate's own B section is the regression
+test for the declination.
+
 ## 261208.012 (r458 ops) -- tagged and pushed, CI green on tag and branch, the fork branch refreshed to the recorded tip, and issue #434 replied to and closed; the container tags are owed to the worker
 
 **Release ops, in order.**  The block `0000` amendment was cut three times before it shipped, each time because a

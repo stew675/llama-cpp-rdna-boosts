@@ -17,10 +17,12 @@
 #     so a green text comparison cannot be a comparison of two identical runs.
 #   * PROVES the answer does not move: the default and the `GGML_SCHED_PREFETCH_AFTER=0` arm must read ONE
 #     same-seed greedy text on the 1-device hosted shape, on the same shape with the expert cache ON (the default
-#     path), on the 2-device `-sm tensor` shape -- where the pass is DECLINED (section B asserts the inertness: a
-#     Meta backend plans a piecewise host read from the tensor's own split state and has none for a VIEW of a
-#     tensor the graph has just computed, so its inputs keep the synchronous fallback, i.e. r457's behaviour) --
-#     and on a dense control with no CPU split at all.
+#     path), on the 2-device `-sm tensor` shape and on a dense control with no CPU split at all.
+#   * Since r459 the TENSOR-SPLIT arm is graded like the others, and it is the arm that caught the r458 cut's own
+#     regression: a Meta backend used to refuse the window of a VIEW of a just-computed tensor
+#     (`GGML_BACKEND_SPLIT_AXIS_UNKNOWN`), so r458 declined it there.  `ggml_backend_meta_split_plan` now plans that
+#     window against the base, so section B must see the pass FIRE -- through the Meta backend, at a prefill width
+#     (the r458 cut aborted only there) -- and read the same text.
 #   * DOES NOT assert a rate.  The win is a host-stall removal and is shape-dependent (r458: +12.2 % tg on
 #     Qwen3.6-35B-A3B Q4_K_M `-ncmoe 8`, +1.1 % on a qwen4exp Q8_0 2-device `-ncmoe 8` whose decode step is
 #     dominated by the PLE host gather); the rate pair belongs in the benchmarks record, not in a gate that has
@@ -122,6 +124,7 @@ else fail "A the kill switch did not restore the pre-r458 pass ($a_def0 after th
 if [ "$SKIP_META" = 1 ]; then
     info "B skipped (SKIP_META=1)"
 else
+    # B's text arm is a PREFILL-width graph on purpose: the r458 cut's declination aborted only there
     run_arm B_ref 1 "$DEV2" hosted_meta 0 >/dev/null || fail "B ref run"
     run_arm B_off 0 "$DEV2" hosted_meta 0 >/dev/null || fail "B off run"
     run_arm B_ref_c 1 "$DEV2" hosted_meta 4 >/dev/null || fail "B ref census run"
@@ -130,9 +133,9 @@ else
     if [ -n "$b_ref" ] && [ "$b_ref" = "$b_off" ]; then pass "B same-seed greedy text identical under -sm tensor"
     else fail "B same-seed greedy text differs under -sm tensor (after=$b_ref off=$b_off)"; fi
     b_def=$(deferred_of B_ref_c)
-    info "B census: after-compute prefetched inputs per graph: default=$b_def (a Meta backend is DECLINED by design)"
-    if [ "${b_def:-1}" -eq 0 ]; then pass "B inert under -sm tensor, as designed (a Meta backend keeps the synchronous fallback)"
-    else fail "B a Meta backend took the post-compute pass ($b_def inputs) -- it cannot plan a just-computed VIEW's read"; fi
+    info "B census: after-compute prefetched inputs per graph: default=$b_def"
+    if [ "${b_def:-0}" -gt 0 ]; then pass "B the post-compute prefetch fires through the Meta backend ($b_def input(s))"
+    else fail "B vacuous under -sm tensor: a Meta backend took no deferred copy (the r458 cut's declination is back)"; fi
 fi
 
 # ---- section C: the DEFAULT path (expert cache on) must not move ---------------------------------------------

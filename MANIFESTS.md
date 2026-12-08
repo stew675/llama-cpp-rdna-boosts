@@ -1479,12 +1479,13 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     and off (1-device hosted shape, the same shape with the expert cache ON, a 2-device `-sm tensor` shape, and a
     dense control) and the CENSUS that says the post-compute pass really ran (`GGML_SCHED_PREFETCH_LOG=1`, D > 0
     after-compute inputs, 0 with the kill switch) -- the two arms read identical text, so without the census a
-    green run would be two identical runs.  It also pins the SCOPE: a Meta backend is declined by construction (it
-    plans a piecewise host read from the tensor's own split state and has none for a VIEW of a tensor the graph has
-    just computed -- `ggml_backend_meta_split_plan` aborts on `GGML_BACKEND_SPLIT_AXIS_UNKNOWN`), so `-sm tensor`
-    is INERT in both arms and the gate asserts that rather than a gain.  **No rate is asserted**: the win is
-    shape-dependent (+11.2 % tg2000 on 35B-A3B Q4_K_M `-ncmoe 8`, +0 on `-ncmoe 0` and on the expert-cache path)
-    and belongs in `benchmarks/2026-12-08-sched-prefetch.md`.  Owed by any change to
+    green run would be two identical runs.  **r459 extends it to the TENSOR split**, and section B is the arm that caught
+    the r458 cut's own regression: a Meta backend used to refuse the window of a VIEW of a just-computed tensor
+    (`GGML_BACKEND_SPLIT_AXIS_UNKNOWN`), so r458 declined the pass there and aborted at a prefill width; the planner
+    now plans that window against the base, so section B requires the pass to FIRE through the Meta backend and read
+    the same text.  **No rate is asserted**: the win is shape-dependent (+11.2 % tg2000 on 35B-A3B Q4_K_M `-ncmoe 8`
+    on one device, +1.5 % on a 2-device `-sm tensor` arm, +0 on `-ncmoe 0` and on the expert-cache path) and belongs
+    in `benchmarks/2026-12-08-sched-prefetch.md`.  Owed by any change to
     `ggml_backend_sched_prefetch_inputs`, its call sites, the prefetch event, or `copy_input`'s prefetch wait.
     Record: `WORKLOG.md` 261208.011, `INVARIANTS.md` r458, `DIAGNOSTIC.md` §2,
     `benchmarks/2026-12-08-sched-prefetch.md`, `patches/README.md` block `0000`.

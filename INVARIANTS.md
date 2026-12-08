@@ -3689,13 +3689,13 @@ reads an input kept in the split only for the ALLOCATION's stability (the unsele
 `ggml_build_forward_select`) -- and a Meta backend then aborts, because it plans a piecewise host read from the
 tensor's own split state.  That is the next item.
 
-**4. A Meta (`-sm tensor`) backend cannot read a VIEW of a just-computed tensor, so the post-compute pass declines
-it.**  `ggml_backend_meta_split_plan` aborts on `GGML_BACKEND_SPLIT_AXIS_UNKNOWN` (axis 99) for e.g.
+**4. A Meta (`-sm tensor`) backend could not read a VIEW of a just-computed tensor, so the r458 cut declined the
+post-compute pass for it -- **corrected at r459, see the entry below**.**  `ggml_backend_meta_split_plan` aborts on `GGML_BACKEND_SPLIT_AXIS_UNKNOWN` (axis 99) for e.g.
 `attn_post_norm-39 (reshaped)` (`ne = [2048 1 0 1]`, F32, view) under `-sm tensor -ncmoe 8` at a prefill width: the
 split state is established by the backend's own warm walk over graph NODES, and a scheduler input copy of a view of
-a node is outside it.  So the deferred pass is restricted to a simple device backend: `-sm layer` and single-device
-shapes (where a CPU split lives on every configuration this delivery validates) take it, a tensor split keeps
-r457's synchronous fallback and is **neutral**.  Making the Meta reader serve that view is a separate change.
+a node is outside it.  r458 therefore restricted the deferred pass to a simple device backend.  **r459 removed
+that restriction** by teaching the planner to serve the view's window; the paragraph above is kept because the
+abort, the tensor name and the prefill-only shape are what the fix was derived from.
 
 **5. A shape conclusion from issue #434's reporter transfers only in part, and the transferable half was the
 scheduler's.**  Their Windows HIP measurement is a 40-70 us copy-engine handoff per small copy, which does not
@@ -3706,3 +3706,32 @@ reproduce on Linux (the same round trip is 28.8 us and a copy KERNEL is 4.1 us w
 bit 2 (fence instead of the host-read synchronize) reads 0 to -3 % -- the drain it removes is a WAIT on the same GPU
 work, not overhead, so it moves nothing here.  Record: `benchmarks/2026-12-08-sched-prefetch.md`,
 `scripts/gate-sched-prefetch.sh`, `DIAGNOSTIC.md` §2.
+
+## r459 (2026-12-08, GitHub issue #434) — a split state is per graph NODE, so a VIEW of a just-computed tensor had none, and the Meta planner could not serve the window
+
+**1. The Meta planner required a split state for the tensor it was handed, and the warm walk establishes one per graph
+NODE.**  A CPU split's input is a VIEW of the previous split's output (a reshape of the norm/activation tensor), so
+`attn_post_norm-39 (reshaped)`, `ne = [2048 1 0 1]`, F32, hit `GGML_BACKEND_SPLIT_AXIS_UNKNOWN` (axis 99) and
+`ggml_backend_meta_split_plan` aborted with `fatal error` -- at a prefill width only, which is why the decode-shaped
+arm passed and the r458 cut shipped the declination instead of the fix.
+
+**2. A contiguous view is a byte window of its base, so the planner can plan against the base.**  The planner
+already asserts `ggml_is_contiguous(tensor)` for every non-MIRRORED state, so resolving a state-less view to
+`view_src` with the window shifted by `view->data - view_src->data` is exact: the emitted pieces name the base's
+per-device slices, which is where those bytes live, and a NON-contiguous view asserts with a named message rather
+than planning something wrong.  `tests/test-backend-meta-plan` reads **26/26** with it, and the `-sm tensor`
+prefill-logit point is **0.000000 / 100.000 %** against a base recorded from the r458 build.
+
+**3. A zero-byte input must not be prefetched.**  With (2) in place the decode arm still aborted, on
+`attn_post_norm-39` with `ne = [2048 0 1 1]`: a **zero-byte** tensor (a zero-row ubatch still carries the graph's
+shape) whose state was never established either.  Skipping a `ggml_nbytes(input) == 0` input in the prefetch is the
+fix, and it is the same rule the input loop already applies -- issue #434's reporter's `GGML_SCHED_FASTXFER` bit 1
+turned out to be needed on this path after all, in the deferred pass rather than in `copy_input`.
+
+**4. What a tensor split is worth.**  35B-A3B Q4_K_M, 2 devices `-sm tensor -ncmoe 8`, cache off,
+`llama-bench -n 2000`, 3 interleaved rounds: **86.73 -> 88.06 t/s (+1.5 %)** against the r458 cut, which declined the
+pass there.  Much smaller than the one-device +11.2 % for two reasons: a 2-device split already decodes at ~87 t/s
+against ~83, and the Meta reader serializes part of the read internally (per-device copies inside
+`ggml_backend_meta_get_tensor_impl`), so only the outer per-input synchronize is removed.  One same-seed greedy text
+across `-ncmoe 8` and `-ncmoe 2` with the cache on and off, and the 1-device hosted arm is unchanged against r458,
+i.e. this cut adds a shape rather than moving the win.
