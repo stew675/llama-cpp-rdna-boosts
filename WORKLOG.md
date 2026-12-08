@@ -106,8 +106,9 @@ and the gate above reads bit-identical logits for every shape it covers, single-
 1x512's derived hash `1af13e19e944870a` is the same on the r450 and the r451 build), so no speculator,
 hyper-connection, PLE or prefill-scheduler arm can see it.  `gate-optional-build` (gate 47) is owed only for an
 optional re-cut or an amendment to a file an optional artifact patches -- neither applies (nothing in
-`optional/` touches the files this change edits) -- but it is cheap and was run anyway on the pushed release
-(see the release entry).
+`optional/` touches the files this change edits) -- but it was run anyway on the pushed release: **PASS**, both
+artifacts applied in numeric order on the r451 default tree, the cumulative tree `622d63d7` as recorded, the
+`all` target built and 16 shared libraries resolving.
 
 **The release.**  `v18-8e821c729-r451`: 19 default blocks (18 official + `0300`), 2 optional; base
 `8e821c729`, tree `7412af5de9258438fc2385bde73d0917278d93d4`, tip
