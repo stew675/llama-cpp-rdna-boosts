@@ -52,6 +52,11 @@
 #      four times and every equality passes for free.
 #   C. INERTNESS.  A DENSE model (no MoE op at all) must read the same text in the default and the kill-switch
 #      arms -- the change is unreachable there, and a difference would mean it reached something it should not.
+#      Spread-aware like B (`TODO` #412): the dense DEFAULT arm is the reference for this pair, and D (the
+#      host-expert shape) and F (the scaled down) use their UNFUSED arm the same way.  The recorded `BEFORE_HASH`
+#      anchor in B is the one arm that cannot be basin-compared (a recorded constant cannot be re-run): if it ever
+#      moves, the honest answers are "bisect the unfused path" or "deliberately re-baseline", which is what its
+#      failure message says.
 #   D. THE HOST-EXPERT SHAPE.  The decode MoE down fold is one of the gate-less `moe_cache_fusion_serve()` call
 #      sites (GREEDY-PURITY.md §101), so `default == unfused` runs once more on a `-ncmoe` host-expert config
 #      with the residency prior and the BLAS library pinned -- without both pins that shape is not an oracle
