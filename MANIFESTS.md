@@ -59,7 +59,7 @@ with `BLOCK_CLOSURE_STRICT=1` -- the acceptance form: **0 rows** at r383, allowl
 
 | # | layer | what the block is | notes |
 |---|---|---|---|
-| `0000` | **F0** | foundational iface: op/subtype slots, split axes, shared `#define`s, `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | assumed by every later block |
+| `0000` | **F0** | foundational iface: op/subtype slots, split axes, shared `#define`s, `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency; **the scheduler**: split-input copies, prefetch, per-copy events, the staging pipeline | assumed by every later block; the split-input **prefetch** is `scripts/gate-sched-prefetch.sh` (r458, issue #434) |
 | `0001` | **F1** | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | where `ggml-cuda.cu`'s dispatcher lives -- the file 15 r382 blocks contended on |
 | `0002` | **F1** | the hybrid HIP all-reduce and its RDNA4 gate | its own gate: a MULTI-DEVICE `-sm tensor` arm is the only one that reaches the comm layer |
 | `0003` | **F2** | the quantize/dispatch API: `type_src1`/`n_chunks`, GLU quantizers, the mmq/mmvq/mmvf signatures, `mmf32`, the BF16 src1 cache, vec-dot, `mmvq-rdna` | the decode/dispatch surface |
@@ -1469,6 +1469,25 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     `build_rs`, to which nodes it emits, or to a graph input's `set_input` fill.
     Record: `WORKLOG.md` 261208.009, `INVARIANTS.md` r457, `DIAGNOSTIC.md` §35,
     `benchmarks/2026-12-08-rs-empty-copy.md`, `patches/README.md` block `0012`.
+
+60. **A CPU split's input copy must be PREFETCHED, not synchronized per input** (r458, GitHub issue #434, block
+    `0000`) -- `scripts/gate-sched-prefetch.sh`.  The class: the split-input prefetch declined every next-split
+    input the current split produces, which is exactly a CPU split's input under a routed MoE (the GPU split before
+    it produces the routed input), so each hosted layer's copy fell to `copy_input`'s synchronous fallback --
+    `ggml_backend_synchronize(source)` plus a blocking copy **per input**, 16 full source-device drains per decoded
+    token at `-ncmoe 8`.  The gate is both halves: one same-seed greedy text across `GGML_SCHED_PREFETCH_AFTER` on
+    and off (1-device hosted shape, the same shape with the expert cache ON, a 2-device `-sm tensor` shape, and a
+    dense control) and the CENSUS that says the post-compute pass really ran (`GGML_SCHED_PREFETCH_LOG=1`, D > 0
+    after-compute inputs, 0 with the kill switch) -- the two arms read identical text, so without the census a
+    green run would be two identical runs.  It also pins the SCOPE: a Meta backend is declined by construction (it
+    plans a piecewise host read from the tensor's own split state and has none for a VIEW of a tensor the graph has
+    just computed -- `ggml_backend_meta_split_plan` aborts on `GGML_BACKEND_SPLIT_AXIS_UNKNOWN`), so `-sm tensor`
+    is INERT in both arms and the gate asserts that rather than a gain.  **No rate is asserted**: the win is
+    shape-dependent (+11.2 % tg2000 on 35B-A3B Q4_K_M `-ncmoe 8`, +0 on `-ncmoe 0` and on the expert-cache path)
+    and belongs in `benchmarks/2026-12-08-sched-prefetch.md`.  Owed by any change to
+    `ggml_backend_sched_prefetch_inputs`, its call sites, the prefetch event, or `copy_input`'s prefetch wait.
+    Record: `WORKLOG.md` 261208.011, `INVARIANTS.md` r458, `DIAGNOSTIC.md` §2,
+    `benchmarks/2026-12-08-sched-prefetch.md`, `patches/README.md` block `0000`.
 
 ## Release cycle: order, concurrency and cost
 

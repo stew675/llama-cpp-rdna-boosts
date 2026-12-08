@@ -261,6 +261,18 @@ carries (a replay op owns `src[6..9]`; the snapshot form passes `K` only), and s
 **Gate** `scripts/gate-glu-inplace.sh`, `gate-meta-seg-drain.sh`, `gate-seqpar.sh`, `gate-fused-probe-splits.sh`,
 `gate-node-budget.sh`.
 
+**r458 — the split-input prefetch's post-compute pass (issue #434).**  `ggml_backend_sched_prefetch_inputs` gained
+a second pass.  It had always declined a next-split input the CURRENT split produces, and that is exactly a CPU
+split's input under a routed MoE: the GPU split before it produces the routed input, so every hosted layer's copy
+fell to `copy_input`'s synchronous fallback (`ggml_backend_synchronize(source)` + a blocking copy), **16 full
+source-device drains per decoded token at `-ncmoe 8`**.  The second pass queues those same `get_tensor_async` copies
+stream-ordered after the split's compute and covers both passes with the one event the next split waits on; it also
+takes the input loop's own `hv_tensor_requires_copy` rule (an input kept in the split for the allocation's stability
+is not read) and declines a Meta backend, which plans a piecewise host read from the tensor's own split state and
+has none for a VIEW of a just-computed tensor.  `GGML_SCHED_PREFETCH_AFTER=0` is the pre-r458 arm and
+`GGML_SCHED_PREFETCH_LOG=1` is the census.  **Gate** `scripts/gate-sched-prefetch.sh`; the win is +11.2 % tg2000 on
+35B-A3B Q4_K_M `-ncmoe 8` and 0 on `-ncmoe 0` / the expert-cache path (`benchmarks/2026-12-08-sched-prefetch.md`).
+
 **Credit** @overdoingism (the in-place GLU), @slavap (the per-copy input event on this iface).
 
 **r436 — one interface addition (issue #439).**  `ggml_backend_dev_mem_pool_separate()` + the

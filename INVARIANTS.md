@@ -3664,3 +3664,45 @@ identical on CPU, 1 GPU and 3-GPU `-sm tensor` (65 rows = the documented gfx1201
 `test-llama-context` reads 18/19 with the same single skip.  Gate: `scripts/gate-rs-empty-copy.sh` (gate 59), whose
 node-count check is non-vacuous by construction -- the swapped sides ARE the pre-fix shape, so `--self-test` must
 fail.  `benchmarks/2026-12-08-rs-empty-copy.md`.
+
+## r458 (2026-12-08, GitHub issue #434) — the split-input prefetch declined exactly the CPU split's input, so each hosted MoE layer paid a full device drain
+
+**1. `written` in `ggml_backend_sched_prefetch_inputs` is the CPU-split case, not an edge case.**  The pass declined
+any next-split input the CURRENT split produces, because the copy must be ordered after the work that fills it.  In a
+routed-MoE graph with host-resident experts the CPU split's input IS the previous GPU split's output, so every hosted
+layer took `copy_input`'s synchronous fallback: `ggml_backend_synchronize(source)` + a blocking copy, **once per
+input**.  Census (scratch instrumentation) on Qwen3.6-35B-A3B Q4_K_M, 1 device, `-ncmoe 8`,
+`MOE_EXPERT_CACHE_MIB=0 GGML_MOE_HOST_OFFLOAD=0`: **16 source-device synchronizes and 16 blocking copies per decoded
+token**, `prefetch=0`, and the prefetch declined 16 inputs per graph, all via `written`.
+
+**2. The fix is a second pass AFTER the split's compute is enqueued, not a batching loop inside the copy.**  The
+copies go on the same stream, so issuing them after the compute enqueue is stream-ordered and needs no host
+involvement; the prefetch event is recorded after that pass, so the next split waits on ONE event for both passes.
+Measured `llama-bench -n 2000` (interleaved, 3 rounds): **82.91 -> 92.20 t/s (+11.2 %)** at `-ncmoe 8`; `-ncmoe 0`
+and the expert-cache path are unchanged; `pp512` flat; prefill logits **0.000000 / 100.000 %**.  The gain is a fixed
+per-token cost removed, so it scales DOWN with a slower decode (a qwen4 Q8_0 `-sm tensor -ncmoe 8` arm reads +1.1 %
+on a build that could still defer there) -- quote it placement-indexed and at a long generation, because at `-n 128`
+the spread can swallow it.
+
+**3. The prefetch must take the input loop's own `hv_tensor_requires_copy` rule.**  Without it the post-compute pass
+reads an input kept in the split only for the ALLOCATION's stability (the unselected branch of a
+`ggml_build_forward_select`) -- and a Meta backend then aborts, because it plans a piecewise host read from the
+tensor's own split state.  That is the next item.
+
+**4. A Meta (`-sm tensor`) backend cannot read a VIEW of a just-computed tensor, so the post-compute pass declines
+it.**  `ggml_backend_meta_split_plan` aborts on `GGML_BACKEND_SPLIT_AXIS_UNKNOWN` (axis 99) for e.g.
+`attn_post_norm-39 (reshaped)` (`ne = [2048 1 0 1]`, F32, view) under `-sm tensor -ncmoe 8` at a prefill width: the
+split state is established by the backend's own warm walk over graph NODES, and a scheduler input copy of a view of
+a node is outside it.  So the deferred pass is restricted to a simple device backend: `-sm layer` and single-device
+shapes (where a CPU split lives on every configuration this delivery validates) take it, a tensor split keeps
+r457's synchronous fallback and is **neutral**.  Making the Meta reader serve that view is a separate change.
+
+**5. A shape conclusion from issue #434's reporter transfers only in part, and the transferable half was the
+scheduler's.**  Their Windows HIP measurement is a 40-70 us copy-engine handoff per small copy, which does not
+reproduce on Linux (the same round trip is 28.8 us and a copy KERNEL is 4.1 us worse than the DMA copy), so their
+`GGML_CUDA_ZC` transport arm was never a candidate here.  Their `GGML_SCHED_FASTXFER` bits, measured on this tree at
+`-ncmoe 8`: bit 1 (skip 0-byte inputs) and bit 4 (batch a CPU split's D2H inputs, sync once) read within noise to
++10 % depending on the arm and are **subsumed** by this change (the prefetch already queues instead of batching), and
+bit 2 (fence instead of the host-read synchronize) reads 0 to -3 % -- the drain it removes is a WAIT on the same GPU
+work, not overhead, so it moves nothing here.  Record: `benchmarks/2026-12-08-sched-prefetch.md`,
+`scripts/gate-sched-prefetch.sh`, `DIAGNOSTIC.md` §2.

@@ -1,4 +1,4 @@
-From 33ee22761c8f8ba6192588247264c7647068482f Mon Sep 17 00:00:00 2001
+From 064e1264a3f1e74088e99822beb7754151d7a347 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 16:50:09 -0600
 Subject: [PATCH] rdna-boosts: block 0100: two-lane prefill for a draft-mtp
@@ -128,7 +128,7 @@ index f7538a160..1f50aa5d6 100644
  
  bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index df286053a..c00da4b75 100644
+index 095af2ac9..600141340 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -38,6 +38,14 @@
@@ -428,7 +428,7 @@ index df286053a..c00da4b75 100644
          }
          ggml_backend_tensor_copy(input, input_cpy);
          return false;
-@@ -4120,11 +4268,25 @@ static void sched_moe_register_tables(ggml_backend_sched_t sched, struct ggml_ba
+@@ -4181,11 +4329,25 @@ static void sched_moe_register_tables(ggml_backend_sched_t sched, struct ggml_ba
      }
  }
  
@@ -455,10 +455,10 @@ index df286053a..c00da4b75 100644
 +// graph executed so the NEXT wide graph may stage.  The pipeline state itself lives in the scheduler
 +// (`sched->pipe_host`/`pipe_n_host`), because a pair has one scheduler per lane.
 +static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
-     sched->pipe_wide_cur = false;
-     sched->tr_gathered_cur = false;
-     // issue #368: snapshot the gather's cumulative read here and take the delta at the end of this graph, so the
-@@ -4132,17 +4294,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     // no prefetch state may survive into another graph: a pass that queues copies without recording its event
+     // (an aborted split) would otherwise leave a stale match for copy_input's wait below
+     sched->n_prefetched = 0;
+@@ -4197,17 +4359,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
      // gather work.  A snapshot of a counter is immune to the warm-up bias a wall-clock sample would carry.
      sched->tr_read0 = sched_gather_read(sched);
  
@@ -480,7 +480,7 @@ index df286053a..c00da4b75 100644
      // ---- the staging PIPELINE, per graph execution ----
      // Collect the splits that carry a stageable host-weight set, size the buffers ONCE from the largest set,
      // fill buffer 0 with the first split and buffer 1 with the second BEFORE the first split computes, then per
-@@ -4156,9 +4315,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4221,9 +4380,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
      // for its TAIL -- those splits take the serial upload, the unstaged path this transport exists to replace --
      // which is why filling it warns once instead of being silent.  The array is 2 KiB of stack in a function that
      // already had 1 KiB.
@@ -490,7 +490,7 @@ index df286053a..c00da4b75 100644
      if (getenv("GGML_SCHED_STAGE_SELECT_DEBUG") != nullptr) {
          static int64_t n = 0;
          if (n++ < 12) {
-@@ -4173,10 +4329,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4238,10 +4394,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          // the field shape), so filling from the first one would reallocate the buffer mid-graph.  One pass, one
          // size.
          size_t graph_max = 0;
@@ -504,7 +504,7 @@ index df286053a..c00da4b75 100644
                  if (need > graph_max) {
                      graph_max = need;
                  }
-@@ -4185,7 +4341,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4250,7 +4406,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          if (graph_max > sched->pipe_size) {
              sched->pipe_size = graph_max;
          }
@@ -513,7 +513,7 @@ index df286053a..c00da4b75 100644
              // Never silent: the splits past the cap are NOT staged, and that is a different (slower) transport for
              // those layers -- the one state in which this array's size is a behaviour, not a bookkeeping detail.
              static bool warned = false;
-@@ -4194,7 +4350,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4259,7 +4415,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                  GGML_LOG_WARN("%s: %d stageable splits fill the pipeline's split list (of %d in this graph); the "
                                "rest take the serial upload.  Raise the list's cap in ggml-backend.cpp if this "
                                "shape is meant to be staged\n",
@@ -522,7 +522,7 @@ index df286053a..c00da4b75 100644
              }
          }
          sched->pipe_cur = 0;
-@@ -4206,7 +4362,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4271,7 +4427,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          if (sched->pipe_held) {
              int64_t widest = 0;
              for (int i = 0; i < sched->n_splits; i++) {
@@ -531,7 +531,7 @@ index df286053a..c00da4b75 100644
                  if (t > widest) { widest = t; }
              }
              const bool narrow = widest > 0 && widest <= sched_stage_min_tokens(sched);
-@@ -4245,7 +4401,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4310,7 +4466,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                                        (long long) widest, (long long) sched_stage_min_tokens(sched));
                      }
                  }
@@ -540,7 +540,7 @@ index df286053a..c00da4b75 100644
              }
          }
          // No fill survives a graph: drop every entry first, so a graph that stages NOTHING cannot leave a stale
-@@ -4268,10 +4424,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4333,10 +4489,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                  sched->pipe_n_buf = nb;
              }
          }
@@ -554,7 +554,7 @@ index df286053a..c00da4b75 100644
              // Log on CHANGE, not once: the depth is re-derived per graph execution (the first graph runs while
              // the slab has VRAM at its tightest, and the residency decision that settles the arena lands after
              // the scheduler exists), and a one-shot line would print only the first choice.  A depth the user
-@@ -4281,25 +4437,58 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4346,25 +4502,58 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                  logged_n = sched->pipe_n_buf;
                  GGML_LOG_INFO("%s: pipeline staging: %d host-weight split(s), %d buffer(s) of %.1f MiB "
                                "(the largest set, sized once; %s)\n",
@@ -621,7 +621,7 @@ index df286053a..c00da4b75 100644
              }
              if (pipe_k >= 0) {
                  sched->pipe_cur = pipe_k % sched->pipe_n_buf;
-@@ -4317,11 +4506,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4382,11 +4571,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
          // ensure the previous split's async work has completed before we start
          // this split, the allocator may have reused buffer regions across splits
@@ -637,7 +637,7 @@ index df286053a..c00da4b75 100644
              }
          }
  
-@@ -4400,6 +4589,67 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4465,6 +4654,67 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
@@ -702,10 +702,10 @@ index df286053a..c00da4b75 100644
 +            }
 +        }
 +
-         // PIPELINE: this split's buffer is released once its compute is ENQUEUED (the event fires when the
-         // kernels have actually read it), and the fill for split k+2 goes into that same buffer straight away --
-         // it waits on the event on the copy stream, so it cannot overtake the consumer.
-@@ -4409,8 +4659,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // the deferred half of the prefetch: the next split's host-destined inputs that THIS split produces,
+         // queued stream-ordered after its compute, then the one event the next split waits on
+         ggml_backend_sched_prefetch_inputs(sched, split_id, true);
+@@ -4478,8 +4728,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              // last filler (a refused fill on a layer split leaves that naming the other device -> hipEventRecord
              // "invalid resource handle")
              ggml_backend_event_record(sched_stage_ev(sched, split_backend_id, b, false), split_backend);
@@ -716,7 +716,7 @@ index df286053a..c00da4b75 100644
              }
          }
  
-@@ -4419,38 +4669,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4488,38 +4738,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
          }
  
@@ -771,7 +771,7 @@ index df286053a..c00da4b75 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -4486,6 +4723,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -4555,6 +4792,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
      sched->hv_tensor_backend_ids   = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
      sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
      sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
@@ -780,7 +780,7 @@ index df286053a..c00da4b75 100644
  
      const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
      const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-@@ -4584,6 +4823,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -4653,6 +4892,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
          sched->tr_gather_bpt  = 0;
          sched->tr_gather_tok  = 0;
          sched->tr_read0       = -1;
@@ -788,7 +788,7 @@ index df286053a..c00da4b75 100644
          sched->tr_gathered_cur = false;
          sched->pipe_n_buf    = sched_pipe_choose_bufs(sched, NULL);   // re-derived per graph (the arena lands later)
          sched->pipe_held     = false;
-@@ -4667,10 +4907,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -4736,10 +4976,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
      ggml_hash_set_free(&sched->hash_set);
      for (int i = 0; i < sched->splits_capacity; i++) {
          free(sched->splits[i].inputs);
@@ -801,7 +801,7 @@ index df286053a..c00da4b75 100644
      free(sched->hv_tensor_copies);
      free(sched->hv_tensor_requires_copy);
      free(sched->node_backend_ids);
-@@ -4691,6 +4933,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+@@ -4760,6 +5002,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
          memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
          memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
          memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
@@ -809,7 +809,7 @@ index df286053a..c00da4b75 100644
          sched->is_reset = true;
      }
      sched->is_alloc = false;
-@@ -4780,6 +5023,359 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+@@ -4849,6 +5092,359 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
      return ggml_backend_sched_compute_splits(sched);
  }
  

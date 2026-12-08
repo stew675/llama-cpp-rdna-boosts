@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.011 (r458 RELEASED) -- issue #434: a CPU split's input copy is queued behind its producer and covered by ONE prefetch event instead of a full source-device drain PER INPUT (16 per decoded token at `-ncmoe 8`, +11.2 % tg2000)
+
+**Released as `v18-8e821c729-r458`**, tip `11fddc5a73de083f57db8424fc98963200a742f4`, tree
+`c18eabd41b465b821d7d057cf36ad00505b185d4`, 18 official + 1 temporary default blocks (19 patches) and 2 optional
+(re-cut against the new tip).  `@Radu0120` reported and measured it (issue #434), so the register row is theirs
+(`CONTRIBUTORS.md`, `reported`).
+
+**What the issue was, after its own correction.**  The reporter's Windows HIP micro-bench attributed a ~40-70 us
+copy-engine handoff per small host<->device copy, and offered two knobs (`GGML_CUDA_ZC`, `GGML_SCHED_FASTXFER`).
+Measured here at r432, the transport half does not transfer (the same round trip is 28.8 us and a copy KERNEL is 4.1
+us worse), so the first pass shipped nothing and sent the regime to `wip/host-memory-unification/`.  Their follow-up
+comment then retracted the placement of their own arms (a launcher had re-sized `--n-cpu-moe`) and re-measured a win
+that **scales with the hosted layer count** (+4.0 % at 0, ~+6.5 % at 2, ~+11 % at 5).  That is the shape that made
+the scheduler worth re-reading, and it is where the defect was.
+
+**The defect.**  `ggml_backend_sched_prefetch_inputs` declines any next-split input that the CURRENT split produces
+(the copy must follow the work that fills it).  In a routed MoE with host-resident experts the CPU split's input IS
+the previous GPU split's output, so the prefetch declined exactly the case it exists for and every hosted layer's
+copy took `copy_input`'s synchronous fallback: `ggml_backend_synchronize(source)` + a blocking copy, per input.  A
+scratch-tree census read **16 source-device synchronizes and 16 blocking copies per decoded token** at `-ncmoe 8`
+(`prefetch=0`, `written=16` per graph) -- the reporter's "two D2H and one H2D per hosted layer" seen from the inside.
+
+**The fix (block `0000`).**  A second prefetch pass after the split's compute is ENQUEUED: the same
+`get_tensor_async` calls, stream-ordered behind that compute on the same stream, with the prefetch event recorded
+after it so the next split waits on one event for both passes.  It also takes the input loop's own
+`hv_tensor_requires_copy` rule (an input kept for the allocation's stability is not read) and it DECLINES a Meta
+backend -- `ggml_backend_meta_split_plan` aborts on `GGML_BACKEND_SPLIT_AXIS_UNKNOWN` for a VIEW of a just-computed
+tensor (`attn_post_norm-39 (reshaped)`), which is how the first cut broke `-sm tensor -ncmoe 8` and why `-sm tensor`
+is neutral in the shipped change.  `GGML_SCHED_PREFETCH_AFTER=0` is the pre-r458 arm, `GGML_SCHED_PREFETCH_LOG=1`
+the census.
+
+**Numbers** (`benchmarks/2026-12-08-sched-prefetch.md`, gfx1201, `llama-bench -n 2000`, 3 interleaved rounds):
+35B-A3B Q4_K_M, 1 device, `-ncmoe 8`, cache off -- **82.91 -> 92.20 t/s (+11.2 %)**; `-ncmoe 0` 113.4 / 113.4; the
+same shape with the expert cache ON 102.5 / 102.2 (inside the spread); qwen4exp Q8_0 2 devices `-sm tensor
+-ncmoe 8` +1.1 % on the build that could still defer there; `pp512` flat everywhere.  **A `-ncmoe` rate is only
+readable at a long generation**: at `-n 128` the same pair's spread can swallow the difference, which is why this
+entry quotes 2000.
+
+**Neutrality.**  One same-seed greedy text per shape pair (dense 4B 3-device `7e6229b260f6`, 35B-A3B `-sm layer`
+`-ncmoe 8` cache on/off `461ca8cd0e88`, qwen4exp `-sm tensor` and with `draft-mtp` `0c07985c4e22` at identical
+acceptance 12/20 / mean 2.20); `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `gate-host-pool.sh` 11/11 arms
+byte-identical; the new `gate-sched-prefetch.sh` PASS (its census 3122 after-compute inputs in a 192-token run, 0 on
+the kill switch, inert on the dense control and under `-sm tensor`); `validate-set.sh` green on a fresh tarball;
+`gate-optional-build.sh` PASS on tree `4e17a7278`; `check-shlib-symbols.sh`, `check-gen-docs.sh`,
+`check-windows-portability.sh`, `check-windows-paths.sh`, `check-credit.sh` green; the kernel journal clean.
+
+**Re-cut notes.**  The optional `0100` artifact patches `ggml-backend.cpp` in the region this change moves (the
+pipeline prologue split its `compute_splits` into `pipe_begin`/`compute_split`), so it was rebased onto the new
+default tree in two places -- its own `get_tensor_async` scheduling is the same deferred-prefetch idea for the pair
+path, and the two now coexist (its eager copies first, the deferred prefetch second) -- and its recorded tree moved
+to `0cdfa97c2`; `0101` applies unchanged (`d6c75dba0`), both-applied `4e17a7278`.  The record also carries the two
+corrections the campaign already owed issue #434: the reporter's arm-placement retraction (placement is a variable
+to pin and PRINT) and the fact that a qwen4 `-ncmoe 0` arm is not a zero-host-traffic arm.
+
 ## 261208.010 (r457 ops) -- tagged and pushed, CI green, the fork branch refreshed, the container tags published and verified, and issue #418 replied to and closed; `fingon` is out of disk space
 
 **Release ops, in order.**  The block amendment was made twice: the corrected comment (the measured node
