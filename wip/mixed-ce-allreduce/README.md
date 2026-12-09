@@ -4,6 +4,11 @@
 This file is the whole handover: a fresh session should be able to start at §9 without reading the issue thread.
 `TODO` **#456** is the handle. The design conversation, the RCCL evidence and the rejected alternatives are §2-§3.
 
+**Step 0 is DONE (2026-12-08, r461 tree):** the three measurements are in §7.4 with their numbers, the harness defect
+that made every earlier mixed arm on this box vacuous is recorded there, and §12 states what the container build owes.
+**Step 1 (the `mixedce` arm behind `mixed_ranks`, bf16 wire + census) is NOT started** — nothing in `ggml/` has been
+edited, and §9's step 1 is the next action.
+
 **The design in one sentence.** A new all-reduce arm, **`mixedce`**, reachable **only** when a split's devices come
 from more than one per-arch backend library: it keeps the copy-engine arm's *shape* (reduce-scatter, then all-gather,
 over bf16 staging) but **every per-rank kernel runs on that rank's own library through the public backend API**, and
@@ -178,6 +183,118 @@ On the r461 tree, on the mixed box, with the current butterfly serving the split
 2. **The conversion identity of §5.2.**
 3. **The existing homogeneous anchors**, so the "untouched" arm of §6 has a before-number on *this* tree.
 
+### 7.4 Results (measured 2026-12-08 on the r461 tree, `v18-8e821c729-r461`)
+
+**The harness state was itself a finding, and it matters for every earlier mixed-arm claim on this box.**
+`~/llama.cpp/build-dl` was **not** a `GGML_BACKEND_DL=ON` build: its cache read `GGML_BACKEND_DL:BOOL=OFF`, its
+`libggml-hip.so` exported neither `ggml_backend_init` nor `ggml_backend_score` (a versioned non-MODULE library, i.e.
+the pre-r401 shape), and `bin/libggml-hip-gfx1201.so` was a stale 05:58 copy while the tree had been re-cut at 17:10.
+So the loader never opened a *variant* at all -- it fell back to the plain library -- and a two-library process was
+unreachable: `HIP_VISIBLE_DEVICES=0,3` registered **one** device, and with only the iGPU visible it registered
+**none** (`load_backend` skips a library whose `ggml_backend_score()` is 0, silently). Reconfigured as the image
+builds it (`-DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON`) and rebuilt, the same tree gives a
+real two-registry box: `loaded 2 hip backend variant(s): libggml-hip-gfx1036.so, libggml-hip-gfx1201.so`, and
+`HIP_VISIBLE_DEVICES=0,3` lists `ROCm0` (R9700, gfx1201) + `ROCm1` (Radeon Graphics, gfx1036). The lesson is the one
+the r454 record already paid for, one layer deeper: a per-arch library pair must be built by ONE recipe from ONE
+tree, and "the build exists" is not "the build is a DL build".
+
+**Box.** 3x R9700 (gfx1201) + Ryzen iGPU (gfx1036); ROCm 10.2.0; quiet box (load ~0.4-1.7, browser closed for every
+number below). Model: Qwen3.8-27B-Q8_0, 64 layers, so a tensor-split forward pass issues **129 collectives** (2 per
+layer + the output) -- the number the transport cost multiplies.
+
+**(7.3) Homogeneous anchors, `-sm tensor`, `-t 8`, r1-R2:**
+
+| devices | pp2048 t/s | tg256 t/s | greedy text (prose prompt, n=64) |
+|---|---|---|---|
+| 2 (R9700 x2) | 2091.62 +- 25.81 | 36.19 +- 0.05 | `db556809f0e6` (96 chars) |
+| 3 (R9700 x3) | 2205.51 +- 15.84 | 42.80 +- 0.31 | `db556809f0e6` (96 chars) |
+
+(The 2- and 3-device hashes are identical on this prompt; that is a property of this arm, not a reference the mixed
+arm may be compared against -- §10.)
+
+**(7.1) Mixed split, the butterfly serving it.** The census says it once and correctly: `no comm domain: an
+integrated device (ROCm1) is not used as a collective rank ... the all-reduce uses the generic per-device path
+(correct, slow)`, then `ggml_backend_meta_context: no comm domain for this 2-device split`.
+
+| arm | pp | tg |
+|---|---|---|
+| mixed 2 dev (`-ts 1/1`, iGPU as rank 1) | pp2048 **34.38** | tg256 **2.49** |
+| mixed 3 dev (2x R9700 + iGPU, `-ts 1/1/1`) | pp2048 **46.90** | tg256 **3.44** |
+| mixed 2 dev, `-sm layer` (no collectives at all) | pp512 **1506.37** | tg64 **20.58** |
+| mixed 2 dev, `GGML_STAGE_META_REDIRECT=1` vs default (same shape) | 34.97 vs 34.99 | 2.49 vs 2.49 |
+
+`GGML_STAGE_META_REDIRECT` is **inert** for this path (it steers the scheduler's staging, not the Meta backend's
+all-reduce), so it is not an A/B for the comm -- recorded so nobody buys it as one again.
+
+**Text arms: the prompt/context trap, and the corrected anchors (2026-12-08, later session).** An earlier revision of
+this section published hashes from runs at `-c 4096` on **`prompts/prose-rdna-boosts.txt`, which is 5246 tokens**: every
+one of those runs had its prompt REFUSED (`request (5298 tokens) exceeds the available context size`), so the hash
+described a rejected prompt, not a prefill. The anchors here are on **`prompts/recall.txt` (551 tokens)** instead, at
+`-c 4096`, `-n 64`, `--seed 42 --temp 0`, no `-lv`:
+
+| arm | text |
+|---|---|
+| homogeneous 2 dev and 3 dev `-sm tensor` | 759 chars, `18f00253a900` |
+| mixed 2 dev, butterfly (`GGML_CUDA_AR_MIXED_CE=0`) | 759 chars, `18f00253a900` on a *good* start (see §7.5: this pair is not reproducible across starts) |
+| `mixedce` forced on 2x R9700 (`GGML_CUDA_AR_COMM_STREAM=1`) | 759 chars, `18f00253a900`, 4/4 starts |
+
+Two rules that follow: a shipped prompt's token count is in `prompts/README.md` and the context must exceed it (the
+prose prompt needs `-c >= 8192`); and on this box only the *homogeneous* shapes carry a text oracle (§7.5). The KLD arm
+of §5.1 stays the wire's oracle either way.
+
+**(7.1c) The per-collective decomposition.** `probe/arpair.cpp` (WIP tooling, this directory) times the three calls a
+2-rank butterfly is made of, at the model's own hidden size (5120 f32 per row): the staged cross-backend
+`tensor_copy`, one one-node `ADD` graph dispatched on the receiving rank, and a peer `hipMemcpyPeerAsync` under a
+comm-owned stream (what `mixedce` would use). `hipDeviceCanAccessPeer` reports 1 in both directions on this pair.
+
+Mixed pair, R9700 -> iGPU (the direction whose ADD lands on the weak device):
+
+| batch | bytes | staged copy | ADD dispatch | peer DMA | copy / DMA |
+|---|---|---|---|---|---|
+| 1 (decode) | 20 KB | 0.046 ms | 0.015 ms | 0.010 ms | **4.6x** |
+| 32 | 640 KB | 0.114 | 0.080 | 0.060 | 1.9x |
+| 512 | 10 MB | 1.118 | 1.024 | 0.806 | 1.4x |
+| 2048 (prefill) | 40 MB | 10.102 | 3.973 | 3.203 | **3.2x** |
+
+Mixed pair, iGPU -> R9700 (the ADD lands on the card): 20 KB copy 0.046 / ADD 0.031 / DMA 0.023 ms; 40 MB copy
+10.290 / ADD **0.493** / DMA **1.499** ms (copy is 6.9x the DMA, 94 % of the collective).
+
+Homogeneous pair (R9700 -> R9700), the control that says what the *in-library* copy hook already does:
+
+| batch | staged copy | ADD dispatch | peer DMA | copy / DMA |
+|---|---|---|---|---|
+| 1 | 0.033 | 0.032 | 0.032 | 1.03x |
+| 32 | 0.076 | 0.036 | 0.075 | 1.01x |
+| 512 | 0.752 | 0.157 | 0.740 | 1.02x |
+| 2048 | 2.924 (14.3 GB/s) | 0.451 | 2.959 (14.2 GB/s) | 0.99x |
+
+**What that says, and the win range it sets (before any porting).**
+
+* The transport dominates the collective: **82 %** of a 2-rank collective at prefill size and **60-75 %** at decode
+  size on this pair, and the mixed `tensor_copy` runs at **4.2 GB/s** against the **13-14 GB/s** a peer DMA reaches
+  (which is exactly what the homogeneous hook already gets -- so the staged path is a cross-*library* artefact, not a
+  PCIe limit).
+* `mixedce` replaces the copy term and keeps the per-rank ADD, so its ceiling on a collective is **2.5-3.0x** at
+  prefill sizes and **2.0-2.5x** at decode sizes on this pair, up to **4-6x** for the iGPU->card direction. That is the
+  range to state, and the fp32 wire arm is what must not eat it.
+* **End to end on this box the arm cannot grade itself**: 129 collectives x ~25 ms is ~3.2 s of a ~43 s pass
+  (pp2048 = 46.9 t/s), i.e. ~7 %, because the iGPU's compute dominates the step (the layer split on the same pair
+  reads pp512 1506 t/s / tg64 20.6 t/s). Expect **<= 10 %** here, and use the census -- not the rate -- as this
+  box's arm oracle (§6, `TODO` #455).
+* On the reporter's shape (three *similar* discrete cards, where compute is balanced) the comm is the dominant term,
+  which is what his r453 `91 / 17.82` against the pre-r401 `1493.51 / 31.00` shows. The honest promise there is
+  **2-4x of a comm-dominated gap**, never "back to 1493" -- his pre-r401 number came from a fat library whose copy
+  hook never left the library at all.
+
+**(7.2) The conversion identity: BIT-IDENTICAL, and by construction.** `probe/convcheck.cpp` converts 4 MiB of f32
+(1 048 576 elements, a pattern built to hit bf16 rounding ties) twice on the same device -- once through a real
+`GGML_OP_CPY` node and once by calling the exported `ggml_get_to_bf16_cuda(GGML_TYPE_F32)` that the CE arm stages
+with -- and compares the two 2 MiB bf16 buffers byte for byte: **0 differing bytes on gfx1201 and 0 on gfx1036**. The
+reason it must hold: both paths are `ggml_cuda_cast<nv_bfloat16>(float)` -> `__float2bfloat16` (`convert.cuh:41`),
+called from `cpy_scalar_contiguous<float, nv_bfloat16>` and from `convert_unary_cont_vec4<float, nv_bfloat16>`, so
+neither can round differently and no accumulation is involved. A mixed split therefore does **not** differ from the
+homogeneous CE arm because of the conversion, and the wire A/B of §5.1 stays readable.
+
 ## 8. Issue #453: the workaround and the fix
 
 **Told to the reporter (2026-12-08, comment on #453): try a source build with both architectures in one library and
@@ -190,17 +307,86 @@ library restores his ~1493 t/s, the pair image becomes a defensible stopgap for 
 **The fix is this campaign**, and the issue thread must be answered that way: `mixedce` on the current image, all 11
 per-arch libraries dynamic exactly as today, no compiled pairs, no RCCL in the mixed path.
 
+### 7.5 Step 1 as built (2026-12-08, later session): the arm is CORRECT, and three bugs it took to get there
+
+**State.** `mixedce` is implemented in `~/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu` behind `mixed_ranks` (bf16 wire,
+census, kill switch, latched fallback, a verify test hook). It is a **working-tree diff, not a commit** — the fork
+checkout's `rdna-boosts` branch must stay canonical — and a copy is saved beside this file as
+`step1-mixed-ce.diff` (469+/116-, one file). **Nothing is in `patches/`, nothing is applied to the fork, no block is
+cut.** The three bugs below are worth reading before touching the arm, because each one reported *success*.
+
+1. **A hand-wired one-node graph silently does nothing.** `gf->nodes[0] = node; gf->n_nodes = 1;` followed by
+   `ggml_backend_graph_compute_async()` returns `GGML_STATUS_SUCCESS` and performs **no work** in this backend. The arm
+   was staging zeros and the model emitted `3333…`; the tell was `GGML_CUDA_AR_MIXED_CE_VERIFY` reading `acc0 = 0`
+   while the input tensor read non-zero. The Meta backend gets away with the same pattern because its graphs come from
+   its own builder. **Always `ggml_build_forward_expand` + `ggml_backend_graph_compute`.**
+2. **`ggml_build_forward_expand` walks the CALLER's producer graph.** A `CPY` whose destination is the caller's tensor
+   (or whose source is) follows `MUL_MAT` and the whole subgraph into a one-node graph and dies on
+   `GGML_ASSERT(cgraph->n_nodes < cgraph->size)` (`ggml.c:8227`). Fix: **leaf aliases** — a tensor with the same
+   type/shape/pointer and `op = GGML_OP_NONE`, on both sides. This is a reusable rule for any arm that drives the
+   public backend API from inside a collective.
+3. **A rank whose slice was not computed must contribute ZERO.** The butterfly FILLs such a node with 0 and `ce`
+   memsets its staging; the first version staged the stale buffer instead. `GGML_TENSOR_FLAG_COMPUTE` is the test.
+
+**The verify hook** (`GGML_CUDA_AR_MIXED_CE_VERIFY=1`, a test hook, DIAGNOSTIC.md class) reports two numbers after
+phase 3: whether every rank holds the **same** bf16 bytes, and the worst **relative** error against the staged f32 sum.
+On this box it reads `ranks-identical 0, worst RELATIVE error 0.000e+00, over 2 ulps 0/5120` — the bf16 wire is
+*exact* here because the activations are already bf16-representable. (A first metric, an *absolute* worst diff, read
+`27.8` and was meaningless: bf16 rounds ~0.4 % **relative**, so an absolute number says nothing at magnitude 5000.)
+
+**A gate-shape finding that outranks the arm: the iGPU mixed pair's greedy text is NOT reproducible across process
+starts -- and that is true of the unmodified butterfly too.** Same command, same seed: 4 starts gave one text, then a
+run of starts split 759-char-coherent (`18f00253a900`) against 496-char-degenerate (`e5684cf23e3b`), with
+`ROCBLAS_USE_HIPBLASLT=0` pinned and unpinned. So the mixed pair's hash **cannot** be this campaign's oracle (`§6`, and
+the `TODO` #455 caveat it already carries).
+
+**The oracle that does work — and it proves the arm without the iGPU.** Force the arm on a HOMOGENEOUS pair, which is
+what `GGML_CUDA_AR_COMM_STREAM=1` now means (it used to force r454's RCCL mechanics; with that branch deleted the only
+mixed mechanics left are these): **4/4 starts read the reference text `18f00253a900`, identical to the plain
+homogeneous arm at 3/3.** That is bit-identical greedy text to the delivery's default, on a pair whose text *is*
+stable, so `mixedce`'s arithmetic and its bf16 wire are proven there. Gate step 4 should be written around this shape
+plus the mixed pair's census/rate, not around a mixed hash.
+
+**Corrected rates** (r461, 27B Q8_0, quiet box; the numbers in an earlier revision of §7.4 were taken on the buggy arm
+and are superseded):
+
+| arm | pp2048 | tg256 |
+|---|---|---|
+| `mixedce` forced, 2x R9700 (`GGML_CUDA_AR_COMM_STREAM=1`) | 1769.88 | **12.51** |
+| default, 2x R9700 | 2089.53 | 36.17 |
+| mixed 2 dev, `mixedce` | 34.51 | 2.41 |
+| mixed 2 dev, butterfly (`=0`) | 33.28 | 2.43 |
+| mixed 3 dev, `mixedce` | 47.17 | 2.80 |
+| mixed 3 dev, butterfly (`=0`) | 44.52 | 3.32 |
+
+**Two honest readings of that table.** (a) On the *mixed* pair the arm is neutral on 2 devices (+3.7 % pp, -0.8 % tg)
+and mixed on 3 (+6.0 % pp, **-15.7 % tg**) — consistent with §7.4's arithmetic: the collective is ~7 % of that step, so
+this box cannot show the win, and the 3-device decode loss is the arm's own overhead. (b) The **12.51 t/s** on the
+arm-9 shape is the **synchronous skeleton**, not the design's ceiling: every phase blocks (6 graph dispatches + 2
+DMAs per collective, each followed by a synchronise), which at 20 KB per decode collective is pure launch latency. The
+design's ordered, event-driven exchange (`ce`'s pattern: one stream per rank, events instead of device syncs) is
+**not written yet** — that is step 2/3 work, and until it lands the arm must **not** be enabled for any shape where
+the homogeneous arms are reachable.
+
 ## 9. The first session's steps
+
+**Status 2026-12-08: step 0 DONE (§7.4), step 1 IMPLEMENTED AND CORRECT BUT SLOW (§7.5), steps 2-6 OPEN.**
+`GGML_CUDA_AR_MIXED_CE` (kill switch, default ON) and `GGML_CUDA_AR_MIXED_CE_VERIFY` (test hook) exist in the code and
+are **not yet in `DIAGNOSTIC.md`** — owed with step 3, together with §46 and these three edits:
+`GGML_CUDA_AR_COMM_STREAM` now forces **mixedce** on a single-architecture split (its old meaning, r454's RCCL
+mechanics, is gone); `GGML_CUDA_AR_MIXED_ALL_SIZES` is **deleted** (it was an RCCL-mixed A/B); and the r454 census
+lines §46 documents (`mixed-architecture comm domain: ... RCCL ring`) are replaced by the copy-engine ones.
 
 | step | what | exit criteria |
 |---|---|---|
-| 0 | read §1-§3, then run §7's three measurements on the r461 tree | the numbers are in this file, and the arm's expected win is stated as a range |
-| 1 | the conversion-identity check and the arm's skeleton behind `mixed_ranks` with the census, running the **bf16 wire only** | a mixed split decodes through `mixedce`, the census names the ranks, the text is stable over 3 repeats, `=0` reproduces the butterfly |
-| 2 | the fp32 wire arm + the wire A/B on the mixed box and the homogeneous control | the KLD of `mixedce-bf16` vs `fp32` sits in the same class as `ce-bf16` vs `fp32`; the homogeneous anchors are unmoved |
-| 3 | remove r454's mixed RCCL branch and probe, and rewrite `DIAGNOSTIC.md` §46 | no mixed path can reach RCCL; the doc's census list matches what the code prints |
-| 4 | the gate arm in `gate-arch-variants.sh` (+ arm 8's decline becomes the `=0` arm) and the negative test on the pre-change binary | the gate FAILS on the pre-change binary and PASSES on the campaign tree, with the vactity lines |
-| 5 | `gate-host-pool.sh`, `gate-prefill-logits.sh --ab`, the coherence set, `check-shlib-symbols.sh` | the mixed change owes these because it edits the comm layer and the copy path's neighbours |
-| 6 | the promotion ask (block placement below) | the maintainer's decision, recorded |
+| 0 | read §1-§3, then run §7's three measurements on the r461 tree | **DONE** — the numbers are in §7.4, the win is stated as a range |
+| 1 | the arm behind `mixed_ranks` with the census, **bf16 wire only** | **DONE except the rate**: decodes through `mixedce`, the census names the ranks and the foreign ones, `=0` reproduces the butterfly (non-vacuous: 0 mixedce lines in the `=0` arm), arm-9 text == the reference 4/4 starts, verify hook clean. The `§6` "text stable over 3 repeats" criterion is **not satisfiable on the iGPU pair by either arm** (see §7.5) — graded on the arm-9 shape instead |
+| 1b | **make the exchange asynchronous** (streams + events, no per-phase device sync), then re-measure the arm-9 and mixed shapes | the arm-9 tg moves from 12.51 toward the default's 36.17, and the mixed pair stops losing decode at 3 devices; the reference text still `18f00253a900` 4/4 |
+| 2 | the fp32 wire arm (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32`) + the wire A/B | the KLD of bf16 vs fp32 sits in the `ce-bf16` vs `ce-fp32` class; the homogeneous anchors unmoved |
+| 3 | rewrite `DIAGNOSTIC.md` §46 (census list, the two new variables, the `_COMM_STREAM` meaning, `_MIXED_ALL_SIZES` gone) | the doc matches what the code prints |
+| 4 | the gate arm in `gate-arch-variants.sh`: arm 9 grades **`mixedce` on one architecture** (text `18f00253a900` + census), arm 8's mixed pair grades **census + no-fault + rate**, its `=0` arm is the butterfly; negative test on the pre-change binary | the gate FAILS on the pre-change binary (no `mixedce` census) and PASSES here |
+| 5 | `gate-host-pool.sh`, `gate-prefill-logits.sh --ab "GGML_CUDA_AR_MIXED_CE=0"`, the coherence set, `check-shlib-symbols.sh` on **both** RCCL configurations (§12.2) | green, with the homogeneous anchors unmoved |
+| 6 | cut the block | maintainer decided: **block `0016`**, r454's mixed branch deleted in the same change, no tombstones (§11) |
 
 ## 10. Traps
 
@@ -224,12 +410,101 @@ one stable text over N repeats, the census proving the arm ran, the kill switch 
 homogeneous arms and the coherence set unmoved, the gate negative-tested, and `DIAGNOSTIC.md` §46 rewritten with no
 RCCL mixed path left anywhere.
 
-**Promotion** is a **block decision and is the maintainer's**: by layer this is comm code (block `0002`), but r454
-found that `0002`'s rung no longer carries the code these hunks edit and a three-way apply there produced eight real
-conflicts, while the last-toucher route (`0016`) replayed with zero conflicts. Ask before cutting. Who pays the gate
-ladder (this campaign or the release that carries it) is part of the same decision.
+**Promotion — DECIDED by the maintainer (2026-12-08): block `0016`, and r454's mixed RCCL branch is RETIRED in the same
+change (deleted outright, no tombstones, no default-off intermediate).** By layer this is comm code (block `0002`), but
+`0002`'s rung no longer carries the code these hunks edit (a three-way apply there produced eight real conflicts),
+while the last toucher `0016` replays clean — and `ce`'s own host arm lives in `0001`-with-amendments for the same
+reason (a block is a layer, not a file set). Who pays the gate ladder (this campaign or the release that carries it) is
+still part of the same ask; only the placement and the retirement are decided.
+
+**Also recorded as facts, not claims:** block `0002` documents `ce`'s knobs and kernels but carries **zero**
+`comm_allreduce_ce` lines — the host arm is `0001`'s, amended by `0003`/`0007`/`0012`/`0014`. That is why "the comm
+layer is `0002`" and "the patch lands in `0016`" are both true.
 
 **Handles.** `TODO` #456 (this work; the handle was first named by `WORKLOG.md` 261207.029 and had no row until
 2026-12-08). Related and **separate**: `TODO` #455 (an iGPU second device faults in the split prefill on a gfx1100
 box — a model/kernel-shape fault, not the comm layer), `TODO` #457 (`--fit` hangs when its trial reaches an arch this
 ROCm has no kernel for).
+
+## 12. The image builder must not be left behind (read this before touching the build)
+
+The campaign's whole point is the **published image**, not a hand-built tree: the reporter runs an 11-arch image whose
+per-arch libraries are what make his split mixed (§1). So the container build is a consumer of this change, and four
+couplings have to be checked in the same change rather than "later":
+
+1. **`.devops/rdna-rocm.Dockerfile` builds one `libggml-hip-<arch>.so` per entry of
+   `ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'`**,
+   with `-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_NATIVE=OFF`, `-DGGML_HIP_RCCL=ON`, the five-pair
+   `FA_QUANTS_IMAGE`, and `-DCMAKE_HIP_FLAGS="-mcmodel=large -ftls-model=initial-exec"`; it then copies only
+   `libggml-hip-<arch>.so` + `libggml-hip-arch.so` into `/app/lib` (the plain `libggml-hip.so` is deliberately NOT
+   shipped). **`mixedce` adds host code inside `ggml-cuda.cu`/`ggml-backend-meta.cpp`, so no Dockerfile edit and no new
+   build rule is expected** — but the local test build must have the IMAGE's shape, or the arm is graded on a tree the
+   image never builds. That is exactly what went wrong at the start of this session (§7.4): the local DL build was
+   silently a non-DL build. Build both views the same way, from one tree.
+2. **`-DGGML_HIP_RCCL=OFF` must keep compiling and working** — it is the workaround build handed to the reporter (§8)
+   and the configuration of every consumer who removes RCCL. Deleting r454's mixed branch must not leave the new arm
+   depending on an RCCL symbol: **two builds are owed** (RCCL on and off) plus `scripts/check-shlib-symbols.sh` on each,
+   `MANIFESTS.md` gate 40's conditional-compilation rule. A symbol defined behind `GGML_USE_NCCL` and used outside it
+   links here and breaks the consumer build — the class that already shipped once (#353).
+3. **No new image argument is needed, and none may be added silently.** The two new variables (`GGML_CUDA_AR_MIXED_CE`,
+   `GGML_CUDA_AR_MIXED_CE_WIRE`) are runtime switches, so they belong in `DIAGNOSTIC.md` §46 and nowhere in the
+   Dockerfile — the image pins nothing for them (a build argument that lets one image differ from the next is exactly
+   what the `FA_QUANTS_IMAGE` comment refuses).
+4. **If the campaign ever proposes a published *pair* library (§3's fallback row), the arch list, the per-arch loop and
+   `scripts/gate-arch-variants.sh` (arms 6 and 8) are the gates** — a group library must carry its gfx tokens in the
+   file name for `ggml_backend_variant_serves()` to match, and the link ceiling (4-5 arches, `INVARIANTS.md` r401) is
+   what decides whether a pair is even shippable. §3 keeps this as the fallback, not the fix.
+
+**What to run when the campaign changes the build:** a local container smoke `scripts/build-containers.sh --arch
+  gfx1201` (no `--push`; the real images are built off-host by the worker from the release tag's own scripts,
+  `CONTAINERS.md`), `scripts/gate-arch-variants.sh` on the DL build, and `scripts/check-shlib-symbols.sh` on that
+  build's `bin/` for both RCCL configurations. A Dockerfile or `.devops/` change is a delivery-level edit: it owes
+  `WORKLOG.md` + `CONTAINERS.md` and, per `AGENTS.md`, the arch-list gate row — never a silent follow-up.
+
+## 13. Resume state (2026-12-08, end of the step-1 session)
+
+**What exists, and where.**
+
+| artefact | state |
+|---|---|
+| `~/llama.cpp`, branch `rdna-boosts` | at the canonical r461 tip `7da160b70` (tree `8a8e6e9d`), clean except the campaign diff. **Never commit the campaign work to this branch** — it is the fork's published branch. |
+| `~/llama.cpp` working-tree diff | `ggml/src/ggml-cuda/ggml-cuda.cu` only, 469+/116-. A copy is `step1-mixed-ce.diff` beside this file. |
+| this directory | `step1-mixed-ce.diff`, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names) |
+| builds | `build-dl` (gfx1201 DL) and `build-gfx1036` (iGPU variant lib) are both built from this tree and installed into `build-dl/bin` |
+| delivery repo | README + probes changed, **nothing in `patches/`, `release.json` untouched**, no gate owed (docs/WIP only) |
+
+**The one build command that must never be shortcut:**
+
+```bash
+wip/mixed-ce-allreduce/probe/install-variants.sh --build     # builds build-dl AND build-gfx1036, then installs
+```
+
+A mixed run's comm is hosted by the library that owns the **first** device, which on this box is the iGPU's
+(`gfx1036`). Rebuilding only `build-dl` therefore leaves the host of every mixed arm stale and grades the previous
+build — it happened twice in one session, and it is the same class as the r454 stale-library hour. The script refuses a
+library that is not a DL module (`ggml_backend_init` missing, which is what a `GGML_BACKEND_DL=OFF` reconfigure
+produces), and it never installs after a failed build.
+
+**The arms to run, in order** (`HIP_VISIBLE_DEVICES` pinned, `-fit off` on every mixed arm, no `-lv` for a text arm,
+`-lv 4` for a census arm):
+
+```bash
+M=/llm/models/Qwen3.8/27B/Q8_0/Qwen3.8-27B-Q8_0.gguf
+P=prompts/recall.txt          # 551 tokens: -c 4096 is enough (the prose prompt is 5246 and needs -c >= 8192)
+
+# 1. the ORACLE: mixedce forced on a homogeneous pair -- text must be 18f00253a900, 4/4 starts
+HIP_VISIBLE_DEVICES=0,1 GGML_CUDA_AR_COMM_STREAM=1 build-dl/bin/llama-cli -m $M -ngl 99 -sm tensor \
+  -c 4096 -n 64 --seed 42 --temp 0 -f $P --no-display-prompt --single-turn
+
+# 2. the arm exists and is correct: verify hook (ranks identical, worst RELATIVE error)
+HIP_VISIBLE_DEVICES=0,3 GGML_CUDA_AR_MIXED_CE_VERIFY=1 build-dl/bin/llama-cli -m $M -ngl 99 -sm tensor \
+  -ts 1/1 -fit off -c 512 -n 2 -p hi --no-display-prompt --single-turn -lv 4 | grep verify
+
+# 3. non-vacuity of the kill switch: 0 mixedce censuses under =0, >0 without it
+# 4. the mixed pair: census + no fault + rate -- its TEXT is not an oracle (§7.5)
+```
+
+**Next action, in one line:** make the exchange asynchronous (§9 step 1b) — `ce`'s pattern, one stream per rank and
+events instead of a device synchronise per phase — then re-measure the arm-9 shape (today 12.51 t/s tg256 against the
+default's 36.17) and the mixed shapes. Until that lands, the arm is correct but must not be enabled anywhere the
+homogeneous arms are reachable.
