@@ -3862,8 +3862,8 @@ eleven, against 433-570 MB for one per-arch library -- so it links where the fat
    against the previous build's libraries (which must exit 1 with the transport arms failing).  Rebuilding every
    build view for a new tree DESTROYS that control, so run the negative arm BEFORE the rebuild or keep one pre-change
    library beside it.  Also: a per-arch variant library and the module are each a thing that goes stale silently --
-   `wip/../probe/install-variants.sh` must run after EVERY rebuild of either view (`mixed-ar` graded a stale library
-   three times in this campaign, once by never rebuilding the module's own directory).
+   `archive/work/mixed-ce-allreduce/probe/install-variants.sh` must run after EVERY rebuild of either view (this
+   campaign graded a stale library three times, once by never rebuilding the module's own directory).
 
 Record: `WORKLOG.md` 261209.003; `benchmarks/` (the 9B module table); `gate-arch-variants.sh` arms 8-10;
 `patches/README.md` block `0016`; `DIAGNOSTIC.md` §46; `BUILDING.md`; `CONTAINERS.md`; `archive/work/mixed-ce-allreduce/`.
