@@ -1,13 +1,15 @@
 # wip/mixed-ce-allreduce — a mixed-architecture `-sm tensor` split served by a new `mixedce` all-reduce (`TODO` #456, OPEN)
 
-**Status (2026-12-08).** Design settled, **nothing implemented, nothing in `patches/`, nothing applied to the fork**.
-This file is the whole handover: a fresh session should be able to start at §9 without reading the issue thread.
-`TODO` **#456** is the handle. The design conversation, the RCCL evidence and the rejected alternatives are §2-§3.
+**Status (2026-12-08, end of the step-1b session).** Implemented as a **working-tree diff in `~/llama.cpp`**;
+**nothing in `patches/`, nothing applied to the fork, no block cut**.  This file is the whole handover: a fresh session
+should be able to start at §9 without reading the issue thread.  `TODO` **#456** is the handle.  The design
+conversation, the RCCL evidence and the rejected alternatives are §2-§3.
 
-**Step 0 is DONE (2026-12-08, r461 tree):** the three measurements are in §7.4 with their numbers, the harness defect
-that made every earlier mixed arm on this box vacuous is recorded there, and §12 states what the container build owes.
-**Step 1 (the `mixedce` arm behind `mixed_ranks`, bf16 wire + census) is NOT started** — nothing in `ggml/` has been
-edited, and §9's step 1 is the next action.
+**Step 0 is DONE** (§7.4). **Step 1 is DONE** (§7.5): the arm is correct on its oracle shape. **Step 1b (the
+asynchronous exchange) is DONE** (§7.6): the arm-9 shape reads **25.29 t/s** tg256 against step 1's 12.51 (**2.02x**)
+and the mixed pair is at parity or better on both axes, but the arm is **restricted to 2 ranks** — the 3+ rank form
+fails its own verify hook and now declines to the butterfly (§7.6, finding 5). Steps **1c** (that form) and 2-6 are
+open (§9).
 
 **The design in one sentence.** A new all-reduce arm, **`mixedce`**, reachable **only** when a split's devices come
 from more than one per-arch backend library: it keeps the copy-engine arm's *shape* (reduce-scatter, then all-gather,
@@ -368,22 +370,118 @@ design's ordered, event-driven exchange (`ce`'s pattern: one stream per rank, ev
 **not written yet** — that is step 2/3 work, and until it lands the arm must **not** be enabled for any shape where
 the homogeneous arms are reachable.
 
+### 7.6 Step 1b as built (2026-12-08, second session): the exchange is ASYNCHRONOUS, and five things it took
+
+**State.** Still a **working-tree diff, not a commit**; a copy is `step1b-mixed-ce-async.diff` beside this file
+(847+/116-, one file). It **supersedes** `step1-mixed-ce.diff`, which stays as step 1's record. Nothing in `patches/`.
+What changed against step 1:
+
+1. **The exchange is event-ordered, not synchronised.** `ce`'s pattern: every per-rank step is *stamped* (an event
+   recorded on the stream it ran on) and every dependent step *waits* on that stamp. There is no per-phase device
+   synchronise and no blocking graph dispatch any more.
+2. **A foreign rank is ordered through the PUBLIC `ggml_backend_event_*` interface.** `ggml_backend_event_record()`
+   records on that rank's own compute stream (which this library cannot address) and the raw `cudaEvent_t` behind the
+   handle is what a comm stream waits on; `ggml_backend_event_wait()` makes a foreign stream wait on a comm stream's
+   event. That is what removed the last host synchronises from the mixed path.
+3. **ONE scratch context, reused** (`ggml_reset` per call) with `ggml_new_graph_custom(ctx, 8, ...)` graphs, instead of
+   a fresh `ggml_init`/`ggml_free` and 8192-slot graphs per collective.
+4. **The 2-rank form is `ce`'s single exchange** (each rank ships its whole staged partial; `GGML_CUDA_AR_CE_SINGLE`'s
+   shape, r272/PR #304): one hop, `recv` receives it, one fused add-to-f32 kernel sums and converts.
+5. **A rank this library owns runs a NATIVE kernel, not a graph.** A one-node `graph_compute` measured ~20 us of host
+   time here against ~2 us for a launch; measured host time per collective fell **142 us -> 38 us**. (This did *not*
+   move the rate on its own — see finding 4 — but it is what lets the arm be as cheap as `ce` once the GPU-side
+   shape is right, and it is what a decode-shaped pass needs at 129 collectives per token.)
+
+**Numbers (r461 tree, 27B Q8_0, quiet box, `llama-bench -p 2048 -n 256`, this box's 2x R9700).**
+
+| arm | pp2048 | tg256 |
+|---|---|---|
+| step 1 (synchronous), mixedce forced on 2x R9700 | 1769.88 | 12.51 |
+| **step 1b (asynchronous), mixedce forced on 2x R9700** | **1990.54** | **25.29** |
+| default 2x R9700 (`auto` = the ce *chain*) | 2065.04 | 36.11 |
+| `GGML_CUDA_ALLREDUCE=ce` (same chain, pinned) | 2068.40 | 36.15 |
+| `GGML_CUDA_ALLREDUCE=internal` (pinned) | 1620.16 | 36.11 |
+
+Mixed shapes (`-ts`, `llama-bench`, same box):
+
+| arm | pp2048 | tg256 |
+|---|---|---|
+| mixed 2 dev, **mixedce** | **35.03** | **2.54** |
+| mixed 2 dev, butterfly (`GGML_CUDA_AR_MIXED_CE=0`) | 34.58 | 2.51 |
+| mixed 3 dev, arm reaches it | 46.83 | 3.49 |
+| mixed 3 dev, butterfly | 46.93 | 3.44 |
+
+The 3-device rows are **the butterfly in both arms**: mixedce declines a 3+ rank exchange (finding 5), so `on` and
+`off` must read the same, and they do (within run-to-run noise) — the non-vacuity check for the decline.
+
+**The oracle still holds.** `mixedce` forced on a homogeneous pair reads the reference greedy text
+**`18f00253a900`, 4/4 starts**, and the plain homogeneous 2- and 3-device arms (no force) read the same, so the arm's
+arithmetic and its bf16 wire are unchanged by 1b. (The mixed pair's own text is still NOT an oracle: this session read
+`e5684cf23e3b`, the degenerate text §7.5 already records for the *unmodified* butterfly on this box.) `-sm layer` on
+the same mixed pair still runs (881 t/s prefill / 20.6 t/s decode), `check-gpu-faults.sh` is clean on both a mixed and
+an arm-9 log, and `GGML_CUDA_AR_MIXED_CE=0` restores the butterfly with zero mixedce census lines.
+
+**The four findings, each of which cost a rebuild cycle and each of which reported success:**
+
+1. **A whole-tensor in-place sum races the peer's own send.** The 2-rank form summed `acc[i] + recv[i]` *into*
+   `acc[i]`, while the peer's send was still READING `acc[i]` (it waits on this rank's stage, so it is in flight).
+   `ranks-identical` looked fine and **one start in eight** produced a different text. The chunked form is immune by
+   construction — a rank sums the chunk it *keeps*, never the chunk it sends — which is why step 1 never saw it. Fix:
+   the sum lands in `recv[i]`, which nobody else reads.
+2. **A wait must be on the handle the record side actually used.** With public events for foreign ranks, `wait_kern()`
+   preferred this context's own raw event (created for every rank, but only *recorded* for the ranks it owns), so a
+   foreign rank's wait was on a never-recorded handle: **no ordering at all, and no error**. The verify hook caught it
+   (`worst relative error 1.7`, ranks even disagreeing). The precedence is now "the rank's public handle when it has
+   one".
+3. **The copy's stream matters, and the measurement chose the non-obvious one.** `ce` enqueues the peer copy on the
+   SOURCE's stream (where the stage just ran, so no event is needed before it). Copied here, it measured **23.26 t/s**
+   tg256 and pp 1690.77 — *worse* than the destination-stream form (**25.29 / 1990.54**), which needs one cross-device
+   wait instead. The destination stream stays, and this note is why nobody should "simplify" it back to `ce`'s shape.
+4. **On this shape the default's 36 t/s is NOT a DMA arm's number.** `GGML_CUDA_ALLREDUCE=ce` is a *chain*: the
+   internal fused pipeline for latency-bound small tensors, the copy engine for large ones (`comm_init_ce_chain`). Its
+   decode 36.15 is the internal pipeline's — a single fused kernel, which no cross-library arm can be. Pinning
+   `internal` alone reads the same 36.11, which is the proof. So the honest ceiling for a per-rank-DMA arm at decode
+   size on this box is *not* 36, and `mixedce`'s 25.29 is ~70 % of a number it cannot reach. What it *can* be measured
+   against is the prefill side, where both are DMA arms: 1990.54 vs 2068.40, i.e. **-3.8 %** for a shape that must do
+   the same traffic through the public API on one of the two ranks.
+5. **The 3+ rank form is BROKEN and now declines.** The general reduce-scatter + all-gather path fails the verify hook
+   on this box: a 3-rank exchange reads **3414 of 10240 elements differing between ranks** (they must be identical) and
+   a 30x worst relative error. An earlier reading of that shape (tg 3.60 against the butterfly's 3.44) was therefore
+   *wrong arithmetic that happened to be fast* — do not look for it, it is gone. `mixedce` now latches a decline for
+   n != 2 in the same INFO line class as its other declines, so the butterfly serves 3+ ranks (correct, and the
+   pre-campaign behaviour). **This is step 1c below: the general form needs its own validation, and until it has it the
+   arm must not serve it.** The leading suspects, in order: the chunk-map/`rcv_chunk` pairing as the rank count grows,
+   the `mark_xfer`/`wait_xfer` per-round stamping (a round's *received* chunk must be visible to that rank before its
+   add, and the next round's send of the *reduced* chunk must follow the add), and a foreign rank's public event being
+   recorded on a stream that is not the one the copy landed in.
+
+**The verify hook itself needed fixing, and is still not trusted.** It read `acc` as "the result", which step 1b's
+2-rank form no longer writes (the sum lands in `recv`), so it reported a fault on a correct arm; it now snapshots the
+*inputs* before the stage and reads the caller's tensors after. Its **first** call is clean on the arm-9 and mixed
+2-device shapes (`ranks-identical 0` differing elements, worst relative error 6.3e-03 with 0 of 10240 over 2 bf16
+ulps on the mixed pair), but a **later** call in the same run disagrees with its own reference, which no ordering
+story in the arm explains yet. Until that is understood the hook is a diagnostic, **not** an oracle: the oracle stays
+the homogeneous-pair text (§7.5), and the KLD arm of §5.1 (step 2) is owed for the wire.
+
 ## 9. The first session's steps
 
-**Status 2026-12-08: step 0 DONE (§7.4), step 1 IMPLEMENTED AND CORRECT BUT SLOW (§7.5), steps 2-6 OPEN.**
-`GGML_CUDA_AR_MIXED_CE` (kill switch, default ON) and `GGML_CUDA_AR_MIXED_CE_VERIFY` (test hook) exist in the code and
-are **not yet in `DIAGNOSTIC.md`** — owed with step 3, together with §46 and these three edits:
-`GGML_CUDA_AR_COMM_STREAM` now forces **mixedce** on a single-architecture split (its old meaning, r454's RCCL
-mechanics, is gone); `GGML_CUDA_AR_MIXED_ALL_SIZES` is **deleted** (it was an RCCL-mixed A/B); and the r454 census
-lines §46 documents (`mixed-architecture comm domain: ... RCCL ring`) are replaced by the copy-engine ones.
+**Status 2026-12-08 (second session): step 0 DONE (§7.4), step 1 DONE (§7.5), step 1b DONE WITH A 2-RANK LIMIT
+(§7.6), steps 1c and 2-6 OPEN.** `GGML_CUDA_AR_MIXED_CE` (kill switch, default ON) and
+`GGML_CUDA_AR_MIXED_CE_VERIFY` (test hook) exist in the code and are **not yet in `DIAGNOSTIC.md`** — owed with step
+3, together with §46 and these three edits: `GGML_CUDA_AR_COMM_STREAM` now forces **mixedce** on a
+single-architecture split (its old meaning, r454's RCCL mechanics, is gone); `GGML_CUDA_AR_MIXED_ALL_SIZES` is
+**deleted** (it was an RCCL-mixed A/B); and the r454 census lines §46 documents (`mixed-architecture comm domain: ...
+RCCL ring`) are replaced by the copy-engine ones, whose current text names the form, the event-ordered rank count and
+the per-call host cost is gone (it was a temporary instrument).
 
 | step | what | exit criteria |
 |---|---|---|
 | 0 | read §1-§3, then run §7's three measurements on the r461 tree | **DONE** — the numbers are in §7.4, the win is stated as a range |
-| 1 | the arm behind `mixed_ranks` with the census, **bf16 wire only** | **DONE except the rate**: decodes through `mixedce`, the census names the ranks and the foreign ones, `=0` reproduces the butterfly (non-vacuous: 0 mixedce lines in the `=0` arm), arm-9 text == the reference 4/4 starts, verify hook clean. The `§6` "text stable over 3 repeats" criterion is **not satisfiable on the iGPU pair by either arm** (see §7.5) — graded on the arm-9 shape instead |
-| 1b | **make the exchange asynchronous** (streams + events, no per-phase device sync), then re-measure the arm-9 and mixed shapes | the arm-9 tg moves from 12.51 toward the default's 36.17, and the mixed pair stops losing decode at 3 devices; the reference text still `18f00253a900` 4/4 |
+| 1 | the arm behind `mixed_ranks` with the census, **bf16 wire only** | **DONE except the rate**: decodes through `mixedce`, the census names the ranks and the foreign ones, `=0` reproduces the butterfly (non-vacuous: 0 mixedce lines in the `=0` arm), arm-9 text == the reference 4/4 starts. The `§6` "text stable over 3 repeats" criterion is **not satisfiable on the iGPU pair by either arm** (see §7.5) — graded on the arm-9 shape instead |
+| 1b | **make the exchange asynchronous** (streams + events, no per-phase device sync), then re-measure the arm-9 and mixed shapes | **DONE for 2 ranks**: arm-9 tg 12.51 -> **25.29** (pp 1769.88 -> 1990.54), the reference text still `18f00253a900` 4/4, the mixed 2-device pair at **35.03 / 2.54** against the butterfly's 34.58 / 2.51. The 3-device half of the criterion is met by **declining** (finding 5): a 3+ rank exchange is unvalidated and wrong, so the butterfly serves it and `on` == `off` there. §7.6 |
+| 1c | **fix the 3+ rank form** (reduce-scatter + all-gather): the verify hook shows ranks that disagree (3414/10240 elements) on a 3-rank mixed exchange, so the arm declines n != 2 | a 3-rank exchange reads `ranks-identical 0` on the verify hook, then the 3-device mixed rates are re-taken (the earlier 3.60 tg was wrong arithmetic) |
 | 2 | the fp32 wire arm (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32`) + the wire A/B | the KLD of bf16 vs fp32 sits in the `ce-bf16` vs `ce-fp32` class; the homogeneous anchors unmoved |
-| 3 | rewrite `DIAGNOSTIC.md` §46 (census list, the two new variables, the `_COMM_STREAM` meaning, `_MIXED_ALL_SIZES` gone) | the doc matches what the code prints |
+| 3 | rewrite `DIAGNOSTIC.md` §46 (census list, the two new variables, the `_COMM_STREAM` meaning, `_MIXED_ALL_SIZES` gone) | the doc matches what the code prints; the verify hook's own 2-call disagreement (§7.6) is either fixed or documented as a known-bad diagnostic |
 | 4 | the gate arm in `gate-arch-variants.sh`: arm 9 grades **`mixedce` on one architecture** (text `18f00253a900` + census), arm 8's mixed pair grades **census + no-fault + rate**, its `=0` arm is the butterfly; negative test on the pre-change binary | the gate FAILS on the pre-change binary (no `mixedce` census) and PASSES here |
 | 5 | `gate-host-pool.sh`, `gate-prefill-logits.sh --ab "GGML_CUDA_AR_MIXED_CE=0"`, the coherence set, `check-shlib-symbols.sh` on **both** RCCL configurations (§12.2) | green, with the homogeneous anchors unmoved |
 | 6 | cut the block | maintainer decided: **block `0016`**, r454's mixed branch deleted in the same change, no tombstones (§11) |
@@ -401,6 +499,19 @@ lines §46 documents (`mixed-architecture comm domain: ... RCCL ring`) are repla
   rewrite the generic path.
 * **A mixed split's arithmetic is not bit-identical to a single-architecture one** by construction (that is already
   recorded in the r454 reply). Do not chase a single-device hash.
+* **Never sum IN PLACE into a buffer a peer's send is still reading.** The 2-rank form summed `acc[i] + recv[i]` into
+  `acc[i]` while the peer's copy of `acc[i]` was in flight: one start in eight differed and nothing errored. Sum into
+  the *receive* region (§7.6, finding 1).
+* **A wait must name the handle the record side recorded.** A raw `cudaEvent_t` and a public
+  `ggml_backend_event_t` are different handles for the same kind of thing; waiting on the wrong one is a silent
+  no-op, not an error (§7.6, finding 2).
+* **`ce`'s arrangement is not automatically the faster one.** The peer copy on the destination's stream measured 8 %
+  *better* than on the source's here (§7.6, finding 3). Measure the arrangement; do not port one by symmetry.
+* **`GGML_CUDA_ALLREDUCE=ce` is a CHAIN, not an arm.** Its decode number is the internal fused pipeline's; only its
+  prefill number is the copy engine's. Comparing a per-rank-DMA arm's decode against it is comparing a DMA arm
+  against a single fused kernel (§7.6, finding 4).
+* **A 3+ rank exchange is unvalidated and must not be served** (§7.6, finding 5). The verify hook is what says so;
+  a fast rate on a broken exchange is worse than the butterfly.
 
 ## 11. Definition of done, and promotion
 
@@ -461,17 +572,25 @@ couplings have to be checked in the same change rather than "later":
   build's `bin/` for both RCCL configurations. A Dockerfile or `.devops/` change is a delivery-level edit: it owes
   `WORKLOG.md` + `CONTAINERS.md` and, per `AGENTS.md`, the arch-list gate row — never a silent follow-up.
 
-## 13. Resume state (2026-12-08, end of the step-1 session)
+## 13. Resume state (2026-12-08, end of the step-1b session)
 
 **What exists, and where.**
 
 | artefact | state |
 |---|---|
 | `~/llama.cpp`, branch `rdna-boosts` | at the canonical r461 tip `7da160b70` (tree `8a8e6e9d`), clean except the campaign diff. **Never commit the campaign work to this branch** — it is the fork's published branch. |
-| `~/llama.cpp` working-tree diff | `ggml/src/ggml-cuda/ggml-cuda.cu` only, 469+/116-. A copy is `step1-mixed-ce.diff` beside this file. |
-| this directory | `step1-mixed-ce.diff`, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names) |
+| `~/llama.cpp` working-tree diff | `ggml/src/ggml-cuda/ggml-cuda.cu` only, **847+/116-**. Copies beside this file: **`step1b-mixed-ce-async.diff` (current)** and `step1-mixed-ce.diff` (step 1, superseded). |
+| this directory | the two diffs, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names) |
 | builds | `build-dl` (gfx1201 DL) and `build-gfx1036` (iGPU variant lib) are both built from this tree and installed into `build-dl/bin` |
 | delivery repo | README + probes changed, **nothing in `patches/`, `release.json` untouched**, no gate owed (docs/WIP only) |
+
+**What the arm does today, in one paragraph.** `mixedce` serves a **2-rank** mixed `-sm tensor` split (and, forced by
+`GGML_CUDA_AR_COMM_STREAM=1`, a 2-rank homogeneous one — the oracle shape). The exchange is `ce`'s single
+hop: stage f32->bf16 on each rank, one peer DMA, one fused add-to-f32 per rank, all event-ordered, nothing
+synchronised per phase. A rank this library owns gets its own kernels; a foreign rank gets a one-node graph through
+its public backend API and is ordered through the public `ggml_backend_event_*` interface. It **declines (latches)
+for 3 or more ranks** until step 1c fixes that form, and `GGML_CUDA_AR_MIXED_CE=0` restores the butterfly.
+
 
 **The one build command that must never be shortcut:**
 
@@ -496,15 +615,20 @@ P=prompts/recall.txt          # 551 tokens: -c 4096 is enough (the prose prompt 
 HIP_VISIBLE_DEVICES=0,1 GGML_CUDA_AR_COMM_STREAM=1 build-dl/bin/llama-cli -m $M -ngl 99 -sm tensor \
   -c 4096 -n 64 --seed 42 --temp 0 -f $P --no-display-prompt --single-turn
 
-# 2. the arm exists and is correct: verify hook (ranks identical, worst RELATIVE error)
+# 2. the arm exists and is correct: verify hook (ranks identical, worst RELATIVE error).  First call only:
+#    see sec 7.6 -- a later call in the same run is not trusted yet.
 HIP_VISIBLE_DEVICES=0,3 GGML_CUDA_AR_MIXED_CE_VERIFY=1 build-dl/bin/llama-cli -m $M -ngl 99 -sm tensor \
   -ts 1/1 -fit off -c 512 -n 2 -p hi --no-display-prompt --single-turn -lv 4 | grep verify
 
 # 3. non-vacuity of the kill switch: 0 mixedce censuses under =0, >0 without it
 # 4. the mixed pair: census + no fault + rate -- its TEXT is not an oracle (§7.5)
+# 5. the rates: the arm-9 shape (~1990 pp / ~25.3 tg) and the mixed 2-device pair (~35 / ~2.5, against the
+#    butterfly's ~34.6 / ~2.5); 3+ ranks must read the SAME with and without the arm (it declines)
+#    HIP_VISIBLE_DEVICES=0,1 GGML_CUDA_AR_COMM_STREAM=1 build-dl/bin/llama-bench -m $M -ngl 99 -sm tensor -p 2048 -n 256 -r 1
 ```
 
-**Next action, in one line:** make the exchange asynchronous (§9 step 1b) — `ce`'s pattern, one stream per rank and
-events instead of a device synchronise per phase — then re-measure the arm-9 shape (today 12.51 t/s tg256 against the
-default's 36.17) and the mixed shapes. Until that lands, the arm is correct but must not be enabled anywhere the
-homogeneous arms are reachable.
+**Next action, in one line:** fix the 3+ rank form (§9 step 1c) — the general reduce-scatter/all-gather path fails its
+verify hook with ranks that disagree (3414/10240 elements on a 3-rank mixed exchange), so the arm declines above 2
+ranks today and the butterfly serves those splits. The leading suspects are in §7.6, finding 5. Do not re-take the
+3-device mixed rates until that hook reads `ranks-identical 0`: the 3.60 tg that a broken build showed must not be
+quoted. Then step 2 (the fp32 wire arm and the wire KLD A/B).
