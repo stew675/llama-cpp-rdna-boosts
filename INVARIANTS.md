@@ -3560,7 +3560,7 @@ survives from this entry is the part that was learned rather than built: a forei
 properties only, the PCI-bus-id-to-runtime-ordinal map, and "a bracket costs 25 % of decode" (r463 item 4).
 
 Record: `WORKLOG.md` 261208.001/002; `gate-arch-variants.sh` arms 8-10; `patches/README.md` block `0001`;
-`DIAGNOSTIC.md` §46; `TODO` #455 (the iGPU split fault), #457 (the `--fit` hang on an unsupported-arch device).
+`DIAGNOSTIC.md` §46; `TODO` #455 (the iGPU split fault); `TODO` #457 (RETIRED at r463: a `--fit` hang with a device listed whose architecture the ROCm install has no kernel for -- a misconfiguration, see `BUILDING.md`).
 
 
 ## r455 (2026-12-08, issue #433 follow-up, release r455, `WORKLOG.md` 261208.003) — a quant TYPE is a fusion ADMISSION key: a bit-identical fusion can be unreachable at the type a stock quant writes, so the quantizer's keep-at-Q8_0 floor is a QUALITY decision

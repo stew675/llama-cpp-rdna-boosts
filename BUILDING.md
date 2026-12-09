@@ -147,6 +147,12 @@ HIP_VISIBLE_DEVICES=0,1 ./build/bin/llama-cli -m MODEL -ngl 99 -sm tensor -ts 1/
 **Pin `HIP_VISIBLE_DEVICES` on every multi-card run.**  An integrated GPU beside your cards is enumerated as a
 device.  A split that enumerates every device then reaches one this build cannot serve.
 
+**Do not list a device whose architecture the ROCm install has no kernel for.**  `--fit` (on by default) sizes the
+placement by building a trial context, and that trial runs on every device you listed.  A device the install cannot
+serve makes the trial fail with `invalid device function`.  Name only the devices the install covers, keep them first
+in `-dev`, or pass `-fit off`.  That is a host configuration, not a delivery defect: on a box whose ROCm covers both
+of its devices the same command line is clean (`TODO` #457 was retired for this reason).
+
 **A mixed pair's greedy text is not an oracle.**  It is not reproducible across process starts.  Judge a mixed run
 by its census line, its rate, and the prefill-logit KLD (`scripts/gate-prefill-logits.sh`).  Judge a homogeneous run
 by same-seed greedy text, which is the delivery's coherence contract.

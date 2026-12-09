@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.003 (r463, `TODO` #457 RETIRED) -- the `--fit` hang is a host misconfiguration, not a delivery defect: a device listed whose architecture the ROCm install has no kernel for
+
+**What the item was.**  `TODO` #457 recorded that `--fit` (default on) hangs on a mixed-architecture box whose `-dev`
+list puts an architecture the ROCm install has no kernel for first: `common_fit_params` builds its trial context, the
+device it tries fails with `[FATAL ERROR]: HIP failure: 'invalid device function'`, and the process spins in a kernel
+instead of reaching model load.  Reproduced on 2026-12-08 on this box with `-dev ROCm3,ROCm0` (the `gfx1036` iGPU
+first) on the 4B Q8_0, while `-dev ROCm0,ROCm3` and `-fit off` were both clean.
+
+**Why it is retired rather than fixed.**  The maintainer's ruling (2026-12-09): this is a misconfiguration of the box,
+not a property of the delivery.  The trial has to run on the devices the user named, and the delivery cannot invent a
+kernel for an architecture the installed ROCm does not ship.  Naming only the devices the install covers fixes it, and
+so does `-fit off`.  The operational fact stays where a user reads it: `BUILDING.md`, *Verify the build*, now says not
+to list an uncovered device and gives both ways out.
+
+**The negative reproduction, measured on `fingon` at r463** (the release tree rebuilt there, tip `1de847b36`, tree
+`a5518b84`): that box's ROCm 10.2 install covers BOTH of its devices (`gfx1100` 7900 XTX and `gfx1036` Raphael iGPU).
+`--fit` is on by default there, the trial is confirmed engaged at `-lv 4` (`common_fit_a: fitting params to device
+memory ...`, then per-device projections for `ROCm1 gfx1036` and `ROCm0 gfx1100`), and every order is clean: iGPU first
+with `--fit` on (rc 0), iGPU first with `-fit off` (rc 0), dGPU first with `--fit` on (rc 0).  A box whose install
+covers its devices therefore cannot reproduce it, which is what "misconfiguration" means here.
+
+**What this does not change.**  `--fit` still builds a trial context, and a device the install cannot serve still fails
+that trial loudly.  A user who sees `invalid device function` there should read the `-dev` list first, not the
+delivery.  No patch artefact changed; `scripts/validate-set.sh` is not owed.
+
 ## 261209.002 (r463, issue #453; `TODO` #456 RETIRED) -- a mixed-architecture `-sm tensor` split is served by a cross-architecture collective module, r454's mixed RCCL branch is deleted, and the module is portable to Windows
 
 **What shipped.**  Block `0016` gains a cross-architecture collective module: `ggml/src/ggml-hip/multi-ar.cu` (the
