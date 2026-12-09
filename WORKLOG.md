@@ -96,7 +96,22 @@ both apply strictly.
 **The contributor's campaign is closed, not parked.**  `wip/pr457-followup-458-459-r456/` arrived as PR #458 (merged
 on GitHub, so the commits are theirs), all three patches are taken, and the directory moved whole to
 [`../archive/work/pr457-followup-458-459-r456/`](../archive/work/pr457-followup-458-459-r456/README.md) with its PR
-banner.  `TODO` #458 and #459 are closed (their rows and sections are gone from `TODO.md`; those numbers stay retired).
+banner.  `TODO` #458 and #459 are closed (their rows and sections are gone from `TODO.md`; those numbers stay retired),
+and the basis of each closure is stated here rather than assumed:
+
+* **#459's closure condition** was "the op case exists and the prefill arm reads 0.000000 with the pool ON".  Both were
+  re-measured on this box: `INDEXER_FILL`'s `vs_chain` cases at `err = 0` on ROCm and on the CPU reference, and
+  `LLAMA_QSA_PREFILL_POOL=1` reading `-0.000000 / 100.000 %` (f16) and `0.000000 / 100.000 %` (q8_0) against `=0` at
+  the point above.  Closed on our own numbers.
+* **#458's closure condition** was "a packed `Q8_0` case and a confident in-domain point, then a family-switch arm
+  passes there".  The two op-matrix items are OURS and green (`-o FLASH_ATTN_QSA` 33/33 with the packed `Q8_0` GQA-12
+  and GQA-8 cases, 25/25 with `GGML_CUDA_QSA3=0`).  The confident in-domain point is the CONTRIBUTOR's measurement,
+  not re-run here: `prompts/kld-corpus-35b-in-domain.txt`, ctx 8192, Qwen4-35B-A3B, `GGML_CUDA_QSA3=1` reading mean
+  KLD 0.005306 / 98.046 % against a same-kernel `-ub 256` control of 0.005503 / 97.937 % (f16), and 0.005170 /
+  97.967 % against 0.005511 / 98.034 % (q8_0), i.e. the switch no worse than the control at a point whose base PPL is
+  1.54 rather than 5.93.  It is recorded in the archived campaign's `README.md` and it is what closes the item, but it
+  is a reported number: if the family switch is ever revisited, re-run it here (`gate-prefill-logits.sh --family-switch
+  --ctx 8192 --chunks 10 --ab "GGML_CUDA_QSA3=0"` at the in-domain corpus) instead of citing it.
 `INVARIANTS.md` r462 carries the three rules: a non-NCCL build is part of what the set must compile, a kernel that
 re-implements a `#pragma clang fp contract(off)` region must carry the pragma, and an oracle for a pack kernel has to
 be handed the layout the model hands it.
