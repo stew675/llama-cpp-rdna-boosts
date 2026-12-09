@@ -104,6 +104,15 @@ form verdict.  `INVARIANTS.md` r461, `DIAGNOSTIC.md` §3 (kill-switch class; the
 points at it, `AGENTS.md`'s gate map/table, `MANIFESTS.md` gate 61, `scripts/README.md`, `patches/README.md` block
 `0012`.
 
+**Release operations.**  Tag `v18-8e821c729-r461` on this commit and pushed; both workflows green (`Validate delivery
+set` on `main` and on the tag, `Release patch set` publishing `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`
+and `SHA256SUMS`).  `scripts/fork-refresh.sh` re-cut the personal fork's `rdna-boosts` from `patches/` at base
+`8e821c729` and it applied to exactly `release.json.tree` `8a8e6e9d2` with tip `7da160b70`, which `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts` confirms is the branch head; the fork was force-pushed with
+`--force-with-lease` (personal fork only).  The off-host worker on `radiance` picked the tag up at 17:50 and pushed the
+ROCm 10.2 images at 17:54; `scripts/build-containers.sh --verify-only` reads all **six** tags present on the one digest
+`sha256:3333fb6c37bf`, so the moving tags carry this release.  The issue was answered and closed.
+
 **Gates.**  gate 61 **PASS** on both models (Qwen4-35B-A3B Q8_0 `3304 chars sha=0f1a0999e3a1` across plain / default /
 kill switch; Flash-Next GSQ-RCO-IQ3_S with its shared Q8_0 head), GPU journal clean over the gate's window; the whole-set
 `all` build at the tip; `check-shlib-symbols.sh` 24/24; `check-gen-docs.sh` clean (no option moves, `cbce90315`);
