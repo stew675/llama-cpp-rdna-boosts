@@ -1164,14 +1164,21 @@ branch's `ggml_backend_sched_synchronize` drains every device between chunks.  `
 |---|---|---|---|
 | `LLAMA_QSA_PREFILL_POOL` | **off** | opt-in (compute-buffer / deep-context scaling) | fill the per-layer derived indexer pool incrementally during a **single-stream prefill** (`ggml_indexer_fill` over the newly completed blocks, with a monotonicity/contiguity guard that falls back to a full `[0, n_bid)` refill for 2D/ranked/multi-sequence/out-of-order batches) instead of rebuilding `mean -> rms_norm -> rope_multi` over every block of the cache on every chunk. |
 
-**Why it is off by default.** The pool is **not an exact fallback** for the per-op chain it replaces, and the
-delivery's prefill-logit limit is 0.005 mean KLD: measured on Qwen4-35B-A3B Q8_0 at `--ctx 8192 --chunks 10`
-(wikitext, 3 devices), **f16 0.004038 / 98.325 %**, **bf16 0.005485 / 97.499 %**, **q8_0 0.006066 / 97.363 %**
-against `LLAMA_QSA_PREFILL_POOL=0` -- so two of the three cache types fail the gate.  It is not the incremental
-range (a forced full refill each step reads the identical number), not a delivery fusion (`GGML_CUDA_DISABLE_FUSION=1`
-on both arms: 0.003834) and not the hipBLASLt lottery (pinned: 0.006457); it is `indexer_fill_kernel`'s pass 1-3
-arithmetic, which matches the fused `INDEXER_SCORE` raw pass rather than the chain (`TODO` #459, `INVARIANTS.md`
-r456).  What the opt-in buys is the **-563 MiB** compute buffer (2 cards) and `O(ubatch)` instead of `O(n_kv)`
-indexer work at 1M ctx; its prefill throughput on the delivery's shapes is nil (63k `-sm layer`: **5931.5** t/s
-without the pool, **5967.3** with it; 16k `-sm tensor`: 4541.1 vs 4510.3).  The pool's **decode** arm is unchanged
-and stays on by default under `GGML_CUDA_QSA_INDEXER_CACHE`.
+**Why it is off by default — and why that reason has changed (r462).**  It was made an opt-in at the r456 review
+because the pool was **not an exact fallback** for the per-op chain it replaces, and the delivery's prefill-logit
+limit is 0.005 mean KLD: measured on Qwen4-35B-A3B Q8_0 at `--ctx 8192 --chunks 10` (wikitext, 3 devices), **f16
+0.004038 / 98.325 %**, **bf16 0.005485 / 97.499 %**, **q8_0 0.006066 / 97.363 %** against
+`LLAMA_QSA_PREFILL_POOL=0`, so two of the three cache types failed the gate.  It was not the incremental range (a
+forced full refill each step read the identical number), not a delivery fusion (`GGML_CUDA_DISABLE_FUSION=1` on both
+arms: 0.003834) and not the hipBLASLt lottery (pinned: 0.006457); it was `indexer_fill_kernel`'s pass 1-3 arithmetic
+**compiled with FMA contraction**, while `ggml_rope_multi` in `rope.cu` is not (`INVARIANTS.md` r456, `TODO` #459).
+**r462 closed that**: the rotation sites in `indexer_fill_kernel` and `indexer_score_kernel` now scope `rope.cu`'s
+`#pragma clang fp contract(off)`, and the arm is **bit-identical to the chain** -- mean KLD **-0.000000 /
+same-top-p 100.000 %** at f16 and **0.000000 / 100.000 %** at q8_0 (`--ctx 4096 --chunks 2 --device 0,1,2
+-sm tensor -ncmoe 48`, `gate-prefill-logits.sh --ab "LLAMA_QSA_PREFILL_POOL=0" --candidate-env
+"LLAMA_QSA_PREFILL_POOL=1"`), with `test-backend-ops -o INDEXER_FILL`'s chain cases at `err = 0`.  It stays OFF
+because what it buys is the **-563 MiB** compute buffer (2 cards) and `O(ubatch)` instead of `O(n_kv)` indexer work at
+1M ctx, at a throughput of nil on the delivery's shapes (63k `-sm layer`: **5931.5** t/s without the pool, **5967.3**
+with it; 16k `-sm tensor`: 4541.1 vs 4510.3) -- a memory opt-in, not a speed one.  Flipping it to default-on is a
+maintainer decision with that KLD evidence behind it; the pool's **decode** arm is separately default-on under
+`GGML_CUDA_QSA_INDEXER_CACHE`.

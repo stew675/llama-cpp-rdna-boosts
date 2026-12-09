@@ -1,3 +1,10 @@
+<!-- Archived: the campaign was PROMOTED at r462 (PR #458), so the wip/ copy is gone.  Taken: all three patches.
+     0001 + 0002's op-test and kernel hunks became amendments to blocks 0004 / 0007 (the FLASH_ATTN_QSA cases) and
+     0010 (indexer-score.cu's fp-contract scopes + the YaRN mscale term, the CPU reference and the INDEXER_FILL
+     cases) -- TODO #458 and #459 are closed.  0003 became the amendment to block 0016 that fixes issue #459 (the
+     -DGGML_HIP_RCCL=OFF build).  The patch files below are the submission cut against r456 and are kept as the
+     record, not as an applicable artifact.  The delivery's own numbers (op matrices, the prefill-pool KLD, both
+     build configurations) and the block placement are in WORKLOG.md 261209.001. -->
 # Follow-up to PR #457: Close TODO #458 (packed Q8_0/BF16 `qsa3` op tests) and TODO #459 (`indexer_fill` bit-exact chain match)
 
 - **Base**: `v18-8e821c729-r456` (upstream `llama.cpp` `8e821c729` + `r456` patch stack)

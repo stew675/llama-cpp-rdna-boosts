@@ -3776,3 +3776,40 @@ measurements on the same model family disagree once the head file changes.  3. *
 head as one variable.**  A draft-side change is judged by acceptance at a fixed prompt set; a single prompt's
 acceptance is a sample, and the four-axis protocol is the instrument (a 200-token arm can read the two forms equal:
 grouped 0.58755 against whole-width 0.59048 on the gate's own short arm at r461).
+
+## r462 (2026-12-09, GitHub issue #459 and contributor PR #458) — a guard must be on the CALLER's side, and the fused indexer's rotation must not be contracted
+
+**1. `GGML_HIP_RCCL` defaults to OFF, so "every supported configuration pins it ON" is not a compile guarantee.**  A
+definition behind `#ifdef GGML_USE_NCCL` that unguarded code calls is a build break in the option's DEFAULT
+configuration, and RCCL does not exist on Windows at all: r454's mixed-rank comm work shipped
+`ggml_cuda_comm_rank_set_device()` inside the `#ifdef` while `ggml_backend_cuda_comm_bracket_out()` and
+`ggml_backend_cuda_comm_nccl_probe()` (itself unguarded, using `nccl*` and `ret->comms`) call it, and every
+`-DGGML_HIP_RCCL=OFF` HIP build from r454 to r461 stopped in `ggml-cuda.cu` with 14 errors.  This is the same class as
+issue #5 (`ggml_backend_cuda_comm_try_allreduce_nccl`) and issue #353 at link time, and the delivery's own ladder
+cannot see it because `~/bin/build-llama-rocm` passes `-DGGML_HIP_RCCL=1`.  **The rule:** a non-NCCL build is part of
+what the set must compile (it is the CMake default and the only Windows HIP configuration), so a `GGML_USE_NCCL`-only
+symbol may appear only in code compiled under that guard -- and a comm helper that calls nothing but a runtime API
+belongs above the guard, not inside it.  Verified both ways: the `-DGGML_HIP_RCCL=OFF` tree builds `all` clean, and a
+`GGML_USE_NCCL` build preprocesses to the same token stream.
+
+**2. The QSA rotation is a `rope.cu` copy contract, not just a formula.**  `ggml-cuda/rope.cu` carries
+`#pragma clang fp contract(off)` (issue #67) so its rotation matches the reference bit for bit; `indexer-score.cu`
+re-derives the same `(x0*cos - x1*sin, x0*sin + x1*cos)` pair in `indexer_score_kernel`'s pass 3 and in
+`indexer_fill_kernel`, and without the pragma clang contracts it into FMA -- a **1 ULP** drift on ~15 % of the rotated
+channels against `ggml_rope_multi`.  Over the QSA layers' hard `top_k` selection that flips borderline blocks, and the
+derived-pool prefill arm measured **+0.0040 (f16) / +0.0055 (bf16) / +0.0061 (q8_0)** mean KLD from it (`TODO` #459).
+`indexer_score_rope_yarn()` was also missing `rope.cu`'s YaRN term `mscale *= 1.0f + 0.1f*logf(1.0f/freq_scale)`.  With
+both fixed, `LLAMA_QSA_PREFILL_POOL=1` reads **-0.000000 / 100.000 %** against the chain
+at f16 AND q8_0, and `test-backend-ops -o INDEXER_FILL`'s `vs_chain` cases read **`err = 0`** bit-for-bit at a 5e-8
+(sub-1-ULP) limit on ROCm and 22/22 on the CPU reference.  **The rule:** a kernel that re-implements a
+`#pragma clang fp contract(off)` region must carry the pragma, and the oracle for that class is an op case against the
+chain -- never a text arm, and never the fused score against itself (the two share the theta/norm code, so they agree
+while both are 1 ULP off the chain).
+
+**3. A packed FA test must attach the NATURAL view, not a graph cast.**  `test-backend-ops`' `FLASH_ATTN_QSA` cases
+built the qsa3 packed input as `BF16 -> F32 -> F16`, which validates the ATTENTION and never the fused
+`qsa3_pack_{keys,values}_{bf16,q8_0}_kernel`: a cast-to-F16 chain reaches the F16 pack only.  The cases now allocate
+the natural contiguous `[D, n_head_kv, n_kv, 1]` cache and pass it with the permuted view the model uses, so F16, BF16
+and Q8_0 each reach their own pack kernel (33/33 on gfx1201, 25/25 with `GGML_CUDA_QSA3=0`, i.e. the eight packed cases
+really ran).  **The rule:** an oracle for a pack/dequant kernel has to hand the kernel the layout the model hands it;
+a cast in the test graph is a different kernel's input.

@@ -94,7 +94,25 @@ lpath="$DIR"
 n_libs=0
 n_bad=0
 bad_report=""
+n_stale=0
+stale_report=""
 shopt -s nullglob
+
+# A version bump leaves the PREVIOUS `libfoo.so.1.1.0` behind in bin/ (CMake writes the new soname and does
+# not delete the old one).  Such a file is not shipped and no consumer can reach it: an executable links the
+# unversioned `libfoo.so` symlink, which points at the current file.  Scanning the leftovers reports a defect
+# that no source change can fix -- r462 read `undefined symbol: llama_batch_ext_set_decision_order` from a
+# Dec-6 `libllama-common.so.1.1.0` sitting beside the current 1.1.1 in an incrementally built tree.  So a
+# VERSIONED file (`*.so.X...`) counts as shipped only when a `libfoo.so` link resolves to it; an unversioned
+# real file (`libllama-bench-impl.so`, which has no link at all) is always shipped, and a tree with no links to
+# judge by (a `--pattern *.dylib` macOS arm) is scanned whole.
+reachable=" "
+for link in "$DIR"/lib*.so; do
+    [ -L "$link" ] || continue
+    reachable="$reachable$(readlink -f "$link") "
+done
+[ "$reachable" = " " ] && reachable=""
+
 for lib in "$DIR"/$PATTERN; do
     # Resolve symlinks: check the real file once (libggml-hip.so -> .so.1 -> .so.1.0.0).
     [ -L "$lib" ] && continue
@@ -102,6 +120,13 @@ for lib in "$DIR"/$PATTERN; do
     case "$(basename "$lib")" in
         *.a) continue ;;                     # static archive: no dynamic symbol table to check
     esac
+    if [ -n "$reachable" ] && [ "$reachable" != "${reachable#* $(readlink -f "$lib") }" ]; then
+        :                                  # reachable from a libfoo.so link: shipped
+    elif [ -n "$reachable" ] && [ "${lib%.so.*}" != "$lib" ]; then
+        n_stale=$((n_stale + 1))              # a previous build's versioned soname, not shipped
+        stale_report="$stale_report $(basename "$lib")"
+        continue
+    fi
     n_libs=$((n_libs + 1))
     # `ldd -r` prints one `undefined symbol: <mangled> (<file>)` line per unresolved relocation and exits
     # non-zero; a library whose dependencies are MISSING prints "not found" instead, which is a different
@@ -125,6 +150,10 @@ if [ "$n_libs" -eq 0 ]; then
     exit 2
 fi
 
+if [ "$n_stale" -ne 0 ] && [ "$QUIET" -eq 0 ]; then
+    echo "skip $n_stale stale previous-build soname(s) no link points at:$stale_report"
+fi
+
 if [ "$n_bad" -ne 0 ]; then
     echo
     echo "FAIL: $n_bad of $n_libs shared librar(y/ies) carry an unresolved symbol: $bad_report" >&2
@@ -134,5 +163,5 @@ if [ "$n_bad" -ne 0 ]; then
     exit 1
 fi
 
-[ "$QUIET" -eq 0 ] && echo "OK: all $n_libs shared librar(y/ies) in $DIR resolve every symbol"
+[ "$QUIET" -eq 0 ] && echo "OK: all $n_libs shared librar(y/ies) in $DIR resolve every symbol"$([ "$n_stale" -ne 0 ] && echo " ($n_stale stale soname(s) skipped)")
 exit 0

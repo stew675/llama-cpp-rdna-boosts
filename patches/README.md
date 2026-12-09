@@ -59,7 +59,8 @@ that layer plus whatever foundational infrastructure that feature needs.  So a b
 grouping: **one TU may receive hunks from several blocks**, and a block's commit is a set of added *lines*, not a
 set of files.  The per-line ownership is the re-cut's instrument
 (`archive/work/patch-restructure/INVENTORY-tools/`), the closure property is `scripts/check-block-closure.py` (`validate-set.sh` check 11:
-**0 rows**, allowlist empty).  The long-form per-feature notes and the amendment history are in
+ratcheted — a re-cut may never GROW the count, and the ratchet only falls; `RATCHET_VIOLATIONS` in the checker is the
+number to lower in the commit that removes an edge).  The long-form per-feature notes and the amendment history are in
 [`../archive/docs/patch-notes-history.md`](../archive/docs/patch-notes-history.md).
 
 Sizes are `git diff` line counts against the block's parent (what that one commit adds), measured on the
@@ -113,6 +114,43 @@ this backend and takes the non-HIP branch of every guard.
 No AMD code moved: the seven touched TUs preprocess to identical token streams for the HIP configuration (apart from
 `__LINE__`), the whole-set build is green, and the coherence arm reads `220 chars sha=6ff72e08d38b` before and after.
 `WORKLOG.md` 261208.015 has the measurements.
+
+### 261209.001 amendment: the no-RCCL build, and the indexer chain (issue #459, contributor PR #458), blocks `0001`, `0004`, `0007`, `0010`, `0012`, `0016`
+
+**Issue #459: a HIP build without RCCL did not compile.**  `ggml_cuda_comm_rank_set_device()` was DEFINED inside
+`#ifdef GGML_USE_NCCL` (`ggml-cuda.cu`, this set's mixed-architecture comm work) while unguarded code called it, and
+`ggml_backend_cuda_comm_nccl_probe()` used `nccl*` and `comms` with no guard of its own.  `-DGGML_HIP_RCCL=OFF` is the
+CMake option's DEFAULT and RCCL does not exist on Windows, so from r454 to r461 every such build stopped in that TU
+with 14 errors — a definition behind a guard its caller is not behind, the class issue #5 fixed for
+`ggml_backend_cuda_comm_try_allreduce_nccl` and issue #353 taught at link time.  `0016` now places the helper above the
+`#ifdef` (it calls only `cudaSetDevice`) and wraps the probe's body with an `#else` that returns false, so the call
+sites stay unguarded; a RCCL build preprocesses to the same token stream.
+
+**PR #458 (`@zhq445078388`, the same contributor as #457): `TODO` #458 and `TODO` #459, both closed.**
+`indexer-score.cu` (`0010`) takes `rope.cu`'s `#pragma clang fp contract(off)` in the IMROPE rotation of
+`indexer_score_kernel` and `indexer_fill_kernel` and inside `indexer_score_rope_yarn()`, plus that function's missing
+YaRN term `mscale *= 1.0f + 0.1f*logf(1.0f/freq_scale)`.  Clang was contracting `x0*cos - x1*sin` / `x0*sin + x1*cos`
+into FMA where `ggml_rope_multi` does not, and the fused score and the derived-pool fill therefore sat 1 ULP off the
+per-op chain — across the QSA layers' hard `top_k` that flipped borderline blocks and, for the opt-in prefill pool,
+measured +0.0040 / +0.0055 / +0.0061 mean KLD.  The same block gains the `INDEXER_FILL` CPU reference
+(`ggml_compute_forward_indexer_fill` in `ggml-cpu`) and the op cases that measure the claim, and `0004` + `0007` give
+`FLASH_ATTN_QSA` natural contiguous `[D, n_head_kv, n_kv, 1]` K/V views attached straight to
+`ggml_flash_attn_qsa_set_packed()` for F16/BF16/Q8_0 (no `BF16 -> F32 -> F16` cast), so the fused pack kernels have an
+oracle, plus packed `Q8_0` cases at GQA 12 and 8.  The struct's `build_graph()` hunk lands in `0007` (which defines the
+struct) and the case list in `0004` (which owns those lines) — the layer rule in practice, not a file split.
+
+**`0012`: a comment only.**  The `LLAMA_QSA_PREFILL_POOL` arm's default-off note said the fill kernel is not the
+chain's numbers.  It is now, and the note says what the switch is for instead.
+
+**Housekeeping (`0001`, `0004`): no rung carries a conflict marker any more.**  Two lines a merge left behind —
+`||||||| constructed fake ancestor` in `ggml-cpu.cpp` from `0001` to `0011`, and `||||||| base` in
+`tests/test-backend-ops.cpp` from `0004` to `0006` — are removed from the blocks that introduced them, and the block
+that used to delete them loses that hunk.  The final tree is unchanged by this (`git diff` of the two tips is empty),
+and `validate-set.sh`'s per-rung conflict-marker scan is the instrument that should have caught it.
+
+`WORKLOG.md` 261209.001 has the measurements: 22/22 and 22/22 `INDEXER_FILL` (ROCm and CPU, every `vs_chain` case
+`err = 0`), 33/33 `FLASH_ATTN_QSA` and 25/25 with the qsa3 arms skipped, the prefill pool's KLD now `-0.000000` /
+`100.000 %` at f16 AND q8_0, and prefill logits `0.000000` / `100.000 %` against the r461 tree on Qwen4-35B-A3B.
 
 ---
 
@@ -792,6 +830,15 @@ is a kernel**family** change against the VEC path, so its numerics are judged by
 `gate-prefill-logits.sh --family-switch` (`GREEDY-PURITY.md` §120, `TODO` #458): 13.8 % faster prefill at 294k
 tokens, +10.7 % at 16k `-sm tensor`, PPL 5.7876 -> 5.7917 on wikitext with the same-top-p control satisfied.
 
+**r462 (PR #458, register @zhq445078388): the packed `FLASH_ATTN_QSA` cases carry the natural K/V view, and the pack
+kernels get their oracle (`TODO` #458 closed).**  `test_flash_attn_qsa::build_graph()` used to form the packed input as
+a graph cast chain (`BF16 -> F32 -> F16`), which validated the qsa3 ATTENTION but never the fused
+`qsa3_pack_{keys,values}_{bf16,q8_0}_kernel` — the PR's new kernels had no oracle at all.  The test now allocates the
+natural contiguous `[D, n_head_kv, n_kv, 1]` cache and passes it (and the `ggml_permute(..., 0, 2, 1, 3)` view the
+model uses) straight to `ggml_flash_attn_qsa_set_packed()` for F16, BF16 and Q8_0, and the case list gains packed Q8_0
+at GQA 12 and GQA 8 (`n_tps` 128 and 192) plus a GQA=8 Q8_0 VEC control.  `-o FLASH_ATTN_QSA` is **33/33** on gfx1201
+and **25/25** under `GGML_CUDA_QSA3=0`, so the eight packed cases really ran.  `INVARIANTS.md` r462.
+
 ### `0005` — F3 · the GDN family
 *+4124 / −17 · 18 files · absorbed r382 03 (84 %), 12 (6 %)*
 
@@ -974,6 +1021,10 @@ already here.
 
 **Credit** @burnoutIA (the fused MoE / k-quant decode trailers), @jstamagal (the BF16 `RMS_NORM`+`MUL` abort).
 
+**r462 (PR #458): `test_flash_attn_qsa`'s `build_graph()` hunks land here.**  This block defines the struct and its
+`qsa3` packed machinery, so the natural-view build and the `set_packed` change are this block's lines while the case
+list that exercises them is `0004`'s (above).  One TU, two blocks — `AGENTS.md`'s layer rule.
+
 ### `0008` — F3 · the expert-cache engine
 *+14602 / −0 · 18 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
 
@@ -1125,6 +1176,8 @@ point (`TRAPS.md` T-61).  A Qwen4-35B-A3B checkpoint now loads from the base wit
 this box, so it is a review read and an accepted limitation, not a test.
 
 **r441 (PR #437, register @briansp2020): the BF16 hc mixer at low rank 256, and the shared-expert gate folded into the combine + mix.**  Two bit-identical decode items on this family.  (a) The BF16 `GGML_OP_HC_MIX` arm replayed the chain only at `hc_lr == 320` (Flash-Next GSQ), so Qwen4-35B-A3B (2048 embd, hc 4, rank **256**) ran the chain for all 80 mixes per token; `hc_mix_bf16_up_collapse` / `_collapse2` now take the mmvf block size as a template value (`vblock` 160 at rank 320, **128** at 256, `nv` = 5 or 4 virtual warps, with the 4-warp closed-form second butterfly `(w0 + w2) + (w1 + w3)`), the rank-256 up launch uses 320 blocks (7 rows each) instead of 256 x 8, and the graph gate / `supports_op` / launcher require the shapes the kernels replay (`n_embd >= 1024`, `hc_dim % 512 == 0`).  Rank 320 launches exactly as before; the stand-down is the pre-existing `LLAMA_HC_MIX_BF16=0`.  (b) The shared-expert gate (`MUL_MAT(ffn_gate_inp_shexp [K,1], hc_mixed) -> SIGMOID -> MUL -> ADD(moe_out)`) ran one `mul_mat_vec_f` launch per layer and its ADD is the `block_out` the next `HC_COMBINE` + `HC_MIX` fusion reads, so the launch is dropped and the combine kernels (template `SHG`) recompute it as that launch's own 256-thread block and form `moe_out + shexp * sig` with contraction off (`GGML_CUDA_FUSE_HC_SHEXP_GATE=0` restores the launch; `GGML_CUDA_HC_SHEXP_LOG=1` prints `hc_shexp_fold: …` once per band).  It declines on another reader or an output ADD, a non-256-thread replaced block, a broadcast shape, or the BF16 hc streams.  `GGML_CUDA_HC_UP_CENSUS=1` now also names this arm's up kernel (`up=bf16-lowrank256` / `up=bf16-band320`), because every one of these is text-invisible.  Measured (gfx1201 3x R9700 `-sm tensor`, Qwen4 Q8_0): tg128 94.97 -> 97.91 t/s (+3.1 %); a rank-256 **all-BF16-hc** requant 76.1 -> 87.0 (+14.3 %), and on gfx1100 (1 card, `-ncmoe 24`) 107.8 -> 134.8 (+25.0 %); Flash-Next rank 320 flat.  Text and prefill logits byte-identical (`DIAGNOSTIC.md` §45, `INVARIANTS.md` r441; `gate-hc-fusions.sh` on both hc classes).
+
+**r462 (PR #458, register @zhq445078388): the fused indexer's rotation is bit-identical to `ggml_rope_multi` (`TODO` #459 closed).**  `indexer-score.cu` rotates `(x0, x1)` by `theta` in two places — `indexer_score_kernel`'s pass 3 and `indexer_fill_kernel` — and neither carried the `#pragma clang fp contract(off)` that `rope.cu` has carried since issue #67, so clang fused `x0*cos - x1*sin` into FMA and the fused score and the derived-pool fill sat **1 ULP** off the per-op chain's `ggml_rope_multi` output on ~15 % of the rotated channels.  Over the QSA layers' hard `top_k` selection that flips borderline blocks: measured against the chain, the opt-in prefill pool read +0.0040 (f16) / +0.0055 (bf16) / +0.0061 (q8_0) mean KLD, which is why `LLAMA_QSA_PREFILL_POOL` shipped OPT-IN at r456.  Both rotation sites and `indexer_score_rope_yarn()` now scope the same pragma (leaving pass 4's `mmvf` contraction alone), and `indexer_score_rope_yarn()` gains the YaRN term `mscale *= 1.0f + 0.1f*logf(1.0f/freq_scale)` that `rope.cu` applies.  The block also gains the op's **CPU reference** (`ggml_compute_forward_indexer_fill`, multi-threaded over the rows `rng[from, lim)` selects, rows outside the range untouched) and the `INDEXER_FILL` `test-backend-ops` cases: full and incremental (`[32, 96)`) sentinel checks over six K types, multi-stream, and YaRN, plus whole-graph `vs_chain` cases at a 5e-8 (sub-1-ULP) limit on ROCm/CUDA.  Measured on gfx1201: `-o INDEXER_FILL` **22/22** on ROCm (every `vs_chain` case `err = 0`) and **22/22** on CPU; `-o INDEXER_TOPK` 14/14 and `-o FLASH_ATTN_QSA` 33/33 unchanged; and `LLAMA_QSA_PREFILL_POOL=1` against the chain now reads **mean KLD -0.000000 / same-top-p 100.000 %** at f16 AND at q8_0 (ctx 4096, chunks 2, `-device 0,1,2 -sm tensor -ncmoe 48`, Qwen4-35B-A3B Q8_0), where it failed the 0.005 limit before.  `INVARIANTS.md` r462, `WORKLOG.md` 261209.001.
 
 ### `0011` — F4 · the fusion extension
 *+4031 / −0 · 17 files · absorbed r382 10 (20 %), 12 (8 %)*
@@ -1502,6 +1555,14 @@ prefetched instead of synchronized per input (block `0000`'s r458/r459 pass).  A
 named message rather than planning something wrong.  **Gate** `test-backend-meta-plan` (26/26), `gate-seqpar.sh`,
 `gate-meta-slot.sh`, and `gate-sched-prefetch.sh`'s section B.
 
+**r462 (PR #458): the `LLAMA_QSA_PREFILL_POOL` note tells the truth again (comment only).**  `qwen4exp.cpp`'s prefill
+arm still opened with "default ON; `LLAMA_QSA_PREFILL_POOL=0` restores …" and then said "DEFAULT OFF" — the pre-r456
+header was never rewritten when the switch was inverted — and its reason (\(TODO\) #459: the fill kernel is not the
+chain's numbers) stopped being true in this release.  The block now states one position: OPT-IN, bit-identical to the
+chain since r462 (mean KLD -0.000000 / 100.000 % at f16 and q8_0), default still off because its throughput on the
+delivery's own shapes is flat and what it buys is the 1M-ctx compute buffer, and flipping it is a default-on decision
+these arms are the evidence for.  No code moves.
+
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*
 
@@ -1757,6 +1818,18 @@ used to delete the whole subset mechanism from `include/llama.h`, `src/llama-con
 `src/llama-model.cpp`, `common/common.cpp` and `src/models/qwen4exp.cpp` here, which made the series read
 add-then-delete (and left rungs `0012`-`0015` without the type they referenced).  `DECISIONS.md` D207 is AMENDED —
 both forms ship — so the deletions are gone and this block is server-admission only.
+
+**r462 (issue #459, PR #458): the mixed-architecture comm path compiles without RCCL.**  `ggml-cuda.cu`'s
+`ggml_cuda_comm_rank_set_device()` — the helper this block's mixed-rank work uses to make a rank's GPU current — was
+defined INSIDE `#ifdef GGML_USE_NCCL`, but `ggml_backend_cuda_comm_bracket_out()` and
+`ggml_backend_cuda_comm_nccl_probe()` call it from unguarded code, and the probe also used `nccl*`, `ncclGroupStart`
+and `ret->comms` with no guard of its own.  `GGML_HIP_RCCL=OFF` is the CMake option's DEFAULT and RCCL does not exist
+on Windows, so a HIP build with the delivery applied failed in that TU with 14 errors from r454 to r461 (reported by
+`@noctrex` on Windows, issue #459, and confirmed on Linux by `@sbmthakur`, who also showed the probe is never reached
+on an iGPU pair so the guard has no behaviour to change).  The helper moves ABOVE the `#ifdef` (it calls only
+`cudaSetDevice`), and the probe's body is wrapped
+with an `#else` returning false, so both call sites stay as they are; a `GGML_USE_NCCL` build preprocesses to the same
+token stream, and the gate is the build itself in both configurations (`INVARIANTS.md` r462).
 
 ### `0017` — F6/F7 · the CLI/args surface and the catalogues
 *+791 / −7 · 16 files · absorbed r382 12 (6 %), 03 (8 %)*

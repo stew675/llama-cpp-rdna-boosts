@@ -1,4 +1,4 @@
-From 45b5e804a56b9c487bd08dd2db6d80ed4528bdd4 Mon Sep 17 00:00:00 2001
+From 3e474bb80b040b41c11b439867e3f5736a7102c6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
@@ -17,7 +17,7 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  ggml/src/ggml-cuda/fattn.cu                   |  106 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    2 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  438 +-
- ggml/src/ggml-cuda/ggml-cuda.cu               | 1970 ++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 1977 ++++++-
  ggml/src/ggml-cuda/mmb.cu                     |   12 +-
  ggml/src/ggml-cuda/mmq.cuh                    |    1 +
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
@@ -51,7 +51,7 @@ Subject: [PATCH 16/18] rdna-boosts: block 0016: the server: prompt admission,
  tools/server/server-slot-sched.cpp            |  121 +-
  tools/server/server-slot-sched.h              |   31 +
  .../tests/unit/test_kv_keep_only_active.py    |   61 +-
- 47 files changed, 8713 insertions(+), 484 deletions(-)
+ 47 files changed, 8719 insertions(+), 485 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
 index b254efc38..97246a7e5 100644
@@ -2970,7 +2970,7 @@ index c90d125b0..56c06ae65 100644
      }
      ggml_cuda_gdn_norm_gate_census_decline(cuda_ctx, cgraph, i);   // census only, and only with the SILU switch off
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 06301f55c..a2b5ea96c 100644
+index 06301f55c..2a4ccfa6c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -51,6 +51,7 @@
@@ -3624,10 +3624,10 @@ index 06301f55c..a2b5ea96c 100644
  #ifdef GGML_USE_NCCL
          for (ncclComm_t comm : comms) {
              // Not fatal: after a runtime NCCL failure the comm state is
-@@ -5508,13 +5984,23 @@ static bool ggml_backend_cuda_comm_try_allreduce_internal(ggml_backend_cuda_comm
- // No NCCL_* env var helps (the refusal happens at kernel dispatch, before
- // any transport is used).  Verify: `dmesg | grep -i atomic`; see
- // ROCm/ROCm#6520.
+@@ -5491,6 +5967,16 @@ static bool ggml_backend_cuda_comm_is_small(int64_t ne, size_t n_ranks) {
+            (n_ranks >= 4 && ne < 262144);
+ }
+ 
 +// Make rank `i`'s GPU current, and name its queue.  For a rank this library owns these are the context's own
 +// (translated) device and compute stream; for a foreign rank they are the runtime ordinal resolved at init and
 +// the stream this context created, which is why the caller brackets a mixed call with a device synchronise.
@@ -3638,8 +3638,10 @@ index 06301f55c..a2b5ea96c 100644
 +    }
 +}
 +
- static void ggml_backend_cuda_comm_nccl_failed(ggml_backend_cuda_comm_context * comm_ctx, const char * err) {
-     if (comm_ctx->nccl_failed) {
+ #ifdef GGML_USE_NCCL
+ static bool ggml_backend_cuda_comm_try_allreduce_internal(ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors);
+ 
+@@ -5513,8 +5999,8 @@ static void ggml_backend_cuda_comm_nccl_failed(ggml_backend_cuda_comm_context *
          return;
      }
      comm_ctx->nccl_failed = true;
@@ -3731,7 +3733,7 @@ index 06301f55c..a2b5ea96c 100644
      }
      ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, nccl_dev.data());
      if (rc == ncclSuccess) {
-@@ -5765,6 +6280,59 @@ static bool ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
+@@ -5765,6 +6280,64 @@ static bool ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
      return false;
  }
  
@@ -3743,6 +3745,7 @@ index 06301f55c..a2b5ea96c 100644
 +// generic per-device all-reduce runs from the first call (correct, slow, and said so once).  Only the mixed path
 +// probes: a homogeneous set's RCCL failure stays a runtime failover with its own documented shape (ROCm#6520).
 +static bool ggml_backend_cuda_comm_nccl_probe(ggml_backend_cuda_comm_context * ret) {
++#ifdef GGML_USE_NCCL
 +    const size_t n = ret->rank_physical.size();
 +    std::vector<float *> buf(n, nullptr);
 +    bool ok = true;
@@ -3786,12 +3789,16 @@ index 06301f55c..a2b5ea96c 100644
 +        (void) cudaFree(buf[i]);
 +    }
 +    return ok;
++#else
++    GGML_UNUSED(ret);
++    return false;
++#endif
 +}
 +
  // ---------------------------------------------------------------------------------------------
  // Copy-engine (SDMA) P2P AllReduce (GGML_CUDA_ALLREDUCE=ce; opt-in, 2 GPUs).  The platform
  // default stays the hybrid NCCL + internal pipeline described above.
-@@ -6540,6 +7108,9 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
+@@ -6540,6 +7113,9 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
                  }
              }
              for (int p = 0; p < n && w > 0; ++p) {
@@ -3801,7 +3808,7 @@ index 06301f55c..a2b5ea96c 100644
                  CUDA_CHECK(cudaMemcpyPeerAsync(ctmp2(p) + slot(i, p), cdev(p), cbuf(i), cdev(i), (size_t) w * esz, s));
              }
              CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_recv[i], s));
-@@ -6954,20 +7525,132 @@ static void ggml_backend_cuda_comm_init_hybrid(ggml_backend_cuda_comm_context *
+@@ -6954,20 +7530,132 @@ static void ggml_backend_cuda_comm_init_hybrid(ggml_backend_cuda_comm_context *
  // chain the operator did not ask for, and the butterfly is ~5 % of a 2-device
  // host-expert prefill, so say so.
  static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_backends) {
@@ -3939,7 +3946,7 @@ index 06301f55c..a2b5ea96c 100644
      bool ok = false;
      if (!env || strcmp(env, "auto") == 0) {
          // Platform default (and the explicit `auto`, r272): on Linux/HIP the dual-arm chain (r165,
-@@ -7112,28 +7795,74 @@ static void * ggml_backend_cuda_comm_init_rank(ggml_backend_t backend, int rank,
+@@ -7112,28 +7800,74 @@ static void * ggml_backend_cuda_comm_init_rank(ggml_backend_t backend, int rank,
  // latency-bound small tensors (token generation) go through it directly, and
  // bandwidth-bound large tensors (prefill) fall through to NCCL/RCCL P2P.
  // Returns false to let the meta-backend's butterfly run.
@@ -4018,7 +4025,7 @@ index 06301f55c..a2b5ea96c 100644
      // First-call NCCL failure failover (issue #86): the selected function may
      // fail (NCCL/RCCL refusing to dispatch, e.g. hipErrorIllegalState on a PCIe
      // root port without AtomicOp completer support) and re-route itself to the
-@@ -7142,11 +7871,12 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
+@@ -7142,11 +7876,12 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
      // backend's butterfly run -- on a RCCL-broken host the butterfly is what
      // hangs.
      auto fn = comm_ctx->try_allreduce;
@@ -4033,7 +4040,7 @@ index 06301f55c..a2b5ea96c 100644
      return ok;
  }
  
-@@ -8524,17 +9254,38 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+@@ -8524,18 +9259,39 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
          return false;
      }
  
@@ -4050,6 +4057,7 @@ index 06301f55c..a2b5ea96c 100644
              }
 -    if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
 -        return false;
+-    }
 +        } else { // GGML_OP_ADD_ID
 +            if (ffn_up_bias->src[0] != ffn_up || ffn_gate_bias->src[0] != ffn_gate) {
 +                return false;
@@ -4071,10 +4079,11 @@ index 06301f55c..a2b5ea96c 100644
 +
 +    if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
 +        return false;
-     }
++    }
  
      static constexpr std::array<ggml_glu_op, 4> valid_glu_ops = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP };
-@@ -8915,8 +9666,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+@@ -8915,8 +9671,6 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
      const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
      const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
  
@@ -4083,7 +4092,7 @@ index 06301f55c..a2b5ea96c 100644
      // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4. Not in the expert cache's
      // redirected re-entry (src0 is the arena copy, buffer == nullptr): its ids may be cache slots, and the kernels index
      // the scale by the ids they read, so there the caller's ggml_cuda_op_mul_mat_scale applies it with the raw ids.
-@@ -8935,20 +9684,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -8935,20 +9689,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
          const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
  
          static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
@@ -4105,7 +4114,7 @@ index 06301f55c..a2b5ea96c 100644
              const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
              if (ne2 <= mmvq_mmid_max) {
                  // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
-@@ -8956,9 +9697,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -8956,9 +9702,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
                  ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                  return fold;
              }
@@ -4119,7 +4128,7 @@ index 06301f55c..a2b5ea96c 100644
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                  return false;
              }
-@@ -10444,6 +11189,7 @@ static bool ggml_cuda_graph_props_match(const ggml_cuda_graph & graph, const ggm
+@@ -10444,6 +11194,7 @@ static bool ggml_cuda_graph_props_match(const ggml_cuda_graph & graph, const ggm
              GGML_ASSERT(k < graph.prop_src_off[i + 1]);
              const ggml_cuda_graph::src_properties & p = graph.prop_srcs[k++];
              if (p.data != src->data ||
@@ -4127,7 +4136,7 @@ index 06301f55c..a2b5ea96c 100644
                  memcmp(p.ne, src->ne, sizeof(p.ne)) != 0 ||
                  memcmp(p.nb, src->nb, sizeof(p.nb)) != 0) {
                  return false;
-@@ -10472,6 +11218,7 @@ static void ggml_cuda_graph_props_store(ggml_cuda_graph & graph, const ggml_cgra
+@@ -10472,6 +11223,7 @@ static void ggml_cuda_graph_props_store(ggml_cuda_graph & graph, const ggml_cgra
              }
              ggml_cuda_graph::src_properties p = {};
              p.data = src->data;
@@ -4135,7 +4144,7 @@ index 06301f55c..a2b5ea96c 100644
              memcpy(p.ne, src->ne, sizeof(p.ne));
              memcpy(p.nb, src->nb, sizeof(p.nb));
              graph.prop_srcs.push_back(p);
-@@ -11289,6 +12036,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
+@@ -11289,6 +12041,1141 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
      }
  }
  
@@ -5277,7 +5286,7 @@ index 06301f55c..a2b5ea96c 100644
  
  
  static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight);
-@@ -12209,10 +14091,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -12209,10 +14096,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return ggml_cuda_indexer_score_supported(dev_ctx->device, op);
          case GGML_OP_INDEXER_FILL:
              return ggml_cuda_indexer_fill_supported(dev_ctx->device, op);
@@ -6441,7 +6450,7 @@ index 425b0f668..957374bf9 100644
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 8e4099b71..c1ef2bd76 100644
+index bc2bb7efa..143943a29 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1500,8 +1500,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
@@ -6456,7 +6465,7 @@ index 8e4099b71..c1ef2bd76 100644
  
      res->add_input(std::move(inp));
  
-@@ -2806,6 +2807,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -2812,6 +2813,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
      ggml_tensor * top_k_kv = nullptr;
      if (qsa_sparse && mctx_cur->has_kv_pool()) {
@@ -6464,7 +6473,7 @@ index 8e4099b71..c1ef2bd76 100644
          if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
              top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
              ggml_build_forward_expand(gf, top_k_kv);
-@@ -3004,6 +3006,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -3010,6 +3012,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
          // enabled draft + 1), so the effective band is at least that wide; it is 1 without
          // speculation, which leaves the plain QSA_DECODE_BAND in charge.
@@ -6472,7 +6481,7 @@ index 8e4099b71..c1ef2bd76 100644
          if (shortcut && n_kv <= width) {
              build_qsa_store_k(mctx_hyb, cur, il);
          } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
-@@ -3650,9 +3653,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -3656,9 +3659,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
