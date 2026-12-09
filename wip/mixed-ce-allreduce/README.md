@@ -9,14 +9,17 @@ in `/home/stew675/llama-r462`** (see §13.0); **nothing in `patches/`, nothing a
 `TODO` **#456** is the handle; GitHub issue #453 is the report.  The defect, the RCCL evidence and the rejected
 alternatives are §1-§3, and they are unchanged by the reframe.
 
-**§14 S1, S2 AND S3 ARE DONE (§14.1, §14.2).**  S1: the module links at all eleven image arches with no unresolved
+**§14 S1-S3 AND S5 ARE DONE (§14.1, §14.2, §14.3).**  S1: the module links at all eleven image arches with no unresolved
 symbol, is **700 KiB** (479.5 KiB of device code, 42.2-46.1 KiB per arch), and on gfx1201 its all-reduce reads
 **byte-identical** results to the per-arch library's.  S2: the ABI, the CMake target, the private `dlopen` with its
 version word and latch, the census that names the transport, and the image copy are built; a mixed split runs with the
 module (`transport=multi-ar`) and falls back cleanly without it (`transport=mixedce`).  S3: the module serves the
 **whole** collective, one launch per rank, and on 2 x R9700 with the 9B it reads **89.64 tg64 against the delivery's
 89.96 (-0.4 %)** with prefill **+0.3 %** and the 9B oracle text unchanged; on the mixed shapes it is +2.4 % and
-+9.6 % at decode.  **Next: S5, the gates** (§14 S4 is not needed: no gap remains).
++9.6 % at decode.  **S5 (§14.3): all six gates PASS on tree `4cc3de75`**, including the `-DGGML_HIP_RCCL=OFF` build
+and one container build that proves the `.devops` module step and the loader rule inside the image.  **Next: S6, the
+block cut into `0016`** (the maintainer's decision, taken 2026-12-09); the release actions (tag, fork refresh, image
+publish) are a separate sign-off.
 
 **How new text in this file is written (maintainer's request, 2026-12-09).** Use Simplified Technical English: short
 sentences, one fact or one instruction per sentence, active voice, plain words, no metaphors, no nicknames. Define a
@@ -1461,3 +1464,74 @@ prints the arches it carries.
 note and the arch gate row at promotion (§12).  The ABI has one version and one provider; a second provider would
 need the version word to carry more than an integer.  `DIAGNOSTIC.md` §46 is still staged
 (`DIAGNOSTIC-46-REWRITE.md`) and now also owes the transport and `GGML_CUDA_AR_MODULE`.
+
+### 14.3 S5 as built (2026-12-09): every gate PASSES, and the image builds the module
+
+**S5 is done, and the tree it grades is `4cc3de75`** (the r462 tip `721dd1680` plus the campaign diff; the tree id is
+the one `git add -A && git write-tree` gives in `/home/stew675/llama-r462`, and every PASS below is recorded against
+it with `scripts/gate-evidence.sh record --tree 4cc3de75...`).
+
+| gate | arms | result |
+|---|---|---|
+| `check-shlib-symbols` | RCCL=ON (`build-dl`, 33 libraries, the module among them) and a full **`-DGGML_HIP_RCCL=OFF`** build (`build-rccloff`: hip + module + base) | **PASS** both. `ldd -r` finds no unresolved symbol; neither build's library carries an RCCL dependency it does not link |
+| `coherence` | 9B Q8_0, `prompts/recall.txt`, `-n 32`, seed 42: 2-device and 3-device, default against `GGML_CUDA_AR_MODULE=force` | **PASS**, `7972f0185e01` on **4/4** arms. A separate `-lv 4` run proves the force arms reached the module (`GGML_CUDA_AR_MODULE=force -- a homogeneous set is served by the collective module`) and the default arms opened none |
+| `gate-prefill-logits` | 27B Q8_0, `--ppl build-dl/bin/llama-perplexity`: canonical `device 0`; `0,1` `-sm tensor` ch10 against the campaign's AR-pipeline base; `0,1` and `0,1,2` `-ab GGML_CUDA_AR_MODULE=force`; the mixed pair `0,3` `-ts 1/1` ch4 module against butterfly | **PASS** five points: 0.000000 / 100.0 %, 0.000474 / 98.471 %, 0.000474 / 98.471 %, 0.000436 / 98.078 %, 0.000469 / 98.725 % |
+| `gate-host-pool` | 13 arms on Flash-Next IQ4_NL, including the two `-sm tensor` arms (the comm-domain code path) | **PASS** 61/61 checks; both split arms read `147 chars sha=e8e834bc572a`, `0 demoted / 0 retired` |
+| `gate-arch-variants` | arms 1-10 on `build-dl`, `--devices 2 --gpu 0,1`; then the negative run | **PASS**, and the negative run exits 1 with arms 8/9/10 failing, as designed |
+| `build-containers` | `.devops/rdna-rocm.Dockerfile`, `--target full`, ROCm 10.2.0-full, `ROCM_DOCKER_ARCH=gfx1201` | **PASS** (see below) |
+
+**The number that is stronger than the gate asked for.**  The `-ab GGML_CUDA_AR_MODULE=force` base at `0,1` was
+written to a fresh file, and its `base_sha256` came back `f9971028...` with `base_ppl=7.3491` -- **the same bytes as
+the existing `GGML_CUDA_ALLREDUCE=internal` base**, which was recorded on the r461 build.  So on that point the
+module's prefill logits are **byte-identical** to the internal pipeline's, across two builds, and the 0.000474 the
+candidate reads is that arm's difference from the delivery's `ce` chain (the reference class of section 7.8, to three
+decimals).  The mixed pair's point is 0.000469 against the butterfly, inside the same class.
+
+**The image build, and the two things it proves.**  `scripts/build-containers.sh` reconstructs `release.json`'s tree
+and refuses any other (`--force` recreates it, i.e. it would have deleted the campaign tree), so the same Dockerfile
+and the same build args were driven by `podman build` against the campaign tree:
+
+* the module step **runs and produces the module**: `libggml-multi-ar.so 168K (1 arches)` in the build stage, and
+  `/app/libggml-multi-ar.so` (169 816 B) in the `full` image beside `libggml-hip-gfx1201.so` (433 663 992 B) and
+  `libggml-hip-arch.so`;
+* the loader **does not open it**: `LD_DEBUG=files` over a real `--list-devices` inside the image references
+  `multi-ar` **0** times, and the device enumerates.  That is r401's loader rule proven on the artifact that ships,
+  not only on the host build.
+
+Two build environment notes, neither a campaign defect: the first attempt used the default rootless network and
+stalled inside `pasta` on a 30.6 MB apt package (5 KB of progress in 30 s); `--network=host` completed the build in
+11m20s with the compile layers already cached.  A second trap of my own: `rsync --exclude='build*'` silently drops
+`common/build-info.cpp.in` and `cmake/build-info.cmake`, and the configure then fails -- anchor the patterns
+(`'/build/'`, `'/build-*'`).
+
+#### The gate needed two repairs, and the first is a fact worth keeping
+
+**(a) Arm 8 assumed `mixedce` served every mixed split.**  It did, before S2/S3.  It now requires the transport the
+census NAMES, and the served proof that belongs to it: `transport=multi-ar` requires **zero** `mixedce` censuses and
+zero module declines (so a module that is loaded and idle cannot pass), `mixedce` requires at least one.  The text
+stays ungraded, for the reason section 7.9 gives.
+
+**(b) `GGML_CUDA_AR_COMM_STREAM=1` no longer reaches `mixedce`.**  It marks every rank as foreign, so the domain is
+MIXED, so the module opens and serves it -- measured: `mixed-architecture comm domain: 2 rank(s), 2 of them owned by
+another backend library, transport=multi-ar`.  The diagnostic arm therefore no longer tests what its name says.  The
+arm now sets `GGML_CUDA_AR_MODULE=0` in every run and asserts that switch took (its own line, and no
+`transport=multi-ar`), so it grades `mixedce` again either way.  **Whether the explicit diagnostic should take
+precedence over the module in the CODE is the maintainer's decision**, and the arm is correct under both answers.
+
+**(c) Arm 10 is new: the transport ladder.**  One run per rung, each graded by the census: module present ->
+`transport=multi-ar`, 0 `mixedce` censuses, 0 declines; module renamed away -> `transport=mixedce`, 7 censuses; the
+path override (`GGML_CUDA_AR_MODULE=/nonexistent/libggml-multi-ar.so`) -> `transport=mixedce` and the census names
+the path; `GGML_CUDA_AR_MIXED_CE=0` -> **no comm domain at all** (0 domain lines, 0 censuses).  Every rung loads and
+decodes, and the ladder is non-vacuous at both ends.  The arm restores the module inline, and the gate's own
+`cleanup` restores it too, so an interrupted run cannot leave a build view without its module.
+
+**Also staged here:** `BUILDING-REWRITE.md`, the `BUILDING.md` text for the two build shapes.  Its load-bearing fact
+is measured, not assumed: the module target is inside `if (GGML_BACKEND_DL AND NOT CXX_IS_HIPCC)`, so it exists only
+in the per-arch-split shape, and it links **no** RCCL (`ldd`: 0; neither source names it) while each per-arch library
+does.  RCCL's remaining role is the host-resident-MoE ring on a homogeneous set
+(`ggml_backend_cuda_comm_select_arm()`: `host_experts && nccl_ready -> nccl_arm`, else `ce`).
+
+**What S5 does not do.**  No release action: no tag, no fork refresh, no image push, and `release.json` is untouched,
+so `scripts/validate-set.sh` is not owed.  S6 (the block cut into `0016`) is the next step and the maintainer's
+decision; the `.devops` change, `CONTAINERS.md`, the arch gate row, `DIAGNOSTIC.md` section 46 and `BUILDING.md` all
+land with it.
