@@ -5,6 +5,10 @@
 should be able to start at §9 without reading the issue thread.  `TODO` **#456** is the handle.  The design
 conversation, the RCCL evidence and the rejected alternatives are §2-§3.
 
+**How new text in this file is written (maintainer's request, 2026-12-09).** Use Simplified Technical English: short
+sentences, one fact or one instruction per sentence, active voice, plain words, no metaphors, no nicknames. Define a
+term the first time you use it. Older text in this file does not follow this rule yet.
+
 **Step 0 is DONE** (§7.4). **Step 1 is DONE** (§7.5): the arm is correct on its oracle shape. **Step 1b (the
 asynchronous exchange) is DONE** (§7.6): the arm-9 shape reads **25.29 t/s** tg256 against step 1's 12.51 (**2.02x**)
 and the mixed pair is at parity or better on both axes, but the arm is **restricted to 2 ranks** — the 3+ rank form
@@ -421,7 +425,22 @@ arithmetic and its bf16 wire are unchanged by 1b. (The mixed pair's own text is 
 the same mixed pair still runs (881 t/s prefill / 20.6 t/s decode), `check-gpu-faults.sh` is clean on both a mixed and
 an arm-9 log, and `GGML_CUDA_AR_MIXED_CE=0` restores the butterfly with zero mixedce census lines.
 
-**The four findings, each of which cost a rebuild cycle and each of which reported success:**
+**What was found, and what is fixed.** The word *defect* means a fault in the code. Two defects were found and fixed
+in step 1b. One defect already existed and is NOT fixed. One tool is broken and is NOT fixed. Two items are not
+defects: one is a design choice, one is a wrong reference number.
+
+| # | item | class | state |
+|---|---|---|---|
+| 1 | a whole-tensor in-place sum raced the peer's send | defect | **FIXED** |
+| 2 | a wait used an event handle that the record side had not recorded | defect | **FIXED** |
+| 3 | copy on the source stream or on the destination stream | design choice | decided by measurement (destination stream) |
+| 4 | "`ce` reads 36 t/s at decode" is the internal pipeline's number, not a DMA arm's | wrong reference number | record below corrected; the §9 criterion must change |
+| 5 | a 3+ device exchange leaves the ranks with different values | defect, already existed | **NOT FIXED**: the arm refuses 3+ devices |
+| 6 | the verify hook disagrees with its own reference on a later call | tool defect | **NOT FIXED** |
+
+The detail of each item follows. Items 1-5 have their own paragraphs; item 6 is the last paragraph of this section.
+
+**The five items, in detail:**
 
 1. **A whole-tensor in-place sum races the peer's own send.** The 2-rank form summed `acc[i] + recv[i]` *into*
    `acc[i]`, while the peer's send was still READING `acc[i]` (it waits on this rank's stage, so it is in flight).
@@ -478,8 +497,8 @@ the per-call host cost is gone (it was a temporary instrument).
 |---|---|---|
 | 0 | read §1-§3, then run §7's three measurements on the r461 tree | **DONE** — the numbers are in §7.4, the win is stated as a range |
 | 1 | the arm behind `mixed_ranks` with the census, **bf16 wire only** | **DONE except the rate**: decodes through `mixedce`, the census names the ranks and the foreign ones, `=0` reproduces the butterfly (non-vacuous: 0 mixedce lines in the `=0` arm), arm-9 text == the reference 4/4 starts. The `§6` "text stable over 3 repeats" criterion is **not satisfiable on the iGPU pair by either arm** (see §7.5) — graded on the arm-9 shape instead |
-| 1b | **make the exchange asynchronous** (streams + events, no per-phase device sync), then re-measure the arm-9 and mixed shapes | **DONE for 2 ranks**: arm-9 tg 12.51 -> **25.29** (pp 1769.88 -> 1990.54), the reference text still `18f00253a900` 4/4, the mixed 2-device pair at **35.03 / 2.54** against the butterfly's 34.58 / 2.51. The 3-device half of the criterion is met by **declining** (finding 5): a 3+ rank exchange is unvalidated and wrong, so the butterfly serves it and `on` == `off` there. §7.6 |
-| 1c | **fix the 3+ rank form** (reduce-scatter + all-gather): the verify hook shows ranks that disagree (3414/10240 elements) on a 3-rank mixed exchange, so the arm declines n != 2 | a 3-rank exchange reads `ranks-identical 0` on the verify hook, then the 3-device mixed rates are re-taken (the earlier 3.60 tg was wrong arithmetic) |
+| 1b | **make the exchange asynchronous** (streams + events, no per-phase device sync), then re-measure the arm-9 and mixed shapes | **DONE for 2 devices**: arm-9 tg 12.51 -> **25.29**, pp 1769.88 -> 1990.54, the reference text still `18f00253a900` 4/4, the mixed 2-device pair at **35.03 / 2.54** against the butterfly's 34.58 / 2.51. **The "toward 36.17" half of the criterion was wrong**: `ce` sends decode-size tensors to the internal pipeline, so 36 t/s is not a number a DMA arm can reach (item 4 of §7.6). The fair comparison is the copy engine at prefill size: 1990.54 against 2068.40, -3.8 %. The 3-device half is **not met and not claimed**: the arm refuses 3+ devices (§7.6 item 5) |
+| 1c | **fix the 3+ device form** (reduce-scatter + all-gather): the verify hook shows ranks that disagree (3414/10240 elements) on a 3-device mixed exchange, so the arm refuses n != 2 | (a) a 3-device exchange reads `ranks-identical 0` on the verify hook; (b) a like-for-like reference for a DMA arm at decode size: `ggml_backend_cuda_comm_is_small()` (`ne < 131072` for <=3 devices) is what sends decode to the internal pipeline, so force it false in a scratch build and run `llama-bench`; (c) the 3-device mixed rates are then re-taken (the 3.60 tg one broken build showed must never be quoted) |
 | 2 | the fp32 wire arm (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32`) + the wire A/B | the KLD of bf16 vs fp32 sits in the `ce-bf16` vs `ce-fp32` class; the homogeneous anchors unmoved |
 | 3 | rewrite `DIAGNOSTIC.md` §46 (census list, the two new variables, the `_COMM_STREAM` meaning, `_MIXED_ALL_SIZES` gone) | the doc matches what the code prints; the verify hook's own 2-call disagreement (§7.6) is either fixed or documented as a known-bad diagnostic |
 | 4 | the gate arm in `gate-arch-variants.sh`: arm 9 grades **`mixedce` on one architecture** (text `18f00253a900` + census), arm 8's mixed pair grades **census + no-fault + rate**, its `=0` arm is the butterfly; negative test on the pre-change binary | the gate FAILS on the pre-change binary (no `mixedce` census) and PASSES here |
@@ -525,8 +544,9 @@ RCCL mixed path left anywhere.
 change (deleted outright, no tombstones, no default-off intermediate).** By layer this is comm code (block `0002`), but
 `0002`'s rung no longer carries the code these hunks edit (a three-way apply there produced eight real conflicts),
 while the last toucher `0016` replays clean — and `ce`'s own host arm lives in `0001`-with-amendments for the same
-reason (a block is a layer, not a file set). Who pays the gate ladder (this campaign or the release that carries it) is
-still part of the same ask; only the placement and the retirement are decided.
+reason (a block is a layer, not a file set). **Deferred to step 6 (2026-12-09):** which session runs the release gates
+(this campaign, or the release that carries the block). The campaign is four steps from a block cut, so the question is
+not needed yet. Only the placement and the retirement are decided.
 
 **Also recorded as facts, not claims:** block `0002` documents `ce`'s knobs and kernels but carries **zero**
 `comm_allreduce_ce` lines — the host arm is `0001`'s, amended by `0003`/`0007`/`0012`/`0014`. That is why "the comm
@@ -584,12 +604,24 @@ couplings have to be checked in the same change rather than "later":
 | builds | `build-dl` (gfx1201 DL) and `build-gfx1036` (iGPU variant lib) are both built from this tree and installed into `build-dl/bin` |
 | delivery repo | README + probes changed, **nothing in `patches/`, `release.json` untouched**, no gate owed (docs/WIP only) |
 
-**What the arm does today, in one paragraph.** `mixedce` serves a **2-rank** mixed `-sm tensor` split (and, forced by
-`GGML_CUDA_AR_COMM_STREAM=1`, a 2-rank homogeneous one — the oracle shape). The exchange is `ce`'s single
-hop: stage f32->bf16 on each rank, one peer DMA, one fused add-to-f32 per rank, all event-ordered, nothing
-synchronised per phase. A rank this library owns gets its own kernels; a foreign rank gets a one-node graph through
-its public backend API and is ordered through the public `ggml_backend_event_*` interface. It **declines (latches)
-for 3 or more ranks** until step 1c fixes that form, and `GGML_CUDA_AR_MIXED_CE=0` restores the butterfly.
+**What the arm does today, in one paragraph.** `mixedce` serves a **2-device** mixed `-sm tensor` split (and, forced by
+`GGML_CUDA_AR_COMM_STREAM=1`, a 2-device homogeneous one — the oracle shape). The exchange is `ce`'s single
+hop: stage f32->bf16 on each device, one peer DMA, one fused add-to-f32 per device, all ordered by events, nothing
+synchronised per phase. A device this library owns gets its own kernels; a device another library owns gets a one-node
+graph through its public backend API, ordered through the public `ggml_backend_event_*` interface. It **refuses a split
+of 3 or more devices** until step 1c fixes that form. `GGML_CUDA_AR_MIXED_CE=0` restores the butterfly.
+
+**What is NOT ready. Read this before you plan a block cut.**
+
+1. **3 or more devices are not served.** The general exchange gives different values on different devices. The cause
+   is not found. Until it is fixed, a 3-device mixed split uses the butterfly, which is correct but slower.
+2. **The verify hook cannot be trusted yet.** Its first call is clean. A later call in the same run disagrees with its
+   own reference. Do not use it as a gate until this is understood.
+3. **No KLD measurement exists for the bf16 wire.** Step 2 must compare bf16 against fp32. Without that comparison, the
+   claim "the wire is safe" rests only on the bit-identity of the conversion.
+4. **No release gate has run.** Nothing in this campaign has passed `MANIFESTS.md` gates. `DIAGNOSTIC.md` does not
+   describe the two new variables yet (step 3).
+5. **The delivery has not been changed.** No patch was cut, `release.json` is unchanged, and the fork branch is clean.
 
 
 **The one build command that must never be shortcut:**
