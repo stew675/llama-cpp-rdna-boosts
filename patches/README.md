@@ -1527,6 +1527,16 @@ precedence is decided and where the census line is printed** — one `-lv 4` lin
 that ran (runtime subset / `d2t` trim / full vocabulary) plus a warning naming the fallback when a request is declined.
 That line is the only oracle for the arm: the target verifies either way, so two arms can read identical text.
 
+**r464 (contributor PR #442, `@briansp2020`) — the full-head switch rides on the SUBSET'S OWN MEMBERSHIP, never on
+`N`.**  The MTP drafter falls back to the full head for a request whose recent text the subset cannot draft, so
+`llama_context` gains `llama_set_mtp_draft_full()` (non-zero when the context holds a subset, 0 when the call is a
+no-op) and `llama_mtp_draft_vocab_contains()`, and `graph_params()` carries the subset pointer only while the full head
+is off (graph reuse already compares that pointer, so a flip rebuilds the draft graph once, never replays a graph built
+for the other head).  Membership is a bitmap built from the subset's `ids` (`llama_mtp_draft_vocab::member`), NOT
+`id < n_keep`: on a `d2t`-trimmed head `n_keep` is a ROW COUNT and the rows scatter to the file's mapped ids, so the
+cutoff and the subset are different objects there — which is why the API answers a token and the builder lives in
+`0013`.
+
 **r456 — the `-sm layer` compute-buffer skew, the prefill reuse skip, and the indexer pool's prefill arm (PR #457).**
 Three separate mechanisms, deliberately recorded separately.  (1) `score_wmma_mask` / `score_wmma_weights` were
 shared across layers **by name**, while the scheduler deduplicates a split input by `hash_id(tensor)` -- the
@@ -1604,6 +1614,18 @@ with, otherwise upstream's `d2t` scatter (its assert on the loaded head is upstr
 (`tests/test-mtp-draft-vocab.cpp`, per-context and concurrent creation) lives HERE with its feature and brings its
 `tests/CMakeLists.txt` entry; `FILE-SET-RETIREMENTS.tsv` records the move from the old add-in-`0000`/delete-in-`0013`
 form.
+
+**r464 (contributor PR #442, `@briansp2020`) — the draft-vocab fallback, and membership is the `ids` the rows
+scatter to.**  The builder fills `llama_mtp_draft_vocab::member` from the ids of EITHER arm (the non-`d2t` `[0, n_keep)`
+plus control/user-defined set, and a `d2t` head's MAPPED ids), and `common/speculative.cpp` switches the request to the
+full head when 1/8 or more of its last 64 tokens are outside the subset.  The flip is LATCHED for the request (a return
+to the subset would pay another graph rebuild) and is decided at `begin()` from the request's own prompt, so the first
+draft is already on the right head; `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down.  Text cannot move (the target verifies
+every draft), acceptance does: Qwen4-35B-A3B Q8_0, 2x R9700 `-sm tensor`, MTP-2, subset 98304 — zh **97/316 -> 122/266**,
+ru **74/361 -> 127/255**, mix **133/241 -> 156/197**, exactly the full head's counts, while every English/code cell keeps
+the subset's own acceptance and all 18 text arms read one sha per prompt.  `tests/test-mtp-draft-vocab` gains the
+membership + switch arm (0 mismatches against the documented mask, the full-head arm equal to the reference decode,
+the subset's logits restored exactly afterwards).
 
 ### `0014` — F6 · the streamed KV
 *+6906 / −82 · 42 files · absorbed r382 14 (39 %), 12 (22 %)*
@@ -1897,6 +1919,10 @@ archived r101 form (`archive/work/spec-draft-mtp-vocab/0005-…`, which is where
 spelling comes from) and sits beside `--spec-draft-n-max`, its documented pairing (`n_max <= 7`).  The generated docs
 (`tools/{cli,completion,server}/README.md`) are regenerated in this block — the option surface is this layer's, and the
 regeneration is never folded into the temporary `0300`.
+
+**r464 (contributor PR #442, `@briansp2020`) — the option's help text names its fallback.**  `--spec-draft-mtp-vocab`
+now says that a request whose recent text is 1/8 or more outside the subset drafts with the full head, latched, and
+that `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down; the three generated docs are regenerated in this block.
 
 ### `0301` — RETIRED at r444, the Qwen4 model family
 *was +462 / −17 in 9 files · upstream PR #33626 (squashed upstream as `74e7f4465`)*

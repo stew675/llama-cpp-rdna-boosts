@@ -1,4 +1,4 @@
-From b1748671c44e2a0123694f1352c1c5575618c000 Mon Sep 17 00:00:00 2001
+From be7ce8dbdca481446d7c967a2ee65f1c6d344a30 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:56 -0600
 Subject: [PATCH 17/18] rdna-boosts: block 0017: the CLI/args surface, the two
@@ -23,7 +23,7 @@ CONTRIBUTORS.md.
 * `tests/test-preset.cpp` pins the reader (the repeated keys, the per-variable cascade, the round trip and the
   refusals); an `env` line that reaches a program which cannot re-exec itself is ignored with a warning.
 ---
- common/arg.cpp                       | 407 +++++++++++++++++++++++++--
+ common/arg.cpp                       | 409 +++++++++++++++++++++++++--
  common/arg.h                         |   1 +
  common/preset.cpp                    |  96 ++++++-
  common/preset.h                      |   4 +
@@ -39,11 +39,11 @@ CONTRIBUTORS.md.
  tools/server/server-models-sched.cpp |   1 +
  tools/server/server-models.cpp       |  32 +++
  tools/server/server-models.h         |   3 +
- 16 files changed, 793 insertions(+), 51 deletions(-)
+ 16 files changed, 795 insertions(+), 51 deletions(-)
  create mode 100644 tests/test-preset.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 7ea63d45c..5d59467c9 100644
+index 7ea63d45c..49c8cb5df 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -349,9 +349,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
@@ -465,7 +465,7 @@ index 7ea63d45c..5d59467c9 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4214,25 +4497,48 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4214,25 +4497,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_MOE"));
      add_opt(common_arg(
          {"--spec-draft-n-cpu-moe", "--spec-draft-ncmoe", "-ncmoed", "--n-cpu-moe-draft"}, "N",
@@ -507,7 +507,9 @@ index 7ea63d45c..5d59467c9 100644
 +                      "head). Only the DRAFT changes - the target still verifies the full vocabulary, so it "
 +                      "can lose a proposal but never accept a different token. It pays when "
 +                      "N * n_devices < the head's row count (measured +1.4%% on the dense 27B at 2 devices, "
-+                      "-2.2%% at 3), so the default is off.",
++                      "-2.2%% at 3), so the default is off. A request whose recent text is 1/8 or more outside the "
++                      "subset drafts with the full head instead, latched for that request "
++                      "(LLAMA_MTP_VOCAB_FALLBACK=0: off).",
 +                      params.speculative.draft.mtp_vocab),
 +        [](common_params & params, int value) {
 +            params.speculative.draft.mtp_vocab = std::max(0, value);
@@ -516,7 +518,7 @@ index 7ea63d45c..5d59467c9 100644
      add_opt(common_arg(
          {"--spec-draft-n-min"}, "N",
          string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
-@@ -4250,6 +4556,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4250,6 +4558,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.n_ubatch = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
@@ -576,7 +578,7 @@ index 7ea63d45c..5d59467c9 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
-@@ -4887,6 +5246,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+@@ -4887,6 +5248,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
          [](common_params &, const std::string &) { /* unused */ }
      ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
  
@@ -962,7 +964,7 @@ index 000000000..11ef9f8c4
 +    return 0;
 +}
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 1dc83ee81..f2da35100 100644
+index 1dc83ee81..e94466323 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -13,6 +13,7 @@
@@ -1032,7 +1034,7 @@ index 1dc83ee81..f2da35100 100644
 -| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
 +| `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
 +| `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
-+| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off.<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
++| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
 +| `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |
@@ -1496,14 +1498,14 @@ index 1cf2b74d3..ce5cb7aa0 100644
          fields.emplace_back("test");
          fields.emplace_back("t/s");
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 8ac01d55f..b61cffbff 100644
+index 8ac01d55f..e909870d4 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -275,6 +275,7 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `--spec-draft-cpu-moe, -cmoed, --cpu-moe-draft` | keep all Mixture of Experts (MoE) weights in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MOE) |
  | `--spec-draft-n-cpu-moe, --spec-draft-ncmoe, -ncmoed, --n-cpu-moe-draft N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU for the draft model<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE) |
  | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3, max: 15)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
-+| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off.<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
++| `--spec-draft-mtp-vocab N` | MTP drafts only: score the draft with the LM-head rows of token ids < N plus the control/user-defined ids, then scatter into the full-vocabulary row of -inf (default: 0 = the full head; a file that carries a d2t table already trims its own head). Only the DRAFT changes - the target still verifies the full vocabulary, so it can lose a proposal but never accept a different token. It pays when N * n_devices < the head's row count (measured +1.4% on the dense 27B at 2 devices, -2.2% at 3), so the default is off. A request whose recent text is 1/8 or more outside the subset drafts with the full head instead, latched for that request (LLAMA_MTP_VOCAB_FALLBACK=0: off).<br/>(env: LLAMA_ARG_SPEC_DRAFT_MTP_VOCAB) |
  | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
  | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
  | `--spec-draft-kv-window [auto\|N]` | MTP only: the draft context's own KV window, in cells per sequence -- 'auto', '0' (a full `-c` draft cache, the DEFAULT), or N cells (default: 0).  The draft context carries a KV of its own, sized `-c` (one draft layer: 256 MiB of a 27B at `-c 65536`, 1 GiB at `-c 262144`), although the drafter only reads its recent prefix; a window makes it a ring instead.  This is an APPROXIMATION the target verifies: a truncated draft is a slower run, never a wrong answer.  'auto' is THE CAP OR NOTHING -- 65536 cells, or no window at all when 65536 would not leave a batch of room below every sequence's own context.  OFF by default since r247: a window the request outgrows costs draft acceptance AND a per-step cost past the ring wrap (measured -9.7 % of MTP decode on a tensor split at 105k tokens; benchmarks/mtp-draft-window-depth.md), so 'auto' and N are a conscious opt-in.  Formerly the LLAMA_SPEC_DRAFT_WINDOW env var<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_WINDOW) |

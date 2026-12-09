@@ -980,3 +980,12 @@ compile-only `nvcc` job in CI: **a CUDA compile needs no GPU**, which is what tu
 green/red per push, and is the reason this row is WAITING on a compiler rather than PARKED.  The delivery's side of
 the bargain is held by the two rules in `INVARIANTS.md` and the scope policy in `AGENTS.md`; the review is a build,
 `scripts/validate-set.sh` and the AMD ladder, since no AMD line can change from a `#if defined(__clang__)` branch.
+
+### #461
+**The MTP draft-vocab ORACLE: pick the subset size from the MODEL at load time, not from the user's guess** (r464, the
+maintainer's design, PR #442's follow-up).  Today a consumer chooses `--spec-draft-mtp-vocab N` by hand and the only
+guidance is "it pays when `N * n_devices < the head's row count`" plus the r464 per-request fallback, which covers the
+mistake at run time.  The campaign: analyse the model's weights (the LM head's row count and type, the tokenizer's
+merge ranks, which scripts the covered ids decode to) at load time and choose `N` for the layouts the box serves -- so
+the option becomes a default rather than a knob.  Campaign doc: [`wip/mtp-vocab-oracle/`](wip/mtp-vocab-oracle/README.md).
+A block amendment is a maintainer decision; nothing here is scheduled.

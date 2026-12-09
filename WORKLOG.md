@@ -16,6 +16,61 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.005 (r464, contributor PR #442) -- the MTP draft-vocab subset falls back to the full head per request, on the SUBSET'S OWN MEMBERSHIP, and the option stops carrying a non-Latin cost
+
+**The review first, then the integration.**  PR #442 (`@briansp2020`) proposes a per-request full-head fallback for
+`--spec-draft-mtp-vocab`, and its mechanism and numbers reproduce here: on Qwen4-35B-A3B Q8_0, 2x R9700 `-sm tensor`,
+MTP-2, `N = 98304`, the subset alone costs **zh -15 %** (97/316 vs 122/266 accepted) and **ru -28 %** (74/361 vs
+127/255) and **mixed -19 %** (133/241 vs 156/197), with the text identical in every arm; their `-28 %` R9700 figure and
+their "no English/code request switches" both hold.  Three defects stopped it shipping as-is, and all three are in this
+entry's blocks:
+
+1. **`n_keep` is not membership.**  The fallback counted `id >= n_keep` as "outside the subset", which is the subset only
+   on the non-`d2t` arm (the builder adds exactly `[0, n_keep)` + control/user-defined there).  A `d2t`-trimmed head's
+   `N` is a DRAFT ROW COUNT whose rows scatter to the file's MAPPED ids, so the cutoff and the subset are different
+   objects: on the r447 fixture (`--rows 65536 --offset 1000`) the subset is ids 1000..33767 at `N = 32768`, and the
+   fallback fired on an English prompt with "8 of the last 64 outside ids < 32768".  The builder now publishes the
+   membership bitmap of the ids it really carries, `llama_mtp_draft_vocab_contains()` answers a token, and the head
+   switch is `llama_set_mtp_draft_full()` (non-zero when a subset exists).  `tests/test-mtp-draft-vocab` grades the
+   bitmap against the documented mask (0 mismatches), the full-head arm against the reference decode (**max |diff| 0**)
+   and the restored subset exactly.
+2. **The decision belongs at `begin()`, and the ratio at any window length.**  A fixed `>= 8 outside` count on a 21-token
+   prompt flipped the zh request on its SECOND draft, losing a draft round: 121/268 against the full head's 122/266.
+   The trigger is the same **1/8** ratio at any window length, evaluated on the request's own prompt, so the first draft
+   is already on the right head (the census now reads `6 of 12` / `8 of 16` / `8 of 19` tokens).
+3. **The flip must latch.**  A flip rebuilds the draft graph (reuse compares the subset pointer), so a state machine that
+   returns to the subset pays the rebuild again and runs the request on the weaker head for part of it: on the
+   Qwen3.5-4B tokenizer, whose Chinese ids sit low, the window went full -> subset -> full and the arm ended at 161/187
+   against the full head's 163/183 (ru 154/200 vs 156/196).  Latched, both read the full head's counts exactly.
+
+The patch also no longer applied to the r463 tree (`common/arg.cpp` conflicts -- the r447 relaunch rewrote that help
+text), so it was re-ported; nothing else conflicted.
+
+**Measured after the corrections.**  Qwen4-35B-A3B Q8_0, 2x R9700 `-sm tensor`, MTP-2, 256 greedy tokens, 2 rounds,
+three arms (`--spec-type draft-mtp` full head / `--spec-draft-mtp-vocab 98304` with `LLAMA_MTP_VOCAB_FALLBACK=0` /
+the same subset with the fallback on): zh **97/316 -> 122/266**, ru **74/361 -> 127/255**, mix **133/241 -> 156/197**,
+i.e. **exactly the full head's acceptance on every non-Latin prompt**, while en-sky 141/228, en-hash 138/234 and
+code-python 169/171 are the same in all three arms; **18/18 text arms read one sha per prompt** (`33980b4dd9bd`,
+`305615d1e85a`, `e9848ffa9119`, `e88877bc00aa`, `5f5433d0beb0`, `dccb608da1bb`).  Qwen3.5-4B Q8_0 on one device, where
+the subset really pays: zh 159/191 -> **163/183** and ru 142/224 -> **156/196** (both == the full head), mixed
+134/241 -> 153/203, English acceptance unchanged, one flip per non-Latin request, text identical in all 18 cells.  The
+`d2t` fixture: arm B 78/352 -> **88/332 == arm A** (the file's own trim), so the subset is abandoned exactly when the
+text really leaves it.  A `-np 2` run with two concurrent requests (one English, one Chinese) shows the per-seq state
+and no assert.  No GPU faults (`check-gpu-faults.sh`, kernel journal included).
+
+**Cut.**  `make-patches.sh` at base `8e821c729`: default tip **`2c8c3c3db`**, tree **`505cf7c2`**; the two optional
+artifacts re-cut on the new default tree (0100 tree `b127a88f`, 0101 `ce638816`, cumulative `f5f7e6c3`).
+`validate-set.sh` **PASS** (0 unexplained in the rung check -- the three amended blocks only GREW; credit 0 debt;
+closure at 10 of the ratchet's 32, none of them new), `check-gen-docs.sh` green, `check-shlib-symbols.sh` OK (two new
+public symbols), gate 47 **PASS** on the re-cut optional tree, `test-mtp-draft-vocab` **PASS**, the whole set's `all`
+build at the tip.  Release **`v18-8e821c729-r464`**.
+
+**Credit and the follow-up.**  @briansp2020 is registered for PR #442 (blocks `0012`/`0013`/`0017`, form `register`),
+and the PR gets a changes-requested review naming the three corrections, because a submitter cannot fix a defect they
+cannot see.  The maintainer's own idea -- a load-time ORACLE that analyses the model and picks the vocab size instead
+of the user guessing `N` -- is a campaign, not a late addition to a release: [`wip/mtp-vocab-oracle/`](wip/mtp-vocab-oracle/README.md)
+(`TODO` #461).
+
 ## 261209.004 (r463-wip, issue #453) -- a campaign for the mixed-split boundary, and three measurements that locate its cost
 
 **Opened [`wip/mixed-split-boundary/`](wip/mixed-split-boundary/README.md)**, on the maintainer's instruction that the

@@ -1,3 +1,9 @@
+> **OPEN (r464, 2026-12-09): `mtp-vocab-oracle/` -- pick `--spec-draft-mtp-vocab N` from the MODEL at load time** instead
+> of the user's guess: the head's row count/type, the tokenizer's merge ranks, the scripts the covered ids decode to,
+> and a `d2t` head's mapped ids, with a per-request fallback already covering the mistake at run time.  A
+> `utilities/` analyser first (a tool needs no approval), the load-time default only after it reproduces the measured
+> optimum here.  Doc: [`mtp-vocab-oracle/README.md`](mtp-vocab-oracle/README.md); `TODO` #461.
+
 > **PROMOTED (r441, 2026-12-06): contributor PR #437 (`@briansp2020`) became amendments to blocks `0010`, `0012`, `0011`
 > and `0016`** — four bit-identical Qwen4-35B-A3B decode items: the BF16 hc mixer's low rank-**256** admission
 > (`GGML_OP_HC_MIX`, `up=bf16-lowrank256` in the census), the PLE conv reading its window from the CONCAT with decode
