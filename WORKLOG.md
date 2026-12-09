@@ -16,6 +16,53 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.004 (r463-wip, issue #453) -- a campaign for the mixed-split boundary, and three measurements that locate its cost
+
+**Opened [`wip/mixed-split-boundary/`](wip/mixed-split-boundary/README.md)**, on the maintainer's instruction that the
+outstanding work on a split spanning per-arch backend libraries be ONE campaign rather than a set of `TODO` rows:
+the collective's per-call ordering across the boundary, the placement defect a cross-library **layer** split shows,
+the module's unverified gfx1100 kernels, the module arm's missing non-vacuity census, a size-routing hedge, four
+documentation defects the tester reported, and the absence of any gate that grades a real two-architecture split on
+this fleet.  **Nothing in `patches/`, `release.json` untouched, no gate owed (WIP prose only).**
+
+**The reporter's three logs arrived and they settle the transport question.**  On his gfx1100 + gfx1201 box
+`transport=multi-ar (libggml-multi-ar.so, ABI 1)` and `transport=mixedce` both appear, four domains each, **zero
+declines** and no mixedce censuses on the module arm, so the module serves every collective and never falls back.
+His numbers (27B Q5_K_M, 2 devices): module **1403.98 pp / 22.34 tg**, fallback **1419.81 / 23.90**, base's generic
+path **349.57 / 32.59**, and his earlier one-library build **1443.68 / 47.67**.  That is the first balanced mixed
+pair this project has ever had, and it says the transport is right at prefill (4x the generic path) and half of the
+fat library at decode.
+
+**Three measurements locate the decode cost, and none of them is about bytes.**  His censuses give **163,968
+collectives for a 256-token generation, each 5,120 elements** (10,240 B staged per rank), so ~640 collectives per
+token and ~6.5 MB exchanged, about 0.5 ms of a 30 ms step at PCIe 4.0 x16, i.e. ~2 %.  The per-call deficit is
+therefore the whole number: **22 us** per collective for the module and **17 us** for the fallback, against a 0.4 us
+transfer.  The mechanism is the foreign-rank ordering bracket in
+`ggml_backend_cuda_comm_allreduce_multi_ar` (a record and a wait in, a record and a wait out): a rank this library
+owns is launched on its own compute stream and costs nothing to order, which is why the module is at parity on a
+homogeneous pair (89.64 against 89.96 tg64) and only a mixed one pays.  Prefill collectives are 10,485,760 elements,
+which is why the same design wins there.
+
+**A second defect reproduced on this fleet, not his.**  His `-sm layer` arm carries 170,373 cross-library copies per
+tg256 run, ~665 per token, each taking base's blocked path (synchronise both backends, then a host bounce).  Here,
+same tree, same model, same flags, only the library count changed: `-sm layer` plans **3 splits** on one library and
+**77** across two, with the compute buffers going 176 + 105 -> 1557 + 347 MiB and the 1 GB token embedding moving
+from `CPU_Mapped` to a pinned `ROCm_Host` buffer.  A `-sm tensor` split is identical in both shapes (2 splits, same
+buffers).  So the layer path has a placement defect of its own and the tensor path's boundary cost is the collective.
+
+**A correction to the previous session's reading of his build.**  His logs' first line is `warning: asserts enabled,
+performance may be affected` (`llama-bench` on `#if !defined(NDEBUG)`), and the block's *next* warning, which fires
+only when `__OPTIMIZE__` is undefined, is absent.  So his build is optimised with asserts on, not unoptimised: it
+costs the debug logging in hot paths (his 344,470 `slow copy` lines, compiled out under NDEBUG) and it does not
+explain the ~2x.  The Release re-run is still owed before any of his numbers is quoted as a record.
+
+**The hardware, which is what makes the campaign gradeable: the maintainer moves the RX 7900 XTX from `fingon` into
+`radix`**, which holds one R9700, giving this fleet the reporter's architecture pair.  The campaign's S0 is
+therefore a prerequisite check, not a measurement: the `radix` ROCm install must carry gfx1100 kernels (this fleet's
+trees are named for their arch set, and a listed device whose arch the install cannot serve is the r462/`--fit`
+class, `WORKLOG.md` 261209.003), then shape B for both arches plus the module, then a mixed `-sm tensor` arm that
+prints its transport.  A balanced **three**-device mixed set stays the reporter's alone.
+
 ## 261209.003 (r463, `TODO` #457 RETIRED) -- the `--fit` hang is a host misconfiguration, not a delivery defect: a device listed whose architecture the ROCm install has no kernel for
 
 **What the item was.**  `TODO` #457 recorded that `--fit` (default on) hangs on a mixed-architecture box whose `-dev`
