@@ -615,6 +615,12 @@ of 3 or more devices** until step 1c fixes that form. `GGML_CUDA_AR_MIXED_CE=0` 
 
 1. **3 or more devices are not served.** The general exchange gives different values on different devices. The cause
    is not found. Until it is fixed, a 3-device mixed split uses the butterfly, which is correct but slower.
+   **Consequence for issue #453: the reporter's case is NOT fixed yet.** His configuration is 3 devices
+   (`-ts 1/2/2`). The campaign improves a 2-device mixed split only. For his 3-device shape we still ship r453's
+   behaviour. On this box the cost looks small (46.93 / 3.44 for the butterfly) only because the iGPU compute
+   dominates the step. On his box, where three similar cards share the compute, the butterfly is the 16x loss he
+   reported (90.99 / 17.82 against 1493.51 / 31.00). Do not report this campaign as a fix for #453 until step 1c
+   passes.
 2. **The verify hook cannot be trusted yet.** Its first call is clean. A later call in the same run disagrees with its
    own reference. Do not use it as a gate until this is understood.
 3. **No KLD measurement exists for the bf16 wire.** Step 2 must compare bf16 against fp32. Without that comparison, the
