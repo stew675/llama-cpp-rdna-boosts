@@ -1,0 +1,252 @@
+diff --git a/scripts/gate-arch-variants.sh b/scripts/gate-arch-variants.sh
+index cef78ec5..7b3b36a5 100755
+--- a/scripts/gate-arch-variants.sh
++++ b/scripts/gate-arch-variants.sh
+@@ -56,6 +56,18 @@
+ #                         then cannot make the served device's ordinal differ from its position.  This is
+ #                         the arm that grades the TABLE, not just the names: arms 1-6 all run with the
+ #                         served device at ordinal 0, where an ordinal and a position agree.
++#   arm 8 `mixed-split`   a TENSOR split across two libraries (issue #453): the split loads and decodes, and the
++#                         comm decision is explicit in the census -- `mixedce`'s own censuses, or a reason no
++#                         domain was created.  `GGML_CUDA_AR_MIXED_CE=0` is the non-vacuity arm (its own line, no
++#                         mixedce census at all) and a mid-run LATCH is a FAIL, because a latched run was served
++#                         by the butterfly and grades nothing.  The RATE is printed, never asserted (this box
++#                         cannot grade the comm's rate, README sec 7.4), and THE TEXT IS NOT AN ORACLE here: a
++#                         mixed pair's greedy text is not reproducible across process starts (README sec 7.5)
++#   arm 9 `mixedce`       the arm's ARITHMETIC and its kill switch on ONE architecture, via
++#                         GGML_CUDA_AR_COMM_STREAM=1: text hash H == the default chain's, the census must name the
++#                         arm and its rank count, the kill switch must print no census and still read H, and the
++#                         fp32 wire control must reach the arm.  It does NOT reach the per-rank public-API path:
++#                         on one architecture every rank is still this library's backend (README sec 7.7)
+ #
+ # USAGE
+ #   ./scripts/gate-arch-variants.sh [--build DIR] [--foreign-lib PATH] [--foreign-arch ARCH]
+@@ -414,97 +426,162 @@ else
+ fi
+ 
+ # ---- arm 8: a TENSOR split across two libraries (issue #453) -----------------------------------
+-# `-sm tensor` wraps the split in a Meta device whose comm layer is supplied by ONE backend library.  Before
+-# r453 that library was handed the whole split and indexed a foreign rank in its OWN device table: the ranks
+-# landed on the wrong GPUs (silent with 2 devices) or the load aborted in `ggml_cuda_set_device` (the reporter's
+-# `-ts 1/2/2`).  r453 then refused the comm outright, which was correct but took the generic per-device
+-# all-reduce and measured 16x slower than the fat library it replaced.  r454 lets the library SERVE the split:
+-# a rank another library owns is resolved through the public device props (PCI bus id -> runtime ordinal) and
+-# runs on a stream the comm creates, the collective is the RCCL ring in FP32 (librccl is the only
+-# architecture-agnostic arm -- every other arm launches THIS library's kernels), and the call is bracketed with
+-# a per-device drain.  What this arm can require of ANY box:
+-#   * the split LOADS and DECODES (the pre-r454 abort), and the text is the reference H -- the wire is FP32 and
+-#     the reduction is exact, so a cross-library split must read the same greedy text as the single-device arm;
+-#   * the comm decision is EXPLICIT in the census: either a `mixed-architecture comm domain` line, or a line
+-#     saying why not (an integrated rank, a probe that did not dispatch, no RCCL).  Neither is a failure -- a
+-#     box whose ROCm ships no RCCL kernel for one architecture is expected to decline -- but a run that never
+-#     reports either is vacuous and fails;
+-#   * RCCL never fails MID-RUN: the init-time probe exists so an unsupported rank is a decision at init, never a
+-#     corrupted first collective (`NCCL AllReduce failed` in the log after the arm started is a FAIL).
++# `-sm tensor` wraps the split in a Meta device whose comm layer is supplied by ONE backend library, and a rank
++# another library owns cannot be driven by that library's kernels.  The history in one line each: pre-r453 the
++# comm indexed a foreign rank in its OWN device table (ranks on the wrong GPUs, or the reporter's `-ts 1/2/2`
++# aborting); r453 refused the comm and took the generic per-device all-reduce (correct, ~16x slow); r454 served
++# it with an RCCL ring, which upstream does not validate for a mixed communicator; r46x serves it with `mixedce`
++# -- every per-rank step through the rank's own public backend API, the chunk exchange as a peer DMA, and RCCL
++# nowhere in the path.
++#
++# WHAT THIS ARM REQUIRES, and what it must NOT do:
++#   * the split LOADS and DECODES with no abort, on the tensor split AND on a `-sm layer` control over the same
++#     two devices.  That is the pre-r453 crash class and it is still the load-bearing check;
++#   * the comm decision is EXPLICIT: a `mixed-architecture comm domain` line plus at least one `mixedce` census
++#     line -- or a `no comm domain:` line saying why none was created.  A run that reports neither is vacuous;
++#   * `mixedce` never LATCHES mid-run.  The latch is a decision the arm is designed to make and it is not a fault
++#     in the box, but a latched run was served by the butterfly, so it cannot grade `mixedce` -- and this arm
++#     says that instead of passing;
++#   * `GGML_CUDA_AR_MIXED_CE=0` restores the butterfly: its own kill-switch line, and NO mixedce census line at
++#     all.  That is the non-vacuity arm;
++#   * the RATE is PRINTED, never asserted.  On this box the collective is ~7 % of the step because the iGPU's
++#     compute dominates it, so a rate threshold here would grade the box, not the arm (README sec 7.4: the census
++#     is this shape's oracle).  Both numbers are printed so a regression is visible in the log;
++#   * THE TEXT IS NOT AN ORACLE HERE and must not be asserted.  A mixed pair's greedy text is not reproducible
++#     across process starts, on the unmodified butterfly too: measured on this gate's own model, six starts of
++#     this exact command gave four different hashes.  This arm asserted `text == H` before the campaign measured
++#     that, and the assertion was a latent flake whose failure message blamed the cross-library wire.
+ if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}" ]; then
+     rm -f "$WORK"/libggml-hip*
+     cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+     cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+     a8_devs="$a7_served,$a7_unserved"
++    # the rate arm: -n 32, no -lv (a census arm is a separate run, and its INFO lines would land in this stream)
++    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
++        -p "The capital of France is" -n 32 --seed 42 --temp 0 --no-display-prompt --single-turn \
++        -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.tensor.txt" 2>&1
++    a8_trc=$?
++    env -u HIP_VISIBLE_DEVICES GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
++        -c 2048 -fit off -p "The capital of France is" -n 32 --seed 42 --temp 0 --no-display-prompt \
++        --single-turn -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.off.txt" 2>&1
++    a8_orc=$?
+     env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
+         -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
+         -sm layer -dev "$a8_devs" > "$WORK/a8.layer.txt" 2>&1
+     a8_lrc=$?
+-    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
+-        -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
+-        -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.tensor.txt" 2>&1
+-    a8_trc=$?
+-    # the census arm passes -lv 4 (and a hash arm never does: its INFO lines land in the text stream)
+     env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
+         -p "The capital of France is" -n 4 --seed 42 --temp 0 --no-display-prompt --single-turn \
+         -sm tensor -ts 1/1 -dev "$a8_devs" -lv 4 > "$WORK/a8.census.txt" 2>&1
+     a8_crc=$?
+-    a8_th="$(text_hash "$WORK/a8.tensor.txt" 2>/dev/null || echo unknown)"
+-    a8_comm="$(grep -cE 'mixed-architecture comm domain' "$WORK/a8.census.txt")"
+-    a8_decline="$(grep -cE 'integrated device|RCCL probe did not dispatch|no RCCL communicator|not available across' "$WORK/a8.census.txt")"
+-    a8_midfail="$(grep -cE 'NCCL AllReduce failed' "$WORK/a8.tensor.txt")"
+-    if grep -q 'GGML_ASSERT\|GGML_ABORT\|invalid device function' "$WORK/a8.tensor.txt"; then
+-        fail "arm 8 mixed-split: the tensor split over ($LOCAL_ARCH + $SECOND_ARCH) aborted -- $(grep -m1 'GGML_ASSERT\|GGML_ABORT\|invalid device function' "$WORK/a8.tensor.txt") (issue #453)"
+-    elif [ "$a8_lrc" -ne 0 ] || [ "$a8_trc" -ne 0 ] || [ "$a8_crc" -ne 0 ]; then
+-        fail "arm 8 mixed-split: exit status layer=$a8_lrc tensor=$a8_trc census=$a8_crc (all must be 0; 124/137 = a hang, and an RCCL rank with no kernel for its architecture is what hangs)"
+-    elif [ "$a8_midfail" -ne 0 ]; then
+-        fail "arm 8 mixed-split: RCCL failed MID-RUN -- the init-time probe did not catch an unsupported rank, so the first collective may have corrupted a tensor (issue #453)"
+-    elif [ "$a8_comm" -eq 0 ] && [ "$a8_decline" -eq 0 ]; then
+-        fail "arm 8 mixed-split: the census reports neither a comm domain nor a reason to decline one -- vacuous, the arm cannot grade the comm (issue #453)"
+-    elif [ "$a8_th" != "$H" ]; then
+-        fail "arm 8 mixed-split: text changed ($a8_th != $H) -- the FP32 cross-library wire must be exact"
++    env -u HIP_VISIBLE_DEVICES GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
++        -c 2048 -fit off -p "The capital of France is" -n 4 --seed 42 --temp 0 --no-display-prompt \
++        --single-turn -sm tensor -ts 1/1 -dev "$a8_devs" -lv 4 > "$WORK/a8.off.census.txt" 2>&1
++    a8_ocrc=$?
++    a8_domain="$(grep -c 'mixed-architecture comm domain' "$WORK/a8.census.txt")"
++    a8_served="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a8.census.txt")"
++    a8_nodomain="$(grep -c 'no comm domain:' "$WORK/a8.census.txt")"
++    a8_latch="$(cat "$WORK/a8.tensor.txt" "$WORK/a8.census.txt" | grep -c 'mixedce declined at')"
++    a8_offwrap="$(grep -c 'GGML_CUDA_AR_MIXED_CE=0 --' "$WORK/a8.off.census.txt")"
++    a8_offserved="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a8.off.census.txt")"
++    a8_ranks="$(sed -n 's/.*census: call [0-9]*, \([0-9][0-9]*\) rank(s).*/\1/p' "$WORK/a8.census.txt" | head -1)"
++    a8_wire="$(grep -m1 -oE '(bf16|fp32) wire' "$WORK/a8.census.txt")"
++    a8_rate="$(sed -n 's/.*Generation: *\([0-9][0-9.]*\) *t\/s.*/\1/p' "$WORK/a8.tensor.txt" | tail -1)"
++    a8_offrate="$(sed -n 's/.*Generation: *\([0-9][0-9.]*\) *t\/s.*/\1/p' "$WORK/a8.off.txt" | tail -1)"
++    if grep -q 'GGML_ASSERT\|GGML_ABORT\|invalid device function\|unsupported type' "$WORK/a8.tensor.txt"; then
++        fail "arm 8 mixed-split: the tensor split over ($LOCAL_ARCH + $SECOND_ARCH) aborted -- $(grep -m1 'GGML_ASSERT\|GGML_ABORT\|invalid device function\|unsupported type' "$WORK/a8.tensor.txt") (issue #453)"
++    elif [ "$a8_lrc" -ne 0 ] || [ "$a8_trc" -ne 0 ] || [ "$a8_crc" -ne 0 ] || [ "$a8_orc" -ne 0 ] || [ "$a8_ocrc" -ne 0 ]; then
++        fail "arm 8 mixed-split: exit status layer=$a8_lrc tensor=$a8_trc census=$a8_crc off=$a8_orc off-census=$a8_ocrc (all must be 0; 124/137 = a hang)"
++    elif [ "$a8_nodomain" -ne 0 ]; then
++        echo "  SKIP arm 8 mixed-split: no comm domain was created on this box -- $(grep -m1 'no comm domain:' "$WORK/a8.census.txt")"
++    elif [ "$a8_domain" -eq 0 ] || [ "$a8_served" -eq 0 ]; then
++        fail "arm 8 mixed-split: the census reports neither mixedce's calls nor a reason for their absence -- vacuous, the arm cannot grade the comm (issue #453)"
++    elif [ "$a8_latch" -ne 0 ]; then
++        fail "arm 8 mixed-split: mixedce LATCHED mid-run, so the butterfly served the rest and this run did NOT grade the arm: $(cat "$WORK/a8.tensor.txt" "$WORK/a8.census.txt" | grep -m1 'mixedce declined at' | sed 's/.*declined at //; s/ --.*//')"
++    elif [ "${a8_ranks:-0}" -lt 2 ] || [ -z "$a8_wire" ]; then
++        fail "arm 8 mixed-split: the census names ${a8_ranks:-?} rank(s) and '${a8_wire:-no wire}' for a 2-device split"
++    elif [ "$a8_offwrap" -eq 0 ]; then
++        fail "arm 8 mixed-split: GGML_CUDA_AR_MIXED_CE=0 did not take -- its own line is missing, so the control arm graded the same path as the arm"
++    elif [ "$a8_offserved" -ne 0 ]; then
++        fail "arm 8 mixed-split: $a8_offserved mixedce census line(s) with GGML_CUDA_AR_MIXED_CE=0 -- the kill switch is not non-vacuous"
+     else
+-        if [ "$a8_comm" -ne 0 ]; then
+-            echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs ($LOCAL_ARCH + $SECOND_ARCH) via the RCCL ring,"
+-        else
+-            echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs declined the comm domain (no RCCL kernel for one"
+-            echo "       rank here) and took the generic path --"
+-        fi
+-        echo "       text $a8_th == the single-device reference, and the layer split over the same two devices decodes"
++        echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs ($LOCAL_ARCH + $SECOND_ARCH) served by mixedce,"
++        echo "       $a8_ranks rank(s), $a8_wire, no abort, no latch; and the butterfly control decodes too"
++        echo "       rate (printed, NOT asserted -- this box cannot grade the comm's rate, README sec 7.4):"
++        echo "         mixedce ${a8_rate:-?} t/s tg32   butterfly ${a8_offrate:-?} t/s tg32"
++        echo "         (a 0.0 is a start that generated no token -- the same non-reproducibility, and the second"
++        echo "          reason a threshold here would grade the box instead of the arm)"
++        echo "       text NOT graded: a mixed pair's greedy text is not reproducible across starts"
+     fi
+ else
+     echo "  SKIP arm 8 mixed-split: needs a SECOND-arch library that serves a visible device (arm 6's), never PASSed unproven"
+ fi
+ 
+-# ---- arm 9: the mixed-rank COMM MECHANICS on one architecture (issue #453 follow-up) ------------
+-# The cross-library mechanics -- a comm-owned stream per rank, the per-device drain bracket and the FP32 RCCL
+-# wire -- need a box whose RCCL can dispatch on every rank to be exercised at all, and a two-architecture box
+-# whose second GPU is an iGPU usually cannot (librccl has no gfx1036 kernel, so the split correctly declines).
+-# `GGML_CUDA_AR_COMM_STREAM=1` (DIAGNOSTIC.md) runs EVERY rank of a single-architecture set through exactly
+-# those mechanics, so the arithmetic can be graded anywhere: the text must be H, i.e. bit-identical to the
+-# default chain, and the census must prove the mixed path was taken (otherwise this arm grades nothing).
++# ---- arm 9: mixedce's ARITHMETIC and its kill switch on one architecture (issue #453 follow-up) ------
++# A real per-rank public-API exchange needs two LIBRARIES that each serve a device -- arm 8's box.
++# `GGML_CUDA_AR_COMM_STREAM=1` (DIAGNOSTIC.md) stands in everywhere else: it runs a single-architecture split
++# through `mixedce` for every size, with every rank marked foreign in the rank table, so the arm's arithmetic and
++# its bookkeeping can be graded on an ordinary multi-GPU box.
++#
++# WHAT IT DOES NOT GRADE (README sec 7.7) -- and must not be described as grading: on one architecture every
++# rank's backend is still THIS library's, so `mce_kern` is still nameable and the per-rank steps run this
++# library's own native kernels.  The census says so itself: it prints `n/n rank(s) event-ordered` while marking
++# every rank `*`.  The `*` is the rank TABLE, not the mechanics.  Only arm 8 reaches the graph/event path.
++#
++# The oracle here IS the text, because a single-architecture pair's text is stable: measured 6/6 starts, and equal
++# to the default chain's 3/3, on this gate's own model.  Three arms, and the census proves each one ran: the
++# default (bf16 wire, text == H), the kill switch (no census at all, still H), and the fp32 wire control.
+ if [ "$DEVICES" -ge 2 ]; then
+     place local
+     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
+         -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
+         --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor > "$WORK/a9.txt" 2>&1
+     a9_rc=$?
++    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" \
++        -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
++        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor > "$WORK/a9.off.txt" 2>&1
++    a9_orc=$?
+     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
+         -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
+         --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.census.txt" 2>&1
++    a9_crc=$?
++    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" \
++        -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
++        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.off.census.txt" 2>&1
++    a9_ocrc=$?
++    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE_WIRE=fp32 timeout 1200 \
++        "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
++        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.fp32.txt" 2>&1
++    a9_frc=$?
+     a9_th="$(text_hash "$WORK/a9.txt" 2>/dev/null || echo unknown)"
++    a9_oth="$(text_hash "$WORK/a9.off.txt" 2>/dev/null || echo unknown)"
+     a9_comm="$(grep -c 'mixed-architecture comm domain' "$WORK/a9.census.txt")"
+-    if [ "$a9_rc" -ne 0 ]; then
+-        fail "arm 9 mixed-mechanics: exit $a9_rc with GGML_CUDA_AR_COMM_STREAM=1 on $DEVICES device(s)"
+-    elif [ "$a9_comm" -eq 0 ]; then
+-        fail "arm 9 mixed-mechanics: the mixed comm domain was NOT created, so the arm graded the default chain (vacuous)"
++    a9_served="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a9.census.txt")"
++    a9_ranks="$(sed -n 's/.*census: call [0-9]*, \([0-9][0-9]*\) rank(s).*/\1/p' "$WORK/a9.census.txt" | head -1)"
++    a9_wire="$(grep -m1 -oE '(bf16|fp32) wire' "$WORK/a9.census.txt")"
++    a9_offwrap="$(grep -c 'GGML_CUDA_AR_MIXED_CE=0 --' "$WORK/a9.off.census.txt")"
++    a9_offserved="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a9.off.census.txt")"
++    a9_fp32="$(grep -m1 -oE 'fp32 wire' "$WORK/a9.fp32.txt")"
++    if [ "$a9_rc" -ne 0 ] || [ "$a9_orc" -ne 0 ] || [ "$a9_crc" -ne 0 ] || [ "$a9_ocrc" -ne 0 ] || [ "$a9_frc" -ne 0 ]; then
++        fail "arm 9 mixedce: exit $a9_rc/$a9_orc/$a9_crc/$a9_ocrc/$a9_frc with GGML_CUDA_AR_COMM_STREAM=1 on $DEVICES device(s)"
++    elif [ "$a9_comm" -eq 0 ] || [ "$a9_served" -eq 0 ]; then
++        fail "arm 9 mixedce: the comm domain was NOT created, or served no call -- vacuous, the arm graded the default chain"
+     elif [ "$a9_th" != "$H" ]; then
+-        fail "arm 9 mixed-mechanics: text changed ($a9_th != $H) -- the comm-owned stream + FP32 wire must be exact"
++        fail "arm 9 mixedce: text changed ($a9_th != $H) -- mixedce's bf16 wire must read the default chain's text"
++    elif [ "$a9_oth" != "$H" ]; then
++        fail "arm 9 mixedce: the butterfly control read $a9_oth != $H -- the kill switch is not a like-for-like control"
++    elif [ "$a9_offwrap" -eq 0 ] || [ "$a9_offserved" -ne 0 ]; then
++        fail "arm 9 mixedce: GGML_CUDA_AR_MIXED_CE=0 printed $a9_offserved mixedce census line(s) (its own line: $a9_offwrap) -- the kill switch is not non-vacuous"
++    elif [ "${a9_ranks:-0}" -ne "$DEVICES" ]; then
++        fail "arm 9 mixedce: the census names ${a9_ranks:-?} rank(s), expected $DEVICES"
++    elif [ -z "$a9_fp32" ]; then
++        fail "arm 9 mixedce: GGML_CUDA_AR_MIXED_CE_WIRE=fp32 never reached the arm -- the census names no fp32 wire, so the wire control is inert"
+     else
+-        echo "  PASS arm 9 mixed-mechanics: $DEVICES rank(s) on comm-owned streams, FP32 RCCL wire, text $a9_th == $H"
++        echo "  PASS arm 9 mixedce: $a9_ranks rank(s) of one library, $a9_wire, text $a9_th == $H,"
++        echo "       kill switch non-vacuous (0 censuses under =0, its own line present), wire control reaches fp32"
++        echo "       (this arm grades the ARITHMETIC: arm 8 is the one that reaches the per-rank public API)"
+     fi
+ else
+-    echo "  SKIP arm 9 mixed-mechanics: needs 2 devices of the local arch (--devices 2), never PASSed unproven"
++    echo "  SKIP arm 9 mixedce: needs 2 devices of the local arch (--devices 2 --gpu 0,1), never PASSed unproven"
+ fi
+ 
+ echo
+@@ -514,5 +591,6 @@ if [ "$FAILED" -ne 0 ]; then
+ fi
+ echo "OK: arch variants -- one library per arch, the device table excludes foreign devices, the loader opens"
+ echo "    only what the arch probe asks for, the plain-name fallback still works, two libraries that serve"
+-echo "    devices side by side expose unique, selectable device names, and a filtered table whose served"
+-echo "    device is not runtime ordinal 0 decodes instead of aborting."
++echo "    devices side by side expose unique, selectable device names, a filtered table whose served device is"
++echo "    not runtime ordinal 0 decodes instead of aborting, a mixed-library tensor split is served by mixedce"
++echo "    with a non-vacuous kill switch, and mixedce's arithmetic reads the default chain's text."

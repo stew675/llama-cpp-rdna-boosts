@@ -452,6 +452,7 @@ defects: one is a design choice, one is a wrong reference number.
 | 4 | "`ce` reads 36 t/s at decode" is the internal pipeline's number, not a DMA arm's | wrong reference number | record below corrected; the §9 criterion must change |
 | 5 | a 3+ device exchange leaves the ranks with different values | defect | **FIXED in step 1c** (§7.7): two missing ordering edges |
 | 6 | the verify hook disagrees with its own reference on a later call | tool defect | **FIXED in step 1c** (§7.7): two independent causes |
+| 7 | the zero stage built a `GGML_OP_FILL` on the bf16 wire, which the backend implements for F32/F16 only, so it aborted with `fill.cu:35: unsupported type` | defect, already existed | **FIXED in step 4** (§7.9): the node is built on an F16 view of the same bytes, because zero is zero in every float format |
 
 The detail of each item follows. Items 1-5 have their own paragraphs; item 6 is the last paragraph of this section.
 
@@ -691,6 +692,59 @@ The build-dl `llama-perplexity` binary itself is stale by design (only the `ggml
 `libggml-hip-<arch>.so`, which is why the one build command stays sufficient -- for the *backend*. The tool has to
 be the one that loads it.
 
+### 7.9 Step 4 as built (2026-12-09, third session): the two gate arms, and the defect they found
+
+**State.** The gate change is **staged**, not applied: `gate-arch-variants-arms.patch` beside this file. It lands in
+the same commit as the block, for the same reason §46 does — the gate must grade the code the delivery ships, and on
+the r461 tree my arm 9 would FAIL (there is no `mixedce` census to find) and arm 8 would SKIP. Applying it now would
+break the delivery's own release gate.
+
+**A defect the gate found before it graded anything: `stage_rank`'s zero path aborted on the bf16 wire.** A rank whose
+slice the split did not compute stages ZERO, and the zero path built a `GGML_OP_FILL` node on the *wire* type. The
+backend implements FILL for F32 and F16 only (`fill.cu`), so on the default bf16 wire the first such call died with
+`fill.cu:35: unsupported type`. Every arm this campaign had run until now missed it, because the arm-9 shape takes the
+**native** `cudaMemsetAsync` path (`kern(i) != nullptr`) and the mixed shapes never reached the zero branch. The gate's
+own arm-8 shape reached it at model load. **Fix:** zero is zero in every float format, so the node is built on an F16
+view of the same byte range (2 bytes, the same elements, the same bytes) and the wire type is untouched. The defect was
+in step 1's code, so it is scoreboard item 7.
+
+**The second thing the gate found is a defect in the SHIPPED gate.** Arm 8 asserted `text == H` for the mixed pair.
+That text is not reproducible across process starts on this box, on the unmodified butterfly too (§7.5). Measured on
+this gate's **own** model (4B Q8_0, `-c 2048`, its exact command): six starts gave **four different hashes**, two of
+them empty. So the shipped assertion is a latent flake, and its failure message blames the cross-library wire. The new
+arm drops it, and says in the log that the text is not graded here and why. **This one is a delivery defect, not a
+campaign one** — it is in `scripts/gate-arch-variants.sh` at r461 and it is independent of this campaign. It is fixed
+by the staged patch; the maintainer may want it fixed earlier, on its own.
+
+**Arm 8, rewritten.** It requires: the tensor split and a `-sm layer` control both decode with no abort; the census is
+explicit (`mixed-architecture comm domain` **plus at least one `mixedce` census line**, or a `no comm domain:` line, in
+which case the arm SKIPs with that reason); `mixedce` never LATches mid-run (a latch means the butterfly served the
+run, so the arm FAILs and says the run graded nothing); `GGML_CUDA_AR_MIXED_CE=0` prints its own line and **zero**
+mixedce censuses (the non-vacuity arm). The generated rate is **printed for both arms, never asserted**, and the log
+says why: this box cannot grade the comm's rate (§7.4), and a degenerate start reads 0.0 t/s, which is the same
+non-reproducibility. The RCCL-mid-run check is gone with that branch.
+
+**Arm 9, rewritten.** It grades `mixedce`'s **arithmetic** and its kill switch on one architecture, and the header now
+says what it does **not** reach: on one architecture every rank is still this library's backend, so the per-rank steps
+run native kernels and only the rank TABLE is foreign (§7.7). Three arms, and the census proves each: default (bf16
+wire, `text == H`), kill switch (its own line, no census at all, still `H`), and `WIRE=fp32` (must name an fp32 wire in
+the census, so the control is not inert). The text oracle is legitimate here and was measured: this gate's own model,
+**6/6** starts one hash, equal to the default chain's **3/3**.
+
+**Tested both ways.**
+
+* **Positive**, on this build (`--devices 2 --gpu 0,1`, the iGPU library as the second): arms 1-7 unchanged and green,
+  arm 8 `PASS ... 2 rank(s), bf16 wire, no abort, no latch`, arm 9 `PASS ... text 787406751c1b == 787406751c1b`.
+* **Negative**, with `GGML_CUDA_AR_MIXED_CE=0` in the environment, which is the pre-change behaviour from the gate's
+  point of view: `FAIL arm 8 ... the census reports neither mixedce's calls nor a reason for their absence`, `FAIL arm
+  9 ... the comm domain was NOT created, or served no call`, and the gate exits **1**.
+* **Not tested:** the mid-run LATCH branch. It needs a peer copy or an allocation to fail, and there is no fault
+  injection for it here. The branch is reviewed, not exercised, and this record says so rather than implying a test.
+
+**What lands with the block:** `git apply wip/mixed-ce-allreduce/gate-arch-variants-arms.patch`, then re-run the gate
+positive and negative on the cut tree. The patch also adds arms 8 and 9 to the header's arm list, which they were
+missing from (the list stopped at arm 7).
+
 ## 9. The first session's steps
 
 **Status 2026-12-09 (third session): step 0 DONE (§7.4), step 1 DONE (§7.5), step 1b DONE (§7.6), step 1c DONE
@@ -711,7 +765,7 @@ the per-call host cost is gone (it was a temporary instrument).
 | 1d | **fix the verify hook** (`GGML_CUDA_AR_MIXED_CE_VERIFY=1`), which disagreed with its own reference on a later call | **DONE**: two independent causes, neither in the arm — the snapshot read raced the producing graph, and the reported error divided by a sum that cancels. It now reports the error against the sum of the `|inputs|` with a `(2n-1)/256` bf16 bound, plus a separate non-finite count. `ranks-identical 0` and `elements over the bound: 0` on 2685 calls of each of four arms (§7.7) |
 | 2 | the fp32 wire arm (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32`) + the wire A/B | **DONE** (§7.8): the wire's mean KLD is `0.000460` on the arm-9 shape and `0.000515` on the mixed pair, against the reference class's `0.000474` (`ce`-bf16 vs an fp32 reduce) — the same class, one order of magnitude inside the 0.005 limit, same-top-p 98.2/98.0/98.5 %. The homogeneous anchors are unmoved (oracle text `18f00253a900` 4/4, arm-9 `2022.95 / 25.30`, 3-device mixed `49.18 / 3.45`, and the reference-class A/B is a PASS on this build). Two algorithms that both sum in fp32 agree to the same numbers, so the wire is the term that moves the logits. The fp32 arm costs -17 % prefill and no decode, which is why it is a control and not an option |
 | 3 | rewrite `DIAGNOSTIC.md` §46 (census list, the three new variables, the `_COMM_STREAM` meaning, `_MIXED_ALL_SIZES` gone) | **TEXT WRITTEN, AND STAGED ON PURPOSE** in `DIAGNOSTIC-46-REWRITE.md`: it is graded against what the code prints today, and every quoted log line in it is copied from the source. It is **not** applied, because §46 documents the SHIPPED tree and r461 really does define `GGML_CUDA_AR_MIXED_ALL_SIZES` and really does mean r454's RCCL wire by `_COMM_STREAM`. Applying it before the block cut would be a delivery doc describing code the delivery does not carry. It lands in the **same commit as the block** (step 6). No `ENVIRONMENT.md` section is owed: all three variables are diagnostic-class. The verify hook's 2-call disagreement is fixed (§7.7) |
-| 4 | the gate arm in `gate-arch-variants.sh`: arm 9 grades **`mixedce` on one architecture** (text `18f00253a900` + census), arm 8's mixed pair grades **census + no-fault + rate**, its `=0` arm is the butterfly; negative test on the pre-change binary | the gate FAILS on the pre-change binary (no `mixedce` census) and PASSES here |
+| 4 | the gate arm in `gate-arch-variants.sh`: arm 9 grades **`mixedce` on one architecture** (text + census + kill switch + wire control), arm 8's mixed pair grades **census + no-fault + no-latch**, its `=0` arm is the butterfly, and the rate is printed and NOT asserted; negative test on the pre-change behaviour | **WRITTEN, TESTED AND STAGED** as `gate-arch-variants-arms.patch` (§7.9). Positive: arms 1-9 green. Negative (`GGML_CUDA_AR_MIXED_CE=0`, the pre-change behaviour): arms 8 and 9 FAIL and the gate exits 1. It lands with the block, because on r461 arm 9 would fail. Two things it found: the zero-stage bf16 FILL abort (scoreboard 7, fixed) and that the **shipped** arm 8's `text == H` is a latent flake (4 hashes in 6 starts) |
 | 5 | `gate-host-pool.sh`, `gate-prefill-logits.sh --ab "GGML_CUDA_AR_MIXED_CE=0"`, the coherence set, `check-shlib-symbols.sh` on **both** RCCL configurations (§12.2) | green, with the homogeneous anchors unmoved |
 | 6 | cut the block | maintainer decided: **block `0016`**, r454's mixed branch deleted in the same change, no tombstones (§11) |
 
@@ -816,8 +870,8 @@ couplings have to be checked in the same change rather than "later":
 | artefact | state |
 |---|---|
 | `~/llama.cpp`, branch `rdna-boosts` | at the canonical r461 tip `7da160b70` (tree `8a8e6e9d`), clean except the campaign diff. **Never commit the campaign work to this branch** — it is the fork's published branch. |
-| `~/llama.cpp` working-tree diff | `ggml/src/ggml-cuda/ggml-cuda.cu` only. Copies beside this file: **`step1d-mixed-ce-fp32-wire.diff` (current)**, `step1c-mixed-ce-3rank.diff`, `step1b-mixed-ce-async.diff` and `step1-mixed-ce.diff` (superseded). |
-| this directory | the four diffs, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names), and `DIAGNOSTIC-46-REWRITE.md` (**step 3's text, staged**: it lands with the block) |
+| `~/llama.cpp` working-tree diff | `ggml/src/ggml-cuda/ggml-cuda.cu` only. Copies beside this file: **`step1e-mixed-ce-zero-fill.diff` (current)**, `step1d-mixed-ce-fp32-wire.diff`, `step1c-mixed-ce-3rank.diff`, `step1b-mixed-ce-async.diff` and `step1-mixed-ce.diff` (superseded). |
+| this directory | the five diffs, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names), `DIAGNOSTIC-46-REWRITE.md` (**step 3's text, staged**), and `gate-arch-variants-arms.patch` (**step 4's gate change, tested both ways and staged**) — the last two land with the block |
 | builds | `build-dl` (gfx1201 DL) and `build-gfx1036` (iGPU variant lib) are both built from this tree and installed into `build-dl/bin` |
 | delivery repo | README + probes changed, **nothing in `patches/`, `release.json` untouched**, no gate owed (docs/WIP only) |
 
@@ -844,9 +898,11 @@ butterfly.
 3. **The wire's KLD is measured on this box only, at prefill.** Step 2 read `4.6e-4` against a `4.7e-4` reference class
    (§7.8). That is a prefill-logit point on 2x R9700 and on the iGPU pair; no decode-size and no balanced 3-device
    mixed point exists, and the `-ub 1` point the delivery uses for decode-width claims is not taken yet.
-4. **No release gate has run.** Nothing in this campaign has passed `MANIFESTS.md` gates. `DIAGNOSTIC.md` does not
-   describe the three new variables yet: the text is staged in `DIAGNOSTIC-46-REWRITE.md` and lands with the block,
-   because §46 must describe the shipped tree (step 3).
+4. **No release gate has run except the arch-variant one.** `gate-arch-variants.sh` is green here with the staged
+   step-4 arms (§7.9) and red with the kill switch forced, but that gate is about the loader and the comm domain, not
+   about decode or prefill purity. Nothing in this campaign has passed the `MANIFESTS.md` release set yet (step 5).
+   `DIAGNOSTIC.md` does not describe the three new variables yet: the text is staged in `DIAGNOSTIC-46-REWRITE.md`
+   and lands with the block, because §46 must describe the shipped tree (step 3).
 5. **The delivery has not been changed.** No patch was cut, `release.json` is unchanged, and the fork branch is clean.
 
 
@@ -885,10 +941,9 @@ HIP_VISIBLE_DEVICES=0,3 GGML_CUDA_AR_MIXED_CE_VERIFY=1 build-dl/bin/llama-cli -m
 #    HIP_VISIBLE_DEVICES=0,1 GGML_CUDA_AR_COMM_STREAM=1 build-dl/bin/llama-bench -m $M -ngl 99 -sm tensor -p 2048 -n 256 -r 1
 ```
 
-**Next action, in one line:** step 4 — the gate arm. `scripts/gate-arch-variants.sh` arm 9 currently grades
-`GGML_CUDA_AR_COMM_STREAM` as r454's FP32 RCCL wire and arm 8's mixed split grades the *decline*; both must be
-rewritten for `mixedce` (arm 9: `GGML_CUDA_AR_COMM_STREAM=1` reads the reference text `18f00253a900` plus a
-`mixedce` census; arm 8: the mixed pair grades census + no GPU fault + the rate, with its `=0` arm as the
-butterfly), and the negative test is that the gate FAILS on the pre-change binary. Note §7.7's finding when writing
-it: on one architecture, `COMM_STREAM=1` does NOT reach the per-rank public-API path, so arm 9 grades the arithmetic
-and the bookkeeping, not that path.
+**Next action, in one line:** step 5 — the gates owed before the cut, in this order and on this tree: the coherence
+set (same-seed greedy text, homogeneous 2- and 3-device), `scripts/gate-host-pool.sh`,
+`scripts/gate-prefill-logits.sh --ab "GGML_CUDA_AR_MIXED_CE=0"` **with `--ppl /home/stew675/llama.cpp/build-dl/bin/llama-perplexity`**
+and `--device 0,1,2 --sm tensor` (an all-reduce arm is only reachable on a multi-device tensor split), and
+`scripts/check-shlib-symbols.sh` on both `-DGGML_HIP_RCCL=ON` and `-OFF` builds. Record each PASS with
+`scripts/gate-evidence.sh record --tree <tree> --gate <name>`.
