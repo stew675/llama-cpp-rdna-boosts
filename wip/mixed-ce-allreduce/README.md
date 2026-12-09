@@ -63,6 +63,21 @@ his command selects `ce`, which on one fat library never brought RCCL up. **What
 the ROCm version.** r454 then replaced the arm that used to carry this configuration with one that upstream does not
 support, on a code path no box of ours can reach (§6).
 
+**Why the libraries are separate at all — this is a design decision, not packaging taste.** One `libggml-hip.so` that
+holds the device code for every architecture of the image cannot LINK: x86-64 has no 64-bit TLS relocation, so `.got`
+must lie within ±2 GiB of every thread-local reference, and `.got` sits after the device bundles (~351 MB of device
+code per architecture). Measured: 4 architectures 1.45 GB links, 5 architectures 1.80 GB links, 6 architectures
+2.15 GB **fails** (`R_X86_64_GOTTPOFF out of range`), and the image covers 11. The **per-architecture library plus the
+on-demand dynamic loader are ONE design, adopted as the answer to that ceiling** (`INVARIANTS.md` r401: "the way out of
+that ceiling is one backend library PER ARCH, and the loader takes the union"). Two facts follow, and both matter to this
+campaign: (a) an image is many libraries on purpose, so a split that spans two architectures spans two libraries and
+that is a permanent property of the design, not a defect to remove by merging them back; (b) the loader must never
+open a library it will close — opening registers a fat binary and closing unregisters it, and with 3 or more candidates
+the runtime binds kernels to the wrong module (`invalid device function`), which is why `libggml-hip-arch.so` (runtime
+API only, no device code) reports the visible architectures first and only the matches are opened. A library that holds
+two architectures is possible (§3, kept as the stopgap), but it does not change (a): it only chooses which pairs avoid
+the crossing.
+
 ## 2. What the tree does today (read this before writing any code)
 
 1. **The mixed split forces RCCL.** `ggml_backend_cuda_comm_init` resolves a rank another library owns through the
