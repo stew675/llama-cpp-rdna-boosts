@@ -1565,3 +1565,58 @@ as the way to reach `mixedce`, and carries a four-row operator table.
 neither of which exists; and under the flag the census reports "N of N ranks staged by another library" for ranks the
 module launches on their own compute stream.  Both are recorded in `TODO` #456 and belong to the next change that
 moves the tree for its own reasons.
+
+## 15. The promotion runbook (S6 and the release), for the session that runs it
+
+**Not started.**  S5 is done and pushed; the cut is decided (block `0016`) and its risky half is MEASURED.  Two facts
+were measured on 2026-12-09 and they are what make this runbook short:
+
+* **the fold is exact.**  In a throwaway clone at `721dd1680 -- detach` (`/home/stew675/llama-cut`): checkout
+  `cd517ff99` (block `0016`), `git apply` this directory's `step1g-multi-ar-module.diff` (**zero fuzz**, all six
+  files), amend, then cherry-pick `47e8e3783` and `721dd1680`.  Both replay with **no conflict** (0017 and 0300
+  touch none of the campaign's six files), and the resulting tip tree is **`4cc3de75`** -- the tree the six gates
+  graded.  So the cut owes **no behavioural re-run**: `scripts/gate-evidence.sh check --tree 4cc3de75...` already
+  answers `ok` for all six.
+* **the optional artefacts need no re-cut.**  `optional/*/*.patch` (0100, 0101) both still `git apply --check` clean
+  on the cut tree, even though 0100 edits `ggml-cuda.cu`.  Their recorded `optional_tree` does change, so
+  `scripts/make-release.sh` must be re-run to re-record it.
+
+**The steps, in order.**  Every one of these needs a clean tree and none may be left half-done.
+
+1. Build a **canonical chain** at `release.json.base` with `scripts/apply-all.sh` in a scratch tree -- not in
+   `~/llama.cpp` (it sits at the r461 tip and is not to be moved without asking), and not in a clone whose commits
+   were made by hand: `apply-all.sh` pins the committer identity and stamps the committer date from the author date,
+   and that is the reproducibility contract the new `.tip` depends on.
+2. Fold the diff into block `0016` (`git apply`, then `commit --amend`).  The message must name the feature and
+   `TODO` #456, and it must record that r454's mixed RCCL branch is deleted in the same change (no tombstone).
+3. Replay `0017` and `0300`; assert the tip tree is **`4cc3de75`**.  If it is not, stop -- the cut is not the graded
+   tree and every gate is owed again.
+4. `scripts/make-patches.sh` (19 default patches + `rdna-boosts-all.patch`), then `scripts/make-release.sh`
+   (`--base`/`--tip`/`--tree` are inherited from `release.json`; `.tree` moves `43b0d261` -> `4cc3de75`, `.tip` moves,
+   `.base` does not).  **The revision is `r463`**: take it from the tags by the numeric suffix
+   (`git tag --list 'v*-r*' | sed 's/.*-r//' | sort -n | tail -1` = 462), never with `sort -V` (AGENTS.md carries
+   the measurement of why).
+5. `scripts/validate-set.sh` (owed: patch artefacts changed), then `scripts/check-rung-file-sets.py`,
+   `scripts/check-block-closure.py` (ratcheted -- 0016 gains six files, which the rung check treats as growth, and
+   no block gains a symbol from a later one), `scripts/check-credit.sh`, `scripts/check-windows-paths.sh`,
+   `scripts/check-windows-portability.sh`.  `check-gen-docs.sh` is **not** owed: no option is added.
+   `scripts/gate-optional-build.sh` is not owed either, because no optional patch changed.
+6. The docs, in the same commit as the cut: replace `DIAGNOSTIC.md` section 46 with `DIAGNOSTIC-46-REWRITE.md` and
+   delete the staged file; add `BUILDING.md` from `BUILDING-REWRITE.md` and delete that; add the block `0016` note to
+   `patches/README.md`; add the `CONTAINERS.md` note for the module in the image (it is ~46 KB of device code per
+   arch and it is copied to `/app/lib`); add the `MANIFESTS.md` arch-gate row; write the `WORKLOG.md` entry with the
+   revision; update `TODO` #456 (it stays OPEN -- no balanced 3-device box has been measured, so this is not yet a
+   reportable fix for issue #453).  No `ENVIRONMENT.md` section is owed: all three variables are diagnostic-class.
+7. **Move this campaign to `archive/work/mixed-ce-allreduce/`** and fix the paths that reference it (`TODO` #456,
+   `WORKLOG.md`, `patches/README.md`), then delete the `wip/` entry and update `wip/CAMPAIGNS.md`.  A promoted
+   campaign does not become a stub.
+8. Merge `campaign/mixed-ce-allreduce` to `main` **after** the cut, never before: the branch carries the campaign
+   record and the gate repair, and the cut carries the deliverable.
+
+**Then the release actions, which are a separate sign-off** (`AGENTS.md` -> *Authorization stops*): the tag
+`v18-8e821c729-r463`, `scripts/fork-refresh.sh --build --gates --push` (the personal fork only), and the off-host
+image publish (the worker picks the tag up; `--verify-only` afterwards is what proves it resolved).
+
+**The one thing no step above can close.**  The reporter's balanced 3-device box is still unmeasured, and the ten
+non-gfx1201 arches are a **link** result, not a launch result.  Issue #453 cannot be reported as fixed on this
+release; `TODO` #456 says so and stays open.

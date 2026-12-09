@@ -714,9 +714,13 @@ table or a findings list, move it out — that is how this file ended up needing
 The `rNN-wip` numbers that a `wip/` campaign issues are a **parallel** track and never consume a delivery
 revision — `r354` and `r355` coexist as `r354`/`r354-wip` and `r355`/`r355-wip`, and the r354 release took
 `354` while `r385-wip` already existed in the same commit.  So take the next revision from the **release
-tags** (`git tag --list 'v*-r*' | sort -V | tail -1`), never from a flat max over every `rNN` in the docs:
-that reads a campaign's 30-odd `-wip` numbers as delivery revisions (the r355 cut was first numbered
-`r386` that way on 2026-11-24 and corrected within the hour).
+tags** -- by the NUMERIC `-rNN` suffix, never with `sort -V` on the whole tag.  A tag is
+`v<N>-<hexbase>-r<NN>`, so `sort -V` compares the hex base BEFORE the revision and answers the newest *base*'s
+newest tag instead of the newest *revision*: measured 2026-12-09 on this tag set,
+`git tag --list 'v*-r*' | sort -V | tail -1` reads `v18-919794500-r383` where the highest revision is `r462`.
+Use `git tag --list 'v*-r*' | sed 's/.*-r//' | sort -n | tail -1`.  And never take it from a flat max over
+every `rNN` in the docs either: that reads a campaign's 30-odd `-wip` numbers as delivery revisions (the r355
+cut was first numbered `r386` that way on 2026-11-24 and corrected within the hour).
 
 **WORKLOG dated headers use `YYMMDD.VVV`** (e.g. `## 261011.005 (r47) -- ...`), today's entries at the top of
 `WORKLOG.md` and each earlier day in `archive/worklog/WORKLOG-YYYYMMDD.md`.  `YYMMDD` is the
