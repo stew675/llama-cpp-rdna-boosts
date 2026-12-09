@@ -87,6 +87,32 @@ the row path from the literal argument, so a prefix that the ledger holds under 
 OWED for all six gates -- i.e. a session following the runbook would re-buy the whole ladder, the exact cost the
 tool exists to remove.  `check` and `show` now resolve a unique prefix and refuse an ambiguous one.
 
+**The release actions (same session, after the sign-off).**  Tag `v18-8e821c729-r463` (annotated, pushed) and
+`scripts/fork-refresh.sh --build --gates --push` on a canonical checkout: re-cut tree `a5518b84` == release.json, tip
+`1de847b36` == `.tip`, build green, `check-shlib-symbols` green, the coherence arm green and the prefill-logit point
+**0.000000 / 100.000 %**; `gh api repos/stew675/llama.cpp/branches/rdna-boosts` reads
+`1de847b363da8a108cb872c7caed7317b4c226c0`.  The images are published and PROVEN, not assumed:
+`scripts/build-containers.sh --verify-only` reads **6/6 PRESENT, 0 stale** on one digest (`sha256:32fb4f4e9f56`), and
+`skopeo inspect` on `latest`, `full-rocm-10.2-8e821c729`, `full-rocm-10.2-v18-8e821c729-r463` and
+`rocm-10.2-v18-8e821c729-r463` reads `release=v18-8e821c729-r463`, `revision=1de847b36`.  GitHub issue #463 ("images
+not published") was opened by the worker, then closed with that evidence.
+
+**Three environment failures the image publish cost, all of them the box and none of them the tree** (recorded for
+the next release; the fixes below are tooling, and the maintainer owns whether they land):
+1. the rootless **pasta** path stalls the apt/pip steps -- the build needs `podman build --network=host` and
+   `scripts/build-containers.sh` does not pass it (`podman build` reached the pip step only after it was added by
+   hand on the worker);
+2. a `security.ubuntu.com` CDN edge served **404** for `libcups2t64_2.4.7-1.2ubuntu7.16_amd64.deb` while other edges
+   served 200 (measured from the worker: 200 from 91.189.91.81/.83, 404 from 91.189.92.23), so the unpinned
+   `apt-get install` failed on whichever edge it drew -- a retry, not a defect; `-o Acquire::Retries=N` on the
+   Dockerfile's apt steps would make it a retry inside the build;
+3. the upload then crawled because the worker's uplink was losing ~15 % of segments (cubic collapsed to `cwnd 4`,
+   `ssthresh 2`, delivery ~220 Kbps) and **two `podman push` sessions were competing** (one push alone measured
+   32 MiB/s).  Recovered by running ONE push uninterrupted under `bbr` temporarily; the congestion control was set
+   back to `cubic` afterwards, and the six tags then pushed in seconds each because the blobs were in the registry.
+   The window's lesson: a killed push discards the partial upload of the blob it is on, so short timeouts plus retries
+   never converge on a 30 GB image.
+
 **The campaign is closed and archived.**  `wip/mixed-ce-allreduce/` moved WHOLE to
 `archive/work/mixed-ce-allreduce/` (with a promotion banner and its internal paths rewritten), the `wip/CAMPAIGNS.md`
 row became a PROMOTED banner, and `TODO` #456 is retired -- its closing conditions are met except two that this fleet
