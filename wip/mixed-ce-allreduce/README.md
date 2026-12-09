@@ -710,7 +710,7 @@ the per-call host cost is gone (it was a temporary instrument).
 | 1c | **fix the 3+ device form** (reduce-scatter + all-gather): the verify hook showed ranks that disagree (3414/10240 elements) on a 3-device mixed exchange, so the arm refused n != 2 | **(a) DONE**: two missing ordering edges, each one event wait per rank per round (§7.7). A 3-device mixed exchange reads `ranks-identical 0` on 2685 of 2685 calls, and the 3-device general form reads the reference text `18f00253a900` 3/3 on the arm-9 shape. The arm now serves every rank count. **(c) DONE**: 3-device mixed `49.28 / 3.45` against the butterfly's `45.76 / 3.39`, and the 2-rank shapes unmoved. **(b) DONE**: with `ggml_backend_cuda_comm_is_small()` forced false the copy engine reads `30.18` t/s at decode size on the same pair, so `mixedce`'s `25.2` is 84 % of a DMA arm and not 70 % of the internal pipeline's 36 (§7.7) |
 | 1d | **fix the verify hook** (`GGML_CUDA_AR_MIXED_CE_VERIFY=1`), which disagreed with its own reference on a later call | **DONE**: two independent causes, neither in the arm — the snapshot read raced the producing graph, and the reported error divided by a sum that cancels. It now reports the error against the sum of the `|inputs|` with a `(2n-1)/256` bf16 bound, plus a separate non-finite count. `ranks-identical 0` and `elements over the bound: 0` on 2685 calls of each of four arms (§7.7) |
 | 2 | the fp32 wire arm (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32`) + the wire A/B | **DONE** (§7.8): the wire's mean KLD is `0.000460` on the arm-9 shape and `0.000515` on the mixed pair, against the reference class's `0.000474` (`ce`-bf16 vs an fp32 reduce) — the same class, one order of magnitude inside the 0.005 limit, same-top-p 98.2/98.0/98.5 %. The homogeneous anchors are unmoved (oracle text `18f00253a900` 4/4, arm-9 `2022.95 / 25.30`, 3-device mixed `49.18 / 3.45`, and the reference-class A/B is a PASS on this build). Two algorithms that both sum in fp32 agree to the same numbers, so the wire is the term that moves the logits. The fp32 arm costs -17 % prefill and no decode, which is why it is a control and not an option |
-| 3 | rewrite `DIAGNOSTIC.md` §46 (census list, the two new variables, the `_COMM_STREAM` meaning, `_MIXED_ALL_SIZES` gone) | the doc matches what the code prints; the verify hook's own 2-call disagreement (§7.6) is either fixed or documented as a known-bad diagnostic |
+| 3 | rewrite `DIAGNOSTIC.md` §46 (census list, the three new variables, the `_COMM_STREAM` meaning, `_MIXED_ALL_SIZES` gone) | **TEXT WRITTEN, AND STAGED ON PURPOSE** in `DIAGNOSTIC-46-REWRITE.md`: it is graded against what the code prints today, and every quoted log line in it is copied from the source. It is **not** applied, because §46 documents the SHIPPED tree and r461 really does define `GGML_CUDA_AR_MIXED_ALL_SIZES` and really does mean r454's RCCL wire by `_COMM_STREAM`. Applying it before the block cut would be a delivery doc describing code the delivery does not carry. It lands in the **same commit as the block** (step 6). No `ENVIRONMENT.md` section is owed: all three variables are diagnostic-class. The verify hook's 2-call disagreement is fixed (§7.7) |
 | 4 | the gate arm in `gate-arch-variants.sh`: arm 9 grades **`mixedce` on one architecture** (text `18f00253a900` + census), arm 8's mixed pair grades **census + no-fault + rate**, its `=0` arm is the butterfly; negative test on the pre-change binary | the gate FAILS on the pre-change binary (no `mixedce` census) and PASSES here |
 | 5 | `gate-host-pool.sh`, `gate-prefill-logits.sh --ab "GGML_CUDA_AR_MIXED_CE=0"`, the coherence set, `check-shlib-symbols.sh` on **both** RCCL configurations (§12.2) | green, with the homogeneous anchors unmoved |
 | 6 | cut the block | maintainer decided: **block `0016`**, r454's mixed branch deleted in the same change, no tombstones (§11) |
@@ -817,7 +817,7 @@ couplings have to be checked in the same change rather than "later":
 |---|---|
 | `~/llama.cpp`, branch `rdna-boosts` | at the canonical r461 tip `7da160b70` (tree `8a8e6e9d`), clean except the campaign diff. **Never commit the campaign work to this branch** — it is the fork's published branch. |
 | `~/llama.cpp` working-tree diff | `ggml/src/ggml-cuda/ggml-cuda.cu` only. Copies beside this file: **`step1d-mixed-ce-fp32-wire.diff` (current)**, `step1c-mixed-ce-3rank.diff`, `step1b-mixed-ce-async.diff` and `step1-mixed-ce.diff` (superseded). |
-| this directory | the three diffs, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names) |
+| this directory | the four diffs, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names), and `DIAGNOSTIC-46-REWRITE.md` (**step 3's text, staged**: it lands with the block) |
 | builds | `build-dl` (gfx1201 DL) and `build-gfx1036` (iGPU variant lib) are both built from this tree and installed into `build-dl/bin` |
 | delivery repo | README + probes changed, **nothing in `patches/`, `release.json` untouched**, no gate owed (docs/WIP only) |
 
@@ -845,7 +845,8 @@ butterfly.
    (§7.8). That is a prefill-logit point on 2x R9700 and on the iGPU pair; no decode-size and no balanced 3-device
    mixed point exists, and the `-ub 1` point the delivery uses for decode-width claims is not taken yet.
 4. **No release gate has run.** Nothing in this campaign has passed `MANIFESTS.md` gates. `DIAGNOSTIC.md` does not
-   describe the two new variables yet (step 3).
+   describe the three new variables yet: the text is staged in `DIAGNOSTIC-46-REWRITE.md` and lands with the block,
+   because §46 must describe the shipped tree (step 3).
 5. **The delivery has not been changed.** No patch was cut, `release.json` is unchanged, and the fork branch is clean.
 
 
@@ -884,9 +885,10 @@ HIP_VISIBLE_DEVICES=0,3 GGML_CUDA_AR_MIXED_CE_VERIFY=1 build-dl/bin/llama-cli -m
 #    HIP_VISIBLE_DEVICES=0,1 GGML_CUDA_AR_COMM_STREAM=1 build-dl/bin/llama-bench -m $M -ngl 99 -sm tensor -p 2048 -n 256 -r 1
 ```
 
-**Next action, in one line:** step 3 — rewrite `DIAGNOSTIC.md` §46 so it matches what the code now prints and does:
-`GGML_CUDA_AR_MIXED_CE` (kill switch, default ON), `GGML_CUDA_AR_MIXED_CE_WIRE` (`bf16` default / `fp32` control),
-`GGML_CUDA_AR_MIXED_CE_VERIFY` (test hook, with its two numbers and its bound), the new meaning of
-`GGML_CUDA_AR_COMM_STREAM` (it sets the rank table, and on one architecture every rank still runs this library's
-kernels), the deletion of `GGML_CUDA_AR_MIXED_ALL_SIZES`, and the census lines as they read today (§7.7, §7.8).
-Any campaign measurement also passes `--ppl <build-dl>/bin/llama-perplexity` to the prefill-logit gate (§7.8).
+**Next action, in one line:** step 4 — the gate arm. `scripts/gate-arch-variants.sh` arm 9 currently grades
+`GGML_CUDA_AR_COMM_STREAM` as r454's FP32 RCCL wire and arm 8's mixed split grades the *decline*; both must be
+rewritten for `mixedce` (arm 9: `GGML_CUDA_AR_COMM_STREAM=1` reads the reference text `18f00253a900` plus a
+`mixedce` census; arm 8: the mixed pair grades census + no GPU fault + the rate, with its `=0` arm as the
+butterfly), and the negative test is that the gate FAILS on the pre-change binary. Note §7.7's finding when writing
+it: on one architecture, `COMM_STREAM=1` does NOT reach the per-rank public-API path, so arm 9 grades the arithmetic
+and the bookkeeping, not that path.
