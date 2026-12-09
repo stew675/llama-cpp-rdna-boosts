@@ -16,6 +16,87 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.002 (r463, issue #453; `TODO` #456 RETIRED) -- a mixed-architecture `-sm tensor` split is served by a cross-architecture collective module, r454's mixed RCCL branch is deleted, and the module is portable to Windows
+
+**What shipped.**  Block `0016` gains a cross-architecture collective module: `ggml/src/ggml-hip/multi-ar.cu` (the
+module's own host helpers, its device-explicit staging allocator and the versioned C ABI), a new
+`ggml/src/ggml-cuda/allreduce-module.h` (what the comm layer compiles against, so the backend library has no link
+dependency on the module), a new `ggml/src/ggml-cuda/multi-ar-dynlib.{h,cu}` (the platform loader shim), a
+`ggml-multi-ar` target in `ggml/src/ggml-hip/CMakeLists.txt` (built by `GGML_BACKEND_DL=ON`), a change to
+`allreduce-hip.cu` (ONE core with two callers: the module's raw entry and the delivery's) and the comm layer's open,
+version check, latch, census, diagnostic arm and rank table in `ggml-cuda.cu`.  The module holds the collective's
+kernels for every architecture and nothing else: **168 KiB for one arch, 700 KiB (479.5 KiB of device code) for
+eleven**, against 433-570 MB for one per-arch library, so it links where a fat library cannot (`INVARIANTS.md` r401).
+It is not a backend -- its name is outside the loader's `libggml-<backend>-*` pattern -- and the comm layer opens it
+privately, from beside the hosting backend library, only when a split spans per-arch libraries.
+
+**What it deleted.**  r454's mixed RCCL branch, in the same change, with no tombstone and no default-off
+intermediate: its mixed init, its one-element bootstrap probe, the "an integrated device is not a collective rank"
+refusal, the FP32 RCCL wire and `GGML_CUDA_AR_MIXED_ALL_SIZES` (decision row in
+`patches/FILE-SET-RETIREMENTS.tsv`).  No mixed path reaches RCCL any more; RCCL keeps its remaining role, the
+host-resident-MoE ring on a homogeneous set.
+
+**Why the module and not a faster fallback.**  `mixedce` (the per-rank exchange through the public backend API) is
+correct and is **-23 % at decode** (69.4 against 89.5 tg64) because it is three dependent steps per collective where
+the fused pipeline is one launch per rank; replacing the steps one at a time keeps the deficit.  So the module serves
+the whole collective in one call, from the delivery's own pipeline.
+
+**Numbers of record** (9B Q8_0, `llama-bench`, box idle): 2 x R9700 module-forced **89.64** tg64 against the
+delivery chain's **89.96** (**-0.4 %**, inside the 5 % band), prefill **+0.3 %**, same text; the mixed R9700+iGPU pair
+**7.99** against `mixedce`'s **7.80**, and the mixed 3-device set **11.14** against **10.16**.  Those two shapes are
+iGPU-bound, so they grade correctness and the fallback, not the size of the win.
+
+**Windows (the maintainer's instruction: the code must COMPILE and be ACCESSIBLE on Windows).**  The module is a HIP
+artefact on both platforms, so the loader difference moved into one small unit: `<dlfcn.h>` on POSIX, the kernel32
+calls on Windows, and `ggml-cuda.cu` names neither (which also keeps `<windows.h>` and its macros out of the largest
+TU in the tree).  The five ABI entry points are exported per platform (ELF visibility / `__declspec(dllexport)`, and
+the private helpers are hidden on ELF and simply not exported on Windows), the file is `ggml-multi-ar.dll` there, and
+the module target states its link contract per platform (`--no-undefined` + `stdc++` versus the Windows linker's own
+unresolved-external error and the CRT).  This is what `scripts/check-windows-portability.sh` caught: the first cut
+had six unguarded POSIX calls and it failed `validate-set.sh`.  **A Windows build is NOT verified on this box** -- no
+MSVC and no HIP SDK in this fleet -- and that is recorded in `INVARIANTS.md` r463 and owned by `TODO` #460.
+
+**The two record-honesty items the campaign had deferred are fixed** (the tree moved for the portability work
+anyway): the rank table now records OWNERSHIP (the backend's identity) and STREAM (the comm's decision) separately,
+so `GGML_CUDA_AR_COMM_STREAM=1` reports **0** ranks "staged by another library" on a set this library owns (measured:
+`2 of 2` -> `0 of 2`), and the ordering bracket is charged only to an arm that does not order itself -- the module
+and the per-rank exchange both do, and two host synchronises per rank cost 25 % of decode (the r454 measurement).
+
+**The cut.**  The campaign's diff was folded into `0016` with zero fuzz; `0017` and `0300` replayed with no conflict;
+the chain's tip tree asserted **`a5518b84`** (the campaign's graded tree `4cc3de75` plus this session's two changes).
+19 default patches regenerated from a canonical `apply-all.sh` chain, so their `From` lines now name the
+APPLY-ALL ids rather than the working chain's (every artefact's sha256 moved; the bodies of `0000`-`0015` are
+byte-identical).  `release.json` is `v18-8e821c729-r463`, tip **`1de847b36`**, tree **`a5518b84`**, both optional
+trees re-derived.  `scripts/validate-set.sh` green; `check-rung-file-sets` needs and has its one decision row;
+`check-block-closure` 10 rows (ratchet 32); `check-credit`, `check-windows-paths`, `check-system-headers`,
+`check-tree-hygiene` and `check-block-syntax` green.
+
+**Gates on tree `a5518b84`** (all recorded with `scripts/gate-evidence.sh`): `check-shlib-symbols` 33 libs with
+RCCL=ON and 30 with `-DGGML_HIP_RCCL=OFF`; coherence **4/4 arms** reading `7972f0185e01`; `gate-prefill-logits`
+**five points** -- canonical `0.000000 / 100.0 %`, `0,1` ch10 `0.000474 / 98.471 %`, `0,1` module-forced
+`0.000474 / 98.471 %`, `0,1,2` module-forced `0.000436 / 98.078 %`, mixed pair module against butterfly
+`0.000531 / 98.529 %`; `gate-host-pool` **61/61** with the GPU-fault journal clean and both `-sm tensor` arms at
+`e8e834bc572a`; `gate-arch-variants` **arms 1-10** (arm 8 served by `transport=multi-ar`, arm 9 `mixedce`, arm 10 the
+full ladder) plus its **negative control** on the pre-change build, which exits 1 with arms 8 and 9 failing; and the
+container build, in which the module step runs (`libggml-multi-ar.so 168K (1 arches)`) and the shipped image shows
+`/app/lib/libggml-multi-ar.so`, the loader referencing it **0** times over a real `--list-devices`, **5** exported
+ABI calls, **0** exported helpers and **0** RCCL dependencies.
+
+**A tool defect found and fixed in the same session**: `scripts/gate-evidence.sh check --tree <short prefix>` built
+the row path from the literal argument, so a prefix that the ledger holds under its full 40-character name answered
+OWED for all six gates -- i.e. a session following the runbook would re-buy the whole ladder, the exact cost the
+tool exists to remove.  `check` and `show` now resolve a unique prefix and refuse an ambiguous one.
+
+**The campaign is closed and archived.**  `wip/mixed-ce-allreduce/` moved WHOLE to
+`archive/work/mixed-ce-allreduce/` (with a promotion banner and its internal paths rewritten), the `wip/CAMPAIGNS.md`
+row became a PROMOTED banner, and `TODO` #456 is retired -- its closing conditions are met except two that this fleet
+cannot reach (no balanced 3-device box, and the ten non-gfx1201 arches are a LINK result), which is why issue #453 is
+**not** reportable as fixed and is asked of the reporter there.  `TODO` #455's premise was corrected in place: the
+iGPU-rank refusal it relied on retired with the RCCL branch.  Docs: `DIAGNOSTIC.md` §46 (rewritten: three transports,
+the ladder, the four operator rows), the new `BUILDING.md` (two build shapes, and the module only where
+`GGML_BACKEND_DL=ON`), `patches/README.md` block `0016`, `CONTAINERS.md` (the module in the image), `MANIFESTS.md`
+(arms 8-10 and the ladder), `INVARIANTS.md` (r454 corrected in place, new r463).
+
 ## 261209.001 (r462, issue #459 + PR #458) -- a HIP build without RCCL compiles again, and the fused indexer's rotation stops being contracted so the derived pool is finally bit-identical to the per-op chain (`TODO` #458 and #459 closed)
 
 **What arrived, and that it was one report with three reporters.**  Issue #459 (`@noctrex`, Windows 11 / ROCm 10.2

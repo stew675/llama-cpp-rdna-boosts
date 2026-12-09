@@ -99,9 +99,27 @@ case "$cmd" in
         done
         [ -n "$tree" ] || die "check needs --tree"
         [ "${#gates[@]}" -gt 0 ] || die "check needs at least one --gate"
+        # A TREE MAY BE NAMED BY A PREFIX.  The ledger stores a tree under whatever it was recorded with (these
+        # rows carry the full 40-character id), and `check --tree 4cc3de75` used to answer OWED for six gates that
+        # were recorded -- i.e. a caller following the release runbook would buy the whole ladder again, which is
+        # the exact cost this tool exists to remove.  Resolve the prefix here: one match wins, several are refused
+        # (an ambiguous prefix must not pick), and a tree the ledger has never seen stays OWED rather than dying.
+        tree_resolved="$tree"
+        if [ ! -d "$ROOT/$tree" ]; then
+            matches=()
+            for d in "$ROOT"/"$tree"*; do
+                [ -d "$d" ] && matches+=( "$(basename "$d")" )
+            done
+            if [ "${#matches[@]}" -eq 1 ]; then
+                tree_resolved="${matches[0]}"
+                [ "$tree_resolved" != "$tree" ] && echo "note: $tree resolves to $tree_resolved"
+            elif [ "${#matches[@]}" -gt 1 ]; then
+                die "--tree $tree matches ${#matches[@]} recorded trees (${matches[*]}); pass a longer prefix"
+            fi
+        fi
         owed=0
         for g in "${gates[@]}"; do
-            row="$ROOT/$tree/$g.json"
+            row="$ROOT/$tree_resolved/$g.json"
             if [ -f "$row" ] && grep -q '"verdict": "PASS"' "$row"; then
                 echo "ok      $g   $tree   $(sed -n 's/.*"box": "\(.*\)",/\1/p' "$row" | head -1)"
             else
@@ -152,6 +170,13 @@ case "$cmd" in
             esac
         done
         [ -n "$tree" ] || die "show needs --tree"
+        if [ ! -d "$ROOT/$tree" ]; then
+            matches=()
+            for d in "$ROOT"/"$tree"*; do
+                [ -d "$d" ] && matches+=( "$(basename "$d")" )
+            done
+            [ "${#matches[@]}" -eq 1 ] && tree="${matches[0]}"
+        fi
         [ -d "$ROOT/$tree" ] || die "no evidence for tree $tree under $ROOT"
         echo "evidence for tree $tree ($ROOT/$tree):"
         for f in "$ROOT/$tree"/*.json; do

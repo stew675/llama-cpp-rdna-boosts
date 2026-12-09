@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wip/mixed-ce-allreduce/ar-module/build-ar-module.sh -- build `libggml-ar.so`, the cross-architecture
+# archive/work/mixed-ce-allreduce/ar-module/build-ar-module.sh -- build `libggml-ar.so`, the cross-architecture
 # collective module (README sec 14 S1), and report its link result, its size and its per-arch device code.
 #
 # WHAT IT BUILDS: the collective's own source, ggml/src/ggml-cuda/allreduce-hip.cu (the `ggml_cuda_ar_*`
@@ -20,7 +20,7 @@
 # GGML_USE_HIP / GGML_HIP_GRAPHS / GGML_SCHED_MAX_COPIES defines the backend library is built with, so a
 # module kernel is compiled the way the per-arch library's was.
 #
-# USAGE:  LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/ar-module/build-ar-module.sh [OUTDIR]
+# USAGE:  LLAMA=/home/stew675/llama-r462 archive/work/mixed-ce-allreduce/ar-module/build-ar-module.sh [OUTDIR]
 #         defaults: LLAMA=$HOME/llama-r462, OUTDIR=<this dir>/out
 set -euo pipefail
 

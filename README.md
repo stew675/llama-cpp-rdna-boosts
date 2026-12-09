@@ -239,6 +239,9 @@ This oragnizational property is what makes each block independently applicable a
 
 ### Consumer workflow
 
+Build shapes (one library, or one library per architecture with the collective module) are in
+[`BUILDING.md`](BUILDING.md).
+
 ```
 # 1. fresh clone of llama.cpp, at the fork point recorded in release.json
 BASE=$(jq -r .base release.json)          # from this repo

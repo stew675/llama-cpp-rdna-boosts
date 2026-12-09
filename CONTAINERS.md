@@ -152,6 +152,16 @@ What that means for a user:
   single-GPU deployment; each arch is one more compile of the `ggml-hip` target and ~390 MB in the image.
 * **A source build is unaffected**: it compiles one library for its own `-DGPU_TARGETS`/`-DAMDGPU_TARGETS`
   and links it directly (or, with `-DGGML_BACKEND_DL=ON`, ships it as the plain `libggml-hip.so`).
+* **The image also carries the collective module** (`/app/lib/libggml-multi-ar.so`, ~170 KiB for one arch and
+  ~700 KiB for all eleven).  It holds the all-reduce pipeline and nothing else, for **every** arch in the image's
+  list, and it is what lets a `-sm tensor` split that spans two architectures run its collectives without RCCL and
+  without a per-user source build (`BUILDING.md` shape B, `INVARIANTS.md` r463).  It is not a backend: its name is
+  outside the loader's `libggml-<backend>-*` pattern, so the loader never opens it -- measured inside the image,
+  `LD_DEBUG=files` over a real `--list-devices` references it **0** times -- and the comm layer opens it privately,
+  and only for a mixed split.  Its device code is 42-46 KiB per arch, which is 0.13 % of one per-arch library, so
+  it does not move the ~2 GiB link ceiling above.  The image build compiles it in its own `build-multi-ar` directory
+  and fails the build if the module is missing (`FATAL: no libggml-multi-ar.so`), because a silently absent module
+  turns every mixed run into the slower fallback.
 
 **Why the APU and RDNA2 rows are in the list.**  A device with no code object in the image is a device the
 image cannot serve -- issue #158 was RDNA2, and issue #404 was a Phoenix `gfx1102` iGPU used for a multimodal

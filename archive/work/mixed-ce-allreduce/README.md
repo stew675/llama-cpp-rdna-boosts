@@ -1,4 +1,12 @@
-# wip/mixed-ce-allreduce — a `-sm tensor` split that crosses architectures, served by a cross-architecture collective module (`TODO` #456, OPEN)
+# archive/work/mixed-ce-allreduce — a `-sm tensor` split that crosses architectures, served by a cross-architecture collective module (PROMOTED at r463; `TODO` #456 retired)
+
+> **PROMOTED at r463 (2026-12-09) and moved here from `wip/mixed-ce-allreduce/`.**  S6 (the cut into block `0016`) is
+> DONE, the six gates were re-run on the release tree `a5518b84` (the campaign's own graded tree `4cc3de75` plus the
+> Windows loader shim and the two record-honesty fixes), and `TODO` #456 is retired.  §15's runbook is the step list
+> that was executed; §14 stays the design of record.  Two statements in this file are now history rather than state:
+> the module is opened through a platform shim (`multi-ar-dynlib.{h,cu}`) so Windows builds carry it too, and the rank
+> table records ownership and stream separately (§14.3's two deferred items, fixed in the cut).  The tree ids quoted
+> in §14.3 are the campaign's; the release's are `a5518b84` (tree) and `1de847b36` (tip).
 
 **Read in this order: §0 (the decision and why), §14 (the design and the step order), §13.0 (the handoff, and where
 everything lives).**  Everything else is the record behind them.
@@ -815,7 +823,7 @@ the census, so the control is not inert). The text oracle is legitimate here and
 * **Not tested:** the mid-run LATCH branch. It needs a peer copy or an allocation to fail, and there is no fault
   injection for it here. The branch is reviewed, not exercised, and this record says so rather than implying a test.
 
-**What lands with the block:** `git apply wip/mixed-ce-allreduce/gate-arch-variants-arms.patch`, then re-run the gate
+**What lands with the block:** `git apply archive/work/mixed-ce-allreduce/gate-arch-variants-arms.patch`, then re-run the gate
 positive and negative on the cut tree. The patch also adds arms 8 and 9 to the header's arm list, which they were
 missing from (the list stopped at arm 7).
 
@@ -842,7 +850,7 @@ working-tree diff. A campaign that has to watch a published branch must not move
 does that job. Build both views there with:
 
 ```bash
-LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/probe/install-variants.sh --build
+LLAMA=/home/stew675/llama-r462 archive/work/mixed-ce-allreduce/probe/install-variants.sh --build
 ```
 
 **Re-verified on the r462 tree, and the numbers did not move:**
@@ -1050,7 +1058,7 @@ the coherence set.  Read §14.2's five defects first: each of them reported succ
 | the thing | where it is |
 |---|---|
 | the campaign | delivery repo branch **`campaign/mixed-ce-allreduce`** (pushed).  `main` is pristine at the released tip `1af72de3` (r462) |
-| the campaign tree | **`/home/stew675/llama-r462`** — a clone checked out at the r462 tip `721dd1680` (tree `43b0d26`) with `step1f-r462-rebase-bracket.diff` applied and built.  Build both views with `LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/probe/install-variants.sh --build` |
+| the campaign tree | **`/home/stew675/llama-r462`** — a clone checked out at the r462 tip `721dd1680` (tree `43b0d26`) with `step1f-r462-rebase-bracket.diff` applied and built.  Build both views with `LLAMA=/home/stew675/llama-r462 archive/work/mixed-ce-allreduce/probe/install-variants.sh --build` |
 | `~/llama.cpp` | at the **r461** tip `7da160b70` with the old r461-based diff.  **Not touched by the re-base and not used for development any more**; ask the maintainer before moving it |
 | the development model | **`/llm/models/Qwen3.5/9B/Q8_0/Qwen3.5-9B-Q8_0.gguf`** (8.9 GiB).  27B arms take minutes each on the iGPU pair and give the comm a ~7 % share; the 9B runs in seconds and its collective is visible.  Keep the 27B for numbers of record.  9B oracle text: `7972f0185e01` (default == `mixedce`) |
 | the numbers to beat | two R9700s, 9B: internal fused pipeline **89.5** tg64, `mixedce` **69.4** (§0).  Parity is within 5 % of 89.5 |
@@ -1077,7 +1085,7 @@ where everything lives and what to do next.
 **The one build command that must never be shortcut** (it now rebuilds the module too, and prints its arches):
 
 ```bash
-LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/probe/install-variants.sh --build
+LLAMA=/home/stew675/llama-r462 archive/work/mixed-ce-allreduce/probe/install-variants.sh --build
 ```
 
 **The next action: S5, the gates.**  Nothing has run yet.  In this order, and record each PASS with
@@ -1118,7 +1126,7 @@ helpers (the hosting library interposes them: `invalid resource handle`).
 | artefact | state |
 |---|---|
 | `~/llama.cpp`, branch `rdna-boosts` | at the canonical r461 tip `7da160b70` (tree `8a8e6e9d`), clean except the campaign diff. **Never commit the campaign work to this branch** — it is the fork's published branch. |
-| **`/home/stew675/llama-r462`** (the campaign's tree since the r462 re-base) | a `git clone --local` of `~/llama.cpp`, checked out at the r462 tip `721dd1680` (tree `43b0d261`, verified). Its working-tree diff is **`step1f-r462-rebase-bracket.diff` (current)**, saved beside this file. Build both views with `LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/probe/install-variants.sh --build`. |
+| **`/home/stew675/llama-r462`** (the campaign's tree since the r462 re-base) | a `git clone --local` of `~/llama.cpp`, checked out at the r462 tip `721dd1680` (tree `43b0d261`, verified). Its working-tree diff is **`step1f-r462-rebase-bracket.diff` (current)**, saved beside this file. Build both views with `LLAMA=/home/stew675/llama-r462 archive/work/mixed-ce-allreduce/probe/install-variants.sh --build`. |
 | `~/llama.cpp` | at the canonical **r461** tip `7da160b70` with the old r461-based campaign diff in its working tree. **Not touched by the re-base** (the r462 tip was fetched, refs and objects only). It is now a second copy; do not develop in it, and do not commit to it. |
 | diffs beside this file | `step1f-r462-rebase-bracket.diff` (current), `step1e-mixed-ce-zero-fill.diff`, `step1d-mixed-ce-fp32-wire.diff`, `step1c-mixed-ce-3rank.diff`, `step1b-mixed-ce-async.diff` and `step1-mixed-ce.diff` (all r461-based, superseded). |
 | this directory | the six diffs, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names), `DIAGNOSTIC-46-REWRITE.md` (**step 3's text, staged**), and `gate-arch-variants-arms.patch` (**step 4's gate change, tested both ways and staged**) — the last two land with the block |
@@ -1159,7 +1167,7 @@ butterfly.
 **The one build command that must never be shortcut:**
 
 ```bash
-wip/mixed-ce-allreduce/probe/install-variants.sh --build     # builds build-dl AND build-gfx1036, then installs
+archive/work/mixed-ce-allreduce/probe/install-variants.sh --build     # builds build-dl AND build-gfx1036, then installs
 ```
 
 A mixed run's comm is hosted by the library that owns the **first** device, which on this box is the iGPU's
@@ -1262,12 +1270,12 @@ defect returns.  None of the three is likely, and all three are cheap to test be
 rebuilds the module and prints every number in this section.
 
 ```bash
-LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/ar-module/build-ar-module.sh
+LLAMA=/home/stew675/llama-r462 archive/work/mixed-ce-allreduce/ar-module/build-ar-module.sh
 ```
 
 **What it builds.**  One source file of the delivery — the collective's own `ggml/src/ggml-cuda/allreduce-hip.cu`
 (the `ggml_cuda_ar_*` pipeline, its reduce kernel, its combined load-convert-add kernel, the chunked copy and the
-copy-engine path) — plus one support file (`wip/mixed-ce-allreduce/ar-module/support.cu`, finding (b) below),
+copy-engine path) — plus one support file (`archive/work/mixed-ce-allreduce/ar-module/support.cu`, finding (b) below),
 compiled for all eleven image arches and linked into one shared library.  It uses the image's HIP flags
 (`-mcmodel=large -ftls-model=initial-exec`) and the same defines the backend library is built with.  A build takes
 **13 s** on this box.  The arch list is `ROCM_DOCKER_ARCH` read verbatim from
@@ -1299,7 +1307,7 @@ needs six libraries: `libggml-base.so.1` (logging and abort only), `libamdhip64.
 about **2 GiB** (`INVARIANTS.md` r401), so the design is three orders of magnitude below the limit that killed the
 fat build.  A few hundred KiB per arch was the expectation, and that is what it is.
 
-**The byte check.**  `wip/mixed-ce-allreduce/probe/arbytes.cpp` runs the real pipeline twice on two R9700s: once
+**The byte check.**  `archive/work/mixed-ce-allreduce/probe/arbytes.cpp` runs the real pipeline twice on two R9700s: once
 with its entry points `dlsym`ed from `libggml-hip-gfx1201.so`, once from the module.  Both arms get the same two
 devices, the same pseudo-random shards and the same sizes.  Three sizes cover both transports: 32 KiB and 1.6 MB
 take the chunked kernel path, and 16 MB takes the copy-engine path over its 1 MB threshold.  Both ranks' result

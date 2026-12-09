@@ -3550,7 +3550,16 @@ cost 16x (pp2048 91 t/s against the fat library's 1493).  A mixed split can be s
    cross-library split (text must equal the single-device reference, and the census must say EITHER that a comm
    domain was created OR why not -- anything else is vacuous).
 
-Record: `WORKLOG.md` 261208.001/002; `gate-arch-variants.sh` arms 8-9; `patches/README.md` block `0001`;
+**RETIRED AT r463, in place, because items 1, 3 and the RCCL halves of 2, 4 and 5 no longer describe the tree.**
+The delivery now serves a mixed split with the cross-architecture collective module (r463 below), so: the FP32 RCCL
+wire, `GGML_CUDA_AR_MIXED_ALL_SIZES`, the one-element bootstrap probe and the "an integrated device is not a
+collective rank" refusal are all DELETED; **no mixed path reaches RCCL any more**; an integrated device IS a
+first-class collective rank again; and `GGML_CUDA_AR_COMM_STREAM` no longer marks a rank foreign -- it selects the
+mixed transport LADDER on a single-architecture set (`DIAGNOSTIC.md` §46, `patches/FILE-SET-RETIREMENTS.tsv`).  What
+survives from this entry is the part that was learned rather than built: a foreign rank is resolved through PUBLIC
+properties only, the PCI-bus-id-to-runtime-ordinal map, and "a bracket costs 25 % of decode" (r463 item 4).
+
+Record: `WORKLOG.md` 261208.001/002; `gate-arch-variants.sh` arms 8-10; `patches/README.md` block `0001`;
 `DIAGNOSTIC.md` §46; `TODO` #455 (the iGPU split fault), #457 (the `--fit` hang on an unsupported-arch device).
 
 
@@ -3813,3 +3822,48 @@ the natural contiguous `[D, n_head_kv, n_kv, 1]` cache and pass it with the perm
 and Q8_0 each reach their own pack kernel (33/33 on gfx1201, 25/25 with `GGML_CUDA_QSA3=0`, i.e. the eight packed cases
 really ran).  **The rule:** an oracle for a pack/dequant kernel has to hand the kernel the layout the model hands it;
 a cast in the test graph is a different kernel's input.
+
+## r463 (2026-12-09, issue #453, `TODO` #456 retired) — a split that spans LIBRARIES needs a module that holds the collective for every architecture, and a record that conflates two facts will state the wrong one
+
+**Claim.**  A `-sm tensor` split whose devices come from different per-arch backend libraries is served by
+`libggml-multi-ar.so` (`ggml-multi-ar.dll` on Windows): one module that carries ONLY the all-reduce pipeline's
+kernels, compiled for every architecture in the image.  It is not a backend, the loader never opens it, and the comm
+layer opens it privately and only for such a split.  168 KiB for one arch, 700 KiB (479.5 KiB of device code) for
+eleven, against 433-570 MB for one per-arch library -- so it links where the fat library cannot (`r401`).  Decode on
+2 x R9700 with the 9B reads **89.64 tg64 against the fused chain's 89.96 (-0.4 %)**, prefill +0.3 %, same text.
+
+1. **The gap it closes is structural, not a tuning gap.**  A per-rank exchange through the public backend API
+   (`mixedce`) is correct and is -23 % at decode (69.4 against 89.5 tg64), because it is three dependent steps per
+   collective where the fused pipeline is one launch per rank.  Replacing the three steps one at a time keeps the
+   deficit; that is why the module serves the WHOLE collective in one call.  **Rule:** when a fallback is slower than
+   the thing it replaces, measure which STRUCTURE the fast path's rate comes from before optimising the fallback.
+2. **A library that opens another library must hide its own host helpers -- and that is a DIFFERENT mechanism per
+   platform.**  A module built with default visibility resolves `ggml_cuda_set_device` (and three siblings) to the
+   HOSTING library through the PLT, so `ggml_cuda_set_device(1)` ran the library's table lookup and resolved to
+   ordinal 0: every launch then failed with `invalid resource handle`, on a first call that looks like success.  ELF
+   needs `visibility("hidden")`; a Windows DLL exports only what it names, so the helpers need nothing there and the
+   five ABI entry points need `__declspec(dllexport)` instead.  Measured in the shipped image: 5 ABI symbols
+   exported, 0 helpers.
+3. **`<windows.h>` does not belong in a translation unit that size.**  The loader difference (POSIX vs kernel32) lives
+   in one small unit (`multi-ar-dynlib.{h,cu}`) precisely so `ggml-cuda.cu` names neither and inherits none of
+   `<windows.h>`'s macros.  This is also what the portability lint prescribes, and it is why the lint passes on a
+   HIP-on-Windows TU that no build here can compile.
+4. **Ownership and STREAM are two facts, and a table that conflates them lies.**  `GGML_CUDA_AR_COMM_STREAM=1` gives
+   a rank a comm-owned stream; it does not make the rank foreign.  Deriving `rank_owned` from the stream decision
+   made the census report "N of N staged by another library" for ranks the module was launching on their own device,
+   and made the ordering bracket fire on every rank -- the bracket that costs 25 % of decode.  The bracket is now
+   charged only to an arm that does not order itself (both mixed transports do).
+5. **`TODO` #456's closing conditions are met except two that this fleet cannot reach.**  No balanced 3-device box is
+   measured here (the mixed shapes on this box are iGPU-bound: 7.99 against 7.80 tg64 and 11.14 against 10.16, a
+   correctness and fallback result, not the size of the win), and the ten non-gfx1201 arches are a **LINK** result,
+   not a launch result.  **Rule:** a link at eleven arches is not a launch at eleven arches; issue #453 is not
+   reportable as fixed until the reporter runs it.
+6. **A pre-change build is the negative control, and it is perishable.**  The arch gate's arms 8-10 are graded
+   against the previous build's libraries (which must exit 1 with the transport arms failing).  Rebuilding every
+   build view for a new tree DESTROYS that control, so run the negative arm BEFORE the rebuild or keep one pre-change
+   library beside it.  Also: a per-arch variant library and the module are each a thing that goes stale silently --
+   `wip/../probe/install-variants.sh` must run after EVERY rebuild of either view (`mixed-ar` graded a stale library
+   three times in this campaign, once by never rebuilding the module's own directory).
+
+Record: `WORKLOG.md` 261209.003; `benchmarks/` (the 9B module table); `gate-arch-variants.sh` arms 8-10;
+`patches/README.md` block `0016`; `DIAGNOSTIC.md` §46; `BUILDING.md`; `CONTAINERS.md`; `archive/work/mixed-ce-allreduce/`.

@@ -356,6 +356,7 @@ index of earlier days, which live in [`archive/worklog/`](archive/worklog/);
 | path | what |
 |------|------|
 | `README.md` | consumer overview + workflow (start here) |
+| `BUILDING.md` | **the two build shapes** (one library for one architecture; one library per architecture, with the collective module) — the cmake lines, the naming rule, and what a mixed run needs |
 | `ENVIRONMENT.md` | **every end-user variable** the delivery adds or repoints — the opt-ins, the tuning values, the options and the one numerics selector, with their defaults. The switches that only turn a default-on feature *off*, the A/B and bisect arms, the test hooks and the diagnostics are in `DIAGNOSTIC.md` (same section numbers). Read whichever applies before adding a variable or changing a default |
 | `DIAGNOSTIC.md` | **the kill-switches, A/B arms, test hooks and diagnostics** — everything that exists to disable a default-on behaviour, prove an arm ran, bisect a regression or reproduce a fault, with its default and what turning it off restores. Never needed to run the delivery; nothing here is a supported configuration |
 | `WORKLOG.md` | **the dated delivery record**: today's entries (newest first) followed by a one-row-per-day index (date, entry count, entry-id range, link) of every earlier day.  A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — in this file if it is today's, otherwise via the index |

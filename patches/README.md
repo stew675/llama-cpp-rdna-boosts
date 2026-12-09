@@ -1831,6 +1831,31 @@ on an iGPU pair so the guard has no behaviour to change).  The helper moves ABOV
 with an `#else` returning false, so both call sites stay as they are; a `GGML_USE_NCCL` build preprocesses to the same
 token stream, and the gate is the build itself in both configurations (`INVARIANTS.md` r462).
 
+**r463 (`TODO` #456 retired, issue #453): the cross-architecture collective module, and r454's mixed RCCL branch
+DELETED.**  A `-sm tensor` split that spans per-arch backend libraries is now served by `libggml-multi-ar.so`: one
+module that carries ONLY the collective's kernels for every architecture, 168 KiB for one arch and 700 KiB for
+eleven, opened privately by the comm layer from beside the hosting backend library and only when such a split is
+created.  This block's six files are `allreduce-hip.cu` (one core with two callers), the new
+`allreduce-module.h` (the versioned ABI the comm layer compiles against, so the backend library has no link
+dependency on the module), the new `ggml-hip/multi-ar.cu` (the module's own host helpers, its device-explicit
+staging allocator and the ABI), the new `ggml-cuda/multi-ar-dynlib.{h,cu}` (the platform loader shim: POSIX and
+Windows halves, so `<windows.h>` never enters `ggml-cuda.cu`), `ggml-hip/CMakeLists.txt` (the `ggml-multi-ar`
+target, built by `GGML_BACKEND_DL=ON`, with its link contract stated per platform) and `ggml-cuda.cu` (the open,
+the version check, the latch, the census, the `GGML_CUDA_AR_MODULE=force` diagnostic arm, and the rank table
+split into ownership and stream).
+
+The block also **deletes** r454's mixed RCCL branch: its mixed init, its one-element bootstrap probe, the
+"an integrated device is not a collective rank" refusal, the FP32 RCCL wire and `GGML_CUDA_AR_MIXED_ALL_SIZES`
+(decision row in `patches/FILE-SET-RETIREMENTS.tsv`).  Upstream does not validate a mixed communicator
+(rccl#2138/#2189) and the failure is uncatchable (RCCL logs FATAL, a co-rank can spin, and the process dies or
+hangs at model load), so no mixed path reaches RCCL any more; RCCL keeps its remaining role, the host-resident-MoE
+ring on a homogeneous set.  Measured: 2 x R9700 9B Q8_0 module-forced **89.64** tg64 against the fused chain's
+**89.96** (**-0.4 %**), prefill +0.3 %, same text; the mixed R9700+iGPU pair **7.99** against `mixedce`'s **7.80**,
+and the 3-device mixed set **11.14** against **10.16** (both iGPU-bound, so a correctness and fallback result, not
+the size of the win).  Which transport ran is in the census at `-lv 4`
+(`transport=multi-ar (libggml-multi-ar.so, ABI 1)` / `transport=mixedce (…absent or refused)`).
+`INVARIANTS.md` r463, `DIAGNOSTIC.md` section 46, `CONTAINERS.md`, `BUILDING.md`, `archive/work/mixed-ce-allreduce/`.
+
 ### `0017` — F6/F7 · the CLI/args surface and the catalogues
 *+791 / −7 · 16 files · absorbed r382 12 (6 %), 03 (8 %)*
 

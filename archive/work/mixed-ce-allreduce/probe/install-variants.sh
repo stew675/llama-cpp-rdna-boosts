@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wip/mixed-ce-allreduce/probe/install-variants.sh -- install the per-arch backend libraries the loader
+# archive/work/mixed-ce-allreduce/probe/install-variants.sh -- install the per-arch backend libraries the loader
 # expects, from the builds this campaign just made.
 #
 # WHY IT EXISTS: `load_backend()` silently SKIPS a library whose `ggml_backend_score()` is 0, and a stale

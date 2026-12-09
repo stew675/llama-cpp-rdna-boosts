@@ -1,7 +1,7 @@
 # BUILDING.md — the two build shapes this delivery supports
 
-**STAGED (campaign `wip/mixed-ce-allreduce`, `TODO` #456).**  This file lands as `BUILDING.md` at promotion, in the
-same commit as the block.  Until then `README.md` -> *Consumer workflow* is the shipped build text.
+`README.md` -> *Consumer workflow* says how to apply the patch set.  This file says how to configure the build that
+follows it.
 
 One question decides the shape: **does one backend library serve every card in one run?**
 
@@ -12,6 +12,11 @@ One question decides the shape: **does one backend library serve every card in o
 
 Shape B is required for a mixed run.  Shape B is also what the published images ship.  A mixed run cannot be served
 by shape A, because one instruction set per library is the whole reason the split exists (`INVARIANTS.md` r401).
+
+Both shapes build and run on Linux and on Windows.  The one platform difference is the collective module, which is a
+HIP artefact on both: it is `libggml-multi-ar.so` on Linux and `ggml-multi-ar.dll` on Windows, and the comm layer
+opens it through its own loader shim either way (`multi-ar-dynlib.h`).  Shapes, options and behaviour are otherwise
+the same.
 
 ---
 
@@ -88,7 +93,7 @@ cmake --build build-multi-ar -j --target ggml-multi-ar
 L=build/bin                                  # the directory that holds llama-cli
 install -m755 build/bin/libggml-hip.so           "$L/libggml-hip-$FIRST.so"
 for a in gfx1030; do install -m755 "build-$a/bin/libggml-hip.so" "$L/libggml-hip-$a.so"; done
-install -m755 build-multi-ar/bin/libggml-multi-ar.so "$L/libggml-multi-ar.so"
+install -m755 build-multi-ar/bin/libggml-multi-ar.so "$L/libggml-multi-ar.so"   # .dll on Windows
 # keep libggml-hip-arch.so (from step 1) beside them: it is the arch probe, and it is not a backend
 ```
 
@@ -109,8 +114,10 @@ configure and about 13 s of compile, and it is 700 KiB for eleven architectures.
 
 **What the module is, and is not.**  It holds only the collective's kernels: the all-reduce pipeline, its
 load-convert-add kernel and its chunked copy.  It is not a backend.  It has no `ggml_backend_init`, no registry
-entry and no score.  The comm layer `dlopen`s it privately, and only when it is about to serve a split that spans
-per-arch libraries.  On a homogeneous run it is opened zero times.  If it is absent, is not the ABI this build
+entry and no score.  The comm layer opens it privately, and only when it is about to serve a split that spans
+per-arch libraries.  On Windows the same build step produces `ggml-multi-ar.dll`, and its five ABI calls are exported
+by name (`__declspec(dllexport)`); the private helpers are not exported, which is the same property the ELF build gets
+from hidden visibility.  On a homogeneous run it is opened zero times.  If it is absent, is not the ABI this build
 speaks, or refuses a rank set, the comm layer falls back to `mixedce` and the run continues.
 
 **RCCL in shape B.**  Each per-arch library still links RCCL with `-DGGML_HIP_RCCL=ON`, and a homogeneous run on one
@@ -156,5 +163,5 @@ of them exists to test or to bisect.
 | `README.md` | what the delivery is, and how to apply it |
 | `CONTAINERS.md` | the published images, their architecture list and their pair set |
 | `INVARIANTS.md` r401 | why the per-arch split exists, and the 2 GiB ceiling |
-| `INVARIANTS.md` r453-r462 | the mixed-split history: the RCCL ring, `mixedce`, the collective module |
+| `INVARIANTS.md` r453-r463 | the mixed-split history: the RCCL ring, `mixedce`, the collective module |
 | `MANIFESTS.md` | the gates a change owes |
