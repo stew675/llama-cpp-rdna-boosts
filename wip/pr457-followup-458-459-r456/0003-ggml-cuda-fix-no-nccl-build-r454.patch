@@ -1,0 +1,57 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a2b5ea96c..2a4ccfa6c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5967,6 +5967,16 @@ static bool ggml_backend_cuda_comm_is_small(int64_t ne, size_t n_ranks) {
+            (n_ranks >= 4 && ne < 262144);
+ }
+ 
++// Make rank `i`'s GPU current, and name its queue.  For a rank this library owns these are the context's own
++// (translated) device and compute stream; for a foreign rank they are the runtime ordinal resolved at init and
++// the stream this context created, which is why the caller brackets a mixed call with a device synchronise.
++static void ggml_cuda_comm_rank_set_device(const ggml_backend_cuda_comm_context * comm_ctx, size_t i) {
++    if (cudaSetDevice(comm_ctx->rank_physical[i]) != cudaSuccess) {
++        (void) cudaGetLastError();
++        GGML_ABORT("%s: cudaSetDevice(%d) failed for comm rank %zu\n", __func__, comm_ctx->rank_physical[i], i);
++    }
++}
++
+ #ifdef GGML_USE_NCCL
+ static bool ggml_backend_cuda_comm_try_allreduce_internal(ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors);
+ 
+@@ -5984,16 +5994,6 @@ static bool ggml_backend_cuda_comm_try_allreduce_internal(ggml_backend_cuda_comm
+ // No NCCL_* env var helps (the refusal happens at kernel dispatch, before
+ // any transport is used).  Verify: `dmesg | grep -i atomic`; see
+ // ROCm/ROCm#6520.
+-// Make rank `i`'s GPU current, and name its queue.  For a rank this library owns these are the context's own
+-// (translated) device and compute stream; for a foreign rank they are the runtime ordinal resolved at init and
+-// the stream this context created, which is why the caller brackets a mixed call with a device synchronise.
+-static void ggml_cuda_comm_rank_set_device(const ggml_backend_cuda_comm_context * comm_ctx, size_t i) {
+-    if (cudaSetDevice(comm_ctx->rank_physical[i]) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        GGML_ABORT("%s: cudaSetDevice(%d) failed for comm rank %zu\n", __func__, comm_ctx->rank_physical[i], i);
+-    }
+-}
+-
+ static void ggml_backend_cuda_comm_nccl_failed(ggml_backend_cuda_comm_context * comm_ctx, const char * err) {
+     if (comm_ctx->nccl_failed) {
+         return;
+@@ -6288,6 +6288,7 @@ static bool ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
+ // generic per-device all-reduce runs from the first call (correct, slow, and said so once).  Only the mixed path
+ // probes: a homogeneous set's RCCL failure stays a runtime failover with its own documented shape (ROCm#6520).
+ static bool ggml_backend_cuda_comm_nccl_probe(ggml_backend_cuda_comm_context * ret) {
++#ifdef GGML_USE_NCCL
+     const size_t n = ret->rank_physical.size();
+     std::vector<float *> buf(n, nullptr);
+     bool ok = true;
+@@ -6331,6 +6332,10 @@ static bool ggml_backend_cuda_comm_nccl_probe(ggml_backend_cuda_comm_context * r
+         (void) cudaFree(buf[i]);
+     }
+     return ok;
++#else
++    GGML_UNUSED(ret);
++    return false;
++#endif
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
