@@ -475,9 +475,9 @@ The detail of each item follows. Items 1-5 have their own paragraphs; item 6 is 
    internal fused pipeline for latency-bound small tensors, the copy engine for large ones (`comm_init_ce_chain`). Its
    decode 36.15 is the internal pipeline's — a single fused kernel, which no cross-library arm can be. Pinning
    `internal` alone reads the same 36.11, which is the proof. So the honest ceiling for a per-rank-DMA arm at decode
-   size on this box is *not* 36, and `mixedce`'s 25.29 is ~70 % of a number it cannot reach. What it *can* be measured
-   against is the prefill side, where both are DMA arms: 1990.54 vs 2068.40, i.e. **-3.8 %** for a shape that must do
-   the same traffic through the public API on one of the two ranks.
+   size on this box is *not* 36. **Measured (§7.7, step 1c item b): the copy engine itself reaches 30.18 t/s at
+   decode size when `ggml_backend_cuda_comm_is_small()` is forced false**, so that is the reference, and `mixedce`'s
+   25.2 is **84 %** of it. The prefill side has the same property and both are DMA arms there.
 5. **The 3+ rank form is BROKEN and now declines.** The general reduce-scatter + all-gather path fails the verify hook
    on this box: a 3-rank exchange reads **3414 of 10240 elements differing between ranks** (they must be identical) and
    a 30x worst relative error. An earlier reading of that shape (tg 3.60 against the butterfly's 3.44) was therefore
@@ -560,6 +560,21 @@ census: call 1, 3 rank(s) x 10240 element(s), 2 rank(s) staged by another librar
         ranks: 0(dev 2) 1*(dev 0) 2*(dev 1)
 ```
 
+**The like-for-like DMA reference at decode size (step 1c item b), measured.** `ggml_backend_cuda_comm_is_small()`
+sends a decode-size collective to the internal fused pipeline on **every** arm, not only RCCL's, so `ce`'s decode
+number is that pipeline's. Forcing it false in a scratch build makes the copy engine serve decode size, and then:
+
+| 2x R9700, `llama-bench -p 2048 -n 256 -r 2`, scratch build with `is_small()` forced false | pp2048 | tg256 |
+|---|---|---|
+| `GGML_CUDA_ALLREDUCE=ce` (a DMA arm at decode size) | 2104.22 +- 29.35 | **30.18 +- 0.00** |
+| default (`auto` -> the same chain, now CE at every size) | 2096.86 +- 25.42 | 30.13 +- 0.07 |
+| `mixedce` forced on the same pair (unaffected: see below) | 1988.89 +- 35.22 | 25.17 +- 0.02 |
+
+So the reference for a DMA arm at decode size on this pair is **30.18**, not 36. `mixedce`'s 25.2 is **84 %** of it.
+The third row is the non-vacuity check: `mixedce` reads the same rate with the threshold forced false, because a mixed
+set never consults `is_small` at all (`ar_pipeline` is null, so the small/large branch is skipped and `mixedce` serves
+every size). The scratch change was reverted and the campaign diff rebuilt; it is not a proposal.
+
 **Finding: `GGML_CUDA_AR_COMM_STREAM=1` no longer reaches the foreign mechanics.** It still marks every rank as
 foreign in the rank table (`dev_ids = -1`, a comm-owned stream, `rank_owned = 0`), but `mce_kern` is decided by
 `ggml_backend_is_cuda(backends[i])`, i.e. by backend identity, and on a single-architecture split every rank is this
@@ -625,7 +640,7 @@ the per-call host cost is gone (it was a temporary instrument).
 | 0 | read §1-§3, then run §7's three measurements on the r461 tree | **DONE** — the numbers are in §7.4, the win is stated as a range |
 | 1 | the arm behind `mixed_ranks` with the census, **bf16 wire only** | **DONE except the rate**: decodes through `mixedce`, the census names the ranks and the foreign ones, `=0` reproduces the butterfly (non-vacuous: 0 mixedce lines in the `=0` arm), arm-9 text == the reference 4/4 starts. The `§6` "text stable over 3 repeats" criterion is **not satisfiable on the iGPU pair by either arm** (see §7.5) — graded on the arm-9 shape instead |
 | 1b | **make the exchange asynchronous** (streams + events, no per-phase device sync), then re-measure the arm-9 and mixed shapes | **DONE for 2 devices**: arm-9 tg 12.51 -> **25.29**, pp 1769.88 -> 1990.54, the reference text still `18f00253a900` 4/4, the mixed 2-device pair at **35.03 / 2.54** against the butterfly's 34.58 / 2.51. **The "toward 36.17" half of the criterion was wrong**: `ce` sends decode-size tensors to the internal pipeline, so 36 t/s is not a number a DMA arm can reach (item 4 of §7.6). The fair comparison is the copy engine at prefill size: 1990.54 against 2068.40, -3.8 %. The 3-device half is **not met and not claimed**: the arm refuses 3+ devices (§7.6 item 5) |
-| 1c | **fix the 3+ device form** (reduce-scatter + all-gather): the verify hook showed ranks that disagree (3414/10240 elements) on a 3-device mixed exchange, so the arm refused n != 2 | **(a) DONE**: two missing ordering edges, each one event wait per rank per round (§7.7). A 3-device mixed exchange reads `ranks-identical 0` on 2685 of 2685 calls, and the 3-device general form reads the reference text `18f00253a900` 3/3 on the arm-9 shape. The arm now serves every rank count. **(c) DONE**: 3-device mixed `49.28 / 3.45` against the butterfly's `45.76 / 3.39`, and the 2-rank shapes unmoved. **(b) OPEN**: the like-for-like DMA decode reference is task 3 of this session's order, and it is what step 2's comparison needs |
+| 1c | **fix the 3+ device form** (reduce-scatter + all-gather): the verify hook showed ranks that disagree (3414/10240 elements) on a 3-device mixed exchange, so the arm refused n != 2 | **(a) DONE**: two missing ordering edges, each one event wait per rank per round (§7.7). A 3-device mixed exchange reads `ranks-identical 0` on 2685 of 2685 calls, and the 3-device general form reads the reference text `18f00253a900` 3/3 on the arm-9 shape. The arm now serves every rank count. **(c) DONE**: 3-device mixed `49.28 / 3.45` against the butterfly's `45.76 / 3.39`, and the 2-rank shapes unmoved. **(b) DONE**: with `ggml_backend_cuda_comm_is_small()` forced false the copy engine reads `30.18` t/s at decode size on the same pair, so `mixedce`'s `25.2` is 84 % of a DMA arm and not 70 % of the internal pipeline's 36 (§7.7) |
 | 1d | **fix the verify hook** (`GGML_CUDA_AR_MIXED_CE_VERIFY=1`), which disagreed with its own reference on a later call | **DONE**: two independent causes, neither in the arm — the snapshot read raced the producing graph, and the reported error divided by a sum that cancels. It now reports the error against the sum of the `|inputs|` with a `(2n-1)/256` bf16 bound, plus a separate non-finite count. `ranks-identical 0` and `elements over the bound: 0` on 2685 calls of each of four arms (§7.7) |
 | 2 | the fp32 wire arm (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32`) + the wire A/B | the KLD of bf16 vs fp32 sits in the `ce-bf16` vs `ce-fp32` class; the homogeneous anchors unmoved |
 | 3 | rewrite `DIAGNOSTIC.md` §46 (census list, the two new variables, the `_COMM_STREAM` meaning, `_MIXED_ALL_SIZES` gone) | the doc matches what the code prints; the verify hook's own 2-call disagreement (§7.6) is either fixed or documented as a known-bad diagnostic |
@@ -756,8 +771,9 @@ butterfly.
    reported (90.99 / 17.82 against 1493.51 / 31.00), and the expected win is in the 2-4x range of a comm-dominated
    gap. **No box of ours can measure that.** Do not report this campaign as a fix for #453 until it is measured on a
    balanced 3-device mixed configuration.
-2. **The like-for-like DMA reference at decode size does not exist yet** (§9 step 1c item b). Until it is measured,
-   every decode-size comparison against `ce` compares a DMA arm against a single fused kernel (§7.6, item 4).
+2. **The like-for-like DMA reference at decode size exists on one pair only.** It is `30.18` t/s (2x R9700, the
+   copy engine with `ggml_backend_cuda_comm_is_small()` forced false, §7.7). No such number exists for a mixed pair,
+   because a mixed set never consults that threshold and no other arm can serve it.
 3. **No KLD measurement exists for the bf16 wire.** Step 2 must compare bf16 against fp32. Without that comparison, the
    claim "the wire is safe" rests only on the bit-identity of the conversion and on the exchange's arithmetic.
 4. **No release gate has run.** Nothing in this campaign has passed `MANIFESTS.md` gates. `DIAGNOSTIC.md` does not
@@ -800,8 +816,7 @@ HIP_VISIBLE_DEVICES=0,3 GGML_CUDA_AR_MIXED_CE_VERIFY=1 build-dl/bin/llama-cli -m
 #    HIP_VISIBLE_DEVICES=0,1 GGML_CUDA_AR_COMM_STREAM=1 build-dl/bin/llama-bench -m $M -ngl 99 -sm tensor -p 2048 -n 256 -r 1
 ```
 
-**Next action, in one line:** take the like-for-like DMA decode reference (§9 step 1c item b, this session's task 3) —
-force `ggml_backend_cuda_comm_is_small()` false in a scratch build, run `llama-bench -p 2048 -n 256` on the 2-device
-mixed pair, and record that number. It is the reference step 2's wire A/B has to be read against, and every
-decode-size comparison against `ce` today compares a DMA arm against a single fused kernel (§7.6, item 4). Then step 2
-(the fp32 wire arm and the wire KLD A/B).
+**Next action, in one line:** step 2 — add the fp32 wire arm (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32`) and run the wire KLD
+A/B: the mean KLD of `mixedce`-bf16 against `mixedce`-fp32 must sit in the class that `ce`-bf16 against `ce`-fp32
+reads on a homogeneous pair, with the homogeneous text anchors unmoved. Read the decode side against `30.18`, not 36
+(§7.7), because that is a DMA arm's number on that pair.
