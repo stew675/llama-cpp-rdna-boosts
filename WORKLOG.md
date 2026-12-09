@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.006 (r464) -- the release actions: the tag, the fork branch, the speculator purity gate, and the image push started on the worker
+
+**Tagged `v18-8e821c729-r464`** (delivery commit `9151905e`, pushed with the tag) and refreshed the personal fork:
+`rdna-boosts` carries **`2c8c3c3db`**, re-cut by `scripts/fork-refresh.sh --push --yes` at base `8e821c729`, tree
+`505cf7c2` == `release.json.tree`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the
+same value.
+
+**`scripts/gate-spec-purity.sh` PASS** on the release tree: manifests A (q8_0, prose) and B (bf16, reasoning) plus all
+eight four-axis arms read one text per manifest (`9fde951db8b9` reasoning, `112b3f5bf155` prose, `af721a42bdc0` code,
+`a87c4318b649` recall on q8_0; the same code/recall on bf16 with `c223879d5fb9`/`eb89102cb7d8`), with the probe's
+`flat` and `boundary` arms at `width_purity PASS (worst maxdiff 0)` -- the arm that keeps a drafter from choosing the
+prefill split.  Evidence recorded with `scripts/gate-evidence.sh` for this tree: `gate-spec-purity`,
+`test-mtp-draft-vocab`, `validate-set`, `gate-optional-build` (all PASS).
+
+**The container images are building OFF-HOST.**  The worker watcher was not running on `radiance`, so it was started
+there by hand; it picked the tag up at 17:24:56 (`new release v18-8e821c729-r464 (last built: v18-8e821c729-r463);
+building (attempt 1/3)`) and runs the TAG's own `scripts/build-containers.sh --push --prune`.  **Owed: the resolve
+check** -- after the worker reports the tag pushed, run `scripts/build-containers.sh --verify-only` on the primary box
+(a missing tag, or a moving tag still carrying r463, exits 1: issue #364).
+
 ## 261209.005 (r464, contributor PR #442) -- the MTP draft-vocab subset falls back to the full head per request, on the SUBSET'S OWN MEMBERSHIP, and the option stops carrying a non-Latin cost
 
 **The review first, then the integration.**  PR #442 (`@briansp2020`) proposes a per-request full-head fallback for
