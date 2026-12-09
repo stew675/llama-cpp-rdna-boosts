@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261208.017 (no release) -- issue #453: the mixed-architecture `-sm tensor` split gets a design (`mixedce`, `TODO` #456) recorded as a campaign, and the build we gave the reporter is named for what it is, a workaround
+
+**What this entry is.**  Issue #453 had two failed attempts in it (r453 declined the comm domain across two per-arch
+libraries and measured 90.99 t/s against the pre-r401 image's 1493.51; r454 served it with RCCL and the reporter's
+box dies at model load with `[FATAL ERROR]: HIP failure: 'the operation cannot be performed in the present state'`,
+which is `hipErrorIllegalState` printed by `librccl`'s own `ncclDebugLog`).  This session was a review, and it
+settled the design instead of a fourth guess.  No patch artifact changed; nothing was built.
+
+**Three facts that reframed the report, each checked rather than inferred.**  (1) "10.1 works, 10.2 does not" is
+confounded twice: 10.1 was retired 2026-11-23 and the per-arch library split is r401 (2026-12-01), so no 10.1 image
+can carry it -- the reporter's own `backend` column reads `ROCm` there against `ROCm,ROCm` in r453/r454, one entry per
+loaded library.  (2) His fast arm was never RCCL: with one fat library and `GGML_CUDA_ALLREDUCE=ce` the copy-engine
+chain returns before `ncclCommInitAll` is ever called (`ggml-cuda.cu:7369`), so 1493.51 t/s is a copy-engine number.
+(3) The delivery's own `ggml-cuda.cu:5979` names exactly his error text for the PCIe-atomics/`hidden_hostcall_buffer`
+mechanism, and that mechanism is **ruled out on our lines**: `readelf -n` finds zero `hidden_hostcall_buffer` notes
+in either the 10.1 or the 10.2 `librccl.so` here.  So the leading candidate is RCCL across two architectures, which
+AMD does not validate (rccl#2138) and which has an open report of this shape (rccl#2189: init succeeds, the first
+collective fails on the non-primary arch, the co-rank blocks in `ncclGroupEnd`).
+
+**What the code review found.**  The generic per-device path is already correct **and already per-rank** -- each
+rank's `ADD` runs as a graph on its own backend, which is why r453 is right at 91 t/s -- and what makes it slow is one
+`return false`: the destination backend's `cpy_tensor_async` declines because `ggml_backend_is_cuda` is guid-based and
+r453 folded the arch list into that guid, after which base stages the copy through host memory.  The copy-engine arm
+itself cannot be armed on a foreign rank at all (every buffer, event and kernel is `dev_ids[i]`, which is `-1` for a
+rank another library owns).
+
+**The design (recorded, not written).**  `wip/mixed-ce-allreduce/` is the handover: a **new** arm, `mixedce`,
+reachable only when a split spans libraries, keeping CE's *shape* (reduce-scatter then all-gather, bf16 staging) while
+every per-rank kernel runs on that rank's own library through the public API (staging via
+`ggml_backend_alloc_buffer(backends[i], n)`, conversion via a `CPY` graph -- `supports_op` accepts F32/BF16 both ways
+-- local sum via `ADD` graphs) and the chunk exchange becomes a peer `cudaMemcpyPeerAsync` from the comm on
+comm-owned streams.  Its two preserving decisions: an `GGML_CUDA_AR_MIXED_CE_WIRE=fp32` arm as the A/B (a
+reduce-scatter sums in a different *order*, so it is not bit-identical to the butterfly and must not be claimed to be),
+and a bit-identity check of `GGML_OP_CPY`'s f32->bf16 against `to_bf16` before the arm is written.  Its unlock: the
+arm needs **no RCCL kernel for the second architecture**, so `gfx1201` + the `gfx1036` iGPU is a real mixed box it can
+be graded on -- the coverage r454's path could never have.  Rejected with reasons: compiling RCCL out of the image
+(keeps 91 t/s and costs the host-expert ring the numbers already recorded at `ggml-cuda.cu:7460`), pair libraries
+(feasible and nearly free in image terms -- 757 MB at two arches against ~790 MB for the two singles -- but a
+packaging fan-out), and a DMA'd butterfly (bit-neutral but keeps the worse traffic shape; it stays as the fallback).
+
+**Given to the reporter, and named for what it is.**  A source build with `-DGPU_TARGETS/-DAMDGPU_TARGETS="gfx1030;gfx1100"`,
+`-DGGML_HIP_RCCL=OFF`, `-DGGML_BACKEND_DL=OFF` restores the pre-r401 shape for that pair, so the copy-engine arm comes
+up and RCCL is never called; **it is a workaround** (source build, one pair at a time) and the issue thread now says so
+explicitly, with this campaign named as the fix.  Records: `TODO` #456 (the handle `WORKLOG.md` 261207.029 first named
+and that had no row until now), `wip/mixed-ce-allreduce/README.md`, `wip/CAMPAIGNS.md`.  Two decisions left open for the
+maintainer: block placement on promotion, and whether r454's mixed RCCL branch is deleted in the campaign's change or
+defaulted off first.
+
 ## 261208.016 (r461, issue #454) -- the qwen4exp MTP h norm: the grouped per-stream form becomes the DEFAULT and upstream's whole-width form becomes the kill switch, because the form is a property of the HEAD FILE and both heads here prefer grouped
 
 **What arrived.**  Issue #454 (`@briansp2020`): after the r450 re-base their Flash-Next decode at depth dropped
