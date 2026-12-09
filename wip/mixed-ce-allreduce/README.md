@@ -9,6 +9,12 @@ in `/home/stew675/llama-r462`** (see §13.0); **nothing in `patches/`, nothing a
 `TODO` **#456** is the handle; GitHub issue #453 is the report.  The defect, the RCCL evidence and the rejected
 alternatives are §1-§3, and they are unchanged by the reframe.
 
+**§14 S1 is DONE (§14.1).**  The module links at all eleven image arches with no unresolved symbol, it is **700 KiB**
+(479.5 KiB of device code, 42.2–46.1 KiB per arch), and on gfx1201 its all-reduce reads **byte-identical** results to
+the per-arch library's.  S1 also produced three findings that S2 must carry: the module's file name must not start
+`libggml-hip-` (§14.1 (a)), the link needs `--no-undefined` plus a five-symbol support unit ((b)), and the module's
+allocator must name its device ((c)).  **Next: S2**, the ABI and the `dlopen` glue.
+
 **How new text in this file is written (maintainer's request, 2026-12-09).** Use Simplified Technical English: short
 sentences, one fact or one instruction per sentence, active voice, plain words, no metaphors, no nicknames. Define a
 term the first time you use it. Older text in this file does not follow this rule yet.
@@ -1027,8 +1033,10 @@ couplings have to be checked in the same change rather than "later":
 
 ### 13.0 THE HANDOFF (2026-12-09): start at §14 S1
 
-**The next action, and it is the only one:** build the AR-only module for all 11 image arches and read its size and its
-link result (§14 S1).  Nothing else is owed before it, and it decides the design.
+**The next action, and it is the only one:** S2 (§14.1 closed S1).  Build the ABI, the CMake target, the private
+`dlopen` in `comm_init` with its version word and its latch, and the `.devops` copy of the module into `/app/lib`.
+Read §14.1's three findings first: the file name (§14.1 (a)), the `--no-undefined` link and the support unit (b), and
+the device-explicit allocator (c).  Nothing else is owed before it.
 
 | the thing | where it is |
 |---|---|
@@ -1038,6 +1046,7 @@ link result (§14 S1).  Nothing else is owed before it, and it decides the desig
 | the development model | **`/llm/models/Qwen3.5/9B/Q8_0/Qwen3.5-9B-Q8_0.gguf`** (8.9 GiB).  27B arms take minutes each on the iGPU pair and give the comm a ~7 % share; the 9B runs in seconds and its collective is visible.  Keep the 27B for numbers of record.  9B oracle text: `7972f0185e01` (default == `mixedce`) |
 | the numbers to beat | two R9700s, 9B: internal fused pipeline **89.5** tg64, `mixedce` **69.4** (§0).  Parity is within 5 % of 89.5 |
 | staged, not applied | `gate-arch-variants-arms.patch` (the gate's arms 8/9, tested positive and negative) and `DIAGNOSTIC-46-REWRITE.md` (the `DIAGNOSTIC.md` §46 replacement).  Both land with the block |
+| the S1 spike (DONE, §14.1) | `ar-module/build-ar-module.sh` (builds `libggml-ar.so` for 11 arches and prints the size table) and `ar-module/support.cu` (the module's own five host helpers and its allocator); `probe/arbytes.cpp` (module against per-arch library, byte for byte) |
 | do not repeat | re-opening §2-§3; re-deriving the graph-dispatch attribution (§7.6 item 4 carries the correction); moving the exchange onto its own stream (69 -> 35) |
 
 ### 13.1 Resume state (2026-12-09, end of the step-1c session)
@@ -1164,7 +1173,7 @@ KLD result (§7.8), the staged gate arms (§7.9), and the r462 re-base (§7.10).
 
 | step | what | exit criterion |
 |---|---|---|
-| **S1** | **the spike, and nothing else**: build the AR-only module for all 11 image arches and read its size and its link result.  Also compile one arch's AR kernel both ways (module and per-arch library) and compare the outputs, the way `probe/convcheck.cpp` compared `CPY` against `to_bf16` | the module **links** at 11 arches and its size is recorded.  This is the decision gate: a few hundred KB per arch is expected, so a result in the tens of MB is still fine, and a result near the 2 GiB ceiling kills the design before any plumbing |
+| **S1** | **the spike, and nothing else**: build the AR-only module for all 11 image arches and read its size and its link result.  Also compile one arch's AR kernel both ways (module and per-arch library) and compare the outputs, the way `probe/convcheck.cpp` compared `CPY` against `to_bf16` | the module **links** at 11 arches and its size is recorded.  This is the decision gate: a few hundred KB per arch is expected, so a result in the tens of MB is still fine, and a result near the 2 GiB ceiling kills the design before any plumbing.  **DONE — §14.1**: links with `--no-undefined`, 700 KiB total / 479.5 KiB of device code, and the gfx1201 output is byte-identical to the per-arch library's |
 | **S2** | the ABI, the CMake target, the `dlopen` glue with its latch, and the `.devops` copy of the module into `/app/lib` | a mixed split runs with the module present and **falls back cleanly** with it absent (both arms decode, the census names the transport).  A `.devops` change is delivery-level: it owes `WORKLOG.md`, `CONTAINERS.md` and the arch gate row |
 | **S3** | the three call sites become module launches | **decode at parity**: on two R9700s with the 9B, the module-forced arm reads **within 5 % of the internal fused pipeline** (89.5 today, against `mixedce`'s 69.4).  Prefill must not regress, and the text must not move |
 | **S4** | the overlap, if S3 leaves a gap | the same criterion, and the census must still prove the arm ran |
@@ -1182,3 +1191,107 @@ that first, which is why it is first.  (b) A kernel from a module that is not th
 bindable on that device; the r401 `invalid device function` class is what to watch, and the test is a launch, not a
 link.  (c) The delivery's loader rule must not be weakened: if the module ever gets registered as a variant, r401's
 defect returns.  None of the three is likely, and all three are cheap to test before the glue is written.
+
+---
+
+### 14.1 S1 as built (2026-12-09): the module LINKS at eleven arches, it is 700 KiB, and its kernel reads the same bytes
+
+**S1 is the decision gate, and it passes on all three questions.**  The measurement is repeatable: the script below
+rebuilds the module and prints every number in this section.
+
+```bash
+LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/ar-module/build-ar-module.sh
+```
+
+**What it builds.**  One source file of the delivery — the collective's own `ggml/src/ggml-cuda/allreduce-hip.cu`
+(the `ggml_cuda_ar_*` pipeline, its reduce kernel, its combined load-convert-add kernel, the chunked copy and the
+copy-engine path) — plus one support file (`wip/mixed-ce-allreduce/ar-module/support.cu`, finding (b) below),
+compiled for all eleven image arches and linked into one shared library.  It uses the image's HIP flags
+(`-mcmodel=large -ftls-model=initial-exec`) and the same defines the backend library is built with.  A build takes
+**13 s** on this box.  The arch list is `ROCM_DOCKER_ARCH` read verbatim from
+`.devops/rdna-rocm.Dockerfile`.
+
+The module is not a backend.  It has no `ggml_backend_init`, no `ggml_backend_score` and no registry entry.  It
+needs six libraries: `libggml-base.so.1` (logging and abort only), `libamdhip64.so.7`, `libstdc++.so.6`,
+`libm.so.6`, `libgcc_s.so.1` and `libc.so.6`.
+
+| the S1 question | the answer |
+|---|---|
+| **Does it link at 11 arches?** | **Yes.** The link passes with `-Wl,--no-undefined -Wl,--no-allow-shlib-undefined`, so the library has no unresolved symbol at all. `ldd -r` reports none. |
+| **How big is the device code?** | **479.5 KiB for all eleven arches**, i.e. 42.2–46.1 KiB per arch. The whole library is **715,040 bytes (700 KiB)**. |
+| **Does one arch's kernel read the same bytes?** | **Yes.** On gfx1201 the module's all-reduce and the per-arch library's are byte-identical at three sizes, and both equal the BF16 wire's sum exactly. |
+
+**Per-arch device code** (one code object per arch, measured from the bundle):
+
+| arch | bytes | KiB | arch | bytes | KiB |
+|---|---|---|---|---|---|
+| gfx1030 | 43 304 | 42.2 | gfx1151 | 44 072 | 43.0 |
+| gfx1100 | 44 392 | 43.3 | gfx1152 | 44 072 | 43.0 |
+| gfx1101 | 44 072 | 43.0 | gfx1153 | 44 072 | 43.0 |
+| gfx1102 | 44 392 | 43.3 | gfx1200 | 47 288 | 46.1 |
+| gfx1103 | 44 072 | 43.0 | gfx1201 | 47 288 | 46.1 |
+| gfx1150 | 44 072 | 43.0 | **total** | **491 096** | **479.5** |
+
+**For scale.**  The gfx1201 backend library in the same build is **570,267,088 bytes**; the gfx1036 one is
+166,277,496.  The module is **0.13 %** of one per-arch library.  The ceiling that stopped the one-library image is
+about **2 GiB** (`INVARIANTS.md` r401), so the design is three orders of magnitude below the limit that killed the
+fat build.  A few hundred KiB per arch was the expectation, and that is what it is.
+
+**The byte check.**  `wip/mixed-ce-allreduce/probe/arbytes.cpp` runs the real pipeline twice on two R9700s: once
+with its entry points `dlsym`ed from `libggml-hip-gfx1201.so`, once from the module.  Both arms get the same two
+devices, the same pseudo-random shards and the same sizes.  Three sizes cover both transports: 32 KiB and 1.6 MB
+take the chunked kernel path, and 16 MB takes the copy-engine path over its 1 MB threshold.  Both ranks' result
+buffers are byte-identical between the arms at every size (md5 `7e02dcface02d1a1d31395d6e18ba1cd` at 16 MB).
+
+```bash
+HIP_VISIBLE_DEVICES=0,1 ./build-dl/bin/arbytes ROCm0 ROCm1 ./build-dl/bin/libggml-hip-gfx1201.so perarch
+HIP_VISIBLE_DEVICES=0,1 ./build-dl/bin/arbytes ROCm0 ROCm1 ./libggml-ar.so module
+cmp perarch.s2.r0 module.s2.r0      # and s0/s1, on both ranks
+```
+
+The check is not vacuous.  The probe also computes the wire's own answer, `bf16(a) + bf16(b)` in F32, and the
+result matches it **exactly** with maxdiff 0.  The result is **not** `a + b` unrounded, and it is **not** a copy of
+the local shard, so both the conversion and the exchange must have run.  Two earlier versions of the probe failed
+this check and are worth remembering: without `GGML_TENSOR_FLAG_COMPUTE` on both shards the pipeline treats them as
+inactive and the result is all zeros, and a plain device-local allocator puts the second rank's scratch on the
+first rank's card (finding (c)).
+
+**What S1 does NOT prove.**  The eleven-arch result is a **link** result.  A kernel **launch** was verified on
+gfx1201 only, because that is the architecture this box has (the iGPU is gfx1036, which is not an image arch).  The
+launch on the other ten arches is a launch, not a link, and §14's item (b) stays open until a box runs it — the
+reporter's gfx1030 V620 is the first candidate.
+
+#### The three findings S1 produced, and they are S2's business
+
+**(a) The module must not be named `libggml-hip-ar.so`.**  The loader enumerates `libggml-<backend>-*` per backend,
+and `ggml_backend_variant_serves()` returns **true** for any candidate whose file name carries no `gfx` token
+(`ggml-backend-reg.cpp`: `return !has_gfx;`).  So a file called `libggml-hip-ar.so` in `/app/lib` or in `bin/` is a
+HIP variant candidate on every start: the loader `dlopen`s it, its fat binary registers, `ggml_backend_init` is not
+there, and the library is unloaded again.  That is the open-and-close side effect that r401's loader rule exists to
+prevent.  Measured on this box: with the file present, `LD_DEBUG=files` shows the `dlopen`, the module's init, and
+the two failed symbol lookups; with no file present, no such lines.  A name outside the backend namespace is
+ignored: `libggml-ar.so` is referenced **0** times, and `HIP_VISIBLE_DEVICES=0,1 llama-cli --list-devices` is
+unchanged.  The script and the probe therefore use `libggml-ar.so`.  S2 owns the final name and the `.devops` copy;
+what S1 fixes is the rule — **the module's file name must not start `libggml-<backend>-`**.
+
+**(b) A bare `-shared` link is not a pass.**  The collective's source calls five HOST helpers that
+`ggml-cuda.cu` defines, not the runtime: `ggml_cuda_set_device`, `ggml_cuda_get_physical_device`,
+`ggml_cuda_error`, `ggml_backend_cuda_context::new_pool_for_device` and `ggml_get_to_bf16_cuda`.  A plain
+`-shared` link **succeeds** with all five undefined, and the module then binds them to whichever per-arch library
+happens to be loaded — the coupling the module exists to remove, and the symbol class
+`scripts/check-shlib-symbols.sh` fails.  `support.cu` supplies them privately, and `--no-undefined` is what turns
+this into a check.  This is also the answer to "does the module need backend glue": it needed five thin host
+helpers, and none of them needs backend state.
+
+**(c) The module's allocator must name its device.**  The pipeline allocates its BF16 wire scratch **before** it
+selects that rank's device (`allreduce-hip.cu`: pool assign and `alloc`, then `ggml_cuda_set_device`).  The
+backend's pool hides this, because a VMM pool names its device per allocation.  A module pool built on `hipMalloc`
+does not: both ranks' scratch landed on the first card and the 16 MB arm died with `Memory access fault ...
+Reason: Page not present`.  The support unit's pool therefore stores its device and sets it around each allocation.
+S2's ABI hands the module an ordinal per rank, so this is a property the module must keep, not a test-order
+accident.
+
+**One name change to carry into §14's item 1.**  §14 item 1 says "working name `libggml-hip-ar.so`".  Finding (a)
+retires that name.  The reason §14 gives for not naming it `libggml-hip-<arch>.so` still holds; S1 adds that the
+`libggml-hip-` prefix itself is the problem.
+
