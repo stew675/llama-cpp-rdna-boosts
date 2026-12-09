@@ -1,18 +1,29 @@
 diff --git a/scripts/gate-arch-variants.sh b/scripts/gate-arch-variants.sh
-index cef78ec5..7b3b36a5 100755
+index cef78ec5..e7f4bd07 100755
 --- a/scripts/gate-arch-variants.sh
 +++ b/scripts/gate-arch-variants.sh
-@@ -56,6 +56,18 @@
+@@ -56,6 +56,29 @@
  #                         then cannot make the served device's ordinal differ from its position.  This is
  #                         the arm that grades the TABLE, not just the names: arms 1-6 all run with the
  #                         served device at ordinal 0, where an ordinal and a position agree.
 +#   arm 8 `mixed-split`   a TENSOR split across two libraries (issue #453): the split loads and decodes, and the
-+#                         comm decision is explicit in the census -- `mixedce`'s own censuses, or a reason no
-+#                         domain was created.  `GGML_CUDA_AR_MIXED_CE=0` is the non-vacuity arm (its own line, no
-+#                         mixedce census at all) and a mid-run LATCH is a FAIL, because a latched run was served
-+#                         by the butterfly and grades nothing.  The RATE is printed, never asserted (this box
-+#                         cannot grade the comm's rate, README sec 7.4), and THE TEXT IS NOT AN ORACLE here: a
-+#                         mixed pair's greedy text is not reproducible across process starts (README sec 7.5)
++#                         comm decision is explicit in the census -- a NAMED transport (`multi-ar` or `mixedce`)
++#                         with the served proof that belongs to it, or a reason no domain was created.  Whichever
++#                         transport the build chose, the OTHER one must show no served call: `transport=multi-ar`
++#                         with a `mixedce` census line FAILs, and `transport=mixedce` without one FAILs, so a
++#                         module that is loaded and never serves cannot pass.  `GGML_CUDA_AR_MIXED_CE=0` is the
++#                         non-vacuity arm (its own line, no comm domain, no census) and a mid-run LATCH is a FAIL,
++#                         because a latched run was served by the butterfly and grades nothing.  The RATE is
++#                         printed, never asserted (this box cannot grade the comm's rate, README sec 7.4), and
++#                         THE TEXT IS NOT AN ORACLE here: a mixed pair's greedy text is not reproducible across
++#                         process starts (README sec 7.5)
++#   arm 10 `transport`    the TRANSPORT LADDER of a mixed split, one run per rung, each graded by the census and
++#                         none of them by text: the module present reads `transport=multi-ar` and mixedce serves
++#                         nothing; the module renamed away reads `transport=mixedce` and mixedce DOES serve; the
++#                         module path overridden to a file that does not exist reads `transport=mixedce` too (the
++#                         same rung without touching the tree, and it names the override branch);
++#                         `GGML_CUDA_AR_MIXED_CE=0` creates NO comm domain at all (the butterfly), so the ladder is
++#                         not vacuous at either end.  SKIPPED without a module in the build view
 +#   arm 9 `mixedce`       the arm's ARITHMETIC and its kill switch on ONE architecture, via
 +#                         GGML_CUDA_AR_COMM_STREAM=1: text hash H == the default chain's, the census must name the
 +#                         arm and its rank count, the kill switch must print no census and still read H, and the
@@ -21,7 +32,18 @@ index cef78ec5..7b3b36a5 100755
  #
  # USAGE
  #   ./scripts/gate-arch-variants.sh [--build DIR] [--foreign-lib PATH] [--foreign-arch ARCH]
-@@ -414,97 +426,162 @@ else
+@@ -166,6 +189,10 @@ WORKROOT="${WORKROOT:-$HOME/.cache/rdna-boosts}"
+ mkdir -p "$WORKROOT" || die "cannot create $WORKROOT"
+ WORK="$(mktemp -d "$WORKROOT/gate-arch-variants.XXXXXX")" || die "mktemp failed"
+ cleanup() {
++    # arm 10 renames the collective module away for one rung.  Restore it here as well, so an interrupted gate
++    # never leaves a build view without its module (the arm also restores it inline, before it can fail).
++    local m="$WORK/libggml-multi-ar.so"
++    if [ -e "$m.absent" ] && [ ! -e "$m" ]; then mv "$m.absent" "$m"; fi
+     if [ "$KEEP" -eq 1 ] || [ "$FAILED" -ne 0 ]; then
+         echo "  logs kept in $WORK"
+     else
+@@ -414,97 +441,265 @@ else
  fi
  
  # ---- arm 8: a TENSOR split across two libraries (issue #453) -----------------------------------
@@ -53,11 +75,15 @@ index cef78ec5..7b3b36a5 100755
 +# WHAT THIS ARM REQUIRES, and what it must NOT do:
 +#   * the split LOADS and DECODES with no abort, on the tensor split AND on a `-sm layer` control over the same
 +#     two devices.  That is the pre-r453 crash class and it is still the load-bearing check;
-+#   * the comm decision is EXPLICIT: a `mixed-architecture comm domain` line plus at least one `mixedce` census
-+#     line -- or a `no comm domain:` line saying why none was created.  A run that reports neither is vacuous;
-+#   * `mixedce` never LATCHES mid-run.  The latch is a decision the arm is designed to make and it is not a fault
-+#     in the box, but a latched run was served by the butterfly, so it cannot grade `mixedce` -- and this arm
-+#     says that instead of passing;
++#   * the comm decision is EXPLICIT: a `mixed-architecture comm domain` line NAMING the transport
++#     (`multi-ar` with the module, `mixedce` without it) -- or a `no comm domain:` line saying why none was
++#     created.  A run that reports neither is vacuous;
++#   * the named transport is the one that actually SERVED: `multi-ar` requires ZERO `mixedce` census lines and
++#     zero module-decline warnings, and `mixedce` requires at least one census line.  This is the check that
++#     stops a loaded-but-idle module from passing (its own row in arm 10's ladder);
++#   * a transport never changes mid-run.  `mixedce` latching to the butterfly and the module declining both mean
++#     the run was served by something else, so it cannot grade the chosen transport -- and this arm says that
++#     instead of passing;
 +#   * `GGML_CUDA_AR_MIXED_CE=0` restores the butterfly: its own kill-switch line, and NO mixedce census line at
 +#     all.  That is the non-vacuity arm;
 +#   * the RATE is PRINTED, never asserted.  On this box the collective is ~7 % of the step because the iGPU's
@@ -112,13 +138,18 @@ index cef78ec5..7b3b36a5 100755
 +        -c 2048 -fit off -p "The capital of France is" -n 4 --seed 42 --temp 0 --no-display-prompt \
 +        --single-turn -sm tensor -ts 1/1 -dev "$a8_devs" -lv 4 > "$WORK/a8.off.census.txt" 2>&1
 +    a8_ocrc=$?
++    a8_domainline="$(grep -m1 'mixed-architecture comm domain' "$WORK/a8.census.txt")"
++    a8_transport="$(sed -n 's/.*transport=\([a-z-]*\).*/\1/p' <<<"$a8_domainline")"
 +    a8_domain="$(grep -c 'mixed-architecture comm domain' "$WORK/a8.census.txt")"
-+    a8_served="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a8.census.txt")"
++    a8_mcecensus="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a8.census.txt")"
++    a8_moddecl="$(cat "$WORK/a8.tensor.txt" "$WORK/a8.census.txt" | grep -c 'the collective module declined')"
++    a8_mcelatch="$(cat "$WORK/a8.tensor.txt" "$WORK/a8.census.txt" | grep -c 'mixedce declined at')"
 +    a8_nodomain="$(grep -c 'no comm domain:' "$WORK/a8.census.txt")"
-+    a8_latch="$(cat "$WORK/a8.tensor.txt" "$WORK/a8.census.txt" | grep -c 'mixedce declined at')"
 +    a8_offwrap="$(grep -c 'GGML_CUDA_AR_MIXED_CE=0 --' "$WORK/a8.off.census.txt")"
 +    a8_offserved="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a8.off.census.txt")"
-+    a8_ranks="$(sed -n 's/.*census: call [0-9]*, \([0-9][0-9]*\) rank(s).*/\1/p' "$WORK/a8.census.txt" | head -1)"
++    a8_offdomain="$(grep -c 'mixed-architecture comm domain' "$WORK/a8.off.census.txt")"
++    # both transports name their rank count on the domain line; only mixedce prints the wire and the rank table
++    a8_ranks="$(sed -n 's/.*comm domain: \([0-9][0-9]*\) rank(s).*/\1/p' <<<"$a8_domainline")"
 +    a8_wire="$(grep -m1 -oE '(bf16|fp32) wire' "$WORK/a8.census.txt")"
 +    a8_rate="$(sed -n 's/.*Generation: *\([0-9][0-9.]*\) *t\/s.*/\1/p' "$WORK/a8.tensor.txt" | tail -1)"
 +    a8_offrate="$(sed -n 's/.*Generation: *\([0-9][0-9.]*\) *t\/s.*/\1/p' "$WORK/a8.off.txt" | tail -1)"
@@ -128,16 +159,22 @@ index cef78ec5..7b3b36a5 100755
 +        fail "arm 8 mixed-split: exit status layer=$a8_lrc tensor=$a8_trc census=$a8_crc off=$a8_orc off-census=$a8_ocrc (all must be 0; 124/137 = a hang)"
 +    elif [ "$a8_nodomain" -ne 0 ]; then
 +        echo "  SKIP arm 8 mixed-split: no comm domain was created on this box -- $(grep -m1 'no comm domain:' "$WORK/a8.census.txt")"
-+    elif [ "$a8_domain" -eq 0 ] || [ "$a8_served" -eq 0 ]; then
-+        fail "arm 8 mixed-split: the census reports neither mixedce's calls nor a reason for their absence -- vacuous, the arm cannot grade the comm (issue #453)"
-+    elif [ "$a8_latch" -ne 0 ]; then
-+        fail "arm 8 mixed-split: mixedce LATCHED mid-run, so the butterfly served the rest and this run did NOT grade the arm: $(cat "$WORK/a8.tensor.txt" "$WORK/a8.census.txt" | grep -m1 'mixedce declined at' | sed 's/.*declined at //; s/ --.*//')"
-+    elif [ "${a8_ranks:-0}" -lt 2 ] || [ -z "$a8_wire" ]; then
-+        fail "arm 8 mixed-split: the census names ${a8_ranks:-?} rank(s) and '${a8_wire:-no wire}' for a 2-device split"
++    elif [ "$a8_domain" -eq 0 ] || [ -z "$a8_transport" ]; then
++        fail "arm 8 mixed-split: the census names no transport for a 2-library split -- vacuous, the arm cannot grade the comm (issue #453)"
++    elif [ "$a8_moddecl" -ne 0 ] || [ "$a8_mcelatch" -ne 0 ]; then
++        fail "arm 8 mixed-split: the transport CHANGED mid-run ($a8_moddecl module decline(s), $a8_mcelatch mixedce latch(es)), so the run did not grade transport=$a8_transport: $(cat "$WORK/a8.tensor.txt" "$WORK/a8.census.txt" | grep -m1 'declined' | sed 's/.*declined/declined/')"
++    elif [ "${a8_ranks:-0}" -lt 2 ]; then
++        fail "arm 8 mixed-split: the domain line names ${a8_ranks:-?} rank(s) for a 2-device split"
++    elif [ "$a8_transport" = multi-ar ] && [ "$a8_mcecensus" -ne 0 ]; then
++        fail "arm 8 mixed-split: the census says transport=multi-ar but mixedce served $a8_mcecensus call(s) -- the module was loaded and did NOT serve this run"
++    elif [ "$a8_transport" = mixedce ] && [ "$a8_mcecensus" -eq 0 ]; then
++        fail "arm 8 mixed-split: the census says transport=mixedce but no mixedce census line follows -- the transport was named and never served"
++    elif [ "$a8_transport" = mixedce ] && [ -z "$a8_wire" ]; then
++        fail "arm 8 mixed-split: mixedce served this split and the census names no wire"
 +    elif [ "$a8_offwrap" -eq 0 ]; then
 +        fail "arm 8 mixed-split: GGML_CUDA_AR_MIXED_CE=0 did not take -- its own line is missing, so the control arm graded the same path as the arm"
-+    elif [ "$a8_offserved" -ne 0 ]; then
-+        fail "arm 8 mixed-split: $a8_offserved mixedce census line(s) with GGML_CUDA_AR_MIXED_CE=0 -- the kill switch is not non-vacuous"
++    elif [ "$a8_offserved" -ne 0 ] || [ "$a8_offdomain" -ne 0 ]; then
++        fail "arm 8 mixed-split: GGML_CUDA_AR_MIXED_CE=0 printed $a8_offdomain comm-domain and $a8_offserved mixedce census line(s) -- the kill switch is not non-vacuous"
      else
 -        if [ "$a8_comm" -ne 0 ]; then
 -            echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs ($LOCAL_ARCH + $SECOND_ARCH) via the RCCL ring,"
@@ -146,10 +183,12 @@ index cef78ec5..7b3b36a5 100755
 -            echo "       rank here) and took the generic path --"
 -        fi
 -        echo "       text $a8_th == the single-device reference, and the layer split over the same two devices decodes"
-+        echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs ($LOCAL_ARCH + $SECOND_ARCH) served by mixedce,"
-+        echo "       $a8_ranks rank(s), $a8_wire, no abort, no latch; and the butterfly control decodes too"
++        echo "  PASS arm 8 mixed-split: -sm tensor over $a8_devs ($LOCAL_ARCH + $SECOND_ARCH) served by transport=$a8_transport,"
++        echo "       $a8_ranks rank(s)${a8_wire:+, $a8_wire}, no abort, no transport change; the butterfly control decodes too"
++        echo "       served proof: $a8_mcecensus mixedce census line(s) under transport=$a8_transport" \
++             "$(if [ "$a8_transport" = multi-ar ]; then echo '(0 = the module served every call, no fallthrough)'; else echo '(>=1 = the fallback really served)'; fi)"
 +        echo "       rate (printed, NOT asserted -- this box cannot grade the comm's rate, README sec 7.4):"
-+        echo "         mixedce ${a8_rate:-?} t/s tg32   butterfly ${a8_offrate:-?} t/s tg32"
++        echo "         mixed split ${a8_rate:-?} t/s tg32   butterfly ${a8_offrate:-?} t/s tg32"
 +        echo "         (a 0.0 is a start that generated no token -- the same non-reproducibility, and the second"
 +        echo "          reason a threshold here would grade the box instead of the arm)"
 +        echo "       text NOT graded: a mixed pair's greedy text is not reproducible across starts"
@@ -179,26 +218,34 @@ index cef78ec5..7b3b36a5 100755
 +# The oracle here IS the text, because a single-architecture pair's text is stable: measured 6/6 starts, and equal
 +# to the default chain's 3/3, on this gate's own model.  Three arms, and the census proves each one ran: the
 +# default (bf16 wire, text == H), the kill switch (no census at all, still H), and the fp32 wire control.
++#
++# EVERY ARM ALSO SETS `GGML_CUDA_AR_MODULE=0`, and that is what keeps this arm about `mixedce`.  COMM_STREAM=1
++# marks every rank foreign, so the domain is MIXED, so the collective module opens and serves it (measured: the
++# census reads `transport=multi-ar (libggml-multi-ar.so, ABI 1)` with COMM_STREAM=1 alone).  That is the transport
++# the delivery prefers and it is correct, but it is arm 8's and arm 10's subject; an arm that claims to grade
++# mixedce's arithmetic has to name the transport it grades.
  if [ "$DEVICES" -ge 2 ]; then
      place local
-     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
+-    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
++    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
          -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
          --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor > "$WORK/a9.txt" 2>&1
      a9_rc=$?
-+    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" \
-+        -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
+-    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
++    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 \
++        "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
 +        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor > "$WORK/a9.off.txt" 2>&1
 +    a9_orc=$?
-     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
++    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
          -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
          --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.census.txt" 2>&1
 +    a9_crc=$?
-+    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" \
-+        -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
++    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 \
++        "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
 +        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.off.census.txt" 2>&1
 +    a9_ocrc=$?
-+    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE_WIRE=fp32 timeout 1200 \
-+        "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
++    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE_WIRE=fp32 \
++        timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
 +        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.fp32.txt" 2>&1
 +    a9_frc=$?
      a9_th="$(text_hash "$WORK/a9.txt" 2>/dev/null || echo unknown)"
@@ -214,6 +261,8 @@ index cef78ec5..7b3b36a5 100755
 +    a9_offwrap="$(grep -c 'GGML_CUDA_AR_MIXED_CE=0 --' "$WORK/a9.off.census.txt")"
 +    a9_offserved="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a9.off.census.txt")"
 +    a9_fp32="$(grep -m1 -oE 'fp32 wire' "$WORK/a9.fp32.txt")"
++    a9_modoff="$(grep -c 'GGML_CUDA_AR_MODULE=0 -- the collective module is disabled' "$WORK/a9.census.txt")"
++    a9_module="$(grep -c 'transport=multi-ar' "$WORK/a9.census.txt")"
 +    if [ "$a9_rc" -ne 0 ] || [ "$a9_orc" -ne 0 ] || [ "$a9_crc" -ne 0 ] || [ "$a9_ocrc" -ne 0 ] || [ "$a9_frc" -ne 0 ]; then
 +        fail "arm 9 mixedce: exit $a9_rc/$a9_orc/$a9_crc/$a9_ocrc/$a9_frc with GGML_CUDA_AR_COMM_STREAM=1 on $DEVICES device(s)"
 +    elif [ "$a9_comm" -eq 0 ] || [ "$a9_served" -eq 0 ]; then
@@ -227,26 +276,106 @@ index cef78ec5..7b3b36a5 100755
 +        fail "arm 9 mixedce: GGML_CUDA_AR_MIXED_CE=0 printed $a9_offserved mixedce census line(s) (its own line: $a9_offwrap) -- the kill switch is not non-vacuous"
 +    elif [ "${a9_ranks:-0}" -ne "$DEVICES" ]; then
 +        fail "arm 9 mixedce: the census names ${a9_ranks:-?} rank(s), expected $DEVICES"
++    elif [ "$a9_modoff" -eq 0 ] || [ "$a9_module" -ne 0 ]; then
++        fail "arm 9 mixedce: the census does not show GGML_CUDA_AR_MODULE=0 taking (its own line: $a9_modoff, transport=multi-ar lines: $a9_module) -- this arm would be grading the module"
 +    elif [ -z "$a9_fp32" ]; then
 +        fail "arm 9 mixedce: GGML_CUDA_AR_MIXED_CE_WIRE=fp32 never reached the arm -- the census names no fp32 wire, so the wire control is inert"
++    else
++        echo "  PASS arm 9 mixedce: $a9_ranks rank(s) of one library, $a9_wire, text $a9_th == $H,"
++        echo "       kill switch non-vacuous (0 censuses under =0, its own line present), wire control reaches fp32,"
++        echo "       and GGML_CUDA_AR_MODULE=0 keeps the module out of this arm's path (its own line present, no multi-ar)"
++        echo "       (this arm grades the ARITHMETIC: arm 8 is the one that reaches the per-rank public API)"
++    fi
++else
++    echo "  SKIP arm 9 mixedce: needs 2 devices of the local arch (--devices 2 --gpu 0,1), never PASSed unproven"
++fi
++
++# ---- arm 10: the TRANSPORT LADDER of a mixed split (issue #453) --------------------------------------
++# Arm 8 grades whichever transport the build chose.  This arm grades the CHOICE itself, one run per rung, and it
++# is the arm that makes "the module is loaded but does not serve" a FAILURE rather than a silent pass:
++#   present   the module is where the loader looks            -> transport=multi-ar, mixedce serves NOTHING
++#   absent    the module file is renamed away                 -> transport=mixedce, mixedce DOES serve
++#   override  GGML_CUDA_AR_MODULE names a file that is not    -> transport=mixedce, the census names the path
++#             there (the same rung WITHOUT touching the tree)
++#   kill      GGML_CUDA_AR_MIXED_CE=0                         -> NO comm domain at all (the butterfly)
++# No text is asserted, for arm 8's reason: a mixed pair's greedy text is not reproducible across starts.  Every
++# rung must LOAD and DECODE, and each is graded on its own census line.  The ladder is non-vacuous at both ends:
++# rung 1 and rung 2 must read DIFFERENT transports, and the kill rung must create no domain at all.
++if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}" ]; then
++    a10_module="$WORK/libggml-multi-ar.so"
++    if [ ! -f "$a10_module" ]; then
++        echo "  SKIP arm 10 transport: no collective module ($(basename "$a10_module")) in this build view -- a build"
++        echo "       without it exercises the fallback only, which arm 8 already grades"
      else
 -        echo "  PASS arm 9 mixed-mechanics: $DEVICES rank(s) on comm-owned streams, FP32 RCCL wire, text $a9_th == $H"
-+        echo "  PASS arm 9 mixedce: $a9_ranks rank(s) of one library, $a9_wire, text $a9_th == $H,"
-+        echo "       kill switch non-vacuous (0 censuses under =0, its own line present), wire control reaches fp32"
-+        echo "       (this arm grades the ARITHMETIC: arm 8 is the one that reaches the per-rank public API)"
++        a10_devs="$a7_served,$a7_unserved"
++        # arm 9 replaced the view with one library: put BOTH back, and leave the module where it was
++        rm -f "$WORK"/libggml-hip*
++        cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
++        cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
++        a10_run() { # $1 = log, $2.. = the run's environment
++            local log="$1"; shift
++            env -u HIP_VISIBLE_DEVICES "$@" timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
++                -c 2048 -fit off -p "The capital of France is" -n 4 --seed 42 --temp 0 \
++                --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a10_devs" -lv 4 > "$log" 2>&1
++            echo $?
++        }
++        a10_prc="$(a10_run "$WORK/a10.present.txt")"
++        mv "$a10_module" "$a10_module.absent" || fail "arm 10 transport: cannot rename the module away ($a10_module)"
++        a10_arc="$(a10_run "$WORK/a10.absent.txt")"
++        mv "$a10_module.absent" "$a10_module"   # restore BEFORE anything else can fail
++        a10_orc="$(a10_run "$WORK/a10.override.txt" GGML_CUDA_AR_MODULE=/nonexistent/libggml-multi-ar.so)"
++        a10_krc="$(a10_run "$WORK/a10.kill.txt" GGML_CUDA_AR_MIXED_CE=0)"
++        a10_p="$(grep -m1 'mixed-architecture comm domain' "$WORK/a10.present.txt")"
++        a10_a="$(grep -m1 'mixed-architecture comm domain' "$WORK/a10.absent.txt")"
++        a10_o="$(grep -m1 'mixed-architecture comm domain' "$WORK/a10.override.txt")"
++        a10_p_tr="$(sed -n 's/.*transport=\([a-z-]*\).*/\1/p' <<<"$a10_p")"
++        a10_a_tr="$(sed -n 's/.*transport=\([a-z-]*\).*/\1/p' <<<"$a10_a")"
++        a10_o_tr="$(sed -n 's/.*transport=\([a-z-]*\).*/\1/p' <<<"$a10_o")"
++        a10_p_mce="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a10.present.txt")"
++        a10_a_mce="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a10.absent.txt")"
++        a10_o_mce="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a10.override.txt")"
++        a10_p_decl="$(grep -c 'the collective module declined' "$WORK/a10.present.txt")"
++        a10_o_path="$(grep -c '/nonexistent/libggml-multi-ar.so' "$WORK/a10.override.txt")"
++        a10_k_kill="$(grep -c 'GGML_CUDA_AR_MIXED_CE=0 --' "$WORK/a10.kill.txt")"
++        a10_k_dom="$(grep -c 'mixed-architecture comm domain' "$WORK/a10.kill.txt")"
++        a10_k_mce="$(grep -cE 'allreduce_mixed_ce: census:' "$WORK/a10.kill.txt")"
++        a10_abort="$(cat "$WORK"/a10.*.txt | grep -c 'GGML_ASSERT\|GGML_ABORT\|invalid device function\|unsupported type')"
++        if [ "$a10_abort" -ne 0 ]; then
++            fail "arm 10 transport: a rung aborted -- $(cat "$WORK"/a10.*.txt | grep -m1 'GGML_ASSERT\|GGML_ABORT\|invalid device function\|unsupported type')"
++        elif [ "$a10_prc" -ne 0 ] || [ "$a10_arc" -ne 0 ] || [ "$a10_orc" -ne 0 ] || [ "$a10_krc" -ne 0 ]; then
++            fail "arm 10 transport: exit status present=$a10_prc absent=$a10_arc override=$a10_orc kill=$a10_krc (every rung must decode)"
++        elif [ "$a10_p_tr" != multi-ar ]; then
++            fail "arm 10 transport: with the module present the census reads transport='${a10_p_tr:-none}', expected multi-ar -- the default discovery path did not find $(basename "$a10_module")"
++        elif [ "$a10_p_mce" -ne 0 ] || [ "$a10_p_decl" -ne 0 ]; then
++            fail "arm 10 transport: transport=multi-ar, but $a10_p_mce mixedce census line(s) and $a10_p_decl decline(s) -- the module was loaded and did NOT serve (a loaded-but-idle module must never pass)"
++        elif [ "$a10_a_tr" != mixedce ] || [ "$a10_a_mce" -eq 0 ]; then
++            fail "arm 10 transport: with the module renamed away the census reads transport='${a10_a_tr:-none}' and $a10_a_mce mixedce census line(s) -- the fallback did not take over"
++        elif [ "$a10_o_tr" != mixedce ] || [ "$a10_o_mce" -eq 0 ] || [ "$a10_o_path" -eq 0 ]; then
++            fail "arm 10 transport: GGML_CUDA_AR_MODULE overrode transport to '${a10_o_tr:-none}' ($a10_o_mce mixedce census, $a10_o_path path line(s)) -- the override branch is not the absent-module rung"
++        elif [ "$a10_k_kill" -eq 0 ] || [ "$a10_k_dom" -ne 0 ] || [ "$a10_k_mce" -ne 0 ]; then
++            fail "arm 10 transport: GGML_CUDA_AR_MIXED_CE=0 printed $a10_k_dom comm-domain and $a10_k_mce mixedce census line(s) (its own line: $a10_k_kill) -- the non-vacuity rung is not inert"
++        else
++            echo "  PASS arm 10 transport: present -> transport=$a10_p_tr (0 mixedce censuses, 0 declines),"
++            echo "       renamed away -> transport=$a10_a_tr ($a10_a_mce censuses), path override -> transport=$a10_o_tr,"
++            echo "       GGML_CUDA_AR_MIXED_CE=0 -> no comm domain (0 domain lines, 0 censuses, the butterfly)"
++            echo "       every rung loaded and decoded; text NOT graded (arm 8's reason, README sec 7.5)"
++        fi
      fi
  else
 -    echo "  SKIP arm 9 mixed-mechanics: needs 2 devices of the local arch (--devices 2), never PASSed unproven"
-+    echo "  SKIP arm 9 mixedce: needs 2 devices of the local arch (--devices 2 --gpu 0,1), never PASSed unproven"
++    echo "  SKIP arm 10 transport: needs arm 8's two-library box, never PASSed unproven"
  fi
  
  echo
-@@ -514,5 +591,6 @@ if [ "$FAILED" -ne 0 ]; then
+@@ -514,5 +709,8 @@ if [ "$FAILED" -ne 0 ]; then
  fi
  echo "OK: arch variants -- one library per arch, the device table excludes foreign devices, the loader opens"
  echo "    only what the arch probe asks for, the plain-name fallback still works, two libraries that serve"
 -echo "    devices side by side expose unique, selectable device names, and a filtered table whose served"
 -echo "    device is not runtime ordinal 0 decodes instead of aborting."
 +echo "    devices side by side expose unique, selectable device names, a filtered table whose served device is"
-+echo "    not runtime ordinal 0 decodes instead of aborting, a mixed-library tensor split is served by mixedce"
-+echo "    with a non-vacuous kill switch, and mixedce's arithmetic reads the default chain's text."
++echo "    not runtime ordinal 0 decodes instead of aborting, a mixed-library tensor split is served by the"
++echo "    transport its census names (the module with mixedce as the fallback) with a non-vacuous kill switch,"
++echo "    the transport ladder flips with the module's presence and is inert without it, and mixedce's"
++echo "    arithmetic reads the default chain's text."
