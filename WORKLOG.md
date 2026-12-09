@@ -38,6 +38,12 @@ PASSED**: `scripts/build-containers.sh --verify-only` reads all **6** tags `PRES
 `rocm-10.2-v18-8e821c729-r464`, `full-rocm-10.2-v18-8e821c729-r464` share `sha256:1ef98e4f3b3a`) carrying this release,
 so r464 published where the r354-r358 class of failure (issue #364) would have read a stale tag.
 
+**Still owed on this tree: `scripts/gate-mixed-kv.sh` on the gate-47 build.**  Optional `0101` was re-cut (its
+`src/llama-context.cpp` hunk shares a file with this release's amendment), and the table's row for a re-cut optional
+artifact names the artifact's own gate; gate 47 proves that tree BUILDS, not that `0101` still behaves.  The build it
+runs on exists (`/home/stew675/llama-scratch/build-rocm-optional`, tree `f5f7e6c3`), so the follow-up is one command.
+Everything else the r464 tree owes is recorded PASS in the evidence ledger.
+
 ## 261209.005 (r464, contributor PR #442) -- the MTP draft-vocab subset falls back to the full head per request, on the SUBSET'S OWN MEMBERSHIP, and the option stops carrying a non-Latin cost
 
 **The review first, then the integration.**  PR #442 (`@briansp2020`) proposes a per-request full-head fallback for
