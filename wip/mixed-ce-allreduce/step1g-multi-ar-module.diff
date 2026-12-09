@@ -1,0 +1,2409 @@
+diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
+index c4cb61919..8404185d7 100644
+--- a/ggml/src/ggml-cuda/allreduce-hip.cu
++++ b/ggml/src/ggml-cuda/allreduce-hip.cu
+@@ -626,6 +626,14 @@ struct ggml_cuda_ar_pipeline {
+     ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
+     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
+     hipStream_t              streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
++    // WHERE A RANK'S WORK RUNS AND WHERE ITS STAGING COMES FROM.  The DELIVERY fills both from each rank's
++    // backend context once per call (`cuda_ctx->stream()`, `cuda_ctx->pool()`), so nothing about its behaviour
++    // moves -- that is why the two entries below are one core with two callers.  The STANDALONE COLLECTIVE
++    // MODULE (`libggml-multi-ar.so`, wip/mixed-ce-allreduce, issue #453) has no backend at all: it fills them
++    // from the streams its caller hands it and from its own allocator at init, which is what lets ONE module
++    // serve a split that spans per-arch libraries.
++    hipStream_t              compute[GGML_CUDA_MAX_DEVICES];
++    ggml_cuda_pool *         pools[GGML_CUDA_MAX_DEVICES];
+     ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
+     // Whether the slot's last user recorded ev_pool[*][slot].ker (acquire_slot syncs only then).  The chunked kernel
+     // path records it only with ker_events (GGML_CUDA_AR_KER_EVENTS=1) or pacing: its slot reuse is already
+@@ -810,9 +818,9 @@ static size_t ggml_cuda_ar_chunk_bytes(const ggml_cuda_ar_pipeline * p, size_t n
+ }
+ 
+ static void ggml_cuda_ar_wait_for_compute(
+-        ggml_cuda_ar_pipeline * p, ggml_backend_cuda_context * cuda_ctx, int rank, int slot) {
++        ggml_cuda_ar_pipeline * p, hipStream_t compute_stream, int rank, int slot) {
+     ggml_cuda_ar_event_slot & ev = p->ev_pool[rank][slot];
+-    CUDA_CHECK(hipEventRecord(ev.app, cuda_ctx->stream()));
++    CUDA_CHECK(hipEventRecord(ev.app, compute_stream));
+     CUDA_CHECK(hipStreamWaitEvent(p->streams[rank], ev.app));
+ }
+ 
+@@ -820,7 +828,9 @@ static void ggml_cuda_ar_wait_for_compute(
+ // Init / free
+ // ---------------------------------------------------------------------------
+ 
+-ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
++ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
++        const int * devices, size_t n_devices, const cudaStream_t * compute, ggml_cuda_pool ** pools,
++        uint32_t flags) {
+ 
+     if (n_devices < 2 || n_devices > GGML_CUDA_MAX_DEVICES) {
+         GGML_LOG_DEBUG("%s: internal AllReduce supports n_devices in [2, %d] (got %zu); "
+@@ -887,7 +897,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     }
+     p->pace             = ggml_cuda_ar_env_u64("GGML_CUDA_AR_PACE", 0) != 0;
+     p->ker_events       = ggml_cuda_ar_env_u64("GGML_CUDA_AR_KER_EVENTS", 0) != 0 || p->pace;
+-    p->p2p_large        = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LARGE", 0) != 0;
++    // `flags` sets this caller's DEFAULT; the env still overrides in both directions (a diagnostic switch must be
++    // able to turn a default-on path off as well as on).
++    p->p2p_large        = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LARGE",
++                              (flags & GGML_CUDA_AR_INIT_P2P_LARGE) != 0 ? 1 : 0) != 0;
+     for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
+         p->ker_recorded[s] = true;   // pre-recorded at init
+     }
+@@ -933,6 +946,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+             return nullptr;
+         }
+         p->streams[i] = stream;
++        // A caller that names its own launch stream owns the ordering on that rank; one that does not gets the
++        // pipeline's own stream, which is the module's case (it has no backend stream to inherit).
++        p->compute[i] = compute != nullptr ? compute[i] : stream;
++        p->pools[i]   = pools != nullptr ? pools[i] : nullptr;
+ 
+         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
+             bool ok =
+@@ -1308,7 +1325,6 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+ template <typename T_src, typename T_dst>
+ static bool ggml_cuda_ar_allreduce_copy_impl(
+         ggml_cuda_ar_pipeline * p,
+-        ggml_backend_t        * backends,
+         T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
+         T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
+         const bool              compute[GGML_CUDA_MAX_DEVICES],
+@@ -1325,15 +1341,11 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+     const size_t copy_chunks = (nbytes + chunk_bytes - 1) / chunk_bytes;
+     GGML_ASSERT(copy_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
+ 
+-    ggml_backend_cuda_context * cuda_ctx[2] = {};
+-
+     if (p->p2p_large) {
+         // 1. Each device's contribution is ready on its AR stream (after its compute, and zeroed if inactive).
+         for (int i = 0; i < 2; ++i) {
+             ggml_cuda_set_device(p->devices[i]);
+-            cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+-            GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
+-            ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
++            ggml_cuda_ar_wait_for_compute(p, p->compute[i], i, slot);
+             if (!compute[i]) {
+                 CUDA_CHECK(hipMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
+             }
+@@ -1357,18 +1369,18 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+         for (int i = 0; i < 2; ++i) {
+             const int peer = 1 - i;
+             ggml_cuda_set_device(p->devices[i]);
+-            CUDA_CHECK(hipStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
+-            CUDA_CHECK(hipStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[peer][slot].h2d));
++            CUDA_CHECK(hipStreamWaitEvent(p->compute[i], p->ev_pool[i][slot].h2d));
++            CUDA_CHECK(hipStreamWaitEvent(p->compute[i], p->ev_pool[peer][slot].h2d));
+             const int block_size = 256;
+             int n_blocks = (int) ((ne + block_size - 1) / block_size);
+             if (n_blocks > 1024) {
+                 n_blocks = 1024;
+             }
+-            ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
++            ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, p->compute[i]>>>(
+                 dst_buf[i], reinterpret_cast<const T_src *>(p->dev_tmp[i]), (int) ne);
+             CUDA_CHECK(hipGetLastError());
+-            CUDA_CHECK(hipEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
+-            CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, cuda_ctx[i]->stream()));
++            CUDA_CHECK(hipEventRecord(p->dev_tmp_kernel_done[i], p->compute[i]));
++            CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, p->compute[i]));
+         }
+         p->ker_recorded[slot] = true;
+         p->dev_tmp_kernel_done_valid = true;
+@@ -1378,10 +1390,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+     // Stage 1: both GPUs copy their local contribution to pinned host memory.
+     for (int i = 0; i < 2; ++i) {
+         ggml_cuda_set_device(p->devices[i]);
+-        cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+-        GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
+-
+-        ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
++        ggml_cuda_ar_wait_for_compute(p, p->compute[i], i, slot);
+ 
+         // Wait for peer's H2D from our host_large[i] (recorded in the
+         // previous AR's stage 2) to complete before we overwrite host_large[i].
+@@ -1444,14 +1453,14 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+         // Hand off from AR stream (copy engine) to compute stream: compute
+         // stream waits for all H2Ds to finish, then runs the add_kernel.
+         CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
+-        CUDA_CHECK(hipStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
++        CUDA_CHECK(hipStreamWaitEvent(p->compute[i], p->ev_pool[i][slot].h2d));
+ 
+         const int block_size = 256;
+         int n_blocks = (int) ((ne + block_size - 1) / block_size);
+         if (n_blocks > 1024) {
+             n_blocks = 1024;
+         }
+-        ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
++        ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, p->compute[i]>>>(
+             dst_buf[i],
+             reinterpret_cast<const T_src *>(p->dev_tmp[i]),
+             (int) ne);
+@@ -1460,8 +1469,8 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+         // Record dev_tmp-released on the compute stream so the next copy_impl
+         // can wait for the kernel to finish before overwriting dev_tmp.  Also
+         // record AR-done as ev.ker for acquire_slot's pool-wraparound sync.
+-        CUDA_CHECK(hipEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
+-        CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, cuda_ctx[i]->stream()));
++        CUDA_CHECK(hipEventRecord(p->dev_tmp_kernel_done[i], p->compute[i]));
++        CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, p->compute[i]));
+     }
+     p->ker_recorded[slot] = true;
+     p->host_large_read_done_valid = true;
+@@ -1479,7 +1488,6 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+ template <typename T_src, typename T_dst>
+ static bool ggml_cuda_ar_allreduce_copy_outer(
+         ggml_cuda_ar_pipeline * p,
+-        ggml_backend_t        * backends,
+         T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
+         T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
+         const bool              compute[GGML_CUDA_MAX_DEVICES],
+@@ -1499,25 +1507,33 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
+             dst[i] = dst_buf[i] + outer_start;
+         }
+         ok = ggml_cuda_ar_allreduce_copy_impl<T_src, T_dst>(
+-            p, backends, src, dst, compute, outer_ne, outer_nbytes);
++            p, src, dst, compute, outer_ne, outer_nbytes);
+     }
+     return ok;
+ }
+ 
+-bool ggml_cuda_ar_allreduce(
++// THE CORE: an in-place sum over `n` device pointers.  It takes exactly what the algorithm needs -- one pointer
++// per rank, the element count, the type and the per-rank COMPUTE flag -- and it launches on `p->compute[i]`
++// with staging from `p->pools[i]`.  It has no backend handle and reads no backend state, so ONE compiled copy
++// of it can serve every rank of a split that spans per-arch libraries; `ggml_cuda_ar_allreduce` below is the
++// delivery's caller and derives those arguments from its tensors and its contexts.
++bool ggml_cuda_ar_allreduce_raw(
+         ggml_cuda_ar_pipeline * p,
+-        ggml_backend_t        * backends,
+-        ggml_tensor           ** tensors) {
++        void **                 ptrs,
++        int64_t                 ne,
++        ggml_type               input_type,
++        const bool *            compute_flags) {
+     GGML_ASSERT(p != nullptr);
++    GGML_ASSERT(ptrs != nullptr && compute_flags != nullptr);
+ 
+     const int n = p->n_devices;
+     GGML_ASSERT(n >= 2);
+-
+-    const ggml_type input_type = tensors[0]->type;
+     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
+-
+-    const int64_t ne = ggml_nelements(tensors[0]);
+     GGML_ASSERT(ne > 0);
++    for (int i = 0; i < n; i++) {
++        GGML_ASSERT(ptrs[i] != nullptr);
++        GGML_ASSERT(p->pools[i] != nullptr && "a rank's staging allocator must be set before its first collective");
++    }
+ 
+     // Hard-cap recovery: if a previous chunked kernel waited past the HARD cap
+     // (the peer is not merely late), the kernel set the host-mapped poison flag
+@@ -1543,7 +1559,7 @@ bool ggml_cuda_ar_allreduce(
+                       p->spin_timeout_ms, (unsigned long long) p->call_count);
+     }
+ 
+-    const size_t   input_nbytes = ggml_nbytes(tensors[0]);
++    const size_t   input_nbytes = (size_t) ne * ggml_type_size(input_type);
+ 
+     // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
+     // the reduction (chunked or copy-engine), halving on-wire bytes. Matches
+@@ -1561,8 +1577,7 @@ bool ggml_cuda_ar_allreduce(
+ 
+     // --- WIP tuning instrumentation: bracket the call on device 0's compute
+     // stream (the caller's stream; both paths' last work lands there).
+-    ggml_backend_cuda_context * prof_ctx = static_cast<ggml_backend_cuda_context *>(backends[0]->context);
+-    hipStream_t prof_stream = prof_ctx->stream();
++    hipStream_t prof_stream = p->compute[0];
+     const bool prof_on = p->prof_enabled && p->prof_n < GGML_CUDA_AR_PROF_MAX;
+     const size_t prof_idx = p->prof_n;
+     if (prof_on) {
+@@ -1577,7 +1592,7 @@ bool ggml_cuda_ar_allreduce(
+ 
+     bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
+     for (int i = 0; i < n; ++i) {
+-        compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
++        compute_flag[i] = compute_flags[i];
+     }
+ 
+     // Decide between copy-engine and chunked kernel paths based on the working
+@@ -1597,10 +1612,8 @@ bool ggml_cuda_ar_allreduce(
+     if (use_bf16) {
+         for (int i = 0; i < n; ++i) {
+             if (!compute_flag[i]) {
+-                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+-                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                 ggml_cuda_set_device(p->devices[i]);
+-                CUDA_CHECK(hipMemsetAsync(tensors[i]->data, 0, (size_t) ne * sizeof(float), cuda_ctx->stream()));
++                CUDA_CHECK(hipMemsetAsync(ptrs[i], 0, (size_t) ne * sizeof(float), p->compute[i]));
+             }
+         }
+     }
+@@ -1614,19 +1627,17 @@ bool ggml_cuda_ar_allreduce(
+     if (use_copy_engine && use_bf16) {
+         to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+         for (int i = 0; i < n; ++i) {
+-            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+-            GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+             // wip/slab-transient-absorption (step 2b): this scratch is held across the copy-engine
+             // sub-launches of the whole all-reduce, so it must not come from the prefill-only wide band.
+-            ggml_cuda_pool_wide_pin wide_pin(cuda_ctx->pool());
+-            bf16_tmp[i].pool = &cuda_ctx->pool();
++            ggml_cuda_pool_wide_pin wide_pin(*p->pools[i]);
++            bf16_tmp[i].pool = p->pools[i];
+             bf16_tmp[i].alloc(ne);
+             ggml_cuda_set_device(p->devices[i]);
+             if (compute_flag[i]) {
+-                to_bf16(tensors[i]->data, bf16_tmp[i].get(), ne, cuda_ctx->stream());
++                to_bf16(ptrs[i], bf16_tmp[i].get(), ne, p->compute[i]);
+                 CUDA_CHECK(hipGetLastError());
+             } else {
+-                CUDA_CHECK(hipMemsetAsync(bf16_tmp[i].get(), 0, nbytes, cuda_ctx->stream()));
++                CUDA_CHECK(hipMemsetAsync(bf16_tmp[i].get(), 0, nbytes, p->compute[i]));
+             }
+             copy_src_ptr[i] = bf16_tmp[i].get();
+         }
+@@ -1644,7 +1655,7 @@ bool ggml_cuda_ar_allreduce(
+ 
+         // Dispatch into copy_impl with explicit src/dst types.  When use_bf16
+         // is on, the wire type is BF16 (src = bf16_tmp) and the accumulator
+-        // is F32 (dst = tensors[i]->data); the combined add kernel rounds dst
++        // is F32 (dst = ptrs[i]); the combined add kernel rounds dst
+         // through BF16 for bit-equivalence and writes F32 directly, so no
+         // post-conversion is needed.  Otherwise src == dst (same native type).
+         if (use_bf16) {
+@@ -1653,37 +1664,37 @@ bool ggml_cuda_ar_allreduce(
+             float       * dst[GGML_CUDA_MAX_DEVICES] = {};
+             for (int i = 0; i < n; ++i) {
+                 src[i] = static_cast<nv_bfloat16 *>(copy_src_ptr[i]);
+-                dst[i] = static_cast<float *>(tensors[i]->data);
++                dst[i] = static_cast<float *>(ptrs[i]);
+             }
+             ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, float>(
+-                p, backends, src, dst, inner_compute, ne);
++                p, src, dst, inner_compute, ne);
+         } else {
+             switch (kernel_type) {
+                 case GGML_TYPE_F32: {
+                     float * buf[GGML_CUDA_MAX_DEVICES] = {};
+                     for (int i = 0; i < n; ++i) {
+-                        buf[i] = static_cast<float *>(tensors[i]->data);
++                        buf[i] = static_cast<float *>(ptrs[i]);
+                     }
+                     ok = ggml_cuda_ar_allreduce_copy_outer<float, float>(
+-                        p, backends, buf, buf, inner_compute, ne);
++                        p, buf, buf, inner_compute, ne);
+                     break;
+                 }
+                 case GGML_TYPE_BF16: {
+                     nv_bfloat16 * buf[GGML_CUDA_MAX_DEVICES] = {};
+                     for (int i = 0; i < n; ++i) {
+-                        buf[i] = static_cast<nv_bfloat16 *>(tensors[i]->data);
++                        buf[i] = static_cast<nv_bfloat16 *>(ptrs[i]);
+                     }
+                     ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, nv_bfloat16>(
+-                        p, backends, buf, buf, inner_compute, ne);
++                        p, buf, buf, inner_compute, ne);
+                     break;
+                 }
+                 case GGML_TYPE_F16: {
+                     half * buf[GGML_CUDA_MAX_DEVICES] = {};
+                     for (int i = 0; i < n; ++i) {
+-                        buf[i] = static_cast<half *>(tensors[i]->data);
++                        buf[i] = static_cast<half *>(ptrs[i]);
+                     }
+                     ok = ggml_cuda_ar_allreduce_copy_outer<half, half>(
+-                        p, backends, buf, buf, inner_compute, ne);
++                        p, buf, buf, inner_compute, ne);
+                     break;
+                 }
+                 default:
+@@ -1730,11 +1741,9 @@ bool ggml_cuda_ar_allreduce(
+                     }
+                 }
+                 ggml_cuda_set_device(p->devices[i]);
+-                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+-                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+-                hipStream_t stream = cuda_ctx->stream();
++                hipStream_t stream = p->compute[i];
+ 
+-                char * data = static_cast<char *>(tensors[i]->data) + chunk_start * (int64_t) input_type_size;
++                char * data = static_cast<char *>(ptrs[i]) + chunk_start * (int64_t) input_type_size;
+ 
+                 // Match RCCL/meta-backend semantics: inactive shards contribute
+                 // zeros.  On the BF16 path the F32 tensor data was already
+@@ -1802,4 +1811,46 @@ bool ggml_cuda_ar_allreduce(
+     return ok;
+ }
+ 
++// ---------------------------------------------------------------------------
++// The delivery's entry points.  They keep the signatures this tree has always used, derive from the caller's
++// tensors and its ranks' backend contexts exactly what the core needs, and hand over.  That is what keeps the
++// delivery's own path unchanged: same stream per rank, same pool per rank, same flags -- and it is why the
++// module and the delivery can never drift apart in the arithmetic.
++//
++// The COLLECTIVE MODULE (libggml-multi-ar.so) compiles this same file with `GGML_MULTI_AR_NO_BACKEND_ENTRY`, so
++// it carries the core and none of these: it has no `ggml_backend_t` to take and no backend pool to ask, and it
++// must not leave a reference to either behind (a module that borrows them is the coupling it exists to remove).
++// ---------------------------------------------------------------------------
++void ggml_cuda_ar_set_compute_streams(ggml_cuda_ar_pipeline * p, const cudaStream_t * compute) {
++    GGML_ASSERT(p != nullptr);
++    for (int i = 0; i < p->n_devices; ++i) {
++        p->compute[i] = compute[i] != nullptr ? compute[i] : p->streams[i];
++    }
++}
++
++#if !defined(GGML_MULTI_AR_NO_BACKEND_ENTRY)
++ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
++    return ggml_cuda_ar_pipeline_init_raw(devices, n_devices, nullptr, nullptr, 0);
++}
++
++bool ggml_cuda_ar_allreduce(
++        ggml_cuda_ar_pipeline * p,
++        ggml_backend_t        * backends,
++        ggml_tensor           ** tensors) {
++    GGML_ASSERT(p != nullptr && backends != nullptr && tensors != nullptr);
++
++    void * ptrs [GGML_CUDA_MAX_DEVICES] = {};
++    bool   flags[GGML_CUDA_MAX_DEVICES] = {};
++    for (int i = 0; i < p->n_devices; ++i) {
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++        GGML_ASSERT(cuda_ctx->device == p->devices[i]);
++        p->compute[i] = cuda_ctx->stream();
++        p->pools[i]   = &cuda_ctx->pool();
++        ptrs [i] = tensors[i]->data;
++        flags[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
++    }
++    return ggml_cuda_ar_allreduce_raw(p, ptrs, ggml_nelements(tensors[0]), tensors[0]->type, flags);
++}
++#endif // !defined(GGML_MULTI_AR_NO_BACKEND_ENTRY)
++
+ #endif // defined(GGML_USE_HIP)
+diff --git a/ggml/src/ggml-cuda/allreduce-module.h b/ggml/src/ggml-cuda/allreduce-module.h
+new file mode 100644
+index 000000000..322d07635
+--- /dev/null
++++ b/ggml/src/ggml-cuda/allreduce-module.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++// The C ABI of `libggml-multi-ar.so`, the cross-architecture collective module (issue #453, `TODO` #456;
++// wip/mixed-ce-allreduce sec 14).  This header is what the COMM LAYER compiles against: it declares the shape of
++// the calls and the version word, and NOTHING that would make the backend library link against the module.  The
++// module is opened privately, with `dlopen`, and only when a split spans per-arch libraries, so every call goes
++// through a pointer this header's types describe.
++//
++// A module whose version word is not the one compiled here MUST be refused: both sides exchange plain HIP
++// streams, device pointers, an element count and a ggml type, but the SHAPE of the calls is the module's.
++
++#include <cstdint>
++#include <cstddef>
++
++#define GGML_MULTI_AR_ABI_VERSION 1u
++
++// The module's file name.  It is deliberately OUTSIDE the loader's `libggml-<backend>-*` pattern: a candidate
++// that matches that pattern and carries no `gfx` token is selected as a backend variant and opened on every
++// start (`ggml_backend_variant_serves()` returns `!has_gfx`), which is the open-and-close class r401's loader
++// rule exists to prevent -- measured, wip/mixed-ce-allreduce README sec 14.1 finding (a).
++#define GGML_MULTI_AR_LIBRARY "libggml-multi-ar.so"
++
++typedef uint32_t (*ggml_multi_ar_abi_version_fn)(void);
++typedef void *   (*ggml_multi_ar_init_fn)(const int32_t * ordinals, void * const * streams, int32_t n_ranks);
++typedef bool     (*ggml_multi_ar_allreduce_fn)(void * ar, void ** ptrs, int64_t ne, int32_t type,
++                                               const uint8_t * compute_flags, void * const * streams);
++typedef uint64_t (*ggml_multi_ar_calls_fn)(const void * ar);
++typedef void     (*ggml_multi_ar_free_fn)(void * ar);
++
++struct ggml_multi_ar_api {
++    void *                        lib;
++    ggml_multi_ar_abi_version_fn abi_version;
++    ggml_multi_ar_init_fn        init;
++    ggml_multi_ar_allreduce_fn   allreduce;
++    ggml_multi_ar_calls_fn       calls;
++    ggml_multi_ar_free_fn        free_fn;
++};
+diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
+index a2e1f41dd..e5879ade1 100644
+--- a/ggml/src/ggml-cuda/allreduce.cuh
++++ b/ggml/src/ggml-cuda/allreduce.cuh
+@@ -14,6 +14,22 @@ struct ggml_cuda_ar_pipeline;
+ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(
+     const int * devices, size_t n_devices);
+ 
++// The same, for a caller that owns the ranks itself -- the standalone collective module (libggml-multi-ar.so).
++// `compute[i]` is the HIP stream rank i's kernels are launched on and `pools[i]` is the allocator its staging
++// comes from; either may be null, and then the pipeline's own stream (for `compute`) is used.  `devices[]` holds
++// runtime ORDINALS here, not backend table positions: the module has no backend table to index.
++// `flags` carries the pipeline's own transport choices, which a caller that is not the backend may want different:
++//   GGML_CUDA_AR_INIT_P2P_LARGE -- the copy-engine path pulls the peer's contribution straight into device
++//   scratch with a peer copy (one PCIe crossing instead of two).  Measured at 2 x R9700 / 9B Q8_0 / pp512:
++//   4877 t/s host-bounced against 5887 peer-pulled, on the collective module's own allocator.  It is a default
++//   per CALLER, not a change to the delivery: the backend's own entry passes 0, so nothing about its numbers
++//   moves, and `GGML_CUDA_AR_P2P_LARGE` still overrides in both directions.
++#define GGML_CUDA_AR_INIT_P2P_LARGE (1u << 0)
++
++ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
++    const int * devices, size_t n_devices,
++    const cudaStream_t * compute, ggml_cuda_pool ** pools, uint32_t flags);
++
+ // Release all resources owned by the pipeline.
+ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * pipeline);
+ 
+@@ -27,6 +43,21 @@ bool ggml_cuda_ar_allreduce(
+     ggml_backend_t        * backends,
+     ggml_tensor           ** tensors);
+ 
++// The core the two entries above funnel into: an in-place sum over one device pointer per rank.  It takes the
++// element count, the type and the per-rank COMPUTE flag, reads no backend state and launches on the pipeline's
++// own per-rank stream/allocator, which is what lets one compiled copy serve every rank of a split that spans
++// per-arch libraries.
++bool ggml_cuda_ar_allreduce_raw(
++    ggml_cuda_ar_pipeline * pipeline,
++    void                  ** ptrs,
++    int64_t                 ne,
++    ggml_type               type,
++    const bool            * compute_flags);
++
++// Re-point every rank's launch stream for the following calls.  A rank's compute stream can move between calls
++// (the backend rotates `curr_stream_no`), and a caller that launches the collective itself has to follow it.
++void ggml_cuda_ar_set_compute_streams(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t * compute);
++
+ // ---------------------------------------------------------------------------
+ // WIP fused-stage hook: the CUDA backend's graph-capture path calls
+ // ggml_cuda_ar_stage_hook_run() right before cudaStreamEndCapture so the AR
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 2a4ccfa6c..e1b984b1f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4,6 +4,7 @@
+ #include "ggml-backend-impl.h"
+ 
+ #include "ggml-cuda/allreduce.cuh"
++#include "ggml-cuda/allreduce-module.h"
+ #include "ggml-cuda/common.cuh"
+ #include "ggml-cuda/graph.cuh"
+ #include "ggml-cuda/acc.cuh"
+@@ -106,6 +107,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cfloat>
++#include <cmath>
+ #include <initializer_list>
+ #include <limits>
+ #if !defined(_WIN32)
+@@ -117,6 +119,12 @@
+ #include <mutex>
+ #include <cstdarg>
+ #include <cstdio>
++#if defined(GGML_USE_HIP) && !defined(_WIN32)
++#include <dlfcn.h>
++// The collective module is a HIP/Linux artefact.  Elsewhere the mixed domain keeps the per-rank exchange, which
++// needs no module at all -- so nothing here is compiled, and nothing here can open a library.
++#define GGML_CUDA_MULTI_AR 1
++#endif
+ #include <cstdlib>
+ #include <string>
+ #include <thread>
+@@ -5836,6 +5844,53 @@ struct ggml_backend_cuda_comm_context {
+     bool                        mixed_ranks = false;
+     std::vector<cudaStream_t>   own_streams;   // created by this context, destroyed with it
+ 
++    // --- mixedce (issue #453, TODO #456): the copy-engine SHAPE for a split that spans per-arch backend
++    // libraries.  Every per-rank step runs through THAT rank's public backend API, so nothing here indexes
++    // `dev_ids[]` (which is -1 for a foreign rank): `mce_acc[i]`/`mce_recv[i]` are buffers the rank's own
++    // library allocated, and `mce_stream[i]` is a comm-owned stream on its runtime ordinal -- never a compute
++    // stream (r453's removal).  See ggml_backend_cuda_comm_allreduce_mixed_ce.
++    std::vector<ggml_backend_buffer_t> mce_acc;     // bf16 accumulator per rank (its own contribution after the stage)
++    std::vector<ggml_backend_buffer_t> mce_recv;    // bf16 receive region per rank (holds the predecessor's chunk)
++    std::vector<cudaStream_t>          mce_stream;  // comm-owned stream per rank, one per DESTINATION
++    // --- the ASYNCHRONOUS exchange (step 1b).  A rank's per-rank work is a one-node graph on its OWN compute
++    // stream; the exchange is a peer DMA on the comm-owned stream above.  Ordering between the two is an EVENT
++    // when the rank's compute stream is one this library can name, and a host SELECTION otherwise -- there is no
++    // third option, and the count of the latter is exactly what a mixed set pays for spanning libraries.
++    //   `mce_kern[i]`    : rank i's compute stream, or nullptr when its backend belongs to another per-arch
++    //                      library (`ggml_backend_is_cuda()` is this tree's guid identity test, `:13606`, and
++    //                      a foreign variant library's guid never matches -- see the init chain).
++    //   `mce_ev_kern[i]` : rank i's graph progress, waited by every DMA that READS its staging.
++    //   `mce_ev_xfer[i]` : rank i's exchange progress, waited by the NEXT call's first write to a peer's
++    //                      staging (the cross-call reuse guard; the record is from the previous call, so the
++    //                      wait does not stall -- ce's ce_ev_done rule).
++    std::vector<cudaStream_t>          mce_kern;
++    std::vector<cudaEvent_t>           mce_ev_kern;
++    std::vector<cudaEvent_t>           mce_ev_xfer;
++    // A FOREIGN rank's ordering goes through the public `ggml_backend_event_*` interface instead: it records on
++    // that rank's own compute stream (which this library cannot address directly) and waits on it, so a mixed set
++    // pays no host synchronise for a phase boundary -- only for the cross-call bracket, which does not stall.
++    std::vector<ggml_backend_event_t>  mce_be_kern;
++    std::vector<ggml_backend_event_t>  mce_be_xfer;
++    // ONE scratch context for every temporary node, reused across calls (ggml_reset): a per-call ggml_init /
++    // ggml_free is a multi-megabyte object arena per collective, and a decode pass issues 129 of them.
++    ggml_context *                     mce_scratch = nullptr;
++    size_t                             mce_scratch_size = 0;
++    size_t                             mce_bytes  = 0;
++    size_t                             mce_calls  = 0;
++    bool                               mce_failed = false;   // latched: the butterfly serves this and every later call
++
++    // --- the CROSS-ARCHITECTURE COLLECTIVE MODULE (`libggml-multi-ar.so`, issue #453 / TODO #456, campaign
++    // wip/mixed-ce-allreduce sec 14).  Opened PRIVATELY and only when this domain is mixed: the module holds the
++    // collective's kernels for EVERY architecture, so one launch per rank serves all of them, which is the
++    // single-kernel-per-rank structure the fused pipeline has and a per-rank graph exchange cannot match.  It is
++    // not a backend -- `mar_api` is a dlsym'd table, so this library has no link dependency on it -- and
++    // `mar_failed` latches to the per-rank exchange (`mixedce`) on any runtime refusal.
++    ggml_multi_ar_api                  mar_api{};
++    void *                             mar = nullptr;         // the module's handle for this rank set
++    size_t                             mar_n = 0;             // ranks it was created for
++    uint64_t                           mar_calls = 0;         // collectives it served (the arm's non-vacuity check)
++    bool                               mar_failed = false;    // latched: mixedce serves the rest of the run
++
+     // Set by the init chain (comm_init_{nccl, internal, none}) to one of
+     // try_allreduce_{nccl, internal, butterfly}.  nccl needs `comms`,
+     // internal needs `ar_pipeline`, butterfly needs nothing.  Per-call
+@@ -5906,6 +5961,51 @@ struct ggml_backend_cuda_comm_context {
+ #endif // GGML_USE_NCCL
+ 
+     ~ggml_backend_cuda_comm_context() {
++        // The module owns its own staging and its own streams, so it is torn down before the ranks' backends are:
++        // its pipeline drains and frees them in its own `free`.  The library is then closed -- it is opened for
++        // this rank set only, never to find out whether it is usable (r401's rule), and never left open for a
++        // purpose it does not serve.
++        if (mar != nullptr && mar_api.free_fn != nullptr) {
++            mar_api.free_fn(mar);
++            mar = nullptr;
++        }
++        if (mar_api.lib != nullptr) {
++            dlclose(mar_api.lib);
++        }
++        mar_api = ggml_multi_ar_api{};
++        // mixedce's staging is allocated by each RANK's backend and written by a PEER's DMA, so quiesce every
++        // rank before anything is freed (the same rule the copy-engine scratch below follows).
++        if (!mce_acc.empty() || !mce_recv.empty()) {
++            for (size_t i = 0; i < mce_acc.size() && i < rank_physical.size(); ++i) {
++                (void) cudaSetDevice(rank_physical[i]);
++                (void) cudaDeviceSynchronize();
++            }
++            for (size_t i = 0; i < mce_acc.size(); ++i) {
++                if (i < rank_physical.size()) { (void) cudaSetDevice(rank_physical[i]); }
++                if (mce_acc[i]  != nullptr) { ggml_backend_buffer_free(mce_acc[i]); }
++                if (mce_recv[i] != nullptr) { ggml_backend_buffer_free(mce_recv[i]); }
++                (void) cudaGetLastError();
++            }
++        }
++        for (size_t i = 0; i < mce_stream.size(); ++i) {
++            if (mce_stream[i] == nullptr) {
++                continue;
++            }
++            if (i < rank_physical.size()) { (void) cudaSetDevice(rank_physical[i]); }
++            (void) cudaStreamDestroy(mce_stream[i]);
++        }
++        for (size_t i = 0; i < mce_ev_kern.size(); ++i) {
++            if (i < rank_physical.size()) { (void) cudaSetDevice(rank_physical[i]); }
++            if (mce_ev_kern[i] != nullptr) { (void) cudaEventDestroy(mce_ev_kern[i]); }
++            if (i < mce_ev_xfer.size() && mce_ev_xfer[i] != nullptr) { (void) cudaEventDestroy(mce_ev_xfer[i]); }
++            if (i < mce_be_kern.size() && mce_be_kern[i] != nullptr) { ggml_backend_event_free(mce_be_kern[i]); }
++            if (i < mce_be_xfer.size() && mce_be_xfer[i] != nullptr) { ggml_backend_event_free(mce_be_xfer[i]); }
++            (void) cudaGetLastError();
++        }
++        if (mce_scratch != nullptr) {
++            ggml_free(mce_scratch);
++            mce_scratch = nullptr;
++        }
+         for (size_t i = 0; i < ce_buf.size(); ++i) {
+             ggml_cuda_set_device(dev_ids[i]);
+             // The AR's cross-device writes land in THIS rank's scratch from the PEER's stream, so
+@@ -6044,11 +6144,7 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
+ 
+     // For small tensors, simply reduce them as FP32.
+     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
+-    //
+-    // A MIXED set (at least one rank owned by another per-arch library) takes this arm for EVERY size: the BF16
+-    // branch below stages through `to_bf16`/`to_fp32`, which are THIS library's kernels and do not exist for a
+-    // foreign architecture.  FP32 is exact and needs no kernel beyond `cudaMemsetAsync`, which is a runtime call.
+-    if (comm_ctx->mixed_ranks || ggml_backend_cuda_comm_is_small(ne, n_ranks)) {
++    if (ggml_backend_cuda_comm_is_small(ne, n_ranks)) {
+         for (size_t i = 0; i < n_backends; ++i) {
+             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                 ggml_cuda_comm_rank_set_device(comm_ctx, i);
+@@ -6071,7 +6167,9 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
+         return true;
+     }
+ 
+-    GGML_ASSERT(!comm_ctx->mixed_ranks);   // the BF16 staging below is this library's kernels
++    // a mixed set is served by `mixedce`, which never reaches this arm (and could not: the staging below is
++    // THIS library's kernels)
++    GGML_ASSERT(!comm_ctx->mixed_ranks);
+ 
+     // For large tensors it's faster to compress them to BF16 for the reduction:
+     to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+@@ -6280,64 +6378,6 @@ static bool ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
+     return false;
+ }
+ 
+-// One 1-element all-reduce, launched and synchronised, BEFORE the first real collective.  RCCL dispatches
+-// per-architecture kernels out of librccl, so a box whose ROCm ships no kernel for ONE rank's architecture
+-// fails the first real collective asynchronously -- after that call has already written into the caller's
+-// tensors, i.e. it costs a corrupted activation and only then latches the fallback.  A probe turns that into a
+-// decision at init: if it does not dispatch here, this process does not get a comm domain and the Meta backend's
+-// generic per-device all-reduce runs from the first call (correct, slow, and said so once).  Only the mixed path
+-// probes: a homogeneous set's RCCL failure stays a runtime failover with its own documented shape (ROCm#6520).
+-static bool ggml_backend_cuda_comm_nccl_probe(ggml_backend_cuda_comm_context * ret) {
+-#ifdef GGML_USE_NCCL
+-    const size_t n = ret->rank_physical.size();
+-    std::vector<float *> buf(n, nullptr);
+-    bool ok = true;
+-
+-    for (size_t i = 0; i < n && ok; ++i) {
+-        ggml_cuda_comm_rank_set_device(ret, i);
+-        if (cudaMalloc((void **) &buf[i], sizeof(float)) != cudaSuccess ||
+-            cudaMemsetAsync(buf[i], 0, sizeof(float), ret->rank_stream[i]) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            ok = false;
+-        }
+-    }
+-    if (ok) {
+-        if (ncclGroupStart() != ncclSuccess) {
+-            ok = false;
+-        } else {
+-            for (size_t i = 0; i < n; ++i) {
+-                if (ncclAllReduce(buf[i], buf[i], 1, ncclFloat, ncclSum,
+-                                  ret->comms[ret->rank_of.empty() ? i : (size_t) ret->rank_of[i]],
+-                                  ret->rank_stream[i]) != ncclSuccess) {
+-                    ok = false;
+-                }
+-            }
+-            if (ncclGroupEnd() != ncclSuccess) {
+-                ok = false;
+-            }
+-        }
+-    }
+-    for (size_t i = 0; i < n; ++i) {
+-        if (buf[i] == nullptr) {
+-            continue;
+-        }
+-        ggml_cuda_comm_rank_set_device(ret, i);
+-        if (cudaStreamSynchronize(ret->rank_stream[i]) != cudaSuccess) {
+-            ok = false;
+-        }
+-        if (cudaDeviceSynchronize() != cudaSuccess) {
+-            ok = false;
+-        }
+-        (void) cudaGetLastError();
+-        (void) cudaFree(buf[i]);
+-    }
+-    return ok;
+-#else
+-    GGML_UNUSED(ret);
+-    return false;
+-#endif
+-}
+-
+ // ---------------------------------------------------------------------------------------------
+ // Copy-engine (SDMA) P2P AllReduce (GGML_CUDA_ALLREDUCE=ce; opt-in, 2 GPUs).  The platform
+ // default stays the hybrid NCCL + internal pipeline described above.
+@@ -6496,6 +6536,18 @@ static __global__ void ggml_cuda_ce_add_bf16_to_f32(const nv_bfloat16 * __restri
+     }
+ }
+ 
++// `mixedce`'s fp32 wire (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32`, issue #453 / TODO #456): the CONTROL for the bf16
++// wire, and the same shape with no rounding at all -- one fp32 add, written wherever the caller wants it.  A
++// switch of the wire therefore changes the transfer size and the rounding, and nothing else about the arm.
++// It is NOT a bit-identical reference for the butterfly: a reduce-scatter sums in a different ORDER from the
++// butterfly's pairwise rounds, so fp32 `mixedce` and the butterfly still differ in the last bits (README sec 5.1).
++static __global__ void ggml_cuda_ce_add_f32(const float * __restrict__ a, const float * __restrict__ b,
++                                            float * __restrict__ o, long n) {
++    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
++        o[i] = a[i] + b[i];
++    }
++}
++
+ static bool ggml_cuda_ar_ce_single() {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_AR_CE_SINGLE"); return e == nullptr || atoi(e) != 0; }();
+     return on;
+@@ -6942,6 +6994,1119 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+     return true;
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// mixedce: the copy-engine SHAPE for a split that spans per-arch backend libraries (issue #453, TODO #456).
++//
++// WHY IT EXISTS.  Every other arm of this library -- the internal pipeline, `ce`, the q8 wire and every
++// f32<->bf16 conversion -- launches THIS library's kernels on `dev_ids[i]`, which is -1 for a rank another
++// per-arch library owns (r401's one-library-per-arch split), so none of them can serve a mixed set.  r454
++// answered that with an RCCL ring; upstream does not validate a mixed communicator (rccl#2138/#2189) and the
++// reported box died at model load, so that branch is deleted and this arm replaces it.  mixedce keeps CE's
++// ALGORITHM (reduce-scatter then all-gather over a bf16 staging buffer) and runs every per-rank step through
++// the PUBLIC backend API of the rank that owns it: the stage conversion and the sum are one-node graphs on
++// that rank's backend, and the chunk exchange is a peer DMA this comm layer issues.  No library launches a
++// kernel on a device it does not serve, and RCCL is never involved.
++//
++// TRAFFIC.  2(n-1)/n tensor sizes per rank, against the Meta backend's butterfly (fold-in, log2 rounds of
++// full-size copies, copy-back on the excess ranks) that served this split before.
++//
++// THE WIRE IS BF16 BY DEFAULT, and that is a numerics choice, not a detail: it is the wire the homogeneous `ce`
++// arm stages, and `GGML_OP_CPY`'s f32->bf16 is byte-identical to the `to_bf16` that arm uses -- measured on both
++// arches, 0 differing bytes over 1 MiB (wip/mixed-ce-allreduce/README.md sec 7.4) -- so a mixed split does not
++// differ from a homogeneous one because of the conversion.  `GGML_CUDA_AR_MIXED_CE_WIRE=fp32` selects an fp32
++// wire instead, which is the CONTROL arm the wire is graded against (sec 5.1 of the same file): same algorithm,
++// double the transfer, no rounding.  The ORDER of the summation differs from the butterfly's in both cases (a
++// reduce-scatter is not a butterfly), so neither wire is bit-identical to a single-library arm.
++//
++// WHY IT IS WORTH A DMA.  Measured on the r461 campaign's mixed pair (R9700 + gfx1036 iGPU): the cross-library
++// `ggml_backend_tensor_copy_async` the butterfly uses is HOST-STAGED (4.2 GB/s on a 40 MB tensor) while a peer
++// DMA on the same pair reaches 13.1 GB/s, so the transport is 60-82 % of that collective and this arm's ceiling
++// on one collective is 2.5-3.0x.
++//
++// FAILURE IS LATCHED, ONCE.  Any decline -- an allocation, a peer copy the driver refuses, a rank that cannot
++// be addressed -- sets `mce_failed` and returns false for this call; the Meta backend's butterfly then serves
++// this call and every later one.  The arm must not oscillate between transports mid-run.
++// ---------------------------------------------------------------------------------------------
++
++static void ggml_backend_cuda_comm_mixed_ce_latch(ggml_backend_cuda_comm_context * comm_ctx, const char * why) {
++    if (comm_ctx->mce_failed) {
++        return;
++    }
++    comm_ctx->mce_failed = true;
++    // The failing HIP call leaves a sticky error behind; clear it the way the NCCL failover does, so the
++    // butterfly's own launches are not poisoned by it.
++    for (size_t i = 0; i < comm_ctx->rank_physical.size(); ++i) {
++        (void) cudaSetDevice(comm_ctx->rank_physical[i]);
++        (void) cudaGetLastError();
++    }
++    GGML_LOG_INFO("%s: mixedce declined at %s -- the generic per-device all-reduce serves this call and every"
++                  " later one (latched; the arm never oscillates between transports)\n", __func__, why);
++}
++
++// Grow (never shrink) the per-rank staging.  `mce_acc[i]` is rank i's bf16 accumulator (its own contribution
++// lands there in the stage phase), `mce_recv[i]` the region its predecessor's chunk lands in, and
++// `mce_stream[i]` a comm-owned stream on rank i's runtime ordinal.  The buffers come from the rank's OWN
++// backend, which is the whole point: a library that cannot address that GPU cannot allocate for it either.
++static bool ggml_backend_cuda_comm_mixed_streams_ensure(ggml_backend_cuda_comm_context * comm_ctx);
++
++static bool ggml_backend_cuda_comm_mixed_ce_ensure(ggml_backend_cuda_comm_context * comm_ctx, size_t bytes) {
++    // The ranks' streams and events come first and are shared with the collective module, which allocates no
++    // staging of its own here -- a module call must not depend on the staging ensure having run.
++    if (!ggml_backend_cuda_comm_mixed_streams_ensure(comm_ctx)) {
++        return false;
++    }
++    const size_t n = comm_ctx->backends.size();
++    if (comm_ctx->mce_bytes >= bytes && comm_ctx->mce_acc.size() == n) {
++        return true;
++    }
++
++    // A GROW frees the staging, and the previous call's peer DMAs may still be WRITING it: the exchange is
++    // asynchronous (step 1b), so a free here is a use-after-free unless every rank is quiesced first -- the same
++    // rule the teardown follows.  A grow happens a handful of times per run (the shapes only get wider), so the
++    // device drains are not on any hot path; a free that races a DMA is nondeterministic text, which is worse.
++    for (size_t i = 0; i < comm_ctx->rank_physical.size(); ++i) {
++        (void) cudaSetDevice(comm_ctx->rank_physical[i]);
++        (void) cudaDeviceSynchronize();
++    }
++    for (size_t i = 0; i < comm_ctx->mce_acc.size(); ++i) {
++        if (comm_ctx->mce_acc[i] != nullptr) {
++            ggml_backend_buffer_free(comm_ctx->mce_acc[i]);
++        }
++        if (comm_ctx->mce_recv[i] != nullptr) {
++            ggml_backend_buffer_free(comm_ctx->mce_recv[i]);
++        }
++    }
++    comm_ctx->mce_acc.assign(n, nullptr);
++    comm_ctx->mce_recv.assign(n, nullptr);
++    comm_ctx->mce_bytes = 0;
++
++    for (size_t i = 0; i < n; ++i) {
++        comm_ctx->mce_acc[i]  = ggml_backend_alloc_buffer(comm_ctx->backends[i], bytes);
++        comm_ctx->mce_recv[i] = ggml_backend_alloc_buffer(comm_ctx->backends[i], bytes);
++        if (comm_ctx->mce_acc[i] == nullptr || comm_ctx->mce_recv[i] == nullptr) {
++            return false;
++        }
++    }
++    comm_ctx->mce_bytes = bytes;
++
++    return true;
++}
++
++// A RANK's streams and the events that order it.  `mce_stream[i]` is a comm-owned stream on rank i's device (what
++// a peer DMA and the collective module launch on).  `mce_kern[i]` is that rank's OWN compute stream, or nullptr
++// when its backend belongs to another per-arch library -- a stream this library cannot address, which is why such
++// a rank is ordered through the public `ggml_backend_event_*` pair instead (`mce_be_kern` in, `mce_be_xfer` out).
++static bool ggml_backend_cuda_comm_mixed_streams_ensure(ggml_backend_cuda_comm_context * comm_ctx) {
++    const size_t n = comm_ctx->backends.size();
++
++    if (comm_ctx->mce_stream.size() != n) {
++        for (cudaStream_t s : comm_ctx->mce_stream) {
++            if (s != nullptr) {
++                (void) cudaStreamDestroy(s);
++            }
++        }
++        comm_ctx->mce_stream.clear();
++        int prev_device = -1;
++        (void) cudaGetDevice(&prev_device);
++        for (size_t i = 0; i < n; ++i) {
++            cudaStream_t s = nullptr;
++            if (cudaSetDevice(comm_ctx->rank_physical[i]) != cudaSuccess ||
++                cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
++                (void) cudaGetLastError();
++                comm_ctx->mce_stream.push_back(nullptr);
++                if (prev_device >= 0) {
++                    (void) cudaSetDevice(prev_device);
++                }
++                return false;
++            }
++            comm_ctx->mce_stream.push_back(s);
++        }
++        if (prev_device >= 0) {
++            (void) cudaSetDevice(prev_device);
++        }
++    }
++
++    if (comm_ctx->mce_kern.size() != n) {
++        for (size_t i = 0; i < comm_ctx->mce_ev_kern.size(); ++i) {
++            (void) cudaSetDevice(comm_ctx->rank_physical[i]);
++            if (comm_ctx->mce_ev_kern[i] != nullptr) { (void) cudaEventDestroy(comm_ctx->mce_ev_kern[i]); }
++            if (i < comm_ctx->mce_ev_xfer.size() && comm_ctx->mce_ev_xfer[i] != nullptr) {
++                (void) cudaEventDestroy(comm_ctx->mce_ev_xfer[i]);
++            }
++            (void) cudaGetLastError();
++        }
++        comm_ctx->mce_kern.assign(n, nullptr);
++        comm_ctx->mce_ev_kern.assign(n, nullptr);
++        comm_ctx->mce_ev_xfer.assign(n, nullptr);
++        comm_ctx->mce_be_kern.assign(n, nullptr);
++        comm_ctx->mce_be_xfer.assign(n, nullptr);
++        int prev = -1;
++        (void) cudaGetDevice(&prev);
++        for (size_t i = 0; i < n; ++i) {
++            if (ggml_backend_is_cuda(comm_ctx->backends[i])) {
++                comm_ctx->mce_kern[i] =
++                    ((ggml_backend_cuda_context *) comm_ctx->backends[i]->context)->stream();
++            } else {
++                // the public per-backend event pair: the only way to order against a stream this library does
++                // not own (a null result leaves that rank on the host-synchronise path, which is correct)
++                ggml_backend_dev_t dev = ggml_backend_get_device(comm_ctx->backends[i]);
++                comm_ctx->mce_be_kern[i] = ggml_backend_event_new(dev);
++                comm_ctx->mce_be_xfer[i] = ggml_backend_event_new(dev);
++                if (comm_ctx->mce_be_kern[i] == nullptr || comm_ctx->mce_be_xfer[i] == nullptr) {
++                    if (comm_ctx->mce_be_kern[i] != nullptr) { ggml_backend_event_free(comm_ctx->mce_be_kern[i]); }
++                    if (comm_ctx->mce_be_xfer[i] != nullptr) { ggml_backend_event_free(comm_ctx->mce_be_xfer[i]); }
++                    comm_ctx->mce_be_kern[i] = nullptr;
++                    comm_ctx->mce_be_xfer[i] = nullptr;
++                }
++            }
++            (void) cudaSetDevice(comm_ctx->rank_physical[i]);
++            if (cudaEventCreateWithFlags(&comm_ctx->mce_ev_kern[i], cudaEventDisableTiming) != cudaSuccess ||
++                cudaEventCreateWithFlags(&comm_ctx->mce_ev_xfer[i], cudaEventDisableTiming) != cudaSuccess) {
++                (void) cudaGetLastError();
++                if (prev >= 0) {
++                    (void) cudaSetDevice(prev);
++                }
++                return false;
++            }
++        }
++        if (prev >= 0) {
++            (void) cudaSetDevice(prev);
++        }
++    }
++    return true;
++}
++
++// =============================================================================================
++// THE CROSS-ARCHITECTURE COLLECTIVE MODULE (`libggml-multi-ar.so`) -- issue #453, TODO #456.
++//
++// WHY: a `-sm tensor` split whose devices come from DIFFERENT per-arch backend libraries cannot use any arm of one
++// of those libraries, because every arm launches kernels that exist for one architecture.  The module holds the
++// collective's kernels for EVERY architecture in the image, so each rank gets one launch of its own instruction
++// set -- the same single-kernel-per-rank structure the fused pipeline has, which is what a per-rank exchange over
++// the public API could not match (-23 % at decode, campaign README sec 0).
++//
++// WHERE IT LIVES: next to the per-arch backend libraries (`/app/lib` in the image), under a name OUTSIDE the
++// loader's `libggml-<backend>-*` pattern (sec 14.1 finding (a): an arch-less candidate that matches that pattern is
++// selected as a variant and opened on every start).  `GGML_CUDA_AR_MODULE` overrides the path: an absolute file
++// name is used as given, `0` or an empty value disables the module for the run.
++//
++// IT IS NOT A BACKEND.  There is no registry entry and no `ggml_backend_init`: the comm layer is its only caller,
++// it opens the library for its own rank set, and it closes it with the context.
++// =============================================================================================
++#if defined(GGML_CUDA_MULTI_AR)
++
++static bool ggml_backend_cuda_comm_allreduce_mixed_ce(ggml_backend_cuda_comm_context * comm_ctx,
++                                                     struct ggml_tensor ** tensors);
++
++// A refusal at runtime latches the run to the per-rank exchange: the module is an optimisation of ONE transport,
++// and a collective that cannot be served must never stop the run.
++static void ggml_backend_cuda_comm_multi_ar_latch(ggml_backend_cuda_comm_context * comm_ctx, const char * why) {
++    if (!comm_ctx->mar_failed) {
++        GGML_LOG_WARN("%s: the collective module declined (%s) -- this rank set falls back to the per-rank"
++                      " exchange (mixedce) for the rest of the run\n", __func__, why);
++    }
++    comm_ctx->mar_failed = true;
++    if (comm_ctx->mar != nullptr && comm_ctx->mar_api.free_fn != nullptr) {
++        comm_ctx->mar_api.free_fn(comm_ctx->mar);
++        comm_ctx->mar = nullptr;
++    }
++    comm_ctx->try_allreduce = ggml_backend_cuda_comm_allreduce_mixed_ce;
++}
++
++// Open the module for THIS rank set, or return false and leave the caller on its fallback.  A missing module, a
++// version word this library was not compiled against and a failed init are all the same answer -- false -- and the
++// caller's census says which transport it chose.
++static bool ggml_backend_cuda_comm_multi_ar_open(ggml_backend_cuda_comm_context * comm_ctx) {
++    const size_t n = comm_ctx->backends.size();
++    if (n < 2 || n > (size_t) GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++
++    static const char * env = getenv("GGML_CUDA_AR_MODULE");
++    if (env != nullptr && (env[0] == '\0' || strcmp(env, "0") == 0)) {
++        GGML_LOG_INFO("%s: GGML_CUDA_AR_MODULE=0 -- the collective module is disabled for this run\n", __func__);
++        return false;
++    }
++
++    // `force` (and `1`/`on`) mean "the default location, and also for a homogeneous set" -- only a value with a
++    // path separator is taken as a path, so a switch that is not a file name cannot be mistaken for one.
++    const bool default_path = env == nullptr || strcmp(env, "force") == 0 || strcmp(env, "1") == 0 ||
++                              strcmp(env, "on") == 0;
++    std::string path;
++    if (!default_path) {
++        path = env;
++    } else {
++        // The module ships beside the per-arch backend libraries, so its directory is THIS library's directory.
++        // Resolved at runtime rather than compiled in: the image puts both in /app/lib, a source build puts both in
++        // its bin/, and neither may be a build-time constant.
++        Dl_info info{};
++        if (dladdr((void *) (void (*)()) ggml_backend_cuda_comm_multi_ar_open, &info) == 0 ||
++            info.dli_fname == nullptr) {
++            GGML_LOG_INFO("%s: cannot resolve this library's own path; the collective module stays closed\n",
++                          __func__);
++            return false;
++        }
++        std::string self(info.dli_fname);
++        const size_t slash = self.find_last_of('/');
++        path = (slash == std::string::npos ? std::string(".") : self.substr(0, slash)) +
++               std::string("/") + GGML_MULTI_AR_LIBRARY;
++    }
++
++    void * lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
++    if (lib == nullptr) {
++        const char * err = dlerror();
++        GGML_LOG_INFO("%s: no collective module at %s (%s) -- this rank set uses the per-rank exchange\n",
++                      __func__, path.c_str(), err != nullptr ? err : "dlopen failed");
++        return false;
++    }
++
++    ggml_multi_ar_api api{};
++    api.lib         = lib;
++    api.abi_version = (ggml_multi_ar_abi_version_fn) dlsym(lib, "ggml_multi_ar_abi_version");
++    api.init        = (ggml_multi_ar_init_fn)        dlsym(lib, "ggml_multi_ar_init");
++    api.allreduce   = (ggml_multi_ar_allreduce_fn)   dlsym(lib, "ggml_multi_ar_allreduce");
++    api.calls       = (ggml_multi_ar_calls_fn)       dlsym(lib, "ggml_multi_ar_calls");
++    api.free_fn     = (ggml_multi_ar_free_fn)        dlsym(lib, "ggml_multi_ar_free");
++    if (api.abi_version == nullptr || api.init == nullptr || api.allreduce == nullptr ||
++        api.free_fn == nullptr) {
++        GGML_LOG_INFO("%s: %s does not export the collective ABI -- the per-rank exchange serves this rank set\n",
++                      __func__, path.c_str());
++        dlclose(lib);
++        return false;
++    }
++    const uint32_t abi = api.abi_version();
++    if (abi != GGML_MULTI_AR_ABI_VERSION) {
++        // A MISMATCH IS NOT A WARNING TO IGNORE: the two sides exchange hip stream and device-pointer values, and a
++        // different call shape would misread them.  Refuse, and say both numbers.
++        GGML_LOG_WARN("%s: %s speaks collective ABI %u, this build speaks %u -- refusing it and keeping the"
++                      " per-rank exchange\n", __func__, path.c_str(), abi, GGML_MULTI_AR_ABI_VERSION);
++        dlclose(lib);
++        return false;
++    }
++
++    int32_t ordinals[GGML_CUDA_MAX_DEVICES] = {};
++    for (size_t i = 0; i < n; ++i) {
++        ordinals[i] = (int32_t) comm_ctx->rank_physical[i];
++    }
++    void * handle = api.init(ordinals, nullptr, (int32_t) n);
++    if (handle == nullptr) {
++        GGML_LOG_INFO("%s: %s refused this rank set (%zu ranks) -- the per-rank exchange serves it\n",
++                      __func__, path.c_str(), n);
++        dlclose(lib);
++        return false;
++    }
++
++    comm_ctx->mar_api  = api;
++    comm_ctx->mar      = handle;
++    comm_ctx->mar_n    = n;
++    comm_ctx->mar_calls = 0;
++    return true;
++}
++
++// The collective, served by the module.  Called only for a mixed domain and only when the module opened.
++//
++// ORDERING, which is the whole difficulty of a split spanning libraries: a rank this library owns is launched on
++// its own compute stream (`mce_kern`, re-read per call because the backend rotates it), so the producer and the
++// consumer are ordered by stream order and cost nothing.  A foreign rank is launched on the comm-owned stream,
++// ordered IN by that rank's public event recorded on its own stream and OUT by the reverse -- an event of ours
++// recorded on the comm stream, waited by that rank's backend.  No host synchronise on either side, which is the
++// property r454's bracket cost 25 % of decode without (campaign README sec 7.11).
++static bool ggml_backend_cuda_comm_allreduce_multi_ar(ggml_backend_cuda_comm_context * comm_ctx,
++                                                      struct ggml_tensor ** tensors) {
++    if (comm_ctx == nullptr || comm_ctx->mar == nullptr || comm_ctx->mar_failed) {
++        return false;
++    }
++    const size_t n = comm_ctx->backends.size();
++    if (n != comm_ctx->mar_n || tensors == nullptr) {
++        return false;
++    }
++    const int64_t ne = ggml_nelements(tensors[0]);
++    if (ne <= 0) {
++        return false;
++    }
++    // F32 only, exactly like the per-rank exchange this arm replaces: that is what a tensor-split all-reduce
++    // carries here, and inventing a second wire behind the operator's back is not this arm's business.
++    for (size_t i = 0; i < n; ++i) {
++        if (tensors[i] == nullptr || tensors[i]->type != GGML_TYPE_F32 || ggml_nelements(tensors[i]) != ne) {
++            return false;
++        }
++    }
++    if (!ggml_backend_cuda_comm_mixed_streams_ensure(comm_ctx)) {
++        ggml_backend_cuda_comm_multi_ar_latch(comm_ctx, "streams");
++        return false;
++    }
++
++    void *  ptrs  [GGML_CUDA_MAX_DEVICES] = {};
++    void *  streams[GGML_CUDA_MAX_DEVICES] = {};
++    uint8_t flags [GGML_CUDA_MAX_DEVICES] = {};
++    for (size_t i = 0; i < n; ++i) {
++        ptrs[i]  = tensors[i]->data;
++        flags[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 ? 1 : 0;
++        if (ggml_backend_is_cuda(comm_ctx->backends[i])) {
++            // the rank's own compute stream, read per call: the backend rotates `curr_stream_no`, and a stale
++            // stream here is a launch that is not ordered against that rank's producer
++            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
++            streams[i] = (void *) cuda_ctx->stream();
++        } else {
++            streams[i] = (void *) comm_ctx->mce_stream[i];
++        }
++        if (streams[i] == nullptr) {
++            return false;
++        }
++    }
++
++    // IN: a foreign rank's producer is on a stream this library cannot enqueue to, so it is ordered through that
++    // rank's public event -- recorded on ITS stream by its own backend, then waited here.
++    for (size_t i = 0; i < n; ++i) {
++        if (ggml_backend_is_cuda(comm_ctx->backends[i])) {
++            continue;
++        }
++        if (comm_ctx->mce_be_kern[i] == nullptr) {
++            ggml_backend_cuda_comm_multi_ar_latch(comm_ctx, "no ordering event for a foreign rank");
++            return false;
++        }
++        ggml_backend_event_record(comm_ctx->mce_be_kern[i], comm_ctx->backends[i]);
++        if (cudaStreamWaitEvent((cudaStream_t) streams[i],
++                                (cudaEvent_t) comm_ctx->mce_be_kern[i]->context, 0) != cudaSuccess) {
++            (void) cudaGetLastError();
++            ggml_backend_cuda_comm_multi_ar_latch(comm_ctx, "foreign-rank wait");
++            return false;
++        }
++    }
++
++    if (!comm_ctx->mar_api.allreduce(comm_ctx->mar, ptrs, ne, (int32_t) GGML_TYPE_F32, flags, streams)) {
++        // A DECLINE IS A FALLBACK, NOT AN ERROR: the module says it cannot serve this call, and the per-rank
++        // exchange serves it (and every later one) instead.
++        ggml_backend_cuda_comm_multi_ar_latch(comm_ctx, "collective declined");
++        return false;
++    }
++    comm_ctx->mar_calls++;
++
++    // OUT: the same rule in reverse -- our stream records, the rank's own backend stream waits.
++    for (size_t i = 0; i < n; ++i) {
++        if (ggml_backend_is_cuda(comm_ctx->backends[i])) {
++            continue;
++        }
++        if (comm_ctx->mce_be_xfer[i] == nullptr ||
++            cudaEventRecord((cudaEvent_t) comm_ctx->mce_be_xfer[i]->context, (cudaStream_t) streams[i]) !=
++                cudaSuccess) {
++            (void) cudaGetLastError();
++            ggml_backend_cuda_comm_multi_ar_latch(comm_ctx, "foreign-rank record");
++            return false;
++        }
++        ggml_backend_event_wait(comm_ctx->backends[i], comm_ctx->mce_be_xfer[i]);
++    }
++    return true;
++}
++
++#else  // !defined(GGML_CUDA_MULTI_AR): no module on this platform, so the mixed domain keeps the per-rank exchange.
++
++static void ggml_backend_cuda_comm_multi_ar_latch(ggml_backend_cuda_comm_context * comm_ctx, const char * why) {
++    GGML_UNUSED(comm_ctx);
++    GGML_UNUSED(why);
++}
++
++#endif // defined(GGML_CUDA_MULTI_AR)
++
++// mixedce's scratch context: created once, `ggml_reset` per call.  A per-call `ggml_init`/`ggml_free` sizes an
++// object arena from `ggml_graph_overhead()`, which with the default graph size is multiple megabytes per
++// collective -- and a decode pass issues 129 of them, so the arena alone is the arm's floor before a kernel runs.
++// The graphs here are 1-2 nodes, so `ggml_new_graph_custom(ctx, 8, false)` keeps the per-graph overhead in the
++// noise instead of 8192 hash-set slots.
++static ggml_context * ggml_backend_cuda_comm_mixed_ce_scratch(ggml_backend_cuda_comm_context * comm_ctx, size_t n) {
++    const size_t want = ggml_tensor_overhead() * (24 * n + 64) +
++                        ggml_graph_overhead_custom(8, false) * (n * n + 2 * n + 8) + 65536;
++    if (comm_ctx->mce_scratch != nullptr && comm_ctx->mce_scratch_size >= want) {
++        return comm_ctx->mce_scratch;
++    }
++    if (comm_ctx->mce_scratch != nullptr) {
++        ggml_free(comm_ctx->mce_scratch);
++        comm_ctx->mce_scratch = nullptr;
++    }
++    ggml_init_params ip = {
++        /* .mem_size   = */ want,
++        /* .mem_buffer = */ nullptr,
++        /* .no_alloc   = */ true,
++    };
++    comm_ctx->mce_scratch = ggml_init(ip);
++    comm_ctx->mce_scratch_size = comm_ctx->mce_scratch != nullptr ? want : 0;
++    return comm_ctx->mce_scratch;
++}
++
++static bool ggml_backend_cuda_comm_allreduce_mixed_ce(ggml_backend_cuda_comm_context * comm_ctx,
++                                                     struct ggml_tensor ** tensors) {
++    if (comm_ctx == nullptr || comm_ctx->mce_failed) {
++        return false;
++    }
++    const size_t n = comm_ctx->backends.size();
++    if (n < 2 || n > (size_t) GGML_CUDA_MAX_DEVICES || tensors == nullptr) {
++        return false;
++    }
++    const int64_t ne = ggml_nelements(tensors[0]);
++    if (ne <= 0) {
++        return false;
++    }
++    // TWO, THREE OR MORE RANKS: all of them.  The general reduce-scatter/all-gather form was always written for
++    // n ranks; step 1c closed the two ordering holes that made a 3+ rank exchange leave the ranks holding
++    // different values (see `mark_gathered` and the reduce-scatter's anti-dependency).
++    // f32 callers only: that is what a tensor split all-reduces here, and the wire this arm is defined by is
++    // built from it (f32 -> bf16, or an f32 copy on the fp32 control arm).  Anything else declines (the butterfly
++    // serves it) instead of inventing a second wire behind the operator's back.
++    for (size_t i = 0; i < n; ++i) {
++        if (tensors[i] == nullptr || tensors[i]->type != GGML_TYPE_F32 || ggml_nelements(tensors[i]) != ne) {
++            return false;
++        }
++    }
++
++    // TEST HOOK (DIAGNOSTIC.md): verify the exchange's data, not only its speed.  Off by default.
++    static const bool mce_verify = [] {
++        const char * e = getenv("GGML_CUDA_AR_MIXED_CE_VERIFY");
++        return e != nullptr && atoi(e) != 0;
++    }();
++
++    // THE WIRE (DIAGNOSTIC.md, issue #453 / TODO #456).  bf16 by default: a prefill collective is the
++    // bandwidth-bound case and an f32 wire doubles the transfer.  `fp32` is the exact-fallback CONTROL arm, and
++    // it is what the wire is graded against (README sec 5.1): the KLD of the bf16 arm against the fp32 one must
++    // sit in the class that `ce`-bf16 against an fp32 reduce reads on a homogeneous pair.  A wire is an
++    // algorithm property, so a lossy one is never implicit and the choice is reported in the census.
++    static const bool mce_wire_fp32 = [] {
++        const char * e = getenv("GGML_CUDA_AR_MIXED_CE_WIRE");
++        return e != nullptr && (strcmp(e, "fp32") == 0 || strcmp(e, "f32") == 0);
++    }();
++    const ggml_type wire_type = mce_wire_fp32 ? GGML_TYPE_F32 : GGML_TYPE_BF16;
++    const size_t esz = mce_wire_fp32 ? sizeof(float) : sizeof(nv_bfloat16);
++    const size_t bytes = (size_t) ne * esz;
++
++    // TEST HOOK: the reference sum, snapshotted from the INPUTS before the collective overwrites them.  The
++    // read must first DRAIN each rank: `ggml_backend_tensor_get` copies on a stream of its own
++    // (`cudaStreamPerThread`, ggml-cuda.cu's buffer get) and synchronises only that one, so a snapshot taken
++    // while the producing graph is still running reads whatever the buffer held -- measured: it reported a
++    // 0.1-0.7 relative error, and a later call in a run disagreed while the exchange itself was rank-identical.
++    // The arm's own hot path never pays this: a full bracket here would undo step 1b.
++    std::vector<float> verify_ref;
++    std::vector<float> verify_abs;
++    if (mce_verify) {
++        verify_ref.assign((size_t) ne, 0.0f);
++        verify_abs.assign((size_t) ne, 0.0f);
++        std::vector<float> part((size_t) ne);
++        for (size_t i = 0; i < n; ++i) {
++            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++                continue;
++            }
++            ggml_backend_synchronize(comm_ctx->backends[i]);
++            ggml_backend_tensor_get(tensors[i], part.data(), 0, (size_t) ne * sizeof(float));
++            for (int64_t e = 0; e < ne; ++e) {
++                verify_ref[(size_t) e] += part[(size_t) e];
++                verify_abs[(size_t) e] += fabsf(part[(size_t) e]);
++            }
++        }
++    }
++    if (!ggml_backend_cuda_comm_mixed_ce_ensure(comm_ctx, bytes)) {
++        ggml_backend_cuda_comm_mixed_ce_latch(comm_ctx, "staging allocation");
++        return false;
++    }
++
++    // Chunk c is one contiguous element range of the bf16 accumulator; the remainder is spread over the first
++    // chunks so every rank moves nearly the same number of bytes.
++    std::vector<int64_t> chunk_ne(n), chunk_off(n);
++    {
++        const int64_t base = ne / (int64_t) n;
++        const int64_t rem  = ne % (int64_t) n;
++        int64_t at = 0;
++        for (size_t i = 0; i < n; ++i) {
++            chunk_ne[i]  = base + ((int64_t) i < rem ? 1 : 0);
++            chunk_off[i] = at;
++            at += chunk_ne[i];
++        }
++        GGML_ASSERT(at == ne);
++    }
++
++    // ONE scratch context for every temporary node this call builds; no_alloc, because each node's data is a
++    // view of a staging region or of the caller's tensor -- the same discipline the Meta backend's butterfly
++    // uses for its own one-node graphs.  It is created once and RESET per call (step 1b): a per-call
++    // `ggml_init`/`ggml_free` sizes an object arena from `ggml_graph_overhead()`, which with the default graph
++    // size is multiple megabytes per collective, and a decode pass issues 129 of them.
++    ggml_context * ctx = ggml_backend_cuda_comm_mixed_ce_scratch(comm_ctx, n);
++    if (ctx == nullptr) {
++        ggml_backend_cuda_comm_mixed_ce_latch(comm_ctx, "scratch context");
++        return false;
++    }
++    ggml_reset(ctx);
++    auto base_ptr = [&](ggml_backend_buffer_t buf) -> char * {
++        return (char *) ggml_backend_buffer_get_base(buf);
++    };
++    auto view = [&](ggml_type type, int64_t nel, char * data, ggml_backend_buffer_t buf) -> ggml_tensor * {
++        ggml_tensor * t = ggml_new_tensor_1d(ctx, type, nel);
++        t->data   = data;
++        t->buffer = buf;
++        return t;
++    };
++    // A LEAF alias of one of the CALLER's tensors.  Never hand a caller tensor to ggml_build_forward_expand
++    // directly: its `op` names the producer (MUL_MAT and so on), so the walk follows the whole producing
++    // subgraph into a one-node graph and dies on `GGML_ASSERT(cgraph->n_nodes < cgraph->size)` -- measured.
++    // The alias carries the same type/shape/pointer with op NONE, so the walk stops at it.
++    auto alias = [&](ggml_tensor * t) -> ggml_tensor * {
++        ggml_tensor * a = ggml_new_tensor_1d(ctx, t->type, ggml_nelements(t));
++        a->data   = (char *) t->data;
++        a->buffer = t->buffer;
++        return a;
++    };
++    // One node per graph, dispatched on the rank that owns it.  The graph is BUILT (not hand-wired): a hand-set
++    // `nodes[0]`/`n_nodes = 1` reads as SUCCESS and performs no work here -- measured, and the reason this arm's
++    // first version silently staged zeros (README sec 7.5).  The dispatch is ASYNC (step 1b): a per-rank step is
++    // enqueued and stamped, never waited for.
++    //
++    // Every dispatch -- a one-node graph, or a native launch for a rank this library owns -- is stamped, so a
++    // peer's wait for that rank is always on a handle the record side really used: this context's raw event when
++    // the rank is ours, the rank's PUBLIC `ggml_backend_event_*` handle when its backend belongs to another
++    // library (a stream this library cannot address, and the only ordering primitive that reaches it).
++    auto stamp = [&](size_t i) -> bool {
++        if (comm_ctx->mce_kern[i] == nullptr) {
++            if (comm_ctx->mce_be_kern[i] == nullptr) {
++                return true;   // no handle: wait_kern() falls back to draining that rank
++            }
++            ggml_backend_event_record(comm_ctx->mce_be_kern[i], comm_ctx->backends[i]);
++            return true;
++        }
++        if (cudaEventRecord(comm_ctx->mce_ev_kern[i], comm_ctx->mce_kern[i]) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        return true;
++    };
++    auto compute = [&](size_t rank, ggml_tensor * node) -> bool {
++        ggml_cgraph * g = ggml_new_graph_custom(ctx, 8, false);
++        ggml_build_forward_expand(g, node);
++        if (ggml_backend_graph_compute_async(comm_ctx->backends[rank], g) != GGML_STATUS_SUCCESS) {
++            return false;
++        }
++        return stamp(rank);
++    };
++    // The ordering primitives.  A rank's per-rank work runs on its OWN compute stream (a one-node graph through
++    // its public backend API); the exchange is a peer DMA on this context's stream for the DESTINATION rank.
++    // The two are ordered by an EVENT when the rank's compute stream is one this library can name, and by a HOST
++    // synchronise when it is not -- there is no third option, and the count of the latter is what a mixed set
++    // pays for spanning libraries (README sec 9, step 1b).
++    auto ord = [&](size_t i) -> int { return comm_ctx->rank_physical[i]; };
++    auto kern = [&](size_t i) -> cudaStream_t { return comm_ctx->mce_kern[i]; };
++    // the stream a DMA DESTINED for rank i is enqueued on: the rank's own compute stream when this library owns
++    // its backend (then the exchange needs no event at all, only stream order -- ce's rule), else the comm-owned
++    // stream this context created for that rank
++    auto xstream = [&](size_t i) -> cudaStream_t {
++        return kern(i) != nullptr ? kern(i) : comm_ctx->mce_stream[i];
++    };
++    // `dst` waits for rank i's graph/launch work: an event on i's own compute stream when this library owns it,
++    // and the rank's public event handle when it does not -- never a host synchronise (a mixed set pays that only
++    // in the cross-call bracket, which cannot stall).
++    auto wait_kern = [&](cudaStream_t dst, size_t i) -> bool {
++        // the handle the record side actually used: the rank's public event when its backend is another
++        // library's (`stamp()` records that one), else this context's own raw event
++        cudaEvent_t ev = comm_ctx->mce_be_kern[i] != nullptr
++                             ? (cudaEvent_t) comm_ctx->mce_be_kern[i]->context
++                             : comm_ctx->mce_ev_kern[i];
++        if (ev == nullptr) {
++            ggml_backend_synchronize(comm_ctx->backends[i]);   // no event handle: the fallback
++            return true;
++        }
++        if (cudaStreamWaitEvent(dst, ev, 0) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        return true;
++    };
++    // rank i's own graph waits for the DMAs that filled its receive region: free when both are its own stream, an
++    // event wait on the rank's public handle when its backend belongs to another library
++    auto wait_xfer = [&](size_t i) -> bool {
++        if (kern(i) != nullptr) {
++            return true;
++        }
++        if (comm_ctx->mce_be_xfer[i] != nullptr) {
++            ggml_backend_event_wait(comm_ctx->backends[i], comm_ctx->mce_be_xfer[i]);
++            return true;
++        }
++        (void) cudaSetDevice(ord(i));
++        if (cudaStreamSynchronize(comm_ctx->mce_stream[i]) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        return true;
++    };
++    // "rank i's incoming DMA is done", recorded on the stream that carried it
++    auto mark_xfer = [&](size_t i) -> bool {
++        if (kern(i) != nullptr) {
++            return true;   // the DMA is on that rank's own compute stream: stream order already orders it
++        }
++        (void) cudaSetDevice(ord(i));
++        cudaEvent_t ev = comm_ctx->mce_be_xfer[i] != nullptr
++                             ? (cudaEvent_t) comm_ctx->mce_be_xfer[i]->context
++                             : comm_ctx->mce_ev_xfer[i];
++        if (cudaEventRecord(ev, xstream(i)) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        return true;
++    };
++    // "every chunk this ROUND has finished arriving in rank i's accumulator", recorded on the stream the DMAs
++    // were issued on (xstream(i), which by construction is the stream every DMA DESTINED for rank i rides).
++    // The all-gather needs it and the reduce-scatter does not: a reduce-scatter send reads a chunk that rank's
++    // OWN add wrote (which `stamp()` already covers), while an all-gather send reads a chunk a PEER shipped into
++    // that accumulator on the previous round -- a DMA no compute stamp can name.  Without it the ring sends a
++    // half-landed chunk, which is why the 3+ rank form left the ranks holding different values (step 1c).
++    auto mark_gathered = [&](size_t i) -> bool {
++        (void) cudaSetDevice(ord(i));
++        if (cudaEventRecord(comm_ctx->mce_ev_xfer[i], xstream(i)) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        return true;
++    };
++    auto wait_gathered = [&](cudaStream_t dst, size_t i) -> bool {
++        if (cudaStreamWaitEvent(dst, comm_ctx->mce_ev_xfer[i], 0) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        return true;
++    };
++    auto dma = [&](size_t dst_rank, char * dst, size_t src_rank, const char * src, size_t nbytes) -> bool {
++        (void) cudaSetDevice(ord(dst_rank));
++        if (cudaMemcpyPeerAsync(dst, ord(dst_rank), (void *) src, ord(src_rank),
++                                nbytes, xstream(dst_rank)) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        return true;
++    };
++
++    // WHICH IMPLEMENTATION A PER-RANK STEP USES.  When the backend that owns the rank is one of THIS library's,
++    // the step runs as a direct kernel launch (`ce`'s own kernels, and the same f32<->bf16 conversion functions
++    // the CPY instance calls); when it belongs to ANOTHER per-arch library, it runs as a one-node graph through
++    // that rank's public backend API -- the whole reason this arm exists.  The split is a COST decision, measured:
++    // a one-node `graph_compute` costs ~20 us of host time here (graph key walk, per-node property store, the
++    // per-graph caches and the pool census) against ~2 us for a launch, and a decode pass issues 129 collectives
++    // per token, so the graph path alone was the difference between 25.7 and the default's 36.1 t/s on the
++    // arm-9 shape.  It changes no number: the conversions are the same `ggml_cuda_cast` instances the CPY kernel
++    // dispatches to (bit-identical, README sec 7.4) and a bf16 sum is `bfloat16(float + float)` either way.
++    to_bf16_cuda_t mce_to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
++    to_fp32_cuda_t mce_to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
++    // this rank's own contribution, f32 -> the wire type.  A rank whose slice the split did not compute
++    // contributes ZERO, never its stale buffer: the butterfly FILLs such a node with 0 and the copy-engine arm
++    // memsets its staging, so an arm that staged the raw contents instead would sum garbage into every reduction
++    // that has an empty slice -- a coherent-looking run with a corrupted activation, not a crash.  On the fp32
++    // wire the stage is a plain device copy: the caller's tensor is already the wire type.
++    auto stage_rank = [&](size_t i) -> bool {
++        const bool zero = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
++        char * dst = base_ptr(comm_ctx->mce_acc[i]);
++        if (kern(i) == nullptr) {
++            ggml_tensor * acc = view(wire_type, ne, dst, comm_ctx->mce_acc[i]);
++            if (zero) {
++                // A ZERO FILL'S ELEMENT TYPE IS IRRELEVANT -- zero is zero in every float format -- and it MUST
++                // be one `ggml_cuda_op_fill` implements: F32 and F16 only (fill.cu).  A BF16 fill node aborts with
++                // `fill.cu: unsupported type`, which is what the gate's own arm-8 shape did the first time this
++                // path ran (the 4B model on the mixed pair, at load).  F16 has the same 2-byte width as BF16, so
++                // the view covers exactly the same byte range and zeroes it.
++                const ggml_type fill_type = esz == sizeof(float) ? GGML_TYPE_F32 : GGML_TYPE_F16;
++                ggml_tensor * z = view(fill_type, ne, dst, comm_ctx->mce_acc[i]);
++                z->op = GGML_OP_FILL;
++                ggml_set_op_params_f32(z, 0, 0.0f);
++                return compute(i, z);
++            }
++            return compute(i, ggml_cpy(ctx, alias(tensors[i]), acc));
++        }
++        (void) cudaSetDevice(ord(i));
++        if (zero) {
++            if (cudaMemsetAsync(dst, 0, bytes, kern(i)) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++        } else if (mce_wire_fp32) {
++            if (cudaMemcpyAsync(dst, tensors[i]->data, bytes, cudaMemcpyDeviceToDevice, kern(i)) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++        } else {
++            mce_to_bf16(tensors[i]->data, (nv_bfloat16 *) dst, ne, kern(i));
++        }
++        return stamp(i);
++    };
++    // one rank's chunk sum, in place into its accumulator chunk (`a` is also an input: elementwise, so sound)
++    auto add_chunk = [&](size_t p, size_t c) -> bool {
++        char * a_ptr = base_ptr(comm_ctx->mce_acc[p]) + (size_t) chunk_off[c] * esz;
++        char * b_ptr = base_ptr(comm_ctx->mce_recv[p]);
++        if (kern(p) == nullptr) {
++            ggml_tensor * a = view(wire_type, chunk_ne[c], a_ptr, comm_ctx->mce_acc[p]);
++            ggml_tensor * b = view(wire_type, chunk_ne[c], b_ptr, comm_ctx->mce_recv[p]);
++            ggml_tensor * sum = ggml_add(ctx, a, b);
++            sum->data   = a->data;    // the sum IS the accumulator chunk: a view, never a new allocation
++            sum->buffer = a->buffer;
++            return compute(p, sum);
++        }
++        (void) cudaSetDevice(ord(p));
++        if (mce_wire_fp32) {
++            ggml_cuda_ce_add_f32<<<256, 256, 0, kern(p)>>>((const float *) a_ptr, (const float *) b_ptr,
++                                                           (float *) a_ptr, chunk_ne[c]);
++        } else {
++            ggml_cuda_ce_add_bf16<<<256, 256, 0, kern(p)>>>((const nv_bfloat16 *) a_ptr,
++                                                            (const nv_bfloat16 *) b_ptr,
++                                                            (nv_bfloat16 *) a_ptr, chunk_ne[c]);
++        }
++        if (cudaGetLastError() != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        return stamp(p);
++    };
++    // the final conversion, wire type -> f32 into the caller's tensor (a plain copy on the fp32 wire)
++    auto convert_rank = [&](size_t i) -> bool {
++        if (kern(i) == nullptr) {
++            ggml_tensor * src = view(wire_type, ne, base_ptr(comm_ctx->mce_acc[i]), comm_ctx->mce_acc[i]);
++            return compute(i, ggml_cpy(ctx, src, alias(tensors[i])));
++        }
++        (void) cudaSetDevice(ord(i));
++        if (mce_wire_fp32) {
++            if (cudaMemcpyAsync(tensors[i]->data, base_ptr(comm_ctx->mce_acc[i]), bytes,
++                                cudaMemcpyDeviceToDevice, kern(i)) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++        } else {
++            mce_to_fp32(base_ptr(comm_ctx->mce_acc[i]), (float *) tensors[i]->data, ne, kern(i));
++        }
++        return stamp(i);
++    };
++
++    bool ok = true;
++
++    // ---- 0. cross-call reuse guard ---------------------------------------------------------------
++    //   The staging is reused by the next call, so this call's first WRITE to acc[i] must follow the last READ
++    //   of it in the previous call (a peer's send).  With every rank's stream nameable that is a pair of EVENT
++    //   waits recorded by the previous call, so they never stall (ce's ce_ev_done rule).  One rank this library
++    //   does not own has no stream to enqueue the wait on: the exchange is bracketed once by a host synchronise
++    //   instead, which is cheap because those DMAs were issued a model layer ago.
++    bool any_foreign = false;
++    for (size_t i = 0; i < n; ++i) {
++        any_foreign = any_foreign || kern(i) == nullptr;
++    }
++    // The 2-rank exchange below needs the bracket: its copy is enqueued on the DESTINATION's stream, so the
++    // previous call's reads of a rank's staging are ordered by the bracket (and by `record_xfer`) rather than by
++    // stream order.
++    if (any_foreign) {
++        for (size_t i = 0; i < n && ok; ++i) {
++            (void) cudaSetDevice(ord(i));
++            if (cudaStreamSynchronize(xstream(i)) != cudaSuccess) {
++                (void) cudaGetLastError();
++                ok = false;
++            }
++        }
++    } else if (true) {
++        for (size_t i = 0; i < n && ok; ++i) {
++            for (size_t p = 0; p < n; ++p) {
++                if (p == i) {
++                    continue;
++                }
++                if (cudaStreamWaitEvent(kern(i), comm_ctx->mce_ev_xfer[p], 0) != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    ok = false;
++                }
++            }
++        }
++    }
++
++    // ---- 1. stage ----------------------------------------------------------------------------------
++    for (size_t i = 0; i < n && ok; ++i) {
++        ok = stage_rank(i);
++    }
++
++    // Record the exchange's own progress on every stream that issued a DMA: it is the NEXT call's cross-call
++    // guard (a peer's send must be done before this rank overwrites its staging).
++    auto record_xfer = [&]() -> bool {
++        for (size_t i = 0; i < n; ++i) {
++            (void) cudaSetDevice(ord(i));
++            if (cudaEventRecord(comm_ctx->mce_ev_xfer[i], xstream(i)) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++        }
++        return true;
++    };
++
++    if (n == 2) {
++        // ONE exchange for two ranks -- the shape `ce`'s own 2-rank arm uses (GGML_CUDA_AR_CE_SINGLE, r272,
++        // contributor PR #304): each rank ships its whole staged partial and sums every element itself, so the
++        // reduce-scatter and the all-gather are ONE hop instead of two phases.  The arithmetic is the same
++        // pairwise bf16 add the chunked form does (floating-point addition is commutative, and both forms round
++        // once, to bf16), so this changes no number.
++        //
++        // The COPY is enqueued on the DESTINATION rank's stream (`xstream(p)`), so the ADD that follows it is
++        // stream-ordered with no event of its own; the price is one cross-device wait on the peer's stage.  The
++        // alternative -- `ce`'s arrangement, the copy on the SOURCE's stream -- was measured and is 8 % SLOWER on
++        // the arm-9 shape here (23.26 vs 25.29 t/s tg256, pp 1690.77), so the destination stream stays.
++        for (size_t i = 0; i < n && ok; ++i) {
++            const size_t p = 1 - i;
++            // the receive region is REUSED by the next call's exchange, so this call's DMA into it must follow
++            // the last read of it -- the previous call's whole-tensor sum, which ran on p's own compute stream.
++            // Waiting on p's own stamp (`stamp(p)`, now this call's stage) is that barrier, and for a rank this
++            // library owns it is a no-op (same stream).
++            ok = wait_kern(xstream(p), p);
++            if (ok) {
++                ok = wait_kern(xstream(p), i);   // the send reads acc[i]
++            }
++            if (ok) {
++                ok = dma(p, base_ptr(comm_ctx->mce_recv[p]), i, base_ptr(comm_ctx->mce_acc[i]), bytes);
++            }
++        }
++        for (size_t p = 0; p < n && ok; ++p) {
++            ok = mark_xfer(p);               // "p's incoming partial has landed"
++        }
++        if (ok) {
++            ok = record_xfer();
++        }
++        // the sum lands in recv[i], NOT in acc[i]: the peer's own send is still READING acc[i] (it waits on
++        // this rank's stage, which is already recorded, so it is in flight), and a whole-tensor in-place sum
++        // there would overwrite bytes the peer has not copied yet -- measured: one start in eight differed.  The
++        // chunked form is immune by construction (a rank sums the chunk it keeps, never the chunk it sends), and
++        // `recv[i]` is written by the peer's DMA on THIS rank's stream, so it is dead once that DMA is done.
++        // An ADD in place over both of its own inputs is elementwise, so it is sound.
++        for (size_t i = 0; i < n && ok; ++i) {
++            ok = wait_xfer(i);               // the peer's chunk landed in recv[i]
++            if (!ok) {
++                break;
++            }
++            ggml_tensor * a = view(wire_type, ne, base_ptr(comm_ctx->mce_acc[i]), comm_ctx->mce_acc[i]);
++            ggml_tensor * b = view(wire_type, ne, base_ptr(comm_ctx->mce_recv[i]), comm_ctx->mce_recv[i]);
++            ggml_tensor * sum = ggml_add(ctx, a, b);
++            sum->data   = b->data;    // the sum IS the receive region: a view, never a new allocation
++            sum->buffer = b->buffer;
++            // ONE graph for the pair (ADD then CPY), the same two nodes a foreign rank gets, dispatched as one
++            // call; for a rank this library owns it is `ce`'s fused add-to-f32 kernel instead, which the ce arm
++            // documents as the same rounding (`float(bf16(float + float))`) as the add followed by to_fp32.
++            if (kern(i) == nullptr) {
++                ok = compute(i, ggml_cpy(ctx, sum, alias(tensors[i])));
++            } else if (mce_wire_fp32) {
++                (void) cudaSetDevice(ord(i));
++                ggml_cuda_ce_add_f32<<<256, 256, 0, kern(i)>>>(
++                    (const float *) base_ptr(comm_ctx->mce_acc[i]),
++                    (const float *) base_ptr(comm_ctx->mce_recv[i]),
++                    (float *) tensors[i]->data, ne);
++                if (cudaGetLastError() != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    ok = false;
++                } else {
++                    ok = stamp(i);
++                }
++            } else {
++                (void) cudaSetDevice(ord(i));
++                ggml_cuda_ce_add_bf16_to_f32<<<256, 256, 0, kern(i)>>>(
++                    (const nv_bfloat16 *) base_ptr(comm_ctx->mce_acc[i]),
++                    (const nv_bfloat16 *) base_ptr(comm_ctx->mce_recv[i]),
++                    (float *) tensors[i]->data, ne);
++                if (cudaGetLastError() != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    ok = false;
++                } else {
++                    ok = stamp(i);
++                }
++            }
++        }
++    } else {
++    // ---- 2. reduce-scatter: n-1 rounds ---------------------------------------------------------------
++    //   round k: rank r sends chunk (r-k) and receives chunk (r-k-1) from rank r-1, which it accumulates.
++    //   After n-1 rounds rank r holds chunk (r+1) FULLY reduced -- every rank has touched it exactly once.
++    std::vector<size_t> rcv_chunk(n, 0);
++    for (size_t k = 0; k + 1 < n && ok; ++k) {
++        for (size_t r = 0; r < n && ok; ++r) {
++            const size_t s = (r + n - k) % n;
++            const size_t p = (r + 1) % n;
++            rcv_chunk[p] = s;
++            // The receive region is reused every round, so the incoming DMA must follow the ADD that read it on
++            // the PREVIOUS round -- and that add ran on p's own compute stream, which this library cannot
++            // enqueue on when p belongs to another one.  `stamp(p)` is that add, so waiting on it is the
++            // anti-dependency; for a rank this library owns the two are the same stream and it is a no-op.
++            // Without it the ring overwrites recv[p] while p is still summing the previous round out of it.
++            ok = wait_kern(xstream(p), p);
++            if (!ok) {
++                break;
++            }
++            ok = wait_kern(xstream(p), r);   // the send reads acc[r]'s chunk s
++            if (ok) {
++                ok = dma(p, base_ptr(comm_ctx->mce_recv[p]), r,
++                         base_ptr(comm_ctx->mce_acc[r]) + (size_t) chunk_off[s] * esz,
++                         (size_t) chunk_ne[s] * esz);
++            }
++        }
++        for (size_t p = 0; p < n && ok; ++p) {
++            ok = mark_xfer(p);               // "p's incoming chunk has landed"
++        }
++        for (size_t p = 0; p < n && ok; ++p) {
++            ok = wait_xfer(p);               // the incoming chunk landed in recv[p]
++            if (!ok) {
++                break;
++            }
++            const size_t c = rcv_chunk[p];
++            ok = add_chunk(p, c);
++        }
++    }
++
++    // ---- 3. all-gather: n-1 rounds, copies only ------------------------------------------------------
++    //   round k: rank r sends the chunk it holds reduced, (r-k+1), into the same chunk of its successor.
++    //   The received chunk overwrites a stale copy, so each rank's chunks become valid progressively.
++    for (size_t k = 0; k + 1 < n && ok; ++k) {
++        for (size_t r = 0; r < n && ok; ++r) {
++            const size_t s = (r + n - k + 1) % n;
++            const size_t p = (r + 1) % n;
++            // Past the first round the chunk r sends is one a PEER shipped into acc[r] on the previous round, so
++            // it must wait for that DMA: `stamp(r)` names r's own last compute, which knows nothing about it.
++            if (k > 0) {
++                ok = wait_gathered(xstream(p), r);
++            }
++            if (ok) {
++                ok = wait_kern(xstream(p), r);   // the send reads the reduced chunk r already holds
++            }
++            if (ok) {
++                ok = dma(p, base_ptr(comm_ctx->mce_acc[p]) + (size_t) chunk_off[s] * esz, r,
++                         base_ptr(comm_ctx->mce_acc[r]) + (size_t) chunk_off[s] * esz,
++                         (size_t) chunk_ne[s] * esz);
++            }
++        }
++        for (size_t p = 0; p < n && ok; ++p) {
++            ok = mark_gathered(p);               // "p's accumulator holds this round's arrivals"
++        }
++    }
++    for (size_t p = 0; p < n && ok; ++p) {
++        ok = mark_xfer(p);                       // "p's gathered chunks have landed"
++    }
++    if (ok) {
++        ok = record_xfer();
++    }
++
++    // ---- 4. ONE conversion after the gather: bf16 -> f32 into the caller's tensor ----------------------
++    //   Every rank must read the SAME bf16 bytes, which is the property the homogeneous CE arm gets from both
++    //   ranks converting the same wire bytes -- hence one conversion here, and never one per rank before the
++    //   exchange.
++    for (size_t i = 0; i < n && ok; ++i) {
++        ok = wait_xfer(i);                   // the gathered chunks landed in acc[i]
++        if (!ok) {
++            break;
++        }
++        ok = convert_rank(i);
++    }
++    }
++
++    // A TEST HOOK (`GGML_CUDA_AR_MIXED_CE_VERIFY=1`, DIAGNOSTIC.md): after the exchange every rank must hold the
++    // SAME result, and that result must be a bf16 accumulation of the callers' f32 inputs.  Two numbers, because
++    // they fail differently: "ranks identical" proves the exchange moved what it should, and the error against
++    // the input sum proves the arithmetic.  A ring whose chunk pairing is wrong produces garbage that is
++    // nevertheless rank-identical on the ranks that hold the same chunk, so both are needed.
++    //
++    // THE DENOMINATOR IS THE SUM OF THE |INPUTS|, NOT THE SUM.  A bf16 wire is bounded by a fraction of the
++    // MAGNITUDE it adds, so an element whose partials nearly cancel has a tiny sum and a large error "relative"
++    // to it while being exactly right.  Dividing by |sum| (this hook's first version) read 0.1-0.7 on a correct
++    // 3-rank arm, moved with the data from call to call, and is what "a later call disagrees with its own
++    // reference" turned out to be (README sec 7.6 item 6): not a fault in the arm -- the result was reproduced
++    // byte for byte by a host emulation of the ring's rounding -- but a metric that cannot be compared.
++    //
++    // What bounds a correct arm: 2n-1 bf16 roundings (n staged values, n-1 running sums), each at most 2^-8 of
++    // the value rounded, and every one of those values at most sum|inputs|.  So `elements over bound` must read
++    // 0 on a correct arm at any rank count, and a wrong chunk map or a wrong operand blows through it.
++    //
++    // The reference is taken from the INPUTS, snapshotted before the stage (the collective overwrites the
++    // caller's tensor), and the result is read from the callers' tensors -- NOT from `acc`: the 2-rank form sums
++    // into its receive region, so `acc` is only this rank's own partial there (a hook that read it reported a
++    // fault on a correct arm).  Each rank is DRAINED first: `ggml_backend_tensor_get` copies on a stream of its
++    // own (`cudaStreamPerThread`) and synchronises only that one, so a snapshot taken while the producing graph
++    // is still running reads whatever the buffer held -- measured on the mixed pair, whose slow rank read all
++    // zeros while the exchange itself was right.  Only the hook pays this; a bracket on the hot path would undo
++    // step 1b.
++    if (ok && mce_verify) {
++        for (size_t i = 0; i < n; ++i) {
++            (void) cudaSetDevice(ord(i));
++            (void) cudaDeviceSynchronize();
++        }
++        std::vector<float> out((size_t) ne);
++        ggml_backend_tensor_get(tensors[0], out.data(), 0, (size_t) ne * sizeof(float));
++        std::vector<float> other((size_t) ne);
++        size_t ranks_diff = 0;
++        for (size_t i = 1; i < n; ++i) {
++            ggml_backend_tensor_get(tensors[i], other.data(), 0, (size_t) ne * sizeof(float));
++            size_t d = 0;
++            for (int64_t e = 0; e < ne; ++e) {
++                if (memcmp(&other[(size_t) e], &out[(size_t) e], sizeof(float)) != 0) {
++                    d++;
++                }
++            }
++            ranks_diff = std::max(ranks_diff, d);
++        }
++        const double bound = (double) (2 * n - 1) / (mce_wire_fp32 ? 16777216.0 : 256.0);   // (2n-1) half-ulp-scale roundings
++        double worst = 0.0;
++        double err_sq = 0.0;
++        double ref_sq = 0.0;
++        size_t over = 0;
++        size_t nonfinite = 0;
++        for (int64_t e = 0; e < ne; ++e) {
++            const double o = (double) out[(size_t) e];
++            const double r = (double) verify_ref[(size_t) e];
++            const double d = o - r;
++            // A non-finite element is NOT an exchange fault and must not be counted as one: the mixed arm on
++            // this box reads NaN on a prefill-sized collective in its INPUTS (TODO #455, the iGPU split-prefill
++            // fault), and the exchange carries that NaN faithfully.  Counted separately so the census names it.
++            if (!std::isfinite(o) || !std::isfinite(r)) {
++                nonfinite++;
++                continue;
++            }
++            const double scale = (double) verify_abs[(size_t) e];
++            const double rel   = scale > 0.0 ? fabs(d) / scale : (d == 0.0 ? 0.0 : 1.0);
++            if (rel > worst) {
++                worst = rel;
++            }
++            if (rel > bound) {
++                over++;
++            }
++            err_sq += d * d;
++            ref_sq += r * r;
++        }
++        const double rms = ref_sq > 0.0 ? sqrt(err_sq / ref_sq) : 0.0;
++        GGML_LOG_INFO("%s: verify: %zu rank(s), ranks-identical (max differing elements) %zu, worst |error| /"
++                      " sum |inputs| %.3e (%s bound %.3e), elements over the bound: %zu/%lld, non-finite"
++                      " elements (a model fault, not this arm's): %zu, rms |error| / rms sum %.3e\n",
++                      __func__, n, ranks_diff, worst, mce_wire_fp32 ? "fp32" : "bf16", bound, over,
++                      (long long) ne, nonfinite, rms);
++    }
++
++    if (!ok) {
++        ggml_backend_cuda_comm_mixed_ce_latch(comm_ctx, "peer exchange");
++        return false;
++    }
++
++    // Census: one line at install time (comm_init) plus this sampled one, because a fast path that cannot be
++    // seen is not gateable.  GGML_LOG_INFO -> `-lv 4`; a text arm never takes that flag.  The FORM is named
++    // because the 2-rank arm takes one hop where the general form takes reduce-scatter + all-gather rounds, and
++    // a census that cannot say which ran is not a census (step 1b).
++    comm_ctx->mce_calls++;
++    if (comm_ctx->mce_calls == 1 || (comm_ctx->mce_calls % 64) == 0) {
++        size_t n_foreign = 0;
++        size_t n_evented = 0;
++        std::string ranks;
++        for (size_t i = 0; i < n; ++i) {
++            n_foreign += comm_ctx->rank_owned[i] ? 0 : 1;
++            n_evented += kern(i) != nullptr ? 1 : 0;
++            ranks += (i == 0 ? "" : " ") + std::to_string(i) + (comm_ctx->rank_owned[i] ? "" : "*");
++            ranks += "(dev " + std::to_string(comm_ctx->rank_physical[i]) + ")";
++        }
++        char form[112];
++        if (n == 2) {
++            snprintf(form, sizeof(form), "1 single-exchange round, %zu/%zu rank(s) event-ordered",
++                     n_evented, n);
++        } else {
++            snprintf(form, sizeof(form), "%zu reduce-scatter + %zu all-gather round(s), %zu/%zu rank(s) event-ordered",
++                     n - 1, n - 1, n_evented, n);
++        }
++        GGML_LOG_INFO("%s: census: call %zu, %zu rank(s) x %lld element(s), %zu rank(s) staged by another"
++                      " library (*), %zu B staging/rank, %s wire, async exchange (%s), ranks: %s\n",
++                      __func__, comm_ctx->mce_calls, n, (long long) ne, n_foreign,
++                      comm_ctx->mce_bytes, mce_wire_fp32 ? "fp32" : "bf16", form, ranks.c_str());
++    }
++    return true;
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // Sequence parallelism (LLAMA_SEQPAR): the token-split collectives of the meta backend, on the copy-engine
+ // scratch and events of the all-reduce above.  Both use the SAME buffers with the SAME event protocol as the
+@@ -7605,57 +8770,93 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
+ 
+     const char * env = getenv("GGML_CUDA_ALLREDUCE");
+ 
+-    // MIXED ARCHITECTURES (issue #453 follow-up): at least one rank belongs to another per-arch library, so only
+-    // an arm whose kernels are NOT this library's can run it.  That is the RCCL ring (librccl ships every arch),
+-    // and only its FP32 form, because the BF16 wire stages through this library's conversion kernels.  The
+-    // internal pipeline, the copy-engine arm and the q8 wire all launch THIS library's kernels, so they are not
+-    // candidates; the seqpar reduce-scatter / all-gather procs decline on their own guards (no CE scratch).
++    // A MIXED SET (issue #453, TODO #456): at least one rank belongs to ANOTHER per-arch backend library, so
++    // every arm of this library is out -- the internal pipeline, `ce`, the q8 wire and every f32<->bf16
++    // conversion launch kernels that do not exist for a foreign architecture, and `dev_ids[i]` is -1 for such a
++    // rank.  The arm that CAN run it is the one that issues every per-rank step through that rank's own public
++    // backend API: `mixedce` (see its definition for the algorithm, the wire and the measured win).
++    //
++    // r454 served this split with an RCCL ring and r461 retires it: upstream does not validate a mixed
++    // communicator (rccl#2138/#2189), the failure mode is uncatchable (RCCL logs FATAL and the co-rank can
++    // spin, so the process dies or hangs at model load), and the arm cannot be graded on any box we have.  No
++    // mixed path reaches RCCL any more.
+     if (ret->mixed_ranks) {
+-        // An INTEGRATED device is not used as a collective rank.  librccl ships per-architecture kernels, and the
+-        // two iGPUs this delivery has access to (gfx1036, RDNA2 Raphael) are not among them: as RCCL rank 1 the
+-        // dispatch fails and is caught, but as the bootstrap master (or from the other library's context) it
+-        // SPINS, and a stuck GPU kernel cannot be interrupted -- the process hangs.  A mixed split over an iGPU
+-        // therefore takes the generic per-device path (correct, slow, said once) instead of risking that; the
+-        // check is by device TYPE, so a discrete second architecture (the reported configuration) is unaffected.
+-        for (size_t i = 0; i < n_backends; ++i) {
+-            ggml_backend_dev_t dev = ggml_backend_get_device(ret->backends[i]);
+-            if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+-                GGML_LOG_INFO("%s: no comm domain: an integrated device (%s) is not used as a collective rank"
+-                              " (librccl has no kernel for it here, and an unsupported rank hangs in RCCL's"
+-                              " bootstrap) -- the all-reduce uses the generic per-device path (correct, slow)\n",
+-                              __func__, ggml_backend_dev_name(dev));
+-                delete ret;
+-                return nullptr;
+-            }
+-        }
+-        if (env != nullptr && strcmp(env, "auto") != 0 && strcmp(env, "nccl") != 0 && strcmp(env, "hybrid") != 0) {
+-            GGML_LOG_INFO("%s: GGML_CUDA_ALLREDUCE=%s is not available across backend libraries (this library's"
+-                          " kernels do not exist for a foreign architecture) -- using the RCCL FP32 arm\n",
+-                          __func__, env);
+-        }
+-        if (!ggml_backend_cuda_comm_init_nccl(ret)) {
+-            GGML_LOG_INFO("%s: no RCCL communicator for this mixed-architecture split -- the all-reduce falls"
+-                          " back to the generic per-device path (slow, correct)\n", __func__);
++        // Default ON (a beneficial, gated feature is on by default); the variable only turns it off, and
++        // turning it off restores the pre-campaign behaviour exactly -- the Meta backend's generic per-device
++        // reduction, which is correct and slow.
++        static const bool mixed_ce_enabled = [] {
++            const char * e = getenv("GGML_CUDA_AR_MIXED_CE");
++            return e == nullptr || atoi(e) != 0;
++        }();
++        if (!mixed_ce_enabled) {
++            GGML_LOG_INFO("%s: GGML_CUDA_AR_MIXED_CE=0 -- a mixed-architecture split uses the generic"
++                          " per-device all-reduce (the butterfly; correct, slow)\n", __func__);
+             delete ret;
+             return nullptr;
+         }
+-        if (!ggml_backend_cuda_comm_nccl_probe(ret)) {
+-            // The usual reason on this delivery's own boxes: the second architecture is an iGPU whose ROCm
+-            // install ships no RCCL kernel for it.  Name the consequences, do not abort: the split is still
+-            // CORRECT through the generic path, it is only slow.
+-            GGML_LOG_INFO("%s: the RCCL probe did not dispatch on every rank of this mixed-architecture split"
+-                          " (a ROCm install can lack RCCL kernels for one architecture, an iGPU especially) --"
+-                          " no comm domain, the all-reduce uses the generic per-device path (correct, slow)\n",
+-                          __func__);
+-            delete ret;
+-            return nullptr;
++        if (env != nullptr && strcmp(env, "auto") != 0) {
++            GGML_LOG_INFO("%s: GGML_CUDA_ALLREDUCE=%s is not available for a split across backend libraries"
++                          " (this library's kernels do not exist for a foreign architecture) -- using the mixed"
++                          " copy-engine arm, and RCCL is not involved\n", __func__, env);
++        }
++        size_t n_foreign = 0;
++        for (size_t i = 0; i < ret->rank_owned.size(); ++i) {
++            n_foreign += ret->rank_owned[i] ? 0 : 1;
++        }
++        ret->auto_select   = false;   // no arm of this library may be selected for this set
++        // TWO TRANSPORTS, ONE OF THEM PREFERRED.  The module (`libggml-multi-ar.so`) runs the collective's own
++        // fused pipeline -- one launch per rank, from a library that holds every architecture's kernels -- and it
++        // is what closes the decode gap against a hand-built fat library.  The per-rank exchange (`mixedce`) is
++        // the FALLBACK: it is what a build without the module, a third-party image and a version mismatch get, and
++        // it is correct on its own.  The census below says which one this domain runs, so an arm that "ran" is
++        // never an assumption.
++#if defined(GGML_CUDA_MULTI_AR)
++        const bool have_module = ggml_backend_cuda_comm_multi_ar_open(ret);
++#else
++        const bool have_module = false;
++#endif
++        if (have_module) {
++            ret->try_allreduce = ggml_backend_cuda_comm_allreduce_multi_ar;
++            GGML_LOG_INFO("%s: mixed-architecture comm domain: %zu rank(s), %zu of them owned by another backend"
++                          " library, transport=multi-ar (%s, ABI %u): one launch per rank from a module that"
++                          " carries the collective's kernels for every architecture (issue #453)\n", __func__,
++                          n_backends, n_foreign, GGML_MULTI_AR_LIBRARY, GGML_MULTI_AR_ABI_VERSION);
++        } else {
++            ret->try_allreduce = ggml_backend_cuda_comm_allreduce_mixed_ce;
++            GGML_LOG_INFO("%s: mixed-architecture comm domain: %zu rank(s), %zu of them owned by another backend"
++                          " library, transport=mixedce (%s absent or refused): copy-engine shape (reduce-scatter"
++                          " then all-gather) over a peer DMA, bf16 wire unless GGML_CUDA_AR_MIXED_CE_WIRE=fp32"
++                          " (issue #453)\n", __func__, n_backends, n_foreign, GGML_MULTI_AR_LIBRARY);
+         }
+-        ret->auto_select = false;
+-        GGML_LOG_INFO("%s: mixed-architecture comm domain: %zu rank(s) over %d runtime device(s), RCCL ring,"
+-                      " FP32 wire (issue #453)\n", __func__, n_backends,
+-                      (int) ret->rank_physical.size());
+         return ret;
+     }
++    // DIAGNOSTIC ARM (`GGML_CUDA_AR_MODULE=force`): serve a HOMOGENEOUS set through the collective module too, so
++    // the module's arithmetic and its rate can be graded on a shape this box supports -- the mixed pair's greedy
++    // text is not reproducible across starts (README sec 7.5), which is why every mixed arm needs a homogeneous
++    // oracle.  It is the same pipeline and the same kernels, on the module's own streams and its own allocator; a
++    // refusal falls through to the normal chain below.
++    static const bool module_forced = [] {
++        const char * e = getenv("GGML_CUDA_AR_MODULE");
++        return e != nullptr && strcmp(e, "force") == 0;
++    }();
++    if (module_forced) {
++#if defined(GGML_CUDA_MULTI_AR)
++        if (ggml_backend_cuda_comm_multi_ar_open(ret)) {
++            ret->auto_select   = false;
++            ret->try_allreduce = ggml_backend_cuda_comm_allreduce_multi_ar;
++            GGML_LOG_INFO("%s: GGML_CUDA_AR_MODULE=force -- a homogeneous set is served by the collective module"
++                          " (%s, ABI %u) on this rank set (DIAGNOSTIC arm)\n", __func__,
++                          GGML_MULTI_AR_LIBRARY, GGML_MULTI_AR_ABI_VERSION);
++            return ret;
++        }
++        GGML_LOG_WARN("%s: GGML_CUDA_AR_MODULE=force was requested but the module did not open; continuing with"
++                      " the normal all-reduce chain\n", __func__);
++#else
++        GGML_LOG_WARN("%s: GGML_CUDA_AR_MODULE=force has no effect on this platform (the module is HIP/Linux"
++                      " only)\n", __func__);
++#endif
++    }
++
+     bool ok = false;
+     if (!env || strcmp(env, "auto") == 0) {
+         // Platform default (and the explicit `auto`, r272): on Linux/HIP the dual-arm chain (r165,
+@@ -7809,6 +9010,17 @@ static void ggml_backend_cuda_comm_bracket_in(const ggml_backend_cuda_comm_conte
+     if (!comm_ctx->mixed_ranks) {
+         return;
+     }
++    // `mixedce` orders every per-rank step itself (events through the PUBLIC backend API, or stream order when
++    // the stream is nameable), so a rank's staging is already ordered against its producer and its result against
++    // the caller's next op.  This bracket exists for r454's RCCL ring, which could not say that.  Charging it to
++    // an arm that already orders itself costs two HOST stream synchronises per foreign rank per collective, and
++    // a decode pass issues 129 collectives per token -- measured on the arm-9 shape, `llama-bench -p 2048 -n 256
++    // -r 2`: tg256 25.20 with the bracket, 29.32 without (pp 2019.56 -> 2075.97).  29.32 is 97 % of the copy
++    // engine's own DMA decode rate (30.18, with ggml_backend_cuda_comm_is_small() forced false), so the bracket
++    // was the whole deficit against a like-for-like DMA arm.
++    if (comm_ctx->try_allreduce == ggml_backend_cuda_comm_allreduce_mixed_ce) {
++        return;
++    }
+     for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
+         if (!comm_ctx->rank_owned[i]) {
+             ggml_backend_synchronize(comm_ctx->backends[i]);
+@@ -7820,6 +9032,17 @@ static void ggml_backend_cuda_comm_bracket_out(const ggml_backend_cuda_comm_cont
+     if (!comm_ctx->mixed_ranks) {
+         return;
+     }
++    // `mixedce` orders every per-rank step itself (events through the PUBLIC backend API, or stream order when
++    // the stream is nameable), so a rank's staging is already ordered against its producer and its result against
++    // the caller's next op.  This bracket exists for r454's RCCL ring, which could not say that.  Charging it to
++    // an arm that already orders itself costs two HOST stream synchronises per foreign rank per collective, and
++    // a decode pass issues 129 collectives per token -- measured on the arm-9 shape, `llama-bench -p 2048 -n 256
++    // -r 2`: tg256 25.20 with the bracket, 29.32 without (pp 2019.56 -> 2075.97).  29.32 is 97 % of the copy
++    // engine's own DMA decode rate (30.18, with ggml_backend_cuda_comm_is_small() forced false), so the bracket
++    // was the whole deficit against a like-for-like DMA arm.
++    if (comm_ctx->try_allreduce == ggml_backend_cuda_comm_allreduce_mixed_ce) {
++        return;
++    }
+     for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
+         if (!comm_ctx->rank_owned[i]) {
+             ggml_cuda_comm_rank_set_device(comm_ctx, i);
+@@ -7855,19 +9078,9 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
+         // otherwise the copy-engine arm).  See ggml_backend_cuda_comm_select_arm.
+         ggml_backend_cuda_comm_select_arm(comm_ctx);
+     }
+-    // A MIXED set has no low-latency small-tensor arm (the internal pipeline is this library's kernels, so it
+-    // cannot serve a foreign architecture) and RCCL's per-call latency is what the pipeline exists to avoid.  The
+-    // Meta backend's generic reduction has no launch latency either way, so a decode-sized tensor declines this
+-    // arena and is reduced there -- measured on two supported GPUs, see WORKLOG.md 261208.001.
+-    // `GGML_CUDA_AR_MIXED_ALL_SIZES=1` (DIAGNOSTIC.md) keeps RCCL for every size, the A/B arm.
+-    static const bool mixed_all_sizes = [] {
+-        const char * e = getenv("GGML_CUDA_AR_MIXED_ALL_SIZES");
+-        return e != nullptr && atoi(e) != 0;
+-    }();
+-    if (comm_ctx->mixed_ranks && !mixed_all_sizes && ggml_backend_cuda_comm_is_small(ne, comm_ctx->n_ranks())) {
+-        ggml_backend_cuda_comm_bracket_out(comm_ctx);
+-        return false;
+-    }
++    // A MIXED set is served by `mixedce` for EVERY size: it has no RCCL-style per-call latency to avoid (its
++    // per-rank work is one DMA plus one one-node ADD, the same count the butterfly spends), so there is no
++    // small-tensor arm to decline to and `GGML_CUDA_AR_MIXED_ALL_SIZES` is gone with the RCCL branch.
+     // First-call NCCL failure failover (issue #86): the selected function may
+     // fail (NCCL/RCCL refusing to dispatch, e.g. hipErrorIllegalState on a PCIe
+     // root port without AtomicOp completer support) and re-route itself to the
+@@ -12414,8 +13627,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+         // row concat.  Take Q's rotation along with the Q chain and move V's rotation (the Hadamard MUL_MATs between the
+         // chains, the views they read and everything downstream of them) behind the Q chain.  Same nodes, one stream:
+         // bit-identical.  1-token graphs only (the row concat is a 1-token fusion; prefill keeps the stock order).
+-        // GGML_CUDA_QK_ROTATE_HADAMARD=0: off (the Q chain then ends at its ROPE, as before).
+         static const bool qk_skip_plain = [] { const char * e = getenv("GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN"); return e == nullptr || atoi(e) != 0; }();
++        // GGML_CUDA_QK_ROTATE_HADAMARD=0: off (the Q chain then ends at its ROPE, as before).
+         static const bool qk_rotate_had = [] { const char * e = getenv("GGML_CUDA_QK_ROTATE_HADAMARD"); return e == nullptr || atoi(e) != 0; }();
+         // gemma4: the plain V norm sits between the V and K projections, so the row concat takes K and Q but not V.  In
+         // 1-token graphs defer it (and anything reading it) behind the Q chain like a Hadamard rotation: V, K and Q then
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index 9aa569f8a..c4b26d7cd 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -252,3 +252,53 @@ if (GGML_HIP_RCCL)
+ endif()
+ 
+ target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
++
++# ---- CROSS-ARCHITECTURE COLLECTIVE MODULE (issue #453, TODO #456; wip/mixed-ce-allreduce sec 14) ------------
++# One module that holds ONLY the collective's kernels, for EVERY architecture in the image's arch list, so a
++# `-sm tensor` split that spans per-arch backend libraries can run its all-reduce without RCCL and without a
++# hand-built fat library.  A per-arch library is ~350 MB of device code and cannot grow past ~2 GiB of TLS
++# relocations (INVARIANTS.md r401); this module is ~700 KiB for eleven arches, because the collective is all it
++# carries (measured, wip/mixed-ce-allreduce README sec 14.1).
++#
++# It is NOT a backend and the loader must never see it as one: `multi-ar.cu` has no `ggml_backend_init`, no
++# `ggml_backend_score` and no registry entry, and the file name is outside the `libggml-<backend>-*` pattern
++# (an arch-less candidate that matches it is opened on every start -- sec 14.1 finding (a)).  The comm layer opens
++# it privately, and only for a mixed split.
++#
++# Sources: this directory's `multi-ar.cu` (the ABI, the module's own host helpers, its allocator) plus the
++# DELIVERY's own `allreduce-hip.cu` -- the same source the fused pipeline is built from, so the arithmetic cannot
++# drift between the two.  Only the dynamic-backend configuration needs it (the published image), which is also the
++# only one where a split can span libraries; a static backend build ships no module and the comm layer falls back
++# to its per-rank exchange.
++if (GGML_BACKEND_DL AND NOT CXX_IS_HIPCC)
++    add_library(ggml-multi-ar SHARED
++        multi-ar.cu
++        ../ggml-cuda/allreduce-hip.cu
++    )
++    set_source_files_properties(multi-ar.cu ../ggml-cuda/allreduce-hip.cu PROPERTIES LANGUAGE HIP)
++    # The module carries the collective's CORE, not the delivery's backend entry points: it has no
++    # `ggml_backend_t` and no backend allocator, and leaving a reference to either is the coupling it removes.
++    target_compile_definitions(ggml-multi-ar PRIVATE GGML_MULTI_AR_NO_BACKEND_ENTRY)
++    target_include_directories(ggml-multi-ar PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda
++        ${CMAKE_CURRENT_SOURCE_DIR}/..
++        ${CMAKE_CURRENT_SOURCE_DIR}/../../include
++    )
++    # `--no-undefined` is the check, not a detail: without it the link SUCCEEDS with the four host helpers the
++    # collective expects from a backend library left unresolved, and the module then binds them to whichever
++    # per-arch library happens to be loaded -- the coupling this module exists to remove, and the symbol class
++    # `scripts/check-shlib-symbols.sh` fails (sec 14.1 finding (b)).
++    target_link_options(ggml-multi-ar PRIVATE
++        -Wl,--no-undefined
++        -Wl,--no-allow-shlib-undefined
++    )
++    # libstdc++ is explicit because `--no-undefined` refuses the C++ runtime symbols the collective's source
++    # uses (its exceptions and `std::vector`); the backend library gets them from its own link line.
++    target_link_libraries(ggml-multi-ar PRIVATE ggml-base hip::host stdc++)
++    set_target_properties(ggml-multi-ar PROPERTIES
++        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
++        OUTPUT_NAME ggml-multi-ar
++    )
++    # The module's kernels are compiled for the arch list (all of it), which is what makes ONE module serve every
++    # rank of a mixed split.  `CMAKE_HIP_ARCHITECTURES` is the image's `ROCM_DOCKER_ARCH` in a per-arch loop build.
++endif()
+diff --git a/ggml/src/ggml-hip/multi-ar.cu b/ggml/src/ggml-hip/multi-ar.cu
+new file mode 100644
+index 000000000..67565dcfd
+--- /dev/null
++++ b/ggml/src/ggml-hip/multi-ar.cu
+@@ -0,0 +1,295 @@
++// The CROSS-ARCHITECTURE COLLECTIVE MODULE -- `libggml-multi-ar.so` (issue #453, `TODO` #456; the campaign is
++// wip/mixed-ce-allreduce, its design is sec 14 and its S1 spike is sec 14.1).
++//
++// WHY IT EXISTS.  A `-sm tensor` split whose devices come from DIFFERENT per-arch backend libraries cannot use
++// any all-reduce arm of one of those libraries: every arm launches kernels that exist for one architecture only,
++// and one per-arch library holds one instruction set (the 2 GiB TLS ceiling is why the libraries are split at
++// all, `INVARIANTS.md` r401).  The answer is this module: it holds ONLY the collective's kernels, for EVERY
++// architecture in the image's `ROCM_DOCKER_ARCH`, and it is not a backend -- the comm layer opens it privately,
++// and only when it is about to serve a split that spans libraries.
++//
++// WHAT IS IN IT.  `allreduce-hip.cu` itself (the very source the delivery's fused pipeline is built from, so the
++// arithmetic cannot drift) plus this unit.  This unit is the module's own support: the host helpers that source
++// expects from a backend library, the module's device-explicit staging allocator, and the small versioned C ABI
++// below.
++//
++// WHAT IT IS NOT.  No `ggml_backend_init`, no `ggml_backend_score`, no registry entry, no ggml interface of any
++// kind.  Its file name is deliberately outside the loader's `libggml-<backend>-*` pattern: a candidate that
++// matches that pattern without carrying a `gfx` token is selected as a variant and opened on every start
++// (`ggml_backend_variant_serves()` returns `!has_gfx`), which is the open-and-close class r401's loader rule
++// exists to prevent -- measured, README sec 14.1 finding (a).
++
++#include "allreduce.cuh"
++#include "convert.cuh"
++
++#if !defined(GGML_USE_HIP)
++#error "libggml-multi-ar is a HIP-only module"
++#endif
++
++#include <memory>
++#include <vector>
++
++// =============================================================================================================
++// The ABI.  One version word, one opaque handle, four calls.  A caller MUST refuse a module whose version word
++// is not the one it was compiled against: the struct layouts of the objects the two sides exchange (a HIP stream,
++// a device pointer, an element count) are the platform's, but the SHAPE of the calls is this file's.
++// =============================================================================================================
++#define GGML_MULTI_AR_ABI_VERSION 1u
++
++extern "C" {
++
++uint32_t ggml_multi_ar_abi_version(void) {
++    return GGML_MULTI_AR_ABI_VERSION;
++}
++
++// Serve `n_ranks` ranks, at the given runtime ORDINALS, on the given launch streams (null entries, or a null
++// array, let the module use its own streams).  Returns null on failure; the caller then keeps its fallback path.
++void * ggml_multi_ar_init(const int32_t * ordinals, void * const * streams, int32_t n_ranks);
++
++// An in-place sum over one F32 device pointer per rank.  `compute_flags[i]` is 0 when rank i's shard is inactive
++// (it then contributes zeros, the RCCL and meta-backend convention).  `streams` may be null to keep the streams
++// from init, or carry a stream per rank to re-point this call at.  Returns false when the call declined, and
++// then the caller must serve the collective another way.
++bool ggml_multi_ar_allreduce(void * ar, void ** ptrs, int64_t ne, int32_t type,
++                             const uint8_t * compute_flags, void * const * streams);
++
++// How many collectives this handle has served (the caller's non-vacuity check: an arm that "ran" must count).
++uint64_t ggml_multi_ar_calls(const void * ar);
++
++void ggml_multi_ar_free(void * ar);
++
++} // extern "C"
++
++// =============================================================================================================
++// The module's own support: everything the collective's source expects from a backend library, and nothing else.
++// =============================================================================================================
++
++// HIDDEN VISIBILITY IS MANDATORY ON THESE FOUR.  They carry the same names as the ones the per-arch backend
++// library defines, and that library is loaded (globally) before this module.  A module built with default
++// visibility therefore resolves its OWN calls to the LIBRARY's copies through the PLT: measured on the mixed pair,
++// `ggml_cuda_set_device(1)` ran the hosting library's table lookup instead of `hipSetDevice(1)`, so the module
++// launched a device-1 stream with device 0 current and every launch failed with `invalid resource handle`.  Hidden
++// visibility binds these definitions inside the module, which is what "the module owns its own support" means in
++// the linker as well as in the source.
++#define GGML_MULTI_AR_LOCAL __attribute__((visibility("hidden")))
++
++// The module has no backend device table to index.  Its `devices[]` ARE runtime ordinals, so the identity is the
++// correct map; the setter stays because a caller may reach a device through a restricted ordinal space.
++#define GGML_MULTI_AR_MAX_ORDINALS GGML_CUDA_MAX_DEVICES
++
++static int multi_ar_ordinal[GGML_MULTI_AR_MAX_ORDINALS] = {
++    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
++};
++
++GGML_MULTI_AR_LOCAL void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line,
++                                        const char * msg) {
++    int id = -1;
++    (void) hipGetDevice(&id);
++
++    GGML_LOG_ERROR("libggml-multi-ar error: %s\n", msg);
++    GGML_LOG_ERROR("  current device: %d, in function %s at %s:%d\n", id, func, file, line);
++    GGML_LOG_ERROR("  %s\n", stmt);
++    GGML_ABORT("libggml-multi-ar error");
++}
++
++GGML_MULTI_AR_LOCAL int ggml_cuda_get_physical_device(int device) {
++    GGML_ASSERT(device >= 0 && device < GGML_MULTI_AR_MAX_ORDINALS);
++    return multi_ar_ordinal[device];
++}
++
++GGML_MULTI_AR_LOCAL void ggml_cuda_set_device(int device) {
++    const int physical_device = ggml_cuda_get_physical_device(device);
++
++    int current_device;
++    CUDA_CHECK(hipGetDevice(&current_device));
++    if (physical_device == current_device) {
++        return;
++    }
++    CUDA_CHECK(hipSetDevice(physical_device));
++}
++
++namespace {
++
++// THE MODULE'S STAGING ALLOCATOR.  It stores its rank's ordinal and sets the device around each call: the
++// collective allocates its BF16 wire scratch BEFORE it selects that rank's device (`allreduce-hip.cu`, the
++// `use_copy_engine && use_bf16` block), so an allocator that just calls hipMalloc puts rank 1's buffer on
++// rank 0's card and the wire kernel faults with a page-not-present error -- measured, README sec 14.1 (c).
++struct multi_ar_pool final : ggml_cuda_pool {
++    explicit multi_ar_pool(int device) : device_(device) {}
++
++    // A FREE IS A HAND-BACK, NOT A RELEASE -- the same semantics the backend's VMM pool has (its `free` rewinds a
++    // bump pointer and returns nothing to the driver).  That is not laziness: a raw `hipFree` is a DEVICE-WIDE
++    // SYNCHRONISE, and the collective allocates this scratch once per call, so on a 512-token prefill a raw
++    // allocator serialised the whole pipeline -- measured, 3846 t/s against 6246 for the same code on the
++    // backend's pool.  Reuse is safe for the reason it is safe there: the pipeline's own events order a call's
++    // readers before the next call's writer.
++    ~multi_ar_pool() override {
++        int prev = -1;
++        (void) hipGetDevice(&prev);
++        if (prev != device_) { (void) hipSetDevice(device_); }
++        for (const block & b : free_) {
++            (void) hipFree(b.ptr);
++        }
++        if (prev >= 0 && prev != device_) { (void) hipSetDevice(prev); }
++    }
++
++    void * alloc(size_t size, size_t * actual_size) override {
++        const size_t nbytes = size == 0 ? 1 : size;
++        for (size_t i = 0; i < free_.size(); ++i) {
++            if (free_[i].size == nbytes) {
++                void * ptr = free_[i].ptr;
++                free_[i] = free_.back();
++                free_.pop_back();
++                *actual_size = nbytes;
++                return ptr;
++            }
++        }
++        int prev = -1;
++        CUDA_CHECK(hipGetDevice(&prev));
++        if (prev != device_) {
++            CUDA_CHECK(hipSetDevice(device_));
++        }
++        void * ptr = nullptr;
++        if (hipMalloc(&ptr, nbytes) != hipSuccess) {
++            (void) hipGetLastError();
++            if (prev >= 0 && prev != device_) { (void) hipSetDevice(prev); }
++            GGML_ABORT("libggml-multi-ar: hipMalloc(%zu) on device %d failed", nbytes, device_);
++        }
++        *actual_size = nbytes;
++        if (prev >= 0 && prev != device_) {
++            CUDA_CHECK(hipSetDevice(prev));
++        }
++        return ptr;
++    }
++
++    void free(void * ptr, size_t size) override {
++        if (ptr != nullptr) {
++            free_.push_back({ ptr, size == 0 ? 1 : size });
++        }
++    }
++
++private:
++    struct block {
++        void * ptr;
++        size_t size;
++    };
++
++    int                device_;
++    std::vector<block> free_;
++};
++
++// F32 -> BF16, the copy-engine wire's conversion.  Elementwise, so the bytes are the same as the backend's
++// vectorized kernel element for element; only the launch shape differs.
++__global__ void multi_ar_to_bf16_f32_kernel(const float * __restrict__ x, nv_bfloat16 * __restrict__ y,
++                                            const int64_t k) {
++    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
++    if (i < k) {
++        y[i] = ggml_cuda_cast<nv_bfloat16>(x[i]);
++    }
++}
++
++void multi_ar_to_bf16_f32(const void * vx, nv_bfloat16 * y, const int64_t k, cudaStream_t stream) {
++    constexpr int block = 256;
++    const int64_t n_blocks = (k + block - 1) / block;
++    if (n_blocks == 0) {
++        return;
++    }
++    multi_ar_to_bf16_f32_kernel<<<(unsigned) n_blocks, block, 0, stream>>>(
++        static_cast<const float *>(vx), y, k);
++}
++
++// One handle: the ranks, the pipeline (which IS the collective's algorithm, the delivery's own fused pipeline),
++// the allocators that pipeline draws its staging from, and the caller's launch streams.
++struct multi_ar_handle {
++    int32_t                          n_ranks;
++    int32_t                          ordinals[GGML_MULTI_AR_MAX_ORDINALS];
++    cudaStream_t                     streams[GGML_MULTI_AR_MAX_ORDINALS];
++    std::unique_ptr<multi_ar_pool>   pools[GGML_MULTI_AR_MAX_ORDINALS];
++    ggml_cuda_ar_pipeline *          pipeline;
++    uint64_t                         calls;
++};
++
++} // namespace
++
++GGML_MULTI_AR_LOCAL to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
++    GGML_ASSERT(type == GGML_TYPE_F32 && "libggml-multi-ar: only the F32 wire is served");
++    return multi_ar_to_bf16_f32;
++}
++
++extern "C" void * ggml_multi_ar_init(const int32_t * ordinals, void * const * streams, int32_t n_ranks) {
++    if (ordinals == nullptr || n_ranks < 2 || n_ranks > GGML_MULTI_AR_MAX_ORDINALS) {
++        return nullptr;
++    }
++
++    auto * h = new multi_ar_handle{};
++    h->n_ranks = n_ranks;
++
++    ggml_cuda_pool * pools[GGML_CUDA_MAX_DEVICES] = {};
++    for (int32_t i = 0; i < n_ranks; ++i) {
++        if (ordinals[i] < 0 || ordinals[i] >= GGML_MULTI_AR_MAX_ORDINALS) {
++            delete h;
++            return nullptr;
++        }
++        h->ordinals[i] = ordinals[i];
++        // NOT `multi_ar_ordinal[i] = ordinals[i]`: that array maps a DEVICE to its runtime ordinal, and the rank
++        // list is a different thing.  Writing the rank list into it made `ggml_cuda_set_device(p->devices[0])`
++        // resolve device 1 to ordinal 0 -- the module then launched a device-1 stream with device 0 current and
++        // every launch failed with `invalid resource handle` (measured, mixed pair).  The identity is correct
++        // here: the module's `devices[]` are already ordinals.
++        h->streams[i] = streams != nullptr ? (cudaStream_t) streams[i] : nullptr;
++        h->pools[i] = std::unique_ptr<multi_ar_pool>(new multi_ar_pool(ordinals[i]));
++        pools[i] = h->pools[i].get();
++    }
++
++    // The module's own transport default is the peer-pulled copy-engine path: on a split that spans libraries there
++    // is no second algorithm to hand the large sizes to (the backend's `ce` arm belongs to one library), and
++    // host-bouncing them costs 21 % of prefill (README sec 14.2).  `GGML_CUDA_AR_P2P_LARGE=0` turns it off.
++    for (int32_t i = 0; i < n_ranks; ++i) {
++    }
++    h->pipeline = ggml_cuda_ar_pipeline_init_raw(h->ordinals, (size_t) n_ranks, h->streams, pools,
++                                                 GGML_CUDA_AR_INIT_P2P_LARGE);
++    if (h->pipeline == nullptr) {
++        delete h;
++        return nullptr;
++    }
++    return h;
++}
++
++extern "C" bool ggml_multi_ar_allreduce(void * ar, void ** ptrs, int64_t ne, int32_t type,
++                                        const uint8_t * compute_flags, void * const * streams) {
++    auto * h = static_cast<multi_ar_handle *>(ar);
++    if (h == nullptr || ptrs == nullptr || compute_flags == nullptr || ne <= 0) {
++        return false;
++    }
++    if (streams != nullptr) {
++        cudaStream_t next[GGML_CUDA_MAX_DEVICES] = {};
++        for (int32_t i = 0; i < h->n_ranks; ++i) {
++            next[i] = (cudaStream_t) streams[i];
++            h->streams[i] = next[i];
++        }
++        ggml_cuda_ar_set_compute_streams(h->pipeline, next);
++    }
++
++    bool flags[GGML_CUDA_MAX_DEVICES] = {};
++    for (int32_t i = 0; i < h->n_ranks; ++i) {
++        flags[i] = compute_flags[i] != 0;
++    }
++
++    const bool ok = ggml_cuda_ar_allreduce_raw(h->pipeline, ptrs, ne, (ggml_type) type, flags);
++    h->calls++;
++    return ok;
++}
++
++extern "C" uint64_t ggml_multi_ar_calls(const void * ar) {
++    const auto * h = static_cast<const multi_ar_handle *>(ar);
++    return h != nullptr ? h->calls : 0;
++}
++
++extern "C" void ggml_multi_ar_free(void * ar) {
++    auto * h = static_cast<multi_ar_handle *>(ar);
++    if (h == nullptr) {
++        return;
++    }
++    ggml_cuda_ar_pipeline_free(h->pipeline);
++    delete h;
++}

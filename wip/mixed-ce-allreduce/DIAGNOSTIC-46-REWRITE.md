@@ -23,10 +23,24 @@ make a delivery doc describe code the delivery does not carry, and would delete 
 
 ---
 
-## 46. The mixed-architecture comm domain: `mixedce` and its three switches (`GGML_CUDA_AR_MIXED_CE`, `_WIRE`, `_VERIFY`), and `GGML_CUDA_AR_COMM_STREAM` — block `0016`
+## 46. The mixed-architecture comm domain: the collective module, the per-rank fallback `mixedce`, and its switches (`GGML_CUDA_AR_MODULE`, `GGML_CUDA_AR_MIXED_CE`, `_WIRE`, `_VERIFY`), and `GGML_CUDA_AR_COMM_STREAM` — block `0016`
 
-A `-sm tensor` split whose devices come from more than one per-arch variant library is served by ONE library's comm
-layer (issue #453).  A rank another library owns is resolved through the public device properties (PCI bus id to
+A `-sm tensor` split whose devices come from more than one per-arch variant library has **two** transports, and the
+census names the one that ran.
+
+**The transport of record is the CROSS-ARCHITECTURE COLLECTIVE MODULE, `libggml-multi-ar.so`.**  It holds the
+all-reduce pipeline and nothing else, compiled for every architecture in the image (46 KB of device code per arch
+against ~350 MB for a backend library, which is why it links where a fat backend cannot: `INVARIANTS.md` r401).  It is
+**not** a backend: the comm layer opens it privately when it is about to serve a split across libraries, checks its
+ABI version word, and hands it one call per collective, which the module serves with ONE launch per rank.  A foreign
+rank is launched on a comm-owned stream and ordered through that rank's public event interface; a rank this library
+owns is launched on its own compute stream, so its cost is the fused pipeline's.  On 2 x R9700 with a 9B Q8_0 that
+reads **89.64 tg64 against the fused pipeline's 89.96** (-0.4 %) with prefill at +0.3 %.
+
+**The per-rank exchange, `mixedce`, is the FALLBACK**: it serves a build without the module, a third-party image, a
+module whose ABI does not match, and any collective the module declines.  It is correct on its own, and a mixed set
+without the module runs exactly as it did before the module existed.  A `-sm tensor` split whose devices come from
+more than one per-arch variant library is served by ONE library's comm layer (issue #453).  A rank another library owns is resolved through the public device properties (PCI bus id to
 runtime ordinal), and every per-rank step then runs through **that rank's own public backend API** -- a one-node graph
 for the stage conversion and the sum, and a peer DMA this comm layer issues for the chunk exchange.  No library
 launches a kernel on a device it does not serve, and RCCL is never involved: r454's mixed RCCL ring is deleted,
@@ -35,12 +49,13 @@ logs FATAL and a co-rank can spin, so the process dies or hangs at model load).
 
 The arm is called `mixedce` and it keeps the copy engine's shape: reduce-scatter, then all-gather, over a staging
 buffer.  **Two ranks take one single-exchange hop**; **three or more take `n-1` reduce-scatter rounds and `n-1`
-all-gather rounds**.  Every phase is ordered by an event; nothing is synchronised per phase.  It is installed as the
-comm domain's only arm for a mixed set -- by circumstance, not by a variable -- and it serves **every** tensor size,
-because a mixed set has no low-latency small-tensor arm to decline to.
+all-gather rounds**.  Every phase is ordered by an event; nothing is synchronised per phase.  It serves **every** tensor size,
+because a mixed set has no low-latency small-tensor arm to decline to.  It is installed for a mixed set when the module
+is not, and for every remaining call after a module decline.
 
 | variable | default | class | what it does |
 |---|---|---|---|
+| `GGML_CUDA_AR_MODULE` | unset | path override, kill switch and A/B arm | Unset: the module is opened from **next to the hosting backend library** (the image puts both in `/app/lib`).  An absolute path opens that file instead.  `0` or empty disables the module for the run, so a mixed set uses `mixedce` — the non-vacuity arm of every module gate.  `force` opens the module from the default location **and also serves a HOMOGENEOUS set with it**, which is the only way to grade the module's arithmetic and rate on a shape this box supports: a mixed pair's greedy text is not reproducible across starts (`benchmarks/`, the campaign README sec 7.5).  A module whose ABI version does not match is refused whatever this variable says, and the refusal names both numbers. |
 | `GGML_CUDA_AR_MIXED_CE` | `1` | kill switch | `=0` restores the pre-campaign behaviour exactly: the Meta backend's generic per-device reduction (the "butterfly"), which is correct and slow. This is the non-vacuity arm of every mixed gate: with `=0` a run must print **no** `mixedce` census line at all, and it prints `GGML_CUDA_AR_MIXED_CE=0 -- a mixed-architecture split uses the generic per-device all-reduce (the butterfly; correct, slow)` once instead. |
 | `GGML_CUDA_AR_MIXED_CE_WIRE` | `bf16` | A/B control | `fp32` selects an fp32 wire: the same algorithm, the same ordering, double the transferred bytes and no rounding. This is the arm the wire is graded against, never a supported default: on two R9700s it reads **-17 % prefill and no decode change** (1674.80 against 2022.95 t/s pp2048; 25.06 against 25.30 tg256), and the bf16 wire's mean prefill-logit KLD against it is **0.000460**, which is the same class as the delivery's own bf16-versus-fp32 all-reduce reference (0.000474). A wire is an algorithm property, so a lossy one is never implicit and the census always names it. |
 | `GGML_CUDA_AR_MIXED_CE_VERIFY` | `0` | test hook | `=1` makes every collective read its own result back and print the `verify:` line below. It drains each rank and reads the caller's tensors, so a run under this hook is **not** a timing arm. Two numbers, because they fail differently: an exchange that moves the wrong bytes, and an exchange whose arithmetic is wrong. |
@@ -86,8 +101,24 @@ because a mixed set has no low-latency small-tensor arm to decline to.
   the bound, because NaN in the *inputs* is a model fault (`TODO` #455), not a comm fault, and counting it as one
   sends the reader after the wrong layer.
 
-**The declines, each said once, each latched for the process.**  `mixedce` never oscillates between transports: any
-failure sets a latch and the butterfly serves that call and every later one.
+**The module's own arm.**  The pipeline it carries takes two transport choices of its own, and only the module sets
+them: peer-pulled copy-engine staging (`GGML_CUDA_AR_INIT_P2P_LARGE`), because a mixed set has no `ce` arm in its own
+library to hand large sizes to — host-bounced prefill measured -22 % — and a caching staging allocator, because the
+backing pool's free must not be a device synchronise (-39 % prefill without the cache).  `GGML_CUDA_AR_P2P_LARGE=0`
+overrides the peer-pulled choice in both directions and the census reports what ran.
+
+**The declines, each said once, each latched for the process.**  Neither transport oscillates: a module refusal frees
+its handle and latches the domain to `mixedce`, and a `mixedce` failure latches it to the butterfly for that call and
+every later one.
+
+* `the collective module declined (REASON) -- this rank set falls back to the per-rank exchange (mixedce) for the
+  rest of the run` -- REASON is `collective declined`, `streams`, `no ordering event for a foreign rank`,
+  `foreign-rank wait` or `foreign-rank record`;
+* `no collective module at PATH (DETAIL) -- this rank set uses the per-rank exchange` -- the library is absent, or
+  `dlopen` refused it.  A run that reaches this line is a supported configuration, not an error;
+* `PATH speaks collective ABI A, this build speaks B -- refusing it and keeping the per-rank exchange` -- a module
+  from another release.  The two sides exchange device pointers and stream handles, so a mismatch is refused rather
+  than guessed at;
 
 * `mixedce declined at peer exchange -- the generic per-device all-reduce serves this call and every later one
   (latched; the arm never oscillates between transports)` -- a peer copy the driver refused, a failed graph

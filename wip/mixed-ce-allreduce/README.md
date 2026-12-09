@@ -9,11 +9,14 @@ in `/home/stew675/llama-r462`** (see §13.0); **nothing in `patches/`, nothing a
 `TODO` **#456** is the handle; GitHub issue #453 is the report.  The defect, the RCCL evidence and the rejected
 alternatives are §1-§3, and they are unchanged by the reframe.
 
-**§14 S1 is DONE (§14.1).**  The module links at all eleven image arches with no unresolved symbol, it is **700 KiB**
-(479.5 KiB of device code, 42.2–46.1 KiB per arch), and on gfx1201 its all-reduce reads **byte-identical** results to
-the per-arch library's.  S1 also produced three findings that S2 must carry: the module's file name must not start
-`libggml-hip-` (§14.1 (a)), the link needs `--no-undefined` plus a five-symbol support unit ((b)), and the module's
-allocator must name its device ((c)).  **Next: S2**, the ABI and the `dlopen` glue.
+**§14 S1, S2 AND S3 ARE DONE (§14.1, §14.2).**  S1: the module links at all eleven image arches with no unresolved
+symbol, is **700 KiB** (479.5 KiB of device code, 42.2-46.1 KiB per arch), and on gfx1201 its all-reduce reads
+**byte-identical** results to the per-arch library's.  S2: the ABI, the CMake target, the private `dlopen` with its
+version word and latch, the census that names the transport, and the image copy are built; a mixed split runs with the
+module (`transport=multi-ar`) and falls back cleanly without it (`transport=mixedce`).  S3: the module serves the
+**whole** collective, one launch per rank, and on 2 x R9700 with the 9B it reads **89.64 tg64 against the delivery's
+89.96 (-0.4 %)** with prefill **+0.3 %** and the 9B oracle text unchanged; on the mixed shapes it is +2.4 % and
++9.6 % at decode.  **Next: S5, the gates** (§14 S4 is not needed: no gap remains).
 
 **How new text in this file is written (maintainer's request, 2026-12-09).** Use Simplified Technical English: short
 sentences, one fact or one instruction per sentence, active voice, plain words, no metaphors, no nicknames. Define a
@@ -1033,10 +1036,13 @@ couplings have to be checked in the same change rather than "later":
 
 ### 13.0 THE HANDOFF (2026-12-09): start at §14 S1
 
-**The next action, and it is the only one:** S2 (§14.1 closed S1).  Build the ABI, the CMake target, the private
-`dlopen` in `comm_init` with its version word and its latch, and the `.devops` copy of the module into `/app/lib`.
-Read §14.1's three findings first: the file name (§14.1 (a)), the `--no-undefined` link and the support unit (b), and
-the device-explicit allocator (c).  Nothing else is owed before it.
+**The next action, and it is the only one:** S5, the gates (§14.2 closed S2 and S3).  The staged arms 8/9 (§7.9) plus
+a **new arm for the fallback** -- module present -> module, module absent -> `mixedce`, `GGML_CUDA_AR_MIXED_CE=0` ->
+butterfly, each non-vacuous and each naming its transport; `scripts/check-shlib-symbols.sh` on both
+`-DGGML_HIP_RCCL=ON` and `-OFF` (the module is a new shared library, and its `--no-undefined` link is what that check
+grades); `gate-prefill-logits.sh` with `--device 0,1,2 --sm tensor` on the default path and
+`--ab "GGML_CUDA_AR_MODULE=force"` against it (the module's wire must sit in the shipped class); `gate-host-pool.sh`;
+the coherence set.  Read §14.2's five defects first: each of them reported success before it was caught.
 
 | the thing | where it is |
 |---|---|
@@ -1046,7 +1052,7 @@ the device-explicit allocator (c).  Nothing else is owed before it.
 | the development model | **`/llm/models/Qwen3.5/9B/Q8_0/Qwen3.5-9B-Q8_0.gguf`** (8.9 GiB).  27B arms take minutes each on the iGPU pair and give the comm a ~7 % share; the 9B runs in seconds and its collective is visible.  Keep the 27B for numbers of record.  9B oracle text: `7972f0185e01` (default == `mixedce`) |
 | the numbers to beat | two R9700s, 9B: internal fused pipeline **89.5** tg64, `mixedce` **69.4** (§0).  Parity is within 5 % of 89.5 |
 | staged, not applied | `gate-arch-variants-arms.patch` (the gate's arms 8/9, tested positive and negative) and `DIAGNOSTIC-46-REWRITE.md` (the `DIAGNOSTIC.md` §46 replacement).  Both land with the block |
-| the S1 spike (DONE, §14.1) | `ar-module/build-ar-module.sh` (builds `libggml-ar.so` for 11 arches and prints the size table) and `ar-module/support.cu` (the module's own five host helpers and its allocator); `probe/arbytes.cpp` (module against per-arch library, byte for byte) |
+| the module (S1-S3 DONE, §14.1/§14.2) | in the TREE: `ggml/src/ggml-hip/multi-ar.cu` (the ABI, the module's own host helpers, its allocator) and `ggml/src/ggml-cuda/allreduce-module.h`; the current diff is **`step1g-multi-ar-module.diff`**.  `ar-module/build-ar-module.sh` and `ar-module/support.cu` are the S1 SPIKE that measured the size and the byte identity -- superseded by the CMake target, kept as the record; `probe/arbytes.cpp` is the byte-identity probe |
 | do not repeat | re-opening §2-§3; re-deriving the graph-dispatch attribution (§7.6 item 4 carries the correction); moving the exchange onto its own stream (69 -> 35) |
 
 ### 13.1 Resume state (2026-12-09, end of the step-1c session)
@@ -1295,3 +1301,110 @@ accident.
 retires that name.  The reason §14 gives for not naming it `libggml-hip-<arch>.so` still holds; S1 adds that the
 `libggml-hip-` prefix itself is the problem.
 
+### 14.2 S2 AND S3 as built (2026-12-09): the module serves a mixed split, decode and prefill are at parity, and the text does not move
+
+**S2 and S3 landed together, because S3's exit criterion is the only way to grade S2.**  A module that is loaded but
+never serves a collective cannot be graded.  The tree carries them as one diff, `step1g-multi-ar-module.diff`.
+
+**What S2 built.**
+
+| the piece | where it is | what it does |
+|---|---|---|
+| the ABI | `ggml/src/ggml-cuda/allreduce-module.h` | one version word (`GGML_MULTI_AR_ABI_VERSION`), an opaque handle, and four calls: init(ordinals, streams, n), allreduce(handle, ptrs, ne, type, flags, streams), calls(handle), free(handle). The header is what the comm layer compiles against, so the backend library has **no link dependency** on the module. |
+| the module | `ggml/src/ggml-hip/multi-ar.cu` | the module's own support: the four host helpers the collective expects from a backend library, its device-explicit staging allocator, and the ABI. It is **not** a backend: no `ggml_backend_init`, no registry entry, no `ggml_backend_score`. |
+| the target | `ggml/src/ggml-hip/CMakeLists.txt` | `add_library(ggml-multi-ar SHARED multi-ar.cu ../ggml-cuda/allreduce-hip.cu)` for the whole arch list, linked with `-Wl,--no-undefined -Wl,--no-allow-shlib-undefined`. It is built when `GGML_BACKEND_DL` is on, which is the only configuration where a split can span libraries. |
+| the loader | `ggml-cuda.cu`, `ggml_backend_cuda_comm_multi_ar_open` | `dlopen` from **next to the hosting backend library** (`dladdr` on this library, never a compiled-in path; `GGML_CUDA_AR_MODULE` overrides), then the version word, then init. A missing library, a missing symbol, a version mismatch and a refused init are all the same answer: false, and the caller keeps its fallback. |
+| the latch | `ggml_backend_cuda_comm_multi_ar_latch` | a runtime refusal frees the handle and sets `try_allreduce` to the per-rank exchange, so a decline costs one call and never the run. |
+| the census | `comm_init`, once per domain | `transport=multi-ar (libggml-multi-ar.so, ABI 1)` with the module, `transport=mixedce (…absent or refused)` without. The module's own pipeline init lines follow it. |
+| the image | `.devops/rdna-rocm.Dockerfile` | one extra build directory configured for the whole `ROCM_DOCKER_ARCH`, `--target ggml-multi-ar`, copied to `/app/lib`. One configure plus ~13 s of compile. |
+
+**What S3 built, and where it differs from §14's item 3.**  §14 said the three per-rank call sites (`stage_rank`,
+`add_chunk`, `convert_rank`) would gain a module launch.  They did not, and that is the point: **those three steps
+per collective are what costs the 23 %**, so a module that only replaces each step keeps the deficit.  The module
+serves the **whole collective in one call** instead — its pipeline is the delivery's own fused pipeline, which is the
+structure the fat library's rate comes from.  The comm layer hands it the rank ordinals, one device pointer per rank,
+the type and the per-rank COMPUTE flag; ordering stays the comm layer's job, because that is the one thing a module
+cannot do for a foreign rank:
+
+* a rank this library owns is launched **on its own compute stream**, re-read per call because the backend rotates
+  it, so the producer and the consumer are ordered by stream order and cost nothing;
+* a foreign rank is launched on the comm-owned stream, ordered **in** by that rank's public event recorded on its own
+  stream and **out** by an event of ours recorded on our stream and waited by that rank's backend.  No host
+  synchronise on either side, which is the property r454's bracket cost 25 % of decode without (§7.11).
+
+**The delivery path did not move, and it was measured.**  The pipeline gained a per-rank launch stream and allocator,
+which the delivery's own entry fills from each rank's backend context once per call — the same values it used
+inline before.  `allreduce-hip.cu` is now one core with two callers (`ggml_cuda_ar_allreduce_raw` for the module,
+`ggml_cuda_ar_allreduce` for the delivery), so the two cannot drift.  Decode on 2 x R9700 with the 9B reads
+**89.96 tg64** today against the 89.5 recorded in §0, and the text is the 9B oracle.
+
+**The numbers of record** (9B Q8_0, `llama-bench`, box idle, `-r 3` on the homogeneous arm and `-r 2`/`-r 1` on the
+mixed ones — the iGPU pair cannot be held to a tighter repeat count):
+
+| shape | transport | pp512 | tg64 |
+|---|---|---|---|
+| 2 x R9700 (`0,1`) | delivery chain (default) | 6203.12 ± 352.33 | **89.96** ± 0.65 |
+| 2 x R9700 (`0,1`) | **module forced** (`GGML_CUDA_AR_MODULE=force`) | 6223.13 ± 355.41 | **89.64** ± 0.76 |
+| R9700 + iGPU (`0,3`) | `mixedce` (module absent) | 121.90 ± 0.01 | 7.80 ± 0.00 |
+| R9700 + iGPU (`0,3`) | **module** | 121.05 ± 0.05 | **7.99** ± 0.00 |
+| 2 x R9700 + iGPU (`0,1,3`) | `mixedce` (module absent) | 176.18 ± 0.00 | 10.16 ± 0.00 |
+| 2 x R9700 + iGPU (`0,1,3`) | **module** | 174.64 ± 0.00 | **11.14** ± 0.00 |
+
+**S3's exit criterion is met**: the module-forced arm reads **89.64 tg64 against 89.96**, i.e. **-0.4 %**, well
+inside the 5 % band; prefill is **+0.3 %**; and the text does not move.  On the mixed shapes the module is **+2.4 %**
+and **+9.6 %** at decode with prefill inside 1 %.  Those two shapes are iGPU-bound — the collective is a small part
+of the step — so they are a correctness and fallback result, not the size of the win; the win a balanced 3-device
+box sees is still unmeasured here (§13.1 item 1).
+
+**What the text and the census prove.**  With the module forced on 2 and on 3 homogeneous devices the greedy text is
+the 9B oracle `7972f0185e01`, identical to the default arm — that is 129 collectives per token through the module's
+own kernels, allocator and streams.  On the mixed pair and the 3-device mixed set the census reads
+`transport=multi-ar (libggml-multi-ar.so, ABI 1)`, and with the library moved aside it reads `transport=mixedce
+(…absent or refused)` and the same shapes still run.  Both arms decode; both name their transport.
+
+#### The five defects S2 produced, and each of them reported success first
+
+**(a) A module loaded by a per-arch library must not let that library interpose its host helpers.**  The module
+defines `ggml_cuda_set_device`, `ggml_cuda_get_physical_device`, `ggml_cuda_error` and `ggml_get_to_bf16_cuda` with
+the same names the hosting backend library exports, and that library is loaded first.  A call from the module goes
+through the PLT, so it ran the **library's** `ggml_cuda_set_device`, whose table lookup turned device 1 into device 0:
+the module then launched a device-1 stream with device 0 current and every launch failed with
+`invalid resource handle`.  The four are now `__attribute__((visibility("hidden")))`, which is what "the module owns
+its own support" means in the linker as well as in the source.  Any future helper the module adds needs the same
+treatment.
+
+**(b) The rank list is not the device map.**  The module's `devices[]` are runtime ordinals and its
+`ggml_cuda_get_physical_device()` is the identity, which is right.  Writing the **rank list** into that same array is
+not: with the rank order `{iGPU, R9700}` it made `ggml_cuda_set_device(1)` resolve to ordinal 0, and the launch
+failed exactly as in (a).  Measured, mixed pair.
+
+**(c) The comm-owned streams belong to the shared ensure, not the staging one.**  The module launches on
+`mce_stream[i]`, and that vector was created by `mixed_ce_ensure` — the staging path — so a module call that never
+allocated staging indexed an empty vector.  A segfault, on the first mixed collective.  Streams and ordering events
+are now created by `ggml_backend_cuda_comm_mixed_streams_ensure`, which both arms call first.
+
+**(d) A pool's `free` must be a hand-back, not a release.**  The module's allocator first called `hipMalloc`/
+`hipFree` per allocation.  `hipFree` is a **device-wide synchronise**, and the collective allocates its BF16 wire
+scratch once per call, so a 512-token prefill serialised the pipeline: **3846 t/s against 6246** for the same code on
+the backend's VMM pool.  The pool now caches a freed block by size and releases everything at teardown, which is what
+the backend's VMM pool does (its `free` rewinds a bump pointer).  Reuse is safe for the reason it is safe there: the
+pipeline's own events order a call's readers before the next call's writer.
+
+**(e) The module needs a prefill path, because it has no second algorithm to hand large sizes to.**  The delivery's
+chain sends prefill to the **`ce` arm** in `ggml-cuda.cu` and latency-bound smalls to the internal pipeline; a module
+carries the internal pipeline only, so host-bounced prefill read **4877 against 6227** (-22 %).  The pipeline's own
+peer-pulled copy-engine path (`GGML_CUDA_AR_P2P_LARGE`, one PCIe crossing instead of two) closes it: **5887**, and
+after (d) and (b) were also fixed, **6223**.  The module therefore passes `GGML_CUDA_AR_INIT_P2P_LARGE` to its init,
+which makes peer-pulled the **module's** default and leaves the delivery's default at 0; `GGML_CUDA_AR_P2P_LARGE=0`
+still overrides it in both directions.
+
+**(f) The module's build directory is a fourth thing that can go stale.**  `install-variants.sh` already rebuilds both
+backend views because a mixed run's comm is hosted by the first device's library (§13.1).  The module is installed
+next to that hosting library, so it has the same property and it cost a second hour here: a module built for one
+arch, or not rebuilt after a source change, grades the previous code.  The script now builds and installs it too and
+prints the arches it carries.
+
+**What S2/S3 do not do, and what is left.**  No gate has run (S5).  The `.devops` change owes its `CONTAINERS.md`
+note and the arch gate row at promotion (§12).  The ABI has one version and one provider; a second provider would
+need the version word to carry more than an integer.  `DIAGNOSTIC.md` §46 is still staged
+(`DIAGNOSTIC-46-REWRITE.md`) and now also owes the transport and `GGML_CUDA_AR_MODULE`.

@@ -254,6 +254,50 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
     done; \
     ccache -s
 
+# ---- THE CROSS-ARCHITECTURE COLLECTIVE MODULE (issue #453, TODO #456) --------------------------------------
+# ONE library that holds ONLY the collective's kernels -- the all-reduce pipeline, its combined
+# load-convert-add kernel and its chunked copy -- compiled for EVERY architecture in `ROCM_DOCKER_ARCH`.  It is
+# what lets a `-sm tensor` split that spans per-arch backend libraries run its collectives without RCCL and
+# without a hand-built fat library: each rank gets one launch of its OWN instruction set, which is the
+# single-kernel-per-rank structure a per-rank exchange over the public API cannot match (decode parity measured
+# at 2 x R9700 / 9B Q8_0: 89.64 against the fused pipeline's 89.96 t/s).  A backend library carries ~350 MB of
+# device code per arch and cannot link past ~2 GiB (`INVARIANTS.md` r401); this module is ~46 KB of device code
+# per arch, 700 KiB for all eleven.
+#
+# IT IS NOT A BACKEND and must never be loaded as one: no `ggml_backend_init`, no registry entry, and a file name
+# OUTSIDE the loader's `libggml-<backend>-*` pattern -- an arch-less candidate that matches that pattern is
+# selected as a variant and opened on every start (`ggml_backend_variant_serves()` returns `!has_gfx`), which is
+# the open-and-close class r401's loader rule exists to prevent.  The comm layer opens it privately, with
+# `dlopen`, and only when it is about to serve a split across libraries; a build or an image without it keeps the
+# per-rank exchange (`mixedce`), which is correct on its own.
+#
+# ITS OWN BUILD DIRECTORY, because the per-arch loop above configures ONE architecture per build and this library
+# needs the whole list in ONE fat binary.  Only the module target is built, so the cost is one configure plus
+# ~13 s of compile.
+RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
+    set -eu; \
+    if command -v ninja >/dev/null 2>&1; then GEN="-G Ninja"; else GEN=""; fi; \
+    HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    cmake -S . -B build-multi-ar \
+        $GEN \
+        -DGGML_HIP=ON \
+        -DGGML_HIP_RCCL=ON \
+        -DGGML_CUDA_FA_QUANTS='q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3' \
+        -DAMDGPU_TARGETS="$ROCM_DOCKER_ARCH" \
+        -DGGML_NATIVE=OFF \
+        -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+        -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
+        -DCMAKE_HIP_FLAGS="-mcmodel=large -ftls-model=initial-exec" \
+        -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    cmake --build build-multi-ar --config Release -j$(nproc) --target ggml-multi-ar; \
+    mod="$(ls -1 build-multi-ar/bin/libggml-multi-ar.so build-multi-ar/ggml/src/ggml-hip/libggml-multi-ar.so 2>/dev/null | head -1)"; \
+    [ -n "$mod" ] || { echo "FATAL: no libggml-multi-ar.so in build-multi-ar" >&2; exit 1; }; \
+    cp -P "$(readlink -f "$mod")" /app/lib/libggml-multi-ar.so; \
+    echo "  libggml-multi-ar.so  $(du -h "$mod" | cut -f1)  ($(echo "$ROCM_DOCKER_ARCH" | tr ';' ' ' | wc -w) arches)"; \
+    rm -rf build-multi-ar
+
 # Everything else is arch-independent; the plain libggml-hip.so is NOT shipped (only per-arch variants), so a
 # device whose arch is not in the image has no HIP backend instead of an abort at its first kernel launch.
 RUN mkdir -p /app/lib \
