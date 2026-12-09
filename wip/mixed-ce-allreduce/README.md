@@ -745,10 +745,104 @@ the census, so the control is not inert). The text oracle is legitimate here and
 positive and negative on the cut tree. The patch also adds arms 8 and 9 to the header's arm list, which they were
 missing from (the list stopped at arm 7).
 
+### 7.10 The r462 re-base (2026-12-09): one conflict, in the one place it had to be
+
+**What moved.** r462 keeps the same fork point (`8e821c729`) and changes the block content: the tree goes
+`8a8e6e9d` -> `43b0d261` and the fork tip `7da160b70` -> `721dd1680`. The campaign's diff was cut against the r461
+tree, so it had to be re-applied.
+
+**The r462 delta inside `ggml-cuda.cu` is 25 lines, and all of it is RCCL bookkeeping**: `ggml_cuda_comm_rank_set_device`
+moved out of the `#ifdef GGML_USE_NCCL` block, and `ggml_backend_cuda_comm_nccl_probe` gained an `#ifdef` with a
+`GGML_USE_NCCL`-off body that returns false (that is r462's issue #459: a HIP build without RCCL compiles again).
+
+**The campaign deletes that probe and its only caller**, so the re-base had exactly **one** conflict: the probe's body,
+58 lines on r462's side and 0 on the campaign's. Resolution: take the deletion. r462's guard sat *inside* the function
+the campaign removes, so it has nothing left to guard. Checked afterwards: `ggml_backend_cuda_comm_nccl_probe` has
+**zero** references, and `ggml_cuda_comm_rank_set_device` keeps the new position r462 gave it with all three of its call
+sites. Nothing dangles on either configuration.
+
+**Where the re-based tree is.** `/home/stew675/llama-r462`: a `git clone --local` of `~/llama.cpp`, checked out at the
+r462 tip, whose tree is verified `43b0d261` against `release.json`. **`~/llama.cpp` was not touched** — the r462 tip was
+fetched (refs and objects only) and the repository still sits on `rdna-boosts` at `7da160b70` with its r461-based
+working-tree diff. A campaign that has to watch a published branch must not move it to re-base a diff; the scratch tree
+does that job. Build both views there with:
+
+```bash
+LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/probe/install-variants.sh --build
+```
+
+**Re-verified on the r462 tree, and the numbers did not move:**
+
+| check | result |
+|---|---|
+| oracle: `mixedce` forced on 2x R9700, `prompts/recall.txt` | `18f00253a900` on **4/4** starts |
+| verify hook: mixed 2- and 3-device, bf16 and fp32 wires | **0** rank differences, **0** over the bound, 1661 calls each |
+| 3-device mixed exchange over a 16-token run | **0** rank differences, **0** over the bound, 2685 calls |
+| arm-9 rates | pp2048 2013.56 -> 2019.56, tg256 25.24 -> 25.20 |
+| 3-device mixed rates | 49.28 / 3.45 -> 49.31 / 3.44 |
+
+The re-based diff is `step1f-r462-rebase-bracket.diff`. It supersedes `step1e`, and it carries one change beyond the
+re-base itself — §7.11.
+
+### 7.11 Why the forced arm's decode is slower than the delivery's: the caller's bracket (2026-12-09)
+
+**The question.** On 2x R9700 the delivery's default tensor split reads ~36.3 t/s tg256, and `mixedce` forced on the same
+pair read 25.2. Both are all-reduces over the same two cards, so parity was the expectation.
+
+**The answer has two parts, and the first part is a wrong comparison.** The delivery's decode rate is the **CE chain's**,
+and the chain sends every decode-sized tensor to the **internal fused pipeline** — one kernel. Pinned alone,
+`GGML_CUDA_ALLREDUCE=internal` reads the same 36.1 t/s. No per-rank-DMA arm can be a single fused kernel. The
+like-for-like number for a DMA arm on this pair is **30.18** t/s: the copy engine itself, with
+`ggml_backend_cuda_comm_is_small()` forced false in a scratch build (§7.7).
+
+**The second part was a real cost, and it was not in the arm.** Every mixed collective is wrapped by
+`ggml_backend_cuda_comm_bracket_in` / `_out`, which do a **blocking host stream synchronise per non-owned rank** before
+and after the call. That bracket exists for r454's RCCL ring, which could not be ordered against a foreign compute
+stream. `mixedce` can: step 1b gave every per-rank step an event through the PUBLIC backend API, or stream order when the
+stream is nameable. So the bracket was charging the arm for ordering it had already done, and
+`GGML_CUDA_AR_COMM_STREAM=1` marks **every** rank non-owned, so the arm-9 shape paid **four** host synchronises per
+collective — 129 collectives per token.
+
+**Fix and measurement.** The bracket now returns early when the comm domain's arm is `mixedce`. `llama-bench -p 2048
+-n 256`, 27B Q8_0, quiet box, one build:
+
+| 2x R9700 | pp2048 | tg256 |
+|---|---|---|
+| delivery default (the CE chain: internal fused pipeline at decode) | 2100.45 +- 24.45 | **36.31 +- 0.03** |
+| `GGML_CUDA_ALLREDUCE=internal` pinned (what the chain uses at decode) | 1620.16 | **36.11** |
+| copy engine, `is_small()` forced false (a DMA arm at decode) | 2104.22 +- 29.35 | **30.18 +- 0.00** |
+| `mixedce` forced, **with** the caller's bracket | 2019.56 +- 37.47 | 25.20 +- 0.13 |
+| `mixedce` forced, bracket skipped | 2073.71 +- 22.54 | **29.42 +- 0.15** |
+
+So against a like-for-like DMA arm the arm went from **83.5 %** to **97.5 %** of 30.18, and its prefill is within 1.3 %
+of the default's. **The remaining 19 % against 36.31 is algorithmic, not overhead**: `mixedce` is three dependent steps
+(stage f32->bf16, the peer DMA, the fused add) where the internal pipeline is one kernel, and a tensor-split collective
+is a *barrier* — the next layer cannot start until it returns — so those latencies add instead of overlapping. Two
+further facts say the decode collective is latency-bound and not bandwidth-bound: the fp32 wire, which doubles the bytes,
+reads 25.06 against the bf16 wire's 25.30.
+
+**What this does and does not change.** No shipped configuration regresses: `mixedce` is installed only when a split
+crosses per-arch libraries, so a homogeneous pair keeps the fused internal pipeline. But it does set the honest ceiling
+for the reporter's box: on a mixed split the arm will sit ~19 % under what the same cards would do with one fat library
+at decode size, and the promise stays "2-4x of the comm-dominated gap", never "back to 1493" (§8).
+
+**Re-verified with the bracket skipped**: oracle `18f00253a900` 4/4 on the 27B, and the verify hook reads 0 rank
+differences and 0 elements over the bound on 1661-call runs of all four arms (mixed 2- and 3-device, bf16 and fp32).
+The 3-device mixed run reads clean over 2685 calls too.
+
+**The development model changed with this session: use `/llm/models/Qwen3.5/9B/Q8_0/Qwen3.5-9B-Q8_0.gguf`.** 27B arms on
+the iGPU pair take minutes each and their iGPU-dominated steps give the comm a ~7 % share, which is why they need `-r 2`
+for a number. The 9B (8.9 GiB) runs in seconds, and on it the arm is visible: 3-device mixed `mixedce` **176.26 / 10.20**
+against the butterfly's **158.04 / 9.86** (+11.5 % pp, +3.4 % tg), mixed pair `mixedce` **121.79 / 7.77** against
+**119.36 / 7.50**. Its oracle text is `7972f0185e01` (default == `mixedce`, 2/2 each), so a text check costs seconds.
+Keep the 27B for the numbers of record; use the 9B for every iteration.
+
 ## 9. The first session's steps
 
-**Status 2026-12-09 (third session): step 0 DONE (§7.4), step 1 DONE (§7.5), step 1b DONE (§7.6), step 1c DONE
-(§7.7), step 2 DONE (§7.8), steps 3-6 OPEN.** `GGML_CUDA_AR_MIXED_CE` (kill switch, default ON) and
+**Status 2026-12-09: step 0 DONE (§7.4), step 1 DONE (§7.5), step 1b DONE (§7.6), step 1c DONE (§7.7), step 2 DONE
+(§7.8), step 3's text STAGED (§7.10), step 4's gate arms STAGED (§7.9), re-based onto r462 (§7.10) with the decode
+cost fixed (§7.11), step 5 OPEN. The campaign now lives on the delivery repo's `campaign/mixed-ce-allreduce` branch;
+`main` stays at the released tip.** `GGML_CUDA_AR_MIXED_CE` (kill switch, default ON) and
 `GGML_CUDA_AR_MIXED_CE_VERIFY` (test hook) exist in the code and are **not yet in `DIAGNOSTIC.md`** — owed with step
 3, together with §46 and these three edits: `GGML_CUDA_AR_COMM_STREAM` now forces **mixedce** on a
 single-architecture split (its old meaning, r454's RCCL mechanics, is gone); `GGML_CUDA_AR_MIXED_ALL_SIZES` is
@@ -768,6 +862,7 @@ the per-call host cost is gone (it was a temporary instrument).
 | 4 | the gate arm in `gate-arch-variants.sh`: arm 9 grades **`mixedce` on one architecture** (text + census + kill switch + wire control), arm 8's mixed pair grades **census + no-fault + no-latch**, its `=0` arm is the butterfly, and the rate is printed and NOT asserted; negative test on the pre-change behaviour | **WRITTEN, TESTED AND STAGED** as `gate-arch-variants-arms.patch` (§7.9). Positive: arms 1-9 green. Negative (`GGML_CUDA_AR_MIXED_CE=0`, the pre-change behaviour): arms 8 and 9 FAIL and the gate exits 1. It lands with the block, because on r461 arm 9 would fail. Two things it found: the zero-stage bf16 FILL abort (scoreboard 7, fixed) and that the **shipped** arm 8's `text == H` is a latent flake (4 hashes in 6 starts) |
 | 5 | `gate-host-pool.sh`, `gate-prefill-logits.sh --ab "GGML_CUDA_AR_MIXED_CE=0"`, the coherence set, `check-shlib-symbols.sh` on **both** RCCL configurations (§12.2) | green, with the homogeneous anchors unmoved |
 | 6 | cut the block | maintainer decided: **block `0016`**, r454's mixed branch deleted in the same change, no tombstones (§11) |
+| 1e | **re-base onto r462**, then remove the caller's `bracket_in`/`bracket_out` from the arm's path | the re-base had one conflict, in the block the campaign deletes, and nothing dangles (§7.10); with the bracket gone the arm reads **29.42** t/s tg256 against a like-for-like DMA arm's **30.18** and the delivery chain's **36.31**, up from 25.20 (§7.11). Re-verified on r462: oracle 4/4, verify hook 0/0 over 1661-call runs of four arms, 3-device mixed 0/0 over 2685 calls |
 
 ## 10. Traps
 
@@ -870,8 +965,10 @@ couplings have to be checked in the same change rather than "later":
 | artefact | state |
 |---|---|
 | `~/llama.cpp`, branch `rdna-boosts` | at the canonical r461 tip `7da160b70` (tree `8a8e6e9d`), clean except the campaign diff. **Never commit the campaign work to this branch** — it is the fork's published branch. |
-| `~/llama.cpp` working-tree diff | `ggml/src/ggml-cuda/ggml-cuda.cu` only. Copies beside this file: **`step1e-mixed-ce-zero-fill.diff` (current)**, `step1d-mixed-ce-fp32-wire.diff`, `step1c-mixed-ce-3rank.diff`, `step1b-mixed-ce-async.diff` and `step1-mixed-ce.diff` (superseded). |
-| this directory | the five diffs, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names), `DIAGNOSTIC-46-REWRITE.md` (**step 3's text, staged**), and `gate-arch-variants-arms.patch` (**step 4's gate change, tested both ways and staged**) — the last two land with the block |
+| **`/home/stew675/llama-r462`** (the campaign's tree since the r462 re-base) | a `git clone --local` of `~/llama.cpp`, checked out at the r462 tip `721dd1680` (tree `43b0d261`, verified). Its working-tree diff is **`step1f-r462-rebase-bracket.diff` (current)**, saved beside this file. Build both views with `LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/probe/install-variants.sh --build`. |
+| `~/llama.cpp` | at the canonical **r461** tip `7da160b70` with the old r461-based campaign diff in its working tree. **Not touched by the re-base** (the r462 tip was fetched, refs and objects only). It is now a second copy; do not develop in it, and do not commit to it. |
+| diffs beside this file | `step1f-r462-rebase-bracket.diff` (current), `step1e-mixed-ce-zero-fill.diff`, `step1d-mixed-ce-fp32-wire.diff`, `step1c-mixed-ce-3rank.diff`, `step1b-mixed-ce-async.diff` and `step1-mixed-ce.diff` (all r461-based, superseded). |
+| this directory | the six diffs, `probe/arpair.cpp` (per-collective cost), `probe/convcheck.cpp` (CPY vs `to_bf16`), `probe/dmaverify.cpp` (does the peer DMA carry data), `probe/install-variants.sh` (build both views + install the variant names), `DIAGNOSTIC-46-REWRITE.md` (**step 3's text, staged**), and `gate-arch-variants-arms.patch` (**step 4's gate change, tested both ways and staged**) — the last two land with the block |
 | builds | `build-dl` (gfx1201 DL) and `build-gfx1036` (iGPU variant lib) are both built from this tree and installed into `build-dl/bin` |
 | delivery repo | README + probes changed, **nothing in `patches/`, `release.json` untouched**, no gate owed (docs/WIP only) |
 
@@ -941,9 +1038,11 @@ HIP_VISIBLE_DEVICES=0,3 GGML_CUDA_AR_MIXED_CE_VERIFY=1 build-dl/bin/llama-cli -m
 #    HIP_VISIBLE_DEVICES=0,1 GGML_CUDA_AR_COMM_STREAM=1 build-dl/bin/llama-bench -m $M -ngl 99 -sm tensor -p 2048 -n 256 -r 1
 ```
 
-**Next action, in one line:** step 5 — the gates owed before the cut, in this order and on this tree: the coherence
-set (same-seed greedy text, homogeneous 2- and 3-device), `scripts/gate-host-pool.sh`,
-`scripts/gate-prefill-logits.sh --ab "GGML_CUDA_AR_MIXED_CE=0"` **with `--ppl /home/stew675/llama.cpp/build-dl/bin/llama-perplexity`**
-and `--device 0,1,2 --sm tensor` (an all-reduce arm is only reachable on a multi-device tensor split), and
-`scripts/check-shlib-symbols.sh` on both `-DGGML_HIP_RCCL=ON` and `-OFF` builds. Record each PASS with
-`scripts/gate-evidence.sh record --tree <tree> --gate <name>`.
+**Next action, in one line:** step 5 — the gates owed before the cut, on the r462 tree and with the campaign's own
+tool (`--ppl /home/stew675/llama-r462/build-dl/bin/llama-perplexity`, §7.8): the coherence set (same-seed greedy text,
+homogeneous 2- and 3-device), `scripts/gate-host-pool.sh`, `scripts/gate-prefill-logits.sh --ab
+"GGML_CUDA_AR_MIXED_CE=0" --device 0,1,2 --sm tensor`, `scripts/gate-arch-variants.sh` with the staged step-4 arms on
+this build (positive and negative), and `scripts/check-shlib-symbols.sh` on **both** `-DGGML_HIP_RCCL=ON` and `-OFF`
+builds — the RCCL-off build matters more after the re-base, because the campaign deletes the probe r462 has just
+guarded. Record each PASS with `scripts/gate-evidence.sh record --tree <tree> --gate <name>`. Use the **9B** for the
+iteration runs (§7.11).
