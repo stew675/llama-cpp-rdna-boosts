@@ -1535,3 +1535,33 @@ does.  RCCL's remaining role is the host-resident-MoE ring on a homogeneous set
 so `scripts/validate-set.sh` is not owed.  S6 (the block cut into `0016`) is the next step and the maintainer's
 decision; the `.devops` change, `CONTAINERS.md`, the arch gate row, `DIAGNOSTIC.md` section 46 and `BUILDING.md` all
 land with it.
+
+#### The transport-precedence decision (2026-12-09, the maintainer's ruling): the module keeps precedence, and the ladder is inert on a supported shape
+
+**The question.**  `GGML_CUDA_AR_COMM_STREAM=1` marks every rank foreign, so the domain is mixed, so the module opens
+and serves it.  The flag therefore no longer reaches `mixedce` on its own.  Two answers were possible: keep the module
+first (and reach the fallback with `GGML_CUDA_AR_MODULE=0`), or make the flag skip the module.
+
+**The ruling: the module keeps precedence** (option A), on two conditions that were then measured.
+
+1. **A normal homogeneous run must not be pushed onto the mixed path.**  It is not, and by construction: the
+   module's open has exactly **two** call sites in the tree, both gated -- the mixed-domain branch
+   (`ggml-cuda.cu:8814`, taken only when `ret->mixed_ranks`, which only a rank owned by ANOTHER per-arch library
+   sets) and the `GGML_CUDA_AR_MODULE=force` block (`:8844`).  Measured with `LD_DEBUG=files` on this build, the same
+   command twice: 2 x R9700 (homogeneous) references `libggml-multi-ar.so` **0** times -- it is not even `dlopen`ed
+   -- while the mixed pair (0,3) references it **12** times, including the loader's `dynamically loaded by` line.  The
+   homogeneous arm's own all-reduce chain is untouched.
+2. **The gates must still be able to reach `mixedce`.**  They can: arm 9 sets `GGML_CUDA_AR_MODULE=0` in every run and
+   asserts the switch took (the module's "disabled for this run" line present, no `transport=multi-ar` line), so it
+   grades `mixedce` whatever the precedence becomes.
+
+**What the decision costs: nothing in the tree.**  No code changes, so the graded tree stays `4cc3de75`, the cut keeps
+reproducing it, and all six PASSes remain valid.  The change is the text: `DIAGNOSTIC.md` section 46 (staged in
+`DIAGNOSTIC-46-REWRITE.md`) now says the flag selects the **ladder**, not a transport, names `GGML_CUDA_AR_MODULE=0`
+as the way to reach `mixedce`, and carries a four-row operator table.
+
+**What is deferred, and why.**  Two record-honesty items would each move the tree and buy no behaviour: the
+`COMM_STREAM` comment in `ggml_backend_cuda_comm_init` still names a "FP32 RCCL wire" and a "synchronise bracket",
+neither of which exists; and under the flag the census reports "N of N ranks staged by another library" for ranks the
+module launches on their own compute stream.  Both are recorded in `TODO` #456 and belong to the next change that
+moves the tree for its own reasons.

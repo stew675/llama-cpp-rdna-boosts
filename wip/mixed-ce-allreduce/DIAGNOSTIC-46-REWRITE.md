@@ -139,19 +139,38 @@ every later one.
 None of the decline lines is an error: the split is still correct through the generic path.  A run that reports
 NEITHER a comm domain NOR a reason is the only vacuous outcome.
 
-**`GGML_CUDA_AR_COMM_STREAM` (default `0`) changed meaning.**  It now runs a **single-architecture** split through
-the arm a mixed set uses -- `mixedce` for every size, with every rank marked foreign in the rank table (a comm-owned
-stream per rank, `dev_ids = -1`, `rank_owned = 0`) -- so the mixed bookkeeping can be exercised and gated on a box
-with one architecture, which is the only kind most boxes are.  Three facts about it, because they are easy to
-over-read:
+**`GGML_CUDA_AR_COMM_STREAM` (default `0`) changed meaning.**  It now makes a **single-architecture** split enter
+the MIXED-DOMAIN selection, with every rank marked foreign in the rank table (a comm-owned stream per rank,
+`dev_ids = -1`, `rank_owned = 0`).  It does **not** pick a transport: the transport ladder does, exactly as it does
+for a real mixed set, so on a build that carries the module this flag selects `transport=multi-ar`.  Four facts
+about it, because they are easy to over-read:
 
 * it **no longer changes the wire**; r454's FP32 RCCL wire is gone with that branch;
-* on one architecture every rank's backend is still this library's, so `mce_kern` is still nameable and the per-rank
-  steps still run this library's own kernels.  The census is what says so: it prints `n/n rank(s) event-ordered`
-  while marking all `n` ranks `*`.  The `*` is the **rank table**, not the mechanics;
-* it is therefore an arm for the arithmetic and for the bookkeeping, **not** for the per-rank public-API path.  Only
-  a real mixed set reaches that (gfx1201 + an iGPU is two libraries and a real peer DMA), and a gate that claims
-  otherwise is grading the wrong thing.
+* to reach `mixedce` specifically, add `GGML_CUDA_AR_MODULE=0`.  That is what `scripts/gate-arch-variants.sh` arm 9
+  does, and it asserts the module is out of the path (the module's own "disabled for this run" line is present and no
+  `transport=multi-ar` line is);
+* on one architecture every rank's backend is still this library's, so both transports re-derive the truth from the
+  backend identity: the module launches each rank on its **own compute stream**, and `mixedce` runs this library's
+  own kernels.  The census's `n`-of-`n` "staged by another library" is the **rank table**, not the mechanics -- which
+  is why this flag reads as a preview of the *selection*, and never as a claim about which stream a rank used;
+* it is therefore an arm for the transport selection, the arithmetic and the bookkeeping, **not** for the per-rank
+  public-API path.  Only a real mixed set reaches that (gfx1201 + an iGPU is two libraries and a real peer DMA), and
+  a gate that claims otherwise is grading the wrong thing.
+
+**It is never needed for a normal run, and a homogeneous default run does not touch the module at all.**  The
+module's open has exactly two call sites, and both are gated: the mixed-domain branch (`ret->mixed_ranks`, which only
+a rank owned by ANOTHER per-arch library sets) and the `GGML_CUDA_AR_MODULE=force` block.  Measured with
+`LD_DEBUG=files` on the campaign build, same command twice: 2 x R9700 (homogeneous) references `libggml-multi-ar.so`
+**0** times -- it is not even `dlopen`ed -- while the mixed pair references it 12 times including the loader's
+`dynamically loaded by` line.  So the ladder is inert on the shapes the delivery supports, and the four switches
+below are only ever needed to test, to bisect or to reproduce a fault.
+
+| goal | flags |
+|---|---|
+| the module on a homogeneous set | `GGML_CUDA_AR_MODULE=force` |
+| `mixedce` on a homogeneous set | `GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MODULE=0` |
+| module off on a mixed set | `GGML_CUDA_AR_MODULE=0` |
+| the butterfly on a mixed set | `GGML_CUDA_AR_MIXED_CE=0` |
 
 It stays a diagnostic: the arm it selects reads the same text as the default chain on a stable pair, but it is not a
 supported configuration and it is not what a consumer runs.
