@@ -32,9 +32,11 @@ prefill split.  Evidence recorded with `scripts/gate-evidence.sh` for this tree:
 
 **The container images are building OFF-HOST.**  The worker watcher was not running on `radiance`, so it was started
 there by hand; it picked the tag up at 17:24:56 (`new release v18-8e821c729-r464 (last built: v18-8e821c729-r463);
-building (attempt 1/3)`) and runs the TAG's own `scripts/build-containers.sh --push --prune`.  **Owed: the resolve
-check** -- after the worker reports the tag pushed, run `scripts/build-containers.sh --verify-only` on the primary box
-(a missing tag, or a moving tag still carrying r463, exits 1: issue #364).
+building (attempt 1/3)`) and runs the TAG's own `scripts/build-containers.sh --push --prune`.  **It pushed at 17:30:50 and the resolve check
+PASSED**: `scripts/build-containers.sh --verify-only` reads all **6** tags `PRESENT` and every moving tag
+(`latest`, `rocm-10.2`, `full-rocm-10.2`, `rocm-10.2-8e821c729`, `full-rocm-10.2-8e821c729`,
+`rocm-10.2-v18-8e821c729-r464`, `full-rocm-10.2-v18-8e821c729-r464` share `sha256:1ef98e4f3b3a`) carrying this release,
+so r464 published where the r354-r358 class of failure (issue #364) would have read a stale tag.
 
 ## 261209.005 (r464, contributor PR #442) -- the MTP draft-vocab subset falls back to the full head per request, on the SUBSET'S OWN MEMBERSHIP, and the option stops carrying a non-Latin cost
 
