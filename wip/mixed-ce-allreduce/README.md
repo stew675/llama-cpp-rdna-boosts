@@ -1034,7 +1034,7 @@ couplings have to be checked in the same change rather than "later":
 
 ## 13. Resume state
 
-### 13.0 THE HANDOFF (2026-12-09): start at §14 S1
+### 13.0 THE HANDOFF (2026-12-09): **superseded -- start at §13.2**
 
 **The next action, and it is the only one:** S5, the gates (§14.2 closed S2 and S3).  The staged arms 8/9 (§7.9) plus
 a **new arm for the fallback** -- module present -> module, module absent -> `mixedce`, `GGML_CUDA_AR_MIXED_CE=0` ->
@@ -1054,6 +1054,59 @@ the coherence set.  Read §14.2's five defects first: each of them reported succ
 | staged, not applied | `gate-arch-variants-arms.patch` (the gate's arms 8/9, tested positive and negative) and `DIAGNOSTIC-46-REWRITE.md` (the `DIAGNOSTIC.md` §46 replacement).  Both land with the block |
 | the module (S1-S3 DONE, §14.1/§14.2) | in the TREE: `ggml/src/ggml-hip/multi-ar.cu` (the ABI, the module's own host helpers, its allocator) and `ggml/src/ggml-cuda/allreduce-module.h`; the current diff is **`step1g-multi-ar-module.diff`**.  `ar-module/build-ar-module.sh` and `ar-module/support.cu` are the S1 SPIKE that measured the size and the byte identity -- superseded by the CMake target, kept as the record; `probe/arbytes.cpp` is the byte-identity probe |
 | do not repeat | re-opening §2-§3; re-deriving the graph-dispatch attribution (§7.6 item 4 carries the correction); moving the exchange onto its own stream (69 -> 35) |
+
+### 13.2 THE HANDOFF (2026-12-09, after S3): start at §14 S5, the gates
+
+**The state, and it is verified.**  Sections §14.1 and §14.2 are what was built and what it measured; this section is
+where everything lives and what to do next.
+
+| the thing | where it is |
+|---|---|
+| the campaign repo | branch **`campaign/mixed-ce-allreduce`**, at `8f634a46`, pushed.  `main` is pristine at the released r462 tip `1af72de3` -- never commit to it, never move it |
+| the campaign tree | **`/home/stew675/llama-r462`** -- the r462 tip `721dd1680` (tree `43b0d261`) with the campaign diff **uncommitted in the working tree**.  The current diff is `step1g-multi-ar-module.diff` beside this file; `git add -N` the two new files before `git diff HEAD`, or they are missing from it |
+| the files the campaign adds | `ggml/src/ggml-hip/multi-ar.cu` (the module) and `ggml/src/ggml-cuda/allreduce-module.h` (the ABI) -- both UNTRACKED in the tree, which is why a plain `git diff` does not show them |
+| the builds | `build-dl` (gfx1201, the DL shape), `build-gfx1036` (the iGPU variant library), and `build-multi-ar` (the module, `MODULE_ARCHS=gfx1201;gfx1036`).  All three are current and installed into `build-dl/bin`, including **`libggml-multi-ar.so` (225 KB)** |
+| the model | **`/llm/models/Qwen3.5/9B/Q8_0/Qwen3.5-9B-Q8_0.gguf`**.  9B oracle text `7972f0185e01` (default == module-forced).  The 27B is for numbers of record only |
+| `~/llama.cpp` | at the r461 tip, **not used for development**.  Ask before moving it |
+| the numbers of record | 2 x R9700 / 9B / `-p 512 -n 64`: delivery **89.96** tg64 / 6203 pp512, module-forced **89.64** / 6223.  Mixed pair (0,3): `mixedce` 121.90 / 7.80, module 121.05 / 7.99.  3-device mixed (0,1,3): `mixedce` 176.18 / 10.16, module 174.64 / 11.14 |
+| the staged docs | `DIAGNOSTIC-46-REWRITE.md` (now documents both transports and `GGML_CUDA_AR_MODULE`) and `gate-arch-variants-arms.patch`.  Both land with the block |
+
+**The one build command that must never be shortcut** (it now rebuilds the module too, and prints its arches):
+
+```bash
+LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/probe/install-variants.sh --build
+```
+
+**The next action: S5, the gates.**  Nothing has run yet.  In this order, and record each PASS with
+`scripts/gate-evidence.sh record --tree <tree> --gate <name>`:
+
+1. `scripts/validate-set.sh` is **not** owed (no patch artefact changed).  `scripts/check-shlib-symbols.sh --dir
+   /home/stew675/llama-r462/build-dl/bin` is **green already** on this build (34 libraries, the module among them);
+   re-run it after any rebuild, and run it once more on a `-DGGML_HIP_RCCL=OFF` build, because the module is a new
+   shared library and `GGML_USE_NCCL` is defined for the whole HIP target.
+2. **The coherence set** (text): 2- and 3-device homogeneous, default against `GGML_CUDA_AR_MODULE=force`, one hash
+   per arm -- 2 devices `7972f0185e01` today, and no `-lv` on a text arm.
+3. **`scripts/gate-prefill-logits.sh`** on the default path and `--ab "GGML_CUDA_AR_MODULE=force"` against it, with
+   `--ppl /home/stew675/llama-r462/build-dl/bin/llama-perplexity` (the script defaults to `build-rocm`, a build this
+   campaign never makes).  The module's bf16 wire must sit in the shipped class.
+4. **`scripts/gate-host-pool.sh`**, and the `-sm tensor` arms of `scripts/gate-prefill-logits.sh`, because the
+   campaign changed `ggml-cuda.cu`'s comm domain selection.
+5. **`scripts/gate-arch-variants.sh`** with the staged step-4 arms (§7.9) on this build, positive and negative, plus a
+   new arm for the fallback: module present -> `transport=multi-ar`, module renamed away -> `transport=mixedce`,
+   `GGML_CUDA_AR_MIXED_CE=0` -> no comm domain at all (the non-vacuity control).
+6. **One image build of the module**: `scripts/build-containers.sh --arch gfx1201` (no `--push`) proves the `.devops`
+   step, which has never run.  It is delivery-level: it owes the `CONTAINERS.md` note, the `WORKLOG.md` entry and the
+   arch gate row **at promotion**, not on this branch.
+
+**What is deliberately not done.**  S4 (the cross-collective overlap) is not needed -- no gap remains.  S6 (the block
+cut) is the maintainer's decision and has not been asked for.  The reporter's balanced 3-device box is still
+unmeasured, so the campaign still cannot be reported as a fix for #453 (§13.1 item 1).
+
+**Do not repeat.**  Re-deriving the four eliminated candidates (§0); re-opening §2-§3; moving the exchange onto its own
+stream (69 -> 35); a bare `-shared` link for the module (it passes with four unresolved helpers and binds them to
+whatever library is loaded); naming it `libggml-hip-*` (the loader opens it on every start); a `hipFree` in the
+module's allocator (a device synchronise: -39 % prefill); a module launch without `visibility("hidden")` on its own
+helpers (the hosting library interposes them: `invalid resource handle`).
 
 ### 13.1 Resume state (2026-12-09, end of the step-1c session)
 
