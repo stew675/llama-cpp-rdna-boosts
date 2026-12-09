@@ -1,13 +1,70 @@
-# wip/mixed-ce-allreduce — a mixed-architecture `-sm tensor` split served by a new `mixedce` all-reduce (`TODO` #456, OPEN)
+# wip/mixed-ce-allreduce — a `-sm tensor` split that crosses architectures, served by a cross-architecture collective module (`TODO` #456, OPEN)
 
-**Status (2026-12-08, end of the step-1b session).** Implemented as a **working-tree diff in `~/llama.cpp`**;
-**nothing in `patches/`, nothing applied to the fork, no block cut**.  This file is the whole handover: a fresh session
-should be able to start at §9 without reading the issue thread.  `TODO` **#456** is the handle.  The design
-conversation, the RCCL evidence and the rejected alternatives are §2-§3.
+**Read in this order: §0 (the decision and why), §14 (the design and the step order), §13.0 (the handoff, and where
+everything lives).**  Everything else is the record behind them.
+
+**Status.** REFRAMED 2026-12-09: the plan of record is §14, a module that holds only the collective's kernels for every
+architecture, with `mixedce`'s per-rank exchange kept as the **fallback** transport.  The work is a **working-tree diff
+in `/home/stew675/llama-r462`** (see §13.0); **nothing in `patches/`, nothing applied to the fork, no block cut**.
+`TODO` **#456** is the handle; GitHub issue #453 is the report.  The defect, the RCCL evidence and the rejected
+alternatives are §1-§3, and they are unchanged by the reframe.
 
 **How new text in this file is written (maintainer's request, 2026-12-09).** Use Simplified Technical English: short
 sentences, one fact or one instruction per sentence, active voice, plain words, no metaphors, no nicknames. Define a
 term the first time you use it. Older text in this file does not follow this rule yet.
+
+## 0. THE DECISION (2026-12-09, the maintainer's ruling): the answer is a cross-architecture COLLECTIVE module
+
+**Read this first. §4 below is SUPERSEDED.**  The campaign's design of record is §14.  Everything in §1-§3 and
+§5-§13 stays valid: the defect, the rejected alternatives, the measurements, the defect scoreboard, the verify hook,
+the gate arms and the r462 re-base.  What changed is the *transport*: a per-rank exchange over the public backend API
+cannot match the delivery's decode rate, and a campaign whose result is slower than a hand-built fat library will not
+be used.
+
+**The measurement that forced it.**  On two R9700s, 9B Q8_0, same build, `llama-bench -p 512 -n 64`:
+
+| arm | tg64 | note |
+|---|---|---|
+| delivery default (the CE chain: the internal fused pipeline at decode) | **89.5** | one fused kernel per rank per collective |
+| `mixedce` (per-rank graph + peer DMA, after every fix in this file) | **69.4** | three dependent steps per collective |
+
+`mixedce` is **-23 % at decode**, and prefill is at parity (-1.3 %).  Four candidates were measured and eliminated:
+r454's caller bracket (**was** 25 % and is fixed, §7.11), the public-API graph dispatch (**0 %** — 68.58 native
+against 68.39 graph on the same cards), the bf16 staging kernel (**0 %** — the fp32 wire reads 69.61), and moving the
+copy to its own stream (**much worse** — 69 becomes 35).  What is left is structural: the internal pipeline overlaps
+the next collective's copies with this one's add (a chunked, event-pooled, double-buffered pipeline), and a
+three-step sequence with a barrier per collective cannot.
+
+**Why the internal pipeline cannot simply be armed for a mixed set.**  It does
+`static_cast<ggml_backend_cuda_context *>(backends[i]->context)` and launches **its own** `add_kernel` on every rank.
+One per-arch library holds one instruction set, so on a foreign rank that launch is `invalid kernel file` — the r401
+trap.  A fat library works across architectures for one reason: both instruction sets are in one module.  The per-arch
+split gave that up deliberately, to link at all (the 2 GiB TLS ceiling, `INVARIANTS.md` r401).
+
+**The design of record, in one paragraph.**  Build **a cross-architecture module that holds ONLY the collective's
+kernels** — the all-reduce pipeline and its add/convert kernels, for every architecture in `ROCM_DOCKER_ARCH`, a few
+hundred kilobytes per arch instead of ~351 MB.  It is not a backend and the loader never sees it as one: the comm
+layer `dlopen`s it privately, and only when a mixed split is created.  A homogeneous split keeps using its own
+library's copy, so every shipped rate is untouched.  `mixedce` keeps its rank table, its comm-owned streams, its
+event ordering, its wire, its census, its latch and its kill switch; the three per-rank call sites (`stage_rank`,
+`add_chunk`, `convert_rank`) stop dispatching a graph through a foreign backend and **launch a kernel from this
+module** on that rank's device instead.  That is the same single-kernel-per-rank structure the fat library has, which
+is why it closes the decode gap by construction rather than by tuning.
+
+**The novelty, stated as a property rather than a claim.**  The library split exists to make one module per
+architecture linkable.  The bounded module keeps the split everywhere it matters and crosses it for exactly one
+thing — the collective — so a split that spans architectures stops needing either RCCL or a per-user source build.
+That property, not the all-reduce algorithm, is what this campaign is for.
+
+**What `mixedce` becomes.**  It stays, and it is load-bearing: it is the **fallback** when the module is absent or its
+ABI does not match (a build without it, a third-party image, a hand-built tree), and it is what makes the non-fat case
+work at all.  Its per-rank-DMA form is also the correct answer for a split whose foreign rank cannot be reached any
+other way.  The latch, the census and the kill switch all keep their meaning; the census gains one field naming which
+transport served the call.
+
+**Why not "accept the gap".**  The maintainer's ruling: the reporter's fundamental problem IS decode, so a mixed path
+that is 23 % slower than a hand-built fat library leaves the standing recommendation as "compile your own fat library",
+which is what this campaign exists to remove.
 
 **Step 0 is DONE** (§7.4). **Step 1 is DONE** (§7.5): the arm is correct on its oracle shape. **Step 1b (the
 asynchronous exchange) is DONE** (§7.6): the arm-9 shape read **25.29 t/s** tg256 against step 1's 12.51 (**2.02x**)
@@ -107,7 +164,7 @@ the crossing.
 | **pair libraries** (one library holding two arches, e.g. `libggml-hip-gfx1030-gfx1100.so`) | **Not the fix; keep it as the fallback if `mixedce` cannot be made useful.** It is feasible and cheap in image terms (757 MB at two arches against ~790 MB for the two singles, and the link ceiling is 4-5 arches per `INVARIANTS.md` r401 — a *pair* was never the problem), the loader already selects by filename tokens (`ggml-backend-reg.cpp:644`), and it would need only a covering-set preference. But it is a packaging fan-out that leaves the mixed *code* path unexercised, and it does not fix the class, only the pairs we choose to publish. **It is, however, the workaround we gave the reporter** (a source build with `AMDGPU_TARGETS="gfx1030;gfx1100"`, issue #453 comment of 2026-12-08) — see §8. |
 | **a DMA transport for the butterfly** | **Rejected as the target.** Smaller (one branch in the copy hook) and bit-neutral (same summation order, so the same text), but it keeps the butterfly's traffic: for `n` ranks it moves a fold-in, `log2` rounds of full-size copies and a copy-back to the excess ranks, against `mixedce`'s `2(n-1)/n`. A cheap step whose shape is then thrown away is the same work twice. The butterfly stays as the **fallback** arm. |
 
-## 4. The design
+## 4. The design (**SUPERSEDED 2026-12-09 — see §0 and §14**; kept because §5-§13 refer to it)
 
 **Selection and lifecycle.** `mixedce` is installed as `try_allreduce` by `ggml_backend_cuda_comm_init` when
 `mixed_ranks` is set — i.e. by circumstance, not by an env value. `GGML_CUDA_ALLREDUCE` keeps its meaning for
@@ -479,6 +536,11 @@ The detail of each item follows. Items 1-5 have their own paragraphs; item 6 is 
    size on this box is *not* 36. **Measured (§7.7, step 1c item b): the copy engine itself reaches 30.18 t/s at
    decode size when `ggml_backend_cuda_comm_is_small()` is forced false**, so that is the reference, and `mixedce`'s
    25.2 is **84 %** of it. The prefill side has the same property and both are DMA arms there.
+   **Correction (2026-12-09): the attribution above to the graph dispatch is WRONG.**  Measured on the same two cards
+   with the graph path forced on every rank: 68.58 native against 68.39 graph, i.e. **0 %**.  The gap these rates show
+   against the delivery's chain is the *structure* — three dependent steps against one fused kernel — plus the caller's
+   bracket, which was 25 % and is fixed in §7.11.  §14 S3 is where the structure is addressed; do not re-derive the
+   graph attribution.
 5. **The 3+ rank form is BROKEN and now declines.** The general reduce-scatter + all-gather path fails the verify hook
    on this box: a 3-rank exchange reads **3414 of 10240 elements differing between ranks** (they must be identical) and
    a 30x worst relative error. An earlier reading of that shape (tg 3.60 against the butterfly's 3.44) was therefore
@@ -839,10 +901,13 @@ Keep the 27B for the numbers of record; use the 9B for every iteration.
 
 ## 9. The first session's steps
 
-**Status 2026-12-09: step 0 DONE (§7.4), step 1 DONE (§7.5), step 1b DONE (§7.6), step 1c DONE (§7.7), step 2 DONE
-(§7.8), step 3's text STAGED (§7.10), step 4's gate arms STAGED (§7.9), re-based onto r462 (§7.10) with the decode
-cost fixed (§7.11), step 5 OPEN. The campaign now lives on the delivery repo's `campaign/mixed-ce-allreduce` branch;
-`main` stays at the released tip.** `GGML_CUDA_AR_MIXED_CE` (kill switch, default ON) and
+**Status 2026-12-09: REFRAMED (§0).**  The plan of record is now **§14: a cross-architecture module that holds only
+the collective's kernels**, launched per rank by the comm layer.  `mixedce`'s per-rank-DMA exchange becomes the
+fallback transport.  Reasons, with the numbers: §0.  Work already DONE and reused unchanged: step 0 (§7.4), step 1
+(§7.5), step 1b (§7.6), step 1c (§7.7), the verify hook (§7.7), step 2 (§7.8), the gate arms (§7.9, staged), the
+`DIAGNOSTIC.md` §46 text (§7.10, staged), the r462 re-base (§7.10), and the decode-cost fix (§7.11).  NOT started:
+the module (S1 of §14).  The campaign lives on the delivery repo's `campaign/mixed-ce-allreduce` branch; `main` stays
+at the released tip. `GGML_CUDA_AR_MIXED_CE` (kill switch, default ON) and
 `GGML_CUDA_AR_MIXED_CE_VERIFY` (test hook) exist in the code and are **not yet in `DIAGNOSTIC.md`** — owed with step
 3, together with §46 and these three edits: `GGML_CUDA_AR_COMM_STREAM` now forces **mixedce** on a
 single-architecture split (its old meaning, r454's RCCL mechanics, is gone); `GGML_CUDA_AR_MIXED_ALL_SIZES` is
@@ -958,7 +1023,24 @@ couplings have to be checked in the same change rather than "later":
   build's `bin/` for both RCCL configurations. A Dockerfile or `.devops/` change is a delivery-level edit: it owes
   `WORKLOG.md` + `CONTAINERS.md` and, per `AGENTS.md`, the arch-list gate row — never a silent follow-up.
 
-## 13. Resume state (2026-12-09, end of the step-1c session)
+## 13. Resume state
+
+### 13.0 THE HANDOFF (2026-12-09): start at §14 S1
+
+**The next action, and it is the only one:** build the AR-only module for all 11 image arches and read its size and its
+link result (§14 S1).  Nothing else is owed before it, and it decides the design.
+
+| the thing | where it is |
+|---|---|
+| the campaign | delivery repo branch **`campaign/mixed-ce-allreduce`** (pushed).  `main` is pristine at the released tip `1af72de3` (r462) |
+| the campaign tree | **`/home/stew675/llama-r462`** — a clone checked out at the r462 tip `721dd1680` (tree `43b0d26`) with `step1f-r462-rebase-bracket.diff` applied and built.  Build both views with `LLAMA=/home/stew675/llama-r462 wip/mixed-ce-allreduce/probe/install-variants.sh --build` |
+| `~/llama.cpp` | at the **r461** tip `7da160b70` with the old r461-based diff.  **Not touched by the re-base and not used for development any more**; ask the maintainer before moving it |
+| the development model | **`/llm/models/Qwen3.5/9B/Q8_0/Qwen3.5-9B-Q8_0.gguf`** (8.9 GiB).  27B arms take minutes each on the iGPU pair and give the comm a ~7 % share; the 9B runs in seconds and its collective is visible.  Keep the 27B for numbers of record.  9B oracle text: `7972f0185e01` (default == `mixedce`) |
+| the numbers to beat | two R9700s, 9B: internal fused pipeline **89.5** tg64, `mixedce` **69.4** (§0).  Parity is within 5 % of 89.5 |
+| staged, not applied | `gate-arch-variants-arms.patch` (the gate's arms 8/9, tested positive and negative) and `DIAGNOSTIC-46-REWRITE.md` (the `DIAGNOSTIC.md` §46 replacement).  Both land with the block |
+| do not repeat | re-opening §2-§3; re-deriving the graph-dispatch attribution (§7.6 item 4 carries the correction); moving the exchange onto its own stream (69 -> 35) |
+
+### 13.1 Resume state (2026-12-09, end of the step-1c session)
 
 **What exists, and where.**
 
@@ -1046,3 +1128,57 @@ this build (positive and negative), and `scripts/check-shlib-symbols.sh` on **bo
 builds — the RCCL-off build matters more after the re-base, because the campaign deletes the probe r462 has just
 guarded. Record each PASS with `scripts/gate-evidence.sh record --tree <tree> --gate <name>`. Use the **9B** for the
 iteration runs (§7.11).
+
+## 14. The path of record (2026-12-09): the cross-architecture collective module
+
+**The one-line goal.**  A `-sm tensor` split that spans per-arch libraries runs its collectives through ONE module
+that holds the collective's kernels for every architecture, so decode matches a fat library and no consumer needs a
+source build.
+
+**What is reused, unchanged.**  Everything measured and built so far: the rank table and the resolved runtime ordinals,
+the comm-owned streams, the event ordering (`stamp`/`wait_kern`/`mark_xfer`/`wait_xfer`, and the two ordering edges
+step 1c added), the wire and its fp32 control, the verify hook, the census, the latch, the kill switch, the fp32-wire
+KLD result (§7.8), the staged gate arms (§7.9), and the r462 re-base (§7.10).  The per-rank-DMA exchange becomes the
+**fallback transport**, not the answer.
+
+**What is new, in four parts.**
+
+1. **The module.**  A CMake target that compiles the collective's source list for every architecture in
+   `ROCM_DOCKER_ARCH` — working name `libggml-hip-ar.so`.  It contains the pipeline (`ggml_cuda_ar_*`), the combined
+   load-convert-add kernel and the chunked copy, and nothing else.  It exports a small versioned C ABI and owns no
+   ggml interface.  It is **NOT** named `libggml-hip-<arch>.so`, because the loader would open it as a backend
+   variant (r401's rule is that a library must never be opened and closed, and a variant must be opened only when the
+   arch probe asks for it).
+2. **The ABI and its use.**  `comm_init` `dlopen`s the module **only when it is about to create a mixed comm domain**,
+   checks a version word, and latches to the per-rank-DMA transport on any mismatch or absence.  The ABI carries: an
+   opaque handle, the rank list with each rank's device ordinal, an `allreduce(handle, ptrs, ne, type)` call, and a
+   free.  The module allocates its own staging and owns its own streams; the comm orders it with the public event
+   interface it already uses.
+3. **The three call sites.**  `stage_rank`, `add_chunk` and `convert_rank` gain a "module launch" branch ahead of the
+   graph branch.  The graph branch stays for the fallback transport, so no path is lost.
+4. **The overlap, only if it is still needed.**  The internal pipeline's remaining edge is cross-collective overlap
+   (chunked copy, an event slot per collective, a single-buffered temporary that waits on the previous add).  Do not
+   build it speculatively: measure after part 3 and add it only if the gap is still there.
+
+**Step order, and the exit criterion for each.**
+
+| step | what | exit criterion |
+|---|---|---|
+| **S1** | **the spike, and nothing else**: build the AR-only module for all 11 image arches and read its size and its link result.  Also compile one arch's AR kernel both ways (module and per-arch library) and compare the outputs, the way `probe/convcheck.cpp` compared `CPY` against `to_bf16` | the module **links** at 11 arches and its size is recorded.  This is the decision gate: a few hundred KB per arch is expected, so a result in the tens of MB is still fine, and a result near the 2 GiB ceiling kills the design before any plumbing |
+| **S2** | the ABI, the CMake target, the `dlopen` glue with its latch, and the `.devops` copy of the module into `/app/lib` | a mixed split runs with the module present and **falls back cleanly** with it absent (both arms decode, the census names the transport).  A `.devops` change is delivery-level: it owes `WORKLOG.md`, `CONTAINERS.md` and the arch gate row |
+| **S3** | the three call sites become module launches | **decode at parity**: on two R9700s with the 9B, the module-forced arm reads **within 5 % of the internal fused pipeline** (89.5 today, against `mixedce`'s 69.4).  Prefill must not regress, and the text must not move |
+| **S4** | the overlap, if S3 leaves a gap | the same criterion, and the census must still prove the arm ran |
+| **S5** | the gates | the staged arms 8/9 (§7.9) plus a **new arm for the fallback**: module absent → `mixedce` → butterfly, each graded non-vacuously; `check-shlib-symbols.sh` on both `-DGGML_HIP_RCCL=ON` and `-OFF`; `gate-prefill-logits.sh` with `--device 0,1,2 --sm tensor`; `gate-host-pool.sh`; the coherence set.  Record each PASS with `scripts/gate-evidence.sh record` |
+| **S6** | the block cut | block `0016` plus the image change, per the recorded decisions (§11) |
+
+**The closing condition, restated with decode in it.**  A mixed split on two architectures runs through the module at
+**decode parity with a fat library** and prefill parity; the wire's KLD sits in the shipped class against its fp32
+arm; the text holds over N repeats on the homogeneous oracle and the mixed pair carries its census; the module's
+absence falls back to `mixedce` and `GGML_CUDA_AR_MIXED_CE=0` to the butterfly, both non-vacuously; the homogeneous
+anchors and the coherence set are unmoved; and `gate-arch-variants.sh` is negative-tested on the pre-change behaviour.
+
+**The three things that could still sink it, named now.**  (a) The module might not link at 11 arches — S1 answers
+that first, which is why it is first.  (b) A kernel from a module that is not the rank's own backend might not be
+bindable on that device; the r401 `invalid device function` class is what to watch, and the test is a launch, not a
+link.  (c) The delivery's loader rule must not be weakened: if the module ever gets registered as a variant, r401's
+defect returns.  None of the three is likely, and all three are cheap to test before the glue is written.
