@@ -266,12 +266,12 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 > the RDNA2/`gfx1150` caveats and the off-host build: [`CONTAINERS.md`](CONTAINERS.md).
 >
 > **KV-cache quantisation:** a **source build** compiles native flash-attention K/V pairs for `f16`, `bf16`,
-> `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl` and `f8_e4m3`, so any `-ctk`/`-ctv` you pick is read
-> natively.  The **images** ship five of them (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`) for their own size
+> `q8_0`, `q5_1`, `q4_0`, `iq4_nl` and `f8_e4m3` (seven; `q4_1` and `q5_0` were retired at r443), so every
+> KV cache type a consumer has a reason to pick is read natively.  The **images** ship five of them (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`) for their own size
 > budget: a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` cache in an image still works but stages through f16 -- correctness
 > unaffected, decode slower at depth (measured -22 % with a q4_0 27B cache at d98304) -- so in an image use
 > `-ctk q8_0 -ctv q8_0` (or `q5_1`) for a long context:
-> [the pair sets](CONTAINERS.md#flash-attention-kv-cache-quantisation-nine-pairs-from-source-five-in-the-image).
+> [the pair sets](CONTAINERS.md#flash-attention-kv-cache-quantisation-seven-pairs-from-source-five-in-the-image).
 >
 > **Put `ccache` on PATH and pass the launchers** (`-DCMAKE_HIP_COMPILER_LAUNCHER=ccache`, the `C` and
 > `CXX` equivalents): the FA template instances are the build's critical path, so an unchanged rebuild drops

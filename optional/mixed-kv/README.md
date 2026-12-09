@@ -213,7 +213,8 @@ run on the cumulative build (`scripts/gate-optional-build.sh` gate 47, PASS at `
 
 ## The build configuration this artifact needs (READ THIS BEFORE RUNNING ITS GATE)
 
-With the **default** `GGML_CUDA_FA_QUANTS` (the nine diagonal pairs) the three mixed pairs are **not
+With the **default** `GGML_CUDA_FA_QUANTS` (the seven diagonal pairs since r433; nine from r404 to r432) the
+three mixed pairs are **not
 compiled**, and `0101` then correctly stages both operands to f16 — so the mixed arms of `gate-mixed-kv.sh` cannot
 be exercised and the gate can "pass" vacuously.  Build with the pairs added:
 

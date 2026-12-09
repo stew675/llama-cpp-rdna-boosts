@@ -129,7 +129,8 @@ t0="$(date '+%Y-%m-%d %H:%M:%S')"
 
 # ---- 0. the BUILD must be able to exercise the mixed pairs at all ------------
 #
-# With the default `GGML_CUDA_FA_QUANTS` (the nine diagonal pairs) the three mixed pairs are compiled OUT
+# With the default `GGML_CUDA_FA_QUANTS` (the seven diagonal pairs, r433; nine from r404 to r432) the three
+# mixed pairs are compiled OUT
 # (`-DGGML_CUDA_FA_Q8_0_Q4_0=0`), so 0101 refuses the pair (it is UNSUPPORTED, not staged) and NO arm of this
 # gate tests the feature -- a "PASS" there is vacuous and the width-purity arms fail.  Before that refusal the
 # f16-staging fallback ABORTED with `HSA_STATUS_ERROR_MEMORY_FAULT` in `dequantize_block<..., dequantize_q4_0>`

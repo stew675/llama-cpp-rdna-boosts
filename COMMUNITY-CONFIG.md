@@ -322,7 +322,7 @@ The list is the CMake option `GGML_CUDA_FA_QUANTS` (documented in `docs/build.md
 
 | set | pairs | who ships it |
 |---|---|---|
-| **nine** (the delivery's source default) | `f16`, `bf16`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, `f8_e4m3` | a build straight from the patch set, no flag needed |
+| **seven** (the delivery's source default since r433) | `f16`, `bf16`, `q8_0`, `q5_1`, `q4_0`, `iq4_nl`, `f8_e4m3` | a build straight from the patch set, no flag needed |
 | **five** (the image set) | `f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3` | the published containers (`CONTAINERS.md`), and any build that opts in |
 | `all` | every one of the 81 combinations | opt-in, a long build |
 
@@ -333,8 +333,8 @@ build wrapper):
 # the five-pair set: drop native support for q4_0, q4_1, q5_0, iq4_nl (what this project's images ship)
 -DGGML_CUDA_FA_QUANTS='q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3'
 
-# the nine-pair set: the delivery's source default, every legal KV cache type read natively
--DGGML_CUDA_FA_QUANTS='q4_0-q4_0;q4_1-q4_1;q5_0-q5_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3'
+# the seven-pair set: the delivery's source default, every KV cache type this tree has kernels for, read natively
+-DGGML_CUDA_FA_QUANTS='q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3'
 ```
 
 **Drop the small quants only if you do not use them.**  `q8_0` (`-ctk q8_0 -ctv q8_0`) is the usual
@@ -361,7 +361,7 @@ The f16 staging path needs scratch in the compute buffer, and that scratch is re
 measured on 1 GPU with Qwen3.5-4B Q8_0, `-c 65536`, `-ctk/-ctv q4_0`, the compute buffer reads **69.70 MiB** with
 `q4_0-q4_0` compiled and **342.40 MiB** without it (**+272.7 MiB**, and the run's peak VRAM 5.59 against 5.87 GiB).
 The compiled pair set itself adds nothing VRAM-resident: the extra instances live in the `.so`'s device bundle
-(401.9 MB at five pairs against 641.0 MB at nine) and are loaded on demand, so a 4B run at `-c 4096` reads the
+(401.9 MB at five pairs, 505.6 MB at the seven-pair default, 641.0 MB at the nine-pair set r404-r432 shipped) and are loaded on demand, so a 4B run at `-c 4096` reads the
 same peak VRAM within 12 KiB.
 
 **Check what a build actually compiled** before you trust a number, because a pair set is a `CMakeCache`

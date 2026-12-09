@@ -23,7 +23,7 @@
 #
 # WHAT IT CHECKS
 #   One pool-backed host-expert config (the issue's: Flash-Next, `-ncmoe` most of the trunk, `--load-mode mmap`,
-#   a `MOE_HOST_LIMIT_FRAC` low enough that the set does not fit), nine arms, same-seed greedy text:
+#   a `MOE_HOST_LIMIT_FRAC` low enough that the set does not fit), thirteen arms, same-seed greedy text:
 #     ref     the shipped default (buffered fills out of the model mapping)
 #     dio     --load-mode dio                    (the disk tier, available on Linux; r294: the load mode IS the
 #                                                 demand transport, and it builds a pool over the file-backed
