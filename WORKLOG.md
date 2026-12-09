@@ -112,6 +112,7 @@ and the basis of each closure is stated here rather than assumed:
   1.54 rather than 5.93.  It is recorded in the archived campaign's `README.md` and it is what closes the item, but it
   is a reported number: if the family switch is ever revisited, re-run it here (`gate-prefill-logits.sh --family-switch
   --ctx 8192 --chunks 10 --ab "GGML_CUDA_QSA3=0"` at the in-domain corpus) instead of citing it.
+
 `INVARIANTS.md` r462 carries the three rules: a non-NCCL build is part of what the set must compile, a kernel that
 re-implements a `#pragma clang fp contract(off)` region must carry the pragma, and an oracle for a pack kernel has to
 be handed the layout the model hands it.
