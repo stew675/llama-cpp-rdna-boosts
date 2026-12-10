@@ -35,6 +35,10 @@ worker-state defect and not the set: the directory was removed, and the r466 run
 `strict, tree 7532f6fa3f0a0d2bbd97a5ddb8e61a6665711e0e == release.json.tree` before the run was stopped to hand the
 box to the image build.
 
+**The PR #465 reply is posted** (`@zhq445078388`, comment 7575555798): what was verified here, that the Windows arms
+are their measurement and ours are the neutrality arms, the two wording corrections, the three code corrections, and
+where the credit sits.
+
 **The container images are run by the maintainer by hand on `radiance`** (`scripts/build-containers.sh --push
 --prune` for the tag, then `--verify-only` for the resolve check), which also covers the r465 line: its build pushed
 at 22:22 on 261209 and its own resolve check was still owed.
