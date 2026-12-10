@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.007 (r468) -- the release actions: the tag, the green workflows, the fork branch at `.tip`, and the worker's image build
+
+**Tagged `v18-8e821c729-r468`** (delivery commit `5d896025`, annotated tag pushed to
+`stew675/llama-cpp-rdna-boosts`) on the work of `261210.006`.  The tag-triggered workflows are **green**: *Release
+patch set* published `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json` and `SHA256SUMS`, and *Validate
+delivery set* passed on both the tag and the `main` push.  `scripts/validate-set.sh` was re-run on the committed tree
+immediately before the tag (applied tree `37daa4df82e82a6e88ddf27a108c2f495318e6ae`, 18 official + 1 temporary = 19
+default blocks, 2 optional).
+
+**The fork branch.**  `scripts/fork-refresh.sh --push --yes` re-cut `rdna-boosts` in `~/llama.cpp` from
+`release.json.base` with `apply-all.sh`: strict `git am`, **applied tree == `release.json.tree`** and **applied tip
+`ecd33010b` == `release.json.tip`** (the value `make-release.sh --tip` recorded after the re-cut -- the working
+chain's `7e38156e3` has the same tree and is never the recorded tip), then `--force-with-lease` (lease read
+`a14bc41d8`, i.e. r467) to `git@github.com:stew675/llama.cpp.git` only.  Freshness checked on the ref:
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`ecd33010b0f632a2f0671e070ba672977e12219e`.
+
+**The images** are the worker's (`radiance`, `scripts/container-watch.sh` from cron every 10 min).  It saw the tag at
+its 07:20 run and started `build-containers.sh --push --prune` for the 10.2 line (log
+`~/.cache/rdna-containers/build-v18-8e821c729-r468.log`).  **The acceptance test is
+`scripts/build-containers.sh --verify-only`**: on r467 it FAILS on module coverage (the published module carries
+`gfx1030` while the image serves eleven, with all six tags resolving), so this release's images pass only if the
+`/app/full` exclusion and the three-stage guard did their job on the artefact a consumer pulls.
+
 ## 261210.006 (r468) -- the collective module's all-reduce was the SLOW path at 3+ ranks, and the r467 image shipped a one-architecture module under six perfectly resolving tags
 
 **Two defects, both found by grading the artefact instead of the intention.**  (a) The module served
