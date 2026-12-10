@@ -162,6 +162,43 @@ the order that could not run at all → **5828.16**, and the mixed pair 5783 / 5
 3-rank shape is untouched by construction, so its measurement still stands; what is NOT owed any more is a `soar`
 re-run to decide the 2-card half, because the 2-card half is now measured and the rule no longer reaches it.
 
+## 261210.005 (r467) -- the release actions: the tag, the workflows, the fork branch, the issue closed, and the worker's image build
+
+**Tagged `v18-8e821c729-r467`** (delivery commit `102718e4`, annotated tag `a4c42bfe`, both pushed to
+`stew675/llama-cpp-rdna-boosts`) on the work of `261210.001`-`261210.004`.  The tag-triggered workflows are
+**green**: *Release patch set* published the assets and *Validate delivery set* passed, and the push's own
+validation run passed too.  `scripts/validate-set.sh` was re-run on the committed tree immediately before the tag
+(applied tree `89909179ff80f01c9509f69c86708e59d9941299`, 18 official + 1 temporary = 19 default blocks, 2
+optional).
+
+**The fork branch.**  `scripts/fork-refresh.sh --push --yes` re-cut `rdna-boosts` in `~/llama.cpp` from
+`release.json.base` with `apply-all.sh`: strict `git am`, **applied tree == `release.json.tree`** and **applied tip
+`a14bc41d8` == `release.json.tip`**, then `--force-with-lease` (lease read `aa43975e4`, i.e. r466) to
+`git@github.com:stew675/llama.cpp.git` only.  Freshness checked the honest way, on the ref:
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `a14bc41d8cdad1506fe9514654e7f76a1bfa9d95`.
+The branch still looks old in the GitHub UI because the committer date is stamped from the author date and the repo's
+default branch is `master`; that is the reproducibility contract, not a stale branch.
+
+**The issue.**  `#453` got a detailed follow-up comment (what was wrong, what shipped, the parity and coherence
+results, how to use it: clone the fork branch or `apply-all.sh`, build shape B from one `ARCHES` line, check the
+module with `nm -D` and `llvm-objdump --offloading`, read `transport=` at `-lv 4`, and `GGML_CUDA_AR_MODULE=0` as the
+older-image workaround) and was **closed as completed**, with the explicit request that anything new go in a fresh
+ticket rather than extending a closed one.
+
+**The images are the worker's, and they were started, not finished.**  `radiance`'s watcher noticed the tag at
+2026-12-10T01:50 and began `build-containers.sh --push --prune` for it (attempt 1/3); `--verify-only` on this box at
+that moment correctly reported **2 missing r467 tags and 4/6 present with the moving tags still carrying the previous
+release** (`full-rocm-10.2`, `rocm-10.2` and `latest` all at `sha256:a855a61b`), which is the "a push's exit status
+is not proof" rule working as intended.  The verification to run when the worker reports: `scripts/build-containers.sh
+--verify-only`, then the module's coverage out of the published image
+(`podman run --rm --entrypoint llvm-objdump IMAGE --offloading /app/lib/libggml-multi-ar.so | grep -oE 'gfx[0-9a-z]+' | sort -u`
+must equal `ROCM_DOCKER_ARCH`), because a one-architecture module is the defect r463 shipped and the new guard RUN in
+`.devops/rdna-rocm.Dockerfile` is what makes the build fail instead of shipping it.
+
+**One docs-only commit followed the tag** (`3df4e0f8`, the `ARCHES` example in `BUILDING.md` corrected to
+`gfx1201 gfx1100`), pushed straight to `main` by the maintainer.  It touches no patch artifact and no
+`release.json`, so the tagged tree and the delivered set are unchanged; the tag stays on `102718e4`.
+
 ## 261210.004 (r467) -- the image guard `CONTAINERS.md` described did not exist, and a `cmake --build build-dl` silently replaces the module
 
 **Two traps, both in the "grade the artifact a user runs" class.**  (a) `CONTAINERS.md` documented an image guard
