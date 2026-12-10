@@ -176,6 +176,14 @@ order of the probe was measured and **is not shipped**. On this fleet it costs t
 prefill 57 %: pp2048 2487 against 5783. A one-library build reads the same rate in either order
 (`INVARIANTS.md` r467).
 
+**Comparing two build shapes? Pin `-dev` by name in BOTH, and read the partition per device NAME.** A buffer-size
+pair quoted as sizes alone is satisfied by two different placements: with no `-dev`, the two-library loader lists
+`ROCm1` first and `-sm layer`'s head half lands on the other card than it does in a one-library build (18146.51 MiB
+on `ROCm1` against `ROCm0`, same two numbers). Use `-dev ROCm0,ROCm1` in `llama-cli` and `-dev ROCm0/ROCm1` in
+`llama-bench` (the slash form is ONE run over both devices; a comma is one run per device) on both sides, then
+compare `load_tensors: ... model buffer size`, the compute buffers and `sched_reserve`'s node/split/copy counts
+(`INVARIANTS.md` r467 rule 3, `WORKLOG.md` 261210.008).
+
 ### The module is built automatically
 
 `GGML_BACKEND_DL=ON` also builds the collective module. The build excludes the case where the C++ compiler is
@@ -266,6 +274,21 @@ defect of the delivery. On a system whose ROCm covers both of its devices, the s
 run by its census line, by its rate, and by the prefill-logit KLD (`scripts/gate-prefill-logits.sh`). Judge a
 homogeneous run by same-seed greedy text. That text is the coherence contract of the delivery.
 
+### A `-sm layer` rate is a property of the card's clock state, so pin it and quote it
+
+Measured on a gfx1201 + gfx1100 pair (`r468`): the same two builds read **0.879** of one library's tg128 in one
+clock state and **0.987** in another, and the two states are indistinguishable in sysfs -- both read
+`power_dpm_force_performance_level=manual` and `OD_SCLK 1: 3000Mhz`, while the APPLIED ceiling moved 3286 -> 1910
+-> 1624 MHz (the live `hwmon/freq1_input`) across three writes. Pinning the level
+(`power_dpm_force_performance_level=high`) closed the gap to 0.984 and the per-device kernels were the same code in
+every state (identical VGPR/SGPR/LDS/scratch/grid), so the gap was the clock and never the two libraries
+(`INVARIANTS.md` r467, `WORKLOG.md` 261210.008).
+
+So: put both cards in a known state before an arm (`scripts/tune-gpu.sh`), and **quote the state with the rate** --
+the level plus the live sclk, which `scripts/tune-gpu.sh --watch SEC` samples for you while the arm is running. A
+level change or an OD write does not necessarily restore the previous ceiling; a driver reload does. A rate quoted
+without its state is not comparable with another session's, even on the same box.
+
 **Switches** (`DIAGNOSTIC.md` section 46, `ENVIRONMENT.md`). `GGML_CUDA_AR_MODULE=0` disables the module.
 `GGML_CUDA_AR_MODULE=force` serves a homogeneous set through the module. `GGML_CUDA_AR_MIXED_CE=0` restores the
 butterfly. `GGML_CUDA_AR_MIXED_CE_WIRE=fp32` selects the fp32 wire. You do not need any of them to run the
@@ -277,6 +300,7 @@ delivery. Each one exists to test or to bisect.
 |---|---|
 | `README.md` | what the delivery is, and how to apply it |
 | `CONTAINERS.md` | the published images, their architecture list and their pair set |
+| `scripts/tune-gpu.sh` | one known DPM/OD state per discrete card, and `--watch` for the live sclk (`--help`) |
 | `INVARIANTS.md` r401 | why the per-architecture split exists, and the 2 GiB ceiling |
 | `INVARIANTS.md` r453-r467 | the mixed-split history: the RCCL ring, `mixedce`, the collective module |
 | `MANIFESTS.md` | the gates that a change owes |

@@ -3948,33 +3948,55 @@ against **5783** in the file-name order, on a one-library control that reads ~58
    assume position 0 is `ROCm0` on a two-library build.
 2. Do not "fix" the order to make the names ascend without measuring the host-expert arm: it is the arm that
    collapses, and it collapses by more than half.
-3. This is recorded, not resolved.  Which card should hold the head of a `-sm layer` split is a placement question,
+3. A partition is a **device-keyed** statement: "18146.51 / 16916.53 MiB" is satisfied by two different placements
+   when it is quoted as sizes alone, because position 0 is `ROCm1` in one shape and `ROCm0` in the other.  Pin the
+   order with `-dev <name>,<name>` (llama-cli) / `-dev <name>/<name>` (llama-bench, one run over both) in BOTH arms
+   before any ratio is quoted; `-ts` weights then index the same list on both sides (`r468`, `WORKLOG.md` 261210.008).
+4. This is recorded, not resolved.  Which card should hold the head of a `-sm layer` split is a placement question,
    and the answer is currently "whichever the library order gives".
 
 Record: `WORKLOG.md` 261210.002; `patches/README.md` block `0001`; `BUILDING.md` (*the arch probe*).
 
-## A mixed pair's `-sm layer` decode is 12 % behind one library, and its host-expert prefill at ~50 MiB/ms of transport is where to look next (`r467`, issue #453)
+## A mixed pair's `-sm layer` decode gap is the card's APPLIED clock state, not the two libraries (`r467`, resolved at `r468`, issue #453)
 
-**The fact.**  Qwen4-35B-A3B Q8_0 fully resident, `-sm layer -ts 1/1`, both cards pinned, interleaved: the two-library
-build reads **tg128 91.8 against one library's 104.4** (-12.1 %) and pp2048 4891 against 5068 (-3.5 %), with an
-IDENTICAL partition (18146.51 / 16916.53 MiB per device), an identical graph (4154 nodes, 3 splits, 4 sched copies),
-identical compute buffers and — measured on one device at a time — identical kernels (27B tg256 28.25 both builds on
-the R9700, 38.47/38.35 on the XTX).  The gap is **not** the rebase: the r463 tree plus this campaign's fixes reads
-91.4-92.2.  It survives `GGML_SCHED_PIPELINE=0`, `GGML_CUDA_DISABLE_GRAPHS=1` and `-fa off` (the ratio stays 0.87),
-so it is not one code path.  A kernel trace shows the same kernel COUNT per device (11037 / 9071) and zero overlap
-between the two devices in either build, so the devices are strictly serialised in both.
+**The fact, as it now stands.**  The gap is real and reproducible, and it is NOT the library boundary.  Qwen4-35B-A3B
+Q8_0, `-sm layer -ts 1/1`, both cards pinned, interleaved, `-dev` pinned in both arms: the two-library build reads
+**tg128 0.879-0.881 of one library's** (-12.0 %) and pp2048 0.954-0.959, with an identical, **device-keyed** partition
+(ROCm0 18146.51 MiB, ROCm1 16916.53 MiB, `CPU` 20752.42 MiB, compute 202.90 / 273.29 against 204.01 / 274.40), an
+identical graph (4154 nodes at tg, 3 splits, 4 sched copies) and the SAME code on each device -- 86 shared kernels
+with identical `VGPR_Count`/`SGPR_Count`/`LDS_Block_Size`/`Scratch_Size`/workgroup/grid, and identical kernel counts
+per device (11556 / 9477 over 64 decode tokens).  What is not identical is DURATION, and it is one device only: the
+R9700's kernel time reads 1.022x while the **XTX's reads 1.294x** (per-launch median 1.42, the compute-bound kernels
+slowest at up to 1.83x).  The reason is the clock: in the decode loop the XTX's live sclk reads **1487 MHz against
+3286 MHz** while its mclk is at maximum in both arms (1258 / 1249) and the R9700 barely moves.  Pinning the level
+(`power_dpm_force_performance_level=high`) collapses the gap to **0.984**; in the stock-ceiling state it reads
+0.987.  Idle time is the smaller half of the remainder: kernel time is +29.3 ms of the +87.5 ms wall delta per 64
+tokens.
+
+**The instrument that found it, and the one that cannot.**  The owed per-kernel DURATION comparison (not another
+end-to-end arm, not another kernel count) is what separates "the code" from "the card", and the amplifier is the
+*signature* check -- identical VGPR/LDS/scratch/grid means the same binary is running, so a uniform slowdown is a
+clock.  The readout that matters for the clock is the LIVE sclk (`hwmon freq1_input`), never
+`pp_od_clk_voltage`, which reported `OD_SCLK 1: 3000Mhz` in all three states observed here while the applied ceiling
+moved 3286 -> 1910 -> 1624 MHz.
 
 **Rules.**
-1. Do not credit a `-sm layer` number to the library boundary until the partition is compared: the device order moves
-   the head/tail assignment and can move the rate by 13 % on its own (the entry above).
-2. The instruments that did NOT find it are as useful as the ones that did: a scheduler graph dump, a per-device
-   kernel count, a switch sweep and a copy-path fix (batching `cpy_tensor_n` across libraries) all read clean, so the
-   next step is a per-kernel DURATION comparison inside the decode loop, not another end-to-end arm.
-3. Until then: a mixed pair is at parity on the TENSOR split (the shape the delivery is validated on) and quotes no
-   `-sm layer` claim beyond this measurement.
+1. Do not credit a `-sm layer` number to the library boundary until the partition is compared, and compare it **per
+device NAME**, with `-dev` pinned in BOTH arms: without `-dev` the two-library loader lists the XTX first and the
+18146.51 MiB half lands on a different card, which on its own can move the rate by 13 % (the entry above).
+2. A mixed `-sm layer` rate is a property of the card's clock STATE, so quote the state with it (level + live sclk,
+e.g. `tune-gpu.sh --watch`).  Three states that all read `performance_level=manual` and the same OD table differ by
+9 % on this arm, and a level/OD write does not necessarily restore the previous one -- a driver reload does.
+3. At a pinned level, and in the stock-ceiling state, a mixed pair's `-sm layer` decode is within 1.3-1.6 % of one
+library, and a mixed pair is at parity on the TENSOR split (the shape the delivery is validated on).  Do not quote
+the -12 % as a software regression: it is not one, and r463's tree reads it too.
+4. The instruments that did NOT find it are as useful as the ones that did: a scheduler graph dump, a per-device
+kernel count, a switch sweep and a copy-path fix (batching `cpy_tensor_n` across libraries) all read clean.  The
+next time a mixed arm moves, go to per-kernel duration + the live clock first.
 
-Record: `WORKLOG.md` 261210.002; `archive/work/mixed-split-boundary/README.md` §9.15 (whose `-sm layer` row this
-corrects).
+Record: `WORKLOG.md` 261210.002 (r467) and 261210.008 (the resolution);
+`archive/work/mixed-split-boundary/README.md` §9.15 (whose `-sm layer` row 261210.002 corrects);
+`scripts/tune-gpu.sh`, `BUILDING.md` (*Verify the build*).
 
 ## a 3+-rank split takes the COPY-ENGINE all-reduce, never the fused pipeline (`r468`, issue #453 / the module)
 

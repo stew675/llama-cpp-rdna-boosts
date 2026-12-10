@@ -16,6 +16,105 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.008 (`r468` tree, issue #453) -- the mixed pair's `-sm layer` decode gap is the XTX's APPLIED sclk ceiling, not the two libraries: the owed per-kernel DURATION instrument, run
+
+**The gap reproduces on the `r468` tree, exactly as `r467` recorded it, and it is not the libraries.**  Release
+`v18-8e821c729-r468` (delivery commit `5d896025`), re-cut here with `scripts/apply-all.sh` from `8e821c729`: tree
+`37daa4df82e82a6e88ddf27a108c2f495318e6ae`, tip `ecd33010b`, both as `release.json` records.  Shape B
+(`build-dl` gfx1201 + the executables, `build-gfx1100`, `build-multi-ar` for the union) plus the one-library control
+(`build-fat-dl`, `-DAMDGPU_TARGETS="gfx1201;gfx1100"`, `-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
+-DGGML_NATIVE=OFF`, never `GGML_NATIVE=1`), every build `-DGGML_HIP_RCCL=1` and the campaign's
+`GGML_HIP_NO_VMM=ON`.  Preflight green on all five points: `rocminfo` reads gfx1036/gfx1100/gfx1201 (the iGPU is
+the 1036: not tunable, not used, and pinned out), each card runs a 27B alone, `--list-devices` reads `arch probe:
+visible 'gfx1201 gfx1100' -> opening libggml-hip-gfx1100.so, libggml-hip-gfx1201.so` and then **ROCm1 (XTX)
+FIRST**, `sha256sum build-dl/bin/libggml-hip.so build-dl/bin/libggml-hip-gfx1201.so` agree (`4905fd85...`, the
+re-install trap checked rather than assumed), the module's `--offloading` reads `gfx1100 gfx1201`, and a `-sm
+tensor -ts 1/1` arm prints `transport=multi-ar (libggml-multi-ar.so, ABI 2)` and a 766-collective teardown.
+
+**The partition is a DEVICE-KEYED statement, and that is the first thing to compare.**  Both cards tuned (`manual`,
+R9700 -70 mV / 250 W, XTX -50 mV / the kernel-clamped 294 W).  With `-dev ROCm0,ROCm1` in BOTH builds (Qwen4-35B-A3B
+Q8_0, `-lzm off -ncmoe 0 -c 4096`) the `-sm layer -ts 1/1` placement is identical **by device name**: ROCm0 (R9700)
+18146.51 MiB, ROCm1 (XTX) 16916.53 MiB, `CPU` 20752.42 MiB, `CPU_Mapped` 515.31 MiB, compute buffers 202.90 (two
+libraries) / 204.01 (one library) and 273.29 / 274.40, graph `nodes = 4154` at tg (5684 at pp), `splits = 3`, 4
+sched copies, on both sides.  **Without `-dev` the two builds put the 18146.51 MiB half on DIFFERENT CARDS** -- the
+two-library loader lists the XTX first, so position 0 is `ROCm1`, and the r467 evidence line ("identical partition
+18146.51 / 16916.53") is satisfied by two different placements if it is read as sizes alone.  `-dev ROCm0,ROCm1`
+is what makes the arms comparable, and it is now part of the rule rather than an accident of the harness.
+
+**The rates, interleaved `T L L T`** (`llama-bench -sm layer -ts 1/1 -dev ROCm0/ROCm1 -ngl 99 -ncmoe 0 -lzm off
+-b 2048 -ub 2048 -fa auto -p 2048 -n 128 -r 3`):
+
+| arm | pp2048 | tg128 |
+|---|---|---|
+| T (two libraries) | 5121.84 | 87.06 |
+| L (one library) | 5338.96 | 98.84 |
+| L (one library) | 5352.06 | 98.95 |
+| T (two libraries) | 5103.90 | 86.95 |
+
+tg128 **0.879-0.881** (-12.0 %) and pp2048 **0.954-0.959**, i.e. the r467 gap to the point: "-12.1 % decode,
+-3.5 % prefill" reproduced as -12.0 % / -4.1..-4.6 %.  `-lv 4` on the same shape prints **no** `transport=`,
+`comm domain` or `multi-ar` line (0 matches), so a layer split still opens no collective at all and `r468`'s module
+change cannot be in this path.
+
+**Part 2, the instrument the record asked for: per-kernel DURATION.**  Four `rocprofv3 --kernel-trace` runs, same
+command, `-n 8` and `-n 72`, per build, so `n72 - n8` isolates 64 decode tokens exactly.  Kernel COUNTS are
+identical per device in both builds (11556 on the R9700, 9477 on the XTX), and so are the kernels: 86 shared names
+with **identical** `VGPR_Count` / `Accum_VGPR_Count` / `SGPR_Count` / `LDS_Block_Size` / `Scratch_Size` /
+`Workgroup_Size` and grid (the only difference is `__amd_rocclr_copyBuffer`'s address-dependent grid).  The
+durations are not identical:
+
+| device | T (two libraries) | L (one library) | T/L |
+|---|---|---|---|
+| ROCm0 R9700 gfx1201 | 131184 us | 128335 us | **1.022** |
+| ROCm1 XTX gfx1100 | 116292 us | 89902 us | **1.294** |
+
+So ONE device's kernels run 29 % longer while the other's are unchanged.  On the XTX the slowdown is broad (26
+shared kernels, per-launch `T/L` median 1.42, p10 1.08, p90 1.65, time-weighted 1.287) and the largest deltas are
+the compute-bound ones: `hc_mix_combine_rms_gamma_q8<true>` 7.78 against 4.27 us (x1.83), `topk_moe_cuda` 12.16
+against 8.50 (x1.43), `mul_mat_vec_q_ksplit<Q8_0>` 88.82 against 68.82 (x1.29, 405 launches); the bandwidth-bound
+`mul_mat_vec_q_moe<Q8_0,4>` moves least at x1.30 but carries the biggest absolute delta.  On the R9700 the same
+comparison is a per-launch median of **1.0009** (time-weighted 1.027): nothing moved there.
+
+**The third number, and the verdict: it is the CLOCKS.**  `hwmon freq1_input` (live sclk, 10 ms samples) through a
+400-token `--ignore-eos` decode loop, steady window:
+
+| | R9700 sclk | XTX sclk | R9700 mclk | XTX mclk |
+|---|---|---|---|---|
+| T (two libraries) | 1560-1624 | **1487** | 1258 | 1249 |
+| L (one library) | 1630-1639 | **3286** | 1258 | 1249 |
+
+The XTX is at roughly HALF the clock in the two-library build while its memory clock is at the maximum in both,
+and the R9700 barely moves -- which is the same shape as the per-kernel durations (one device slower, uniformly,
+compute-bound kernels slowest).  The confirming control is to pin the level: with the XTX at
+`power_dpm_force_performance_level=high`, the SAME two builds read tg128 **94.83 / 94.81 against 96.32 / 96.34 =
+0.984**, i.e. the gap collapses to 1.6 %.  Idle time is the remainder and not the cause: kernel time accounts for
++29.3 ms of the +87.5 ms wall delta per 64 tokens (~one third), the rest being the second device waiting on the
+slower one.
+
+**The trap this leaves: `manual` is not a state, it is a label.**  After the `high` control the level was restored
+to `manual`, and the gap did NOT come back (`tune-gpu.sh` re-run included): T 95.14 / 95.14 against L 96.35 / 96.47
+= **0.987**, with the XTX live sclk at 1910 (T) / 2553 (L).  Re-committing the OD table (`s 1 3000`, `s 0 500`,
+`c`) did not restore it either (T 90.1 t/s, XTX live 1624).  All three states read
+`performance_level=manual` and `OD_SCLK 1: 3000Mhz`; only the LIVE clock distinguishes them, and the applied
+ceiling moved 3286 -> 1910 -> 1624 MHz across three writes that changed nothing visible in sysfs.  So the r467
+-12 % is a property of the state the XTX was in, not of the two-library build: at a pinned level, and in the stock
+ceiling state, the two arms are within 1.3-1.6 %.  A driver reload is what restores the first state; this session
+did not reboot the box and does not claim the -12 % is re-runnable here until it does.
+
+**What this session excluded, so the next one does not repeat it.**  The kernels (same code object: counts,
+registers, LDS, scratch and grid all identical), the copy path (no cross-library copy kernel in any delta; the
+R9700's `__amd_rocclr_copyBuffer` is unchanged), the rebase (the `r468` module is never opened in a layer split --
+0 `transport=` lines), the collective (a layer split creates none), and `-ncmoe` (not used: `-ncmoe 0`, fully on
+the cards apart from the 20752 MiB CPU buffer this model always has).  Idle gaps are measured and secondary.
+
+**The follow-ups.**  `scripts/tune-gpu.sh` is now in the repo (published at the maintainer's decision, 2026-12-10;
+referred to from `README.md`) with `--status` and a new root-free `--watch SEC` that samples the live sclk, because
+that is the only readout of the applied ceiling; `BUILDING.md` gains the two rules (pin `-dev` by NAME in both
+arms, and quote a mixed `-sm layer` rate with its DPM state and live clock); `INVARIANTS.md`'s r467 entry is
+corrected in place.  Nothing here changes a patch, a block, a gate or an image, so `validate-set.sh` is not owed,
+no block decision arises, and `--check-module`/`--verify-only` are not owed either (no image is built).
+Record: `~/.cache/rdna-boosts/mixed-r468-layer/` (rate logs, four kernel traces, clock samples, `analyze.py`).
+
 ## 261210.007 (r468) -- the release actions: the tag, the green workflows, the fork branch at `.tip`, and the worker's image build
 
 **Tagged `v18-8e821c729-r468`** (delivery commit `5d896025`, annotated tag pushed to

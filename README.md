@@ -168,6 +168,9 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 │   ├── check-rung-file-sets.py # re-base file-set reconciliation (TODO #358): no block may lose a file,
 │   │                      #   define, env var or option the patch it replaces carried
 │   └── make-patches.sh    # regenerates the set from the fork (~/llama.cpp)
+│   # ... plus tune-gpu.sh: a HOST helper (needs root, changes card state) that puts every discrete AMD GPU
+│   #     into one known DPM/OD state and reports the live sclk; see "Benchmarking? Pin the card state first"
+│   #     below.  Not part of the patch set and no gate runs it.
 ├── benchmarks/            # dated bench records + the release-gate methodologies (MTP four axes, prefill-logit KLD)
 ├── prompts/               # versioned, hash-stable test prompts (sha256-recorded; never edited in place)
 ├── wiki/                  # source for the GitHub wiki (Home, MTP & Adaptive MTP, Quick Reference); see wiki/README.md
@@ -282,8 +285,7 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 > the code is identical; any header change (e.g. `fattn-mma-f16.cuh`) invalidates the whole FA group.
 >
 > **Do not use `git apply` on the concatenated series** — it silently drops hunks (30 files / 2483 lines vs the
-> correct 35 / 6094, verified 2026-08-29). `git am` (or `scripts/apply-all.sh`) is the required flow.
->
+> correct 35 / 6094, verified 2026-08-29). `git am` (or `scripts/apply-all.sh`) is the required flow.>
 > **Every HIP configuration builds, including the stock one.**  `GGML_HIP_NO_VMM` defaults to **ON** upstream,
 > so a plain `-DGGML_HIP=ON` build is the *no-VMM* configuration, not the one this repo develops on.
 >
@@ -292,6 +294,27 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 > not interchangeable for the host-expert path: on the driver copy the pinned tier stops at ~9.3 GiB of adapter
 > shared memory and latches off (one reported box then spun in the runtime's own wait loop after the
 > post-prefill re-arm
+
+### Benchmarking? Pin the card state first, and pin `-dev` by name
+
+Two things on a multi-GPU box will move a rate by more than any patch does, and neither is a software defect:
+
+* **The card's DPM/OD state.**  The amdgpu `auto` performance level is a heuristic; on a card that is mostly idle
+  between short bursts it can stay low.  Measured on a gfx1201 + gfx1100 pair, a mixed-architecture `-sm layer`
+  decode arm read 84.96 t/s at `auto` against 101.34..101.48 at `manual` -- 19 % of "the code" that was the card.
+  Worse, `manual` alone does not settle it: three states that all read `manual` and the same OD table differed by
+  9 % on the same arm (the APPLIED clock ceiling moved 3286 -> 1910 -> 1624 MHz, visible only in the live sclk).
+  [`scripts/tune-gpu.sh`](scripts/tune-gpu.sh) puts each discrete card into one known state (`--status` to read it,
+  `--dry-run` to see what it would write) and `--watch SEC` samples the live sclk so a rate can be quoted with the
+  state it was taken in.  Needs root; not part of the patch set; the undervolts in it are the maintainer's box's
+  values, not a recommendation for your sample.
+* **The device ORDER.**  With one library per architecture the loader lists the cards in FILE-NAME order, so
+  `--list-devices` can read `ROCm1` first while a one-library build reads `ROCm0` first, and every positional
+  argument (`-ts` weights, `-dev`, `-sm layer`'s head/tail) indexes that list.  Pin the names, in both arms, before
+  you compare anything: `-dev ROCm0,ROCm1` in `llama-cli`, `-dev ROCm0/ROCm1` in `llama-bench` (the slash form is
+  ONE run over both devices; a comma is one run *per* device), and then compare the partition **per device name**.
+
+Details and the measured numbers: [`BUILDING.md`](BUILDING.md) (*Verify the build*), `INVARIANTS.md` (r467).
 
 ### When upstream master moves
 
