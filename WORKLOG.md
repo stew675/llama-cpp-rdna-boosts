@@ -16,70 +16,6 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261210.012 (release `v19-8e821c729-r471`) -- PR #443: the expert cache's LFRU decay clock counts POLICY CALLS (a width-invariant unit), shipped as a policy fix; both optional artifacts re-cut
-
-**The submission, in two rounds.**  `@briansp2020`'s PR #443 (`wip/decay-per-call-r464/`) moved the MoE arena's LFRU
-decay from a per-routed-id clock to one that advances by `n_used` (one token's routed ids) once per decode policy
-call.  The **first revision was returned**: its rationale described a per-token period the code never had — the clock
-was per routed id and `used` is not deduplicated over tokens, so stock halved every `PERIOD / n_used` *tokens at any
-width*, and `ENVIRONMENT.md` ("in tokens") and the source comment ("decode steps") each described something else.  The
-second revision restated the unit as one token's ids per **call**, brought the docs and the switch in the same change,
-reset `dr_lag_nused` wherever `dr_lag_n` is reset, and taught `scripts/moe-trace-replay.py` both clocks.  **The
-maintainer took it (option b, 2026-12-10) as a policy/purity fix**, not as a throughput win: a decay window keyed to
-the call width is the same class the delivery refuses elsewhere (`GREEDY-PURITY.md` §96-§99), and no delivery arm
-measured a win.
-
-**What shipped.**  The 13 hunks, verbatim in content, placed by the promotion recipe: **`0012` takes the policy**
-(`clock`'s doc + `dclock`/`last_ddecay`, the `g_period` unit + `g_decay_per_call`, `parse_env`,
-`halve_counts_locked`/`decay_call_locked`, and the three call sites — all of it in code `0012` owns) and **`0008` takes
-the `dr_lag_nused` plumbing** (the field plus its reset at every `dr_lag_n` site).  The split is forced, not
-cosmetic: the `g_period` hunk is anchored on `0012`'s exit-census globals, and a declaration may not land later than
-its readers — placing it in `0012` while `decay_call_locked` stayed in `0008` would have grown the block-closure
-inventory.  Plus: `ENVIRONMENT.md` §1.2 (the `MOE_EXPERT_CACHE_PERIOD` row, **generalised** — the unit is the CALL, so
-an `n_parallel` batched decode stretches it exactly as an MTP verify does), `DIAGNOSTIC.md` §1.2
-(`MOE_EXPERT_CACHE_DECAY_PER_CALL`, with the **claim corrected**: "residency only, the output does not change" is not
-an invariant the delivery can make — §89 — so the row states the measured arms and keeps the heat-map pin),
-`scripts/moe-trace-replay.py`, a `register` row in `CONTRIBUTORS.md`, `INVARIANTS.md` r471,
-`benchmarks/2026-12-10-moe-decay-per-call.md`, `patches/README.md` blocks `0008`/`0012`, and the submission's record
-moved whole to `archive/work/decay-per-call-r464/` with a `PROMOTION.md`.
-
-**Measured on this box: neutral, and the submission's one above-noise cell does not reproduce.**  Flash-Next
-GSQ-RCO-IQ3_S, 2 devices `-sm tensor`, `MOE_EXPERT_CACHE_MIB=12288`/device (the PR's own shape): MTP-3 512-token decode
-**78.37 -> 77.82 t/s** (6 runs each, the band 77.2-79.7 against 76.9-79.2), T = 1 **51.63 -> 51.30** (3 each), the same
-cell on the SERVER's own timings **111.56 -> 111.75** (3 requests each, against the submission's +3.5 % on its server
-arm).  Qwen3.6-35B-A3B Q8_0 `-ncmoe 24`: MTP-3 105.5/105.7 -> 105.5/105.0, T = 1 61.0/61.1 -> 61.1/61.8, and the arm
-the submission did not run — `llama-batched-bench -npl 1,4,8` (a batched call carries `n_parallel` tokens, so the
-per-call clock stretches there too) — is **neutral with no direction**.  The hit census does move (96.84 -> 96.94 %,
-98.00 -> 98.21 %), i.e. the clock is live; the knob now means one thing at every width.  Text is identical everywhere
-the arena reproduces (`92021e56ee6e` Qwen3.6, `e306eb962e73` Flash-Next; `none == draft-mtp` on both axes checked).
-
-**A pre-existing defect found on the way.**  A small arena is not a text oracle — and the reason is
-sharper than "residency is an input" (§89): at `MOE_EXPERT_CACHE_MIB=8192` (~35 % residency) a **speculator** arm reads
-two different texts of the SAME build (`e8a81d5f6f52` / `9e4d95dad60c`) while 12288 and the auto arena (~59 %) are
-stable and plain decode is stable even at 8192.  It is on **stock r470**, so it is not this change; the eager
-`GGML_MOE_DEVREMAP=0` arm made the same decisions to the digit (`hits=356122 fills=8733 colds=15857`) and still
-diverged, graphs-off diverges too, and the `ROCm_Host` compute backend is present at every arena — so the leading
-class is a value-path race under fill pressure, not placement, not the lagged remap, not graph capture and not the CPU.
-`INVARIANTS.md` r471 item 4 is the record (the fact, the measurements, what it is not, and the recipe).  **No `TODO`
-item was filed, and the one this entry originally cited was removed** — an agent does not create items
-(`AGENTS.md` -> *TODO items need approval*); the fix-or-ask rule applies, and this finding is awaiting the
-maintainer's decision on whether it is fixed now.
-
-**Gates on the release tree `2352624492c1`** (`gate-evidence.sh` rows recorded): `validate-set.sh` **GREEN** (strict
-20-patch apply, tree match, optional 2 strict, file-set reconciliation **0 unexplained / 1 new**, block closure **10
-vs the ratchet of 32** — unchanged, credit OK, both Windows lints clean); the `all` build (the scratch tree at this
-content); `gate-optional-build.sh` (gate 47) **PASS** at the cumulative tree `a5c7a672` with `check-shlib-symbols`
-clean; `gate-host-pool.sh` **61/61 at both `GGML_MOE_DEVREMAP` arms** (`MOE_EXPERT_CACHE_MIB=8192`, GPU0 / GPU2
-0,2); `gate-host-expert-text.sh` **3/3 one text** (`332 chars sha=248ba6052886`, the flipped-library arm reported
-separately); the **MTP four-axis** on Qwen3.6-35B-A3B Q8_0 at the auto arena, r470 vs r471: text identical on all four
-axes (`R 9f26c57d9c34`, `P 3d2f00b19d3a`, `C 3dc7f079cdac`, `K b99f18798b64`), acceptance identical to five decimals,
-t/s flat; `gate-prefill-logits.sh` **mean KLD -0.000000 / same-top-p 100.000 %** against the recorded 10.2 base
-(Gemma4-26B-A4B, 3 devices `-sm layer`); `check-gen-docs.sh` clean; `check-gpu-faults.sh` clean over the whole session.
-
-**Release metadata.**  `v19-8e821c729-r471`, base `8e821c729` (tree `746e9b3cf`), 19 official + 1 temporary = 20
-default blocks, 2 optional; canonical tip **`d626bb15a3a01230f4a3ab2332affff688bdc575`**, tree
-**`2352624492c1`**, optional trees `75fd03e13f` (0100) / `075cbc778a` (0101), cumulative `a5c7a672`.  The fork's
-`rdna-boosts` branch was re-cut and pushed; the images are the worker's.
 ## 261210.013 (release `v19-8e821c729-r472`) -- issue #468: the model scan is OPT-IN with a switch per half, its template findings are graded, a trusted template can be pinned by sha256, and a scan refusal stops borrowing the parse advice
 
 **The report.**  `@DanoPTT`'s issue #468: r469 would not start their production `llama-server`, which runs froggeric's
@@ -151,6 +87,70 @@ tip (`gh api .../branches/rdna-boosts` reads `bd3dfd301`, tree matches); the wor
 covering all 11 architectures.  `upstream/model-scan/`'s candidate still has the r469
 default-on form: it is not part of the delivery and has not been re-cut to the new shape (recorded in its README).
 
+## 261210.012 (release `v19-8e821c729-r471`) -- PR #443: the expert cache's LFRU decay clock counts POLICY CALLS (a width-invariant unit), shipped as a policy fix; both optional artifacts re-cut
+
+**The submission, in two rounds.**  `@briansp2020`'s PR #443 (`wip/decay-per-call-r464/`) moved the MoE arena's LFRU
+decay from a per-routed-id clock to one that advances by `n_used` (one token's routed ids) once per decode policy
+call.  The **first revision was returned**: its rationale described a per-token period the code never had — the clock
+was per routed id and `used` is not deduplicated over tokens, so stock halved every `PERIOD / n_used` *tokens at any
+width*, and `ENVIRONMENT.md` ("in tokens") and the source comment ("decode steps") each described something else.  The
+second revision restated the unit as one token's ids per **call**, brought the docs and the switch in the same change,
+reset `dr_lag_nused` wherever `dr_lag_n` is reset, and taught `scripts/moe-trace-replay.py` both clocks.  **The
+maintainer took it (option b, 2026-12-10) as a policy/purity fix**, not as a throughput win: a decay window keyed to
+the call width is the same class the delivery refuses elsewhere (`GREEDY-PURITY.md` §96-§99), and no delivery arm
+measured a win.
+
+**What shipped.**  The 13 hunks, verbatim in content, placed by the promotion recipe: **`0012` takes the policy**
+(`clock`'s doc + `dclock`/`last_ddecay`, the `g_period` unit + `g_decay_per_call`, `parse_env`,
+`halve_counts_locked`/`decay_call_locked`, and the three call sites — all of it in code `0012` owns) and **`0008` takes
+the `dr_lag_nused` plumbing** (the field plus its reset at every `dr_lag_n` site).  The split is forced, not
+cosmetic: the `g_period` hunk is anchored on `0012`'s exit-census globals, and a declaration may not land later than
+its readers — placing it in `0012` while `decay_call_locked` stayed in `0008` would have grown the block-closure
+inventory.  Plus: `ENVIRONMENT.md` §1.2 (the `MOE_EXPERT_CACHE_PERIOD` row, **generalised** — the unit is the CALL, so
+an `n_parallel` batched decode stretches it exactly as an MTP verify does), `DIAGNOSTIC.md` §1.2
+(`MOE_EXPERT_CACHE_DECAY_PER_CALL`, with the **claim corrected**: "residency only, the output does not change" is not
+an invariant the delivery can make — §89 — so the row states the measured arms and keeps the heat-map pin),
+`scripts/moe-trace-replay.py`, a `register` row in `CONTRIBUTORS.md`, `INVARIANTS.md` r471,
+`benchmarks/2026-12-10-moe-decay-per-call.md`, `patches/README.md` blocks `0008`/`0012`, and the submission's record
+moved whole to `archive/work/decay-per-call-r464/` with a `PROMOTION.md`.
+
+**Measured on this box: neutral, and the submission's one above-noise cell does not reproduce.**  Flash-Next
+GSQ-RCO-IQ3_S, 2 devices `-sm tensor`, `MOE_EXPERT_CACHE_MIB=12288`/device (the PR's own shape): MTP-3 512-token decode
+**78.37 -> 77.82 t/s** (6 runs each, the band 77.2-79.7 against 76.9-79.2), T = 1 **51.63 -> 51.30** (3 each), the same
+cell on the SERVER's own timings **111.56 -> 111.75** (3 requests each, against the submission's +3.5 % on its server
+arm).  Qwen3.6-35B-A3B Q8_0 `-ncmoe 24`: MTP-3 105.5/105.7 -> 105.5/105.0, T = 1 61.0/61.1 -> 61.1/61.8, and the arm
+the submission did not run — `llama-batched-bench -npl 1,4,8` (a batched call carries `n_parallel` tokens, so the
+per-call clock stretches there too) — is **neutral with no direction**.  The hit census does move (96.84 -> 96.94 %,
+98.00 -> 98.21 %), i.e. the clock is live; the knob now means one thing at every width.  Text is identical everywhere
+the arena reproduces (`92021e56ee6e` Qwen3.6, `e306eb962e73` Flash-Next; `none == draft-mtp` on both axes checked).
+
+**A pre-existing defect found on the way.**  A small arena is not a text oracle — and the reason is
+sharper than "residency is an input" (§89): at `MOE_EXPERT_CACHE_MIB=8192` (~35 % residency) a **speculator** arm reads
+two different texts of the SAME build (`e8a81d5f6f52` / `9e4d95dad60c`) while 12288 and the auto arena (~59 %) are
+stable and plain decode is stable even at 8192.  It is on **stock r470**, so it is not this change; the eager
+`GGML_MOE_DEVREMAP=0` arm made the same decisions to the digit (`hits=356122 fills=8733 colds=15857`) and still
+diverged, graphs-off diverges too, and the `ROCm_Host` compute backend is present at every arena — so the leading
+class is a value-path race under fill pressure, not placement, not the lagged remap, not graph capture and not the CPU.
+`INVARIANTS.md` r471 item 4 is the record (the fact, the measurements, what it is not, and the recipe).  **No `TODO`
+item was filed, and the one this entry originally cited was removed** — an agent does not create items
+(`AGENTS.md` -> *TODO items need approval*); the fix-or-ask rule applies, and this finding is awaiting the
+maintainer's decision on whether it is fixed now.
+
+**Gates on the release tree `2352624492c1`** (`gate-evidence.sh` rows recorded): `validate-set.sh` **GREEN** (strict
+20-patch apply, tree match, optional 2 strict, file-set reconciliation **0 unexplained / 1 new**, block closure **10
+vs the ratchet of 32** — unchanged, credit OK, both Windows lints clean); the `all` build (the scratch tree at this
+content); `gate-optional-build.sh` (gate 47) **PASS** at the cumulative tree `a5c7a672` with `check-shlib-symbols`
+clean; `gate-host-pool.sh` **61/61 at both `GGML_MOE_DEVREMAP` arms** (`MOE_EXPERT_CACHE_MIB=8192`, GPU0 / GPU2
+0,2); `gate-host-expert-text.sh` **3/3 one text** (`332 chars sha=248ba6052886`, the flipped-library arm reported
+separately); the **MTP four-axis** on Qwen3.6-35B-A3B Q8_0 at the auto arena, r470 vs r471: text identical on all four
+axes (`R 9f26c57d9c34`, `P 3d2f00b19d3a`, `C 3dc7f079cdac`, `K b99f18798b64`), acceptance identical to five decimals,
+t/s flat; `gate-prefill-logits.sh` **mean KLD -0.000000 / same-top-p 100.000 %** against the recorded 10.2 base
+(Gemma4-26B-A4B, 3 devices `-sm layer`); `check-gen-docs.sh` clean; `check-gpu-faults.sh` clean over the whole session.
+
+**Release metadata.**  `v19-8e821c729-r471`, base `8e821c729` (tree `746e9b3cf`), 19 official + 1 temporary = 20
+default blocks, 2 optional; canonical tip **`d626bb15a3a01230f4a3ab2332affff688bdc575`**, tree
+**`2352624492c1`**, optional trees `75fd03e13f` (0100) / `075cbc778a` (0101), cumulative `a5c7a672`.  The fork's
+`rdna-boosts` branch was re-cut and pushed; the images are the worker's.
 ## 261210.011 (release `v19-8e821c729-r470`) -- PR #466: the Meta split-state pre-warm stops paying for its own arena, and the walk's recursion bound becomes explicit; both optional artifacts re-cut
 
 **The submission.**  `@zhq445078388`'s PR #466 (`wip/meta-ss-scratch-persistent-buf-r466/`: one single-file patch cut
