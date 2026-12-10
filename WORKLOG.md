@@ -71,8 +71,24 @@ passing vacuously.  **Gate 62 PASS** on this tree (both arms fire, `-ub 2` 99.1 
 
 The rest of the decode/fusion ladder has NOT been run on this tree: the adaptive-MTP baseline
 (`benchmarks/mtp-adaptive-methodology.md`), `gate-gdn-epi.sh`, `gate-gdn-norm-gate.sh`, `gate-lora-fusion.sh`,
-`gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh`, `test-logits-width-probe`, `gate-optional-build.sh` (gate 47),
-the r464 carry-over `gate-mixed-kv.sh`, and the halo gfx1151 identity arm plus the Q4_K_M class win.  No tag, fork
+`gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh`, and the r464 carry-over `gate-mixed-kv.sh` (whose build now
+exists at `~/llama-scratch/build-rocm-optional`, tree `12c0fa24`), plus the halo gfx1151 identity arm and the
+Q4_K_M class win (`MODEL_BF16`/`MODEL_Q8` with `GPU`, `DEVS`, `SM`, or `ssh halo` + a build at the release tree).
+
+**Next action, in order, with this tree.**  `BUILD_DIR` is the release tree's build (`~/pr444-check/build-check`,
+tree `3a907640`):
+
+```sh
+B=~/pr444-check/build-check
+for g in gate-gdn-epi gate-gdn-norm-gate gate-lora-fusion gate-fusion-alias-copy gate-prefill-logits; do
+    BUILD_DIR=$B scripts/$g.sh            # each records its own PASS/FAIL; then:
+    scripts/gate-evidence.sh record --tree 3a907640d81fb36c7f4649fc9abf1782e5371f22 --gate $g --verdict PASS --note "..."
+done
+BUILD_DIR=/home/stew675/llama-scratch/build-rocm-optional scripts/gate-mixed-kv.sh
+# then, only when every row is PASS: scripts/fork-refresh.sh --build --gates --push --yes
+#   (tip must read 73727b06cc6e49c563699cc9b49e391682d05e3a), then tag + publish, then the worker image
+#   watcher (radiance) and scripts/build-containers.sh --verify-only.
+```  No tag, fork
 refresh, or image push was made; `release.json` records the re-cut (`v18-8e821c729-r465`, tip `73727b06c`, tree
 `3a907640`).
 
