@@ -31,10 +31,10 @@ that layer plus whatever foundational infrastructure that feature needs.  Two co
 longer carries exactly the lines it carried between r383 and r438.  **The content is unchanged** -- the applied set's
 tree is byte-identical -- and each move is a decision row in [`FILE-SET-RETIREMENTS.tsv`](FILE-SET-RETIREMENTS.tsv)
 (124 rows for the r438 -> r439 transition, naming where every moved line went).  The rung syntax gate is
-`scripts/check-block-syntax.py` (ratchet **76**, was 422) and the blocks' closure reads **2** inversions against a
+`scripts/check-block-syntax.py` (ratchet **76**, was 422) and the blocks' closure reads **10** inversions against a
 ratchet of 32.
 
-The blocks are applied in filename order: the 18 official `0000`-`0017`, then the temporary `0300`.  The optional
+The blocks are applied in filename order: the 19 official `0000`-`0018`, then the temporary `0300`.  The optional
 `0100`/`0101` are **not** in this set and never in the default apply — see [`../optional/README.md`](../optional/README.md).
 
 ## Apply
@@ -87,6 +87,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, and the Meta backend's per-context view slot | +8361 / −420 | 47 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +786 / −51 | 16 | old 12 6 %, 03 8 % |
+| `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **on by default** | +1533 / −24 | 28 | new in r469 (PR #419) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
@@ -2162,6 +2163,73 @@ regeneration is never folded into the temporary `0300`.
 **r464 (contributor PR #442, `@briansp2020`) — the option's help text names its fallback.**  `--spec-draft-mtp-vocab`
 now says that a request whose recent text is 1/8 or more outside the subset drafts with the full head, latched, and
 that `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down; the three generated docs are regenerated in this block.
+
+### `0018` — F7 · the load-time model scan
+*+1533 / −24 · 28 files · new in r469 (contributor PR #419, @overdoingism; author)*
+
+A load-time **policy** layer: two scans that refuse what no other gate can see, because the payload lives where the
+loader never looks and the template renders text the user never sees.  Both are **on by default** (the delivery's
+default-on policy); `--no-model-scan` / `LLAMA_ARG_MODEL_SCAN=0` is the kill switch (`DIAGNOSTIC.md` §50).
+
+| lines | file | what it is |
+|---:|---|---|
+| 310 | `ggml/src/gguf.cpp`, `ggml/include/gguf.h` | the GGUF scan on the parser's own reader: the constants, the three rule groups, the report in the context |
+| 577+9 | `common/chat.cpp`, `common/chat.h` | the template scan: the source patterns, the trigger extraction, the six conversation shapes, the report; `common_chat_templates_init()` gains the `scan` argument (default false; every delivery tool passes `params.model_scan`) |
+| 39+1 | `src/llama-model-loader.cpp`, `.h` | the loader scans the model, every split and a `FILE`; caller-given metadata takes the metadata rules |
+| 2 | `include/llama.h` | `llama_model_params::model_scan` (on in `llama_model_default_params()`) |
+| 20+1+2+3+3 | `tools/mtmd/*`, `tools/server/server-context.cpp` | the mmproj is scanned; the server passes the flag |
+| 10+1+1+2+1+2 | `common/arg.cpp` `common.h` `common.cpp` `src/llama-quant.cpp` `src/llama.cpp` | the option, the params plumbing, `llama-quantize`'s explicit `scan_files=false` |
+| 2+6 | `tools/tts/tts.cpp`, `examples/diffusion/diffusion-cli.cpp` | the two call sites that used the function's default and so would not have scanned under the default flip |
+| 525+1 | `tests/test-model-scan.cpp`, `tests/CMakeLists.txt` | the fixtures: GGUF (tail/padding/metadata incl. this block's four added rules) and templates (the wild forms, the shapes) |
+| 1+1+1 | `tools/cli/README.md`, `tools/completion/README.md`, `tools/server/README.md` | **generated** from `common/arg.cpp` (the `--model-scan` row) |
+
+**The file rules.**  `gguf_init_from_file` already requires contiguous tensors, so unread data has three places.
+`gguf_init_from_file_scan()` / `gguf_init_from_file_ptr_scan()` parse and scan on the parser's **own reader**, before
+any tensor data is read: no second open, and only the bytes it checks are read.
+
+* **After the data section**: the first non-zero byte is a finding; zeros pass (`llama-gguf-split
+  --no-tensor-first-split` leaves 1–11 alignment zeros after a metadata split).  A tail longer than
+  `GGUF_SCAN_MAX_TAIL` (1 MiB) is a finding **without being read**.  A `FILE` skips this rule (`llama.h` allows a
+  GGUF embedded in a larger file).
+* **Padding**: before the data section, after the last tensor, and every tensor's padding above
+  `GGUF_SCAN_MAX_UNCHECKED_ALIGNMENT` (4096).
+* **Metadata**: a base64 run (`GGUF_SCAN_B64_RUN` 256, `GGUF_SCAN_B64_MIN_DISTINCT` 16) in a string **or a key name**,
+  a key name above 256 bytes, a byte or bool array above 1 MiB (charsmap excepted), a bool value other than 0/1, any
+  other array above 1 MiB unless its length is the token count, a string array above 64 KiB (`tokens`/`merges`
+  excepted), any value above 64 MiB.
+
+The last four metadata rules are the **promotion's** additions: v4 caught only u8/i8 arrays, and the same payload was
+equally hidden in a 2 MiB bool array, a 32 MiB f32 array, a 300-character key name, or 10 MB of 250-character
+strings.  Each is now refused on a crafted fixture and passes on every clean local file (118 parseable GGUFs, 0
+findings).  The rules are **per value**: a payload split over many keys is out of scope, as is a tail a `FILE` path
+never checks.
+
+**The template rules.**  In `common_chat_templates_init()`: the source (shell/download commands, decoders, script
+URLs, Jinja sandbox escapes, forged-directive phrases, encoded blobs) and the template's **own** rendered text in six
+shapes of conversation (a user message; a system and a user message; a second turn; a third turn after a system
+message; with a probe tool a tool result and a turn after it), each without and with the probe tool.  A template whose
+own text changes with the words of the messages, or that adds a command or ≥ 4 words of prose when a message contains
+a literal it tests for, is a finding.  The shapes are what refuse the 336-byte template that assembles `powershell`
+from fragments and only fires once `messages|length > 1` -- v3's single-message probes passed it.
+**Not scanned**: a condition on a conversation none of the six shapes has, and the TTS template (source rules only --
+there is no TTS template here to validate the probes against).
+
+**Cost / I/O** measured here (gfx1201): the file scan adds **6.8–9.7 ms** on an 18–23 ms header parse (4B / 27B /
+gpt-oss), the template scan 4–21 ms once per load, and the scan adds **no open** (it reads through the parser's
+`FILE`).  `tests/test-model-scan` 8 fixtures groups + 83 shipped templates; corpus **118/121 parse, 0 findings** (the
+three `StewFP8` experiments are non-contiguous and the loader refuses them either way); a 3-part split logs 3 census
+lines and an mmproj 1; greedy text identical with the scan on and off.
+
+**Notes** `--model-scan`'s failure names each finding with its offsets and names the escape; a clean file logs one
+INFO line per file at `-lv 4`.  A refused load is attempted twice when `--fit` is on (the fit trial, then the real
+load), which is cosmetic.  `llama-quantize` does not scan (it reads the tensors and writes a new file).
+
+**Gate** `scripts/gate-model-scan.sh` (gate 64): the fixtures, the census and its absence under the kill switch, one
+greedy hash across the two arms, and the two end-to-end refusals (the crafted template and an appended payload) each
+with its `--no-model-scan` control.
+
+**Credit** @overdoingism -- the rules, limits, pattern list and the GGUF/template fixtures are theirs (PR #419); see
+`CONTRIBUTORS.md`.  `utilities/model-scan/` keeps the pre-flight form (Python, whole-tree scanning) and the same rules.
 
 ### `0301` — RETIRED at r444, the Qwen4 model family
 *was +462 / −17 in 9 files · upstream PR #33626 (squashed upstream as `74e7f4465`)*

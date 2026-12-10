@@ -8,24 +8,29 @@ It is not part of the delivery set: nothing here is in `patches/`, nothing is ap
 `scripts/apply-all.sh`, and nothing here is a release gate (see [`../README.md`](../README.md)).
 
 **Credit:** the rules, the metadata limits, the template pattern list and the test cases are
-`@overdoingism`'s, from PR #419 (`wip/model-scan` v3, `upstream/model-scan/`). This directory is a
+`@overdoingism`'s, from PR #419 (`wip/model-scan` v4, `upstream/model-scan/`). This directory is a
 port of that work to a script outside the engine; the differences are listed under
 [What this port changed](#what-this-port-changed) and every measurement below was re-run here.
 
-## Why it is a separate tool and not an engine patch
+**The delivery also carries the same checks in the engine since r469**: block `0018`
+(`gguf_init_from_file_scan` in the loader, the template scan in `common_chat_templates_init`, both
+**on by default** with `--no-model-scan` as the kill switch -- `DIAGNOSTIC.md` §50, `patches/README.md`
+block `0018`).  So a `llama-cli`/`llama-server` started directly **is** scanned now, and this tool is
+no longer the only form.  It is still useful for what the loader cannot do: scan a whole model
+directory in one pass, scan **before** a load (and before a download is trusted), and report as JSON.
+The in-engine rules are the superset since r469 (this port's tail cap plus the four metadata rules the
+promotion added); the engine's template half also renders probe conversations, which this port cannot
+(the static lint is what is possible outside the renderer).
 
-`llama.cpp` is an inference engine. A model scan is a policy that will be revised as the samples
-change (the November 2026 Malspark report is one campaign; the pattern lists are an arms race), and
-putting it in the engine means new public API (`gguf_init_from_file_scan`, a
-`llama_model_params.model_scan` field, an `mtmd` field), loader hooks in several files, a
-generated-docs obligation and a re-cut of the whole delivery whenever a rule moves. A script owns the
-same rules with no ABI, no rebuild and no release coupling, and can be run against a whole model
-directory in one command.
+## Why this is a separate tool and not only an engine patch
 
-The cost is that **it is a pre-flight step, not a hook**: `llama.cpp` has no way to invoke an
-external scanner at load time, so a user who starts `llama-cli` directly is not scanned. The wrapper
-below is the closest thing available today; a true load-time hook needs a small engine-side change
-(see [If this is wired into a loader](#if-this-is-wired-into-a-loader)).
+`llama.cpp` is an inference engine, and a model scan is a policy that will be revised as the samples
+change (the November 2026 Malspark report is one campaign; the pattern lists are an arms race).  The
+delivery chose to keep the rules in the engine anyway (block `0018`), because a load-time policy that
+a directly started `llama-cli` never runs protects nobody -- but the cost of that choice is real: a
+rule change is a block amendment and a re-cut.  This directory is the pre-flight half: the same file
+rules as a script, runnable against a whole tree with no build and no release coupling, and the place
+where a new rule can be prototyped before it is folded into a block.
 
 ## Usage
 
@@ -71,13 +76,14 @@ tensors to be contiguous (a file that is not is reported as UNKNOWN: the loader 
    characters (a separator token such as `-----` or `/////` uses one or two), a `u8`/`i8` array
    above 1 MiB except `tokenizer.ggml.precompiled_charsmap`, or any one value above 64 MiB.
 
-## The tail cap (this port's change)
+## The tail cap (this port's change, adopted in-engine at v4)
 
-The in-engine form read a trailing run of zeros **to EOF**. That is an unbounded read on a crafted
-file: a 2 GiB zero tail costs 0.59 s here (`2 GiB` of page-cache zeros) and the same in disk I/O
-cold, on a load that would otherwise not read the tail at all.
+The in-engine **v3** read a trailing run of zeros **to EOF**. That was an unbounded read on a crafted
+file: a 2 GiB zero tail cost 0.59 s here (`2 GiB` of page-cache zeros) and the same in disk I/O cold,
+on a load that would otherwise not read the tail at all.  This port found it, and the in-engine v4
+took the same rule (`GGUF_SCAN_MAX_TAIL`, block `0018`).
 
-This port reads at most **1 MiB** of tail. If the file goes on past that, the tail is a **finding
+Either form reads at most **1 MiB** of tail. If the file goes on past that, the tail is a **finding
 whatever it holds** — the gap itself is the tell ("N bytes after the data section, unverified"), and
 a payload behind a huge zero pad is caught by that instead of by its own bytes. `--trust-tail`
 demotes it to a warning.
@@ -128,7 +134,13 @@ in a normal two-message chat).
 
 ## If this is wired into a loader
 
-What a load-time hook would have to carry, from this side of the interface:
+The delivery's loader now scans in-process (block `0018`), so this section is the contract an
+**external** scanner would have to meet -- and the record of why the in-process form was chosen over
+a command or a `dlopen`ed library: a service that cannot `exec` (systemd `NoExecPaths=`, an
+AppArmor/SELinux execute rule, a `noexec`/distroless container, the Windows child-process policy)
+either blocks every load or skips the check silently, and a missing library is the same choice.
+
+What a load-time hook has to carry, from this side of the interface:
 
 1. **The paths** the loader is about to open: the model file, every split it resolves, and the
    mmproj. Not a `FILE *` — the scanner needs the file's name to size the tail.
@@ -139,6 +151,6 @@ What a load-time hook would have to carry, from this side of the interface:
    C++), so it belongs **before** the weights are mapped, not in the tensor-load loop.
 5. **The split series as a set**: a scan of part 1 only is not a scan of the model.
 
-A loader could run an external command with those inputs and refuse on non-zero (the wrapper here is
-that contract, minus the engine), or a library could link the scanner as a function — either way the
-rules stay outside the engine's ABI.
+An external loader hook would run a command with those inputs and refuse on non-zero (the wrapper
+here is that contract, minus the engine), or link the scanner as a library.  The delivery's own
+in-engine scan (block `0018`) meets the same five points without an external process.

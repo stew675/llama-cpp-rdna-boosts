@@ -16,6 +16,63 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.010 (release `v19-8e821c729-r469`) -- PR #419: the load-time model scan lands as block `0018`, on by default, with the four metadata rules the submission itself proposed; `v19-` is the first 19-official-block release
+
+**The submission.**  `@overdoingism`'s PR #419 (v4, re-cut on r442): two scans that refuse (a) a GGUF holding data its
+loader never reads -- a payload after the data section, non-zero padding, encoded metadata -- and (b) a chat template
+that adds shell/download commands or a forged instruction the user never sees.  It arrived as a `wip/` form (off by
+default) after two review rounds: zeros after the data section pass (v3), the scan runs inside the parse on the
+parser's own reader (v3), the tail read is bounded at 1 MiB (v4) and the template probes render six shapes of
+conversation (v4).  The maintainer's call: promote it as its **own block** so a later restructure audit can decide
+where the rules belong.
+
+**What was measured here (r468 tree, gfx1201, ROCm 10.2, before the re-cut).**  The r442-cut applied to the r468 tip
+with one conflict (`tools/server/server-context.cpp`, the `media_marker` line) and then did **not compile**: r468's
+`common_chat_prompt_part::is_input` is a method, the r442-cut code read it as a field.  That is the re-cut's fix
+(`part.is_input()`), and it is the reason the block was re-cut rather than applied.  After the fix: `tests/
+test-model-scan` **8 fixture groups pass**, `test-chat` / `test-gguf` / `test-gguf-model-data` / `test-chat-template`
+green; **118 of 121 local GGUFs parse with 0 findings** (the three `StewFP8` experiments are non-contiguous and the
+loader refuses them either way); **103 unique templates** (75 embedded + 86 in `models/templates`) clean through the
+six shapes; same-seed greedy text identical with the scan on and off (`sha=b065f37593b3`); a 3-part split logs 3
+census lines and an mmproj 1; the scan costs **+6.8 / +8.0 / +9.7 ms** over an 18-23 ms header parse.
+
+**The promotion's four rules.**  v4's metadata rules caught only u8/i8 arrays, and the submission's own port review
+had already named the rest as gaps.  Each is now a rule, with a fixture on both sides and **0 findings on the 118-file
+corpus**: a bool array counts with the byte arrays and a bool value other than 0/1 is a finding (2 MiB of arbitrary
+bytes was passing); any other array above 1 MiB is a finding unless its length is the token count (32 MiB of f32 was
+passing); a string array above 64 KiB is a finding except `tokens`/`merges` (10 MB split into 250-character strings
+was passing); and the base64/length rule runs on key names too (a 300-character key was passing).  The rule set is
+still a filter, not a fence, and the block's notes say so (per-value caps; a tail read from a `FILE`; the TTS
+template's source-only scan).
+
+**The promotion mechanics.**  Both scans are **on by default** (the delivery's default-on policy) with
+`--no-model-scan` / `LLAMA_ARG_MODEL_SCAN=0` as the kill switch (`DIAGNOSTIC.md` §50, `ENVIRONMENT.md` §50 pointer);
+`llama_model_default_params()` and `mtmd_model_params` default on; `llama-tts` and `diffusion-cli` now pass the flag
+(they used the function's default and would not have scanned).  The three generated docs are regenerated **in the
+block** (it is the last official block that touches `common/arg.cpp`).  Block `0018` is +1533/−24 in 28 files,
+`n_blocks` 18 -> 19, prefix `v18-` -> `v19-`, `n_default` 19 -> 20.  `0300` re-applied on the new tree unchanged
+(subject/contents; only its context moved), and both optional artifacts were rebased on the new default tree and
+re-exported (content byte-identical; only the cut's parent/tree changed).
+
+**Credit.**  The rules, limits, pattern list and fixtures are `@overdoingism`'s: the block's `From:` is theirs, with
+`Assisted-by: Claude Opus 5.5` in place of the submission's `Co-authored-by:` (upstream's own convention);
+`CONTRIBUTORS.md` moves the row from `register` to **author** and now names both the block and the pre-flight tool.
+`utilities/model-scan/` stays as the pre-flight form and its "the in-engine form was not integrated" sentence is
+corrected.
+
+**Gates.**  `validate-set.sh` green (strict apply on a fresh tarball produces the recorded tree; both optional
+artifacts apply alone and cumulatively; 0 unexplained in the file-set reconciliation, 1 new; closure **10**
+violations = the baseline, no growth -- the test helper was renamed after it collided with block `0012`'s static
+`read_all`).  `gate-model-scan.sh` (gate **64**) **PASS 8/8**: fixtures + shipped templates, the census and its
+absence under the kill switch, one greedy hash across the arms, the crafted template refused and loaded by the escape,
+an appended 4-byte payload refused and loaded by the escape.  `check-gen-docs.sh`, `check-offline-tests.sh`,
+`check-shlib-symbols.sh`, `check-prefill-logits.sh` (no prefill kernel moved; the point is a release obligation),
+the whole-set `all` build and `check-gpu-faults.sh` are recorded below/with the release.
+
+**Artifacts.**  All 20 default patches and `rdna-boosts-all.patch` re-exported from the canonical chain at
+`8e821c729` (tip `50a4a43d9`, tree `7fc6e5d8`); both `optional/*/01xx-*.patch` re-cut on that tree;
+`release.json` records `v19-8e821c729-r469`.
+
 ## 261210.009 (`r468` tree + this change, issue #451) -- the images now ship the RPC backend and `ggml-rpc-server`; the version/pairing finding recorded
 
 **The report, and what it actually was.**  `gyzod` paired an rdna-boosts client with a stock `ggml-rpc-server`

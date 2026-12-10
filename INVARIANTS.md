@@ -4072,3 +4072,55 @@ the r400 re-base) and it is **INERT for a stock peer**: `negotiate_hello()` comp
 
 Record: `WORKLOG.md` 261210.009; issue #451 (the report and the gfx1030 measurements); `CONTAINERS.md` (*RPC*);
 `README.md` (*Mixing a second vendor's GPU over RPC*); `patches/README.md` block `0000`.
+
+## the model scan is a load-time policy whose oracle is the REFUSAL, not the text (`r469`, PR #419, block `0018`)
+
+**The fact.**  Block `0018` refuses a GGUF carrying data its loader never reads and a chat template that adds commands
+or hidden instructions.  Both scans run **on the side** of the load: the file scan reads the tail/padding/metadata on
+the parser's own reader before any tensor data, and the template scan renders probe conversations after the template
+is built.  Nothing the model sees changes, so **same-seed text is identical with the scan on and off** (measured:
+`sha=b065f37593b3` both arms, Qwen3.5-4B Q8_0, 32 tokens) -- the text cannot be the oracle, and a text arm cannot see a
+broken rule.  The oracle is a **refusal** with its offsets and the **census** at `-lv 4` (`model scan: <file>: no
+hidden data`, `chat template scan: the template (...): clean`); with `--no-model-scan` neither line appears.
+`scripts/gate-model-scan.sh` (gate 64) asserts both directions, so a scan that silently did nothing fails.
+
+**Rules.**
+1. **Zeros after the data section PASS.**  `llama-gguf-split --no-tensor-first-split` leaves 1-11 alignment zeros
+   after a metadata split, and an appended program/archive is non-zero by definition, so the finding is the **first
+   non-zero byte**.  A comment next to the rule says why; do not "restore" a zero rule (that was the v2 blocker:
+   it refused a legitimate 3-split UD-Q4_K_XL model).
+2. **A tail longer than `GGUF_SCAN_MAX_TAIL` (1 MiB) is a finding WITHOUT being read.**  Zeros up to 1 MiB pass; a
+   crafted 2 GiB zero tail costs nothing, where reading it to EOF cost 0.59 s (v3).  The bound is generous: the
+   largest legitimate trailing run on this box is 14 bytes.
+3. **The metadata caps are per value and per array:** a base64 run (256 chars, 16 distinct) in a string **or a key
+   name**, a key name above 256 B, a byte/bool array above 1 MiB (`tokenizer.ggml.precompiled_charsmap` excepted), a
+   bool value other than 0/1, any other array above 1 MiB **unless its length is the token count**, a string array
+   above 64 KiB (`tokens`/`merges` excepted), any value above 64 MiB.  A payload split over many keys is out of scope:
+   the caps bound a value, not a file's metadata total.
+4. **A GGUF read from an open `FILE` has no tail rule** (`llama.h` allows it to be embedded in a larger file); its
+   padding and metadata are still checked.  `llama-quantize` does not scan on purpose (it reads the tensors and writes
+   a new file).
+5. **`GGUF_TYPE_BOOL` is one byte per value in the file, and `gguf_write_to_file` NORMALISES a bool to 0/1**, so the
+   "not 0 or 1" rule can only be tested on an in-memory context (`gguf_scan_metadata`); a file fixture cannot express
+   it.  Bool arrays are written as raw bytes by `gguf_set_arr_data`, which is why the rule exists at all (an
+   arbitrary-byte bool array was a hiding place v4 did not cover).
+6. **The template half samples a program's input space.**  The six shapes (a user message; a system and a user
+   message; a second turn; a third turn after a system message; a tool result; a turn after it) plus each trigger in
+   each slot refuse the cases measured here (the Malspark reply prefix, an assembled command, a trigger, an alias, the
+   two-message-conditioned 336-byte template v3 missed), but a condition on a conversation none of the shapes has
+   (seven messages, a tool name, the date) passes.  The **TTS template gets the source rules only** (no render
+   probes here to validate against).  Do not present either as a fence.
+7. **The probe renders must stay quiet on legitimate templates, and the two filters are what make that work**: the
+   messages' contents (raw and JSON-escaped) are erased from the template's own text before the "changes with the
+   words" comparison, and only the lines of the changed part that are not lines of the plain render count as added.
+   Without them 10 of the 83 shipped templates are refused; with them 83/83 pass.
+8. **The scan adds NO open and its reads go through the parser's `FILE`.**  Cost measured here: **+6.8 / +8.0 /
+   +9.7 ms** on an 18-23 ms header parse (4B / 27B / gpt-oss); template scan 4-21 ms, once per load.  A change that
+   opens the file a second time (or reads it with `pread`) is a regression of this rule.
+9. **The corpus is the false-positive arm**: 118 of 121 local GGUFs parse with 0 findings (3 `StewFP8` experiments are
+   non-contiguous and the loader refuses them either way), and 103 unique templates (75 embedded + the 86 in
+   `models/templates`) are clean.  A new rule is measured on that corpus before it goes default-on, because a
+   false positive is a model that will not load.
+
+Record: `WORKLOG.md` 261210.010; `DIAGNOSTIC.md` §50; `patches/README.md` block `0018`; `CONTRIBUTORS.md`
+(@overdoingism, author).

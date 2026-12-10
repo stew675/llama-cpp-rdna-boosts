@@ -19,7 +19,7 @@ is worth keeping moves it to that archive under its own number rather than growi
 > schemes appear below, and every reference is written in the one in force when its entry was written.
 >
 > * **r383 onward (current).**  Use it for all new text and for every *prescriptive* pointer (where a knob,
->   a kernel or a gate lives today): 18 official layer blocks `0000`-`0017` plus the temporary **`0300`**
+>   a kernel or a gate lives today): 19 official layer blocks `0000`-`0018` plus the temporary **`0300`**
 >   and **`0301`** (Qwen4, r420),
 >   and the optional blocks `0100` (two-lane prefill) / `0101` (mixed K/V cache types).  Entries written
 >   since r383 use it -- §114's block `0004` is the FA family layer, §115's block `0012` the

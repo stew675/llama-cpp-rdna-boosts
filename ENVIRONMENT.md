@@ -1190,3 +1190,10 @@ launch, the GDN output norm from the GDN launch, the verify-width strided `z`, a
 are default-on and change no token, so their six variables are kill switches, a census and A/B arms, not opt-ins: the
 catalogue, the defaults and the measurements are
 [`DIAGNOSTIC.md` §49](DIAGNOSTIC.md#49-the-qwen4-35b-a3b-gdn-decode--verify-folds-the-conv--merged-gate--beta-in-one-launch-the-output-norm-from-the-gdn-launch-the-verify-width-z-stride-and-the-row-split-concat-ggml_cuda_gdn_conv_norm_hold-ggml_cuda_fuse_gdn_conv_gate_beta-ggml_cuda_fuse_gdn_ng-ggml_cuda_gdn_ng_log-ggml_cuda_gdn_norm_gate_zstride-ggml_cuda_concat_split--blocks-0007--0011--0012-r465).
+
+## 50. (pointer) the load-time model scan — a kill switch, not an end-user variable
+
+The GGUF/template scan of block `0018` is **on by default** and changes no token, so its only variable
+(`LLAMA_ARG_MODEL_SCAN=0`, the same as `--no-model-scan`) is a kill switch: the catalogue, the rules, the census and
+the measurements are in [`DIAGNOSTIC.md` §50](DIAGNOSTIC.md).
+A user who trusts a file the scan refuses sets it; nobody needs to set it to get the scan.

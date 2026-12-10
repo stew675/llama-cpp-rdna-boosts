@@ -1768,3 +1768,51 @@ arm: **126.6 -> 128.3 t/s on the MTP-3 server arm (+1.3 %)** and +0.5..0.7 % on 
 spread -- not a validated win at that width).  The contributor's own numbers are on the smaller Q4_K_M class (+2.6 %
 gfx1100, +3.1 % 2x R9700), where the per-token time is shorter and a fixed 30-launch saving is a larger fraction; the
 delivery could not reproduce those here (no Qwen4 Q4_K_M on the primary box, and the gfx1100 box was offline).
+
+## 50. The load-time model scan (`LLAMA_ARG_MODEL_SCAN`, `--no-model-scan`) — block `0018`, r469
+
+**What it is.**  Two **default-on** scans that refuse a model file carrying data its loader never reads, and a chat
+template that adds commands or hidden instructions to the conversation (contributor PR #419, `@overdoingism`; the
+block and its rules are in [`patches/README.md`](patches/README.md) block `0018`).  Neither is a performance feature:
+the scan reads the file and renders the template **on the side**, so its arms are judged by the **refusal** and the
+**census**, never by the text.
+
+| variable | default | what it does |
+|---|---|---|
+| `LLAMA_ARG_MODEL_SCAN` | `1` | `=0` is the kill switch: no file scan, no template scan, no census line.  This is the only way to load a file or template the scan refuses. |
+| `--model-scan` / `--no-model-scan` | on | the same switch on the command line; every delivery tool that builds a template passes `params.model_scan`, so the CLI and the switch agree in `llama-server` too. |
+
+**Where it runs.**  The file scan is inside the GGUF parse (`gguf_init_from_file_scan`,
+`gguf_init_from_file_ptr_scan`; the parser's own reader, so **no second open**): the model file, every split the
+loader resolves, a `FILE` (its tail is not checked -- `llama.h` allows a GGUF embedded in a larger file), the mmproj,
+and caller-given metadata (the metadata rules).  The template scan is in `common_chat_templates_init()`: the source
+and the template's own rendered text in six shapes of conversation.  `llama-quantize` does not scan.
+
+**The census.**  At `-lv 4`, one INFO line per file:
+
+```
+I llama_model_scan_check: model scan: <file>: no hidden data (source ends at ..., data section ... to ..., alignment 32, 441 tensors, 48 keys)
+I common_chat_templates_init: chat template scan: the template (7991 chars, sha256 ..., from the model): clean
+```
+
+With `LLAMA_ARG_MODEL_SCAN=0` neither line appears; a run that shows no census is not evidence the scan ran
+(`scripts/gate-model-scan.sh` asserts both directions).
+
+**What a refusal looks like.**  The load fails with each finding and its offsets, and the message names the escape
+(`--no-model-scan (LLAMA_ARG_MODEL_SCAN=0)`).  With `--fit` on (the default) the load is attempted twice -- the fit
+trial, then the real load -- so a refused model prints the block twice; that is cosmetic, not a second finding.
+
+**What it does not scan** (do not expect it to): tensor data (zero-scale quant blocks, low-order weight bits);
+metadata encoded with fewer than 16 distinct characters; a payload split across many metadata keys (the caps are per
+value); the tail of a GGUF read from an open `FILE`; a template condition on a conversation none of the six shapes
+has; and the TTS template, which gets the source rules but not the render probes.  The rule that **zeros after the
+data section pass** is deliberate (`llama-gguf-split --no-tensor-first-split` leaves 1-11 of them) -- do not
+"restore" a zero rule.
+
+**Measured (r469, gfx1201, ROCm 10.2).**  Same-seed greedy text identical with the scan on and off
+(`sha=b065f37593b3` on Qwen3.5-4B Q8_0, 32 tokens); cost `+6.8 / +8.0 / +9.7 ms` over an 18-23 ms header parse (4B /
+27B / gpt-oss); corpus **118 of 121 local GGUFs parse with 0 findings** (the three `StewFP8` experiments are
+non-contiguous, and the loader refuses them either way); **103 unique templates** (75 embedded + 86 files in
+`models/templates`, overlaps counted once) clean through the six shapes; a 3-part split logs 3 census lines and an
+mmproj 1; an appended 4-byte payload and the 336-byte two-message-conditioned template are both refused and both load
+under `--no-model-scan`.  Gate: `scripts/gate-model-scan.sh` (gate 64).

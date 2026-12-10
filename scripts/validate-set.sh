@@ -14,7 +14,7 @@
 #      recorded counts agree with the files
 #   2. rdna-boosts-all.patch matches its recorded sha256 (when present)
 #   3. the DEFAULT set applies STRICTLY (git am, no 3-way fallback) on a fresh
-#      codeload tarball of release.json.base, in order 0000-0017 then 0300
+#      codeload tarball of release.json.base, in order 0000-0018 then 0300
 #   4. the reconstructed base tree equals release.json.base_tree
 #   5. the applied tree and commit count equal release.json.tree / n_default
 #   6. EVERY block commit's tree is free of conflict markers and carries a block

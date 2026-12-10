@@ -24,7 +24,7 @@ records it points at (`WORKLOG.md`, the campaign, the `benchmarks/` or `archive/
 **Numbers are never reused.**  `#NN` is a permanent handle: an old `WORKLOG.md` entry that cites `TODO #74`
 still means the same subject after that item is closed and removed from this file.  New items append.
 
-**Current state:** the **19-patch default set** (18 official blocks `0000`-`0017` + the temporary `0300`)
+**Current state:** the **20-patch default set** (19 official blocks `0000`-`0018` + the temporary `0300`)
 at the fork point and release id `release.json` records -- that file is the single source of truth for the
 base, the tip/tree and the counts, so this line repeats none of them.  **Block 17 (the two-arm server) remains WITHDRAWN from the delivery** (r352) and its
 repair is the standalone project `wip/prefill-decode-arms-v2/` -- **this file carries no row for that feature**
@@ -1011,3 +1011,13 @@ mistake at run time.  The campaign: analyse the model's weights (the LM head's r
 merge ranks, which scripts the covered ids decode to) at load time and choose `N` for the layouts the box serves -- so
 the option becomes a default rather than a knob.  Campaign doc: [`wip/mtp-vocab-oracle/`](wip/mtp-vocab-oracle/README.md).
 A block amendment is a maintainer decision; nothing here is scheduled.
+
+### No handle — the model scan's known limits (block `0018`, r469) — accepted, not defects
+
+The GGUF scan's metadata caps are **per value**: a payload split over many keys passes.  A tail read from an open
+`FILE` is not checked (`llama.h` allows a GGUF embedded in a larger file).  The template scan samples **six shapes of
+conversation**: a condition on a conversation none of them has (seven messages, a tool name, the date) passes, and the
+TTS template gets the source rules only.  These are documented in `DIAGNOSTIC.md` §50 and `patches/README.md` block
+`0018`; the rule set is expected to be revised as new samples appear (a rule change is a block amendment), and a
+whole-metadata-total cap is the obvious next hardening.  Re-entry: a sample that passes all six shapes and adds a
+command, a leftover payload the per-value caps miss, or a reviewed template the scan refuses (a false positive).
