@@ -78,7 +78,7 @@ image shipped a module for the wrong architectures because a command held a hard
 is missing.
 
 ```bash
-ARCHES="gfx1201 gfx1030"          # your cards, space separated.  EVERY list below comes from this line
+ARCHES="gfx1201 gfx1100"          # your cards, space separated.  EVERY list below comes from this line
 FIRST="${ARCHES%% *}"             # the card that hosts the run; its library also builds the executables
 OTHER=()                          # the rest -- empty for a one-card system, never a duplicate of FIRST
 [ "$ARCHES" != "$FIRST" ] && OTHER=(${ARCHES#* })
