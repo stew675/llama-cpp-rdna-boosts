@@ -1,0 +1,124 @@
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index bcb907b..23a2877 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -3517,6 +3517,7 @@ struct ggml_backend_meta_context {
+     // sequence parallelism (TOKEN_SCATTER / token-axis ALL_GATHER); null = the generic paths in graph_compute
+     ggml_backend_comm_reduce_scatter_tensor_t comm_reduce_scatter = nullptr;
+     ggml_backend_comm_all_gather_tensor_t     comm_all_gather     = nullptr;
++    void (*comm_flush)(void * comm_ctx)                           = nullptr;
+     // per subgraph: the TOKEN_SCATTER node whose reduce-scatter replaces the subgraph's all-reduce (or -1);
+     // per node: 1 = that node is filled by a collective and left out of the per-device subgraphs
+     std::vector<int>            scatter_nodes;
+@@ -3603,6 +3604,9 @@ struct ggml_backend_meta_context {
+             comm_all_gather = (ggml_backend_comm_all_gather_tensor_t)
+                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_all_gather_tensor");
++            comm_flush = (void (*)(void *))
++                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
++                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_flush");
+         }
+     }
+ 
+@@ -3957,6 +3961,10 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
+ }
+ 
+ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
++    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
++    if (backend_ctx->comm_ctx != nullptr && backend_ctx->comm_flush != nullptr) {
++        backend_ctx->comm_flush(backend_ctx->comm_ctx);
++    }
+     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+     for (size_t i = 0; i < n_backends; i++) {
+         ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
+@@ -5177,6 +5185,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                           (long long) n[0], (long long) n[1], (long long) n[2], (long long) n[3], (long long) n[4]);
+         }
+     }
++    if (backend_ctx->comm_ctx != nullptr && backend_ctx->comm_flush != nullptr) {
++        backend_ctx->comm_flush(backend_ctx->comm_ctx);
++    }
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
+index 8404185..ab6760f 100644
+--- a/ggml/src/ggml-cuda/allreduce-hip.cu
++++ b/ggml/src/ggml-cuda/allreduce-hip.cu
+@@ -1798,6 +1798,23 @@ bool ggml_cuda_ar_allreduce_raw(
+                     CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, stream));
+                 }
+             }
++#ifdef _WIN32
++            // When a single AR spans multiple 1 MB chunks (reachable when
++            // GGML_CUDA_AR_COPY_THRESHOLD > GGML_CUDA_AR_MAX_BYTES), a prefill graph
++            // can enqueue >1000 spin kernels before graph end, filling one rank's WDDM
++            // command buffer while its peer's is still buffered on the host.  Flush
++            // all ranks at the end of each multi-chunk AR (zero overhead on default
++            // <= 1 MB single-chunk decode/verify paths).
++            if (ne > (int64_t) max_chunk_elems && last_chunk && !p->ker_events) {
++                for (int i = 0; i < n; ++i) {
++                    ggml_cuda_set_device(p->devices[i]);
++                    const hipError_t qerr = hipStreamQuery(p->compute[i]);
++                    if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++                        CUDA_CHECK(qerr);
++                    }
++                }
++            }
++#endif
+             p->ker_recorded[slot] = last_chunk && p->ker_events;
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d61697e..7bd7492 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -9132,6 +9132,36 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
+     return ok;
+ }
+ 
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++// Non-blocking WDDM stream flush across all ranks participating in the internal
++// spin-wait AllReduce pipeline.  On Windows WDDM, kernel launches sit buffered
++// in per-device host command buffers until full or flushed; if the caller later
++// blocks on rank 0 (hipStreamSynchronize / hipMemcpyDtoH) while another rank's
++// matching launch is still buffered on the host, rank 0 spins at the AR barrier
++// until the hard cap / WDDM TDR.  Called once at graph end and before meta sync
++// (outside per-subgraph HIP graph capture).
++static void ggml_backend_cuda_comm_flush(void * comm_ctx_v) {
++    if (comm_ctx_v == nullptr) {
++        return;
++    }
++    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    if (comm_ctx->ar_pipeline == nullptr) {
++        return;
++    }
++    for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
++        if (comm_ctx->backends[i] == nullptr) {
++            continue;
++        }
++        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
++        ggml_cuda_set_device(cuda_ctx->device);
++        const hipError_t qerr = hipStreamQuery(cuda_ctx->stream());
++        if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++            CUDA_CHECK(qerr);
++        }
++    }
++}
++#endif // defined(_WIN32) && defined(GGML_USE_HIP)
++
+ // host buffer type
+ 
+ static const char * ggml_backend_cuda_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
+@@ -16497,6 +16527,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_comm_all_gather_tensor") == 0) {
+         return (void *)ggml_backend_cuda_comm_all_gather_tensor;
+     }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (strcmp(name, "ggml_backend_comm_flush") == 0) {
++        return (void *)ggml_backend_cuda_comm_flush;
++    }
++#endif // defined(_WIN32) && defined(GGML_USE_HIP)
+ #ifdef GGML_USE_NCCL
+     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
+         return (void *)ggml_backend_cuda_comm_init_rank;
