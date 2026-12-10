@@ -16524,10 +16524,10 @@ index 00d115619..c2f892018 100644
      file(GLOB   SRCS "template-instances/mmf*.cu")
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
 new file mode 100644
-index 000000000..bb736aaa4
+index 000000000..3cd939918
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -0,0 +1,2329 @@
+@@ -0,0 +1,2527 @@
 +#include "allreduce.cuh"
 +
 +#if defined(GGML_USE_HIP)
@@ -18480,6 +18480,204 @@ index 000000000..bb736aaa4
 +}
 +
 +// ---------------------------------------------------------------------------
++// The N-RANK copy-engine all-reduce (N >= 3).  Declared in `allreduce.cuh` with the measurement that puts it here;
++// the algorithm is the delivery's `ggml_backend_cuda_comm_allreduce_ce` (bf16 wire), unchanged, so the two callers
++// cannot drift in their arithmetic.
++// ---------------------------------------------------------------------------
++
++static __global__ void ggml_cuda_ar_ce_add_bf16(const nv_bfloat16 * __restrict__ a,
++                                               const nv_bfloat16 * __restrict__ b,
++                                               nv_bfloat16 * __restrict__ o, long n) {
++    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
++        o[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
++    }
++}
++
++// A prefill-sized staging pass wants more than 65 k threads: these three kernels are a pure elementwise walk over
++// the whole tensor (twice per collective: the narrow and the widen), so the grid is sized to the work and capped.
++static unsigned ggml_cuda_ar_elem_blocks(int64_t ne) {
++    const int64_t b = (ne + 255) / 256;
++    return (unsigned) std::max<int64_t>(1, std::min<int64_t>(b, 8192));
++}
++
++void ggml_cuda_ar_ce_add_bf16_launch(const void * a, const void * b, void * o, int64_t ne, cudaStream_t stream) {
++    if (ne <= 0) {
++        return;
++    }
++    ggml_cuda_ar_ce_add_bf16<<<ggml_cuda_ar_elem_blocks(ne), 256, 0, stream>>>(
++        (const nv_bfloat16 *) a, (const nv_bfloat16 *) b, (nv_bfloat16 *) o, (long) ne);
++    CUDA_CHECK(hipGetLastError());
++}
++
++static __global__ void ggml_cuda_ar_f32_to_bf16_kernel(const float * __restrict__ x, nv_bfloat16 * __restrict__ y,
++                                                      long n) {
++    for (long i = blockIdx.x * (long) blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) {
++        y[i] = __float2bfloat16(x[i]);
++    }
++}
++
++void ggml_cuda_ar_f32_to_bf16_launch(const void * src, void * out, int64_t ne, cudaStream_t stream) {
++    if (ne <= 0) {
++        return;
++    }
++    ggml_cuda_ar_f32_to_bf16_kernel<<<ggml_cuda_ar_elem_blocks(ne), 256, 0, stream>>>(
++        (const float *) src, (nv_bfloat16 *) out, (long) ne);
++    CUDA_CHECK(hipGetLastError());
++}
++
++bool ggml_cuda_ar_ce_multi_applies(int64_t n_ranks, int64_t ne, ggml_type type, size_t copy_threshold) {
++    return n_ranks >= 3 && type == GGML_TYPE_F32 && ne > 0 &&
++           (size_t) ne * sizeof(float) >= copy_threshold && ggml_cuda_ar_ce_single();
++}
++
++bool ggml_cuda_ar_ce_multi_raw(
++        const int *                     devices,
++        const cudaStream_t *            streams,
++        void **                         ptrs,
++        int64_t                         ne,
++        ggml_type                       type,
++        const bool *                    compute_flags,
++        int                             n_ranks,
++        const ggml_cuda_ar_ce_scratch * scratch,
++        size_t                          tmp_bytes) {
++    GGML_ASSERT(scratch != nullptr);
++    if (!ggml_cuda_ar_ce_multi_applies(n_ranks, ne, type, 0)) {
++        return false;
++    }
++    GGML_ASSERT(devices != nullptr && streams != nullptr && ptrs != nullptr && compute_flags != nullptr);
++    const int n = n_ranks;
++
++    // Chunk c covers [off[c], off[c+1]); the first `rem` chunks take one extra element when ne is not divisible by n
++    // (the delivery's partition, so a caller that switches forms keeps the same chunk boundaries).
++    int64_t off[GGML_CUDA_MAX_DEVICES + 1] = {};
++    for (int c = 0; c <= n; ++c) {
++        off[c] = (int64_t) c * (ne / n) + std::min<int64_t>(c, ne % n);
++    }
++    const int64_t chunk_max = (ne + n - 1) / n;
++    const size_t  esz       = sizeof(nv_bfloat16);
++
++    if (tmp_bytes < (size_t) n * (size_t) chunk_max * esz) {
++        return false;
++    }
++    for (int i = 0; i < n; ++i) {
++        GGML_ASSERT(scratch->stage[i] != nullptr && scratch->tmp1[i] != nullptr && scratch->tmp2[i] != nullptr &&
++                    scratch->xsend[i] != nullptr && scratch->xdone[i] != nullptr &&
++                    scratch->xrecv[i] != nullptr && scratch->xout[i] != nullptr);
++        GGML_ASSERT(ptrs[i] != nullptr && streams[i] != nullptr);
++    }
++
++    // Logged once, because a `-lv 4` census has to be able to name the form that ran (and a module arm must prove it
++    // served something): the two CE forms are the only marker a multi-rank module arm has.
++    static const bool logged = [] {
++        GGML_LOG_INFO("all-reduce: copy-engine N-rank arm -- reduce-scatter then all-gather, one direct send per peer"
++                      " per phase (GGML_CUDA_AR_CE_SINGLE=0 restores the caller's own fallback form)\n");
++        return true;
++    }();
++    (void) logged;
++
++    // phase 0: stage each rank's contribution as bf16 (an inactive rank contributes zeros, the RCCL and
++    // meta-backend convention)
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        if (compute_flags[i]) {
++            ggml_cuda_ar_f32_to_bf16_launch(ptrs[i], scratch->stage[i], ne, streams[i]);
++        } else {
++            CUDA_CHECK(hipMemsetAsync(scratch->stage[i], 0, (size_t) ne * esz, streams[i]));
++        }
++    }
++
++    // phase 1a: rank i ships its chunk c to rank c, which owns the reduced chunk c.  tmp1 is reused across calls, so
++    // the sends wait for the peer's previous phase-1b reads (`xdone[c]`, recorded by the call before, so the wait
++    // does not stall).
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        for (int c = 0; c < n; ++c) {
++            if (c != i) {
++                CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->xdone[c], 0));
++            }
++        }
++        for (int c = 0; c < n; ++c) {
++            if (c == i) {
++                continue;
++            }
++            CUDA_CHECK(hipMemcpyPeerAsync((char *) scratch->tmp1[c] + (size_t) i * chunk_max * esz,
++                                          ggml_cuda_get_physical_device(devices[c]),
++                                          (char *) scratch->stage[i] + (size_t) off[c] * esz,
++                                          ggml_cuda_get_physical_device(devices[i]),
++                                          (size_t) (off[c + 1] - off[c]) * esz, streams[i]));
++        }
++        CUDA_CHECK(hipEventRecord(scratch->xsend[i], streams[i]));
++    }
++
++    // phase 1b: reduce the received slices into the own chunk, in place
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        for (int c = 0; c < n; ++c) {
++            if (c != i) {
++                CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->xsend[c], 0));
++            }
++        }
++        const int64_t w = off[i + 1] - off[i];
++        for (int c = 0; c < n; ++c) {
++            if (c == i) {
++                continue;
++            }
++            ggml_cuda_ar_ce_add_bf16_launch((char *) scratch->stage[i] + (size_t) off[i] * esz,
++                                            (char *) scratch->tmp1[i] + (size_t) c * chunk_max * esz,
++                                            (char *) scratch->stage[i] + (size_t) off[i] * esz, w, streams[i]);
++        }
++        CUDA_CHECK(hipEventRecord(scratch->xdone[i], streams[i]));
++    }
++
++    // phase 2a: all-gather -- rank i ships its reduced chunk i to every peer.  tmp2 is a SEPARATE region from tmp1, so
++    // this needs no wait on the peers' phase-1b adds: the only dependency is the peer's previous phase-2b read
++    // (`xout[p]`, also from the previous call).  That removes a full barrier between the two phases.
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        for (int p = 0; p < n; ++p) {
++            if (p != i) {
++                CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->xout[p], 0));
++            }
++        }
++        for (int p = 0; p < n; ++p) {
++            if (p == i) {
++                continue;
++            }
++            CUDA_CHECK(hipMemcpyPeerAsync((char *) scratch->tmp2[p] + (size_t) i * chunk_max * esz,
++                                          ggml_cuda_get_physical_device(devices[p]),
++                                          (char *) scratch->stage[i] + (size_t) off[i] * esz,
++                                          ggml_cuda_get_physical_device(devices[i]),
++                                          (size_t) (off[i + 1] - off[i]) * esz, streams[i]));
++        }
++        CUDA_CHECK(hipEventRecord(scratch->xrecv[i], streams[i]));
++    }
++
++    // phase 2b: the own reduced chunk from the staging, every other chunk from tmp2, widened to F32
++    for (int i = 0; i < n; ++i) {
++        ggml_cuda_set_device(devices[i]);
++        for (int c = 0; c < n; ++c) {
++            if (c != i) {
++                CUDA_CHECK(hipStreamWaitEvent(streams[i], scratch->xrecv[c], 0));
++            }
++        }
++        ggml_cuda_ar_bf16_to_f32_launch((char *) scratch->stage[i] + (size_t) off[i] * esz,
++                                        (char *) ptrs[i] + (size_t) off[i] * sizeof(float),
++                                        off[i + 1] - off[i], streams[i]);
++        for (int c = 0; c < n; ++c) {
++            if (c == i) {
++                continue;
++            }
++            ggml_cuda_ar_bf16_to_f32_launch((char *) scratch->tmp2[i] + (size_t) c * chunk_max * esz,
++                                            (char *) ptrs[i] + (size_t) off[c] * sizeof(float),
++                                            off[c + 1] - off[c], streams[i]);
++        }
++        CUDA_CHECK(hipEventRecord(scratch->xout[i], streams[i]));
++    }
++
++    return true;
++}
++
++// ---------------------------------------------------------------------------
 +// The SEQUENCE-PARALLEL slice collectives (LLAMA_SEQPAR), TODO #464.  Same reasoning as the single-exchange form
 +// above: they lived in `ggml-cuda.cu` as arms of ONE per-arch library, so a split that spans libraries could not
 +// reach them and the meta backend fell back to "all-reduce + local slice" (reduce-scatter) and to generic
@@ -18995,7 +19193,7 @@ index 39b23bed7..a5e3a3a44 100644
 +
 +#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
-index 76205d323..9d367d468 100644
+index 76205d323..b58cc1eb6 100644
 --- a/ggml/src/ggml-cuda/allreduce.cuh
 +++ b/ggml/src/ggml-cuda/allreduce.cuh
 @@ -14,6 +14,22 @@ struct ggml_cuda_ar_pipeline;
@@ -19021,7 +19219,7 @@ index 76205d323..9d367d468 100644
  // Release all resources owned by the pipeline.
  void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * pipeline);
  
-@@ -27,3 +43,144 @@ bool ggml_cuda_ar_allreduce(
+@@ -27,3 +43,201 @@ bool ggml_cuda_ar_allreduce(
      ggml_backend_t        * backends,
      ggml_tensor           ** tensors);
  
@@ -19075,6 +19273,17 @@ index 76205d323..9d367d468 100644
 +    void *      gather[GGML_CUDA_MAX_DEVICES];
 +    cudaEvent_t gsend [GGML_CUDA_MAX_DEVICES];  // rank i has published the peer chunks of one round
 +    cudaEvent_t gdone [GGML_CUDA_MAX_DEVICES];  // rank i has finished reading gather[i] (the cross-call guard)
++    // The N-RANK copy-engine all-reduce's two receive regions and their event pairs (N >= 3).  Regions and events of
++    // their own, for the reason `gather[]` has its own: the reduce-scatter and the all-gather interleave in any
++    // order, and `tmp1[i]` holds (n-1) chunks of `chunk_max` elements (sender-indexed), so it cannot share `recv[i]`
++    // (one peer partial) or `gather[i]` (one round of the token-axis gather).  Null / never recorded when the
++    // caller does not serve the form -- a wait on an unrecorded event is a no-op.
++    void *      tmp1 [GGML_CUDA_MAX_DEVICES];   // bf16, n * chunk_max elements: the reduce-scatter's arrivals
++    void *      tmp2 [GGML_CUDA_MAX_DEVICES];   // bf16, n * chunk_max elements: the all-gather's arrivals
++    cudaEvent_t xsend[GGML_CUDA_MAX_DEVICES];   // rank i's phase-1 chunk sends are enqueued
++    cudaEvent_t xdone[GGML_CUDA_MAX_DEVICES];   // rank i's phase-1 adds are done (the tmp1 cross-call guard)
++    cudaEvent_t xrecv[GGML_CUDA_MAX_DEVICES];   // rank i's phase-2 chunk sends are enqueued
++    cudaEvent_t xout [GGML_CUDA_MAX_DEVICES];   // rank i has finished reading tmp2 (the tmp2 cross-call guard)
 +};
 +
 +bool ggml_cuda_ar_ce_single_applies(int64_t n_ranks, int64_t ne, ggml_type type, size_t copy_threshold);
@@ -19087,6 +19296,52 @@ index 76205d323..9d367d468 100644
 +    ggml_type                       type,
 +    const bool *                    compute_flags,  // per-rank GGML_TENSOR_FLAG_COMPUTE
 +    const ggml_cuda_ar_ce_scratch * scratch);
++
++// ---------------------------------------------------------------------------
++// The N-RANK copy-engine all-reduce (N >= 3; 2 ranks take the single-exchange form above).
++//
++// WHY IT EXISTS.  The fused pipeline is a 2-device algorithm that happens to run at n ranks: every rank pulls every
++// peer's whole tensor, so a call moves (n-1)*ne per rank against the copy-engine shape's 2(n-1)/n -- 1.5x the
++// traffic at 3 ranks, measured at **-18 % prefill on a dense 27B** (pp2048 1937 -> 1581 t/s, 3 x R9700,
++// `-sm tensor -ts 1/1/1`) and -10 % on a 35B-A3B MoE.  The module served the pipeline for n >= 3 because the
++// delivery's multi-rank arm lived in a per-arch library's `ggml-cuda.cu` -- the same defect TODO #461 fixed for two
++// ranks (`ggml_cuda_ar_ce_single_raw`).  This is that algorithm as a raw-pointer entry, so ONE implementation serves
++// every rank count and both callers, and the pipeline is what it was always documented to be: the SMALL-tensor arm
++// and the fallback (a failed allocation, `GGML_CUDA_AR_CE_SINGLE=0`).
++//
++// THE ALGORITHM is the delivery's own (`ggml_backend_cuda_comm_allreduce_ce`, bf16 wire), unchanged: every rank
++// stages its contribution as bf16; phase 1 ships chunk c to the rank that owns it and reduces in place (n-1 sends,
++// n-1 adds); phase 2 ships each reduced chunk to every peer and widens to F32 (n-1 sends, n-1 widens).  Per element
++// that is the same 2n-1 bf16 roundings, so a caller keeps its values across a form change.
++//
++// The receive regions are the CALLER's: `scratch->tmp1[i]` / `tmp2[i]` must hold `n_ranks * chunk_max` bf16
++// elements, and every peer copy lands in the RECEIVER's region (never in another rank's compute buffer).
++// ---------------------------------------------------------------------------
++
++// Does the form apply to this call?  Same shape as the single-exchange predicate: the copy engine is a bandwidth
++// arm, so the caller's own large-tensor boundary decides, and the shared kill switch turns both CE forms off.
++bool ggml_cuda_ar_ce_multi_applies(int64_t n_ranks, int64_t ne, ggml_type type, size_t copy_threshold);
++
++// In-place bf16 add: `o = bf16(a + b)`, the reduce-scatter's accumulating step.  Shared with the delivery's
++// multi-rank arm so the rounding of the two cannot drift (one kernel, two callers).
++void ggml_cuda_ar_ce_add_bf16_launch(const void * a, const void * b, void * o, int64_t ne, cudaStream_t stream);
++
++// F32 -> BF16, the wire's staging conversion.  Elementwise, so the bytes equal the backend's vectorized conversion
++// element for element; only the launch shape differs.
++void ggml_cuda_ar_f32_to_bf16_launch(const void * src, void * out, int64_t ne, cudaStream_t stream);
++
++// Returns false when the form does not apply, its switch is off, or `tmp_bytes` cannot hold n*chunk_max; nothing is
++// enqueued then and the caller serves the call its own way.
++bool ggml_cuda_ar_ce_multi_raw(
++    const int *                     devices,        // this library's TABLE POSITION per rank
++    const cudaStream_t *            streams,        // rank i's launch stream
++    void **                         ptrs,           // one device pointer per rank (F32, `ne` elements)
++    int64_t                         ne,
++    ggml_type                       type,
++    const bool *                    compute_flags,  // per-rank GGML_TENSOR_FLAG_COMPUTE
++    int                             n_ranks,
++    const ggml_cuda_ar_ce_scratch * scratch,
++    size_t                          tmp_bytes);     // per-rank bytes of tmp1[i] and tmp2[i]
 +
 +// The single-exchange form's `o = f32(bf16(f32(a) + f32(b)))`, for the callers that hold their own staging (the
 +// delivery's sequence-parallel reduce-scatter and its per-rank `mixedce` exchange use the same rounding).  `a`, `b`
@@ -131268,10 +131523,10 @@ index 000000000..d11e61a76
 +}
 diff --git a/ggml/src/ggml-hip/multi-ar.cu b/ggml/src/ggml-hip/multi-ar.cu
 new file mode 100644
-index 000000000..e9af0d24b
+index 000000000..11cafa147
 --- /dev/null
 +++ b/ggml/src/ggml-hip/multi-ar.cu
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,665 @@
 +// The CROSS-ARCHITECTURE COLLECTIVE MODULE -- `libggml-multi-ar.so` (issue #453, `TODO` #456; the campaign is
 +// wip/mixed-ce-allreduce, its design is sec 14 and its S1 spike is sec 14.1).
 +//
@@ -131542,6 +131797,8 @@ index 000000000..e9af0d24b
 +    size_t                           gather_bytes;  // per-rank bytes of the gather receive area (0 = none)
 +    bool                             ce_off;        // a grow or an event create failed: never retried
 +    uint64_t                         slice_calls;   // the sequence-parallel forms, for the teardown census
++    uint64_t                         multi_calls;   // the N-rank (>= 3) copy-engine all-reduce calls, ditto
++    size_t                           multi_bytes;   // per-rank bytes of tmp1[i] / tmp2[i] (0 = not allocated)
 +    std::vector<std::pair<int, void *>> ce_old;     // superseded buffers, freed at teardown
 +};
 +
@@ -131616,6 +131873,65 @@ index 000000000..e9af0d24b
 +    }
 +    // own staging must hold one chunk: gather_bytes / (n-1)
 +    return multi_ar_ce_grow(h, stage_bytes);
++}
++
++// Grow the N-RANK copy-engine all-reduce's two receive regions (`bytes` per rank each: n * chunk_max bf16) and make
++// sure both of that form's event pairs per rank exist.  Same policy as the single-exchange scratch: this is the
++// module's memory, grown on demand, superseded regions retired to teardown (a peer's DMA may still be in flight into
++// one), and a failure turns the form off rather than the module.
++static bool multi_ar_ce_grow_multi(multi_ar_handle * h, size_t bytes) {
++    if (bytes == 0 || h->n_ranks < 3) {
++        return false;
++    }
++    if (h->ce_off) {
++        return false;
++    }
++    if (h->multi_bytes >= bytes && h->ce.tmp1[0] != nullptr && h->ce.xsend[0] != nullptr) {
++        return true;
++    }
++    void * tmp1[GGML_MULTI_AR_MAX_ORDINALS] = {};
++    void * tmp2[GGML_MULTI_AR_MAX_ORDINALS] = {};
++    bool ok = true;
++    for (int32_t i = 0; i < h->n_ranks && ok; ++i) {
++        ggml_cuda_set_device(h->ordinals[i]);
++        ok = hipMalloc(&tmp1[i], bytes) == hipSuccess && hipMalloc(&tmp2[i], bytes) == hipSuccess;
++        if (!ok) {
++            for (int32_t j = 0; j <= i; ++j) {
++                if (tmp1[j] != nullptr) { (void) hipFree(tmp1[j]); }
++                if (tmp2[j] != nullptr) { (void) hipFree(tmp2[j]); }
++            }
++            (void) hipGetLastError();
++            GGML_LOG_WARN("%s: the N-rank copy-engine scratch (%.2f MiB/rank) could not be allocated; this rank set"
++                          " serves large tensors with the fused pipeline -- which, at 3 or more ranks, moves (n-1)x"
++                          " the data the copy-engine form does\n", __func__, bytes / 1024.0 / 1024.0);
++            return false;
++        }
++    }
++    for (int32_t i = 0; i < h->n_ranks; ++i) {
++        ggml_cuda_set_device(h->ordinals[i]);
++        if (h->ce.xsend[i] == nullptr) {
++            if (hipEventCreateWithFlags(&h->ce.xsend[i], hipEventDisableTiming) != hipSuccess ||
++                hipEventCreateWithFlags(&h->ce.xdone[i], hipEventDisableTiming) != hipSuccess ||
++                hipEventCreateWithFlags(&h->ce.xrecv[i], hipEventDisableTiming) != hipSuccess ||
++                hipEventCreateWithFlags(&h->ce.xout [i], hipEventDisableTiming) != hipSuccess) {
++                (void) hipGetLastError();
++                for (int32_t j = 0; j < h->n_ranks; ++j) {
++                    if (tmp1[j] != nullptr) { (void) hipFree(tmp1[j]); }
++                    if (tmp2[j] != nullptr) { (void) hipFree(tmp2[j]); }
++                }
++                GGML_LOG_WARN("%s: could not create the N-rank copy-engine events; this rank set serves large"
++                              " tensors with the fused pipeline\n", __func__);
++                return false;
++            }
++        }
++        // a superseded region may still be the target of a peer's DMA: retire it to teardown
++        if (h->ce.tmp1[i] != nullptr) { h->ce_old.push_back({ h->ordinals[i], h->ce.tmp1[i] }); }
++        if (h->ce.tmp2[i] != nullptr) { h->ce_old.push_back({ h->ordinals[i], h->ce.tmp2[i] }); }
++        h->ce.tmp1[i] = tmp1[i];
++        h->ce.tmp2[i] = tmp2[i];
++    }
++    h->multi_bytes = bytes;
++    return true;
 +}
 +
 +} // namespace
@@ -131737,6 +132053,25 @@ index 000000000..e9af0d24b
 +        }
 +    }
 +
++    // The N-RANK copy-engine form (>= 3 ranks, the same large-tensor rule as the 2-rank form above and as the
++    // delivery's own `ce` arm): the fused pipeline is a 2-device algorithm that happens to run at n ranks -- every
++    // rank pulls every peer's whole tensor, (n-1)*ne per rank against this form's 2(n-1)/n -- which measured -18 %
++    // prefill on a dense 27B at 3 ranks and -10 % on a 35B-A3B MoE.  The pipeline stays the SMALL-tensor arm and the
++    // fallback for a rank set this form cannot serve (no scratch, a disabled switch), never the multi-rank answer by
++    // default.
++    if (h->n_ranks > 2 && !h->ce_off &&
++        ggml_cuda_ar_ce_multi_applies(h->n_ranks, ne, (ggml_type) type, ggml_cuda_ar_copy_threshold(h->pipeline))) {
++        const int64_t chunk_max = (ne + h->n_ranks - 1) / h->n_ranks;
++        const size_t  need = (size_t) h->n_ranks * (size_t) chunk_max * sizeof(nv_bfloat16);
++        if (multi_ar_ce_grow(h, (size_t) ne * sizeof(nv_bfloat16)) && multi_ar_ce_grow_multi(h, need) &&
++            ggml_cuda_ar_ce_multi_raw(h->ordinals, h->streams, ptrs, ne, (ggml_type) type, flags,
++                                      h->n_ranks, &h->ce, need)) {
++            h->calls++;
++            h->multi_calls++;
++            return true;
++        }
++    }
++
 +    const bool ok = ggml_cuda_ar_allreduce_raw(h->pipeline, ptrs, ne, (ggml_type) type, flags);
 +    h->calls++;
 +    return ok;
@@ -131825,6 +132160,11 @@ index 000000000..e9af0d24b
 +                      " + all-gather, one copy-engine hop per rank per call)\n", __func__,
 +                      (unsigned long long) h->slice_calls);
 +    }
++    if (h->multi_calls > 0) {
++        GGML_LOG_INFO("%s: the N-rank copy-engine all-reduce ran: %llu call(s) served by the module (reduce-scatter"
++                      " then all-gather; the fused pipeline served the smaller tensors)\n", __func__,
++                      (unsigned long long) h->multi_calls);
++    }
 +    ggml_cuda_ar_pipeline_free(h->pipeline);
 +    for (auto & [device, ptr] : h->ce_old) {
 +        ggml_cuda_set_device(device);
@@ -131836,9 +132176,15 @@ index 000000000..e9af0d24b
 +        if (h->ce.gather[i] != nullptr) { (void) hipFree(h->ce.gather[i]); }
 +        if (h->ce.gsend[i] != nullptr) { (void) hipEventDestroy(h->ce.gsend[i]); }
 +        if (h->ce.gdone[i] != nullptr) { (void) hipEventDestroy(h->ce.gdone[i]); }
++        if (h->ce.stage[i] != nullptr) { (void) hipFree(h->ce.stage[i]); }
++        if (h->ce.recv [i] != nullptr) { (void) hipFree(h->ce.recv [i]); }
++        if (h->ce.tmp1 [i] != nullptr) { (void) hipFree(h->ce.tmp1 [i]); }
++        if (h->ce.tmp2 [i] != nullptr) { (void) hipFree(h->ce.tmp2 [i]); }
++        if (h->ce.xsend[i] != nullptr) { (void) hipEventDestroy(h->ce.xsend[i]); }
++        if (h->ce.xdone[i] != nullptr) { (void) hipEventDestroy(h->ce.xdone[i]); }
++        if (h->ce.xrecv[i] != nullptr) { (void) hipEventDestroy(h->ce.xrecv[i]); }
++        if (h->ce.xout [i] != nullptr) { (void) hipEventDestroy(h->ce.xout [i]); }
 +        if (i < 2) {
-+            if (h->ce.stage[i] != nullptr) { (void) hipFree(h->ce.stage[i]); }
-+            if (h->ce.recv [i] != nullptr) { (void) hipFree(h->ce.recv [i]); }
 +            if (h->ce.send [i] != nullptr) { (void) hipEventDestroy(h->ce.send[i]); }
 +            if (h->ce.done [i] != nullptr) { (void) hipEventDestroy(h->ce.done[i]); }
 +        }

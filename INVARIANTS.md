@@ -3975,3 +3975,37 @@ between the two devices in either build, so the devices are strictly serialised 
 
 Record: `WORKLOG.md` 261210.002; `archive/work/mixed-split-boundary/README.md` §9.15 (whose `-sm layer` row this
 corrects).
+
+## a 3+-rank split takes the COPY-ENGINE all-reduce, never the fused pipeline (`r468`, issue #453 / the module)
+
+**The fact.**  The fused pipeline is a **2-device** algorithm that happens to run at `n` ranks: each rank pulls every
+peer's whole tensor, so a call moves `(n-1)*ne` per rank.  The copy-engine shape (reduce-scatter, then all-gather)
+moves `2(n-1)/n`.  At three ranks that is 1.5x the traffic, and it measured as such: 3 x R9700, `-sm tensor -ts 1/1/1`,
+dense 27B Q5_K_M pp2048 **1941 t/s on the copy-engine arm against 1581 on the pipeline** (-18.4 %), a 35B-A3B MoE
+pp2048 **7865 against 6173** (-21.5 %), decode at parity (55.0 / 122.5 both ways).  The collective module served the
+pipeline for `n >= 3` until r468 -- it had a 2-rank copy-engine form (`TODO` #461, r467) and nothing else, because
+the delivery's multi-rank arm lived in `ggml-cuda.cu`, which the module cannot compile.  A three-rank mixed set would
+therefore have run its prefill on the slowest all-reduce the delivery has.
+
+**Rules.**
+1. **A transport must not serve a rank count it was never measured at.**  The module's 2-rank parity (r467) said
+   nothing about three ranks, and "the pipeline is what the module carries" was a design note, not a measurement.
+   The failure mode is silent: same text, same census, a rate 18-21 % low.
+2. **The copy-engine shape is the ALL-REDUCE arm at every rank count >= 2**; the pipeline is the decode-sized arm
+   and the fallback (a failed scratch allocation, `GGML_CUDA_AR_CE_SINGLE=0`).  `ggml_multi_ar_allreduce` selects the
+   2-rank single-exchange form at two ranks, `ggml_cuda_ar_ce_multi_raw` at three or more, and the pipeline otherwise.
+3. **The two callers must share the algorithm, not re-tell it.**  The form lives in `allreduce-hip.cu` (which the
+   module compiles) as a raw-pointer entry with the caller's scratch, exactly as the 2-rank form does; the module's
+   arithmetic is then the delivery's by construction, which is what makes a KLD of 0.000000 between the two arms the
+   expected result rather than a coincidence (measured, `--device 0,1,2 --sm tensor`, mean KLD 0.000000 /
+   same-top-p 100.000 %).
+4. **A guard proves nothing until it runs on the file that ships.**  The r467 image's module guard read
+   `/app/lib/libggml-multi-ar.so` in the BUILD stage and passed; the `full` stage then copied `/app/full` -- filled
+   from the first architecture's build directory, which is a full build and therefore contains its own
+   one-architecture module -- over it, so the published `gfx1030`-only module had passed a guard that never saw it.
+   Two releases shipped that defect (r463: the generic `.so` copy; r467: the `/app/full` copy) while every tag
+   resolved.  A registry query cannot see inside a `.so`: the artefact has to be read
+   (`scripts/build-containers.sh --verify-only` now grades the published module against the image's own arch label).
+
+Record: `WORKLOG.md` 261210.006; `patches/README.md` block `0016` (`r468` note); `DIAGNOSTIC.md` §46 and §6;
+`BUILDING.md` (*the module*, *check the module*); `CONTAINERS.md` (*the collective module*); `MANIFESTS.md` gate 0016.

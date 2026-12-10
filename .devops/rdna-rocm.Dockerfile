@@ -310,30 +310,25 @@ RUN mkdir -p /app/lib \
 
 # THE MODULE MUST COVER EVERY ARCHITECTURE THE IMAGE SERVES -- proved on the FINAL file, whatever order the copies
 # above ran in.  The r463 image shipped `gfx1030` only (issue #453 comment 7571464162, read out of the published
-# image with exactly the command below), and a module with no code object for a rank's architecture does not fail
-# politely: its first collective on that rank is `invalid kernel file` followed by `ggml_abort()`.  The delivery
-# declines such a module at init now, which is a slower split rather than a dead process -- but an image must never
-# ship one, and no registry query can see it (`scripts/build-containers.sh --verify-only` asks the registry).
-RUN set -eu; \
-    mod=/app/lib/libggml-multi-ar.so; \
-    [ -f "$mod" ] || { echo "FATAL: no $mod in the image -- every mixed-architecture split would take the slower fallback" >&2; exit 1; }; \
-    OBJDUMP="$(command -v llvm-objdump || true)"; \
-    [ -n "$OBJDUMP" ] || OBJDUMP="$(command -v llvm-objdump-18 || true)"; \
-    [ -n "$OBJDUMP" ] || OBJDUMP=/opt/rocm/llvm/bin/llvm-objdump; \
-    have="$("$OBJDUMP" --offloading "$mod" | grep -oE -- 'gfx[0-9a-z]+' | sort -u | tr '\n' ' ')"; \
-    missing=""; \
-    for a in $(echo "$ROCM_DOCKER_ARCH" | tr ';' ' '); do \
-        case " $have " in *" $a "*) ;; *) missing="$missing $a" ;; esac; \
-    done; \
-    if [ -n "$missing" ]; then \
-        echo "FATAL: $mod does not carry$missing (it carries: ${have:-nothing}) -- the image serves $ROCM_DOCKER_ARCH, and a rank whose architecture is missing aborts on its first collective.  It must be built for the UNION (the module RUN above takes \$ROCM_DOCKER_ARCH), and no later copy may overwrite it." >&2; \
-        exit 1; \
-    fi; \
-    echo "  libggml-multi-ar.so covers every image architecture: $have"
+# image with exactly the command in `.devops/check-module-arches.sh`), and a module with no code object for a rank's
+# architecture does not fail politely: its first collective on that rank is `invalid kernel file` followed by
+# `ggml_abort()`.  The delivery declines such a module at init since r467, which is a slower split rather than a dead
+# process -- but an image must never ship one, and no registry query can see it (`scripts/build-containers.sh
+# --verify-only` asks the registry, and asks it about tags).
+#
+# The check is ONE implementation (`.devops/check-module-arches.sh`, copied into the context by
+# `scripts/build-containers.sh`) with THREE call sites, and the other two are the ones that matter: this stage's
+# `base` and `full` stages run it after their last `COPY`, because r467's defect was a copy that ran AFTER this guard
+# (`/app/full` carried the FIRST architecture's own module -- that arch's build is a full build -- and the `full`
+# stage's `COPY --from=build /app/full /app` put it back).  A guard that runs before the last copy proves nothing.
+COPY check-module-arches.sh /usr/local/bin/check-module-arches
+RUN chmod 0755 /usr/local/bin/check-module-arches \
+    && check-module-arches /app/lib/libggml-multi-ar.so "$ROCM_DOCKER_ARCH"
 
 RUN mkdir -p /app/full \
     && cp build/bin/* /app/full \
     && rm -f /app/full/libggml-hip.so* \
+    && rm -f /app/full/libggml-multi-ar.so \
     && cp *.py /app/full \
     && cp -r conversion /app/full \
     && cp -r gguf-py /app/full \
@@ -343,6 +338,17 @@ RUN mkdir -p /app/full \
 
 ## Base image
 FROM ${BASE_ROCM_DEV_CONTAINER} AS base
+
+# The architecture list the image serves, carried into every later stage as an ENV so the module guard can run there
+# (an ARG is not inherited by a child stage).  `scripts/build-containers.sh --arch` overrides it in one place.
+ARG ROCM_DOCKER_ARCH='gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
+ENV RDNA_BOOSTS_ARCH_LIST=${ROCM_DOCKER_ARCH}
+# ... and in a LABEL, because `scripts/build-containers.sh --verify-only` has to grade the PUBLISHED module against
+# the list the image claims to serve, and a label is the only self-description a registry query can read.
+LABEL io.github.stew675.rdna-boosts.arches="${ROCM_DOCKER_ARCH}"
+
+# the module guard, from the build stage -- the same implementation, run against the SHIPPED file below
+COPY --from=build /usr/local/bin/check-module-arches /usr/local/bin/check-module-arches
 
 # ROCm >= 7.14 dev images install the runtime under /opt/rocm/core-<ver>/lib
 # (exposed as /opt/rocm/lib) and do not register it with the dynamic loader:
@@ -381,6 +387,11 @@ RUN apt-get update \
 
 COPY --from=build /app/lib/ /app
 
+# The shipped module is the one this image serves, proved on the final file (r463 and r467 both shipped a
+# one-architecture module; see the guard's own comment in the build stage).  For `base` this is the end of the story;
+# `full` copies over it and re-runs the same check.
+RUN check-module-arches /app/libggml-multi-ar.so "$RDNA_BOOSTS_ARCH_LIST"
+
 ### Full -- THE ONLY PUBLISHED IMAGE (the maintainer's ruling, 2026-12-02): every binary and the Python
 ### conversion tooling, with the SERVER as its entrypoint, so one pull serves both jobs and the invocation a
 ### `server` user already has (`docker run <image> -m model ...`) keeps working.  The three targets used to be
@@ -389,6 +400,11 @@ COPY --from=build /app/lib/ /app
 FROM base AS full
 
 COPY --from=build /app/full /app
+
+# ... and the same proof on the ONLY PUBLISHED TARGET, after its last copy.  This is the r467 defect's exact site:
+# `/app/full` carries `build/bin`'s own module (the FIRST architecture's build directory is a full build), so this
+# `COPY` replaced the eleven-architecture module AFTER the build-stage guard had passed.
+RUN check-module-arches /app/libggml-multi-ar.so "$RDNA_BOOSTS_ARCH_LIST"
 
 WORKDIR /app
 

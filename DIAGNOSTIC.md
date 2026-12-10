@@ -218,7 +218,13 @@ text — the target verifies either way — so a text hash cannot tell them apar
 |---|---|---|---|
 | `GGML_CUDA_AR_SPIN_TIMEOUT_MS` | `2000` | **diagnostic / tuning** | The internal all-reduce's **soft** spin deadline, measured with `wall_clock64()`.  A peer wait beyond it is reported once and **keeps waiting**, so the reduction still completes.  `0` disables the soft check and the hard cap with it.  A `clock64()` cycle budget can step backwards on gfx1201 while a queue is stopped, which is why this is wall-clock. |
 | `GGML_CUDA_AR_SPIN_HARD_MS` | `20000` | **kill-switch / safety** | The internal all-reduce's **hard** spin cap: a peer wait beyond it treats the peer as lost, sets the host poison flag, and the next call falls back to the meta-backend butterfly.  This is the last-resort bound that keeps an unbounded spin from making the compute queue non-removable.  `0` = never poison; a value below the soft budget is clamped up to it. |
-| `GGML_CUDA_AR_CE_SINGLE` | **on** | **kill-switch** | The copy-engine all-reduce's **one-exchange form for 2 ranks**: each rank ships its whole bf16 partial once and one kernel forms the result straight into the output.  `=0` restores the two-phase reduce-scatter + all-gather.  The rounding is the same expression on the same inputs, so the output bits do not change (a 5 GB log-prob dump is byte-identical between arms).  Applies only at `n == 2`; 3+ ranks and the `q8ce` wire take the two-phase form.  `-lv 4` prints one line when it fires.  **Three callers since r467**: the delivery's `ce` arm, `seqpar`'s reduce-scatter and `mixedce`'s owned-rank arm all take the same selection rule (`ggml_cuda_ar_ce_single_applies`), and the collective module is a FOURTH route to the same code — a 2-rank mixed domain serves it through `ggml_multi_ar_allreduce` with its own scratch.  `=0` means the same thing everywhere: *this form does not apply, serve the call your own way*. |
+| `GGML_CUDA_AR_CE_SINGLE` | **on** | **kill-switch** | The copy-engine all-reduce's **one-exchange form for 2 ranks**: each rank ships its whole bf16 partial once and one kernel forms the result straight into the output.  `=0` restores the two-phase reduce-scatter + all-gather.  The rounding is the same expression on the same inputs, so the output bits do not change (a 5 GB log-prob dump is byte-identical between arms).  This switch is the COPY ENGINE's kill switch, so since **r468 it also governs the N-rank copy-engine form**
+(`ggml_cuda_ar_ce_multi_raw`: reduce-scatter then all-gather, one direct send per peer per phase) -- the all-reduce
+arm for **three or more ranks**, in the collective module and (through the same raw entry) in any delivery caller.
+`=0` therefore means the same thing at every rank count: the caller serves the call with its own fused pipeline,
+which at `n` ranks moves `(n-1)x` the data.  Measured 3 x R9700, `-sm tensor -ts 1/1/1`, pp2048: dense 27B
+1941 -> 1581 and a 35B-A3B MoE 7865 -> 6173 with the form switched off.  `-lv 4` prints one line per form when it
+fires (`copy-engine 2-rank arm -- ONE exchange`, `copy-engine N-rank arm -- reduce-scatter then all-gather`).  **Three callers since r467, four since r468**: the delivery's `ce` arm, `seqpar`'s reduce-scatter and `mixedce`'s owned-rank arm all take the same 2-rank selection rule (`ggml_cuda_ar_ce_single_applies`), and the collective module is a FOURTH route to the same code -- as well as the only caller of the N-rank form — a 2-rank mixed domain serves it through `ggml_multi_ar_allreduce` with its own scratch.  `=0` means the same thing everywhere: *this form does not apply, serve the call your own way*. |
 | `GGML_CUDA_AR_SMALL_BLOCKS` | `4` | kill-switch / tuning | Block count for a **small** internal all-reduce (decode/verify, `<= GGML_CUDA_AR_SMALL_BYTES`); each block signals and polls its own arrival slot, so fewer blocks shorten the call.  `8` restores the older launch; the fused stage and larger messages always keep 8. |
 | `GGML_CUDA_AR_P2P_LITE` | `1` | kill-switch | `0` keeps the full `__threadfence_system()` fences on the P2P path (A/B only). |
 | `GGML_CUDA_AR_KER_EVENTS` | `0` = off | **opt-out / diagnostic** | The chunked kernel path no longer records a `ker` event after every all-reduce (each record is a ROCm marker packet); slot reuse there is already ordered by the arrival tokens, so `acquire_slot` syncs only when the slot's last user recorded one.  `1` restores per-AR recording; pacing also forces it. |
@@ -1481,7 +1487,9 @@ A `-sm tensor` split whose devices come from more than one per-arch variant libr
 census names the one that ran.
 
 **The transport of record is the CROSS-ARCHITECTURE COLLECTIVE MODULE, `libggml-multi-ar.so`.**  It holds the
-all-reduce pipeline, the 2-rank single-exchange form (r463's `ce` arm, r467) **and, since ABI 2, the two
+all-reduce pipeline, the 2-rank single-exchange form (r463's `ce` arm, r467), **the N-rank copy-engine form**
+(r468: reduce-scatter then all-gather, one direct send per peer per phase -- the arm every rank count of three or
+more takes, so the pipeline is only the decode-sized tensor's arm and the fallback) **and, since ABI 2, the two
 sequence-parallel slice forms** — the token-axis reduce-scatter and all-gather — compiled for every architecture in
 the image (46 KB of device code per arch against ~350 MB for a backend library, which is why it links where a fat
 backend cannot: `INVARIANTS.md` r401).  It is **not** a backend: the comm layer opens it privately when it is about
@@ -1490,7 +1498,12 @@ module serves with ONE launch per rank.  A foreign rank is launched on a comm-ow
 rank's public event interface; a rank this library owns is launched on its own compute stream, so its cost is the
 fused pipeline's.  On 2 x R9700 with a 9B Q8_0 that reads **89.64 tg64 against the fused pipeline's 89.96**
 (-0.4 %) with prefill at +0.3 %; on the mixed pair the four collectives that matter read at parity with one library
-(`patches/README.md` -> *261210.001 amendment*).
+(`patches/README.md` -> *261210.001 amendment*).  At **three or more ranks** the module takes the copy-engine
+form, not the pipeline: on 3 x R9700 (`-sm tensor -ts 1/1/1`) it reads at parity with the delivery's own
+copy-engine arm -- dense 27B pp2048 1932 against 1941 (-0.5 %), 35B-A3B MoE pp2048 7818 against 7865 (-0.6 %)
+and Qwen4-35B-A3B Q8_0 5919 against 5925 (-0.1 %), decode 0 % -- with **mean KLD 0.000000 / same-top-p 100 %**
+between the two arms, and 18 % (dense) / 21 % (MoE) ahead of the pipeline it used to serve.  The pipeline remains
+the small-tensor arm and the `GGML_CUDA_AR_CE_SINGLE=0` fallback.
 
 **ABI 2 and the arch answer are two different questions.**  The **version word** is the shape of a call: a module
 that speaks 2 must serve all three collectives, because a partially-served module would silently leave a mixed
@@ -1578,7 +1591,11 @@ overrides the peer-pulled choice in both directions and the census reports what 
 `mixed comm domain teardown: N collective(s) served by the collective module (S of them the sequence-parallel
 reduce-scatter/all-gather), L rank-launch(es) on that rank's OWN stream, E ordered by the event pair, ...`.  `S` and
 `L` are the two facts a text hash cannot see: `E == 0` on a build with `ggml_backend_comm_rank_stream` (the bracket
-is gone), and `S > 0` once the module serves the slice forms.  The sequence-parallel side has its own census, which
+is gone), and `S > 0` once the module serves the slice forms.  A module that served the r468 N-rank all-reduce also prints
+`the N-rank copy-engine all-reduce ran: M call(s) served by the module (reduce-scatter then all-gather; the fused
+pipeline served the smaller tensors)` at the same teardown, which is what separates "the module served the
+prefill" from "the module was open and the pipeline did the work" on a set of three or more ranks.  The
+sequence-parallel side has its own census, which
 is the **non-vacuity arm of the whole serve**: `sequence parallelism executed so far: reduce-scatter N by the comm
 backend (copy engine), 0 as all-reduce + slice, 0 as fallback all-reduce + slice; token all_gather N by the comm
 backend (copy engine), 0 as generic copies`.  With `GGML_CUDA_AR_MODULE=0` or `LLAMA_SEQPAR=0` the same line must

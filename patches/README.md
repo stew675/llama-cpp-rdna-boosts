@@ -221,10 +221,43 @@ list in that file now comes from one `ARCHES` line -- and their mixed-pair repor
 mixed RDNA3+RDNA4 server before it) are the second configuration these changes are judged against.  seqpar is
 @briansp2020's (block `0010`) and is already credited there.
 
-**What is NOT constructible here, and is named rather than skipped silently.**  A 3+-rank mixed set (needs a third
-served device) and the homogeneous `GGML_CUDA_AR_MODULE=force` arm (two devices of ONE architecture) both need
-`soar`, and the maintainer ruled the second one is not run.  The 7900 XTX leaves `radix` after this campaign, so the
-mixed numbers recorded here are the ones this fleet will have.
+**What was not constructible on `radix`, and how r468 closed the part that was.**  A 3+-rank MIXED set needs a third
+served device, so it stays unmeasured; the homogeneous `GGML_CUDA_AR_MODULE=force` arm (two and three devices of
+ONE architecture) was graded on `soar` at r468 and is what found the module's slow multi-rank all-reduce -- see the
+*r468 amendment* at the end of block `0016`.  The 7900 XTX left `radix` with the campaign, so the mixed numbers
+recorded here are the ones this fleet will have.
+
+**r468 (issue #453, comment 7585522716): the module's all-reduce is the copy-engine shape at EVERY rank count, and
+the image's module guard now runs on the file that ships.**  Two defects, one code and one container.
+
+*The code.*  `ggml_multi_ar_allreduce` served `ggml_cuda_ar_allreduce_raw` -- the fused pipeline -- for three or more
+ranks: it had the 2-rank copy-engine single-exchange form (`TODO` #461) and nothing between that and the pipeline,
+because the delivery's multi-rank copy-engine arm lives in `ggml-cuda.cu` and the module cannot compile that file.
+The pipeline at `n` ranks pulls every peer's whole tensor (`(n-1)x` the data against the copy-engine shape's
+`2(n-1)/n`), so a three-rank set ran its prefill on the slowest all-reduce the delivery has: 3 x R9700,
+`-sm tensor -ts 1/1/1`, pp2048 -- dense 27B **1581** against the delivery's arm's **1941** (-18.4 %), 35B-A3B MoE
+**6173** against **7865** (-21.5 %), decode at parity.  The form now lives in the shared core as
+`ggml_cuda_ar_ce_multi_raw` / `ggml_cuda_ar_ce_multi_applies` (`allreduce-hip.cu`, the caller's scratch, raw
+pointers -- the `#461` pattern), the module grows its own `tmp1`/`tmp2` regions and event pairs (`multi-ar.cu`), and
+`ggml_cuda_ar_ce_scratch` gained those fields.  `GGML_CUDA_AR_CE_SINGLE=0` governs BOTH copy-engine forms, so it
+still means "serve this call your own way" at every rank count.  At three ranks the module now reads within **0.6 %**
+of the delivery's own arm on every shape this fleet can build (dense 27B 1932 vs 1941, 35B-A3B MoE 7818 vs 7865,
+Qwen4-35B-A3B Q8_0 5919 vs 5925), decode 0 %, same greedy text at 2 and 3 devices, and **mean KLD 0.000000 /
+same-top-p 100 %** between the two arms (`gate-prefill-logits.sh --device 0,1,2 --sm tensor
+--ab "GGML_CUDA_AR_MODULE=force"`).  The teardown names the form (`the N-rank copy-engine all-reduce ran: N call(s)`)
+and `-lv 4` prints `copy-engine N-rank arm -- reduce-scatter then all-gather`.  A 4-rank arm is owed: this fleet has
+three cards (`TODO` #467).
+
+*The container.*  The r467 image shipped a `gfx1030`-only module again.  The r467 guard reads
+`/app/lib/libggml-multi-ar.so` in the BUILD stage and passed; the `full` stage's `COPY --from=build /app/full /app`
+then landed a module AFTER it, because `/app/full` was filled with `cp build/bin/*` and the first architecture's
+build directory is a full build with its own one-architecture module.  `/app/full` no longer carries a module, and
+`.devops/check-module-arches.sh` runs in three stages -- build, `base` after `COPY --from=build /app/lib/`, `full`
+after ITS `COPY` -- so the guard reads the file each stage ships.  The image also states its list in the
+`io.github.stew675.rdna-boosts.arches` label, and `scripts/build-containers.sh --verify-only` now reads the published
+module out of the image and grades it (r467's six tags resolved perfectly while the module carried one of the
+eleven architectures), while `--check-module` builds and grades the eleven-arch module with no image build (~10 s
+warm).  Delivery-level files, so no block carries them.
 
 ### 261209.009 amendment: the Windows WDDM `-sm tensor` all-reduce deadlock (contributor PR #465, @zhq445078388), blocks `0000`, `0002`, `0007`
 

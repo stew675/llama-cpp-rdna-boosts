@@ -16,6 +16,75 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.006 (r468) -- the collective module's all-reduce was the SLOW path at 3+ ranks, and the r467 image shipped a one-architecture module under six perfectly resolving tags
+
+**Two defects, both found by grading the artefact instead of the intention.**  (a) The module served
+`ggml_cuda_ar_allreduce_raw` (the fused pipeline) for every rank count of three or more: it had the 2-rank
+copy-engine single-exchange form (`TODO` #461) and nothing between it and the pipeline, because the delivery's
+multi-rank copy-engine arm lived in a per-arch library's `ggml-cuda.cu` — the same defect #461 fixed for two ranks,
+one rank count up.  The pipeline at `n` ranks pulls EVERY peer's whole tensor, `(n-1)x` the data against the
+copy-engine shape's `2(n-1)/n`, and it measured exactly like the delivery's own `GGML_CUDA_ALLREDUCE=internal` arm on
+the same box (1572.5 against the module's 1581.0 t/s, dense 27B pp2048, 3 x R9700) while the delivery's default
+copy-engine arm read 1937.5.  So a **three-rank mixed set** (the reporter's shape) would have run its prefill on the
+slowest all-reduce the delivery has, and a homogeneous module arm was 18 % (dense) / 21 % (MoE) behind one library.
+Fixed by moving the algorithm to the shared core as a raw-pointer entry (`ggml_cuda_ar_ce_multi_raw` +
+`ggml_cuda_ar_ce_multi_applies` in `allreduce-hip.cu`, the module's scratch in `multi-ar.cu`), so every rank count
+of three or more takes reduce-scatter + all-gather with one direct send per peer per phase; the pipeline stays the
+decode-sized arm and the fallback, and `GGML_CUDA_AR_CE_SINGLE=0` now governs BOTH copy-engine forms.
+(b) The **r467 image** shipped `libggml-multi-ar.so` carrying `gfx1030` only (issue #453 comment 7585522716,
+`@slavap`), i.e. the r463 defect again, from a second site of the same class: the guard added at r467 reads
+`/app/lib` in the BUILD stage, and the `full` stage's `COPY --from=build /app/full /app` landed a module AFTER it —
+`/app/full` was filled with `cp build/bin/*`, and the first architecture's build directory is a full build.  The
+guard could not see the file that ships.  `/app/full` no longer carries a module, and `.devops/check-module-arches.sh`
+now runs in three stages (build, `base` after its `COPY`, `full` after ITS `COPY`), on the file each stage ships.
+`--verify-only` also stopped trusting the registry: it reads the module out of the published image and grades it
+against a new `io.github.stew675.rdna-boosts.arches` label, and `--check-module` builds and grades the eleven-arch
+module with no image build at all (~10 s warm).
+
+**The numbers** (all 3 x R9700, `-sm tensor -ts 1/1/1`, Release, `HIP_VISIBLE_DEVICES` pinned; "module" is the
+`GGML_CUDA_AR_MODULE=force` diagnostic arm, "chain" the delivery's own copy-engine arm, "pipe" the module with the
+copy-engine form switched off):
+
+| shape | chain | module | pipe (the pre-r468 behaviour) |
+|---|---|---|---|
+| dense 27B Q5_K_M pp2048 | 1941 / 1941 | 1938 / 1925 | 1581 (**-18.4 %**) |
+| dense 27B tg128 | 55.0 / 55.0 | 55.1 / 54.9 | -- |
+| 35B-A3B MoE Q4_K_M pp2048 (`-lzm off -b 2048 -ub 2048`) | 7805 / 7880 / 7909 | 7795 / 7808 / 7852 | 6171 / 6174 / 6174 (**-21.5 %**) |
+| Qwen4-35B-A3B Q8_0 pp2048 (`-lzm off -b 2048 -ub 2048`) | 5953 / 5898 | 5925 / 5912 | -- |
+| the same, tg128 | 98.5 / 98.3 | 98.6 / 98.6 | -- |
+
+prefill within **0.6 %** on every shape and decode at 0 %, so the module is at parity with the hand-built library
+at three ranks as it already was at two (2 x R9700, 9B Q8_0, `GGML_CUDA_AR_MODULE=force` 89.64 tg64 against the
+fused pipeline's 89.96; 2-device arms re-measured this session at parity: dense 27B pp2048 1894 against 1902,
+9B 6723 against 6623).
+
+**The oracles, not the rates.**  Same-seed greedy text is byte-identical between the arms at **2 and at 3 devices**
+(27B `663 chars sha=b2db6562ec8e` — the campaign's own record — and the MoE `652 chars sha=065817c76b95` at 2
+devices, `639 chars sha=4a9dd8395acc` at 3; each arm agrees with its own device count).  And
+`gate-prefill-logits.sh --ppl build-dl/bin/llama-perplexity --device 0,1,2 --sm tensor
+--ab "GGML_CUDA_AR_MODULE=force"` read **mean KLD 0.000000 / same-top-p 100.000 %** between a base recorded on the
+module arm and a candidate on the delivery's arm, i.e. the new form's arithmetic is the delivery's.  The
+non-vacuity arm is `GGML_CUDA_AR_CE_SINGLE=0`, which restores the pipeline rate above; the teardown census prints
+`the N-rank copy-engine all-reduce ran: N call(s) served by the module (reduce-scatter then all-gather; the fused
+pipeline served the smaller tensors)`.
+
+**Why the campaign chose the pipeline, and why that was wrong.**  It never had a three-rank set to measure: the
+mixed pair was two devices, and `README.md` §9.11/§9.16.2 records the 3-rank arm as "cannot be constructed on this
+box".  The module's design note ("one launch per rank", the fused pipeline) was written for the 2-rank shape, and
+`TODO` #461's port then covered exactly the case that had a measurement.  The rule that was missing is the one this
+entry adds: **a transport must not serve a rank count it was never measured at** — a fallback is not a design.
+
+**Gates run (r468).**  `validate-set.sh` (fresh tarball strict apply, applied tree
+`37daa4df82e82a6e88ddf27a108c2f495318e6ae`, checksums, optional re-cuts at `930a93b926f17aec3db5a9b89650194110935030`,
+file-set reconciliation **0 loss / 0 gone / 0 shrunk** against r467), `check-block-closure.py` (10, unchanged),
+`check-credit.sh`, `check-windows-portability.sh`, `check-shlib-symbols.sh` (34 libraries, every symbol resolved),
+`gate-optional-build.sh` (**PASS**, 2 artifacts), the whole-set `all` build at the tip, `gate-prefill-logits.sh`
+canonical (**0.000000 / 100 %**, build `7e38156e3`) and its 3-device module A/B (**0.000000 / 100 %**),
+`build-containers.sh --check-module` (**PASS**, eleven arches), and `check-gpu-faults.sh` (clean).
+**The instrument that would have caught it, and one tooling fix it forced.**  `build-containers.sh --verify-only` on the **r467** image now FAILS (`1 module-coverage`): it reads `/app/libggml-multi-ar.so` out of the published image (the image was pulled here for the diagnosis) and reports `it carries: gfx1030 ` against the eleven the image serves -- every one of the six tags resolved.  That is the check that was missing, and it is what a release now runs.  `check-credit.sh` gained the `|| true` that its own r431 note already documents one branch below: a register row whose `landed in` names a delivery DIRECTORY (`.devops/`, no file after it) aborted the whole check under `pipefail` with no output at all.  `gate-module-decline.sh` / `gate-module-bytes.sh` need a mixed pair and cannot run on three identical cards;
+`gate-arch-variants.sh`'s mixed arms are the same SKIP, and the homogeneous arms' shape (one card per arch) does not
+exist here either.  Block `0016` carries the code (canonical chain commit `416902bfe`), tip `ecd33010b` (the apply-all-produced commit `release.json` records — the WORKING chain's `7e38156e3` has the same tree and is never the recorded tip), tree `37daa4df82e82a6e88ddf27a108c2f495318e6ae`.
+
 ## 261210.001 (r467) -- the mixed-split boundary promoted: blocks `0001` / `0016`, a register closed empty, and the campaign leaves `wip/`
 
 **The promotion.**  `archive/work/mixed-split-boundary/` (formerly `wip/mixed-split-boundary/`) is blocks `0001` and

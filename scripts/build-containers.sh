@@ -27,11 +27,20 @@
 #                      line's compile instead of two.  It is still buildable on request
 #                      (--rocm 7.14.1), and 7.2 is manual-only/slow.
 #   --arch LIST        AMDGPU_TARGETS override, e.g. gfx1201 for a fast smoke
-#                      build; default = the Dockerfile's 8-arch set
-#                      (RDNA2 gfx1030, RDNA3 gfx1100/1102/1103, RDNA3.5
-#                      gfx1150/1151, RDNA4 gfx1200/1201 -- issue #404, #158;
-#                      the wider 15-arch matrix does not link, TODO #418; see
-#                      CONTAINERS.md)
+#                      build; default = the Dockerfile's ROCm arch set
+#                      (eleven: gfx1030 gfx1100 gfx1101 gfx1102 gfx1103
+#                      gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201 --
+#                      issue #404/#158; the per-arch library loop, the
+#                      collective module and the image's arch label all take
+#                      the SAME list, and `.devops/check-module-arches.sh`
+#                      fails the build if the shipped module does not cover it)
+#   --check-module     build `libggml-multi-ar.so` for the arch list this run would ship and grade its coverage, then
+#                      exit.  No container engine, no image: the module is ~850 KiB for eleven architectures and its
+#                      two translation units are ccache-friendly (10 s warm here), so this is the cheap instrument that
+#                      catches a short or hardcoded arch list BEFORE a 40-minute image build.  It grades the FILE's
+#                      device code (what a launch needs) -- it does NOT replace the image's own guard, because a module
+#                      built by a different ROCm line is not the module that ships (the image builds its own, and the
+#                      guard runs on the final file in three stages).
 #   --targets "full"   image targets to build.  DEFAULT `full` ONLY (the maintainer's ruling,
 #                      2026-12-02): `full` carries every binary plus the Python tooling with the
 #                      server as its entrypoint, and the three targets shared 8 of their layers,
@@ -69,6 +78,10 @@
 #
 # Fast smoke (no push):
 #   ./scripts/build-containers.sh --rocm 10.2 --arch gfx1201 --targets server
+#
+# The module's arch coverage, without an image (issue #453: the r463 and r467 images both shipped a
+# one-architecture module while serving eleven):
+#   ./scripts/build-containers.sh --check-module
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -90,6 +103,7 @@ KEEP_DAYS=7
 PREPARE_ONLY=0
 LIST_TAGS=0
 VERIFY_ONLY=0
+CHECK_MODULE=0
 FORCE=0
 NO_CACHE=""
 
@@ -112,6 +126,7 @@ while [ $# -gt 0 ]; do
         --prepare-only) PREPARE_ONLY=1; shift ;;
         --list-tags)    LIST_TAGS=1; shift ;;
         --verify-only)  VERIFY_ONLY=1; shift ;;
+        --check-module) CHECK_MODULE=1; shift ;;
         --force)        FORCE=1; shift ;;
         --no-cache)     NO_CACHE="--no-cache"; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -306,7 +321,7 @@ short_digest() { local d="${1#sha256:}"; echo "sha256:${d:0:12}"; }
 # Assert every tag THIS release owes is present AND that each moving tag resolves to this release's image.
 # Returns 1 on any MISSING / STALE (defect) or UNKNOWN (unverifiable -- a check must not pass on ignorance).
 verify_published() {
-    local tag state kind digest missing=0 unknown=0 stale=0 total=0
+    local tag state kind digest missing=0 unknown=0 stale=0 total=0 mod_bad=0
     local -A digests=()
     echo "==> verifying the ${release} tags resolve in the registry ($IMAGE)"
     for tag in $(all_tags); do
@@ -342,11 +357,85 @@ verify_published() {
         stale=$((stale + 1))
     fi
 
-    if [ "$missing" -gt 0 ] || [ "$unknown" -gt 0 ] || [ "$stale" -gt 0 ]; then
-        echo "==> FAILED: $missing missing, $stale stale, $unknown unverifiable, $((total - missing - unknown))/$total present (release ${release})" >&2
+    # THE MODULE'S ARCHITECTURE COVERAGE, asked of the ARTEFACT.  Issue #453's second half: the r463 and r467 images
+    # both shipped a `libggml-multi-ar.so` built for ONE architecture (`gfx1030`, the head of the default list) while
+    # serving eleven, and every tag resolved perfectly the whole time -- a registry query cannot see inside a `.so`.
+    # The image grades itself: its `io.github.stew675.rdna-boosts.arches` label says which architectures it serves, and
+    # the same script the Dockerfile runs at build time reads the module out of the image and checks it.  One pull, of
+    # the published `full` image of the 10.2 line.
+    local mod_ref="$IMAGE:full-rocm-10.2-$release" tmp_mod="" arch_list=""
+    if ! command -v "${ENGINE:-podman}" >/dev/null 2>&1; then
+        echo "    UNKNOWN  module coverage of $mod_ref  (no container engine to read the file out of the image)"
+        unknown=$((unknown + 1))
+    elif [ "${digests[$mod_ref]:-ABSENT}" = "ABSENT" ]; then
+        echo "    MISSING  module coverage of $mod_ref  (no image to grade)"
+        missing=$((missing + 1))
+    else
+        tmp_mod="$(mktemp)"
+        if timeout 3600 "${ENGINE:-podman}" run --rm --entrypoint /bin/sh "$mod_ref" \
+                -c 'cat /app/libggml-multi-ar.so' >"$tmp_mod" 2>/dev/null && [ -s "$tmp_mod" ]; then
+            arch_list="$(timeout 120 "${ENGINE:-podman}" image inspect \
+                --format '{{index .Labels "io.github.stew675.rdna-boosts.arches"}}' "$mod_ref" 2>/dev/null || true)"
+            [ "$arch_list" = "<no value>" ] && arch_list=""
+            if "$REPO_DIR/.devops/check-module-arches.sh" "$tmp_mod" "$arch_list" 2>&1 | sed 's/^/    /'; then
+                echo "    MODULE   $mod_ref  (covers '${arch_list:-the default list}')"
+            else
+                echo "    MODULE   $mod_ref  DOES NOT COVER THE ARCHITECTURES THE IMAGE SERVES -- rebuild it (issue #453)" >&2
+                mod_bad=$((mod_bad + 1))
+            fi
+        else
+            echo "    UNKNOWN  module coverage of $mod_ref  (the image could not be read)"
+            unknown=$((unknown + 1))
+        fi
+        [ -n "$tmp_mod" ] && rm -f "$tmp_mod"
+    fi
+
+    if [ "$missing" -gt 0 ] || [ "$unknown" -gt 0 ] || [ "$stale" -gt 0 ] || [ "$mod_bad" -gt 0 ]; then
+        echo "==> FAILED: $missing missing, $stale stale, $mod_bad module-coverage, $unknown unverifiable, $((total - missing - unknown))/$total present (release ${release})" >&2
         return 1
     fi
     echo "==> OK: all $total tags for ${release} resolve and every moving tag carries this release"
+}
+
+# Build the collective module for the arch list this run would ship, and grade its coverage (see the usage text for
+# why this is a cheap instrument and not a substitute for the image's own guard).
+check_module() {
+    local arch_list dir mod ccache_flags=() rocm_dir toolchain=()
+    if [ -n "$ARCH" ]; then
+        arch_list="$ARCH"
+    else
+        arch_list="$(sed -n "s/^ARG ROCM_DOCKER_ARCH='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" "$DOCKERFILE" | head -1)"
+    fi
+    [ -n "$arch_list" ] || die "no ROCM_DOCKER_ARCH in $DOCKERFILE and no --arch given"
+    command -v ccache >/dev/null 2>&1 && ccache_flags=(
+        -DCMAKE_HIP_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+    # The tree's headers must come before /usr/include, exactly as ~/bin/build-llama-rocm does it: Fedora keeps a
+    # complete ROCm 7.1 install there, clang injects its own --hip-path/include AFTER it, and 7.1's amd_hip_bf16.h
+    # calls __ocml_* intrinsics that a 10.2 clang no longer declares -- the module then fails to compile for gfx1030
+    # with "use of undeclared identifier '__ocml_log2_f32'".  `-isystem` wins over /usr/include; `-I` does not.
+    rocm_dir="${ROCM_DIR:-/opt/rocm-10.2.0-gfx120X}"
+    [ -d "$rocm_dir" ] || rocm_dir="${ROCM_PATH:-}"
+    [ -n "$rocm_dir" ] && [ -d "$rocm_dir" ] || die "no ROCm tree found (set ROCM_DIR=/opt/rocm-<version>-gfxNNN)"
+    toolchain=(-DCMAKE_HIP_FLAGS="-isystem$rocm_dir/include")
+    [ -x "$rocm_dir/lib/llvm/bin/clang" ] && toolchain+=(-DCMAKE_HIP_COMPILER="$rocm_dir/lib/llvm/bin/clang")
+
+    prepare_src
+    dir="$SRC/build-multi-ar-check"
+    echo "==> building libggml-multi-ar.so for: $arch_list (ROCm $rocm_dir)"
+    cmake -S "$SRC" -B "$dir" -DGGML_HIP=ON -DGGML_HIP_RCCL=ON \
+        -DAMDGPU_TARGETS="${arch_list// /;}" \
+        -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+        -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF "${ccache_flags[@]}" "${toolchain[@]}" \
+        >"$SRC/build-multi-ar-check-configure.log" 2>&1 \
+        || die "configure failed (see $SRC/build-multi-ar-check-configure.log)"
+    cmake --build "$dir" -j"$(nproc)" --target ggml-multi-ar \
+        || die "the module did not build"
+    mod="$(ls -1 "$dir/bin/libggml-multi-ar.so" "$dir/ggml/src/ggml-hip/libggml-multi-ar.so" 2>/dev/null | head -1)"
+    [ -n "$mod" ] || die "no libggml-multi-ar.so in $dir"
+    echo "==> grading $mod ($(du -h "$mod" | cut -f1))"
+    "$REPO_DIR/.devops/check-module-arches.sh" "$mod" "$arch_list" || die "the module does not cover $arch_list"
+    echo "==> OK: a module built for this arch list covers every architecture in it"
+    echo "    (the image builds its OWN module from its own ROCm line and re-grades the shipped file in three stages)"
 }
 
 # The line set is refused BEFORE any source prep: a retired line must fail in a second with the reason
@@ -363,11 +452,20 @@ if [ "$VERIFY_ONLY" -eq 1 ]; then
     exit 0
 fi
 
+if [ "$CHECK_MODULE" -eq 1 ]; then
+    check_module || exit 1
+    exit 0
+fi
+
 [ -n "$ENGINE" ] || die "neither podman nor docker is installed (needed to build; --list-tags/--verify-only do not)"
 
 prepare_src
 cp -f "$DOCKERIGNORE" "$SRC/.dockerignore"
 echo "==> wrote build-context .dockerignore"
+# the collective module's architecture guard: ONE implementation, run by the Dockerfile in three stages and by
+# `--verify-only` against the published image.  It travels in the context because the context is the llama.cpp tree.
+cp -f "$REPO_DIR/.devops/check-module-arches.sh" "$SRC/check-module-arches.sh"
+echo "==> wrote build-context check-module-arches.sh"
 
 if [ "$PREPARE_ONLY" -eq 1 ]; then
     echo "==> prepare-only: $SRC is ready (tree $tree)"

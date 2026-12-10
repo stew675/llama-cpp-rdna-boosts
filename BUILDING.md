@@ -117,6 +117,14 @@ install -m755 build-multi-ar/bin/libggml-multi-ar.so "$L/libggml-multi-ar.so"   
 # keep libggml-hip-arch.so (from step 1) beside them: it is the arch probe, and it is not a backend
 ```
 
+**Do this after EVERY rebuild of the tree.** Step 1 builds `build/bin/libggml-hip.so`; step 4 is what makes the
+per-architecture copies the loader actually opens. A rebuild does **not** update `libggml-hip-<arch>.so`, so a
+tree that is rebuilt and not re-installed runs the PREVIOUS library and looks perfectly healthy: the run's own
+`arch probe: visible '...' -> opening libggml-hip-<arch>.so` line does not say which build that file came from.
+Measured 2026-12-10: an `libggml-hip-gfx1201.so` copied the day before, beside a freshly linked `libggml-hip.so`,
+silently served a diagnostic arm with the older code and made a new switch look inert. Either re-run step 4 or
+compare the two files (`sha256sum build/bin/libggml-hip.so build/bin/libggml-hip-<arch>.so` -- they must agree).
+
 ### Check the module before you run it
 
 The module answers `ggml_multi_ar_arches()` with the architecture list of its own build. The comm layer compares
@@ -128,10 +136,19 @@ tells you which transport served the domain. You do not need an extra tool for t
 ```bash
 nm -D --defined-only build-multi-ar/bin/libggml-multi-ar.so | grep ggml_multi_ar      # the ABI + the arch answer
 HIP_VISIBLE_DEVICES=0,1 llama-cli ... -lv 4 2>&1 | grep -E 'transport=|does not carry'
+# the DEVICE CODE, which is the question a launch asks (the symbols above are the same in a one-arch build):
+llvm-objdump --offloading build-multi-ar/bin/libggml-multi-ar.so | grep -oE 'gfx[0-9a-z]+' | sort -u
+#   gfx1100 gfx1201     <- must be the union of every architecture any rank runs on
 ```
 
-A module built from the local architecture alone is a correct build of the wrong object. On a mixed system it
-declines, and the run continues on the per-rank exchange. You pay the price of that fallback. Measurement on a
+A module whose `--offloading` list is SHORTER than your `ARCHES` is a correct build of the wrong object. It
+declines at init and the split continues on the per-rank exchange (`mixedce`). In the published images the same
+check runs at build time in three stages and again on the published artefact
+(`.devops/check-module-arches.sh`; `scripts/build-containers.sh --check-module` builds and grades it without an
+image, `--verify-only` grades the pulled one).
+
+A module built from the local architecture alone declines on a mixed system, and the run continues on the
+per-rank exchange. You pay the price of that fallback. Measurement on a
 gfx1201 + gfx1100 pair with the dense 27B `-sm tensor`: `tg256` 37.07 against the module's 48.96, and `pp2048` 1945
 against 1993.
 
@@ -171,6 +188,12 @@ configure and about 13 s of compile. It is 700 KiB for eleven architectures.
 The module holds the kernels of the collective, **and nothing else**:
 * the all-reduce pipeline, with its load-convert-add kernel and its chunked copy;
 * the 2-rank copy-engine single-exchange form that the large-tensor arm of the delivery uses;
+* the **N-rank copy-engine form** (r468): reduce-scatter then all-gather, one direct send per peer per phase, which
+  is the ALL-REDUCE arm for three or more ranks. The pipeline is what serves the decode-sized tensors, and what a
+  rank set falls back to; it is never the multi-rank answer by default, because at `n` ranks it pulls every peer's
+  whole tensor (`(n-1)x` the data against this form's `2(n-1)/n`). Measured on 3 x R9700, `-sm tensor -ts 1/1/1`: a
+  dense 27B at pp2048 `1941 -> 1581` and a 35B-A3B MoE at pp2048 `7865 -> 6173` when the form is switched off
+  (`GGML_CUDA_AR_CE_SINGLE=0`), i.e. the pipeline was 18 % and 21 % behind it;
 * the two **sequence-parallel slice forms** (ABI **2**): the token-axis reduce-scatter and the token all-gather.
 
 This is one implementation, compiled for each architecture in the list. The comm layer of the delivery calls the

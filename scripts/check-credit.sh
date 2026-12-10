@@ -109,7 +109,10 @@ while IFS='|' read -r _ c_who c_what c_where c_ev c_credit _; do
         *.devops/*|*scripts/*|*.github/*)
             # A DELIVERY-LEVEL change that is NOT in a patch: the image build, the tooling, CI.  It has no commit
             # message, so `register` is the only truthful form (r400, issue #404).
-            file=$(printf '%s' "$where" | grep -oE '(\.devops|\.github|scripts)/[A-Za-z0-9._/-]+' | head -1)
+            # `|| true`: under `pipefail` a row that names a delivery DIRECTORY (`.devops/`, no file after
+            # it) would otherwise abort the whole check at this assignment, with no message (r468; the same
+            # class as the r431 note one branch below).
+            file=$(printf '%s' "$where" | grep -oE '(\.devops|\.github|scripts)/[A-Za-z0-9._/-]+' | head -1 || true)
             [ -n "$file" ] && [ -e "$REPO_DIR/$file" ] ||
                 { bad "row $row_no ($name): 'landed in' names no delivery file that exists ($file)"; continue; }
             if [ "$credit" != register ]; then

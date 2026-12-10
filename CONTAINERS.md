@@ -153,28 +153,37 @@ What that means for a user:
 * **A source build is unaffected**: it compiles one library for its own `-DGPU_TARGETS`/`-DAMDGPU_TARGETS`
   and links it directly (or, with `-DGGML_BACKEND_DL=ON`, ships it as the plain `libggml-hip.so`).
 * **The image also carries the collective module** (`/app/lib/libggml-multi-ar.so`, ~170 KiB for one arch and
-  ~700 KiB for all eleven).  It holds the all-reduce pipeline and nothing else, for **every** arch in the image's
-  list, and it is what lets a `-sm tensor` split that spans two architectures run its collectives without RCCL and
-  without a per-user source build (`BUILDING.md` shape B, `INVARIANTS.md` r463).  It is not a backend: its name is
+  ~700-850 KiB for all eleven).  It holds the collective's kernels -- the all-reduce pipeline, the 2-rank
+  single-exchange form, the N-rank copy-engine form (r468) and the two sequence-parallel slice forms (ABI 2) -- for
+  **every** arch in the image's list, and it is what lets a `-sm tensor` split that spans two architectures run its
+  collectives without RCCL and without a per-user source build (`BUILDING.md` shape B, `INVARIANTS.md` r463/r468).
+  It is not a backend: its name is
   outside the loader's `libggml-<backend>-*` pattern, so the loader never opens it -- measured inside the image,
   `LD_DEBUG=files` over a real `--list-devices` references it **0** times -- and the comm layer opens it privately,
   and only for a mixed split.  Its device code is 42-46 KiB per arch, which is 0.13 % of one per-arch library, so
   it does not move the ~2 GiB link ceiling above.  The image build compiles it in its own `build-multi-ar` directory
   and fails the build if the module is missing (`FATAL: no libggml-multi-ar.so`), because a silently absent module
   turns every mixed run into the slower fallback.
-* **The module must cover EVERY architecture in the image, and the build now proves it.**  The module's code objects
-  are one per architecture in `ROCM_DOCKER_ARCH`, so a module that carries fewer than the image serves cannot serve a
-  split that reaches one of the others: the launch fails with `invalid kernel file` and the process aborts.  The
-  **r463 image shipped exactly that** -- `libggml-multi-ar.so` carrying `gfx1030` only (issue #453 comment
-  7571464162, found by reading the arch list out of the published image) -- because the FIRST architecture's build
-  directory builds every target, module included, and a later generic `.so` copy into `/app/lib` replaced the
-  eleven-arch module with that one-architecture file.  The copy now excludes `libggml-multi-ar*`, and a **guard RUN**
-  at the end of the build stage reads the module's real arch list with `llvm-objdump --offloading` and **fails the
-  build** if any architecture of `ROCM_DOCKER_ARCH` is missing (it reads the FINAL `/app/lib` file, so any future
-  copy that lands after the module's own build is caught).  Read the same number out of any image with
-  `podman run --rm --entrypoint llvm-objdump IMAGE --offloading /app/lib/libggml-multi-ar.so | grep -oE -- '--gfx[0-9a-z]+'`;
-  `scripts/build-containers.sh --verify-only` cannot see this (it asks the registry, not the image), which is why the
-  check lives in the build.
+* **The module must cover EVERY architecture in the image, and the build proves it in three stages.**  The module's
+  code objects are one per architecture in `ROCM_DOCKER_ARCH`, so a module that carries fewer than the image serves
+  cannot serve a split that reaches one of the others: the launch fails with `invalid kernel file` unless the
+  delivery declines it at init (it does, since r467 -- a slower split, not a dead process).  **Two releases shipped
+  exactly that**: r463 `libggml-multi-ar.so` carried `gfx1030` only (issue #453 comment 7571464162), because the
+  FIRST architecture's build directory builds every target, module included, and a later generic `.so` copy into
+  `/app/lib` replaced the eleven-arch module with that one-architecture file; and **r467 shipped it again** (issue
+  #453 comment 7585522716) from a second site of the same class -- `/app/full` was filled with `cp build/bin/*`,
+  which carries the first arch's module, and the `full` stage's `COPY --from=build /app/full /app` put it back
+  AFTER the build-stage guard had passed.  The shipped README's `llvm-objdump --offloading` on the r467 image read
+  `gfx1030` while `/app` served eleven.  The fix is one implementation with three call sites --
+  `.devops/check-module-arches.sh` -- run in the build stage, in `base` after `COPY --from=build /app/lib/`, and in
+  `full` after `COPY --from=build /app/full /app`, so the guard runs on the file that ships, after the LAST copy;
+  `/app/full` no longer carries a module at all.  The image also states its own list in the
+  `io.github.stew675.rdna-boosts.arches` label, which is what `scripts/build-containers.sh --verify-only` grades the
+  PUBLISHED module against -- it now reads the `.so` out of the image and fails on a short list, so "every tag
+  resolves" can no longer stand in for "the image works" (the r467 defect had all six tags resolving perfectly).
+  `scripts/build-containers.sh --check-module` is the cheap instrument: ~10 s of compile for the eleven-arch module
+  and the same guard, with no image build at all.  Read the number out of any image with
+  `podman run --rm --entrypoint llvm-objdump IMAGE --offloading /app/libggml-multi-ar.so | grep -oE -- '--gfx[0-9a-z]+'`.
 
 **Why the APU and RDNA2 rows are in the list.**  A device with no code object in the image is a device the
 image cannot serve -- issue #158 was RDNA2, and issue #404 was a Phoenix `gfx1102` iGPU used for a multimodal
