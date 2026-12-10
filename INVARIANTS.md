@@ -4154,3 +4154,47 @@ recursive lookup below it hits.
   shapes; prefill logits bit-identical (KLD -0.000000 / 100.000 %); `GGML_META_SS_VERIFY=1` clean.
 
 Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md` block `0012`; `DIAGNOSTIC.md` §51.
+
+## r471 (2026-12-10, contributor PR #443) — the expert cache's decay clock counts POLICY CALLS of one token's routed ids, so its window is width-invariant; a residency-policy change is text-neutral only where the arena is reproducible
+
+1. **The LFRU decay unit was a routed ID, and nothing documented it as one.**  `access_locked` does `t.clock++` once per
+   routed id and `decay_locked` halves `count`/`ghost` every `g_period` ticks, while the eager hook's `used` vector is
+   every `(token, slot)` id (not deduplicated) over `n_used = ids->ne[0]` (`ggml-backend.cpp` passes
+   `ids_tensor->ne[0]`) — so stock halves every `PERIOD / n_used` **tokens at any call width**: about every 4 tokens at
+   top-k 8, and about once per call at an MTP verify width of 4.  `ENVIRONMENT.md` said "in tokens", the source comment
+   said "decode steps", and both were wrong for different reasons (r470 tree).
+2. **One step is one POLICY CALL, and that is the unit the knob keeps.**  The decay now advances by `n_used` once per
+   decode policy call (`decay_call_locked`, called at the head of each of the two access loops — the eager batch hook and
+   the one-call-late device-remap loop, which carries its step as `dr_lag_nused` next to `dr_lag_n`) and `access_locked`
+   no longer decays.  So a halving comes every `PERIOD / n_used` **calls**: identical at T = 1 (verified: identical hit
+   census in both arms), a width-times longer window in tokens at T > 1.  **The unit generalises past MTP** — a batched
+   server decode call carries `n_parallel` tokens, so it stretches by the batch width exactly as a verify call does;
+   `llama-batched-bench -npl 1,4,8` is the arm for that, and it read neutral here.
+3. **The two clocks are separate on purpose.**  `t.clock` still counts routed ids and still orders `t.last` (recency and
+   the FSU/eviction order are per-id by construction); only the decay runs on `dclock`.  `MOE_EXPERT_CACHE_DECAY_PER_CALL=0`
+   restores the per-id decay exactly, and the replay model (`scripts/moe-trace-replay.py --decay-per-call 0`) models both.
+4. **A residency-policy change has no text invariant — only measured arms.**  Residency is an input to greedy text on a
+   partial arena (`GREEDY-PURITY.md` §89), so "the output does not change" is a claim about the arms that were run, never
+   a property of the change.  Measured here: text identical across builds on two model classes at T = 1 and MTP-3 in the
+   auto and a 12 GiB arena (Qwen3.6-35B-A3B Q8_0 `92021e56ee6e`; Flash-Next GSQ-RCO-IQ3_S `e306eb962e73`, 2/2 repeats),
+   and **an 8 GiB arena is not an oracle at all**.  That is a PRE-EXISTING property of the delivery, not of this change,
+   and it is now measured precisely (stock r470, `-ncmoe 24 --limit-host-experts 8`, prose, 2 runs each): at
+   `MOE_EXPERT_CACHE_MIB=8192` (~35 % residency) a **speculator** arm reads two different texts of the same build
+   (`e8a81d5f6f52` / `9e4d95dad60c`) while at 12288 and at the auto arena (both ~59 %) it reads `92021e56ee6e` twice, and
+   **plain decode is stable even at 8192** (3/3 `92021e56ee6e`).  It is not placement-by-policy (the eager
+   `GGML_MOE_DEVREMAP=0` arm made the same residency decisions to the digit — `hits=356122 fills=8733 colds=15857` — and
+   still diverged), not the lagged remap, not graph capture (`GGML_CUDA_DISABLE_GRAPHS=1` diverges too), and not the CPU:
+   the `ROCm_Host` compute backend is present at EVERY arena (64 MiB, deterministic there).  With the census and the
+   acceptance counts identical and the tokens different, the leading class is a value-path race under high fill pressure
+   -> `TODO` #468.
+5. **The measured effect is a policy-invariance win, not a throughput win.**  On the delivery's own arms the change is
+   neutral-to-slightly-negative: Flash-Next GSQ-RCO-IQ3_S, 2 devices `-sm tensor`, `MOE_EXPERT_CACHE_MIB=12288`/device,
+   MTP-3 512-token decode **78.37 -> 77.82 t/s** (6 runs each), T = 1 **51.63 -> 51.30** (3 runs each), the same cell on
+   the server's own timings **111.56 -> 111.75 t/s** (3 requests each); Qwen3.6-35B-A3B Q8_0 `-ncmoe 24` MTP-3
+   **105.5/105.7 -> 105.5/105.0** and T = 1 **61.0/61.1 -> 61.1/61.8**, `-npl 1,4,8` within 1 % with no direction.  The
+   hit census does move (96.84 -> 96.94 %, 98.00 -> 98.21 %), so the clock is live; the verdict is "the knob now means
+   one thing at every width", which is why it ships (the maintainer's decision, 2026-12-10) and why `=0` stays a real
+   switch.  The submission's own above-noise cell (+3.5 % on its server arm) did not reproduce here.
+
+Record: `WORKLOG.md` 261210.012; `benchmarks/2026-12-10-moe-decay-per-call.md`; `patches/README.md` blocks
+`0008`/`0012`; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §1.2; `archive/work/decay-per-call-r464/`.

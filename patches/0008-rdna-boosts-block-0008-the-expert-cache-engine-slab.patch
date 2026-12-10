@@ -1,4 +1,4 @@
-From 93c9d8b3d1cb5244bf6a522b69fb7508fbbc8315 Mon Sep 17 00:00:00 2001
+From 3cde15ae8fbe6cdc772bc5dee3a4bc1d985250d0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -22,7 +22,7 @@ Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
  ggml/src/ggml-cuda/mmq.cuh                    |     1 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |     3 +
  ggml/src/ggml-cuda/mmvq.cu                    |     5 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 13038 ++++++++++++++++
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 13043 ++++++++++++++++
  ggml/src/ggml-cuda/moe-expert-cache.h         |   326 +
  ggml/src/ggml-cuda/topk-moe.cu                |    28 +-
  ggml/src/ggml-hip/CMakeLists.txt              |     1 +
@@ -32,7 +32,7 @@ Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
  src/llama-kv-region.cpp                       |    23 +
  src/llama-model-loader.h                      |    23 +
  tools/llama-bench/llama-bench.cpp             |     1 +
- 28 files changed, 14569 insertions(+), 24 deletions(-)
+ 28 files changed, 14574 insertions(+), 24 deletions(-)
  create mode 100644 src/llama-expert-gtt.cpp
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
@@ -2015,7 +2015,7 @@ index ae5412ad9..bdaa38748 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index dfdd6a33f..701442150 100644
+index dfdd6a33f..f6564b8c2 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
 @@ -1,5 +1,98 @@
@@ -2117,7 +2117,7 @@ index dfdd6a33f..701442150 100644
  int64_t ggml_hip_win_available_ram_bytes();   // GlobalMemoryStatusEx (wddm-mem.cu)
  // The adapter's SHARED (aperture) segments, all processes: what a pinned host allocation is charged
  // against on Windows, and NOT the same figure as `ggml_hip_win_available_ram_bytes()` (issue #274).
-@@ -7,46 +100,8524 @@ bool    ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib
+@@ -7,46 +100,8525 @@ bool    ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib
  // The loaded HIP runtime module (`amdhip64_7.dll`) and whether it is the Windows driver's System32 copy
  // rather than the ROCm/TheRock runtime shipped beside the binary (issue #278, r233).
  bool    ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * system_dir_out, int * version_out);
@@ -2268,6 +2268,7 @@ index dfdd6a33f..701442150 100644
 +    cudaEvent_t dr_map_ev   = nullptr;
 +    cudaEvent_t dr_lag_ev   = nullptr;
 +    int64_t     dr_lag_n    = 0;
++    int64_t     dr_lag_nused = 0;   // n_used of the lagged call (its decay_call_locked step)
 +    int32_t     dr_lag_seq  = 0;
 +    bool        dr_lag_flag = false;
 +    bool        dr_map_ok   = false;
@@ -3339,7 +3340,7 @@ index dfdd6a33f..701442150 100644
 +    t.dr_map_dev = t.dr_lag_dev = t.dr_map_host = t.dr_lag_host = nullptr;
 +    t.dr_map_ev = t.dr_lag_ev = nullptr;
 +    ggml_cuda_graph_mem_freed(t.dr_device);   // the map / lag buffers are kernel arguments of captured graphs
-+    t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_map_ok = false;
++    t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_lag_nused = 0; t.dr_map_ok = false;
 +}
 +
 +// Resolve the pinned host master's device-accessible alias once.  `t.src_off` is folded in by
@@ -10642,7 +10643,7 @@ index dfdd6a33f..701442150 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -58,13 +8629,4480 @@ void moe_cache_set_host_pool(bool on) {
+@@ -58,13 +8630,4484 @@ void moe_cache_set_host_pool(bool on) {
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.
@@ -13716,6 +13717,7 @@ index dfdd6a33f..701442150 100644
 +    }
 +    t.dr_map_ok  = false;
 +    t.dr_lag_n   = 0;
++    t.dr_lag_nused = 0;
 +    t.dr_lag_host[t.dr_cap] = 0;
 +    t.dr_lag_seq  = 0;
 +    t.dr_lag_flag = false;
@@ -13857,12 +13859,14 @@ index dfdd6a33f..701442150 100644
 +        t.remap_n_used  = 0;
 +        t.remap_prefill = false;
 +        t.dr_lag_n      = 0;
++        t.dr_lag_nused  = 0;
 +        return false;
 +    };
 +    const int64_t n  = n_used * n_tok;
 +    const int64_t s1 = (int64_t) (ids->nb[1] / sizeof(int32_t));
 +    const auto publish = [&]() {
 +        t.dr_lag_n     = n;
++        t.dr_lag_nused = n_used;
 +        t.remap_n_used = n_used;
 +        t.remap_n_tok  = n_tok;
 +        g_alias_to_id[weight_cpy] = id;
@@ -13916,6 +13920,7 @@ index dfdd6a33f..701442150 100644
 +                u.remap_n_used  = 0;
 +                u.remap_prefill = false;
 +                u.dr_lag_n      = 0;
++                u.dr_lag_nused  = 0;
 +                continue;   // its own call retries
 +            }
 +            add_job(u, k);

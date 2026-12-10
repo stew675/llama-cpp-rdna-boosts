@@ -77,11 +77,11 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv, conv-store, the gather deferral, its ssm/epi/prescan arms | +4104 / −19 | 19 | old 03 84 %, 12 6 % |
 | `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family | +4119 / −70 | 18 | old 06 78 %, 08 9 % |
 | `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7432 / −400 | 91 | old 08 42 %, 10 12 % |
-| `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14569 / −24 | 28 | old 09 37 %, 12 37 %, 15 63 % |
+| `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14574 / −24 | 28 | old 09 37 %, 12 37 %, 15 63 % |
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +719 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +6532 / −61 | 29 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +5534 / −2641 | 19 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore | +18013 / −1316 | 154 | old 09 13 %, 12 30 %, 00 24 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore | +19278 / −1555 | 154 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +1517 / −77 | 9 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7028 / −84 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
@@ -1206,7 +1206,7 @@ context has no internal pipeline (`ar_pipeline == nullptr`, i.e. every mixed-arc
 amendment.
 
 ### `0008` — F3 · the expert-cache engine
-*+14602 / −0 · 18 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
+*+14574 / −24 · 28 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -1246,6 +1246,20 @@ so a wrong few-row launch is visible without a model run.  Also here: `test_flas
 initialises its members in DECLARATION order (`mask_heads`/`mask_padded` before `derived`/`derived_hole`/`mask_hole`),
 which silences the `-Wreorder-ctor` warning the release tree emitted at `tests/test-backend-ops.cpp:10687` -- a
 warning, no behaviour.
+
+**r471 (contributor PR #443, `@briansp2020`): the decay clock's step is a POLICY CALL, and this block carries the lag plumbing that lets it be one.**  The
+LFRU decay unit used to be a routed ID: `access_locked` ticked `t.clock` per id, `used` is not deduplicated over
+tokens, so `MOE_EXPERT_CACHE_PERIOD` halved every `PERIOD / n_used` *tokens* at any call width — and neither the docs
+("in tokens") nor the source comment ("decode steps") described that.  The clock now advances once per decode policy
+call (`decay_call_locked` at the head of each of the two access loops), so the knob means one thing at every width.
+**The hunks sit where the lines they edit live**: `0012` carries the policy itself (the `dclock`/`last_ddecay` fields,
+`g_decay_per_call`, `parse_env`, `halve_counts_locked`/`decay_call_locked` and the `access_locked`/eager/device-remap
+call sites — its own text), and this block carries only the `dr_lag_nused` plumbing the one-call-late loop needs (the
+field, and its reset at every site that resets `dr_lag_n` / publishes a lag).  A declaration must not land LATER than
+its readers, which is what put the declaration group in `0012` (the exit-census globals that open its `g_period` hunk
+are `0012`'s text) — `INVARIANTS.md` r471.  Kill switch `MOE_EXPERT_CACHE_DECAY_PER_CALL=0` restores the per-id clock
+exactly.  Measured neutral on this box (see the benchmark record); `gate-host-pool.sh` 61/61 at both
+`GGML_MOE_DEVREMAP` arms.
 
 **r440 (issue #440): the priming sizing says how much of the slab's reserve it is NOT handing to the arena.**  The
 `MOE_EXPERT_CACHE_SIZE_AT_PRIME=1` default cannot run `slab_extend` (r74: the extension would map the reserve before
@@ -1492,7 +1506,7 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
-*+18656 / −1450 · 153 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+*+19278 / −1555 · 154 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -1509,6 +1523,18 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 
 … plus 150 smaller edits: the BF16 KV cache type, `llama-cparams.h`, `llama-graph.h`, the `llama-ext` API, the
 `tests/` additions and the four delivery tests.
+
+**r471 (contributor PR #443, `@briansp2020`): the LFRU decay clock counts policy calls of one token's routed ids.**  `decay_call_locked(t, n_used)` runs once per
+decode policy call before its accesses — in the eager hook here (`moe_cache_update_host`'s pass-1 loop) and in the
+one-call-late device-remap loop (`devremap_prep_locked`, whose lagged call carries its step as `dr_lag_nused`, declared
+and reset in `0008`) — and `access_locked` no longer decays.  So a halving comes every `PERIOD / n_used` calls: the same
+schedule at T = 1, a call-width-times longer window in tokens at an MTP verify or an `n_parallel` batched decode call
+(the unit generalises past MTP — a batched server call stretches it too).  The two clocks are deliberate: `t.clock`
+still counts routed ids and still orders `t.last`, so recency/eviction order is unchanged.  Kill switch
+`MOE_EXPERT_CACHE_DECAY_PER_CALL=0` (DIAGNOSTIC §1.2) restores the per-id clock.  **No arithmetic moves**, and the text
+was byte-identical in every measured arm — but residency is an input to greedy text on a partial arena
+(`GREEDY-PURITY.md` §89), so a text arm still pins `MOE_EXPERT_HEATMAP=load`, and the 8 GiB class is not an oracle at all
+(three texts in three runs of ONE build).  Facts: `INVARIANTS.md` r471; numbers: `benchmarks/2026-12-10-moe-decay-per-call.md`.
 
 **r436 — the loader records WHERE each weight lands (issue #439).**  The memory-fit arithmetic charges a weight to
 the pool it will occupy, so `load_tensors` now records the resolved placement before the `-lme` plan runs
