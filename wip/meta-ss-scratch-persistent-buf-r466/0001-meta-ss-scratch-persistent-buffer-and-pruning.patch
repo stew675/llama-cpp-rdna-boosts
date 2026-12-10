@@ -1,0 +1,100 @@
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index aba1159..dc300c8 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2266,9 +2266,20 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+ 
+     // Current-version cache test, used only to prune the walk (a false negative just visits a node that
+     // the nested lookup then resolves from another version, so pruning is always safe).
++    // Check `t`'s own meta buffer context so weights/KV sources in other meta buffers hit their own
++    // cache instead of always missing in the compute buffer's cache; non-meta sources return immediately
++    // without recursing so they never need warming.
+     auto ss_cached = [&](const ggml_tensor * t) -> bool {
++        ggml_backend_buffer_t tb = t->buffer;
++        if (tb == nullptr) {
++            tb = ggml_backend_meta_view_chain_buffer(t);
++        }
++        if (tb == nullptr || !ggml_backend_buffer_is_meta(tb)) {
++            return true;
++        }
++        const auto * t_ctx = (tb == buffer) ? buf_ctx : (const ggml_backend_meta_buffer_context *) tb->context;
+         const std::pair k = std::make_pair(t, true);
+-        const auto & c = buf_ctx->split_state_cache[buf_ctx->split_state_cache_cur];
++        const auto & c = t_ctx->split_state_cache[t_ctx->split_state_cache_cur];
+         const auto itc = c.find(k);
+         return itc != c.end() && memcmp(itc->second.bytes, (const char *) t, sizeof(itc->second.bytes)) == 0;
+     };
+@@ -2319,26 +2330,48 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+     };
+     ss_resolve();
+ 
+-    if (ss_warm.owner && !ss_cached(tensor)) {
++    // GGML_META_SS_VERIFY=1 (debug): recompute every outermost cache hit and abort on a stale entry
++    static const bool ss_verify = getenv("GGML_META_SS_VERIFY") != nullptr;
++    static thread_local bool ss_verify_active = false;
++    const bool verify_hit = it != cache->end() && ss_verify && !ss_verify_active;
++
++    auto ss_has_uncached_src = [&]() -> bool {
++        for (int i = 0; i < GGML_MAX_SRC; i++) {
++            const ggml_tensor * s = tensor->src[i];
++            if (s != nullptr && s != tensor && !ss_cached(s)) {
++                return true;
++            }
++        }
++        return false;
++    };
++
++    if (ss_warm.owner && (it == cache->end() || verify_hit) && !ss_cached(tensor) && ss_has_uncached_src()) {
+         // The walk's containers are scratch: one heap node per visited tensor (plus the rehash and
+         // the frees) was measurable on a 4-stream server, where a graph re-allocation is frequent.
+-        // A reused per-thread arena, released per walk, keeps that allocation off the heap.  Only the
+-        // outermost call walks (ss_warm_active), so the resource is never re-entered; the walk visits
+-        // the same tensors in the same order and computes the same states, and if the arena runs out
+-        // the monotonic resource falls back to its upstream allocator, so nothing is capped.
++        // A per-walk monotonic_buffer_resource backed by a persistent 1 MiB thread-local buffer keeps
++        // that allocation off the heap and avoids the MSVC/glibc release() deallocate+reallocate trap:
++        // constructing monotonic_buffer_resource(size_t) owns no buffer, so release() returns the 1 MiB
++        // chunk to upstream on every walk (VirtualFree+VirtualAlloc on Windows), and MSVC STL's
++        // release() does not reset an initial buffer either.  Constructing ss_res on the stack over a
++        // thread_local buffer guarantees zero-syscall reuse across MSVC STL, libstdc++, and libc++.
++        // Only the outermost call walks (ss_warm_active), so the buffer is never re-entered; if a walk
++        // exceeds 1 MiB, ss_res spills to upstream and frees only the spill on scope exit.
+         // GGML_META_SS_SCRATCH=0: the containers allocate from the default (heap) resource -- A/B and
+         // bisection only.
+-        struct ss_warm_scratch {
+-            std::pmr::monotonic_buffer_resource res{1u << 20};
+-        };
+         static const bool ss_scratch_on =
+             GGML_ENV_STR("GGML_META_SS_SCRATCH") == nullptr || atoi(GGML_ENV_STR("GGML_META_SS_SCRATCH")) != 0;
+-        static thread_local ss_warm_scratch ss_scratch;
+-        std::pmr::memory_resource * ss_mr = std::pmr::get_default_resource();
+-        if (ss_scratch_on) {
+-            ss_scratch.res.release();
+-            ss_mr = &ss_scratch.res;
+-        }
++        static constexpr size_t ss_scratch_bytes = 1u << 20;
++        static thread_local std::unique_ptr<std::byte[]> ss_scratch_buf;
++        if (ss_scratch_on && !ss_scratch_buf) {
++            ss_scratch_buf.reset(new std::byte[ss_scratch_bytes]);
++        }
++        std::pmr::monotonic_buffer_resource ss_res{
++            ss_scratch_on ? ss_scratch_buf.get() : nullptr,
++            ss_scratch_on ? ss_scratch_bytes : 0
++        };
++        std::pmr::memory_resource * ss_mr = ss_scratch_on
++            ? static_cast<std::pmr::memory_resource *>(&ss_res)
++            : std::pmr::get_default_resource();
+         std::pmr::vector<std::pair<const ggml_tensor *, uint32_t>> wstack(ss_mr);
+         std::pmr::unordered_set<const ggml_tensor *> wseen(ss_mr);
+         const ss_pin_guard ss_pin_walk;   // nested lookups must not move the version being filled
+@@ -2361,10 +2394,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         }
+     }
+ 
+-    // GGML_META_SS_VERIFY=1 (debug): recompute every outermost cache hit and abort on a stale entry
+-    static const bool ss_verify = getenv("GGML_META_SS_VERIFY") != nullptr;
+-    static thread_local bool ss_verify_active = false;
+-    const bool verify_hit = it != cache->end() && ss_verify && !ss_verify_active;
+     if (it == cache->end() || verify_hit) {
+         ss_verify_active = ss_verify_active || verify_hit;   // the recomputation's own source lookups are not verified
+         const ggml_backend_meta_split_state c = verify_hit ? it->second.get() : ggml_backend_meta_split_state{};   // copy: the recursion may recycle this version
