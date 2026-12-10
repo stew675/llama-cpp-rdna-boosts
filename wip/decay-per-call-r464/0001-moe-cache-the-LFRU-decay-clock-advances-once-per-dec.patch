@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 6 Dec 2026 23:42:35 +0000
+Subject: [PATCH] moe cache: the LFRU decay clock advances once per decode
+ policy call, by one token's ids
+
+decay_locked halves every resident's count and every ghost once g_period (MOE_EXPERT_CACHE_PERIOD, 32) ticks have
+passed, and the tick is t.clock, which access_locked advances once per routed id: every (token, slot) id of the call,
+not deduplicated.  So the period is g_period routed ids, a halving every g_period / n_used tokens at any verify width:
+about every 4 tokens at top-k 8, which at T = 4 (an MTP verify call with three drafts) is about one halving per call.
+
+This patch moves the decay to a per-call clock: decay_call_locked(t, n_used) runs once per decode policy call,
+before its accesses -- in the eager batch hook (moe_cache_update_host) and in the one-call-late device-remap loop
+(devremap_prep_locked; the lagged call's n_used is kept as dr_lag_nused next to dr_lag_n and reset with it) -- and
+access_locked no longer decays.  The clock advances n_used per call whatever the call's width, so a halving comes
+every g_period / n_used decode calls: at T = 1 the same schedule as before (the halving lands at the start of the
+call that crosses the period instead of at the crossing id), at T = 4 a window four times longer in tokens, the same
+as MOE_EXPERT_CACHE_PERIOD=128 with the per-id clock.  Prefill does not reach the decay, as before.  The decay changes
+residency only (the remap is uploaded as data), so the output does not change.
+
+Why longer at T = 4: on our mmap-tier build (Flash-Next UD-IQ4_XS, 2x R9700) a route log of a 512-token MTP-3 reply
+showed the hit rate falling through the reply (96.3 / 94.7 / 93.5 / 92.1 % by quarter), and
+MOE_EXPERT_CACHE_PERIOD=128 measured decode +5.2 % there (512-token set), output unchanged; 256 was slower.
+
+MOE_EXPERT_CACHE_DECAY_PER_CALL=0: the per-id clock as before.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 56 ++++++++++++++++++++++----
+ 1 file changed, 49 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index d30e6e36b7..f60b105d80 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -191,8 +191,12 @@ struct table_t {
+     std::vector<int64_t> ghost;         // per expert, decaying demand counter (uses while NON-resident)
+     std::vector<int64_t> last;          // per expert, last use (per-table clock)
+ 
+-    int64_t     clock       = 0;        // decode steps seen by this table
++    int64_t     clock       = 0;        // routed ids seen by this table's accesses (every (token, slot) id)
+     int64_t     last_decay  = 0;
++    // MOE_EXPERT_CACHE_DECAY_PER_CALL: the decay clock, advanced once per decode policy call by n_used (one token's
++    // routed ids) whatever the call's width (decay_call_locked)
++    int64_t     dclock      = 0;
++    int64_t     last_ddecay = 0;
+     int64_t     hits        = 0;
+     int64_t     misses      = 0;
+     int64_t     fills       = 0;
+@@ -259,6 +263,7 @@ struct table_t {
+     cudaEvent_t dr_map_ev   = nullptr;
+     cudaEvent_t dr_lag_ev   = nullptr;
+     int64_t     dr_lag_n    = 0;
++    int64_t     dr_lag_nused = 0;   // n_used of the lagged call (its decay_call_locked step)
+     int32_t     dr_lag_seq  = 0;
+     bool        dr_lag_flag = false;
+     bool        dr_map_ok   = false;
+@@ -739,7 +744,12 @@ static moe_report_snapshot g_report_snap;
+ static bool g_report_printed = false;
+ bool                                g_fill       = false;   // opt-in: copy the master into the slot
+ int                                 g_device     = -1;
+-int64_t                             g_period     = 32;   // LFRU decay period, decode steps
++int64_t                             g_period     = 32;   // LFRU decay period, in routed ids (see decay_locked / decay_call_locked)
++// MOE_EXPERT_CACHE_DECAY_PER_CALL (default 1): the decay clock advances n_used per decode policy call (decay_call_locked),
++// so a halving comes every g_period / n_used CALLS at any width.  The per-id clock (=0: decay_locked in each access)
++// halves every g_period / n_used TOKENS instead (at top-k 8, about once per call at T = 4); per call is a T-times longer
++// window for an MTP verify call of T tokens, and the same schedule at T = 1
++bool                                g_decay_per_call = true;
+ size_t                              g_budget     = 0;    // bytes (per device); SIZE_MAX in auto mode
+ bool                                g_auto       = false;  // MOE_EXPERT_CACHE_MIB unset: size each device from its free VRAM
+ int                                 g_unified    = 0;      // MOE_EXPERT_CACHE_UNIFIED: allow the arena on a shared host/device pool
+@@ -1393,7 +1403,7 @@ static void devremap_free_locked(table_t & t) {
+     t.dr_map_dev = t.dr_lag_dev = t.dr_map_host = t.dr_lag_host = nullptr;
+     t.dr_map_ev = t.dr_lag_ev = nullptr;
+     ggml_cuda_graph_mem_freed(t.dr_device);   // the map / lag buffers are kernel arguments of captured graphs
+-    t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_map_ok = false;
++    t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_lag_nused = 0; t.dr_map_ok = false;
+ }
+ 
+ // Resolve the pinned host master's device-accessible alias once.  `t.src_off` is folded in by
+@@ -1811,6 +1821,7 @@ void parse_env() {
+     }
+     g_slots_hint  = env_int("MOE_EXPERT_CACHE_SLOTS",   0);
+     g_period      = env_int("MOE_EXPERT_CACHE_PERIOD",  32);
++    g_decay_per_call = env_int("MOE_EXPERT_CACHE_DECAY_PER_CALL", 1) != 0;
+     g_fill        = env_int("MOE_EXPERT_CACHE_FILL",     1) != 0;
+     // Phase 1b/3 cold transport: the per-op MoE consumer AND the cache-band gate+up+GLU / down-fold
+     // kernels do the cold-region lookup, so a cold id is safe with fusions on.  A miss served cold
+@@ -2024,19 +2035,40 @@ std::string sem_role(const ggml_tensor * t) {
+     return n;
+ }
+ 
+-void decay_locked(table_t & t) {
+-    if (t.clock - t.last_decay < g_period) {
+-        return;
+-    }
++static void halve_counts_locked(table_t & t) {
+     for (auto it = t.count.begin(); it != t.count.end(); ++it) {
+         *it >>= 1;
+     }
+     for (auto it = t.ghost.begin(); it != t.ghost.end(); ++it) {
+         *it >>= 1;
+     }
++}
++
++// per routed id (the access paths): a halving every g_period ids; a no-op under MOE_EXPERT_CACHE_DECAY_PER_CALL,
++// where decay_call_locked decays
++void decay_locked(table_t & t) {
++    if (g_decay_per_call || t.clock - t.last_decay < g_period) {
++        return;
++    }
++    halve_counts_locked(t);
+     t.last_decay = t.clock - (t.clock % g_period);
+ }
+ 
++// once per decode policy call, before its accesses: `step` = n_used (one token's routed ids) whatever the call's
++// width, so one halving every g_period / n_used calls.  At T = 1 that is the per-id clock's schedule; a verify call of
++// T tokens advances it as one token, so the window is T times longer in tokens than the per-id clock's.
++static void decay_call_locked(table_t & t, int64_t step) {
++    if (!g_decay_per_call || step <= 0) {
++        return;
++    }
++    t.dclock += step;
++    if (t.dclock - t.last_ddecay < g_period) {
++        return;
++    }
++    halve_counts_locked(t);
++    t.last_ddecay = t.dclock - (t.dclock % g_period);
++}
++
+ // ---- wip/host-expert-dio-cache Phase 2: the bounded pinned host tier (L2) -------------------------
+ 
+ // Host-pool file I/O portability (issue #130, issue #274 follow-up).  The pool's DISK TIER is the read the
+@@ -12673,6 +12705,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     }
+     device_guard dg_fill(t.device);
+     t.dr_lag_n = 0;   // this path runs the policy on the current routing; a pending device-remap lag is stale
++    t.dr_lag_nused = 0;
+     if (t.fill_failed) {
+         // issue #274: this table's fills have failed, so it has no arena it can serve from.  Decline BEFORE
+         // anything is remapped: a take-over here would skip the scheduler's `input_cpy` copy and the consumer
+@@ -12943,6 +12976,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     // fixes the value, and the protection makes the success/failure of this hook CONSTANT per table
+     // (true whenever `slots >= used.size()`), which is what a CUDA graph replay needs - a decision that
+     // flips per token cannot be baked into one captured graph.
++    decay_call_locked(t, n_used);
+     for (int32_t e : used) {
+         bool cold = false;
+         (void) access_locked(t, e, stream, used.data(), (int) used.size(), &cold);
+@@ -13098,6 +13132,7 @@ static bool devremap_alloc_locked(table_t & t) {
+     }
+     t.dr_map_ok  = false;
+     t.dr_lag_n   = 0;
++    t.dr_lag_nused = 0;
+     t.dr_lag_host[t.dr_cap] = 0;
+     t.dr_lag_seq  = 0;
+     t.dr_lag_flag = false;
+@@ -13134,11 +13169,14 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+         if (!lag_ready) {
+             (void) cudaGetLastError();
+             t.dr_lag_n = 0;
++            t.dr_lag_nused = 0;
+         }
+     }
+     if (t.dr_lag_n > 0) {
+         const int n = (int) t.dr_lag_n;
++        const int64_t lag_nused = t.dr_lag_nused;
+         t.dr_lag_n = 0;
++        t.dr_lag_nused = 0;
+         if (g_heat_on) {   // the decode-band tally the eager path keeps, one call late
+             if ((int) t.heat.size() != t.n_experts)     { t.heat.assign((size_t) t.n_experts, 0); }
+             if ((int) t.heat_dec.size() != t.n_experts) { t.heat_dec.assign((size_t) t.n_experts, 0); }
+@@ -13150,6 +13188,7 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+                 }
+             }
+         }
++        decay_call_locked(t, lag_nused);
+         for (int i = 0; i < n; i++) {
+             bool cold = false;
+             (void) access_locked(t, t.dr_lag_host[i], stream, t.dr_lag_host, n, &cold);
+@@ -13255,12 +13294,14 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         t.remap_n_used  = 0;
+         t.remap_prefill = false;
+         t.dr_lag_n      = 0;
++        t.dr_lag_nused  = 0;
+         return false;
+     };
+     const int64_t n  = n_used * n_tok;
+     const int64_t s1 = (int64_t) (ids->nb[1] / sizeof(int32_t));
+     const auto publish = [&]() {
+         t.dr_lag_n     = n;
++        t.dr_lag_nused = n_used;
+         t.remap_n_used = n_used;
+         t.remap_n_tok  = n_tok;
+         g_alias_to_id[weight_cpy] = id;
+@@ -13315,6 +13356,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+                 u.remap_n_used  = 0;
+                 u.remap_prefill = false;
+                 u.dr_lag_n      = 0;
++                u.dr_lag_nused  = 0;
+                 continue;   // its own call retries
+             }
+             add_job(u, k);
+-- 
+2.53.0
+

@@ -56,6 +56,11 @@ import collections
 import json
 import sys
 
+# MOE_EXPERT_CACHE_DECAY_PER_CALL (default 1, as shipped): the decay clock advances n_used (one token's routed ids)
+# once per DECODE policy call, before its accesses, so a halving comes every `period / n_used` calls at any width.
+# 0 = the per-id clock: every routed id advances it and the access decays (a halving every `period` ids).
+DECAY_PER_CALL = True
+
 
 # ---------------------------------------------------------------------------------------------
 # trace parsing
@@ -150,7 +155,7 @@ def segment_passes(recs):
 
 class TableState:
     __slots__ = ("slots", "slot_expert", "expert_slot", "count", "ghost", "last", "clock",
-                 "last_decay", "hits", "misses", "cold", "fills", "evictions", "landing")
+                 "last_decay", "dclock", "last_ddecay", "hits", "misses", "cold", "fills", "evictions", "landing")
 
     def __init__(self, t, slots):
         self.slots = min(slots, t.n_experts)
@@ -161,6 +166,8 @@ class TableState:
         self.last = collections.Counter()
         self.clock = 0
         self.last_decay = 0
+        self.dclock = 0
+        self.last_ddecay = 0
         self.hits = 0
         self.misses = 0
         self.cold = 0
@@ -171,12 +178,26 @@ class TableState:
 
 
 def decay(st, period):
-    if st.clock - st.last_decay < period:
+    """Mirror of `decay_locked`: the per-id clock (MOE_EXPERT_CACHE_DECAY_PER_CALL=0)."""
+    if DECAY_PER_CALL or st.clock - st.last_decay < period:
         return
     for d in (st.count, st.ghost):
         for k in list(d.keys()):
             d[k] >>= 1
     st.last_decay = st.clock - (st.clock % period)
+
+
+def decay_call(st, step, period):
+    """Mirror of `decay_call_locked`: once per decode policy call, before its accesses, `step` = n_used."""
+    if not DECAY_PER_CALL or step <= 0:
+        return
+    st.dclock += step
+    if st.dclock - st.last_ddecay < period:
+        return
+    for d in (st.count, st.ghost):
+        for k in list(d.keys()):
+            d[k] >>= 1
+    st.last_ddecay = st.dclock - (st.dclock % period)
 
 
 def access(st, expert, period, admit, touch, allow_cold=True, protect=None, no_evict=False):
@@ -548,6 +569,8 @@ def score(tables, passes, slots_by_layer=None, arena_bytes=0, period=32, admit="
             if st is None or t is None:
                 continue
             protect = set(r.ids)
+            if policy != "static":
+                decay_call(st, r.n_used, period)
             for e in r.ids:
                 if 0 <= e < t.n_experts:
                     if policy == "static":
@@ -620,6 +643,8 @@ class TwoTier:
         self.p_last = collections.Counter()
         self.pclock = 0
         self.last_decay = 0
+        self.dclock = 0
+        self.last_ddecay = 0
         self.hits = self.misses = self.p_hits = self.p_cold = self.l3 = self.promote = 0
         self.handover = self.evictions = self.p_evict = self.rebalances = 0
         self.warm = set()      # experts whose bytes were (or will be) pulled into the page cache off-path
@@ -749,9 +774,20 @@ class TwoTier:
         self.rebalances += 1
         return 2
 
+    def decay_call(self, step, period):
+        """Mirror of `decay_call_locked` (MOE_EXPERT_CACHE_DECAY_PER_CALL, the default)."""
+        if not DECAY_PER_CALL or step <= 0:
+            return
+        self.dclock += step
+        if self.dclock - self.last_ddecay >= period:
+            for d in (self.a_count, self.a_ghost):
+                for k in list(d.keys()):
+                    d[k] >>= 1
+            self.last_ddecay = self.dclock - (self.dclock % period)
+
     def access(self, e, policy, protect, period, admit, touch):
         self.clock += 1
-        if self.clock - self.last_decay >= period:
+        if not DECAY_PER_CALL and self.clock - self.last_decay >= period:
             for d in (self.a_count, self.a_ghost):
                 for k in list(d.keys()):
                     d[k] >>= 1
@@ -1021,6 +1057,8 @@ def score_pool(tables, passes, slots_a, slots_p, policy, pool_init="heat", perio
             if decode_only and not is_decode:
                 continue
             protect = set(r.ids)
+            if is_decode:
+                st.decay_call(r.n_used, period)
             for e in r.ids:
                 if 0 <= e < t.n_experts:
                     st.access(e, policy, protect, period, admit, touch)
@@ -1093,6 +1131,10 @@ def main(argv=None):
                          "the arena holds one device's slice, so the per-device expert bytes are "
                          "expert_bytes/devices (default 1 = unsplit)")
     ap.add_argument("--period", type=int, default=32, help="F-LRU decay period (MOE_EXPERT_CACHE_PERIOD)")
+    ap.add_argument("--decay-per-call", type=int, choices=(0, 1), default=1,
+                    help="MOE_EXPERT_CACHE_DECAY_PER_CALL: 1 (shipped) = the decay clock advances n_used once per "
+                         "decode call, a halving every period/n_used calls; 0 = the per-id clock, a halving every "
+                         "period routed ids")
     ap.add_argument("--admit", choices=("always", "value", "touch"), default="touch",
                     help="admission rule (MOE_EXPERT_CACHE_ADMIT); 'always' = 0, 'value' = 1, 'touch' = 2")
     ap.add_argument("--touch", type=int, default=2, help="MOE_EXPERT_CACHE_TOUCH")
@@ -1189,6 +1231,8 @@ def main(argv=None):
     ap.add_argument("--json", metavar="PATH", help="write the scored table as JSON")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
+    global DECAY_PER_CALL
+    DECAY_PER_CALL = args.decay_per_call != 0
 
     tables, recs = parse(args.trace, args.mass_band)
     if not tables or not recs:
