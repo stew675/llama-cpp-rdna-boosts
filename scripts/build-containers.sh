@@ -363,7 +363,7 @@ verify_published() {
     # The image grades itself: its `io.github.stew675.rdna-boosts.arches` label says which architectures it serves, and
     # the same script the Dockerfile runs at build time reads the module out of the image and checks it.  One pull, of
     # the published `full` image of the 10.2 line.
-    local mod_ref="$IMAGE:full-rocm-10.2-$release" tmp_mod="" arch_list=""
+    local mod_ref="$IMAGE:full-rocm-10.2-$release" tmp_obj="" arch_list="" rc=0
     if ! command -v "${ENGINE:-podman}" >/dev/null 2>&1; then
         echo "    UNKNOWN  module coverage of $mod_ref  (no container engine to read the file out of the image)"
         unknown=$((unknown + 1))
@@ -371,23 +371,33 @@ verify_published() {
         echo "    MISSING  module coverage of $mod_ref  (no image to grade)"
         missing=$((missing + 1))
     else
-        tmp_mod="$(mktemp)"
-        if timeout 3600 "${ENGINE:-podman}" run --rm --entrypoint /bin/sh "$mod_ref" \
-                -c 'cat /app/libggml-multi-ar.so' >"$tmp_mod" 2>/dev/null && [ -s "$tmp_mod" ]; then
+        # The list is read with the IMAGE's OWN llvm-objdump, inside the container.  Not with the host's: a host with
+        # no ROCm install (the worker) has none, and a guard that reads "carries nothing" on a MISSING TOOL is a false
+        # negative -- r468's first --verify-only run failed a CORRECT eleven-architecture image that way.
+        tmp_obj="$(mktemp)"
+        if timeout 3600 "${ENGINE:-podman}" run --rm \
+                --entrypoint /opt/rocm/llvm/bin/llvm-objdump "$mod_ref" \
+                --offloading /app/libggml-multi-ar.so >"$tmp_obj" 2>/dev/null && [ -s "$tmp_obj" ]; then
             arch_list="$(timeout 120 "${ENGINE:-podman}" image inspect \
                 --format '{{index .Labels "io.github.stew675.rdna-boosts.arches"}}' "$mod_ref" 2>/dev/null || true)"
             [ "$arch_list" = "<no value>" ] && arch_list=""
-            if "$REPO_DIR/.devops/check-module-arches.sh" "$tmp_mod" "$arch_list" 2>&1 | sed 's/^/    /'; then
+            rc=0
+            "$REPO_DIR/.devops/check-module-arches.sh" --arch-list-from "$tmp_obj" - "$arch_list" 2>&1 \
+                | sed 's/^/    /' || rc=$?
+            if [ "$rc" -eq 0 ]; then
                 echo "    MODULE   $mod_ref  (covers '${arch_list:-the default list}')"
+            elif [ "$rc" -eq 2 ]; then
+                echo "    UNKNOWN  module coverage of $mod_ref  (this host cannot read the module's device code)"
+                unknown=$((unknown + 1))
             else
                 echo "    MODULE   $mod_ref  DOES NOT COVER THE ARCHITECTURES THE IMAGE SERVES -- rebuild it (issue #453)" >&2
                 mod_bad=$((mod_bad + 1))
             fi
         else
-            echo "    UNKNOWN  module coverage of $mod_ref  (the image could not be read)"
+            echo "    UNKNOWN  module coverage of $mod_ref  (the image's llvm-objdump could not read /app/libggml-multi-ar.so)"
             unknown=$((unknown + 1))
         fi
-        [ -n "$tmp_mod" ] && rm -f "$tmp_mod"
+        [ -n "$tmp_obj" ] && rm -f "$tmp_obj"
     fi
 
     if [ "$missing" -gt 0 ] || [ "$unknown" -gt 0 ] || [ "$stale" -gt 0 ] || [ "$mod_bad" -gt 0 ]; then

@@ -1,5 +1,11 @@
 #!/bin/sh
-# check-module-arches <libggml-multi-ar.so> <arch list ('gfx1030;gfx1201' or 'gfx1030 gfx1201')>
+# check-module-arches [--arch-list-from FILE] <libggml-multi-ar.so|-> [arch list ('gfx1030;gfx1201' or 'gfx1030 gfx1201')]
+#
+# --arch-list-from FILE  grade the list in FILE (raw `llvm-objdump --offloading` output, or just gfx tokens) instead of
+#                        running objdump on the file.  That is what `scripts/build-containers.sh --verify-only` uses: the
+#                        published image is graded by ITS OWN `llvm-objdump`, run inside the container, because a host
+#                        with no ROCm install (the worker) has no objdump -- and a guard that reports "carries nothing"
+#                        on a MISSING TOOL is a false negative, which is what r468's first verify run hit.
 #
 # Exit 1 unless the collective module carries a device code object for EVERY architecture in the list.
 #
@@ -20,21 +26,36 @@ set -eu
 # `io.github.stew675.rdna-boosts.arches`, so a caller that has the image should pass that instead).
 DEFAULT_ARCH_LIST='gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
 
-mod="${1:?usage: check-module-arches <module.so> [arch list]}"
+LIST_FROM=""
+if [ "${1:-}" = "--arch-list-from" ]; then
+    [ $# -ge 2 ] || { echo "usage: check-module-arches [--arch-list-from FILE] <module.so|-> [arch list]" >&2; exit 2; }
+    LIST_FROM="$2"; shift 2
+fi
+
+mod="${1:?usage: check-module-arches [--arch-list-from FILE] <module.so|-> [arch list]}"
 list="${2:-$DEFAULT_ARCH_LIST}"
 [ -n "$list" ] || { echo "FATAL: no architecture list to check $mod against" >&2; exit 1; }
 
-[ -f "$mod" ] || {
-    echo "FATAL: no $mod -- every mixed-architecture split would take the slower per-rank fallback" >&2
-    exit 1
-}
-
-OBJDUMP="$(command -v llvm-objdump || true)"
-[ -n "$OBJDUMP" ] || OBJDUMP="$(command -v llvm-objdump-18 || true)"
-[ -n "$OBJDUMP" ] || OBJDUMP="$(command -v llvm-objdump-19 || true)"
-[ -n "$OBJDUMP" ] || OBJDUMP=/opt/rocm/llvm/bin/llvm-objdump
-
-have="$("$OBJDUMP" --offloading "$mod" | grep -oE -- 'gfx[0-9a-z]+' | sort -u | tr '\n' ' ')"
+if [ -n "$LIST_FROM" ]; then
+    [ -f "$LIST_FROM" ] || { echo "FATAL: no arch-list file $LIST_FROM" >&2; exit 1; }
+    have="$(grep -oE -- 'gfx[0-9a-z]+' "$LIST_FROM" | sort -u | tr '\n' ' ')"
+else
+    [ -f "$mod" ] || {
+        echo "FATAL: no $mod -- every mixed-architecture split would take the slower per-rank fallback" >&2
+        exit 1
+    }
+    OBJDUMP="$(command -v llvm-objdump || true)"
+    [ -n "$OBJDUMP" ] || OBJDUMP="$(command -v llvm-objdump-18 || true)"
+    [ -n "$OBJDUMP" ] || OBJDUMP="$(command -v llvm-objdump-19 || true)"
+    [ -n "$OBJDUMP" ] || OBJDUMP=/opt/rocm/llvm/bin/llvm-objdump
+    if [ ! -x "$OBJDUMP" ]; then
+        # UNKNOWN, never a FAIL: a missing tool says nothing about the module (r468's first --verify-only run on the
+        # worker, which has no ROCm outside the images, read "it carries: nothing" and failed a correct image).
+        echo "UNKNOWN: no llvm-objdump on this host to read $mod's device code (grade it inside the image instead)" >&2
+        exit 2
+    fi
+    have="$("$OBJDUMP" --offloading "$mod" | grep -oE -- 'gfx[0-9a-z]+' | sort -u | tr '\n' ' ')"
+fi
 
 missing=""
 for a in $(echo "$list" | tr ';' ' '); do

@@ -33,6 +33,19 @@ chain's `7e38156e3` has the same tree and is never the recorded tip), then `--fo
 `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
 `ecd33010b0f632a2f0671e070ba672977e12219e`.
 
+**The images landed, and the first verification was a FALSE NEGATIVE in the new check.**  The worker saw the tag at
+its 07:20 run and built + pushed `r468` in about six minutes (warm ccache), and the published artefact is
+**correct**: read inside the image, `/app/libggml-multi-ar.so` carries
+`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201` (871 240 B) and the
+`...arches` label states the same eleven -- the `/app/full` exclusion and the three-stage guard did their job on
+the file a consumer pulls.  What failed was **`--verify-only` on the worker**, which has no ROCm install outside
+the images: `check-module-arches.sh` fell back to `/opt/rocm/llvm/bin/llvm-objdump`, did not find it, read an
+EMPTY list and reported `it carries: nothing` -- a guard that turns a missing TOOL into a defect.  The worker
+therefore marked the release unbuilt and filed issue #467.  Fixed: the script exits **2 (UNKNOWN)** when it has
+no objdump, and `--verify-only` now reads the arch list with the **image's own** `llvm-objdump`, inside the
+container, and passes it to the same comparison (`--arch-list-from`), so the check needs no host tooling at all.
+A second benefit: the check no longer copies a `.so` out of the image to grade it.
+
 **The images** are the worker's (`radiance`, `scripts/container-watch.sh` from cron every 10 min).  It saw the tag at
 its 07:20 run and started `build-containers.sh --push --prune` for the 10.2 line (log
 `~/.cache/rdna-containers/build-v18-8e821c729-r468.log`).  **The acceptance test is
