@@ -4031,3 +4031,44 @@ therefore have run its prefill on the slowest all-reduce the delivery has.
 
 Record: `WORKLOG.md` 261210.006; `patches/README.md` block `0016` (`r468` note); `DIAGNOSTIC.md` §46 and §6;
 `BUILDING.md` (*the module*, *check the module*); `CONTAINERS.md` (*the collective module*); `MANIFESTS.md` gate 0016.
+
+## the RPC wire is one shared definition per TREE, never per backend (`r469`, issue #451)
+
+**The fact.**  Everything the RPC wire depends on lives in shared, backend-agnostic code: the version triple in
+`ggml/include/ggml-rpc.h` (**11.0.12**), `GGML_MAX_SRC` (**12**) and `GGML_OP_COUNT` (**110**) in
+`ggml/include/ggml.h`, and `rpc_tensor` in `ggml/src/ggml-rpc/ggml-rpc.cpp`, whose size follows only from those
+macros.  None of the three carries a backend conditional (the `enum ggml_op` body has no preprocessor directives
+at all, and the RPC translation units reference no `GGML_USE_*`), so a build for one backend is wire-identical to
+a build for any other from the same tree.  Measured with one probe TU under no define and under `GGML_USE_HIP`,
+`_CUDA`, `_VULKAN`, `_SYCL` and `_METAL`: `GGML_MAX_SRC 12`, `GGML_OP_COUNT 110`, `sizeof(ggml_tensor) 352`,
+`sizeof(rpc_tensor) 320` in all six; the HIP build's server announces `Starting RPC server v11.0.12`.
+
+What differs is two TREES, and it differs in two independent ways.  The op table: this enum inserts 7 fork ops at
+89..95 (QSA, KV_POOL, INDEXER_TOPK/SCORE/FILL, HC_MIX, HC_COMBINE) and carries 2 more (ALL_GATHER 107,
+TOKEN_SCATTER 108), which shifts **12 upstream ops** (UNARY 89->96 ... SIGMOID_BACK 100->109).  The record size:
+D101 widened `GGML_MAX_SRC` 10->12, so `rpc_tensor.src[]` is two `uint64_t` wider.  A stock tree is 101 ops with a
+304-byte record; this tree is 110 ops with a 320-byte one.  The patch digit was bumped for exactly that (12, since
+the r400 re-base) and it is **INERT for a stock peer**: `negotiate_hello()` compares `response.major` and
+`response.minor` only and never `response.patch`, so the pair agrees at 11.0 and the server then reads
+`n_tensors * sizeof(rpc_tensor)` at a stride 16 bytes shorter than the client wrote, answering `malformed request`.
+
+**Rules.**
+1. Never describe an RPC incompatibility as a backend mismatch.  Two binaries from one tree always agree; a
+   mismatch is two TREES, whatever backend each side serves.  RPC is therefore not a cross-backend risk, and a
+   change that is backend-conditional is not allowed to reach the version, the op table or the record layout.
+2. A peer must be built from the same tree (or the same image tag).  A stock `rpc-server` paired with a delivery
+   client is accepted by the handshake and fails at its first request; that is a build-pairing error, not a bug to
+   bisect.
+3. Do not "fix" the mismatch by moving `RPC_PROTO_MAJOR_VERSION`.  The patch digit is what upstream's own
+   `static_assert` asks for on an op-table change, and a fork-local major bump misrepresents the protocol and
+   collides with upstream's numbering at the next re-base.  A refusal that NAMES the mismatch is the real fix and
+   it belongs upstream (compare the patch digit in `negotiate_hello`).
+4. A remote RPC device is a capability boundary, not a version one: the RPC backend registers every delivery
+   device slot (`moe_cache_*`, `slab_*`, `gtt_store_*`) as `nullptr`, so the expert cache, the slab and the GTT
+   store stay in the process that owns the device.
+5. An image without the backend cannot do RPC in either role, so `GGML_RPC=ON` is explicit in
+   `.devops/rdna-rocm.Dockerfile` (ggml's default is OFF, and `--rpc` refuses with "RPC not supported in this
+   build").  The image's two ends are then one tree by construction.
+
+Record: `WORKLOG.md` 261210.009; issue #451 (the report and the gfx1030 measurements); `CONTAINERS.md` (*RPC*);
+`README.md` (*Mixing a second vendor's GPU over RPC*); `patches/README.md` block `0000`.

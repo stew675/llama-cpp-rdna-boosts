@@ -24,7 +24,7 @@ the patched tree the same way the consumer workflow does:
 3. write the build-context `.dockerignore` (from `.devops/dockerignore`) and
    build with [`.devops/rdna-rocm.Dockerfile`](.devops/rdna-rocm.Dockerfile),
    an adaptation of upstream llama.cpp's `.devops/rocm.Dockerfile`
-   (adds `-DGGML_HIP_RCCL=ON`, an RDNA-only `AMDGPU_TARGETS`, and a
+   (adds `-DGGML_HIP_RCCL=ON`, `-DGGML_RPC=ON`, an RDNA-only `AMDGPU_TARGETS`, and a
    `ROCM_IMAGE_SUFFIX` switch for the `-complete`/`-full` base images).
    The ignore list is documented in the file itself: version control, build output, and the artifacts that would
    make the context unsendable (a 36 GB model shard, a 5 GB KLD base).  A pattern must never match a tracked source
@@ -36,6 +36,22 @@ the patched tree the same way the consumer workflow does:
    fork-point tag and the **release** tag (`<tag>-<release>`, r222), pass the
    release provenance as build args (`RELEASE_TAG`/`RELEASE_TIP`/`RELEASE_BLOCKS`
    become the OCI labels) and, with `--push`, push them to GHCR.
+
+## RPC: mixing a card of another vendor
+
+The image carries the RPC backend (`libggml-rpc.so`) and the **`ggml-rpc-server`** binary, both built from the
+release tag's own tree (`-DGGML_RPC=ON` in the Dockerfile; ggml's own default is OFF).  That is the supported way
+to pair an RDNA card with a card of another vendor without a hybrid build: one process per driver, joined with
+`--rpc HOST:PORT` in layer or tensor split.  The image is the same tree on both sides, so a `llama-server` from
+the image and a `ggml-rpc-server` from the image always agree.
+
+**Both ends must come from the same tree.**  The protocol version, the `ggml_op` table and the `rpc_tensor` layout
+are one shared definition per tree and never per backend, so any two binaries from this image, or from one source
+build, agree whichever backend each one serves.  A peer from a *different* tree does not: this delivery's op table
+has nine more entries and `GGML_MAX_SRC` is 12 against upstream's 10, so an `rpc_tensor` record is 320 bytes here
+against 304 there.  Upstream's handshake compares the major and minor digits only, so a stock server is accepted
+and then rejects the first request as `malformed request`.  Build both ends from the same tree; do not pair a
+release binary with a distribution package.  `INVARIANTS.md` r469.
 
 ## Images
 

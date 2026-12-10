@@ -208,6 +208,16 @@ COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 # pairs that cover the caches its own docs recommend (f16, bf16, q8_0, q5_1, f8_e4m3) and documents the
 # fallback for the others (`CONTAINERS.md`).  A build argument would let one image differ from the next
 # silently, so the value is here.
+#
+# `-DGGML_RPC=ON` is explicit because ggml's default is OFF.  It ships `libggml-rpc.so` and the
+# `ggml-rpc-server` binary, which is how a user puts a card of another vendor beside an RDNA one: one
+# process per driver, llama.cpp's RPC transport between them.  Without it the image has neither, and
+# `--rpc` answers "RPC not supported in this build", so the images could not be either side of a pair.
+# Both artefacts come from the tagged tree, which is what makes a pair work: the protocol version, the
+# `ggml_op` table and the `rpc_tensor` layout are one shared definition per TREE and never per backend
+# (`INVARIANTS.md` r469), so any two binaries from one image agree whichever backend each serves.  The
+# library is arch-independent and the per-arch loop below builds only the `ggml-hip` target, so this
+# costs one library and one binary, not one per architecture.
 RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
     set -eu; \
     FA_QUANTS_IMAGE='q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3'; \
@@ -222,6 +232,7 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
             $GEN \
             -DGGML_HIP=ON \
             -DGGML_HIP_RCCL=ON \
+            -DGGML_RPC=ON \
             -DGGML_CUDA_FA_QUANTS="$FA_QUANTS_IMAGE" \
             -DAMDGPU_TARGETS="$2" \
             -DGGML_NATIVE=OFF \

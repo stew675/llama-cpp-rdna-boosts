@@ -295,6 +295,20 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 > shared memory and latches off (one reported box then spun in the runtime's own wait loop after the
 > post-prefill re-arm
 
+### Mixing a second vendor's GPU over RPC
+
+The delivery is RDNA/ROCm-specific, but llama.cpp's RPC transport lets one process serve a device and another
+process use it, so an AMD box can borrow a card of another vendor without a hybrid build: run one process per
+driver and join them, e.g. `llama-server --rpc 127.0.0.1:50052 -dev ROCm0,RPC0`.  The release images ship
+`ggml-rpc-server` and the RPC backend, so one pull gives both ends.
+
+**Build both ends from the same tree.**  The protocol version, the `ggml_op` table and the `rpc_tensor` layout are
+one shared definition per tree and never per backend, so a HIP client and a CUDA/Vulkan/CPU server built from
+this tree (or from one image tag) agree.  A peer from a different tree does not: this set adds nine ops and widens
+`GGML_MAX_SRC` to 12, so its records are 320 bytes against upstream's 304, and upstream's handshake checks the
+major and minor digits only, which is why a stock `rpc-server` is accepted and then fails as `malformed request`.
+Details: `CONTAINERS.md` and `INVARIANTS.md` r469.
+
 ### Benchmarking? Pin the card state first, and pin `-dev` by name
 
 Two things on a multi-GPU box will move a rate by more than any patch does, and neither is a software defect:

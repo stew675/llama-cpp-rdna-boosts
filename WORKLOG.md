@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.009 (`r468` tree + this change, issue #451) -- the images now ship the RPC backend and `ggml-rpc-server`; the version/pairing finding recorded
+
+**The report, and what it actually was.**  `gyzod` paired an rdna-boosts client with a stock `ggml-rpc-server`
+and got `[supports_op] malformed request` after a handshake both sides accepted at 11.0, and read that as "the
+protocol version wants a bump".  The fork already bumps the patch digit (`RPC_PROTO_PATCH_VERSION` **12** since the
+r400 re-base), and it cannot work: upstream's `negotiate_hello()` compares `response.major` and `response.minor`
+only and never `response.patch`.  The wire really differs in two independent ways -- this enum inserts 7 fork ops at
+89..95 and carries `ALL_GATHER`/`TOKEN_SCATTER`, which **shifts 12 upstream op indices** (UNARY 89->96 ...
+SIGMOID_BACK 100->109), and D101 widened `GGML_MAX_SRC` 10->12, so `rpc_tensor.src[]` is 16 bytes wider
+(**320** here against **304** on the stock tree).  The server then reads `n_tensors * sizeof(rpc_tensor)` at the
+shorter stride, which is the malformed request.
+
+**The other half, which is the part that matters for the delivery.**  Everything the wire depends on is shared,
+backend-agnostic code: the version triple in `ggml/include/ggml-rpc.h`, `GGML_MAX_SRC`/`GGML_OP_COUNT` in
+`ggml/include/ggml.h`, and `rpc_tensor` in `ggml/src/ggml-rpc/ggml-rpc.cpp`.  None carries a backend conditional
+(the `enum ggml_op` body has no preprocessor directives, the RPC TUs reference no `GGML_USE_*`), and one probe TU
+compiled under no define and under `GGML_USE_HIP`, `_CUDA`, `_VULKAN`, `_SYCL` and `_METAL` reads
+`GGML_MAX_SRC 12`, `GGML_OP_COUNT 110`, `sizeof(ggml_tensor) 352`, `sizeof(rpc_tensor) 320` in all six; the HIP
+build's server announces `Starting RPC server v11.0.12`.  So mixing BACKENDS from one tree is exact and needs no
+version work, and the mismatch is two TREES.  Recorded as `INVARIANTS.md` r469, with the rules (never call it a
+backend mismatch; never move `RPC_PROTO_MAJOR_VERSION`; the real fix is an upstream patch-digit compare; an RPC
+device is a capability boundary because the RPC backend registers the delivery's `moe_cache_*`/`slab_*`/
+`gtt_store_*` slots as `nullptr`).
+
+**The change.**  `-DGGML_RPC=ON` on the image's `cmake_one` in `.devops/rdna-rocm.Dockerfile` (ggml's default is
+OFF, so the published images carried neither `libggml-rpc.so` nor `ggml-rpc-server` and `--rpc` answered "RPC not
+supported in this build": an image could be neither side of a mixed-vendor pair).  Docs: a new `CONTAINERS.md`
+*RPC* section, a `README.md` *Mixing a second vendor's GPU over RPC* section, both pointing at the same-tree rule.
+No patch artifact moved, so no block change and no block renumbering; the flag is in the delivery's own
+image recipe, not in `patches/`.
+
+**Verified (smoke, `scripts/build-containers.sh --arch gfx1201 --force`, target `full`, built NOT pushed,
+**8m50s** on this box, ccache warm from the r467 smoke).** The Dockerfile step ran with `-DGGML_RPC=ON` and the
+build finished with the module guard green on the final file; inside the image `/app/ggml-rpc-server` (197,616 B)
+and `/app/libggml-rpc.so` (343,232 B) both exist, `ldd -r /app/ggml-rpc-server` reports **0 undefined symbols**,
+the server prints `Starting RPC server v11.0.12` with its endpoint, and `/app/llama-server --rpc 127.0.0.1:59999`
+now answers `Failed to connect` instead of `RPC not supported in this build` (an unreachable endpoint, i.e. the
+option is wired).  The local tags the smoke wrote are local only; nothing was pushed.
+
+**Owed.**  The published r468 images predate this change and still have no RPC, so a consumer pairing against an
+image must wait for the next release's worker build; that build is the one that must be checked with
+`scripts/build-containers.sh --verify-only` as usual.  A container used as the *client* side of a pair also needs
+its peer from the same tag, which is now the same tree by construction.
+
 ## 261210.008 (`r468` tree, issue #453) -- the mixed pair's `-sm layer` decode gap is the XTX's APPLIED sclk ceiling, not the two libraries: the owed per-kernel DURATION instrument, run
 
 **The gap reproduces on the `r468` tree, exactly as `r467` recorded it, and it is not the libraries.**  Release
