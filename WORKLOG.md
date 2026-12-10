@@ -61,14 +61,19 @@ files); `check-windows-paths.sh` **OK**; `check-shlib-symbols.sh` **OK** (16 lib
 **253/253**; `check-credit.sh` **OK**; `check-rung-file-sets.py --old v18-8e821c729-r464` **0 unexplained, 10 new,
 0 lost**; `check-block-closure.py` **10 violations, equal to the r464 baseline** (the ratchet is unchanged).
 
-**Owed before the tag.**  The decode/fusion ladder has not been run on this tree: the adaptive-MTP baseline
+**The new mechanism gate, and what is still owed.**  No existing script exercised the conv + merged gate / beta
+launch (item 2) or the GDN-launch-produced norm (item 3), so the promotion adds **`scripts/gate-gdn-folds.sh` (gate
+62)**: with the censuses on, the DEFAULT arm must log `gdn_epi: conv + gate_beta_merged one launch` / `gdn_ng:` and
+each kill switch must leave its fold off (the two arms are each other's non-vacuity), then the ON text must be
+byte-identical to the OFF text at `-ub 2/4/512`; the `convgd` arm SKIPs without a merged-BF16 model rather than
+passing vacuously.  **Gate 62 PASS** on this tree (both arms fire, `-ub 2` 99.1 t/s / `-ub 512` 91.0 t/s on the
+`convgd` arm, one sha per arm pair, GPU journal clean).
+
+The rest of the decode/fusion ladder has NOT been run on this tree: the adaptive-MTP baseline
 (`benchmarks/mtp-adaptive-methodology.md`), `gate-gdn-epi.sh`, `gate-gdn-norm-gate.sh`, `gate-lora-fusion.sh`,
 `gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh`, `test-logits-width-probe`, `gate-optional-build.sh` (gate 47),
-the r464 carry-over `gate-mixed-kv.sh`, and the halo gfx1151 identity arm plus the Q4_K_M class win.  The tree also
-owes a **new gate arm**: none of the existing scripts exercises the conv + merged gate / beta launch (item 2) or the
-GDN-launch-produced norm (item 3) as a mechanism, so one must be added to `gate-gdn-epi.sh` /
-`gate-gdn-norm-gate.sh` with the census lines this entry measured before the promotion is called complete.  No tag,
-fork refresh, or image push was made; `release.json` records the re-cut (`v18-8e821c729-r465`, tip `73727b06c`, tree
+the r464 carry-over `gate-mixed-kv.sh`, and the halo gfx1151 identity arm plus the Q4_K_M class win.  No tag, fork
+refresh, or image push was made; `release.json` records the re-cut (`v18-8e821c729-r465`, tip `73727b06c`, tree
 `3a907640`).
 
 ## 261209.006 (r464) -- the release actions: the tag, the fork branch, the speculator purity gate, and the image push started on the worker
