@@ -16,6 +16,63 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.009 (r466, contributor PR #465) -- the Windows WDDM `-sm tensor` all-reduce deadlock promoted into blocks `0000`/`0002`/`0007`
+
+**The PR, and the review.**  `@zhq445078388`'s PR #465 stages a 124-line patch under
+`wip/win32-wddm-ar-comm-flush-r465/` that fixes a Windows WDDM deadlock in the internal spin-wait all-reduce: a
+2-device `-sm tensor` run deadlocked on prompts as short as 33 tokens, the 20 s hard cap surfaced as
+`unspecified launch failure` / a WDDM TDR, every 4-token `draft-mtp` verify step hung on a dense model, and a raised
+`GGML_CUDA_AR_COPY_THRESHOLD` hung mid-graph.  **Every claim that can be checked here is accurate**: the patch applies
+at zero offset and zero fuzz on the r465 tree `3a907640`; `ggml/src/ggml-backend-meta.cpp` really is byte-identical
+between r462 and r465 (tree-compared, `43b0d261` vs `3a907640`); the r462 -> r465 adaptation is a 1:1 substitution
+(`ggml_cuda_ar_allreduce` fills `p->compute[i]` from exactly `cuda_ctx->stream()`); the Windows default chain is the
+internal pipeline (`comm_init` takes `comm_init_internal` off `__linux__`), which is what makes `ar_pipeline !=
+nullptr` the right key; a mixed-architecture set has `ar_pipeline == nullptr`, so the flush never reads a foreign
+backend context; and the chunked-AR flush is inert at the default 1 MB threshold on 2 devices while it does fire on
+3+ devices, which have no copy engine.  Two claims were imprecise and the record says so: "zero Linux/CUDA code
+movement" is true of behaviour, not of text (`ggml-backend-meta.cpp` is shared, so a Linux build carries the field,
+the lookup and two null checks), and "1 non-blocking query per GPU per graph" is two sites per graph.  No defect was
+found in the mechanism, so the PR was not rejected.
+
+**The shipped form, and the three nits it takes.**  The fix is an amendment to the blocks that materialise each
+region: `0000` (`ggml_backend_comm_flush_t` in `ggml/include/ggml-backend.h` beside its three siblings, plus the Meta
+backend's optional `comm_flush` field, registry lookup, and the two call sites -- the end of `graph_compute` and the
+top of `synchronize`), `0007` (`ggml_backend_cuda_comm_flush`: one non-blocking `hipStreamQuery` per rank's compute
+stream, registered under `_WIN32 && GGML_USE_HIP`, returning early on `ar_pipeline == nullptr`) and `0002` (the
+chunked AR queues every rank at `last_chunk` under `_WIN32`, single-chunk ARs untouched).  On top of the submitted
+series the review took three corrections: the comm proc is a typedef in the public header rather than a bare
+`void (*)(void *)` cast, the new comments are one sentence per line (no fixed-column wrapping), and the Meta field
+carries the line of context its neighbours have.  No env knob: the fix ships unconditional (maintainer's call,
+2026-12-09).
+
+**Measured here (gfx1201, 2x/3x R9700, Qwen3.8-27B Q4_K_M `prompts/prose-rdna-boosts.txt`, `-n 64 --temp 0 --seed
+42`, `ROCBLAS_USE_HIPBLASLT=0`).**  r465 vs r466 is byte-identical on all three arms: 2-device `-sm tensor` 312 chars
+`b7d3240392d5`, 3-device `-sm tensor` (the chunked path) 311 chars `296683964c94`, 2-device `-sm layer` 322 chars
+`be1638008544`.  Prefill logits `-0.000000 / 99.995 %` on Qwen4-35B-A3B Q8_0 at `-dev 0,1,2 -sm layer -ch10 --ctx
+8192` against the recorded base, kernel journal clean.  The Windows arms are the contributor's and only theirs (2x
+R9700 gfx1201: a 2x2 `amdhip64_7.dll` cross-swap -- r114 passes on both runtimes, r462 fails on both, so neither the
+ROCm line nor the driver -- a release bisection that puts the first 16k hang at r176 and the first short-prompt
+failure at r412, then 0 internal-AR warnings and 4/4 greedy `sha256` parity against a pure copy-engine reference at
+61.5K, 1 GiB-chunked 128K/256K/1M prefill, and the `draft-mtp` verify arm).  Their runtime was r462 plus the 1:1
+adaptation; no Windows host is in this repo's validation set.  Which delivery change moved the behaviour is not
+identified, and the fix makes the host/queue ordering explicit instead of restoring the old one.
+
+**Checks on the re-cut.**  Tree `7532f6fa`, tip `aa43975e4`, base `8e821c729` unchanged.  `scripts/validate-set.sh`
+**OK** (fresh-tarball strict apply of 19 default + 2 optional artifacts, tree matches, `check-credit` OK,
+`check-windows-portability` OK, system-header closure OK, block closure **10 = the r465 baseline**, rung file sets
+**0 unexplained / 0 lost / 0 shrunk / 0 moved vs v18-8e821c729-r465**).  `check-gen-docs` **OK**; the whole-set build
+at the tree plus gate 47's optional `all` target **OK**; `check-shlib-symbols` **OK** (16 libraries);
+`test-backend-ops -o CONCAT` **253/253**; `gate-prefill-logits` **PASS**; **gate 47 `gate-optional-build` PASS** on
+the re-cut optional trees (`0100` tree `4963f7fd9`, `0101` tree `9e9f90c0c`, cumulative `5215b3728`).  Evidence
+recorded with `gate-evidence.sh` against tree `7532f6fa`: `validate-set`, `check-gen-docs`,
+`check-windows-portability`, `check-windows-paths`, `check-shlib-symbols`, `gate-prefill-logits`,
+`gate-optional-build`, `coherence`, `test-backend-ops`.
+
+**The record.**  `patches/README.md` gains the 261209.009 amendment and a note in blocks `0000`/`0002`/`0007`;
+`INVARIANTS.md` r466 carries the five facts; `CONTRIBUTORS.md` credits the PR as `co-author`
+(`Co-authored-by: yikuaier <445078388@qq.com>` on all three amended commits); the PR's own record moved whole to
+`archive/work/win32-wddm-ar-comm-flush/` with its claims corrected, and `wip/CAMPAIGNS.md` carries the promotion.
+
 ## 261209.008 (r465) -- the release actions: the tag, the fork branch, the PR comment, and the image build started on the worker
 
 **Tagged `v18-8e821c729-r465`** (delivery commit `3d7e5b77`, tag object `ce60d8a3`, both pushed) and pushed `main`.

@@ -1,21 +1,28 @@
-From dc84520828411b74f84c8f258f8d026baba0faaa Mon Sep 17 00:00:00 2001
+From eedf4fe965d1d8bb13b2e23666a5f40eb5d6afd7 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/18] rdna-boosts: block 0002: the hybrid HIP all-reduce and
 
+r466 (contributor PR #465, @zhq445078388): the second half of the same WDDM deadlock.  A multi-chunk AR queues one spin
+kernel per rank per chunk, and one rank's command buffer can fill and flush before its peer's.  Under `_WIN32` the
+chunked path queues every rank at the end of each multi-chunk AR, which is every AR whose element count is above one
+1 MB wire chunk: a raised `GGML_CUDA_AR_COPY_THRESHOLD`, or any 3+ device set, which cannot use the copy engine.  A
+single-chunk AR keeps the code it had, and nothing here compiles into a Linux or CUDA build.
+
+Co-authored-by: yikuaier <445078388@qq.com>
 ---
- ggml/src/ggml-cuda/allreduce-hip.cu | 1519 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce-hip.cu | 1532 +++++++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu     |   30 +-
  ggml/src/ggml-cuda/allreduce.cuh    |   13 +
  ggml/src/ggml-cuda/fattn-common.cuh |    8 +
  ggml/src/ggml-cuda/fattn-tile.cuh   |    7 +-
- 5 files changed, 1568 insertions(+), 9 deletions(-)
+ 5 files changed, 1581 insertions(+), 9 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
-index 837e53f80..43a92341d 100644
+index 837e53f80..9e8338bdd 100644
 --- a/ggml/src/ggml-cuda/allreduce-hip.cu
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -1,3 +1,1522 @@
+@@ -1,3 +1,1535 @@
 +#include "allreduce.cuh"
 +
 +#if defined(GGML_USE_HIP)
@@ -1524,6 +1531,19 @@ index 837e53f80..43a92341d 100644
 +                    CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, stream));
 +                }
 +            }
++#ifdef _WIN32
++            // Windows WDDM holds a rank's launches until its command buffer fills or is queried, so a multi-chunk AR can reach one rank's barrier before its peer's launches are submitted.
++            // Queue every rank here; a single-chunk AR needs nothing.
++            if (last_chunk && ne > (int64_t) max_chunk_elems && !p->ker_events) {
++                for (int i = 0; i < n; ++i) {
++                    ggml_cuda_set_device(p->devices[i]);
++                    const hipError_t qerr = hipStreamQuery(p->compute[i]);
++                    if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++                        CUDA_CHECK(qerr);
++                    }
++                }
++            }
++#endif
 +            p->ker_recorded[slot] = last_chunk && p->ker_events;
 +        }
 +    }

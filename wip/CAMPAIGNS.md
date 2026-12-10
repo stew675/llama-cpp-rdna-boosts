@@ -4,6 +4,17 @@
 > `utilities/` analyser first (a tool needs no approval), the load-time default only after it reproduces the measured
 > optimum here.  Doc: [`mtp-vocab-oracle/README.md`](mtp-vocab-oracle/README.md); `TODO` #461.
 
+> **PROMOTED (r466, 2026-12-09): contributor PR #465 (`@zhq445078388`) became amendments to blocks `0000`, `0002`
+> and `0007`** -- the Windows WDDM multi-GPU `-sm tensor` all-reduce deadlock: an optional `ggml_backend_comm_flush`
+> comm proc (one non-blocking `hipStreamQuery` per rank, `_WIN32 && GGML_USE_HIP` only) called at the end of the Meta
+> backend's `graph_compute` and at the top of its `synchronize`, plus the same queueing at the end of a multi-chunk
+> AR.  Linux is bit-identical to r465 in text (2- and 3-device `-sm tensor`, 2-device `-sm layer`) and in prefill
+> logits; the Windows arms are the contributor's (2x2 runtime cross-swap, a release bisection, then 0 AR warnings and
+> 4/4 greedy sha parity against the copy-engine reference).  The PR's record moved WHOLE to
+> [`../archive/work/win32-wddm-ar-comm-flush/`](../archive/work/win32-wddm-ar-comm-flush/README.md); it is not kept
+> here as a stub.  Facts: `INVARIANTS.md` r466; gates: `gate-prefill-logits.sh` and the coherence arms; notes:
+> `patches/README.md` blocks `0000`/`0002`/`0007`.
+
 > **PROMOTED (r441, 2026-12-06): contributor PR #437 (`@briansp2020`) became amendments to blocks `0010`, `0012`, `0011`
 > and `0016`** — four bit-identical Qwen4-35B-A3B decode items: the BF16 hc mixer's low rank-**256** admission
 > (`GGML_OP_HC_MIX`, `up=bf16-lowrank256` in the census), the PLE conv reading its window from the CONCAT with decode

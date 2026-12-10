@@ -155,6 +155,37 @@ and `validate-set.sh`'s per-rung conflict-marker scan is the instrument that sho
 ---
 
 
+### 261209.009 amendment: the Windows WDDM `-sm tensor` all-reduce deadlock (contributor PR #465, @zhq445078388), blocks `0000`, `0002`, `0007`
+
+**The defect.**  On Windows WDDM a 2-device `-sm tensor` run deadlocked in the internal spin-wait all-reduce on
+prompts as short as 33 tokens, and the 20 s hard cap surfaced as `unspecified launch failure` / a WDDM TDR.  WDDM
+holds a rank's kernel launches in a per-device host command buffer until it fills or is queried, and
+`ggml_backend_meta_synchronize` blocks on rank 0 first: rank 0 spins at its barrier while rank 1's matching launches
+still sit on the host.  The same shape recurs inside one graph when a multi-chunk AR queues one spin kernel per rank
+per chunk, which a raised `GGML_CUDA_AR_COPY_THRESHOLD` and every 3+ device set reach.
+
+**The fix, and why it is only three call sites.**  The comm interface gains an OPTIONAL `ggml_backend_comm_flush`
+proc (`0000`: `ggml_backend_comm_flush_t` plus the Meta backend's field, lookup and two call sites -- graph end and
+the top of its synchronise loop).  The HIP backend answers it with one non-blocking `hipStreamQuery` per rank
+(`0007`: `ggml_backend_cuda_comm_flush` and its registry entry), and the chunked AR path queues every rank at the end
+of a multi-chunk AR (`0002`).  A backend that does not register the proc resolves it to null, so every platform but
+Windows HIP executes the two null checks and nothing else, and a mixed-architecture rank set has no internal pipeline
+(`ar_pipeline == nullptr`), so the flush returns before it touches a rank.
+
+**Measured here (gfx1201, 2x/3x R9700, Qwen3.8-27B Q4_K_M, `prose-rdna-boosts.txt`).**  Linux is bit-identical to
+r465: 312 chars `b7d3240392d5` on 2-device `-sm tensor`, 311 chars `296683964c94` on 3-device `-sm tensor` (the
+chunked path's arm) and 322 chars `be1638008544` on 2-device `-sm layer` (`-n 64`, `--temp 0 --seed 42`).  The
+Windows arms are the contributor's: 2x R9700 gfx1201, a 2x2 `amdhip64_7.dll` cross-swap (both runtimes fail on r462
+and both pass on r114, so it is neither the ROCm line nor the driver), a release bisection, then 0 internal-AR
+warnings and 4/4 greedy `sha256` parity against a pure copy-engine reference at 61.5K, 1 GiB-chunked 128K/256K/1M
+prefill, and the `draft-mtp` verify arm that used to hang.  Their runtime was r462 plus a 1:1 adaptation of the two
+stream expressions to this tree's `p->compute[i]`; this box has no Windows host, so the WDDM arms are their
+measurement and the neutrality arms above are ours.
+
+**Gates** `scripts/gate-prefill-logits.sh` (a comm-path change must be bit-identical) and the coherence arms above,
+then `check-windows-portability.sh`, `check-shlib-symbols.sh`, `test-backend-ops`, `gate-optional-build.sh` (both
+optional trees re-cut on the new default tree) and `validate-set.sh`.  `WORKLOG.md` 261209.009.
+
 ### What the layer column means (`F0`-`F7`)
 
 A **layer** here is a **dependency rank**, not a subsystem grouping: layer `F(k)` may reference only `F(0..k-1)`,
@@ -344,6 +375,12 @@ own memory pool (memory the CPU cannot allocate from, which the platform's syste
 describe)?  Declared and defaulted to "no answer = the shared pool" here, answered by block `0001`'s CUDA/HIP
 device and consumed by block `0012`'s loader arithmetic; the default is chosen so a backend nobody taught
 about pools keeps the pre-#439 charge, which is the guard-preserving direction.
+
+**r466 (contributor PR #465, @zhq445078388): the comm flush hook is this block's iface.**  `ggml_backend_comm_flush_t`
+declared beside the other comm procs, and the Meta backend's optional `comm_flush` field, its registry lookup and its
+two call sites (the end of `ggml_backend_meta_graph_compute`, and the top of `ggml_backend_meta_synchronize`, which
+blocks on rank 0 first).  A backend that does not register the proc leaves it null and both call sites do nothing.
+The 261209.009 amendment above has the mechanism and the Windows evidence.
 
 ### `0001` — F1 · the CUDA backend scaffolding
 *+14627 / −2588 · 90 files · absorbed r382 10 (30 %), 14 (26 %), 12 (7 %)*
@@ -609,6 +646,11 @@ renumbers the two, so each of those now goes through `ggml_cuda_get_physical_dev
 scaffolding).  Identity on one library serving the whole visible set, so nothing moves on a homogeneous box.
 
 **Credit** @briansp2020, @mjohanning99 (the original contribution).
+
+**r466 (contributor PR #465, @zhq445078388): a multi-chunk AR queues every rank before it ends.**  Under `_WIN32` the
+chunked path issues one non-blocking `hipStreamQuery` per rank at the end of a multi-chunk AR, which is what makes
+WDDM submit launches a rank could otherwise still hold on the host while its peer spins at the barrier.  A
+single-chunk AR keeps the code it had, and nothing here compiles into a Linux or CUDA build.  261209.009 amendment.
 
 ### `0003` — F2 · the quantize / dispatch API
 *+5684 / −665 · 51 files · absorbed r382 07 (88 %), 08 (37 %)*
@@ -1033,6 +1075,11 @@ into `gdn-norm-gate.cuh`'s `gdn_ng_*` helpers plus `ggml_cuda_mm_q8_1_entry` so 
 compute the same Q8_1 bits; (b) `concat_non_cont` splits a row over up to `256 / rows` blocks when there are fewer
 than 256 rows, which is the `rs_replay` conv tail at the verify width.  Kill switches
 `GGML_CUDA_GDN_NORM_GATE_ZSTRIDE=0` and `GGML_CUDA_CONCAT_SPLIT=0`; `DIAGNOSTIC.md` §49.
+
+**r466 (PR #465, @zhq445078388): `ggml_backend_cuda_comm_flush` and its registry entry.**  One non-blocking
+`hipStreamQuery` per rank's compute stream, registered only under `_WIN32 && GGML_USE_HIP`, and a no-op when the comm
+context has no internal pipeline (`ar_pipeline == nullptr`, i.e. every mixed-architecture set).  261209.009
+amendment.
 
 ### `0008` — F3 · the expert-cache engine
 *+14602 / −0 · 18 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
