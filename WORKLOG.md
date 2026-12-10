@@ -141,8 +141,14 @@ excluded, 70 files): **46 load and read 0 findings**, and the other 24 are not m
 templates are clean through the six shapes.
 
 **Artifacts.**  All 20 default patches and `rdna-boosts-all.patch` re-exported from the canonical chain at `8e821c729`
-(tip `bd3dfd301`, tree `7d0da543db`); both `optional/*/01xx-*.patch` re-cut on that tree; `release.json` records
-`v19-8e821c729-r472`.  Block `0018` is +1740/-24 in 28 files.  `upstream/model-scan/`'s candidate still has the r469
+(tip `bd3dfd301`, tree `7d0da543db`); both `optional/*/01xx-*.patch` re-cut on that tree (`2a73c3ef6` / `f52d9bf90`,
+cumulative `2c9244a10`); `release.json` records `v19-8e821c729-r472`.  Block `0018` is +1740/-24 in 28 files.
+
+**Release actions.**  Tag `v19-8e821c729-r472` pushed with the delivery commit; `Validate delivery set` and
+`Release patch set` green (4 assets); `fork-refresh.sh --push` re-cut the fork's `rdna-boosts` branch to the recorded
+tip (`gh api .../branches/rdna-boosts` reads `bd3dfd301`, tree matches); the worker built the images and
+`build-containers.sh --verify-only` reads **all 6 tags present**, every moving tag carrying this release and the module
+covering all 11 architectures.  `upstream/model-scan/`'s candidate still has the r469
 default-on form: it is not part of the delivery and has not been re-cut to the new shape (recorded in its README).
 
 ## 261210.011 (release `v19-8e821c729-r470`) -- PR #466: the Meta split-state pre-warm stops paying for its own arena, and the walk's recursion bound becomes explicit; both optional artifacts re-cut
