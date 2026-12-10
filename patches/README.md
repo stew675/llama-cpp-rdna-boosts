@@ -1025,6 +1025,15 @@ already here.
 `qsa3` packed machinery, so the natural-view build and the `set_packed` change are this block's lines while the case
 list that exercises them is `0004`'s (above).  One TU, two blocks — `AGENTS.md`'s layer rule.
 
+**r465 (PR #444, register @briansp2020): the verify-width norm + gate -> Q8_1 kernel and the row-split concat.**  Two
+of the five qwen4exp folds: (a) `unary_gated_q8_1_norm_kernel` now reads its gate operand at
+`token * nb[2] + head * 128 + col`, so the merged qkvz `z` is accepted at an MTP verify width (its token stride is the
+whole `[q k v z]` row, which `ggml_is_contiguous` and the UNARY + MUL rule declined), and the norm branch is factored
+into `gdn-norm-gate.cuh`'s `gdn_ng_*` helpers plus `ggml_cuda_mm_q8_1_entry` so the GDN launch and the gate kernel
+compute the same Q8_1 bits; (b) `concat_non_cont` splits a row over up to `256 / rows` blocks when there are fewer
+than 256 rows, which is the `rs_replay` conv tail at the verify width.  Kill switches
+`GGML_CUDA_GDN_NORM_GATE_ZSTRIDE=0` and `GGML_CUDA_CONCAT_SPLIT=0`; `DIAGNOSTIC.md` §49.
+
 ### `0008` — F3 · the expert-cache engine
 *+14602 / −0 · 18 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
 
@@ -1290,6 +1299,26 @@ Measured on gfx1201 3x R9700 `-sm tensor` (Qwen4 Q8_0, MTP-3): 897 batched launc
 dropped at promotion because it never fires on the delivery's graphs (`DIAGNOSTIC.md` §44, `INVARIANTS.md` r437).
 
 **r441 (PR #437, register @briansp2020): the merged `ssm_beta_alpha` gate / beta in one launch.**  qwen4exp merges the GDN beta and alpha projections into one `[K, 2H]` weight, so its chain (MUL_MAT -> VIEW(alpha) -> ADD(dt) -> SOFTPLUS -> MUL(ssm_a) -> RESHAPE, VIEW(beta) -> SIGMOID) escaped the separate-weight gate/beta folds this block and block `0003` own.  `ggml_cuda_gate_beta_merged_try_fuse` runs those folds over the two row halves of the merged weight — Q8_0 through `ggml_cuda_op_ssm_gate_beta` (its `small_m` taken from the merged row count, so an RDNA3_0 launch keeps the plain launch's nwarps), BF16 / F32 through the `mul_mat_vec_f` gate_beta arm with a new `gb_beta_sig` epilogue (the beta row stores `op_sigmoid`'s value into the SIGMOID node's tensor) — one row per block, each row the row the plain `[K, 2H]` launch computes.  Both outputs stay materialized for the `rs_replay` store of `g` / `b`, the BF16 arm declines when an output overlaps `y`, and the allocator holds `y` until the SIGMOID.  `GGML_CUDA_FUSE_GATE_BETA_MERGED=0` restores the plain launch; `GGML_CUDA_GDN_EPI_LOG=1` prints `gdn_epi: gate_beta_merged decode|verify <type> rows <2H> K <k>` once per band.  Measured (gfx1100 UD-IQ4_NL, 1 card `-ncmoe 39`): the fold fires on the RDNA3_0 `small_m` path and the delivery default's text is unmoved (`333 fbcf169a7d57`, the r432 anchor); text and prefill logits byte-identical on Qwen4 Q8_0 and on a merged-**BF16**-`ssm_beta_alpha` requant (`DIAGNOSTIC.md` §45, `gate-gdn-epi.sh`'s new `merged` arm; this feature's mmvq machinery and the try-fuse hook first exist at this rung, which is why it lands here rather than in `0005`).
+
+**r465 (PR #444, register @briansp2020): the conv + merged `ssm_beta_alpha` gate / beta in one launch, and the GDN
+output norm produced by the GDN launch.**  At the SSM_CONV, blocks `[0, C/256)` run the direct conv body (moved
+verbatim into `gdn-conv-body.inc`, which `gdn_conv_direct_kernel` includes) and blocks `[C/256, C/256 + 2H)` the
+merged gate / beta rows with `mul_mat_vec_f`'s BF16 K loop, butterflies and epilogues; the rows are written at the
+conv, so `graph_optimize` holds the conv's inputs, its output and the CONCAT until the chain's SIGMOID and the launch
+re-checks the memory ranges at run time.  The GDN kernel's last CTA per (sequence, head) also produces the output
+gated norm and the `ssm_out` Q8_1 entry (an agent-scope publish and a per-head arrival counter, the `hc-mix.cu`
+pattern), and the try-fuse skips the norm / gate nodes.  A conv-norm allocator hold keeps `x` and the state alive
+until the norm pair's second SCALE.  Switches `GGML_CUDA_FUSE_GDN_CONV_GATE_BETA`, `GGML_CUDA_GDN_CONV_NORM_HOLD`,
+`GGML_CUDA_FUSE_GDN_NG`, `GGML_CUDA_GDN_NG_LOG`; `DIAGNOSTIC.md` §49.
+
+**r465 (PR #444, register @briansp2020): the merged gate / beta rows as a deferred arm of another launch.**  The
+merged `ssm_beta_alpha` fold here now also accepts a `defer` argument: one token, BF16 weights and a 256-thread
+`mul_mat_vec_f` block, where it fills a `ggml_cuda_gate_beta_bf16_rows` description of the two row halves instead of
+launching.  Block `0012`'s conv + gate / beta kernel consumes it, so the gate / beta rows are written by the conv
+launch with this fold's own K loop, butterflies and epilogues.  The try-fuse here also arms the GDN output norm the
+GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qkvz `z` at a verify width.
+`GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0`, `GGML_CUDA_FUSE_GDN_NG=0`, `GGML_CUDA_GDN_NORM_GATE_ZSTRIDE=0`;
+`DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
 *+18656 / −1450 · 153 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
@@ -1626,6 +1655,11 @@ ru **74/361 -> 127/255**, mix **133/241 -> 156/197**, exactly the full head's co
 the subset's own acceptance and all 18 text arms read one sha per prompt.  `tests/test-mtp-draft-vocab` gains the
 membership + switch arm (0 mismatches against the documented mask, the full-head arm equal to the reference decode,
 the subset's logits restored exactly afterwards).
+
+**r465 (PR #444, the alloc-dep move).**  The PR's `graph_optimize` alloc-dep additions land with the surviving copy of
+the GDN conv block, which block `0013` moves from the compute loop into `ggml_backend_cuda_graph_optimize`.  This
+block therefore also carries the removal of the compute-loop copy, unchanged from its pre-r465 form except that the
+block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md` §49.
 
 ### `0014` — F6 · the streamed KV
 *+6906 / −82 · 42 files · absorbed r382 14 (39 %), 12 (22 %)*

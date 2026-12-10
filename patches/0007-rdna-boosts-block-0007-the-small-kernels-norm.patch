@@ -1,4 +1,4 @@
-From 52502116d4d86c17b2f182d09bdaedbeaa3abf32 Mon Sep 17 00:00:00 2001
+From 19cee20097cf8465247927fdcc7c7faefcda9fe6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/18] rdna-boosts: block 0007: the small kernels: norm,
@@ -18,7 +18,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/allreduce.cuh              |    4 +
  ggml/src/ggml-cuda/argsort.cu                 |   11 +-
  ggml/src/ggml-cuda/common.cuh                 |   49 +
- ggml/src/ggml-cuda/concat.cu                  |   81 ++
+ ggml/src/ggml-cuda/concat.cu                  |  103 +-
  ggml/src/ggml-cuda/convert.cu                 |   41 +
  ggml/src/ggml-cuda/fattn-common.cuh           |    7 +
  ggml/src/ggml-cuda/fattn-mma-f16.cuh          |    4 +
@@ -33,6 +33,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  .../ggml-cuda/gated_delta_net_chunked_bf16.cu |    2 +
  .../gated_delta_net_chunked_bf16_gfx11.cu     |    2 +
  ggml/src/ggml-cuda/gdn-conv.cu                |    7 +
+ ggml/src/ggml-cuda/gdn-norm-gate.cuh          |   61 +
  ggml/src/ggml-cuda/getrows.cu                 |   53 +-
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu      |  202 ++++
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh     |   21 +
@@ -79,8 +80,8 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  .../template-instances/mmq-instance-q8_0.cu   |    1 +
  ggml/src/ggml-cuda/top-k.cu                   |   40 +-
  ggml/src/ggml-cuda/topk-moe.cu                |    3 +
- ggml/src/ggml-cuda/unary.cu                   |  498 +++++++-
- ggml/src/ggml-cuda/unary.cuh                  |   13 +
+ ggml/src/ggml-cuda/unary.cu                   |  491 +++++++-
+ ggml/src/ggml-cuda/unary.cuh                  |   16 +
  ggml/src/ggml-cuda/wddm-mem.cu                |    6 +
  ggml/src/ggml-hip/CMakeLists.txt              |    3 +
  ggml/src/ggml.c                               |   43 +
@@ -95,7 +96,8 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  tests/test-logits-width-probe.cpp             |  242 ++++
  tests/test-recurrent-state-depth.cpp          |  325 +++++
  tools/server/server-slot-sched.cpp            |    1 +
- 90 files changed, 7428 insertions(+), 409 deletions(-)
+ 91 files changed, 7502 insertions(+), 414 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 
 diff --git a/common/common.cpp b/common/common.cpp
@@ -949,7 +951,7 @@ index 16b4097f0..14cc4f206 100644
              }
          }
 diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
-index dff76c903..01fa619bf 100644
+index dff76c903..ae2b26d8b 100644
 --- a/ggml/src/ggml-cuda/concat.cu
 +++ b/ggml/src/ggml-cuda/concat.cu
 @@ -2,6 +2,12 @@
@@ -1024,7 +1026,29 @@ index dff76c903..01fa619bf 100644
  template <typename T, int dim>
  static __device__ __forceinline__ void concat_non_cont_copy_elem(
          const char * __restrict__ src0,
-@@ -254,6 +312,29 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+@@ -233,13 +291,18 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+           uint64_t   nb0,
+           uint64_t   nb1,
+           uint64_t   nb2,
+-          uint64_t   nb3) {
+-    const int64_t i1 = blockIdx.x;
++          uint64_t   nb3,
++               int   nsplit) {
++    // gridDim.x == ne1*nsplit: nsplit blocks share a row (few rows: the verify-width conv tail), each taking every
++    // nsplit-th 256-element slice of it
++    const int64_t i1 = blockIdx.x / nsplit;
++    const int64_t i0_start = (int64_t) (blockIdx.x % nsplit)*blockDim.x + threadIdx.x;
++    const int64_t i0_step  = (int64_t) nsplit*blockDim.x;
+ 
+     // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
+     for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
+         for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
+-            for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
++            for (int64_t i0 = i0_start; i0 < ne0; i0 += i0_step) {
+                 concat_non_cont_copy_elem<T, dim>(
+                     src0, src1, dst,
+                     ne00, ne01, ne02, ne03,
+@@ -254,6 +317,29 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
  
  template <typename T>
  static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
@@ -1054,6 +1078,38 @@ index dff76c903..01fa619bf 100644
      if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
          concat_cont_cuda<T>(src0, src1, dst, dim, stream);
      } else if (dim == 3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
+@@ -269,6 +355,13 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+         const bool use_flat = dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2
+             && total_elems > 0
+             && total_elems <= INT32_MAX;
++        // fewer than 256 rows leave most CUs idle with one block per row (a [channels, 6] conv tail at the verify
++        // width: 6 blocks, ~7 us): split each row over up to 256 / rows blocks.  A copy, so bit-identical.
++        // GGML_CUDA_CONCAT_SPLIT=0: one block per row.
++        static const bool split = [] { const char * e = getenv("GGML_CUDA_CONCAT_SPLIT"); return e == nullptr || atoi(e) != 0; }();
++        const int64_t rows = dst->ne[1]*std::min<int64_t>(dst->ne[2], 65535)*std::min<int64_t>(dst->ne[3], 65535);
++        const int nsplit = split && rows > 0 && rows < 256 && !use_flat ?
++            (int) std::max<int64_t>(1, std::min<int64_t>((dst->ne[0] + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 256 / rows)) : 1;
+ 
+         auto launch_kernel = [&](auto dim) {
+             if (use_flat) {
+@@ -285,7 +378,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+                     (uint32_t) total_elems, ne0_fd, ne1_fd, ne2_fd,
+                     dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+             } else {
+-                dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
++                dim3 grid_dim(dst->ne[1]*nsplit, std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
+                 concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                     (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+                     src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+@@ -293,7 +386,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+                     src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                     src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                     dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+-                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
++                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], nsplit);
+             }
+         };
+         switch (dim) {
 diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
 index e88ebb7ce..b28454efb 100644
 --- a/ggml/src/ggml-cuda/convert.cu
@@ -1498,6 +1554,73 @@ index 023a49b59..45d9195dc 100644
  int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
      static const bool disable_conv_fusion = [] { const char * e = getenv("GGML_CUDA_DISABLE_CONV_FUSION"); return e != nullptr && std::atoi(e); }();
      if (disable_conv_fusion) {
+diff --git a/ggml/src/ggml-cuda/gdn-norm-gate.cuh b/ggml/src/ggml-cuda/gdn-norm-gate.cuh
+new file mode 100644
+index 000000000..4987efee2
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gdn-norm-gate.cuh
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include "common.cuh"
++
++// The GDN output gated norm of one 128-wide head row -- RMS_NORM(x) * w * op(z), quantized to Q8_1 for the ssm_out
++// matmul -- in the pieces unary_gated_q8_1_norm_kernel (unary.cu) and the GDN kernel's finisher
++// (gated_delta_net.cu, ggml_cuda_gdn_ng_*) share, so both compile the same arithmetic.  Thread `col` owns column col.
++
++// the GDN kernel's finisher (gated_delta_net_cuda<..., NG = true>): the last CTA of a head computes the norm rows
++struct gdn_ng_args {
++    int *         ctr;      // per (sequence, head) arrival counters: zero between launches, the finisher resets its own
++    const float * z;        // the gate operand
++    int64_t       z_s1;     // its head stride, in floats
++    int64_t       z_s2;     // its token stride, in floats
++    const float * w;        // the norm weight [128]
++    float         eps;
++    block_q8_1 *  y;        // the ssm_out matmul's Q8_1 input (its quantize-cache entry)
++    int64_t       row_len;  // that matmul's src1 row length
++};
++
++// rms_norm's `tmp += x*x` from 0 for a column value
++static __device__ __forceinline__ float gdn_ng_sq(const float xi) {
++    float tmp = 0.0f;
++    tmp += xi * xi;
++    return tmp;
++}
++
++// rms_norm's scale from the row's sum of squares
++static __device__ __forceinline__ float gdn_ng_scale(const float sum, const float eps) {
++    const float mean = sum / 128;
++    return rsqrtf(mean + eps);
++}
++
++// unary.cu's op_sigmoid
++static __device__ __forceinline__ float gdn_ng_sigmoid(const float x) {
++    return 1.0f / (1.0f + expf(-x));
++}
++
++// column col of row r: (scale * x) * w gated by op(z), and its share of the row's Q8_1 block (one warp = one block)
++template <float (*op)(float)>
++static __device__ __forceinline__ void gdn_ng_q8_1(const float x, const float z, const float w, const float scale,
++        block_q8_1 * y, const int64_t i, const int64_t row_len, const int lane) {
++    const float g = scale * x * w;
++    const float v = op(z) * g;
++
++    const int64_t blocks_per_row = (GGML_PAD(row_len, MATRIX_ROW_PADDING)) / QK8_1;
++    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
++
++    float amax = fabsf(v);
++    float sum = v;
++    amax = warp_reduce_max<32>(amax);
++    sum  = warp_reduce_sum<32>(sum);
++
++    const float  d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
++
++    y[ib].qs[lane] = q;
++    if (lane == 0) {
++        y[ib].ds = make_half2(d, sum);
++    }
++}
 diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
 index fd6adacbe..6d2bd6244 100644
 --- a/ggml/src/ggml-cuda/getrows.cu
@@ -8928,11 +9051,13 @@ index 151045baa..959851654 100644
      }
 +}
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index a31dccf08..38d99cbd9 100644
+index a31dccf08..c90073b6b 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
-@@ -1,5 +1,15 @@
+@@ -1,5 +1,17 @@
++#include <vector>
  #include "unary.cuh"
++#include "gdn-norm-gate.cuh"
 +#include "fusion-predicates.cuh"   // ggml_cuda_sigmoid_mul_add_fusable: shared with mmvf's arm (F2)
 +
  #include "convert.cuh"
@@ -8947,7 +9072,7 @@ index a31dccf08..38d99cbd9 100644
  
  static __device__ __forceinline__ float op_abs(float x) {
      return fabsf(x);
-@@ -115,7 +125,7 @@ static __device__ __forceinline__ float op_trunc(float x) {
+@@ -115,7 +127,7 @@ static __device__ __forceinline__ float op_trunc(float x) {
  }
  
  template <float (*op)(float), typename T>
@@ -8956,7 +9081,7 @@ index a31dccf08..38d99cbd9 100644
      ggml_cuda_pdl_lc();
      const int i = blockDim.x*blockIdx.x + threadIdx.x;
  
-@@ -124,14 +134,18 @@ static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
+@@ -124,14 +136,18 @@ static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
      }
  
      ggml_cuda_pdl_sync();
@@ -8978,7 +9103,7 @@ index a31dccf08..38d99cbd9 100644
  }
  
  template <float (*op)(float), typename T>
-@@ -139,7 +153,8 @@ static __global__ void unary_op_kernel_strided(
+@@ -139,7 +155,8 @@ static __global__ void unary_op_kernel_strided(
          const T * x, T * dst, const int k,
          const int64_t ne00, const int64_t ne01, const int64_t ne02,
          const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
@@ -8988,7 +9113,7 @@ index a31dccf08..38d99cbd9 100644
      ggml_cuda_pdl_lc();
      const int i = blockDim.x*blockIdx.x + threadIdx.x;
  
-@@ -158,7 +173,18 @@ static __global__ void unary_op_kernel_strided(
+@@ -158,7 +175,18 @@ static __global__ void unary_op_kernel_strided(
            T * dst_ptr = (      T *)((      char *)dst + dst_byte_offset);
  
      ggml_cuda_pdl_sync();
@@ -9008,7 +9133,7 @@ index a31dccf08..38d99cbd9 100644
  }
  
  template <float (*op)(float), typename T>
-@@ -167,11 +193,11 @@ static void unary_cuda_strided(
+@@ -167,11 +195,11 @@ static void unary_cuda_strided(
          const int64_t ne00, const int64_t ne01, const int64_t ne02,
          const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
          const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
@@ -9022,7 +9147,7 @@ index a31dccf08..38d99cbd9 100644
  }
  
  template <float (*op)(float)>
-@@ -186,30 +212,52 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -186,30 +214,52 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      GGML_ASSERT(src0->type == dst->type);
      GGML_ASSERT(ggml_are_same_shape(src0, dst));
  
@@ -9081,7 +9206,7 @@ index a31dccf08..38d99cbd9 100644
          }
      }
  }
-@@ -254,7 +302,48 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -254,7 +304,48 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_relu>(ctx, dst);
  }
  
@@ -9130,7 +9255,7 @@ index a31dccf08..38d99cbd9 100644
  }
  
  void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-@@ -317,6 +406,43 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -317,6 +408,43 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_expm1>(ctx, dst);
  }
  
@@ -9174,7 +9299,7 @@ index a31dccf08..38d99cbd9 100644
  void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary<op_softplus>(ctx, dst);
  }
-@@ -336,21 +462,207 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
+@@ -336,21 +464,198 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
      const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
  
      ggml_cuda_pdl_sync();
@@ -9242,6 +9367,7 @@ index a31dccf08..38d99cbd9 100644
 +// the 0 sentinel); here the row's 4 warp sums sit in lanes 0..3 and 0 in the rest: the same values in the same lanes,
 +// so the same mean, scale and (scale * x) * w.  The product and the Q8_1 block are unary_gated_q8_1_op_kernel's.
 +// k % 256 == 0, so no thread leaves before the barrier.
++// x: the gate operand, head row h of token t at t*o0 + h*128 (o0 = 128*nh when contiguous)
 +template <float (*op)(float)>
 +static __global__ void unary_gated_q8_1_norm_kernel(const float * x, const int64_t o0, const float * xn, const int nh,
 +        const int64_t sn1, const int64_t sn2, const float * w, const float eps, block_q8_1 * y,
@@ -9252,49 +9378,25 @@ index a31dccf08..38d99cbd9 100644
 +    const int     tid = threadIdx.x;
 +    extern __shared__ float s_sum[];
 +    const float * xc = xn + (r / nh)*sn2 + (r % nh)*sn1;
-+    float tmp = 0.0f;
-+    for (int col = tid; col < 128; col += 256) {
-+        const float xi = xc[col];
-+        tmp += xi * xi;
-+    }
++    float tmp = tid < 128 ? gdn_ng_sq(xc[tid]) : 0.0f;
 +    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
-+    const float mean  = tmp / 128;
-+    const float scale = rsqrtf(mean + eps);
++    const float scale = gdn_ng_scale(tmp, eps);
 +    if (tid >= 128) {
 +        return;
 +    }
-+    const int64_t i = r*128 + tid;
-+    const float g = scale * xc[tid] * w[tid];
-+    const float v = op(x[r * o0 + tid]) * g;
-+
-+    const int lane = tid % 32;
-+    const int64_t blocks_per_row = (GGML_PAD(row_len, MATRIX_ROW_PADDING)) / QK8_1;
-+    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
-+
-+    float amax = fabsf(v);
-+    float sum = v;
-+    amax = warp_reduce_max<32>(amax);
-+    sum  = warp_reduce_sum<32>(sum);
-+
-+    const float  d = amax / 127.0f;
-+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
-+
-+    y[ib].qs[lane] = q;
-+    if (lane == 0) {
-+        y[ib].ds = make_half2(d, sum);
-+    }
++    gdn_ng_q8_1<op>(xc[tid], x[(r / nh)*o0 + (r % nh)*128 + tid], w[tid], scale, y, r*128 + tid, row_len, tid % 32);
++    GGML_UNUSED(k);
 +}
 +
 +// Elementwise gating MUL (unary * other) feeding a single mmvq matmul: write
 +// the Q8_1 quantized product into the per-graph arena; the matmul launcher
 +// finds it via the cache and skips its own quantize.
-+template <float (*op)(float)>
-+static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
-+                                             ggml_tensor * unary_node, ggml_tensor * mul_node,
-+                                             const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
-+                                             const ggml_tensor * norm = nullptr) {
++// The quantize-cache entry of the matmul mm's activation (src1), which its launcher looks up and finds filled:
++// cached = someone already wrote it.
++void * ggml_cuda_mm_q8_1_entry(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, bool & cached) {
 +    const ggml_tensor * src1 = mm->src[1]; // the activation the matmul quantizes
-+    cudaStream_t stream = ctx.stream();
++    const size_t ts_src1 = ggml_type_size(src1->type);
++
 +    const int64_t ne10 = src1->ne[0];
 +    const int64_t ne11 = src1->ne[1];
 +    const int64_t ne12 = src1->ne[2];
@@ -9311,9 +9413,20 @@ index a31dccf08..38d99cbd9 100644
 +    }
 +
 +    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++    const size_t q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
++    cached = false;
++    return ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, q8_1_size,
++                              ne10, ne11, ne12, ne13, s11, s12, s13, cached);
++}
++
++template <float (*op)(float)>
++static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx,
++                                             ggml_tensor * unary_node, ggml_tensor * mul_node,
++                                             const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
++                                             const ggml_tensor * norm = nullptr) {
++    cudaStream_t stream = ctx.stream();
 +    bool cached = false;
-+    void * y = ctx.q8_1_cache_get(src1_key, ctx.curr_stream_no, q8_1_size,
-+                                  ne10, ne11, ne12, ne13, s11, s12, s13, cached);
++    void * y = ggml_cuda_mm_q8_1_entry(ctx, mm, cached);
 +    if (cached) {
 +        return; // already quantized elsewhere; the F32 output is unused
 +    }
@@ -9323,7 +9436,8 @@ index a31dccf08..38d99cbd9 100644
 +    const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
 +
 +    GGML_ASSERT(unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
-+    GGML_ASSERT(ggml_is_contiguous_1(unary_src) && ggml_is_contiguous_1(other_src));
++    // the norm form reads its gate operand per (token, head) row: a token stride is fine there (see below)
++    GGML_ASSERT((norm != nullptr || ggml_is_contiguous_1(unary_src)) && ggml_is_contiguous_1(other_src));
 +
 +    const int64_t k  = ggml_nelements(mul_node);
 +    const int64_t nc = unary_src->ne[0];
@@ -9340,7 +9454,9 @@ index a31dccf08..38d99cbd9 100644
 +        const ggml_tensor * w  = other_src->src[1];
 +        float eps;
 +        memcpy(&eps, norm->op_params, sizeof(float));
-+        GGML_ASSERT(nc == 128 && k % 128 == 0 && unary_stride == 128*(int64_t) sizeof(float));
++        GGML_ASSERT(nc == 128 && k % 128 == 0 && unary_stride == 128*(int64_t) sizeof(float) && unary_src->ne[3] == 1 &&
++                    unary_src->ne[1] == xn->ne[1] &&
++                    (unary_src->ne[2] == 1 || unary_src->nb[2] >= (size_t) unary_src->ne[1]*unary_src->nb[1]));
 +        // Stale-source guard (see q8_1_src_range_ok): abort loudly instead of faulting on a
 +        // reallocated compute buffer.
 +        if (!ctx.q8_1_src_range_ok(unary_src, unary_src->data) || !ctx.q8_1_src_range_ok(xn, xn->data) ||
@@ -9349,7 +9465,7 @@ index a31dccf08..38d99cbd9 100644
 +        }
 +        const ggml_cuda_kernel_launch_params lpn = ggml_cuda_kernel_launch_params((dim3) (k/128), 256, 32*sizeof(float), stream);
 +        ggml_cuda_kernel_launch(unary_gated_q8_1_norm_kernel<op>, lpn,
-+                (const float *) unary_src->data, (int64_t) 128, (const float *) xn->data, (int) xn->ne[1],
++                (const float *) unary_src->data, (int64_t) (unary_src->nb[2] / sizeof(float)), (const float *) xn->data, (int) xn->ne[1],
 +                (int64_t) (xn->nb[1] / sizeof(float)), (int64_t) (xn->nb[2] / sizeof(float)), (const float *) w->data, eps,
 +                (block_q8_1 *) y, k, row_len);
 +        return;
@@ -9385,7 +9501,7 @@ index a31dccf08..38d99cbd9 100644
  }
  
  template <float (*op)(float)>
-@@ -412,6 +724,40 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -412,6 +717,40 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
              src1_p += swapped ? 0 : nc;
          }
  
@@ -9426,7 +9542,7 @@ index a31dccf08..38d99cbd9 100644
          unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
      }
  }
-@@ -731,7 +1077,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -731,7 +1070,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
  /* fused unary + mul */
  
  template <float (*op)(float)>
@@ -9435,7 +9551,7 @@ index a31dccf08..38d99cbd9 100644
      // unary_node: UNARY op applied to unary_node->src[0]
      // mul_node:   MUL(a, b) where one of a/b is unary_node
      // Output goes to mul_node->data
-@@ -759,28 +1105,34 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
+@@ -759,28 +1098,34 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
      if (unary_src->type == GGML_TYPE_F16) {
          unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
                               (half *) mul_node->data, k, nc,
@@ -9476,7 +9592,7 @@ index a31dccf08..38d99cbd9 100644
              break;
          default:
              GGML_ABORT("Unsupported unary op for fused unary+mul");
-@@ -804,3 +1156,101 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
+@@ -804,3 +1149,101 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
          unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
      }
  }
@@ -9579,7 +9695,7 @@ index a31dccf08..38d99cbd9 100644
 +    return 0;
 +}
 diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
-index 491cca1ef..deb44e224 100644
+index 491cca1ef..48ab1153e 100644
 --- a/ggml/src/ggml-cuda/unary.cuh
 +++ b/ggml/src/ggml-cuda/unary.cuh
 @@ -43,6 +43,8 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -9600,10 +9716,13 @@ index 491cca1ef..deb44e224 100644
  
  void ggml_cuda_op_elu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  
-@@ -94,6 +98,10 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+@@ -94,6 +98,13 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  
  void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
  
++// the quantize-cache entry of mm's activation (src1); cached: already written
++void * ggml_cuda_mm_q8_1_entry(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, bool & cached);
++
 +void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx,
 +                                 ggml_tensor * unary_node, ggml_tensor * mul_node,
 +                                 const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
@@ -9611,7 +9730,7 @@ index 491cca1ef..deb44e224 100644
  
  void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
  
-@@ -138,3 +146,8 @@ __device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float g
+@@ -138,3 +149,8 @@ __device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float g
              return up * gate;
      }
  }

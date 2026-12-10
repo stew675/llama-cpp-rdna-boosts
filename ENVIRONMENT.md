@@ -1182,3 +1182,11 @@ because what it buys is the **-563 MiB** compute buffer (2 cards) and `O(ubatch)
 with it; 16k `-sm tensor`: 4541.1 vs 4510.3) -- a memory opt-in, not a speed one.  Flipping it to default-on is a
 maintainer decision with that KLD evidence behind it; the pool's **decode** arm is separately default-on under
 `GGML_CUDA_QSA_INDEXER_CACHE`.
+
+## 49. (pointer) the r465 Qwen4-35B-A3B GDN decode / verify folds — diagnostics, not end-user variables
+
+The five qwen4exp launch folds of r465 (the conv norm hold, the conv + merged `ssm_beta_alpha` gate / beta one
+launch, the GDN output norm from the GDN launch, the verify-width strided `z`, and the row-split `concat_non_cont`)
+are default-on and change no token, so their six variables are kill switches, a census and A/B arms, not opt-ins: the
+catalogue, the defaults and the measurements are
+[`DIAGNOSTIC.md` §49](DIAGNOSTIC.md#49-the-qwen4-35b-a3b-gdn-decode--verify-folds-the-conv--merged-gate--beta-in-one-launch-the-output-norm-from-the-gdn-launch-the-verify-width-z-stride-and-the-row-split-concat-ggml_cuda_gdn_conv_norm_hold-ggml_cuda_fuse_gdn_conv_gate_beta-ggml_cuda_fuse_gdn_ng-ggml_cuda_gdn_ng_log-ggml_cuda_gdn_norm_gate_zstride-ggml_cuda_concat_split--blocks-0007--0011--0012-r465).

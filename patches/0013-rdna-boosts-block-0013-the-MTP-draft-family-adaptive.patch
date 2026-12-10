@@ -1,22 +1,23 @@
-From aeb068bd46ad86f32d8c8abf9011f202f374ab4b Mon Sep 17 00:00:00 2001
+From 7191d57c471e6eb6abeb6f0a2dd533ae90004d5d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/18] rdna-boosts: block 0013: the MTP draft family: adaptive
 
 ---
- common/common.h                |  15 +
- common/draft-reserve.cpp       | 283 ++++++++++
- common/draft-reserve.h         |  54 ++
- common/speculative-adaptive.h  | 142 +++++
- common/speculative.cpp         | 958 ++++++++++++++++++++++++++++++---
- common/speculative.h           |  50 +-
- src/llama-context.cpp          |   1 +
- src/llama-model.cpp            | 235 ++++++++
- src/models/qwen35.cpp          |  45 +-
- src/models/qwen35moe.cpp       |  43 +-
- tests/CMakeLists.txt           |   5 +
- tests/test-mtp-draft-vocab.cpp | 298 ++++++++++
- 12 files changed, 2025 insertions(+), 104 deletions(-)
+ common/common.h                 |  15 +
+ common/draft-reserve.cpp        | 283 ++++++++++
+ common/draft-reserve.h          |  54 ++
+ common/speculative-adaptive.h   | 142 +++++
+ common/speculative.cpp          | 958 +++++++++++++++++++++++++++++---
+ common/speculative.h            |  50 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu |  27 +-
+ src/llama-context.cpp           |   1 +
+ src/llama-model.cpp             | 235 ++++++++
+ src/models/qwen35.cpp           |  45 +-
+ src/models/qwen35moe.cpp        |  43 +-
+ tests/CMakeLists.txt            |   5 +
+ tests/test-mtp-draft-vocab.cpp  | 298 ++++++++++
+ 13 files changed, 2032 insertions(+), 124 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
@@ -2017,6 +2018,44 @@ index c6d960f3f..14d30193f 100644
 -common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 +common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt,
 +                                                                       llama_model * model_dft = nullptr);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5cd2f8da4..489495379 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -8034,26 +8034,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 if (op_timing) {
+                     CUDA_CHECK(cudaEventRecord(op_ev0[i], cuda_ctx->stream()));
+                 }
+-                ggml_cuda_gdn_conv_match gm;
+-                if (ggml_cuda_gdn_conv_pattern_at_concat(cgraph, i, gm)) {
+-                    // Until the SILU the fused kernel WRITES (`conv_out`), not the SSM_CONV it elides: the kernel
+-                    // reads x / state while it writes conv_out, so a dep that ends at conv_idx frees x one node
+-                    // too early and the allocator hands conv_out (and the SILU in place over it) the block x was
+-                    // freed into -- then the kernel's 128-token tiles race, tile k reading what tile k-1 wrote
+-                    // as y (issue #407).
+-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), gm.conv_out);
+-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), gm.conv_out);
+-                    if (ggml_tensor * until = ggml_cuda_gdn_conv_norm_hold_until(cgraph, gm)) {
+-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
+-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
+-                    }
+-                    // the conv + merged gate / beta one launch writes that chain's outputs at the conv
+-                    if (ggml_tensor * until = ggml_cuda_gdn_conv_gate_beta_hold_until(cgraph, gm)) {
+-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
+-                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
+-                        params->add_alloc_dep(params->user_data, gm.conv_out, until);
+-                        params->add_alloc_dep(params->user_data, cgraph->nodes[i], until);
+-                    }
++
++                const int64_t t_fw = g_cgc_on ? ggml_time_us() : 0;
++                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                if (t_fw) { const int64_t d = ggml_time_us() - t_fw; g_fwd_us += d; g_fwd_calls++;
++                            const int o = (int) node->op; if (o >= 0 && o < GGML_OP_COUNT) { g_opus[o] += d; g_opn[o]++; } }
++                if (!ok) {
++                    GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+                 GGML_ASSERT(ok);
+                 if (op_timing) {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index cf98aba58..fba795e6f 100644
 --- a/src/llama-context.cpp

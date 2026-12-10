@@ -1663,3 +1663,60 @@ during a 63k prefill the skip shows a handful (the first chunks) where the old b
 It *enables* a beneficial feature (the -563 MiB compute buffer and `O(ubatch)` indexer work at depth) that cannot be
 default-on because it is not an exact fallback; the catalogue entry, its limits and its measurements are
 [`ENVIRONMENT.md` §48](ENVIRONMENT.md#48-llama_qsa_prefill_pool--the-qwen4exp-derived-indexer-pools-prefill-arm-opt-in-default-off).
+
+## 49. The Qwen4-35B-A3B GDN decode / verify folds: the conv + merged gate / beta in one launch, the output norm from the GDN launch, the verify-width z stride, and the row-split concat (`GGML_CUDA_GDN_CONV_NORM_HOLD`, `GGML_CUDA_FUSE_GDN_CONV_GATE_BETA`, `GGML_CUDA_FUSE_GDN_NG`, `GGML_CUDA_GDN_NG_LOG`, `GGML_CUDA_GDN_NORM_GATE_ZSTRIDE`, `GGML_CUDA_CONCAT_SPLIT`) — blocks `0007` / `0011` / `0012`, r465
+
+**What they are.**  Five **bit-identical** qwen4exp launch folds from contributor PR #444 (`@briansp2020`).  Every one
+keeps the arithmetic of the chain it replaces; each has a `=0` kill switch, and all are default-on.
+
+1. **The GDN conv norm fold holds `x` and the conv state until its q / k l2 norm outputs** (block `0012`).  The direct
+   conv can also write the q / k l2 norm pair, but only where those outputs do not overlap `x` / the state, which the
+   kernel is still reading; both die after the CONCAT, so the allocator could place the norm outputs over them and the
+   fold declined depending on the layout.  `graph_optimize` now keeps `x` and the state alive until the second SCALE
+   of the pair (1..255 tokens only; a prefill `x` is large).  `GGML_CUDA_GDN_CONV_NORM_HOLD=0` restores the layout
+   lottery.
+2. **The decode conv and the merged `ssm_beta_alpha` gate / beta rows in ONE launch** (blocks `0011` + `0012`).  At
+   the SSM_CONV, blocks `[0, C/256)` run the conv body (`gdn-conv-body.inc`, shared verbatim with
+   `gdn_conv_direct_kernel`) and blocks `[C/256, C/256 + 2H)` the gate / beta rows with `mul_mat_vec_f`'s K loop,
+   butterflies and epilogues (the BF16 arm only; a Q8_0 gate / beta weight keeps the `mmvq` arm).  The rows are
+   written at the conv, so `graph_optimize` holds the conv's inputs, its output and the CONCAT until the chain's
+   SIGMOID, and the launch re-checks at run time that the rows neither write what the conv reads / writes nor read
+   what it writes.  `GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0` restores the two launches.
+3. **The GDN output gated norm produced by the GDN decode launch's last CTA per head** (blocks `0011` + `0012`).  The
+   GDN kernel's CTAs of one (sequence, head) publish their columns (agent-scope stores, a fence, a per-head arrival
+   counter the finisher resets); the last to arrive computes that head's RMS_NORM rows, the `ssm_norm` MUL, the
+   SIGMOID(z) gate and the `ssm_out` matmul's Q8_1 cache entry in `unary_gated_q8_1_norm_kernel`'s arithmetic, and the
+   try-fuse skips the norm and gate nodes.  Shape: `S_v` 128, one sequence, 1..16 tokens, wave32, four warps.
+   `GGML_CUDA_FUSE_GDN_NG=0` restores the separate norm / gate launch; `GGML_CUDA_GDN_NG_LOG=1` prints one
+   `gdn_ng: <node> tokens N heads H` line per band.
+4. **The norm + gate -> Q8_1 kernel takes the merged qkvz `z` at a verify width** (block `0011` + `0007`).  At an MTP
+   verify width the gate operand is a view of the merged `[q k v z]` projection whose token stride is the whole row,
+   so the contiguity checks declined and the gated norm ran as four launches.  The kernel now reads
+   `z[token * nb[2] + head * 128 + col]`, the matcher accepts that strided `z`, and a strided-z form of the UNARY +
+   MUL rule applies to this kernel only.  `GGML_CUDA_GDN_NORM_GATE_ZSTRIDE=0` restores the four-launch path.
+5. **`concat_non_cont` splits a row over several blocks when there are few rows** (block `0007`).  The `rs_replay`
+   conv tail at the MTP verify width is a dim-1 concat into `[8192, 6]`: one block per row, six blocks.  Under 256
+   rows each row now goes to up to `256 / rows` blocks, each taking every `nsplit`-th 256-element slice.  A copy, so
+   bit-identical.  `GGML_CUDA_CONCAT_SPLIT=0` restores one block per row.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_GDN_CONV_NORM_HOLD` | unset (= the hold is ON) | `=0` lets the allocator place the q / k norm outputs over `x` / the conv state again (the fold then declines on some layouts). |
+| `GGML_CUDA_FUSE_GDN_CONV_GATE_BETA` | unset (= the one launch is ON) | `=0` restores the conv launch plus the merged gate / beta launch. |
+| `GGML_CUDA_FUSE_GDN_NG` | unset (= the GDN launch produces the norm) | `=0` restores the norm+gate -> Q8_1 launch at the gate node. |
+| `GGML_CUDA_GDN_NG_LOG` | unset | `=1` prints `gdn_ng: <node> tokens N heads H`, once per band (1 token / 2..16 tokens). |
+| `GGML_CUDA_GDN_NORM_GATE_ZSTRIDE` | unset (= the strided `z` is accepted) | `=0` accepts a contiguous `z` only: the verify-width norm + gate falls back to `rms_norm_f32` / SIGMOID / MUL / `quantize_q8_1`. |
+| `GGML_CUDA_CONCAT_SPLIT` | unset (= the row split is ON) | `=0` restores one 256-thread block per row. |
+
+**Measured (r465, the promotion review, gfx1201 2x R9700 `-sm tensor`, Qwen4-35B-A3B Q8_0 and a Q8_0 re-quant whose
+`ssm_beta_alpha` is BF16 so item 2 reaches its arm).**  Bit-identical on every arm: stock == patched at `-ub 1`, `-ub
+4` and `-ub 512` (one 195-char greedy sha per prompt), and again with each kill switch; the MTP server arm
+(`--spec-type draft-mtp -n-max 3`, 128 tokens) returns one content sha across stock / patched / item-2-off /
+item-4-off.  Launch counts (rocprofv3): item 3 removes exactly one `unary_gated_q8_1_norm_kernel` per GDN launch
+(2520 -> 0, total 78910 -> 76392), item 4 removes three per layer per verify step (33144 -> 31344 at `-ub 4`), item 2
+fires only on the BF16 weight (`gdn_epi: conv + gate_beta_merged one launch, C 4096 H 16 K 2048 grid 48`), item 5 is
+reached in the draft graph (`concat_non_cont` 420).  Throughput: plain decode `-ub 1`, n=128, six alternating runs per
+arm: **126.6 -> 128.3 t/s on the MTP-3 server arm (+1.3 %)** and +0.5..0.7 % on plain decode (inside the run-to-run
+spread -- not a validated win at that width).  The contributor's own numbers are on the smaller Q4_K_M class (+2.6 %
+gfx1100, +3.1 % 2x R9700), where the per-token time is shorter and a fixed 30-launch saving is a larger fraction; the
+delivery could not reproduce those here (no Qwen4 Q4_K_M on the primary box, and the gfx1100 box was offline).

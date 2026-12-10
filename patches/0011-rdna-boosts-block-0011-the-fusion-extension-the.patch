@@ -1,4 +1,4 @@
-From 9724aa8654362e3134c295e1ed6233a6b9ec9cc8 Mon Sep 17 00:00:00 2001
+From 66bba29ea20229d628def7ac5f61e0f27520f344 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/18] rdna-boosts: block 0011: the fusion extension: the
@@ -24,34 +24,55 @@ items off.
 
 Co-authored-by: bsp2020 <bsp2020@gmail.com>
 ---
- ggml/src/ggml-cuda/common.cuh             |    5 +
+ ggml/src/ggml-cuda/common.cuh             |   37 +
  ggml/src/ggml-cuda/fusion.cu              | 2603 -------------
  ggml/src/ggml-cuda/fusion.cuh             |   13 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 4093 ++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 4230 ++++++++++++++++++++-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   11 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |   56 +
  ggml/src/ggml-cuda/inkling2.cu            |  250 +-
  ggml/src/ggml-cuda/inkling2.cuh           |   11 +-
  ggml/src/ggml-cuda/mmvf.cu                |   11 +-
- ggml/src/ggml-cuda/mmvq.cu                |  166 +-
- ggml/src/ggml-cuda/mmvq.cuh               |    8 +-
+ ggml/src/ggml-cuda/mmvq.cu                |  184 +-
+ ggml/src/ggml-cuda/mmvq.cuh               |   26 +-
  ggml/src/ggml-cuda/norm.cu                |  585 +++
  ggml/src/ggml-cuda/norm.cuh               |    6 +
  ggml/src/ggml-cuda/rope.cu                |   76 +
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  src/llama-model.cpp                       |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 19 files changed, 5549 insertions(+), 2640 deletions(-)
+ 19 files changed, 5754 insertions(+), 2640 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cu
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 14cc4f206..3e42a6c89 100644
+index 14cc4f206..95e180d3b 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -2103,10 +2103,13 @@ struct ggml_backend_cuda_context {
+@@ -1957,6 +1957,20 @@ bool ggml_cuda_fusion_disabled();
+ #define GGML_CUDA_HC_DOWN_DONE 1024   // >= n_tokens * (hc_lr/32) of the Q8_0 hc_mix band
+ #define GGML_CUDA_MOE_GLU_Q8_CNT 4096
+ #define GGML_CUDA_MOE_RED_CNT 4096
++#define GGML_CUDA_GDN_NG_CNT 1024     // >= n_seqs * H of the GDN norm fold (ggml_cuda_gdn_ng_*)
++
++// The GDN output gated norm the next GATED_DELTA_NET launch may produce (ggml_cuda_gdn_ng_arm, try-fuse at the GDN node;
++// taken by the decode kernel launch in gated_delta_net.cu)
++struct ggml_cuda_gdn_ng_request {
++    const ggml_tensor * gdn  = nullptr;   // the GATED_DELTA_NET node
++    const ggml_tensor * rn   = nullptr;   // RMS_NORM(attn view): skipped with its MUL when taken
++    const ggml_tensor * z    = nullptr;   // the gate operand
++    const ggml_tensor * w    = nullptr;   // the norm weight
++    const ggml_tensor * mm   = nullptr;   // the ssm_out matmul, whose Q8_1 input the launch writes
++    float               eps  = 0.0f;
++    int                 gate_at   = -1;   // the gate UNARY: skipped with its MUL (and the MUL's reshape) when taken
++    int                 gate_skip = 0;
++};
+ 
+ struct ggml_backend_cuda_context {
+     int device;
+@@ -2103,10 +2117,13 @@ struct ggml_backend_cuda_context {
      const ggml_cgraph * mwr_done_graph   = nullptr;
      int                 mwr_done_idx     = -1;
      // Q norm+rope deferred to its layer's K norm+rope node (one rms_norm_mul_rope_f32_qk_pair launch): the Q chain at
@@ -65,7 +86,39 @@ index 14cc4f206..3e42a6c89 100644
      int * moe_red_counters() {
          if (moe_red_cnt == nullptr) {
              CUDA_CHECK(ggml_cuda_device_malloc((void **) &moe_red_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_RED_CNT*sizeof(int), device));
-@@ -3190,6 +3193,8 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -2131,6 +2148,17 @@ struct ggml_backend_cuda_context {
+         return hc_q8_cnt + curr_stream_no*GGML_CUDA_HC_Q8_CNT;
+     }
+ 
++    // ggml_cuda_gdn_ng_*: per (sequence, head) counters, one slice per stream, zeroed once for every slice by a synchronous
++    // memset (as hc_down_done); the finisher resets each counter it completes
++    int * gdn_ng_counters() {
++        if (gdn_ng_cnt == nullptr) {
++            CUDA_CHECK(ggml_cuda_device_malloc((void **) &gdn_ng_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_GDN_NG_CNT*sizeof(int), device));
++            CUDA_CHECK(cudaMemset(gdn_ng_cnt, 0, GGML_CUDA_MAX_STREAMS*GGML_CUDA_GDN_NG_CNT*sizeof(int)));
++            CUDA_CHECK(cudaDeviceSynchronize());
++        }
++        return gdn_ng_cnt + curr_stream_no*GGML_CUDA_GDN_NG_CNT;
++    }
++
+     unsigned int * hc_down_done_counters() {
+         if (hc_down_done == nullptr) {
+             CUDA_CHECK(ggml_cuda_device_malloc((void **) &hc_down_done, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int), device));
+@@ -2147,6 +2175,13 @@ struct ggml_backend_cuda_context {
+     // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)
+     const ggml_tensor * gdn_norm_pending = nullptr;
+     int                 gdn_norm_gate_at = -1;   // the gate node that computes it
++    // GDN output gated norm produced by the GDN launch (ggml_cuda_gdn_ng_*): the armed request, and once a launch took
++    // it, the norm node and the gate node the try-fuse skips
++    ggml_cuda_gdn_ng_request gdn_ng_req;
++    const ggml_tensor *      gdn_ng_rn        = nullptr;
++    int                      gdn_ng_gate_at   = -1;
++    int                      gdn_ng_gate_skip = 0;
++    int *                    gdn_ng_cnt       = nullptr;
+     // census (GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS=1, logged when the context is freed): [0] SIGMOID and [1] SILU gates
+     // the gate -> Q8_1 kernel took with the norm, and [2] SILU gates it would have taken but
+     // GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0 declined.  All three are counted AT THE GATE NODE, i.e. where the host walks
+@@ -3190,6 +3225,8 @@ struct ggml_cuda_mm_fusion_args_device {
      const float * gb_dt = nullptr;
      const float * gb_a = nullptr;
      int gb_nrows = 0;
@@ -2733,10 +2786,10 @@ index 31cc00b4e..56702b935 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index ae29a442f..73c8ce87c 100644
+index ae29a442f..3d7c1540d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -1,43 +1,4130 @@
+@@ -1,43 +1,4267 @@
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// collides with the single ggml_cuda_try_fuse() call, not with every arm body.
 +#include "ggml-cuda.h"
@@ -4615,6 +4668,33 @@ index ae29a442f..73c8ce87c 100644
 +        (ggml_get_unary_op(un) == GGML_UNARY_OP_SIGMOID || (silu && ggml_get_unary_op(un) == GGML_UNARY_OP_SILU));
 +}
 +
++// The gate operand z of the GDN norm + gate kernel: contiguous, or (the merged qkvz form at a verify width) 128-wide heads
++// back to back inside each token with any token stride -- the z rows of a [q k v z] projection row per token.  The
++// kernel reads z at token * nb[2] + head * 128 + col, which for one token is the contiguous address.
++// GGML_CUDA_GDN_NORM_GATE_ZSTRIDE=0: contiguous z only (the decode-only form before).
++// z = un->src[0]; the strided form is measured only for Qwen4's SIGMOID gate
++static bool ggml_cuda_gdn_norm_gate_z_ok(const ggml_tensor * un) {
++    static const bool zstride = [] { const char * e = getenv("GGML_CUDA_GDN_NORM_GATE_ZSTRIDE"); return e == nullptr || atoi(e) != 0; }();
++    const ggml_tensor * z = un->src[0];
++    if (ggml_is_contiguous(z)) {
++        return true;
++    }
++    return zstride && ggml_get_unary_op(un) == GGML_UNARY_OP_SIGMOID && z->type == GGML_TYPE_F32 && z->ne[0] == 128 && z->nb[0] == sizeof(float) &&
++           z->nb[1] == 128*sizeof(float) && z->ne[3] == 1 && z->nb[2] % sizeof(float) == 0 &&
++           z->nb[2] >= (size_t) z->ne[1]*z->nb[1];
++}
++
++// ggml_cuda_can_fuse's UNARY + MUL rule for the norm + gate kernel, whose gate operand may be the strided z above (the
++// elementwise unary-mul kernel that rule is written for needs ggml_is_contiguous_1(z); this kernel reads z per row).
++static bool ggml_cuda_gdn_norm_gate_strided_ok(const ggml_cgraph * cgraph, int s) {
++    const ggml_tensor * un  = cgraph->nodes[s];
++    const ggml_tensor * mul = cgraph->nodes[s + 1];
++    const ggml_tensor * other = mul->src[0] == un ? mul->src[1] : mul->src[0];
++    return ggml_can_fuse(cgraph, s, { GGML_OP_UNARY, GGML_OP_MUL }) && un->type == GGML_TYPE_F32 && mul->type == un->type &&
++           other->type == un->type && ggml_is_contiguous_1(other) && ggml_are_same_shape(other, un) &&
++           !ggml_is_contiguous_1(un->src[0]) && ggml_cuda_gdn_norm_gate_z_ok(un);
++}
++
 +static int ggml_cuda_gdn_norm_gate_match(const ggml_cgraph * cgraph, int s, bool silu) {
 +    static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NORM_GATE"); return e == nullptr || atoi(e) != 0; }();
 +    if (!fuse || s < 2 || s + 1 >= cgraph->n_nodes) {
@@ -4624,7 +4704,8 @@ index ae29a442f..73c8ce87c 100644
 +    const ggml_tensor * mul = cgraph->nodes[s + 1];
 +    if (!ggml_cuda_gdn_norm_gate_op(un, silu) || un->type != GGML_TYPE_F32 ||
 +            mul->op != GGML_OP_MUL || (mul->src[0] != un && mul->src[1] != un) ||
-+            !ggml_cuda_can_fuse(cgraph, s, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(un) })) {
++            !(ggml_cuda_can_fuse(cgraph, s, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(un) }) ||
++              ggml_cuda_gdn_norm_gate_strided_ok(cgraph, s))) {
 +        return -1;
 +    }
 +    const ggml_tensor * nm = mul->src[0] == un ? mul->src[1] : mul->src[0];
@@ -4643,7 +4724,7 @@ index ae29a442f..73c8ce87c 100644
 +            nm->type != GGML_TYPE_F32 || !w || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] != 128 ||
 +            ggml_nelements(w) != 128 || !xn || xn->type != GGML_TYPE_F32 || xn->ne[0] != 128 || xn->nb[0] != sizeof(float) ||
 +            xn->ne[3] != 1 || !ggml_are_same_shape(rn, nm) || !ggml_are_same_shape(nm, z) || !ggml_is_contiguous(nm) ||
-+            !ggml_is_contiguous(z) || ggml_nelements(mul) % 256 != 0 || ggml_nelements(mul) != ggml_nelements(z)) {
++            !ggml_cuda_gdn_norm_gate_z_ok(un) || ggml_nelements(mul) % 256 != 0 || ggml_nelements(mul) != ggml_nelements(z)) {
 +        return -1;
 +    }
 +    // nothing between the norm and the gate writes over its input or weight
@@ -4671,6 +4752,97 @@ index ae29a442f..73c8ce87c 100644
 +        return -1;
 +    }
 +    return m - 1;
++}
++
++// The GDN output gated norm produced by the GDN decode launch itself (the last CTA of each head, gated_delta_net.cu)
++// instead of by the gate -> Q8_1 kernel's own launch: at the GATED_DELTA_NET node, arm the request when this GDN's output
++// feeds the norm + SIGMOID gate the gate kernel would take (the same match), the gate operand is computed already (the
++// merged qkvz form) and the attn view is this GDN's [128, H, T] rows.  The launch takes it or not (ggml_cuda_gdn_ng_take);
++// when taken, the norm and the gate nodes are skipped here (the ssm_out matmul finds its Q8_1 written).  Any other path
++// computes everything as before.  GGML_CUDA_FUSE_GDN_NG=0: off.
++static void ggml_cuda_gdn_ng_arm(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NG"); return e == nullptr || atoi(e) != 0; }();
++    const ggml_tensor * gdn = cgraph->nodes[i];
++    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
++        return;
++    }
++    cuda_ctx->gdn_ng_req = {};
++    if (!on || gdn->src[2] == nullptr) {
++        return;
++    }
++    const int64_t S_v = gdn->src[2]->ne[0];
++    const int64_t H   = gdn->src[2]->ne[1];
++    int rn_idx = -1;
++    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 8; ++j) {
++        const ggml_tensor * t  = cgraph->nodes[j];
++        const ggml_tensor * xn = t->src[0];
++        if (t->op == GGML_OP_RMS_NORM && xn != nullptr && xn->view_src == gdn && xn->view_offs == 0 &&
++                xn->ne[0] == 128 && xn->ne[1] == H && xn->nb[1] == 128*sizeof(float) && xn->nb[2] == (size_t) (128*H)*sizeof(float)) {
++            rn_idx = j;
++            break;
++        }
++    }
++    if (S_v != 128 || rn_idx < 0) {
++        return;
++    }
++    for (int s = rn_idx + 2; s < cgraph->n_nodes && s <= rn_idx + 32; ++s) {
++        const ggml_tensor * un = cgraph->nodes[s];
++        if (un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID) {
++            continue;
++        }
++        if (ggml_cuda_gdn_norm_gate_match(cgraph, s, false) != rn_idx) {
++            return;
++        }
++        // the gate operand must be computed before this GDN launch (a leaf, or a node ahead of it)
++        const ggml_tensor * z = un->src[0];
++        const ggml_tensor * zr = z;
++        while (zr->view_src != nullptr) {
++            zr = zr->view_src;
++        }
++        if (zr->op != GGML_OP_NONE) {
++            bool before = false;
++            for (int j = i - 1; j >= 0 && !before; --j) {
++                before = cgraph->nodes[j] == zr;
++            }
++            if (!before) {
++                return;
++            }
++        }
++        const ggml_tensor * rn  = cgraph->nodes[rn_idx];
++        const ggml_tensor * nm  = cgraph->nodes[rn_idx + 1];
++        const ggml_tensor * mul = cgraph->nodes[s + 1];
++        const bool direct = s + 2 < cgraph->n_nodes && cgraph->nodes[s + 2]->op == GGML_OP_MUL_MAT;
++        const ggml_tensor * mm = direct ? cgraph->nodes[s + 2] : (s + 3 < cgraph->n_nodes ? cgraph->nodes[s + 3] : nullptr);
++        if (nm->src[0] != rn || mm == nullptr || mm->op != GGML_OP_MUL_MAT ||
++                (!direct && (cgraph->nodes[s + 2]->op != GGML_OP_RESHAPE || cgraph->nodes[s + 2]->src[0] != mul)) ||
++                z->type != GGML_TYPE_F32 || z->nb[0] != sizeof(float) || z->ne[0] != 128 || z->ne[1] != H) {
++            return;
++        }
++        ggml_cuda_gdn_ng_request req;
++        req.gdn = gdn;
++        req.rn  = rn;
++        req.z   = z;
++        req.w   = nm->src[1];
++        req.mm  = mm;
++        memcpy(&req.eps, rn->op_params, sizeof(float));
++        req.gate_at   = s;
++        req.gate_skip = direct ? 1 : 2;
++        cuda_ctx->gdn_ng_req = req;
++        return;
++    }
++}
++
++// The nodes of a norm the GDN launch produced: the RMS_NORM with its MUL, and the gate UNARY with its MUL (+ reshape).
++static int ggml_cuda_gdn_ng_skip(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    if (cuda_ctx->gdn_ng_rn != nullptr && cgraph->nodes[i] == cuda_ctx->gdn_ng_rn) {
++        cuda_ctx->gdn_ng_rn = nullptr;
++        return 1;
++    }
++    if (cuda_ctx->gdn_ng_gate_at == i && cuda_ctx->gdn_ng_rn == nullptr) {
++        cuda_ctx->gdn_ng_gate_at = -1;
++        return cuda_ctx->gdn_ng_gate_skip;
++    }
++    return 0;
 +}
 +
 +// At the RMS_NORM: skip RMS_NORM + MUL when the gate kernel below will compute them.  GGML_CUDA_FUSE_GDN_NORM_GATE=0: off.
@@ -5568,6 +5740,24 @@ index ae29a442f..73c8ce87c 100644
 +    if (cuda_ctx->gdn_norm_pending != nullptr && (i == 0 || i > cuda_ctx->gdn_norm_gate_at)) {
 +        GGML_ABORT("GDN norm %s was skipped but its gate node was never reached", cuda_ctx->gdn_norm_pending->name);
 +    }
++    // a norm the GDN launch took whose nodes were not reached in order (or left in an earlier graph)
++    if ((cuda_ctx->gdn_ng_rn != nullptr || cuda_ctx->gdn_ng_gate_at >= 0) && (i == 0 || i > cuda_ctx->gdn_ng_gate_at)) {
++        GGML_ABORT("GDN norm produced by the GDN launch but its nodes were never skipped");
++    }
++    if (const int n_gdn_ng = ggml_cuda_gdn_ng_skip(cuda_ctx, cgraph, i)) {
++        return n_gdn_ng;
++    }
++    // While the GDN launch's norm is taken, no fusion may start before its gate node: one that spanned the gate would
++    // consume it unskipped (the abort above).  The same window as the pending-norm guard below.
++    if (cuda_ctx->gdn_ng_gate_at >= 0 && i < cuda_ctx->gdn_ng_gate_at) {
++        return 0;
++    }
++    // A request is for the launch at its own GDN node only: drop one that node's launch did not take, before any other
++    // node (a GDN launched from another node -- e.g. the beta-sigmoid fusion -- or the next graph) can consume it.
++    if (cuda_ctx->gdn_ng_req.gdn != nullptr && (i == 0 || cgraph->nodes[i] != cuda_ctx->gdn_ng_req.gdn)) {
++        cuda_ctx->gdn_ng_req = {};
++    }
++    ggml_cuda_gdn_ng_arm(cuda_ctx, cgraph, i);   // at a GATED_DELTA_NET node, ahead of the fusions that launch it
 +    // ahead of every other matcher, so the skip and the gate decide on the same nodes
 +        return n_gdn_norm_skip;
 +    }
@@ -7420,7 +7610,7 @@ index b8f55da29..8f9b9ca0c 100644
                  ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
          } break;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index bdaa38748..e5faadfdb 100644
+index bdaa38748..6ab0cdeef 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -4,6 +4,9 @@
@@ -7503,7 +7693,7 @@ index bdaa38748..e5faadfdb 100644
              ggml_cuda_mm_fusion_args_host fusion_data{};
              fusion_data.x_scale             = weights;
              fusion_data.x_scale_channel_dst = true;
-@@ -3517,9 +3532,150 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+@@ -3517,9 +3532,168 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
                  ggml_cuda_mul_mat_vec_q(ctx, mm_node->src[0], mm_node->src[1], mm_ids2, mul_node, &fusion_data);
              }
              return 1;
@@ -7541,7 +7731,8 @@ index bdaa38748..e5faadfdb 100644
 +        sg->op == GGML_OP_UNARY && ggml_get_unary_op(sg) == GGML_UNARY_OP_SIGMOID && sg->src[0] == bv;
 +}
 +
-+int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                        ggml_cuda_gate_beta_bf16_rows * defer) {
 +    static const bool fuse_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GATE_BETA_VERIFY"); return e == nullptr || atoi(e) != 0; }();
 +    if (!ggml_cuda_gate_beta_merged_pattern(cgraph, i)) {
 +        return 0;
@@ -7596,6 +7787,10 @@ index bdaa38748..e5faadfdb 100644
 +    const bool verify   = T > 1;
 +    const char * what   = nullptr;
 +
++    if (defer != nullptr && (W->type != GGML_TYPE_BF16 || T != 1 || warp_size != 32 || W->ne[0] % 2 != 0 ||
++                             ggml_cuda_mmvf_block_size(W->ne[0], cc, warp_size) != 256)) {
++        return 0;
++    }
 +    if (W->type == GGML_TYPE_Q8_0) {
 +        // the plain merged MUL_MAT's mmvq launch: decode, and the verify band unless GGML_CUDA_FUSE_GATE_BETA_VERIFY=0;
 +        // a batch the few-row MMQ would take is not that launch
@@ -7619,6 +7814,19 @@ index bdaa38748..e5faadfdb 100644
 +        };
 +        if (overlap(mul, y) || overlap(sg, y) || overlap(mul, sg)) {
 +            return 0;
++        }
++        if (defer != nullptr) {
++            defer->x_alpha    = w_alpha.data;
++            defer->x_beta     = w_beta.data;
++            defer->y          = (const float *) y->data;
++            defer->dst_alpha  = (float *) mul->data;
++            defer->dst_beta   = (float *) sg->data;
++            defer->dt         = (const float *) dt->data;
++            defer->a          = (const float *) ssm_a->data;
++            defer->H          = (int) H;
++            defer->ncols2     = (int) (W->ne[0] / 2);
++            defer->stride_row = W->nb[1] / ggml_type_size(W->type);
++            return 7;
 +        }
 +        ggml_cuda_mm_fusion_args_device gb{};
 +        gb.gb_x2       = w_beta.data;
@@ -7654,7 +7862,7 @@ index bdaa38748..e5faadfdb 100644
  // SSM gated delta net: gate = softplus(alpha*x + dt) * a, beta = sigmoid(beta*x).  Two Q8_0
  // projections plus the gating chain into one kernel.  Returns 8 when fused.
  // GGML_CUDA_FUSE_GATE_BETA_VERIFY=0 turns the verify band off.
-@@ -3756,8 +3912,11 @@ bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, in
+@@ -3756,8 +3930,11 @@ bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, in
  // Upstream fused shared-expert MMVQ: the routed gate/up pair + the shared gate/up pair in one launch.
  // Returns 5 when fused, 0 otherwise.
  int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
@@ -7666,7 +7874,7 @@ index bdaa38748..e5faadfdb 100644
      const int outputs[] = { i + 2, i + 5 };
      if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
          return 0;
-@@ -3823,6 +3982,9 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
+@@ -3823,6 +4000,9 @@ void ggml_cuda_glu_q8_1_mark(ggml_backend_cuda_context & ctx, const ggml_cgraph
      while (a_root->view_src != nullptr) {
          a_root = a_root->view_src;
      }
@@ -7677,10 +7885,10 @@ index bdaa38748..e5faadfdb 100644
 +    }
  }
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 9120852ff..22b100ca2 100644
+index 9120852ff..b09ccddca 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
-@@ -28,7 +28,13 @@ void ggml_cuda_op_ssm_gate_beta(
+@@ -28,7 +28,31 @@ void ggml_cuda_op_ssm_gate_beta(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0_alpha, const ggml_tensor * src0_beta, const ggml_tensor * src1,
      const ggml_tensor * dt, const ggml_tensor * ssm_a,
@@ -7689,7 +7897,25 @@ index 9120852ff..22b100ca2 100644
 +    int64_t m_rows = 0);   // 0: src0_alpha's rows; else the rows of the merged weight the plain launch covers
 +
 +// The merged ssm_beta_alpha (qwen4exp) gate / beta chain in one launch; returns 7 when fused.
-+int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
++// The BF16 arm of the merged gate / beta launch as rows another launch computes (gdn_conv_gate_beta_kernel): rows
++// [0, H) read x_alpha and write softplus(v + dt[r]) * a[r] to dst_alpha, rows [H, 2H) read x_beta and write sigmoid(v)
++// to dst_beta, each exactly as mul_mat_vec_f<nv_bfloat16, float, 1, 256, false, false, true> computes it.
++struct ggml_cuda_gate_beta_bf16_rows {
++    const void  * x_alpha    = nullptr;
++    const void  * x_beta     = nullptr;
++    const float * y          = nullptr;
++    float       * dst_alpha  = nullptr;
++    float       * dst_beta   = nullptr;
++    const float * dt         = nullptr;
++    const float * a          = nullptr;
++    int           H          = 0;
++    int           ncols2     = 0;
++    int64_t       stride_row = 0;   // elements (BF16) between weight rows
++};
++// defer != nullptr: one token, BF16 weights and a 256-thread mul_mat_vec_f block only; fills *defer and launches nothing
++// (returns the same node count), and returns 0 wherever the plain call would take another arm.
++int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                        ggml_cuda_gate_beta_bf16_rows * defer = nullptr);
 +// structure of that chain at i (graph_optimize keeps its input alive until the SIGMOID)
 +bool ggml_cuda_gate_beta_merged_pattern(const ggml_cgraph * cgraph, int i);
  

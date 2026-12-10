@@ -16,6 +16,61 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.007 (r465, contributor PR #444) -- five Qwen4-35B-A3B GDN decode / verify launch folds promoted into blocks `0007` / `0011` / `0012` / `0013`, and the delivery could not reproduce the Q4_K_M-sized win on its own models
+
+**The review.**  PR #444 (`@briansp2020`) stages five patches under `wip/qwen4-gdn-r443/`, cut against r443, each
+bit-identical with a `=0` switch: the GDN conv norm hold, the decode conv + merged `ssm_beta_alpha` gate / beta in one
+launch, the output gated norm produced by the GDN launch's last CTA per head, the verify-width norm + gate kernel
+taking the merged qkvz `z`'s token stride, and a `concat_non_cont` row split.  Every claim the PR makes is accurate
+against this tree: the four patches still apply cleanly at r464, and only the concat hunk needed a re-port (the
+non-contiguous dispatch grew the flat 1-D kernel).  The author's launch counts, censuses, exactness argument and
+defaults all held up; nothing was found to correct in the mechanism, and the PR was not rejected.
+
+**The port, and the block split.**  Tree `3a907640` on base `8e821c729`.  The hunks land where the chain materialises
+each file, which is not where the *feature* label sits: the norm + gate -> Q8_1 kernel and the row-split concat are
+block `0007`'s files (`unary.cu`, `unary.cuh`, the new `gdn-norm-gate.cuh`, `concat.cu`); the fusion extension
+(`ggml-cuda-try-fuse.cu`, `common.cuh`, `mmvq.cu/.cuh`) is block `0011`, which already carries
+`ggml_cuda_gdn_norm_gate_*`; the GDN conv / kernel / alloc-dep work (`gdn-conv.cu/.cuh`, the new `gdn-conv-body.inc`,
+`gated_delta_net.cu`, `ggml-cuda.cu`) is block `0012`.  Two consequences to record: block `0013` moves the GDN conv
+alloc-dep block from the compute loop into `ggml_backend_cuda_graph_optimize`, so the PR's `until` deps had to land
+with the surviving copy there (the compute-loop copy is deleted by `0013`, as it was before); and block `0010` is
+**not** touched, because after the r383 layer restructure the norm-gate matcher already lives in `0011`'s file, not
+in `0010`.  The `__hip_atomic_store` / `__hip_atomic_load` pair the finisher needs is behind `#if
+defined(GGML_USE_HIP)` with a plain-store fallback, so the shared TU still compiles under `nvcc` (`TODO` #460's
+class).
+
+**The measurements here (gfx1201, 2x R9700 `-sm tensor`).**  Qwen4-35B-A3B Q8_0, plus a Q8_0 re-quant of it whose
+`ssm_beta_alpha` is BF16 (the one model that reaches item 2 on this box; the native Q8_0 carries the merged weight as
+Q8_0 and keeps the `mmvq` arm, exactly as the PR says).  Text byte-identical stock vs patched at `-ub 1`, `-ub 4` and
+`-ub 512` (one 195-char greedy sha per prompt) and again with each kill switch; the MTP server arm (`--spec-type
+draft-mtp -n-max 3`, 128 tokens) returns one content sha across stock / patched / item-2-off / item-4-off.  Launch
+counts (rocprofv3): item 3 removes exactly one `unary_gated_q8_1_norm_kernel` per GDN launch (2520 -> 0; session total
+78910 -> 76392 with every other kernel count unchanged), item 4 removes three per layer per verify step at `-ub 4`
+(33144 -> 31344), item 2 fires only on the BF16 weight (`gdn_epi: conv + gate_beta_merged one launch, C 4096 H 16 K
+2048 grid 48`), item 5 is reached only in the draft graph (`concat_non_cont` 420 in a 16-token MTP run) and item 1's
+fold stays taken with the hold on.  Throughput: plain decode 126.6 -> 128.3 t/s on the MTP-3 server arm (**+1.3 %**),
+and +0.5..0.7 % on plain decode `-ub 1` -- inside that arm's run-to-run spread, so **not** a validated win at that
+width.  The PR's own +2.6 % (gfx1100 Q4_K_M) and +3.1 % (2x R9700 Q4_K_M) are on the smaller Q4_K_M class, where a
+fixed 30-launch saving is a larger fraction of a shorter token; this box has no Qwen4 Q4_K_M (halo has one) and the
+gfx1100 box was offline, so those numbers are owed to a halo arm before the record can call the win reproduced.
+
+**Checks run on the re-cut.**  `scripts/validate-set.sh` **OK** (fresh-tarball strict apply, tree `3a907640`, both
+optional artifacts strict on the new tree; `0100` re-cut, its producing tree `b94e1682`, `0101`'s `512eda46`, the
+cumulative `12c0fa24`); `check-gen-docs.sh` **OK** on the release tree; `check-windows-portability.sh` **OK** (1354
+files); `check-windows-paths.sh` **OK**; `check-shlib-symbols.sh` **OK** (16 libraries); `test-backend-ops -o CONCAT`
+**253/253**; `check-credit.sh` **OK**; `check-rung-file-sets.py --old v18-8e821c729-r464` **0 unexplained, 10 new,
+0 lost**; `check-block-closure.py` **10 violations, equal to the r464 baseline** (the ratchet is unchanged).
+
+**Owed before the tag.**  The decode/fusion ladder has not been run on this tree: the adaptive-MTP baseline
+(`benchmarks/mtp-adaptive-methodology.md`), `gate-gdn-epi.sh`, `gate-gdn-norm-gate.sh`, `gate-lora-fusion.sh`,
+`gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh`, `test-logits-width-probe`, `gate-optional-build.sh` (gate 47),
+the r464 carry-over `gate-mixed-kv.sh`, and the halo gfx1151 identity arm plus the Q4_K_M class win.  The tree also
+owes a **new gate arm**: none of the existing scripts exercises the conv + merged gate / beta launch (item 2) or the
+GDN-launch-produced norm (item 3) as a mechanism, so one must be added to `gate-gdn-epi.sh` /
+`gate-gdn-norm-gate.sh` with the census lines this entry measured before the promotion is called complete.  No tag,
+fork refresh, or image push was made; `release.json` records the re-cut (`v18-8e821c729-r465`, tip `73727b06c`, tree
+`3a907640`).
+
 ## 261209.006 (r464) -- the release actions: the tag, the fork branch, the speculator purity gate, and the image push started on the worker
 
 **Tagged `v18-8e821c729-r464`** (delivery commit `9151905e`, pushed with the tag) and refreshed the personal fork:
