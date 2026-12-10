@@ -69,6 +69,13 @@ byte-identical to the OFF text at `-ub 2/4/512`; the `convgd` arm SKIPs without 
 passing vacuously.  **Gate 62 PASS** on this tree (both arms fire, `-ub 2` 99.1 t/s / `-ub 512` 91.0 t/s on the
 `convgd` arm, one sha per arm pair, GPU journal clean).
 
+**One ladder row is RED, identically on both trees.**  `gate-fusion-alias-copy.sh` arm A's fused-vs-chain KLD reads
+**0.002778 / 95.276 %** (limit 0.001 / 99.9 %) on the r465 build **and on the r464 build** (`~/llama.cpp/build-rocm`,
+the same numbers to the digit, the fused text anchor `3fab4da87774` passing on both), so the divergence is a property
+of the two graphs, not of this change: the r340 oracle (0.000002) describes a chain that every default-on fold since
+r437 has moved, and the value sits close to the gate's own same-kernel control (0.003746 / 93.701 %).  Recorded as
+`TODO` #464 (re-derive the oracle at that shape); it does not gate r465 because it cannot distinguish the trees.
+
 The rest of the decode/fusion ladder has NOT been run on this tree: the adaptive-MTP baseline
 (`benchmarks/mtp-adaptive-methodology.md`), `gate-gdn-epi.sh`, `gate-gdn-norm-gate.sh`, `gate-lora-fusion.sh`,
 `gate-fusion-alias-copy.sh`, `gate-prefill-logits.sh`, and the r464 carry-over `gate-mixed-kv.sh` (whose build now
