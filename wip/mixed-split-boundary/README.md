@@ -430,3 +430,22 @@ DECLINE a rank whose architecture it does not carry instead of aborting -- that 
 trigger is BUILDING.md's hardcoded module arch list, register item G) are next.  Both are recorded with their
 measurements already taken.
 ```
+
+### 9.9 `gate-arch-variants.sh` on the fully-fixed tree (re-run, session 1 close)
+
+Run on `build-dl` + `build-gfx1100` with **all three fixes in place** (`--devices 2 --gpu 0,1`), because the first run
+predated defect 3.  **No regression**: the campaign's own arms pass.
+
+| arm | verdict on this box | why |
+|---|---|---|
+| 8 mixed-split | **PASS** | `-sm tensor` over gfx1201+gfx1100 served by `transport=multi-ar`, 0 `mixedce` censuses, 0 declines, no abort; the butterfly control decodes too |
+| 10 transport ladder | **PASS** | present → `multi-ar` · renamed away → `mixedce` (7 censuses) · path override → `mixedce` · `MIXED_CE=0` → no comm domain at all |
+| 6 names / 7 offset-table | **PASS** | unique, selectable device names; `ROCM1` served at table position 0 |
+| 2 mixed libraries | **PASS** | 2 devices, `787406751c1b` |
+| 2c census | SKIP | the `arch probe: visible` line prints only the first architecture (register item G) |
+| 5 union | SKIP | needs two architectures on one GPU |
+| **1 / 3 / 4** | **FAIL — the gate's assumptions, not the code** | all three are written for a box whose LOCAL library serves ≥ 2 devices and whose foreign architecture is not visible.  On a one-card-per-arch box the local library serves 1 device and the foreign arch IS visible, so "expected 2", "exposes 0", "expected 2" cannot hold.  They need a per-arch-count guard, not a code fix |
+| **9 mixedce** | **FAIL — a real gate defect** | it omits `-ts 1/1 -dev …` (arm 8 passes them), so on a two-library box `-sm tensor` picks devices itself and no comm domain is created.  It ALSO cannot be constructed here at all: its premise is "two devices of ONE architecture", which a one-card-per-arch box does not have.  Fix: pass `-dev` like arm 8, and SKIP when the box has no such pair — never PASS unproven |
+
+So the arm set needs the S7 work (register item H) before it can be a release gate on a mixed box: arms 1/3/4 want a
+shape guard and arm 9 wants `-dev` plus a SKIP.  None of that is this campaign's code failing.
