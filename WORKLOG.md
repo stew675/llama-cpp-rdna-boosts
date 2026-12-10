@@ -53,14 +53,17 @@ per-call clock stretches there too) — is **neutral with no direction**.  The h
 98.00 -> 98.21 %), i.e. the clock is live; the knob now means one thing at every width.  Text is identical everywhere
 the arena reproduces (`92021e56ee6e` Qwen3.6, `e306eb962e73` Flash-Next; `none == draft-mtp` on both axes checked).
 
-**A pre-existing defect found on the way (`TODO` #468).**  A small arena is not a text oracle — and the reason is
+**A pre-existing defect found on the way.**  A small arena is not a text oracle — and the reason is
 sharper than "residency is an input" (§89): at `MOE_EXPERT_CACHE_MIB=8192` (~35 % residency) a **speculator** arm reads
 two different texts of the SAME build (`e8a81d5f6f52` / `9e4d95dad60c`) while 12288 and the auto arena (~59 %) are
 stable and plain decode is stable even at 8192.  It is on **stock r470**, so it is not this change; the eager
 `GGML_MOE_DEVREMAP=0` arm made the same decisions to the digit (`hits=356122 fills=8733 colds=15857`) and still
 diverged, graphs-off diverges too, and the `ROCm_Host` compute backend is present at every arena — so the leading
 class is a value-path race under fill pressure, not placement, not the lagged remap, not graph capture and not the CPU.
-`INVARIANTS.md` r471 item 4 records it; `TODO` #468 carries the recipe and the instrument it needs.
+`INVARIANTS.md` r471 item 4 is the record (the fact, the measurements, what it is not, and the recipe).  **No `TODO`
+item was filed, and the one this entry originally cited was removed** — an agent does not create items
+(`AGENTS.md` -> *TODO items need approval*); the fix-or-ask rule applies, and this finding is awaiting the
+maintainer's decision on whether it is fixed now.
 
 **Gates on the release tree `2352624492c1`** (`gate-evidence.sh` rows recorded): `validate-set.sh` **GREEN** (strict
 20-patch apply, tree match, optional 2 strict, file-set reconciliation **0 unexplained / 1 new**, block closure **10

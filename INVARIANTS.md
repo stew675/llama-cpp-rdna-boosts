@@ -4186,7 +4186,7 @@ Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md`
    still diverged), not the lagged remap, not graph capture (`GGML_CUDA_DISABLE_GRAPHS=1` diverges too), and not the CPU:
    the `ROCm_Host` compute backend is present at EVERY arena (64 MiB, deterministic there).  With the census and the
    acceptance counts identical and the tokens different, the leading class is a value-path race under high fill pressure
-   -> `TODO` #468.
+  
 5. **The measured effect is a policy-invariance win, not a throughput win.**  On the delivery's own arms the change is
    neutral-to-slightly-negative: Flash-Next GSQ-RCO-IQ3_S, 2 devices `-sm tensor`, `MOE_EXPERT_CACHE_MIB=12288`/device,
    MTP-3 512-token decode **78.37 -> 77.82 t/s** (6 runs each), T = 1 **51.63 -> 51.30** (3 runs each), the same cell on

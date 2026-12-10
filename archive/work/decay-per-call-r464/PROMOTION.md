@@ -55,8 +55,8 @@ closure at its ratchet (10 violations, unchanged) and reproduces the measured tr
 | `gate-prefill-logits.sh` (Gemma4-26B-A4B, 3 dev `-sm layer`) | PASS — mean KLD -0.000000, same-top-p 100.000 % |
 | `check-gen-docs.sh`, `check-gpu-faults.sh` | clean |
 
-**And the thing the submission's small-arena row could not say** (`TODO` #468): at `MOE_EXPERT_CACHE_MIB=8192` a
+**And the thing the submission's small-arena row could not say** (`INVARIANTS.md` r471 item 4): at `MOE_EXPERT_CACHE_MIB=8192` a
 *speculator* arm reads two texts of the SAME build on stock r470 (`e8a81d5f6f52` / `9e4d95dad60c`), while 12288 and
 the auto arena are stable and plain decode is stable even at 8192.  Pre-existing, pressure-thresholded, speculator-only
 — recorded in `INVARIANTS.md` r471 item 4 with the evidence that rules out placement, the lagged remap, graph capture
-and the CPU.
+and the CPU.  No `TODO` item was filed: the finding is fixed-or-asked, per `AGENTS.md` -> *TODO items need approval*.

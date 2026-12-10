@@ -463,40 +463,6 @@ flight, finish it rather than editing under it: measure, then change once.  (A `
 `GGML_CUDA_FA_QUANTS` narrowing in `#411` is not even an option mid-release -- it is a re-cut, which is why it landed
 at r401, the first moment the tree was not being shipped.)
 
-## 468. A speculator's text at ~35 % expert-cache residency is not reproducible run to run — on stock r470 as well (FOUND 2026-12-10 during the PR #443 assessment)
-
-**The finding.** With `MOE_EXPERT_CACHE_MIB=8192` per device (about 35 % of the cache-managed expert set) on
-Qwen3.6-35B-A3B Q8_0 (`-sm layer -c 32768 -b 2048 -ub 2048 -ctk/-ctv f16 -fa auto -ncmoe 24
---limit-host-experts 8`, `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`, prose prompt, greedy
-`--seed 42`), two runs of the SAME build read different texts: `e8a81d5f6f52` / `9e4d95dad60c`.  At
-`MOE_EXPERT_CACHE_MIB=12288` and at the auto arena (both ~59 %) the same arm reads `92021e56ee6e` twice, so the
-class is **pressure-thresholded**.  It is **pre-existing**: the arms above are the stock r470 build, and it is not
-the promoted r471 decay change (that change is a residency-policy unit change and reads text-identical wherever the
-arm reproduces).
-
-**What it is NOT (each measured).**  Not the speculator's numeric purity in general: **plain decode
-(`--spec-type none`) is stable at the same 8 GiB arena**, 3/3 `92021e56ee6e`.  Not placement-by-policy: the eager
-`GGML_MOE_DEVREMAP=0` arm at 8 GiB made the SAME residency decisions to the digit (`hits=356122 fills=8733
-colds=15857`) and still diverged.  Not graph capture: `GGML_CUDA_DISABLE_GRAPHS=1` diverges too.  Not the CPU: the
-`ROCm_Host` compute backend (64.23 MiB) is present at EVERY arena, including the auto one where the arm is stable.
-
-**The leading class.** With the census and the draft-acceptance counts identical (`0.68228`, 335/…) and the tokens
-different, the values themselves move inside a run: a **value-path race under heavy fill pressure** — a read that
-is not ordered against the fill that produces its bytes (the take-over/fill-promise family, or an event the fill
-path does not wait on).  At 12 GiB almost no fills happen, which is why the arm is stable there.
-
-**What it needs.** An instrument first, because no current gate reaches it: a `gate-host-pool.sh` arm at a
-~35 % arena with the speculator armed and a generation long enough to cross thousands of fills (the gate's own arms
-run 32 tokens and do not reproduce it).  The oracle is "N repeats of ONE build read one text" — not a cross-build
-diff, which cannot see a race.  Then the fix belongs to the fill/take-over path (the two promise sites are
-`INVARIANTS.md` r445's neighbourhood).  Re-entry: a repeat-spread at a budgeted arena on any MoE model with
-`draft-mtp`, which is also the condition under which a residency arm may be quoted as text-neutral at all.
-
-**Why it is filed rather than fixed here.** It is not caused by the change under assessment, it does not affect the
-delivery's default (auto/covering arena) or its gates, and fixing it is its own campaign with its own validation —
-but **it is a correctness defect, not a tuning matter**: a consumer who budgets a small arena and runs `draft-mtp`
-gets a different answer per run.
-
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
 These are closed or accepted: no work is owed, and no row above tracks them (see *How this file is

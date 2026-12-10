@@ -128,6 +128,31 @@ touch.
 15. **Credit the person whose work you are shipping** (`CONTRIBUTORS.md`): an external contribution is
     co-owned, and the credit goes into the PATCH, not only into a document — the section below is
     mandatory and `scripts/check-credit.sh` enforces its mechanical half.
+16. **Never create a `TODO.md` item without the maintainer's explicit approval** (see the section below).
+    A finding is either **fixed in the change in flight**, or **recorded where it belongs** (`INVARIANTS.md`
+    for the fact, `WORKLOG.md` for the day, a gate's own header for an instrument gap) and **reported**, or
+    the maintainer decides it becomes an item.  An item is the maintainer's tool for work they want tracked;
+    an agent filing one instead of doing the work — or instead of asking — is how findings turn into churn.
+
+## TODO items need approval (MANDATORY)
+
+**An agent never adds, renumbers or closes a `TODO.md` item on its own initiative.**  The rule is the same
+shape as the block and release rules: the file is the maintainer's forward-looking list, and what lands in it
+is their call.
+
+* **If a finding can be fixed in the change you are already making, fix it** — same change, same gates, no new
+  item.  That is the default, and "it is pre-existing", "it is out of scope" and "it deserves its own campaign"
+  are not reasons to write an item: they are reasons to **say so and ask**.
+* **If it cannot reasonably be done now** (needs hardware this box does not have, a decision only the maintainer
+  can make, a change the current release must not carry), **ask first** — one question, with the finding, the
+  evidence and what a fix would touch.  The maintainer answers "fix it now", "file it" or "drop it", and only
+  the first two of those produce a record.
+* **A finding is never closed by being filed.**  If you are told to fix it, the fix and its gates are the record.
+  If you are told to drop it, nothing is written — the `WORKLOG.md` entry for the day is where the observation
+  lives.
+* **An item you created without approval is removed when it is found**, and the entry that cited it is corrected
+  in the same change (a `WORKLOG.md` amendment line, and the `TODO` reference dropped from `INVARIANTS.md`, a
+  benchmark record or a campaign's `PROMOTION.md`).
 
 ## Report findings before shipping (MANDATORY)
 
