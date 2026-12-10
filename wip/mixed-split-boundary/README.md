@@ -133,9 +133,10 @@ architectures stay a link result (D), unless a box appears.
    quoted with the tree it came from.  A campaign patch is applied to the tree, never to the delivery set.
 4. **Box hygiene**: one arm at a time, idle box, `HIP_VISIBLE_DEVICES` always pinned, no `-lv` on a text arm.
 
-**What stays on the primary box.**  The delivery's own gates (a homogeneous 3-card box is the anchor for text and
-for the prefill-logit canonical points), the builds for the delivery set, and the container work.  `radix` is the
-mixed-shape box; it does not replace the primary.
+**What stays on the primary box -- which is `soar`, not `radix`.**  The delivery's own gates (a homogeneous 3-card
+box is the anchor for text and for the prefill-logit canonical points), the builds for the delivery set, and the
+container work.  `radix` is the mixed-shape box; it does not replace the primary.  See sec 9.0 for the fleet: no host
+here has ever held 2 x R9700, so a "homogeneous pair" anchor exists only on `soar`.
 
 ---
 
@@ -232,6 +233,21 @@ patch artifact changes: `scripts/validate-set.sh`, `check-rung-file-sets.py`, `c
 ---
 
 ## 9. The state at handover (2026-12-09, session 1 of the campaign)
+
+### 9.0 The fleet, named (this cost session 1 a wrong assumption -- do not repeat it)
+
+| host | normally | role |
+|---|---|---|
+| `soar` | **3 x R9700** (gfx1201) | the main development box, and the ONLY host that can run a homogeneous multi-card anchor: 2- and 3-device text, `gate-host-pool`, the prefill-logit canonical points, the delivery builds and the container work |
+| `radix` (this host) | **1 x R9700** | normally a single-card box.  For this campaign the 7900 XTX was moved here from `fingon`, so it is **temporarily the only two-architecture box** (`gfx1201` on PCIe5 x8 + `gfx1100` on PCIe4 x8), and it stays that way until the campaign and its follow-ups are complete |
+| `fingon` | **1 x 7900 XTX** (gfx1100) | a single-card box.  **Never** a homogeneous pair, and never a 2 x R9700 configuration |
+| `halo` | **gfx1151 / RDNA3.5** | the only RDNA3_5 device; the box for any gate that needs one (e.g. the MMB HC16 arm) |
+
+**Consequences, and one of them is a correction.**  A homogeneous pair or triple cannot be run on `radix` or `fingon`
+at all: it needs `soar`.  An iGPU-borne mixed split (r454's and `TODO` #455's shape) is a `radix` shape only while a
+second discrete card is here.  And when the 7900 XTX returns to `fingon`, `radix` is a **one-card gfx1201** box again
+-- so any mixed-shape measurement not taken now is a `soar` 3-card exercise or an inference, never a repeat of this
+pair.
 
 **Hardware this was measured on.**  The box is now `radix` with the RX 7900 XTX moved in beside the R9700: GPU0 =
 R9700 (gfx1201, PCIe5 x8), GPU1 = 7900 XTX (gfx1100, PCIe4 x8), GPU2 = the 9825X3D iGPU (gfx1036, not served).  The
@@ -371,7 +387,10 @@ wip/mixed-split-boundary/README.md sec 9.3/9.4/9.7 in particular; they carry the
 measurement protocol corrections and the traps that cost session 1 a day.
 
 The box is `radix`: GPU0 = R9700 (gfx1201, PCIe5 x8), GPU1 = 7900 XTX (gfx1100, PCIe4 x8), GPU2 = iGPU gfx1036
-(not served).  /opt/rocm-10.2.0-gfx120X now carries BOTH arch sets (session 1 merged the gfx110X arch data in
+(not served).  The fleet (README sec 9.0): `soar` = 3 x R9700 and the ONLY host that can run a homogeneous multi-card
+anchor (2-/3-device text, gate-host-pool, the prefill-logit canonical points, the delivery builds, container work);
+`radix` = normally ONE R9700; `fingon` = normally ONE 7900 XTX (never a pair, never 2 x R9700); `halo` = gfx1151.
+So do not plan a homogeneous anchor here -- plan it on `soar`.  /opt/rocm-10.2.0-gfx120X now carries BOTH arch sets (session 1 merged the gfx110X arch data in
 additively; manifest at ~/rocm-10.2.0-arch-merge-manifest.txt).  The 7900 XTX goes back to its own box, so any
 measurement that needs a real two-architecture pair must be taken now.
 
