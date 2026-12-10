@@ -358,3 +358,75 @@ register item G.  Two things follow and both are delivery work:
 * Do not assume `llama-cli -p N` is a prompt length, or that a `llama-bench` comma is a pair.
 * Do not ship `step2-campaign-diagnostics.diff`.
 * Do not re-derive defects 1-3, and do not "fix" defect 3 by folding a foreign guid into this library's table.
+
+### 9.8 Handover prompt (session 2)
+
+The text below is self-contained: paste it into a fresh session.  It assumes `wip/mixed-split-boundary/README.md`
+(this file, §9) is readable, and `~/llama-split` is on disk as described in §9.5.
+
+```
+Continue the mixed-split-boundary campaign (issue #453) in ~/llama-cpp-rdna-boosts, branch mixed-split-boundary.
+Read wip/mixed-split-boundary/README.md section 9 and everything under "0. Read this first" first -- and
+wip/mixed-split-boundary/README.md sec 9.3/9.4/9.7 in particular; they carry the state, the numbers, the
+measurement protocol corrections and the traps that cost session 1 a day.
+
+The box is `radix`: GPU0 = R9700 (gfx1201, PCIe5 x8), GPU1 = 7900 XTX (gfx1100, PCIe4 x8), GPU2 = iGPU gfx1036
+(not served).  /opt/rocm-10.2.0-gfx120X now carries BOTH arch sets (session 1 merged the gfx110X arch data in
+additively; manifest at ~/rocm-10.2.0-arch-merge-manifest.txt).  The 7900 XTX goes back to its own box, so any
+measurement that needs a real two-architecture pair must be taken now.
+
+The deliverable of session 1, all measured on the pair and all in
+wip/mixed-split-boundary/step2-shapeB-fixes.diff:
+  1. the device buffer type named after the DEVICE not the table position (fixed the -sm layer 2x loss:
+     658.66/14.85 -> 1298.88/27.93 on a 27B; 2004 splits -> 48);
+  2. ggml_backend_comm_rank_stream -- a collective served from another per-arch library launches on the
+     rank's OWN compute stream, so the 4-driver-call event bracket is gone (dense 27B tg256 48.59 -> 49.39
+     against a fat library's 49.38);
+  3. the cross-library scheduler copy no longer takes base's synchronous host bounce (480 per prefill pass
+     before): a foreign buffer's peer is resolved by PCI bus id through the PUBLIC device props, r453 intact.
+     Qwen4-35B-A3B tensor prefill 3472 -> 5000 (one fat-DL library: 7018), butterfly 1995 -> 3578,
+     layer prefill 4697 -> 5194.  Dense unchanged.
+
+YOUR TASK, and it is TODO #461: port the `ce` arm's 2-rank SINGLE-EXCHANGE form into the shared collective core so
+the module can use it.  Why it matters: on dense the gap is 2 %, but on a fully-resident MoE it is ~30 % -- `ce`
+reads 7049.93 at pp2048 where the pipeline the module carries reads 4817.19 in the SAME library, while the module
+already reads 5000.06 across the boundary.  MoE prefill is comm-dominated; that is where a mixed split is used.
+
+The work: move ggml_cuda_ce_add_bf16_to_f32 and the 2-rank single-exchange stage/push/add out of ggml-cuda.cu into
+ggml/src/ggml-cuda/allreduce-hip.cu behind a RAW-POINTER entry (the ggml_cuda_ar_allreduce_raw pattern -- it takes
+device pointers, an element count, a type and the per-rank COMPUTE flags, and reads no backend state), then have the
+module select it for 2 ranks.  One implementation, two callers, so they cannot drift.  Grade with
+`-sm tensor` on Qwen4-35B-A3B Q8_0 fully resident (-ncmoe 0 -lzm off) and on the dense 27B, against
+~/llama-split/build-fat-dl (the ONE-library control) -- and note AGENTS.md rule 13: a re-expression of delivery code
+needs a measured A/B of that code on the shapes it serves, not an end-to-end rate alone.
+
+Environment, in order:
+  * the campaign tree is ~/llama-split, branch campaign/mixed-split-boundary, at 6aec61e76 (fixes) +
+    9bd1dc6b9 (campaign diagnostics -- MUST NOT SHIP).  Both diffs are in the delivery repo's wip dir and both
+    `git apply --check` clean against a pristine a5518b84.  ~/llama.cpp/build-rocm is the untouched shape-A
+    reference (a fat 2-arch library) -- do not rebuild it.
+  * build with wip/mixed-split-boundary/build-shapeB.sh --build (it builds AND installs build-dl, build-gfx1100
+    and build-multi-ar; --check prints state).  build-fat-dl is the one-library control and needs no variants.
+  * ccache is 120 GB; it was FULL at 30 GB in session 1, which is why builds looked like cache misses.
+
+Non-negotiable from session 1:
+  * A GGML_NATIVE=1 build is NOT a control for a DL build: 1.64x on dense host work, 2.7x on a PLE model.  Always
+    compare against build-fat-dl.
+  * llama-bench: `-dev a/b` + `-ts 1/1` is ONE run over both devices; a comma is one run PER device.  `-fit` is not
+    an option there (a rejected argument prints usage and yields nothing).
+  * llama-cli: `-p` is the prompt STRING, not a length; use `-f FILE`.  `-dev` there is a comma list.
+  * Report a per-collective number rather than a rate on a mixed pair, EXCEPT on MoE shapes where the collective is
+    comm-dominated and the rate is the better instrument.
+  * A module arm proves itself with its censuses, not a rate: the comm domain line, the per-call census
+    ("N of M foreign rank(s) launched on the RANK's own stream") and the teardown line (collectives served,
+    rank-launches on the rank's own stream, brackets ordered by the event pair, largest ne).
+  * Delete step2-campaign-diagnostics.diff before any block cut.  Report findings to the maintainer BEFORE any
+    commit that touches patches/, and ask before a block cut: the maintainer has already said the buft-name fix
+    belongs to block 0001 and S2 to block 0016, but the cross-library copy fix's block is UNDECIDED.
+
+If the ce port lands with time to spare, TODO #462 (-sm layer decode on MoE is -16.7 % and the copy fix did not
+move it; a layer split has no collective, so it is a per-token cross-library path) and TODO #463 (the module must
+DECLINE a rank whose architecture it does not carry instead of aborting -- that is slavap's "flat fail", and its
+trigger is BUILDING.md's hardcoded module arch list, register item G) are next.  Both are recorded with their
+measurements already taken.
+```
