@@ -82,6 +82,30 @@ The rest of the decode/fusion ladder has NOT been run on this tree: the adaptive
 exists at `~/llama-scratch/build-rocm-optional`, tree `12c0fa24`), plus the halo gfx1151 identity arm and the
 Q4_K_M class win (`MODEL_BF16`/`MODEL_Q8` with `GPU`, `DEVS`, `SM`, or `ssh halo` + a build at the release tree).
 
+**The ladder on this tree (2026-12-09, gfx1201 2x/3x R9700 unless named).**  PASS, each recorded with
+`scripts/gate-evidence.sh` against tree `3a907640`: `gate-prefill-logits` (Qwen4 Q8_0, `-dev 0,1,2 -sm layer -ch10
+--ctx 8192`, `--ab LLAMA_QSA_PREFILL_POOL=0`: mean KLD **-0.000000**, same-top-p **99.995 %**, and the re-recorded
+base's sha256 **equals the r464 record's**, so the prefill logits are byte-identical to the previous release;
+`gate-gdn-norm-gate` (dense + MoE, census non-vacuous both ways, text identical on/off at `-ub 2/4/8/512`) plus its
+owed KLD points (**0.000000 / 100.000 %** at `-ub 1` and `-ub 4`); `gate-gdn-epi` (F32 and merged Q8_0 arms, decode
+and verify, identical text at every ubatch); `gate-lora-fusion`; `gate-gdn-folds` (gate 62 -- the new mechanism arm,
+both folds fire and both switches restore the stock text, `-ub 2` 99.1 t/s / `-ub 512` 91.0 t/s on the `convgd`
+arm); `gate-mixed-kv` **12/12** on the re-cut optional tree (`12c0fa24` build: FLASH_ATTN_EXT 7750/7734/7734, three
+width-purity pairs, three text arms, both refusals, journal clean) and `gate-optional-build` (gate 47) before it;
+**the adaptive-MTP four-axis gate** (Qwen4 Q8_0, 2x `-sm tensor`, `-n 3000`, seed 42, `n-max 7`): `none` ==
+`draft-mtp` on **all four axes** (one sha per axis), pos-1 acceptance **0.584 / 0.804 / 0.942 / 1.000**, MTP
+**88.4 / 150.8 / 212.3 / 280.5** t/s against plain **94.0 / 91.1 / 95.6 / 97.4** (the reasoning axis at -6 % is the
+documented "within ~10 %" band; the other three gain 66-188 %).
+
+**The gfx1151 arm (halo, Qwen4-35B-A3B UD-Q4_K_M).**  The release tree was fetched as a bundle, built there (gfx1151,
+`GGML_HIP_NO_VMM`), and gate 62's `ng` arm PASSes: the GDN-launch norm fires on the Q4_K_M class, the text is
+identical on/off at `-ub 2/4/512`, and the journal is clean.  The `convgd` arm SKIPs there because this UD-Q4_K_M
+carries `ssm_beta_alpha` as **Q8_0** (checked from the GGUF header), so item 2 still has no second-arch arm; the
+PR's own Q4_K_M file is the one with a BF16 merged weight.  Plain decode `-ub 1` `-n 128`, two runs each: default
+**54.2 / 54.2** t/s against all five folds off **54.1 / 54.1**, one text sha -- i.e. the folds are **neutral** on
+this model/arch at that width (the saves are ~30 launches against an 18.5 ms token), which is consistent with
+item 2 never firing there and with the Q4_K_M-class win depending on the BF16 weight.
+
 **Next action, in order, with this tree.**  `BUILD_DIR` is the release tree's build (`~/pr444-check/build-check`,
 tree `3a907640`):
 
