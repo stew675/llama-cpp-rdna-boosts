@@ -118,7 +118,7 @@ run_arm() {
             "$LLAMA_CLI" -m "$MODEL" -f "$PROMPT" -ngl 99 -fa on \
             -c "$CTX" -b "$B" -ub "$UB" -n "$NGEN" --seed 42 --temp 0 \
             --threads "$THREADS" --no-warmup --single-turn --no-display-prompt \
-            --n-cpu-moe "$NCMOE" --load-mode dio --lazy-mode mlockr \
+            --n-cpu-moe "$NCMOE" --load-mode dio --lazy-mode off \
             -ot 'per_layer_token_embd.*=CPU' >"$out" 2>&1; then
         echo "    $1: RUN FAILED (see $out)" >&2
         tail -5 "$out" >&2
@@ -178,7 +178,7 @@ if [ "$KLD" -eq 1 ]; then
     kld_pins="$(printf '%s' "$PIN" | tr ' ' ',')"
     if ! "$HERE/gate-prefill-logits.sh" --model "$MODEL" --device "$GPU" \
             --pin "$kld_pins" \
-            --extra "-ncmoe $NCMOE --load-mode dio --lazy-mode mlockr -ot per_layer_token_embd.*=CPU" \
+            --extra "-ncmoe $NCMOE --load-mode dio --lazy-mode off -ot per_layer_token_embd.*=CPU" \
             --no-faults; then
         fail "the KLD point failed (that is the numerics verdict; the text arms above are a separate axis)"
     fi
