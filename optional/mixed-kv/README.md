@@ -1,5 +1,12 @@
 # `mixed-kv` — optional block `0101`: a q8_0 K cache with a smaller V cache, read natively
 
+**the r470 re-cut** (default tree `55ccee2a5`, tip `cd5c831f4`, base `8e821c729`, PR #466 in block `0012`):
+re-cut onto the new default tree; the artifact's own diff is unchanged, so this cut moves the exported commit id, the
+`index` lines and the sha256 (`84fb513d596378fb966728c112b89080bcfb6c42f8140690fb95b5788c25ca4b`) only.  Its producing
+trees are `e3d0238bc3b4948fed14c03d64e9b35859482b3c` alone on the new default tree and
+`94a1057d4747f6b9b8119ba2d6f5b3f8b7bb4d10` cumulative with `0100`, both re-derived by `scripts/validate-set.sh` check 8
+on that tree.  `scripts/gate-optional-build.sh` (gate 47) is owed on the new cumulative tree.
+
 **the r460 re-cut** (default tree `a11e75a68`, tip `3f8ba32fa`, the 261208.015 `nvcc` portability amendment to
 blocks `0001`/`0004`/`0006`/`0007`/`0010`): re-cut onto the new default tree; the artifact's own diff is unchanged
 (it touches none of the seven amended files), so this cut moves the exported commit id, the `index` lines, the

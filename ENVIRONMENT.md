@@ -1197,3 +1197,10 @@ The GGUF/template scan of block `0018` is **on by default** and changes no token
 (`LLAMA_ARG_MODEL_SCAN=0`, the same as `--no-model-scan`) is a kill switch: the catalogue, the rules, the census and
 the measurements are in [`DIAGNOSTIC.md` §50](DIAGNOSTIC.md).
 A user who trusts a file the scan refuses sets it; nobody needs to set it to get the scan.
+
+## 51. (pointer) the Meta split-state pre-warm walk — diagnostics, not end-user variables
+
+`GGML_META_SS_SCRATCH` and `GGML_META_SS_VERIFY` only A/B the walk's arena and recompute every cache hit to catch a
+stale entry; neither is needed to run the delivery and neither changes a result.  Their catalogue entries, what a
+stale entry means and the r470 bound they verify are
+[`DIAGNOSTIC.md` §51](DIAGNOSTIC.md#51-the-meta-split-state-pre-warm-walk-ggml_meta_ss_scratch-ggml_meta_ss_verify--block-0012-r470).

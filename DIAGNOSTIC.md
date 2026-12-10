@@ -1816,3 +1816,20 @@ non-contiguous, and the loader refuses them either way); **103 unique templates*
 `models/templates`, overlaps counted once) clean through the six shapes; a 3-part split logs 3 census lines and an
 mmproj 1; an appended 4-byte payload and the 336-byte two-message-conditioned template are both refused and both load
 under `--no-model-scan`.  Gate: `scripts/gate-model-scan.sh` (gate 64).
+
+## 51. The Meta split-state pre-warm walk (`GGML_META_SS_SCRATCH`, `GGML_META_SS_VERIFY`) — block `0012`, r470
+
+The `-sm tensor` split-state cache is warmed by an iterative walk on a heap stack, so `calculate_split_state`'s
+recursion below it hits and stays at two frames (r470; the walk and its bound are `INVARIANTS.md` r470).  Two
+switches let you see and bisect that machinery.  Neither changes a result: the walk only fills a cache, and the
+verifier only recomputes what a hit returned.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_META_SS_SCRATCH` | unset (= the walk's containers come from a persistent per-thread 1 MiB buffer, lent to a stack-constructed `monotonic_buffer_resource` per walk) | `=0` puts the walk's `wstack`/`wseen` on the default (heap) resource.  A/B and bisection only: the persistent buffer is what removes a per-walk `VirtualFree`/`VirtualAlloc` pair on MSVC (a `release()` per walk returns the arena chunk to the upstream allocator; `monotonic_buffer_resource(size_t)` owns no buffer) and the arena churn on glibc.  Measured on gfx1201: identical text either way; the switch is for isolating an allocator problem, not for speed. |
+| `GGML_META_SS_VERIFY` | unset (= off) | `=1` recomputes every **outermost** cache hit and `GGML_ABORT`s on a stale entry (`GGML_META_SS_VERIFY: stale cached split state for <tensor> (op <op>)`).  The oracle for any change to `ss_cached`, the walk, `ss_resolve` or `calculate_split_state`: a bookkeeping bug that returns the right text on one shape shows here as a stale entry on a multi-shape sweep, because the cache holds 8 versions and a version switch is what strands a wrong answer.  Slow (it recomputes the prefill graph's split states twice), so it is a gate/debug arm only. |
+
+**What a stale entry means.**  The cache key is `(tensor, assume_sync)` and the entry carries a copy of the tensor's
+own bytes; a hit is only a hit when those bytes match.  `=1` therefore measures whether the version bookkeeping kept a
+*tensor's* state next to a *different* tensor's bytes -- a defect that no text arm can see on a single shape, and that
+the LRU's 8 versions can hide until a run crosses one.

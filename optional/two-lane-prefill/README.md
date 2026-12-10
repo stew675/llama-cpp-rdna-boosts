@@ -1,5 +1,13 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**the r470 re-cut** (default tree `55ccee2a5`, tip `cd5c831f4`, base `8e821c729`, PR #466 in block `0012`):
+re-cut onto the new default tree.  The artifact's own diff is unchanged, but it touches `ggml-backend-meta.cpp`, so
+its `index` lines, exported commit id and sha256 move with the tree
+(`401ce1731307be7ba980705fce75090d6334640e9a5643219bc1bd8634d66e6a`); the producing tree is
+`7c945bdb8b5c17b7c22921b64566873242278a4b` alone and `94a1057d4747f6b9b8119ba2d6f5b3f8b7bb4d10` cumulative with
+`0101`, both re-derived by `scripts/validate-set.sh` check 8 on that tree.  `scripts/gate-optional-build.sh` (gate
+47) is owed on the new cumulative tree.
+
 **the r460 re-cut** (default tree `a11e75a68`, tip `3f8ba32fa`, the 261208.015 `nvcc` portability amendment to
 blocks `0001`/`0004`/`0006`/`0007`/`0010`): re-cut onto the new default tree; the artifact's own diff is unchanged
 (it touches none of the seven amended files), so this cut moves the exported commit id, the `index` lines, the

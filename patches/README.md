@@ -1773,6 +1773,23 @@ chain since r462 (mean KLD -0.000000 / 100.000 % at f16 and q8_0), default still
 delivery's own shapes is flat and what it buys is the 1M-ctx compute buffer, and flipping it is a default-on decision
 these arms are the evidence for.  No code moves.
 
+**r470 (PR #466, @zhq445078388) — the Meta split-state pre-warm stops paying for its own arena.**  The walk's
+containers came from a `std::pmr::monotonic_buffer_resource{1 MiB}` released before every walk; that constructor owns
+no buffer, so `release()` handed the chunk back to the upstream allocator and the next walk took a new one
+(`VirtualFree`/`VirtualAlloc` plus its zero-page faults per walk on MSVC, arena churn on glibc).  The arena now borrows
+a per-thread 1 MiB buffer that is never released, the cache test asks each tensor's OWN buffer context (the root's
+context read a false negative on 95.6-98.0 % of the sources living in another meta buffer) and prunes a source outside
+every meta buffer, a source set that is already cached skips the walk, and a hit under the call's own key no longer
+walks.  Measured (gfx1201): walk node visits 11.8 M -> 35 854, split-state CPU 180 -> 45 ms, `-sm tensor` prefill
++10.7 / +9.2 / +7.6 % on the three arms in `WORKLOG.md` 261210.011, text byte-identical on six shapes, prefill logits
+bit-identical.  **The submission's cross-buffer prune is a false-positive risk** (it asserts another context's cache
+state, which the walk cannot re-verify), so the delivery bounds the recursion instead of assuming it: a lookup that
+still misses pre-warms its own ancestors (`ss_walk_running`), which keeps `calculate_split_state`'s depth at two frames
+by construction where it was one (`MANIFESTS.md` gate row 09, `INVARIANTS.md` r470).  `GGML_META_SS_SCRATCH` and
+`GGML_META_SS_VERIFY` keep their meaning (`DIAGNOSTIC.md` §51).  **Gates** `gate-seqpar.sh`, `gate-prefill-logits.sh`
+at a 3-device `-sm tensor` point, `gate-host-pool.sh`'s `-sm tensor` arms, the `[SSDEPTH]` probe, `[SSPROBE]`, and the
+`GGML_META_SS_VERIFY=1` sweeps.
+
 ### `0013` — F5/F6 · the MTP draft family
 *+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*
 

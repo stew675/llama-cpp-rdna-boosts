@@ -4124,3 +4124,33 @@ hidden data`, `chat template scan: the template (...): clean`); with `--no-model
 
 Record: `WORKLOG.md` 261210.010; `DIAGNOSTIC.md` §50; `patches/README.md` block `0018`; `CONTRIBUTORS.md`
 (@overdoingism, author).
+
+## the Meta split-state pre-warm walk is a *bounded-depth* device: a miss pre-warms, it never recurses (`r470`, PR #466, block `0012`)
+
+`calculate_split_state` recurses into every `src` and each frame is **9 632 B** (measured; 8 MiB / 9 632 = 870 frames,
+and r296's qwen35moe chain overflowed the stack at ~1200 frames).  The pre-warm walk exists to keep that recursion at
+one frame: it warms the not-yet-cached ancestors on an explicit heap stack and computes them bottom-up, so each
+recursive lookup below it hits.
+
+- **The depth ceiling is 2 frames, not 1, and that is by construction.**  The walk's pruning test (`ss_cached`) may
+  consult ANOTHER buffer context's cache -- that is what makes it cheap (a weight/KV/state source in another meta
+  buffer was a false negative on 95.6-98.0 % of visits before r470) -- and the walk cannot re-verify that context.
+  So a lookup that still misses MUST pre-warm its own ancestors (`ss_walk_running` guards the walk against
+  re-entry) rather than recurse into them: a miss then cannot cascade, whatever the chain length or cache state.
+  Do not restore "only the outermost call walks": that is what makes the ceiling an observation instead of a bound.
+  An arm above **2** is a failure; re-measure with a `[SSDEPTH]` probe on any change to `ss_cached` or the walk.
+- **A depth cap cannot be enforced by refusing to recurse.**  A split state has no valid partial answer, so the only
+  way to bound the depth is to keep the iterative walk ahead of the recursion -- "cap at 1" means "prune nothing
+  across buffers", which measured as **no win at all** (walk visits 11.6 M, split-state 176 ms, throughput == base).
+- **`monotonic_buffer_resource(size_t)` owns NO buffer.**  `release()` therefore returns the chunk to the upstream
+  allocator and the next walk takes a new one -- a `VirtualFree`/`VirtualAlloc` pair plus its zero-page faults per
+  walk on MSVC (the contributor's Windows arm), arena churn on glibc.  The arena is a per-thread buffer that is never
+  released, lent to a stack-constructed resource per walk; do not reintroduce a `release()` in that loop.  This is
+  also why passing an initial buffer and then calling `release()` is not a fix (MSVC's `release()` does not restore
+  it), and why the two-shape fix must stay portable across MSVC STL, libstdc++ and libc++.
+- **Numbers of record** (gfx1201, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`, clean per-arm builds): walk node visits
+  11.8 M -> 35 854 and split-state CPU 180 -> 45 ms per process (27B 2-device `-sm tensor`); prefill +10.7 % (27B
+  2-device), +9.2 % (Qwen4-35B-A3B 3-device) and +7.6 % (`-b 2048 -ub 2048 -lzm off`); text byte-identical on six
+  shapes; prefill logits bit-identical (KLD -0.000000 / 100.000 %); `GGML_META_SS_VERIFY=1` clean.
+
+Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md` block `0012`; `DIAGNOSTIC.md` §51.

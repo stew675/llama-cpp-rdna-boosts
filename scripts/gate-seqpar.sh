@@ -83,7 +83,12 @@ BUILD_BIN="${BUILD_BIN:-$HOME/llama.cpp/build-rocm/bin}"
 GPU="${GPU:-0,1}"
 CTX="${CTX:-8192}"
 UB="${UB:-1024}"
-N_PREDICT="${N_PREDICT:-32}"
+# 64, not 32 (r470): arm 4's oracle is "the ON text differs from the OFF anchor", and at 32 tokens the
+# greedy continuation of the default Flash-Next arm no longer separates the two chains -- the mechanism is
+# live (arm 3a's F32-wire arm reads KLD 0.0105 against a 0.0144 same-kernel control) but the rounding flip
+# lands after token 32.  Measured on the r469 tree: `-n 32` ON == OFF, `-n 64` ON 91ef8940d66e != OFF
+# 55a50dee05e0.  A shorter arm is what makes this gate read as "seqpar is inert" when it is not.
+N_PREDICT="${N_PREDICT:-64}"
 EXTRA_ARGS="${EXTRA_ARGS:--ncmoe 47 -ot per_layer_token_embd.*=CPU}"
 CHAIN="${CHAIN:-auto}"
 PROMPT="$REPO_DIR/prompts/prose-rdna-boosts.txt"

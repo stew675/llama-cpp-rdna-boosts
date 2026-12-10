@@ -16,6 +16,69 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.011 (release `v19-8e821c729-r470`) -- PR #466: the Meta split-state pre-warm stops paying for its own arena, and the walk's recursion bound becomes explicit; both optional artifacts re-cut
+
+**The submission.**  `@zhq445078388`'s PR #466 (`wip/meta-ss-scratch-persistent-buf-r466/`: one single-file patch cut
+against `v18-8e821c729-r466`, plus a five-arm Windows ablation) reported a **2.4x-3.4x short-prompt prefill slowdown**
+under `-sm tensor` on Windows and traced it to three things in `ggml/src/ggml-backend-meta.cpp`: (a) the pre-warm
+walk's containers came from a `std::pmr::monotonic_buffer_resource{1 MiB}` that was `release()`d before every walk --
+and that constructor owns NO buffer, so each walk handed the chunk back to the upstream allocator and the next one
+took a new one (`VirtualFree`/`VirtualAlloc` plus its zero-page faults per walk on MSVC, arena churn on glibc); (b) the
+walk ran on a `(tensor, assume_sync=true)` cache test even when the resolve had already hit under `(tensor, false)`;
+(c) `ss_cached()` consulted only the ROOT's buffer context, so a weight / KV / state source living in another meta
+buffer read as "not cached" on every visit.  Merged as the submission's own commit (`2e96c0f2`, author `yikuaier`),
+then promoted into the delivery: `wip/` is deleted and the artifact is archived at
+`archive/work/meta-ss-scratch-persistent-buf-r466/` with its promotion recorded in that directory's `RESOLUTION.md`.
+
+**It is a Linux win too, and that is what was measured here.**  Their (b)/(c) reproduce: 95.6-98.0 % of the walk's
+cache misses on this box are cross-buffer false negatives (4B / 27B `-sm tensor`), and in one process of a 27B
+2-device `-sm tensor` run the walk visited **11.8 M nodes across 18 047 walks** and spent **180 ms** of split-state
+CPU (temporary `[SSPROBE]` instrumentation); the promoted form visits **35 854** nodes and spends **45 ms**.  Clean
+per-arm builds, `ROCBLAS_USE_HIPBLASLT=0`, 5/3 repeats, every range disjoint from its counterpart: prefill **194.3 ->
+215.0 t/s** (27B Q4_K_XL, 2 devices, 56-token prompt, **+10.7 %**), **2383.9 -> 2602.2** (Qwen4-35B-A3B Q8_0, 3
+devices, 4.4 k prompt, **+9.2 %**) and **3562.8 -> 3832.7** (the same model at `-b 2048 -ub 2048 -lzm off`, **+7.6 %**).
+
+**Neutrality.**  Same-seed greedy text byte-identical on six shapes (27B 2-device, 4B 3-device, Qwen4-35B-A3B
+3-device, Flash-Next 2-device `-sm tensor` with seqpar on, Flash-Next 2-device `-sm layer`, and the
+`-ub 2048`/`-lzm off` arm); prefill logits **bit-identical** (mean KLD **-0.000000**, same-top-p **100.000 %**)
+against a base recorded from the pre-r470 build at a 3-device `-sm tensor` point; `GGML_META_SS_VERIFY=1` clean over
+23-length server sweeps on three models, crossing the 8-version LRU repeatedly; `-sm layer` inert.
+
+**The finding that changed the patch: the recursion depth is no longer 1.**  `MANIFESTS.md` gate row 09 (r296) records
+`calculate_split_state`'s recursion depth as **1 everywhere**, and the cross-buffer prune breaks that: it asserts
+ANOTHER buffer context's cache state, which the walk cannot re-verify, so a false positive costs a level of
+recursion.  Measured peak **2** (base 1) on every `-sm tensor` arm and on a 6-shape x 3-parallel `llama-batched-bench`
+churn -- **9 632 B per frame**, i.e. 19 KiB of the 8 MiB thread stack that r296 overflowed at ~1200 frames.  Ablation
+isolates it to (c): with the cross-buffer test reverted and everything else kept, the depth reads 1 again **and the
+whole win disappears** (walk visits stay at 11.6 M, split-state 176 ms, throughput == base), so "cap at 1" was not an
+option and a hard cap cannot be enforced by refusing to recurse (a split state has no partial answer).  The
+delivery's addition is `ss_walk_running`: a lookup that still misses pre-warms its own ancestors instead of recursing
+into them, so a miss cannot cascade and the depth is bounded at two frames **by construction**.  Its measured cost is
+none (214.8 vs 215.6 t/s; 3838 vs 3866 -- inside noise).  It landed in **block `0012`**, not `0000`: `0012` is where
+this code's current shape lives (the walk comment, the `ss_pin` guard and the `release()` line the change deletes are
+all its).
+
+**The re-cut and the optional artifacts.**  `patches/0012-*.patch` and `rdna-boosts-all.patch` move; `optional/0100`
+and `optional/0101` are re-cut onto the new default tree (`0100` touches `ggml-backend-meta.cpp`, so its `index` lines
+and sha256 move with the tree) and `release.json` records them alone at `7c945bdb8` / `e3d0238bc` and cumulatively at
+`94a1057d4`.
+
+**Gates.**  `validate-set.sh` OK (applied tree `55ccee2a5`, file-set reconciliation **0 unexplained**, credit register
+50 handles / 103 rows / 0 debt); `check-shlib-symbols.sh` all 16 libraries resolve; the whole set builds at the tip
+(`all` profile); `gate-prefill-logits.sh` at a 3-device `-sm tensor` point **-0.000000 / 100.000 %** against a base
+recorded from the pre-change build; `gate-seqpar.sh` **PASS** (6/6 arms, GPU faults clean); `gate-host-pool.sh` **61/61** checks (its two `-sm tensor` arms `tsplit` / `tsplitnosink` read one text,
+`e8e834bc572a`); the `[SSDEPTH]` probe at 2 frames and `GGML_META_SS_VERIFY=1` clean on every arm above.
+Evidence recorded with `gate-evidence.sh` for tree `55ccee2a5`.
+
+**A gate fix came out of this: `gate-seqpar.sh`'s `N_PREDICT` is 64, not 32.**  Arm 4's oracle is "the ON text
+differs from the OFF anchor", and at 32 tokens the default Flash-Next arm's greedy continuation no longer separates
+the two chains -- the mechanism is live (arm 3a's F32-wire arm reads KLD 0.010522 against a 0.014385 same-kernel
+control) but the rounding flip lands after token 32.  Measured on the **r469** tree as well, so the vacuity is the
+arm's and not this change's (`-n 32`: ON == OFF == `200edcd422c7`; `-n 64`: ON `91ef8940d66e` != OFF `55a50dee05e0`).
+
+Record: `INVARIANTS.md` r470; `MANIFESTS.md` gate row 09 (amended); `DIAGNOSTIC.md` §51 (`ENVIRONMENT.md` §51 pointer);
+`patches/README.md` block `0012`; `CONTRIBUTORS.md` (@zhq445078388, co-author).
+
 ## 261210.010 (release `v19-8e821c729-r469`) -- PR #419: the load-time model scan lands as block `0018`, on by default, with the four metadata rules the submission itself proposed; `v19-` is the first 19-official-block release
 
 **The submission.**  `@overdoingism`'s PR #419 (v4, re-cut on r442): two scans that refuse (a) a GGUF holding data its
