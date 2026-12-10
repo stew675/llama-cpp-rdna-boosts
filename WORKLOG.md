@@ -16,6 +16,62 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.005 (r463-wip, issue #453) -- the mixed-split boundary: a real gfx1201+gfx1100 pair, three defects fixed, and the register's A/B/C/D/E rows closed
+
+Session 1 of `wip/mixed-split-boundary/` (the campaign opened at `261209.004`), on `radix` with the 7900 XTX moved
+in beside the R9700 -- the first time this fleet has had a real two-architecture pair.  Not a release: no patch
+artifact changed, `release.json` is untouched, and `scripts/validate-set.sh` is not owed.  The campaign's own record,
+with every number and the remaining work, is `wip/mixed-split-boundary/README.md` §9.
+
+**The host first.**  `radix` had no ROCm install that covered gfx1100 (all four trees were gfx120X-only), so a
+gfx1100 launch died inside rocBLAS with `Illegal seek for GPU arch : gfx1100`.  The `/opt/rocm-10.2.0-gfx1100` tree
+(same 10.2.0 release, gfx110X arch set) was merged into the canonical `/opt/rocm-10.2.0-gfx120X` **additively** --
+rocblas Tensile libraries and kernels, hipBLASLt's per-arch kernel directories, MIOpen's kernel DB, rocjitsu configs
+-- 613 files, nothing overwritten, the list in `~/rocm-10.2.0-arch-merge-manifest.txt`.  Campaign prerequisite 1 is
+therefore closed on this host; both cards now run from one tree.
+
+**Three defects, all found by instrumenting rather than by inference**, all in `step2-shapeB-fixes.diff` against the
+release tree `a5518b84`:
+
+1. **The layer split's 2x loss** (register items B and C -- one defect, not two).  `ggml_backend_cuda_buffer_type()`
+   named a device buffer type after the library's *table position*, so two per-arch libraries both called theirs
+   `ROCm0`.  Upstream's memory layer keys four `std::map<buft, ctx>` by `ggml_backend_buft_name()`, so the two bufts
+   collapsed into one entry and the **second** library's layers got the **first** device's KV/recurrent buffers --
+   weights were always placed correctly, the caches were not.  Measured `-sm layer` on a 27B: 2004 splits -> 48,
+   5.65 GiB of compute buffer -> 376 MiB, **pp2048 658.66 -> 1298.88, tg256 14.85 -> 27.93**.  Same class as issue
+   #413, which fixed the device *name* and left the buffer type.  Block `0001`.
+2. **The bracket** (register item A).  New proc address `ggml_backend_comm_rank_stream`: a rank owned by another
+   per-arch library is launched on its **own** current compute stream (re-read per call, refused while that backend is
+   capturing), so the four-driver-call event pair disappears.  Teardown census reads `0 ordered by the event pair`;
+   dense 27B `tg256 48.59 -> 49.39` against a fat 2-arch library's **49.38** -- decode parity.  Block `0016`.
+3. **Cross-library copies were host bounces.**  `ggml_backend_cuda_buffer_cpy_tensor()` declined a buffer owned by the
+   other per-arch library (`ggml_backend_buffer_is_cuda()` is a per-library function-pointer identity), so every
+   cross-library scheduler copy took base's synchronous bounce (drain + D2H + H2D) -- **480 per prefill pass**,
+   counted.  The peer's HIP ordinal is now resolved from the buffer's **public device props** (PCI bus id), the route
+   the comm layer already uses for a foreign rank, and r453's rule is intact: no foreign device table is indexed.
+   Qwen4-35B-A3B tensor prefill **3472 -> 5000**, its no-comm-domain arm **1995 -> 3578**, layer prefill
+   **4697 -> 5194**; dense unchanged.  It closes register item D's neighbourhood too: `GGML_CUDA_AR_MIXED_CE_VERIFY=1`
+   on the real gfx1100+gfx1201 pair reads `ranks-identical 0`, `elements over the bound 0/8192` -- the first
+   arithmetic oracle on a gfx1100 launch.
+
+**Correctness.**  Prefill-logit KLD **PASS** on the mixed pair (mean 0.000564, same-top-p 99.18 % against the
+butterfly -- the bf16 wire's own class), GPU journal clean.  The register's item E (a module arm could not prove it
+served anything) is closed by a per-domain teardown census the comm context prints.
+
+**One measurement trap, recorded so nobody pays for it twice.**  A `GGML_NATIVE=1` build is not a reference for a
+DL build on a host-heavy model: the difference is 1.64x on dense host work and 2.7x on a PLE model, and it invented a
+"MoE boundary gap" of 51 % that was mostly the CPU backend.  The campaign now keeps a **fat-DL control**
+(`build-fat-dl`: one 2-arch library, same DL machinery) and only that comparison is meaningful.
+
+**Left for the next session** (`README.md` §9.3): the `ce` single-exchange port -- on MoE prefill, which is
+comm-dominated, `ce` reads 7018 against the pipeline's 4817 in the *same* library, and the module is already at 5000,
+so essentially the whole remaining MoE gap is that algorithm (on dense it is 2 %, and it shrinks on a weaker link);
+`-sm layer` decode on MoE at -16.7 %, untouched by the copy fix and not yet localised; `gate-arch-variants` arm 9
+needs `-dev`/`-ts` and a SKIP on a one-card-per-arch box; and the docs/scoring rows.  Also recorded: **slavap's
+"flat fail"** is `invalid kernel file` from the module on a device whose architecture it does not carry --
+`BUILDING.md` builds the module with a hardcoded arch list (register item G), and the module must **decline** such a
+rank instead of aborting.
+
 ## 261209.004 (r463-wip, issue #453) -- a campaign for the mixed-split boundary, and three measurements that locate its cost
 
 **Opened [`wip/mixed-split-boundary/`](wip/mixed-split-boundary/README.md)**, on the maintainer's instruction that the

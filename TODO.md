@@ -980,3 +980,71 @@ compile-only `nvcc` job in CI: **a CUDA compile needs no GPU**, which is what tu
 green/red per push, and is the reason this row is WAITING on a compiler rather than PARKED.  The delivery's side of
 the bargain is held by the two rules in `INVARIANTS.md` and the scope policy in `AGENTS.md`; the review is a build,
 `scripts/validate-set.sh` and the AMD ladder, since no AMD line can change from a `#if defined(__clang__)` branch.
+
+## 461. The `ce` arm's 2-rank single-exchange form is not in the shared collective core, so a mixed split cannot use it
+
+**What.**  The delivery's fast large-tensor arm (`ce`, the default at prefill on a dense model) and the shared fused
+pipeline (`ggml/src/ggml-cuda/allreduce-hip.cu`, which is what the cross-architecture collective module carries) are
+two separate implementations.  For 2 ranks `ce` uses a **single exchange**: stage to bf16, ship the whole partial once,
+and finish with one `add_bf16_to_f32` into the output — one cross-device dependency.  The pipeline's peer-pulled path
+costs ~2 % more at dense prefill and much more where prefill is comm-dominated.
+
+**Measured on `radix` (gfx1201 + gfx1100, `-sm tensor -ts 1/1`, ub 2048).**
+
+| shape | `ce` | pipeline in the SAME library | module on the mixed pair |
+|---|---|---|---|
+| dense 27B Q5_K_M pp2048 | 2001.02 | 1954.51 (`internal`+`P2P_LARGE`) | 1954.61 |
+| Qwen4-35B-A3B Q8_0, fully resident pp2048 | 7049.93 | 4817.19 | 5000.06 |
+
+So on **dense** the gap is **2 %** and it shrinks on a weaker link (the reporter's own pre-fix pair read 2.75 % on a
+box 28 % slower).  On **MoE** it is ~30 %, because MoE prefill is comm-dominated — and the module already beats the
+same pipeline running inside one library, so essentially the whole remaining MoE gap is this algorithm.
+
+**The work.**  Move `ggml_cuda_ce_add_bf16_to_f32` and the 2-rank single-exchange stage/push/add out of
+`ggml-cuda.cu` into `allreduce-hip.cu` behind a **raw-pointer entry** (the `ggml_cuda_ar_allreduce_raw` pattern), so
+the module and the delivery call ONE implementation and cannot drift.  Then the module selects it for 2 ranks.
+
+**Grade it on the MoE shapes**, not the dense one: `-sm tensor` on a fully-resident 35B-A3B (`-ncmoe 0 -lzm off`) is
+where 30 % lives.  Also: `GGML_CUDA_AR_CE_SINGLE=0` (the two-dependency form) costs 0.84 % on dense, so the dependency
+structure is only part of it — the rest is implementation detail, and the port is what closes it.  Full context and
+the measurement protocol: `wip/mixed-split-boundary/README.md` §9.3 item 1.
+
+## 462. `-sm layer` decode on a MoE model loses 16.7 % across two per-arch libraries, and the copy fix did not move it
+
+**What.**  Qwen4-35B-A3B Q8_0, fully resident, `-sm layer`, one fat-DL library against two per-arch libraries:
+**tg128 96.56 against 80.43**.  A layer split has **no collective at all**, so this is not the comm.
+
+**What it is not.**  Not the synchronous host-bounce copy: that fix (`wip/mixed-split-boundary/README.md` §9.1 defect 3)
+moved the same arm's *prefill* from 4697.43 to 5193.54 (against one library's 5273.10) and left decode at
+80.51 -> 80.43.  So prefill is fixed and decode has an independent cause.
+
+**Where to start.**  Re-apply the campaign's host-bounce counter
+(`wip/mixed-split-boundary/step2-campaign-diagnostics.diff`) on a `-sm layer` **decode** arm; if it reads 0, the next
+instrument is a per-token cross-library copy/launch count (`GGML_SCHED_DEBUG=2` on the decode graph, whose split list is
+small enough to read by hand).  Grade against the same one-library control — note that a `GGML_NATIVE=1` build is NOT a
+valid control here (1.64x on dense host work, 2.7x on a PLE model).
+
+## 463. The collective module aborts the process when it does not carry a rank's architecture
+
+**What.**  `libggml-multi-ar.so` launches with `hipGetLastError()` checks, so a rank whose architecture has no code
+object in the module produces `invalid kernel file` and `ggml_abort()`.  Reported by `@slavap` on the real
+gfx1030 + 2 x gfx1100 set (issue #453 comment 7570267279); `GGML_CUDA_AR_MODULE=0` works, so every other part of a
+3-rank mixed split is fine.
+
+**Why it happens to a careful reader.**  `BUILDING.md`'s shape-B recipe hardcodes the module's `-DAMDGPU_TARGETS`
+(`"gfx1201;gfx1030"`) and its secondary-architecture loop instead of using the `$ARCHES` it defines — the defect
+`@kapitalmouse` reported and register item G.  A module built from that recipe carries the wrong architecture list, and
+then a launch on a real rank aborts.
+
+**Two things to fix, and the second is the important one.**
+
+1. **Docs:** `BUILDING.md` must drive the secondary loop and the module's arch list from `$ARCHES`, and must say that
+   the module's list is the **union of every architecture any rank will run on**, never the local one.  (Also in that
+   row: `arch probe: visible '%s'` prints only the first visible architecture, and nothing states that a **layer** split
+   has no comm domain.)
+2. **Robustness:** a module that lacks a rank's architecture must **decline** — `ggml_multi_ar_init` returns null, the
+   census names the missing architecture, and the domain falls back to `mixedce` — instead of aborting.  The cheapest
+   correct form is a new ABI word: the module exports the architecture list it carries (`ggml_multi_ar_arches`) and the
+   comm layer compares it with each rank's `gcnArchName` before serving anything; a trial launch per rank at init is the
+   alternative.  A per-arch library already refuses a device it does not serve — the module must have the same property,
+   and a missing code object must degrade the transport, never kill the process.

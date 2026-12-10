@@ -1,0 +1,351 @@
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 477ad32d7..67ba9406a 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -420,6 +420,20 @@ extern "C" {
+     // Context management and operations for faster communication between backends, used for tensor parallelism (meta backend)
+     typedef void * (*ggml_backend_comm_init_t)(ggml_backend_t * backends, size_t n_backends);
+ 
++    // A rank's CURRENT compute stream, for a collective served from ANOTHER per-arch variant library
++    // (issue #453 -- the mixed-architecture comm domain).  A rank this library does not own is otherwise
++    // ordered by an event pair: record on its stream, wait on ours, and the reverse on the way out.  Four
++    // driver calls per rank per collective, and at decode a pass issues ~640 collectives, so the pair is the
++    // whole per-call deficit against a library that owns every rank.
++    //
++    // The answer is a HANDLE the caller launches on, so the producing graph and the collective are ordered by
++    // stream order and cost nothing.  It is read PER CALL, never cached: a backend rotates its current stream.
++    //
++    // `nullptr` means "I cannot name it right now -- order me with events instead", and it is NEVER an error:
++    // a backend that is capturing a HIP graph must refuse, because a launch from another library would be
++    // captured into that graph.  A caller must therefore keep its event path for this answer.
++    typedef void * (*ggml_backend_comm_rank_stream_t)(ggml_backend_t backend);
++
+     // Builds the communicator for the case where each rank is a separate process, so a process
+     // owns one backend of the communicator rather than all of them.
+     //
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 53c977c81..2d96a98ca 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2941,7 +2941,63 @@ static void ggml_cuda_peer_copy_staged(
+         int dst_device, cudaStream_t dst_stream,
+         void * dst, const void * src, size_t nbytes);
+ 
++static int ggml_cuda_ordinal_of_bus_id(const char * bus_id);   // defined with the comm layer (issue #453)
++
++// The runtime ordinal of a buffer type owned by ANOTHER per-arch HIP library, or -1 when it is not one this
++// process can address.
++//
++// r453's rule is that a library's device index is a position in ITS OWN table, so this library must never read a
++// foreign `buft`'s device field (and `ggml_backend_buft_is_cuda()` keeps that discipline: it is a function-pointer
++// identity, so a foreign CUDA buffer is not "cuda" here).  What this library MAY do is ask the PUBLIC device
++// properties which PCI bus id the buffer's device sits on and resolve that to a HIP ordinal -- exactly what the
++// comm layer already does for a foreign rank (`ggml_cuda_ordinal_of_bus_id`, issue #453).  Nothing is assumed and
++// no foreign table is indexed; a buffer that does not resolve keeps base's host-bounce path.
++static int ggml_cuda_foreign_buft_ordinal(ggml_backend_buffer_type_t buft) {
++    if (buft == nullptr) {
++        return -1;
++    }
++    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
++    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++        return -1;
++    }
++    ggml_backend_dev_props props = {};
++    ggml_backend_dev_get_props(dev, &props);
++    return ggml_cuda_ordinal_of_bus_id(props.device_id);
++}
++
+ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
++    if (!ggml_backend_buffer_is_cuda(src->buffer)) {
++        // A buffer owned by ANOTHER per-arch variant library (issue #453 / wip/mixed-split-boundary S3b).  This
++        // is the cross-library scheduler copy, and it is taken once per split input per graph: a tensor split
++        // across two libraries paid ~480 of them per prefill pass on Qwen4-35B-A3B, each one base's synchronous
++        // host bounce (drain + D2H + H2D) instead of a peer copy, which measured -51 % prefill and -18 % decode
++        // on `-sm layer`.  Resolve the peer by BUS ID and copy it directly; decline (-> base's host bounce) for
++        // anything that is not a GPU this process can address.
++        ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
++        const int src_physical = ggml_cuda_foreign_buft_ordinal(ggml_backend_buffer_get_type(src->buffer));
++        if (src_physical < 0) {
++            return false;
++        }
++        ggml_cuda_async_input_drain(dst_ctx->device);
++        const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
++        if (src_physical == dst_physical) {
++            CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
++        } else {
++#ifdef GGML_CUDA_NO_PEER_COPY
++            return false;
++#else
++            if (!ggml_cuda_slab_peer_copy_ok(dst->data, ggml_nbytes(src))) {
++                ggml_cuda_peer_copy_staged(dst_ctx->device, cudaStreamPerThread,
++                                           src_physical, cudaStreamPerThread,
++                                           dst->data, src->data, ggml_nbytes(src));
++            } else {
++                CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src), cudaStreamPerThread));
++            }
++#endif
++        }
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++        return true;
++    }
+     if (ggml_backend_buffer_is_cuda(src->buffer)) {
+         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
+         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+@@ -3239,10 +3295,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+ 
+     if (!ggml_backend_cuda_buffer_type_initialized) {
+         for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
++            ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i);
++            // NAME IT AFTER THE DEVICE, never after this library's table position (issue #453 follow-up,
++            // wip/mixed-split-boundary S3).  A per-arch variant library renumbers the devices it serves from
++            // zero, so on a two-library box BOTH libraries' buffer types were named "ROCm0" -- the exact
++            // collision issue #413 fixed for the device NAME and left standing here.
++            //
++            // The name is not cosmetic: upstream's memory layer keys a `std::map<buft, ggml_context>` by
++            // `ggml_backend_buft_name()` to get a well-defined iteration order (llama-kv-cache.cpp,
++            // llama-memory-recurrent.cpp, llama-memory-hybrid-idx.cpp, llama-kv-cache-dsv4.cpp).  Two bufts
++            // with one name collapse into ONE entry, so the KV/recurrent cache tensors of the SECOND device's
++            // layers were allocated in the FIRST device's buffer.  Measured on gfx1201 + gfx1100, 27B Q5_K_M,
++            // `-sm layer`: the scheduler then planned 2004 splits with the caches hopping the library boundary
++            // at every layer, 5.65 GiB of compute buffer against 376 MiB, and 658.66/14.85 t/s against a fat
++            // library's 1319.00/29.68 -- i.e. half the rate of ONE card.  Same cause as #413, same cure: the
++            // device's own name is already unique across libraries (`GGML_CUDA_NAME + physical_id`).
++            //
++            // A plain source build is unchanged: one library serves the whole table, so `physical_id == i`
++            // and every name is exactly what it was.
+             ggml_backend_cuda_buffer_types[i] = {
+                 /* .iface    = */ ggml_backend_cuda_buffer_type_interface,
+-                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+-                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i)},
++                /* .device   = */ dev,
++                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, ggml_backend_dev_name(dev)},
+             };
+         }
+         ggml_backend_cuda_buffer_type_initialized = true;
+@@ -5882,6 +5956,18 @@ struct ggml_backend_cuda_comm_context {
+     // pays no host synchronise for a phase boundary -- only for the cross-call bracket, which does not stall.
+     std::vector<ggml_backend_event_t>  mce_be_kern;
+     std::vector<ggml_backend_event_t>  mce_be_xfer;
++    // --- S2 (issue #453 / wip/mixed-split-boundary): the rank's OWN compute stream, asked of that rank's
++    // library through its public `ggml_backend_comm_rank_stream` proc address.  Resolved ONCE (the answer is a
++    // function, not a stream) and CALLED PER COLLECTIVE, because a backend rotates its current stream.
++    // `rank_stream_proc[i]` is nullptr when that library does not export the proc -- an older per-arch library,
++    // a third-party image -- and the rank then keeps the event pair, which is what r463 shipped.
++    std::vector<ggml_backend_comm_rank_stream_t> rank_stream_proc;
++    // Counters, printed at teardown: the module's non-vacuity check, and the bracket count the S2 claim is
++    // graded on (`0 bracket(s)` on a pair whose libraries both answer).  `mar_calls` counts collectives served.
++    uint64_t mar_named_ranks   = 0;
++    uint64_t mar_bracket_ranks = 0;
++    int64_t  mar_max_ne        = 0;   // the largest collective this domain served (bytes matter: the module's
++                                      // copy-engine path is capped at GGML_CUDA_AR_COPY_MAX_BYTES, `ce`'s is not)
+     // ONE scratch context for every temporary node, reused across calls (ggml_reset): a per-call ggml_init /
+     // ggml_free is a multi-megabyte object arena per collective, and a decode pass issues 129 of them.
+     ggml_context *                     mce_scratch = nullptr;
+@@ -6305,7 +6391,25 @@ static void ggml_backend_cuda_comm_free(void * comm_ctx_v) {
+     if (comm_ctx_v == nullptr) {
+         return;
+     }
+-    delete static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
++    // The campaign register's item E: a module arm could not prove it had served anything beyond its init line.
++    // `mar_calls` was counted and never printed, so "transport=multi-ar" was the only evidence and a module that
++    // loaded and declined every collective read exactly like one that served them.  One line at teardown is the
++    // non-vacuity check for the whole ladder, and it is where S2's claim is graded: the bracket count must be 0
++    // on a pair whose libraries both answer `ggml_backend_comm_rank_stream`.
++    if (comm_ctx->mar_calls > 0 || comm_ctx->mar_failed) {
++        GGML_LOG_INFO("%s: mixed comm domain teardown: %llu collective(s) served by the collective module,"
++                      " %llu rank-launch(es) on that rank's OWN stream, %llu ordered by the event pair,"
++                      " largest %lld element(s) (%lld B f32, %lld B bf16), module %s\n", __func__,
++                      (unsigned long long) comm_ctx->mar_calls,
++                      (unsigned long long) comm_ctx->mar_named_ranks,
++                      (unsigned long long) comm_ctx->mar_bracket_ranks,
++                      (long long) comm_ctx->mar_max_ne,
++                      (long long) (comm_ctx->mar_max_ne * 4),
++                      (long long) (comm_ctx->mar_max_ne * 2),
++                      comm_ctx->mar_failed ? "fell back to the per-rank exchange" : "served every collective");
++    }
++    delete comm_ctx;
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -7152,6 +7256,7 @@ static bool ggml_backend_cuda_comm_mixed_streams_ensure(ggml_backend_cuda_comm_c
+         comm_ctx->mce_ev_xfer.assign(n, nullptr);
+         comm_ctx->mce_be_kern.assign(n, nullptr);
+         comm_ctx->mce_be_xfer.assign(n, nullptr);
++        comm_ctx->rank_stream_proc.assign(n, nullptr);
+         int prev = -1;
+         (void) cudaGetDevice(&prev);
+         for (size_t i = 0; i < n; ++i) {
+@@ -7162,6 +7267,22 @@ static bool ggml_backend_cuda_comm_mixed_streams_ensure(ggml_backend_cuda_comm_c
+                 // the public per-backend event pair: the only way to order against a stream this library does
+                 // not own (a null result leaves that rank on the host-synchronise path, which is correct)
+                 ggml_backend_dev_t dev = ggml_backend_get_device(comm_ctx->backends[i]);
++                // S2: ask THAT library whether it can name the rank's current stream.  Resolved once here and
++                // called per collective (a backend rotates its stream, and a capturing one must refuse at the
++                // time of the call).  A library that does not export the proc -- an older per-arch library, a
++                // third-party image -- answers nullptr and keeps the event pair below.
++                if (dev != nullptr) {
++                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++                    comm_ctx->rank_stream_proc[i] = reg != nullptr
++                        ? (ggml_backend_comm_rank_stream_t)
++                              ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_rank_stream")
++                        : nullptr;
++                }
++                if (comm_ctx->rank_stream_proc[i] == nullptr) {
++                    GGML_LOG_INFO("%s: rank %zu (%s) answered no stream proc -- it is ordered by the public"
++                                  " event pair, which is the pre-S2 path for that rank\n", __func__, i,
++                                  ggml_backend_dev_name(dev));
++                }
+                 comm_ctx->mce_be_kern[i] = ggml_backend_event_new(dev);
+                 comm_ctx->mce_be_xfer[i] = ggml_backend_event_new(dev);
+                 if (comm_ctx->mce_be_kern[i] == nullptr || comm_ctx->mce_be_xfer[i] == nullptr) {
+@@ -7349,6 +7470,11 @@ static bool ggml_backend_cuda_comm_allreduce_multi_ar(ggml_backend_cuda_comm_con
+     void *  ptrs  [GGML_CUDA_MAX_DEVICES] = {};
+     void *  streams[GGML_CUDA_MAX_DEVICES] = {};
+     uint8_t flags [GGML_CUDA_MAX_DEVICES] = {};
++    // Which ranks are launched on a stream that ORDERS THEM (S2).  An owned rank always is.  A FOREIGN rank is
++    // when its own library can name its current stream; otherwise it keeps the event pair, which is what r463
++    // shipped and is correct on its own.  The choice is per RANK, so a set with one cooperative library and one
++    // that refuses pays a bracket for that rank only.
++    uint8_t named [GGML_CUDA_MAX_DEVICES] = {};
+     for (size_t i = 0; i < n; ++i) {
+         ptrs[i]  = tensors[i]->data;
+         flags[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 ? 1 : 0;
+@@ -7357,8 +7483,19 @@ static bool ggml_backend_cuda_comm_allreduce_multi_ar(ggml_backend_cuda_comm_con
+             // stream here is a launch that is not ordered against that rank's producer
+             auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
+             streams[i] = (void *) cuda_ctx->stream();
++            named[i] = 1;
+         } else {
+-            streams[i] = (void *) comm_ctx->mce_stream[i];
++            // a FOREIGN rank: ask its library for its current stream (S2).  This is the whole deficit the
++            // campaign set out to close -- four driver calls per rank per collective, ~640 collectives a token
++            // at decode -- so it is asked, not assumed, and re-asked every call.
++            if (i < comm_ctx->rank_stream_proc.size() && comm_ctx->rank_stream_proc[i] != nullptr) {
++                streams[i] = comm_ctx->rank_stream_proc[i](comm_ctx->backends[i]);
++            }
++            named[i] = streams[i] != nullptr ? 1 : 0;
++            if (!named[i]) {
++                // refused (capturing) or not answered: the comm-owned stream plus the event pair
++                streams[i] = (void *) comm_ctx->mce_stream[i];
++            }
+         }
+         if (streams[i] == nullptr) {
+             return false;
+@@ -7366,9 +7503,10 @@ static bool ggml_backend_cuda_comm_allreduce_multi_ar(ggml_backend_cuda_comm_con
+     }
+ 
+     // IN: a foreign rank's producer is on a stream this library cannot enqueue to, so it is ordered through that
+-    // rank's public event -- recorded on ITS stream by its own backend, then waited here.
++    // rank's public event -- recorded on ITS stream by its own backend, then waited here.  A rank we CAN enqueue
++    // to needs none of this: our launch is simply later in its stream.
+     for (size_t i = 0; i < n; ++i) {
+-        if (ggml_backend_is_cuda(comm_ctx->backends[i])) {
++        if (named[i]) {
+             continue;
+         }
+         if (comm_ctx->mce_be_kern[i] == nullptr) {
+@@ -7391,12 +7529,44 @@ static bool ggml_backend_cuda_comm_allreduce_multi_ar(ggml_backend_cuda_comm_con
+         return false;
+     }
+     comm_ctx->mar_calls++;
+-
+-    // OUT: the same rule in reverse -- our stream records, the rank's own backend stream waits.
++    if (ne > comm_ctx->mar_max_ne) {
++        comm_ctx->mar_max_ne = ne;
++    }
+     for (size_t i = 0; i < n; ++i) {
+         if (ggml_backend_is_cuda(comm_ctx->backends[i])) {
+             continue;
+         }
++        if (named[i]) {
++            comm_ctx->mar_named_ranks++;
++        } else {
++            comm_ctx->mar_bracket_ranks++;
++        }
++    }
++    if (comm_ctx->mar_calls == 1) {
++        // The arm's proof that it ran and that the S2 path is the one it ran on.  One line, at -lv 4: a module
++        // arm could previously show nothing but its init line (the campaign register's item E).
++        size_t n_foreign = 0;
++        size_t n_named   = 0;
++        for (size_t i = 0; i < n; ++i) {
++            if (ggml_backend_is_cuda(comm_ctx->backends[i])) {
++                continue;
++            }
++            n_foreign++;
++            n_named += named[i] ? 1 : 0;
++        }
++        GGML_LOG_INFO("%s: census: call 1, %zu rank(s) x %lld element(s), %zu rank(s) owned by this library,"
++                      " %zu of %zu foreign rank(s) launched on the RANK's own stream, %zu on the comm stream"
++                      " with the event pair\n", __func__, n, (long long) ne, n - n_foreign, n_named,
++                      n_foreign, n_foreign - n_named);
++    }
++
++    // OUT: the same rule in reverse -- for a rank that kept the event pair, our stream records and that rank's
++    // own backend stream waits.  For a rank on its own stream there is nothing to do: its consumer is later in
++    // that stream.
++    for (size_t i = 0; i < n; ++i) {
++        if (named[i]) {
++            continue;
++        }
+         if (comm_ctx->mce_be_xfer[i] == nullptr ||
+             cudaEventRecord((cudaEvent_t) comm_ctx->mce_be_xfer[i]->context, (cudaStream_t) streams[i]) !=
+                 cudaSuccess) {
+@@ -16418,6 +16588,44 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_split_for_dev
+     return nullptr;
+ }
+ 
++// =============================================================================================
++// `ggml_backend_comm_rank_stream` -- a rank's OWN compute stream, resolved through that rank's library
++// (issue #453 / wip/mixed-split-boundary S2).
++//
++// WHY IT IS A PROC ADDRESS AND NOT A FIELD: a rank owned by ANOTHER per-arch variant library is a backend in a
++// library this one cannot see into, so the only thing that library can be asked is its own public ABI.  The
++// answer is a stream handle -- a process-global object once it exists -- so this library can enqueue the
++// collective on the queue the producing graph is already using, and the ordering is stream order.
++//
++// INTERNAL LINKAGE IS LOAD-BEARING (the campaign's README sec 14.2 finding (a)): the per-arch libraries export
++// the same symbol names, so this function MUST be `static`.  An externally linked one would resolve to
++// whichever library was loaded first (`ggml_backend_cuda_reg_get_proc_address` returns it from ITS table, but
++// the symbol it references is resolved through the global scope), and a foreign rank handed to the first
++// library's copy is read through a different library's device table.  Being static also means the address the
++// foreign reg returns really is that library's own copy.
++//
++// WHAT IT MAY NOT DO: call any of the exported helpers (`ggml_cuda_set_device`,
++// `ggml_cuda_get_physical_device`, ...).  Those go through the PLT and would run the FIRST library's copy, whose
++// device table turns a foreign index into the wrong physical device -- measured, `invalid resource handle`.
++// This body reads the backend context directly -- the same context every arm of this library reads -- and calls
++// nothing at all.
++static void * ggml_backend_cuda_comm_rank_stream(ggml_backend_t backend) {
++    if (backend == nullptr || backend->context == nullptr) {
++        return nullptr;
++    }
++    ggml_backend_cuda_context * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    // A CAPTURING RANK MUST REFUSE.  Its stream belongs to a HIP graph capture, and a launch issued from
++    // another library would be captured INTO that graph.  `nullptr` is the documented "order me with events"
++    // answer, never an error, so the caller falls back to the event pair it already has.
++    if (cuda_ctx->capturing) {
++        return nullptr;
++    }
++    // Read PER CALL, never cached: the backend rotates `curr_stream_no` (branch streams), and a stale stream
++    // here is a launch that is not ordered against that rank's producer.
++    cudaStream_t stream = cuda_ctx->stream();
++    return stream != nullptr ? (void *) stream : nullptr;
++}
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
+     if (strcmp(name, "ggml_backend_cuda_kv_pool_mirror_buft") == 0) {
+@@ -16471,6 +16679,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }
++    // issue #453 / S2: the rank's own compute stream, so a collective served from another per-arch library is
++    // ordered by stream order instead of by four driver calls per rank per collective.
++    if (strcmp(name, "ggml_backend_comm_rank_stream") == 0) {
++        return (void *)ggml_backend_cuda_comm_rank_stream;
++    }
+     if (strcmp(name, "ggml_backend_comm_free") == 0) {
+         return (void *)ggml_backend_cuda_comm_free;
+     }

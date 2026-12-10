@@ -228,3 +228,133 @@ patch artifact changes: `scripts/validate-set.sh`, `check-rung-file-sets.py`, `c
 * **Do not name the module inside the `libggml-hip-*` namespace** (r401: the loader opens it on every start).
 * **Do not report issue #453 as fixed on a rate this fleet measured.**  The balanced-pair number comes from `radix`
   after S2, or from the reporter.
+
+---
+
+## 9. The state at handover (2026-12-09, session 1 of the campaign)
+
+**Hardware this was measured on.**  The box is now `radix` with the RX 7900 XTX moved in beside the R9700: GPU0 =
+R9700 (gfx1201, PCIe5 x8), GPU1 = 7900 XTX (gfx1100, PCIe4 x8), GPU2 = the 9825X3D iGPU (gfx1036, not served).  The
+7900 XTX **goes back to its own box**, so every measurement that needs a real two-architecture pair has to be taken
+now; a homogeneous gate plan stays as it is.
+
+**Prerequisite 1 was a real gap and is now closed on this host.**  Every ROCm tree here was gfx120X-only, so a
+gfx1100 launch died in rocBLAS (`Cannot read …/TensileLibrary.dat: Illegal seek for GPU arch : gfx1100`).  The
+`/opt/rocm-10.2.0-gfx1100` tree (same ROCm 10.2.0 release, gfx110X arch set) was merged into the canonical
+`/opt/rocm-10.2.0-gfx120X` **additively** — `lib/rocblas/library/*gfx11*`, `lib/hipblaslt/library/gfx11*`,
+`share/miopen/db/*gfx11*`, `share/rocjitsu/configs/*gfx11*` — with the file list in
+`~/rocm-10.2.0-arch-merge-manifest.txt` (613 entries, nothing overwritten).  One tree now covers both cards, which is
+what the whole campaign needs.
+
+### 9.1 Three defects found and fixed (campaign register items A, B and C)
+
+All three are in `step2-shapeB-fixes.diff` (applies strictly to the r463 release tree `a5518b84`), and each was
+measured:
+
+| # | defect | block | effect |
+|---|---|---|---|
+| 1 | `ggml_backend_cuda_buffer_type()` names a device buffer type after the library's **table position**, so both per-arch libraries call theirs `ROCm0`; upstream's memory layer keys four `std::map<buft, ctx>` by buft **name** (`llama-kv-cache.cpp`, `llama-memory-recurrent.cpp`, `llama-memory-hybrid-idx.cpp`, `llama-kv-cache-dsv4.cpp`), so the second library's layers got the **first** device's KV/recurrent buffers | `0001` | `-sm layer`: 2004 splits → 48, compute buffer 5.65 GiB → 376 MiB, **pp2048 658.66 → 1298.88, tg256 14.85 → 27.93**.  The same class as issue #413, which fixed the *device* name and left the buffer type |
+| 2 | a foreign rank's collective was bracketed by four driver calls per rank per collective; new proc address `ggml_backend_comm_rank_stream` returns the rank's own current compute stream (re-read per call, refused while that backend is capturing) | `0016` | **0 brackets issued** (`0 ordered by the event pair` at teardown); dense 27B `tg256 48.59 → 49.39` against a fat 2-arch library's **49.38** |
+| 3 | `ggml_backend_cuda_buffer_cpy_tensor()` declined a buffer owned by the other per-arch library (`ggml_backend_buffer_is_cuda()` is a per-library function-pointer identity), so every cross-library scheduler copy took base's **synchronous host bounce** — measured **480 per prefill pass** | `0001`/`0016` (undecided) | Qwen4-35B-A3B tensor prefill **3472 → 5000**, no-comm-domain arm **1995 → 3578**, layer prefill **4697 → 5194**, dense unchanged |
+
+Defect 3 is **not** re-opening r453: nothing indexes a foreign device table and no guid is folded into another
+library's.  The peer's HIP ordinal is resolved from the buffer's **public device props** (PCI bus id →
+`ggml_cuda_ordinal_of_bus_id`), which is the same "ask, never assume" route the comm layer already uses for a foreign
+rank.  Anything that does not resolve still takes base's host bounce.
+
+### 9.2 The numbers of record (27B Q5_K_M and Qwen4-35B-A3B Q8_0, both cards, `-sm tensor -ts 1/1`)
+
+| arm | pp2048 | tg128/256 |
+|---|---|---|
+| **dense 27B, fat 2-arch library** (`build-rocm`, the target) | 2013.17 | 49.38 |
+| dense 27B, two libraries, after all three fixes | 1945.13 | **49.33** |
+| dense 27B, same algorithm inside one library (`internal`+`P2P_LARGE`) | 1954.51 | — |
+| **MoE 35B-A3B, one fat-DL library** (control) | 7018.64 | 121.59 |
+| MoE 35B-A3B, two libraries, before defect 3 | 3472.05 | 121.47 |
+| MoE 35B-A3B, two libraries, after defect 3 | **5000.06** | **121.73** |
+| MoE, one library, its own `internal` pipeline | 4817.19 | — |
+| MoE, two libraries, `-sm layer` (no collective) | 5193.54 (one lib: 5273.10) | 80.43 (one lib: 96.56) |
+
+**Decode is at parity with the fat library on both models.**  Prefill on dense is −2.9 %, and the residual is the
+`ce`-vs-pipeline algorithm choice, not the boundary.
+
+### 9.3 What is left, in priority order
+
+1. **The `ce` single-exchange port — THE HANDOVER TASK.**  On MoE, prefill is comm-dominated and the delivery's `ce`
+   arm is far ahead of the pipeline the module carries: one library reads **7018** on `ce` against **4817** on its own
+   pipeline (−31 %), while the module reads **5000** — i.e. the module already beats the same pipeline in one library,
+   and essentially the whole remaining MoE gap is the algorithm.  Port `ggml_cuda_ce_add_bf16_to_f32` and the 2-rank
+   single-exchange stage/push/add from `ggml-cuda.cu` into `allreduce-hip.cu` behind a **raw-pointer entry** (the
+   `ggml_cuda_ar_allreduce_raw` pattern), so the module and the delivery call one implementation.  On dense the same
+   gap is only **2 %** (and shrinks on a weaker link — the reporter's own pre-fix numbers were 2.75 % on a box 28 %
+   slower); on a fully-resident 35B MoE it is ~30 %.  Grade with the MoE shapes, not the dense one.
+2. **`-sm layer` decode on MoE is −16.7 %** (80.43 against 96.56) and defect 3 did **not** move it (80.51 → 80.43).
+   Layer mode has no collective at all, so this is a per-token cross-library path, not the comm.  Not yet localised;
+   start with the same host-bounce counter (`step2-campaign-diagnostics.diff`) on a `-sm layer` decode arm.
+3. **The module must DECLINE a rank whose architecture it does not carry, not abort** — see §9.6.
+4. The register's remaining rows: **F** (size-route: on this box the module *beats* the butterfly at decode, so F's
+   premise does not hold here — re-state or retire it), **G** (the doc fixes, now load-bearing, §9.6), **H** (arm 9 of
+   `gate-arch-variants` needs `-dev`/`-ts` and a SKIP on a one-card-per-arch box; arms 1/3/4 assume a local library
+   with ≥ 2 devices).
+
+### 9.4 The measurement protocol corrections this session paid for
+
+* **A fat-DL control is mandatory.**  `~/llama.cpp/build-rocm` is `GGML_NATIVE=1`; the shipped shape B is
+  `GGML_CPU_ALL_VARIANTS=ON` and loads `libggml-cpu-zen4.so`.  That difference alone is **1.64× on dense host work and
+  2.7× on a PLE model** — it produced a phantom "MoE boundary gap" that took an afternoon to disprove.  Build
+  `build-fat-dl` (`GGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_NATIVE=OFF`, `AMDGPU_TARGETS="gfx1201;gfx1100"`)
+  and compare **its** single library against the two-library view.  Its plain `libggml-hip.so` serves both cards and
+  needs no variant installation.
+* **`llama-bench`**: `-dev a/b` and `-ts 1/1` are ONE run over both devices; a comma is one run PER device.  `-fit`
+  is not an option (`-fitt`/`-fitc` are); a rejected argument prints usage and the run silently produces nothing.
+* **`llama-cli`**: `-p` is the prompt STRING (so `-p 2048` is the text "2048" — it is not a length); use `-f FILE`.
+  `-dev` there is a comma list, not a pair.
+* **Report a per-collective number, not a rate, on a mixed pair** (§5), but note that on MoE shapes the collective is
+  comm-dominated, so the *rate* is the better instrument there.
+* **A census line is worth more than a rate.**  The module's teardown census (collectives, rank-launches on the rank's
+  own stream, brackets, largest `ne`) is what proved defects 2 and 3.
+
+### 9.5 Where everything is
+
+| the thing | where |
+|---|---|
+| the campaign tree | `~/llama-split` (a `--local` clone of `~/llama.cpp` at the r463 tip `1de847b36`, tree `a5518b84`), branch **`campaign/mixed-split-boundary`** |
+| its two commits | `6aec61e76` the three fixes · `9bd1dc6b9` campaign diagnostics (**must not ship**) |
+| the diffs | `step2-shapeB-fixes.diff` (fixes, applies to `a5518b84`) and `step2-campaign-diagnostics.diff` — both verified with `git apply --check` against a pristine archive |
+| builds | `build-dl` (gfx1201 DL + executables), `build-gfx1100` (the foreign variant library), `build-multi-ar` (the module, both arches), **`build-fat-dl`** (the one-library control) |
+| the build tool | `build-shapeB.sh --build` (builds **and installs** all three; `--check` prints state; `--install` alone re-installs) |
+| the shape-A reference | `~/llama.cpp/build-rocm` — untouched and still valid |
+| the host change | `~/rocm-10.2.0-arch-merge-manifest.txt` |
+
+### 9.6 The slavap failure, and what it means for the delivery
+
+slavap's report (`GGML_CUDA_AR_MODULE=0` works, the module aborts) is **not** the transport and not the 3-rank shape —
+`mixedce` serves his three ranks across gfx1030 + 2 × gfx1100.  His log names it:
+
+```
+libggml-multi-ar error: invalid kernel file
+  current device: 0, in function ggml_cuda_ar_allreduce_raw …
+```
+
+That is the module launching a kernel on a device it has **no code object for**.  kapitalmouse and this box build the
+module for the architecture list they need; `BUILDING.md`'s shape-B recipe builds it with a **hardcoded**
+`-DAMDGPU_TARGETS="gfx1201;gfx1030"` that ignores `$ARCHES` — the documentation defect kapitalmouse reported and
+register item G.  Two things follow and both are delivery work:
+
+1. **Docs (item G):** `BUILDING.md` must drive the secondary-arch loop and the module's arch list from `$ARCHES`, and
+   must say that the module's list is the **union of every architecture any rank will run on**, not the local one.
+2. **Robustness (new, and a defect in its own right):** a module that lacks a rank's architecture must **decline at
+   init** — `ggml_multi_ar_init` returns null, the census says which architecture is missing, and the domain falls back
+   to `mixedce` — instead of aborting the process from inside `allreduce-hip.cu`.  A per-arch library can already
+   refuse a device it does not serve; the module must have the same property.  Cheapest correct form: the module
+   exports the architecture list it carries (`ggml_multi_ar_arches`, new ABI word) and the comm layer compares it with
+   each rank's `gcnArchName` before serving anything.  A trial launch per rank at init is the alternative.
+
+### 9.7 Do not repeat (added this session)
+
+* Do not compare a `GGML_NATIVE=1` build against a DL build on a host-heavy model (§9.4).
+* Do not read a `-sm tensor`/`-sm layer` difference as "the comm" before the butterfly shows it: on MoE the *placement
+  and copy* paths dominated the transport by 3× until defect 3 was fixed.
+* Do not assume `llama-cli -p N` is a prompt length, or that a `llama-bench` comma is a pair.
+* Do not ship `step2-campaign-diagnostics.diff`.
+* Do not re-derive defects 1-3, and do not "fix" defect 3 by folding a foreign guid into this library's table.
