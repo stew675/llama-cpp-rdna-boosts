@@ -59,7 +59,7 @@ optional artifacts strict on the new tree; `0100` re-cut, its producing tree `b9
 cumulative `12c0fa24`); `check-gen-docs.sh` **OK** on the release tree; `check-windows-portability.sh` **OK** (1354
 files); `check-windows-paths.sh` **OK**; `check-shlib-symbols.sh` **OK** (16 libraries); `test-backend-ops -o CONCAT`
 **253/253**; `check-credit.sh` **OK**; `check-rung-file-sets.py --old v18-8e821c729-r464` **0 unexplained, 10 new,
-0 lost**; `check-block-closure.py` **10 violations, equal to the r464 baseline** (the ratchet is unchanged).
+0 lost**; `check-block-closure.py` **10 violations, equal to the r464 baseline** (the ratchet is unchanged); `test-logits-width-probe` **byte-identical stock vs patched** at widths 1..8 on a 2300-token prompt at `-ub 512` (`width_purity=PASS`, worst maxdiff 0 -- the arm that reaches the verify band where items 3 and 4 fire); and **gate 47 `gate-optional-build.sh` PASS** on the re-cut optional tree `12c0fa24` (both artifacts strict, the `all` target built, all 16 shipped shared libraries resolve every symbol).  Evidence recorded with `gate-evidence.sh` against tree `3a907640`: `gate-gdn-folds`, `test-logits-width-probe`, `gate-optional-build`, `validate-set`, `check-gen-docs`.
 
 **The new mechanism gate, and what is still owed.**  No existing script exercised the conv + merged gate / beta
 launch (item 2) or the GDN-launch-produced norm (item 3), so the promotion adds **`scripts/gate-gdn-folds.sh` (gate
