@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.010 (r466) -- the release actions: the tag, the workflows, the fork branch, and the worker's apply
+
+**Tagged `v18-8e821c729-r466`** (delivery commit `e5aa3d33`, tag object `48a47055`, both pushed) and pushed `main`.
+The tag-triggered workflows are **green**: *Release patch set* published the assets (`patches.tar.gz`, 2 993 524 B,
+`rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`) and *Validate delivery set* passed on `main` and on the tag.
+
+**The personal fork carries the release.**  `scripts/fork-refresh.sh --build --gates --push --yes` re-cut
+`rdna-boosts` from `patches/` at base `8e821c729`, asserted tree `7532f6fa` == `release.json.tree` and tip
+**`aa43975e4d82fdf2054425f1cc729f51cceb96f8`** == `release.json.tip`, built the tree, ran `check-shlib-symbols.sh`
+(16 libraries, 8 stale sonames skipped), the coherence arm and `gate-prefill-logits.sh` (PASS), then force-pushed to
+the personal fork only.  `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same
+value.
+
+**The worker's tier-2 run applied the new set on a second machine.**  `radiance`'s clone had an untracked
+`tools/ui/` (a build artifact) so its `509d522e` run stopped on `apply-all.sh`'s clean-tree refusal, which was a
+worker-state defect and not the set: the directory was removed, and the r466 run's apply step then read
+`strict, tree 7532f6fa3f0a0d2bbd97a5ddb8e61a6665711e0e == release.json.tree` before the run was stopped to hand the
+box to the image build.
+
+**The container images are run by the maintainer by hand on `radiance`** (`scripts/build-containers.sh --push
+--prune` for the tag, then `--verify-only` for the resolve check), which also covers the r465 line: its build pushed
+at 22:22 on 261209 and its own resolve check was still owed.
+
 ## 261209.009 (r466, contributor PR #465) -- the Windows WDDM `-sm tensor` all-reduce deadlock promoted into blocks `0000`/`0002`/`0007`
 
 **The PR, and the review.**  `@zhq445078388`'s PR #465 stages a 124-line patch under
