@@ -390,9 +390,18 @@ The box is `radix`: GPU0 = R9700 (gfx1201, PCIe5 x8), GPU1 = 7900 XTX (gfx1100, 
 (not served).  The fleet (README sec 9.0): `soar` = 3 x R9700 and the ONLY host that can run a homogeneous multi-card
 anchor (2-/3-device text, gate-host-pool, the prefill-logit canonical points, the delivery builds, container work);
 `radix` = normally ONE R9700; `fingon` = normally ONE 7900 XTX (never a pair, never 2 x R9700); `halo` = gfx1151.
-So do not plan a homogeneous anchor here -- plan it on `soar`.  /opt/rocm-10.2.0-gfx120X now carries BOTH arch sets (session 1 merged the gfx110X arch data in
-additively; manifest at ~/rocm-10.2.0-arch-merge-manifest.txt).  The 7900 XTX goes back to its own box, so any
-measurement that needs a real two-architecture pair must be taken now.
+So do not plan a homogeneous anchor here -- plan it on `soar`.
+
+/opt/rocm-10.2.0-gfx120X now carries BOTH arch sets (session 1 merged the gfx110X arch data in additively;
+manifest at ~/rocm-10.2.0-arch-merge-manifest.txt).  The 7900 XTX stays in `radix` until this campaign and its
+follow-ups are complete, so the pair is available for grading the port; it returns to `fingon` afterwards, and then
+`radix` is a one-card gfx1201 box again.
+
+README sec 9.9 first if you are about to run a gate: `gate-arch-variants.sh` was re-run on the fully-fixed tree and
+its campaign arms (8 mixed-split, 10 transport ladder) PASS.  Arms 1, 3 and 4 fail because they assume a box whose
+LOCAL library serves >= 2 devices with a foreign architecture invisible -- neither holds on a one-card-per-arch box;
+arm 9 omits `-dev`/`-ts` (arm 8 passes them) and cannot be constructed here at all.  None of the four is this
+campaign's code failing, and all four are the S7 gate work.
 
 The deliverable of session 1, all measured on the pair and all in
 wip/mixed-split-boundary/step2-shapeB-fixes.diff:
