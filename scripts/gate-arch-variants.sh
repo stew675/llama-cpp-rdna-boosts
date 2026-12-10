@@ -228,6 +228,17 @@ generate() { # $1 = log file
         --seed 42 --temp 0 --no-display-prompt --single-turn > "$1" 2>&1
 }
 text_hash() { python3 "$REPO_DIR/scripts/extract-generated.py" "$1" | sha256sum | cut -c1-12; }
+# The ARCH PROBE (`libggml-hip-arch.so`, r401) belongs to the view, not to the build: it is the library the loader
+# opens to ask which architectures are visible, and WITHOUT it `ggml_backend_load_all_variants` never filters at all
+# (an empty arch list means "serve every device"), so an arm would grade a loader that took a different path from
+# the one an image takes.  It matches the variant pattern and the loader excludes it by name, so placing it is safe.
+# Its absence is also why arm 2c used to SKIP on every run (it looks for the loader's own `arch probe: visible`
+# line) and why an earlier version of this gate could not tell the filter from its absence.
+place_probe() {
+    local probe="$BUILD/bin/libggml-hip-arch.so"
+    [ -f "$probe" ] && cp -P "$probe" "$WORK/libggml-hip-arch.so"
+    return 0
+}
 place() { # $1 = local | foreign | plain   [$2 = mixed -> also place the foreign library]
     rm -f "$WORK"/libggml-hip*
     case "$1" in
@@ -236,7 +247,13 @@ place() { # $1 = local | foreign | plain   [$2 = mixed -> also place the foreign
         plain)   cp -P "$LOCAL_LIB"   "$WORK/libggml-hip.so" ;;
     esac
     [ "${2:-}" = mixed ] && cp -P "$FOREIGN_LIB" "$WORK/libggml-hip-$FOREIGN_ARCH.so"
+    place_probe
     return 0
+}
+
+# The architectures the loader's probe reported visible (empty when the view carries no probe)
+visible_arches() { # $1 = a log file
+    sed -n "s/.*arch probe: visible '\([^']*\)'.*/\1/p" "$1" | head -1
 }
 
 echo "==> arch-variant gate: local arch $LOCAL_ARCH, build $BUILD"
@@ -244,10 +261,32 @@ echo "    model $(basename "$MODEL"), ${DEVICES} expected device(s), GPU ordinal
 echo "    local lib $(basename "$LOCAL_LIB"), foreign lib $(basename "$FOREIGN_LIB") [$FOREIGN_ARCH]"
 
 # ---- arm 1: the local architecture's library alone ---------------------------------------------
+#
+# ARMS 1, 3, 4 AND 9 ALL ASSUME A BOX WITH ONE VISIBLE ARCHITECTURE, and that assumption is checked here rather than
+# left to fail as if the code were at fault (campaign README sec 9.16, register item H).  Each of them needs the LOCAL
+# library to be able to serve every device in `--devices` -- true on a two-cards-of-one-arch box, false on a
+# one-card-per-arch box, where the local library legitimately serves one device, a foreign library legitimately
+# exposes its own, and the plain-name fallback serves one too.  Read the loader's own answer (the probe's
+# `arch probe: visible '...'` line) instead of inferring it: `ONE_ARCH_BOX=1` means exactly one visible architecture
+# and it is the local one, i.e. the four arms are constructible.
 place local
 enumerate "$WORK/a1.dev"; generate "$WORK/a1.txt"
+VISIBLE_ARCHES="$(visible_arches "$WORK/a1.dev")"
+ONE_ARCH_BOX=0
+case "$VISIBLE_ARCHES" in
+    "$LOCAL_ARCH") ONE_ARCH_BOX=1 ;;
+esac
+if [ -z "$VISIBLE_ARCHES" ]; then
+    echo "  NOTE: the view carries no arch probe ($BUILD/bin/libggml-hip-arch.so) -- the loader's arch filter is inert"
+    echo "        for every arm, and arms 1/3/4/9 cannot be graded (they need to know which architectures are visible)"
+fi
 d1="$(devices "$WORK/a1.dev")"
-if [ "$d1" -ne "$DEVICES" ]; then
+if [ "$ONE_ARCH_BOX" -ne 1 ]; then
+    echo "  SKIP arm 1 match-only: this box exposes '${VISIBLE_ARCHES:-?}' -- the arm's premise (one visible"
+    echo "       architecture, the local one) does not hold; it needs a box whose local library serves $DEVICES device(s)"
+    echo "       (never PASSed unproven)"
+    H="$(text_hash "$WORK/a1.txt" 2>/dev/null || echo unknown)"
+elif [ "$d1" -ne "$DEVICES" ]; then
     fail "arm 1 (match-only): $d1 ROCm device(s), expected $DEVICES"
 else
     H="$(text_hash "$WORK/a1.txt")"
@@ -271,21 +310,40 @@ HIP_VISIBLE_DEVICES="$GPU" timeout 600 "$WORK/llama-cli" \
     -m "$MODEL" -ngl 99 -c 512 -p "hi" -n 2 --temp 0 --no-display-prompt --single-turn -lv 4 \
     > "$WORK/a2c.log" 2>&1
 if grep -q 'arch probe: visible' "$WORK/a2c.log"; then
+    # HOW MANY the loader must open is a property of the VIEW and the BOX, not the constant 1: a library is opened
+    # when the probe says its architecture is visible.  Arm 2's view carries the local library plus a foreign one, so
+    # on a one-card-per-arch box BOTH are visible and TWO open -- which is the filter working, and it read as a
+    # failure while this arm expected 1 (the same one-arch-box assumption arms 1/3/4 carried).  Count the view's
+    # libraries whose arch the probe reports instead.
+    a2c_expect=0
+    for lib in "$WORK"/libggml-hip-*.so; do
+        a2c_arch="$(basename "$lib" .so)"; a2c_arch="${a2c_arch#libggml-hip-}"
+        case "$a2c_arch" in arch) continue ;; esac
+        for v in $VISIBLE_ARCHES; do
+            [ "$v" = "$a2c_arch" ] && a2c_expect=$(( a2c_expect + 1 ))
+        done
+    done
     n_loaded="$(grep -o 'libggml-hip-[a-z0-9]*\.so' "$WORK/a2c.log" | sort -u | wc -l)"
-    if [ "${n_loaded:-0}" -eq 1 ]; then
-        echo "  PASS arm 2c census: the loader opened exactly one backend ($(grep -o 'libggml-hip-[a-z0-9]*\.so' "$WORK/a2c.log" | tail -1))"
+    if [ "${n_loaded:-0}" -eq "$a2c_expect" ]; then
+        echo "  PASS arm 2c census: the loader opened ${n_loaded} of the view's libraries, exactly the $a2c_expect whose"
+        echo "       architecture is visible ('${VISIBLE_ARCHES:-?}'): $(grep -o 'libggml-hip-[a-z0-9]*\.so' "$WORK/a2c.log" | sort -u | paste -sd' ' -)"
     else
-        fail "arm 2c census: the loader opened ${n_loaded:-?} backend libraries, expected 1 (never open what the probe did not ask for)"
+        fail "arm 2c census: the loader opened ${n_loaded:-?} backend libraries, expected $a2c_expect for the visible arch(es) '${VISIBLE_ARCHES:-?}' (never open what the probe did not ask for)"
     fi
 else
-    echo "  SKIP arm 2c census: no 'arch probe: visible' line in the -lv 4 log (see this file's header)"
+    echo "  SKIP arm 2c census: no 'arch probe: visible' line in the -lv 4 log (the view carries no probe, or the"
+    echo "       loader never reached the probe path -- see this file's header)"
 fi
 
 # ---- arm 3: the foreign library alone (NON-VACUITY) -------------------------------------------
 place foreign
 enumerate "$WORK/a3.dev"
 d3="$(devices "$WORK/a3.dev")"
-if [ "$d3" -ne 0 ]; then
+if [ "$ONE_ARCH_BOX" -ne 1 ]; then
+    echo "  SKIP arm 3 foreign-only: the foreign architecture is VISIBLE here ('${VISIBLE_ARCHES:-?}'), so that library"
+    echo "       legitimately serves its own device ($d3 exposed) -- the arm's premise is a box where it is not visible"
+    echo "       (never PASSed unproven)"
+elif [ "$d3" -ne 0 ]; then
     fail "arm 3 (foreign-only): $d3 ROCm device(s) exposed by a foreign-arch library -- the arch filter is not filtering"
 else
     echo "  PASS arm 3 foreign-only (non-vacuity): 0 ROCm device(s), as the arch filter must"
@@ -295,7 +353,11 @@ fi
 place plain
 enumerate "$WORK/a4.dev"; generate "$WORK/a4.txt"
 d4="$(devices "$WORK/a4.dev")"; h4="$(text_hash "$WORK/a4.txt")"
-if [ "$d4" -ne "$DEVICES" ]; then
+if [ "$ONE_ARCH_BOX" -ne 1 ]; then
+    echo "  SKIP arm 4 plain-name fallback: the plain library serves one architecture, so on this box it serves $d4 of"
+    echo "       $DEVICES device(s) by construction -- the arm needs a box where that library serves them all"
+    echo "       (never PASSed unproven)"
+elif [ "$d4" -ne "$DEVICES" ]; then
     fail "arm 4 (plain libggml-hip.so): $d4 ROCm device(s), expected $DEVICES -- the plain-name fallback is broken"
 elif [ "$h4" != "$H" ]; then
     fail "arm 4 (plain libggml-hip.so): text changed ($h4 != $H)"
@@ -351,6 +413,7 @@ else
     rm -f "$WORK"/libggml-hip*
     cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
     cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    place_probe
     enumerate_all "$WORK/a6.dev"
     n6="$(devices "$WORK/a6.dev")"
     names6="$(dev_names "$WORK/a6.dev")"
@@ -393,6 +456,7 @@ if [ -n "${SECOND_LIB:-}" ]; then
     rm -f "$WORK"/libggml-hip*
     cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
     cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    place_probe
     enumerate_all "$WORK/a7.all"
 fi
 place local
@@ -474,6 +538,7 @@ if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}
     rm -f "$WORK"/libggml-hip*
     cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
     cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    place_probe
     a8_devs="$a7_served,$a7_unserved"
     # the rate arm: -n 32, no -lv (a census arm is a separate run, and its INFO lines would land in this stream)
     env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
@@ -568,27 +633,34 @@ fi
 # census reads `transport=multi-ar (libggml-multi-ar.so, ABI 1)` with COMM_STREAM=1 alone).  That is the transport
 # the delivery prefers and it is correct, but it is arm 8's and arm 10's subject; an arm that claims to grade
 # mixedce's arithmetic has to name the transport it grades.
-if [ "$DEVICES" -ge 2 ]; then
+if [ "$ONE_ARCH_BOX" -ne 1 ]; then
+    echo "  SKIP arm 9 mixedce: COMM_STREAM=1 needs $DEVICES device(s) of ONE architecture, and this box exposes"
+    echo "       '${VISIBLE_ARCHES:-?}' -- one card per architecture, so no such split exists here (never PASSed unproven)"
+elif [ "$DEVICES" -ge 2 ]; then
     place local
+    # `-ts 1/1 -dev <the local arch's devices>`: the arm runs a TENSOR split, and without an explicit pair the
+    # scheduler picks devices itself -- measured on a two-library box, it picks one served device, no comm domain is
+    # created, and the arm then graded the default chain while reporting FAIL (arm 8 has always passed them).
+    a9_devs="$(dev_names "$WORK/a1.dev" | head -n "$DEVICES" | paste -sd, -)"
     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
         -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
-        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor > "$WORK/a9.txt" 2>&1
+        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" > "$WORK/a9.txt" 2>&1
     a9_rc=$?
     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 \
         "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
-        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor > "$WORK/a9.off.txt" 2>&1
+        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" > "$WORK/a9.off.txt" 2>&1
     a9_orc=$?
     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
         -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
-        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.census.txt" 2>&1
+        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" -lv 4 > "$WORK/a9.census.txt" 2>&1
     a9_crc=$?
     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 \
         "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
-        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.off.census.txt" 2>&1
+        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" -lv 4 > "$WORK/a9.off.census.txt" 2>&1
     a9_ocrc=$?
     HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE_WIRE=fp32 \
         timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
-        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -lv 4 > "$WORK/a9.fp32.txt" 2>&1
+        --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" -lv 4 > "$WORK/a9.fp32.txt" 2>&1
     a9_frc=$?
     a9_th="$(text_hash "$WORK/a9.txt" 2>/dev/null || echo unknown)"
     a9_oth="$(text_hash "$WORK/a9.off.txt" 2>/dev/null || echo unknown)"
@@ -649,6 +721,7 @@ if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}
         rm -f "$WORK"/libggml-hip*
         cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
         cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+        place_probe
         a10_run() { # $1 = log, $2.. = the run's environment
             local log="$1"; shift
             env -u HIP_VISIBLE_DEVICES "$@" timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \

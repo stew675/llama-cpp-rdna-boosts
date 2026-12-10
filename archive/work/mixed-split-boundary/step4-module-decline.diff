@@ -1,0 +1,156 @@
+diff --git a/ggml/src/ggml-cuda/allreduce-module.h b/ggml/src/ggml-cuda/allreduce-module.h
+index 099298815..68ec77736 100644
+--- a/ggml/src/ggml-cuda/allreduce-module.h
++++ b/ggml/src/ggml-cuda/allreduce-module.h
+@@ -33,6 +33,17 @@ typedef bool     (*ggml_multi_ar_allreduce_fn)(void * ar, void ** ptrs, int64_t
+ typedef uint64_t (*ggml_multi_ar_calls_fn)(const void * ar);
+ typedef void     (*ggml_multi_ar_free_fn)(void * ar);
+ 
++// The architecture list this module was COMPILED for, as a comma-separated string of the same form the per-arch
++// libraries use ("gfx1201,gfx1100"), or "" when the build carried none.  OPTIONAL, and it does not change the ABI
++// version: it answers a question about the module's BUILD, not about the shape of a call, so a caller that does
++// not ask is unaffected and an older module simply does not export it (the caller then keeps its previous
++// behaviour).  Why it exists (`TODO` #463, retired -- `WORKLOG.md` 261209.007): a module whose list does not
++// cover a rank's architecture launches
++// kernels with no code object for it, which is `invalid kernel file` and a process abort -- the transport must
++// DECLINE such a rank set at init instead, so the domain falls back to the per-rank exchange (`mixedce`) and the
++// run survives.  The list is the union of every architecture any rank will run on, never the local one.
++typedef const char * (*ggml_multi_ar_arches_fn)(void);
++
+ struct ggml_multi_ar_api {
+     void *                        lib;
+     ggml_multi_ar_abi_version_fn abi_version;
+@@ -40,4 +51,5 @@ struct ggml_multi_ar_api {
+     ggml_multi_ar_allreduce_fn   allreduce;
+     ggml_multi_ar_calls_fn       calls;
+     ggml_multi_ar_free_fn        free_fn;
++    ggml_multi_ar_arches_fn      arches;   // optional; null on a module that does not answer
+ };
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 0f8084dbf..0121cb99d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -636,6 +636,7 @@ static bool ggml_cuda_device_served(const int cc) {
+     return std::find(served.begin(), served.end(), cc) != served.end();
+ #endif
+ }
++
+ #endif // defined(GGML_USE_HIP)
+ 
+ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -7312,6 +7313,35 @@ static bool ggml_backend_cuda_comm_mixed_streams_ensure(ggml_backend_cuda_comm_c
+ static bool ggml_backend_cuda_comm_allreduce_mixed_ce(ggml_backend_cuda_comm_context * comm_ctx,
+                                                      struct ggml_tensor ** tensors);
+ 
++// Is `arch` in this comma-separated arch `list`?  Both sides of the question are device architecture NAMES
++// ("gfx1100", possibly with feature suffixes), compared by PARSED ID -- the same rule `ggml_cuda_device_served`
++// uses for a per-arch library, so "covered" means one thing in this tree.  It follows that a generic build target
++// (`gfx11-generic` parses to 0x11) does not claim to cover a concrete device, exactly as it does not for a library.
++// Used by the collective module's init check (`TODO` #463 / `WORKLOG.md` 261209.007): a module asks with the build's
++// list, the comm layer asks with each rank's `gcnArchName`.
++static bool ggml_cuda_arch_list_covers(const char * list, const char * arch) {
++    const int cc = ggml_cuda_parse_id(arch);
++    const std::string l = list;
++    size_t pos = 0;
++    while (pos < l.size()) {
++        size_t comma = l.find(',', pos);
++        if (comma == std::string::npos) {
++            comma = l.size();
++        }
++        std::string item = l.substr(pos, comma - pos);
++        const size_t first = item.find_first_not_of(" \t");
++        const size_t last  = item.find_last_not_of(" \t");
++        if (first != std::string::npos) {
++            item = item.substr(first, last - first + 1);
++            if (ggml_cuda_parse_id(item.c_str()) == cc) {
++                return true;
++            }
++        }
++        pos = comma + 1;
++    }
++    return false;
++}
++
+ // A refusal at runtime latches the run to the per-rank exchange: the module is an optimisation of ONE transport,
+ // and a collective that cannot be served must never stop the run.
+ static void ggml_backend_cuda_comm_multi_ar_latch(ggml_backend_cuda_comm_context * comm_ctx, const char * why) {
+@@ -7379,6 +7409,7 @@ static bool ggml_backend_cuda_comm_multi_ar_open(ggml_backend_cuda_comm_context
+     api.allreduce   = (ggml_multi_ar_allreduce_fn)   ggml_cuda_dynlib_sym(lib, "ggml_multi_ar_allreduce");
+     api.calls       = (ggml_multi_ar_calls_fn)       ggml_cuda_dynlib_sym(lib, "ggml_multi_ar_calls");
+     api.free_fn     = (ggml_multi_ar_free_fn)        ggml_cuda_dynlib_sym(lib, "ggml_multi_ar_free");
++    api.arches      = (ggml_multi_ar_arches_fn)      ggml_cuda_dynlib_sym(lib, "ggml_multi_ar_arches");
+     if (api.abi_version == nullptr || api.init == nullptr || api.allreduce == nullptr ||
+         api.free_fn == nullptr) {
+         GGML_LOG_INFO("%s: %s does not export the collective ABI -- the per-rank exchange serves this rank set\n",
+@@ -7396,6 +7427,45 @@ static bool ggml_backend_cuda_comm_multi_ar_open(ggml_backend_cuda_comm_context
+         return false;
+     }
+ 
++    // A MODULE MUST DECLINE A RANK WHOSE ARCHITECTURE IT DOES NOT CARRY, INSTEAD OF ABORTING ON IT (`TODO` #463,
++    // @slavap's report on issue #453: `GGML_CUDA_AR_MODULE=0` worked and the module died with
++    // `libggml-multi-ar error: invalid kernel file`).  The module holds code objects for the architectures it was
++    // built for and for nothing else, so a rank outside that list is an unavoidable abort from inside a launch --
++    // which takes the whole process with it, in a transport that has a working fallback sitting right behind it.
++    // Asking first turns a dead process into a slower split plus one line that says which architecture to add.
++    //
++    // The comparison uses the PUBLIC device properties of each rank's runtime ordinal (the same route r453 uses for
++    // a foreign rank) and the delivery's own device-serving rule (`ggml_cuda_device_served`: parsed-id equality), so
++    // "covered" means exactly what it means for a per-arch library.  A module that does not answer, or answers with
++    // an empty list, keeps the pre-#463 behaviour: a decline on MISSING information would take the transport away
++    // from a pair that works.
++    if (api.arches != nullptr) {
++        const char * carried = api.arches();
++        if (carried != nullptr && carried[0] != '\0') {
++            const char * missing = nullptr;
++            for (size_t i = 0; i < n && missing == nullptr; ++i) {
++                cudaDeviceProp prop = {};
++                if (cudaGetDeviceProperties(&prop, comm_ctx->rank_physical[i]) != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    continue;   // cannot tell: not a reason to refuse
++                }
++                // `gcnArchName` carries feature suffixes ("gfx1100:sramecc+:xnack-"); the matcher strips them, the
++                // same way the device-serving rule does.
++                if (!ggml_cuda_arch_list_covers(carried, prop.gcnArchName)) {
++                    missing = prop.gcnArchName;
++                }
++            }
++            if (missing != nullptr) {
++                GGML_LOG_WARN("%s: %s does not carry %s (it covers '%s') -- refusing it, so this rank set keeps the"
++                              " per-rank exchange.  Build the module for the UNION of every architecture any rank"
++                              " runs on (`-DAMDGPU_TARGETS`), never the local one alone\n",
++                              __func__, path.c_str(), missing, carried);
++                ggml_cuda_dynlib_close(lib);
++                return false;
++            }
++        }
++    }
++
+     int32_t ordinals[GGML_CUDA_MAX_DEVICES] = {};
+     for (size_t i = 0; i < n; ++i) {
+         ordinals[i] = (int32_t) comm_ctx->rank_physical[i];
+diff --git a/ggml/src/ggml-hip/multi-ar.cu b/ggml/src/ggml-hip/multi-ar.cu
+index e2bc200e2..5e1f3b589 100644
+--- a/ggml/src/ggml-hip/multi-ar.cu
++++ b/ggml/src/ggml-hip/multi-ar.cu
+@@ -57,6 +57,21 @@ GGML_MULTI_AR_EXPORT uint32_t ggml_multi_ar_abi_version(void) {
+     return GGML_MULTI_AR_ABI_VERSION;
+ }
+ 
++// The architecture list this module was COMPILED for (TODO #463, retired -- WORKLOG.md 261209.007).  It is the
++// build's own arch list -- the same `GGML_CUDA_DEVICE_ARCHES` a per-arch backend library carries, set by
++// ggml/src/ggml-hip/CMakeLists.txt from `AMDGPU_TARGETS` -- so the caller can compare it with each rank's `gcnArchName` BEFORE serving a collective.  A
++// module that lacks a rank's architecture has no code object for it and its launch is `invalid kernel file` +
++// `ggml_abort()`; with this answer the transport declines at init instead and the domain keeps the per-rank
++// exchange, which is a slow split rather than a dead process.  Optional symbol: a caller that does not ask, and an
++// older module that does not export it, behave exactly as before.
++GGML_MULTI_AR_EXPORT const char * ggml_multi_ar_arches(void) {
++#if defined(GGML_CUDA_DEVICE_ARCHES)
++    return GGML_CUDA_DEVICE_ARCHES;
++#else
++    return "";
++#endif
++}
++
+ // Serve `n_ranks` ranks, at the given runtime ORDINALS, on the given launch streams (null entries, or a null
+ // array, let the module use its own streams).  Returns null on failure; the caller then keeps its fallback path.
+ void * ggml_multi_ar_init(const int32_t * ordinals, void * const * streams, int32_t n_ranks);

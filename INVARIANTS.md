@@ -3897,3 +3897,81 @@ Record: `WORKLOG.md` 261209.007; `patches/README.md` blocks `0007`/`0011`/`0012`
 5. **The bisection is evidence about the DELIVERY, not about the driver.**  The 2x2 `amdhip64_7.dll` cross-swap (r114 passes on both runtimes, r462 fails on both) rules out the ROCm line and the AMD driver, and the release bisection puts the first 16k-prefill hang at r176 and the first short-prompt failure at r412.  Which delivery change moved it is not identified: the fix makes the host/queue ordering explicit instead of restoring the old one, and no Windows host exists in this repo's validation set, so the WDDM arms are the contributor's measurement and the neutrality arms are this box's.
 
 Record: `WORKLOG.md` 261209.009; `patches/README.md` blocks `0000`/`0002`/`0007` and the 261209.009 amendment; `CONTRIBUTORS.md` (PR #465); `MANIFESTS.md` release gates and the *Pick the gate for what you changed* row for an all-reduce arm.
+
+## The RCCL ring is a THREE-RANK arm: on a two-card pair it is behind the copy engine and, one device order of it, it wedges the box (`r467`, issue #453 / `TODO` #466)
+
+**The fact.**  The host-expert rule (`host experts + RCCL ready -> the ring, else the copy engine`) was chosen on
+**3 x R9700**, where a host-offloaded prefill is PCIe-saturated and the ring is far ahead: Flash-Next IQ4_NL
+`-ncmoe 20` pp2048 **809 against 604 t/s**, `-ncmoe 32` **555 against 414**, `-b/-ub 4096 -ncmoe 20` pp4096 2901
+against 2344.  It was never re-measured on a **two-card** pair, and there it is a different regime.  Measured on
+`radix` (gfx1201 + gfx1100), Qwen4-35B-A3B Q8_0 host experts (`-ncmoe 39`, `-lzm off`, the residency prior pinned,
+`LLAMA_SEQPAR=0`, one fat-DL library):
+
+| arm | pp2048 | pp8192 |
+|---|---|---|
+| the ring (the old default) | 4176.04 | 3818.54 |
+| `GGML_CUDA_ALLREDUCE=ce` | **4847.26** | **4166.89** |
+| delta | **-13.8 %** | **-8.4 %** |
+
+**And with the SECOND physical card as device 0 the ring does not come up at all**: the run stops during model load
+and **wedges both cards** -- two `hipStreamQuery`/launch attempts hang, the timeout fires, and the box needs
+`/usr/local/bin/reset-amd-gpus` before anything else can run.  Two of this session's measurement arms ended that
+way (the timeout was the wrong instrument: the arm normally finishes in under 30 s).
+
+**Rules.**
+1. A default that picks an algorithm must be re-measured on every topology it can reach.  "3 cards" and "2 cards"
+   are different regimes for the same code, and the 2-card one had the wrong answer for two releases.
+2. A default must never leave a *wedge* reachable.  A hang costs the box, a rate costs a run, so a rule that can
+   hang is fixed first and optimised second.
+3. Two ranks take the copy engine; three or more keep the ring.  `ggml_backend_cuda_comm_init_auto` does not even
+   bring RCCL up on a two-rank set (the eager `ncclCommInitAll` has side effects the hybrid comment records), and
+   `GGML_CUDA_ALLREDUCE=hybrid`/`nccl` still initialises it explicitly on any rank count.
+4. The fix is worth **+18 %** on the homogeneous host-expert arm (pp2048 4929.20 -> 5814.27) and turns a wedged
+   order into a running one (5828.16), with the mixed pair at parity in both orders.
+
+Record: `WORKLOG.md` 261210.003; `patches/README.md` block `0016` and the *261210.001 amendment*; `DIAGNOSTIC.md`
+§46.
+
+## A mixed pair's device ORDER is a performance variable, so a positional argument must be read from the printed list (`r467`, issue #453)
+
+**The fact.**  On `radix` two things are true at once, and they point in opposite directions.  (a) `--list-devices`
+on the two-library build reads **`ROCm1` (the XTX) first**, because the loader opens the variant libraries in
+file-name order and `libggml-hip-gfx1100.so` sorts before `libggml-hip-gfx1201.so`, while a one-library build lists
+`ROCm0` (the R9700) first.  Every POSITIONAL argument indexes that list -- `-ts w0/w1`, `-dev`'s order, and
+`-sm layer`'s head/tail assignment -- so `-ts 0.52/0.48` gives the first-NAMED card 16052 MiB here against 18146 MiB
+with one library.  (b) Ordering the libraries by the arch probe's device order (which makes the list ascend with the
+names) is **measurably worse**: the mixed host-expert `-sm tensor` prefill reads pp2048 **2487** in that order
+against **5783** in the file-name order, on a one-library control that reads ~5826 either way.
+
+**Rules.**
+1. Read the device NAMES, and give a positional argument its values in the order `--list-devices` prints.  Do not
+   assume position 0 is `ROCm0` on a two-library build.
+2. Do not "fix" the order to make the names ascend without measuring the host-expert arm: it is the arm that
+   collapses, and it collapses by more than half.
+3. This is recorded, not resolved.  Which card should hold the head of a `-sm layer` split is a placement question,
+   and the answer is currently "whichever the library order gives".
+
+Record: `WORKLOG.md` 261210.002; `patches/README.md` block `0001`; `BUILDING.md` (*the arch probe*).
+
+## A mixed pair's `-sm layer` decode is 12 % behind one library, and its host-expert prefill at ~50 MiB/ms of transport is where to look next (`r467`, issue #453)
+
+**The fact.**  Qwen4-35B-A3B Q8_0 fully resident, `-sm layer -ts 1/1`, both cards pinned, interleaved: the two-library
+build reads **tg128 91.8 against one library's 104.4** (-12.1 %) and pp2048 4891 against 5068 (-3.5 %), with an
+IDENTICAL partition (18146.51 / 16916.53 MiB per device), an identical graph (4154 nodes, 3 splits, 4 sched copies),
+identical compute buffers and — measured on one device at a time — identical kernels (27B tg256 28.25 both builds on
+the R9700, 38.47/38.35 on the XTX).  The gap is **not** the rebase: the r463 tree plus this campaign's fixes reads
+91.4-92.2.  It survives `GGML_SCHED_PIPELINE=0`, `GGML_CUDA_DISABLE_GRAPHS=1` and `-fa off` (the ratio stays 0.87),
+so it is not one code path.  A kernel trace shows the same kernel COUNT per device (11037 / 9071) and zero overlap
+between the two devices in either build, so the devices are strictly serialised in both.
+
+**Rules.**
+1. Do not credit a `-sm layer` number to the library boundary until the partition is compared: the device order moves
+   the head/tail assignment and can move the rate by 13 % on its own (the entry above).
+2. The instruments that did NOT find it are as useful as the ones that did: a scheduler graph dump, a per-device
+   kernel count, a switch sweep and a copy-path fix (batching `cpy_tensor_n` across libraries) all read clean, so the
+   next step is a per-kernel DURATION comparison inside the decode loop, not another end-to-end arm.
+3. Until then: a mixed pair is at parity on the TENSOR split (the shape the delivery is validated on) and quotes no
+   `-sm layer` claim beyond this measurement.
+
+Record: `WORKLOG.md` 261210.002; `archive/work/mixed-split-boundary/README.md` §9.15 (whose `-sm layer` row this
+corrects).

@@ -218,7 +218,7 @@ text — the target verifies either way — so a text hash cannot tell them apar
 |---|---|---|---|
 | `GGML_CUDA_AR_SPIN_TIMEOUT_MS` | `2000` | **diagnostic / tuning** | The internal all-reduce's **soft** spin deadline, measured with `wall_clock64()`.  A peer wait beyond it is reported once and **keeps waiting**, so the reduction still completes.  `0` disables the soft check and the hard cap with it.  A `clock64()` cycle budget can step backwards on gfx1201 while a queue is stopped, which is why this is wall-clock. |
 | `GGML_CUDA_AR_SPIN_HARD_MS` | `20000` | **kill-switch / safety** | The internal all-reduce's **hard** spin cap: a peer wait beyond it treats the peer as lost, sets the host poison flag, and the next call falls back to the meta-backend butterfly.  This is the last-resort bound that keeps an unbounded spin from making the compute queue non-removable.  `0` = never poison; a value below the soft budget is clamped up to it. |
-| `GGML_CUDA_AR_CE_SINGLE` | **on** | **kill-switch** | The copy-engine all-reduce's **one-exchange form for 2 ranks**: each rank ships its whole bf16 partial once and one kernel forms the result straight into the output.  `=0` restores the two-phase reduce-scatter + all-gather.  The rounding is the same expression on the same inputs, so the output bits do not change (a 5 GB log-prob dump is byte-identical between arms).  Applies only at `n == 2`; 3+ ranks and the `q8ce` wire take the two-phase form.  `-lv 4` prints one line when it fires. |
+| `GGML_CUDA_AR_CE_SINGLE` | **on** | **kill-switch** | The copy-engine all-reduce's **one-exchange form for 2 ranks**: each rank ships its whole bf16 partial once and one kernel forms the result straight into the output.  `=0` restores the two-phase reduce-scatter + all-gather.  The rounding is the same expression on the same inputs, so the output bits do not change (a 5 GB log-prob dump is byte-identical between arms).  Applies only at `n == 2`; 3+ ranks and the `q8ce` wire take the two-phase form.  `-lv 4` prints one line when it fires.  **Three callers since r467**: the delivery's `ce` arm, `seqpar`'s reduce-scatter and `mixedce`'s owned-rank arm all take the same selection rule (`ggml_cuda_ar_ce_single_applies`), and the collective module is a FOURTH route to the same code — a 2-rank mixed domain serves it through `ggml_multi_ar_allreduce` with its own scratch.  `=0` means the same thing everywhere: *this form does not apply, serve the call your own way*. |
 | `GGML_CUDA_AR_SMALL_BLOCKS` | `4` | kill-switch / tuning | Block count for a **small** internal all-reduce (decode/verify, `<= GGML_CUDA_AR_SMALL_BYTES`); each block signals and polls its own arrival slot, so fewer blocks shorten the call.  `8` restores the older launch; the fused stage and larger messages always keep 8. |
 | `GGML_CUDA_AR_P2P_LITE` | `1` | kill-switch | `0` keeps the full `__threadfence_system()` fences on the P2P path (A/B only). |
 | `GGML_CUDA_AR_KER_EVENTS` | `0` = off | **opt-out / diagnostic** | The chunked kernel path no longer records a `ker` event after every all-reduce (each record is a ROCm marker packet); slot reuse there is already ordered by the arrival tokens, so `acquire_slot` syncs only when the slot's last user recorded one.  `1` restores per-AR recording; pacing also forces it. |
@@ -1481,16 +1481,29 @@ A `-sm tensor` split whose devices come from more than one per-arch variant libr
 census names the one that ran.
 
 **The transport of record is the CROSS-ARCHITECTURE COLLECTIVE MODULE, `libggml-multi-ar.so`.**  It holds the
-all-reduce pipeline and nothing else, compiled for every architecture in the image (46 KB of device code per arch
-against ~350 MB for a backend library, which is why it links where a fat backend cannot: `INVARIANTS.md` r401).  It is
-**not** a backend: the comm layer opens it privately when it is about to serve a split across libraries, checks its
-ABI version word, and hands it one call per collective, which the module serves with ONE launch per rank.  A foreign
-rank is launched on a comm-owned stream and ordered through that rank's public event interface; a rank this library
-owns is launched on its own compute stream, so its cost is the fused pipeline's.  On 2 x R9700 with a 9B Q8_0 that
-reads **89.64 tg64 against the fused pipeline's 89.96** (-0.4 %) with prefill at +0.3 %.
+all-reduce pipeline, the 2-rank single-exchange form (r463's `ce` arm, r467) **and, since ABI 2, the two
+sequence-parallel slice forms** — the token-axis reduce-scatter and all-gather — compiled for every architecture in
+the image (46 KB of device code per arch against ~350 MB for a backend library, which is why it links where a fat
+backend cannot: `INVARIANTS.md` r401).  It is **not** a backend: the comm layer opens it privately when it is about
+to serve a split across libraries, checks its ABI version word, and hands it one call per collective, which the
+module serves with ONE launch per rank.  A foreign rank is launched on a comm-owned stream and ordered through that
+rank's public event interface; a rank this library owns is launched on its own compute stream, so its cost is the
+fused pipeline's.  On 2 x R9700 with a 9B Q8_0 that reads **89.64 tg64 against the fused pipeline's 89.96**
+(-0.4 %) with prefill at +0.3 %; on the mixed pair the four collectives that matter read at parity with one library
+(`patches/README.md` -> *261210.001 amendment*).
+
+**ABI 2 and the arch answer are two different questions.**  The **version word** is the shape of a call: a module
+that speaks 2 must serve all three collectives, because a partially-served module would silently leave a mixed
+domain on its fallback.  The **architecture list** (`ggml_multi_ar_arches`) is the module's BUILD, and it is an
+**optional** symbol: a module that does not answer, or answers empty, keeps the pre-r467 behaviour, because a
+decline on MISSING information would take the transport away from a pair that works.  When it does answer, the comm
+layer compares it with every rank's `gcnArchName` from the public device props — the delivery's own parsed-id
+rule — **before** it serves anything, so a wrong-arch module is one WARN plus `mixedce` instead of
+`invalid kernel file` followed by `ggml_abort()` (issue #453).
 
 **The per-rank exchange, `mixedce`, is the FALLBACK**: it serves a build without the module, a third-party image, a
-module whose ABI does not match, and any collective the module declines.  It is correct on its own, and a mixed set
+module whose ABI does not match, a module that does not carry a rank's architecture, and any collective the module
+declines.  It is correct on its own, and a mixed set
 without the module runs exactly as it did before the module existed.  A `-sm tensor` split whose devices come from
 more than one per-arch variant library is served by ONE library's comm layer (issue #453).  A rank another library owns is resolved through the public device properties (PCI bus id to
 runtime ordinal), and every per-rank step then runs through **that rank's own public backend API** -- a one-node graph
@@ -1515,7 +1528,7 @@ is not, and for every remaining call after a module decline.
 **What the lines say.**
 
 * Init, a mixed set served by `mixedce` (one line per comm domain, so two for a model with two of them).  The
-  module's line has the same shape and says `transport=multi-ar (libggml-multi-ar.so, ABI 1)`; on Windows the file
+  module's line has the same shape and says `transport=multi-ar (libggml-multi-ar.so, ABI 2)`; on Windows the file
   name in that line is `ggml-multi-ar.dll`:
 
   ```
@@ -1561,6 +1574,18 @@ library to hand large sizes to — host-bounced prefill measured -22 % — and a
 backing pool's free must not be a device synchronise (-39 % prefill without the cache).  `GGML_CUDA_AR_P2P_LARGE=0`
 overrides the peer-pulled choice in both directions and the census reports what ran.
 
+**The teardown, and what makes a mixed arm non-vacuous.**  At comm teardown the domain prints one census line:
+`mixed comm domain teardown: N collective(s) served by the collective module (S of them the sequence-parallel
+reduce-scatter/all-gather), L rank-launch(es) on that rank's OWN stream, E ordered by the event pair, ...`.  `S` and
+`L` are the two facts a text hash cannot see: `E == 0` on a build with `ggml_backend_comm_rank_stream` (the bracket
+is gone), and `S > 0` once the module serves the slice forms.  The sequence-parallel side has its own census, which
+is the **non-vacuity arm of the whole serve**: `sequence parallelism executed so far: reduce-scatter N by the comm
+backend (copy engine), 0 as all-reduce + slice, 0 as fallback all-reduce + slice; token all_gather N by the comm
+backend (copy engine), 0 as generic copies`.  With `GGML_CUDA_AR_MODULE=0` or `LLAMA_SEQPAR=0` the same line must
+read `0 by the comm backend` with both fallbacks non-zero — two arms that both read "served" are the same arm, and
+two that both read 0 are a live fallback that no rate can distinguish from a working one.
+
+
 **The declines, each said once, each latched for the process.**  Neither transport oscillates: a module refusal frees
 its handle and latches the domain to `mixedce`, and a `mixedce` failure latches it to the butterfly for that call and
 every later one.
@@ -1573,6 +1598,12 @@ every later one.
 * `PATH speaks collective ABI A, this build speaks B -- refusing it and keeping the per-rank exchange` -- a module
   from another release.  The two sides exchange device pointers and stream handles, so a mismatch is refused rather
   than guessed at;
+* `PATH does not carry ARCH (it covers 'LIST') -- refusing it, so this rank set keeps the per-rank exchange.  Build
+  the module for the UNION of every architecture any rank runs on (-DAMDGPU_TARGETS), never the local one alone` --
+  the module answered `ggml_multi_ar_arches` and one rank's `gcnArchName` is not in it, i.e. the module has no code
+  object for that card and its launch would be `invalid kernel file` + `ggml_abort()`.  This is the line that turns
+  issue #453's crash into a slower split, and it is what an image's module must never trigger:
+  `CONTAINERS.md` fails the image build on a missing architecture instead;
 
 * `mixedce declined at peer exchange -- the generic per-device all-reduce serves this call and every later one
   (latched; the arm never oscillates between transports)` -- a peer copy the driver refused, a failed graph

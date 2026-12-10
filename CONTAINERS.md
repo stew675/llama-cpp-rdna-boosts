@@ -162,6 +162,19 @@ What that means for a user:
   it does not move the ~2 GiB link ceiling above.  The image build compiles it in its own `build-multi-ar` directory
   and fails the build if the module is missing (`FATAL: no libggml-multi-ar.so`), because a silently absent module
   turns every mixed run into the slower fallback.
+* **The module must cover EVERY architecture in the image, and the build now proves it.**  The module's code objects
+  are one per architecture in `ROCM_DOCKER_ARCH`, so a module that carries fewer than the image serves cannot serve a
+  split that reaches one of the others: the launch fails with `invalid kernel file` and the process aborts.  The
+  **r463 image shipped exactly that** -- `libggml-multi-ar.so` carrying `gfx1030` only (issue #453 comment
+  7571464162, found by reading the arch list out of the published image) -- because the FIRST architecture's build
+  directory builds every target, module included, and a later generic `.so` copy into `/app/lib` replaced the
+  eleven-arch module with that one-architecture file.  The copy now excludes `libggml-multi-ar*`, and a **guard RUN**
+  at the end of the build stage reads the module's real arch list with `llvm-objdump --offloading` and **fails the
+  build** if any architecture of `ROCM_DOCKER_ARCH` is missing (it reads the FINAL `/app/lib` file, so any future
+  copy that lands after the module's own build is caught).  Read the same number out of any image with
+  `podman run --rm --entrypoint llvm-objdump IMAGE --offloading /app/lib/libggml-multi-ar.so | grep -oE -- '--gfx[0-9a-z]+'`;
+  `scripts/build-containers.sh --verify-only` cannot see this (it asks the registry, not the image), which is why the
+  check lives in the build.
 
 **Why the APU and RDNA2 rows are in the list.**  A device with no code object in the image is a device the
 image cannot serve -- issue #158 was RDNA2, and issue #404 was a Phoenix `gfx1102` iGPU used for a multimodal

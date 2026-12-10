@@ -155,6 +155,77 @@ and `validate-set.sh`'s per-rung conflict-marker scan is the instrument that sho
 ---
 
 
+### 261210.001 amendment: the mixed-split boundary promoted (issue #453, `archive/work/mixed-split-boundary/`), blocks `0001`, `0016`
+
+Eight changes that only a box with **two architectures in two per-arch libraries** -- or, for the last one, a
+host-expert MoE on a two-card pair -- can see, cut into the two layers that own them.  The mapping is the restructure's own rule (`archive/work/patch-restructure/LAYER-MAP.md` §1: R1 code
+closure, R2 the seam rule with the call line arriving in the owner's block), not a naming taste: `0001` carries what
+identifies a library (its buffer type, its arch probe, its loader order), and `0016` carries everything whose premise
+is *another library's* buffer or another library's rank.
+
+| change | block | what it fixed, measured on `radix` (gfx1201 + gfx1100, `-ts 1/1` unless said) |
+|---|---|---|
+| a device buffer type is named after the DEVICE | `0001` | two libraries both named theirs `ROCm0`, and upstream keys its K/V memory maps by buft name: `-sm layer` 2004 splits -> 48, 5.65 GiB -> 376 MiB of compute buffer, pp2048 658.66 -> 1298.88, tg256 14.85 -> 27.93 |
+| the arch-probe line names every visible architecture, on stderr | `0001` | the line printed `arches.front()` and was compiled out of every Release build (`!silent`), so "which architecture's kernels am I running" was unanswerable from a user's log |
+| `ggml_backend_comm_rank_stream`: a foreign rank's OWN compute stream | `0016` | a collective served from another library was ordered by an event pair per call: **0 brackets** now, and a 27B Q5_K_M pair reads tg256 48.59 -> 49.39 against a fat library's 49.38 |
+| `ggml_backend_cuda_buffer_cpy_tensor` accepts ANOTHER library's buffer | `0016` | it was declined by a per-library function-pointer identity, so every cross-library scheduler copy took base's synchronous host bounce (drain + D2H + H2D) — 480 per prefill pass: MoE tensor prefill 3472 -> 5000 (one library 7018), `-sm layer` prefill 4697 -> 5194 |
+| the `ce` 2-rank single-exchange form moves into the shared collective core | `0016` | the module could not use the delivery's fast arm, so a mixed all-reduce ran the peer-pulled pipeline: dense 27B pp2048 1934.82 -> 2002.38 (one library 2011.82), MoE pp8192 4709.59 -> 5137.36 (5164.39) |
+| the module DECLINES a rank it has no code object for | `0016` | `invalid kernel file` + `ggml_abort()` (issue #453's report) became a WARN naming the architecture and the list it carries, `transport=mixedce`, exit 0 |
+| the module serves the sequence-parallel SLICE forms (ABI **2**) | `0016` | seqpar fell back to "all-reduce + local slice" and per-pair copies: one library 7041.56 t/s at pp2048 against a mixed pair 5064.42 (**-28 %**), and seqpar COST 16 % where it GAINS 17 % inside one library — **6505..6518 against 6500..6536** with the serve |
+| the RCCL ring becomes a **3+-rank** arm for host-resident experts | `0016` | on a 2-card pair the ring is **-13.8 % / -8.4 %** behind the copy engine (pp2048 4176 vs 4847, pp8192 3818 vs 4167), and with the SECOND physical card as device 0 it does not come up at all: the run stops at model load and **wedges both cards** (`reset-amd-gpus` needed).  Two ranks now take the copy engine -- host-expert pp2048 4929 -> **5814**, +18 % -- the ring keeps the 3-device shape it was chosen on, and `GGML_CUDA_ALLREDUCE=hybrid`/`nccl` still asks for it explicitly |
+
+**Why the copy fix is in `0016` and not `0001`.**  Its whole premise is *another library's* buffer, which is the
+multi-library boundary `0016` owns, and its hunk calls `ggml_cuda_ordinal_of_bus_id`, which is defined **with the comm
+layer**.  Landing it in `0001` would break R1 and buy a `patches/BLOCK-CLOSURE-ALLOW.tsv` row for a misplaced hunk;
+`check-block-closure.py` reads **10**, unchanged from r466.
+
+**The parity table of record (r467, both cards in their tuned DPM state, interleaved, mixed against one fat-DL
+library).**  A ratio is the measurement; an absolute rate is not comparable across sessions (`INVARIANTS.md` r464).
+MoE = Qwen4-35B-A3B Q8_0 fully resident (`-ncmoe 0 -lzm off`), dense = Qwen3.8-27B Q5_K_M.
+
+| MoE 35B-A3B Q8_0 resident, `-sm tensor` pp2048, **seqpar on** | 7036.41 | 7063.45 | **-0.38 %** |
+| the same, seqpar off (`LLAMA_SEQPAR=0`) | 5983.16 | 5994.49 | **-0.19 %** |
+| the same, pp8192, seqpar on | 5933.41 | 5966.04 | **-0.55 %** |
+| the same, pp8192, seqpar off | 5139.05 | 5163.57 | **-0.47 %** |
+| the same, `tg128` (decode) | 123.42 | 123.28 | **+0.11 %** |
+| the same, `-sm layer` pp2048 | 5087.22 | 5306.65 | **-4.14 %** |
+| the same, `-sm layer` `tg128` | 87.88 | 96.09 | **-8.54 %** |
+| the same, **host experts** (`-ncmoe 39`, seqpar off) pp2048 | 5817.47 | 5827.67 | **-0.18 %** |
+| the same, host experts, pp8192 | 5196.08 | 5015.94 | **+3.59 %** |
+| dense 27B Q5_K_M, pp2048 | 1989.72 | 1999.55 | **-0.49 %** |
+| dense 27B Q5_K_M, `tg256` | 49.04 | 48.98 | **+0.12 %** |
+
+Every tensor-split row and the dense pair are inside the run-to-run band, the host-expert rows are at parity or
+ahead (they gain from the ring no longer being selected on two ranks, `261210.003`), and **the two `-sm layer` rows
+are this release's correction to the campaign's §9.15 claim**: that gap is real and is 4-12 % depending on the run,
+not 1.4 % — it reproduces on the r463 tree with the same fixes, survives every switch that was tried, and does not
+move when the partition is forced identical (`INVARIANTS.md` r467, `WORKLOG.md` 261210.002).
+
+**Gates.**  `scripts/gate-arch-variants.sh` (arms 2/6/7/8/10 PASS, 1/3/4/5/9 SKIP with their premise named, 0 FAIL), `scripts/gate-module-decline.sh` (GOOD/DEGRADED/RESTORE,
+1534 collectives served, the degraded module refused by name and the run completing), `gate-module-bytes.sh` (the
+module's own ABI on the pair: 1 048 576 elements of the single-exchange form and 65 536 of the pipeline form, ranks
+byte-identical, every element an exact documented rounding, `module: ABI 2, arches 'gfx1201,gfx1100'`),
+`scripts/gate-prefill-logits.sh` on the mixed `-sm tensor` point (mean KLD **0.000556**, same-top-p **99.039 %**,
+against a base recorded with `GGML_CUDA_AR_MIXED_CE=0` — i.e. the module's wire against the fallback, so "the wire
+changed nothing" is measured and not asserted), `scripts/check-gpu-faults.sh` clean, `scripts/check-shlib-symbols.sh`
+33/33 on the `all` build, `validate-set.sh` green (tree `0cba82e51`), `check-rung-file-sets.py` **0 unexplained** (both
+touched rungs and the whole set), `check-credit.sh` clean.
+
+**Credit** (`CONTRIBUTORS.md`).  @slavap reported issue #453: the module's `invalid kernel file` +
+`ggml_abort()` on a rank set that includes an architecture the module was not built for, and the arch list read
+out of the published r463 image that localised the image defect to the generic `.so` copy.  The module's arch
+answer and its init-time decline (block `0016`) carry `Reported-by: slavap`.  @kapitalmouse reported, on their
+own 7900 XTX + 9070 XT mixed pair, that `BUILDING.md`'s shape-B recipe hardcodes the module's architecture list
+instead of taking the reader's cards -- the documentation defect behind the same class, and the reason every
+list in that file now comes from one `ARCHES` line -- and their mixed-pair reports (issue #453, and issue #363's
+mixed RDNA3+RDNA4 server before it) are the second configuration these changes are judged against.  seqpar is
+@briansp2020's (block `0010`) and is already credited there.
+
+**What is NOT constructible here, and is named rather than skipped silently.**  A 3+-rank mixed set (needs a third
+served device) and the homogeneous `GGML_CUDA_AR_MODULE=force` arm (two devices of ONE architecture) both need
+`soar`, and the maintainer ruled the second one is not run.  The 7900 XTX leaves `radix` after this campaign, so the
+mixed numbers recorded here are the ones this fleet will have.
+
 ### 261209.009 amendment: the Windows WDDM `-sm tensor` all-reduce deadlock (contributor PR #465, @zhq445078388), blocks `0000`, `0002`, `0007`
 
 **The defect.**  On Windows WDDM a 2-device `-sm tensor` run deadlocked in the internal spin-wait all-reduce on
@@ -430,6 +501,25 @@ MMVQ fold *site* itself lives in block `0007`, which is why that block also carr
 **Notes** this is where 15 r382 blocks used to contend on one file; a family's *seam* line (the dispatcher's
 `#include` and call) arrives with the family's own block, so this block carries only the engine's own code.
 `GGML_CUDA_ALLREDUCE=nccl` is **not** a bit-identical reference under `-sm tensor` (`INVARIANTS.md`).
+
+**r467 (issue #453, `archive/work/mixed-split-boundary/`): three of this layer's own identity rules, all of them invisible
+until two per-arch libraries meet on one box.**  (a) A device buffer type is named after the **DEVICE**, not after
+this library's table position (`ggml_backend_cuda_buffer_type()`): two per-arch libraries both called theirs
+`ROCm0`, and upstream's memory layer keys four `std::map<buft, ggml_context>` by `ggml_backend_buft_name()`, so the
+KV/recurrent caches of the second library's layers landed in the first device's buffer — `-sm layer` planned **2004
+splits** (against 48), 5.65 GiB of compute buffer (376 MiB), and read 658.66 / 14.85 t/s against a fat library's
+1319.00 / 29.68.  Same class as issue #413, which fixed the device NAME and left the buffer type; a plain source
+build is unchanged (`physical_id == i`, so every name is exactly what it was).  (b) The loader's arch-probe line names **every** visible architecture and goes to `stderr` unconditionally: it
+printed `arches.front()` and was behind `!silent`, and `silent` is true whenever `NDEBUG` is defined, so the one
+line that answers "which architecture's kernels is this process running" never reached a Release log
+(`gate-arch-variants.sh` arm 2c grades it).  **A third candidate for this layer was measured and NOT shipped**:
+ordering the variant libraries by the arch probe's device order, which would make the device list ascend with the
+names.  The inconsistency is real (`--list-devices` reads `ROCm1, ROCm0` where a one-library build reads
+`ROCm0, ROCm1`, so a positional `-ts` weight selects the other card), but on this fleet that order is the one the
+host-expert `-sm tensor` prefill collapses on: mixed host experts pp2048 **5783** with the file-name order against
+**2487** with the probe order, on a one-library control that reads ~5826 either way.  The delivery has no
+measurement behind the probe order, so the order stays as it was and the inconsistency is a recorded fact
+(`INVARIANTS.md` r467): a future order change owes that arm first.
 
 **r401: the backend is built once PER ARCHITECTURE, and this block carries the four pieces that make it
 work.**  A fat multi-arch HIP library cannot link past ~2 GiB (x86-64 has no 64-bit TLS relocation, so `.got`
@@ -1888,6 +1978,41 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 **Notes** two co-batched requests are not reproducible across server runs, so the KV-full-stop arms carry **no text
 oracle on purpose** — do not "fix" that by adding a cross-run comparison (`INVARIANTS.md` r377).  A parked slot's
 cache and its indexer cache move together.
+
+**r467 (issue #453, `archive/work/mixed-split-boundary/`): the mixed-architecture comm domain grows up — five changes, and
+one of them is an ABI.**  This block owns the comm layer, the collective module's ABI and the mixed transports, so
+everything whose premise is *another library's* buffer or another library's rank lands here (`patches/README.md` ->
+*261210.001 amendment* for the mapping argument and the measurements).
+
+* **`ggml_backend_comm_rank_stream`** (an optional proc address): a collective that serves a rank another library
+owns is launched on **that rank's own compute stream**, read per call and refused while that backend is capturing,
+instead of being ordered by an event pair on every call.  `v`-census: `0 ordered by the event pair`.
+* **The cross-library copy** (`ggml_backend_cuda_buffer_cpy_tensor`): a tensor whose buffer belongs to another
+per-arch library is resolved to a runtime ordinal **by PCI bus id through the public device props** (`r453`'s rule —
+no foreign device table is indexed) and copied peer-to-peer; a source that does not resolve keeps base's host bounce.
+* **The `ce` 2-rank single-exchange form** moved out of `ggml-cuda.cu` into `allreduce-hip.cu` behind
+`ggml_cuda_ar_ce_single_raw` — the file the module compiles — so the delivery's fast arm and the module are ONE
+implementation with two callers.  The selection rule (`ggml_cuda_ar_ce_single_applies`, `GGML_CUDA_AR_CE_SINGLE`) is
+shared, so `=0` means the same thing to both: *this form does not apply, serve the call your own way*.
+* **The module declines a rank it carries no code object for**: `ggml_multi_ar_arches` is an **optional** symbol
+answering the module's BUILD, compared with every rank's `gcnArchName` before anything is served, so a wrong-arch
+module is a WARN plus `mixedce` instead of `invalid kernel file` + `ggml_abort()`.  A module that does not answer
+keeps the previous behaviour (a decline on missing information would take the transport away from a pair that works).
+* **ABI 2: the two sequence-parallel SLICE forms.**  `ggml_cuda_ar_ce_reduce_scatter_raw` /
+`ggml_cuda_ar_ce_all_gather_raw` joined the all-reduce in `allreduce-hip.cu`; the delivery's comm entries became
+thin wrappers (same scratch, same budget, same decline rules) and the module exports
+`ggml_multi_ar_reduce_scatter` / `ggml_multi_ar_all_gather` over its own scratch and streams, routed with the
+**same** per-rank stream/event brackets the all-reduce uses (`ggml_cuda_mar_launch`, so three collectives share one
+ordering argument).  The all-gather's receive area is a region of its own with its own event pair, because the
+three forms interleave in any order in one graph; the module grows it to `min(want, 24 MiB)` per rank and streams
+anything larger through it in rounds.  A consumer who mixes a new module with an older backend library (or the
+reverse) gets `mixedce` and the fallback census, never a crash — an image carries both from one build.
+
+The census is the gate: `reduce-scatter 78 by the comm backend (copy engine), 0 as all-reduce + slice, 0 as fallback
+all-reduce + slice; token all_gather 80 by the comm backend (copy engine), 0 as generic copies`, and the teardown
+counts the slice calls (`558 collective(s) served by the collective module (158 of them the sequence-parallel
+reduce-scatter/all-gather)`).  `GGML_CUDA_AR_MODULE=0` reads `0 ... 78 as all-reduce + slice` and `0 ... 80 as generic
+copies`, which is the non-vacuity arm.  `DIAGNOSTIC.md` §46.
 
 **r424 (GitHub issue #430, `@vineetskumar`): the Meta backend's view slot is a context IDENTITY, bound at every
 build/reserve/resolve path.**  This block owns the `ggml_backend_meta_set_view_slot` call in `sched_alt_select()`, and it derived the slot

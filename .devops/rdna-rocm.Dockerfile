@@ -300,8 +300,36 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
 
 # Everything else is arch-independent; the plain libggml-hip.so is NOT shipped (only per-arch variants), so a
 # device whose arch is not in the image has no HIP backend instead of an abort at its first kernel launch.
+#
+# `libggml-multi-ar*` is excluded for the same class of reason, and it is the defect r463 actually shipped: the
+# FIRST architecture's build directory is a FULL build, so it contains its own one-architecture module, and a generic
+# copy over /app/lib replaced the eleven-architecture module with that file.  A module carries no backend code and no
+# registry entry, so nothing here wants its copy -- only the one built for the whole list, above.
 RUN mkdir -p /app/lib \
-    && find build -name "*.so*" ! -name "libggml-hip*" -exec cp -P {} /app/lib \;
+    && find build -name "*.so*" ! -name "libggml-hip*" ! -name "libggml-multi-ar*" -exec cp -P {} /app/lib \;
+
+# THE MODULE MUST COVER EVERY ARCHITECTURE THE IMAGE SERVES -- proved on the FINAL file, whatever order the copies
+# above ran in.  The r463 image shipped `gfx1030` only (issue #453 comment 7571464162, read out of the published
+# image with exactly the command below), and a module with no code object for a rank's architecture does not fail
+# politely: its first collective on that rank is `invalid kernel file` followed by `ggml_abort()`.  The delivery
+# declines such a module at init now, which is a slower split rather than a dead process -- but an image must never
+# ship one, and no registry query can see it (`scripts/build-containers.sh --verify-only` asks the registry).
+RUN set -eu; \
+    mod=/app/lib/libggml-multi-ar.so; \
+    [ -f "$mod" ] || { echo "FATAL: no $mod in the image -- every mixed-architecture split would take the slower fallback" >&2; exit 1; }; \
+    OBJDUMP="$(command -v llvm-objdump || true)"; \
+    [ -n "$OBJDUMP" ] || OBJDUMP="$(command -v llvm-objdump-18 || true)"; \
+    [ -n "$OBJDUMP" ] || OBJDUMP=/opt/rocm/llvm/bin/llvm-objdump; \
+    have="$("$OBJDUMP" --offloading "$mod" | grep -oE -- 'gfx[0-9a-z]+' | sort -u | tr '\n' ' ')"; \
+    missing=""; \
+    for a in $(echo "$ROCM_DOCKER_ARCH" | tr ';' ' '); do \
+        case " $have " in *" $a "*) ;; *) missing="$missing $a" ;; esac; \
+    done; \
+    if [ -n "$missing" ]; then \
+        echo "FATAL: $mod does not carry$missing (it carries: ${have:-nothing}) -- the image serves $ROCM_DOCKER_ARCH, and a rank whose architecture is missing aborts on its first collective.  It must be built for the UNION (the module RUN above takes \$ROCM_DOCKER_ARCH), and no later copy may overwrite it." >&2; \
+        exit 1; \
+    fi; \
+    echo "  libggml-multi-ar.so covers every image architecture: $have"
 
 RUN mkdir -p /app/full \
     && cp build/bin/* /app/full \
