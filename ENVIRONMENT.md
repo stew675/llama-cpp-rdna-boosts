@@ -1191,12 +1191,20 @@ are default-on and change no token, so their six variables are kill switches, a 
 catalogue, the defaults and the measurements are
 [`DIAGNOSTIC.md` §49](DIAGNOSTIC.md#49-the-qwen4-35b-a3b-gdn-decode--verify-folds-the-conv--merged-gate--beta-in-one-launch-the-output-norm-from-the-gdn-launch-the-verify-width-z-stride-and-the-row-split-concat-ggml_cuda_gdn_conv_norm_hold-ggml_cuda_fuse_gdn_conv_gate_beta-ggml_cuda_fuse_gdn_ng-ggml_cuda_gdn_ng_log-ggml_cuda_gdn_norm_gate_zstride-ggml_cuda_concat_split--blocks-0007--0011--0012-r465).
 
-## 50. (pointer) the load-time model scan — a kill switch, not an end-user variable
+## 50. The load-time model scan — the two opt-ins and the trust pin (block `0018`, r469; opt-in since r472)
 
-The GGUF/template scan of block `0018` is **on by default** and changes no token, so its only variable
-(`LLAMA_ARG_MODEL_SCAN=0`, the same as `--no-model-scan`) is a kill switch: the catalogue, the rules, the census and
-the measurements are in [`DIAGNOSTIC.md` §50](DIAGNOSTIC.md).
-A user who trusts a file the scan refuses sets it; nobody needs to set it to get the scan.
+**Not needed to run the delivery**: both scans change no token and are **off by default** (they were default-on from
+r469 to r470, and a heuristic that could refuse a production template made that wrong -- issue #468).  Turn on the half
+you want; a consumer who sets nothing is where r463 was.
+
+| variable | default | what it does |
+|---|---|---|
+| `LLAMA_ARG_MODEL_SCAN` / `--model-scan`, `--no-model-scan` | off | scan the **model files** (the model, every split, an mmproj, caller-given metadata) for data a GGUF loader never reads -- an appended payload, non-zero padding, encoded metadata -- and refuse one that has it.  Does **not** scan a chat template (that is the next row). |
+| `LLAMA_ARG_CHAT_TEMPLATE_SCAN` / `--chat-template-scan`, `--no-chat-template-scan` | off | scan the **chat template** (the model's, or `--chat-template` / `--chat-template-file`) for commands and hidden instructions.  A model-supplied template is refused on any finding; a template YOU supply only on an unambiguous one (a command, a download, a decoder, a script URL, an encoded blob, a sandbox escape) and is merely warned about the heuristic half (text that depends on the words of a message), because agentic templates add retry hints on purpose. |
+| `LLAMA_ARG_CHAT_TEMPLATE_TRUST` / `--chat-template-trust SHA256[,...]` | unset | skip the template scan for a template whose exact bytes you have reviewed.  The census at `-lv 4` prints the sha256, and for `--chat-template-file` it is the sha of the file's bytes, so `sha256sum` reproduces it.  Repeatable or comma-separated, case-insensitive hex, a `sha256:` prefix is accepted. |
+
+The rules, the census lines, what a refusal says, what is **not** scanned and the measurements are
+[`DIAGNOSTIC.md` §50](DIAGNOSTIC.md); the gate is `scripts/gate-model-scan.sh` (gate 64).
 
 ## 51. (pointer) the Meta split-state pre-warm walk — diagnostics, not end-user variables
 

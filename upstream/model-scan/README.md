@@ -19,6 +19,13 @@ with the same fixtures -- the "not 0 or 1" case is in-memory only, because `gguf
 probes run in six shapes of conversation.  The scans are **on by default**; `--no-model-scan` /
 `LLAMA_ARG_MODEL_SCAN=0` turns them off.
 
+**The delivery's block `0018` moved past this candidate at r472 (issue #468)** and this patch has not been
+re-cut to match: both scans are opt-in with a switch each (`--model-scan`, `--chat-template-scan`), the
+template findings are graded (`refusing` / `warning`) so a template the USER supplied only warns about the
+heuristic half, and `--chat-template-trust <sha256>` pins a reviewed template.  A consumer comparing the two
+forms should read `patches/README.md` block `0018` for the current shape; the rule set here is otherwise the
+same.
+
 **Where it lives in the delivery:** block `0018` since r469 (on by default), which also carries the loader hooks for
 the delivery's own splits and mtmd.  This re-cut differs from the block in two ways:
 

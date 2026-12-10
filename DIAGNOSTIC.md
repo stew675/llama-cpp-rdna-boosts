@@ -1770,38 +1770,57 @@ spread -- not a validated win at that width).  The contributor's own numbers are
 gfx1100, +3.1 % 2x R9700), where the per-token time is shorter and a fixed 30-launch saving is a larger fraction; the
 delivery could not reproduce those here (no Qwen4 Q4_K_M on the primary box, and the gfx1100 box was offline).
 
-## 50. The load-time model scan (`LLAMA_ARG_MODEL_SCAN`, `--no-model-scan`) — block `0018`, r469
+## 50. The load-time model scan (`LLAMA_ARG_MODEL_SCAN`, `LLAMA_ARG_CHAT_TEMPLATE_SCAN`, `--chat-template-trust`) — block `0018`, r469; opt-in since r472
 
-**What it is.**  Two **default-on** scans that refuse a model file carrying data its loader never reads, and a chat
-template that adds commands or hidden instructions to the conversation (contributor PR #419, `@overdoingism`; the
-block and its rules are in [`patches/README.md`](patches/README.md) block `0018`).  Neither is a performance feature:
-the scan reads the file and renders the template **on the side**, so its arms are judged by the **refusal** and the
-**census**, never by the text.
+**What it is.**  Two scans that refuse a model file carrying data its loader never reads, and a chat template that adds
+commands or hidden instructions to the conversation (contributor PR #419, `@overdoingism`; the block and its rules are
+in [`patches/README.md`](patches/README.md) block `0018`).  Neither is a performance feature: the scan reads the file and
+renders the template **on the side**, so its arms are judged by the **refusal** and the **census**, never by the text.
+
+**Both halves are OPT-IN since r472, with a switch each.**  They were default-on from r469 to r470 and that was wrong for
+this class of feature: the template half is a heuristic, and it refused a production `--chat-template-file` on r469
+(issue #468 -- a retry hint appended to a failed tool result, which agentic templates add on purpose).  A scan that can
+stop a service from starting is not a "beneficial feature on by default".
 
 | variable | default | what it does |
 |---|---|---|
-| `LLAMA_ARG_MODEL_SCAN` | `1` | `=0` is the kill switch: no file scan, no template scan, no census line.  This is the only way to load a file or template the scan refuses. |
-| `--model-scan` / `--no-model-scan` | on | the same switch on the command line; every delivery tool that builds a template passes `params.model_scan`, so the CLI and the switch agree in `llama-server` too. |
+| `LLAMA_ARG_MODEL_SCAN` / `--model-scan` / `--no-model-scan` | off | the **file** scan: the model, every split, an mmproj, caller-given metadata.  `llama-quantize` never scans. |
+| `LLAMA_ARG_CHAT_TEMPLATE_SCAN` / `--chat-template-scan` / `--no-chat-template-scan` | off | the **template** scan, on the model's template and on `--chat-template` / `--chat-template-file`.  Independent of the file scan: either half can be on alone. |
+| `LLAMA_ARG_CHAT_TEMPLATE_TRUST` / `--chat-template-trust SHA256[,...]` | unset | skip the template scan for a template whose exact bytes you have reviewed, by the sha256 the census prints (`sha256sum` of a `--chat-template-file`).  Repeatable or comma-separated, lower case hex, a `sha256:` prefix is accepted.  A changed template has a different sha and is scanned again. |
+
+**The findings are graded (r472).**  Two classes, and who supplied the template decides what refuses:
+
+* **refusing** -- a shell/download command, a decoder, a script URL, an encoded blob or a Jinja sandbox escape, in the
+  source or in the template's rendered text.  Refused whichever side supplied the template: nothing legitimate needs it.
+* **warning** -- the template's own text changes with the words of a message, or it adds an instruction (>= 4 words of
+  prose) when a message contains a literal it tests for.  **Refused when the template came from the model file** (the
+  PR #419 threat model: the user never chose it and cannot see it), **logged as a WARN when the user supplied it** with
+  `--chat-template(-file)`, because agentic templates do this deliberately.  The WARN names the finding and the sha to
+  pin; the run continues.
 
 **Where it runs.**  The file scan is inside the GGUF parse (`gguf_init_from_file_scan`,
 `gguf_init_from_file_ptr_scan`; the parser's own reader, so **no second open**): the model file, every split the
 loader resolves, a `FILE` (its tail is not checked -- `llama.h` allows a GGUF embedded in a larger file), the mmproj,
 and caller-given metadata (the metadata rules).  The template scan is in `common_chat_templates_init()`: the source
-and the template's own rendered text in six shapes of conversation.  `llama-quantize` does not scan.
+and the template's own rendered text in six shapes of conversation.
 
-**The census.**  At `-lv 4`, one INFO line per file:
+**The census.**  At `-lv 4`, one INFO line per scanned file and per scanned template:
 
 ```
 I llama_model_scan_check: model scan: <file>: no hidden data (source ends at ..., data section ... to ..., alignment 32, 441 tensors, 48 keys)
 I common_chat_templates_init: chat template scan: the template (7991 chars, sha256 ..., from the model): clean
 ```
 
-With `LLAMA_ARG_MODEL_SCAN=0` neither line appears; a run that shows no census is not evidence the scan ran
-(`scripts/gate-model-scan.sh` asserts both directions).
+With neither switch set there is no line at all -- a run that shows no census is not evidence the scan ran, and
+`scripts/gate-model-scan.sh` asserts both directions (plus each switch turning only its own half on).  A trusted
+template reads `trusted (--chat-template-trust)` in place of `clean`.
 
-**What a refusal looks like.**  The load fails with each finding and its offsets, and the message names the escape
-(`--no-model-scan (LLAMA_ARG_MODEL_SCAN=0)`).  With `--fit` on (the default) the load is attempted twice -- the fit
-trial, then the real load -- so a refused model prints the block twice; that is cosmetic, not a second finding.
+**What a refusal looks like.**  The load fails with each finding and its offsets, and the message names the escape:
+`--no-model-scan (LLAMA_ARG_MODEL_SCAN=0)` for a file, `--no-chat-template-scan (LLAMA_ARG_CHAT_TEMPLATE_SCAN=0)` and
+`--chat-template-trust <sha256>` for a template.  A scan refusal reaches `llama-server` as its own exception, so the
+server does **not** add its parse-failure advice (`--no-jinja`, `--chat-template chatml`) to it -- that advice would
+silently break tool calling for the very model the template is for (issue #468).  With `--fit` on (the default) a
+refused model is attempted twice -- the fit trial, then the real load -- so its message prints twice; that is cosmetic.
 
 **What it does not scan** (do not expect it to): tensor data (zero-scale quant blocks, low-order weight bits);
 metadata encoded with fewer than 16 distinct characters; a payload split across many metadata keys (the caps are per
@@ -1810,13 +1829,15 @@ has; and the TTS template, which gets the source rules but not the render probes
 data section pass** is deliberate (`llama-gguf-split --no-tensor-first-split` leaves 1-11 of them) -- do not
 "restore" a zero rule.
 
-**Measured (r469, gfx1201, ROCm 10.2).**  Same-seed greedy text identical with the scan on and off
-(`sha=b065f37593b3` on Qwen3.5-4B Q8_0, 32 tokens); cost `+6.8 / +8.0 / +9.7 ms` over an 18-23 ms header parse (4B /
-27B / gpt-oss); corpus **118 of 121 local GGUFs parse with 0 findings** (the three `StewFP8` experiments are
-non-contiguous, and the loader refuses them either way); **103 unique templates** (75 embedded + 86 files in
-`models/templates`, overlaps counted once) clean through the six shapes; a 3-part split logs 3 census lines and an
-mmproj 1; an appended 4-byte payload and the 336-byte two-message-conditioned template are both refused and both load
-under `--no-model-scan`.  Gate: `scripts/gate-model-scan.sh` (gate 64).
+**Measured.**  r469 (default-on): same-seed greedy text identical with the scan on and off (`sha=b065f37593b3` on
+Qwen3.5-4B Q8_0, 32 tokens); cost `+6.8 / +8.0 / +9.7 ms` over an 18-23 ms header parse (4B / 27B / gpt-oss); corpus
+**118 of 121 local GGUFs parse with 0 findings** (the three `StewFP8` experiments are non-contiguous, and the loader
+refuses them either way); **103 unique templates** (75 embedded + 86 files in `models/templates`, overlaps counted
+once) clean through the six shapes.  r472 (opt-in, graded): gate **PASS 16/16** -- the default is silent, each switch
+has its own census, an agentic retry hint supplied by the user loads with its WARN, a forged directive is still
+refused, and `--chat-template-trust` pins exactly the bytes it names; the reporter's 28 234-character Qwen3.8
+production template starts the server on the default and warns (does not fail) under `--chat-template-scan`.  Gate:
+`scripts/gate-model-scan.sh` (gate 64).
 
 ## 51. The Meta split-state pre-warm walk (`GGML_META_SS_SCRATCH`, `GGML_META_SS_VERIFY`) — block `0012`, r470
 

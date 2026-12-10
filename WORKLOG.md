@@ -80,6 +80,70 @@ t/s flat; `gate-prefill-logits.sh` **mean KLD -0.000000 / same-top-p 100.000 %**
 default blocks, 2 optional; canonical tip **`d626bb15a3a01230f4a3ab2332affff688bdc575`**, tree
 **`2352624492c1`**, optional trees `75fd03e13f` (0100) / `075cbc778a` (0101), cumulative `a5c7a672`.  The fork's
 `rdna-boosts` branch was re-cut and pushed; the images are the worker's.
+## 261210.013 (release `v19-8e821c729-r472`) -- issue #468: the model scan is OPT-IN with a switch per half, its template findings are graded, a trusted template can be pinned by sha256, and a scan refusal stops borrowing the parse advice
+
+**The report.**  `@DanoPTT`'s issue #468: r469 would not start their production `llama-server`, which runs froggeric's
+Qwen3.8 agentic chat template (`--jinja --chat-template-file`, 28 381 chars, unmodified launcher since r381).  The
+template scan refused it: after a failed tool call the template appends `SYSTEM WARNING: The previous tool call returned
+an error.` inside `<tool_response>`, and the probe renders read that as "the template adds an instruction when a message
+contains these words".  They named three defects separately -- the refusal's advice suggested `--chat-template-file`
+when that *was* the source, `--no-model-scan` was the only escape and it also disables the GGUF scan they wanted to
+keep, and the server's fallback advice (`--no-jinja`, `--chat-template chatml`) would break tool calling if followed.
+
+**Reproduced here, first try** (`/llm/models/qwen-chat-template.jinja`, 28 234 chars -- our copy of the same v22.5
+template, so the sha differs from the report's while the finding is byte-for-byte the same one): r470's binary refuses
+with `rendered with tools, a tool result, message 4 (tool) with ""error":"`.  The rule is doing what it was written to
+do; the defect is the *severity* and the *default*, not the detection.
+
+**The fix (four parts, all in block `0018`).**  (1) **Both scans are opt-in with a switch each**:
+`--model-scan` (a model file) and `--chat-template-scan` (a template), default off -- the maintainer's call, stated on
+the issue; `--no-model-scan` keeps working.  The delivery's default-on policy is about features that help when they
+run, not about a heuristic that refuses a load.  (2) **The findings are graded**: `common_chat_scan_findings` splits
+`refusing` (a command, a download, a decoder, a script URL, an encoded blob, a Jinja sandbox escape) from `warning`
+(the template's text depends on the words of a message / adds >= 4 words of prose on a trigger).  A template that came
+with the MODEL FILE still refuses on either half (PR #419's threat model: nobody chose it); a template the USER
+supplied refuses only on `refusing` and is warned about the rest, with the finding, the sha and the escape named.
+(3) **`--chat-template-trust <sha256>`** (repeatable / comma-separated, `sha256:` prefix accepted) skips the scan for
+exactly those bytes; the census prints the sha, and for `--chat-template-file` it is the sha of the FILE (the raw text
+the parser is given -- hashing the lexer's normalised `source()` would print a digest `sha256sum` cannot reproduce, which
+the gate caught).  (4) **The scan refusal is its own exception** (`common_chat_scan_error`), so `llama-server` reports
+it and does **not** append the `--no-jinja` / `--chat-template chatml` parse advice that would silently break tool
+calling; the pin is printed in its place.
+
+**Verified here (gfx1201, ROCm 10.2).**  The reporter's scenario on the new binary: the DEFAULT (their launcher, no
+flags) prints no scan line and the server reaches `listening`; `--chat-template-scan` logs the finding as a **WARN** and
+the server still starts; `--chat-template-scan --chat-template-trust <sha256sum of the file>` logs `trusted` and no
+WARN; a forged-directive template is still REFUSED, with the scan's own advice and no `--no-jinja` line.  `test-chat`,
+`test-chat-template`, `test-gguf`, `test-gguf-model-data`, `test-arg-parser`, `test-preset` and `test-model-scan` are
+green (the last now carries the graded-half and trust arms).  `scripts/gate-model-scan.sh` (gate **64**) **PASS 16/16**:
+the default silent, each switch's own non-vacuous census, one greedy hash `sha=7e6229b260f6` with both scans off and
+both on, the forged directive refused with the pin and the switch named, the server's advice arm, the appended payload
+refused only under `--model-scan`, the agentic retry hint LOADING with its WARN, and the trust pin exact (the same pin
+does not skip a different template).
+
+**Re-based onto r471 mid-flight, and the base did not move.**  The amendment was written against r470, and r471
+(PR #443, the LFRU decay clock) landed before the cut: the set was re-cut on r471's patch set at the same base
+(`8e821c729`), block `0018` amended on top of it, and `0300` replayed.  The one thing the re-base surfaced is that
+`--model-scan` no longer covers the template half, so `DIAGNOSTIC.md` §50 and the generated help say so explicitly.
+
+**Gates (r472).**  `validate-set.sh` green: checksums, a fresh-tarball strict apply producing tree `7d0da543db94656a`,
+both optional artifacts applying alone and cumulatively (`2c9244a10c92`), the Windows portability and system-header
+scans, the file-set reconciliation against r471 **0 unexplained / 3 new**, block closure and the block-syntax rungs;
+`check-credit.sh` **0 debt** (the `Reported-by:` trailer is on the block).  `gate-model-scan.sh` (gate 64) **PASS
+16/16**; `gate-optional-build.sh` (gate 47) **PASS** (the cumulative optional tree builds `all`, every shared library
+resolves); `check-offline-tests.sh` **PASS** (4 environment-exempt, 1 stale-metadata refresh);
+`check-shlib-symbols.sh` OK; `check-gen-docs.sh` clean; `gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p
+100.000 %** against the recorded 10.2 base (no prefill kernel moved; the point is a release obligation); the whole-set
+`all` build at the tip; no GPU faults.  Corpus arm on the opt-in file scan (`--model-scan` over every GGUF under `/llm/models`, split parts 2..n
+excluded, 70 files): **46 load and read 0 findings**, and the other 24 are not main models at all -- mmproj/CLIP files
+(`CLIP cannot be used as main model`), draft/MTP heads (`check_tensor_dims`, `unknown model architecture`), and the
+`StewFP8` experiments the loader refuses either way -- **0 scan findings anywhere**.  `test-model-scan`'s 86 shipped
+templates are clean through the six shapes.
+
+**Artifacts.**  All 20 default patches and `rdna-boosts-all.patch` re-exported from the canonical chain at `8e821c729`
+(tip `bd3dfd301`, tree `7d0da543db`); both `optional/*/01xx-*.patch` re-cut on that tree; `release.json` records
+`v19-8e821c729-r472`.  Block `0018` is +1740/-24 in 28 files.  `upstream/model-scan/`'s candidate still has the r469
+default-on form: it is not part of the delivery and has not been re-cut to the new shape (recorded in its README).
 
 ## 261210.011 (release `v19-8e821c729-r470`) -- PR #466: the Meta split-state pre-warm stops paying for its own arena, and the walk's recursion bound becomes explicit; both optional artifacts re-cut
 

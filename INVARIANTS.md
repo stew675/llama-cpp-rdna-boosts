@@ -4081,8 +4081,9 @@ the parser's own reader before any tensor data, and the template scan renders pr
 is built.  Nothing the model sees changes, so **same-seed text is identical with the scan on and off** (measured:
 `sha=b065f37593b3` both arms, Qwen3.5-4B Q8_0, 32 tokens) -- the text cannot be the oracle, and a text arm cannot see a
 broken rule.  The oracle is a **refusal** with its offsets and the **census** at `-lv 4` (`model scan: <file>: no
-hidden data`, `chat template scan: the template (...): clean`); with `--no-model-scan` neither line appears.
-`scripts/gate-model-scan.sh` (gate 64) asserts both directions, so a scan that silently did nothing fails.
+hidden data`, `chat template scan: the template (...): clean`); with neither switch set (the r472 default) neither line
+appears, and each switch turns on only its own half.  `scripts/gate-model-scan.sh` (gate 64) asserts every direction,
+so a scan that silently did nothing fails.
 
 **Rules.**
 1. **Zeros after the data section PASS.**  `llama-gguf-split --no-tensor-first-split` leaves 1-11 alignment zeros
@@ -4119,8 +4120,9 @@ hidden data`, `chat template scan: the template (...): clean`); with `--no-model
    opens the file a second time (or reads it with `pread`) is a regression of this rule.
 9. **The corpus is the false-positive arm**: 118 of 121 local GGUFs parse with 0 findings (3 `StewFP8` experiments are
    non-contiguous and the loader refuses them either way), and 103 unique templates (75 embedded + the 86 in
-   `models/templates`) are clean.  A new rule is measured on that corpus before it goes default-on, because a
-   false positive is a model that will not load.
+   `models/templates`) are clean.  A new rule is measured on that corpus before it ships, because a false positive is a
+   model that will not load -- and since r472 a false positive in the *heuristic* half is why the scans are opt-in and
+   the template half warns for a user-supplied template (the r472 entry below).
 
 Record: `WORKLOG.md` 261210.010; `DIAGNOSTIC.md` §50; `patches/README.md` block `0018`; `CONTRIBUTORS.md`
 (@overdoingism, author).
@@ -4198,3 +4200,33 @@ Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md`
 
 Record: `WORKLOG.md` 261210.012; `benchmarks/2026-12-10-moe-decay-per-call.md`; `patches/README.md` blocks
 `0008`/`0012`; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §1.2; `archive/work/decay-per-call-r464/`.
+## a heuristic that can refuse a legitimate template must be OPT-IN and GRADED, and its refusal must carry its own advice (`r472`, issue #468, block `0018`)
+
+**The fact.**  Block `0018` shipped default-on at r469 with one kill switch, and a production `--chat-template-file`
+(a Qwen3.8 agentic template) stopped `llama-server` from starting: after a failed tool call the template appends a retry
+hint, which the probe renders read as "adds an instruction when a message contains these words" -- the rule doing what
+it was written to do, on text that is a feature.  A consumer upgrading r463 -> r469 got a service that would not boot
+with no launcher change.  Three rules follow, and none of them is a taste call:
+
+1. **A scan whose failure mode is "the service does not start" is opt-in.**  `--model-scan` (a model file) and
+   `--chat-template-scan` (a template) are two switches, off by default; `--no-model-scan` still turns the file half
+   off and is what a consumer would already have.  The default-on policy is about features that help when they run, not
+   about a policy that refuses a load on a heuristic, so this block is a deliberate exception (the maintainer's call,
+   2026-12-10) -- do not "restore" a default-on from the r469 record.
+2. **Findings are graded by evidence, and the origin decides what refuses.**  A command, a download, a decoder, a script
+   URL, an encoded blob or a Jinja sandbox escape (`refusing`) refuses whichever side supplied the template -- nothing
+   legitimate needs one.  "The template's own text changes with the words of a message" and "it adds >= 4 words of prose
+   when a message holds a literal it tests for" (`warning`) refuse only when the template came with the MODEL FILE,
+   where the user never chose it (PR #419's threat model); a template the user passed on the command line warns and the
+   run continues.  A model-origin heuristic finding is still a refusal: the template is text nobody read.
+3. **The refusal names its own escape, and the server does not append its parse advice to it.**  A parse failure keeps
+   `--no-jinja` / `--chat-template chatml`; a scan refusal throws `common_chat_scan_error` and gets its own catch,
+   because that advice silently breaks tool calling for the model the template serves -- a worse outcome than the
+   startup failure it replaces (the reporter's third point).
+4. **`--chat-template-trust <sha256>` pins exact bytes.**  The census prints the sha256 of the template source, and for a
+   `--chat-template-file` it is the sha of the file's bytes (the raw text the parser is given, not the lexer's normalised
+   `source()`, or `sha256sum` would not reproduce it).  It skips the scan for that digest only; a changed template has a
+   changed digest and is scanned again.  A pin that silenced every template would not be a pin, and the gate asserts that.
+
+Record: `WORKLOG.md` 261210.013; issue #468; `DIAGNOSTIC.md` §50; `MANIFESTS.md` gate row 0018; `patches/README.md`
+block `0018`.

@@ -1012,7 +1012,7 @@ merge ranks, which scripts the covered ids decode to) at load time and choose `N
 the option becomes a default rather than a knob.  Campaign doc: [`wip/mtp-vocab-oracle/`](wip/mtp-vocab-oracle/README.md).
 A block amendment is a maintainer decision; nothing here is scheduled.
 
-### No handle — the model scan's known limits (block `0018`, r469) — accepted, not defects
+### No handle — the model scan's known limits (block `0018`, r469; opt-in and graded since r472) — accepted, not defects
 
 The GGUF scan's metadata caps are **per value**: a payload split over many keys passes.  A tail read from an open
 `FILE` is not checked (`llama.h` allows a GGUF embedded in a larger file).  The template scan samples **six shapes of
@@ -1020,4 +1020,6 @@ conversation**: a condition on a conversation none of them has (seven messages, 
 TTS template gets the source rules only.  These are documented in `DIAGNOSTIC.md` §50 and `patches/README.md` block
 `0018`; the rule set is expected to be revised as new samples appear (a rule change is a block amendment), and a
 whole-metadata-total cap is the obvious next hardening.  Re-entry: a sample that passes all six shapes and adds a
-command, a leftover payload the per-value caps miss, or a reviewed template the scan refuses (a false positive).
+command, or a leftover payload the per-value caps miss.  The false-positive half is no longer open: since r472 the
+heuristic findings are graded and a USER-supplied template warns instead of refusing, both scans are opt-in with a
+switch each, and `--chat-template-trust` pins a reviewed template by sha256 (issue #468, `INVARIANTS.md` r472).

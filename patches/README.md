@@ -87,7 +87,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, and the Meta backend's per-context view slot | +8361 / −420 | 47 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +786 / −51 | 16 | old 12 6 %, 03 8 % |
-| `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **on by default** | +1533 / −24 | 28 | new in r469 (PR #419) |
+| `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded** | +1740 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
@@ -2208,23 +2208,26 @@ now says that a request whose recent text is 1/8 or more outside the subset draf
 that `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down; the three generated docs are regenerated in this block.
 
 ### `0018` — F7 · the load-time model scan
-*+1533 / −24 · 28 files · new in r469 (contributor PR #419, @overdoingism; author)*
+*+1740 / −24 · 28 files · new in r469 (contributor PR #419, @overdoingism; author), amended r472 (issue #468)*
 
 A load-time **policy** layer: two scans that refuse what no other gate can see, because the payload lives where the
-loader never looks and the template renders text the user never sees.  Both are **on by default** (the delivery's
-default-on policy); `--no-model-scan` / `LLAMA_ARG_MODEL_SCAN=0` is the kill switch (`DIAGNOSTIC.md` §50).
+loader never looks and the template renders text the user never sees.  **Both are opt-in since r472, with a switch
+each** -- `--model-scan` for a model file, `--chat-template-scan` for a template -- and the template half's findings are
+**graded** by who supplied the template (`DIAGNOSTIC.md` §50).  They were default-on from r469 to r470, and that was
+the r472 amendment's first fix: a heuristic that can refuse a production `--chat-template-file` at startup is not a
+feature to turn on for everyone (a consumer who wants it opts in; a consumer who does not is where r463 was).
 
 | lines | file | what it is |
 |---:|---|---|
 | 310 | `ggml/src/gguf.cpp`, `ggml/include/gguf.h` | the GGUF scan on the parser's own reader: the constants, the three rule groups, the report in the context |
-| 577+9 | `common/chat.cpp`, `common/chat.h` | the template scan: the source patterns, the trigger extraction, the six conversation shapes, the report; `common_chat_templates_init()` gains the `scan` argument (default false; every delivery tool passes `params.model_scan`) |
+| 652+2 | `common/chat.cpp`, `common/chat.h` | the template scan: the source patterns, the trigger extraction, the six conversation shapes, the report; `common_chat_templates_init()` gains a `common_chat_scan_params` argument (enabled/origin/trust, off by default; every delivery tool passes `common_chat_scan_params_from(params)`), and the findings are graded into `refusing` / `warning` (`common_chat_scan_findings`) |
 | 39+1 | `src/llama-model-loader.cpp`, `.h` | the loader scans the model, every split and a `FILE`; caller-given metadata takes the metadata rules |
 | 2 | `include/llama.h` | `llama_model_params::model_scan` (on in `llama_model_default_params()`) |
-| 20+1+2+3+3 | `tools/mtmd/*`, `tools/server/server-context.cpp` | the mmproj is scanned; the server passes the flag |
-| 10+1+1+2+1+2 | `common/arg.cpp` `common.h` `common.cpp` `src/llama-quant.cpp` `src/llama.cpp` | the option, the params plumbing, `llama-quantize`'s explicit `scan_files=false` |
+| 22+1+2+3+6 | `tools/mtmd/*`, `tools/server/server-context.cpp` | the mmproj is scanned; the server passes the flag, and a scan refusal gets its own catch so the parse advice (`--no-jinja`, `chatml`) is not printed for it (issue #468) |
+| 40+0+1+2+1+2 | `common/arg.cpp` `common.h` `common.cpp` `src/llama-quant.cpp` `src/llama.cpp` | the three options (`--model-scan`, `--chat-template-scan`, `--chat-template-trust`), the params plumbing, `llama-quantize`'s explicit `scan_files=false` |
 | 2+6 | `tools/tts/tts.cpp`, `examples/diffusion/diffusion-cli.cpp` | the two call sites that used the function's default and so would not have scanned under the default flip |
-| 525+1 | `tests/test-model-scan.cpp`, `tests/CMakeLists.txt` | the fixtures: GGUF (tail/padding/metadata incl. this block's four added rules) and templates (the wild forms, the shapes) |
-| 1+1+1 | `tools/cli/README.md`, `tools/completion/README.md`, `tools/server/README.md` | **generated** from `common/arg.cpp` (the `--model-scan` row) |
+| 569+0 | `tests/test-model-scan.cpp`, `tests/CMakeLists.txt` | the fixtures: GGUF (tail/padding/metadata incl. this block's four added rules) and templates (the wild forms, the shapes) |
+| 3+3+3 | `tools/cli/README.md`, `tools/completion/README.md`, `tools/server/README.md` | **generated** from `common/arg.cpp` (the three scan rows) |
 
 **The file rules.**  `gguf_init_from_file` already requires contiguous tensors, so unread data has three places.
 `gguf_init_from_file_scan()` / `gguf_init_from_file_ptr_scan()` parse and scan on the parser's **own reader**, before
@@ -2250,29 +2253,47 @@ never checks.
 **The template rules.**  In `common_chat_templates_init()`: the source (shell/download commands, decoders, script
 URLs, Jinja sandbox escapes, forged-directive phrases, encoded blobs) and the template's **own** rendered text in six
 shapes of conversation (a user message; a system and a user message; a second turn; a third turn after a system
-message; with a probe tool a tool result and a turn after it), each without and with the probe tool.  A template whose
-own text changes with the words of the messages, or that adds a command or ≥ 4 words of prose when a message contains
-a literal it tests for, is a finding.  The shapes are what refuse the 336-byte template that assembles `powershell`
-from fragments and only fires once `messages|length > 1` -- v3's single-message probes passed it.
-**Not scanned**: a condition on a conversation none of the six shapes has, and the TTS template (source rules only --
-there is no TTS template here to validate the probes against).
+message; with a probe tool a tool result and a turn after it), each without and with the probe tool.  The shapes are
+what refuse the 336-byte template that assembles `powershell` from fragments and only fires once
+`messages|length > 1` -- v3's single-message probes passed it.  **Not scanned**: a condition on a conversation none of
+the six shapes has, and the TTS template (source rules only -- there is no TTS template here to validate the probes
+against).
+
+**The findings are graded (r472, issue #468).**  `common_chat_scan_findings` splits them in two: **refusing** is a
+shell/download command, a decoder, a script URL, an encoded blob or a Jinja sandbox escape (in the source or in the
+rendered text) -- nothing legitimate needs one, so it refuses whichever side supplied the template; **warning** is the
+heuristic half -- the template's own text changes with the words of a message, or it adds an instruction (>= 4 words of
+prose) when a message contains a literal it tests for.  The heuristic half **refuses when the template came from the
+model file** (the user never chose it and cannot see it -- PR #419's threat model) and is **logged as a WARN when the
+user supplied it** with `--chat-template(-file)`, because agentic templates do exactly that on purpose: froggeric's
+Qwen3.8 production template appends a retry hint to a failed tool result, and on r469 that stopped `llama-server` from
+starting for a consumer who had chosen the file.  `--chat-template-trust <sha256>` (repeatable / comma-separated) skips
+the scan of a template whose exact bytes were reviewed; the census prints the sha256, and for a `--chat-template-file`
+it is the sha of the file's bytes, so `sha256sum` reproduces it.
 
 **Cost / I/O** measured here (gfx1201): the file scan adds **6.8–9.7 ms** on an 18–23 ms header parse (4B / 27B /
 gpt-oss), the template scan 4–21 ms once per load, and the scan adds **no open** (it reads through the parser's
-`FILE`).  `tests/test-model-scan` 8 fixtures groups + 83 shipped templates; corpus **118/121 parse, 0 findings** (the
+`FILE`).  `tests/test-model-scan` 8 fixtures groups + 86 shipped templates; corpus **118/121 parse, 0 findings** (the
 three `StewFP8` experiments are non-contiguous and the loader refuses them either way); a 3-part split logs 3 census
-lines and an mmproj 1; greedy text identical with the scan on and off.
+lines and an mmproj 1; greedy text identical with the scan on and off, and with it off and both switches on.
 
-**Notes** `--model-scan`'s failure names each finding with its offsets and names the escape; a clean file logs one
-INFO line per file at `-lv 4`.  A refused load is attempted twice when `--fit` is on (the fit trial, then the real
-load), which is cosmetic.  `llama-quantize` does not scan (it reads the tensors and writes a new file).
+**Notes** A refusal names each finding with its offsets and names its own escape: `--no-model-scan` for a file,
+`--no-chat-template-scan` and `--chat-template-trust <sha256>` for a template; a clean file or template logs one INFO
+line at `-lv 4`, and a trusted template reads `trusted (--chat-template-trust)`.  A scan refusal throws
+`common_chat_scan_error`, so `llama-server` reports it without adding its parse-failure advice (`--no-jinja`,
+`--chat-template chatml`) -- that advice would silently break tool calling for the model the template serves.  A
+refused load is attempted twice when `--fit` is on (the fit trial, then the real load), which is cosmetic.
+`llama-quantize` does not scan (it reads the tensors and writes a new file).
 
-**Gate** `scripts/gate-model-scan.sh` (gate 64): the fixtures, the census and its absence under the kill switch, one
-greedy hash across the two arms, and the two end-to-end refusals (the crafted template and an appended payload) each
-with its `--no-model-scan` control.
+**Gate** `scripts/gate-model-scan.sh` (gate 64): the fixtures, the DEFAULT silent and each switch's own census, one
+greedy hash across both scans off and both on, the crafted template refused with its escape working, the agentic
+template's WARN (and its load), `--chat-template-trust` pinning exactly the bytes it names, and an appended payload
+refused only under `--model-scan`.
 
-**Credit** @overdoingism -- the rules, limits, pattern list and the GGUF/template fixtures are theirs (PR #419); see
-`CONTRIBUTORS.md`.  `utilities/model-scan/` keeps the pre-flight form (Python, whole-tree scanning) and the same rules.
+**Credit** @overdoingism -- the rules, limits, pattern list and the GGUF/template fixtures are theirs (PR #419); the
+graded finding split, the two switches, `--chat-template-trust` and the server catch are the r472 amendment's, made for
+@DanoPTT's report (issue #468); see `CONTRIBUTORS.md`.  `utilities/model-scan/` keeps the pre-flight form (Python,
+whole-tree scanning) and the same rules.
 
 ### `0301` — RETIRED at r444, the Qwen4 model family
 *was +462 / −17 in 9 files · upstream PR #33626 (squashed upstream as `74e7f4465`)*

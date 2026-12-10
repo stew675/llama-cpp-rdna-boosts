@@ -13,10 +13,12 @@ port of that work to a script outside the engine; the differences are listed und
 [What this port changed](#what-this-port-changed) and every measurement below was re-run here.
 
 **The delivery also carries the same checks in the engine since r469**: block `0018`
-(`gguf_init_from_file_scan` in the loader, the template scan in `common_chat_templates_init`, both
-**on by default** with `--no-model-scan` as the kill switch -- `DIAGNOSTIC.md` §50, `patches/README.md`
-block `0018`).  So a `llama-cli`/`llama-server` started directly **is** scanned now, and this tool is
-no longer the only form.  It is still useful for what the loader cannot do: scan a whole model
+(`gguf_init_from_file_scan` in the loader, the template scan in `common_chat_templates_init`).  Both are
+**opt-in since r472** -- `--model-scan` for a file, `--chat-template-scan` for a template, plus
+`--chat-template-trust <sha256>` for a template you have reviewed (`DIAGNOSTIC.md` §50, `patches/README.md`
+block `0018`) -- so a directly started `llama-cli`/`llama-server` scans nothing unless asked, and this tool
+is still the form that needs no build.  The engine's template half is the stronger one: it renders probe
+conversations and grades the findings, while this port cannot render and lints the source only.  It is still useful for what the loader cannot do: scan a whole model
 directory in one pass, scan **before** a load (and before a download is trusted), and report as JSON.
 The in-engine rules are the superset since r469 (this port's tail cap plus the four metadata rules the
 promotion added); the engine's template half also renders probe conversations, which this port cannot
