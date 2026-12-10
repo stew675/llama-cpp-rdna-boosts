@@ -46,6 +46,12 @@ no objdump, and `--verify-only` now reads the arch list with the **image's own**
 container, and passes it to the same comparison (`--arch-list-from`), so the check needs no host tooling at all.
 A second benefit: the check no longer copies a `.so` out of the image to grade it.
 
+**Closed out.**  With the fix pushed (`e0e627bc`), `--verify-only` on `radiance` against this release reads **OK: all 6
+tags resolve** and `MODULE ... (covers 'gfx1030;gfx1100;...;gfx1201')`.  The worker's `last-built` was set to
+`v18-8e821c729-r468` (its own next run reads `up to date`, so a published release is not rebuilt), its auto-filed
+issue **#467 was closed with the evidence**, and its `failed-<tag>` marker was renamed.  **The tag carries the
+pre-fix checker**, so a later re-verification of r468 must run `main` (or the next release's tag).
+
 **The images** are the worker's (`radiance`, `scripts/container-watch.sh` from cron every 10 min).  It saw the tag at
 its 07:20 run and started `build-containers.sh --push --prune` for the 10.2 line (log
 `~/.cache/rdna-containers/build-v18-8e821c729-r468.log`).  **The acceptance test is
