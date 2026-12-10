@@ -16,6 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261209.008 (r465) -- the release actions: the tag, the fork branch, the PR comment, and the image build started on the worker
+
+**Tagged `v18-8e821c729-r465`** (delivery commit `3d7e5b77`, tag object `ce60d8a3`, both pushed) and pushed `main`.
+The tag-triggered workflows are **green**: *Release patch set* published the assets (`patches.tar.gz`, 2 988 480 B, and
+the rest) and *Validate delivery set* passed on `main` and on the tag.
+
+**The personal fork carries the release.**  `scripts/fork-refresh.sh --build --gates --push --yes` re-cut `rdna-boosts`
+from `patches/` at base `8e821c729`, asserted tree `3a907640` == `release.json.tree` and tip
+**`73727b06cc6e49c563699cc9b49e391682d05e3a`** == `release.json.tip`, built it, ran `check-shlib-symbols.sh` (16
+libraries, 8 stale sonames skipped), the coherence smoke arm and `gate-prefill-logits.sh` (PASS), then force-pushed to
+the personal fork only.  `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same value.
+
+**The PR reply is posted** (`@briansp2020`, PR #444, comment 7574692321): what was verified, the one claim that could
+not be reproduced here (the Q4_K_M-class percentages, with the reason and the numbers we did measure instead), the two
+changes on top of their series (the `GGML_USE_HIP` guard and gate 62), and the alias-copy note.
+
+**The container images are building OFF-HOST, and the resolve check is OWED.**  The `radiance` watcher had fetched the
+tag and was idle; it was started by hand (the 10-minute cron watcher then skips on the `flock`) and picked the tag up
+at 20:53:58 (`new release v18-8e821c729-r465 (last built: v18-8e821c729-r464); building (attempt 1/3)`), running the
+TAG's own `scripts/build-containers.sh --push --prune`.  At 22:00 it had completed the `full` target's compile and was
+at 84 % of the next; the push and `scripts/build-containers.sh --verify-only` (6 tags `PRESENT`, every moving tag on
+this release) are the remaining release step, and nothing has read a `PRESENT` yet.
+
+**One follow-up is open from the ladder**: `TODO` #464, `gate-fusion-alias-copy.sh` arm A's fused-vs-chain KLD reading
+0.002778 / 95.276 % identically on r464 and r465 (a stale r340 oracle at that shape, not a regression).
+
 ## 261209.007 (r465, contributor PR #444) -- five Qwen4-35B-A3B GDN decode / verify launch folds promoted into blocks `0007` / `0011` / `0012` / `0013`, and the delivery could not reproduce the Q4_K_M-sized win on its own models
 
 **The review.**  PR #444 (`@briansp2020`) stages five patches under `wip/qwen4-gdn-r443/`, cut against r443, each
