@@ -71,7 +71,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 |---|---|---|---|---|---|
 | `0000` | F0 | foundational iface: op/subtype slots, split axes, shared `#define`s (incl. the `FLASH_ATTN_EXT` `src[]` slot policy), `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | +8033 / −5091 | 143 | old 00 19 %, 09 19 %, 10 10 % |
 | `0001` | F1 | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | +12745 / −298 | 95 | old 10 30 %, 14 26 %, 12 7 % |
-| `0002` | F1 | the hybrid HIP all-reduce and its RDNA4 gate | +1568 / −9 | 5 | old 01 51 % |
+| `0002` | F1 | the hybrid HIP all-reduce and its RDNA4 gate | +1659 / −9 | 5 | old 01 51 % |
 | `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +6004 / −535 | 58 | old 07 88 %, 08 37 % |
 | `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +19920 / −744 | 1151 | old 05 80 %, 03 2 % |
 | `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv, conv-store, the gather deferral, its ssm/epi/prescan arms | +4104 / −19 | 19 | old 03 84 %, 12 6 % |
@@ -790,7 +790,7 @@ group is asked the same deferral question the loop asked the first one, and rese
 them unless that fusion is armed (`DIAGNOSTIC.md` §44).
 
 ### `0002` — F1 · the hybrid HIP all-reduce
-*+1679 / −6 · 3 files · absorbed r382 01 (51 %)*
+*+1659 / −9 · 3 files · absorbed r382 01 (51 %)*
 
 | lines | file | what it is |
 |---:|---|---|
