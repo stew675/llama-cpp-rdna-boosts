@@ -107,6 +107,13 @@ speculator comparison run the same router, so a *purity* equality is not at risk
   on Qwen3.6-35B-A3B UD-Q4_K_M 1 GPU, `--spec-draft-n-max 3`, `-n 3000`, acceptance moves by **at most -1.3 points**
   (R 0.76243 vs 0.77033, P 0.77074 vs 0.77451, C 0.87505 vs 0.88762, K **0.98148 both**) and throughput by <= 1 %
   -- so the fix does not disturb MTP, and the new table is the r487 baseline.
+* **Decode (`-ub 1`) routing purity, the issue's DoD item 2**: the fold's own switch is now INERT at decode as well --
+  fold ON and `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` read the SAME 0.003252 mean KLD / 95.276 % same-top-p against the
+  `GGML_CUDA_DISABLE_FUSION=1` chain base, so the router fold contributes nothing to the decode divergence that
+  remains (which is the -ub 1 shape's own kernel-set scale: its same-graph `-ub 8` control reads 0.003318).  On this
+  arch and expert count (RDNA4, 256 experts) the decode path does NOT fuse the 1-token router MUL_MAT
+  (`ggml_cuda_router_topk_moe_ok` declines it for `ne[1] > 128` on RDNA4 -- the census line reads `router=0`), so the
+  ids at `-ub 1` are computed by the same kernel path as the chain's and the gating weights are now exact.
 * **The prefill-logit points**: the DENSE point (Qwen3.8-27B Q8_0, canonical) reads **0.000000 / 100.000 %** against
   the base recorded *before* this fix -- the fix is bit-inert where there is no router.  The **MoE point**
   (Qwen4-35B-A3B Q8_0, 3 devices `-sm tensor`, `-ncmoe 48`, ctx 4096, `ch2`) is NOT bit-neutral, and its recorded
@@ -127,6 +134,12 @@ speculator comparison run the same router, so a *purity* equality is not at risk
   disk-tier placement reads that `gate-host-pool`'s census arms require never fire.  Every TEXT arm of
   `gate-host-pool` that did run agrees (`d5bbb82bd350` for ref/dio/nodisk/fail/late/sink), so the fix moved no output
   there either; the census arms are owed where the host tier really reads from disk.
+
+**Released as `v19-8e821c729-r487`** (tag `ebea42712`'s tree `263a7df1`, `scripts/fork-refresh.sh --push` force-pushed
+the fork's `rdna-boosts` to `ebea42712`, verified against `release.json`; the images are the worker watcher's
+(`container-watch.sh` on `radiance`), whose watcher was NOT running after the tag push -- it had to be started by hand,
+which is what `scripts/build-containers.sh --verify-only` catching 3 MISSING tags looked like.  Recorded so the next
+release checks the worker first.)
 
 **Packaging.**  The fix is 4 lines of `topk-moe.cu` + the width constant in `topk-moe.cuh`, folded into the block
 that introduced the region -- **`0006`**, not `0011` as the handover guessed (`git log -S` on the butterfly line names
