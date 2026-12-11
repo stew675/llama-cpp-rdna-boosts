@@ -1,0 +1,136 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 351fae7..3ccbd02 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2706,9 +2706,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             verify_h_rows[seq_id] = h_rows;
+ 
+             if (dev_rows) {
+-                // the rows stay on the device until the next target decode, only the pending row comes to the host
+-                verify_row0[seq_id] = h_offset;
+-                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
++                if (h_rows <= 16) {
++                    // small verify batch (1..16 rows): read all rows in one transfer so accept() needs no second D2H sync
++                    verify_row0[seq_id] = -1;
++                    verify_h[seq_id].resize((size_t) h_rows * n_embd);
++                    llama_get_embeddings_nextn_rows(ctx_tgt, h_offset, h_rows, verify_h[seq_id].data());
++                    std::memcpy(pending_h[seq_id].data(),
++                            verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
++                } else {
++                    // large batch: keep rows on device until the next target decode, only fetch the pending row
++                    verify_row0[seq_id] = h_offset;
++                    llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
++                }
+                 continue;
+             }
+ 
+@@ -3031,7 +3040,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+ 
+         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+-        if (dev_rows) {
++        if (dev_rows && verify_row0[seq_id] >= 0) {
+             // process() already fetched the last row
+             if (i_h != n_rows - 1) {
+                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c3744d7..2447224 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1916,6 +1916,10 @@ void llama_context::synchronize() {
+     }
+ 
+     ggml_backend_sched_synchronize(sched.get());
++    ev_h_nextn_written_synced = true;
++    if (cparams.ctx_state_src != nullptr) {
++        cparams.ctx_state_src->ev_h_nextn_read_recorded = false;
++    }
+ 
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+     // the stats will be added to the prompt evaluation stats
+@@ -2565,6 +2569,7 @@ bool llama_context::h_nextn_dev_alloc() {
+         buf_h_nextn_dev.reset();
+         ctx_h_nextn_dev.reset();
+         ev_h_nextn_written_recorded = false;
++        ev_h_nextn_written_synced   = false;
+         ev_h_nextn_read_recorded    = false;
+     };
+ 
+@@ -2603,6 +2608,7 @@ bool llama_context::h_nextn_dev_alloc() {
+     if (!buf_h_nextn_dev) {
+         return fail("failed to allocate the h_nextn device buffer");
+     }
++    ggml_backend_buffer_set_usage(buf_h_nextn_dev.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+ 
+     if (!ev_h_nextn_written) {
+         ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
+@@ -2639,10 +2645,13 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out)
+     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
+         return false;
+     }
+-    if (ev_h_nextn_written_recorded) {
+-        ggml_backend_event_synchronize(ev_h_nextn_written.get());
+-    } else {
+-        synchronize();
++    if (!ev_h_nextn_written_synced) {
++        if (ev_h_nextn_written_recorded) {
++            ggml_backend_event_synchronize(ev_h_nextn_written.get());
++            ev_h_nextn_written_synced = true;
++        } else {
++            synchronize();
++        }
+     }
+     ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+     return true;
+@@ -2655,6 +2664,7 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
+     // a reader may still read these rows
+     if (ev_h_nextn_read_recorded) {
+         ggml_backend_event_synchronize(ev_h_nextn_read.get());
++        ev_h_nextn_read_recorded = false;
+     }
+     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+     return true;
+@@ -3794,10 +3804,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     ggml_backend_t  state_backend = nullptr;
+     if (state_src) {
+         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
+-        if (state_src->ev_h_nextn_written_recorded) {
+-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+-        } else {
+-            state_src->synchronize();
++        if (!state_src->ev_h_nextn_written_synced) {
++            if (state_src->ev_h_nextn_written_recorded) {
++                const bool is_metal = state_backend != nullptr &&
++                    strncmp(ggml_backend_name(state_backend), "Metal", 5) == 0;
++                if (state_backend && !is_metal) {
++                    ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
++                } else {
++                    ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
++                    state_src->ev_h_nextn_written_synced = true;
++                }
++            } else {
++                state_src->synchronize();
++            }
+         }
+     }
+     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+@@ -4073,6 +4092,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     if (write_h_nextn) {
+         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+         ev_h_nextn_written_recorded = true;
++        ev_h_nextn_written_synced   = false;
+     }
+     if (state_src) {
+         if (state_backend) {
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 33a5eee..0debf68 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -667,6 +667,7 @@ private:
+     ggml_backend_event_ptr  ev_h_nextn_written;
+     ggml_backend_event_ptr  ev_h_nextn_read;
+     bool ev_h_nextn_written_recorded = false;
++    bool ev_h_nextn_written_synced   = false;
+     bool ev_h_nextn_read_recorded    = false;
+ 
+     // keep copies of the per-sequence memory on the device
