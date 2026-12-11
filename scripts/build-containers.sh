@@ -374,8 +374,23 @@ verify_published() {
         # The list is read with the IMAGE's OWN llvm-objdump, inside the container.  Not with the host's: a host with
         # no ROCm install (the worker) has none, and a guard that reads "carries nothing" on a MISSING TOOL is a false
         # negative -- r468's first --verify-only run failed a CORRECT eleven-architecture image that way.
+        #
+        # THE PULL IS ITS OWN STEP, AND IT IS BOUNDED.  `podman run` pulls a missing image implicitly, and a registry
+        # blob request that never completes has no short read timeout: on 2026-12-11 an r479 `--verify-only` on the
+        # primary box sat 4.5 min with 6.8 GB written and a FLAT staging dir, asleep on a registry socket, inside
+        # `timeout 3600` -- i.e. up to an hour of a release step looking like "nothing running".  So: announce the
+        # pull, bound it separately (CONTAINER_PULL_TIMEOUT, default 900 s), then run with `--pull=never` so the
+        # graded run cannot hide a second one.  A pull that fails or times out is an UNKNOWN, not a hang: this step
+        # grades a published artefact, and the worker that BUILT it grades it on the box whose store already holds
+        # the layers (that is the r479 path this box took).
         tmp_obj="$(mktemp)"
-        if timeout 3600 "${ENGINE:-podman}" run --rm \
+        if ! timeout "${CONTAINER_PULL_TIMEOUT:-900}" "${ENGINE:-podman}" pull --quiet "$mod_ref" >&2; then
+            echo "    UNKNOWN  module coverage of $mod_ref  (the image is not local and the pull failed or hit" \
+                 "CONTAINER_PULL_TIMEOUT=${CONTAINER_PULL_TIMEOUT:-900}s; pull it by hand, then re-run)"
+            unknown=$((unknown + 1))
+            rm -f "$tmp_obj"
+            tmp_obj=""
+        elif timeout 3600 "${ENGINE:-podman}" run --rm --pull=never \
                 --entrypoint /opt/rocm/llvm/bin/llvm-objdump "$mod_ref" \
                 --offloading /app/libggml-multi-ar.so >"$tmp_obj" 2>/dev/null && [ -s "$tmp_obj" ]; then
             arch_list="$(timeout 120 "${ENGINE:-podman}" image inspect \

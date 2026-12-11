@@ -439,6 +439,16 @@ packaging stays in CI:
   carrying a release that is still being cut (a bumped `release.json`, no tag yet) correctly reports the
   new release's `-<release>` tags as `MISSING`; that is the check answering "has this release been
   published", not a defect.
+  **The module grade pulls the published `full` image, and that pull is its own BOUNDED step** — a
+  registry query cannot see inside a `.so`, so the check runs the image's own `llvm-objdump` on
+  `/app/libggml-multi-ar.so`, which needs the image locally.  `podman run` pulls implicitly and a stalled
+  registry blob has no short read timeout: on 2026-12-11 an r479 `--verify-only` on the primary box wrote
+  6.8 GB and then sat with a flat staging dir, asleep on a socket, inside `timeout 3600` — up to an hour of a
+  release step that looks like nothing is running.  The pull is now its own step under
+  `CONTAINER_PULL_TIMEOUT` (default 900 s), the graded run uses `--pull=never` so a second one cannot hide in
+  it, and a pull that fails or times out reports `UNKNOWN ... unverifiable` instead of hanging.  The registry
+  half needs no image at all, so **`--verify-only` on the box that has the image** (the worker, which built it)
+  is the cheap place to grade coverage; running it on a box without the image pays a multi-GB download.
 - `docker-ghcr.yml` no longer runs automatically (no tag or schedule trigger);
   it is a manual `workflow_dispatch` fallback.  It builds and pushes the **one** published image
   (`full`, target `full`) under the same names the worker uses (`full-rocm-<line>`, the fork-point

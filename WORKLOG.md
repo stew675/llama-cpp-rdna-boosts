@@ -75,6 +75,23 @@ confirming those arms reach block `0002`'s pipeline and the copy-engine form.  T
 contributor's and are recorded as theirs -- this box has no Windows host, which is the r466 item-5 evidence model
 repeated deliberately, not a gap discovered late.
 
+**261211.004 amendment -- the release verify step could hang for an hour, and now cannot.**  Running
+`scripts/build-containers.sh --verify-only` on the primary box after the images were published sat 4.5 minutes with
+nothing on screen and no traffic: the *module grade* pulls the published `full` image (a registry query cannot see
+inside a `.so`), r479's image was not in this box's store, and the pull **stalled** -- 6.8 GB written, staging dir
+flat at 1.4 GB, `write_bytes` static to within 143 KB, the process asleep on the registry socket inside
+`timeout 3600`.  `podman run` pulls implicitly and has no short read timeout, so that is up to an hour of a release
+step looking like nothing is running (and the aborted call left an orphaned `podman run` holding the storage lock).
+Fixed in the same session: the pull is its own step under `CONTAINER_PULL_TIMEOUT` (default 900 s), the graded run
+uses `--pull=never` so a second one cannot hide in it, and a failed/timed-out pull reports
+`UNKNOWN ... unverifiable` instead of hanging.  Verified both branches: a stub engine with a stalled registry is cut
+at 5 s and reported (all 6 r479 tags `PRESENT`, `sha256:ac4ae5570124`, 1 unverifiable), and against an image that IS
+local the no-op pull plus `--pull=never` run grades the module normally (`covers 'gfx1030;...;gfx1201'`).  The
+release's own check is the worker's run of the tag's `--push --verify-only`, which had the layers and printed
+`OK: all 6 tags for v19-8e821c729-r479 resolve and every moving tag carries this release` plus the same module line;
+this box independently reproduced the digest equality for all six tags with `skopeo inspect` before the fix, so
+nothing was unverified while the tooling was repaired.  `CONTAINERS.md` carries the rule and the reason.
+
 **Records.**  The campaign moved WHOLE out of `wip/` to
 `archive/work/win32-wddm-ar-single-chunk-flush-r474/` (README + a new `RESOLUTION.md`); block `0002`'s commit
 carries the change and its message states the heuristic's window; `patches/README.md` block `0002` gains the r479
