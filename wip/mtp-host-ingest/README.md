@@ -510,6 +510,8 @@ that window, and both were measured on a tree where the numbers no longer reprod
 | kill switch `LLAMA_MTP_INGEST_SYNC=0`, N=4 | -- | 4/4 distinct (the switch is real) |
 | device arm (the shipped default), N=4 | 6/6 `92021e56ee6e` | **4/4 `92021e56ee6e`** (untouched: the call is `!dev_rows` only) |
 | `gate-moe-residency-repro.sh --quick` on the default | PASS | **PASS**, same census |
+| host, **2 devices `-sm tensor`** (the delivery's main split), N=3 | **3/3 distinct** (1142/1124/1094 chars) | **3/3 `92021e56ee6e`** |
+| `gate-mtp-dev-rows.sh` (both arms' text and acceptance) | n/a | **PASS** (device 4/4 rows allocated; both arms one text, same acceptance) |
 | host, arena 4096, N=4 / arena 4096 + `-n 600`, N=3 / `-ncmoe 48`, N=3 / `-n 100`, N=3 | -- | all **one text** |
 | cost (6 pre-fix runs vs 8 post-fix runs, same arm) | prompt 2238.5 t/s, gen 91.1 | prompt **2233.1** (-0.24 %), gen **90.8** (-0.3 %) |
 

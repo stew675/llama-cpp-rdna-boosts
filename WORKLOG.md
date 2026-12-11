@@ -43,8 +43,11 @@ decision is the maintainer's.**  Everything below is on the r474 tree `bf528172`
 4. **Validated:** host arm **8/8 `92021e56ee6e`** (was 6 distinct in 6); **`gate-moe-residency-repro.sh` PASSES on the
    host path** (it FAILED 4/4 before) with a census **digit-identical to the device arm** (`h=0.9211
    (213267/231528), fills=16752 evictions=9048`, acceptance `0.67340`); kill switch N=4 spreads again; the shipped
-   default (device ingest) is untouched at 4/4 `92021e56ee6e` and its own gate still PASSES; and the host arm is one
-   text at arena 4096 (N=4), arena 4096 + `-n 600` (N=3), `-ncmoe 48` (N=3) and `-n 100` (N=3).
+   default (device ingest) is untouched at 4/4 `92021e56ee6e` and its own gate still PASSES; the host arm is one
+   text at arena 4096 (N=4), arena 4096 + `-n 600` (N=3), `-ncmoe 48` (N=3) and `-n 100` (N=3); on the delivery's
+   MAIN split (2 devices, `-sm tensor`) the defect reproduces with the barrier off (**3/3 distinct**) and the barrier
+   reads **3/3 `92021e56ee6e`**; and `gate-mtp-dev-rows.sh` PASSes (device rows allocated by default, both arms one
+   text and the same draft acceptance).
 5. **In passing:** the comment above `mtp_dev_rows_enabled()` still said the device path is "NOT the default" and
    "an opt-in", while the code (and r473) default it ON; the patch corrects the comment.  Split it out if a comment
    fix does not belong in the same commit.
