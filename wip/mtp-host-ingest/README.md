@@ -470,6 +470,64 @@ Arms and numbers are `WORKLOG.md` 261210.020.  Short form, because this supersed
   and the repair is per-context `taken_cpy` (or a per-context pass bracket); (b) if still spreading, make the table
   entry per-context (owner tag in `g_sem_to_id` + the alias guard) and re-run; (c) only then touch a kernel.
 
+### O. ROOT CAUSE AND FIX: the two contexts share one process-wide expert cache, and the host h-rows path had nothing to order them
+
+**The fix is `0001-mtp-ingest-sync.patch` in this directory** (sha256 `4d405fa7dee8c474...`, cut against the r474 tree
+`bf528172`, one file, +30 lines): `common/speculative.cpp` drains the drafter once per catch-up ingest, on the host
+h-rows path only, with `LLAMA_MTP_INGEST_SYNC=0` as the kill switch.
+
+**The model.**  The target and the in-model MTP drafter are two contexts on one device, and the expert cache is
+**process-wide with no context identity** (`g_sem_to_id` keys `(layer, role, device)`; the census reads `tables=72`
+= 24 host layers x 3 roles, i.e. ONE entry per table, shared by both contexts, with one arena, one residency
+decision, one `taken_cpy` promise and one `remap_dev` per table).  The **device** h-rows path orders the contexts
+against each other by that path's own events (`ev_h_nextn_written` / `ev_h_nextn_read`, used by
+`get_h_nextn_rows`/`set_h_nextn_rows`).  The **host** h-rows path has no hand-over at all: the h rows arrive as a
+plain D2H into a host buffer, so nothing stops the target's next ubatch from being issued while the drafter's
+catch-up ingest is still in flight.  Both then churn the same cache, and a slot the ingest refills can be read by
+the target's own MoE -- which returns the WRONG expert's bytes.  That is a wrong-result magnitude, not numerics:
+mean per-row cosine **0.17** on the target's h for prompt ubatch 1 (ubatch 0 byte-identical), and the target's own
+logits move by max|d| **3.4-5.1** while their argmax stays equal (which is why the text agrees for ~88 characters
+before it diverges).
+
+**The measurement that makes it an ORDERING fix and not a pacing workaround.**  Two control arms with the *same*
+extra host time per ingest:
+
+| arm | result |
+|---|---|
+| delay 3 ms **after** the ingest (drafter gets time to drain) | **4/4** `92021e56ee6e` |
+| delay 3 ms **before** the ingest (drafter still in flight) | **4/4 distinct** (1169/1148/1133/1129 chars) |
+
+Same host work, opposite outcomes: what matters is whether the drafter's work is still outstanding when the target
+runs.  (Note this is also why the campaign's `-t 1` / whole-region-hash observations are unreliable -- both change
+that window, and both were measured on a tree where the numbers no longer reproduce; see N.)
+
+**Validation (all on the r474 tree plus this one patch, `~/mtp-arm.sh`, host ingest = `LLAMA_MTP_DEV_ROWS=0`):**
+
+| arm | before | after |
+|---|---|---|
+| host, N=8, arena 8192 | 6 distinct in 6 | **8/8 `92021e56ee6e`** |
+| `gate-moe-residency-repro.sh` on the host path | **FAIL** (4 distinct/4) | **PASS** 8/8, census digit-identical to the device arm (`h=0.9211 (213267/231528), fills=16752 evictions=9048`, acceptance `0.67340`) |
+| kill switch `LLAMA_MTP_INGEST_SYNC=0`, N=4 | -- | 4/4 distinct (the switch is real) |
+| device arm (the shipped default), N=4 | 6/6 `92021e56ee6e` | **4/4 `92021e56ee6e`** (untouched: the call is `!dev_rows` only) |
+| `gate-moe-residency-repro.sh --quick` on the default | PASS | **PASS**, same census |
+| host, arena 4096, N=4 / arena 4096 + `-n 600`, N=3 / `-ncmoe 48`, N=3 / `-n 100`, N=3 | -- | all **one text** |
+| cost (6 pre-fix runs vs 8 post-fix runs, same arm) | prompt 2238.5 t/s, gen 91.1 | prompt **2233.1** (-0.24 %), gen **90.8** (-0.3 %) |
+
+**What this fix is NOT.**  It is a *barrier at the one place the delivery's own design already knew a hand-over
+existed*, not a fix of the general hazard (a process-wide cache used by two contexts).  A device-side event bracket
+-- the device path's own mechanism -- is the follow-up that would remove the host block entirely; the ingest happens
+once per prompt ubatch, so the block costs a few ms of prompt processing and nothing per token.  Everything else
+tried and refuted on the way is in M and N, and two of those probes were **vacuous** (the one-of-three take-over
+switch, and `MOE_HOST_POOL_COLD=0` which only changes the cold *source*); a session picking this up must
+non-vacuity-check a switch against the census before quoting the arm.
+
+**Owed before this can land** (it is a delivery change to `common/speculative.cpp`, i.e. block `0013`): the
+maintainer's block decision; a `DIAGNOSTIC.md` row for `LLAMA_MTP_INGEST_SYNC` (default 1, a kill switch, so
+DIAGNOSTIC and not ENVIRONMENT); the `INVARIANTS` entry (261210.021); the `patches/README.md` block note; a
+`gate-evidence` record keyed to the new tree; the `TODO` #318 thread (issue #318 is the Windows/HIP user whose
+`LLAMA_MTP_DEV_ROWS=0` arm this repairs); and, if the gate is to guard the host path, `gate-moe-residency-repro.sh`
+gains a `ROWS=host` arm (it has none today -- it always runs the default).
+
 ### Next instruments, in order -- SUPERSEDED by K/L (the guard is the next step; this list is the fallback)
 
 1. **The draft's upload (the surviving carrier).** With the device rows enabled (C), read the draft graph's

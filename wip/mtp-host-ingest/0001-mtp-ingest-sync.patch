@@ -1,0 +1,67 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 351fae700..7f4400505 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2112,11 +2112,13 @@ public:
+ };
+ 
+ // LLAMA_MTP_DEV_ROWS=1: keep the target's MTP hidden rows in a device buffer and let the drafter read them in place,
+-// i.e. upstream #31927's path.  NOT the default: it is NEUTRAL here (dense Qwen3.8-27B Q5_K_XL, one R9700, q8_0 KV:
+-// 47.9/48.0/47.9 t/s against 47.9/47.9/48.0 at a 61.5k-token prompt, 49.2 against 49.2 on a 5.2k one with -n 512),
+-// and a Windows/HIP user measured it as a -1.3 to -1.6 % decode LOSS at every depth from 63k to 161k, with identical
+-// text and identical draft acceptance (GitHub issue #318).  So the delivery ships the host readback (the pre-#31927
+-// behaviour) and keeps the device path as an opt-in, for an A/B on a platform where it is cheaper.  See ENVIRONMENT.md.
++// i.e. upstream #31927's path.  THE DEFAULT since r473: it is neutral on the delivery's own arms (dense Qwen3.8-27B
++// Q5_K_XL, one R9700, q8_0 KV: 47.9/48.0/47.9 t/s against 47.9/47.9/48.0 at a 61.5k-token prompt, 49.2 against 49.2
++// on a 5.2k one with -n 512) although a Windows/HIP user measured it as a -1.3 to -1.6 % decode LOSS at every depth
++// from 63k to 161k with identical text and identical draft acceptance (GitHub issue #318) -- and it is the only arm
++// that was reproducible under host-expert offload before the host path got its ingest barrier (see
++// `mtp_ingest_sync_enabled()`).  `LLAMA_MTP_DEV_ROWS=0` restores the host readback (the pre-#31927 behaviour) for an
++// A/B on a platform where it is cheaper.  See ENVIRONMENT.md.
+ static bool mtp_dev_rows_enabled() {
+     static const bool enabled = [] {
+         const char * e = getenv("LLAMA_MTP_DEV_ROWS");
+@@ -2125,6 +2127,30 @@ static bool mtp_dev_rows_enabled() {
+     return enabled;
+ }
+ 
++// The target and the drafter share ONE process-wide expert cache (ggml/src/ggml-cuda/moe-expert-cache.cu: the
++// arena, the host pool and the per-table remap buffer are global, and a table is keyed by (layer, role, device) --
++// no context identity, because the in-model MTP head is the same model).  On the DEVICE h-rows path the two
++// contexts are ordered against each other by that path's own events (`ev_h_nextn_written` / `ev_h_nextn_read`,
++// see llama_context::get_h_nextn_rows / set_h_nextn_rows).  The HOST h-rows path has no such hand-over, so
++// nothing stops the target's next ubatch from being issued while the drafter's catch-up ingest is still in
++// flight, both churning the same cache: a slot the ingest refills can then be read by the target's own MoE, which
++// returns the WRONG expert's bytes -- a wrong-result magnitude (measured: mean per-row cosine 0.17 on the target's
++// h against the device-rows arm), varying from run to run, and only with the expert cache on (cache off 4/4
++// stable, a drafter on a second GPU 2/2 stable, and a delay of the same length spent BEFORE the ingest instead
++// leaves the defect in place).
++//
++// Draining the drafter once per catch-up ingest closes that window.  The ingest is ONE call per prompt ubatch, so
++// this costs a few ms per ubatch of prompt processing and nothing per generated token.  `LLAMA_MTP_INGEST_SYNC=0`
++// restores the unsynchronized behaviour (A/B and bisection only).  Host path only, so the shipped default (the
++// device ingest, r473) never reaches this call.
++static bool mtp_ingest_sync_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_MTP_INGEST_SYNC");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -2723,6 +2749,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
+         }
+ 
++        // Drain the drafter before control returns to the target: see `mtp_ingest_sync_enabled()` for why the
++        // host h-rows path needs it and the device path does not.
++        if (!dev_rows && mtp_ingest_sync_enabled()) {
++            llama_synchronize(ctx_dft);
++        }
++
+         return true;
+     }
+ 

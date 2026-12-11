@@ -16,6 +16,59 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.023 -- the MTP host-rows nondeterminism is FOUND and FIXED: the target and the in-model drafter share one process-wide expert cache and the host path had no barrier between them; the fix is one barrier per catch-up ingest (+30 lines, block `0013`, UNLANDED)
+
+**No delivery change yet -- the unpushed wip patch is `wip/mtp-host-ingest/0001-mtp-ingest-sync.patch`, and the block
+decision is the maintainer's.**  Everything below is on the r474 tree `bf528172` with that one patch applied to
+`common/speculative.cpp`.
+
+1. **The carrier is two contexts on one process-wide cache.**  The census settles the structure: `tables=72` = 24
+   host layers x 3 roles, i.e. ONE table entry per (layer, role) shared by the target and the in-model MTP drafter,
+   with one arena, one residency decision and one `remap_dev` per table -- `g_sem_to_id` keys `(layer, role, device)`
+   and there is no context identity anywhere in the cache.  The **device** h-rows path orders the two contexts with
+   its own events (`ev_h_nextn_written`/`ev_h_nextn_read`); the **host** path has no hand-over, so the target's next
+   ubatch is issued while the drafter's catch-up ingest is still in flight and both churn the same cache.  A slot the
+   ingest refills is then read by the target's own MoE, which returns another expert's bytes: the target's h moves
+   (mean per-row cosine 0.17 for prompt ubatch 1; ubatch 0 byte-identical) and its logits move by max|d| 3.4-5.1 with
+   the argmax equal -- which is why the text agrees for ~88 characters and then diverges.
+2. **It is ordering, not pacing -- with the control that proves it.**  Two arms with the SAME extra host time per
+   ingest: a 3 ms delay AFTER the ingest (drafter drains) reads **4/4 `92021e56ee6e`**; the same 3 ms BEFORE the
+   ingest (drafter still in flight) reads **4/4 distinct**.  This is also the rule for the next session: `-t 1`and a
+   whole-region hash both move this window, so neither is a partition (see 261210.020).
+3. **The fix:** on the host h-rows path only, `llama_synchronize(ctx_dft)` once per catch-up ingest, with
+   `LLAMA_MTP_INGEST_SYNC=0` as the kill switch (`mtp_ingest_sync_enabled()`), placed where the ingest returns to the
+   target.  The ingest is one call per prompt ubatch, so it costs nothing per generated token: measured over 6
+   pre-fix and 8 post-fix runs of the same arm, prompt **2238.5 -> 2233.1 t/s** (-0.24 %) and generation **91.1 ->
+   90.8** (-0.3 %), both inside the run-to-run spread.
+4. **Validated:** host arm **8/8 `92021e56ee6e`** (was 6 distinct in 6); **`gate-moe-residency-repro.sh` PASSES on the
+   host path** (it FAILED 4/4 before) with a census **digit-identical to the device arm** (`h=0.9211
+   (213267/231528), fills=16752 evictions=9048`, acceptance `0.67340`); kill switch N=4 spreads again; the shipped
+   default (device ingest) is untouched at 4/4 `92021e56ee6e` and its own gate still PASSES; and the host arm is one
+   text at arena 4096 (N=4), arena 4096 + `-n 600` (N=3), `-ncmoe 48` (N=3) and `-n 100` (N=3).
+5. **In passing:** the comment above `mtp_dev_rows_enabled()` still said the device path is "NOT the default" and
+   "an opt-in", while the code (and r473) default it ON; the patch corrects the comment.  Split it out if a comment
+   fix does not belong in the same commit.
+
+**What the fix is not.**  It is one barrier at the place the delivery's own design already had a hand-over, for the
+one path that lacked it; it does not make the process-wide cache safe for two contexts.  The follow-up is a
+*device-side* event bracket (the device path's own mechanism), which would remove the host block.  Refuted on the way
+(each with a census-verified non-vacuity check where a switch was involved): the scheduler's fast async host-input
+copy (the L.A guard fires and does not fix it), the readback (settled in every round, never over-read), cold reads
+(`MOE_EXPERT_CACHE_COLD_UVA=0` reads `cold=off cold_reaches=0` and still spreads), the host pool
+(`MOE_HOST_POOL_MIB=0` still spreads), the device remap (`GGML_MOE_DEVREMAP=0` still spreads), the prefill in-place
+path (inert here: it requires the GTT tier), and cross-context fill-vs-read fencing by a device drain before each
+pass.  Two probes were **vacuous and must not be quoted**: the take-over kill switch (only one of three sites, census
+`takeover=6984` against `7056`) and `MOE_HOST_POOL_COLD=0` (it switches the cold *source*, not the cold seam).
+
+**Owed before landing** (block `0013` owns the file): the maintainer's decision; `DIAGNOSTIC.md` for
+`LLAMA_MTP_INGEST_SYNC` (default 1, a kill switch, so DIAGNOSTIC and not ENVIRONMENT); the `patches/README.md` block
+note; `validate-set.sh` once a patch artifact moves; `gate-evidence.sh record` keyed to the new tree; the `TODO` #318
+thread; and `gate-moe-residency-repro.sh` has **no host-rows arm** -- it only ever runs the default, which is why the
+host path's regression could ship and stay invisible to the gate ladder.
+
+**Record.** `wip/mtp-host-ingest/README.md` section **O**, patch `wip/mtp-host-ingest/0001-mtp-ingest-sync.patch`
+(sha256 `4d405fa7dee8c474...`), `INVARIANTS.md` (261210.021).  `~/llama-scratch` holds ONLY the patch (probes reverted).
+
 ## 261210.022 -- the MTP host-ingest carrier is inside the CACHE's table identity, not the cold seam and not the prefill-in-place path; two campaign r473 exclusions do not reproduce, so r474 is not implicated
 
 **Not a release; no code shipped; nothing pushed** (the maintainer asked for local-only until further notice).  All

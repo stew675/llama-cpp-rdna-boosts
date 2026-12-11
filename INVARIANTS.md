@@ -4411,3 +4411,34 @@ census of the all-quantized control, the `llama-bench` decode A/B); issue #471 (
   +0.5-0.7 % MTP-3 on gfx1201; the kill-switch arm reproduces stock in text and in rate.  `gate-hc-fusions.sh` PASS on
   both cards, `HC_MIX`/`HC_COMBINE`/`HC_COMBINE_MIX` 18/18, 0 GPU faults.  `DIAGNOSTIC.md` §52, `patches/README.md`
   block `0010`, `WORKLOG.md` 261210.020.
+## 261210.021 (2026-12-10) — one process-wide expert cache, two contexts: without a cross-context barrier the SECOND context's fills corrupt the first context's MoE reads, and a text arm cannot see it (the MTP host h-rows arm)
+
+1. **The cache has no context identity, by construction.**  `g_sem_to_id` keys `(layer, sem_role, device)`,
+   `g_alias_to_id` keys the weight copy's device pointer, and `alias_find_checked` guards on device + layer + role.
+   The in-model MTP drafter is the same model, so the target's and the drafter's expert tables are the SAME tensors:
+   one `table_t` each, i.e. one arena, one residency decision, one `taken_cpy` promise, one `remap_dev` and one
+   host-pool slot set for both contexts (measured: `tables=72` for 24 host layers x 3 roles).
+2. **A second context is a second stream, so the cache's own safety argument does not hold across contexts.**  The
+   in-band remap path is ordered by "the scheduler synchronizes the backend before the next hook" -- true for one
+   context, false for a second one on the same device.  A fill/evict issued by the other context can therefore land
+   between a remap's publication and the read that consumes it, and the reader gets ANOTHER EXPERT's bytes.
+3. **The two h-rows paths differ exactly there, and that is what made the defect look like a copy bug.**  The
+   DEVICE h-rows path orders the contexts with `ev_h_nextn_written` / `ev_h_nextn_read`
+   (`llama_context::get_h_nextn_rows` / `set_h_nextn_rows`) and is byte-reproducible.  The HOST path hands the rows
+   over as a plain D2H with no event, so the target's next ubatch runs concurrently with the drafter's catch-up
+   ingest.  Measured on the host path: the target's h for prompt ubatch 1 has mean per-row cosine 0.17 against the
+   device arm while ubatch 0 is byte-identical, and the target's logits move by max|d| 3.4-5.1 with the argmax
+   EQUAL -- so the text agrees for ~88 characters and a text-only arm cannot localise it.
+4. **A barrier is the fix, and the control that proves the class is the *spent* time.**  Draining the drafter once
+   per catch-up ingest (host path only, `LLAMA_MTP_INGEST_SYNC=0` as the kill switch) makes the host arm 8/8
+   `92021e56ee6e` and makes `gate-moe-residency-repro.sh` PASS on that path with a census digit-identical to the
+   device arm.  The same 3 ms of extra host time spent BEFORE the ingest instead leaves it spreading 4/4, so the
+   effect is the drafter's outstanding work, not host slowness -- which also means every "it got stable" claim in
+   this class (a slower `-t`, a hashing instrument, an extra sleep) is only evidence about that window.
+5. **A text arm cannot see this, and the existing gate could not either.**  `gate-moe-residency-repro.sh` never runs
+   the host-rows arm (it always runs the default), so the path that was replaced in r473 for this very reason had no
+   gate at all after the default flipped -- the regression was invisible to the ladder by construction.  The arm the
+   gate lacks is `LLAMA_MTP_DEV_ROWS=0`.
+
+Record: `WORKLOG.md` 261210.023; `wip/mtp-host-ingest/README.md` O (the model, the control arms, the validation
+matrix, the refuted probes); `wip/mtp-host-ingest/0001-mtp-ingest-sync.patch` (the fix, unlanded, block `0013`).
