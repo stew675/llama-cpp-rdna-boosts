@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.022 -- the MTP host-ingest carrier is inside the CACHE's table identity, not the cold seam and not the prefill-in-place path; two campaign r473 exclusions do not reproduce, so r474 is not implicated
+
+**Not a release; no code shipped; nothing pushed** (the maintainer asked for local-only until further notice).  All
+arms are the campaign arm on the r473 tree `857a9298` and on r474 `bf528172`, `~/llama-scratch` switched with
+`scripts/scratch-tree.sh state <tip>` (2 s warm each).
+
+1. **r473 does not reproduce its own record on two partitions.**  On `857a9298`: **cache-off 4/4 `af1ee942d413`**
+   (the record says 9/10 diverged at `-ncmoe 24`) and **`-t 1` 3/3 distinct** (the record says 5/5 at the device
+   text).  Both were re-run because 261210.019 attributed a sign change to r474; that attribution is retired -- the
+   sign was measured against a record that does not reproduce, so **r474's blocks `0008`+`0012` are not implicated**
+   by it.  What survives from 261210.019 is the arena result on r474 (cache-off 4/4 stable, `-devd ROCm1` 2/2
+   `92021e56ee6e`) and the copy-path refutation (L.A fires and does not fix).  Treat those two A-J entries
+   (`-t`, cache-off) as stale and re-measured; the rest of the list was not re-run.
+2. **The in-band cold seam is not the carrier.**  `MOE_HOST_POOL_COLD=0` (no cold id in the decode/verify remap) on
+   r474: **3/3 distinct**.  The switch is not vacuous for this arm -- the master is pool-backed, which is what that
+   seam serves -- so a cold read of a non-resident expert is not what moves the text.
+3. **The prefill in-place path is not the carrier.**  `MOE_EXPERT_PREFILL_IN_PLACE=0` (prefill staged instead of
+   served in place) on r474: **3/3 distinct**.
+4. **The kernel-path question has a code answer, and it clears the width axis.**  The cold seam (`slots + e`) is
+   implemented by ONE kernel, the routed-expert MMVQ (`mul_mat_vec_q_moe_launch`); every other kernel the routed op
+   can dispatch to (MMVF, MMB, MMQ, the sorted fallback) indexes the compact arena with the id it is handed.  The
+   code therefore gates *in-place* serving above the band on **identity tables only**
+   (`moe_cache_identity_locked`: `t.identity && t.arena && t.slots >= t.n_experts`), which is raw ids over a
+   byte-for-byte mirror -- correct at any width, no cold id.  So one table is **not** served by MMQ at prefill and
+   MMVQ at decode through the cold seam; that hazard was closed by construction (and by r474's type pinning).
+5. **What IS shared across widths and contexts is the table IDENTITY.**  `g_sem_to_id` is keyed
+   `(layer, sem_role, device)` and `g_alias_to_id` by the raw device pointer of the weight copy, both
+   process-global; `alias_find_checked`'s guard compares device, layer and role -- all identical for the target's and
+   the in-model MTP draft's table of the same layer, because they are the same model.  One table entry therefore
+   carries one arena, one residency decision and one `taken_cpy` PROMISE for two contexts, and the residency it
+   serves is computed from a routing stream that interleaves the draft's 2048-row prefill with the target's
+   ubatches.  That is the only remaining candidate consistent with all of: cache-off fixes it, `-devd` (the
+   `device` component of the key differs) fixes it, `-t` moves it, identical inputs give a moved h of
+   wrong-expert magnitude (cosine 0.17), and neither in-band switch moves it (2, 3).
+
+**Next (needs a decision, since a repair is an amendment):** tag the sem key (and the alias guard) with the owning
+context and re-run the arm -- if the defect disappears, the shared table entry is the bug and the fix is a per-
+context table entry (or a per-context pass bracket around `taken_cpy`/residency), not a kernel change.  A cheaper
+first read: `-lv 4` on the host arm and watch `g_alias_stale` / the table ids for the same layer being churned
+while the other context is between passes.  No default, block, tag, issue or `TODO.md` item changed; the shipped
+default (device ingest) is untouched.
+
+**Record.** `wip/mtp-host-ingest/README.md` section **N**.
 ## 261210.021 (r475) -- the release actions: `main` 73022a8e, tag `v19-8e821c729-r475`, the fork branch re-cut to `.tip`, images off-host
 
 * **Delivery repo.** `main` carries the promotion commit `73022a8e` (block `0010` amended + the census, the gate arm,
@@ -148,6 +191,12 @@ untouched and still 6/6.
 
 **Record.** `wip/mtp-host-ingest/README.md` (campaign, OPEN) gains section **M** and marks K.7 and L.A/L.B
 superseded.  `INVARIANTS.md` r471 item 4 is corrected in place with this entry's localisation.
+
+**AMENDED by 261210.022:** this entry's claim that "r474 flipped the cache-off sign (9/10 diverging -> 4/4 stable)"
+is **wrong**.  The r473 tree was built and measured: cache-off is stable there too (4/4 `af1ee942d413`), and
+`-t 1` does not hide the defect there either (3/3 distinct).  The campaign's two r473 exclusions do not reproduce
+on r473 itself, so nothing can be attributed to r474.  The arena result itself stands (cache-off stable,
+`-devd ROCm1` stable, copy path inert).
 
 ## 261210.018 -- the MTP host-ingest campaign gets a second carrier: the readback is wrong for every prompt ubatch after the first, and the arm still spreads when the rows are right; the r473 "zero mismatches" instrument measured the wrong configuration
 

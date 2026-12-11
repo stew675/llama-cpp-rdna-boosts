@@ -436,6 +436,32 @@ Probes used here and **not shipped** (all reverted; `~/llama-scratch` clean at `
 1073 chars) -- which is what makes the cache-off result at (6) a fact and not an instrument artefact: an
 instrument can only stabilise, and the same instrumented build still spread with the arena on.
 
+### N. r473 does not reproduce two of its own exclusions; the carrier is the CACHE's table identity
+
+Arms and numbers are `WORKLOG.md` 261210.020.  Short form, because this supersedes parts of M and of the A-J list:
+
+* **The r473 record's two most load-bearing exclusions do not reproduce on r473 itself.**  On tree `857a9298`:
+  `MOE_EXPERT_CACHE_MIB=0` is **stable 4/4** (`af1ee942d413`) and `-t 1` **still spreads 3/3**.  The record says
+  the opposite for both.  Do not use either as a partition without re-running it on the tree you are on, and do not
+  attribute a change of sign to r474 on the strength of them -- 261210.019 did, and its AMENDED line retires that.
+  M's arena result stands on its own measurement (cache-off 4/4 stable on r474, `-devd ROCm1` 2/2
+  `92021e56ee6e`), and so does the L.A refutation.
+* **Neither in-band switch is the carrier:** `MOE_HOST_POOL_COLD=0` 3/3 distinct, `MOE_EXPERT_PREFILL_IN_PLACE=0`
+  3/3 distinct.
+* **The width axis is closed by the code, not by a measurement gap.**  The cold seam exists only in the routed
+  MMVQ kernel, so in-place serving above the band is gated on **identity** tables (`slots >= n_experts`, raw ids
+  over a full mirror).  One table is never served by MMQ at prefill and MMVQ at decode through a cold id.
+* **What is shared across widths AND contexts is the table entry.**  `g_sem_to_id` keys on
+  `(layer, sem_role, device)`, `g_alias_to_id` on the weight copy's device pointer, and `alias_find_checked`
+  guards on device+layer+role -- all identical for the target and the in-model MTP draft, which are the same model.
+  One arena, one residency decision, one `taken_cpy` promise, two contexts, with residency fed by a routing stream
+  that interleaves the draft's 2048-row prefill with the target's ubatches.  That is the only candidate left that
+  explains cache-off fixing it, `-devd` fixing it (the key's `device` differs), `-t` moving it, identical inputs
+  producing a moved h of wrong-expert magnitude, and both in-band switches being inert.
+* **Next probe:** tag the sem key / alias guard with the owning context (probe build) and re-run; a cheaper first
+  read is `-lv 4` on the host arm watching `g_alias_stale` and the table ids for one layer churned across the other
+  context's passes.  A repair is a per-context table entry or a per-context pass bracket, not a kernel change.
+
 ### Next instruments, in order -- SUPERSEDED by K/L (the guard is the next step; this list is the fallback)
 
 1. **The draft's upload (the surviving carrier).** With the device rows enabled (C), read the draft graph's
