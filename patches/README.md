@@ -82,7 +82,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +6532 / −61 | 29 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +5534 / −2641 | 19 | old 10 20 %, 12 8 % |
 | `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore | +19278 / −1555 | 154 | old 09 13 %, 12 30 %, 00 24 % |
-| `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +1517 / −77 | 9 | old 02 43 %, 13 31 % |
+| `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2064 / −124 | 13 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7028 / −84 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, and the Meta backend's per-context view slot | +8361 / −420 | 47 | old 16 91 %, 00 2 % |
@@ -1882,7 +1882,11 @@ at a 3-device `-sm tensor` point, `gate-host-pool.sh`'s `-sm tensor` arms, the `
 `GGML_META_SS_VERIFY=1` sweeps.
 
 ### `0013` — F5/F6 · the MTP draft family
-*+1519 / −81 · 9 files · absorbed r382 02 (43 %), 13 (31 %)*
+*+2064 / −124 · 13 files · absorbed r382 02 (43 %), 13 (31 %)*
+
+*(The counts above are the block commit's own `diff --shortstat` at r476: the earlier `+1517 / −77 · 9 files` and
+`+1519 / −81 · 9 files` this section and the summary table carried were an r383 snapshot that had drifted, and the
+per-file table below lists the block's largest files rather than all thirteen.)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -1893,7 +1897,8 @@ at a 3-device `-sm tensor` point, `gate-host-pool.sh`'s `-sm tensor` arms, the `
 | 47 | `common/speculative.h` | the speculator's surface |
 | 5 | `common/common.h` | the draft params (`n_start`, `n_min_adaptive`, the cache-type setters) |
 
-**Knobs** `LLAMA_MTP_*` (the dev-rows path, the ingest tail, the op offload), `LLAMA_SPEC_ALIGN[_WIDTH_BAND]`,
+**Knobs** `LLAMA_MTP_*` (the dev-rows path, the ingest tail, the op offload, and the r476 `LLAMA_MTP_INGEST_SYNC`
+barrier), `LLAMA_SPEC_ALIGN[_WIDTH_BAND]`,
 `LLAMA_DFLASH_INGEST_TAIL`, `MTP_DRAFT_N_UBATCH`, `--spec-*` (the draft depth, the reserve).  The draft-vocabulary trim is **upstream's `d2t`
 tensor now** (a file that carries the table), not a CLI option (retired 2026-12-07, D207).
 
