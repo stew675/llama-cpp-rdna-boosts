@@ -1,4 +1,4 @@
-From 891ed2ef3bd1b7f7fe4b7d3af932ad97c3af4112 Mon Sep 17 00:00:00 2001
+From 42946f9fc4f93071a96838658632fddd53b6f777 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/19] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -61,6 +61,21 @@ The up census line now names the decision set (pipe/kn/pfc/bpr/pf/qv) because ev
 the previous kernels: no text arm can see this path stop matching, so the census is what gate-hc-fusions.sh grades.
 
 Contributed by @briansp2020 (GitHub PR #462).
+
+Windows WDDM default flip (r482; PR #475 by @zhq445078388): LLAMA_SEQPAR now defaults OFF on _WIN32, the one
+platform where the token-axis gather is a host-staged peer copy.  The mechanism: WDDM grants no GPU-to-GPU peer
+access, so each of the graph's 80 gathers per 2048-token ubatch (Qwen4-35B-A3B: 2 per layer over 40 layers) is a
+hipMemcpyPeerAsync that the display driver bounces through host memory, and the copies cost more than the halved
+token-local compute buys (contributor, 2x R9700 on Windows 11 / ROCm 10.0: pp2048 2543 -> 3566 t/s, 16K server
+prefill 2082 -> 3103 t/s).  Linux keeps the split and MEASURES the opposite -- this repo's own A/B on 2x gfx1201
+-sm tensor at -b/-ub 2048 reads pp2048 5168 vs 4554 t/s (+13.5 %) and pp8192 5276 vs 4659 t/s (+13.2 %) for the
+split, which is why the flip is PER PLATFORM rather than a new default, and LLAMA_SEQPAR=1 forces the split on
+everywhere.  The not-engaged line distinguishes the platform default from a user-set value, so a Windows arm's
+-lv 4 census names which arm actually ran; on every other platform the compiled code is unchanged -- the TU's
+preprocessed token stream is byte-identical -- which is the only neutrality proof available for a change no gate
+in this repo can build (INVARIANTS.md r482, the r479 instrument).
+
+Co-authored-by: yikuaier <445078388@qq.com>
 ---
  ggml/cmake/common.cmake                       |    6 +-
  ggml/src/ggml-backend-meta.cpp                |    2 +-
@@ -91,10 +106,10 @@ Contributed by @briansp2020 (GitHub PR #462).
  ggml/src/ggml-cuda/mmvf.cuh                   |    2 +
  .../template-instances/generate_cu_files.py   |    4 +
  ggml/src/ggml-hip/CMakeLists.txt              |    1 +
- src/models/qwen4exp.cpp                       |  175 +-
+ src/models/qwen4exp.cpp                       |  198 +-
  tests/test-backend-ops.cpp                    |  204 ++
  tools/llama-bench/llama-bench.cpp             |    1 +
- 32 files changed, 7141 insertions(+), 62 deletions(-)
+ 32 files changed, 7163 insertions(+), 63 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index eaa4d2350..4cb320505 100644
@@ -7555,7 +7570,7 @@ index 3d564da61..4aa87d7e3 100644
  # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
  file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3b0da0a5b..febd205b6 100644
+index 3b0da0a5b..b61c67d54 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -47,11 +47,79 @@ static constexpr int64_t HC_BF16_MAX_TOKENS = 16;
@@ -7638,7 +7653,45 @@ index 3b0da0a5b..febd205b6 100644
  static int qwen4exp_seqpar_rs_mask() {
      static const int mask = [] {
          const char * env = getenv("LLAMA_SEQPAR_RS");
-@@ -147,6 +215,7 @@ static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hpa
+@@ -81,7 +149,17 @@ static bool qwen4exp_seqpar_not_engaged(const llama_cparams & cparams, int reaso
+ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cparams & cparams, int64_t n_tokens) {
+     static const bool on = [] {
+         const char * env = getenv("LLAMA_SEQPAR");
++#ifdef _WIN32
++        // OFF by default on Windows: WDDM grants no direct GPU-to-GPU peer access, so every token-axis gather is a
++        // hipMemcpyPeerAsync that the display driver stages through host memory.  This graph issues 80 of them per
++        // 2048-token ubatch on Qwen4-35B-A3B (2 per layer), and the host-bounced copies cost far more than the
++        // halved token-local compute buys (contributor, 2x R9700 WDDM: pp2048 2543 -> 3566 t/s).  The default is
++        // therefore PER PLATFORM, and `LLAMA_SEQPAR=1` forces it on.  A Linux build keeps the split: the same A/B
++        // here reads +13.5 % pp2048 / +13.2 % pp8192 for it (r482, 2x gfx1201 `-sm tensor`, -ub 2048).
++        return env != nullptr && std::atoi(env) != 0;
++#else
+         return env == nullptr || std::atoi(env) != 0;
++#endif
+     }();
+     static const int64_t min_tokens_req = [] {
+         const char * env = getenv("LLAMA_SEQPAR_MIN");
+@@ -105,7 +183,18 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
+     // LLAMA_SEQPAR_ODD=0: even token counts only (the step-1 rule); default: odd counts split ceil/floor
+     static const bool odd_ok = [] { const char * e = getenv("LLAMA_SEQPAR_ODD"); return e == nullptr || atoi(e) != 0; }();
+     if (!on) {
+-        return qwen4exp_seqpar_not_engaged(cparams, 0, [] { return std::string("LLAMA_SEQPAR=0"); });
++        return qwen4exp_seqpar_not_engaged(cparams, 0, [] {
++#ifdef _WIN32
++            // the census has to say WHICH arm ran: the platform default, or a value the user set (this line is
++            // the non-vacuity check for an arm that only ever runs on a platform no gate here can build)
++            const char * env = getenv("LLAMA_SEQPAR");
++            return env == nullptr
++                ? std::string("off by default on Windows WDDM (LLAMA_SEQPAR=1 forces it on)")
++                : "LLAMA_SEQPAR=" + std::string(env);
++#else
++            return std::string("LLAMA_SEQPAR=0");
++#endif
++        });
+     }
+     if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+         return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not -sm tensor"); });
+@@ -147,6 +236,7 @@ static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hpa
  // Both arms still store the indexer keys when they attend dense, so the cache stays complete.
  // LLAMA_MTP_SPARSE_MIN_KV overrides the prefill depth; LLAMA_MTP_SPARSE_DECODE=1 opts the decode/
  // verify band back in (LLAMA_MTP_SPARSE_DECODE_UNTIL then gates it on depth, 0 = whole band).
@@ -7646,7 +7699,7 @@ index 3b0da0a5b..febd205b6 100644
          return false;
      return false;
  
-@@ -174,6 +243,7 @@ static bool qsa_op_supported(const llama_model & model, const llama_hparams & hp
+@@ -174,6 +264,7 @@ static bool qsa_op_supported(const llama_model & model, const llama_hparams & hp
      }
  
      const ggml_init_params params = {
@@ -7654,7 +7707,7 @@ index 3b0da0a5b..febd205b6 100644
          /*.mem_buffer =*/ nullptr,
          /*.no_alloc   =*/ true,
      };
-@@ -183,6 +253,16 @@ static bool qsa_op_supported(const llama_model & model, const llama_hparams & hp
+@@ -183,6 +274,16 @@ static bool qsa_op_supported(const llama_model & model, const llama_hparams & hp
      }
  
      // minimal shapes: the back-end predicate reads the source types and the head size (D) only
@@ -7671,7 +7724,7 @@ index 3b0da0a5b..febd205b6 100644
      ggml_free(ctx);
      return ok;
  }
-@@ -200,6 +280,7 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
+@@ -200,6 +301,7 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
      }
  
      const ggml_init_params params = {
@@ -7679,7 +7732,7 @@ index 3b0da0a5b..febd205b6 100644
          /*.mem_buffer =*/ nullptr,
          /*.no_alloc   =*/ true,
      };
-@@ -209,6 +290,16 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
+@@ -209,6 +311,16 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
      }
  
      // minimal shapes: the back-end predicate reads the source types and the head size (D) only
@@ -7696,7 +7749,7 @@ index 3b0da0a5b..febd205b6 100644
      ggml_free(ctx);
      return ok;
  }
-@@ -274,6 +365,7 @@ static bool lightning_indexer_op_supported(const llama_model & model, int il, in
+@@ -274,6 +386,7 @@ static bool lightning_indexer_op_supported(const llama_model & model, int il, in
      }
  
      const ggml_init_params params = {
@@ -7704,7 +7757,7 @@ index 3b0da0a5b..febd205b6 100644
          /*.mem_buffer =*/ nullptr,
          /*.no_alloc   =*/ true,
      };
-@@ -282,6 +374,15 @@ static bool lightning_indexer_op_supported(const llama_model & model, int il, in
+@@ -282,6 +395,15 @@ static bool lightning_indexer_op_supported(const llama_model & model, int il, in
          return false;
      }
  
@@ -7720,7 +7773,7 @@ index 3b0da0a5b..febd205b6 100644
      ggml_free(ctx);
      return ok;
  }
-@@ -1062,7 +1163,9 @@ public:
+@@ -1062,7 +1184,9 @@ public:
  
          return env == nullptr || std::atoi(env) != 0;
          return env == nullptr || std::atoi(env) != 0;
@@ -7730,7 +7783,7 @@ index 3b0da0a5b..febd205b6 100644
          return env == nullptr || std::atoi(env) != 0;
      }();
      // The fused sparse kernel reads the K/V cache rows itself - F16/BF16 natively, and
-@@ -1078,6 +1181,14 @@ public:
+@@ -1078,6 +1202,14 @@ public:
      // the meta split as well.  Any cache type it rejects takes the dense masked path instead
      // (the same path as LLAMA_QSA_SPARSE_FA=0): that path reads the kq mask, so the
      // derived-visibility/mask-elision arm is off with it (qwen4exp_want_derived_vis below).
@@ -7745,7 +7798,7 @@ index 3b0da0a5b..febd205b6 100644
          if (env != nullptr && atoll(env) <= 0) {
              return false;
          }
-@@ -1305,9 +1416,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -1305,9 +1437,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
      return sel;
  }
  
@@ -7767,7 +7820,7 @@ index 3b0da0a5b..febd205b6 100644
  }
  
  // qsa3 works on F16 packs.  Materialize the cache view as F16 from its *natural* (contiguous)
-@@ -1366,6 +1488,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1366,6 +1509,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      }
  
      // Fused sparse FA (top-k cells only) vs dense masked FA: see qwen4exp_qsa_sparse().
@@ -7778,7 +7831,7 @@ index 3b0da0a5b..febd205b6 100644
      ggml_tensor * qsa_cell_vis = nullptr;
      ggml_tensor * qsa_q_vis    = nullptr;
      {
-@@ -1449,9 +1575,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1449,9 +1596,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          // backend probe: never materialise the F16 packs when the acting device's qsa3 predicate
          // will not read them (the runtime arch/env policy lives there; issue #59/#60).
          constexpr bool qsa3_pack = LLAMA_QSA3_ENABLE != 0;
@@ -7793,7 +7846,7 @@ index 3b0da0a5b..febd205b6 100644
  
          ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
          cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
-@@ -1490,6 +1621,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1490,6 +1642,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      // indexer reads the same block input as q/k/v; no context, no cache, or no ratio means dense.
      // LLAMA_QSA_OFF=1 forces the dense no-indexer regime everywhere (a plain-dense reference:
      // no indexer store, scoring or sparse selection at any layer) - a gate knob, default OFF.
@@ -7801,7 +7854,7 @@ index 3b0da0a5b..febd205b6 100644
      const bool qsa = !qsa_off && mctx_hyb != nullptr && mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
  
      ggml_tensor * top_k = nullptr;
-@@ -1539,12 +1671,53 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1539,12 +1692,53 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          // effect.  Default the shortcut ON on every arch not measured to prefer always-QSA;
          // gfx1151 keeps the WIP's measured always-QSA.  Revisit per arch once qsa3 (the
          // packed-WMMA prefill) is ported - it is what made always-QSA viable on gfx1151.

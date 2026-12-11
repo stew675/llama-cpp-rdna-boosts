@@ -36,6 +36,14 @@
 # the blob ids recorded in the format-patch output); true conflicts still
 # stop for manual resolution.  At the recorded baseline the strict path is
 # exact and the -3 fallback never engages.
+#
+# RDNA_ALLOW_NEW_TREE=1 skips the applied-tree equality assert below and says so loudly.  It exists for
+# ONE caller: scripts/make-release.sh's `.tip`/`.tree` derivation, which records the tree this script
+# produces.  Without it the derivation is CIRCULAR on any release that MOVES the tree (a block amendment):
+# apply-all.sh asserted against the very field the caller was about to compute, so the only way to record
+# a new tree was to hand-seed it first (measured 2026-12-11, r482 -- the r478 guard could not bootstrap a
+# tree change).  A consumer must never set it: for a consumer the assert IS the point (a stale fork point
+# or a partly regenerated set must not reach a build).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -161,12 +169,17 @@ fi
 # a wrong tree reach the build).
 if [ -n "$RELEASE_TREE" ] && [ "$APPLIED_WITH_3WAY" -eq 0 ]; then
     applied_tree="$(git rev-parse HEAD^{tree})"
-    if [ "$applied_tree" != "$RELEASE_TREE" ]; then
+    if [ "$applied_tree" = "$RELEASE_TREE" ]; then
+        echo "Applied tree matches release.json ($RELEASE_TREE)."
+    elif [ "${RDNA_ALLOW_NEW_TREE:-0}" = "1" ]; then
+        echo "WARNING: RDNA_ALLOW_NEW_TREE=1: applied tree $applied_tree != release.json tree $RELEASE_TREE"
+        echo "WARNING: recording a NEW tree (the make-release.sh derivation); release.json must be rewritten"
+        echo "WARNING: with this value before this set is published.  Never set this as a consumer."
+    else
         echo "ERROR: applied tree $applied_tree != release.json tree $RELEASE_TREE" >&2
         echo "ERROR: the checkout base and/or the patch set do not match the recorded delivery" >&2
         exit 1
     fi
-    echo "Applied tree matches release.json ($RELEASE_TREE)."
 fi
 # The commit ids are deterministic (see GIT_AM_DET above), so the tip is the value
 # release.json .tip must carry.  Print it rather than leaving the caller to work out

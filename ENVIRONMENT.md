@@ -707,11 +707,21 @@ the message points a PLE model at.  Nothing here is a knob; the diagnostic arm t
 ## 21. Sequence parallelism (block 12) — the qwen4exp hyper-connection chain, token-split
 
 Under `-sm tensor` the hyper-connection chain is mirrored: every device ran it for every token.  With
-`LLAMA_SEQPAR` on (the shipped default) a prefill ubatch of at least `LLAMA_SEQPAR_MIN` tokens on a 2+-device
+`LLAMA_SEQPAR` on (the shipped default **on Linux and every non-Windows platform**) a prefill ubatch of at least
+`LLAMA_SEQPAR_MIN` tokens on a 2+-device
 `-sm tensor` layout keeps the residual streams token-split from layer 0 to the last layer, gathers each
 block's `hc_mixed` input for the feature-split parts, and reduce-scatters the attention and MoE partial sums by
 token.  PLE layers and the last layer run on the gathered streams.  It is OFF-path inert and **not part of
 decode or a verify batch** (those graphs are below `MIN` and say so once).  Gate `scripts/gate-seqpar.sh`.
+
+**The default is per platform: `LLAMA_SEQPAR` ships ON, but OFF on Windows (`_WIN32`).**  The split's token-axis
+gather is a `hipMemcpyPeerAsync`, and WDDM grants no GPU-to-GPU peer access, so every gather is staged through
+host memory there (80 of them per 2048-token `Qwen4-35B-A3B` ubatch, 2 per layer over 40 layers) and the copies
+cost more than the halved token-local compute buys; `LLAMA_SEQPAR=1` forces the split on anyway.  Everywhere else
+the split is the shipped default and **it is a win, not a neutral choice**: measured on 2x gfx1201 `-sm tensor`
+at `-b/-ub 2048` (Qwen4-35B-A3B Q8_0), keeping it on reads pp2048 5168 vs 4554 t/s (**+13.5 %**) and pp8192 5276
+vs 4659 t/s (**+13.2 %**); at the default `-ub 512` the same A/B is inside the noise band (+0.9 % / +1.8 %).
+`INVARIANTS.md` r482.
 
 | variable | default | class | what it does |
 |---|---|---|---|

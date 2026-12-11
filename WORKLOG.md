@@ -16,6 +16,79 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.007 (r482) -- PR #475 promoted into block `0010`: `LLAMA_SEQPAR` defaults off on Windows WDDM and nowhere else, decided by a Linux counter-measurement (+13.5 % / +13.2 % for keeping the split here)
+
+**What the submission is.**  Contributor PR #475 (`@zhq445078388`, the fourth of their WDDM series after #465, #466
+and #473), a `wip/` artifact: under `_WIN32`, `qwen4exp_seqpar_enabled()`'s default flips from on to off, and the
+not-engaged line learns to distinguish the platform default from a user-set value.  Their report: WDDM grants no
+GPU-to-GPU peer access, so every token-axis gather in the split (`hipMemcpyPeerAsync` in
+`ggml_cuda_ar_ce_all_gather_bf16`) is staged through host memory; on 2x R9700 under Windows 11 / ROCm 10.0 they
+measure pp2048 2543 -> 3566 t/s and a 16K server prefill 2082 -> 3103 t/s with the split off.
+
+**Assessment: the shape is right and two of its claims are not.**  The patch applies **zero-offset at the r481 tip**
+(not only at the r476 base it names), and 100 % of it is inside `#ifdef _WIN32`.  Its "40 layers = 80 collectives
+per ubatch" is **exact**: this box's own census at `-ub 2048` reads
+`sequence parallelism (LLAMA_SEQPAR) on: T = 2048, 80 token_scatter + 80 all_gather nodes per graph` against
+`n_layer` 40 (`block_count` 41), i.e. 2 per layer.  Its "single-GPU and non-`-sm tensor` never enter it" is true
+(the 1/2/13/64-token ubatches all print `not engaged`).  Corrections, recorded rather than silently rewritten
+(`archive/work/win32-qwen4exp-seqpar-default-off/RESOLUTION.md`): (1) the `llama-server` table's **decode row
+(`79.4 -> 86.0 t/s`, "…+8.3 %") cannot be an effect of this change** -- decode and verify graphs never engage the
+split, the floor is 17 tokens, and the submission says so itself -- so it is one run's noise and is not recorded as a
+win; (2) "**keeping the residual stream in pure F32**" names the wrong gathers: the 80 bf16-wire gathers are the
+per-layer attention-output and FFN-input *activation* gathers, while the residual gathers were already the F32 wire.
+
+**The counter-measurement is what made the decision, and it went the other way here.**  On 2x gfx1201 `-sm tensor`
+(Qwen4-35B-A3B Q8_0, `-fa 1`, 3 reps, both orders): pp2048 **5168.39 ± 20.15 (split on) vs 4553.77 ± 42.42 (off)** and
+pp8192 **5275.73 ± 63.03 vs 4658.92 ± 36.60**, i.e. **+13.5 % / +13.2 % for KEEPING the split** (reversed order at
+pp2048: 5418.52 vs 4676.01, +15.9 %).  At the default `-ub 512` the same A/B is inside the band (+0.9 % / +1.8 %),
+which is also the honest answer to "does the split matter at all here".  So the per-platform default is the only
+correct shape: a GLOBAL flip would have been a ~13 % prefill regression on this box, and a Windows flip is a ~40 %
+gain on theirs.  `LLAMA_SEQPAR=1` forces the split on, which is the one place the delivery's "env vars only disable"
+rule is inverted -- documented in both catalogues rather than fixed, because the alternative (a runtime
+peer-capability predicate, which would also cover the Linux boxes whose slabs make the driver REFUSE peer access,
+`INVARIANTS.md` r347) needs a comm/backend capability query this box cannot exercise on the platform that motivates it.
+
+**What a Linux box can honestly claim about an `#ifdef`-only change.**  Nothing here compiles it, so the instrument
+is the preprocessor, not a gate: the TU's **preprocessed token stream is byte-identical** before and after with
+`__LINE__` pinned (245 050 tokens, one sha256), and `clang -D_WIN32 -U__linux__ -fms-extensions -fdeclspec
+-fsyntax-only` on the patched TU reads **0 errors, 0 diagnostics from the file** (the 1004 `-Wignored-attributes`
+warnings are clang-on-Linux noise from `ggml.h`'s `__declspec(dllimport)`).  The coherence arms are byte-identical
+across the two builds (4B 2-device and 3-device `sha=9bf26f362e01`, 35B 2-device `-sm tensor` with the split engaged
+`sha=d2e48555672f`), and the `-lv 4` census confirms the Linux default still engages the split while `LLAMA_SEQPAR=0`
+still reads `LLAMA_SEQPAR=0`.  `gate-seqpar.sh` cannot see the change and is not owed: its Linux arms run the
+unchanged code.
+
+**Two delivery fixes found while cutting it, both done here rather than filed.**  (1) **The r478 `.tip`/`.tree`
+derivation could not bootstrap a MOVED tree**: it runs `apply-all.sh`, which asserts the applied tree equals
+`release.json.tree` -- the field the caller is about to write -- so every block amendment needed a hand-seeded tree
+first (this release hit it immediately: `applied tree 13ee51b2b != release.json tree cd3b1d08…`).
+`apply-all.sh` now honours `RDNA_ALLOW_NEW_TREE=1` (warn and print both trees instead of failing), the derivation sets
+it, and `make-release.sh` still refuses a hand-passed `--tip`/`--tree` that disagrees with the series
+(`INVARIANTS.md` r482 item 4).  (2) **The QSA derived-visibility census printed `tokens %d` against an `int64_t`** --
+a `-Wformat` warning on every platform and a latent truncation; it is `%lld` with the cast now, in block `0012` where
+the line lives, and the warning's disappearance from the build log is the confirmation (`INVARIANTS.md` r482 item 5).
+
+**Gates, all PASS and recorded against tree `13ee51b2b`** (`gate-evidence.sh show --tree 13ee51b2b`):
+`validate-set` (fresh-tarball strict apply -> `13ee51b2b`, per-artifact sha256, credit, the Windows lints, file-set
+reconciliation **0 unexplained** (0 loss / 0 gone / 0 shrunk; the one `NEW/INFO` row is `block 0010 env
+LLAMA_SEQPAR`, which moved into the block with the guard), closure 10/32 ratchet, both optional artifacts re-applied),
+the whole set's `all` build at the tip (`f0ad3cdfb`, the changed TU recompiling in its unity chunk),
+`check-shlib-symbols` (16/16 libraries), `gate-optional-build` (gate 47: cumulative tree `72eb7e67943…`, `all` target,
+`OPTIONAL_BUILD=PASS`), `gate-prefill-logits` (**mean KLD 0.000000, same-top-p 100.000 %** -- the compiled-out reading,
+a redundancy check on the harness and not evidence about the change), `check-gpu-faults`, and
+`build-containers.sh --check-module` (the module covers all eleven image arches).  The Windows behavioural arms are the
+contributor's and are recorded as theirs -- this box has no Windows host, which is the r466 item-5 evidence model
+repeated deliberately.
+
+**Records.**  The campaign is `archive/work/win32-qwen4exp-seqpar-default-off/` (the submission's `README.md` and
+patch kept verbatim, plus a `RESOLUTION.md` carrying the verdict, the counter-measurement, the two corrections and the
+gate list); block `0010`'s commit carries the change and their `Co-authored-by` trailer; `patches/README.md` block
+`0010` gains the r482 note; `INVARIANTS.md` r482 has the five facts (the per-platform default and why, that a decode
+delta cannot come from this feature, the preprocessor as the instrument, the derivation bootstrap, the `%lld` fix);
+`DIAGNOSTIC.md` §21 and `ENVIRONMENT.md` §21 carry the platform-dependent default and the measured Linux counter-case;
+`CONTRIBUTORS.md` gains the row (co-author); `scripts/README.md` documents `RDNA_ALLOW_NEW_TREE`.  PR #475 is answered
+on GitHub with the findings and the promotion.
+
 ## 261211.006 (r481) -- issue #478: `--chat-template-trust` skips the rendering probe too, because the probe now runs per template instead of over the whole set
 
 **The report, and the reproduction.**  `common_chat_templates_init` returned early from `scan_one` for a template whose

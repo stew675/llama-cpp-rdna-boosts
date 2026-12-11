@@ -4592,3 +4592,40 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    model, so the tool-use slot's arm cannot be built here.  Gate 64's header states that the pin is measured on the
    default template and code-reviewed on the other two slots, rather than reporting a vacuous arm as coverage; a
    crafted GGUF (metadata rewrite of a copy) is the way to close it.
+
+## r482 (2026-12-11, contributor PR #475) -- a platform default is a MEASURED choice on both platforms, and a compiled-out change is proved neutral with the preprocessor (block `0010`)
+
+1. **`LLAMA_SEQPAR` defaults ON on Linux and OFF on `_WIN32`; the guard is the MEASUREMENT, not the OS.**  The split's
+   token-axis gather is a `hipMemcpyPeerAsync`, and WDDM grants no GPU-to-GPU peer access, so every gather is staged
+   through host memory there: 80 per 2048-token `Qwen4-35B-A3B` ubatch (verified from the delivery's own census,
+   `T = 2048, 80 token_scatter + 80 all_gather nodes per graph`, against `n_layer` 40 / `block_count` 41), which the
+   contributor measures costing more than the halved token-local compute buys (2x R9700, Windows 11 / ROCm 10.0:
+   pp2048 2543 -> 3566 t/s, 16K server prefill 2082 -> 3103 t/s with the split off).  On Linux the split is a **win**:
+   2x gfx1201 `-sm tensor`, Qwen4-35B-A3B Q8_0, `-b/-ub 2048`, 3 reps, both orders -- pp2048 **5168 vs 4554 t/s
+   (+13.5 %)** and pp8192 **5276 vs 4659 t/s (+13.2 %)** for keeping it ON; at the default `-ub 512` the same A/B is
+   +0.9 % / +1.8 %, i.e. inside the band.  So a GLOBAL flip would be a ~13 % prefill regression here, and a Windows
+   flip is a ~40 % gain there: a per-platform default is the only shape that serves both.  `LLAMA_SEQPAR=1` forces the
+   split on, which is the one place the delivery's "env vars only disable" rule is inverted -- documented in
+   `DIAGNOSTIC.md` §21 and `ENVIRONMENT.md` §21 rather than fixed, because the alternative (a runtime peer-capability
+   predicate) needs a comm/backend capability query this box cannot exercise on the platform that motivates it.
+2. **A decode delta cannot come from sequence parallelism.**  The predicate's floor is 17 tokens (`LLAMA_SEQPAR_MIN`
+   is clamped to `HC_BF16_MAX_TOKENS + 1`), so decode and verify graphs never engage it and the census says so once
+   (`ubatch of 64 tokens ... decode and verify never split`).  The submission's `llama-server` table reported a decode
+   `79.4 -> 86.0 t/s (+8.3 %)` beside its prefill numbers; that row is noise from one run, not an effect of the change,
+   and it is not recorded as one (the campaign's `RESOLUTION.md` says so).
+3. **A `#ifdef`-only change is proved neutral with the PREPROCESSOR, not with a gate** (`r479`'s instrument, reused).
+   The TU's preprocessed token stream is **byte-identical** before and after with `__LINE__` pinned to 0 (245 050
+   tokens, one sha256), and `clang -D_WIN32 -U__linux__ -fms-extensions -fdeclspec -fsyntax-only` on the patched TU
+   reads **0 errors, 0 diagnostics from the file** -- the only compile check available for a Windows branch without an
+   MSVC/Windows-HIP host.  A Linux text/KLD arm over such a change is a redundancy check on the harness, never evidence
+   about the change: `gate-prefill-logits` reads 0.000000 because the code is not in the Linux binary.
+4. **`make-release.sh`'s `.tip`/`.tree` derivation could not bootstrap a MOVED tree (r478's guard was circular).**  The
+   derivation runs `apply-all.sh`, which asserts the applied tree equals `release.json.tree` -- the very field the
+   caller is about to write -- so on any release that moves the tree (i.e. any block amendment) the only way through
+   was to hand-seed `.tree` first.  Fixed here: `apply-all.sh` honours `RDNA_ALLOW_NEW_TREE=1` (it then WARNS and
+   prints both trees instead of failing), the derivation sets it, and `make-release.sh` still refuses a hand-passed
+   `--tip`/`--tree` that disagrees with what the series produces.  A consumer must never set it: for a consumer the
+   assert is the point.
+5. **The QSA derived-visibility census printed its token count with `%d` against an `int64_t`** (a latent truncation
+   above 2^31 tokens, and a `-Wformat` warning on every platform, not only Windows).  It reads `tokens %lld` with the
+   cast now; the warning disappearing from the build log is the confirmation that the fix compiled.

@@ -155503,10 +155503,10 @@ index 86fbc7ee2..20ec6d27f 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 215b78acb..143943a29 100644
+index 215b78acb..7ea9ba7ef 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -4,7 +4,535 @@
+@@ -4,7 +4,556 @@
  #include "llama-memory-recurrent.h"
  
  #include <algorithm>
@@ -155711,7 +155711,17 @@ index 215b78acb..143943a29 100644
 +static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cparams & cparams, int64_t n_tokens) {
 +    static const bool on = [] {
 +        const char * env = getenv("LLAMA_SEQPAR");
++#ifdef _WIN32
++        // OFF by default on Windows: WDDM grants no direct GPU-to-GPU peer access, so every token-axis gather is a
++        // hipMemcpyPeerAsync that the display driver stages through host memory.  This graph issues 80 of them per
++        // 2048-token ubatch on Qwen4-35B-A3B (2 per layer), and the host-bounced copies cost far more than the
++        // halved token-local compute buys (contributor, 2x R9700 WDDM: pp2048 2543 -> 3566 t/s).  The default is
++        // therefore PER PLATFORM, and `LLAMA_SEQPAR=1` forces it on.  A Linux build keeps the split: the same A/B
++        // here reads +13.5 % pp2048 / +13.2 % pp8192 for it (r482, 2x gfx1201 `-sm tensor`, -ub 2048).
++        return env != nullptr && std::atoi(env) != 0;
++#else
 +        return env == nullptr || std::atoi(env) != 0;
++#endif
 +    }();
 +    static const int64_t min_tokens_req = [] {
 +        const char * env = getenv("LLAMA_SEQPAR_MIN");
@@ -155735,7 +155745,18 @@ index 215b78acb..143943a29 100644
 +    // LLAMA_SEQPAR_ODD=0: even token counts only (the step-1 rule); default: odd counts split ceil/floor
 +    static const bool odd_ok = [] { const char * e = getenv("LLAMA_SEQPAR_ODD"); return e == nullptr || atoi(e) != 0; }();
 +    if (!on) {
-+        return qwen4exp_seqpar_not_engaged(cparams, 0, [] { return std::string("LLAMA_SEQPAR=0"); });
++        return qwen4exp_seqpar_not_engaged(cparams, 0, [] {
++#ifdef _WIN32
++            // the census has to say WHICH arm ran: the platform default, or a value the user set (this line is
++            // the non-vacuity check for an arm that only ever runs on a platform no gate here can build)
++            const char * env = getenv("LLAMA_SEQPAR");
++            return env == nullptr
++                ? std::string("off by default on Windows WDDM (LLAMA_SEQPAR=1 forces it on)")
++                : "LLAMA_SEQPAR=" + std::string(env);
++#else
++            return std::string("LLAMA_SEQPAR=0");
++#endif
++        });
 +    }
 +    if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
 +        return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not -sm tensor"); });
@@ -156042,7 +156063,7 @@ index 215b78acb..143943a29 100644
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -23,7 +551,26 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
+@@ -23,7 +572,26 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
      }
  }
  
@@ -156069,7 +156090,7 @@ index 215b78acb..143943a29 100644
      ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
      ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
-@@ -61,26 +608,23 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+@@ -61,26 +629,23 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
      qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
      ml.get_key_or_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios, hparams.n_layer_all, false);
  
@@ -156111,7 +156132,7 @@ index 215b78acb..143943a29 100644
  
      // PLE n-gram hash embeddings; if the key group is absent every field stays zero
      hparams.is_ple_impl.reset();
-@@ -180,19 +724,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -180,19 +745,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
      const int64_t hc_lr  = hparams.hc_low_rank;
  
      const auto nf = nextn_flags(ml, LLM_TENSOR_HC_ATTN_NORM);
@@ -156137,7 +156158,7 @@ index 215b78acb..143943a29 100644
          output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
      }
  
-@@ -206,7 +751,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -206,7 +772,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
  
          // the converter pads the table; a model synthesised from metadata has no tensor to ask
          const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
@@ -156147,7 +156168,7 @@ index 215b78acb..143943a29 100644
              if (ple_w->tensor->ne[1] < ple_rows) {
                  throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                  ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
-@@ -214,8 +760,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -214,8 +781,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
              ple_rows = ple_w->tensor->ne[1];
          }
  
@@ -156187,7 +156208,7 @@ index 215b78acb..143943a29 100644
          // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
          per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
          if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
-@@ -223,9 +798,16 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -223,9 +819,16 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -156205,7 +156226,7 @@ index 215b78acb..143943a29 100644
          const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
          const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
  
-@@ -292,45 +874,51 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -292,45 +895,51 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          if (hparams.is_ple(il)) {
              layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { n_embd, hc_dim }, flags);
              layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { n_embd, n_embd }, flags);
@@ -156287,7 +156308,7 @@ index 215b78acb..143943a29 100644
      }
  }
  
-@@ -338,6 +926,11 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
+@@ -338,6 +947,11 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
      if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
          return std::make_unique<graph_mtp>(params);
      }
@@ -156299,7 +156320,7 @@ index 215b78acb..143943a29 100644
      return std::make_unique<graph>(params);
  }
  
-@@ -356,20 +949,110 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+@@ -356,20 +970,110 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
  }
  
  // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
@@ -156413,7 +156434,7 @@ index 215b78acb..143943a29 100644
      // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
      // the converter folded each gamma to (1 + w)
      ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
-@@ -377,18 +1060,41 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -377,18 +1081,41 @@ llama_model_qwen4exp::graph::build_hc_mix(
      cb(xn, "hc_norm", il);
  
      ggml_tensor * lo = nullptr;
@@ -156461,7 +156482,7 @@ index 215b78acb..143943a29 100644
      }
      lo = ggml_silu(ctx0, lo);
      ggml_tensor * gate = build_lora_mm(w_up, lo);
-@@ -419,12 +1125,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -419,12 +1146,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
      }
      cb(mixed, "hc_mixed", il);
  
@@ -156475,7 +156496,7 @@ index 215b78acb..143943a29 100644
  }
  
  ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
-@@ -435,10 +1136,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -435,10 +1157,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
      const int64_t hc = hparams.dsv4_hc_mult;
      const int64_t nt = residual->ne[2];
  
@@ -156525,7 +156546,7 @@ index 215b78acb..143943a29 100644
      ggml_tensor * cur = nullptr;
      if (cparams.fused_dsv4_hc_post && il >= 0) {
          // identity comb: every stream adds the same block output, scaled by its own weight
-@@ -446,6 +1186,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -446,6 +1207,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
          res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
      } else {
          w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
@@ -156538,7 +156559,7 @@ index 215b78acb..143943a29 100644
  
          ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
          b = ggml_repeat_4d(ctx0, b, n_embd, hc, nt, 1);
-@@ -463,6 +1209,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -463,6 +1230,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
  
      GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
  
@@ -156548,7 +156569,7 @@ index 215b78acb..143943a29 100644
      auto * inp = build_inp_mem_hybrid();
  
      // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
-@@ -475,10 +1224,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -475,10 +1245,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  "the indexer cache must track the attention cache cell for cell");
      }
  
@@ -156561,7 +156582,7 @@ index 215b78acb..143943a29 100644
          ggml_build_forward_expand(gf, ple_emb);
      }
  
-@@ -486,13 +1236,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -486,13 +1257,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      cb(inpL, "model.input_embed", -1);
      ggml_build_forward_expand(gf, inpL);
  
@@ -156575,7 +156596,7 @@ index 215b78acb..143943a29 100644
      ggml_tensor * inp_pos     = build_inp_pos();
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
-@@ -501,83 +1244,196 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -501,83 +1265,196 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
              n_embd, hc, n_tokens, 1);
      cb(res_hc, "hc_init", -1);
@@ -156797,7 +156818,7 @@ index 215b78acb..143943a29 100644
  
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
-@@ -587,19 +1443,40 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -587,19 +1464,40 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -156844,7 +156865,7 @@ index 215b78acb..143943a29 100644
  
      auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
  
-@@ -610,74 +1487,220 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -610,74 +1508,220 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      ggml_set_input(inp->embd);
  
      inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
@@ -157103,7 +157124,7 @@ index 215b78acb..143943a29 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -727,16 +1750,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
+@@ -727,16 +1771,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
      return ggml_mul(ctx0, normalized, gated);
  }
  
@@ -157126,7 +157147,7 @@ index 215b78acb..143943a29 100644
      }
  
      bool can_reuse(const llm_graph_params & params) override {
-@@ -747,237 +1770,966 @@ public:
+@@ -747,237 +1791,966 @@ public:
              return false;
          }
  
@@ -157623,8 +157644,8 @@ index 215b78acb..143943a29 100644
 +        static std::atomic<uint64_t> seen_cols{0};
 +        const uint64_t bit = uint64_t(1) << std::min<int64_t>(n_col, 63);
 +        if ((seen_cols.fetch_or(bit) & bit) == 0) {
-+            LLAMA_LOG_INFO("%s: qsa derived visibility: columns %lld, streams %lld, tokens %d, kv %lld\n",
-+                    __func__, (long long) n_col, (long long) n_stream, n_tokens, (long long) n_kv);
++            LLAMA_LOG_INFO("%s: qsa derived visibility: columns %lld, streams %lld, tokens %lld, kv %lld\n",
++                    __func__, (long long) n_col, (long long) n_stream, (long long) n_tokens, (long long) n_kv);
 +        }
 +    }
 +
@@ -158272,7 +158293,7 @@ index 215b78acb..143943a29 100644
      }
  
      // these nodes are added to the graph together so that they are not reordered
-@@ -998,41 +2750,295 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -998,41 +2771,295 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
          ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
      }
  
@@ -158583,7 +158604,7 @@ index 215b78acb..143943a29 100644
  
      // Qwen3Next uses a single Q projection that outputs query + gate
      ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
-@@ -1066,8 +3072,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1066,8 +3093,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
  
      // Apply IMRoPE
@@ -158603,7 +158624,7 @@ index 215b78acb..143943a29 100644
  
      cb(Qcur, "Qcur", il);
      cb(Kcur, "Kcur", il);
-@@ -1075,12 +3090,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1075,12 +3111,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
  
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
@@ -158624,7 +158645,7 @@ index 215b78acb..143943a29 100644
      }
      cb(cur, "attn_pregate", il);
  
-@@ -1228,7 +3249,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1228,7 +3270,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -158635,7 +158656,7 @@ index 215b78acb..143943a29 100644
      if (model.layers[il].ffn_gate_inp == nullptr) {
          cur = build_ffn(cur,
              model.layers[il].ffn_up,   NULL,
-@@ -1240,8 +3263,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1240,8 +3284,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -158665,7 +158686,7 @@ index 215b78acb..143943a29 100644
              model.layers[il].ffn_gate_inp,
              model.layers[il].ffn_up_exps,
              model.layers[il].ffn_gate_exps,
-@@ -1254,17 +3297,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1254,17 +3318,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              nullptr, model.layers[il].ffn_gate_up_exps);
      cb(moe_out, "ffn_moe_out", il);
  
@@ -158691,7 +158712,7 @@ index 215b78acb..143943a29 100644
          // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
          ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
          cb(shared_gate, "shared_expert_gate", il);
-@@ -1288,49 +3329,91 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1288,49 +3350,91 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
  // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
  
@@ -158799,7 +158820,7 @@ index 215b78acb..143943a29 100644
      const int64_t n_prev   = n_gram - 1;
  
      std::vector<int32_t> idx(n_heads * n_tokens);
-@@ -1360,29 +3443,185 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1360,29 +3464,185 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
  
          for (int64_t n = 2; n <= n_gram; ++n) {
@@ -158996,7 +159017,7 @@ index 215b78acb..143943a29 100644
  }
  
  // Read a conv history out of its own recurrent row and write the new tail back.
-@@ -1394,10 +3633,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1394,10 +3654,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
          int64_t              state_cols,
          int64_t              channels,
          int                  il) {
@@ -159012,7 +159033,7 @@ index 215b78acb..143943a29 100644
      const int64_t n_seqs    = ubatch.n_seqs;
      const int64_t row_total = conv_states_all->ne[0];
  
-@@ -1415,7 +3659,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1415,7 +3680,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
@@ -159036,7 +159057,7 @@ index 215b78acb..143943a29 100644
  
      return conv_input;
  }
-@@ -1425,7 +3684,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1425,7 +3705,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      const int64_t n_heads = hparams.ple_n_heads;
  
      // the attention cells see every ubatch regardless of the layer types
@@ -159083,7 +159104,7 @@ index 215b78acb..143943a29 100644
  
      ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
      ggml_set_input(ple_inp->rows);
-@@ -1500,18 +3797,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -1500,18 +3818,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
              ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
              hist, hc_dim, il);
  

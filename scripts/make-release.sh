@@ -64,6 +64,12 @@
 # an ERROR naming both values, so the working chain's tip cannot be recorded by
 # accident again.
 #
+# The derivation sets RDNA_ALLOW_NEW_TREE=1, so it records the tree the series PRODUCES instead of
+# requiring the field it is about to write to already hold that value: on a block amendment the tree
+# MOVES, and without the flag the derivation could only be bootstrapped by hand-seeding `.tree`
+# (r482).  A value passed with --tip/--tree is still refused when it disagrees with the derivation,
+# which is the check that stops a working-chain tip being recorded.
+#
 #   --fork DIR      the fork checkout to derive from (default: ../llama.cpp)
 #   --no-derive     do not derive; keep the passed/inherited values (CI, or a box
 #                   with no llama.cpp checkout -- the run then says so loudly)
@@ -157,7 +163,7 @@ if [ "$derive" -eq 1 ] && [ -n "$base" ]; then
     trap cleanup_derive EXIT
     git -C "$fork" worktree add -q --detach "$work" "$base" \
       || { echo "ERROR: cannot add a worktree at $base in $fork" >&2; exit 1; }
-    if ! derive_log="$(cd "$work" && RDNA_BRANCH="$dbranch" bash "$REPO_DIR/scripts/apply-all.sh" . 2>&1)"; then
+    if ! derive_log="$(cd "$work" && RDNA_BRANCH="$dbranch" RDNA_ALLOW_NEW_TREE=1 bash "$REPO_DIR/scripts/apply-all.sh" . 2>&1)"; then
       printf '%s\n' "$derive_log" | tail -20 >&2
       echo "ERROR: the series does not apply at base $base (derivation failed; nothing written)." >&2
       exit 1

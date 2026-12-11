@@ -1471,6 +1471,19 @@ its `GGML_CUDA_HC_UP_PRELOAD=0` control, graded against the file's own low rank,
 pipelining of PR #462), @jstamagal (the BF16 HC abort report), @mrkucuk (the low-rank-256 up path, the rows8 kernel
 and the view-stepping combine matcher, issue #433).
 
+**r482 (PR #475, register @zhq445078388): `LLAMA_SEQPAR` defaults OFF on Windows, and only there.**  The split's
+token-axis gathers are `hipMemcpyPeerAsync` calls, and WDDM grants no GPU-to-GPU peer access, so each of the graph's
+80 gathers per 2048-token `Qwen4-35B-A3B` ubatch (2 per layer over 40 layers) is staged through host memory by the
+display driver; the contributor measures the copies costing more than the halved token-local compute buys (2x R9700,
+Windows 11 / ROCm 10.0: pp2048 2543 -> 3566 t/s and a 16K server prefill 2082 -> 3103 t/s with the split off).  On
+Linux the split is a clear WIN — this repo's own A/B on 2x gfx1201 `-sm tensor` at `-b/-ub 2048` reads pp2048 5168
+vs 4554 t/s (**+13.5 %**) and pp8192 5276 vs 4659 t/s (**+13.2 %**) for keeping it on — so the default is per
+platform and `LLAMA_SEQPAR=1` forces the split on.  The not-engaged line distinguishes the platform default from a
+value the user set, so a `-lv 4` census names which arm ran.  The whole change is inside `#ifdef _WIN32`: on every
+other platform the compiled code is unchanged, which is the only neutrality proof available for a change no gate here
+can build (`INVARIANTS.md` r482, the r479 instrument).  `gate-seqpar.sh` runs the Linux default and is unaffected; the
+Windows arms are the contributor's and are recorded as theirs.
+
 **r444 (D201): the two Qwen4 model-family adaptations moved in here.**  The temporary block `0301` (upstream PR
 #33626) retired at the r444 re-base, and its two `src/models/qwen4exp.cpp` adaptations are this block's now, because
 this block is what restructured that file: the dense (`n_expert == 0`) branch of `load_block` **falls through to the

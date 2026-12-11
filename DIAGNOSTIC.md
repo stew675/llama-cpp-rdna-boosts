@@ -702,7 +702,7 @@ that really cannot run is still refused (2026-10-19: 121 GiB resident + 13 GiB s
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `LLAMA_SEQPAR` | `1` | **kill-switch** | `0` = the unsplit graph, exactly as before. |
+| `LLAMA_SEQPAR` | `1` (Linux / non-Windows); **`0` on Windows (`_WIN32`)** | **kill-switch / platform default** | `0` = the unsplit graph, exactly as before.  On Windows WDDM the default is already the unsplit graph -- there every token-axis gather is a host-staged peer copy -- so on that platform the variable's useful direction is inverted: `LLAMA_SEQPAR=1` FORCES the split on.  Everywhere else `1` is the shipped default and the split is a measured win (`ENVIRONMENT.md` §21, `INVARIANTS.md` r482). |
 | `LLAMA_SEQPAR_GATHER_BF16` | `1` | **kill-switch** | `0` = the F32 wire for the per-layer gathers.  **A real trade, not a purity dial**: the F32 wire is better on both logit metrics and slower where it matters, because the gather bytes are the cost on the default chain.  The bf16 wire rounds exactly as its own round-only control (`GGML_SEQPAR_GATHER_ROUND=1`) and is the arm the throughput numbers are for. |
 | `GGML_SEQPAR_CE_GATHER` | `1` | **test only** | `0` = the gathers take the Meta backend's generic copies instead of the copy-engine path. |
 | `GGML_SEQPAR_GATHER_ROUND` | `0` | **test only** | `1` = F32 wire, then round in place: the round-only control for the bf16 wire. |
