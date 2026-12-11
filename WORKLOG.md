@@ -64,6 +64,20 @@ says which shape of the fix did not survive review), `MANIFESTS.md` gate 64 (arm
 No env var, no option and no default changed: the scan is still opt-in, so nothing in `ENVIRONMENT.md` / `DIAGNOSTIC.md`
 moved.
 
+**A second box, and a finding that is not this issue's.**  On `halo` (gfx1151, Strix Halo) the same branch
+(`572be494c`, fetched and checked out as a consumer would) rebuilds and passes `test-model-scan` (86 shipped templates,
+0 failures), and the arm H pair reproduces there at `-ngl 99 -sm layer`: the unpinned template is refused (exit 1, two
+rendered findings), the pinned one loads (exit 0, one `trusted (--chat-template-trust)` line, no rendered finding).
+While setting that up, `llama-cli -ngl 0` (fully CPU inference with the GPU present) **aborts** on gfx1151:
+`ggml_backend_cuda_get_tensor_async` -> `GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft) && "unsupported buffer type")`,
+reached from `ggml_backend_sched_prefetch_inputs` -> `ggml_backend_sched_graph_compute_async`.  It reproduces with no
+scan flags at all (so it is not this change), does not reproduce on gfx1201 (`-ngl 0` is what gate 64's `-ngl 0` arms
+use), and `GGML_SCHED_PREFETCH_AFTER=0` avoids it, which puts it in the r458 split-input prefetch (block `0012`) and
+points at its post-compute pass: a next-split input the current split writes is read with the CURRENT backend's
+`get_tensor_async`, and on this arm that input is not in a CUDA buffer.  **Not fixed here and not a `TODO` item**: it
+is a separate defect that needs its own diagnosis (a debug build on gfx1151 to name the tensor and the split, then the
+prefetch rule it violates) and the maintainer's call on whether it is an item.  Reported in the session summary.
+
 **Release: `v19-8e821c729-r481`**, tree `cd3b1d0838a2adc3b53e2775818fd7f848afdd0e`, derived tip `572be494c`.  The
 optional artifacts were re-derived on the new default tree and re-recorded: `0100` alone `b5ed9036b`, `0101` alone
 `70646c55c`, cumulative `863af9102`.  Gates: `validate-set.sh` green (0 unexplained rung rows -- 0 loss, 0 gone, 0
