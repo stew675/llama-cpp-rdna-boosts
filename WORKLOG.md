@@ -60,6 +60,14 @@ path (inert here: it requires the GTT tier), and cross-context fill-vs-read fenc
 pass.  Two probes were **vacuous and must not be quoted**: the take-over kill switch (only one of three sites, census
 `takeover=6984` against `7056`) and `MOE_HOST_POOL_COLD=0` (it switches the cold *source*, not the cold seam).
 
+6. **The gate had no host-rows arm, so the fix comes with one.**
+   `wip/mtp-host-ingest/0002-gate-moe-residency-repro-rows-host.patch` adds a `rows-host` arm to
+   `gate-moe-residency-repro.sh` (`LLAMA_MTP_DEV_ROWS=0`, `HOST_REPEATS` = 4 fresh processes, every one of them on the
+   claim text), a `--rows-host-only` shortcut and `HOST_REPEATS`.  Validated both ways: PASS on the patched build
+   (exit 0; the full gate is also green with all arms) and **FAIL with `LLAMA_MTP_INGEST_SYNC=0`** (4 distinct
+   texts, exit 1).  It is a separate patch because it must land WITH the fix -- on today's tree the arm is red by
+   design, which is why `scripts/` in the delivery tree is left untouched here.
+
 **Owed before landing** (block `0013` owns the file): the maintainer's decision; `DIAGNOSTIC.md` for
 `LLAMA_MTP_INGEST_SYNC` (default 1, a kill switch, so DIAGNOSTIC and not ENVIRONMENT); the `patches/README.md` block
 note; `validate-set.sh` once a patch artifact moves; `gate-evidence.sh record` keyed to the new tree; the `TODO` #318

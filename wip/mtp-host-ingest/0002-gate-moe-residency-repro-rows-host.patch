@@ -1,0 +1,137 @@
+diff --git a/scripts/gate-moe-residency-repro.sh b/scripts/gate-moe-residency-repro.sh
+index 82e1f806..b541ea6a 100755
+--- a/scripts/gate-moe-residency-repro.sh
++++ b/scripts/gate-moe-residency-repro.sh
+@@ -37,7 +37,17 @@
+ #   this gate pins is the one thing the delivery owes: the same state, run twice, is the same answer.
+ #
+ # Usage:
+-#   ./gate-moe-residency-repro.sh [--repeats N] [--keep] [--no-faults] [--quick]
++#   arm `rows-host` `LLAMA_MTP_DEV_ROWS=0` (the host h-rows readback, the pre-r473 path and the arm a Windows/HIP
++#                   consumer opts into, issue #318) at the claim arena, HOST_REPEATS runs
++#                   HARD   every run produces text, and ALL of them read the CLAIM text (the two h-rows paths are
++#                          text-neutral by design, and `gate-mtp-dev-rows.sh` makes the same claim on one run each).
++#                          Before the ingest barrier this arm read a different text per fresh process while the
++#                          target's own logits moved, and NO arm of this gate could see it: every other arm runs the
++#                          device default, so the path r473 replaced had no gate at all.
++#                   The barrier's kill switch is `LLAMA_MTP_INGEST_SYNC=0` in the environment, which must make this
++#                   arm FAIL -- that is the negative control (INVARIANTS.md 261210.021).
++#
++#   ./gate-moe-residency-repro.sh [--repeats N] [--rows-host-only] [--keep] [--no-faults] [--quick]
+ #
+ # Environment:
+ #   LLAMA_CLI   llama-cli binary  (default: ~/llama.cpp/build-rocm/bin/llama-cli)
+@@ -50,6 +60,8 @@
+ #   NGEN        generated tokens   (default: 300)
+ #   GPU         HIP device index   (default: 0)
+ #   REPEATS     claim-arm runs     (default: 8; must be >= 4)
++#   HOST_REPEATS rows-host-arm runs (default: 4; must be >= 4 -- the defect spread on every run of that arm, so 4
++#                                     is enough to show it, and the arm exists only to keep the barrier honest)
+ #
+ # Exit: 0 = PASS, 1 = FAIL (spread or control mismatch), 2 = usage/prerequisite error.
+ set -uo pipefail
+@@ -65,6 +77,8 @@ LME="${LME:-8}"
+ NGEN="${NGEN:-300}"
+ GPU="${GPU:-0}"
+ REPEATS="${REPEATS:-8}"
++HOST_REPEATS="${HOST_REPEATS:-4}"
++ROWS_HOST_ONLY=0
+ KEEP=0
+ FAULTS=1
+ 
+@@ -74,6 +88,7 @@ while [ $# -gt 0 ]; do
+         --keep)      KEEP=1; shift ;;
+         --no-faults) FAULTS=0; shift ;;
+         --quick)     REPEATS=4; shift ;;
++        --rows-host-only) ROWS_HOST_ONLY=1; shift ;;
+         -h|--help)   sed -n '2,/^set -uo pipefail/p' "$0" | sed '$d'; exit 0 ;;
+         *) echo "unknown argument: $1" >&2; exit 2 ;;
+     esac
+@@ -88,6 +103,8 @@ pass() { echo "PASS: $*"; }
+ [ -f "$PROMPT" ]    || die "no prompt at $PROMPT (set PROMPT)"
+ case "$REPEATS" in ''|*[!0-9]*) die "--repeats must be a number" ;; esac
+ [ "$REPEATS" -ge 4 ] || die "--repeats must be >= 4 (fewer cannot show a spread)"
++case "$HOST_REPEATS" in ''|*[!0-9]*) die "HOST_REPEATS must be a number" ;; esac
++[ "$HOST_REPEATS" -ge 4 ] || die "HOST_REPEATS must be >= 4 (fewer cannot show a spread)"
+ 
+ TMP="${KEEPOUT:-$(mktemp -d)}"
+ mkdir -p "$TMP"
+@@ -108,8 +125,8 @@ echo "    logs=$TMP"
+ # GREEDY-PURITY.md §89) and the library is pinned (a fresh-process comparison, INVARIANTS §44).
+ run_one() { # tag arena spec lv
+     local tag="$1" arena="$2" spec="$3" lv="${4:-}"
+-    echo "==> $tag (arena=$arena spec=$spec${lv:+ $lv})"
+-    env HIP_VISIBLE_DEVICES="$GPU" MOE_EXPERT_CACHE_MIB="$arena" \
++    echo "==> $tag (arena=$arena spec=$spec${lv:+ $lv}${ROWS_ENV[*]:+ ${ROWS_ENV[*]}})"
++    env HIP_VISIBLE_DEVICES="$GPU" MOE_EXPERT_CACHE_MIB="$arena" "${ROWS_ENV[@]}" \
+         MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0 OMP_WAIT_POLICY=PASSIVE KMP_BLOCKTIME=0 \
+         timeout 900 "$LLAMA_CLI" -m "$MODEL" -ngl 99 -sm layer -c 32768 -b 2048 -ub 2048 \
+         -ctk f16 -ctv f16 -fa auto -ncmoe "$NCMOE" --limit-host-experts "$LME" -t 8 \
+@@ -121,9 +138,13 @@ run_one() { # tag arena spec lv
+ hash_of() { python3 "$REPO_DIR/scripts/extract-generated.py" "$TMP/$1.log" 2>/dev/null | sed -nE "s/.*sha=([0-9a-f]+).*/\1/p"; }
+ distinct() { printf '%s\n' "$@" | sort -u | wc -l; }
+ 
++ROWS_ENV=()   # per-arm extra env, reset after every arm
++
+ # ---- arm `claim`: N fresh processes at the pressure threshold, speculator armed --------------------
+ CLAIM_HASHES=()
+-for r in $(seq 1 "$REPEATS"); do
++CLAIM_RUNS="$REPEATS"
++[ "$ROWS_HOST_ONLY" = 1 ] && CLAIM_RUNS=1   # rows-host-only: one run, only to name the expected text
++for r in $(seq 1 "$CLAIM_RUNS"); do
+     if ! run_one "claim-$r" "$ARENA" draft-mtp; then
+         fail "claim run $r exited non-zero (see $TMP/claim-$r.log)"
+         continue
+@@ -137,7 +158,9 @@ for r in $(seq 1 "$REPEATS"); do
+     echo "    claim-$r: $h"
+ done
+ 
+-if [ "${#CLAIM_HASHES[@]}" -ne "$REPEATS" ]; then
++if [ "$ROWS_HOST_ONLY" = 1 ]; then
++    :   # no claim verdict in rows-host-only mode
++elif [ "${#CLAIM_HASHES[@]}" -ne "$REPEATS" ]; then
+     fail "only ${#CLAIM_HASHES[@]}/$REPEATS claim runs produced text"
+ elif [ "$(distinct "${CLAIM_HASHES[@]}")" -ne 1 ]; then
+     fail "claim: $REPEATS runs of ONE build read $(distinct "${CLAIM_HASHES[@]}") DIFFERENT texts at $ARENA MiB (not reproducible)"
+@@ -146,6 +169,41 @@ else
+ fi
+ CLAIM="${CLAIM_HASHES[0]:-}"
+ 
++# ---- arm `rows-host`: the HOST h-rows readback must read the claim text -----------------------------
++# The two h-rows paths are text-neutral by design (gate-mtp-dev-rows.sh asserts that on one run each); this arm
++# asserts it on repeated fresh processes at the pressure arena, which is where the host path used to spread.
++if [ "$ROWS_HOST_ONLY" = 1 ] && [ -z "$CLAIM" ]; then
++    CLAIM="$(hash_of "claim-1")"   # --rows-host-only: take the claim text from the first claim run
++fi
++ROWS_HASHES=()
++ROWS_ENV=(LLAMA_MTP_DEV_ROWS=0)
++for r in $(seq 1 "$HOST_REPEATS"); do
++    if ! run_one "rows-host-$r" "$ARENA" draft-mtp; then
++        fail "rows-host run $r exited non-zero (see $TMP/rows-host-$r.log)"
++        continue
++    fi
++    h="$(hash_of "rows-host-$r")"
++    [ -n "$h" ] || { fail "rows-host run $r produced no extractable text"; continue; }
++    ROWS_HASHES+=("$h")
++    echo "    rows-host-$r: $h"
++done
++ROWS_ENV=()
++if [ "${#ROWS_HASHES[@]}" -ne "$HOST_REPEATS" ]; then
++    fail "only ${#ROWS_HASHES[@]}/$HOST_REPEATS rows-host runs produced text"
++elif [ "$(distinct "${ROWS_HASHES[@]}")" -ne 1 ]; then
++    fail "rows-host: $HOST_REPEATS runs read $(distinct "${ROWS_HASHES[@]}") DIFFERENT texts at $ARENA MiB on the HOST h-rows path (LLAMA_MTP_DEV_ROWS=0)"
++elif [ -n "$CLAIM" ] && [ "${ROWS_HASHES[0]}" != "$CLAIM" ]; then
++    fail "rows-host: the HOST path read ${ROWS_HASHES[0]} but the device path reads $CLAIM (the paths must be text-neutral)"
++else
++    pass "rows-host: $HOST_REPEATS/$HOST_REPEATS runs read the claim text (${ROWS_HASHES[0]}) on the HOST h-rows path"
++fi
++
++if [ "$ROWS_HOST_ONLY" = 1 ]; then
++    echo
++    if [ "$FAILED" -eq 0 ]; then echo "==> PASS: rows-host only"; exit 0; fi
++    echo "==> FAIL: rows-host only"; exit 1
++fi
++
+ # ---- arm `pressure`: the stable arena must read the claim text --------------------------------------
+ STABLE_HASHES=()
+ for r in 1 2; do

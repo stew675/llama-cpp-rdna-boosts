@@ -521,12 +521,21 @@ tried and refuted on the way is in M and N, and two of those probes were **vacuo
 switch, and `MOE_HOST_POOL_COLD=0` which only changes the cold *source*); a session picking this up must
 non-vacuity-check a switch against the census before quoting the arm.
 
+**The gate arm the fix needs** is `0002-gate-moe-residency-repro-rows-host.patch` (sha256 `e6da2e7eaa13a06e...`):
+`gate-moe-residency-repro.sh` gains a `rows-host` arm (`LLAMA_MTP_DEV_ROWS=0`, `HOST_REPEATS` fresh processes, every
+one of them on the claim text), a `--rows-host-only` shortcut, and `HOST_REPEATS` (default 4).  It exists because the
+gate had **no host-rows arm at all** -- every arm ran the device default, so the path r473 replaced had no gate after
+the flip, which is how this could sit undetected.  Validated both ways: on the patched build `--rows-host-only`
+PASSes (4/4 `92021e56ee6e`, exit 0) and the full gate is green with all arms; with the barrier's kill switch
+(`LLAMA_MTP_INGEST_SYNC=0`) the same arm FAILs (4 distinct texts, exit 1) -- the negative control.  **The two
+patches land together**: `0002` makes the gate red on today's tree by design.
+
 **Owed before this can land** (it is a delivery change to `common/speculative.cpp`, i.e. block `0013`): the
 maintainer's block decision; a `DIAGNOSTIC.md` row for `LLAMA_MTP_INGEST_SYNC` (default 1, a kill switch, so
 DIAGNOSTIC and not ENVIRONMENT); the `INVARIANTS` entry (261210.021); the `patches/README.md` block note; a
 `gate-evidence` record keyed to the new tree; the `TODO` #318 thread (issue #318 is the Windows/HIP user whose
-`LLAMA_MTP_DEV_ROWS=0` arm this repairs); and, if the gate is to guard the host path, `gate-moe-residency-repro.sh`
-gains a `ROWS=host` arm (it has none today -- it always runs the default).
+`LLAMA_MTP_DEV_ROWS=0` arm this repairs); and the gate's `rows-host` arm (`0002`) registered in `MANIFESTS.md` gate
+65, `scripts/README.md` and `AGENTS.md`'s gate-mapping row.
 
 ### Next instruments, in order -- SUPERSEDED by K/L (the guard is the next step; this list is the fallback)
 
