@@ -864,13 +864,18 @@ paths" -- the ORDER differences alone falsify that.  And the fold had no logit o
 was catalogued as a diagnostic switch (`DIAGNOSTIC.md`), never as an A/B with a comparison, which is how a fold that
 changes the selected experts shipped without any gate seeing it.
 
-**What it owes.**  Either (a) make the fused router's score computation and argsort order match the chain's exactly,
-after which the 0.001 limit is satisfiable and this arm goes green.  The three places the ULP differences can enter,
-in order of suspicion: **the GROUP score** (`SUM_ROWS` over the top-2 of each group in the chain vs the fused kernel's
-warp reduction -- a group choice flipping changes the whole candidate set, which is the only explanation for a *set*
-difference bigger than one boundary tie), the `delayed_softmax` path (top-k on logits then softmax over the selected,
-vs the chain's softmax-then-top-k: identical in exact arithmetic because softmax is monotone, different at a tie within
-one ULP), and `softmax_warp_inplace`'s warp reduction vs the chain's `block_reduce`; or (b) re-scope the claim -- document the fold as a near-tie-changing transformation, gate it on this
+**What it owes** (localised the same session).  **Disabling is not an option:** `-ncmoe 0`, 3 interleaved reps x 5
+runs, spread <= 0.6 % -- **pp512 -2.85 %** (5916 -> 5747 t/s) and **tg128 -10.0 %** (124.2 -> 111.8 t/s).  The fold
+**swallows the `SOFT_MAX` node** (`ggml_cuda_topk_moe_fusion`'s `args.softmax` branch) and computes the probabilities
+in `softmax_warp_inplace`: dumping `ffn_moe_probs` gives 10 152 lines in the chain arm and **zero** in the fused one,
+i.e. the graph's softmax never runs when the fold is on.  So the selection is made on the kernel's own warp-reduced
+probabilities, ~1e-7 off the graph's, which flips the boundary at a near-tie.  **Fix (a), preferred:** enter the fold at
+the RESHAPE instead of the `SOFT_MAX` (the matcher already supports it -- `args.softmax` is optional -- so the
+selection reads the graph's probs bit-for-bit and only the argsort/group/mask work stays fused; the softmax is one
+cheap kernel over 256 experts, where the 10 % decode win is NOT coming from).  **Fix (b):** make
+`softmax_warp_inplace` reproduce the chain's `SOFT_MAX` reduction order.  Either way, re-diff the ids afterwards: the
+2 942 order-only differences show the ordering already differs, so the comparator/tie-break is the next suspect if any
+set difference survives; or (b) re-scope the claim -- document the fold as a near-tie-changing transformation, gate it on this
 comparison, and decide at the delivery level whether a router that picks a different expert for 16 % of calls is
 acceptable (the honest answer is that it should not be for a numerics-focused delivery).
 

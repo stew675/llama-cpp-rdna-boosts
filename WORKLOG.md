@@ -56,9 +56,21 @@ with a comparison, so a transformation of the ROUTING DECISION was never compare
 delivery that is the gap that mattered most: a GEMM fold that is one ULP off is a rounding difference, a router fold
 that is one ULP off runs a different expert.
 
-**Owed** (recorded in `TODO` #464): match the chain's score computation and argsort order exactly -- the suspects are
-the `delayed_softmax` path and `softmax_warp_inplace`'s warp reduction versus the chain's `block_reduce` -- then the
-`0.001 / 99.9 %` limit is satisfiable and arm A.2 goes green.  Alternatively re-scope the fold's claim and gate it on
+**WHAT IT COSTS TO DISABLE, and WHERE IT GOES WRONG (measured the same session).**  `-ncmoe 0`, R9700, 3 interleaved
+reps x 5 runs, spread <= 0.6 %: **pp512 5916 -> 5747 t/s (-2.85 %)**, **tg128 124.2 -> 111.8 t/s (-10.0 %)** -- so
+disabling is not an option and the fold has to be fixed.  The localisation is now exact: **the fold swallows the
+`SOFT_MAX` node** (`ggml_cuda_topk_moe_fusion`'s `args.softmax` branch, taken when the matcher is entered at a
+`GGML_OP_SOFT_MAX`, pushes `GGML_OP_SOFT_MAX` into its skip set) and computes the probabilities itself in
+`softmax_warp_inplace`.  Proof: the same instrument dumps `ffn_moe_probs` 10 152 times in the chain arm and **zero**
+times in the fused arm, i.e. the graph's softmax is never dispatched when the fold is on.  So the selection runs on
+the kernel's own warp-reduced probabilities rather than on the graph's `SOFT_MAX` output -- a ~1e-7 relative
+difference per probability, which is exactly enough to flip the top-k boundary at a near-tie.  Two fixes, in order of
+preference: **(a) enter the fold at the RESHAPE instead of the `SOFT_MAX`** (the matcher already supports it --
+`args.softmax` is optional -- so the selection reads the graph's probs bit-for-bit and only the
+argsort/group/mask work stays fused; the softmax is one cheap kernel over 256 experts), or **(b) make
+`softmax_warp_inplace` reproduce the chain's `SOFT_MAX` reduction order**.  Either way the ids must then be re-diffed:
+the 2 942 order-only differences show the ordering is already not identical, so the comparator is the next suspect if
+any set difference survives.  Alternatively re-scope the fold's claim and gate it on
 this comparison, and decide at the delivery level whether a router that picks a different expert for 16 % of calls is
 acceptable (it should not be).  Until then the arm stays RED, and the gate's header carries this table.
 
