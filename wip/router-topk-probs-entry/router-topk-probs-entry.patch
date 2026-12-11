@@ -1,0 +1,132 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index f99d9b9bb..7778a44ad 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -684,6 +684,7 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
+     args.sqrt_softplus   = false;
+     args.softmax         = false;
+     args.delayed_softmax = false;
++    args.probs_input     = false;
+     args.prob_bias       = false;
+     args.norm            = false;
+     args.n_groups        = 0;
+@@ -714,12 +715,20 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
+         args.delayed_softmax = true;
+     }
+ 
+-    node_idx++;
++    // r486 (TODO #464): entered at the PROBS' reshape -- the graph's SOFT_MAX is left to run as its own node, so the
++    // selection is made on the chain's probabilities bit-for-bit.  This is the preferred entry: the kernel's own
++    // warp softmax is ULP-off `soft_max_f32`, and a ULP at a top-k boundary selects a different EXPERT.
++    const bool probs_entry = nodes[node_idx]->op == GGML_OP_RESHAPE;
++    if (probs_entry) {
++        args.probs_input = true;
++    } else {
++        node_idx++;
++    }
+ 
+-    if (args.sigmoid || args.sqrt_softplus || args.softmax) {
+-        // SOFTMAX -> RESHAPE
++    if (probs_entry || args.sigmoid || args.sqrt_softplus || args.softmax) {
++        // SOFTMAX -> RESHAPE, or (probs_entry) the reshape the graph's SOFT_MAX feeds
+         if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_RESHAPE ||
+-                nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
++                (!probs_entry && nodes[node_idx]->src[0] != nodes[node_idx - 1])) {
+             return false;
+         }
+         ggml_tensor * probs_reshaped = nodes[node_idx];
+@@ -2350,7 +2359,9 @@ struct ggml_cuda_topk_moe_match {
+ 
+ // The topk-moe chain starting at node i: the number of nodes it covers (0: no fusion) and its tensors.
+ static int ggml_cuda_topk_moe_match_at(const ggml_cgraph * cgraph, int i, ggml_cuda_topk_moe_match & m) {
+-    if (cgraph->nodes[i]->op != GGML_OP_UNARY && cgraph->nodes[i]->op != GGML_OP_SOFT_MAX &&
++    // r486 (TODO #464): RESHAPE is the entry now, not SOFT_MAX -- see `probs_input`.  Keeping the graph's SOFT_MAX as
++    // its own node is what makes the fused router select the SAME experts as the chain (measured: 0 set differences).
++    if (cgraph->nodes[i]->op != GGML_OP_UNARY && cgraph->nodes[i]->op != GGML_OP_RESHAPE &&
+             cgraph->nodes[i]->op != GGML_OP_ARGSORT) {
+         return 0;
+     }
+@@ -2374,7 +2385,7 @@ static int ggml_cuda_topk_moe_match_at(const ggml_cgraph * cgraph, int i, ggml_c
+                 ops.insert(ops.end(), { GGML_OP_UNARY });
+             } else if (args.sqrt_softplus) {
+                 ops.insert(ops.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+-            } else {
++            } else if (!args.probs_input) {
+                 ops.insert(ops.end(), { GGML_OP_SOFT_MAX });
+             }
+             ops.push_back(GGML_OP_RESHAPE);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 06502cd54..19f51cb97 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -14658,7 +14658,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                             ops.insert(ops.end(), { GGML_OP_UNARY });
+                         } else if (args.sqrt_softplus) {
+                             ops.insert(ops.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+-                        } else {
++                        } else if (!args.probs_input) {
++                            // r486 (TODO #464): a probs-entry window starts at the reshape -- the graph's SOFT_MAX
++                            // runs as its own node (the fused softmax is ULP-off it and flips the selected expert)
+                             ops.insert(ops.end(), { GGML_OP_SOFT_MAX });
+                         }
+                         const int i_probs = i + (int) ops.size() - 1;  // last node of the gating activation
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index b78b8a8ad..3c2fdfd5b 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -13,6 +13,7 @@ struct topk_moe_config {
+     bool use_sqrt_softplus;
+     bool with_norm;
+     bool delayed_softmax;
++    bool probs_input;      // the input tensor is already the probabilities (the graph's SOFT_MAX produced it)
+     int  n_groups;
+     int  n_group_used;
+     float norm_bias;       // the weight sum gets SCALE (sum + bias) instead of CLAMP: upstream 51ab45e3c
+@@ -21,9 +22,12 @@ struct topk_moe_config {
+ 
+ // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
+ //
+-// Must be bit-identical to the generic softmax -> block_reduce chain, otherwise whether this
+-// fusion fires (an address-overlap decision in ggml_cuda_check_fusion_memory_ranges) changes the
+-// model output.  The generic soft_max_f32 kernel launches one thread per column (a power of two
++// It is NOT used when the graph's own SOFT_MAX can be kept (see `probs_input`, r486): its values are ULP-off that
++// node's by construction (a different reduction shape for a different thread mapping), and at a top-k boundary a ULP
++// flips the SELECTED EXPERT -- measured 16 % of routed calls, 0.0028 KLD at the gate's shape (TODO #464).  So the
++// fusion now starts at the probs' reshape and only fuses the group/argsort/mask work.  Keeping this path bit-identical
++// to `soft_max_f32` is a requirement for the shapes where the SOFT_MAX cannot be kept (a sigmoid / sqrt-softplus /
++// delayed router), not a licence to use it where it can.  The generic soft_max_f32 kernel launches one thread per column (a power of two
+ // >= ncols, capped at 1024) and reduces with a per-warp butterfly followed by a cross-warp
+ // butterfly.  Here lane l holds column `l + i*WARP_SIZE`, so the generic per-warp phase is exactly
+ // warp_reduce_sum(vals[i]); the cross-warp phase then re-reduces those per-warp results.  The
+@@ -363,7 +367,7 @@ __global__ void topk_moe_cuda(const float *         logits,
+     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
+     __syncthreads();
+ 
+-    if (!config.delayed_softmax) {
++    if (!config.delayed_softmax && !config.probs_input) {
+         if (config.use_sigmoid) {
+            sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+         } else if (config.use_sqrt_softplus) {
+@@ -679,6 +683,7 @@ static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args
+     config.use_sqrt_softplus = args.sqrt_softplus;
+     config.with_norm         = denom != nullptr;
+     config.delayed_softmax   = args.delayed_softmax;
++    config.probs_input       = args.probs_input;
+     config.n_groups          = args.n_groups;
+     config.n_group_used      = args.n_group_used;
+     config.norm_bias         = norm_bias;
+diff --git a/ggml/src/ggml-cuda/topk-moe.cuh b/ggml/src/ggml-cuda/topk-moe.cuh
+index 029be83d1..dcf1264d8 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cuh
++++ b/ggml/src/ggml-cuda/topk-moe.cuh
+@@ -11,6 +11,10 @@ struct ggml_cuda_topk_moe_args {
+     bool sqrt_softplus{};
+     bool softmax{};
+     bool delayed_softmax{};
++    // r486 (TODO #464): the window starts at the PROBS' reshape -- the graph's SOFT_MAX runs as its own node and the
++    // kernel reads its output.  Distinct from `delayed_softmax` (which also drives the POST-top-k softmax): this one
++    // says only "the input is already the probabilities, do not softmax it again".
++    bool probs_input{};
+     bool prob_bias{};
+     bool norm{};
+     bool norm_bias{};    // the weight sum gets SCALE (sum + bias) instead of CLAMP
