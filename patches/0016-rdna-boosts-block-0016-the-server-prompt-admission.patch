@@ -1,4 +1,4 @@
-From 8c68715af7aeead2e8bb69a690bec310830d85b5 Mon Sep 17 00:00:00 2001
+From 91f44012540c962b7bc97c5f5a9fd209f1e4ef1e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -104,13 +104,13 @@ Reported-by: slavap <slavap@users.noreply.github.com>
  tools/server/README.md                        |    28 +-
  tools/server/server-common.cpp                |   353 +-
  tools/server/server-common.h                  |     4 +-
- tools/server/server-context.cpp               |  5058 ++++++-
+ tools/server/server-context.cpp               |  5066 ++++++-
  tools/server/server-queue.cpp                 |     9 +
  tools/server/server-queue.h                   |     3 +
  tools/server/server-slot-sched.cpp            |   121 +-
  tools/server/server-slot-sched.h              |    31 +
  .../tests/unit/test_kv_keep_only_active.py    |    61 +-
- 55 files changed, 16569 insertions(+), 4703 deletions(-)
+ 55 files changed, 16577 insertions(+), 4703 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -18986,7 +18986,7 @@ index 18e0c299b..28232a4a2 100644
 +    return n_rollback;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 59f2a9d11..a26e55e3d 100644
+index 8c104210a..d64a78f8c 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,5 +1,7 @@
@@ -19103,7 +19103,7 @@ index 59f2a9d11..a26e55e3d 100644
      sched_need_reserve = false;
  
      LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
-@@ -4715,6 +4786,8 @@ ggml_status llama_context::graph_compute(
+@@ -4727,6 +4798,8 @@ ggml_status llama_context::graph_compute(
      // resolving a graph reads the Meta backend's per-view-slot state, so bind on this path too: it is the one
      // choke point every resolve goes through, including the ones that do not pass sched_alt_select() (the KV
      // cache's own cache-compute graph).  Same thread-local store, same reason as in sched_alt_select().
@@ -19113,10 +19113,10 @@ index 59f2a9d11..a26e55e3d 100644
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
 diff --git a/src/llama-context.h b/src/llama-context.h
-index bc5bd861d..0debf68d0 100644
+index 21b8d4ca6..774b31ff2 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -427,6 +427,18 @@ private:
+@@ -428,6 +428,18 @@ private:
      // `LLAMA_META_VIEW_SLOT_ROLE=1` is the BUG-REPRODUCTION arm (a diagnostic, never a configuration): it posts
      // the pre-fix role-derived slot (`alt ? 1 : 0`), which makes a target and its draft share one pair again, so
      // a gate can prove its own arm is not vacuous without holding a pre-fix build (`scripts/gate-meta-slot.sh`).
@@ -20205,10 +20205,10 @@ index 20ae10506..129732f95 100644
  // used by /completions endpoint
  json oaicompat_completion_params_parse(const json & body);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index c6a11ad2a..b5db27db9 100644
+index c6a11ad2a..74530eedb 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1081,6 +1081,5059 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
+@@ -1081,6 +1081,5067 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
  // server_context_impl (private implementation)
  //
  
@@ -22283,7 +22283,15 @@ index c6a11ad2a..b5db27db9 100644
 +        res->n_tokens  = slot.task->n_tokens();
 +        res->res_type  = slot.task->params.res_type;
 +
-+        const int n_embd_out = llama_model_n_embd_out(model_tgt);
++        // the row width the context actually FILLED, not the model's declared output width: on a model whose
++        // graph embeds narrower than the width it declares for its wide nextn hidden (qwen4exp / deepseek4,
++        // `hc_mult x n_embd`) the two differ, and sizing the row by `n_embd_out()` read past the packed rows --
++        // an abort at more than one output token (TODO #394).  `llama_get_embeddings_n_embd()` is 0 before any
++        // extraction, so the model's width is the fallback.
++        int n_embd_out = (int) llama_get_embeddings_n_embd(slot.ctx_tgt);
++        if (n_embd_out <= 0) {
++            n_embd_out = llama_model_n_embd_out(model_tgt);
++        }
 +
 +        std::vector<float> embd_res(n_embd_out, 0.0f);
 +
@@ -25268,7 +25276,7 @@ index c6a11ad2a..b5db27db9 100644
  
  //
  // server_context (public API)
-@@ -1276,9 +6329,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -1276,9 +6337,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
          if (ctx_server.mctx != nullptr && chat_session.has_template()) {
              // chat path, only the media markers from the chat template are replaced by files
              inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt));
@@ -25279,7 +25287,7 @@ index c6a11ad2a..b5db27db9 100644
              // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
              // A chat prompt can also arrive as tokens (the tool-text protection of oaicompat_chat_params_parse): it carries
              // no media, so it takes the generic path below instead of the mtmd one.
-@@ -3225,7 +8276,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -3225,7 +8284,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
      // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
      size_t n_tokens;
      if (ctx_server.mctx != nullptr && !json_is_array_of_numbers(prompt)) {

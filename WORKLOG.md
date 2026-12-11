@@ -16,6 +16,81 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.014 (r486) -- the embeddings read sized its row from the model's declared output width (#394), and the fusion gate's fused-vs-chain oracle was re-derived against the shape's own controls (#464)
+
+**Release r486** (`v19-8e821c729-r486`), tip `ec7374630`, tree `75fc8e78f6748bba3ad4954dd54bb00b42d00076`, optional
+cumulative tree `6670aec986d1bd0487336449de1a1994024b10b7`.  Two blocks amended -- `0012` (`src/llama-context.cpp/.h`,
+`src/llama-ext.h`) and `0016` (`tools/server/server-context.cpp`) -- and every other block's patch is byte-identical to
+r485.  Both optional artifacts re-cut onto the new tree: `0100` **conflicted** in `src/llama-context.cpp` (it moves
+`decode`'s readback into an `extract_outputs()` lambda, which is exactly the code #394 touches) and was resolved by
+keeping the release tree's inline loop and mirroring the two row-width edits inside the lambda; `0101` rebased clean.
+`scripts/validate-set.sh` green (applied tree == `75fc8e78`), `scripts/gate-optional-build.sh` (gate 47) green on the
+cumulative optional tree.
+
+**#394 CLOSED -- the per-token embeddings read asked `n_embd_out()` floats of a tensor that is `n_embd` wide.**
+Reproduced on this box before touching code: `llama-embedding` on **Qwen4-35B-A3B** (a qwen4exp/hc model, `n_embd`
+2 048, `n_embd_out` **8 192** = `dsv4_hc_mult` x `n_embd`) dies in `ggml_backend_tensor_get_async` from
+`llama_context::decode` with `ggml-backend.cpp:828: GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read
+out of bounds")` at the *warm-up* batch, i.e. the server never answers.  The read took its row width from
+`hparams.n_embd_out()` -- the width the model DECLARES, which these two archs (`qwen4exp`, and `deepseek4` by the same
+`n_embd_out_impl = hc_mult x n_embd` line) size for their **wide nextn hidden**, while the graph's embedding tensor is
+the `n_embd`-wide hidden after the head mixer.  At one output token it did not abort and silently handed out
+`hc_mult` tensor rows as one embedding.  **Fix:** the reader takes the row width from the GRAPH TENSOR (`t_embd->ne[0]`)
+in both decode paths and in both pooled arms, records it in `llama_context::embd_row`, and
+`get_embeddings_ith()`/`output_reorder()` use that width; the splitter is exposed as
+`llama_get_embeddings_n_embd()` (`src/llama-ext.h`) because the server's `/embedding` response must size its row by
+what was actually FILLED, not by what the model declares.  Every model whose tensor really is `n_embd_out` wide reads
+the same bytes as before (the control arm proves it).  **The delivery had no embeddings coverage at all**, which is why
+this survived since the r365 report: the new `scripts/gate-embeddings.sh` is that coverage -- 4 arms (hc multi-token
+none / hc one-token none (the SILENT arm) / hc mean-pooled / a same-width control), the oracle is the vector LENGTH
+against the loader's own `print_info n_embd`, and it **FAILS 2/2 on the pre-fix build** (`tensor read out of bounds`,
+the negative control).  Read back: 12 rows x 2 048 (was an abort), one row x 2 048 (was 8 192 floats), mean-pooled
+2 048 (was 8 192), control 12 x 2 560 unchanged.  **Not changed:** `llama_model_n_embd_out()` still reports the wide
+nextn width for these archs, so a consumer that must SIZE a buffer *before* decoding (upstream's
+`examples/embedding`) cannot know the narrower row; that is upstream's declaration to fix and is recorded in the
+block note, not worked around.
+
+**#464 CLOSED -- the fused-vs-chain KLD oracle is re-derived against the shape's own controls, and the gate is green.**
+`scripts/gate-fusion-alias-copy.sh` A.2 read **0.002778 / 95.276 %** against a `0.001 / 99.9 %` limit, red on r464 and
+r465 and on r485, because the limit was the r340 chain's rounding level (0.000002) and `GGML_CUDA_DISABLE_FUSION=1` no
+longer reaches that chain.  The re-derivation is three measurements at the gate's own shape (`-ub 14`, 256 scored
+tokens, its pins):
+
+| comparison | mean KLD | same-top-p |
+|---|---|---|
+| fused vs chain (`a_kld_fused`) | 0.002778 | 95.276 % |
+| the SAME graph at `-ub 8` vs `-ub 14` (`a_kld_ub8`) | **0.003318** | 95.276 % |
+| band off vs fused (`a_kld_noband`, a kernel-set arm) | 0.003644 | 96.063 % |
+
+A ubatch-width change in ONE graph moves **more** KLD than enabling every fusion, so the r340 bound asserted something
+false about this shape.  The value is also stable to the digit on r464/r465/r485 and under eight independent pins
+(`GGML_CUDA_FORCE_MMQ`, `-ncmoe 0`, `DISABLE_MWR`, `DISABLE_MOE_MMQ_FUSION`, `DISABLE_CONV_FUSION`,
+`DISABLE_RMS_NORM_MUL_ROPE`, `FUSE_GET_ROWS_BATCH=0`, `DISABLE_MMVQ_MOE_BAND`) -- so it is a property of the two
+graphs, not one fold's drift, not the MoE family and not the host-expert placement (which the row had blamed).  The
+limit is now the shape's own envelope (`KLD_MAX` 0.005 / `KLD_MIN_TOPP` 94.0, documented inline with all three rows),
+**and the arm must also not exceed the run's own `-ub 8` control** (a new relational leg, so a future kernel-set drift
+is measured rather than argued); the corruption claim is unchanged (tens of KLD).  Gate re-run green: 0.002778 <=
+0.005, <= the 0.003318 control, 95.276 >= 94.0, with every text arm still on the anchor `3fab4da87774`.
+
+**#384 CLOSED as NOT REPRODUCIBLE at r485** (found while picking the session's items).  The documented repro --
+Gemma4 E4B-IT, `-np 4 --kv-unified`, two concurrent ~5.5 k-token requests -- was re-run on the gfx1100 XTX: both
+requests co-batched (identical 1 393.89/1 393.90 ms prefill), the server stayed alive, and both answers were the same
+greedy text.  Temporary instrumentation of `llm_graph_input_gemma4_prune::copy_mask` proved the prune path DID run on
+the co-batched shape (20 calls, 16 of them `rows=2`) with the mask on `ROCm_Host`, `ggml_backend_buffer_is_host` = 1
+on every call -- so the assert at `gemma4.cpp:646` cannot fire in this shape on this tree.  The mechanism the old
+report must have hit: that assert is `full->buffer && is_host(...)`, gemma4's `copy_mask` is the ONE host-side reader of
+the packed kq mask that does **not** guard on `->buffer` (upstream's own `llm_graph_input_attn_kv_unified::set_input`
+does), and the delivery's derived-kq-mask arm can leave the packed mask UNALLOCATED when nothing else consumes it --
+i.e. `full->buffer == nullptr` is a reachable state on a shape that takes the derived form, and on this one it is not
+taken.  Recorded with that re-entry condition (a Gemma4 shape whose packed mask ends up unallocated), no code change:
+an unverifiable null-guard in upstream's file would have been a re-base surface for a bug that no longer reproduces.
+The tree was reverted clean (`git status` empty) before either item's work started.
+
+**TODO cleanup.**  `#384` was listed BOTH as an open row and as an accepted limitation -- the one thing the file's own
+rules forbid (a limitation is not open work) -- and its row is removed with the section; the embeddings row `#394` and
+the oracle row `#464` are removed with their detail sections.  Handles are never reused, and the numbering section now
+records where each closed item's evidence lives.
+
 ## 261211.011 (r485) -- seqpar reads the tensor-like split (#410), three `-of` tags with oracles (#363), the norm+rope launch ladder MEASURED and refuted (#417), and #460 retired: this repo does not carry work it can never validate
 
 **Release r485** (`v19-8e821c729-r485`), tip `d8cf9a0ad`, tree `19822963aa4fee671cf9cb1da24d5825c38e9b82`, optional

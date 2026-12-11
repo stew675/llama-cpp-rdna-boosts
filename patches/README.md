@@ -81,11 +81,11 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +719 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +6532 / −61 | 29 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +5534 / −2641 | 19 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore | +19278 / −1555 | 154 | old 09 13 %, 12 30 %, 00 24 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)** | +19278 / −1555 | 154 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2106 / −136 | 14 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7028 / −84 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
-| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, and the Meta backend's per-context view slot | +8361 / −420 | 47 | old 16 91 %, 00 2 % |
+| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +8361 / −420 | 47 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +786 / −51 | 16 | old 12 6 %, 03 8 % |
 | `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded** | +1767 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) and r481 (issue #478) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
@@ -1676,6 +1676,20 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 ### `0012` — F5 · the model/loader/graph/context seams
 *+19278 / −1555 · 154 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
+**r486 amendment (`TODO` #394) -- the embeddings row width is the GRAPH TENSOR's, not the declared output width.**
+`llama_context::decode` read the embedding output with a row width of `hparams.n_embd_out()`, and two archs size that
+for their WIDE nextn hidden while the graph's `res->t_embd` is the `n_embd`-wide hidden after the head mixer
+(`qwen4exp` and `deepseek4`: `n_embd_out_impl = hc_mult x n_embd`; measured on Qwen4-35B-A3B, 8 192 vs 2 048).  The
+read therefore asked for four tensor rows per row: an abort at more than one output token
+(`ggml-backend.cpp:828 GGML_ASSERT(offset + size <= ggml_nbytes(tensor))`) and a silent four-row span at one.  The
+row width now comes from `t_embd->ne[0]` in both decode paths and both pooled arms, is kept in
+`llama_context::embd_row`, and drives `get_embeddings_ith()` and `output_reorder()`; it is exposed as
+`llama_get_embeddings_n_embd()` for a consumer that must size a response row (block `0016`'s `/embedding`).
+Bit-identical for a model whose tensor really is `n_embd_out` wide.  Gate: `scripts/gate-embeddings.sh`
+(4 arms, the vector LENGTH is the oracle; the pre-fix build fails 2/2).  `llama_model_n_embd_out()` still reports the
+declared (wide) width, so a consumer that must size a buffer before decoding -- upstream's `examples/embedding` --
+still assumes it: that is upstream's declaration to fix, tracked as an `upstream/` candidate, not worked around here.
+
 | lines | file | what it is |
 |---:|---|---|
 | 2663 | `src/llama-context.cpp` | the context: scheduling, the KV admission/window hooks, the state save/restore entry, the decode loop's seams |
@@ -2258,6 +2272,13 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 ### `0016` — F6 · the server
 *+2381 / −68 · 108 files · absorbed r382 16 (91 %), 00 (2 %)*
+
+**r486 amendment (`TODO` #394) -- `/embedding` sizes its response row by what the context FILLED.**  The server took
+the row width from `llama_model_n_embd_out()`, i.e. the model's DECLARED output width, which is the wide nextn width
+on `qwen4exp`/`deepseek4` while the graph's embedding tensor is `n_embd` wide (Qwen4-35B-A3B: 8 192 vs 2 048) -- so the
+response carried three-quarters of a row of other tokens' data and, past the last row, read beyond the packed buffer.
+It now asks the context (`llama_get_embeddings_n_embd()`, block `0012`) and falls back to the model width only before
+any extraction.  A same-width model is unchanged; `scripts/gate-embeddings.sh` grades both pooling families.
 
 **r484 amendment (contributor PR #479, @zhq445078388): the `_WIN32` blocking-site `comm_flush`.**  Follow-up to r479's AR-boundary heuristic, which establishes "every rank submitted" only at shape boundaries: 26 host-blocking sites now flush the active internal-AR comm domain(s) before the host can block (`alloc` / VMM growth, cold `cublas_handle`, the synchronous copies and waits, the staged peer copy, the mixed-rank bracket, the KV mirror, `GGML_CUDA_OP_TIMING`).  Kill switch `GGML_CUDA_WIN32_SITE_FLUSH=0`; `GGML_CUDA_AR_WIN32_FLUSH` **stays default on** as the backstop (the retirement was considered and rejected -- 13 of the ~39 blocking sites are still unhooked, the loader/server `*_n` paths and `graphInstantiate` among them).  The flush is a **no-op inside a graph capture** (the review's fix: `hipStreamQuery` on a capturing stream returns `hipErrorStreamCaptureUnsupported` and invalidates the capture, and `comm_flush` funnels that into `CUDA_CHECK`; `ggml_cuda_device_malloc` is reached from `pool_leg::alloc`'s `capturing` branch, so the guard is load-bearing).  It compiles into nothing but a Windows HIP build, so its neutrality here is the preprocessor's (r479's instrument): host and device token streams byte-identical, 615 886 / 615 980 tokens).  The contributor's WDDM arms are theirs (2x R9700, Windows 11 / ROCm 10.0); see `INVARIANTS.md` r484 for what reproduces and what is owed.
 

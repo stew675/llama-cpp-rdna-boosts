@@ -844,9 +844,15 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     recorded anchor `3fab4da87774` and not to be degenerate, and the fused-vs-chain equivalence is a
     **logit** compare, not a text hash (r340, `TODO` #359): `llama-perplexity --kl-divergence` at the same
     shape (base recorded **in-run** from the `GGML_CUDA_DISABLE_FUSION=1` chain, both legs pinned
-    `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) must read mean KLD <= 0.001 and same-top-p
-    >= 99.9 % (measured 0.000008 / 100.000 %; the same-kernel `-ub 8` reordering control at that shape reads
-    0.003746 / 93.701 %, so the limits are not vacuous).  A text hash cannot be the oracle there: the unfused
+    `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) must read mean KLD <= **0.005** and same-top-p
+    >= **94.0 %**, and must ALSO not exceed the run's own same-graph **`-ub 8` control** (a relational leg
+    measured every run).  **The bound was RE-DERIVED at r486 (`TODO` #464)**: the r340 `0.001 / 99.9 %` described
+    a chain whose kernels no longer exist, and at this shape the fused-vs-chain point (0.002778 / 95.276 %) is
+    *smaller* than both the same-graph `-ub 8` vs `-ub 14` control (0.003318 / 95.276 %) and the kernel-set
+    band-off control (0.003644 / 96.063 %) -- a ubatch-width change in ONE graph moves more than enabling every
+    fusion, so the old bound asserted something false.  The value is stable to the digit on r464/r465/r485 and
+    under eight independent pins, so it is a property of the two graphs and not a fold's drift.  Corruption is
+    tens of KLD, so the bound is still three orders from the class it must catch.  A text hash cannot be the oracle there: the unfused
     chain moved at the r328 re-base (block 09's host-offload relaxation changes the graph's partitioning and
     with it the per-op kernel path) and the two arms are one near-tie apart (194 vs 193 chars).  Plus >= 1
     `FUSE_TRACE ALIAS .../copy@` line with `GGML_CUDA_FUSE_TRACE=1` (without it the arm never reached the shape
@@ -1492,6 +1498,22 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     on one device, +1.5 % on a 2-device `-sm tensor` arm, +0 on `-ncmoe 0` and on the expert-cache path) and belongs
     in `benchmarks/2026-12-08-sched-prefetch.md`.  Owed by any change to
     `ggml_backend_sched_prefetch_inputs`, its call sites, the prefetch event, or `copy_input`'s prefetch wait.
+
+61. **An embedding's row width is what the graph PRODUCED, and the delivery had no arm for it at all** (r486,
+    `TODO` #394, blocks `0012`/`0016`) -- `scripts/gate-embeddings.sh`.  The class: `llama_context::decode` sized
+    the embedding read by `hparams.n_embd_out()`, the width a model DECLARES, while two archs declare it for their
+    WIDE nextn hidden and embed at `n_embd` (`qwen4exp`, `deepseek4`: `n_embd_out_impl = hc_mult x n_embd`; measured
+    Qwen4-35B-A3B 8 192 vs 2 048).  The read asked four tensor rows per row, so more than one output token aborted
+    in `ggml_backend_tensor_get_async` (`ggml-backend.cpp:828`) at the warm-up batch -- a server that never answers
+    -- and ONE output token silently returned four rows as one embedding.  Nothing in the repo had ever asked for an
+    embedding, which is why it survived from before the r365 report; the arm is the fix's other half.  Four arms on
+    a qwen4exp model and a same-width CONTROL: multi-token `none` (no abort, one row per token), one-token `none`
+    (the SILENT arm), mean-pooled, and the control unchanged.  **The oracle is the width** parsed from the
+    `/embedding` response against the loader's own `print_info n_embd` (an embeddings answer has no greedy text to
+    hash, and the values move with any kernel change), and the gate refuses a model whose declared and graph widths
+    are equal rather than passing vacuously.  Negative-tested: the pre-fix build fails 2/2 with the out-of-bounds
+    assert.  Owed by any change to the embeddings read, to `embd_row`/`get_embeddings_ith()`/`output_reorder()`, to
+    `llama_get_embeddings_n_embd()`, or to a model's `n_embd_out_impl`; every release (no other gate reaches it).
     Record: `WORKLOG.md` 261208.011, `INVARIANTS.md` r458, `DIAGNOSTIC.md` §2,
     `benchmarks/2026-12-08-sched-prefetch.md`, `patches/README.md` block `0000`.
 

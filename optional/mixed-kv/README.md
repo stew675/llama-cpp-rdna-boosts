@@ -1,3 +1,5 @@
+**the r486 re-cut** (default tree `75fc8e78`, tip `ec7374630`, base `8e821c729`, r486's `TODO` #394 embeddings-read fix in blocks `0012`/`0016`): re-cut against the new default tree, `git am` strict on it; the applied tree is `73ade8d82739f8ed85edc2b40c8f91c104b8b5a5` and the sha256 is `b16104d27e8e895d5b56775f893eb4fdfffd73fa336ef1d74f8901929a881c59`.  The rebase was clean (it patches `src/llama-context.cpp` too, but not the reads r486 changed).
+
 **the r484 re-cut** (default tree `ae106da30`, tip `fe9b742e5`, base `8e821c729`, PR #479 in block `0016`): re-cut against the new default tree, `git am` strict on it; the applied tree is `468d2a16f1804395b1929f68e5fdb573d78dbe92` and the sha256 is `20521f39d3f939495959e64d7ff3d7e6ea98206ccd55efeff6448fb3f4d339f1`.
 
 # `mixed-kv` — optional block `0101`: a q8_0 K cache with a smaller V cache, read natively

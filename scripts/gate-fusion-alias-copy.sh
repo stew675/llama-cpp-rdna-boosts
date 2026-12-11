@@ -49,16 +49,29 @@
 #   per-op kernel path -- the `GGML_MOE_HOST_OFFLOAD=0` control reproduces the anchor in the chain 3/3.
 #   So the divergence is the documented "placement selects the MoE kernel set, and the sets are not
 #   bit-identical" class (`GREEDY-PURITY.md` §89, `INVARIANTS.md` r305, the r328 campaign's R09.3), not
-#   corruption, and it is ROUNDING level: mean KLD **0.000002** / same-top-p **100.000 %** between the two
-#   arms at that shape (256 scored tokens, `-ub 14`, hipBLASLt enabled); 0.000008 with the pins the gate's
-#   KLD legs add (`ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`).  One near-tie at the end of a
-#   40-token run was the whole 193-vs-194 difference, i.e. a text hash is the wrong instrument here.  The
-#   oracle is therefore the logit compare, and the exact-bytes claim moved to the ANCHOR (the fused launch's
-#   own text, asserted in A and in C).  The limits are not vacuous: the SAME-KERNEL reordering control at
-#   this shape (the chain recorded at `-ub 14`, compared against a `-ub 8` run, 256 tokens) reads
-#   **0.003746 / 93.701 %**, ~470x the measured pair -- so KLD_MAX 0.001 / top-p 99.9 % separates "two MoE
-#   kernel sets at one shape" from "a materially different prefill", and a corrupted window would fail it.
-#   See `WORKLOG.md` 261121.020.
+#   corruption.  One near-tie at the end of a 40-token run was the whole 193-vs-194 difference, i.e. a text
+#   hash is the wrong instrument here: the oracle is the logit compare, and the exact-bytes claim moved to the
+#   ANCHOR (the fused launch's own text, asserted in A and in C).
+#
+#   THE LIMIT WAS RE-DERIVED AT r486 (TODO #464) -- read this before tightening it again.  The r340 record
+#   (`0.000002 / 100.000 %`, limit `0.001 / 99.9 %`) described a chain that no longer exists: every default-on
+#   fold landed since then changes which kernels `GGML_CUDA_DISABLE_FUSION=1` reaches, so the unfused arm is
+#   not the r340 unfused arm.  The value at this shape is **0.002778 / 95.276 %** and it is STABLE: identical
+#   to the digit on the r464 and r465 trees and on r485, and identical under eight independent pins of the
+#   families it could plausibly be (GGML_CUDA_FORCE_MMQ, `-ncmoe 0`, DISABLE_MWR, DISABLE_MOE_MMQ_FUSION,
+#   DISABLE_CONV_FUSION, DISABLE_RMS_NORM_MUL_ROPE, FUSE_GET_ROWS_BATCH=0, DISABLE_MMVQ_MOE_BAND) -- so it is
+#   a property of the two graphs, not one fold's drift, not the MoE family and not the host-expert placement.
+#   It is also the SMALLEST of the three points measured at this shape (256 scored tokens, `-ub 14`, the pins
+#   below, all recorded in `WORKLOG.md` 261212):
+#       fused vs chain                    0.002778 / 95.276 %
+#       the SAME graph, -ub 8 vs -ub 14   0.003318 / 95.276 %   <- `a_kld_ub8`, measured every run
+#       band off vs fused (kernel set)    0.003644 / 96.063 %   <- `a_kld_noband`, measured every run
+#   A ubatch-width change in ONE graph moves more KLD than enabling every fusion, so a bound tighter than
+#   those controls asserts something false about this shape.  KLD_MAX/KLD_MIN_TOPP are therefore the shape's
+#   own envelope (above all three, with margin), the arm must ALSO not exceed the run's own `a_kld_ub8`
+#   control (a relational bound, so a future kernel-set drift is measured rather than argued), and the
+#   materiality claim is unchanged: the issue's corruption is TENS of KLD away.  See `WORKLOG.md` 261121.020
+#   and 261212, `TODO` #464.
 #
 #   GLU IN PLACE (r323, block 00).  `ggml_op_can_inplace(GGML_OP_GLU)` hands an FFN's GLU the memory of its
 #   gate, which is exactly the block the allocator used to give the fused window's output here.  The two
@@ -135,8 +148,11 @@ LLAMA_PPL="${LLAMA_PPL:-$BUILD_DIR/bin/llama-perplexity}"
 KLD_CORPUS="${KLD_CORPUS:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
 KLD_CTX="${KLD_CTX:-256}"
 KLD_CHUNKS="${KLD_CHUNKS:-1}"
-KLD_MAX="${KLD_MAX:-0.001}"
-KLD_MIN_TOPP="${KLD_MIN_TOPP:-99.9}"
+# Re-derived at r486 (TODO #464): the shape's own reordering envelope, not the r340 chain's rounding level.
+# Measured at this shape: fused-vs-chain 0.002778/95.276, same-graph ub8-vs-ub14 0.003318/95.276, band-off
+# 0.003644/96.063.  Corruption is tens of KLD, so the bound still separates the classes by ~3 orders.
+KLD_MAX="${KLD_MAX:-0.005}"
+KLD_MIN_TOPP="${KLD_MIN_TOPP:-94.0}"
 # The band-off control is a KERNEL-SET arm (it changes which family the 14-token MoE matmuls run), so its
 # envelope is the gate's materiality scale, not the rounding-level pair: the measured value is 0.0036 / 96 %,
 # this gate's own -ub 8 same-kernel reordering control is 0.003746 / 93.7 %, and the issue's corruption is
@@ -306,6 +322,21 @@ kld_self_test() {
         fail "the MMVQ_MOE_BAND=0 KLD compare run failed (log: $KEEPOUT/a_kld_noband.log)"
         return 1
     fi
+    # the SAME-GRAPH reordering control: the chain recorded at -ub $UB, compared against a -ub 8 run of the
+    # same chain.  It is the calibration the re-derived limit is anchored to (a ubatch-width change moves more
+    # KLD at this shape than every fusion together), and it is re-measured on every run so the envelope can
+    # never go stale again.
+    local ub8=$(( UB > 8 ? 8 : UB - 1 ))
+    local kld_ub8=""
+    if [ "$ub8" -ge 1 ] && [ "$ub8" != "$UB" ]; then
+        if kld_arm a_kld_ub8 "$KLD_ENVS GGML_CUDA_DISABLE_FUSION=1" -ub "$ub8" -b "$ub8" \
+                --kl-divergence-base "$base" --kl-divergence; then
+            kld_ub8="$(sed -n 's/^Mean[[:space:]]*KLD:[[:space:]]*\([-0-9.][0-9.]*\).*/\1/p' "$KEEPOUT/a_kld_ub8.log" | head -1)"
+        else
+            fail "the same-graph -ub $ub8 control run failed (log: $KEEPOUT/a_kld_ub8.log)"
+            return 1
+        fi
+    fi
     local kld topp kld2 topp2
     kld="$(sed -n 's/^Mean[[:space:]]*KLD:[[:space:]]*\([-0-9.][0-9.]*\).*/\1/p' "$KEEPOUT/a_kld_fused.log" | head -1)"
     topp="$(sed -n 's/^Same top p:[[:space:]]*\([0-9.][0-9.]*\).*/\1/p' "$KEEPOUT/a_kld_fused.log" | head -1)"
@@ -326,6 +357,13 @@ kld_self_test() {
         return 1
     fi
     note "the two chains are one class at this shape (a text hash is not: the 193/194 char difference is one near-tie)"
+    if [ -n "${kld_ub8:-}" ]; then
+        note "same-graph control (-ub $ub8 vs -ub $UB, chain both): mean KLD = $kld_ub8 (the bound's anchor)"
+        if ! le "$kld" "$kld_ub8"; then
+            fail "the fused arm diverges more than the SAME graph does at a different ubatch (mean KLD $kld > $kld_ub8): that is no longer a kernel-set reordering, look at the chain"
+            return 1
+        fi
+    fi
     if [ -z "${kld2:-}" ] || [ -z "${topp2:-}" ]; then
         fail "could not parse the band-off-vs-chain KLD (see $KEEPOUT/a_kld_noband.log)"
         return 1

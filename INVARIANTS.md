@@ -4737,3 +4737,47 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    exporting `MOE_EXPERT_HEATMAP=load` + `ROCBLAS_USE_HIPBLASLT=0` for every arm and re-recording the pair
    (`26b5705fa653` / `499b43e3d185`); the gate is green.  The lesson generalises: a reference hash on a *host-expert*
    shape is a statement about a pinned configuration, so the pin belongs in the gate, not in the operator's head.
+
+## r486 (2026-12-11, `TODO` #394/#464/#384 closed, release r486, `WORKLOG.md` 261211.014) — an output width the model DECLARES is not the width its graph PRODUCED, and a gate limit is a measurement of its own shape, not of the tree that recorded it
+
+1. **`hparams.n_embd_out()` is a DECLARATION; the embedding tensor's width is a FACT.  They differ on two archs, and
+   the read must use the fact.**  `qwen4exp` and `deepseek4` set `n_embd_out_impl = hc_mult x n_embd` because their
+   **nextn hidden** is that wide, while their graph's `res->t_embd` is the `n_embd`-wide hidden after the head
+   mixer -- measured on Qwen4-35B-A3B: `n_embd` 2 048, `n_embd_out` **8 192**.  Every read that sized a row by
+   `n_embd_out()` therefore over-read 4 tensor rows per row: at more than one output token it trips
+   `ggml-backend.cpp` "tensor read out of bounds" (an abort at the *warm-up* batch, so a server never answers), and
+   at ONE token it does not and silently hands out 4 rows as one embedding.  The reader now takes
+   `t_embd->ne[0]`, keeps it in `llama_context::embd_row`, and reports it through `llama_get_embeddings_n_embd()`
+   for a consumer that must size a response row; a model whose tensor really is `n_embd_out` wide (the qwen3vl
+   deepstack class) is bit-identical, which is the control arm.  **What is NOT fixed, by design:** a consumer that
+   must size a buffer *before* decoding has only `llama_model_n_embd_out()`, so upstream's `examples/embedding`
+   still assumes the declared width on these archs -- that is upstream's declaration and an `upstream/` candidate,
+   not a delivery workaround.  `scripts/gate-embeddings.sh` is the coverage (4 arms, the width is the oracle, the
+   pre-fix build fails 2/2).
+2. **A delivery with no arm for a code path has no evidence about it, and "no gate drives it" is not "it works".**
+   The embeddings reader had been broken since before the r365 report and survived eighteen releases because
+   **nothing in the repo ever asked for an embedding** (no gate, no arm, no `--embd`/`/embedding` grep).  A missing
+   arm is a finding in its own right: when a class is reported and cannot be gated cheaply, the arm comes with the
+   fix (`gate-embeddings.sh` is ~90 s on one model plus a control), not later.
+3. **A gate limit goes stale when the reference arm's KERNELS move, and the way to see that is to measure the shape's
+   own controls -- not to raise the number.**  `gate-fusion-alias-copy.sh` A.2 was red on three trees (r464, r465,
+   r485) at 0.002778 / 95.276 % against the r340 chain's 0.001 / 99.9 %.  Three measurements at the gate's own shape
+   separate "two graphs at one shape" from "a stale oracle": fused-vs-chain **0.002778**, the SAME graph at `-ub 8`
+   vs `-ub 14` **0.003318**, and a kernel-set arm **0.003644** -- i.e. a mere ubatch-width change in one graph moves
+   more than enabling every fusion, so the r340 bound asserted something false.  The value is stable to the digit
+   across those trees AND across eight independent pins (`FORCE_MMQ`, `-ncmoe 0`, `DISABLE_MWR`,
+   `DISABLE_MOE_MMQ_FUSION`, `DISABLE_CONV_FUSION`, `DISABLE_RMS_NORM_MUL_ROPE`, `FUSE_GET_ROWS_BATCH=0`,
+   `DISABLE_MMVQ_MOE_BAND`), which rules out a single fold's drift, the MoE family and the host-expert placement.
+   The limit is now the shape's envelope (0.005 / 94.0) **plus a relational leg against the run's own `-ub 8`
+   control**, so a future kernel-set drift is measured on every run instead of argued from a number in a commit
+   message.  The corruption scale is unchanged (tens of KLD), which is what makes the looser bound still an
+   instrument.
+4. **An assert that depends on the SCHEDULER's placement is a latent crash, and its reachability is the finding.**
+   `gemma4.cpp`'s prune `copy_mask` is the one host-side reader of the packed kq mask that does not guard on
+   `->buffer` (upstream's own unified-attention `set_input` does), and the delivery's derived-kq-mask arm can leave
+   that mask UNALLOCATED when nothing else consumes it -- so `full->buffer == nullptr` is a real state, reachable
+   only on a shape that takes the derived form.  The r365 abort does not reproduce at r485 (instrumented: the prune
+   path runs on the co-batched shape with the mask on `ROCm_Host`, host = 1, 20 calls); an unverifiable null-guard
+   in upstream's file would have bought a re-base surface for a bug that no longer fires, so the record is the
+   re-entry condition instead.  **A file no block owns is a re-base surface: adding a hunk to it is a cost, and "the
+   assert is wrong" is not on its own a reason to pay it.**
